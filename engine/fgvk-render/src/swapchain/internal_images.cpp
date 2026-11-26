@@ -185,7 +185,7 @@ namespace fgvk::layer {
         // pass the private queue, which also signals the F9c tail. On failure the image
         // is freed at the last submitted value of that timeline and the error is sticky.
         VkResult releaseLocked(VkQueue submitQueue, uint32_t applicationIndex,
-                std::span<const VkSemaphore> waits);
+            std::span<const VkSemaphore> waits, VkFence fence = VK_NULL_HANDLE);
         // FI2b: the timeline semaphore of a value on the given timeline.
         [[nodiscard]] VkSemaphore timelineHandle(const ReleaseTimeline timeline) const {
             return timelineHandleOf(std::array{release->handle(), callRelease->handle()}, timeline);
@@ -373,7 +373,7 @@ namespace fgvk::layer {
     }
 
     VkResult InternalSwapchainImages::Impl::releaseLocked(const VkQueue submitQueue,
-            const uint32_t applicationIndex, const std::span<const VkSemaphore> waits) {
+            const uint32_t applicationIndex, const std::span<const VkSemaphore> waits, const VkFence fence) {
         // FI2b: the signal goes on the timeline of submitQueue, and no other wait is added.
         const ReleaseSignal signal = releaseSignalOn(submitQueue);
         const uint64_t value = signal.value;
@@ -400,15 +400,19 @@ namespace fgvk::layer {
         };
         // The private queue also signals the F9c tail.
         const VkResult result = submitQueue == queue->queue
-            ? submitPrivate(*queue, funcs.QueueSubmit, submit, VK_NULL_HANDLE,
+            ? submitPrivate(*queue, funcs.QueueSubmit, submit, fence,
                 SubmitTag{.kind = submitKindRelease, .applicationIndex = applicationIndex})
-            : funcs.QueueSubmit(submitQueue, 1, &submit, VK_NULL_HANDLE);
+            : funcs.QueueSubmit(submitQueue, 1, &submit, fence);
         if (result == VK_SUCCESS) {
             lastValueOf(signal.timeline) = value;
-            static_cast<void>(ring.complete(applicationIndex, value, signal.timeline));
+            if (applicationIndex == UINT32_MAX)
+                lastDrainValue = value;
+            else
+                static_cast<void>(ring.complete(applicationIndex, value, signal.timeline));
         } else {
             failSticky(result);
-            static_cast<void>(ring.complete(applicationIndex, lastValueOf(signal.timeline), signal.timeline));
+            if (applicationIndex != UINT32_MAX)
+                static_cast<void>(ring.complete(applicationIndex, lastValueOf(signal.timeline), signal.timeline));
         }
         return result;
     }
@@ -971,10 +975,7 @@ namespace fgvk::layer {
             const std::span<const VkSemaphore> applicationWaits, const VkFence presentFence) {
         markPending(applicationIndex);
         const std::lock_guard lock(impl->queue->mutex);
-        const VkResult released = impl->releaseLocked(impl->queue->queue, applicationIndex, applicationWaits);
-        if (presentFence != VK_NULL_HANDLE)
-            static_cast<void>(impl->funcs.QueueSubmit(impl->queue->queue, 0, nullptr, presentFence));
-        return released;
+        return impl->releaseLocked(impl->queue->queue, applicationIndex, applicationWaits, presentFence);
     }
 
     void InternalSwapchainImages::releaseNotHandedOff(const VkQueue applicationQueue,
@@ -1561,6 +1562,18 @@ namespace fgvk::layer {
         return impl->releaseLocked(queue, applicationIndex, waits);
     }
 
+    VkResult InternalSwapchainImages::rejectPreparedReal(const VkSemaphore copied, const VkFence fence) {
+        const VkResult error = stickyError();
+        if (error == VK_SUCCESS) return VK_SUCCESS;
+        // The copy already returned the application image to its ring. Drain its lower wait
+        // before swapchain destruction and complete the application's fence on the same submit.
+        const std::array waits{copied};
+        const VkResult submitted = impl->releaseLocked(impl->queue->queue, UINT32_MAX, waits, fence);
+        std::cerr << "framegen-vulkan: rejected prepared real on invalid swapchain: error="
+                  << error << " completion_submit=" << submitted << '\n';
+        return submitted == VK_SUCCESS ? error : submitted;
+    }
+
     VkResult internalRealTryAcquire(void* const owner, uint32_t* const lowerIndex, LowerPoll* const poll) {
         return static_cast<InternalSwapchainImages*>(owner)->workerTryAcquire(lowerIndex, poll);
     }
@@ -1576,6 +1589,10 @@ namespace fgvk::layer {
             const uint32_t applicationIndex, const VkSemaphore continuation) {
         return static_cast<InternalSwapchainImages*>(owner)->workerAbandon(
             queue, applicationIndex, continuation);
+    }
+
+    VkResult internalRealRejectPrepared(void* const owner, const VkSemaphore copied, const VkFence fence) {
+        return static_cast<InternalSwapchainImages*>(owner)->rejectPreparedReal(copied, fence);
     }
 
     VkResult internalRealCallPrepareParked(void* const owner, const VkQueue callQueue, const uint32_t callFamily,

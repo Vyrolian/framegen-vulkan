@@ -265,6 +265,7 @@ bool Swapchain::enqueueInternalRealPresent(const vk::Vulkan& vk,
         .tryAcquire = &internalRealTryAcquire,
         .submit = &internalRealSubmit,
         .abandon = &internalRealAbandon,
+        .rejectPrepared = &internalRealRejectPrepared,
         .applicationIndex = image.applicationIndex,
     };
     // FI2: the copy at this call, only for a real whose batch's generated output went to the game queue at the call.

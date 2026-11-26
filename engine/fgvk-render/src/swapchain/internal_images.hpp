@@ -541,6 +541,7 @@ namespace fgvk::layer {
             uint32_t lowerIndex, VkSemaphore continuation, VkSemaphore* presentWait);
         [[nodiscard]] VkResult workerAbandon(VkQueue queue, uint32_t applicationIndex,
             VkSemaphore continuation);
+        [[nodiscard]] VkResult rejectPreparedReal(VkSemaphore copied, VkFence fence);
 
         /// FI2: the copy of a real made at its present call on the game queue (callQueue, of family callFamily).
         /// Caller holds queue->mutex. It refuses, leaving the image for the worker, when the copy was recorded for
@@ -654,6 +655,7 @@ namespace fgvk::layer {
         VkSemaphore* presentWait);
     [[nodiscard]] VkResult internalRealAbandon(void* owner, VkQueue queue,
         uint32_t applicationIndex, VkSemaphore continuation);
+    [[nodiscard]] VkResult internalRealRejectPrepared(void* owner, VkSemaphore copied, VkFence fence);
     [[nodiscard]] VkResult internalRealCallPrepare(void* owner, VkQueue callQueue, uint32_t callFamily,
         uint32_t applicationIndex, VkSemaphore continuation, uint32_t* lowerIndex,
         VkSemaphore* presentWait, bool* consumed);

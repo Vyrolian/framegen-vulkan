@@ -538,6 +538,9 @@ public:
             uint32_t lowerIndex, VkSemaphore continuation, VkSemaphore* presentWait) = nullptr;
         VkResult (*abandon)(void* owner, VkQueue queue, uint32_t applicationIndex,
             VkSemaphore continuation) = nullptr;
+        // With an invalid swapchain, consumes the prepared copy wait and takes ownership
+        // of the application's fence. VK_SUCCESS leaves both for the lower present.
+        VkResult (*rejectPrepared)(void* owner, VkSemaphore copied, VkFence fence) = nullptr;
         uint32_t applicationIndex{};
         VkResult (*callPrepare)(void* owner, VkQueue callQueue, uint32_t callFamily, uint32_t applicationIndex,
             VkSemaphore continuation, uint32_t* lowerIndex, VkSemaphore* presentWait, bool* consumed) = nullptr;
@@ -2572,6 +2575,7 @@ private:
             // A generated output without an early preparation takes its image at the deadline. Polling
             // never sleeps under queue->mutex, and every path below signals the
             // continuation and the render-slot fence.
+            bool completedRejectedPresent = false;
             if (job.internalActive && prep.settled) {
                 // F9b: the preparation ended the job. Nothing was waited or presented. FI2: a call-prepared
                 // real's copy was made at its present call, so it is not a worker copy.
@@ -2593,8 +2597,20 @@ private:
                 if (ready.trace) result.queueLockStarted = Clock::now();
                 const std::lock_guard queueLock(queue->mutex);
                 if (ready.trace) result.queueLockAcquired = Clock::now();
-                presentLower(job, ready, chain, prep.lowerIndex, prep.presentWait, result, &onScreenLowerId,
-                    unmovedDeadline);
+                const VkResult rejected = job.internal.rejectPrepared
+                    ? job.internal.rejectPrepared(job.internal.owner.get(), prep.presentWait, metadata.fence)
+                    : VK_SUCCESS;
+                if (rejected == VK_SUCCESS) {
+                    presentLower(job, ready, chain, prep.lowerIndex, prep.presentWait, result, &onScreenLowerId,
+                        unmovedDeadline);
+                } else {
+                    completedRejectedPresent = true;
+                    result.imageIndex = prep.lowerIndex;
+                    result.skipped = true;
+                    result.skipReason = SkipReason::Error;
+                    result.started = result.finished = Clock::now();
+                    result.result = rejected;
+                }
             } else if (job.internalActive) {
                 presentInternalReal(job, ready, chain, result, &onScreenLowerId, unmovedDeadline);
             } else {
@@ -2774,13 +2790,13 @@ private:
             }
             // RP1: a real that presented with its lead keeps the lead as its offset, so unmovedStart() stays the unmoved start.
             if (leadOutput && !result.skipped) result.offset = appliedOffset;
-            // A prepared output follows F9b: its lower present is always issued,
-            // including during stop/retirement; no second release mechanism is needed.
+            // A prepared output still presents during stop/retirement unless the lower
+            // swapchain has already failed and the copy wait was drained locally.
             heldLowerImages = 0;
             // X3: every skipped job ends here without a lower present, so an application present
             // fence in its chain is signalled once, on the private queue after the job's own
             // submit on that queue (copy, abandon or skip). A presented job never gets this signal.
-            if (result.skipped && metadata.hasFence && metadata.fence) {
+            if (result.skipped && !completedRejectedPresent && metadata.hasFence && metadata.fence) {
                 assert(queueSubmit != nullptr);
                 const std::lock_guard queueLock(queue->mutex);
                 static_cast<void>(signalUnforwardedPresentFence(queueSubmit, queue->queue, metadata.fence));

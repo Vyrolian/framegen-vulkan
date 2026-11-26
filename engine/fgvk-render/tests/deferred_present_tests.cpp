@@ -4560,6 +4560,46 @@ void stoppedInternalRealSignalsItsFenceOnce() {
         "a stopped job's application present fence was not signalled exactly once");
 }
 
+void preparedInternalRealCompletesLocallyAfterSwapchainError() {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    DeferredPresent worker(queue, recordingPresent, VK_NULL_HANDLE, fenceSubmit);
+    copyPresents.clear();
+    clearSignalledFences();
+    const auto swapchain = handle<VkSwapchainKHR>(11);
+    const auto continuation = handle<VkSemaphore>(12);
+    const auto copyWait = handle<VkSemaphore>(95);
+    const auto fence = handle<VkFence>(0x44);
+    const VkSwapchainPresentFenceInfoEXT fences{
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
+        .swapchainCount = 1, .pFences = &fence,
+    };
+    const uint32_t applicationImage = 2;
+    const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .pNext = &fences, .waitSemaphoreCount = 1, .pWaitSemaphores = &continuation,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &applicationImage};
+    auto fake = std::make_shared<InternalFake>();
+    fake->callWait = copyWait;
+    auto copy = internalCallCopy(fake, applicationImage, 4);
+    copy.rejectPrepared = [](void* owner, VkSemaphore copied, VkFence applicationFence) {
+        auto& state = *static_cast<InternalFake*>(owner);
+        expect(copied == state.callWait && applicationFence == handle<VkFence>(0x44),
+            "rejected prepared output lost the copy wait or application fence");
+        ++state.abandons;
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    };
+    expect(worker.beginBatch(1), "rejected prepared batch did not open");
+    expect(worker.enqueueInternalReal(info, DeferredPresent::Clock::now(), copy),
+        "prepared output was not admitted");
+    worker.closeBatch();
+    const auto completion = worker.finish(UINT64_MAX);
+    expect(completion && completion->count == 1 && completion->calls[0].skipped &&
+        completion->result == VK_ERROR_OUT_OF_DATE_KHR,
+        "prepared output did not propagate the swapchain error");
+    expect(fake->callCalls == 1 && fake->abandons == 1 && copyPresents.empty() && signalledFences().empty(),
+        "prepared output was not rejected locally exactly once");
+}
+
 // (X3c) A present whose lower present received the fence never gets a layer signal, whatever that
 // present returned: plain and internal outputs, with success, out-of-date and surface loss.
 void presentedJobsKeepTheirFenceForTheLowerPresent() {
@@ -6517,6 +6557,7 @@ int main(int argc, char** argv) {
     // X3 last: presentedJobsKeepTheirFenceForTheLowerPresent uses the shared `present` fake, which
     // counts calls for the earlier lifecycle test.
     skippedInternalRealSignalsItsFenceOnce(); stoppedInternalRealSignalsItsFenceOnce();
+    preparedInternalRealCompletesLocallyAfterSwapchainError();
     presentedJobsKeepTheirFenceForTheLowerPresent(); skippedGeneratedCopySignalsItsFenceOnce();
     reflexMarkersEncloseEachWorkerPresent();
     gamescopeTickLockRemovesSameTickPairs(); nonGamescopeGatesScheduleAsToday(); zeroSnapIsIdentical();
