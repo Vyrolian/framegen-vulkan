@@ -136,6 +136,11 @@ namespace fgvk::layer {
         return !(origin == SurfaceOrigin::Wayland && !gamescopeSession);
     }
 
+    [[nodiscard]] constexpr uint64_t retainedSwapchainReplacementWaitNs(
+            const SurfaceOrigin origin, const bool gamescopeSession) noexcept {
+        return retainLowerSwapchainAfterDestroy(origin, gamescopeSession) ? UINT64_MAX : 0;
+    }
+
     /// Presentation polling must not wait behind a terminal retirement.
     /// Nonzero timeouts belong to destruction boundaries and retain the
     /// existing blocking mutex ownership before waiting for completion.
@@ -161,10 +166,8 @@ namespace fgvk::layer {
 
     /// An upper WSI may destroy its application-visible swapchain before
     /// creating the replacement and consequently pass a null oldSwapchain to
-    /// the lower layer. If framegen-vulkan retained that exact lower swapchain for
-    /// maintenance-fence completion, finish its proven retirement before the
-    /// replacement create. Passing the retained handle back through a compositor
-    /// WSI layer as oldSwapchain can deadlock its WSI replacement path.
+    /// the lower layer. Select only an exact retained lower swapchain for
+    /// pre-create collection or native Wayland's oldSwapchain handoff.
     [[nodiscard]] constexpr bool
     shouldRetireRetainedSwapchainBeforeNullOldReplacement(
             const VkSwapchainKHR requestedOldSwapchain,
@@ -180,8 +183,8 @@ namespace fgvk::layer {
     }
 
     /// Replacement recovery is independent of the handle passed to the lower
-    /// WSI. A completed destroy-before-create retirement remains a known
-    /// replacement even though the compositor WSI layer must receive a null oldSwapchain.
+    /// WSI. A destroy-before-create replacement with a known retained
+    /// predecessor also counts.
     [[nodiscard]] constexpr bool swapchainCreateIsReplacement(
             const VkSwapchainKHR requestedOldSwapchain,
             const bool retiredNullOldReplacement) noexcept {

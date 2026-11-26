@@ -392,6 +392,11 @@ int main() {
 
     expect(swapchainRetirementGracePeriod == std::chrono::milliseconds(50),
         "the compositor retirement grace contract changed unexpectedly");
+    expect(retainedSwapchainReplacementWaitNs(SurfaceOrigin::Wayland, false) == 0,
+        "native Wayland replacement must poll a retained fence without blocking");
+    expect(retainedSwapchainReplacementWaitNs(SurfaceOrigin::Wayland, true) == UINT64_MAX &&
+            retainedSwapchainReplacementWaitNs(SurfaceOrigin::Xcb, false) == UINT64_MAX,
+        "compositor WSI replacement must collect the retained swapchain before its lower create");
     expect(surfaceRetirementTimeoutNs != UINT64_MAX,
         "surface destruction must not wait unboundedly for a retiring worker");
     expect(surfaceRetirementTimeoutNs >= static_cast<uint64_t>(

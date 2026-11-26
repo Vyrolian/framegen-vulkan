@@ -4,6 +4,7 @@
 #include "swapchain/create_policy.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -154,6 +155,9 @@ namespace {
         expect(next(Attempt::AsBuilt, VK_ERROR_SURFACE_LOST_KHR, 4, 8, true) == appCount &&
                 next(Attempt::ApplicationCount, VK_ERROR_OUT_OF_HOST_MEMORY, 4, 8, true) == noTiming,
             "any create error must step the ladder");
+        const auto oldSwapchain = std::bit_cast<VkSwapchainKHR>(uint64_t{1});
+        expect(!nextLowerCreateAttempt(Attempt::AsBuilt, failed, 4, 8, true, oldSwapchain),
+            "a failed lower replacement must not retry with an already-retired oldSwapchain");
         expect(std::string_view(lowerCreateAttemptName(Attempt::AsBuilt)) == "as-built" &&
                 std::string_view(lowerCreateAttemptName(Attempt::ApplicationCount)) == "app-count" &&
                 std::string_view(lowerCreateAttemptName(Attempt::ApplicationCountWithoutOwnedTiming)) == "no-owned-timing",

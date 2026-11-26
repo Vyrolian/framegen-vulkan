@@ -104,8 +104,11 @@ namespace fgvk::layer {
     [[nodiscard]] inline std::optional<LowerCreateAttempt> nextLowerCreateAttempt(
             const LowerCreateAttempt previous, const VkResult result,
             const uint32_t requestedMinImages, const uint32_t provisionedMinImages,
-            const bool ownedTimingAddedByFgvk) noexcept {
-        if (result == VK_SUCCESS)
+            const bool ownedTimingAddedByFgvk,
+            const VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE) noexcept {
+        // The first call retires oldSwapchain even on failure. The native
+        // window can also remain associated with it, so a null retry is unsafe.
+        if (result == VK_SUCCESS || oldSwapchain != VK_NULL_HANDLE)
             return std::nullopt;
         if (previous == LowerCreateAttempt::AsBuilt &&
                 shouldRetrySwapchainWithApplicationMinimum(result, requestedMinImages, provisionedMinImages))

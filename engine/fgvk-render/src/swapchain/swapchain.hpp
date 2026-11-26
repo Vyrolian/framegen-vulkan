@@ -110,10 +110,12 @@ namespace fgvk::layer {
         // FI4: the lower images the call path holds for this swapchain (outputs per batch), and why it has none when it has none.
         InlineCallImages inlineCall{};
         // The upper WSI either supplied a live oldSwapchain handle or framegen-vulkan
-        // completed retirement of the exact retained lower handle before a
+        // found the exact retained lower handle during a
         // null-old destroy-before-create replacement. This is a known
         // owner-driven replacement rather than a cold process start.
         bool replacement{false};
+        // A lower create has already consumed this handle as oldSwapchain.
+        bool lowerRetired{false};
     };
 
     /// modify the swapchain create info based on the profile pre-swapchain creation
