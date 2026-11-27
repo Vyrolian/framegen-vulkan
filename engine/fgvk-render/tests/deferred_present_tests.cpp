@@ -2662,6 +2662,44 @@ void internalRealNotPreparedPollsAtDeadline() {
         "unprepared internal real was not presented once at its deadline");
 }
 
+void standaloneRealAcquiresAtDeadlineAndReportsFeedback() {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    DeferredPresent worker(queue, recordingPresent);
+    copyPresents.clear();
+    const auto swapchain = handle<VkSwapchainKHR>(11);
+    const auto continuation = handle<VkSemaphore>(12);
+    const uint32_t applicationImage = 0;
+    const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &continuation,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &applicationImage};
+    auto fake = std::make_shared<InternalFake>();
+    fake->lowerIndex = 4;
+    fake->presentWait = handle<VkSemaphore>(100);
+    const DeferredPresent::Readiness readiness{
+        .acquireAtDeadline = true,
+        .observer = fake,
+        .observe = [](void*, PFN_vkQueuePresentKHR lower, VkQueue presentQueue,
+                const VkPresentInfoKHR& presentInfo, uint64_t context, uint64_t source,
+                bool generated, uint64_t* feedback) {
+            expect(context == 123 && source == 456 && !generated, "standalone present lost its identity");
+            *feedback = 789;
+            return lower(presentQueue, &presentInfo);
+        },
+        .context = 123,
+        .source = 456,
+    };
+    const auto deadline = DeferredPresent::Clock::now() + 20ms;
+    expect(worker.enqueueInternalReal(info, deadline, internalCopy(fake, 0), {}, 0, nullptr, &readiness),
+        "standalone internal real rejected");
+    const auto completion = worker.finish(UINT64_MAX);
+    expect(completion && completion->count == 1 && completion->result == VK_SUCCESS &&
+        completion->calls[0].feedback == 789, "standalone internal real lost its presentation feedback");
+    expect(fake->tryCalls == 1 && fake->submits == 1 && fake->submittedAt >= deadline &&
+        !completion->calls[0].internalPrepared && copyPresents.size() == 1,
+        "standalone internal real did not acquire, copy and present once at its deadline");
+}
+
 // (f) F9b: a prepared real whose lower image was acquired is presented when stopping is
 // set during its wait. No release exists for an acquired image.
 void internalRealPreparedPresentsWhenStopping() {
@@ -6543,6 +6581,7 @@ int main(int argc, char** argv) {
     internalRealErrorAbandonsOnce(); internalRealAfterGeneratedKeepsCopyTail();
     internalRealTeardownPresentsOrAbandons();
     internalRealPreparedBeforeDeadline(); internalRealNotPreparedPollsAtDeadline();
+    standaloneRealAcquiresAtDeadlineAndReportsFeedback();
     internalRealPreparedPresentsWhenStopping(); internalRealPreparationErrorAbandonsOnce();
     internalRealPreparationSubmitErrorSkipsWithoutAbandon(); internalRealLockSplitIsProfileOnly();
     internalRealCallPreparedAtCall(); internalRealCallPreparedWhileStopping(); internalRealCallRefusedFallsBack();

@@ -430,6 +430,7 @@ public:
         // the batch at its readiness, with no lock; a just-in-time batch keeps the quarter-interval guard.
         bool batchHold{false};
         bool copyBeforeReadiness{};
+        bool acquireAtDeadline{};
         Clock::duration outputInterval{};
         // GT1: the refresh period the cap uses, in nanoseconds (0 when unknown). The tick lock starts from it.
         int64_t refreshNs{};
@@ -755,8 +756,10 @@ public:
     }
     // identity is diagnostics only: the backend frame and the interpolation position of a generated output.
     bool enqueue(const VkPresentInfoKHR& info, Clock::time_point deadline, bool generated = false,
-            OutputIdentity identity = {}, bool directGenerated = false, uint64_t reflexPresentId = 0) {
-        return admit(info, deadline, generated, nullptr, identity, directGenerated, reflexPresentId);
+            OutputIdentity identity = {}, bool directGenerated = false, uint64_t reflexPresentId = 0,
+            const Readiness* implicitReadiness = nullptr) {
+        return admit(info, deadline, generated, nullptr, identity, directGenerated, reflexPresentId, nullptr,
+            implicitReadiness);
     }
     // The producer is serialized by the swapchain owner. Allow one retained
     // producer-acquired lower image in addition to the worker's current image.
@@ -855,9 +858,9 @@ public:
     // FP1: outcome, when given, is set where the call copy was attempted (see admit). It is left unchanged otherwise.
     bool enqueueInternalReal(const VkPresentInfoKHR& info, Clock::time_point deadline,
             const InternalRealCopy& copy, OutputIdentity identity = {}, uint64_t reflexPresentId = 0,
-            InlineCallOutcome* outcome = nullptr) {
+            InlineCallOutcome* outcome = nullptr, const Readiness* implicitReadiness = nullptr) {
         return copy.tryAcquire && copy.submit && copy.abandon && copy.owner &&
-            admit(info, deadline, false, &copy, identity, false, reflexPresentId, outcome);
+            admit(info, deadline, false, &copy, identity, false, reflexPresentId, outcome, implicitReadiness);
     }
     // A generated output whose lower acquire/copy belongs to the worker. Only
     // the newest open batch admits it, so the real output follows in that batch.
@@ -1346,7 +1349,8 @@ private:
     // present-ID registration and batch rules are the same for both.
     bool admit(const VkPresentInfoKHR& info, Clock::time_point deadline, bool generated,
             const InternalRealCopy* internal, OutputIdentity identity = {}, bool directGenerated = false,
-            uint64_t reflexPresentId = 0, InlineCallOutcome* outcome = nullptr) {
+            uint64_t reflexPresentId = 0, InlineCallOutcome* outcome = nullptr,
+            const Readiness* implicitReadiness = nullptr) {
         if (outcome) *outcome = InlineCallOutcome::None;
         if (info.swapchainCount != 1 || info.waitSemaphoreCount != 1 || info.pResults ||
                 !info.pSwapchains || !info.pImageIndices || !info.pWaitSemaphores)
@@ -1365,7 +1369,7 @@ private:
                 const Batch& open = batches[slotAt(count - 1)];
                 if (open.produced == open.limit) return false;
             }
-            if (implicit) openSlotLocked(1, Readiness{}, false);
+            if (implicit) openSlotLocked(1, implicitReadiness ? *implicitReadiness : Readiness{}, false);
             Batch& batch = batches[slotAt(count - 1)];
             if (identified && !registerDeliveryLocked(*metadata, info.pSwapchains[0])) {
                 if (implicit) --count;
@@ -2268,7 +2272,7 @@ private:
             };
             // The producer submitted the staging signal before publishing this job. A queued
             // copy waits on staging and acquire, and owns its present even if the host wait times out.
-            if (ready.copyBeforeReadiness && first && limit == 2 && earlyGenerated && ready.wait)
+            if (!ready.acquireAtDeadline && ready.copyBeforeReadiness && first && limit == 2 && earlyGenerated && ready.wait)
                 prepare();
             // The batch's unmoved deadline after its readiness (today's deadline with no correction).
             auto unmovedReady = unmovedDeadline;
@@ -2381,7 +2385,8 @@ private:
                     prep.copyAcquireReturned, prep.copyAcquireBounds);
             // F9b: try a lower image before the present deadline. An unavailable image on
             // the pre-readiness attempt can take this normal path.
-            if ((current.internalActive || earlyGenerated) && !readinessMiss && !prep.prepared && !prep.settled)
+            if (!ready.acquireAtDeadline && (current.internalActive || earlyGenerated) &&
+                    !readinessMiss && !prep.prepared && !prep.settled)
                 prepare();
             // GT1, rule 4: the snapped deadline is the last rule before the sleep, after OS2 and the W2 move. The deadline
             // before the snap stays the scheduled time and the bookkeeping reference (Call::unmovedStart). The floor is the

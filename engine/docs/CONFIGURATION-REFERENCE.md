@@ -121,6 +121,8 @@ Set `FGVK_ENV=1` to build one profile from environment variables instead of TOML
 - resources: `FGVK_ULTRA_PERFORMANCE`, `FGVK_FLOW_SCALE`, `FGVK_PERFORMANCE_MODE`, `FGVK_PACING`.
 
 
+`FGVK_DEADLINE_ACQUIRE=1` is an experimental native Wayland IMMEDIATE setting for comparing swapchain image reuse. It disables advance parking and early copies into lower swapchain images on the deferred worker path, so the worker acquires its output image at the scheduled present. It preserves the swapchain image count and leaves the selection of the returned image to the Vulkan driver. Set it before starting the game.
+
 ## Pacing profiler
 
 `FGVK_PACING_PROFILE_TRACE=1` enables per-source CPU phases/settings, individual outer present/acquire/wait calls, worker readiness/queue-lock timing, and native Wayland feedback. It implies CPU and Wayland profiling, but not backend GPU timing (add `FGVK_PACING_PROFILE_GPU=1` for source-tagged GPU batches, which changes pacing as described below), retains mapped ELF build and process/profile identity, and preserves the beginning of a private 512 MiB capture in the capture directory before stopping explicitly. It adds per-call file publication and observer overhead without changing saved settings, introducing host GPU waits or querying fences before presentation. The trace does not select a different presentation path; generated copies stay on the deferred worker. Its observers still add CPU and logging cost. See the [detailed frame trace](COLLECT_DIAGNOSTICS.md#detailed-game-frame-trace) for raw capture retention, exact/missing joins, private JSON export and the optional protocol companion.

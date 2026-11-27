@@ -181,6 +181,7 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
         .copyBeforeReadiness = earlyGeneratedCopy && this->info.surfaceOrigin == SurfaceOrigin::Wayland &&
             (this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
              this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR),
+        .acquireAtDeadline = deadlineAcquireRequested(this->info.surfaceOrigin, this->currentPresentMode),
         .outputInterval = outputInterval,
         // GT1: the refresh period the cap uses; the worker's tick lock starts from it. Variable refresh has no tick
         // grid, so it passes 0 and the lock never snaps.
@@ -252,7 +253,8 @@ void Swapchain::noteInternalCopyProfile(const vk::Vulkan& vk, InternalPresentIma
 // worker at the deadline. Returns false when the worker refuses, and the caller
 // then materializes synchronously.
 bool Swapchain::enqueueInternalRealPresent(const vk::Vulkan& vk,
-        const VkPresentInfoKHR& presentInfo, const DeferredPresent::Clock::time_point deadline) {
+        const VkPresentInfoKHR& presentInfo, const DeferredPresent::Clock::time_point deadline,
+        const DeferredPresent::Readiness& implicitReadiness) {
     InternalPresentImage& image = *this->internalPresent;
     if (!image.owner || !image.keepAlive || !this->deferredPresent ||
             presentInfo.waitSemaphoreCount != 1)
@@ -292,7 +294,7 @@ bool Swapchain::enqueueInternalRealPresent(const vk::Vulkan& vk,
     }
     InlineCallOutcome outcome = InlineCallOutcome::None;
     if (!this->deferredPresent->enqueueInternalReal(presentInfo, deadline, copy, {}, this->reflexPresentId,
-            &outcome))
+            &outcome, &implicitReadiness))
         return false;
     // FP1: an attempted copy sets the outcome. A real that was not eligible keeps the cascade set by its batch.
     if (this->inlineRealCall.eligible && outcome != InlineCallOutcome::None)
@@ -393,11 +395,20 @@ VkResult Swapchain::queuePresentWithRetirementFence(
                     // Thread/resource exhaustion retains synchronous delivery.
                 }
             }
+            // Admission can create a standalone batch when all earlier outputs have already been
+            // submitted. That batch still needs the surface observer and the source identity.
+            const DeferredPresent::Readiness implicitReadiness{
+                .acquireAtDeadline = deadlineAcquireRequested(this->info.surfaceOrigin, this->currentPresentMode),
+                .observer = this->info.waylandPresentation,
+                .observe = this->info.waylandPresentation ? &WaylandPresentationFeedback::observe : nullptr,
+                .context = this->diagnosticsState.contextId,
+                .source = this->sourceSerial,
+            };
             const bool admitted = this->deferredPresent && (internalReal
-                ? this->enqueueInternalRealPresent(vk, info, *this->deferredPresentDeadline)
+                ? this->enqueueInternalRealPresent(vk, info, *this->deferredPresentDeadline, implicitReadiness)
                 : this->deferredPresent->enqueue(info, *this->deferredPresentDeadline, observation.generated,
                     DeferredPresent::OutputIdentity{observation.backendFrame, observation.phase},
-                    observation.directGenerated, this->reflexPresentId));
+                    observation.directGenerated, this->reflexPresentId, &implicitReadiness));
             if (admitted) {
                 // X3: the worker now owns the application chain, and signals its fence if the job skips.
                 if (observation.applicationImage)

@@ -723,7 +723,8 @@ namespace fgvk::layer {
         [[nodiscard]] size_t presentationSlotFor(uint32_t applicationIndex) const;
         void ensureInternalPresentSlots(const vk::Vulkan& vk);
         [[nodiscard]] bool enqueueInternalRealPresent(const vk::Vulkan& vk,
-            const VkPresentInfoKHR& presentInfo, DeferredPresent::Clock::time_point deadline);
+            const VkPresentInfoKHR& presentInfo, DeferredPresent::Clock::time_point deadline,
+            const DeferredPresent::Readiness& implicitReadiness);
         void noteInternalCopyProfile(const vk::Vulkan& vk, InternalPresentImage& image);
         [[nodiscard]] VkResult materializeInternalPresent(const vk::Vulkan& vk,
             const VkPresentInfoKHR& presentInfo, uint32_t* lowerIndex, VkSemaphore* copied);

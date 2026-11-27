@@ -124,11 +124,11 @@ VkResult Swapchain::presentGeneratedFrames(
         : 0;
     const bool inlineEligible = inlineCallBatchEligible(inlineCalls, workerCopies, this->internalPresent != nullptr,
         transferCopies, this->info.images.size(), this->info.surfaceMinImageCount, workerHeldLowerImages, callImages);
-    const bool tryDirect = inlineCalls
+    const bool tryDirect = !deadlineAcquireRequested(this->info.surfaceOrigin, this->currentPresentMode) && (inlineCalls
         ? inlineEligible
         : directCopies && !transferCopies && nativeImmediate2x && this->info.surfaceMinImageCount &&
             this->info.images.size() >= static_cast<size_t>(this->info.surfaceMinImageCount) + layerHeldLowerImages &&
-            this->deferredPresent->canPreacquireGenerated();
+            this->deferredPresent->canPreacquireGenerated());
     // FI2: an eligible attached batch. Each of its outputs is counted as copied at the call or as a fallback, and its real
     // is eligible for the call only when every output went direct (rule 5).
     const bool inlineBatch = tryDirect && inlineCalls;

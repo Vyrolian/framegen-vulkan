@@ -28,6 +28,15 @@ namespace fgvk::layer {
     return requested;
 }
 
+// Keep lower images available until an output is due on native Wayland IMMEDIATE.
+[[nodiscard]] inline bool deadlineAcquireRequested(const SurfaceOrigin origin, const VkPresentModeKHR mode) noexcept {
+    static const bool requested = [] {
+        const auto* value = std::getenv("FGVK_DEADLINE_ACQUIRE");
+        return value && std::string_view(value) == "1";
+    }();
+    return requested && origin == SurfaceOrigin::Wayland && mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+}
+
 // An attached backend records on the application's queue, so the source copy is submitted before its batch. A batch
 // that waits on a timeline value the copy has not signalled yet would block that queue. A detached copy follows its batch.
 [[nodiscard]] constexpr bool sourceCopyPrecedesSchedule(const bool attached) noexcept {
