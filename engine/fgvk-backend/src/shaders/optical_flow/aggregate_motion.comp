@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Combine overlapping quarter-resolution patch motions before the RGB warp.
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+layout(local_size_x=16,local_size_y=8) in;
+layout(binding=32) uniform utexture2D firstTexture;
+#define first usampler2D(firstTexture,nearestEdge)
+layout(binding=33) uniform utexture2D lastTexture;
+#define last usampler2D(lastTexture,nearestEdge)
+layout(binding=34) uniform texture2D patchesTexture;
+#define patches sampler2D(patchesTexture,linearEdge)
+layout(binding=48,rgba16f) uniform writeonly image2D denseMotion;
+layout(binding=49,rgba16f) uniform writeonly image2D competingMotion;
+layout(binding=0) uniform Options { uvec4 dims; uvec4 flags; };
+
+float luma(utexture2D frame, vec2 position, vec2 size){
+    vec4 q=vec4(textureGather(usampler2D(frame,nearestEdge),position/size));
+    vec2 f=fract(position-.5);
+    return mix(mix(q.w,q.z,f.x),mix(q.x,q.y,f.x),f.y);
+}
+
+
+void main(){
+    ivec2 g=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(g,imageSize(denseMotion)))) return;
+    vec2 p=vec2(g)+.5;
+    vec2 size=vec2(textureSize(first,0));
+    float stride=float(flags.y);
+    ivec2 nearest=ivec2(p/stride);
+    ivec2 end=textureSize(patches,0)-1;
+    vec2 sum=vec2(0);
+    float total=0.;
+    vec2 shifts[9];
+    float weights[9];
+    vec2 firstShift=vec2(0);
+    float firstWeight=0.;
+    // Constant slots let the compiler keep the nine candidates in registers.
+    [[unroll]] for(int i=0;i<9;i++){
+        shifts[i]=vec2(0);
+        weights[i]=0.;
+    }
+    [[unroll]] for(int i=0;i<9;i++){
+        int x=i%3-1, y=i/3-1;
+        ivec2 tile=nearest+ivec2(x,y);
+        if(any(lessThan(tile,ivec2(0))) || any(greaterThan(tile,end))) continue;
+        vec2 distance=abs(p-(vec2(tile)+.5)*stride);
+        if(any(greaterThanEqual(distance,vec2(4)))) continue;
+        vec2 shift=texelFetch(patches,tile,0).xy;
+        vec2 firstPos=p+shift, lastPos=p-shift;
+        float a=luma(firstTexture,firstPos,size), c=luma(lastTexture,lastPos,size);
+        float error=abs(a-c);
+        float weight=1./max(error,1.);
+        shifts[i]=shift;
+        weights[i]=weight;
+        if(weight>firstWeight){
+            firstWeight=weight;
+            firstShift=shift;
+        }
+        sum+=weight*shift;
+        total+=weight;
+    }
+    vec2 shift=sum/total;
+    imageStore(denseMotion,g,vec4(shift,0,0));
+    vec2 secondShift=firstShift;
+    float secondWeight=0.;
+    [[unroll]] for(int i=0;i<9;i++){
+        vec2 difference=abs(shifts[i]-firstShift);
+        // A midpoint difference above half a quarter texel is more than
+        // one quarter-resolution texel on the full endpoint trajectory.
+        if(max(difference.x,difference.y)>.5 && weights[i]>secondWeight){
+            secondShift=shifts[i];
+            secondWeight=weights[i];
+        }
+    }
+    imageStore(competingMotion,g,vec4(firstShift,secondShift));
+}

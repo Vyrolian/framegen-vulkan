@@ -12,14 +12,15 @@ using namespace vk;
 namespace {
     /// create a sampler
     ls::owned_ptr<VkSampler> createSampler(const vk::Vulkan& vk,
-            VkSamplerAddressMode mode, VkCompareOp compare, bool white) {
+            VkSamplerAddressMode mode, VkCompareOp compare, bool white, VkFilter filter) {
         VkSampler handle{};
 
         const VkSamplerCreateInfo samplerInfo{
             .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-            .magFilter = VK_FILTER_LINEAR,
-            .minFilter = VK_FILTER_LINEAR,
-            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+            .magFilter = filter,
+            .minFilter = filter,
+            .mipmapMode = filter == VK_FILTER_NEAREST
+                ? VK_SAMPLER_MIPMAP_MODE_NEAREST : VK_SAMPLER_MIPMAP_MODE_LINEAR,
             .addressModeU = mode,
             .addressModeV = mode,
             .addressModeW = mode,
@@ -42,5 +43,5 @@ namespace {
     }
 }
 
-Sampler::Sampler(const vk::Vulkan& vk, VkSamplerAddressMode mode, VkCompareOp compare, bool white)
-    : sampler(createSampler(vk, mode, compare, white)) {}
+Sampler::Sampler(const vk::Vulkan& vk, VkSamplerAddressMode mode, VkCompareOp compare, bool white, VkFilter filter)
+    : sampler(createSampler(vk, mode, compare, white, filter)) {}

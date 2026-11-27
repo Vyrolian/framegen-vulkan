@@ -1,0 +1,56 @@
+// This file is part of the FidelityFX SDK.
+//
+// Copyright (C) 2024 Advanced Micro Devices, Inc.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files(the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions :
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+// Adapted from FidelityFX Optical Flow v5. Score four neighboring coarse
+// vectors against the current 4x4 luma patch before doubling the winner.
+#version 450
+layout(local_size_x=4,local_size_y=4) in;
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=32) uniform utexture2D currentLuma;
+layout(binding=33) uniform utexture2D previousLuma;
+layout(binding=34) uniform itexture2D coarseMotion;
+layout(binding=48,rgba16i) uniform writeonly iimage2D outputMotion;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p,imageSize(outputMotion)))) return;
+    ivec2 coarseSize = textureSize(isampler2D(coarseMotion,nearestEdge),0);
+    ivec2 lumaSize = textureSize(usampler2D(currentLuma,nearestEdge),0);
+    uint best = 0xffffffffu;
+    ivec2 chosen = ivec2(0);
+    for (int i=0; i<4; ++i) {
+        ivec2 q = clamp(p/2 + p%2 - 1 + ivec2(i%2,i/2),ivec2(0),coarseSize-1);
+        ivec2 shift = 2*texelFetch(isampler2D(coarseMotion,nearestEdge),q,0).xy;
+        uint cost = 0u;
+        for (int y=0; y<4; ++y) for (int x=0; x<4; ++x) {
+            ivec2 tap = p*4+ivec2(x,y);
+            int a = int(texelFetch(usampler2D(currentLuma,nearestEdge),clamp(tap,ivec2(0),lumaSize-1),0).r);
+            int b = int(texelFetch(usampler2D(previousLuma,nearestEdge),clamp(tap+shift,ivec2(0),lumaSize-1),0).r);
+            cost += uint(abs(a-b));
+        }
+        if (cost < best) {
+            best = cost;
+            chosen = shift;
+        }
+    }
+    imageStore(outputMotion,p,ivec4(chosen,0,0));
+}

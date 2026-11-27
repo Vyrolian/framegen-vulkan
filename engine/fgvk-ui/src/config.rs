@@ -138,6 +138,7 @@ pub struct Settings {
     pub default_profile: Option<String>,
     pub dll: Option<String>,
     pub allow_fp16: bool,
+    pub optical_flow: bool,
     pub pacing_correction: bool,
     pub real_present_lead: bool,
 }
@@ -220,6 +221,7 @@ impl Config {
                 default_profile: read_default_profile(doc).map(str::to_owned),
                 dll: read_global_dll(doc),
                 allow_fp16: read_global_allow_fp16(doc),
+                optical_flow: read_global_bool(doc, "optical_flow", false),
                 pacing_correction: read_global_bool(
                     doc,
                     "pacing_correction",
@@ -390,6 +392,16 @@ impl Config {
         self.edit(|doc| {
             if let Some(global) = global_mut(doc) {
                 set_value(global, "allow_fp16", Value::from(value));
+            }
+            Ok(())
+        })
+    }
+
+    /// Writes `[global] optical_flow`. The `[global]` table is created when the file has none.
+    pub fn set_global_optical_flow(&mut self, value: bool) -> Result<(), String> {
+        self.edit(|doc| {
+            if let Some(global) = global_mut(doc) {
+                set_value(global, "optical_flow", Value::from(value));
             }
             Ok(())
         })
@@ -1066,6 +1078,26 @@ mod tests {
             !profiles(&doc).remove(0).performance_mode,
             "non-boolean reads as off"
         );
+    }
+
+    #[test]
+    fn optical_flow_toggle_preserves_lossless_settings() {
+        let dir = temp_dir("optical-flow");
+        let path = dir.join(FILE_NAME);
+        let fixture = BASE.replace("[global]", "[global]\ndll = '/games/Lossless.dll'");
+        fs::write(&path, fixture).expect("write fixture");
+        let mut config = Config::open(Ok(path.clone()));
+        assert!(!ready(&config).optical_flow);
+
+        for enabled in [true, false] {
+            config
+                .set_global_optical_flow(enabled)
+                .expect("save toggle");
+            let settings = ready(&Config::open(Ok(path.clone())));
+            assert_eq!(settings.optical_flow, enabled);
+            assert_eq!(settings.dll.as_deref(), Some("/games/Lossless.dll"));
+            assert!((settings.profiles[0].flow_scale - 0.85).abs() < f64::EPSILON);
+        }
     }
 
     #[test]

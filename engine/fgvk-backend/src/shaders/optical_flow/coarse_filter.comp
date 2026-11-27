@@ -1,0 +1,52 @@
+// This file is part of the FidelityFX SDK.
+//
+// Copyright (C) 2024 Advanced Micro Devices, Inc.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files(the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions :
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+// Adapted from FidelityFX Optical Flow v5. Select the local motion medoid.
+#version 450
+layout(local_size_x=16,local_size_y=4) in;
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=32) uniform itexture2D inputMotion;
+layout(binding=48,rgba16i) uniform writeonly iimage2D outputMotion;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outputMotion);
+    if (any(greaterThanEqual(p,size))) return;
+    ivec2 neighbors[9];
+    for (int x=-1; x<=1; ++x) for (int y=-1; y<=1; ++y)
+        neighbors[(x+1)*3+y+1] = texelFetch(isampler2D(inputMotion,nearestEdge),
+            clamp(p+ivec2(x,y),ivec2(0),size-1),0).xy;
+    uint best = 0xffffffffu;
+    int chosen = 0;
+    for (int i=0; i<9; ++i) {
+        uint cost = 0u;
+        for (int j=0; j<9; ++j) {
+            ivec2 delta = neighbors[i]-neighbors[j];
+            cost += uint(delta.x*delta.x+delta.y*delta.y);
+        }
+        if (cost < best) {
+            best = cost;
+            chosen = i;
+        }
+    }
+    imageStore(outputMotion,p,ivec4(neighbors[chosen],0,0));
+}

@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Search an 8x8 tile in parallel around the upsampled coarse prediction.
+#version 450
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define SearchVec f16vec4
+#else
+#define SearchVec vec4
+#endif
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=32) uniform utexture2D currentTexture;
+#define current usampler2D(currentTexture,nearestEdge)
+layout(binding=33) uniform utexture2D previousTexture;
+#define previous usampler2D(previousTexture,nearestEdge)
+layout(binding=34) uniform itexture2D predictionTexture;
+#define prediction isampler2D(predictionTexture,nearestEdge)
+layout(binding=48,rgba16i) uniform writeonly iimage2D result;
+layout(binding=0) uniform Dimensions { uvec4 dims; };
+shared uint best;
+shared SearchVec source[16];
+shared SearchVec target[22*22];
+vec4 patchCosts(int k,int start){
+    int idx=start+2*((k/4)*22+k%4);
+    SearchVec ref=source[k];
+    return vec4(dot(abs(ref-target[idx]),SearchVec(1)),
+                dot(abs(ref-target[idx+1]),SearchVec(1)),
+                dot(abs(ref-target[idx+22]),SearchVec(1)),
+                dot(abs(ref-target[idx+23]),SearchVec(1)));
+}
+void main(){
+    ivec2 g=ivec2(gl_WorkGroupID.xy);
+    ivec2 seed=dims.z+1u==dims.w ? ivec2(0) : texelFetch(prediction,clamp(g,ivec2(0),textureSize(prediction,0)-1),0).xy;
+    uint lane=gl_LocalInvocationIndex;
+    ivec2 offset=ivec2(gl_LocalInvocationID.xy)-4;
+    if(lane==0) best=0xffffffffu;
+    barrier();
+    vec2 size=vec2(textureSize(current,0));
+    if(lane<16){
+        ivec2 pos=g*8+ivec2(1+2*(lane%4),1+2*(lane/4));
+        source[lane]=SearchVec(textureGather(current,vec2(pos)/size));
+    }
+    for(uint j=lane;j<22*22;j+=64u){
+        ivec2 pos=g*8+seed-8+ivec2(1+j%22,1+j/22);
+        target[j]=SearchVec(textureGather(previous,vec2(pos)/size));
+    }
+    barrier();
+    // Each lane scores four adjacent integer displacements. Adjacent lanes
+    // reuse the same endpoint samples across the entire 16x16 search.
+    int start=2*(int(gl_LocalInvocationID.y)*22+int(gl_LocalInvocationID.x));
+    vec4 sums=vec4(0);
+    for(int j=0;j<8;j++){
+        int k=2*j+(j/2)%2;
+        sums+=patchCosts(k,start);
+    }
+    if(dims.z+1u==dims.w){
+        for(int j=0;j<8;j++){
+            int k=2*j+1-(j/2)%2;
+            sums+=patchCosts(k,start);
+        }
+    }
+    uint key=0xffffffffu;
+    for(int i=0;i<4;i++){
+        ivec2 d=2*offset+ivec2(i%2,i/2);
+        uint index=uint((d.y+8)*16+d.x+8);
+        key=min(key,(uint(sums[i])<<16)|(uint(dot(vec2(d),vec2(d)))<<8)|index);
+    }
+    atomicMin(best,key);
+    barrier();
+    if(lane==0){
+        uint win=best&255u;
+        ivec2 v=seed+ivec2(win%16u,win/16u)-8;
+        imageStore(result,g,ivec4(v,0,0));
+    }
+}

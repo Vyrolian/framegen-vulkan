@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Produce the half, quarter and eighth luma resolutions together while each RGB footprint is resident.
+#version 450
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+layout(local_size_x=16,local_size_y=8) in;
+layout(binding=32) uniform texture2D sourceTexture;
+#define sourceRgb sampler2D(sourceTexture,linearEdge)
+layout(binding=48,r32ui) uniform writeonly uimage2D fine;
+layout(binding=49,r32ui) uniform writeonly uimage2D middle;
+layout(binding=50,r32ui) uniform writeonly uimage2D coarse;
+shared uint sums[8][16];
+
+void main(){
+    ivec2 g=ivec2(gl_GlobalInvocationID.xy), local=ivec2(gl_LocalInvocationID.xy);
+    ivec2 size=imageSize(fine);
+    uint sum=0;
+    for(int j=0;j<2;j++) for(int i=0;i<2;i++){
+        ivec2 q=g*2+ivec2(i,j);
+        vec3 color=textureLod(sourceRgb,(vec2(q)+.5)/vec2(size),0).rgb;
+        uint luma=uint(clamp(dot(color,vec3(.2126,.7152,.0722)),0.,1.)*255.);
+        if(all(lessThan(q,size))) imageStore(fine,q,uvec4(luma));
+        sum+=luma;
+    }
+    if(all(lessThan(g,imageSize(middle)))) imageStore(middle,g,uvec4(sum/4));
+    sums[local.y][local.x]=sum;
+    barrier();
+    if(all(equal(local%2,ivec2(0))) && all(lessThan(g/2,imageSize(coarse)))){
+        sum+=sums[local.y][local.x+1]+sums[local.y+1][local.x]+sums[local.y+1][local.x+1];
+        imageStore(coarse,g/2,uvec4(sum/16));
+    }
+}

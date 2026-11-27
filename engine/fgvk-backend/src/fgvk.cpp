@@ -34,6 +34,7 @@
 #include "shaderchains/gamma1.hpp"
 #include "shaderchains/generate.hpp"
 #include "shaderchains/mipmaps.hpp"
+#include "shaderchains/optical_flow.hpp"
 
 #include <algorithm>
 #include <array>
@@ -184,11 +185,11 @@ namespace fgvk::backend {
         /// (see fgvk documentation)
         InstanceImpl(vk::PhysicalDeviceSelector selectPhysicalDevice,
             const std::filesystem::path& shaderDllPath,
-            bool allowLowPrecision);
+            bool allowLowPrecision, Algorithm algorithm);
         /// borrow the application's device (attached mode); it is never destroyed here
         InstanceImpl(const vk::Vulkan& device,
             const std::filesystem::path& shaderDllPath,
-            bool allowLowPrecision);
+            bool allowLowPrecision, Algorithm algorithm);
 
         /// get the Vulkan instance: the owned one, or the borrowed application device
         /// @return the Vulkan instance
@@ -206,6 +207,7 @@ namespace fgvk::backend {
         /// get the shader registry
         /// @return the shader registry
         [[nodiscard]] const auto& getShaderRegistry() const { return this->shaders; }
+        [[nodiscard]] const auto& opticalFlowShaders() const { return this->opticalShaders; }
 #ifdef FGVK_TESTING_RENDERDOC
         /// get the RenderDoc API
         /// @return the RenderDoc API
@@ -222,7 +224,8 @@ namespace fgvk::backend {
         const vk::Vulkan* borrowed{};    // the application's device when attached
         ls::owned_ptr<VkCommandPool> attachedPool; // attached only: this instance's pool, never the layer's
         mutable std::mutex attachedPoolMutex;
-        ShaderRegistry shaders;
+        std::optional<ShaderRegistry> shaders;
+        std::optional<OpticalFlowShaders> opticalShaders;
 
 #ifdef FGVK_TESTING_RENDERDOC
         std::optional<RENDERDOC_API_1_6_0> renderdoc;
@@ -319,7 +322,7 @@ namespace fgvk::backend {
 
         std::pair<vk::Image, vk::Image> sourceImages;
         std::vector<vk::Image> destImages;
-        vk::Image blackImage;
+        std::optional<vk::Image> blackImage;
 
         vk::TimelineSemaphore syncSemaphore; // imported
         vk::TimelineSemaphore prepassSemaphore;
@@ -354,6 +357,7 @@ namespace fgvk::backend {
         std::vector<RecordedCommands> cmdbufs;
         RecordedCommands prepassDependency;
         RecordedCommands sourceRelease;
+        RecordedCommands opticalHistory;
         std::vector<vk::Fence> cmdbufFences; // one per in-flight batch slot
         std::array<bool, inFlightDepth> fenceScheduled{};
         std::vector<float> constantBufferTimestamps;
@@ -368,9 +372,9 @@ namespace fgvk::backend {
         }
 
         void prepareWork(bool drainAll);
-        const vk::CommandBuffer& recordPrepass();
+        const vk::CommandBuffer& recordPrepass(bool generated);
         const vk::CommandBuffer& recordSourceRelease();
-        void schedulePrepass(VkFence completionFence);
+        void schedulePrepass(VkFence completionFence, bool generated);
 
         Ctx ctx;
 
@@ -381,11 +385,16 @@ namespace fgvk::backend {
         std::optional<ColorConversion> sourceColorConversion;
         std::optional<ColorConversion> destColorConversion;
 
-        Mipmaps mipmaps;
-        std::array<Alpha0, 7> alpha0;
-        std::array<Alpha1, 7> alpha1;
-        Beta0 beta0;
-        Beta1 beta1;
+        struct LosslessPrepass {
+            LosslessPrepass(const Ctx& ctx, const std::pair<vk::Image, vk::Image>& sources);
+            Mipmaps mipmaps;
+            std::array<Alpha0, 7> alpha0;
+            std::array<Alpha1, 7> alpha1;
+            Beta0 beta0;
+            Beta1 beta1;
+        };
+        std::optional<LosslessPrepass> lossless;
+        std::optional<OpticalFlow> opticalFlow;
         struct Pass {
             std::vector<Gamma0> gamma0;
             std::vector<Gamma1> gamma1;
@@ -401,7 +410,7 @@ namespace fgvk::backend {
 Instance::Instance(
         const DevicePicker& devicePicker,
         const std::filesystem::path& shaderDllPath,
-        bool allowLowPrecision) {
+        bool allowLowPrecision, Algorithm algorithm) {
     const auto selectFunc = [&devicePicker](const vk::VulkanInstanceFuncs funcs,
             const std::vector<VkPhysicalDevice>& devices) {
         for (const auto& device : devices) {
@@ -448,7 +457,7 @@ Instance::Instance(
     };
 
     this->m_impl = std::make_unique<InstanceImpl>(
-        selectFunc, shaderDllPath, allowLowPrecision
+        selectFunc, shaderDllPath, allowLowPrecision, algorithm
     );
 }
 
@@ -618,10 +627,13 @@ namespace {
 
 InstanceImpl::InstanceImpl(vk::PhysicalDeviceSelector selectPhysicalDevice,
             const std::filesystem::path& shaderDllPath,
-            bool allowLowPrecision)
-        : owned(std::in_place, createVulkanInstance(selectPhysicalDevice)),
-        shaders(createShaderRegistry(*this->owned, shaderDllPath,
-            allowLowPrecision && owned->supportsFP16())) {
+            bool allowLowPrecision, Algorithm algorithm)
+        : owned(std::in_place, createVulkanInstance(selectPhysicalDevice)) {
+    const bool fp16 = allowLowPrecision && owned->supportsFP16();
+    if (algorithm == Algorithm::OpticalFlow)
+        opticalShaders.emplace(*owned, fp16);
+    else
+        shaders.emplace(createShaderRegistry(*owned, shaderDllPath, fp16));
 #ifdef FGVK_TESTING_RENDERDOC
     this->renderdoc = loadRenderDocIntegration();
 #endif
@@ -652,11 +664,14 @@ namespace {
 
 InstanceImpl::InstanceImpl(const vk::Vulkan& device,
             const std::filesystem::path& shaderDllPath,
-            bool allowLowPrecision)
+            bool allowLowPrecision, Algorithm algorithm)
         : borrowed(&device),
-        attachedPool(createAttachedCommandPool(device)),
-        shaders(createShaderRegistry(device, shaderDllPath,
-            allowLowPrecision && device.supportsFP16())) {
+        attachedPool(createAttachedCommandPool(device)) {
+    const bool fp16 = allowLowPrecision && device.supportsFP16();
+    if (algorithm == Algorithm::OpticalFlow)
+        opticalShaders.emplace(device, fp16);
+    else
+        shaders.emplace(createShaderRegistry(device, shaderDllPath, fp16));
 #ifdef FGVK_TESTING_RENDERDOC
     this->renderdoc = loadRenderDocIntegration();
 #endif
@@ -696,8 +711,8 @@ Context& Instance::openContext(std::pair<int, int> sourceFds, const std::vector<
 
 Instance::Instance(const vk::Vulkan& device,
         const std::filesystem::path& shaderDllPath,
-        bool allowLowPrecision)
-    : m_impl(std::make_unique<InstanceImpl>(device, shaderDllPath, allowLowPrecision)) {}
+        bool allowLowPrecision, Algorithm algorithm)
+    : m_impl(std::make_unique<InstanceImpl>(device, shaderDllPath, allowLowPrecision, algorithm)) {}
 
 bool Instance::attached() const {
     return this->m_impl->attached();
@@ -897,25 +912,27 @@ namespace {
     }
 
     std::optional<ColorConversion> createSourceColorConversion(
-            const Ctx& ctx,
+            const Ctx& ctx, const InstanceImpl& instance,
             const std::pair<vk::Image, vk::Image>& transportImages,
             const std::optional<std::pair<vk::Image, vk::Image>>& workingImages) {
         if (!workingImages)
             return std::nullopt;
         return std::optional<ColorConversion>(std::in_place,
-            ctx, ctx.shaders.get().hdr10_pq_to_scrgb,
+            ctx, instance.opticalFlowShaders()
+                ? instance.opticalFlowShaders()->pqToScRgb : ctx.shaders->hdr10_pq_to_scrgb,
             transportImages, workingImages.value()
         );
     }
 
     std::optional<ColorConversion> createDestColorConversion(
-            const Ctx& ctx,
+            const Ctx& ctx, const InstanceImpl& instance,
             const std::optional<std::vector<vk::Image>>& workingImages,
             const std::vector<vk::Image>& transportImages) {
         if (!workingImages)
             return std::nullopt;
         return std::optional<ColorConversion>(std::in_place,
-            ctx, ctx.shaders.get().scrgb_to_hdr10_pq,
+            ctx, instance.opticalFlowShaders()
+                ? instance.opticalFlowShaders()->scRgbToPq : ctx.shaders->scrgb_to_hdr10_pq,
             workingImages.value(), transportImages
         );
     }
@@ -925,6 +942,11 @@ namespace {
         const auto& vk = instance.getVulkan();
         const auto& shaders = instance.getShaderRegistry();
 
+        const bool optical = instance.opticalFlowShaders().has_value();
+        if (optical) {
+            flow = 1.0F;
+            perf = false;
+        }
         try {
             std::vector<vk::Buffer> constantBuffers{};
             constantBuffers.reserve(count);
@@ -938,9 +960,15 @@ namespace {
 
             return {
                 .vk = std::ref(vk),
-                .shaders = std::ref(shaders),
+                .shaders = shaders ? &*shaders : nullptr,
                 .imageMemoryPool{std::make_shared<vk::ImageMemoryPool>(vk)},
-                .pool{vk, backend::calculateDescriptorPoolLimits(
+                .pool{vk, optical ? vk::Limits{
+                    .sets = static_cast<uint32_t>(22 + 3 * count),
+                    .uniform_buffers = static_cast<uint32_t>(12 + 2 * count),
+                    .samplers = static_cast<uint32_t>(36 + 5 * count),
+                    .sampled_images = static_cast<uint32_t>(50 + 11 * count),
+                    .storage_images = static_cast<uint32_t>(28 + 3 * count),
+                } : backend::calculateDescriptorPoolLimits(
                     count, perf, requiresPqConversion(encoding)
                 )},
                 .constantBuffer{vk, backend::getDefaultConstantBuffer(
@@ -967,38 +995,10 @@ namespace {
     }
 }
 
-ContextImpl::ContextImpl(const InstanceImpl& instance,
-            ls::FileDescriptorScope& sourceFds, ls::FileDescriptorScope& destFds,
-            ls::FileDescriptorScope& syncFd, VkExtent2D extent, const FrameEncoding encoding, float flow, bool perf) :
-        ContextImpl(instance, ContextExchange{.sourceFds = &sourceFds, .destFds = &destFds, .syncFd = &syncFd},
-            extent, encoding, flow, perf) {}
-
-ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& exchange,
-            VkExtent2D extent, const FrameEncoding encoding, float flow, bool perf) :
-        attached(exchange.attached),
-        commandPool(instance.commandPool()),
-        commandPoolLock(&instance.commandPoolLock()),
-        sourceImages(exchangeSourceImages(instance.getVulkan(), exchange,
-            extent, transportFormat(encoding))),
-        destImages(exchangeDestinationImages(instance.getVulkan(), exchange,
-            extent, transportFormat(encoding))),
-        blackImage(createBlackImage(instance.getVulkan())),
-        syncSemaphore(exchangeTimelineSemaphore(instance.getVulkan(), exchange)),
-        prepassSemaphore(createPrepassSemaphore(instance.getVulkan())),
-        cmdbufs(exchangeDestinationCount(exchange) + 1),
-        cmdbufFences(createCmdbufFences(instance.getVulkan(), inFlightDepth)),
-        ctx(createCtx(instance, extent, encoding, flow, perf, exchangeDestinationCount(exchange))),
-        workingSourceImages(createWorkingSourceImages(ctx, extent, encoding)),
-        workingDestImages(createWorkingDestImages(
-            ctx, extent, encoding, destImages.size()
-        )),
-        sourceColorConversion(createSourceColorConversion(
-            ctx, sourceImages, workingSourceImages
-        )),
-        destColorConversion(createDestColorConversion(
-            ctx, workingDestImages, destImages
-        )),
-        mipmaps(ctx, selectModelSourceImages(sourceImages, workingSourceImages)),
+ContextImpl::LosslessPrepass::LosslessPrepass(
+        const Ctx& ctx, const std::pair<vk::Image, vk::Image>& sources)
+    :
+        mipmaps(ctx, sources),
         alpha0{
             Alpha0(ctx, mipmaps.getImages().at(0)),
             Alpha0(ctx, mipmaps.getImages().at(1)),
@@ -1018,7 +1018,40 @@ ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& ex
             Alpha1(ctx, alphaHistoryCounts.at(6), alpha0.at(6).getImages())
         },
         beta0(ctx, alpha1.at(0).getImages()),
-        beta1(ctx, beta0.getImages(), alpha0.at(0).getImages()) {
+        beta1(ctx, beta0.getImages(), alpha0.at(0).getImages()) {}
+
+ContextImpl::ContextImpl(const InstanceImpl& instance,
+            ls::FileDescriptorScope& sourceFds, ls::FileDescriptorScope& destFds,
+            ls::FileDescriptorScope& syncFd, VkExtent2D extent, const FrameEncoding encoding, float flow, bool perf) :
+        ContextImpl(instance, ContextExchange{.sourceFds = &sourceFds, .destFds = &destFds, .syncFd = &syncFd},
+            extent, encoding, flow, perf) {}
+
+ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& exchange,
+            VkExtent2D extent, const FrameEncoding encoding, float flow, bool perf) :
+        attached(exchange.attached),
+        commandPool(instance.commandPool()),
+        commandPoolLock(&instance.commandPoolLock()),
+        sourceImages(exchangeSourceImages(instance.getVulkan(), exchange,
+            extent, transportFormat(encoding))),
+        destImages(exchangeDestinationImages(instance.getVulkan(), exchange,
+            extent, transportFormat(encoding))),
+        blackImage(instance.opticalFlowShaders() ? std::nullopt
+            : std::optional{createBlackImage(instance.getVulkan())}),
+        syncSemaphore(exchangeTimelineSemaphore(instance.getVulkan(), exchange)),
+        prepassSemaphore(createPrepassSemaphore(instance.getVulkan())),
+        cmdbufs(exchangeDestinationCount(exchange) + 1),
+        cmdbufFences(createCmdbufFences(instance.getVulkan(), inFlightDepth)),
+        ctx(createCtx(instance, extent, encoding, flow, perf, exchangeDestinationCount(exchange))),
+        workingSourceImages(createWorkingSourceImages(ctx, extent, encoding)),
+        workingDestImages(createWorkingDestImages(
+            ctx, extent, encoding, destImages.size()
+        )),
+        sourceColorConversion(createSourceColorConversion(
+            ctx, instance, sourceImages, workingSourceImages
+        )),
+        destColorConversion(createDestColorConversion(
+            ctx, instance, workingDestImages, destImages
+        )) {
     const auto& modelSourceImages = selectModelSourceImages(
         this->sourceImages, this->workingSourceImages
     );
@@ -1026,94 +1059,100 @@ ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& ex
         this->destImages, this->workingDestImages
     );
 
-    // Generated outputs run sequentially on the same compute queue. Keep
-    // descriptors/uniforms per output, but share the intermediate images.
-    // Compute dependencies order the previous readers and writers.
-    // build main passes
-    for (size_t i = 0; i < destImages.size(); ++i) {
-        auto& pass = this->passes.emplace_back();
+    if (const auto& shaders = instance.opticalFlowShaders()) {
+        this->opticalFlow.emplace(ctx, *shaders, modelSourceImages, modelDestImages);
+    } else {
+        this->lossless.emplace(ctx, modelSourceImages);
+        // Generated outputs run sequentially on the same compute queue. Keep
+        // descriptors/uniforms per output, but share the intermediate images.
+        // Compute dependencies order the previous readers and writers.
+        // build main passes
+        for (size_t i = 0; i < destImages.size(); ++i) {
+            auto& pass = this->passes.emplace_back();
 
-        pass.gamma0.reserve(7);
-        pass.gamma1.reserve(7);
-        pass.delta0.reserve(3);
-        pass.delta1.reserve(3);
-        for (size_t j = 0; j < 7; j++) {
-            if (j == 0) { // first pass has no prior data
-                pass.gamma0.emplace_back(ctx, i,
-                    this->alpha1.at(6 - j).getImages(),
-                    this->blackImage,
-                    i == 0 ? nullptr : &this->passes.front().gamma0.at(j)
-                );
-                pass.gamma1.emplace_back(ctx, i,
-                    pass.gamma0.at(j).getImages(),
-                    this->alpha0.at(6 - j).getImages(),
-                    this->blackImage,
-                    this->beta1.getImages().at(5),
-                    i == 0 ? nullptr : &this->passes.front().gamma1.at(j)
-                );
-            } else { // other passes use prior data
-                pass.gamma0.emplace_back(ctx, i,
-                    this->alpha1.at(6 - j).getImages(),
-                    pass.gamma1.at(j - 1).getImage(),
-                    i == 0 ? nullptr : &this->passes.front().gamma0.at(j)
-                );
-                pass.gamma1.emplace_back(ctx, i,
-                    pass.gamma0.at(j).getImages(),
-                    this->alpha0.at(6 - j).getImages(),
-                    pass.gamma1.at(j - 1).getImage(),
-                    this->beta1.getImages().at(6 - j),
-                    i == 0 ? nullptr : &this->passes.front().gamma1.at(j)
-                );
+            pass.gamma0.reserve(7);
+            pass.gamma1.reserve(7);
+            pass.delta0.reserve(3);
+            pass.delta1.reserve(3);
+            for (size_t j = 0; j < 7; j++) {
+                if (j == 0) { // first pass has no prior data
+                    pass.gamma0.emplace_back(ctx, i,
+                        this->lossless->alpha1.at(6 - j).getImages(),
+                        *this->blackImage,
+                        i == 0 ? nullptr : &this->passes.front().gamma0.at(j)
+                    );
+                    pass.gamma1.emplace_back(ctx, i,
+                        pass.gamma0.at(j).getImages(),
+                        this->lossless->alpha0.at(6 - j).getImages(),
+                        *this->blackImage,
+                        this->lossless->beta1.getImages().at(5),
+                        i == 0 ? nullptr : &this->passes.front().gamma1.at(j)
+                    );
+                } else { // other passes use prior data
+                    pass.gamma0.emplace_back(ctx, i,
+                        this->lossless->alpha1.at(6 - j).getImages(),
+                        pass.gamma1.at(j - 1).getImage(),
+                        i == 0 ? nullptr : &this->passes.front().gamma0.at(j)
+                    );
+                    pass.gamma1.emplace_back(ctx, i,
+                        pass.gamma0.at(j).getImages(),
+                        this->lossless->alpha0.at(6 - j).getImages(),
+                        pass.gamma1.at(j - 1).getImage(),
+                        this->lossless->beta1.getImages().at(6 - j),
+                        i == 0 ? nullptr : &this->passes.front().gamma1.at(j)
+                    );
+                }
+
+                if (j == 4) { // first special pass has no prior data
+                    pass.delta0.emplace_back(ctx, i,
+                        this->lossless->alpha1.at(6 - j).getImages(),
+                        pass.gamma0.at(j).getImages(),
+                        pass.gamma1.at(j).getTempImages0(),
+                        *this->blackImage,
+                        pass.gamma1.at(j - 1).getImage()
+                    );
+                    pass.delta1.emplace_back(ctx, i,
+                        pass.gamma0.at(j).getImages(),
+                        pass.gamma1.at(j).getTempImages0(),
+                        pass.gamma1.at(j).getTempImages1(),
+                        *this->blackImage,
+                        this->lossless->beta1.getImages().at(6 - j),
+                        *this->blackImage,
+                        i == 0 ? nullptr : &this->passes.front().delta1.at(j - 4),
+                        this->lossless->alpha0.at(7 - j).getTemporaryImages0(),
+                        this->lossless->alpha0.at(7 - j).getTemporaryImages1()
+                    );
+                } else if (j > 4) { // further passes do
+                    pass.delta0.emplace_back(ctx, i,
+                        this->lossless->alpha1.at(6 - j).getImages(),
+                        pass.gamma0.at(j).getImages(),
+                        pass.gamma1.at(j).getTempImages0(),
+                        pass.delta1.at(j - 5).getImage0(),
+                        pass.gamma1.at(j - 1).getImage()
+                    );
+                    pass.delta1.emplace_back(ctx, i,
+                        pass.gamma0.at(j).getImages(),
+                        pass.gamma1.at(j).getTempImages0(),
+                        pass.gamma1.at(j).getTempImages1(),
+                        pass.delta1.at(j - 5).getImage0(),
+                        this->lossless->beta1.getImages().at(6 - j),
+                        pass.delta1.at(j - 5).getImage1(),
+                        i == 0 ? nullptr : &this->passes.front().delta1.at(j - 4),
+                        this->lossless->alpha0.at(7 - j).getTemporaryImages0(),
+                        this->lossless->alpha0.at(7 - j).getTemporaryImages1()
+                    );
+                }
             }
 
-            if (j == 4) { // first special pass has no prior data
-                pass.delta0.emplace_back(ctx, i,
-                    this->alpha1.at(6 - j).getImages(),
-                    pass.gamma0.at(j).getImages(),
-                    pass.gamma1.at(j).getTempImages0(),
-                    this->blackImage,
-                    pass.gamma1.at(j - 1).getImage()
-                );
-                pass.delta1.emplace_back(ctx, i,
-                    pass.gamma0.at(j).getImages(),
-                    pass.gamma1.at(j).getTempImages0(),
-                    pass.gamma1.at(j).getTempImages1(),
-                    this->blackImage,
-                    this->beta1.getImages().at(6 - j),
-                    this->blackImage,
-                    i == 0 ? nullptr : &this->passes.front().delta1.at(j - 4),
-                    this->alpha0.at(7 - j).getTemporaryImages0(),
-                    this->alpha0.at(7 - j).getTemporaryImages1()
-                );
-            } else if (j > 4) { // further passes do
-                pass.delta0.emplace_back(ctx, i,
-                    this->alpha1.at(6 - j).getImages(),
-                    pass.gamma0.at(j).getImages(),
-                    pass.gamma1.at(j).getTempImages0(),
-                    pass.delta1.at(j - 5).getImage0(),
-                    pass.gamma1.at(j - 1).getImage()
-                );
-                pass.delta1.emplace_back(ctx, i,
-                    pass.gamma0.at(j).getImages(),
-                    pass.gamma1.at(j).getTempImages0(),
-                    pass.gamma1.at(j).getTempImages1(),
-                    pass.delta1.at(j - 5).getImage0(),
-                    this->beta1.getImages().at(6 - j),
-                    pass.delta1.at(j - 5).getImage1(),
-                    i == 0 ? nullptr : &this->passes.front().delta1.at(j - 4),
-                    this->alpha0.at(7 - j).getTemporaryImages0(),
-                    this->alpha0.at(7 - j).getTemporaryImages1()
-                );
-            }
+            pass.generate.emplace(ctx, i,
+                modelSourceImages,
+                pass.gamma1.at(6).getImage(),
+                pass.delta1.at(2).getImage0(),
+                pass.delta1.at(2).getImage1(),
+                modelDestImages.at(i)
+            );
         }
 
-        pass.generate.emplace(ctx, i,
-            modelSourceImages,
-            pass.gamma1.at(6).getImage(),
-            pass.delta1.at(2).getImage0(),
-            pass.delta1.at(2).getImage1(),
-            modelDestImages.at(i)
-        );
     }
 
     if (!this->attached)
@@ -1148,13 +1187,18 @@ void ContextImpl::initializeImages() {
         for (const auto& image : *this->workingDestImages)
             images.push_back(image.handle());
     }
-    mipmaps.prepare(images);
-    for (size_t i = 0; i < 7; ++i) {
-        alpha0.at(i).prepare(images);
-        alpha1.at(i).prepare(images);
+    if (this->opticalFlow) {
+        this->opticalFlow->prepare(images);
+    } else {
+        this->lossless->mipmaps.prepare(images);
+        for (size_t i = 0; i < 7; ++i) {
+            this->lossless->alpha0.at(i).prepare(images);
+            this->lossless->alpha1.at(i).prepare(images);
+        }
+        this->lossless->beta0.prepare(images);
+        this->lossless->beta1.prepare(images);
     }
-    beta0.prepare(images);
-    beta1.prepare(images);
+
     // Every output references the same scratch images: initialize once.
     if (!this->passes.empty()) {
         const auto& pass = this->passes.front();
@@ -1189,7 +1233,8 @@ void ContextImpl::initializeImages() {
     const vk::CommandBuffer cmdbuf = this->newCommandBuffer();
     cmdbuf.begin(ctx.vk);
     cmdbuf.insertBarriers(ctx.vk, barriers);
-    backend::initializeBlackImage(ctx.vk.get().df(), cmdbuf.handle(), this->blackImage.handle());
+    if (this->blackImage)
+        backend::initializeBlackImage(ctx.vk.get().df(), cmdbuf.handle(), this->blackImage->handle());
     // The exporter may overwrite either source before the first scheduled
     // frame. Leave both aliases in the documented external GENERAL state.
     if (!this->attached) {
@@ -1572,8 +1617,9 @@ void Context::prepareWork(const bool drainAll) {
     }
 }
 
-const vk::CommandBuffer& Context::recordPrepass() {
-    auto& recorded = this->cmdbufs.at(0).at(this->fidx % commandPhaseCount);
+const vk::CommandBuffer& Context::recordPrepass(bool generated) {
+    auto& commands = this->opticalFlow && !generated ? this->opticalHistory : this->cmdbufs.at(0);
+    auto& recorded = commands.at(this->fidx % commandPhaseCount);
     if (!recorded) {
         vk::CommandBuffer cmdbuf = this->newCommandBuffer();
         cmdbuf.begin(ctx.vk, 0);
@@ -1603,7 +1649,7 @@ const vk::CommandBuffer& Context::recordPrepass() {
         }
         // GP1: reset this phase's step pool before its first write, then mark the batch start.
         PassStepMarks marks;
-        if (this->passSteps) {
+        if (this->passSteps && (!this->opticalFlow || generated)) {
             const auto phase = this->fidx % commandPhaseCount;
             auto& names = this->passSteps->names.at(phase);
             names.prepass.clear();
@@ -1613,52 +1659,66 @@ const vk::CommandBuffer& Context::recordPrepass() {
             marks.start();
         }
 
-        const auto shared = this->sharedOwnership();
-        const std::array sourceAcquires{
-            vk::externalImageAcquire(this->sourceImages.first.handle(), shared.family, VK_ACCESS_SHADER_READ_BIT, shared.foreign),
-            vk::externalImageAcquire(this->sourceImages.second.handle(), shared.family, VK_ACCESS_SHADER_READ_BIT, shared.foreign),
-        };
-        ctx.vk.get().df().CmdPipelineBarrier(cmdbuf.handle(),
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(sourceAcquires.size()), sourceAcquires.data());
+        // Attached optical flow relies on the source timeline for visibility.
+        // Its history-only step may run before the other slot has a layout.
+        if (!this->attached || !this->opticalFlow) {
+            const auto shared = this->sharedOwnership();
+            const std::array sourceAcquires{
+                vk::externalImageAcquire(this->sourceImages.first.handle(), shared.family, VK_ACCESS_SHADER_READ_BIT, shared.foreign),
+                vk::externalImageAcquire(this->sourceImages.second.handle(), shared.family, VK_ACCESS_SHADER_READ_BIT, shared.foreign),
+            };
+            ctx.vk.get().df().CmdPipelineBarrier(cmdbuf.handle(),
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(sourceAcquires.size()), sourceAcquires.data());
+        }
 
-        // Recorded once per phase, never per frame: the SDR recording has no stage here.
-        if (this->sourceColorConversion)
+        // Optical flow fits motion from the two source images and keeps no temporal model state.
+        if (this->sourceColorConversion && (!this->opticalFlow || generated)) {
             this->sourceColorConversion->render(ctx.vk, cmdbuf, this->fidx);
+            if (this->opticalFlow)
+                this->sourceColorConversion->render(ctx.vk, cmdbuf, this->fidx + 1);
+        }
         if (this->profiling)
             this->profiling->queries.write(cmdbuf.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1);
-        this->mipmaps.render(ctx.vk, cmdbuf, this->fidx);
-        marks.mark("mipmaps");
-        // Pyramid levels share no writable images. Record one dependency per
-        // stage, allowing the seven levels to fill the GPU together.
-        std::vector<ManagedDispatch> batch;
-        batch.reserve(this->alpha0.size());
-        for (size_t stage = 0; stage < 3; ++stage) {
+        if (this->opticalFlow) {
+            if (generated) {
+                this->opticalFlow->fit(ctx, cmdbuf, this->fidx);
+                marks.mark("optical-flow-fit");
+            }
+        } else {
+            this->lossless->mipmaps.render(ctx.vk, cmdbuf, this->fidx);
+            marks.mark("mipmaps");
+            // Pyramid levels share no writable images. Record one dependency per
+            // stage, allowing the seven levels to fill the GPU together.
+            std::vector<ManagedDispatch> batch;
+            batch.reserve(this->lossless->alpha0.size());
+            for (size_t stage = 0; stage < 3; ++stage) {
+                batch.clear();
+                for (size_t i = 0; i < 7; ++i)
+                    batch.push_back(this->lossless->alpha0.at(6 - i).getDispatch(stage));
+                ManagedShader::dispatchIndependent(ctx.vk, cmdbuf, batch);
+                marks.mark(alpha0Steps.at(stage));
+            }
             batch.clear();
             for (size_t i = 0; i < 7; ++i)
-                batch.push_back(this->alpha0.at(6 - i).getDispatch(stage));
+                batch.push_back(this->lossless->alpha1.at(6 - i).getDispatch(this->fidx));
             ManagedShader::dispatchIndependent(ctx.vk, cmdbuf, batch);
-            marks.mark(alpha0Steps.at(stage));
-        }
-        batch.clear();
-        for (size_t i = 0; i < 7; ++i)
-            batch.push_back(this->alpha1.at(6 - i).getDispatch(this->fidx));
-        ManagedShader::dispatchIndependent(ctx.vk, cmdbuf, batch);
-        marks.mark("alpha1");
-        this->beta0.render(ctx.vk, cmdbuf, this->fidx);
-        marks.mark("beta0");
-        if (!marks) {
-            this->beta1.render(ctx.vk, cmdbuf);
-        } else if (backendOverlapEnabled()) {
-            const auto steps = this->beta1.dispatches();
-            ManagedShader::dispatchGroups(ctx.vk, cmdbuf, steps, [&](size_t begin, size_t end) {
-                marks.mark(passRunName<std::string_view>(beta1Steps, begin, end));
-            });
-        } else {
-            const auto steps = this->beta1.dispatches();
-            for (size_t set = 0; set < steps.size(); ++set) {
-                steps.at(set).shader.get().dispatch(ctx.vk, cmdbuf, steps.at(set).extent);
-                marks.mark(beta1Steps.at(set));
+            marks.mark("alpha1");
+            this->lossless->beta0.render(ctx.vk, cmdbuf, this->fidx);
+            marks.mark("beta0");
+            if (!marks) {
+                this->lossless->beta1.render(ctx.vk, cmdbuf);
+            } else if (backendOverlapEnabled()) {
+                const auto steps = this->lossless->beta1.dispatches();
+                ManagedShader::dispatchGroups(ctx.vk, cmdbuf, steps, [&](size_t begin, size_t end) {
+                    marks.mark(passRunName<std::string_view>(beta1Steps, begin, end));
+                });
+            } else {
+                const auto steps = this->lossless->beta1.dispatches();
+                for (size_t set = 0; set < steps.size(); ++set) {
+                    steps.at(set).shader.get().dispatch(ctx.vk, cmdbuf, steps.at(set).extent);
+                    marks.mark(beta1Steps.at(set));
+                }
             }
         }
 
@@ -1684,16 +1744,21 @@ const vk::CommandBuffer& Context::recordSourceRelease() {
         if (this->split)
             this->split->pools.at(this->fidx % commandPhaseCount).value().write(
                 command.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 2);
-        const auto shared = this->sharedOwnership();
-        const std::array releases{
-            vk::externalImageRelease(this->sourceImages.first.handle(), shared.family, VK_ACCESS_SHADER_READ_BIT,
-                VK_IMAGE_LAYOUT_GENERAL, shared.foreign),
-            vk::externalImageRelease(this->sourceImages.second.handle(), shared.family, VK_ACCESS_SHADER_READ_BIT,
-                VK_IMAGE_LAYOUT_GENERAL, shared.foreign),
-        };
-        ctx.vk.get().df().CmdPipelineBarrier(command.handle(),
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-            0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(releases.size()), releases.data());
+        // Attached optical flow relies on the source timeline for visibility.
+        // Its history-only step may run before the other slot has a layout.
+        if (!this->attached || !this->opticalFlow) {
+            const auto shared = this->sharedOwnership();
+            const std::array releases{
+                vk::externalImageRelease(this->sourceImages.first.handle(), shared.family, VK_ACCESS_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, shared.foreign),
+                vk::externalImageRelease(this->sourceImages.second.handle(), shared.family, VK_ACCESS_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, shared.foreign),
+            };
+            ctx.vk.get().df().CmdPipelineBarrier(command.handle(),
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(releases.size()), releases.data());
+        }
+
         // Include the final ownership handoff in the profiled batch span.
         if (this->profiling)
             this->profiling->queries.write(command.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 3);
@@ -1706,8 +1771,8 @@ const vk::CommandBuffer& Context::recordSourceRelease() {
     return *recorded;
 }
 
-void Context::schedulePrepass(const VkFence completionFence) {
-    const auto& cmdbuf = this->recordPrepass();
+void Context::schedulePrepass(const VkFence completionFence, const bool generated) {
+    const auto& cmdbuf = this->recordPrepass(generated);
     const std::array commands{cmdbuf.handle(), this->recordSourceRelease().handle()};
     // Preserve the completed fence while allocation/recording can still fail.
     // From the first submit onward, retain the context even if a later submit
@@ -1792,7 +1857,7 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
     const auto& sourceReleaseCommand = this->recordSourceRelease();
     // GP1 names the generated steps after this phase's prepass, so record the prepass first.
     if (this->passSteps)
-        static_cast<void>(this->recordPrepass());
+        static_cast<void>(this->recordPrepass(true));
     for (size_t i = 0; i < generatedFrameCount; i++) {
         auto& recorded = this->cmdbufs.at(i + 1).at(this->fidx % commandPhaseCount);
         if (!recorded) {
@@ -1828,52 +1893,57 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
                 marks = PassStepMarks(pool, cmdbuf.handle(), 1 + static_cast<uint32_t>(names.prepass.size()),
                     names.generated);
             }
-            const auto& pass = this->passes.at(i);
-            // GP2 (FGVK_BACKEND_OVERLAP=1): Gamma0(j+1) joins the Delta work of level j when the
-            // independence helper accepts it; otherwise the order is today's. Order never changes.
-            const bool overlap = backendOverlapEnabled();
-            std::array<bool, 7> gamma0Recorded{};
-            for (size_t j = 0; j < 7; j++) {
-                if (!gamma0Recorded.at(j)) {
-                    pass.gamma0.at(j).render(ctx.vk, cmdbuf, this->fidx);
-                    marks.mark(gamma0Steps.at(j));
-                }
-                pass.gamma1.at(j).render(ctx.vk, cmdbuf);
-                marks.mark(gamma1Steps.at(j));
-
-                if (j < 4) continue;
-                if (overlap && j < 6) {
-                    auto batch = pass.delta0.at(j - 4).dispatches(this->fidx);
-                    const auto delta1 = pass.delta1.at(j - 4).dispatches();
-                    const auto gamma0 = pass.gamma0.at(j + 1).dispatches(this->fidx);
-                    batch.insert(batch.end(), delta1.begin(), delta1.end());
-                    batch.insert(batch.end(), gamma0.begin(), gamma0.end());
-                    if (marks) {
-                        // Labels follow the batch order: two Delta0, the Delta1 dispatches, then Gamma0(j+1).
-                        std::vector<std::string> labels;
-                        labels.reserve(batch.size());
-                        for (size_t k = 0; k < 2; ++k)
-                            labels.push_back("delta0." + std::to_string(j - 4));
-                        for (size_t k = 0; k < delta1.size(); ++k)
-                            labels.push_back("delta1." + std::to_string(j - 4));
-                        labels.push_back("gamma0." + std::to_string(j + 1));
-                        ManagedShader::dispatchGroups(ctx.vk, cmdbuf, batch,
-                            [&](size_t begin, size_t end) {
-                                marks.mark(passRunName<std::string>(labels, begin, end));
-                            });
-                    } else {
-                        ManagedShader::dispatchGroups(ctx.vk, cmdbuf, batch);
+            if (this->opticalFlow) {
+                this->opticalFlow->synthesize(ctx, cmdbuf, this->fidx, i);
+                marks.mark("optical-flow-synthesis");
+            } else {
+                const auto& pass = this->passes.at(i);
+                // GP2 (FGVK_BACKEND_OVERLAP=1): Gamma0(j+1) joins the Delta work of level j when the
+                // independence helper accepts it; otherwise the order is today's. Order never changes.
+                const bool overlap = backendOverlapEnabled();
+                std::array<bool, 7> gamma0Recorded{};
+                for (size_t j = 0; j < 7; j++) {
+                    if (!gamma0Recorded.at(j)) {
+                        pass.gamma0.at(j).render(ctx.vk, cmdbuf, this->fidx);
+                        marks.mark(gamma0Steps.at(j));
                     }
-                    gamma0Recorded.at(j + 1) = true;
-                } else {
-                    pass.delta0.at(j - 4).render(ctx.vk, cmdbuf, this->fidx);
-                    marks.mark(delta0Steps.at(j - 4));
-                    pass.delta1.at(j - 4).render(ctx.vk, cmdbuf);
-                    marks.mark(delta1Steps.at(j - 4));
+                    pass.gamma1.at(j).render(ctx.vk, cmdbuf);
+                    marks.mark(gamma1Steps.at(j));
+
+                    if (j < 4) continue;
+                    if (overlap && j < 6) {
+                        auto batch = pass.delta0.at(j - 4).dispatches(this->fidx);
+                        const auto delta1 = pass.delta1.at(j - 4).dispatches();
+                        const auto gamma0 = pass.gamma0.at(j + 1).dispatches(this->fidx);
+                        batch.insert(batch.end(), delta1.begin(), delta1.end());
+                        batch.insert(batch.end(), gamma0.begin(), gamma0.end());
+                        if (marks) {
+                            // Labels follow the batch order: two Delta0, the Delta1 dispatches, then Gamma0(j+1).
+                            std::vector<std::string> labels;
+                            labels.reserve(batch.size());
+                            for (size_t k = 0; k < 2; ++k)
+                                labels.push_back("delta0." + std::to_string(j - 4));
+                            for (size_t k = 0; k < delta1.size(); ++k)
+                                labels.push_back("delta1." + std::to_string(j - 4));
+                            labels.push_back("gamma0." + std::to_string(j + 1));
+                            ManagedShader::dispatchGroups(ctx.vk, cmdbuf, batch,
+                                [&](size_t begin, size_t end) {
+                                    marks.mark(passRunName<std::string>(labels, begin, end));
+                                });
+                        } else {
+                            ManagedShader::dispatchGroups(ctx.vk, cmdbuf, batch);
+                        }
+                        gamma0Recorded.at(j + 1) = true;
+                    } else {
+                        pass.delta0.at(j - 4).render(ctx.vk, cmdbuf, this->fidx);
+                        marks.mark(delta0Steps.at(j - 4));
+                        pass.delta1.at(j - 4).render(ctx.vk, cmdbuf);
+                        marks.mark(delta1Steps.at(j - 4));
+                    }
                 }
+                pass.generate->render(ctx.vk, cmdbuf, this->fidx);
+                marks.mark("generate");
             }
-            pass.generate->render(ctx.vk, cmdbuf, this->fidx);
-            marks.mark("generate");
             if (this->profiling)
                 this->profiling->queries.write(cmdbuf.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, static_cast<uint32_t>(5 + i * 3));
             if (this->destColorConversion)
@@ -1892,7 +1962,7 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
     }
 
     if (generatedFrameCount == 1) {
-        const auto& prepass = this->recordPrepass();
+        const auto& prepass = this->recordPrepass(true);
         auto& recordedDependency = this->prepassDependency.at(this->fidx % commandPhaseCount);
         if (!recordedDependency) {
             // Keep this dependency separate from the phase recordings so the
@@ -1929,7 +1999,7 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
         }
         this->idx += 2;
     } else {
-        this->schedulePrepass(VK_NULL_HANDLE);
+        this->schedulePrepass(VK_NULL_HANDLE, true);
         const auto start = this->profiling ? ProfileClock::now() : ProfileClock::time_point{};
         for (size_t i = 0; i < generatedFrameCount; i++) {
             const auto& cmdbuf = *this->cmdbufs.at(i + 1).at(this->fidx % commandPhaseCount);
@@ -1970,7 +2040,7 @@ void Context::scheduleFrameHistory() {
     this->recordSplitBatch(false);
     if (this->profiling)
         this->profiling->generatedCount = 0;
-    this->schedulePrepass(this->currentFence());
+    this->schedulePrepass(this->currentFence(), false);
     this->fidx++;
 }
 

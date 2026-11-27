@@ -23,7 +23,7 @@ Generate::Generate(const Ctx& ctx, size_t idx,
         const vk::Image& outputImage) {
     // create descriptor sets
     const auto& shader = ctx.highPrecision
-        ? ctx.shaders.get().generate_rgba16f : ctx.shaders.get().generate;
+        ? ctx.shaders->generate_rgba16f : ctx.shaders->generate;
     this->sets.reserve(2);
     this->sets.emplace_back(ManagedShaderBuilder()
         .sampled(sourceImages.second)

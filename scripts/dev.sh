@@ -51,6 +51,7 @@ Subcommands:
   sync-arch-package                  Sync the Arch package recipe to the checksum-pinned release.
   check-arch-package                 Check the Arch release pin and the Arch package contract.
   check-color-conversion-spirv       Reject stale embedded colour-conversion SPIR-V without invoking glslangValidator.
+  check-optical-flow-spirv           Verify the embedded optical-flow SPIR-V.
   install-hooks                      Enable the commit hook that rejects licensed inputs (Lossless.dll) and binary payloads.
   update-contributors                Update CONTRIBUTORS.md from this branch's history.
   check-contributors                 Check that CONTRIBUTORS.md matches this branch's history.
@@ -177,6 +178,7 @@ main() {
       ;;
     check-arch-package) no_arguments "$@"; check_arch_package ;;
     check-color-conversion-spirv) no_arguments "$@"; python3 engine/scripts/generate-color-conversion-spirv.py --check ;;
+    check-optical-flow-spirv) no_arguments "$@"; python3 engine/scripts/generate-optical-flow-spirv.py --check ;;
     install-hooks) no_arguments "$@"; ./scripts/install-git-hooks.sh ;;
     update-contributors) no_arguments "$@"; python3 scripts/update-contributors.py ;;
     check-contributors) no_arguments "$@"; python3 scripts/update-contributors.py --check ;;

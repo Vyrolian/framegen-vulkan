@@ -36,6 +36,8 @@ namespace fgvk::backend {
         Hdr10Pq,
     };
 
+    enum class Algorithm { Lossless, OpticalFlow };
+
     class [[gnu::visibility("default")]] ContextImpl;
     class [[gnu::visibility("default")]] InstanceImpl;
 
@@ -130,15 +132,16 @@ namespace fgvk::backend {
         /// Create a fgvk instance
         ///
         /// @param devicePicker Function that picks a physical device based on some identifiers.
-        /// @param shaderDllPath Path to the Lossless.dll file to load shaders from.
-        /// @param allowLowPrecision Request supported FP16 model shaders; false requires FP32.
+        /// @param shaderDllPath Path to Lossless.dll for the Lossless algorithm.
+        /// @param allowLowPrecision Request supported FP16 shaders; false requires FP32.
+        /// @param algorithm Interpolation algorithm for this instance.
         ///
         /// @throws backend::error on failure
         ///
         Instance(
             const DevicePicker& devicePicker,
             const std::filesystem::path& shaderDllPath,
-            bool allowLowPrecision
+            bool allowLowPrecision, Algorithm algorithm = Algorithm::Lossless
         );
 
         ///
@@ -150,15 +153,16 @@ namespace fgvk::backend {
         /// the caller holds that queue (inside the application's present call).
         ///
         /// @param device The application's Vulkan device, wrapped with its queue family.
-        /// @param shaderDllPath Path to the Lossless.dll file to load shaders from.
-        /// @param allowLowPrecision Request supported FP16 model shaders; false requires FP32.
+        /// @param shaderDllPath Path to Lossless.dll for the Lossless algorithm.
+        /// @param allowLowPrecision Request supported FP16 shaders; false requires FP32.
+        /// @param algorithm Interpolation algorithm for this instance.
         ///
         /// @throws backend::error on failure
         ///
         Instance(
             const vk::Vulkan& device,
             const std::filesystem::path& shaderDllPath,
-            bool allowLowPrecision
+            bool allowLowPrecision, Algorithm algorithm = Algorithm::Lossless
         );
 
         /// Whether this instance borrows the caller's device (see the attached constructor).

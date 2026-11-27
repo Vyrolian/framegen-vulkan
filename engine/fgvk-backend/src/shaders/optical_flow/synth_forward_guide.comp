@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Select a separately warped midpoint color using an independent first-to-last field.
+#version 450
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+layout(local_size_x=32,local_size_y=4) in;
+layout(binding=32) uniform texture2D firstTexture;
+#define first sampler2D(firstTexture,linearEdge)
+layout(binding=33) uniform texture2D lastTexture;
+#define last sampler2D(lastTexture,linearEdge)
+layout(binding=34) uniform texture2D denseMotionTexture;
+#define denseMotion sampler2D(denseMotionTexture,linearEdge)
+layout(binding=35) uniform texture2D competingMotionTexture;
+#define competingMotion sampler2D(competingMotionTexture,linearEdge)
+layout(binding=36) uniform texture2D forwardFlowTexture;
+#define forwardFlow sampler2D(forwardFlowTexture,linearEdge)
+#ifdef HIGH_PRECISION
+layout(binding=48,rgba16f)
+#else
+layout(binding=48,rgba8)
+#endif
+uniform writeonly image2D result;
+layout(binding=0) uniform Constants { layout(offset=28) float timestamp; };
+
+float trajectoryError(vec2 position, vec2 shift, vec2 quarterStep, vec2 scale,
+                      vec2 guideToMotion){
+    // This midpoint offset points back to A. The A-to-C field should
+    // point twice as far in the opposite direction, starting at A.
+    vec2 sourceTile=(position+shift)/(8.*vec2(textureSize(forwardFlow,0)));
+    vec2 fromA=textureLod(forwardFlow,sourceTile,0).xy;
+    vec2 residual=(fromA*guideToMotion+2.*shift)/scale;
+    return dot(residual,residual);
+}
+
+vec4 warpColor(vec2 uv, vec2 shift){
+    return mix(textureLod(first,uv+2.*timestamp*shift,0),
+               textureLod(last,uv-2.*(1.-timestamp)*shift,0),timestamp);
+}
+
+vec2 selectWarp(vec2 quarterPos, vec2 baseShift, vec2 scale, out float weight){
+    vec2 quarterSize=vec2(textureSize(denseMotion,0));
+    vec2 quarterStep=1./quarterSize;
+    vec4 offsets=texelFetch(competingMotion,min(ivec2(quarterPos),textureSize(competingMotion,0)-1),0);
+    weight=0.;
+    if(any(notEqual(offsets.xy,offsets.zw))){
+        vec2 guideToMotion=vec2(1);
+        float firstError=trajectoryError(quarterPos,offsets.xy,quarterStep,scale,guideToMotion);
+        float secondError=trajectoryError(quarterPos,offsets.zw,quarterStep,scale,guideToMotion);
+        float baseError=trajectoryError(quarterPos,baseShift,quarterStep,scale,guideToMotion);
+        float candidateError=min(firstError,secondError);
+        // Squared residuals suffice to rank the warps. Take square roots
+        // only when converting an improved residual to a blend weight.
+        if(candidateError<baseError){
+            baseError=sqrt(baseError);
+            weight=(baseError-sqrt(candidateError))/max(baseError,.25);
+            return secondError<firstError ? offsets.zw : offsets.xy;
+        }
+    }
+    return vec2(0);
+}
+
+void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
+                vec2 chosen, float weight){
+    vec2 uv=(vec2(p)+.5)*pixel;
+    vec4 base=warpColor(uv,baseShift*4.*motionPixel);
+    if(weight>0.){
+        vec4 candidate=warpColor(uv,chosen*4.*motionPixel);
+        // Match the review, which blended the separately rounded RGB8 renders.
+#ifdef HIGH_PRECISION
+        base=mix(base,candidate,weight);
+#else
+        base=mix(roundEven(base*255.),roundEven(candidate*255.),weight)/255.;
+#endif
+    }
+    imageStore(result,p,base);
+}
+
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    vec2 pixel=1./vec2(imageSize(result));
+    vec2 motionSize=vec2(imageSize(result));
+    vec2 motionPixel=1./motionSize;
+    vec2 scale=motionSize*pixel;
+    vec2 quarterStep=1./vec2(textureSize(denseMotion,0));
+    p*=2;
+    if(any(greaterThanEqual(p,imageSize(result)))) return;
+    // A 2x2 block shares the visibility decision, but its four RGB warps
+    // still sample the original images and dense motion at each pixel.
+    vec2 center=(vec2(p)+1.)/4.;
+    center += (2.*timestamp-1.)*textureLod(denseMotion,center*quarterStep,0).xy;
+    vec2 centerShift=textureLod(denseMotion,center*quarterStep,0).xy;
+    float weight;
+    vec2 chosen=selectWarp(center,centerShift,scale,weight);
+    for(int y=0;y<2;y++) for(int x=0;x<2;x++){
+        ivec2 q=p+ivec2(x,y);
+        if(any(greaterThanEqual(q,imageSize(result)))) continue;
+        vec2 quarterPos=(vec2(q)+.5)/4.;
+        quarterPos += (2.*timestamp-1.)*textureLod(denseMotion,quarterPos*quarterStep,0).xy;
+        vec2 baseShift=textureLod(denseMotion,quarterPos*quarterStep,0).xy;
+        storePixel(q,pixel,motionPixel,baseShift,chosen,weight);
+    }
+}

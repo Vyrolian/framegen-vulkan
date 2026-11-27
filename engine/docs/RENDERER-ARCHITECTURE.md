@@ -12,7 +12,7 @@ This map identifies code owners and call boundaries. The behavior contracts rema
 | Native Wayland feedback capture | `fgvk-render/src/wayland_presentation_feedback.*`, with surface lifetime in `entrypoint.cpp` and immutable synchronous/worker observations in the lower-present owner | Separate opt-in `FGVK_PACING_PROFILE_WAYLAND=1` records compositor presentation/discard outcomes on the borrowed native surface. Owns bounded proxies and a private queue; consumes only already-queued events, with no display reader, game callbacks, commits or timing-policy changes. The report preserves clocks and ambiguous commit association. |
 | Fixed decisions | `fgvk-render/src/presentation_policy.hpp` and `generated_frame_plan.hpp` | Chooses generated work, output timestamps, and pacing ownership before Vulkan submission. |
 | Swapchain state and transitions | `fgvk-render/src/swapchain/` | Owns the applied profile, private resources, recovery state, and game-owned swapchain boundary. |
-| Model execution | `fgvk-backend/` | Owns LSFG resources and compute work behind the Renderer context. |
+| Model execution | `fgvk-backend/` | Owns Lossless and experimental optical-flow compute work behind the Renderer context. |
 
 Full trace additionally observes instance/device/surface/swapchain setup in `present_diagnostics.*`, called from the existing creation entrypoints. It pairs incoming and forwarded requests without mutating them or making Vulkan queries. `scripts/analyze-vulkan-setup.py` owns offline inspection/comparison; enabled setup never feeds runtime policy or establishes actual extension use. The Wayland companion keeps strict commit adjacency and separately qualifies consecutive attachment pairs across commits without a new attachment.
 

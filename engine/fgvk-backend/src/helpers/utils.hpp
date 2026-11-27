@@ -24,7 +24,7 @@ namespace fgvk::backend {
     /// exposed context data
     struct Ctx {
         ls::R<const vk::Vulkan> vk; // safe back reference
-        ls::R<const ShaderRegistry> shaders; // safe back reference
+        const ShaderRegistry* shaders; // Lossless only, owned by the instance
 
         std::shared_ptr<vk::ImageMemoryPool> imageMemoryPool;
         vk::DescriptorPool pool;

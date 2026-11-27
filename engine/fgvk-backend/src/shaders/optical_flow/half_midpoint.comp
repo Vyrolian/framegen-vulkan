@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Fit opposite endpoint offsets directly on the midpoint grid at half resolution.
+#version 450
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+layout(local_size_x=16,local_size_y=8) in;
+layout(binding=32) uniform utexture2D currentTexture;
+#define current usampler2D(currentTexture,nearestEdge)
+layout(binding=33) uniform utexture2D previousTexture;
+#define previous usampler2D(previousTexture,nearestEdge)
+layout(binding=34) uniform itexture2D coarseTexture;
+#define coarse isampler2D(coarseTexture,nearestEdge)
+layout(binding=48,rgba16f) uniform writeonly image2D motion;
+layout(binding=0) uniform Dimensions { uvec2 flowSize; uvec2 levels; uvec4 flags; };
+
+float cost(vec2 p, vec2 shift){
+    const vec2 taps[]=vec2[](vec2(-2,-2),vec2(2,-1),vec2(0,2));
+    float total=0.;
+    for(int i=0;i<3;i++){
+        // Snap the patch origin once, then move by the full separation.
+        // Odd separations represent half-pixel midpoint shifts exactly.
+        vec2 q=floor(p+taps[i]-shift);
+        vec4 a=vec4(textureGather(previous,(q+2.*shift)/vec2(flowSize)));
+        vec4 c=vec4(textureGather(current,q/vec2(flowSize)));
+        total+=dot(min(abs(a-c),vec4(32)),vec4(1));
+    }
+    return total;
+}
+
+vec2 prediction(vec2 p){
+    ivec2 block=clamp(ivec2(floor(p/16.)),ivec2(0),textureSize(coarse,0)-1);
+    // A coarse texel of displacement spans two flow pixels end to end.
+    return vec2(texelFetch(coarse,block,0).xy);
+}
+
+// Differentiate the bilinear interpolant in texel coordinates.
+vec3 sampleGradient(uvec4 values, vec2 position){
+    vec4 q=vec4(values);
+    vec2 f=fract(position-.5);
+    float top=mix(q.w,q.z,f.x), bottom=mix(q.x,q.y,f.x);
+    return vec3(mix(top,bottom,f.y),mix(q.z-q.w,q.y-q.x,f.y),bottom-top);
+}
+
+
+vec2 subpixel(vec2 p,vec2 shift){
+    vec3 normal=vec3(16.,0.,16.);
+    vec2 rhs=vec2(0);
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+        vec2 q=floor(p+vec2(3*x,3*y)-shift)+shift;
+        vec3 a=sampleGradient(textureGather(previous,(q+shift)/vec2(flowSize)),q+shift);
+        vec3 c=sampleGradient(textureGather(current,(q-shift)/vec2(flowSize)),q-shift);
+        vec2 grad=a.yz+c.yz;
+        normal+=vec3(grad.x*grad.x, grad.x*grad.y,grad.y*grad.y);
+        rhs+=grad*(a.x-c.x);
+    }
+    float det=normal.x*normal.z-normal.y*normal.y;
+    return shift-clamp(vec2(normal.z*rhs.x-normal.y*rhs.y,normal.x*rhs.y-normal.y*rhs.x)/det,vec2(-1),vec2(1));
+}
+
+void main(){
+    ivec2 g=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(g,imageSize(motion)))) return;
+    vec2 p=vec2(g*8+4);
+    vec2 shift=vec2(0);
+    {
+        vec2 origin=p-prediction(p);
+        const vec2 neighbors[]=vec2[](vec2(0),vec2(-16,0),vec2(16,0),vec2(0,-16),vec2(0,16));
+        shift=prediction(origin);
+        float best=cost(p,shift);
+        for(int i=1;i<5;i++){
+            vec2 trial=prediction(origin+neighbors[i]);
+            float e=cost(p,trial);
+            if(e<best){best=e;shift=trial;}
+        }
+        for(float step=2.;step>=.5;step*=.5){
+            vec2 center=shift;
+            const vec2 axis[]=vec2[](vec2(-1,0),vec2(1,0),vec2(0,-1),vec2(0,1));
+            for(int i=0;i<4;i++){
+                if(i==2) center=shift;
+                vec2 trial=center+step*axis[i];
+                float e=cost(p,trial);
+                if(e<best){best=e;shift=trial;}
+            }
+        }
+        if(best>0.) shift=subpixel(p,shift);
+    }
+    // Keep units in flow pixels. The output shader converts to UV.
+    imageStore(motion,g,vec4(shift,0,0));
+}

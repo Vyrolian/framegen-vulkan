@@ -31,7 +31,7 @@ Delta0::Delta0(const Ctx& ctx, size_t idx,
 
     // create descriptor sets
     const auto& shaders = (ctx.perf ?
-        ctx.shaders.get().performance : ctx.shaders.get().quality).delta;
+        ctx.shaders->performance : ctx.shaders->quality).delta;
 
     this->sets0.reserve(sourceImages.size());
     for (size_t i = 0; i < sourceImages.size(); i++)

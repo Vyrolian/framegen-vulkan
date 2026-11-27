@@ -151,6 +151,7 @@ namespace fgvk::layer {
         std::optional<ls::GameConf> active_profile;
         bool frameGenerationInteropProvisionedAtStartup{false};
         bool fp16AtStartup{true};
+        bool opticalFlowAtStartup{false};
         bool gamescopeSessionAtStartup{false};
         bool wineProcessAtStartup{false};
         bool swapchainImageCountCompatibilityConfiguredAtStartup{false};

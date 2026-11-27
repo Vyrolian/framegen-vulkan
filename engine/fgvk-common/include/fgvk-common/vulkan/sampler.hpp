@@ -18,7 +18,8 @@ namespace vk {
         /// @param white whether the border color is white
         /// @throws ls::vulkan_error on failure
         Sampler(const vk::Vulkan& vk,
-            VkSamplerAddressMode mode, VkCompareOp compare, bool white);
+            VkSamplerAddressMode mode, VkCompareOp compare, bool white,
+            VkFilter filter = VK_FILTER_LINEAR);
 
         /// get the sampler handle
         /// @return the sampler handle

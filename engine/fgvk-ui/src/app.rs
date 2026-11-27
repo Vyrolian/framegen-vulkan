@@ -254,6 +254,7 @@ impl App {
             default_profile,
             dll,
             allow_fp16,
+            optical_flow,
             pacing_correction: _,
             real_present_lead,
         } = settings;
@@ -286,7 +287,7 @@ impl App {
                     let result = self.config.set_default_profile(&profile.key, true);
                     self.report(result);
                 }
-                self.profile_fields(ui, profile);
+                self.profile_fields(ui, profile, optical_flow);
             }
             None => {
                 self.clear_profile_drafts();
@@ -295,7 +296,13 @@ impl App {
         }
 
         section(ui, "Global");
-        self.global(ui, dll.unwrap_or_default(), allow_fp16, real_present_lead);
+        self.global(
+            ui,
+            dll.unwrap_or_default(),
+            allow_fp16,
+            real_present_lead,
+            optical_flow,
+        );
     }
 
     fn profile_row(&mut self, ui: &mut Ui, profiles: &[Profile], default_profile: Option<&str>) {
@@ -448,7 +455,7 @@ impl App {
         }
     }
 
-    fn profile_fields(&mut self, ui: &mut Ui, profile: &Profile) {
+    fn profile_fields(&mut self, ui: &mut Ui, profile: &Profile, optical_flow: bool) {
         self.fps_memory
             .record(&profile.key.name, profile.base_fps_cap);
 
@@ -463,10 +470,15 @@ impl App {
         self.frame_generation(ui, profile);
 
         section(ui, "Quality (flow scale)");
-        self.quality(ui, profile);
-        hint(ui, "Higher = better motion quality, more GPU");
-        self.performance_mode(ui, profile);
-        hint(ui, "Lighter model: more FPS, lower quality. Applies live.");
+        if optical_flow {
+            self.quality = None;
+            ui.label("100% (fixed for experimental optical flow)");
+        } else {
+            self.quality(ui, profile);
+            hint(ui, "Higher = better motion quality, more GPU");
+            self.performance_mode(ui, profile);
+            hint(ui, "Lighter model: more FPS, lower quality. Applies live.");
+        }
 
         ui.add_space(6.0);
         self.fps_limit(ui, profile);
@@ -686,7 +698,27 @@ impl App {
         }
     }
 
-    fn global(&mut self, ui: &mut Ui, dll: String, allow_fp16: bool, real_present_lead: bool) {
+    fn global(
+        &mut self,
+        ui: &mut Ui,
+        dll: String,
+        allow_fp16: bool,
+        real_present_lead: bool,
+        optical_flow: bool,
+    ) {
+        let mut optical = optical_flow;
+        if ui
+            .checkbox(&mut optical, "Experimental optical flow")
+            .changed()
+        {
+            let result = self.config.set_global_optical_flow(optical);
+            self.report(result);
+        }
+        hint(
+            ui,
+            "Switches from Lossless to optical flow at the next game launch.",
+        );
+
         let mut fp16 = allow_fp16;
         if ui.checkbox(&mut fp16, "FP16 (faster)").changed() {
             let result = self.config.set_global_allow_fp16(fp16);
@@ -708,6 +740,10 @@ impl App {
             ui,
             "Presents real frames earlier by their measured GPU wait. Applies while the game is running.",
         );
+
+        if optical_flow {
+            return;
+        }
 
         ui.label("Lossless.dll");
         let typed = text_commit(ui, &mut self.dll_text, &dll, 360.0, "Path to Lossless.dll");

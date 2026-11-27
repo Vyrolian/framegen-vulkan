@@ -28,9 +28,11 @@ multiplier = 2
 
 framegen-vulkan activates on the next launch of a matched process. Games without a match use the default profile: a new configuration starts with **Main profile** as the default, and **Set as default** in the settings window moves it to the selected profile. There is always one default profile. Set the game's Steam launch options to `fgvk %command%`. Per-game matches take priority over the default. `FGVK_PROFILE` selects an exact profile and takes priority over both.
 
-### Lossless Scaling availability
+### Frame generation backend
 
-**Frame Generation requires Lossless Scaling's `Lossless.dll`.** If framegen-vulkan reports it missing, set `dll` to the `Lossless.dll` path (Browse or Auto-locate in the settings window), then restart the game. framegen-vulkan never searches for it on its own.
+The default Lossless backend requires Lossless Scaling's `Lossless.dll`. If framegen-vulkan reports it missing, set `dll` to the `Lossless.dll` path (Browse or Auto-locate in the settings window), then restart the game. framegen-vulkan never searches for it on its own.
+
+To try the built-in interpolator, enable **Experimental optical flow** under **Global** in the settings window and restart the game. It uses the same Frame generation multiplier, runs without `Lossless.dll`, and fixes Flow Scale at 100%. Disable the toggle and restart to use your saved Lossless settings.
 
 ## Settings window
 
@@ -49,6 +51,7 @@ The window has these controls:
 | Low latency | `low_latency` for the selected profile. On by default; starts each capped frame just in time. Applies live. |
 | Batch hold | `batch_hold` for the selected profile. Off by default; on, each output batch starts about 2 ms after its frames are ready, with Low latency on or off. Applies live. |
 | Performance mode | `performance_mode` for the selected profile. |
+| Experimental optical flow | `[global] optical_flow`. Selects the built-in source-guide interpolator at the next game launch. |
 | FP16 (faster) | `[global] allow_fp16`. Restart the game to apply. |
 | Pacing correction | `[global] real_present_lead`: presents real frames earlier by their measured GPU wait. Applies while the game is running. The older `[global] pacing_correction` key has no control in the window; edit the file to change it. |
 | Lossless.dll | The `dll` path for Frame Generation. Browse opens the desktop file picker; Auto-locate searches the Steam libraries once, including those in `libraryfolders.vdf`. Leave it empty to remove the setting. |
@@ -94,7 +97,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | `allow_fp16` (restart, `[global]`) | FP16 for supported Frame Generation models; `false` uses FP32. |
 | `pacing_correction` (live, `[global]`) | On by default. Measures when each output gets the GPU after its present and moves each generated frame onto its own ideal point between its two reals, at every multiplier. Real frames are never moved. `FGVK_REAL_OFFSET_US=auto` turns it on; any other value turns it off. `false` keeps the uncorrected timing. |
 | `real_present_lead` (live, `[global]`) | On by default. A real output that follows a generated output presents earlier by the GPU wait its markers measured, at most 2.5 ms, so the GPU spacing stays even. `FGVK_REAL_PRESENT_LEAD=1` or `0` overrides it. |
-| `dll` (restart) | Lossless.dll path; required for Frame Generation, never detected automatically. |
+| `dll` (restart) | Path required by the Lossless backend. |
 | `gpu` (restart) | Optional GPU name, vendor/device ID, or PCI bus ID. Multi-GPU Frame Generation is unsupported. |
 
 ## Compatibility
@@ -115,7 +118,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 
 | Timing | Common settings |
 | --- | --- |
-| Restart | Enabling `frame_generation_provisioned`; `dll`; `allow_fp16`; `gpu`; `ultra_performance`; `swapchain_image_count_compatibility`; launcher compatibility settings |
+| Restart | Enabling `frame_generation_provisioned`; `dll`; `optical_flow`; `allow_fp16`; `gpu`; `ultra_performance`; `swapchain_image_count_compatibility`; launcher compatibility settings |
 | Live | `pacing_correction`; `real_present_lead`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode`; `low_latency` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 

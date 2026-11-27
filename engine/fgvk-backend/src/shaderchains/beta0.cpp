@@ -25,7 +25,7 @@ Beta0::Beta0(const Ctx& ctx,
 
     // create descriptor sets
     const auto& shader = (ctx.perf ?
-        ctx.shaders.get().performance : ctx.shaders.get().quality).beta.at(0);
+        ctx.shaders->performance : ctx.shaders->quality).beta.at(0);
     this->sets.reserve(sourceImages.size());
     for (size_t i = 0; i < sourceImages.size(); i++)
         this->sets.emplace_back(ManagedShaderBuilder()

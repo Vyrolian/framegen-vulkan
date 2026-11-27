@@ -259,11 +259,17 @@ namespace {
         }
         return counts;
     }
-}
 
+    void applyOpticalFlowProfile(ls::GameConf& profile) {
+        profile.flow_scale = 1.0F;
+        profile.performance_mode = false;
+        profile.ultra_performance = false;
+    }
+}
 
 Root::Root() {
     this->fp16AtStartup = this->config.get().global().allow_fp16;
+    this->opticalFlowAtStartup = this->config.get().global().optical_flow;
     fgvk::layer::setRealOffsetAutoConfigured(this->config.get().global().pacing_correction);
     fgvk::layer::setRealPresentLeadConfigured(this->config.get().global().real_present_lead);
     std::cerr << fgvkBuildIdentity << '\n';
@@ -321,6 +327,8 @@ Root::Root() {
     }
 
     this->active_profile = profile->second;
+    if (this->opticalFlowAtStartup)
+        applyOpticalFlowProfile(*this->active_profile);
     // Frame Generation provisioning is a process-start choice because LSFG
     // needs application-device interop. The separate execution switch remains
     // live: 0x performs no generation work while 2x-5x can reuse already
@@ -393,7 +401,8 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
                   << ((fgvk::layer::realPresentLeadState() & 1) != 0 ? "on" : "off") << '\n';
     result.globalChangeDeferred = backendGlobalChangePending(
         this->backendGlobal, currentGlobal
-    ) || currentGlobal.allow_fp16 != this->fp16AtStartup;
+    ) || currentGlobal.allow_fp16 != this->fp16AtStartup ||
+        currentGlobal.optical_flow != this->opticalFlowAtStartup;
 
     const auto previousProfileName = this->active_profile
         ? std::optional<std::string>{this->active_profile->name}
@@ -402,6 +411,8 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
     auto requestedProfile = profile
         ? std::optional<ls::GameConf>{profile->second}
         : std::nullopt;
+    if (requestedProfile && this->opticalFlowAtStartup)
+        applyOpticalFlowProfile(*requestedProfile);
     const bool activeUltraPerformance = this->active_profile &&
         this->active_profile->ultra_performance;
     const bool requestedUltraPerformance = requestedProfile &&
@@ -426,7 +437,8 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
         swapchainImageCountCompatibilityPending =
             projection.swapchainImageCountCompatibilityPending;
         profileProcessRestartRequired = projection.restartRequired() ||
-            currentGlobal.allow_fp16 != this->fp16AtStartup;
+            currentGlobal.allow_fp16 != this->fp16AtStartup ||
+            currentGlobal.optical_flow != this->opticalFlowAtStartup;
     } else if (runtimeProfile) {
         if (runtimeProfile->frame_generation_provisioned !=
                 this->frameGenerationInteropProvisionedAtStartup) {
@@ -801,9 +813,10 @@ void Root::createSwapchainContext(const vk::Vulkan& vk,
             const ScopedEnvironmentOverride disableVkBasalt(
                 "ENABLE_VKBASALT", "0"
             );
-            if (!global.dll.has_value())
+            if (!this->opticalFlowAtStartup && !global.dll.has_value())
                 throw ls::error("no Lossless.dll path is set; choose it in the fgvk settings window");
-            const std::string dll = *global.dll;
+            const auto algorithm = this->opticalFlowAtStartup
+                ? backend::Algorithm::OpticalFlow : backend::Algorithm::Lossless;
 
             const auto applicationDevice = identifyApplicationDevice(vk);
             if (profile.gpu) {
@@ -833,8 +846,10 @@ void Root::createSwapchainContext(const vk::Vulkan& vk,
                         applicationDevice
                     );
                 },
-                dll, this->fp16AtStartup
+                global.dll.value_or(""), this->fp16AtStartup, algorithm
             );
+            std::clog << "framegen-vulkan: backend algorithm="
+                      << (this->opticalFlowAtStartup ? "optical-flow" : "lossless") << '\n';
             this->backendGlobal = global;
             this->backendGlobal->allow_fp16 = this->fp16AtStartup;
             this->backendProfile = profile;
@@ -873,12 +888,15 @@ backend::Instance* Root::attachedBackendFor(const vk::Vulkan& vk) {
         return nullptr;
     try {
         const auto& global = this->config.get().global();
-        if (!global.dll.has_value())
+        if (!this->opticalFlowAtStartup && !global.dll.has_value())
             throw ls::error("no Lossless.dll path is set; choose it in the fgvk settings window");
-        const std::string dll = *global.dll;
-        auto instance = std::make_unique<backend::Instance>(vk, dll, this->fp16AtStartup);
+        const auto algorithm = this->opticalFlowAtStartup
+            ? backend::Algorithm::OpticalFlow : backend::Algorithm::Lossless;
+        auto instance = std::make_unique<backend::Instance>(
+            vk, global.dll.value_or(""), this->fp16AtStartup, algorithm);
         std::cerr << "framegen-vulkan: inline frame generation: device attached, queue_family="
-                  << vk.queueFamilyIndex() << '\n';
+                  << vk.queueFamilyIndex() << " algorithm="
+                  << (this->opticalFlowAtStartup ? "optical-flow" : "lossless") << '\n';
         auto* result = instance.get();
         this->attachedBackends.emplace(device, std::move(instance));
         return result;
