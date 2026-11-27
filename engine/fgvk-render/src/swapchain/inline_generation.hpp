@@ -28,13 +28,15 @@ namespace fgvk::layer {
     return requested;
 }
 
-// Keep lower images available until an output is due on native Wayland IMMEDIATE.
-[[nodiscard]] inline bool deadlineAcquireRequested(const SurfaceOrigin origin, const VkPresentModeKHR mode) noexcept {
-    static const bool requested = [] {
-        const auto* value = std::getenv("FGVK_DEADLINE_ACQUIRE");
-        return value && std::string_view(value) == "1";
-    }();
-    return requested && origin == SurfaceOrigin::Wayland && mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+// Only the exact value "0" restores early lower acquisition.
+[[nodiscard]] constexpr bool parseDeadlineAcquireSwitch(const char* value) noexcept {
+    return !(value && std::string_view(value) == "0");
+}
+
+// Keep lower images available until an output is due, regardless of WSI or present mode.
+[[nodiscard]] inline bool deadlineAcquireRequested() noexcept {
+    static const bool requested = parseDeadlineAcquireSwitch(std::getenv("FGVK_DEADLINE_ACQUIRE"));
+    return requested;
 }
 
 [[nodiscard]] inline bool deadlinePresentWaitRequested() noexcept {
@@ -42,7 +44,7 @@ namespace fgvk::layer {
         const auto* value = std::getenv("FGVK_DEADLINE_PRESENT_WAIT");
         return value && std::string_view(value) == "1";
     }();
-    return requested && deadlineAcquireRequested(SurfaceOrigin::Wayland, VK_PRESENT_MODE_IMMEDIATE_KHR);
+    return requested && deadlineAcquireRequested();
 }
 
 // An attached backend records on the application's queue, so the source copy is submitted before its batch. A batch

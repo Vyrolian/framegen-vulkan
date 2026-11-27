@@ -87,7 +87,7 @@ bool layer::context_ModifySwapchainCreateInfo(const ls::GameConf& profile,
     const bool orderedFrameGenerationTransport = orderedSdrCandidate && !group.unthrottled;
     // FI4: the call path's lower images: outputs per batch at the profile's capacity, on a worker-path swapchain only.
     const InlineCallImages callImages = inlineCallSpareImages(
-        inlineGenerationRequested(), frameGenerationProvisioned,
+        inlineGenerationRequested() && !deadlineAcquireRequested(), frameGenerationProvisioned,
         orderedFrameGenerationTransport, profile.swapchain_image_count_compatibility,
         generatedFrameCapacityForProfile(profile));
     if (inlineCall)

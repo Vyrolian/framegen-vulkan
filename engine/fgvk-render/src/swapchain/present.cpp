@@ -1210,7 +1210,8 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     }
     if (bypassGeneratedFrames) {
         // FP2: a history-only present takes no call copy, so an attached owner parks nothing for it.
-        if (this->internalPresent && this->internalPresent->owner && this->attachedGeneration())
+        if (this->internalPresent && this->internalPresent->owner && this->attachedGeneration() &&
+                !deadlineAcquireRequested())
             this->internalPresent->owner->setParkPolicy(0, 0, invocation.vk.queueFamilyIndex());
         return this->presentHistoryOnly(invocation, plan);
     }

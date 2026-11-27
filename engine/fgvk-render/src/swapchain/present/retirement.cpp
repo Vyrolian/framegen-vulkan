@@ -150,9 +150,10 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
 
 DeferredPresent::Readiness Swapchain::deferredPresentReadiness() const {
     return {
-        .acquireAtDeadline = deadlineAcquireRequested(this->info.surfaceOrigin, this->currentPresentMode),
+        .acquireAtDeadline = deadlineAcquireRequested(),
 #if defined(VK_KHR_present_wait2)
-        .deadlinePresentWait = this->info.deadlinePresentWait,
+        .deadlinePresentWait = this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR
+            ? this->info.deadlinePresentWait : nullptr,
         .deadlinePresentWaitUsesExistingIds = this->info.deadlinePresentWaitUsesExistingIds,
         .deadlinePresentSequence = this->deadlinePresentSequence.get(),
 #endif
@@ -294,7 +295,7 @@ bool Swapchain::enqueueInternalRealPresent(const vk::Vulkan& vk,
         copy.callBudget = this->inlineRealCall.callBudget;
     }
     // FP2: the worker parks lower images for this owner after its lower presents, for an attached swapchain only.
-    if (this->attachedGeneration())
+    if (this->attachedGeneration() && !deadlineAcquireRequested())
         this->deferredPresent->setParkHook(image.keepAlive, &internalRealParkAfterPresent);
     // FP4: the real may find no parked image while the worker's present is in flight. The wait holds no fgvk lock (see
     // DeferredPresent::awaitCallLower), and admission then takes a parked image first, as it always does. FI4: at most one

@@ -40,6 +40,14 @@ namespace {
         require(parseInlineGenerationSwitch("yes"), "an unrecognised FGVK_FG_INLINE value must attach");
     }
 
+    void testDeadlineAcquireSwitch() {
+        using fgvk::layer::parseDeadlineAcquireSwitch;
+        require(parseDeadlineAcquireSwitch(nullptr), "late acquire must be on by default");
+        require(parseDeadlineAcquireSwitch("1"), "explicit late acquire must remain supported");
+        require(!parseDeadlineAcquireSwitch("0"), "zero must restore early acquire");
+        require(parseDeadlineAcquireSwitch(""), "only the exact value zero turns late acquire off");
+    }
+
     void testSubmitOrder() {
         require(fgvk::layer::sourceCopyPrecedesSchedule(true),
             "an attached source copy must be submitted before its batch");
@@ -444,6 +452,7 @@ void testAcquireTakesParkedFirst() {
 int main() {
     try {
         testSwitchParse();
+        testDeadlineAcquireSwitch();
         testSubmitOrder();
         testReleaseValue();
         testFailureRoutes();

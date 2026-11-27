@@ -115,7 +115,7 @@ VkResult Swapchain::presentGeneratedFrames(
     // output below. The budget cap is this batch's call images (FI6: inlineCallImagesForBatch, the create-time count raised
     // to the batch's outputs plus two), zero when the swapchain has no call path.
     // FI5: the budget reserves the worker's one held lower image (workerHeldLowerImages), not the create floor's two.
-    const bool inlineCalls = this->attachedGeneration();
+    const bool inlineCalls = this->attachedGeneration() && !deadlineAcquireRequested();
     const uint32_t callImages = inlineCallImagesForBatch(this->info.inlineCall.count,
         inlineBatchOutputs(plan.scheduledGeneratedFrames.size()));
     const uint32_t callBudget = inlineCalls
@@ -124,7 +124,7 @@ VkResult Swapchain::presentGeneratedFrames(
         : 0;
     const bool inlineEligible = inlineCallBatchEligible(inlineCalls, workerCopies, this->internalPresent != nullptr,
         transferCopies, this->info.images.size(), this->info.surfaceMinImageCount, workerHeldLowerImages, callImages);
-    const bool tryDirect = !deadlineAcquireRequested(this->info.surfaceOrigin, this->currentPresentMode) && (inlineCalls
+    const bool tryDirect = !deadlineAcquireRequested() && (inlineCalls
         ? inlineEligible
         : directCopies && !transferCopies && nativeImmediate2x && this->info.surfaceMinImageCount &&
             this->info.images.size() >= static_cast<size_t>(this->info.surfaceMinImageCount) + layerHeldLowerImages &&
