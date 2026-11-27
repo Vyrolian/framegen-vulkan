@@ -71,13 +71,12 @@ namespace fgvk::layer {
         return privateQueueAvailable;
     }
 
-    /// FI4c: retry the lower create once with the application's own count when the layer raised the count above it and
-    /// the create failed, whatever the error. requestedMinImages is the application's count, provisionedMinImages the
-    /// layer's. An application count at or above the layer's is never retried: there is no layer floor to drop.
+    // Restore the application's count after a failed create with either a raised count or the two-image request.
     [[nodiscard]] inline bool shouldRetrySwapchainWithApplicationMinimum(
             const VkResult result, const uint32_t requestedMinImages,
-            const uint32_t provisionedMinImages) noexcept {
-        return result != VK_SUCCESS && requestedMinImages < provisionedMinImages;
+            const uint32_t provisionedMinImages, const bool requestedTwoImages = false) noexcept {
+        return result != VK_SUCCESS && (requestedMinImages < provisionedMinImages ||
+            (requestedTwoImages && requestedMinImages > provisionedMinImages));
     }
 
     /// FI4c: the lower create attempts of one swapchain create, in ladder order. AsBuilt is the request with the layer's
@@ -97,21 +96,21 @@ namespace fgvk::layer {
 
     /// FI4c: the attempt that follows `previous` after it failed with `result`, or nullopt when the ladder stops (the
     /// create succeeded, or no step is left and the last error is returned).
-    /// - The application-count step runs only when the layer raised the count above the application's
-    ///   (shouldRetrySwapchainWithApplicationMinimum). With an equal count it would repeat the request as built, so it is skipped.
+    /// - The application-count step can undo a raised count or a two-image request.
     /// - The no-owned-timing step runs after any failed step when framegen-vulkan added the owned timing bit (the
     ///   application did not ask for it itself). It is the only attempt that differs from the request in that case.
     [[nodiscard]] inline std::optional<LowerCreateAttempt> nextLowerCreateAttempt(
             const LowerCreateAttempt previous, const VkResult result,
             const uint32_t requestedMinImages, const uint32_t provisionedMinImages,
             const bool ownedTimingAddedByFgvk,
-            const VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE) noexcept {
+            const VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE,
+            const bool requestedTwoImages = false) noexcept {
         // The first call retires oldSwapchain even on failure. The native
         // window can also remain associated with it, so a null retry is unsafe.
         if (result == VK_SUCCESS || oldSwapchain != VK_NULL_HANDLE)
             return std::nullopt;
         if (previous == LowerCreateAttempt::AsBuilt &&
-                shouldRetrySwapchainWithApplicationMinimum(result, requestedMinImages, provisionedMinImages))
+                shouldRetrySwapchainWithApplicationMinimum(result, requestedMinImages, provisionedMinImages, requestedTwoImages))
             return LowerCreateAttempt::ApplicationCount;
         if (previous != LowerCreateAttempt::ApplicationCountWithoutOwnedTiming && ownedTimingAddedByFgvk)
             return LowerCreateAttempt::ApplicationCountWithoutOwnedTiming;
@@ -194,6 +193,24 @@ namespace fgvk::layer {
         if (maxImages && count > maxImages)
             count = maxImages;
         return count;
+    }
+
+    inline constexpr uint32_t doubleBufferedLowerImageCount = 2;
+
+    // Both the initial mode and every mode the application can select on this swapchain
+    // must work with the same two images.
+    [[nodiscard]] inline bool canRequestDoubleBufferedLower(
+            const VkPresentModeKHR initial, const std::span<const VkPresentModeKHR> modes,
+            const bool perModeCapabilitiesKnown, const uint32_t minimum, const uint32_t maximum) noexcept {
+        const auto supported = [](const VkPresentModeKHR mode) {
+            return mode == VK_PRESENT_MODE_IMMEDIATE_KHR || mode == VK_PRESENT_MODE_FIFO_KHR;
+        };
+        return minimum != 0 && minimum <= doubleBufferedLowerImageCount &&
+            (maximum == 0 || maximum >= doubleBufferedLowerImageCount) &&
+            (modes.empty() || perModeCapabilitiesKnown) &&
+            supported(initial) && std::ranges::all_of(modes, supported) &&
+            (initial == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+                std::ranges::find(modes, VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end());
     }
 
     /// Apply only the WSI mutations justified by resources provisioned on the

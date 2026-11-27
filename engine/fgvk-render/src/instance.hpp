@@ -105,10 +105,11 @@ namespace fgvk::layer {
         /// @param winePassThroughHdr native Wayland surface in a Wine process (H3)
         /// @param presentModeSurfaceQueries every instance enabled VK_KHR_get_surface_capabilities2 and a surface
         /// maintenance1 extension, so the per-mode surface minimum may be queried (FI4b)
+        /// @param doubleBufferedLowerEligible the native Wayland experiment can use private application images
         /// @param finish function to call after modification
         [[nodiscard]] SwapchainCreateModification modifySwapchainCreateInfo(
             const vk::Vulkan& vk, VkSwapchainCreateInfoKHR& createInfo,
-            bool winePassThroughHdr, bool presentModeSurfaceQueries,
+            bool winePassThroughHdr, bool presentModeSurfaceQueries, bool doubleBufferedLowerEligible,
             const std::function<void(void)>& finish) const;
         /// create swapchain context
         /// @param vk vulkan instance
