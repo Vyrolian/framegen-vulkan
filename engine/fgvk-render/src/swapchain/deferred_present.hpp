@@ -2598,7 +2598,7 @@ private:
             // A generated output without an early preparation takes its image at the deadline. Polling
             // never sleeps under queue->mutex, and every path below signals the
             // continuation and the render-slot fence.
-            bool completedRejectedPresent = false;
+            bool rejectedPreparedPresent = false;
             if (job.internalActive && prep.settled) {
                 // F9b: the preparation ended the job. Nothing was waited or presented. FI2: a call-prepared
                 // real's copy was made at its present call, so it is not a worker copy.
@@ -2627,7 +2627,7 @@ private:
                     presentLower(job, ready, chain, prep.lowerIndex, prep.presentWait, result, &onScreenLowerId,
                         unmovedDeadline);
                 } else {
-                    completedRejectedPresent = true;
+                    rejectedPreparedPresent = true;
                     result.imageIndex = prep.lowerIndex;
                     result.skipped = true;
                     result.skipReason = SkipReason::Error;
@@ -2824,7 +2824,8 @@ private:
             // X3: every skipped job ends here without a lower present, so an application present
             // fence in its chain is signalled once, on the private queue after the job's own
             // submit on that queue (copy, abandon or skip). A presented job never gets this signal.
-            if (result.skipped && !completedRejectedPresent && metadata.hasFence && metadata.fence) {
+            // A rejected prepared copy owns its fence and its binary wait together.
+            if (result.skipped && !rejectedPreparedPresent && metadata.hasFence && metadata.fence) {
                 assert(queueSubmit != nullptr);
                 const std::lock_guard queueLock(queue->mutex);
                 static_cast<void>(signalUnforwardedPresentFence(queueSubmit, queue->queue, metadata.fence));

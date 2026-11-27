@@ -148,6 +148,20 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
     return this->deferredPresentResult;
 }
 
+DeferredPresent::Readiness Swapchain::deferredPresentReadiness() const {
+    return {
+        .acquireAtDeadline = deadlineAcquireRequested(this->info.surfaceOrigin, this->currentPresentMode),
+        // GT1: variable refresh has no fixed tick grid.
+        .refreshNs = this->applicationRefreshVariable ? 0 : refreshPeriodNs(this->applicationRefreshHz),
+        .observer = this->info.waylandPresentation,
+        .observe = this->info.waylandPresentation ? &WaylandPresentationFeedback::observe : nullptr,
+        .context = this->diagnosticsState.contextId,
+        .source = this->sourceSerial,
+        .trace = present_diagnostics::pacingFrameTraceEnabled(),
+        .profile = static_cast<bool>(this->pacingProfile),
+    };
+}
+
 bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t limit,
         const uint64_t readyValue, const DiagnosticsClock::time_point readyDeadline,
         const std::optional<DiagnosticsClock::time_point> releasedOutputLimit,
@@ -169,36 +183,28 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
         const auto* value = std::getenv("FGVK_EARLY_GENERATED_COPY");
         return value && std::string_view(value) == "1";
     }();
-    return this->deferredPresent->beginBatch(limit, {
-        .device = vk.dev(), .semaphore = this->syncSemaphore->handle(),
-        .value = readyValue, .wait = vk.df().WaitSemaphoresKHR, .deadline = readyDeadline,
-        .latestOutput = releasedOutputLimit.value_or(DiagnosticsClock::time_point::max()),
-        .joinTolerance = releasedJoinTolerance,
-        .expediteOnJoin = releasedOutputLimit.has_value(),
-        .overlap = overlap, .justInTime = justInTime,
-        // batch_hold is the live profile setting, read where the batch is admitted, as justInTime is.
-        .batchHold = this->profile.batch_hold,
-        .copyBeforeReadiness = earlyGeneratedCopy && this->info.surfaceOrigin == SurfaceOrigin::Wayland &&
+    auto readiness = this->deferredPresentReadiness();
+    readiness.device = vk.dev();
+    readiness.semaphore = this->syncSemaphore->handle();
+    readiness.value = readyValue;
+    readiness.wait = vk.df().WaitSemaphoresKHR;
+    readiness.deadline = readyDeadline;
+    readiness.latestOutput = releasedOutputLimit.value_or(DiagnosticsClock::time_point::max());
+    readiness.joinTolerance = releasedJoinTolerance;
+    readiness.expediteOnJoin = releasedOutputLimit.has_value();
+    readiness.overlap = overlap;
+    readiness.justInTime = justInTime;
+    readiness.batchHold = this->profile.batch_hold;
+    readiness.copyBeforeReadiness = earlyGeneratedCopy && this->info.surfaceOrigin == SurfaceOrigin::Wayland &&
             (this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
-             this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR),
-        .acquireAtDeadline = deadlineAcquireRequested(this->info.surfaceOrigin, this->currentPresentMode),
-        .outputInterval = outputInterval,
-        // GT1: the refresh period the cap uses; the worker's tick lock starts from it. Variable refresh has no tick
-        // grid, so it passes 0 and the lock never snaps.
-        .refreshNs = this->applicationRefreshVariable ? 0 : refreshPeriodNs(this->applicationRefreshHz),
-        // Diagnostics only: the arrival is observed when the pacing profile is enabled.
-        .arrival = this->pacingProfile ? arrival : DiagnosticsClock::time_point{},
-        .copyFence = this->pacingProfile && present_diagnostics::pacingGpuProfileEnabled() && !this->renderSlots.empty()
-            ? this->currentRenderSlot().fence.handle() : VK_NULL_HANDLE,
-        .copyStatus = this->pacingProfile && present_diagnostics::pacingGpuProfileEnabled()
-            ? vk.df().GetFenceStatus : nullptr,
-        .observer = this->info.waylandPresentation,
-        .observe = this->info.waylandPresentation ? &WaylandPresentationFeedback::observe : nullptr,
-        .context = this->diagnosticsState.contextId,
-        .source = this->sourceSerial,
-        .trace = present_diagnostics::pacingFrameTraceEnabled(),
-        .profile = static_cast<bool>(this->pacingProfile),
-    });
+             this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR);
+    readiness.outputInterval = outputInterval;
+    readiness.arrival = this->pacingProfile ? arrival : DiagnosticsClock::time_point{};
+    if (this->pacingProfile && present_diagnostics::pacingGpuProfileEnabled()) {
+        readiness.copyFence = this->renderSlots.empty() ? VK_NULL_HANDLE : this->currentRenderSlot().fence.handle();
+        readiness.copyStatus = vk.df().GetFenceStatus;
+    }
+    return this->deferredPresent->beginBatch(limit, readiness);
 }
 
 // F5 internal images. Outside a present with an internal descriptor these
@@ -395,15 +401,8 @@ VkResult Swapchain::queuePresentWithRetirementFence(
                     // Thread/resource exhaustion retains synchronous delivery.
                 }
             }
-            // Admission can create a standalone batch when all earlier outputs have already been
-            // submitted. That batch still needs the surface observer and the source identity.
-            const DeferredPresent::Readiness implicitReadiness{
-                .acquireAtDeadline = deadlineAcquireRequested(this->info.surfaceOrigin, this->currentPresentMode),
-                .observer = this->info.waylandPresentation,
-                .observe = this->info.waylandPresentation ? &WaylandPresentationFeedback::observe : nullptr,
-                .context = this->diagnosticsState.contextId,
-                .source = this->sourceSerial,
-            };
+            // A standalone batch still carries the swapchain's timing and diagnostics settings.
+            const auto implicitReadiness = this->deferredPresentReadiness();
             const bool admitted = this->deferredPresent && (internalReal
                 ? this->enqueueInternalRealPresent(vk, info, *this->deferredPresentDeadline, implicitReadiness)
                 : this->deferredPresent->enqueue(info, *this->deferredPresentDeadline, observation.generated,

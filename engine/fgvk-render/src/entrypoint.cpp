@@ -2329,7 +2329,9 @@ namespace {
                                 if (const auto retained = instance_info->retiredSwapchains.find(*retainedOldSwapchain);
                                         retained != instance_info->retiredSwapchains.end() && !retained->second.lowerRetired) {
                                     if (auto& context = retained->second.context) {
-                                        static_cast<void>(context->completeDeferredPresent(0));
+                                        // Join submissions only. The old WSI fences may need
+                                        // replacement to make progress.
+                                        static_cast<void>(context->completeDeferredPresent(surfaceRetirementTimeoutNs));
                                         if (context->deferredPresentPending())
                                             throw ls::vulkan_error(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR,
                                                 "deferred presents still using the retained swapchain");

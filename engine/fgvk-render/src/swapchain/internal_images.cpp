@@ -5,6 +5,7 @@
 
 #include "swapchain/deferred_present.hpp"
 #include "swapchain/inline_generation.hpp"
+#include "swapchain/retirement.hpp"
 #include "library_pin.hpp"
 #include "pnext_chain.hpp"
 #include "present_diagnostics.hpp"
@@ -399,10 +400,12 @@ namespace fgvk::layer {
             .pSignalSemaphores = &releaseHandle,
         };
         // The private queue also signals the F9c tail.
-        const VkResult result = submitQueue == queue->queue
-            ? submitPrivate(*queue, funcs.QueueSubmit, submit, fence,
-                SubmitTag{.kind = submitKindRelease, .applicationIndex = applicationIndex})
-            : funcs.QueueSubmit(submitQueue, 1, &submit, fence);
+        const VkResult result = submitPresentRelease(fence, [&] {
+            return submitQueue == queue->queue
+                ? submitPrivate(*queue, funcs.QueueSubmit, submit, fence,
+                    SubmitTag{.kind = submitKindRelease, .applicationIndex = applicationIndex})
+                : funcs.QueueSubmit(submitQueue, 1, &submit, fence);
+        });
         if (result == VK_SUCCESS) {
             lastValueOf(signal.timeline) = value;
             if (applicationIndex == UINT32_MAX)

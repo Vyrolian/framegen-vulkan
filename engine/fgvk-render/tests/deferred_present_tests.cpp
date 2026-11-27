@@ -2688,6 +2688,8 @@ void standaloneRealAcquiresAtDeadlineAndReportsFeedback() {
         },
         .context = 123,
         .source = 456,
+        .trace = true,
+        .profile = true,
     };
     const auto deadline = DeferredPresent::Clock::now() + 20ms;
     expect(worker.enqueueInternalReal(info, deadline, internalCopy(fake, 0), {}, 0, nullptr, &readiness),
@@ -2698,6 +2700,11 @@ void standaloneRealAcquiresAtDeadlineAndReportsFeedback() {
     expect(fake->tryCalls == 1 && fake->submits == 1 && fake->submittedAt >= deadline &&
         !completion->calls[0].internalPrepared && copyPresents.size() == 1,
         "standalone internal real did not acquire, copy and present once at its deadline");
+    const auto& call = completion->calls[0];
+    expect(call.queueLockStarted != DeferredPresent::Clock::time_point{} &&
+        call.queueLockAcquired >= call.queueLockStarted &&
+        call.lockAcquireNs > 0 && call.lockSubmitNs > 0 && call.lockPresentNs > 0,
+        "standalone internal real lost its queue-lock diagnostics");
 }
 
 // (f) F9b: a prepared real whose lower image was acquired is presented when stopping is

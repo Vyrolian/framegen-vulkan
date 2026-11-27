@@ -293,6 +293,7 @@ namespace fgvk::layer {
 #if defined(VK_KHR_present_wait2) && defined(VK_KHR_present_id2)
         /// GP1: gives the deferred worker the on-screen owner and watcher, when the gate is active.
         void attachDeferredOnScreen();
+        [[nodiscard]] DeferredPresent::Readiness deferredPresentReadiness() const;
 #endif
         /// OS1: the screen samples of this swapchain, created on first use and shared with the watcher's observer,
         /// the deferred worker and the native Wayland sink.

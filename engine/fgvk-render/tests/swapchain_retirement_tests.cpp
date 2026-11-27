@@ -208,6 +208,31 @@ namespace {
             "a failed fence signal lost its result");
         emptySubmitResult = VK_SUCCESS;
     }
+
+    void fencedReleaseSubmitTests() {
+        const auto fence = std::bit_cast<VkFence>(uint64_t{1});
+        for (const auto error : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY}) {
+            unsigned calls{};
+            expect(submitPresentRelease(fence, [&] {
+                return ++calls == 1 ? error : VK_SUCCESS;
+            }) == VK_SUCCESS && calls == 2, "a fenced release did not recover from an allocation failure");
+        }
+        unsigned calls{};
+        expect(submitPresentRelease(fence, [&] {
+            ++calls;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }) == VK_ERROR_OUT_OF_DEVICE_MEMORY && calls == 2, "a fenced release must bound its retry");
+        calls = 0;
+        expect(submitPresentRelease(fence, [&] {
+            ++calls;
+            return VK_ERROR_DEVICE_LOST;
+        }) == VK_ERROR_DEVICE_LOST && calls == 1, "a fenced release retried after device loss");
+        calls = 0;
+        expect(submitPresentRelease(VK_NULL_HANDLE, [&] {
+            ++calls;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }) == VK_ERROR_OUT_OF_HOST_MEMORY && calls == 1, "an unfenced release retried");
+    }
 }
 
 int main() {
@@ -270,6 +295,7 @@ int main() {
         "An inactive Renderer must not provision presentation fences");
     rejectedPresentTests();
     applicationPresentFenceTests();
+    fencedReleaseSubmitTests();
     expect(std::string_view(
             selectSwapchainMaintenance1Extension(true, true, true)
         ) == khrSwapchainMaintenance1ExtensionName,

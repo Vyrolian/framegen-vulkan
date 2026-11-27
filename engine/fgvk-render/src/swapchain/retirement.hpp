@@ -348,6 +348,17 @@ namespace fgvk::layer {
         return submit(queue, 0, nullptr, fence);
     }
 
+    /// An allocation failure leaves the waits and fence untouched. Retry the
+    /// fenced drain together so the fence still follows any cross-queue copy.
+    template<typename Submit>
+    [[nodiscard]] VkResult submitPresentRelease(const VkFence fence, Submit&& submit) {
+        const VkResult result = submit();
+        if (fence != VK_NULL_HANDLE &&
+                (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY))
+            return submit();
+        return result;
+    }
+
     /// WSI surface loss and out-of-date still enqueue the present's waits and
     /// maintenance1 fences. A bridge rejection occurs before lower WSI, so
     /// complete those queue operations exactly once without presenting to a
