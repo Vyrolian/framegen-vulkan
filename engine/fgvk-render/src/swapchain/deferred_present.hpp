@@ -2131,6 +2131,9 @@ private:
         // Last output of the previous batch on this worker, for cross-batch spacing. previousStarted is the
         // start in unsnapped time (GT1); previousActualStarted is the actual start, the floor of the tick snap.
         Clock::time_point previousStarted{}, previousActualStarted{}, previousFinished{}, previousScheduled{};
+        VkSwapchainKHR previousRealSwapchain{};
+        // Time reserved for the first generated acquire does not rephase later slots.
+        Clock::duration previousAcquireHold{};
         bool havePrevious{};
         uint32_t heldLowerImages{};
         Clock::time_point lastBatchFinished{};
@@ -2178,7 +2181,7 @@ private:
             auto deadline = first ? current.deadline :
                 nextOutputDeadline(current.deadline + batchShift,
                     batch.jobs[index - 1].deadline + batchShift,
-                    batch.aggregate.calls[index - 1].unmovedStart());
+                    batch.aggregate.calls[index - 1].unmovedStart() - previousAcquireHold);
             // A just-in-time batch does not chain from the previous batch's planned phase (see the readiness below).
             if (first && havePrevious && ready.overlap && !ready.justInTime &&
                     ready.outputInterval > Clock::duration::zero() &&
@@ -2187,7 +2190,7 @@ private:
                     ready.outputInterval / 16);
             // The previous output's start in unmoved time: its own correction is taken back.
             const auto unmovedGeneratedStart = copyTail
-                ? batch.aggregate.calls[index - 1].unmovedStart()
+                ? batch.aggregate.calls[index - 1].unmovedStart() - previousAcquireHold
                 : Clock::time_point{};
             if (copyTail) {
                 // The real after a generated output keeps full spacing, but a release limit
@@ -2195,8 +2198,7 @@ private:
                 // interval after the generated present started. Generated outputs may start
                 // up to a quarter output interval before the batch limit. FIFO still shows
                 // each image at least one refresh.
-                deadline = std::max(deadline,
-                    batch.aggregate.calls[index - 1].unmovedStart() + ready.outputInterval);
+                deadline = std::max(deadline, unmovedGeneratedStart + ready.outputInterval);
                 const auto limitTail = [&](const Clock::time_point at) {
                     return ready.latestOutput == Clock::time_point::max() ? at
                         : std::min(at, std::max(ready.latestOutput, unmovedGeneratedStart + ready.outputInterval / 4));
@@ -2242,6 +2244,8 @@ private:
                     unmovedGeneratedStart + ready.outputInterval / 4);
                 appliedOffset = deadline - unmovedDeadline;
             }
+            if (copyTail && previousAcquireHold > Clock::duration::zero())
+                deadline = std::max(deadline, previousActualStarted + ready.outputInterval / 4);
             lock.unlock();
             // A preparation holds at most one lower image for the current output.
             InternalPreparation prep{};
@@ -2380,6 +2384,20 @@ private:
                 }
                 batchShift = unmovedReady - current.deadline;
             }
+            // A just-in-time batch can be ready while Wayland still owns both recently shown
+            // images. Use the same half-slot threshold as nextOutputDeadline for the first
+            // generated acquire after a real. Fit the hold into the generated slot and
+            // keep it out of the schedule for the rest of the batch.
+            const auto beforeAcquireHold = deadline;
+            if (!readinessMiss && first && current.generated && current.copyActive &&
+                    ready.acquireAtDeadline && ready.justInTime && previousRealSwapchain == current.swapchain &&
+                    ready.outputInterval > Clock::duration::zero() &&
+                    deadline != Clock::time_point::max()) {
+                const auto slotEnd = std::min(unmovedReady + ready.outputInterval, ready.latestOutput);
+                const auto lastStart = slotEnd - ready.outputInterval / 4;
+                deadline = std::max(deadline, std::min(previousActualStarted + ready.outputInterval / 2, lastStart));
+            }
+            const auto acquireHold = deadline - beforeAcquireHold;
             if (prep.acquired && current.copy.acquireProbe)
                 current.copy.acquireProbe->sample(current.copy.device,
                     prep.copyAcquireReturned, prep.copyAcquireBounds);
@@ -2789,12 +2807,17 @@ private:
             }
             // W2: a generated output that presented keeps the effective part of its own correction.
             if (offsetOutput && !result.skipped) {
-                result.offset = outputOffsetEffective(appliedOffset, unmovedReady, result.scheduled,
+                result.offset = outputOffsetEffective(appliedOffset, unmovedReady,
+                    std::min(result.scheduled, beforeAcquireHold), result.startedUnsnapped());
+                const auto actualOffset = outputOffsetEffective(appliedOffset, unmovedReady, result.scheduled,
                     result.startedUnsnapped());
-                outputOffsetController.limited[index] = outputOffsetLimited(commandedOffset, result.offset);
+                outputOffsetController.limited[index] = outputOffsetLimited(commandedOffset, actualOffset);
             }
             // RP1: a real that presented with its lead keeps the lead as its offset, so unmovedStart() stays the unmoved start.
             if (leadOutput && !result.skipped) result.offset = appliedOffset;
+            // A join can expedite the generated output before the hold expires.
+            previousAcquireHold = result.skipped ? Clock::duration{} : std::clamp(
+                result.startedUnsnapped() - beforeAcquireHold, Clock::duration{}, acquireHold);
             // A prepared output still presents during stop/retirement unless the lower
             // swapchain has already failed and the copy wait was drained locally.
             heldLowerImages = 0;
@@ -2889,6 +2912,8 @@ private:
                 previousStarted = result.startedUnsnapped();
                 previousActualStarted = result.started;
                 previousFinished = result.finished;
+                previousRealSwapchain = !current.generated && result.result >= VK_SUCCESS
+                    ? current.swapchain : VK_NULL_HANDLE;
                 // An early (expedited) output anchors the next batch at its actual start; late wakes keep the schedule.
                 // W2: the anchor is in unmoved time, so a generated output's own correction is taken back.
                 previousScheduled = std::min(result.scheduled, result.startedUnsnapped()) - result.offset;

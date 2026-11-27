@@ -3989,7 +3989,7 @@ struct ReleasedPair {
 // correction, and B's second output is the real one.
 ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds readyB,
         const std::optional<std::chrono::nanoseconds> generatedOffset = std::nullopt,
-        const bool batchHold = true) {
+        const bool batchHold = true, const bool acquireAtDeadline = false) {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
     VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
@@ -4022,7 +4022,8 @@ ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds
     worker.closeBatch();
     expect(worker.beginBatch(2, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31),
             .value = 2, .wait = readyAtInstant, .deadline = pair.start + 1s, .overlap = true,
-            .justInTime = justInTime, .batchHold = batchHold, .outputInterval = interval}),
+            .justInTime = justInTime, .batchHold = batchHold, .acquireAtDeadline = acquireAtDeadline,
+            .outputInterval = interval, .profile = acquireAtDeadline}),
         "second released batch rejected while the first was outputting");
     if (generatedOffset) {
         auto copy = generatedCopy();
@@ -4086,6 +4087,21 @@ void justInTimeBatchKeepsQuarterIntervalAfterPreviousReal() {
         "a batch ready before the previous real output started did not keep a quarter interval after it");
     expect(firstOfB.scheduled < chainedFloorAfter(*early.first, interval),
         "a batch ready before the previous real output started was held to the planned phase");
+}
+
+void deadlineAcquireKeepsTheNextRealOnSchedule() {
+    constexpr auto interval = 8ms;
+    const auto pair = releasedPair(true, 12ms, 0ns, false, true);
+    expect(releasedPairCompleted(pair), "deadline-acquire released pair did not complete");
+    const auto previousReal = pair.first->calls[1].started;
+    const auto& generated = pair.second->calls[0];
+    const auto& nextReal = pair.second->calls[1];
+    expect(generated.scheduled == previousReal + interval / 2,
+        "the first generated acquire did not keep half an output interval after the previous real");
+    expect(generated.copyAcquireReturned >= generated.scheduled,
+        "the worker acquired before the first generated slot");
+    expect(nextReal.scheduled == generated.started + interval - interval / 4,
+        "the generated acquire hold shifted the following real's scheduled slot");
 }
 // BH1 (batch_hold): the same just-in-time pair with the hold on and off. On, batch B starts 2 ms after its readiness
 // (the phase lock, as in justInTimeBatchStartsAtItsReadiness). Off, it starts at its readiness with no lock and no
@@ -6561,6 +6577,7 @@ int main(int argc, char** argv) {
     timingRequestIsCopiedAndRebuilt(); sixKnownNodesAreAccepted();
     overlappedChainShiftsLaterOutputs(); expeditedOutputAnchorsNextBatch();
     justInTimeBatchStartsAtItsReadiness(); justInTimeBatchKeepsQuarterIntervalAfterPreviousReal();
+    deadlineAcquireKeepsTheNextRealOnSchedule();
     justInTimeBatchHoldOffStartsAtReadiness();
     chainedBatchHoldStartsAfterReadiness(); chainedBatchHoldOffStartsAtReadiness(); chainedBatchHoldKeepsItsSchedule();
     offsetAppliesAfterReadinessStart(); chainedPairOffsetsFromItsUnmovedStart();
