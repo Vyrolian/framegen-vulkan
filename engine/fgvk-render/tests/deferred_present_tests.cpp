@@ -3410,6 +3410,10 @@ VkResult VKAPI_CALL gateWait(VkDevice, VkSwapchainKHR swapchain, const VkPresent
 
 void deadlinePresentWaitPreservesGeneratedDelivery() {
     for (const auto result : {VK_SUCCESS, VK_TIMEOUT}) {
+        const bool usesExistingId = result == VK_TIMEOUT;
+        const uint64_t applicationId = 77;
+        const VkPresentId2KHR id{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
+            .swapchainCount = 1, .pPresentIds = &applicationId};
         gateSubmittedId = 0;
         gateWaitCalls = 0;
         gateWaitResult = result;
@@ -3423,12 +3427,14 @@ void deadlinePresentWaitPreservesGeneratedDelivery() {
         const auto wait = handle<VkSemaphore>(12);
         const uint32_t image = 4;
         const VkPresentInfoKHR real{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .pNext = usesExistingId ? &id : nullptr,
             .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
             .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
         const auto now = DeferredPresent::Clock::now();
         std::atomic<uint64_t> sequence{};
         const DeferredPresent::Readiness ready{
             .acquireAtDeadline = true, .deadlinePresentWait = gateWait,
+            .deadlinePresentWaitUsesExistingIds = usesExistingId,
             .deadlinePresentSequence = &sequence, .outputInterval = 20ms};
         const DeferredPresent::InternalRealCopy realCopy{.owner = pool, .tryAcquire = poolRealAcquire,
             .submit = poolRealSubmit, .abandon = poolRealAbandon};
@@ -3446,6 +3452,7 @@ void deadlinePresentWaitPreservesGeneratedDelivery() {
         const auto done = worker.finish(UINT64_MAX, false);
         expect(realDone && done && done->count == 2 && done->result == VK_SUCCESS &&
             !done->calls[0].skipped && !done->calls[1].skipped && gateWaitCalls == 1 &&
+            gateSubmittedId == (usesExistingId ? applicationId : 1) &&
             pool->order == std::vector<uint32_t>{0, 1, 2},
             "present wait success or timeout changed delivery or gated a later generated slot");
     }

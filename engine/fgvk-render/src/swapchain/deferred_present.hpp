@@ -433,6 +433,7 @@ public:
         bool acquireAtDeadline{};
 #if defined(VK_KHR_present_wait2)
         PFN_vkWaitForPresent2KHR deadlinePresentWait{};
+        bool deadlinePresentWaitUsesExistingIds{};
         std::atomic<uint64_t>* deadlinePresentSequence{};
 #endif
         Clock::duration outputInterval{};
@@ -2138,6 +2139,7 @@ private:
 #if defined(VK_KHR_present_wait2)
         VkSwapchainKHR precedingRealSwapchain{};
         uint64_t precedingRealId{};
+        uint64_t precedingRealSequence{};
         std::array<uint32_t, 2> recentLowerImages{UINT32_MAX, UINT32_MAX};
 #endif
         bool havePrevious{};
@@ -2429,7 +2431,7 @@ private:
             const bool waitForReal = current.generated && current.copyActive && ready.acquireAtDeadline &&
                 ready.deadlinePresentWait && ready.deadlinePresentSequence && precedingRealId &&
                 precedingRealSwapchain == current.swapchain &&
-                precedingRealId == ready.deadlinePresentSequence->load(std::memory_order_relaxed);
+                precedingRealSequence == ready.deadlinePresentSequence->load(std::memory_order_relaxed);
             VkResult realWaitResult = VK_NOT_READY;
             const auto realIdToWait = precedingRealId;
             if (current.generated) precedingRealId = 0;
@@ -2506,14 +2508,19 @@ private:
                 .pNext = chain, .swapchainCount = 1, .pPresentIds = &onScreenLowerId,
             };
 #if defined(VK_KHR_present_wait2)
-            const uint64_t deadlineRealId = ready.deadlinePresentWait && ready.deadlinePresentSequence && ready.acquireAtDeadline &&
-                current.internalActive && !current.generated && !metadata.hasId2 && !onScreenIds
+            const uint64_t deadlineRealSequence = ready.deadlinePresentWait && ready.deadlinePresentSequence &&
+                ready.acquireAtDeadline && current.internalActive && !current.generated && !onScreenIds
                 ? ready.deadlinePresentSequence->fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+            uint64_t deadlineRealId{};
+            if (deadlineRealSequence) {
+                if (metadata.hasId2) deadlineRealId = metadata.id2;
+                else if (!ready.deadlinePresentWaitUsesExistingIds) deadlineRealId = deadlineRealSequence;
+            }
             VkPresentId2KHR deadlineRealNode{
                 .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
                 .pNext = chain, .swapchainCount = 1, .pPresentIds = &deadlineRealId,
             };
-            if (deadlineRealId) chain = &deadlineRealNode;
+            if (deadlineRealId && !metadata.hasId2) chain = &deadlineRealNode;
 #endif
             if (onScreenIds) chain = &onScreenNode;
 #endif
@@ -2866,6 +2873,7 @@ private:
             if (!current.generated) {
                 precedingRealSwapchain = current.swapchain;
                 precedingRealId = submittedOutput ? deadlineRealId : 0;
+                precedingRealSequence = deadlineRealSequence;
             } else if (attemptedRealWait && ready.trace) {
                 const bool outsideRecentPair = submittedOutput && recentLowerImages[1] != UINT32_MAX &&
                     result.imageIndex != recentLowerImages[0] && result.imageIndex != recentLowerImages[1];

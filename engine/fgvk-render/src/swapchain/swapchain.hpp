@@ -83,6 +83,7 @@ namespace fgvk::layer {
         bool applicationPresentFeedback{false};
 #if defined(VK_KHR_present_wait2)
         PFN_vkWaitForPresent2KHR deadlinePresentWait{};
+        bool deadlinePresentWaitUsesExistingIds{};
 #endif
         bool copyTimestampCalibration{false};
         uint32_t ownedPresentTimingTargetStage{};

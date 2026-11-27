@@ -30,6 +30,7 @@ namespace fgvk::layer {
     struct PresentModeGroup {
         bool unthrottled{false};
         bool fifo{false};
+        bool immediate{false};
     };
 
     [[nodiscard]] inline PresentModeGroup presentModeGroup(const void* createChain) noexcept {
@@ -40,6 +41,7 @@ namespace fgvk::layer {
             const auto* modes = reinterpret_cast<const VkSwapchainPresentModesCreateInfoEXT*>(node);
             for (uint32_t i = 0; modes->pPresentModes && i < modes->presentModeCount; ++i) {
                 const auto mode = modes->pPresentModes[i];
+                group.immediate |= mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
                 group.unthrottled |= directUnthrottledPresentation(mode);
                 group.fifo |= mode == VK_PRESENT_MODE_FIFO_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
             }

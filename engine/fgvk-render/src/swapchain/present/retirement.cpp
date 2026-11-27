@@ -153,6 +153,7 @@ DeferredPresent::Readiness Swapchain::deferredPresentReadiness() const {
         .acquireAtDeadline = deadlineAcquireRequested(this->info.surfaceOrigin, this->currentPresentMode),
 #if defined(VK_KHR_present_wait2)
         .deadlinePresentWait = this->info.deadlinePresentWait,
+        .deadlinePresentWaitUsesExistingIds = this->info.deadlinePresentWaitUsesExistingIds,
         .deadlinePresentSequence = this->deadlinePresentSequence.get(),
 #endif
         // GT1: variable refresh has no fixed tick grid.

@@ -2274,6 +2274,7 @@ namespace {
             VkSwapchainCreateInfoKHR newInfo = *info;
             bool ownedPresentTiming = false;
             bool deadlinePresentWait = false;
+            [[maybe_unused]] bool deadlinePresentWaitUsesExistingIds = false;
             uint32_t ownedPresentTimingTargetStage{};
             // The application already destroyed this null-old predecessor. A
             // compositor WSI needs it finalized first. Native Wayland can hand
@@ -2326,13 +2327,44 @@ namespace {
                                 driverInfo.pQueueFamilyIndices = transferFamilies.data();
                             }
                         }
+#if defined(VK_KHR_present_wait2)
+                        constexpr VkSwapchainCreateFlagsKHR deadlineFlags =
+                            VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+                        const bool deadlineModeSupported = deadlinePresentWaitRequested() &&
+                            surfaceOrigin(info->surface) == SurfaceOrigin::Wayland &&
+                            (driverInfo.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+                                presentModeGroup(driverInfo.pNext).immediate);
+                        deadlinePresentWaitUsesExistingIds = deadlineModeSupported &&
+                            instance_info->presentFeedbackDevices.contains(device) &&
+                            (driverInfo.flags & deadlineFlags) == deadlineFlags;
+                        deadlinePresentWait = deadlinePresentWaitUsesExistingIds;
+                        if (deadlineModeSupported && !deadlinePresentWait &&
+                                instance_info->deadlinePresentWaitDevices.contains(device)) {
+                            VkSurfaceCapabilitiesPresentId2KHR ids{
+                                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR};
+                            VkSurfaceCapabilitiesPresentWait2KHR wait{
+                                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR, .pNext = &ids};
+                            VkSurfaceCapabilities2KHR caps{
+                                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, .pNext = &wait};
+                            const VkPhysicalDeviceSurfaceInfo2KHR surface{
+                                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+                                .surface = driverInfo.surface};
+                            const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+                                layer_info->GetInstanceProcAddr(it->second.inst(),
+                                    "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+                            deadlinePresentWait = query &&
+                                query(it->second.physdev(), &surface, &caps) == VK_SUCCESS &&
+                                ids.presentId2Supported && wait.presentWait2Supported;
+                            if (deadlinePresentWait) driverInfo.flags |= deadlineFlags;
+                        }
+#endif
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
                         // FI4c: the owned timing bits framegen-vulkan ORs into the request, and whether it added the timing
                         // bit (the application did not ask for it). A create ladder step can remove exactly these bits.
                         VkSwapchainCreateFlagsKHR ownedTimingFlagsAdded{};
                         bool ownedTimingAdded = false;
                         // Native surfaces negotiate their own Vulkan timing contract.
-                        if (instance_info->presentTimingDevices.contains(device) &&
+                        if (!deadlinePresentWait && instance_info->presentTimingDevices.contains(device) &&
                                 driverInfo.presentMode == VK_PRESENT_MODE_FIFO_KHR) {
                             const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
                                 layer_info->GetInstanceProcAddr(it->second.inst(),
@@ -2365,29 +2397,6 @@ namespace {
                                 driverInfo.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT |
                                     VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
                             }
-                        }
-#endif
-#if defined(VK_KHR_present_wait2)
-                        constexpr VkSwapchainCreateFlagsKHR deadlineFlags =
-                            VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
-                        if (!ownedPresentTiming && instance_info->deadlinePresentWaitDevices.contains(device) &&
-                                deadlineAcquireRequested(surfaceOrigin(info->surface), driverInfo.presentMode)) {
-                            VkSurfaceCapabilitiesPresentId2KHR ids{
-                                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR};
-                            VkSurfaceCapabilitiesPresentWait2KHR wait{
-                                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR, .pNext = &ids};
-                            VkSurfaceCapabilities2KHR caps{
-                                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, .pNext = &wait};
-                            const VkPhysicalDeviceSurfaceInfo2KHR surface{
-                                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
-                                .surface = driverInfo.surface};
-                            const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
-                                layer_info->GetInstanceProcAddr(it->second.inst(),
-                                    "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
-                            deadlinePresentWait = query &&
-                                query(it->second.physdev(), &surface, &caps) == VK_SUCCESS &&
-                                ids.presentId2Supported && wait.presentWait2Supported;
-                            if (deadlinePresentWait) driverInfo.flags |= deadlineFlags;
                         }
 #endif
                         const uint32_t provisionedMinImages =
@@ -2435,7 +2444,7 @@ namespace {
                             present_diagnostics::traceVulkanSetup(layerRoleName, *info, attemptInfo,
                                 res, res == VK_SUCCESS ? *swapchain : VK_NULL_HANDLE, device);
 #if defined(VK_KHR_present_wait2)
-                            if (res != VK_SUCCESS && deadlinePresentWait &&
+                            if (res != VK_SUCCESS && deadlinePresentWait && !deadlinePresentWaitUsesExistingIds &&
                                     attemptInfo.oldSwapchain == VK_NULL_HANDLE) {
                                 deadlinePresentWait = false;
                                 driverInfo.flags &= ~(deadlineFlags & ~newInfo->flags);
@@ -2449,6 +2458,8 @@ namespace {
                             // The final flags of this attempt. The request line above prints before the owned timing decision.
                             std::cerr << "framegen-vulkan: lower swapchain create: step=" << lowerCreateAttemptName(attempt)
                                       << " owned_present_timing=" << (attemptOwnedTiming ? 1 : 0)
+                                      << " deadline_present_wait=" << (!deadlinePresentWait ? "off"
+                                          : deadlinePresentWaitUsesExistingIds ? "existing-ids" : "layer-ids")
                                       << " flags=0x" << std::hex << attemptInfo.flags << std::dec
                                       << " min_images=" << attemptInfo.minImageCount
                                       << " result=" << static_cast<int>(res) << '\n';
@@ -2546,6 +2557,7 @@ namespace {
 #if defined(VK_KHR_present_wait2)
                 .deadlinePresentWait = deadlinePresentWait ? reinterpret_cast<PFN_vkWaitForPresent2KHR>(
                     instance_info->funcs.GetDeviceProcAddr(device, "vkWaitForPresent2KHR")) : nullptr,
+                .deadlinePresentWaitUsesExistingIds = deadlinePresentWaitUsesExistingIds,
 #endif
                 .copyTimestampCalibration = instance_info->copyCalibrationDevices.contains(device),
                 .ownedPresentTimingTargetStage = ownedPresentTimingTargetStage,
