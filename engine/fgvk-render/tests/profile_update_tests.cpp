@@ -120,24 +120,6 @@ namespace {
             "an application count above the layer's count must not be retried");
     }
 
-    void doubleBufferedLowerAdmission() {
-        constexpr auto fifo = VK_PRESENT_MODE_FIFO_KHR;
-        constexpr auto immediate = VK_PRESENT_MODE_IMMEDIATE_KHR;
-        constexpr std::array mixed{fifo, immediate};
-        constexpr std::array mailbox{fifo, immediate, VK_PRESENT_MODE_MAILBOX_KHR};
-        expect(canRequestDoubleBufferedLower(immediate, {}, false, 2, 8),
-            "native IMMEDIATE can use two images when the surface allows two");
-        expect(canRequestDoubleBufferedLower(fifo, mixed, true, 2, 8),
-            "the application's FIFO/IMMEDIATE group can share the two images");
-        expect(!canRequestDoubleBufferedLower(fifo, mixed, false, 2, 8) &&
-                !canRequestDoubleBufferedLower(fifo, mixed, true, 3, 8) &&
-                !canRequestDoubleBufferedLower(immediate, {}, false, 1, 1),
-            "the whole group must support two images");
-        expect(!canRequestDoubleBufferedLower(fifo, {}, true, 2, 8) &&
-                !canRequestDoubleBufferedLower(fifo, mailbox, true, 2, 8),
-            "a FIFO-only or MAILBOX group uses the normal lower pool");
-    }
-
     // FI4c: the create ladder. (b) runs only when the layer raised the count; (c) runs after any failed step when
     // framegen-vulkan added the owned timing bits, including with an equal count (then (b) would repeat the request).
     void lowerCreateLadder() {
@@ -173,9 +155,6 @@ namespace {
         expect(next(Attempt::AsBuilt, VK_ERROR_SURFACE_LOST_KHR, 4, 8, true) == appCount &&
                 next(Attempt::ApplicationCount, VK_ERROR_OUT_OF_HOST_MEMORY, 4, 8, true) == noTiming,
             "any create error must step the ladder");
-        expect(nextLowerCreateAttempt(Attempt::AsBuilt, failed, 3, 2, true, VK_NULL_HANDLE, true) ==
-                Attempt::ApplicationCount,
-            "a rejected two-image initial create restores the application's minimum");
         const auto oldSwapchain = std::bit_cast<VkSwapchainKHR>(uint64_t{1});
         expect(!nextLowerCreateAttempt(Attempt::AsBuilt, failed, 4, 8, true, oldSwapchain),
             "a failed lower replacement must not retry with an already-retired oldSwapchain");
@@ -188,7 +167,6 @@ namespace {
 
 int main() {
     inlineCallImageFloor();
-    doubleBufferedLowerAdmission();
     presentModeGroupSurfaceMinimum();
     presentModeGroupMaximum();
     applicationMinimumRetry();

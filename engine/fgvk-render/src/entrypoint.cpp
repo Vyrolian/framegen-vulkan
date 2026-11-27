@@ -2098,29 +2098,6 @@ namespace {
             ? nullptr : found->second.get();
     }
 
-    InternalImageGateInput internalImageGate(const vk::Vulkan& vk, const VkSwapchainCreateInfoKHR& application,
-            const bool deferredPresentQueue, const VkExtent2D applicationExtent,
-            const VkExtent2D lowerExtent, const VkFormat lowerFormat, const uint32_t lowerImageCount) {
-        const auto viewFormats = imageFormatListOf(application.pNext);
-        const auto support = queryInternalImageSupport(vk, application.imageFormat, application.imageUsage,
-            internalImageCreateFlags(application.flags), viewFormats);
-        return {
-            .frameGenerationEnabled = true,
-            .deferredPresentQueue = deferredPresentQueue,
-            .applicationExtent = applicationExtent,
-            .lowerExtent = lowerExtent,
-            .applicationFormat = application.imageFormat,
-            .lowerFormat = lowerFormat,
-            .imageArrayLayers = application.imageArrayLayers,
-            .applicationFlags = application.flags,
-            .applicationViewFormatCount = static_cast<uint32_t>(viewFormats.size()),
-            .applicationMinImageCount = application.minImageCount,
-            .lowerImageCount = lowerImageCount,
-            .formatBlitCapable = support.formatBlitCapable,
-            .imageFormatSupported = support.imageFormatSupported,
-        };
-    }
-
     // F5 gate and creation for one context-backed swapchain. A swapchain
     // without internal images presents real frames only. The decision is
     // logged once for each swapchain created with a Frame Generation context.
@@ -2133,10 +2110,25 @@ namespace {
         try {
             auto& context = layer_info->root.getSwapchainContext(swapchain);
             const auto& profile = context.appliedProfile();
-            auto gate = internalImageGate(vk, application,
-                static_cast<bool>(swapchainInfo.deferredPresentQueue), swapchainInfo.applicationExtent,
-                swapchainInfo.extent, swapchainInfo.format, static_cast<uint32_t>(swapchainInfo.images.size()));
-            gate.frameGenerationEnabled = profile.frame_generation_enabled;
+            const auto viewFormats = imageFormatListOf(application.pNext);
+            const auto support = queryInternalImageSupport(
+                vk, application.imageFormat, application.imageUsage,
+                internalImageCreateFlags(application.flags), viewFormats);
+            const InternalImageGateInput gate{
+                .frameGenerationEnabled = profile.frame_generation_enabled,
+                .deferredPresentQueue = static_cast<bool>(swapchainInfo.deferredPresentQueue),
+                .applicationExtent = swapchainInfo.applicationExtent,
+                .lowerExtent = swapchainInfo.extent,
+                .applicationFormat = application.imageFormat,
+                .lowerFormat = swapchainInfo.format,
+                .imageArrayLayers = application.imageArrayLayers,
+                .applicationFlags = application.flags,
+                .applicationViewFormatCount = static_cast<uint32_t>(viewFormats.size()),
+                .applicationMinImageCount = application.minImageCount,
+                .lowerImageCount = static_cast<uint32_t>(swapchainInfo.images.size()),
+                .formatBlitCapable = support.formatBlitCapable,
+                .imageFormatSupported = support.imageFormatSupported,
+            };
             reason = internalImagesIneligibleReason(gate);
             if (!reason) {
                 imageCount = internalImageCount(application.minImageCount,
@@ -2171,19 +2163,18 @@ namespace {
                   << '\n';
     }
 
-    VkResult createSwapchainWithLayerImages(
+    VkResult myvkCreateSwapchainKHR(
             VkDevice device,
             const VkSwapchainCreateInfoKHR* info,
             const VkAllocationCallbacks* alloc,
-            VkSwapchainKHR* swapchain,
-            const VkSwapchainKHR provisionalOldSwapchain) {
+            VkSwapchainKHR* swapchain) {
         const auto& it = instance_info->devices.find(device);
         if (it == instance_info->devices.end())
             return VK_ERROR_INITIALIZATION_FAILED;
 
         VkSwapchainKHR createdSwapchain{VK_NULL_HANDLE};
         bool lowerSwapchainCreated{false};
-        const auto rollbackCreatedSwapchain = [&](const bool destroyLower = true) noexcept {
+        const auto rollbackCreatedSwapchain = [&]() noexcept {
             if (!lowerSwapchainCreated || createdSwapchain == VK_NULL_HANDLE)
                 return;
 
@@ -2202,21 +2193,11 @@ namespace {
                 std::cerr << "framegen-vulkan: failed to retire a partially-created "
                              "swapchain context: " << e.what() << '\n';
             }
-            if (destroyLower)
-                it->second.df().DestroySwapchainKHR(device, createdSwapchain, alloc);
+            it->second.df().DestroySwapchainKHR(
+                device, createdSwapchain, alloc
+            );
             *swapchain = VK_NULL_HANDLE;
             lowerSwapchainCreated = false;
-        };
-
-        const auto restoreNormalLowerImages = [&] {
-            // A successful but unusable two-image swapchain is the currently
-            // associated lower swapchain. Hand it to the driver once, then destroy it.
-            const auto provisional = createdSwapchain;
-            rollbackCreatedSwapchain(false);
-            std::cerr << "framegen-vulkan: private images unavailable; restoring normal lower image count\n";
-            const auto result = createSwapchainWithLayerImages(device, info, alloc, swapchain, provisional);
-            it->second.df().DestroySwapchainKHR(device, provisional, alloc);
-            return result;
         };
 
         try {
@@ -2233,8 +2214,6 @@ namespace {
 
             // create swapchain
             VkSwapchainCreateInfoKHR newInfo = *info;
-            if (provisionalOldSwapchain != VK_NULL_HANDLE)
-                newInfo.oldSwapchain = provisionalOldSwapchain;
             bool ownedPresentTiming = false;
             uint32_t ownedPresentTimingTargetStage{};
             // The application already destroyed this null-old predecessor. A
@@ -2246,7 +2225,7 @@ namespace {
                 retainedSwapchainBeforeNullOldReplacement(
                     device,
                     info->surface,
-                    newInfo.oldSwapchain
+                    info->oldSwapchain
                 );
             const bool deferPredecessor = retainedOldSwapchain &&
                 !finalizeRetiredSwapchain(*retainedOldSwapchain, replacementWaitNs);
@@ -2256,13 +2235,6 @@ namespace {
             // H3: Wine maps HDR10/PQ and scRGB to PASS_THROUGH on a native Wayland surface.
             const bool winePassThroughHdr = layer_info->root.wineProcess() &&
                 surfaceOrigin(info->surface) == SurfaceOrigin::Wayland;
-            const bool doubleBufferedLowerEligible = provisionalOldSwapchain == VK_NULL_HANDLE &&
-                layer_info->root.active() &&
-                !layer_info->root.gamescopeSession() &&
-                deadlineAcquireRequested(surfaceOrigin(info->surface), VK_PRESENT_MODE_IMMEDIATE_KHR) &&
-                instance_info->deferredPresentQueues.contains(device) &&
-                internalImagesEligible(internalImageGate(it->second, *info, true, info->imageExtent,
-                    info->imageExtent, info->imageFormat, doubleBufferedLowerImageCount));
             // FI4b: the per-mode surface minimum needs VK_KHR_get_surface_capabilities2 and a surface maintenance1
             // extension on the instance. Both flags are ANDed over every shared instance (see InstanceInfo).
             const bool presentModeSurfaceQueries = instance_info->surfaceCapabilities2 &&
@@ -2279,7 +2251,7 @@ namespace {
             bool applicationMinimumFallback = false;
             auto modification =
                 layer_info->root.modifySwapchainCreateInfo(
-                    it->second, newInfo, winePassThroughHdr, presentModeSurfaceQueries, doubleBufferedLowerEligible,
+                    it->second, newInfo, winePassThroughHdr, presentModeSurfaceQueries,
                     [&, newInfo = &newInfo]() {
                         auto driverInfo = *newInfo;
                         bool concurrentDriverImages = false;
@@ -2395,8 +2367,7 @@ namespace {
                                           << " result=" << static_cast<int>(res)
                                           << " step=" << lowerCreateAttemptName(attempt) << '\n';
                             const auto next = nextLowerCreateAttempt(attempt, res, info->minImageCount,
-                                provisionedMinImages, ownedTimingAdded, attemptInfo.oldSwapchain,
-                                doubleBufferedLowerEligible && provisionedMinImages == doubleBufferedLowerImageCount);
+                                provisionedMinImages, ownedTimingAdded, attemptInfo.oldSwapchain);
                             if (!next)
                                 break;
                             attempt = *next;
@@ -2441,11 +2412,6 @@ namespace {
                     VK_ERROR_INITIALIZATION_FAILED,
                     "vkGetSwapchainImagesKHR() returned no images"
                 );
-
-            const bool requestedTwoImages = doubleBufferedLowerEligible &&
-                newInfo.minImageCount == doubleBufferedLowerImageCount;
-            if (requestedTwoImages)
-                std::cerr << "framegen-vulkan: deadline acquire lower images: actual=" << imageCount << '\n';
 
             std::vector<VkImage> swapchainImages(imageCount);
             res = it->second.df().GetSwapchainImagesKHR(device, *swapchain,
@@ -2514,8 +2480,6 @@ namespace {
             // presentation path without attempting to construct framegen-vulkan's
             // optional backend.
             if (!layer_info->root.active()) {
-                if (requestedTwoImages && imageCount < info->minImageCount)
-                    return restoreNormalLowerImages();
                 instance_info->swapchains.emplace(
                     *swapchain, ls::R<vk::Vulkan>(it->second)
                 );
@@ -2535,10 +2499,6 @@ namespace {
                     instance_info->presentRetirementDevices.contains(device)
                 );
             } catch (const std::exception& e) {
-                if (requestedTwoImages && imageCount < info->minImageCount) {
-                    std::cerr << "framegen-vulkan: frame-generation context initialization failed: " << e.what() << '\n';
-                    return restoreNormalLowerImages();
-                }
                 instance_info->swapchains.emplace(
                     *swapchain, ls::R<vk::Vulkan>(it->second)
                 );
@@ -2606,8 +2566,6 @@ namespace {
                 context->configureScreenCorrection(screenWatcher, screenGateReason, screenGamescope);
             installInternalSwapchainImages(it->second, *info, *swapchain,
                 swapchainInfo);
-            if (requestedTwoImages && imageCount < info->minImageCount && !internalImagesFor(*swapchain))
-                return restoreNormalLowerImages();
 
             // RA1: the Reflex attribution entry of this managed swapchain (native paths have none).
             static_cast<void>(ReflexPresentAttributionRegistry::get(*swapchain));
@@ -2627,11 +2585,6 @@ namespace {
             std::cerr << "- " << e.what() << '\n';
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-    }
-
-    VkResult myvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* info,
-            const VkAllocationCallbacks* alloc, VkSwapchainKHR* swapchain) {
-        return createSwapchainWithLayerImages(device, info, alloc, swapchain, VK_NULL_HANDLE);
     }
 
     // Defined after the acquire helpers, which it shares with the lower path.

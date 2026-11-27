@@ -121,7 +121,7 @@ Set `FGVK_ENV=1` to build one profile from environment variables instead of TOML
 - resources: `FGVK_ULTRA_PERFORMANCE`, `FGVK_FLOW_SCALE`, `FGVK_PERFORMANCE_MODE`, `FGVK_PACING`.
 
 
-`FGVK_DEADLINE_ACQUIRE=1` is an experimental native Wayland IMMEDIATE setting. It requests two lower swapchain images when the surface supports two across the entire present-mode group and the game can use private backbuffers. The worker acquires at the scheduled output, with advance parking and early output copies disabled in IMMEDIATE. The driver decides the allocation count, which is logged as `deadline acquire lower images: actual=`. Set it before starting the game.
+`FGVK_DEADLINE_ACQUIRE=1` is an experimental native Wayland IMMEDIATE setting for comparing swapchain image reuse. It disables advance parking and early copies into lower swapchain images on the deferred worker path, so the worker acquires its output image at the scheduled present. It preserves the swapchain image count and leaves the selection of the returned image to the Vulkan driver. Set it before starting the game.
 
 ## Pacing profiler
 

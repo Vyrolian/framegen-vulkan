@@ -650,7 +650,6 @@ SwapchainCreateModification Root::modifySwapchainCreateInfo(const vk::Vulkan& vk
         VkSwapchainCreateInfoKHR& createInfo,
         const bool winePassThroughHdr,
         const bool presentModeSurfaceQueries,
-        const bool doubleBufferedLowerEligible,
         const std::function<void(void)>& finish) const {
     SwapchainCreateModification modification{
         .applicationExtent = createInfo.imageExtent,
@@ -725,37 +724,18 @@ SwapchainCreateModification Root::modifySwapchainCreateInfo(const vk::Vulkan& vk
     // receives, so a private ordered transport that removed the group keeps the plain minimum.
     const auto lowerModes = lowerPresentModeGroup(createInfo.pNext);
     // FI4c: the group's maximum, the smallest non-zero of the plain maximum and each mode's maximum. The layer's count
-    // never goes above it (swapchain-acquire-forward-progress: each mode bounds the images it can hold).
-    // The default count still respects the application's requested minimum.
+    // never goes above it (swapchain-acquire-forward-progress: each mode bounds the images it can hold), and never below
+    // the application's own count. Without a group, or without the queries, it is the plain maximum.
     uint32_t surfaceMaxImageCount = caps.maxImageCount;
-    uint32_t doubleBufferedSurfaceMax = caps.maxImageCount;
-    bool perModeCapabilitiesKnown = false;
     if (presentModeSurfaceQueries && !lowerModes.empty()) {
-        const auto modeMinimums = presentModeSurfaceCounts(
-            vk, createInfo.surface, lowerModes, &VkSurfaceCapabilitiesKHR::minImageCount);
-        const auto modeMaximums = presentModeSurfaceCounts(
-            vk, createInfo.surface, lowerModes, &VkSurfaceCapabilitiesKHR::maxImageCount);
-        if (doubleBufferedLowerEligible) {
-            const auto known = [](const auto& count) { return count.has_value(); };
-            perModeCapabilitiesKnown = std::ranges::all_of(modeMinimums, known) &&
-                std::ranges::all_of(modeMaximums, known);
-            doubleBufferedSurfaceMax = presentModeGroupMaxImages(caps.maxImageCount, modeMaximums, 0);
-        }
-        modification.surfaceMinImageCount = presentModeGroupSurfaceMinImages(caps.minImageCount, modeMinimums);
-        surfaceMaxImageCount = presentModeGroupMaxImages(caps.maxImageCount, modeMaximums, applicationMinImages);
+        modification.surfaceMinImageCount = presentModeGroupSurfaceMinImages(caps.minImageCount,
+            presentModeSurfaceCounts(vk, createInfo.surface, lowerModes, &VkSurfaceCapabilitiesKHR::minImageCount));
+        surfaceMaxImageCount = presentModeGroupMaxImages(caps.maxImageCount,
+            presentModeSurfaceCounts(vk, createInfo.surface, lowerModes, &VkSurfaceCapabilitiesKHR::maxImageCount),
+            applicationMinImages);
         // Only a per-mode narrowing is applied here: a plain maximum was already applied by the floor above.
         if (surfaceMaxImageCount != caps.maxImageCount && createInfo.minImageCount > surfaceMaxImageCount)
             createInfo.minImageCount = surfaceMaxImageCount;
-    }
-
-    if (doubleBufferedLowerEligible && contextProfile.frame_generation_enabled &&
-            !modification.swapchainImageCountCompatibility && !modification.privateOrderedTransport &&
-            vk.frameGenerationInteropEnabled() &&
-            classifySwapchainColor(createInfo.imageFormat, createInfo.imageColorSpace, winePassThroughHdr).generationSupported &&
-            canRequestDoubleBufferedLower(createInfo.presentMode, lowerModes, perModeCapabilitiesKnown,
-                modification.surfaceMinImageCount, doubleBufferedSurfaceMax)) {
-        createInfo.minImageCount = doubleBufferedLowerImageCount;
-        modification.inlineCall = {};
     }
 
     // Once per swapchain creation: what the layer asks the lower driver for.
