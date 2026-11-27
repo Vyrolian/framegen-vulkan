@@ -81,6 +81,9 @@ namespace fgvk::layer {
         bool applicationSwapchainTiming{false};
         // Application enabled presentId2+presentWait2 and created this swapchain with both bits.
         bool applicationPresentFeedback{false};
+#if defined(VK_KHR_present_wait2)
+        PFN_vkWaitForPresent2KHR deadlinePresentWait{};
+#endif
         bool copyTimestampCalibration{false};
         uint32_t ownedPresentTimingTargetStage{};
         VkFormat format;
@@ -596,6 +599,11 @@ namespace fgvk::layer {
         PFN_vkWaitForPresent2KHR presentWait2{};
 #endif
         uint64_t presentFeedbackTag{};
+#if defined(VK_KHR_present_wait2)
+        // A synchronous output breaks the preceding-worker-real dependency. The
+        // sequence also keeps lower IDs monotonic across worker lifetimes.
+        std::unique_ptr<std::atomic<uint64_t>> deadlinePresentSequence;
+#endif
         bool refreshQueryConfirmed{false};
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
         PFN_vkGetSwapchainTimingPropertiesEXT swapchainTimingProperties{};

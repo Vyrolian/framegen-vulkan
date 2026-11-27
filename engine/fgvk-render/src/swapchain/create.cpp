@@ -151,6 +151,10 @@ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance* backend,
         colorPipeline(classifySwapchainColor(info.format, info.colorSpace, info.winePassThroughHdr)),
         fp16Requested(fp16Requested),
         profile(std::move(profile)), info(std::move(info)) {
+#if defined(VK_KHR_present_wait2)
+    if (this->info.deadlinePresentWait)
+        this->deadlinePresentSequence.reset(new (std::nothrow) std::atomic<uint64_t>{});
+#endif
     this->presentFeedback.configure(this->info.applicationPresentFeedback);
     this->diagnosticsState.contextId = allocateDiagnosticsContextId();
     if (present_diagnostics::pacingProfileEnabled()) {
