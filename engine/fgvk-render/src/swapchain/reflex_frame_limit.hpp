@@ -21,11 +21,9 @@ namespace fgvk::layer {
 // holds between frames. With frame generation on at an output cap, the cap's
 // interval is the least the game may hold, so the game stops running ahead of
 // the cap. Any other request reaches the driver with the application's values.
-// TF5: with `screenPaced` (true FIFO, where the layer holds the cap itself at the
-// Reflex sleep, reflex_fifo_hold.hpp) the driver gets the application's values only.
 [[nodiscard]] inline uint32_t reflexMinimumIntervalUs(const VkLatencySleepModeInfoNV& request,
-        const bool frameGeneration, const double capFps, const bool screenPaced) noexcept {
-    if (screenPaced || !request.lowLatencyMode || !frameGeneration || !(capFps > 0.0))
+        const bool frameGeneration, const double capFps) noexcept {
+    if (!request.lowLatencyMode || !frameGeneration || !(capFps > 0.0))
         return request.minimumIntervalUs;
     const double capIntervalUs = std::ceil(1e6 / capFps);
     const auto capInterval = capIntervalUs >= static_cast<double>(std::numeric_limits<uint32_t>::max())
@@ -60,7 +58,7 @@ public:
             .reason = "application",
         };
         forward.info.minimumIntervalUs =
-            reflexMinimumIntervalUs(application, this->frameGeneration, this->capFps, this->screenPaced);
+            reflexMinimumIntervalUs(application, this->frameGeneration, this->capFps);
         const auto result = this->forwardLocked(swapchain, std::move(forward), send);
         if (result == VK_SUCCESS) {
             this->request = application;
@@ -84,24 +82,20 @@ public:
     // The present path, once per present with that present's frame generation
     // state and effective cap. It sends only when the interval changed since the
     // last call, so it costs one lock and a compare on every other present.
-    // TF5: `screenPaced` is the present's true FIFO state with the layer's cap held at the Reflex sleep. A change of it alone
-    // re-forwards, so the driver's interval follows the switch at once.
     template<typename Send>
     void observe(const VkSwapchainKHR swapchain, const bool frameGeneration,
-            const double capFps, const bool screenPaced, Send&& send) {
+            const double capFps, Send&& send) {
         const std::lock_guard lock(this->mutex);
         const bool frameGenerationChanged = frameGeneration != this->frameGeneration;
-        const bool screenPacedChanged = screenPaced != this->screenPaced;
         this->frameGeneration = frameGeneration;
         this->capFps = capFps;
-        this->screenPaced = screenPaced;
         if (!this->request) return;
-        const auto interval = reflexMinimumIntervalUs(*this->request, frameGeneration, capFps, screenPaced);
-        if (interval == this->forwardedIntervalUs && !screenPacedChanged) return;
+        const auto interval = reflexMinimumIntervalUs(*this->request, frameGeneration, capFps);
+        if (interval == this->forwardedIntervalUs) return;
         Forward forward{
             .info = *this->request,
             .applicationIntervalUs = this->request->minimumIntervalUs,
-            .reason = frameGenerationChanged ? "frame-generation" : screenPacedChanged ? "screen-paced" : "cap",
+            .reason = frameGenerationChanged ? "frame-generation" : "cap",
         };
         forward.info.minimumIntervalUs = interval;
         this->forwardLocked(swapchain, std::move(forward), send);
@@ -136,8 +130,6 @@ private:
     std::optional<VkLatencySleepModeInfoNV> request;
     bool frameGeneration{false};
     double capFps{0.0};
-    // TF5: the present's true FIFO state with the layer's cap held at the Reflex sleep (see observe).
-    bool screenPaced{false};
     // Last interval accepted by the driver for this swapchain.
     uint32_t forwardedIntervalUs{0};
 };

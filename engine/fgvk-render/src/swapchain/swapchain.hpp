@@ -32,6 +32,7 @@
 #include "swapchain/reflex_frame_limit.hpp"
 #include "swapchain/reflex_present_attribution.hpp"
 #include "swapchain/release_gate.hpp"
+#include "swapchain/screen_frames.hpp"
 #include "swapchain/screen_samples.hpp"
 #include "swapchain/surface_origin.hpp"
 #include "swapchain/transfer_queue.hpp"
@@ -564,6 +565,9 @@ namespace fgvk::layer {
         std::shared_ptr<ReflexFrameLimit> reflexLimit;
         // TF3b: the Reflex sleep state shared with the sleep wrappers through ReflexFifoHoldRegistry; fetched at the first present.
         std::shared_ptr<ReflexFifoHold> reflexFifo;
+        // SG1: the screen frames of this swapchain, noted by the Wayland observer and waited on by the Reflex sleep gate
+        // (screen_frames.hpp). Null without the observer's reader.
+        std::shared_ptr<ScreenFrames> screenFrames;
         // AL1: this device's AMD anti-lag state, shared with the anti-lag wrapper through
         // AntiLagFrameLimitRegistry; fetched at the first present.
         std::shared_ptr<AntiLagFrameLimit> antiLagLimit;

@@ -445,43 +445,6 @@ void fifoHoldWaitsWhileBehind() {
     expect(held > Clock::duration::zero() && held < 100ms && !behind->behind.load(),
         "the hold did not return once the worker cleared its flag");
 }
-
-// TF3b/TF5: the sleep hold's two numbers. A waiter returns once the batch, or a newer one, has a finished output, the first
-// output number never moves back, and stop ends the wait and clears the unstarted batch.
-void sleepHoldPublishesAndWaits() {
-    using Clock = FifoSleepHold::Clock;
-    FifoSleepHold hold;
-    expect(hold.snapshot().seq == 0 && !hold.firstDoneAtLeast(1), "a new sleep hold named a batch");
-    hold.publish({.seq = 3}, 0);
-    expect(hold.snapshot().seq == 3 && !hold.firstDoneAtLeast(3), "the unstarted batch was not published");
-    const auto before = Clock::now();
-    hold.waitForFirstOutput(3, before + 20ms);
-    expect(Clock::now() - before >= 15ms && !hold.firstDoneAtLeast(3),
-        "a waiter returned before its batch had a finished output");
-    std::thread finisher([&hold] {
-        std::this_thread::sleep_for(5ms);
-        hold.publish({.seq = 3}, 3);
-    });
-    const auto waited = Clock::now();
-    hold.waitForFirstOutput(3, waited + 5s);
-    finisher.join();
-    expect(Clock::now() - waited < 1s && hold.firstDoneAtLeast(3), "the finished output did not wake the waiter");
-    hold.publish({.seq = 4}, 2);
-    expect(hold.firstDoneAtLeast(3) && !hold.firstDoneAtLeast(4), "the finished output number moved back");
-}
-void sleepHoldStopEndsWait() {
-    FifoSleepHold hold;
-    hold.publish({.seq = 7}, 0);
-    const auto waiting = FifoSleepHold::Clock::now();
-    std::thread waiter([&hold] { hold.waitForFirstOutput(7, FifoSleepHold::Clock::now() + 10s); });
-    std::this_thread::sleep_for(5ms);
-    hold.stop();
-    waiter.join();
-    expect(FifoSleepHold::Clock::now() - waiting < 2s, "stop did not end the waiter");
-    expect(hold.snapshot().seq == 0, "a stopped sleep hold still named a batch");
-    hold.publish({.seq = 8}, 0);
-    expect(hold.snapshot().seq == 0, "a stopped sleep hold published a batch");
-}
 }
 
 int main() {
@@ -615,7 +578,5 @@ int main() {
     acquireReleaseCarriesTheGpuHold();
     fifoHoldCarriesTheBehindFlag();
     fifoHoldWaitsWhileBehind();
-    sleepHoldPublishesAndWaits();
-    sleepHoldStopEndsWait();
     std::cout << "release gate tests passed\n";
 }

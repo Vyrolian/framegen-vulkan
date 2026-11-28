@@ -154,6 +154,16 @@ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance* backend,
         profile(std::move(profile)), info(std::move(info)) {
     this->presentFeedback.configure(this->info.applicationPresentFeedback);
     this->diagnosticsState.contextId = allocateDiagnosticsContextId();
+    // SG1: the screen frames exist only when the observer's reader runs (started at creation, entrypoint.cpp). The observer
+    // notes this swapchain's outputs with them, and the Reflex sleep gate waits on them (reflex_fifo_hold.hpp).
+    if (this->info.waylandPresentation && this->info.waylandPresentation->readerRunning()) {
+        try {
+            this->screenFrames = std::make_shared<ScreenFrames>();
+            this->info.waylandPresentation->setFrameSink(this->screenFrames);
+        } catch (...) {
+            this->screenFrames.reset(); // Optional: without it the Reflex sleep does not wait on the screen.
+        }
+    }
     if (present_diagnostics::pacingProfileEnabled()) {
         present_diagnostics::initializePacingProfileLog();
         try {
