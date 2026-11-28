@@ -1758,26 +1758,33 @@ private:
         behind->set(!stopping && (queued || lowerWaiting));
         publishSleepHoldLocked();
     }
-    // TF3b: publishes the backlog the Reflex sleep hold reads (FifoSleepHold). Called from updateQueuedLocked with mutex
-    // held. Two batch numbers are published:
-    // - unstarted: the newest pending true-FIFO batch with consumed == 0 (no output of it has finished), with its readiness
-    //   wait. A batch without a readiness wait is ready as far as the hold is concerned.
+    // TF3b/TF3c: publishes the backlog the Reflex sleep hold reads (FifoSleepHold). Called from updateQueuedLocked with mutex
+    // held. With two or more pending batches, N is the newest and P the one before it (slot count-2). N must be a true-FIFO
+    // batch, else there is no candidate. The candidate names P's batch number, and for P and N whether the batch has no
+    // finished output (consumed == 0), with its readiness wait. A batch without a readiness wait is ready as far as the hold
+    // is concerned. One pending batch, or a non-FIFO N, publishes no candidate.
+    // The generatedDone number is published too:
     // - generatedDone: the newest batch of the leading run of pending batches whose generated outputs have all finished.
     //   Such a batch is closed (not open) and has at least one job, and consumed has reached generatedEnd. A real output,
     //   when admitted, is the batch's last job, so this is when its last generated output finished and the real may
     //   still be waiting. A batch that is still open is never done, since its generated outputs may still be admitted.
-    // Only the sleep hold's monotonic numbers are published: the worker never waits on it.
+    // Only the sleep hold's numbers are published: the worker never waits on them.
     void publishSleepHoldLocked() {
-        FifoSleepHold::Unstarted unstarted{};
+        FifoSleepHold::Candidate candidate{};
         uint64_t generatedDone{};
         if (!stopping) {
-            for (size_t offset = count; offset-- > 0;) {
-                const Batch& batch = batches[slotAt(offset)];
-                if (!batch.readiness.trueFifo || batch.consumed != 0) continue;
-                unstarted.seq = batch.seq;
-                unstarted.ready = {batch.readiness.device, batch.readiness.semaphore, batch.readiness.value,
-                    batch.readiness.wait};
-                break;
+            if (count >= 2) {
+                const Batch& newest = batches[slotAt(count - 1)];
+                const Batch& previous = batches[slotAt(count - 2)];
+                if (newest.readiness.trueFifo) {
+                    candidate.seq = previous.seq;
+                    candidate.previousUnstarted = previous.consumed == 0;
+                    candidate.previousReady = {previous.readiness.device, previous.readiness.semaphore,
+                        previous.readiness.value, previous.readiness.wait};
+                    candidate.newestUnstarted = newest.consumed == 0;
+                    candidate.newestReady = {newest.readiness.device, newest.readiness.semaphore, newest.readiness.value,
+                        newest.readiness.wait};
+                }
             }
             for (size_t offset = 0; offset < count; ++offset) {
                 const Batch& batch = batches[slotAt(offset)];
@@ -1785,7 +1792,7 @@ private:
                 generatedDone = batch.seq;
             }
         }
-        sleepHoldState->publish(unstarted, generatedDone);
+        sleepHoldState->publish(candidate, generatedDone);
     }
     void popCompletionLocked() {
         for (size_t i = 0; i + 1 < completedQueue.size(); ++i)

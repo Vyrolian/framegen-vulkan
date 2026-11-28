@@ -18,10 +18,12 @@
 
 namespace fgvk::layer {
 
-// TF3b: the game holds at its Reflex sleep while the worker has a backlog. With Reflex on, the game paces in the latency sleep,
-// not in the present calls, so the TF3 flag never reaches it. The sleep is the point where the backlog is visible: a frame
-// the layer already has, with no output finished for it. The sleep's own wait (vkWaitSemaphores on the sleep signal, which vkd3d
-// runs after releasing its low-latency lock) holds the game for the backlog's generated outputs. See FifoSleepHold.
+// TF3b/TF3c: the game holds at its Reflex sleep while the worker has a backlog. With Reflex on, the game paces in the latency
+// sleep, not in the present calls, so the TF3 flag never reaches it. The sleep's own wait (vkWaitSemaphores on the sleep
+// signal, which vkd3d runs after releasing its low-latency lock) is where the backlog is read: the game wakes about 10 ms after
+// vkLatencySleepNV, by when the next frame has usually been handed to the layer. The hold then waits for the generated outputs
+// of the frame before the newest pending one, the calm wake point, while that frame or the newest one is unsent and ready.
+// See FifoSleepHold.
 
 // One swapchain's sleep state: the latest latency sleep signal, the swapchain's backlog (set by each present; null when the
 // present is not true FIFO, so no sleep holds), and, with the pacing profile only, the hold the last sleep wait took.
@@ -123,31 +125,37 @@ struct FifoSleepWait {
     FifoSleepHold::Clock::duration time{};
 };
 
-// TF3b: after the sleep's lower wait succeeded. Holds while the newest unstarted true-FIFO batch is ready, until its generated
-// outputs have all finished, the hold stops, `limit` (the caller's timeout end) passes, or ReleaseGate::maxDelay passes,
-// whichever is first. Ready means its readiness wait (its generated frames done on the GPU) returns VK_SUCCESS on a
-// zero-timeout poll; a batch with no readiness wait is ready. A batch that is not ready is not held for, and nothing waits on
-// it: its generated frames still run on the GPU, and the game would only lose time to them. `measure` (the pacing profile)
-// times the hold; with it off, no clock is read beyond the deadline.
+// TF3c: a batch's readiness, by one zero-timeout poll of its readiness wait (its generated frames done on the GPU). No wait
+// counts as ready. Nothing blocks here.
+[[nodiscard]] inline bool fifoReadinessReached(const FifoSleepHold::ReadyWait& ready) {
+    if (!ready.wait) return true;
+    const uint64_t value = ready.value;
+    const VkSemaphoreWaitInfo info{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &ready.semaphore,
+        .pValues = &value,
+    };
+    return ready.wait(ready.device, &info, 0) == VK_SUCCESS;
+}
+
+// TF3b/TF3c: after the sleep's lower wait succeeded. With a candidate P (FifoSleepHold::Candidate) whose generated outputs are
+// not all finished, holds if P has no output sent and is ready, or else if N has no output sent and is ready. P is polled
+// first, and N only when P gives no reason to hold. Holds until P's generated outputs have all finished, the hold stops,
+// `limit` (the caller's timeout end) passes, or ReleaseGate::maxDelay passes, whichever is first. Returns P's batch number
+// as the held batch, 0 for no hold. A batch that is not ready is not held for, and nothing waits on it: its generated frames
+// still run on the GPU, and the game would only lose time to them. `measure` (the pacing profile) times the hold; with it
+// off, no clock is read beyond the deadline.
 [[nodiscard]] inline FifoSleepWait holdForFifoBacklog(FifoSleepHold& hold, const FifoSleepHold::Clock::time_point limit,
         const bool measure) {
-    const auto unstarted = hold.snapshot();
-    if (!unstarted.seq) return {};
-    const auto& ready = unstarted.ready;
-    if (ready.wait) {
-        const uint64_t value = ready.value;
-        const VkSemaphoreWaitInfo info{
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1,
-            .pSemaphores = &ready.semaphore,
-            .pValues = &value,
-        };
-        if (ready.wait(ready.device, &info, 0) != VK_SUCCESS) return {};
-    }
+    const auto candidate = hold.snapshot();
+    if (!candidate.seq || hold.generatedDoneAtLeast(candidate.seq)) return {};
+    const bool holdForPrevious = candidate.previousUnstarted && fifoReadinessReached(candidate.previousReady);
+    if (!holdForPrevious && !(candidate.newestUnstarted && fifoReadinessReached(candidate.newestReady))) return {};
     const auto started = measure ? FifoSleepHold::Clock::now() : FifoSleepHold::Clock::time_point{};
-    hold.waitForGenerated(unstarted.seq, std::min(limit, FifoSleepHold::Clock::now() + ReleaseGate::maxDelay));
-    if (!measure) return {unstarted.seq, {}};
-    return {unstarted.seq, FifoSleepHold::Clock::now() - started};
+    hold.waitForGenerated(candidate.seq, std::min(limit, FifoSleepHold::Clock::now() + ReleaseGate::maxDelay));
+    if (!measure) return {candidate.seq, {}};
+    return {candidate.seq, FifoSleepHold::Clock::now() - started};
 }
 
 // The hold the previous sleep wait took, for the next sleep record (pacing profile only). Reset once taken.

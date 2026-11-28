@@ -50,8 +50,8 @@ struct FifoBehind {
     }
 };
 
-// TF3b: the worker's backlog as the game's Reflex sleep sees it (reflex_fifo_hold.hpp). DeferredPresent publishes it under
-// its own mutex (updateQueuedLocked), and the sleep waiter reads it. The two numbers are batch sequence numbers, which
+// TF3b/TF3c: the worker's backlog as the game's Reflex sleep sees it (reflex_fifo_hold.hpp). DeferredPresent publishes it
+// under its own mutex (updateQueuedLocked), and the sleep waiter reads it. The numbers are batch sequence numbers, which
 // only grow and are never reused, so a waiter cannot latch a slot that was reused for a newer batch.
 struct FifoSleepHold {
     using Clock = std::chrono::steady_clock;
@@ -63,42 +63,47 @@ struct FifoSleepHold {
         uint64_t value{};
         PFN_vkWaitSemaphoresKHR wait{};
     };
-    // The newest pending true-FIFO batch that no output has finished for. seq 0: none.
-    struct Unstarted {
+    // The sleep's candidate: P is the pending batch before the newest, N the newest (N must be true FIFO, else there is no
+    // candidate). `seq` is P's batch number: the batch whose generated outputs the hold waits for. seq 0: no candidate.
+    // Each batch's flag says it has no finished output (consumed == 0), with its readiness wait.
+    struct Candidate {
         uint64_t seq{};
-        ReadyWait ready{};
+        bool previousUnstarted{};
+        ReadyWait previousReady{};
+        bool newestUnstarted{};
+        ReadyWait newestReady{};
     };
 
     mutable std::mutex mutex;
     std::condition_variable changed;
-    Unstarted unstarted{};
+    Candidate candidate{};
     // Batches are numbered in admission order, and a batch's generated outputs finish in order, so this is the newest batch
     // whose generated outputs have all finished. Only grows.
     uint64_t generatedDone{};
     bool stopping{};
 
     // Worker only, with the DeferredPresent mutex held. A stopped hold stays stopped.
-    void publish(const Unstarted& next, const uint64_t done) {
+    void publish(const Candidate& next, const uint64_t done) {
         const std::lock_guard lock(mutex);
-        unstarted = next;
+        candidate = next;
         if (done > generatedDone) {
             generatedDone = done;
             changed.notify_all();
         }
     }
-    // Ends the hold: waiters return at once and no batch is reported unstarted any more.
+    // Ends the hold: waiters return at once and no candidate is reported any more.
     void stop() {
         {
             const std::lock_guard lock(mutex);
             stopping = true;
-            unstarted = {};
+            candidate = {};
         }
         changed.notify_all();
     }
-    // The unstarted batch to hold for, or none once stopped.
-    [[nodiscard]] Unstarted snapshot() const {
+    // The candidate to hold for, or none once stopped.
+    [[nodiscard]] Candidate snapshot() const {
         const std::lock_guard lock(mutex);
-        return stopping ? Unstarted{} : unstarted;
+        return stopping ? Candidate{} : candidate;
     }
     [[nodiscard]] bool generatedDoneAtLeast(const uint64_t seq) const {
         const std::lock_guard lock(mutex);

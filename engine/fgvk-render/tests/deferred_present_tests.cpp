@@ -951,9 +951,8 @@ void ordinaryQueuedBatchDoesNotHoldGame() {
     expect(worker.finish(UINT64_MAX).has_value() && worker.finish(UINT64_MAX).has_value(),
         "ordinary batches did not complete");
 }
-// TF3b: the sleep hold names the newest unstarted true-FIFO batch while no output of it has finished, and its generated
-// outputs are done once the last one has.
-void sleepHoldFollowsUnstartedBatch() {
+// TF3c: the sleep hold's candidate needs two pending batches. With one pending batch there is no candidate, so nothing is held.
+void sleepHoldNeedsTwoPendingBatches() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
     VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
@@ -969,15 +968,14 @@ void sleepHoldFollowsUnstartedBatch() {
     expect(worker.beginBatch(1, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 300ms, true),
         "trueFifo batch rejected");
     worker.closeBatch();
-    const auto unstarted = hold->snapshot();
-    expect(unstarted.seq != 0 && !unstarted.ready.wait, "an unstarted true-FIFO batch was not published");
-    expect(!hold->generatedDoneAtLeast(unstarted.seq), "a batch whose generated output is still due was done");
+    expect(hold->snapshot().seq == 0, "a single pending batch published a sleep candidate");
+    const auto polled = DeferredPresent::Clock::now();
+    expect(holdForFifoBacklog(*hold, DeferredPresent::Clock::time_point::max(), false).seq == 0
+        && DeferredPresent::Clock::now() - polled < 100ms, "a single pending batch was held for");
     expect(worker.finish(UINT64_MAX).has_value(), "trueFifo batch did not complete");
-    expect(hold->snapshot().seq == 0, "a batch whose output finished is still published as unstarted");
-    expect(hold->generatedDoneAtLeast(unstarted.seq), "a finished batch's generated output is not done");
 }
-// TF3b: with a head that has sent its first of two outputs and a newer unstarted batch, the hold names the newer batch.
-// Its waiter returns after that batch's last generated output, not after its first.
+// TF3c: with a head P that has sent its first of two outputs, and a newer N with no output sent and no readiness wait (ready),
+// the hold names P and returns after P's last generated output, not after N's outputs.
 void sleepHoldWaitsForLastGeneratedOutput() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
@@ -991,37 +989,148 @@ void sleepHoldWaitsForLastGeneratedOutput() {
     timedImages.clear();
     const auto hold = worker.sleepHold();
     const auto start = DeferredPresent::Clock::now();
-    // The head: its first output is due now, its second at 100 ms.
+    // The head P: its first output is due now, its second at 100 ms.
     expect(worker.beginBatch(2, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start, true),
         "trueFifo head batch rejected");
     image = 1;
     expect(worker.enqueue(info, start + 100ms, true), "trueFifo head's second output rejected");
     worker.closeBatch();
-    // The head's first output has sent by 50 ms, and its second is still due.
+    // P's first output has sent by 50 ms, and its second is still due.
     std::this_thread::sleep_until(start + 50ms);
-    // The newer batch: its outputs are due at 300 ms and 350 ms.
+    // The newer batch N: its outputs are due at 300 ms and 350 ms.
     image = 2;
     expect(worker.beginBatch(2, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 300ms, true),
         "trueFifo newer batch rejected");
     image = 3;
     expect(worker.enqueue(info, start + 350ms, true), "trueFifo newer batch's second output rejected");
     worker.closeBatch();
-    const auto newer = hold->snapshot();
-    expect(newer.seq != 0, "the newer unstarted batch was not published behind a partly sent head");
-    DeferredPresent::Clock::time_point returned{};
-    std::thread waiter([&] {
-        hold->waitForGenerated(newer.seq, DeferredPresent::Clock::now() + 5s);
-        returned = DeferredPresent::Clock::now();
-    });
-    waiter.join();
-    expect(returned >= start + 340ms, "the hold returned before the newer batch's last generated output");
-    expect(returned < start + 1s, "the hold waited for its whole timeout");
+    const auto candidate = hold->snapshot();
+    expect(candidate.seq != 0 && !candidate.previousUnstarted && candidate.newestUnstarted,
+        "a partly sent head with an unstarted newer batch did not publish a candidate");
+    const auto held = holdForFifoBacklog(*hold, DeferredPresent::Clock::time_point::max(), false);
+    const auto returned = DeferredPresent::Clock::now();
+    expect(held.seq == candidate.seq, "the hold did not name the partly sent head");
+    expect(returned >= start + 90ms && returned < start + 250ms,
+        "the hold did not return after the head's last generated output");
     expect(worker.finish(UINT64_MAX).has_value() && worker.finish(UINT64_MAX).has_value(),
         "trueFifo batches did not complete");
-    expect(timedImages.size() == 4 && timedImages[2].first == 2 && timedImages[3].first == 3,
+    expect(timedImages.size() == 4 && timedImages[0].first == 0 && timedImages[1].first == 1 &&
+            timedImages[2].first == 2 && timedImages[3].first == 3,
         "trueFifo outputs presented out of order");
 }
-// TF3b: batches without trueFifo are never published as unstarted.
+// TF3c: a readiness wait that is not reached. It blocks up to its timeout, as a real readiness wait would, so the worker's own
+// wait is slow while the sleep's zero-timeout poll is at once.
+VkResult VKAPI_CALL unreadyWait(VkDevice, const VkSemaphoreWaitInfo*, uint64_t timeout) {
+    if (timeout) std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<uint64_t>(timeout, 300'000'000)));
+    return VK_TIMEOUT;
+}
+// TF3c: P unsent and ready, with N not ready (on the GPU): the hold names P and returns after P's last generated output.
+void sleepHoldReadyUnsentHeadHoldsForItsOutputs() {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
+    VkSemaphore wait = handle<VkSemaphore>(12);
+    uint32_t image = 0;
+    VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+    DeferredPresent worker(queue, timedPresent);
+    timedImages.clear();
+    const auto hold = worker.sleepHold();
+    const auto start = DeferredPresent::Clock::now();
+    // The head P has no readiness wait, and none of its outputs has sent: they are due at 100 ms and 150 ms.
+    expect(worker.beginBatch(2, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 100ms, true),
+        "trueFifo head batch rejected");
+    image = 1;
+    expect(worker.enqueue(info, start + 150ms, true), "trueFifo head's second output rejected");
+    worker.closeBatch();
+    // The newer batch N is still on the GPU: its readiness is not reached, and its outputs are due at 300 ms.
+    image = 2;
+    expect(worker.beginBatch(1, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(32), .value = 18,
+            .wait = unreadyWait, .deadline = start + 300ms, .overlap = true, .trueFifo = true})
+        && worker.enqueue(info, start + 300ms, true), "unready newer batch rejected");
+    worker.closeBatch();
+    const auto candidate = hold->snapshot();
+    expect(candidate.seq != 0 && candidate.previousUnstarted && !candidate.previousReady.wait
+        && candidate.newestUnstarted && candidate.newestReady.wait == unreadyWait && candidate.newestReady.value == 18,
+        "the unready newer batch was not published with its readiness wait");
+    const auto held = holdForFifoBacklog(*hold, DeferredPresent::Clock::time_point::max(), false);
+    const auto returned = DeferredPresent::Clock::now();
+    expect(held.seq == candidate.seq && returned >= start + 140ms && returned < start + 250ms,
+        "a ready unsent head did not hold the sleep until its last generated output");
+    expect(worker.finish(UINT64_MAX).has_value() && worker.finish(UINT64_MAX).has_value(),
+        "trueFifo batches did not complete");
+    expect(timedImages.size() >= 2 && timedImages[0].first == 0 && timedImages[1].first == 1,
+        "the head's outputs presented out of order");
+}
+// TF3c: P unsent and not ready, and N not ready either: the batches are GPU-bound, so the sleep holds for nothing.
+void sleepHoldGpuBoundDoesNotHold() {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
+    VkSemaphore wait = handle<VkSemaphore>(12);
+    uint32_t image = 0;
+    VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+    DeferredPresent worker(queue, timedPresent);
+    const auto hold = worker.sleepHold();
+    const auto start = DeferredPresent::Clock::now();
+    expect(worker.beginBatch(1, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31), .value = 17,
+            .wait = unreadyWait, .deadline = start + 300ms, .overlap = true, .trueFifo = true})
+        && worker.enqueue(info, start + 300ms, true), "unready head batch rejected");
+    worker.closeBatch();
+    image = 1;
+    expect(worker.beginBatch(1, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(32), .value = 18,
+            .wait = unreadyWait, .deadline = start + 300ms, .overlap = true, .trueFifo = true})
+        && worker.enqueue(info, start + 300ms, true), "unready newer batch rejected");
+    worker.closeBatch();
+    const auto candidate = hold->snapshot();
+    expect(candidate.seq != 0 && candidate.previousUnstarted && candidate.previousReady.value == 17
+        && candidate.newestUnstarted && candidate.newestReady.value == 18,
+        "the unready batches were not published with their readiness waits");
+    const auto polled = DeferredPresent::Clock::now();
+    expect(holdForFifoBacklog(*hold, DeferredPresent::Clock::time_point::max(), false).seq == 0
+        && DeferredPresent::Clock::now() - polled < 100ms, "the sleep held for GPU-bound batches");
+    expect(worker.finish(UINT64_MAX).has_value() && worker.finish(UINT64_MAX).has_value(),
+        "unready trueFifo batches did not complete");
+}
+// TF3c: P's generated outputs are done and its real output is still pending: nothing is held for, although N is unsent and ready.
+void sleepHoldDoneOutputsDoNotHold() {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
+    VkSemaphore wait = handle<VkSemaphore>(12);
+    uint32_t image = 0;
+    VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+    DeferredPresent worker(queue, timedPresent);
+    timedImages.clear();
+    const auto hold = worker.sleepHold();
+    const auto start = DeferredPresent::Clock::now();
+    // The head P: its generated output is due now, and its real output at 300 ms.
+    expect(worker.beginBatch(2, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start, true),
+        "trueFifo head batch rejected");
+    image = 1;
+    expect(worker.enqueue(info, start + 300ms), "trueFifo head's real output rejected");
+    worker.closeBatch();
+    image = 2;
+    expect(worker.beginBatch(1, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 600ms, true),
+        "trueFifo newer batch rejected");
+    worker.closeBatch();
+    // P's generated output has sent by 50 ms: its generated outputs are done and the real one is still pending.
+    std::this_thread::sleep_until(start + 50ms);
+    const auto candidate = hold->snapshot();
+    expect(candidate.seq != 0 && hold->generatedDoneAtLeast(candidate.seq) && candidate.newestUnstarted,
+        "a head whose generated outputs were sent was not done, or the newer batch was not unstarted");
+    const auto polled = DeferredPresent::Clock::now();
+    expect(holdForFifoBacklog(*hold, DeferredPresent::Clock::time_point::max(), false).seq == 0
+        && DeferredPresent::Clock::now() - polled < 100ms, "the sleep held for a head whose generated outputs were done");
+    expect(worker.finish(UINT64_MAX).has_value() && worker.finish(UINT64_MAX).has_value(),
+        "trueFifo batches did not complete");
+}
+// TF3c: batches without trueFifo never make a candidate.
 void sleepHoldIgnoresOrdinaryBatches() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
@@ -1037,22 +1146,17 @@ void sleepHoldIgnoresOrdinaryBatches() {
     expect(worker.beginBatch(1, {.overlap = true}) && worker.enqueue(info, start + 300ms, true),
         "ordinary head batch rejected");
     worker.closeBatch();
-    expect(hold->snapshot().seq == 0, "an ordinary batch was published as unstarted");
+    expect(hold->snapshot().seq == 0, "an ordinary batch published a sleep candidate");
     ++image;
     expect(worker.beginBatch(1, {.overlap = true}) && worker.enqueue(info, start + 300ms, true),
         "ordinary newer batch rejected");
     worker.closeBatch();
-    expect(hold->snapshot().seq == 0, "an ordinary queued batch was published as unstarted");
+    expect(hold->snapshot().seq == 0, "an ordinary queued batch published a sleep candidate");
     expect(worker.finish(UINT64_MAX).has_value() && worker.finish(UINT64_MAX).has_value(),
         "ordinary batches did not complete");
 }
-// TF3b: a readiness wait that is not reached is published with its batch, and the sleep's zero-timeout poll holds nothing
-// for it at once. The worker's own wait blocks up to its timeout, as a real readiness wait would.
-VkResult VKAPI_CALL unreadyWait(VkDevice, const VkSemaphoreWaitInfo*, uint64_t timeout) {
-    if (timeout) std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<uint64_t>(timeout, 300'000'000)));
-    return VK_TIMEOUT;
-}
-void sleepHoldSkipsUnreadyBatch() {
+// TF3c: the newest batch must be true FIFO: an ordinary newest batch behind a true-FIFO head is no candidate.
+void sleepHoldNeedsTrueFifoNewest() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
     VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
@@ -1064,19 +1168,18 @@ void sleepHoldSkipsUnreadyBatch() {
     DeferredPresent worker(queue, timedPresent);
     const auto hold = worker.sleepHold();
     const auto start = DeferredPresent::Clock::now();
-    expect(worker.beginBatch(1, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31), .value = 17,
-            .wait = unreadyWait, .deadline = start + 300ms, .overlap = true, .trueFifo = true})
-        && worker.enqueue(info, start + 300ms, true), "unready trueFifo batch rejected");
+    expect(worker.beginBatch(1, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 300ms, true),
+        "trueFifo head batch rejected");
     worker.closeBatch();
-    const auto unstarted = hold->snapshot();
-    expect(unstarted.seq != 0 && unstarted.ready.wait == unreadyWait && unstarted.ready.value == 17,
-        "the unready batch's readiness wait was not published");
-    const auto polled = DeferredPresent::Clock::now();
-    expect(holdForFifoBacklog(*hold, DeferredPresent::Clock::time_point::max(), false).seq == 0 && DeferredPresent::Clock::now() - polled < 100ms,
-        "the sleep held for a batch whose readiness was not reached");
-    expect(worker.finish(UINT64_MAX).has_value(), "unready trueFifo batch did not complete");
+    ++image;
+    expect(worker.beginBatch(1, {.overlap = true}) && worker.enqueue(info, start + 300ms, true),
+        "ordinary newest batch rejected");
+    worker.closeBatch();
+    expect(hold->snapshot().seq == 0, "an ordinary newest batch behind a true-FIFO head published a candidate");
+    expect(worker.finish(UINT64_MAX).has_value() && worker.finish(UINT64_MAX).has_value(),
+        "batches did not complete");
 }
-// TF3b: stop ends a sleep waiter at once, and the stopped hold names no batch.
+// TF3c: stop ends a sleep waiter at once, and the stopped hold names no candidate.
 void sleepHoldStopWakesWaiter() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
@@ -1090,18 +1193,23 @@ void sleepHoldStopWakesWaiter() {
     const auto hold = worker.sleepHold();
     const auto start = DeferredPresent::Clock::now();
     expect(worker.beginBatch(1, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 300ms, true),
-        "trueFifo batch rejected");
+        "trueFifo head batch rejected");
+    worker.closeBatch();
+    ++image;
+    expect(worker.beginBatch(1, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 600ms, true),
+        "trueFifo newer batch rejected");
     worker.closeBatch();
     const auto seq = hold->snapshot().seq;
-    expect(seq != 0, "the trueFifo batch was not published");
+    expect(seq != 0, "the trueFifo candidate was not published");
     std::thread waiter([&] { hold->waitForGenerated(seq, DeferredPresent::Clock::now() + 10s); });
     std::this_thread::sleep_for(5ms);
     const auto stopped = DeferredPresent::Clock::now();
     hold->stop();
     waiter.join();
     expect(DeferredPresent::Clock::now() - stopped < 1s, "stop did not end the sleep waiter");
-    expect(hold->snapshot().seq == 0, "a stopped sleep hold still named a batch");
-    expect(worker.finish(UINT64_MAX).has_value(), "trueFifo batch did not complete after stop");
+    expect(hold->snapshot().seq == 0, "a stopped sleep hold still named a candidate");
+    expect(worker.finish(UINT64_MAX).has_value() && worker.finish(UINT64_MAX).has_value(),
+        "trueFifo batches did not complete after stop");
 }
 void overlapAcquireDoesNotDrainFutureOutputs() {
     auto queue = std::make_shared<DeferredPresentQueue>();
@@ -6906,8 +7014,10 @@ int main(int argc, char** argv) {
     trueFifoBehindFlag();
     trueFifoQueuedBatchHoldsUntilHeadPresents(); trueFifoQueuedMiddleBatchHoldsGame();
     trueFifoSingleBatchDoesNotHoldGame(); ordinaryQueuedBatchDoesNotHoldGame();
-    sleepHoldFollowsUnstartedBatch(); sleepHoldWaitsForLastGeneratedOutput();
-    sleepHoldIgnoresOrdinaryBatches(); sleepHoldSkipsUnreadyBatch(); sleepHoldStopWakesWaiter();
+    sleepHoldNeedsTwoPendingBatches(); sleepHoldWaitsForLastGeneratedOutput();
+    sleepHoldReadyUnsentHeadHoldsForItsOutputs(); sleepHoldGpuBoundDoesNotHold();
+    sleepHoldDoneOutputsDoNotHold(); sleepHoldIgnoresOrdinaryBatches();
+    sleepHoldNeedsTrueFifoNewest(); sleepHoldStopWakesWaiter();
     overlapAcquireDoesNotDrainFutureOutputs();
     overlapRingOfThree(); overlapAcceptsPresentId(); overlapAcceptsOwnedPresentId(); crossBatchChaining();
     twoIdentifiedBatchesJoinTheirOwnRecords(); threeIdentifiedBatchesJoinInAnyOrder();
