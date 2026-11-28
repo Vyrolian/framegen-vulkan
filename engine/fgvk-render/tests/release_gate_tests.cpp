@@ -445,46 +445,6 @@ void fifoHoldWaitsWhileBehind() {
     expect(held > Clock::duration::zero() && held < 100ms && !behind->behind.load(),
         "the hold did not return once the worker cleared its flag");
 }
-
-// TF3b/TF3c: the sleep hold's candidate and its generated-done number. The candidate's flags and readiness are kept as
-// published. A waiter returns once the candidate's batch is done, the done number never moves back, and stop ends the
-// wait and clears the candidate.
-void sleepHoldPublishesAndWaits() {
-    using Clock = FifoSleepHold::Clock;
-    FifoSleepHold hold;
-    expect(hold.snapshot().seq == 0 && !hold.generatedDoneAtLeast(1), "a new sleep hold named a batch");
-    hold.publish({.seq = 3, .previousUnstarted = true, .newestUnstarted = true}, 0);
-    const auto published = hold.snapshot();
-    expect(published.seq == 3 && published.previousUnstarted && published.newestUnstarted && !published.newestReady.wait
-        && !hold.generatedDoneAtLeast(3), "the candidate was not published with its flags");
-    const auto before = Clock::now();
-    hold.waitForGenerated(3, before + 20ms);
-    expect(Clock::now() - before >= 15ms && !hold.generatedDoneAtLeast(3),
-        "a waiter returned before its batch's generated outputs finished");
-    std::thread finisher([&hold] {
-        std::this_thread::sleep_for(5ms);
-        hold.publish(hold.snapshot(), 3);
-    });
-    const auto waited = Clock::now();
-    hold.waitForGenerated(3, waited + 5s);
-    finisher.join();
-    expect(Clock::now() - waited < 1s && hold.generatedDoneAtLeast(3), "the finished batch did not wake the waiter");
-    hold.publish({.seq = 4}, 2);
-    expect(hold.generatedDoneAtLeast(3) && !hold.generatedDoneAtLeast(4), "the finished batch number moved back");
-}
-void sleepHoldStopEndsWait() {
-    FifoSleepHold hold;
-    hold.publish({.seq = 7}, 0);
-    const auto waiting = FifoSleepHold::Clock::now();
-    std::thread waiter([&hold] { hold.waitForGenerated(7, FifoSleepHold::Clock::now() + 10s); });
-    std::this_thread::sleep_for(5ms);
-    hold.stop();
-    waiter.join();
-    expect(FifoSleepHold::Clock::now() - waiting < 2s, "stop did not end the waiter");
-    expect(hold.snapshot().seq == 0, "a stopped sleep hold still named a batch");
-    hold.publish({.seq = 8}, 0);
-    expect(hold.snapshot().seq == 0, "a stopped sleep hold published a batch");
-}
 }
 
 int main() {
@@ -618,7 +578,5 @@ int main() {
     acquireReleaseCarriesTheGpuHold();
     fifoHoldCarriesTheBehindFlag();
     fifoHoldWaitsWhileBehind();
-    sleepHoldPublishesAndWaits();
-    sleepHoldStopEndsWait();
     std::cout << "release gate tests passed\n";
 }

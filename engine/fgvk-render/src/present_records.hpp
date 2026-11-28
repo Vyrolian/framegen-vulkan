@@ -274,9 +274,6 @@ struct ReflexSleepPayload {
     Clock::time_point enter{};
     Clock::time_point exit{};
     VkResult result{};
-    // TF3b: the batch the previous sleep's wait held for (0: none) and the nanoseconds that hold took.
-    uint64_t fifoHoldSeq{};
-    int64_t fifoHoldNs{};
 };
 
 struct ReflexModePayload {

@@ -18,9 +18,8 @@
 
 namespace fgvk::layer {
 
-// TF1b/TF3: the worker's behind state for a FIFO hold: true while a due generated output waits for a free lower image
-// (TF1b), or while a whole earlier true-FIFO batch is queued with no output presented (TF3). The worker sets it. The
-// release gate and the non-gated present wait sleep on its condition, so a hold never polls.
+// TF1: the worker's behind state for a FIFO hold: true while a due generated output waits for a free lower image.
+// The worker sets it. The release gate and the non-gated present wait sleep on its condition, so a hold never polls.
 struct FifoBehind {
     using Clock = std::chrono::steady_clock;
     std::atomic<bool> behind{false};
@@ -47,72 +46,6 @@ struct FifoBehind {
         std::unique_lock lock(mutex);
         changed.wait_until(lock, until, [this] { return !behind.load(std::memory_order_acquire); });
         return Clock::now() - start;
-    }
-};
-
-// TF3b/TF3c: the worker's backlog as the game's Reflex sleep sees it (reflex_fifo_hold.hpp). DeferredPresent publishes it
-// under its own mutex (updateQueuedLocked), and the sleep waiter reads it. The numbers are batch sequence numbers, which
-// only grow and are never reused, so a waiter cannot latch a slot that was reused for a newer batch.
-struct FifoSleepHold {
-    using Clock = std::chrono::steady_clock;
-    // The readiness wait of a batch: its generated frames are done when `wait` returns VK_SUCCESS for {semaphore, value}.
-    // A null `wait` means the batch has no readiness wait and counts as ready.
-    struct ReadyWait {
-        VkDevice device{};
-        VkSemaphore semaphore{};
-        uint64_t value{};
-        PFN_vkWaitSemaphoresKHR wait{};
-    };
-    // The sleep's candidate: P is the pending batch before the newest, N the newest (N must be true FIFO, else there is no
-    // candidate). `seq` is P's batch number: the batch whose generated outputs the hold waits for. seq 0: no candidate.
-    // Each batch's flag says it has no finished output (consumed == 0), with its readiness wait.
-    struct Candidate {
-        uint64_t seq{};
-        bool previousUnstarted{};
-        ReadyWait previousReady{};
-        bool newestUnstarted{};
-        ReadyWait newestReady{};
-    };
-
-    mutable std::mutex mutex;
-    std::condition_variable changed;
-    Candidate candidate{};
-    // Batches are numbered in admission order, and a batch's generated outputs finish in order, so this is the newest batch
-    // whose generated outputs have all finished. Only grows.
-    uint64_t generatedDone{};
-    bool stopping{};
-
-    // Worker only, with the DeferredPresent mutex held. A stopped hold stays stopped.
-    void publish(const Candidate& next, const uint64_t done) {
-        const std::lock_guard lock(mutex);
-        candidate = next;
-        if (done > generatedDone) {
-            generatedDone = done;
-            changed.notify_all();
-        }
-    }
-    // Ends the hold: waiters return at once and no candidate is reported any more.
-    void stop() {
-        {
-            const std::lock_guard lock(mutex);
-            stopping = true;
-            candidate = {};
-        }
-        changed.notify_all();
-    }
-    // The candidate to hold for, or none once stopped.
-    [[nodiscard]] Candidate snapshot() const {
-        const std::lock_guard lock(mutex);
-        return stopping ? Candidate{} : candidate;
-    }
-    [[nodiscard]] bool generatedDoneAtLeast(const uint64_t seq) const {
-        const std::lock_guard lock(mutex);
-        return generatedDone >= seq;
-    }
-    // Waits until batch `seq`'s generated outputs have finished, the hold stops, or `until`.
-    void waitForGenerated(const uint64_t seq, const Clock::time_point until) {
-        std::unique_lock lock(mutex);
-        changed.wait_until(lock, until, [this, seq] { return generatedDone >= seq || stopping; });
     }
 };
 
