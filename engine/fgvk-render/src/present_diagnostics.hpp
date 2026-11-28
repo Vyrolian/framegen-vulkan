@@ -721,7 +721,10 @@ namespace fgvk::layer::present_diagnostics {
         bool layer = false) noexcept;
     /// A marker fgvk sent, stamped now (ReflexMarkerSink::record).
     void recordLayerReflexMarker(uint64_t presentId, VkLatencyMarkerNV marker) noexcept;
-    void recordReflexSleep(Clock::time_point entered, Clock::time_point exited, VkResult result) noexcept;
+    /// The game's latency sleep. fifoHoldSeq and fifoHoldNs are the batch the previous sleep's wait held for (0 and 0: none)
+    /// and the time that hold took (TF3b).
+    void recordReflexSleep(Clock::time_point entered, Clock::time_point exited, VkResult result,
+        uint64_t fifoHoldSeq = 0, int64_t fifoHoldNs = 0) noexcept;
     /// One driver Reflex frame report, with the nanoseconds the query that returned it took.
     void recordReflexTiming(const VkLatencyTimingsFrameReportNV& report, int64_t queryNs) noexcept;
     /// RX1: one change of the game's submission frame tag on a queue, with the counts under the previous tag.

@@ -21,6 +21,7 @@
 #include "swapchain/present_layout.hpp"
 #include "swapchain/present_marker.hpp"
 #include "swapchain/queue_start_probes.hpp"
+#include "swapchain/reflex_fifo_hold.hpp"
 #include "swapchain/reflex_out_of_band.hpp"
 #include "swapchain/anti_lag_frame_limit.hpp"
 #include "swapchain/past_presentation_ids.hpp"
@@ -1397,6 +1398,22 @@ namespace {
         static thread_local CachedLower<PFN_vkWaitSemaphores, VkDevice> lower;
         const auto next = lower.get(device, [&] {
             return instance_info->funcs.GetDeviceProcAddr(device, Name); });
+        // TF3b: the game's Reflex sleep wait holds while the worker has a backlog (reflex_fifo_hold.hpp). Only a wait on a
+        // recorded sleep signal takes this path, and the hold runs after the lower wait, outside vkd3d's low-latency lock.
+        if (const auto sleep = reflexSleepWait(info)) {
+            const auto started = ReleaseGate::Clock::now();
+            const auto result = next(device, info, timeout);
+            if (result != VK_SUCCESS) return result;
+            if (const auto hold = sleep->holdState()) {
+                // The caller's timeout end bounds the hold too, as the release waits below do.
+                const auto limit = timeout >= uint64_t{3'600'000'000'000}
+                    ? ReleaseGate::Clock::time_point::max() : started + std::chrono::nanoseconds(timeout);
+                const bool measure = present_diagnostics::pacingProfileEnabled();
+                const auto waited = holdForFifoBacklog(*hold, limit, measure);
+                if (measure) sleep->noteHeld(waited.seq, waited.time);
+            }
+            return result;
+        }
         auto& gate = ReleaseGate::global();
         if (gate.empty() || !info) return next(device, info, timeout);
         using Clock = ReleaseGate::Clock;
@@ -1789,7 +1806,13 @@ namespace {
         if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
         const auto entered = present_diagnostics::Clock::now();
         const auto result = next(device, swapchain, info);
-        present_diagnostics::recordReflexSleep(entered, present_diagnostics::Clock::now(), result);
+        // TF3b: the sleep's signal is what the game's next wait may hold for. Nothing here blocks: vkd3d calls this under its lock.
+        if (result == VK_SUCCESS && info) noteReflexSleepSignal(swapchain, info->signalSemaphore, info->value);
+        // The hold the previous sleep's wait took (pacing profile only; the next sleep record reports it).
+        const auto carried = present_diagnostics::pacingProfileEnabled()
+            ? takeReflexFifoHeld(swapchain) : FifoSleepWait{};
+        present_diagnostics::recordReflexSleep(entered, present_diagnostics::Clock::now(), result,
+            carried.seq, std::chrono::duration_cast<std::chrono::nanoseconds>(carried.time).count());
         recordReflexTimings(device, swapchain);
         return result;
     }
@@ -3176,6 +3199,7 @@ namespace {
             instance_info->nativeSwapchains.contains(swapchain);
         auto context = layer_info->root.takeSwapchainContext(swapchain);
         ReflexFrameLimitRegistry::erase(swapchain);
+        eraseReflexFifoHold(swapchain);
         ReflexPresentAttributionRegistry::erase(swapchain);
         instance_info->swapchainInfos.erase(swapchain);
         instance_info->swapchains.erase(swapchain);

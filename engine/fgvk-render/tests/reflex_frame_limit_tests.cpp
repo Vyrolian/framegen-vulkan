@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "swapchain/reflex_fifo_hold.hpp"
 #include "swapchain/reflex_frame_limit.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -10,6 +12,7 @@
 #include <vector>
 
 using namespace fgvk::layer;
+using namespace std::chrono_literals;
 
 namespace {
 void expect(bool value, const char* message) {
@@ -214,6 +217,81 @@ void concurrentRequestsKeepDriverState() {
     expect(!driverIntervals.empty() && driverIntervals.back() == 16667,
         "the driver did not end on the final cap interval");
 }
+
+// TF3b: a recorded sleep matches only a wait on its own semaphore at its value or later, and a later sleep replaces it.
+std::shared_ptr<ReflexFifoHold> sleepWait(const VkSemaphore semaphore, const uint64_t value) {
+    const VkSemaphoreWaitInfo info{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &semaphore,
+        .pValues = &value,
+    };
+    return reflexSleepWait(&info);
+}
+void sleepSignalMatchesOnlyItsWait() {
+    const auto sleepSwapchain = handle<VkSwapchainKHR>(0x3100);
+    const auto semaphore = handle<VkSemaphore>(0x3200);
+    const auto other = handle<VkSemaphore>(0x3201);
+    // No entry before the swapchain's first present: a sleep records nothing.
+    noteReflexSleepSignal(sleepSwapchain, semaphore, 5);
+    expect(!sleepWait(semaphore, 5), "a sleep without an entry was recorded");
+    const auto entry = ReflexFifoHoldRegistry::get(sleepSwapchain);
+    noteReflexSleepSignal(sleepSwapchain, semaphore, 5);
+    expect(sleepWait(semaphore, 5) == entry, "the recorded sleep's own wait did not match");
+    expect(sleepWait(semaphore, 6) == entry, "a later value of the recorded sleep did not match");
+    expect(!sleepWait(semaphore, 4), "an earlier value matched the recorded sleep");
+    expect(!sleepWait(other, 5), "another semaphore matched the recorded sleep");
+    noteReflexSleepSignal(sleepSwapchain, semaphore, 9);
+    expect(!sleepWait(semaphore, 5) && sleepWait(semaphore, 9) == entry,
+        "a later sleep did not replace the recorded value");
+    noteReflexSleepSignal(sleepSwapchain, other, 1);
+    expect(!sleepWait(semaphore, 9) && sleepWait(other, 1) == entry,
+        "a sleep on a new semaphore kept the old one");
+    expect(!ReflexSleepSemaphores::find(semaphore), "the replaced sleep semaphore is still indexed");
+    eraseReflexFifoHold(sleepSwapchain);
+    expect(!ReflexSleepSemaphores::find(other) && !ReflexFifoHoldRegistry::find(sleepSwapchain),
+        "erase left the sleep semaphore or the entry behind");
+}
+
+VkResult VKAPI_CALL readinessReached(VkDevice, const VkSemaphoreWaitInfo*, uint64_t) { return VK_SUCCESS; }
+VkResult VKAPI_CALL readinessNotReached(VkDevice, const VkSemaphoreWaitInfo*, uint64_t) { return VK_TIMEOUT; }
+
+// TF3b: the sleep hold holds for a batch only when its readiness is reached, and then until its generated outputs finish.
+void sleepHoldHoldsOnlyReadyBatches() {
+    using Clock = FifoSleepHold::Clock;
+    const auto device = handle<VkDevice>(0x3300);
+    const auto semaphore = handle<VkSemaphore>(0x3301);
+    FifoSleepHold hold;
+    expect(holdForFifoBacklog(hold, FifoSleepHold::Clock::time_point::max(), false).seq == 0, "an empty hold named a batch");
+
+    // Readiness not reached: no hold, and no wait for the batch.
+    hold.publish({.seq = 5, .ready = {device, semaphore, 17, readinessNotReached}}, 0);
+    const auto polled = Clock::now();
+    expect(holdForFifoBacklog(hold, FifoSleepHold::Clock::time_point::max(), false).seq == 0 && Clock::now() - polled < 100ms,
+        "a batch whose readiness was not reached was held for");
+
+    // Readiness reached, outputs still due: hold until they finish, then return the batch.
+    hold.publish({.seq = 6, .ready = {device, semaphore, 17, readinessReached}}, 0);
+    std::thread finisher([&hold, device, semaphore] {
+        std::this_thread::sleep_for(5ms);
+        hold.publish({.seq = 6, .ready = {device, semaphore, 17, readinessReached}}, 6);
+    });
+    const auto held = holdForFifoBacklog(hold, FifoSleepHold::Clock::time_point::max(), true);
+    finisher.join();
+    expect(held.seq == 6 && held.time > Clock::duration::zero() && held.time < 1s,
+        "a ready batch's outputs did not hold the sleep until they finished");
+
+    // No readiness wait counts as ready; the wait ends at the bound when nothing finishes.
+    hold.publish({.seq = 7}, 6);
+    const auto bounded = Clock::now();
+    expect(holdForFifoBacklog(hold, FifoSleepHold::Clock::time_point::max(), false).seq == 7 && Clock::now() - bounded < 2s,
+        "a batch without a readiness wait was not held for");
+
+    // The caller's timeout end bounds the hold before ReleaseGate::maxDelay does.
+    const auto limited = Clock::now();
+    expect(holdForFifoBacklog(hold, limited + 20ms, false).seq == 7 && Clock::now() - limited < 200ms,
+        "the hold outlived the caller's timeout");
+}
 }
 
 int main() {
@@ -225,5 +303,7 @@ int main() {
     failedCapUpdateIsNotApplied();
     lowLatencyStateFollowsTheLastRequest();
     concurrentRequestsKeepDriverState();
+    sleepSignalMatchesOnlyItsWait();
+    sleepHoldHoldsOnlyReadyBatches();
     std::cout << "reflex frame limit tests passed\n";
 }

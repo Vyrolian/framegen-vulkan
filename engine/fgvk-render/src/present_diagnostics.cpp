@@ -812,10 +812,10 @@ void recordLayerReflexMarker(const uint64_t presentId, const VkLatencyMarkerNV m
 }
 
 void recordReflexSleep(const Clock::time_point entered, const Clock::time_point exited,
-        const VkResult result) noexcept {
+        const VkResult result, const uint64_t fifoHoldSeq, const int64_t fifoHoldNs) noexcept {
     if (!pacingProfileEnabled()) return;
     present_records::enqueue(trace_recorder::RecordKind::ReflexSleep, present_records::ReflexSleepPayload{
-        trace_recorder::currentThreadId(), entered, exited, result});
+        trace_recorder::currentThreadId(), entered, exited, result, fifoHoldSeq, fifoHoldNs});
 }
 
 void recordReflexTiming(const VkLatencyTimingsFrameReportNV& report, const int64_t queryNs) noexcept {

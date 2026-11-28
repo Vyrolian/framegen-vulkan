@@ -730,6 +730,10 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     // The token's hold: the GPU hold, and with true FIFO also the worker's behind flag (release_gate.hpp).
     GpuHold tokenHold = gpuRelease.hold;
     if (trueFifo && this->deferredPresent) tokenHold.fifoBehind = this->deferredPresent->behindFlag();
+    // TF3b: the backlog a Reflex sleep of this swapchain holds for (reflex_fifo_hold.hpp). Null when the present is not true
+    // FIFO, so no sleep holds for it.
+    this->reflexFifoHold(swapchain).setHold(
+        trueFifo && this->deferredPresent ? this->deferredPresent->sleepHold() : std::shared_ptr<FifoSleepHold>{});
     // The native acquire fallback holds the application's next acquire until this point, one
     // cap interval before this present's release point (entrypoint.cpp).
     this->releaseGate.setAcquireRelease(latency.releaseDelay
