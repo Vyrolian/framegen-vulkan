@@ -122,7 +122,7 @@ Set `FGVK_ENV=1` to build one profile from environment variables instead of TOML
 - resources: `FGVK_ULTRA_PERFORMANCE`, `FGVK_FLOW_SCALE`, `FGVK_PERFORMANCE_MODE`, `FGVK_PACING`.
 
 
-Late acquire is on by default for paced output across present modes and window systems. The worker acquires the lower swapchain image, queues the final copy and presents each generated or real output at its scheduled slot. Frame generation can still run on the game queue into internal images. Set `FGVK_DEADLINE_ACQUIRE=0` before launching the game to restore early lower acquisition, including inline copies and parking when eligible. The Vulkan driver chooses the image index. With late acquire, a swapchain without ordered FIFO transport keeps the application's lower image count; `FGVK_DEADLINE_ACQUIRE=0` restores the raised count.
+Late acquire is on by default for paced output across present modes and window systems. The worker acquires the lower swapchain image, queues the final copy and presents each generated or real output at its scheduled slot. Frame generation can still run on the game queue into internal images. Set `FGVK_DEADLINE_ACQUIRE=0` before launching the game to restore early lower acquisition, including inline copies and parking when eligible. The Vulkan driver chooses the image index.
 
 ## Pacing profiler
 
