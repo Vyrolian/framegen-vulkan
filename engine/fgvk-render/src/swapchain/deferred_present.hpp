@@ -595,6 +595,7 @@ public:
         {
             const std::lock_guard lock(mutex);
             stopping = true;
+            sleepHoldState->stop();
         }
         changed.notify_one();
         worker.join();
@@ -886,6 +887,7 @@ public:
             batch.jobs[batch.produced++] = {swapchain, UINT32_MAX, VK_NULL_HANDLE, *metadata, deadline, true,
                 batch.readiness.trace ? Clock::now() : Clock::time_point{}, true, copy, false, {}, identity.backendFrame, identity.phase,
                 false, reflexPresentId};
+            updateQueuedLocked();
         }
         changed.notify_all();
         return true;
@@ -933,6 +935,9 @@ public:
     // present wait hold while it is true. The worker updates it under mutex when a batch opens or retires, when an
     // output starts waiting for its lower image or finishes, and clears it before an idle wait and on stop.
     [[nodiscard]] std::shared_ptr<FifoBehind> behindFlag() const { return behind; }
+    // TF3b: the backlog the Reflex sleep hold reads (release_gate.hpp FifoSleepHold). Published under mutex by
+    // updateQueuedLocked, and ended on stop. It stays valid after this worker is destroyed.
+    [[nodiscard]] std::shared_ptr<FifoSleepHold> sleepHold() const { return sleepHoldState; }
     // Any admitted batch not yet joined, including one that is still outputting.
     [[nodiscard]] bool pending() const {
         const std::lock_guard lock(mutex);
@@ -1383,7 +1388,11 @@ private:
             if (implicit) openSlotLocked(1, implicitReadiness ? *implicitReadiness : Readiness{}, false);
             Batch& batch = batches[slotAt(count - 1)];
             if (identified && !registerDeliveryLocked(*metadata, info.pSwapchains[0])) {
-                if (implicit) --count;
+                if (implicit) {
+                    --count;
+                    // The rolled-back batch must not stay published (TF3b).
+                    updateQueuedLocked();
+                }
                 return false;
             }
             Job job{info.pSwapchains[0], info.pImageIndices[0], info.pWaitSemaphores[0],
@@ -1449,6 +1458,7 @@ private:
                 if (outcome) *outcome = callOutcome;
             }
             batch.jobs[batch.produced++] = std::move(job);
+            updateQueuedLocked();
         }
         changed.notify_all();
         return true;
@@ -1456,6 +1466,8 @@ private:
     struct Batch {
         std::array<Job, capacity> jobs{};
         size_t produced{}, consumed{}, limit{1};
+        // TF3b: the batch's admission number (never reused, see batchSequence).
+        uint64_t seq{};
         bool open{};
         Completion aggregate{};
         Readiness readiness{};
@@ -1484,6 +1496,11 @@ private:
     std::shared_ptr<FifoBehind> behind = std::make_shared<FifoBehind>();
     // TF1b, under mutex: a due generated output is in its lower-image poll. Set with behind, cleared when it finishes.
     bool lowerWaiting{};
+    // TF3b: the last batch admission number handed out, under mutex. Each openSlotLocked takes the next one; a number is
+    // never reused, so a published sequence names one batch for the life of this worker.
+    uint64_t batchSequence{};
+    // TF3b: the backlog shared with the Reflex sleep hold (see sleepHold). Published under mutex.
+    std::shared_ptr<FifoSleepHold> sleepHoldState = std::make_shared<FifoSleepHold>();
     // FP3: the park outcomes since the last take. Relaxed atomics: the worker adds to them under mutex, and takeParkCounts
     // exchanges them without it.
     std::array<std::atomic<size_t>, parkCountedOutcomeCount> parkOutcomeCounts{};
@@ -1712,6 +1729,7 @@ private:
     void openSlotLocked(size_t limit, Readiness ready, bool open) {
         Batch& batch = batches[slotAt(count)];
         batch.produced = batch.consumed = 0;
+        batch.seq = ++batchSequence;
         batch.limit = limit;
         batch.open = open;
         batch.aggregate = {};
@@ -1724,11 +1742,42 @@ private:
     // has no finished output (`consumed` counts finished outputs, and outputs present in order). With one pending
     // batch the check is false. With three, a partly presented head does not hide a middle batch with no output
     // presented. TF1b (lowerWaiting) keeps the flag set while a due output waits for its lower image. Called with
-    // mutex held after every change to count, head or consumed.
+    // mutex held after every change to count, head, consumed, open or produced.
     void updateQueuedLocked() {
         const bool queued = count >= 2 && batches[slotAt(count - 1)].readiness.trueFifo &&
             batches[slotAt(count - 2)].consumed == 0;
         behind->set(!stopping && (queued || lowerWaiting));
+        publishSleepHoldLocked();
+    }
+    // TF3b/TF5: publishes the backlog the Reflex sleep hold reads (FifoSleepHold). Called from updateQueuedLocked with mutex
+    // held. Two batch numbers are published:
+    // - unstarted: the newest pending true-FIFO batch with consumed == 0 (no output of it has finished), with its readiness
+    //   wait. A batch without a readiness wait is ready as far as the hold is concerned.
+    // - firstDone: the newest pending batch with a finished output (consumed >= 1). Outputs finish in batch order, so once
+    //   this reaches the unstarted batch, the screen has taken an output from it or from a newer batch: the backlog hold
+    //   releases then, not when the unstarted batch's last generated output finishes. The number only grows; a batch that
+    //   retires keeps the value it published.
+    // Only the sleep hold's monotonic numbers are published: the worker never waits on it.
+    void publishSleepHoldLocked() {
+        FifoSleepHold::Unstarted unstarted{};
+        uint64_t firstDone{};
+        if (!stopping) {
+            for (size_t offset = count; offset-- > 0;) {
+                const Batch& batch = batches[slotAt(offset)];
+                if (!batch.readiness.trueFifo || batch.consumed != 0) continue;
+                unstarted.seq = batch.seq;
+                unstarted.ready = {batch.readiness.device, batch.readiness.semaphore, batch.readiness.value,
+                    batch.readiness.wait};
+                break;
+            }
+            for (size_t offset = count; offset-- > 0;) {
+                const Batch& batch = batches[slotAt(offset)];
+                if (batch.consumed < 1) continue;
+                firstDone = batch.seq;
+                break;
+            }
+        }
+        sleepHoldState->publish(unstarted, firstDone);
     }
     void popCompletionLocked() {
         for (size_t i = 0; i + 1 < completedQueue.size(); ++i)
@@ -2177,6 +2226,8 @@ private:
             });
             if (stopping) {
                 behind->set(false);
+                // TF3b: a sleep waiter must not hold for a batch this worker will not finish.
+                sleepHoldState->stop();
                 return;
             }
             Batch& batch = batches[head];

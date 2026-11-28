@@ -639,10 +639,18 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     if (this->pacingProfile) this->pacingProfile->settings(
         this->profile.frame_generation_enabled, false,
         this->profile.multiplier, this->profile.base_fps_cap);
+    // TF1: true FIFO. While the worker is behind schedule for a free lower image, the release of this present and,
+    // when it is not release-gated, its return wait (release_gate.hpp, TrueFifoCompletion below).
+    const bool trueFifo = trueFifoRequested() && deadlineAcquireRequested() &&
+        this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR && effectiveFrameGenerationEnabled(this->profile);
+    // TF5: with the cap held at the Reflex sleep (reflex_fifo_hold.hpp), the driver gets the application's interval only. That
+    // is the case exactly when the layer holds the cap here: true FIFO, a backlog to hold for and a cap. Otherwise the driver
+    // keeps the cap, so the game is never left uncapped.
+    const bool screenPaced = trueFifo && this->deferredPresent && baseFpsCap > 0;
     // Frame generation at a cap puts the cap's interval under the application's Reflex limiter, so
     // the game itself holds the cap. Only a changed interval reaches the driver (reflex_frame_limit.hpp).
     this->reflexFrameLimit(swapchain).observe(swapchain, effectiveFrameGenerationEnabled(this->profile), baseFpsCap,
-        [&](const ReflexFrameLimit::Forward& forward) {
+        screenPaced, [&](const ReflexFrameLimit::Forward& forward) {
             const auto setSleepMode = reinterpret_cast<PFN_vkSetLatencySleepModeNV>(
                 vk.fi().GetDeviceProcAddr(vk.dev(), "vkSetLatencySleepModeNV"));
             return setSleepMode ? setSleepMode(vk.dev(), swapchain, &forward.info)
@@ -719,10 +727,6 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     const auto releaseDelay = this->lowLatencyRelease.update(latency.releaseDelay,
         (limiterDeadline - limiterArrival) - this->realFramePacer.lastLateness(), capInterval);
     const auto releasePoint = limiterDeadline + releaseDelay;
-    // TF1: true FIFO. While the worker is behind schedule for a free lower image, the release of this present and,
-    // when it is not release-gated, its return wait (release_gate.hpp, TrueFifoCompletion below).
-    const bool trueFifo = trueFifoRequested() && deadlineAcquireRequested() &&
-        this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR && effectiveFrameGenerationEnabled(this->profile);
     // GPU release (L5, low_latency.hpp): while the release delay runs, the next frame's release
     // point is also no earlier than the predicted GPU release, or a stepping hold without split
     // timestamps. Otherwise every token keeps its deadline.
@@ -730,6 +734,12 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     // The token's hold: the GPU hold, and with true FIFO also the worker's behind flag (release_gate.hpp).
     GpuHold tokenHold = gpuRelease.hold;
     if (trueFifo && this->deferredPresent) tokenHold.fifoBehind = this->deferredPresent->behindFlag();
+    // TF3b: the backlog a Reflex sleep of this swapchain holds for (reflex_fifo_hold.hpp). Null when the present is not true
+    // FIFO, so no sleep holds for it. TF5: the sleep also holds to the cap's screen-timed grid, with this cap interval (zero
+    // without a cap).
+    this->reflexFifoHold(swapchain).setHold(
+        trueFifo && this->deferredPresent ? this->deferredPresent->sleepHold() : std::shared_ptr<FifoSleepHold>{},
+        screenPaced ? capInterval : DiagnosticsClock::duration{});
     // The native acquire fallback holds the application's next acquire until this point, one
     // cap interval before this present's release point (entrypoint.cpp).
     this->releaseGate.setAcquireRelease(latency.releaseDelay
