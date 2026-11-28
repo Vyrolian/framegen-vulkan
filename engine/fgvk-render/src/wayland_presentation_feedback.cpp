@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -16,7 +17,10 @@
 #include <limits>
 #include <locale>
 #include <mutex>
+#include <poll.h>
 #include <sstream>
+#include <sys/eventfd.h>
+#include <thread>
 #include <time.h>
 #include <unistd.h>
 
@@ -60,6 +64,21 @@ struct WaylandPresentationFeedback::Impl {
     void (*setQueue)(wl_proxy*, wl_event_queue*){};
     void (*destroy)(wl_proxy*){};
     uint32_t (*proxyId)(wl_proxy*){};
+    // WR1: the socket reader functions. startReaderLocked() resolves them, so a library without them still
+    // creates the observer.
+    int (*prepareReadQueue)(wl_display*, wl_event_queue*){};
+    int (*readEvents)(wl_display*){};
+    void (*cancelRead)(wl_display*){};
+    int (*flush)(wl_display*){};
+    int (*getFd)(wl_display*){};
+    // WR1: the reader thread and the eventfd that wakes it. readerStop is set by stopReader(); cleaned makes
+    // cleanup() run once, while stopped alone is also set by before() on a dispatch error.
+    std::thread reader;
+    int wakeFd{-1};
+    std::atomic<bool> readerStop{false};
+    bool readerStarted{};
+    bool readerMissingLogged{};
+    bool cleaned{};
     const wl_interface* registryInterface{};
     const wl_interface* callbackInterface{};
     const wl_interface* surfaceInterface{};
@@ -279,8 +298,8 @@ struct WaylandPresentationFeedback::Impl {
         static void (*registryListener[])(void){reinterpret_cast<void (*)(void)>(&globalAdded), reinterpret_cast<void (*)(void)>(&globalRemoved)};
         static void (*doneListener[])(void){reinterpret_cast<void (*)(void)>(&discoveryDone)};
         return listen(registry, registryListener, this) == 0 && listen(discovery, doneListener, this) == 0;
-        // No roundtrip, socket read, flush, sleep or second event-reader thread.
-        // The application's existing display reader queues our events.
+        // initialize() itself does no roundtrip, socket read, flush, sleep or thread start. Until startReader()
+        // runs, the application's display reader queues our events; startReader() starts the optional reader.
     }
 
     // X7: binds one wl_output global at version 1 into a free slot on the private queue, where the
@@ -306,7 +325,12 @@ struct WaylandPresentationFeedback::Impl {
 
     uint64_t before(uint64_t context, uint64_t source, uint32_t image, bool generated) {
         if (stopped) return 0;
-        if (dispatchPending(display, queue) < 0) { cleanup(); return 0; }
+        if (dispatchPending(display, queue) < 0) {
+            // With the reader started it may hold a read intent on this queue, so the queue is left for stop().
+            if (readerStarted) stopped = true;
+            else cleanup();
+            return 0;
+        }
         requestedId = 0;
         // Without diagnostics only the refresh source asks, on the UncappedAutoCap cadence. A rate is known
         // from the refresh (X6) or from the output's mode while the refresh is 0 (X7). OS1: an open screen
@@ -356,8 +380,84 @@ struct WaylandPresentationFeedback::Impl {
         record(Sample{.event = Event::Call, .id = id, .requested = started,
             .finished = finished, .result = result});
     }
+    // WR1: logs a missing reader function once per observer, then reports the reader unavailable.
+    bool readerUnavailable(const char* name) {
+        if (!readerMissingLogged) {
+            readerMissingLogged = true;
+            std::clog << "framegen-vulkan: wayland reader: unavailable (" << name << ")\n";
+        }
+        return false;
+    }
+    // WR1: resolves the reader functions and starts the reader thread once. Caller holds mutex.
+    bool startReaderLocked() {
+        if (stopped) return false;
+        if (readerStarted) return true;
+        if (!symbol(library, prepareReadQueue, "wl_display_prepare_read_queue")) return readerUnavailable("wl_display_prepare_read_queue");
+        if (!symbol(library, readEvents, "wl_display_read_events")) return readerUnavailable("wl_display_read_events");
+        if (!symbol(library, cancelRead, "wl_display_cancel_read")) return readerUnavailable("wl_display_cancel_read");
+        if (!symbol(library, flush, "wl_display_flush")) return readerUnavailable("wl_display_flush");
+        if (!symbol(library, getFd, "wl_display_get_fd")) return readerUnavailable("wl_display_get_fd");
+        wakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (wakeFd < 0) return false;
+        try {
+            reader = std::thread([this] { readerLoop(); });
+        } catch (...) {
+            close(wakeFd);
+            wakeFd = -1;
+            return false;
+        }
+        readerStarted = true;
+        std::clog << "framegen-vulkan: wayland reader: started\n";
+        return true;
+    }
+    // WR1: the reader thread. It holds a read intent on the display only while it polls the socket without the
+    // mutex; every queue dispatch happens under the mutex.
+    void readerLoop() noexcept {
+        try {
+            const int fd = getFd(display);
+            for (;;) {
+                {
+                    std::lock_guard lock(mutex);
+                    if (stopped || readerStop.load()) return;
+                    while (prepareReadQueue(display, queue) != 0)
+                        if (dispatchPending(display, queue) < 0) return;
+                }
+                flush(display); // result ignored; EAGAIN is fine
+                pollfd fds[2]{{fd, POLLIN, 0}, {wakeFd, POLLIN, 0}};
+                int polled;
+                do polled = poll(fds, 2, -1); while (polled < 0 && errno == EINTR && !readerStop.load());
+                if (readerStop.load() || fds[1].revents) { cancelRead(display); return; }
+                if (polled > 0 && (fds[0].revents & POLLIN)) {
+                    if (readEvents(display) < 0) {
+                        std::clog << "framegen-vulkan: wayland reader: stopped (read error)\n";
+                        return;
+                    }
+                } else {
+                    cancelRead(display);
+                    std::clog << "framegen-vulkan: wayland reader: stopped (display error)\n";
+                    return;
+                }
+                {
+                    std::lock_guard lock(mutex);
+                    if (stopped) return;
+                    if (dispatchPending(display, queue) < 0) return;
+                }
+            }
+        } catch (...) {}
+    }
+    // WR1: ends the reader thread and closes its wake eventfd. Caller must not hold mutex.
+    void stopReader() noexcept {
+        if (reader.joinable()) {
+            readerStop = true;
+            const uint64_t one = 1;
+            static_cast<void>(write(wakeFd, &one, sizeof one));
+            reader.join();
+        }
+        if (wakeFd >= 0) { close(wakeFd); wakeFd = -1; }
+    }
     void cleanup() noexcept {
-        if (stopped) return;
+        if (cleaned) return;
+        cleaned = true;
         stopped = true;
         for (auto& item : pending) {
             if (!item.proxy) continue;
@@ -379,6 +479,7 @@ struct WaylandPresentationFeedback::Impl {
         if (queue) { destroyQueue(queue); queue = nullptr; }
     }
     ~Impl() {
+        stopReader();
         cleanup();
         if (library) dlclose(library);
     }
@@ -412,7 +513,12 @@ std::shared_ptr<WaylandPresentationFeedback> WaylandPresentationFeedback::create
     } catch (...) {}
     return {};
 }
+bool WaylandPresentationFeedback::startReader() noexcept {
+    try { const std::lock_guard lock(impl->mutex); return impl->startReaderLocked(); } catch (...) { return false; }
+}
 void WaylandPresentationFeedback::stop() noexcept {
+    // The reader takes mutex, so it is joined before the lock is taken.
+    impl->stopReader();
     try { const std::lock_guard lock(impl->mutex); impl->cleanup(); } catch (...) {}
 }
 VkResult WaylandPresentationFeedback::observe(void* owner, PFN_vkQueuePresentKHR lower, VkQueue queue,

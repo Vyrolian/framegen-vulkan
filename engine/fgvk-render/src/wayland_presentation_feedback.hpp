@@ -14,12 +14,17 @@ struct wl_surface;
 namespace fgvk::layer {
 
 // Opt-in observation of the application's native Wayland surface. Owns its
-// proxies/queue and the surface's refresh-phase state, never the display,
-// surface, event reader or frame pacing policy.
+// proxies/queue, the surface's refresh-phase state and, once startReader() runs,
+// its own socket reader thread. Never owns the display, surface or frame pacing
+// policy. Until startReader() runs, the application's display reader dispatches
+// the queue.
 class WaylandPresentationFeedback {
 public:
     static std::shared_ptr<WaylandPresentationFeedback> create(wl_display*, wl_surface*, bool diagnostics) noexcept;
     ~WaylandPresentationFeedback();
+    // Starts (once) a thread that reads this display's socket and dispatches the private queue as events arrive.
+    // Returns true when running; false after stop() or when libwayland lacks the reader functions.
+    bool startReader() noexcept;
     void stop() noexcept;
     // OS1: the ring that presented outputs of this surface are pushed to, held weakly. With an open sink and
     // correction enabled every present asks for feedback. A presented event with a valid

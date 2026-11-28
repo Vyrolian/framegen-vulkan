@@ -1,13 +1,19 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-// Runtime ABI peer for the production observer. Deliberately exports no socket
-// reader, dispatch/roundtrip, flush, surface-commit or display-disconnect APIs.
+// Runtime ABI peer for the production observer. Exports a fake display socket reader for the WR1 reader thread
+// (wl_display_get_fd, prepare/read/cancel and flush, the read side backed by a pipe) and no surface-commit or
+// display-disconnect APIs. Presented events wait on `wire` only in reader mode, where a commit also writes the pipe;
+// outside reader mode the reader APIs are never called and every event waits on `events` as before.
 #include "wayland_client_abi.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
+#include <mutex>
 #include <string_view>
+#include <unistd.h>
 #include <vector>
 
 struct wl_event_queue {};
@@ -27,8 +33,16 @@ wl_surface surface;
 std::vector<wl_proxy*> objects;
 struct Event { wl_proxy* proxy; int kind; uint64_t sequence; };
 std::deque<Event> events;
+// Reader mode: presented events wait here until the fake reader moves them to `events`.
+std::deque<Event> wire;
+bool readerMode{};
+int pipeFds[2]{-1,-1};
+int prepared{}, reads{}, cancels{};
 int mode{}, queues{}, feedbacks{}, commits{};
 uint32_t nextId{10};
+// Every exported function that touches the state above takes this lock. Dispatch calls listeners, and they destroy
+// proxies, so the lock is recursive.
+std::recursive_mutex stateMutex;
 wl_proxy* make(const wl_interface* interface, wl_event_queue* queue) {
     auto* proxy = new wl_proxy{.interface=interface, .queue=queue, .id=++nextId};
     objects.push_back(proxy);
@@ -40,6 +54,10 @@ wl_proxy* outputProxy() {
         if (std::string_view(proxy->interface->name) == "wl_output") return proxy;
     return nullptr;
 }
+// The fake reader's pipe, created on first use. Both ends are non-blocking, so no fixture call blocks under the lock.
+void ensurePipe() {
+    if (pipeFds[0] < 0 && pipe2(pipeFds, O_CLOEXEC | O_NONBLOCK) != 0) std::abort();
+}
 }
 extern "C" {
 extern const wl_interface wl_registry_interface{"wl_registry", 1, 0, nullptr, 0, nullptr};
@@ -48,42 +66,65 @@ extern const wl_interface wl_surface_interface{"wl_surface", 1, 0, nullptr, 0, n
 extern const wl_interface wl_output_interface{"wl_output", 1, 0, nullptr, 0, nullptr};
 wl_display* fgvk_test_wayland_display() { return &display; }
 wl_surface* fgvk_test_wayland_surface() { return &surface; }
-int fgvk_test_wayland_objects() { return static_cast<int>(objects.size()) + queues; }
-int fgvk_test_wayland_feedbacks() { return feedbacks; }
-void fgvk_test_wayland_mode(int value) { mode=value; feedbacks=commits=0; }
+int fgvk_test_wayland_objects() { const std::lock_guard lock(stateMutex); return static_cast<int>(objects.size()) + queues; }
+int fgvk_test_wayland_feedbacks() { const std::lock_guard lock(stateMutex); return feedbacks; }
+int fgvk_test_wayland_reads() { const std::lock_guard lock(stateMutex); return reads; }
+void fgvk_test_wayland_mode(int value) { const std::lock_guard lock(stateMutex); mode=value; feedbacks=commits=reads=0; }
+// Reader mode makes presented events wait for the fake reader; turning it on creates the pipe.
+void fgvk_test_wayland_reader(int on) {
+    const std::lock_guard lock(stateMutex);
+    readerMode = on != 0;
+    if (readerMode) ensurePipe();
+}
 void fgvk_test_wayland_commit() {
+    const std::lock_guard lock(stateMutex);
     ++commits;
     for (auto* proxy : objects) {
         if (std::string_view(proxy->interface->name) != "wp_presentation_feedback" || proxy->submitted) continue;
         proxy->submitted=true;
-        if (mode != 4) events.push_back({proxy, mode == 3 ? 4 : 3, static_cast<uint64_t>(mode == 5 ? 1 : commits)});
+        if (mode == 4) continue;
+        const Event event{proxy, mode == 3 ? 4 : 3, static_cast<uint64_t>(mode == 5 ? 1 : commits)};
+        if (!readerMode) {
+            events.push_back(event);
+            continue;
+        }
+        wire.push_back(event);
+        const char byte=1;
+        static_cast<void>(write(pipeFds[1], &byte, 1)); // Reader mode has created the pipe.
     }
 }
 wl_event_queue* wl_display_create_queue(wl_display* value) {
+    const std::lock_guard lock(stateMutex);
     if (value != &display) std::abort();
     ++queues; return new wl_event_queue;
 }
-void wl_event_queue_destroy(wl_event_queue* queue) { --queues; delete queue; }
+void wl_event_queue_destroy(wl_event_queue* queue) { const std::lock_guard lock(stateMutex); --queues; delete queue; }
 void* wl_proxy_create_wrapper(void* value) {
+    const std::lock_guard lock(stateMutex);
     if (value != &display) std::abort();
     return make(&wl_surface_interface, nullptr);
 }
 void wl_proxy_destroy(wl_proxy* proxy) {
+    const std::lock_guard lock(stateMutex);
     std::erase_if(events, [proxy](const auto& event) { return event.proxy == proxy; });
+    std::erase_if(wire, [proxy](const auto& event) { return event.proxy == proxy; });
     std::erase(objects, proxy); delete proxy;
 }
 void wl_proxy_wrapper_destroy(void* proxy) { wl_proxy_destroy(static_cast<wl_proxy*>(proxy)); }
-void wl_proxy_set_queue(wl_proxy* proxy, wl_event_queue* queue) { proxy->queue=queue; }
-uint32_t wl_proxy_get_id(wl_proxy* proxy) { return proxy->id; }
+void wl_proxy_set_queue(wl_proxy* proxy, wl_event_queue* queue) { const std::lock_guard lock(stateMutex); proxy->queue=queue; }
+uint32_t wl_proxy_get_id(wl_proxy* proxy) { const std::lock_guard lock(stateMutex); return proxy->id; }
 int wl_proxy_add_listener(wl_proxy* proxy, void (**listener)(void), void* data) {
+    const std::lock_guard lock(stateMutex);
     if (!proxy->queue || proxy->listener) std::abort();
     proxy->listener=listener; proxy->data=data; return 0;
 }
 void wl_proxy_marshal_array(wl_proxy* proxy, uint32_t opcode, wl_argument*) {
+    const std::lock_guard lock(stateMutex);
     if (std::string_view(proxy->interface->name) != "wp_presentation" || opcode != 0) std::abort();
 }
 wl_proxy* wl_proxy_marshal_array_constructor_versioned(wl_proxy* parent, uint32_t opcode,
         wl_argument* args, const wl_interface* interface, uint32_t version) {
+    const std::lock_guard lock(stateMutex);
     if (version != 1 || !parent->queue) std::abort();
     const std::string_view kind=interface->name;
     if ((kind == "wl_registry" && opcode != 1) || (kind == "wl_callback" && opcode != 0)) std::abort();
@@ -104,6 +145,7 @@ wl_proxy* wl_proxy_marshal_array_constructor_versioned(wl_proxy* parent, uint32_
     return proxy;
 }
 int wl_display_dispatch_queue_pending(wl_display* value, wl_event_queue* queue) {
+    const std::lock_guard lock(stateMutex);
     if (value != &display || !queue) std::abort();
     while (!events.empty()) {
         const auto event=events.front(); events.pop_front();
@@ -140,6 +182,41 @@ int wl_display_dispatch_queue_pending(wl_display* value, wl_event_queue* queue) 
             reinterpret_cast<Fn>(p->listener[2])(p->data,p);
         }
     }
+    return 0;
+}
+// Fake socket reader. libwayland refuses a read intent while the queue holds events, so the observer dispatches first.
+int wl_display_get_fd(wl_display* value) {
+    const std::lock_guard lock(stateMutex);
+    if (value != &display) std::abort();
+    ensurePipe();
+    return pipeFds[0];
+}
+int wl_display_prepare_read_queue(wl_display* value, wl_event_queue* queue) {
+    const std::lock_guard lock(stateMutex);
+    if (value != &display || !queue) std::abort();
+    const bool pending = std::any_of(events.begin(), events.end(),
+        [queue](const Event& event) { return event.proxy->queue == queue; });
+    if (pending) { errno = EAGAIN; return -1; }
+    ++prepared;
+    return 0;
+}
+int wl_display_read_events(wl_display* value) {
+    const std::lock_guard lock(stateMutex);
+    if (value != &display) std::abort();
+    char drain[64];
+    while (read(pipeFds[0], drain, sizeof drain) > 0) {}
+    events.insert(events.end(), wire.begin(), wire.end());
+    wire.clear();
+    ++reads;
+    return 0;
+}
+void wl_display_cancel_read(wl_display* value) {
+    const std::lock_guard lock(stateMutex);
+    if (value != &display) std::abort();
+    ++cancels;
+}
+int wl_display_flush(wl_display* value) {
+    if (value != &display) std::abort();
     return 0;
 }
 }

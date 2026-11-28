@@ -5,12 +5,14 @@
 #include "swapchain/output_margin.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 extern "C" {
@@ -18,7 +20,9 @@ wl_display* fgvk_test_wayland_display();
 wl_surface* fgvk_test_wayland_surface();
 int fgvk_test_wayland_objects();
 int fgvk_test_wayland_feedbacks();
+int fgvk_test_wayland_reads();
 void fgvk_test_wayland_mode(int);
+void fgvk_test_wayland_reader(int);
 void fgvk_test_wayland_commit();
 }
 using fgvk::layer::WaylandPresentationFeedback;
@@ -172,6 +176,35 @@ int main() {
         observer.reset();
         expect(fgvk_test_wayland_objects()==0);
     }
+    // WR1: a started reader reads the socket and dispatches the feedback without a second present.
+    fgvk_test_wayland_mode(0);
+    fgvk_test_wayland_reader(1);
+    {
+        auto observer=WaylandPresentationFeedback::create(fgvk_test_wayland_display(),fgvk_test_wayland_surface(),false);
+        expect(static_cast<bool>(observer));
+        expect(observer->startReader());
+        expect(observer->startReader());
+        lowerResult=VK_SUCCESS;
+        expect(WaylandPresentationFeedback::observe(observer.get(),lower,VK_NULL_HANDLE,info,300,1,false)==VK_SUCCESS);
+        for (int i=0;i<2000 && observer->refreshNs()!=8'000'000u;++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        expect(observer->refreshNs()==8'000'000u);
+        expect(fgvk_test_wayland_reads()>=1);
+        observer->stop();
+        expect(fgvk_test_wayland_objects()==0);
+        expect(!observer->startReader());
+        observer.reset();
+        expect(fgvk_test_wayland_objects()==0);
+    }
+    // WR1: the destructor stops and joins a reader that has not seen a present.
+    {
+        auto observer=WaylandPresentationFeedback::create(fgvk_test_wayland_display(),fgvk_test_wayland_surface(),false);
+        expect(static_cast<bool>(observer));
+        expect(observer->startReader());
+        observer.reset();
+        expect(fgvk_test_wayland_objects()==0);
+    }
+    fgvk_test_wayland_reader(0);
     fgvk::layer::setRealOffsetAutoConfigured(false);
     // Records reach the file through the writer; the test reads it now, so flush first.
     fgvk::layer::present_diagnostics::flushPacingProfileForTests();

@@ -2441,6 +2441,8 @@ namespace {
                 const auto observer = instance_info->waylandPresentation.find(info->surface);
                 if (observer != instance_info->waylandPresentation.end()) waylandPresentation = observer->second;
             }
+            // WR1: keeps the socket read after our last present; NVIDIA's present wait needs a reader.
+            if (waylandPresentation) static_cast<void>(waylandPresentation->startReader());
             auto& swapchainInfo = instance_info->swapchainInfos.emplace(*swapchain, SwapchainInfo {
                 .images = std::move(swapchainImages),
                 .surface = info->surface,
