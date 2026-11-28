@@ -81,10 +81,6 @@ namespace fgvk::layer {
         bool applicationSwapchainTiming{false};
         // Application enabled presentId2+presentWait2 and created this swapchain with both bits.
         bool applicationPresentFeedback{false};
-#if defined(VK_KHR_present_wait2)
-        PFN_vkWaitForPresent2KHR deadlinePresentWait{};
-        bool deadlinePresentWaitUsesExistingIds{};
-#endif
         bool copyTimestampCalibration{false};
         uint32_t ownedPresentTimingTargetStage{};
         VkFormat format;
@@ -297,8 +293,8 @@ namespace fgvk::layer {
 #if defined(VK_KHR_present_wait2) && defined(VK_KHR_present_id2)
         /// GP1: gives the deferred worker the on-screen owner and watcher, when the gate is active.
         void attachDeferredOnScreen();
-        [[nodiscard]] DeferredPresent::Readiness deferredPresentReadiness() const;
 #endif
+        [[nodiscard]] DeferredPresent::Readiness deferredPresentReadiness() const;
         /// OS1: the screen samples of this swapchain, created on first use and shared with the watcher's observer,
         /// the deferred worker and the native Wayland sink.
         std::shared_ptr<ScreenSampleRing> screenRing();
@@ -600,11 +596,6 @@ namespace fgvk::layer {
         PFN_vkWaitForPresent2KHR presentWait2{};
 #endif
         uint64_t presentFeedbackTag{};
-#if defined(VK_KHR_present_wait2)
-        // A synchronous output breaks the preceding-worker-real dependency. The
-        // sequence also keeps lower IDs monotonic across worker lifetimes.
-        std::unique_ptr<std::atomic<uint64_t>> deadlinePresentSequence;
-#endif
         bool refreshQueryConfirmed{false};
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
         PFN_vkGetSwapchainTimingPropertiesEXT swapchainTimingProperties{};

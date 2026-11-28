@@ -431,11 +431,6 @@ public:
         bool batchHold{false};
         bool copyBeforeReadiness{};
         bool acquireAtDeadline{};
-#if defined(VK_KHR_present_wait2)
-        PFN_vkWaitForPresent2KHR deadlinePresentWait{};
-        bool deadlinePresentWaitUsesExistingIds{};
-        std::atomic<uint64_t>* deadlinePresentSequence{};
-#endif
         Clock::duration outputInterval{};
         // GT1: the refresh period the cap uses, in nanoseconds (0 when unknown). The tick lock starts from it.
         int64_t refreshNs{};
@@ -2136,12 +2131,6 @@ private:
         // Last output of the previous batch on this worker, for cross-batch spacing. previousStarted is the
         // start in unsnapped time (GT1); previousActualStarted is the actual start, the floor of the tick snap.
         Clock::time_point previousStarted{}, previousActualStarted{}, previousFinished{}, previousScheduled{};
-#if defined(VK_KHR_present_wait2)
-        VkSwapchainKHR precedingRealSwapchain{};
-        uint64_t precedingRealId{};
-        uint64_t precedingRealSequence{};
-        std::array<uint32_t, 2> recentLowerImages{UINT32_MAX, UINT32_MAX};
-#endif
         bool havePrevious{};
         uint32_t heldLowerImages{};
         Clock::time_point lastBatchFinished{};
@@ -2425,29 +2414,6 @@ private:
                 if (ready.latestOutput != Clock::time_point::max())
                     giveUpAt = std::min(giveUpAt, ready.latestOutput - ready.outputInterval / 4);
             }
-#if defined(VK_KHR_present_wait2)
-            // The wait runs outside both worker and Vulkan queue locks. On timeout
-            // the normal acquire still runs, with the driver's spare images available.
-            const bool waitForReal = current.generated && current.copyActive && ready.acquireAtDeadline &&
-                ready.deadlinePresentWait && ready.deadlinePresentSequence && precedingRealId &&
-                precedingRealSwapchain == current.swapchain &&
-                precedingRealSequence == ready.deadlinePresentSequence->load(std::memory_order_relaxed);
-            VkResult realWaitResult = VK_NOT_READY;
-            const auto realIdToWait = precedingRealId;
-            if (current.generated) precedingRealId = 0;
-            const bool attemptedRealWait = waitForReal && !readinessMiss && !prep.settled &&
-                deadline != Clock::time_point::max();
-            if (attemptedRealWait) {
-                const auto remaining = std::max(giveUpAt - Clock::now(), Clock::duration::zero());
-                const VkPresentWait2InfoKHR wait{
-                    .sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR,
-                    .presentId = realIdToWait,
-                    .timeout = static_cast<uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count()),
-                };
-                realWaitResult = ready.deadlinePresentWait(current.copy.device, current.swapchain, &wait);
-            }
-#endif
             if (!readinessMiss && !prep.settled) {
                 const auto waitStarted = Clock::now();
                 if (ready.expediteOnJoin && !copyTail) {
@@ -2507,21 +2473,6 @@ private:
                 .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
                 .pNext = chain, .swapchainCount = 1, .pPresentIds = &onScreenLowerId,
             };
-#if defined(VK_KHR_present_wait2)
-            const uint64_t deadlineRealSequence = ready.deadlinePresentWait && ready.deadlinePresentSequence &&
-                ready.acquireAtDeadline && current.internalActive && !current.generated && !onScreenIds
-                ? ready.deadlinePresentSequence->fetch_add(1, std::memory_order_relaxed) + 1 : 0;
-            uint64_t deadlineRealId{};
-            if (deadlineRealSequence) {
-                if (metadata.hasId2) deadlineRealId = metadata.id2;
-                else if (!ready.deadlinePresentWaitUsesExistingIds) deadlineRealId = deadlineRealSequence;
-            }
-            VkPresentId2KHR deadlineRealNode{
-                .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
-                .pNext = chain, .swapchainCount = 1, .pPresentIds = &deadlineRealId,
-            };
-            if (deadlineRealId && !metadata.hasId2) chain = &deadlineRealNode;
-#endif
             if (onScreenIds) chain = &onScreenNode;
 #endif
             VkSwapchainPresentModeInfoEXT mode{
@@ -2867,26 +2818,6 @@ private:
                 }
                 delivery->changed.notify_all();
             }
-#if defined(VK_KHR_present_wait2)
-            const bool submittedOutput = !result.skipped &&
-                (result.result == VK_SUCCESS || result.result == VK_SUBOPTIMAL_KHR);
-            if (!current.generated) {
-                precedingRealSwapchain = current.swapchain;
-                precedingRealId = submittedOutput ? deadlineRealId : 0;
-                precedingRealSequence = deadlineRealSequence;
-            } else if (attemptedRealWait && ready.trace) {
-                const bool outsideRecentPair = submittedOutput && recentLowerImages[1] != UINT32_MAX &&
-                    result.imageIndex != recentLowerImages[0] && result.imageIndex != recentLowerImages[1];
-                std::cerr << "framegen-vulkan: deadline present wait: source=" << ready.source
-                          << " real_id=" << realIdToWait << " result=" << realWaitResult
-                          << " skipped=" << result.skipped << " image=" << result.imageIndex
-                          << " outside_recent_pair=" << outsideRecentPair << '\n';
-            }
-            if (ready.deadlinePresentWait && submittedOutput && result.imageIndex != recentLowerImages[0]) {
-                recentLowerImages[1] = recentLowerImages[0];
-                recentLowerImages[0] = result.imageIndex;
-            }
-#endif
             lock.lock();
             batch.aggregate.source = ready.source;
             batch.aggregate.outputInterval = ready.outputInterval;

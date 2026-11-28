@@ -90,7 +90,6 @@ namespace {
         std::unordered_set<VkDevice> presentMeteringDevices;
         std::unordered_set<VkDevice> copyCalibrationDevices;
         std::unordered_set<VkDevice> applicationTimingDevices;
-        std::unordered_set<VkDevice> deadlinePresentWaitDevices;
         std::unordered_set<VkDevice> presentFeedbackDevices;
         struct QueueIdentity {
             VkDevice device{VK_NULL_HANDLE};
@@ -502,8 +501,7 @@ namespace {
             const bool retirementRequested = presentationRetirementRequired(
                 layer_info->root.frameGenerationInteropProvisioned());
             InstanceExtensionQuery extensionQuery;
-            const bool queryTimingCapabilities = retirementRequested || deadlinePresentWaitRequested();
-            if (queryTimingCapabilities) {
+            if (retirementRequested) {
                 // Global enumeration is a loader entrypoint: a lower layer's
                 // vkGetInstanceProcAddr(NULL, ...) may return a pointer that is
                 // unsafe to call (Mesa device_select dereferences missing
@@ -524,7 +522,7 @@ namespace {
                     extensions.push_back(name);
             };
             const auto maintenance1 = surfaceMaintenance1Support(available);
-            const bool timingCapabilities = queryTimingCapabilities &&
+            const bool timingCapabilities = retirementRequested &&
                 std::ranges::any_of(available, [](const auto& extension) {
                     return std::string_view(extension.extensionName) == "VK_KHR_get_surface_capabilities2";
                 });
@@ -826,33 +824,6 @@ namespace {
             }
         }
 #endif
-        bool deadlinePresentWait = false;
-#if defined(VK_KHR_present_wait2) && defined(VK_EXT_present_timing)
-        if (deadlinePresentWaitRequested() &&
-                frameGenerationInteropEnabled && instance_info->surfaceCapabilities2 &&
-                instance_info->funcs.GetPhysicalDeviceFeatures2 && OwnedPresentTiming::ownsNamespace(*info)) {
-            bool hasWaitFeature = false;
-            for (auto* node = static_cast<const VkBaseInStructure*>(info->pNext); node; node = node->pNext)
-                hasWaitFeature |= node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
-            const auto extensions = lowerDeviceExtensions(physdev);
-            const auto supported = [&](const char* name) {
-                return std::ranges::any_of(extensions, [name](const auto& extension) {
-                    return std::strcmp(extension.extensionName, name) == 0;
-                });
-            };
-            if (!hasWaitFeature && supported(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
-                    supported(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME)) {
-                VkPhysicalDevicePresentId2FeaturesKHR ids{
-                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR};
-                VkPhysicalDevicePresentWait2FeaturesKHR wait{
-                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR, .pNext = &ids};
-                VkPhysicalDeviceFeatures2 features{
-                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &wait};
-                instance_info->funcs.GetPhysicalDeviceFeatures2(physdev, &features);
-                deadlinePresentWait = ids.presentId2 && wait.presentWait2;
-            }
-        }
-#endif
         bool presentRetirementEnabled = false;
         bool shaderFloat16Enabled = false;
         // FI1: the calibrated-timestamps extension enabled on the application device, passed to its wrapper.
@@ -879,14 +850,6 @@ namespace {
 
         // create device
         try {
-#if defined(VK_KHR_present_wait2)
-            std::vector<const char*> deadlineExtensions;
-            VkPhysicalDevicePresentId2FeaturesKHR deadlineIds{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, .presentId2 = VK_TRUE};
-            VkPhysicalDevicePresentWait2FeaturesKHR deadlineWait{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR,
-                .pNext = &deadlineIds, .presentWait2 = VK_TRUE};
-#endif
             VkDeviceCreateInfo newInfo = *info;
             privatePresentQueue.apply(newInfo);
             // FI1 (on by default, FGVK_FG_INLINE=0 turns it off): the attached backend runs on this device, so it needs
@@ -1000,23 +963,6 @@ namespace {
                 newInfo,
                 swapchainMaintenance1Extension.value_or(nullptr),
                 [&, newInfo = &newInfo]() {
-#if defined(VK_KHR_present_wait2)
-                    if (deadlinePresentWait) {
-                        for (uint32_t i = 0; i < newInfo->enabledExtensionCount; ++i)
-                            deadlineExtensions.push_back(newInfo->ppEnabledExtensionNames[i]);
-                        for (const auto* name : {VK_KHR_PRESENT_ID_2_EXTENSION_NAME, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME}) {
-                            if (!std::ranges::any_of(deadlineExtensions, [name](const auto* existing) {
-                                    return std::strcmp(name, existing) == 0;
-                                }))
-                                deadlineExtensions.push_back(name);
-                        }
-                        deadlineIds.pNext = const_cast<void*>(newInfo->pNext);
-                        deadlineWait.pNext = ownedPresentTiming ? deadlineIds.pNext : &deadlineIds;
-                        newInfo->pNext = &deadlineWait;
-                        newInfo->enabledExtensionCount = static_cast<uint32_t>(deadlineExtensions.size());
-                        newInfo->ppEnabledExtensionNames = deadlineExtensions.data();
-                    }
-#endif
                     presentRetirementEnabled =
                         swapchainMaintenance1Enabled(*newInfo);
                     shaderFloat16Enabled = vk::shaderFloat16Enabled(newInfo->pNext);
@@ -1047,8 +993,6 @@ namespace {
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
 
-        if (deadlinePresentWait)
-            instance_info->deadlinePresentWaitDevices.insert(*device);
         if (presentRetirementEnabled)
             instance_info->presentRetirementDevices.insert(*device);
         if (ownedPresentTiming)
@@ -1091,7 +1035,6 @@ namespace {
             instance_info->copyCalibrationDevices.erase(*device);
             instance_info->applicationTimingDevices.erase(*device);
             instance_info->presentFeedbackDevices.erase(*device);
-            instance_info->deadlinePresentWaitDevices.erase(*device);
             instance_info->deferredPresentQueues.erase(*device);
         };
         try {
@@ -1564,7 +1507,6 @@ namespace {
         instance_info->copyCalibrationDevices.erase(device);
         instance_info->applicationTimingDevices.erase(device);
         instance_info->presentFeedbackDevices.erase(device);
-        instance_info->deadlinePresentWaitDevices.erase(device);
         AntiLagFrameLimitRegistry::erase(device);
 
         // destroy device
@@ -2273,8 +2215,6 @@ namespace {
             // create swapchain
             VkSwapchainCreateInfoKHR newInfo = *info;
             bool ownedPresentTiming = false;
-            bool deadlinePresentWait = false;
-            [[maybe_unused]] bool deadlinePresentWaitUsesExistingIds = false;
             uint32_t ownedPresentTimingTargetStage{};
             // The application already destroyed this null-old predecessor. A
             // compositor WSI needs it finalized first. Native Wayland can hand
@@ -2327,44 +2267,13 @@ namespace {
                                 driverInfo.pQueueFamilyIndices = transferFamilies.data();
                             }
                         }
-#if defined(VK_KHR_present_wait2)
-                        constexpr VkSwapchainCreateFlagsKHR deadlineFlags =
-                            VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
-                        const bool deadlineModeSupported = deadlinePresentWaitRequested() &&
-                            surfaceOrigin(info->surface) == SurfaceOrigin::Wayland &&
-                            (driverInfo.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
-                                presentModeGroup(driverInfo.pNext).immediate);
-                        deadlinePresentWaitUsesExistingIds = deadlineModeSupported &&
-                            instance_info->presentFeedbackDevices.contains(device) &&
-                            (driverInfo.flags & deadlineFlags) == deadlineFlags;
-                        deadlinePresentWait = deadlinePresentWaitUsesExistingIds;
-                        if (deadlineModeSupported && !deadlinePresentWait &&
-                                instance_info->deadlinePresentWaitDevices.contains(device)) {
-                            VkSurfaceCapabilitiesPresentId2KHR ids{
-                                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR};
-                            VkSurfaceCapabilitiesPresentWait2KHR wait{
-                                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR, .pNext = &ids};
-                            VkSurfaceCapabilities2KHR caps{
-                                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, .pNext = &wait};
-                            const VkPhysicalDeviceSurfaceInfo2KHR surface{
-                                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
-                                .surface = driverInfo.surface};
-                            const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
-                                layer_info->GetInstanceProcAddr(it->second.inst(),
-                                    "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
-                            deadlinePresentWait = query &&
-                                query(it->second.physdev(), &surface, &caps) == VK_SUCCESS &&
-                                ids.presentId2Supported && wait.presentWait2Supported;
-                            if (deadlinePresentWait) driverInfo.flags |= deadlineFlags;
-                        }
-#endif
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
                         // FI4c: the owned timing bits framegen-vulkan ORs into the request, and whether it added the timing
                         // bit (the application did not ask for it). A create ladder step can remove exactly these bits.
                         VkSwapchainCreateFlagsKHR ownedTimingFlagsAdded{};
                         bool ownedTimingAdded = false;
                         // Native surfaces negotiate their own Vulkan timing contract.
-                        if (!deadlinePresentWait && instance_info->presentTimingDevices.contains(device) &&
+                        if (instance_info->presentTimingDevices.contains(device) &&
                                 driverInfo.presentMode == VK_PRESENT_MODE_FIFO_KHR) {
                             const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
                                 layer_info->GetInstanceProcAddr(it->second.inst(),
@@ -2443,23 +2352,11 @@ namespace {
                                 retirementLock.unlock();
                             present_diagnostics::traceVulkanSetup(layerRoleName, *info, attemptInfo,
                                 res, res == VK_SUCCESS ? *swapchain : VK_NULL_HANDLE, device);
-#if defined(VK_KHR_present_wait2)
-                            if (res != VK_SUCCESS && deadlinePresentWait && !deadlinePresentWaitUsesExistingIds &&
-                                    attemptInfo.oldSwapchain == VK_NULL_HANDLE) {
-                                deadlinePresentWait = false;
-                                driverInfo.flags &= ~(deadlineFlags & ~newInfo->flags);
-                                attemptInfo = driverInfo;
-                                *swapchain = VK_NULL_HANDLE;
-                                continue;
-                            }
-#endif
                             if (attempt == LowerCreateAttempt::AsBuilt)
                                 firstResult = res;
                             // The final flags of this attempt. The request line above prints before the owned timing decision.
                             std::cerr << "framegen-vulkan: lower swapchain create: step=" << lowerCreateAttemptName(attempt)
                                       << " owned_present_timing=" << (attemptOwnedTiming ? 1 : 0)
-                                      << " deadline_present_wait=" << (!deadlinePresentWait ? "off"
-                                          : deadlinePresentWaitUsesExistingIds ? "existing-ids" : "layer-ids")
                                       << " flags=0x" << std::hex << attemptInfo.flags << std::dec
                                       << " min_images=" << attemptInfo.minImageCount
                                       << " result=" << static_cast<int>(res) << '\n';
@@ -2553,11 +2450,6 @@ namespace {
                     (newInfo.flags & VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR) != 0 &&
                     (newInfo.flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR) != 0,
 #endif
-#endif
-#if defined(VK_KHR_present_wait2)
-                .deadlinePresentWait = deadlinePresentWait ? reinterpret_cast<PFN_vkWaitForPresent2KHR>(
-                    instance_info->funcs.GetDeviceProcAddr(device, "vkWaitForPresent2KHR")) : nullptr,
-                .deadlinePresentWaitUsesExistingIds = deadlinePresentWaitUsesExistingIds,
 #endif
                 .copyTimestampCalibration = instance_info->copyCalibrationDevices.contains(device),
                 .ownedPresentTimingTargetStage = ownedPresentTimingTargetStage,

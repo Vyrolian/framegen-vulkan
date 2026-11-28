@@ -39,14 +39,6 @@ namespace fgvk::layer {
     return requested;
 }
 
-[[nodiscard]] inline bool deadlinePresentWaitRequested() noexcept {
-    static const bool requested = [] {
-        const auto* value = std::getenv("FGVK_DEADLINE_PRESENT_WAIT");
-        return value && std::string_view(value) == "1";
-    }();
-    return requested && deadlineAcquireRequested();
-}
-
 // An attached backend records on the application's queue, so the source copy is submitted before its batch. A batch
 // that waits on a timeline value the copy has not signalled yet would block that queue. A detached copy follows its batch.
 [[nodiscard]] constexpr bool sourceCopyPrecedesSchedule(const bool attached) noexcept {

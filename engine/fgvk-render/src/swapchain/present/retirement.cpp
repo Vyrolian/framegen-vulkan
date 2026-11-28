@@ -151,12 +151,6 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
 DeferredPresent::Readiness Swapchain::deferredPresentReadiness() const {
     return {
         .acquireAtDeadline = deadlineAcquireRequested(),
-#if defined(VK_KHR_present_wait2)
-        .deadlinePresentWait = this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR
-            ? this->info.deadlinePresentWait : nullptr,
-        .deadlinePresentWaitUsesExistingIds = this->info.deadlinePresentWaitUsesExistingIds,
-        .deadlinePresentSequence = this->deadlinePresentSequence.get(),
-#endif
         // GT1: variable refresh has no fixed tick grid.
         .refreshNs = this->applicationRefreshVariable ? 0 : refreshPeriodNs(this->applicationRefreshHz),
         .observer = this->info.waylandPresentation,
@@ -436,10 +430,6 @@ VkResult Swapchain::queuePresentWithRetirementFence(
         if (this->deferredPresent && this->deferredPresent->olderBatchPending())
             static_cast<void>(this->completeDeferredPresent(UINT64_MAX, false,
                 this->deferredPresent->newestOpen()));
-#if defined(VK_KHR_present_wait2)
-        if (this->deadlinePresentSequence)
-            this->deadlinePresentSequence->fetch_add(1, std::memory_order_relaxed);
-#endif
         // The synchronous real output: copy the application image into a lower image
         // first, then present that lower image after the copy. The copy takes over the
         // present's waits, so the lower image is never presented with a wait it did not consume.
