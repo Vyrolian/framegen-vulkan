@@ -928,9 +928,10 @@ public:
         const std::lock_guard lock(mutex);
         return completedQueue[0].has_value();
     }
-    // TF1: true while a due generated output waits for a lower image, so the worker is behind schedule. The release
-    // gate and the non-gated present wait hold while it is true. The worker clears it when it next waits for a future
-    // deadline, waits for a job, or stops.
+    // TF1b/TF3: true while the worker is behind schedule. TF1b: a due generated output waits for a lower image. TF3: a
+    // whole earlier batch is queued with no output presented (updateQueuedLocked). The release gate and the non-gated
+    // present wait hold while it is true. The worker updates it under mutex when a batch opens or retires, when an
+    // output starts waiting for its lower image or finishes, and clears it before an idle wait and on stop.
     [[nodiscard]] std::shared_ptr<FifoBehind> behindFlag() const { return behind; }
     // Any admitted batch not yet joined, including one that is still outputting.
     [[nodiscard]] bool pending() const {
@@ -1479,8 +1480,10 @@ private:
     mutable std::mutex mutex;
     std::condition_variable changed;
     bool stopping{};
-    // TF1: true while a due generated output waits for a lower image (shared with the release gate, read without the lock).
+    // TF1b/TF3: the behind flag (shared with the release gate, read without the lock). Written under mutex only.
     std::shared_ptr<FifoBehind> behind = std::make_shared<FifoBehind>();
+    // TF1b, under mutex: a due generated output is in its lower-image poll. Set with behind, cleared when it finishes.
+    bool lowerWaiting{};
     // FP3: the park outcomes since the last take. Relaxed atomics: the worker adds to them under mutex, and takeParkCounts
     // exchanges them without it.
     std::array<std::atomic<size_t>, parkCountedOutcomeCount> parkOutcomeCounts{};
@@ -1715,6 +1718,17 @@ private:
         batch.expediteAt = Clock::time_point::max();
         batch.readiness = std::move(ready);
         ++count;
+        updateQueuedLocked();
+    }
+    // TF3: the worker holds a whole batch while a newer true-FIFO batch is pending and the batch before the newest
+    // has no finished output (`consumed` counts finished outputs, and outputs present in order). With one pending
+    // batch the check is false. With three, a partly presented head does not hide a middle batch with no output
+    // presented. TF1b (lowerWaiting) keeps the flag set while a due output waits for its lower image. Called with
+    // mutex held after every change to count, head or consumed.
+    void updateQueuedLocked() {
+        const bool queued = count >= 2 && batches[slotAt(count - 1)].readiness.trueFifo &&
+            batches[slotAt(count - 2)].consumed == 0;
+        behind->set(!stopping && (queued || lowerWaiting));
     }
     void popCompletionLocked() {
         for (size_t i = 0; i + 1 < completedQueue.size(); ++i)
@@ -1725,13 +1739,14 @@ private:
     void retireFinishedHeadsLocked() {
         while (count) {
             Batch& batch = batches[head];
-            if (batch.open || batch.consumed != batch.produced) return;
+            if (batch.open || batch.consumed != batch.produced) break;
             size_t free{};
             while (completedQueue.at(free)) ++free;
             completedQueue[free].emplace(std::move(batch.aggregate));
             head = (head + 1) % slots;
             --count;
         }
+        updateQueuedLocked();
     }
     // GP1: the application's own present ID of a real output (the ID the application waits on), or 0.
     static uint64_t applicationIdOf(const Metadata& metadata) {
@@ -2154,7 +2169,9 @@ private:
 #endif
         for (;;) {
             // TF1: the worker waits for a job, so nothing is behind schedule until the next job's lower image is due.
-            behind->set(false);
+            // TF3: clear only when the wait below blocks. With a job pending the flag keeps the state that
+            // updateQueuedLocked gave it, so a queued backlog still holds the game through the next output.
+            if (!(count && batches[head].consumed < batches[head].produced)) behind->set(false);
             changed.wait(lock, [this] {
                 return stopping || (count && batches[head].consumed < batches[head].produced);
             });
@@ -2432,9 +2449,8 @@ private:
                 if (ready.latestOutput != Clock::time_point::max())
                     giveUpAt = std::min(giveUpAt, ready.latestOutput - ready.outputInterval / 4);
             }
-            // TF1 (trueFifo): the output's deadline is still ahead, so the worker is on schedule before it waits for that deadline.
-            if (ready.trueFifo && deadline > Clock::now())
-                behind->set(false);
+            // TF3: no clear before the deadline wait, so a queued backlog survives the head's first deadline. The
+            // flag is updated when this output finishes.
             if (!readinessMiss && !prep.settled) {
                 const auto waitStarted = Clock::now();
                 if (ready.expediteOnJoin && !copyTail) {
@@ -2700,9 +2716,14 @@ private:
                             }
                         }
                         // TF1 (trueFifo, FIFO only): a due generated output without a free lower image keeps the worker
-                        // behind schedule. TF2 (waitForImage) makes it wait in every present mode.
-                        if (ready.trueFifo && (acquireResult == VK_NOT_READY || acquireResult == VK_TIMEOUT))
+                        // behind schedule. TF2 (waitForImage) makes it wait in every present mode. TF3: the flag is
+                        // written under mutex, like updateQueuedLocked, so the two writes cannot interleave.
+                        if (ready.trueFifo && (acquireResult == VK_NOT_READY || acquireResult == VK_TIMEOUT)) {
+                            lock.lock();
+                            lowerWaiting = true;
                             behind->set(true);
+                            lock.unlock();
+                        }
                         if (acquireResult < 0 || acquireResult == VK_SUCCESS ||
                                 acquireResult == VK_SUBOPTIMAL_KHR)
                             break;
@@ -2862,6 +2883,9 @@ private:
                 batch.aggregate.result = result.result;
             batch.aggregate.calls[batch.aggregate.count++] = result;
             ++batch.consumed;
+            // TF1b ends with its output. TF3 counts this output as presented for the batch before the newest.
+            lowerWaiting = false;
+            updateQueuedLocked();
             if (batch.consumed == batch.produced) lastBatchFinished = Clock::now();
             // The worker is done with an internal real job; drop its owner reference.
             batch.jobs[index].internal = {};

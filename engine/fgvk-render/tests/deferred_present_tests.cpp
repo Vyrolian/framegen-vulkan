@@ -825,6 +825,131 @@ void trueFifoBehindFlag() {
     const auto behind = worker.behindFlag();
     expect(behind && !behind->behind.load(), "a new worker reported itself behind schedule");
 }
+// TF3: the flag polls on a short sleep, bounded, so a missed transition fails the test instead of hanging it.
+void waitForBehindFlag(const std::shared_ptr<FifoBehind>& behind, bool value) {
+    const auto until = DeferredPresent::Clock::now() + 5s;
+    while (behind->behind.load() != value && DeferredPresent::Clock::now() < until)
+        std::this_thread::sleep_for(100us);
+}
+// TF3: a true-FIFO batch admitted behind an earlier batch with no output presented holds the game until that
+// output presents.
+void trueFifoQueuedBatchHoldsUntilHeadPresents() {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
+    VkSemaphore wait = handle<VkSemaphore>(12);
+    uint32_t image = 0;
+    VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+    DeferredPresent worker(queue, timedPresent);
+    timedImages.clear();
+    const auto behind = worker.behindFlag();
+    const auto start = DeferredPresent::Clock::now();
+    // The head's only output is due in 300 ms, so it has no output presented while the newer batch is admitted.
+    expect(worker.beginBatch(1, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 300ms),
+        "trueFifo head batch rejected");
+    worker.closeBatch();
+    ++image;
+    expect(worker.beginBatch(1, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 300ms),
+        "trueFifo newer batch rejected");
+    worker.closeBatch();
+    expect(behind->behind.load(), "a newer batch with an unpresented head did not hold the game");
+    waitForBehindFlag(behind, false);
+    expect(!behind->behind.load(), "the game stayed held after the head's first output presented");
+    expect(worker.finish(UINT64_MAX).has_value() && worker.finish(UINT64_MAX).has_value(),
+        "trueFifo batches did not complete");
+    expect(timedImages.size() == 2 && timedImages[0].first == 0 && timedImages[1].first == 1,
+        "trueFifo outputs presented out of order");
+}
+// TF3: with three pending batches the check reads the batch before the newest, so a partly presented head does not
+// hide a middle batch with no output presented.
+void trueFifoQueuedMiddleBatchHoldsGame() {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
+    VkSemaphore wait = handle<VkSemaphore>(12);
+    uint32_t image = 0;
+    VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+    DeferredPresent worker(queue, timedPresent);
+    timedImages.clear();
+    const auto behind = worker.behindFlag();
+    const auto start = DeferredPresent::Clock::now();
+    // The head has two outputs: the first is due now, the second in 200 ms. The middle's only output is due in 600 ms.
+    expect(worker.beginBatch(2, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start),
+        "trueFifo head batch rejected");
+    image = 1;
+    expect(worker.enqueue(info, start + 200ms), "trueFifo head's second output rejected");
+    worker.closeBatch();
+    image = 2;
+    expect(worker.beginBatch(1, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 600ms),
+        "trueFifo middle batch rejected");
+    worker.closeBatch();
+    image = 3;
+    expect(worker.beginBatch(1, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 600ms),
+        "trueFifo newest batch rejected");
+    worker.closeBatch();
+    // The head's first output presents at once. The middle still has none, so the game stays held.
+    std::this_thread::sleep_for(50ms);
+    expect(behind->behind.load(), "a partly presented head hid a middle batch with no output presented");
+    // The head's second output presents at 200 ms, and the middle's only output is due at 600 ms: still held at 400 ms.
+    std::this_thread::sleep_until(start + 400ms);
+    expect(behind->behind.load(),
+        "the head's last output released the game while the middle batch had no output presented");
+    waitForBehindFlag(behind, false);
+    expect(!behind->behind.load(), "the game stayed held after the middle batch's first output presented");
+    expect(worker.finish(UINT64_MAX).has_value() && worker.finish(UINT64_MAX).has_value() &&
+        worker.finish(UINT64_MAX).has_value(), "trueFifo middle batches did not complete");
+    expect(timedImages.size() == 4 && timedImages[0].first == 0 && timedImages[1].first == 1 &&
+            timedImages[2].first == 2 && timedImages[3].first == 3,
+        "trueFifo middle-batch outputs presented out of order");
+}
+// TF3: one pending batch never holds the game.
+void trueFifoSingleBatchDoesNotHoldGame() {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
+    VkSemaphore wait = handle<VkSemaphore>(12);
+    uint32_t image = 0;
+    VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+    DeferredPresent worker(queue, timedPresent);
+    const auto behind = worker.behindFlag();
+    const auto start = DeferredPresent::Clock::now();
+    expect(worker.beginBatch(1, {.overlap = true, .trueFifo = true}) && worker.enqueue(info, start + 100ms),
+        "single trueFifo batch rejected");
+    expect(!behind->behind.load(), "a single pending batch held the game");
+    worker.closeBatch();
+    expect(worker.finish(UINT64_MAX).has_value(), "single trueFifo batch did not complete");
+    expect(!behind->behind.load(), "a finished single batch left the game held");
+}
+// TF3: without trueFifo, a queued batch never holds the game.
+void ordinaryQueuedBatchDoesNotHoldGame() {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
+    VkSemaphore wait = handle<VkSemaphore>(12);
+    uint32_t image = 0;
+    VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+    DeferredPresent worker(queue, timedPresent);
+    const auto behind = worker.behindFlag();
+    const auto start = DeferredPresent::Clock::now();
+    expect(worker.beginBatch(1, {.overlap = true}) && worker.enqueue(info, start + 300ms),
+        "ordinary head batch rejected");
+    worker.closeBatch();
+    ++image;
+    expect(worker.beginBatch(1, {.overlap = true}) && worker.enqueue(info, start + 300ms),
+        "ordinary newer batch rejected");
+    worker.closeBatch();
+    expect(!behind->behind.load(), "a batch without true FIFO held the game");
+    expect(worker.finish(UINT64_MAX).has_value() && worker.finish(UINT64_MAX).has_value(),
+        "ordinary batches did not complete");
+}
 void overlapAcquireDoesNotDrainFutureOutputs() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
@@ -6626,6 +6751,8 @@ int main(int argc, char** argv) {
     releasedBatchBoundsAndExpedites(); overlappingBatchRetainsOlder(); overlappingBatchAdmitsAfterWorkerRetires();
     nonOverlappableDoesNotRetain();
     trueFifoBehindFlag();
+    trueFifoQueuedBatchHoldsUntilHeadPresents(); trueFifoQueuedMiddleBatchHoldsGame();
+    trueFifoSingleBatchDoesNotHoldGame(); ordinaryQueuedBatchDoesNotHoldGame();
     overlapAcquireDoesNotDrainFutureOutputs();
     overlapRingOfThree(); overlapAcceptsPresentId(); overlapAcceptsOwnedPresentId(); crossBatchChaining();
     twoIdentifiedBatchesJoinTheirOwnRecords(); threeIdentifiedBatchesJoinInAnyOrder();
