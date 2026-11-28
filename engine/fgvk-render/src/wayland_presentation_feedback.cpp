@@ -6,10 +6,12 @@
 #include "present_diagnostics.hpp"
 #include "swapchain/uncapped_auto_cap.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -34,6 +36,24 @@ uint64_t hostNow() {
 template<class T> bool symbol(void* library, T& target, const char* name) {
     target = reinterpret_cast<T>(dlsym(library, name));
     return target != nullptr;
+}
+// WR2: the present ID of a single-swapchain present, from its VkPresentIdKHR or VkPresentId2KHR node; 0 when none.
+// The chain walk is bounded like the layer's other present-chain walks.
+uint64_t presentIdOf(const VkPresentInfoKHR& info) noexcept {
+    const auto* node = static_cast<const VkBaseInStructure*>(info.pNext);
+    for (unsigned depth = 0; node && depth < 8; ++depth, node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR) {
+            const auto* ids = reinterpret_cast<const VkPresentIdKHR*>(node);
+            return ids->swapchainCount == 1 && ids->pPresentIds ? ids->pPresentIds[0] : 0;
+        }
+#if defined(VK_KHR_present_id2)
+        if (node->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) {
+            const auto* ids = reinterpret_cast<const VkPresentId2KHR*>(node);
+            return ids->swapchainCount == 1 && ids->pPresentIds ? ids->pPresentIds[0] : 0;
+        }
+#endif
+    }
+    return 0;
 }
 }
 
@@ -102,6 +122,8 @@ struct WaylandPresentationFeedback::Impl {
         wl_proxy* proxy{};
         Sample sample;
         uint32_t syncedMilliHz{}; // X7: the mode rate of the output sync_output named, if it is ours.
+        VkSwapchainKHR swapchain{}; // WR2: the swapchain and present ID of the present, 0 ID when it has none.
+        uint64_t presentId{};
     };
     std::array<Pending, 256> pending{};
     // Samples are queued as they happen. A sample the queue refuses is counted here and reported
@@ -111,6 +133,11 @@ struct WaylandPresentationFeedback::Impl {
     // X6: the output refresh from the last presented event (0 unknown or variable). Written under
     // mutex by presented(), read lock-free by the present path's refresh query.
     std::atomic<uint32_t> refreshNs{0};
+    // WR2: the newest settled present ID (presented or discarded feedback with a present ID) of settledSwapchain.
+    // Guarded by mutex; settledChanged wakes waitSettled() on each change and on stop().
+    VkSwapchainKHR settledSwapchain{};
+    uint64_t settledId{};
+    std::condition_variable settledChanged;
     // X7: the wl_output globals bound at version 1 on the private queue, up to eight. Each element is its
     // listener's data, so it stays at one address while its proxy lives.
     struct Output {
@@ -164,6 +191,17 @@ struct WaylandPresentationFeedback::Impl {
         if (!diagnostics) return;
         if (dropped && present_diagnostics::recordWaylandGap(token, dropped)) dropped = 0;
         if (!present_diagnostics::recordWaylandSample(token, sample)) ++dropped;
+    }
+    // WR2: a present with an ID was presented or discarded. A different swapchain restarts the watermark.
+    // Caller holds mutex.
+    void settle(VkSwapchainKHR swapchain, uint64_t presentId) noexcept {
+        if (swapchain != settledSwapchain) {
+            settledSwapchain = swapchain;
+            settledId = presentId;
+        } else {
+            settledId = std::max(settledId, presentId);
+        }
+        settledChanged.notify_all();
     }
     static void globalAdded(void* data, wl_proxy*, uint32_t name, const char* interface, uint32_t version) noexcept {
         auto& self = *static_cast<Impl*>(data);
@@ -249,6 +287,7 @@ struct WaylandPresentationFeedback::Impl {
         sample.flags = flags;
         item.owner->record(sample);
         if (validTimestamp) item.owner->pushScreenSample(sample);
+        if (item.presentId) item.owner->settle(item.swapchain, item.presentId); // WR2
         item.owner->destroy(item.proxy);
         item.proxy = nullptr;
     }
@@ -258,6 +297,7 @@ struct WaylandPresentationFeedback::Impl {
         sample.event = Event::Discarded;
         sample.received = hostNow();
         item.owner->record(sample);
+        if (item.presentId) item.owner->settle(item.swapchain, item.presentId); // WR2
         item.owner->destroy(item.proxy);
         item.proxy = nullptr;
     }
@@ -323,22 +363,28 @@ struct WaylandPresentationFeedback::Impl {
         }
     }
 
-    uint64_t before(uint64_t context, uint64_t source, uint32_t image, bool generated) {
+    uint64_t before(uint64_t context, uint64_t source, uint32_t image, bool generated,
+            VkSwapchainKHR swapchain, uint64_t presentId) {
         if (stopped) return 0;
         if (dispatchPending(display, queue) < 0) {
             // With the reader started it may hold a read intent on this queue, so the queue is left for stop().
-            if (readerStarted) stopped = true;
+            if (readerStarted) {
+                stopped = true;
+                settledChanged.notify_all();
+            }
             else cleanup();
             return 0;
         }
         requestedId = 0;
         // Without diagnostics only the refresh source asks, on the UncappedAutoCap cadence. A rate is known
         // from the refresh (X6) or from the output's mode while the refresh is 0 (X7). OS1: an open screen
-        // sink asks for every present.
+        // sink asks for every present. WR2: with the reader started, every present with an ID asks, so the
+        // compositor's feedback can complete its present wait.
         const uint64_t presentIndex = presents++;
         const bool known = refreshNs.load(std::memory_order_relaxed) != 0 ||
             outputMilliHz.load(std::memory_order_relaxed) != 0;
-        if (!diagnostics && !screenSinkOpen() && !UncappedAutoCap::waylandFeedbackDue(presentIndex, known))
+        const bool settles = readerStarted && presentId != 0;
+        if (!settles && !diagnostics && !screenSinkOpen() && !UncappedAutoCap::waylandFeedbackDue(presentIndex, known))
             return 0;
         Sample sample{.event = Event::Request, .id = ++nextId, .context = context,
             .source = source, .image = image, .generated = generated, .requested = hostNow(), .clock = clockId};
@@ -355,6 +401,8 @@ struct WaylandPresentationFeedback::Impl {
                 item.owner = this;
                 item.sample = sample;
                 item.syncedMilliHz = 0;
+                item.swapchain = swapchain;
+                item.presentId = presentId;
                 wl_argument args[2]{};
                 args[0].o = surface;
                 item.proxy = construct(presentation, 1, args, &feedbackInterface, 1);
@@ -459,6 +507,7 @@ struct WaylandPresentationFeedback::Impl {
         if (cleaned) return;
         cleaned = true;
         stopped = true;
+        settledChanged.notify_all(); // WR2: waitSettled() callers return once stopped.
         for (auto& item : pending) {
             if (!item.proxy) continue;
             auto sample = item.sample;
@@ -521,6 +570,27 @@ void WaylandPresentationFeedback::stop() noexcept {
     impl->stopReader();
     try { const std::lock_guard lock(impl->mutex); impl->cleanup(); } catch (...) {}
 }
+// WR2: the wait and the settled watermark share the observer mutex; the wait releases it while it sleeps.
+bool WaylandPresentationFeedback::waitSettled(VkSwapchainKHR swapchain, uint64_t presentId,
+        std::chrono::nanoseconds timeout) noexcept {
+    try {
+        std::unique_lock lock(impl->mutex);
+        const auto settled = [&] { return impl->settledSwapchain == swapchain && impl->settledId >= presentId; };
+        if (!impl->readerStarted || impl->stopped) return settled();
+        impl->settledChanged.wait_for(lock, timeout, [&] { return settled() || impl->stopped; });
+        return settled();
+    } catch (...) {
+        return false;
+    }
+}
+bool WaylandPresentationFeedback::readerRunning() const noexcept {
+    try {
+        const std::lock_guard lock(impl->mutex);
+        return impl->readerStarted && !impl->stopped;
+    } catch (...) {
+        return false;
+    }
+}
 VkResult WaylandPresentationFeedback::observe(void* owner, PFN_vkQueuePresentKHR lower, VkQueue queue,
         const VkPresentInfoKHR& info, uint64_t context, uint64_t source, bool generated,
         uint64_t* feedbackId) noexcept {
@@ -533,8 +603,11 @@ VkResult WaylandPresentationFeedback::observe(void* owner, PFN_vkQueuePresentKHR
     Clock::time_point costBefore{}, costAfterStarted{};
     try {
         lock.lock();
-        if (info.swapchainCount == 1 && info.pImageIndices)
-            id = self.before(context, source, *info.pImageIndices, generated);
+        if (info.swapchainCount == 1 && info.pImageIndices) {
+            // WR2: the swapchain and present ID that the compositor's feedback settles (0 ID when none).
+            const VkSwapchainKHR swapchain = info.pSwapchains ? info.pSwapchains[0] : VK_NULL_HANDLE;
+            id = self.before(context, source, *info.pImageIndices, generated, swapchain, presentIdOf(info));
+        }
     } catch (...) {}
     if (measured) costBefore = Clock::now();
     const auto started = hostNow();

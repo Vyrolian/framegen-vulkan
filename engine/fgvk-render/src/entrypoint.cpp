@@ -102,6 +102,10 @@ namespace {
         std::unordered_map<VkSurfaceKHR, std::shared_ptr<WaylandPresentationFeedback>> waylandPresentation;
         std::unordered_map<VkSwapchainKHR, ls::R<vk::Vulkan>> swapchains;
         std::unordered_map<VkSwapchainKHR, SwapchainInfo> swapchainInfos;
+        // WR2: the Wayland observer of each swapchain whose reader started, which completes its present waits from
+        // the compositor's feedback. Never held across a driver call; the observer dies outside the lock.
+        std::mutex presentWaitObserversMutex;
+        std::unordered_map<VkSwapchainKHR, std::shared_ptr<WaylandPresentationFeedback>> presentWaitObservers;
         std::unordered_set<VkSwapchainKHR> nativeSwapchains;
         // F5 layer-owned application images, keyed like swapchainInfos.
         std::unordered_map<VkSwapchainKHR, std::shared_ptr<InternalSwapchainImages>> internalSwapchains;
@@ -1618,9 +1622,59 @@ namespace {
         return result;
     }
 
-    // Instrument only an application-invoked wait. Do not invent completion,
-    // shorten timeouts, reinterpret present IDs, or take a swapchain-owner lock
-    // across the driver's blocking call. GPA gates retain optional support.
+    // WR2: removes the observer of `swapchain`, if any, and returns it. The caller's copy is destroyed after this
+    // returns, so an observer whose last owner this is (and whose reader it joins) dies outside the mutex.
+    std::shared_ptr<WaylandPresentationFeedback> takePresentWaitObserver(const VkSwapchainKHR swapchain) {
+        const std::lock_guard lock(instance_info->presentWaitObserversMutex);
+        const auto found = instance_info->presentWaitObservers.find(swapchain);
+        if (found == instance_info->presentWaitObservers.end()) return {};
+        auto taken = std::move(found->second);
+        instance_info->presentWaitObservers.erase(found);
+        return taken;
+    }
+
+    // WR2: completes a present wait from the compositor's presented/discarded feedback for that present or a later
+    // one, and calls the driver's wait otherwise. The observer is copied under its mutex, and the driver is called
+    // with no lock held. While the feedback runs, the driver is polled with a zero timeout every 2 ms, which bounds
+    // how long a wait can lag the feedback; once the reader stops, the driver takes the budget that is left.
+    template<typename Next>
+    VkResult waitWithCompositorFeedback(const VkSwapchainKHR swapchain, const uint64_t lowerId,
+            const uint64_t remaining, Next&& next) {
+        std::shared_ptr<WaylandPresentationFeedback> observer;
+        {
+            const std::lock_guard lock(instance_info->presentWaitObserversMutex);
+            if (const auto found = instance_info->presentWaitObservers.find(swapchain);
+                    found != instance_info->presentWaitObservers.end())
+                observer = found->second;
+        }
+        // A zero lower ID names no present, so the driver answers for it.
+        if (!observer || lowerId == 0 || !observer->readerRunning()) return next(lowerId, remaining);
+        using Nanos = std::chrono::nanoseconds;
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        const Nanos budget = remaining == UINT64_MAX ? Nanos::max()
+            : Nanos(static_cast<int64_t>(std::min<uint64_t>(remaining, INT64_MAX)));
+        const Nanos pollInterval = std::chrono::milliseconds(2);
+        for (;;) {
+            if (observer->waitSettled(swapchain, lowerId, Nanos::zero())) return VK_SUCCESS;
+            if (!observer->readerRunning()) {
+                const auto elapsed = std::chrono::duration_cast<Nanos>(Clock::now() - start);
+                const Nanos left = budget > elapsed ? budget - elapsed : Nanos::zero();
+                return next(lowerId, remaining == UINT64_MAX ? UINT64_MAX : static_cast<uint64_t>(left.count()));
+            }
+            const VkResult result = next(lowerId, 0);
+            if (result != VK_TIMEOUT) return result;
+            const auto elapsed = std::chrono::duration_cast<Nanos>(Clock::now() - start);
+            if (remaining != UINT64_MAX && elapsed >= budget) return VK_TIMEOUT;
+            const Nanos slice = std::min(pollInterval, budget - elapsed);
+            if (observer->waitSettled(swapchain, lowerId, slice)) return VK_SUCCESS;
+        }
+    }
+
+    // Instrument only an application-invoked wait. Completion comes only from the driver, or from the
+    // compositor's presented/discarded feedback for that present or a later one (WR2). Do not shorten
+    // timeouts, reinterpret present IDs, or take a swapchain-owner lock across the driver's blocking call.
+    // GPA gates retain optional support.
     VkResult VKAPI_CALL myvkWaitForPresentKHRBody(VkDevice device,
             VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout);
     VkResult VKAPI_CALL myvkWaitForPresentKHR(VkDevice device,
@@ -1639,7 +1693,11 @@ namespace {
                 const auto started = ReleaseGate::Clock::now();
                 // GP1: the lower ID (the application's own ID outside the on-screen gate).
                 const auto result = DeferredPresent::waitForPresent(device, swapchain, presentId, timeout,
-                    [&](uint64_t lowerId, uint64_t remaining) { return next(device, swapchain, lowerId, remaining); });
+                    [&](uint64_t lowerId, uint64_t remaining) {
+                        // WR2: see waitWithCompositorFeedback.
+                        return waitWithCompositorFeedback(swapchain, lowerId, remaining,
+                            [&](uint64_t id, uint64_t wait) { return next(device, swapchain, id, wait); });
+                    });
                 return noteInternalPresentWaitError(swapchain,
                     holdPresentRelease(swapchain, presentId, timeout, started, result));
             });
@@ -1664,11 +1722,15 @@ namespace {
                 const auto started = ReleaseGate::Clock::now();
                 const auto result = DeferredPresent::waitForPresent(device, swapchain, info->presentId, info->timeout,
                     [&](uint64_t lowerId, uint64_t remaining) {
-                        // GP1: the lower ID (the application's own ID outside the on-screen gate).
-                        auto adjusted = *info;
-                        adjusted.presentId = lowerId;
-                        adjusted.timeout = remaining;
-                        return next(device, swapchain, &adjusted);
+                        // WR2: see waitWithCompositorFeedback. The lower ID is the one GP1 names below.
+                        return waitWithCompositorFeedback(swapchain, lowerId, remaining,
+                            [&](uint64_t id, uint64_t wait) {
+                                // GP1: the lower ID (the application's own ID outside the on-screen gate).
+                                auto adjusted = *info;
+                                adjusted.presentId = id;
+                                adjusted.timeout = wait;
+                                return next(device, swapchain, &adjusted);
+                            });
                     });
                 return noteInternalPresentWaitError(swapchain,
                     holdPresentRelease(swapchain, info->presentId, info->timeout, started, result));
@@ -2196,6 +2258,7 @@ namespace {
 
             instance_info->swapchains.erase(createdSwapchain);
             instance_info->swapchainInfos.erase(createdSwapchain);
+            static_cast<void>(takePresentWaitObserver(createdSwapchain)); // WR2
             instance_info->nativeSwapchains.erase(createdSwapchain);
             ReflexPresentAttributionRegistry::erase(createdSwapchain);
             if (auto internal = instance_info->internalSwapchains.extract(createdSwapchain); !internal.empty())
@@ -2442,7 +2505,13 @@ namespace {
                 if (observer != instance_info->waylandPresentation.end()) waylandPresentation = observer->second;
             }
             // WR1: keeps the socket read after our last present; NVIDIA's present wait needs a reader.
-            if (waylandPresentation) static_cast<void>(waylandPresentation->startReader());
+            const bool waylandReaderStarted = waylandPresentation && waylandPresentation->startReader();
+            // WR2: a started reader completes this swapchain's present waits from the compositor's feedback.
+            // Inserted before the move below; the failure path erases it.
+            if (waylandReaderStarted) {
+                const std::lock_guard lock(instance_info->presentWaitObserversMutex);
+                instance_info->presentWaitObservers.insert_or_assign(*swapchain, waylandPresentation);
+            }
             auto& swapchainInfo = instance_info->swapchainInfos.emplace(*swapchain, SwapchainInfo {
                 .images = std::move(swapchainImages),
                 .surface = info->surface,
@@ -3180,6 +3249,7 @@ namespace {
         ReflexFrameLimitRegistry::erase(swapchain);
         ReflexPresentAttributionRegistry::erase(swapchain);
         instance_info->swapchainInfos.erase(swapchain);
+        static_cast<void>(takePresentWaitObserver(swapchain)); // WR2: no wait is completed from a destroyed swapchain
         instance_info->swapchains.erase(swapchain);
         instance_info->nativeSwapchains.erase(swapchain);
         // Removed before the lower destroy. A retired context keeps the object

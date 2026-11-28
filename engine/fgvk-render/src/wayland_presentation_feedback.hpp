@@ -26,6 +26,10 @@ public:
     // Returns true when running; false after stop() or when libwayland lacks the reader functions.
     bool startReader() noexcept;
     void stop() noexcept;
+    // WR2: waits until a lower present of `swapchain` with an ID >= `presentId` was presented or discarded, up to `timeout`. True when it was; false on timeout, without a running reader, or after stop(). Lock: the observer mutex only.
+    bool waitSettled(VkSwapchainKHR swapchain, uint64_t presentId, std::chrono::nanoseconds timeout) noexcept;
+    // WR2: true from startReader() until stop(). Lock: the observer mutex only.
+    [[nodiscard]] bool readerRunning() const noexcept;
     // OS1: the ring that presented outputs of this surface are pushed to, held weakly. With an open sink and
     // correction enabled every present asks for feedback. A presented event with a valid
     // timestamp on CLOCK_MONOTONIC is pushed; other clocks give no sample.

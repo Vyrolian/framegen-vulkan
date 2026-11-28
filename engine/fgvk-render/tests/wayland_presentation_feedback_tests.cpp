@@ -6,7 +6,9 @@
 
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -24,6 +26,7 @@ int fgvk_test_wayland_reads();
 void fgvk_test_wayland_mode(int);
 void fgvk_test_wayland_reader(int);
 void fgvk_test_wayland_commit();
+void fgvk_test_wayland_discard_next(int);
 }
 using fgvk::layer::WaylandPresentationFeedback;
 namespace {
@@ -36,6 +39,23 @@ VkResult VKAPI_CALL lower(VkQueue, const VkPresentInfoKHR* info) {
     ++lowerCalls;
     fgvk_test_wayland_commit();
     return lowerResult;
+}
+// WR2: a fake swapchain handle with the given value. VkSwapchainKHR is a pointer or a 64-bit integer, by platform.
+VkSwapchainKHR swapchainHandle(uintptr_t value) {
+    VkSwapchainKHR handle{};
+    std::memcpy(&handle, &value, sizeof handle);
+    return handle;
+}
+// WR2: one present of `swapchain` carrying VkPresentIdKHR `presentId` (0 sends no ID node), observed by `observer`.
+VkResult presentWithId(WaylandPresentationFeedback& observer, VkSwapchainKHR swapchain, uint64_t presentId) {
+    uint32_t image=0;
+    const uint64_t id=presentId;
+    VkPresentIdKHR ids{.sType=VK_STRUCTURE_TYPE_PRESENT_ID_KHR,.swapchainCount=1,.pPresentIds=&id};
+    VkPresentInfoKHR info{.sType=VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,.pNext=presentId ? &ids : nullptr,
+        .swapchainCount=1,.pSwapchains=&swapchain,.pImageIndices=&image};
+    expected=&info;
+    lowerResult=VK_SUCCESS;
+    return WaylandPresentationFeedback::observe(&observer,lower,VK_NULL_HANDLE,info,400,presentId,false);
 }
 }
 int main() {
@@ -201,6 +221,60 @@ int main() {
         auto observer=WaylandPresentationFeedback::create(fgvk_test_wayland_display(),fgvk_test_wayland_surface(),false);
         expect(static_cast<bool>(observer));
         expect(observer->startReader());
+        observer.reset();
+        expect(fgvk_test_wayland_objects()==0);
+    }
+    // WR2: with the reader started, a present with an ID is completed by its presented or discarded feedback, and a
+    // wait for that ID (or a lower one on the same swapchain) returns once the feedback arrives.
+    {
+        using namespace std::chrono_literals;
+        const VkSwapchainKHR sw=swapchainHandle(0x1234);
+        const VkSwapchainKHR sw2=swapchainHandle(0x5678);
+        fgvk_test_wayland_mode(0);
+        fgvk_test_wayland_reader(1);
+        auto observer=WaylandPresentationFeedback::create(fgvk_test_wayland_display(),fgvk_test_wayland_surface(),false);
+        expect(static_cast<bool>(observer));
+        expect(observer->startReader());
+        expect(!observer->waitSettled(sw,1,0ns)); // (a) nothing settled before any present
+        fgvk_test_wayland_discard_next(1);
+        expect(presentWithId(*observer,sw,1)==VK_SUCCESS);
+        expect(observer->waitSettled(sw,1,2s)); // (a) a discarded present completes its wait
+        expect(presentWithId(*observer,sw,2)==VK_SUCCESS);
+        expect(observer->waitSettled(sw,2,2s)); // (b) a presented present completes its wait
+        expect(!observer->waitSettled(sw,3,20ms));
+        expect(presentWithId(*observer,sw,0)==VK_SUCCESS);
+        expect(observer->waitSettled(sw,2,0ns)); // (c) a present without an ID leaves the watermark alone
+        expect(!observer->waitSettled(sw,3,20ms));
+        expect(presentWithId(*observer,sw2,1)==VK_SUCCESS);
+        expect(observer->waitSettled(sw2,1,2s)); // (d) the newest swapchain's watermark
+        expect(!observer->waitSettled(sw,2,0ns));
+        {
+            // (e) a waiter blocked on an ID that never settles returns soon after stop().
+            const auto started=std::chrono::steady_clock::now();
+            bool settled=true;
+            std::thread waiter([&] { settled=observer->waitSettled(sw,99,10s); });
+            std::this_thread::sleep_for(20ms);
+            observer->stop();
+            waiter.join();
+            expect(!settled);
+            expect(std::chrono::steady_clock::now()-started < 2s);
+        }
+        observer.reset();
+        expect(fgvk_test_wayland_objects()==0);
+        // (f) without a started reader the wait never blocks, and IDed presents follow the old cadence.
+        fgvk_test_wayland_reader(0);
+        fgvk_test_wayland_mode(0);
+        observer=WaylandPresentationFeedback::create(fgvk_test_wayland_display(),fgvk_test_wayland_surface(),false);
+        expect(static_cast<bool>(observer));
+        const auto started=std::chrono::steady_clock::now();
+        expect(!observer->waitSettled(sw,1000,10s));
+        expect(std::chrono::steady_clock::now()-started < 5s);
+        lowerResult=VK_SUCCESS;
+        for (uint64_t id=1;id<=480;++id)
+            expect(presentWithId(*observer,sw,id)==VK_SUCCESS);
+        expect(fgvk_test_wayland_feedbacks()==2); // presents 0 and 240 only, as without IDs
+        expect(!observer->waitSettled(sw,1000,0ns));
+        observer->stop();
         observer.reset();
         expect(fgvk_test_wayland_objects()==0);
     }

@@ -39,6 +39,8 @@ bool readerMode{};
 int pipeFds[2]{-1,-1};
 int prepared{}, reads{}, cancels{};
 int mode{}, queues{}, feedbacks{}, commits{};
+// WR2: the number of the next feedback events commit queues that are `discarded`, whatever the mode.
+int discardNext{};
 uint32_t nextId{10};
 // Every exported function that touches the state above takes this lock. Dispatch calls listeners, and they destroy
 // proxies, so the lock is recursive.
@@ -70,6 +72,8 @@ int fgvk_test_wayland_objects() { const std::lock_guard lock(stateMutex); return
 int fgvk_test_wayland_feedbacks() { const std::lock_guard lock(stateMutex); return feedbacks; }
 int fgvk_test_wayland_reads() { const std::lock_guard lock(stateMutex); return reads; }
 void fgvk_test_wayland_mode(int value) { const std::lock_guard lock(stateMutex); mode=value; feedbacks=commits=reads=0; }
+// WR2: the next `count` feedback events that a commit queues are `discarded` (kind 4), whatever the mode.
+void fgvk_test_wayland_discard_next(int count) { const std::lock_guard lock(stateMutex); discardNext=count; }
 // Reader mode makes presented events wait for the fake reader; turning it on creates the pipe.
 void fgvk_test_wayland_reader(int on) {
     const std::lock_guard lock(stateMutex);
@@ -83,7 +87,12 @@ void fgvk_test_wayland_commit() {
         if (std::string_view(proxy->interface->name) != "wp_presentation_feedback" || proxy->submitted) continue;
         proxy->submitted=true;
         if (mode == 4) continue;
-        const Event event{proxy, mode == 3 ? 4 : 3, static_cast<uint64_t>(mode == 5 ? 1 : commits)};
+        int kind = mode == 3 ? 4 : 3;
+        if (discardNext > 0) {
+            --discardNext;
+            kind = 4;
+        }
+        const Event event{proxy, kind, static_cast<uint64_t>(mode == 5 ? 1 : commits)};
         if (!readerMode) {
             events.push_back(event);
             continue;
