@@ -197,6 +197,8 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
     readiness.batchHold = this->profile.batch_hold;
     readiness.trueFifo = trueFifoRequested() && deadlineAcquireRequested() &&
             this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR;
+    // TF2: every present mode waits for the lower image; only FIFO also holds the game (trueFifo).
+    readiness.waitForImage = trueFifoRequested() && deadlineAcquireRequested();
     readiness.copyBeforeReadiness = earlyGeneratedCopy && this->info.surfaceOrigin == SurfaceOrigin::Wayland &&
             (this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
              this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR);

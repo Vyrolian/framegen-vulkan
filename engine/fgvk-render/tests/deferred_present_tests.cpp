@@ -1345,6 +1345,8 @@ uint32_t copyAcquireImage{2};
 unsigned copyAcquireCalls{};
 uint64_t copyAcquireTimeout{};
 VkSemaphore copyAcquireSemaphore{};
+// TF2: the next copyAcquireBusyCalls attempts return VK_NOT_READY whatever copyAcquireResult says (no lower image yet).
+unsigned copyAcquireBusyCalls{};
 VkResult VKAPI_CALL copyAcquire(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
         VkSemaphore semaphore, VkFence fence, uint32_t* image) {
     expect(device == handle<VkDevice>(51) && swapchain == handle<VkSwapchainKHR>(11) && fence == VK_NULL_HANDLE,
@@ -1352,6 +1354,10 @@ VkResult VKAPI_CALL copyAcquire(VkDevice device, VkSwapchainKHR swapchain, uint6
     ++copyAcquireCalls;
     copyAcquireTimeout = timeout;
     copyAcquireSemaphore = semaphore;
+    if (copyAcquireBusyCalls) {
+        --copyAcquireBusyCalls;
+        return VK_NOT_READY;
+    }
     if (copyAcquireResult == VK_SUCCESS) *image = copyAcquireImage;
     return copyAcquireResult;
 }
@@ -1781,6 +1787,41 @@ void lateGeneratedCopyPastQuarterSkips() {
         "skip did not wait the staged copy and signal the continuation and fence");
     expect(copyPresents.size() == 1 && copyPresents[0] == std::pair{4u, realWait},
         "skipped generated output was presented or the real output was lost");
+}
+// TF2: with waitForImage the same past-window generated output waits for a free lower image instead of giving up at
+// its window end, and is presented; lateGeneratedCopyPastQuarterSkips shows the default readiness skips it.
+void waitForImageWaitsForLowerImage() {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    DeferredPresent worker(queue, recordingPresent);
+    copySubmits.clear(); copyPresents.clear(); copyAcquireCalls = 0;
+    copyAcquireResult = VK_SUCCESS; copyAcquireImage = 2; copyAcquireBusyCalls = 40;
+    const auto swapchain = handle<VkSwapchainKHR>(11);
+    const auto realWait = handle<VkSemaphore>(12);
+    uint32_t realImage = 4;
+    const VkPresentInfoKHR realInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
+    const auto interval = 80ms;
+    const auto latest = DeferredPresent::Clock::now() + 100ms;
+    auto copy = generatedCopy();
+    copy.giveUp = 1s;
+    const auto generatedDue = latest - interval / 8;
+    expect(worker.beginBatch(2, {.latestOutput = latest, .overlap = true, .waitForImage = true,
+            .outputInterval = interval}), "waiting generated batch rejected");
+    expect(worker.enqueueGeneratedCopy(swapchain, nullptr, generatedDue, copy) &&
+        worker.enqueue(realInfo, generatedDue + interval), "waiting outputs rejected");
+    worker.closeBatch();
+    const auto completion = worker.finish(UINT64_MAX);
+    expect(completion && completion->count == 2 && completion->result == VK_SUCCESS &&
+        !completion->calls[0].skipped && !completion->calls[1].skipped &&
+        completion->calls[0].skipReason == DeferredPresent::SkipReason::None,
+        "generated output waited for its lower image but was skipped");
+    expect(copyAcquireCalls > 40 && copyAcquireBusyCalls == 0,
+        "generated output did not poll through the busy attempts");
+    expect(copyPresents.size() == 2 && copyPresents[0] == std::pair{2u, handle<VkSemaphore>(72)} &&
+        copyPresents[1] == std::pair{4u, realWait},
+        "worker did not present the waited generated image before the real output");
 }
 // Without a release limit, a copy tail keeps the full output spacing.
 void generatedCopyTailKeepsSpacingWithoutLimit(const bool direct) {
@@ -6602,6 +6643,7 @@ int main(int argc, char** argv) {
     generatedCopyAddsPrivateTail(); generatedSkipAddsPrivateTail();
     generatedCopyUnsafeSpacingModes(); generatedCopyTailSurvivesAJoin();
     lateGeneratedCopyPresentsBeforeLimit(); lateGeneratedCopyPastQuarterSkips();
+    waitForImageWaitsForLowerImage();
     generatedCopyTailKeepsSpacingWithoutLimit(false);
     generatedCopyTailKeepsSpacingWithoutLimit(true);
     expeditedOverlapKeepsGeneratedAndTail(); expeditePullsSleepingTail();

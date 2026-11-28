@@ -433,7 +433,10 @@ public:
         bool copyBeforeReadiness{};
         bool acquireAtDeadline{};
         // TF1: FIFO with late acquire keeps every output in order; a generated output waits for its lower image.
+        // trueFifo (FIFO only) also drives the game hold.
         bool trueFifo{};
+        // TF2: a generated output waits for its lower image instead of giving up or expediting, in every present mode.
+        bool waitForImage{};
         Clock::duration outputInterval{};
         // GT1: the refresh period the cap uses, in nanoseconds (0 when unknown). The tick lock starts from it.
         int64_t refreshNs{};
@@ -2419,8 +2422,8 @@ private:
                 tickLockSnapped.fetch_add(1, std::memory_order_relaxed);
             }
             auto giveUpAt = Clock::time_point::max();
-            // TF1: true FIFO has no give-up window; a generated output waits for its lower image.
-            if (!ready.trueFifo && current.copyActive && unmovedReady != Clock::time_point::max()) {
+            // TF2 (waitForImage): no give-up window; a generated output waits for its lower image.
+            if (!ready.waitForImage && current.copyActive && unmovedReady != Clock::time_point::max()) {
                 // OS1b: the window follows the corrected slot, so a generated output moved later keeps
                 // its full acquire window (an earlier move keeps the unmoved one).
                 giveUpAt = unmovedReady + std::max(appliedOffset, Clock::duration{}) + current.copy.giveUp;
@@ -2429,7 +2432,7 @@ private:
                 if (ready.latestOutput != Clock::time_point::max())
                     giveUpAt = std::min(giveUpAt, ready.latestOutput - ready.outputInterval / 4);
             }
-            // TF1: the output's deadline is still ahead, so the worker is on schedule before it waits for that deadline.
+            // TF1 (trueFifo): the output's deadline is still ahead, so the worker is on schedule before it waits for that deadline.
             if (ready.trueFifo && deadline > Clock::now())
                 behind->set(false);
             if (!readinessMiss && !prep.settled) {
@@ -2666,7 +2669,7 @@ private:
                 // Why this generated output presents no image, when it does not. Readiness
                 // and stopping skip unprepared outputs. Expedite skips only a non-overlapped batch: an
                 // overlapped batch keeps polling for its lower image (F7 rule 4). A window
-                // that ends with no lower image is an acquire skip (F7 rule 2). TF1 (trueFifo) never expedites:
+                // that ends with no lower image is an acquire skip (F7 rule 2). TF2 (waitForImage) never expedites:
                 // the output waits for its lower image until it gets one, errors, or the worker stops.
                 SkipReason skipWhy = SkipReason::None;
                 if (job.copyActive && !generatedPrepared && !prep.settled) {
@@ -2675,7 +2678,7 @@ private:
                     lock.lock();
                     if (readinessMiss) skipWhy = SkipReason::Readiness;
                     else if (stopping) skipWhy = SkipReason::Stopping;
-                    else if (!ready.trueFifo && !ready.overlap && batch.expediteAt != Clock::time_point::max())
+                    else if (!ready.waitForImage && !ready.overlap && batch.expediteAt != Clock::time_point::max())
                         skipWhy = SkipReason::Expedite;
                     lock.unlock();
                     // At least one attempt is made unless readiness or stopping already skipped.
@@ -2696,7 +2699,8 @@ private:
                                     steadyNanoseconds(acquireStarted), steadyNanoseconds(Clock::now()));
                             }
                         }
-                        // TF1: a due generated output without a free lower image keeps the worker behind schedule.
+                        // TF1 (trueFifo, FIFO only): a due generated output without a free lower image keeps the worker
+                        // behind schedule. TF2 (waitForImage) makes it wait in every present mode.
                         if (ready.trueFifo && (acquireResult == VK_NOT_READY || acquireResult == VK_TIMEOUT))
                             behind->set(true);
                         if (acquireResult < 0 || acquireResult == VK_SUCCESS ||
@@ -2709,7 +2713,7 @@ private:
                         }
                         lock.lock();
                         const bool stopped = stopping;
-                        const bool expedited = !ready.trueFifo && !ready.overlap &&
+                        const bool expedited = !ready.waitForImage && !ready.overlap &&
                             batch.expediteAt != Clock::time_point::max();
                         lock.unlock();
                         if (stopped) { skipWhy = SkipReason::Stopping; break; }
