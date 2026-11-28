@@ -382,6 +382,69 @@ void acquireReleaseCarriesTheGpuHold() {
     owner.setAcquireRelease(std::nullopt);
     expect(!owner.acquireRelease(now), "a cleared acquire release was still held");
 }
+
+// TF1: a consumed release carries the worker's behind flag of the first satisfied token that has one; a token without one carries none.
+void fifoHoldCarriesTheBehindFlag() {
+    using Clock = ReleaseGate::Clock;
+    const auto now = Clock::now();
+    auto& gate = ReleaseGate::global();
+    expect(gate.empty(), "release tokens were left by an earlier test");
+    const auto behind = std::make_shared<FifoBehind>();
+    {
+        ReleaseGateOwner flagged;
+        flagged.arm(queue, now, GpuHold{std::nullopt, Clock::duration::zero(), behind});
+        const SignalOnly signal(1);
+        gate.observeSubmit2(queue, 1, &signal.submit, VK_NULL_HANDLE, now);
+        const Wait wait(1);
+        const auto release = gate.released(wait.info, now, unbounded);
+        expect(release && release->consumed && release->fifoBehind == behind && gate.empty(),
+            "the consumed release did not carry the worker's behind flag");
+    }
+    {
+        ReleaseGateOwner owner;
+        present(gate, owner, 2, now, now);
+        const Wait wait(2);
+        const auto release = gate.released(wait.info, now, unbounded);
+        expect(release && release->consumed && !release->fifoBehind && gate.empty(),
+            "a token without a FIFO hold carried one");
+        expect(ReleaseGate::waitForFifo(*release, now + 1s) == Clock::duration::zero(),
+            "a release without a FIFO hold waited");
+    }
+}
+
+// TF1: waitForFifo returns at once when the worker is not behind, sleeps on the flag while it is (bounded by the
+// limit), and returns early when another thread clears the flag.
+void fifoHoldWaitsWhileBehind() {
+    using Clock = ReleaseGate::Clock;
+    const auto now = Clock::now();
+    auto& gate = ReleaseGate::global();
+    expect(gate.empty(), "release tokens were left by an earlier test");
+    const auto behind = std::make_shared<FifoBehind>();
+    ReleaseGateOwner owner;
+    owner.arm(queue, now, GpuHold{std::nullopt, Clock::duration::zero(), behind});
+    const SignalOnly signal(7);
+    gate.observeSubmit2(queue, 1, &signal.submit, VK_NULL_HANDLE, now);
+    const Wait wait(7);
+    const auto release = gate.released(wait.info, now, unbounded);
+    expect(release && release->consumed && gate.empty(), "the FIFO token was not consumed");
+
+    expect(ReleaseGate::waitForFifo(*release, now + 1s) == Clock::duration::zero(),
+        "a worker that is not behind waited");
+
+    behind->set(true);
+    const auto stuck = ReleaseGate::waitForFifo(*release, Clock::now() + 5ms);
+    expect(stuck > Clock::duration::zero() && stuck < 200ms && behind->behind.load(),
+        "a worker that stays behind did not stop at the limit");
+
+    std::thread clearing([&behind] {
+        std::this_thread::sleep_for(2ms);
+        behind->set(false);
+    });
+    const auto held = ReleaseGate::waitForFifo(*release, Clock::now() + 200ms);
+    clearing.join();
+    expect(held > Clock::duration::zero() && held < 100ms && !behind->behind.load(),
+        "the hold did not return once the worker cleared its flag");
+}
 }
 
 int main() {
@@ -513,5 +576,7 @@ int main() {
     acquireReleaseHeldOnlyWithoutTokens();
     gpuHoldMovesTheReleasePoint();
     acquireReleaseCarriesTheGpuHold();
+    fifoHoldCarriesTheBehindFlag();
+    fifoHoldWaitsWhileBehind();
     std::cout << "release gate tests passed\n";
 }

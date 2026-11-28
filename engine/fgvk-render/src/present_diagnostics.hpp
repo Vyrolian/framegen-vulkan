@@ -157,7 +157,7 @@ namespace fgvk::layer::present_diagnostics {
             ReadinessWait, OutputWait, ProfilerPublish, PlannedOutputInterval,
             OutputWakeLateness, SourceCapWakeLateness, SourceDeadlineLateness,
             GpuPrepass, GpuGeneration, GpuOutput, GpuSpan, GpuReadback,
-            PresentTargetInterval, MetricCount
+            PresentTargetInterval, TrueFifoHold, MetricCount
         };
         enum OutputTiming : size_t { DriverTiming, ApplicationTiming, ExtTiming,
             GoogleTiming, BridgeTiming, OutputTimingCount };

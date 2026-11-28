@@ -817,6 +817,14 @@ void nonOverlappableDoesNotRetain() {
     expect(!worker.beginBatch(1), "ordinary batch admitted behind a pending batch");
     expect(worker.finish(UINT64_MAX).has_value(), "ordinary batch did not complete");
 }
+// TF1: a new worker's behind flag is non-null and clear.
+void trueFifoBehindFlag() {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    DeferredPresent worker(queue, timedPresent);
+    const auto behind = worker.behindFlag();
+    expect(behind && !behind->behind.load(), "a new worker reported itself behind schedule");
+}
 void overlapAcquireDoesNotDrainFutureOutputs() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
@@ -6576,6 +6584,7 @@ int main(int argc, char** argv) {
     waitForRetainedId(); observeCopiesWithoutChangingDelivery(); observerLifetimeAndForwarding();
     releasedBatchBoundsAndExpedites(); overlappingBatchRetainsOlder(); overlappingBatchAdmitsAfterWorkerRetires();
     nonOverlappableDoesNotRetain();
+    trueFifoBehindFlag();
     overlapAcquireDoesNotDrainFutureOutputs();
     overlapRingOfThree(); overlapAcceptsPresentId(); overlapAcceptsOwnedPresentId(); crossBatchChaining();
     twoIdentifiedBatchesJoinTheirOwnRecords(); threeIdentifiedBatchesJoinInAnyOrder();

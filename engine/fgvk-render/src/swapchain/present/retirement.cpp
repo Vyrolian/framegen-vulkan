@@ -195,6 +195,8 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
     readiness.overlap = overlap;
     readiness.justInTime = justInTime;
     readiness.batchHold = this->profile.batch_hold;
+    readiness.trueFifo = trueFifoRequested() && deadlineAcquireRequested() &&
+            this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR;
     readiness.copyBeforeReadiness = earlyGeneratedCopy && this->info.surfaceOrigin == SurfaceOrigin::Wayland &&
             (this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
              this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR);

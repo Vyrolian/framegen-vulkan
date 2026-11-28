@@ -39,6 +39,17 @@ namespace fgvk::layer {
     return requested;
 }
 
+// TF1: true FIFO is on by default. Only the exact value "0" restores the raised lower count, acquire skips and no hold.
+[[nodiscard]] constexpr bool parseTrueFifoSwitch(const char* value) noexcept {
+    return !(value && std::string_view(value) == "0");
+}
+
+// Read once per process.
+[[nodiscard]] inline bool trueFifoRequested() noexcept {
+    static const bool requested = parseTrueFifoSwitch(std::getenv("FGVK_TRUE_FIFO"));
+    return requested;
+}
+
 // An attached backend records on the application's queue, so the source copy is submitted before its batch. A batch
 // that waits on a timeline value the copy has not signalled yet would block that queue. A detached copy follows its batch.
 [[nodiscard]] constexpr bool sourceCopyPrecedesSchedule(const bool attached) noexcept {

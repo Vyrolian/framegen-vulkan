@@ -702,7 +702,7 @@ void formatPacingWindowBody(const PacingWindowPayload& payload, const PacingProf
         "readiness_wait", "output_wait", "profiler_publish", "planned_output_interval",
         "output_wake_lateness", "source_cap_wake_lateness", "source_deadline_lateness",
         "gpu_prepass", "gpu_generation", "gpu_output", "gpu_span", "gpu_readback",
-        "present_target_interval"};
+        "present_target_interval", "true_fifo_hold"};
     const std::string_view wsi(payload.wsi.data());
     line << "framegen-vulkan: present diagnostics: operation=pacing-profile"
          << " version=2 context=" << payload.context << " pid=" << getpid()

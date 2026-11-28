@@ -1409,6 +1409,14 @@ namespace {
         const auto release = gate.released(*info, now, limit);
         if (!release) return result;
         std::this_thread::sleep_until(release->consumed ? release->deadline : limit);
+        if (release->consumed) {
+            // TF1: hold while the worker is behind schedule for a free lower image.
+            const auto held = ReleaseGate::waitForFifo(*release, limit);
+            if (held > Clock::duration::zero() && release->owner)
+                release->owner->fifoHoldNs.fetch_add(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(held).count()),
+                    std::memory_order_relaxed);
+        }
         if (release->consumed) ReleaseGate::noteReturned(*release, Clock::now());
         return release->consumed ? VK_SUCCESS : VK_TIMEOUT;
     }
@@ -1431,6 +1439,14 @@ namespace {
         const auto release = gate.releasedPresent(swapchain, presentId, now, limit);
         if (!release) return result;
         std::this_thread::sleep_until(release->consumed ? release->deadline : limit);
+        if (release->consumed) {
+            // TF1: hold while the worker is behind schedule for a free lower image.
+            const auto held = ReleaseGate::waitForFifo(*release, limit);
+            if (held > Clock::duration::zero() && release->owner)
+                release->owner->fifoHoldNs.fetch_add(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(held).count()),
+                    std::memory_order_relaxed);
+        }
         if (release->consumed) ReleaseGate::noteReturned(*release, Clock::now());
         return release->consumed ? result : VK_TIMEOUT;
     }

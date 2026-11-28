@@ -48,6 +48,15 @@ namespace {
         require(parseDeadlineAcquireSwitch(""), "only the exact value zero turns late acquire off");
     }
 
+    // TF1: true FIFO is on unless the value is exactly "0".
+    void testTrueFifoSwitch() {
+        using fgvk::layer::parseTrueFifoSwitch;
+        require(parseTrueFifoSwitch(nullptr), "true FIFO must be on by default");
+        require(parseTrueFifoSwitch("1"), "explicit true FIFO must remain supported");
+        require(!parseTrueFifoSwitch("0"), "zero must restore the raised count, acquire skips and no hold");
+        require(parseTrueFifoSwitch(""), "only the exact value zero turns true FIFO off");
+    }
+
     void testSubmitOrder() {
         require(fgvk::layer::sourceCopyPrecedesSchedule(true),
             "an attached source copy must be submitted before its batch");
@@ -453,6 +462,7 @@ int main() {
     try {
         testSwitchParse();
         testDeadlineAcquireSwitch();
+        testTrueFifoSwitch();
         testSubmitOrder();
         testReleaseValue();
         testFailureRoutes();

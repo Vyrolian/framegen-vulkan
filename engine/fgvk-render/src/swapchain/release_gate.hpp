@@ -5,16 +5,49 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include <vulkan/vulkan_core.h>
 
 namespace fgvk::layer {
+
+// TF1: the worker's behind state for a FIFO hold: true while a due generated output waits for a free lower image.
+// The worker sets it. The release gate and the non-gated present wait sleep on its condition, so a hold never polls.
+struct FifoBehind {
+    using Clock = std::chrono::steady_clock;
+    std::atomic<bool> behind{false};
+    std::mutex mutex;
+    std::condition_variable changed;
+
+    // Setting true is only a store: a waiter that starts later sees the flag on entry.
+    void set(const bool value) {
+        if (value) {
+            behind.store(true, std::memory_order_release);
+            return;
+        }
+        if (behind.exchange(false, std::memory_order_acq_rel)) {
+            // The empty lock orders the clear before a waiter's predicate check, so no wakeup is lost.
+            { const std::lock_guard lock(mutex); }
+            changed.notify_all();
+        }
+    }
+
+    // Waits while the flag is set, until `until`. Returns the time spent; zero when not behind at the call.
+    Clock::duration waitWhileBehind(const Clock::time_point until) {
+        if (!behind.load(std::memory_order_acquire)) return Clock::duration::zero();
+        const auto start = Clock::now();
+        std::unique_lock lock(mutex);
+        changed.wait_until(lock, until, [this] { return !behind.load(std::memory_order_acquire); });
+        return Clock::now() - start;
+    }
+};
 
 // The GPU hold of one release token (L5, low_latency.hpp). `at` is the predicted release of the
 // game's next frame (absolute). `after` is a stepping hold, measured from the first wait (or
@@ -23,6 +56,9 @@ namespace fgvk::layer {
 struct GpuHold {
     std::optional<std::chrono::steady_clock::time_point> at{};
     std::chrono::steady_clock::duration after{};
+    // TF1: the token is also held while this worker flag is set (the worker is behind schedule for a free lower
+    // image). Null = no FIFO hold.
+    std::shared_ptr<FifoBehind> fifoBehind{};
 };
 
 // Moves a source-cap deadline from the application's vkQueuePresentKHR to the
@@ -86,6 +122,8 @@ public:
         // When the latest consumed release point returned to the application, as Clock::rep (L5
         // observation); zero once taken. The next present takes it as its frame's release time.
         std::atomic<Clock::rep> returnedAt{0};
+        // TF1: time the application's waits spent holding while the worker was behind schedule, summed until the present takes it.
+        std::atomic<uint64_t> fifoHoldNs{0};
 
         // Two consecutive consumed tokens with a bounded backlog show that
         // the application releases its producer through this wait.
@@ -112,11 +150,21 @@ public:
         bool consumed{};
         // The owner of the token that set the point, when consumed (see noteReturned).
         std::shared_ptr<Owner> owner{};
+        // TF1: the FIFO hold of the first satisfied token that carries one (see GpuHold); none otherwise.
+        std::shared_ptr<FifoBehind> fifoBehind{};
     };
 
     static ReleaseGate& global() {
         static ReleaseGate gate;
         return gate;
+    }
+
+    // TF1: after a consumed release, holds while the worker is behind schedule (release.fifoBehind). Sleeps on the
+    // flag's condition, bounded by limit and maxDelay. Returns the time spent; zero when not behind at the call.
+    static Clock::duration waitForFifo(const Release& release, Clock::time_point limit) {
+        if (!release.consumed || !release.fifoBehind) return Clock::duration::zero();
+        const auto start = Clock::now();
+        return release.fifoBehind->waitWhileBehind(std::min(limit, start + maxDelay));
     }
 
     // Presenting thread only. The next submit on this thread consumes it.
@@ -331,6 +379,8 @@ private:
         const std::lock_guard lock(mutex);
         std::optional<Clock::time_point> latest;
         std::shared_ptr<Owner> latestOwner;
+        // TF1: the first satisfied live token with a FIFO hold supplies the release's flag.
+        std::shared_ptr<FifoBehind> fifoBehind;
         for (auto& entry : entries) {
             if (!satisfied(entry) || now - entry.registered > maxAge) continue;
             const auto owner = entry.owner.lock();
@@ -340,6 +390,7 @@ private:
                 latest = point;
                 latestOwner = owner;
             }
+            if (!fifoBehind) fifoBehind = entry.gpu.fifoBehind;
         }
         if (latest && *latest > limit)
             return Release{*latest, false, nullptr};
@@ -358,7 +409,8 @@ private:
         });
         count.store(entries.size(), std::memory_order_release);
         if (!any) return std::nullopt;
-        return latest ? std::optional{Release{*latest, true, std::move(latestOwner)}} : std::nullopt;
+        return latest ? std::optional{Release{*latest, true, std::move(latestOwner), std::move(fifoBehind)}}
+            : std::nullopt;
     }
 
     void record(Kind kind, uint64_t key, uint64_t value, Clock::time_point deadline, GpuHold gpu,
@@ -469,6 +521,10 @@ public:
         if (const auto gpuAt = owner->acquireGpuAt.load(std::memory_order_relaxed))
             release = std::max(release, ReleaseGate::Clock::time_point{ReleaseGate::Clock::duration{gpuAt}});
         return release;
+    }
+    // TF1: the FIFO-hold time the application's waits spent since the last take, in nanoseconds.
+    [[nodiscard]] uint64_t takeFifoHoldNs() const {
+        return owner ? owner->fifoHoldNs.exchange(0, std::memory_order_relaxed) : 0;
     }
     // The acquire fallback returned to the application at `now`, after its hold.
     void noteAcquireReleased(ReleaseGate::Clock::time_point now) const {

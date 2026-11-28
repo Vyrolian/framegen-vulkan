@@ -2,6 +2,7 @@
 
 #include "swapchain/swapchain.hpp"
 #include "swapchain/create_policy.hpp"
+#include "swapchain/inline_generation.hpp"
 #include "swapchain/present/internal.hpp"
 #include "swapchain/retirement.hpp"
 #include "fgvk-common/helpers/errors.hpp"
@@ -718,10 +719,17 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     const auto releaseDelay = this->lowLatencyRelease.update(latency.releaseDelay,
         (limiterDeadline - limiterArrival) - this->realFramePacer.lastLateness(), capInterval);
     const auto releasePoint = limiterDeadline + releaseDelay;
+    // TF1: true FIFO. While the worker is behind schedule for a free lower image, the release of this present and,
+    // when it is not release-gated, its return wait (release_gate.hpp, TrueFifoCompletion below).
+    const bool trueFifo = trueFifoRequested() && deadlineAcquireRequested() &&
+        this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR && effectiveFrameGenerationEnabled(this->profile);
     // GPU release (L5, low_latency.hpp): while the release delay runs, the next frame's release
     // point is also no earlier than the predicted GPU release, or a stepping hold without split
     // timestamps. Otherwise every token keeps its deadline.
     const auto gpuRelease = this->stepGpuRelease(latency.releaseDelay, limiterArrival, capInterval);
+    // The token's hold: the GPU hold, and with true FIFO also the worker's behind flag (release_gate.hpp).
+    GpuHold tokenHold = gpuRelease.hold;
+    if (trueFifo && this->deferredPresent) tokenHold.fifoBehind = this->deferredPresent->behindFlag();
     // The native acquire fallback holds the application's next acquire until this point, one
     // cap interval before this present's release point (entrypoint.cpp).
     this->releaseGate.setAcquireRelease(latency.releaseDelay
@@ -729,7 +737,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     // Recorded before the sleeps below: a game wait for this submit may complete during them.
     if (latency.releaseDelay && lastSubmit)
         this->releaseGate.recordLastSubmit(lastSubmit->semaphore, lastSubmit->value, releasePoint,
-            gpuRelease.hold);
+            tokenHold);
     if (this->pacingProfile) this->pacingProfile->lowLatency(latency.justInTime, releaseDelay,
         this->releaseGate.consumedKinds() | (latency.reflexHolds ? reflexKindBit : 0u),
         latency.justInTime, this->profile.batch_hold);
@@ -818,7 +826,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
         baseFpsCap > 0 ? std::optional{releasePoint}
             : detachedOutputTransport ? std::optional{limiterArrival}
             : std::nullopt,
-        applicationPresentId, gpuRelease.hold};
+        applicationPresentId, tokenHold};
     if (!releaseGated && !sourceDeadlinePreparation && limiterDeadline > limiterArrival) {
         const auto waitStarted = this->pacingProfile ? DiagnosticsClock::now() : DiagnosticsClock::time_point{};
         std::this_thread::sleep_until(limiterDeadline);
@@ -831,6 +839,27 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
                 std::max(DiagnosticsClock::duration{}, finished - limiterDeadline));
         }
     }
+    // TF1: declared before SourceCapCompletion, so it runs after the source-cap sleep. A present that is not
+    // release-gated waits here while the worker is behind schedule (bounded by maxDelay). Every present also reports
+    // the FIFO hold that the application's waits spent since the previous present.
+    struct TrueFifoCompletion {
+        const ReleaseGateOwner& gate;
+        PacingProfile* profiler;
+        // Consumed with the worker's behind flag only for a FIFO wait in this present; empty otherwise.
+        ReleaseGate::Release fifoWait;
+        ~TrueFifoCompletion() {
+            const auto waited = fifoWait.fifoBehind
+                ? ReleaseGate::waitForFifo(fifoWait, DiagnosticsClock::now() + ReleaseGate::maxDelay)
+                : DiagnosticsClock::duration{};
+            const DiagnosticsClock::duration held{static_cast<DiagnosticsClock::rep>(gate.takeFifoHoldNs())};
+            if (profiler && waited + held > DiagnosticsClock::duration::zero())
+                profiler->wait(PacingProfile::TrueFifoHold, waited + held);
+        }
+    } trueFifoCompletion{this->releaseGate, this->pacingProfile.get(),
+        trueFifo && this->deferredPresent && !releaseGated
+            ? ReleaseGate::Release{.consumed = true, .fifoBehind = this->deferredPresent->behindFlag()}
+            : ReleaseGate::Release{}};
+
     // Output deadlines may put the last image before the cap boundary. Keep
     // the existing application-return deadline on every exit, including
     // fallback and exception paths, without adding another frame of latency.
