@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "swapchain/deferred_present.hpp"
 #include "swapchain/private_present_queue.hpp"
-#include "swapchain/tick_lock.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -3739,75 +3738,6 @@ void generatedPreparedOrderAndBudget() {
     }
 }
 
-void generatedCopyCanPrecedeHostReadiness() {
-    struct Case { bool enabled, unavailable, timeout; };
-    for (const auto test : {Case{}, Case{true,false,false}, Case{true,true,false}, Case{true,false,true}}) {
-        auto pool = std::make_shared<PreparedPool>();
-        preparedPool = pool.get();
-        pool->misses = test.unavailable ? 1 : 0;
-        copySubmits.clear();
-        auto queue = std::make_shared<DeferredPresentQueue>();
-        queue->queue = handle<VkQueue>(7);
-        DeferredPresent worker(queue, preparedPresent);
-        readinessResult = test.timeout ? VK_TIMEOUT : VK_SUCCESS;
-        const auto swapchain = handle<VkSwapchainKHR>(11);
-        const auto wait = handle<VkSemaphore>(12);
-        const uint32_t image = 4;
-        const VkPresentInfoKHR real{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-            .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
-            .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
-        const auto first = DeferredPresent::Clock::now() + 8ms;
-        const DeferredPresent::InternalRealCopy realCopy{.owner = pool, .tryAcquire = poolRealAcquire,
-            .submit = poolRealSubmit, .abandon = poolRealAbandon};
-        const auto timedWait = [](VkDevice, const VkSemaphoreWaitInfo*, uint64_t) -> VkResult {
-            return readinessResult;
-        };
-        DeferredPresent::AcquireProbe probe{
-            .fence = handle<VkFence>(110),
-            .status = [](VkDevice, VkFence) -> VkResult {
-                return ++preparedPool->acquireFencePolls == 1 ? VK_NOT_READY : VK_SUCCESS;
-            },
-            .reset = [](VkDevice, uint32_t, const VkFence*) -> VkResult {
-                ++preparedPool->acquireFenceResets;
-                return VK_SUCCESS;
-            },
-        };
-        auto copy = preparedCopy();
-        copy.acquireProbe = &probe;
-        expect(worker.beginBatch(2, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31),
-            .value = 17, .wait = timedWait, .overlap = true, .batchHold = false,
-            .copyBeforeReadiness = test.enabled, .outputInterval = 5ms, .profile = true}),
-            "pre-readiness experiment batch rejected");
-        expect(worker.enqueueGeneratedCopy(swapchain, nullptr, first, copy) &&
-            worker.enqueueInternalReal(real, first + 5ms, realCopy), "pre-readiness experiment outputs rejected");
-        worker.closeBatch();
-        const auto done = worker.finish(UINT64_MAX, false);
-        expect(done && done->count == 2 && done->readinessMiss == test.timeout &&
-            done->calls[0].generatedPrepared && !done->calls[0].skipped &&
-            !done->calls[1].skipped && pool->held == 0 && pool->order == std::vector<uint32_t>{0,1} &&
-            copySubmits.size() == 1 && copySubmits[0].count == 1,
-            "pre-readiness experiment lost, reordered or duplicated a copy or present");
-        const auto& generated = done->calls[0];
-        expect(probe.used && pool->acquireFence == probe.fence &&
-            generated.copyAcquireBounds.pendingNs != 0 &&
-            generated.copyAcquireBounds.readyNs >= generated.copyAcquireBounds.pendingNs &&
-            pool->acquireFencePolls == 2 && pool->acquireFenceResets == 0,
-            "probe must observe the successful acquire and stop polling once the fence signals");
-        expect(probe.prepare(handle<VkDevice>(21)) == probe.fence && !probe.used &&
-            pool->acquireFenceResets == 1, "a signaled acquire fence must reset before reuse");
-        expect(generated.copyAcquireReturned != DeferredPresent::Clock::time_point{} &&
-            generated.copyAcquireReturned <= generated.copySubmitStarted &&
-            generated.copySubmitStarted <= generated.copySubmitReturned &&
-            generated.copySubmitReturned <= generated.started,
-            "generated copy acquire and submit timestamps must precede the present");
-        expect(
-            (test.enabled && !test.unavailable
-                ? generated.copySubmitReturned <= generated.readinessStarted
-                : generated.copySubmitStarted >= generated.readinessFinished),
-            "final copy was submitted on the wrong side of the host readiness wait");
-    }
-    readinessResult = VK_SUCCESS;
-}
 // W2: in a three-output batch each generated output takes its own correction and the real is never
 // moved. The first generated output moves 1 ms earlier from its own slot. The second moves 1 ms later
 // from its own slot, so the first's move does not push it. The real keeps its slot, so the second's
@@ -4376,7 +4306,9 @@ void justInTimeBatchStartsAtItsReadiness() {
     const auto& firstOfB = justInTime.second->calls[0];
     expect(firstOfB.scheduled >= readyB && firstOfB.scheduled < readyB + 4ms,
         "just-in-time batch did not start within [0, 4 ms] of its own readiness");
-    expect(justInTime.second->calls[1].started >= firstOfB.started + interval - 1ms,
+    // Planned slots, not actual starts: the worker keeps absolute slots (nextOutputDeadline), so a first output that
+    // wakes late under load does not move the next slot.
+    expect(justInTime.second->calls[1].scheduled >= firstOfB.scheduled + interval,
         "just-in-time batch lost its spacing from its first output");
 
     // The same two batches without just-in-time keep the chained start.
@@ -4427,7 +4359,7 @@ void justInTimeBatchHoldOffStartsAtReadiness() {
         "batch hold off still held the batch after its readiness");
     expect(off.second->calls[0].scheduled == off.second->readyAt,
         "batch hold off did not start the first output at its readiness");
-    expect(off.second->calls[1].started >= off.second->calls[0].started + interval - 1ms,
+    expect(off.second->calls[1].scheduled >= off.second->calls[0].scheduled + interval,
         "batch hold off lost its spacing from its first output");
 }
 // BH2 (batch_hold, low_latency off): a batch that is not just in time takes the same phase-locked hold. Batch B is
@@ -4441,7 +4373,7 @@ void chainedBatchHoldStartsAfterReadiness() {
         "batch hold on did not hold a batch that is not just in time about 2 ms after its readiness");
     expect(on.second->calls[0].scheduled == on.second->readyAt + on.second->batchPhaseHold,
         "batch hold on did not start a batch that is not just in time at its readiness plus the hold");
-    expect(on.second->calls[1].started >= on.second->calls[0].started + interval - 1ms,
+    expect(on.second->calls[1].scheduled >= on.second->calls[0].scheduled + interval,
         "batch hold on lost the spacing of a batch that is not just in time");
 }
 // BH2: the same batch shape with the hold off, ready 30 ms after the start (after the chained floor): it starts at its
@@ -4619,7 +4551,7 @@ void nonOverlapPendingRealSurvivesBatches() {
     setRealOffsetAutoConfigured(true);
     const int64_t base = steadyNanoseconds(DeferredPresent::Clock::now());
     const auto push = [&](const uint64_t source, const bool generated, const int64_t offsetNs) {
-        ring->push(ScreenSample{0, source, generated, base + offsetNs, 0, 0});
+        ring->push(ScreenSample{0, source, generated, base + offsetNs});
     };
     const auto admit = [&](const bool second) {
         expect(worker.beginBatch(2, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31),
@@ -5106,165 +5038,6 @@ void skippedGeneratedCopySignalsItsFenceOnce() {
     copyAcquireResult = VK_SUCCESS;
 }
 
-namespace {
-// GT1 schedule simulation, in the worker's order (rule 4). The grid learns from each output's screen sample two outputs
-// after it started, as the watcher reports them, and an output snaps once the lock is snapping. The stream is a game
-// frame every 1/115 s: a real output opens the frame's batch, and a generated output follows half an interval later.
-// The real output's floor is its readiness, the generated output's the previous actual start plus P/2. Each start is
-// moved by up to 800 us and by up to 100 us of
-// wake time. The compositor latches an output on the first tick at or after its start plus 0.6 ms and up to 0.3 ms
-// more. The free-latch variant has no ticks at all (VRR-like), so its samples never fit a grid.
-constexpr int64_t gt1Grid = 1'000'000'000'000;
-constexpr int64_t gt1Period = 4'166'667; // 240 Hz, the refresh period the cap uses
-constexpr int64_t gt1Interval = 8'695'652; // 115 frames per second
-constexpr int64_t gt1Jitter = 800'000;
-constexpr int64_t gt1Wake = 100'000;
-constexpr int64_t gt1Latency = 600'000;
-constexpr int64_t gt1Ready = 2'000'000; // a frame's batch is ready this long before its real output
-constexpr int64_t gt1LatchSpan = 300'000;
-constexpr size_t gt1Lag = 2;
-
-uint64_t gt1Mix(uint64_t x) {
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdull;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ull;
-    x ^= x >> 33;
-    return x;
-}
-// A deterministic value in [0, span) for output `index`; the salt separates the uses.
-int64_t gt1Spread(const size_t index, const uint64_t salt, const int64_t span) {
-    return static_cast<int64_t>(gt1Mix(index * 2654435761ull + salt) % static_cast<uint64_t>(span));
-}
-int64_t gt1Latch(const int64_t started, const size_t index) {
-    const int64_t ready = started + gt1Latency + gt1Spread(index, 77, gt1LatchSpan);
-    return gt1Grid + ceilDivide(ready - gt1Grid, gt1Period) * gt1Period;
-}
-
-struct GT1Output {
-    int64_t deadline{};
-    int64_t started{};
-    int64_t screen{};
-    int64_t target{};
-    bool snapped{};
-};
-struct GT1Stream {
-    std::vector<GT1Output> outputs;
-    size_t firstSnapped{};
-    size_t misses{};
-    size_t early{};
-    bool valid{};
-};
-
-// tickLock false is today's schedule. tickLatch false is the VRR-like latch.
-GT1Stream gt1Stream(const size_t count, const bool tickLock, const bool tickLatch) {
-    TickLock lock;
-    lock.setRefresh(gt1Period);
-    GT1Stream stream;
-    stream.outputs.reserve(count);
-    stream.firstSnapped = count;
-    int64_t previousStarted = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (tickLock && i >= gt1Lag) {
-            const GT1Output& seen = stream.outputs[i - gt1Lag];
-            const TickVerdict verdict = lock.observe(TickSample{seen.screen, seen.started, seen.target});
-            if (verdict == TickVerdict::miss) ++stream.misses;
-            else if (verdict == TickVerdict::early) ++stream.early;
-        }
-        const int64_t frame = gt1Grid + 5 * gt1Period + static_cast<int64_t>(i / 2) * gt1Interval +
-            (i % 2 ? gt1Interval / 2 : 0);
-        GT1Output out;
-        out.deadline = frame + gt1Spread(i, 11, gt1Jitter) - gt1Jitter / 2;
-        if (tickLock && lock.snapping()) {
-            // The batch's first output (the real one) floors at its readiness; a later output at the previous start + P/2.
-            const int64_t floorNs = i % 2 == 0 ? frame - gt1Ready : previousStarted + gt1Period / 2;
-            const TickSlot slot = lock.snap(out.deadline, floorNs);
-            out.deadline = slot.deadline;
-            out.target = slot.target;
-            out.snapped = true;
-            if (stream.firstSnapped == count) stream.firstSnapped = i;
-        }
-        out.started = out.deadline + gt1Spread(i, 23, gt1Wake);
-        out.screen = tickLatch ? gt1Latch(out.started, i) : out.started + gt1Latency + gt1Spread(i, 91, gt1Period);
-        previousStarted = out.started;
-        stream.outputs.push_back(out);
-    }
-    stream.valid = lock.gridValid();
-    return stream;
-}
-
-// Consecutive outputs from `from` on that were latched on the same tick.
-size_t gt1SameTickPairs(const GT1Stream& stream, const size_t from) {
-    size_t pairs = 0;
-    for (size_t i = from; i + 1 < stream.outputs.size(); ++i)
-        if (stream.outputs[i].screen == stream.outputs[i + 1].screen) ++pairs;
-    return pairs;
-}
-
-bool gt1SameSchedule(const GT1Stream& a, const GT1Stream& b) {
-    if (a.outputs.size() != b.outputs.size()) return false;
-    for (size_t i = 0; i < a.outputs.size(); ++i) {
-        const GT1Output& x = a.outputs[i];
-        const GT1Output& y = b.outputs[i];
-        if (x.deadline != y.deadline || x.started != y.started || x.screen != y.screen || x.target != y.target ||
-                x.snapped != y.snapped)
-            return false;
-    }
-    return true;
-}
-}
-
-// GT1 rule 4: once the lead is known, the gamescope-gated pair stream at 115 fps with a simulated latch has no
-// same-tick pair, and the same stream without the tick lock has some.
-void gamescopeTickLockRemovesSameTickPairs() {
-    constexpr size_t count = 1600;
-    const GT1Stream locked = gt1Stream(count, true, true);
-    const GT1Stream plain = gt1Stream(count, false, true);
-    expect(locked.firstSnapped < 300 && locked.valid, "the tick lock did not learn its grid and lead early");
-    expect(std::all_of(locked.outputs.begin() + static_cast<std::ptrdiff_t>(locked.firstSnapped), locked.outputs.end(),
-            [](const GT1Output& output) { return output.snapped; }),
-        "an output after the lead was known was not snapped");
-    expect(locked.misses == 0 && locked.early == 0, "a snapped output missed or caught an early tick");
-    expect(gt1SameTickPairs(locked, locked.firstSnapped) == 0, "the tick lock left same-tick pairs");
-    expect(gt1SameTickPairs(plain, locked.firstSnapped) > 0,
-        "the same stream without the tick lock has no same-tick pairs");
-}
-
-// GT1 rule 1: every non-gamescope gate leaves the tick lock off, and the schedule is exactly today's.
-void nonGamescopeGatesScheduleAsToday() {
-    constexpr size_t count = 400;
-    const GT1Stream today = gt1Stream(count, false, true);
-    expect(today.firstSnapped == count, "a stream without the tick lock snapped an output");
-    struct Gate {
-        bool environment;
-        bool gamescope;
-        bool watcher;
-        bool realOffset;
-    };
-    const std::array<Gate, 4> gates{{
-        {false, true, true, true},
-        {true, false, true, true},
-        {true, true, false, true},
-        {true, true, true, false},
-    }};
-    for (const Gate& gate : gates) {
-        const TickLockPlan plan = tickLockPlan(gate.environment, gate.gamescope, gate.watcher, gate.realOffset);
-        expect(!plan.enabled, "a non-gamescope gate enabled the tick lock");
-        const GT1Stream run = gt1Stream(count, plan.enabled, true);
-        expect(run.firstSnapped == count && gt1SameSchedule(run, today),
-            "a non-gamescope gate changed the schedule");
-    }
-}
-
-// GT1 zero snap: a stream whose samples never fit a tick snaps nothing, and its schedule is today's exactly.
-void zeroSnapIsIdentical() {
-    constexpr size_t count = 1600;
-    const GT1Stream today = gt1Stream(count, false, false);
-    const GT1Stream gated = gt1Stream(count, true, false);
-    expect(gated.firstSnapped == count && !gated.valid, "a stream off the tick grid snapped an output");
-    expect(gt1SameSchedule(gated, today), "a zero-snap tick lock changed the schedule");
-}
-
 // RP1: a real after a generated output of its batch is presented earlier by the preset lead, and its offset is that lead
 // (negative). With the lead off the real keeps its slot. Where the lead would pass the quarter-interval floor after the
 // generated output's unmoved start, the real stops at that floor instead.
@@ -5348,6 +5121,8 @@ struct HoldOutcome {
     std::array<std::chrono::nanoseconds, OutputOffsetController::maxPositions> offsets{};
     uint64_t accepted{};
     std::vector<std::chrono::nanoseconds> generatedOffsets;
+    // Any nonzero `limited` seen after a batch (the controller's per-position flag), kept over all batches.
+    std::array<int, OutputOffsetController::maxPositions> limited{};
 };
 // Six batches (sources 1 to 6) of one generated and one real output. On the GPU clock the reals are 20 ms apart and each
 // generated marker is 12 ms after the previous real, 2 ms after the ideal midpoint. The same times are the screen samples.
@@ -5379,7 +5154,10 @@ HoldOutcome holdOutcome(const bool lead, const bool screen) {
         holdMarkers.push_back(holdMarker(source, false, realAt));
         ring->push(ScreenSample{0, source, true, std::chrono::nanoseconds{generatedAt}.count()});
         ring->push(ScreenSample{0, source, false, std::chrono::nanoseconds{realAt}.count()});
-        const auto at = DeferredPresent::Clock::now() + 2ms;
+        // The generated output is due 6 ms after now, not 2 ms. Its moved deadline (the unmoved one less 2.5 ms at most)
+        // then stays after the quarter-interval floor of the previous real (that real's actual start plus 2.5 ms), so
+        // the floor never limits the correction, however fast the test thread loops.
+        const auto at = DeferredPresent::Clock::now() + 6ms;
         expect(worker.beginBatch(2, {.outputInterval = 10ms, .source = source}), "a marker-hold batch was rejected");
         expect(worker.enqueue(info, at, true) && worker.enqueue(info, at + 10ms),
             "a marker-hold batch output was rejected");
@@ -5387,6 +5165,9 @@ HoldOutcome holdOutcome(const bool lead, const bool screen) {
         const auto done = worker.finish(UINT64_MAX);
         expect(done && done->count == 2 && done->result == VK_SUCCESS, "a marker-hold batch failed");
         outcome.generatedOffsets.push_back(done->calls[0].offset);
+        const auto controllerAfter = DeferredPresentTestAccess::offsetController(worker);
+        for (size_t k = 0; k < controllerAfter.limited.size(); ++k)
+            if (controllerAfter.limited[k] != 0) outcome.limited[k] = controllerAfter.limited[k];
     }
     setRealPresentLeadConfigured(false);
     setRealOffsetAutoConfigured(false);
@@ -5413,6 +5194,11 @@ static void realLeadHoldsMarkerCorrection() {
         "the screen correction did not move in the fixture");
     expect(screenOn.accepted == screenOff.accepted && screenOn.offsets == screenOff.offsets,
         "the screen-mode correction changed with the real present lead on");
+    // The fixture gives every screen-mode generated output room to move, so none is limited.
+    for (const int limited : screenOff.limited)
+        expect(limited == 0, "a screen-mode generated output was limited with the real present lead off");
+    for (const int limited : screenOn.limited)
+        expect(limited == 0, "a screen-mode generated output was limited with the real present lead on");
 }
 
 // FI2: a real copied at its present call on the game queue. The copy is made at admission, so the worker never calls
@@ -6869,7 +6655,7 @@ void outputCallsHoldTheForwardedRequest() {
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--repro-xh2") == 0) return internalRealStallHoldsNextBatch();
-    generatedPreparedOrderAndBudget(); generatedCopyCanPrecedeHostReadiness(); generatedPreparationFallbackAndGates();
+    generatedPreparedOrderAndBudget(); generatedPreparationFallbackAndGates();
     generatedChainOutputOffsetsMoveEachOutput();
     generatedPreparedRetirement(); generatedPreparedStop(); generatedPreparationErrors();
     queueRequest();
@@ -6931,7 +6717,6 @@ int main(int argc, char** argv) {
     preparedInternalRealCompletesLocallyAfterSwapchainError();
     presentedJobsKeepTheirFenceForTheLowerPresent(); skippedGeneratedCopySignalsItsFenceOnce();
     reflexMarkersEncloseEachWorkerPresent();
-    gamescopeTickLockRemovesSameTickPairs(); nonGamescopeGatesScheduleAsToday(); zeroSnapIsIdentical();
     realPresentLeadMovesRealEarlier();
     realLeadHoldsMarkerCorrection();
     // PT1 last: each test clears the timing log it reads; the copy fixtures they use are reset at their end.

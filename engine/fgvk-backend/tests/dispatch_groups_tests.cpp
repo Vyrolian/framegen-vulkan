@@ -4,7 +4,6 @@
 // The helper is the only authority, so these tests use synthetic barrier lists and no Vulkan device.
 
 #include "helpers/independent_dispatch.hpp"
-#include "fgvk-common/vulkan/backend_overlap.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -105,15 +104,6 @@ namespace {
             begin = end;
         }
     }
-
-    void testOverlapSwitchParsesExactlyOne() {
-        require(!vk::parseBackendOverlap(nullptr), "unset switch enabled overlap");
-        require(vk::parseBackendOverlap("1"), "FGVK_BACKEND_OVERLAP=1 not enabled");
-        require(!vk::parseBackendOverlap("0"), "FGVK_BACKEND_OVERLAP=0 enabled");
-        require(!vk::parseBackendOverlap(""), "empty switch enabled overlap");
-        require(!vk::parseBackendOverlap("true"), "non-numeric switch enabled overlap");
-        require(!vk::parseBackendOverlap("1 "), "trailing text enabled overlap");
-    }
 }
 
 int main() {
@@ -126,7 +116,6 @@ int main() {
         testWriteConflicts();
         testInvalidDispatchNeverShares();
         testRunsCoverEveryDispatchInOrder();
-        testOverlapSwitchParsesExactlyOne();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

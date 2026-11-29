@@ -52,18 +52,6 @@ namespace vk {
             std::pair<VkImage, VkImage> images, VkExtent2D extent,
             std::span<const vk::Barrier> postBarriers) const;
 
-        /// copy an image into another image of the same format and extent
-        /// @param vk the vulkan instance
-        /// @param preBarriers image memory barriers to apply before the copy
-        /// @param images source and destination images
-        /// @param extent the extent of the copy
-        /// @param postBarriers image memory barriers to apply after the copy
-        /// throws ls::vulkan_error on failure
-        void copyImage(const vk::Vulkan& vk,
-            std::span<const vk::Barrier> preBarriers,
-            std::pair<VkImage, VkImage> images, VkExtent2D extent,
-            std::span<const vk::Barrier> postBarriers) const;
-
         /// insert a bunch of barriers
         /// @param vk the vulkan instance
         /// @param barriers image memory barriers to apply

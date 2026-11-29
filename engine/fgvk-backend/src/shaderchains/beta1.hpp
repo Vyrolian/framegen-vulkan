@@ -36,7 +36,7 @@ namespace fgvk::backend {
         /// @param cmd command buffer
         void render(const vk::Vulkan& vk, const vk::CommandBuffer& cmd) const;
 
-        /// The dispatches render() records, in order, for grouped recording.
+        /// The dispatches render() records, in order.
         [[nodiscard]] std::vector<ManagedDispatch> dispatches() const;
 
         /// get the generated images

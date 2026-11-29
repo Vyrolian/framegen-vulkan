@@ -138,21 +138,13 @@ inline constexpr uint32_t inlineCallHeadroomImages = 2;
 }
 
 // FI4: a batch takes the call path when the worker copies it (every surface, present mode and multiplier), it is
-// attached to the application's device with internal images, its copies are not on the transfer family, and the
-// swapchain has a call budget. The budget is zero without spare images, so no output waits for a park that cannot come.
+// attached to the application's device with internal images, and the swapchain has a call budget. The budget is zero
+// without spare images, so no output waits for a park that cannot come.
 [[nodiscard]] constexpr bool inlineCallBatchEligible(const bool attached, const bool workerCopies,
-        const bool internalPresent, const bool transferCopies, const size_t lowerImages,
+        const bool internalPresent, const size_t lowerImages,
         const uint32_t surfaceMinImages, const uint32_t workerHeldImages, const uint32_t callImages) noexcept {
-    return attached && workerCopies && internalPresent && !transferCopies && surfaceMinImages != 0 &&
+    return attached && workerCopies && internalPresent && surfaceMinImages != 0 &&
         inlineCallLowerBudget(lowerImages, surfaceMinImages, workerHeldImages, callImages) > 0;
-}
-
-// FI4: the gate of the opt-in non-inline experiments (FGVK_DIRECT_GENERATED_COPY and FGVK_SAME_QUEUE_GENERATED_COPY). It is
-// unchanged: a worker batch of one generated output on a native Wayland surface in IMMEDIATE mode.
-[[nodiscard]] constexpr bool nativeImmediateTwoXBatch(const bool workerCopies, const bool internalPresent,
-        const size_t generatedOutputs, const SurfaceOrigin origin, const VkPresentModeKHR mode) noexcept {
-    return workerCopies && internalPresent && generatedOutputs == 1 && origin == SurfaceOrigin::Wayland &&
-        mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
 }
 
 // FI4: the outputs of a batch, its generated outputs and its real. An eligible batch parks this many lower images.

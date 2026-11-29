@@ -19,9 +19,10 @@ using Clock = std::chrono::steady_clock;
 // Records carry steady-clock nanoseconds; the writer converts them exactly as the text always did.
 static_assert(std::is_same_v<Clock::duration, std::chrono::nanoseconds>);
 
-/// The fixed payload bound of one record. Larger observations go through a window slot. GT1 grew the pacing output
-/// sample by two 8-byte fields (tick_snap_ns, target_tick_ns) past 256. PT4 grew it by 32 more (the output's forwarded
-/// timing: target, domain ID, flags, stage and kind), to 320. The queue exists only in a profiled process.
+/// The fixed payload bound of one record. Larger observations go through a window slot. PT4 grew the pacing output
+/// sample by 32 bytes (the output's forwarded timing: target, domain ID, flags, stage and kind), to 320. The two GT1
+/// tick fields that were once part of it are gone with the tick lock; the bound stays. The queue exists only in a
+/// profiled process.
 inline constexpr size_t payloadCapacity = 320;
 
 /// Every record kind the writer formats. Kinds are stable names inside the process only.

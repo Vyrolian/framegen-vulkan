@@ -197,10 +197,6 @@ namespace fgvk::layer::present_diagnostics {
             // GP1: the application's own present ID for a real output (0 otherwise). present_id above
             // is the lower ID the output was presented with.
             uint64_t appPresentId{};
-            // GT1: the tick snap (snapped deadline minus the deadline before the snap) and the target tick
-            // (zero when the output was not snapped).
-            Clock::duration tickSnap{};
-            Clock::time_point targetTick{};
             Clock::time_point copyAcquireReturned{}, copySubmitStarted{}, copySubmitReturned{};
             uint32_t copyAcquirePendingNs{}, copyAcquireReadyNs{};
             // PT4: the VK_EXT_present_timing request this output forwarded, zero when none. The kind is 0 none, 1 the
@@ -281,8 +277,6 @@ namespace fgvk::layer::present_diagnostics {
             size_t internalRealPrepared{}, internalRealAtDeadline{};
             size_t generatedPrepared{}, generatedAtDeadline{};
             bool internalImages{};
-            // QH2: the context's generated copies run on the transfer queue (persistent, like internalImages).
-            bool transferCopy{};
             bool inlineAttached{};
             // FI2: outputs of attached, eligible batches copied at the call (generated, real), and outputs of those batches
             // that fell back to the worker copy.
@@ -555,8 +549,6 @@ namespace fgvk::layer::present_diagnostics {
         }
         // Persistent for this swapchain: set once a present uses F5 internal images.
         void internalImagesActive() { internalImages = true; }
-        // QH2: persistent for this swapchain: set once a generated copy is submitted on the transfer queue.
-        void transferCopiesActive() { transferCopies = true; }
         // FI1: persistent for this swapchain: set once a generated frame is scheduled on the attached backend.
         void inlineAttachedActive() { inlineAttached = true; }
         // FI4: persistent for this swapchain: the call images the swapchain was created with (set at create).
@@ -570,7 +562,6 @@ namespace fgvk::layer::present_diagnostics {
             if (now - *windowStarted < std::chrono::seconds(1)) return {};
             window.elapsed = now - *windowStarted;
             window.internalImages = internalImages;
-            window.transferCopy = transferCopies;
             window.inlineAttached = inlineAttached;
             window.inlineCallOutputs = inlineOutputs;
             window.inlineCallSpare = inlineSpare;
@@ -589,7 +580,6 @@ namespace fgvk::layer::present_diagnostics {
         Clock::duration lastPublish{};
         size_t batch{}, previousBatch{}, outputOrdinal{};
         bool internalImages{};
-        bool transferCopies{};
         bool inlineAttached{};
         size_t inlineOutputs{}, inlineSpare{};
         std::optional<Clock::time_point> windowStarted, sourceStarted, sourceFinished, previousOutput;
@@ -652,7 +642,7 @@ namespace fgvk::layer::present_diagnostics {
         int64_t generatedEndNs, int64_t batchEndNs) noexcept;
     /// GP1: one serial backend step, aggregated over a window of generated batches. The name is
     /// a stable step label, truncated to the record's fixed field.
-    void logPacingGpuPass(uint64_t context, uint32_t step, std::string_view name, bool overlap,
+    void logPacingGpuPass(uint64_t context, uint32_t step, std::string_view name,
         uint64_t batches, int64_t p50Ns, int64_t p95Ns) noexcept;
     /// Staging and worker copies of the first generated output, in CLOCK_MONOTONIC nanoseconds.
     /// available is false when no copy timestamps were read (a skipped output, or uncalibrated);

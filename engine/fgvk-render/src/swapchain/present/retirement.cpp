@@ -20,7 +20,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <optional>
@@ -48,8 +47,7 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
     if (!first) return timeoutNs == 0 ? VK_NOT_READY : VK_TIMEOUT;
     const auto report = [this](const DeferredPresent::Completion& completion) {
         if (completion.result == VK_SUCCESS && completion.count && !completion.readinessMiss)
-            // A just-in-time batch's readiness shift is not carried into the planned phase. GT1: the start is in
-            // unsnapped time, like every other planned phase.
+            // A just-in-time batch's readiness shift is not carried into the planned phase.
             this->realFramePacer.completeOutputBatch(
                 completion.calls[completion.count - 1].unmovedStart(),
                 completion.justInTime ? DiagnosticsClock::duration{} : completion.readinessShift);
@@ -126,7 +124,6 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
                     .readyAt = i == 0 ? completion.readyAt : DiagnosticsClock::time_point{},
                     .slack = i == 0 ? completion.slack : DiagnosticsClock::duration{},
                     .offset = call.offset, .appPresentId = call.appPresentId,
-                    .tickSnap = call.tickSnap, .targetTick = call.targetTick,
                     .copyAcquireReturned = call.copyAcquireReturned,
                     .copySubmitStarted = call.copySubmitStarted,
                     .copySubmitReturned = call.copySubmitReturned,
@@ -153,8 +150,6 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
 DeferredPresent::Readiness Swapchain::deferredPresentReadiness() const {
     return {
         .acquireAtDeadline = deadlineAcquireRequested(),
-        // GT1: variable refresh has no fixed tick grid.
-        .refreshNs = this->applicationRefreshVariable ? 0 : refreshPeriodNs(this->applicationRefreshHz),
         .observer = this->info.waylandPresentation,
         .observe = this->info.waylandPresentation ? &WaylandPresentationFeedback::observe : nullptr,
         .context = this->diagnosticsState.contextId,
@@ -181,10 +176,6 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
             this->attachScreenSamples();
         } catch (const std::exception&) { return false; }
     }
-    static const bool earlyGeneratedCopy = [] {
-        const auto* value = std::getenv("FGVK_EARLY_GENERATED_COPY");
-        return value && std::string_view(value) == "1";
-    }();
     auto readiness = this->deferredPresentReadiness();
     readiness.device = vk.dev();
     readiness.semaphore = this->syncSemaphore->handle();
@@ -204,9 +195,6 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
     // MB1: vsync off only. A ready newer batch replaces this batch's unsent generated outputs (see DeferredPresent::mailboxDrop).
     readiness.mailbox = this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
             this->currentPresentMode == VK_PRESENT_MODE_MAILBOX_KHR;
-    readiness.copyBeforeReadiness = earlyGeneratedCopy && this->info.surfaceOrigin == SurfaceOrigin::Wayland &&
-            (this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
-             this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR);
     readiness.outputInterval = outputInterval;
     readiness.arrival = this->pacingProfile ? arrival : DiagnosticsClock::time_point{};
     if (this->pacingProfile && present_diagnostics::pacingGpuProfileEnabled()) {
@@ -547,17 +535,12 @@ VkResult Swapchain::queuePresentWithRetirementFence(
             });
         };
         const auto submit = [&]() -> VkResult {
-#if defined(VK_KHR_present_id2)
-            // GT1: the start of this lower present, for its screen sample. Read only with the on-screen gate.
-            const int64_t startedNs = this->onScreen ? steadyNanoseconds(DiagnosticsClock::now()) : 0;
-#endif
             const VkResult presented = submitPresent();
 #if defined(VK_KHR_present_id2)
             if (presented >= 0 && this->onScreen && onScreenLowerId) {
                 this->onScreen->lowerIds().record(applicationId, onScreenLowerId);
-                // Synchronous outputs are never snapped: their target tick is zero.
                 this->onScreen->watch().push(onScreenLowerId, this->diagnosticsState.contextId,
-                    this->sourceSerial, observation.generated, 0, startedNs);
+                    this->sourceSerial, observation.generated);
             }
 #endif
             return presented;

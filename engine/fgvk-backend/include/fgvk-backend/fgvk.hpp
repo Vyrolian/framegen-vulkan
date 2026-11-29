@@ -81,12 +81,11 @@ namespace fgvk::backend {
     /// One serial GPU step (GP1), aggregated over a window of generated batches. The step is the
     /// duration from the previous step's end to this step's end, in nanoseconds.
     struct PassStepSummary {
-        std::string name;     // Prepass steps, then generated steps of the first output; "+" joins runs that share a barrier.
+        std::string name;     // Prepass steps, then generated steps of the first output.
         uint32_t step{};      // Index of this step within its window, so windows concatenate unambiguously.
         uint64_t batches{};   // Generated batches in the window.
         int64_t p50Ns{};      // Nearest-rank median of the window.
         int64_t p95Ns{};      // Nearest-rank 95th percentile of the window.
-        bool overlap{};       // Whether FGVK_BACKEND_OVERLAP=1 grouped the recording.
     };
 
     ///

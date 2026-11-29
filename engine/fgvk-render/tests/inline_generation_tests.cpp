@@ -4,7 +4,7 @@
 // FI1: pure helpers of the attached (same-device) generation path: the submit order of the source copy, the release
 // value of a batch scheduled after its copy, and where a failed schedule presents from.
 // FI2: the call-held lower budget (rule 2) and the hold check.
-// FI4: the call path on every worker batch, its spare images, the budget cap, the experiment gate, the park target, the
+// FI4: the call path on every worker batch, its spare images, the budget cap, the park target, the
 // one-timeout-per-batch wait rule and the signal each output waits.
 // FI6: the call image cap of a batch follows its outputs after a live multiplier switch, still within the budget bound.
 
@@ -187,47 +187,23 @@ namespace {
     void testCallBatchEligibility() {
         using fgvk::layer::inlineCallBatchEligible;
         for (const uint32_t outputs : {2u, 3u, 4u, 5u}) {
-            require(inlineCallBatchEligible(true, true, true, false, 4 + 2 + outputs, 4, 2, outputs),
+            require(inlineCallBatchEligible(true, true, true, 4 + 2 + outputs, 4, 2, outputs),
                 "a worker batch with its call images must take the call path at every multiplier");
         }
-        require(inlineCallBatchEligible(true, true, true, false, 8, 4, 2, 2),
+        require(inlineCallBatchEligible(true, true, true, 8, 4, 2, 2),
             "a worker batch on a swapchain with two spare images must be eligible");
-        require(!inlineCallBatchEligible(false, true, true, false, 8, 4, 2, 2),
+        require(!inlineCallBatchEligible(false, true, true, 8, 4, 2, 2),
             "a batch of a detached backend must not take the call path");
-        require(!inlineCallBatchEligible(true, false, true, false, 8, 4, 2, 2),
+        require(!inlineCallBatchEligible(true, false, true, 8, 4, 2, 2),
             "a batch the worker does not copy must not take the call path");
-        require(!inlineCallBatchEligible(true, true, false, false, 8, 4, 2, 2),
+        require(!inlineCallBatchEligible(true, true, false, 8, 4, 2, 2),
             "a batch without internal images must not take the call path");
-        require(!inlineCallBatchEligible(true, true, true, true, 8, 4, 2, 2),
-            "a batch whose copies are on the transfer family must not take the call path");
-        require(!inlineCallBatchEligible(true, true, true, false, 8, 0, 2, 2),
+        require(!inlineCallBatchEligible(true, true, true, 8, 0, 2, 2),
             "an unknown surface minimum must not take the call path");
-        require(!inlineCallBatchEligible(true, true, true, false, 6, 4, 2, 2),
+        require(!inlineCallBatchEligible(true, true, true, 6, 4, 2, 2),
             "a swapchain without spare images must not take the call path");
-        require(!inlineCallBatchEligible(true, true, true, false, 8, 4, 2, 0),
+        require(!inlineCallBatchEligible(true, true, true, 8, 4, 2, 0),
             "a swapchain with no call images (ordered, compat or off) must not take the call path");
-    }
-
-    // FI4: the experiments keep their gate. Native Wayland, IMMEDIATE and one output are the only batches that pass it.
-    void testExperimentGate() {
-        using fgvk::layer::nativeImmediateTwoXBatch;
-        using fgvk::layer::SurfaceOrigin;
-        require(nativeImmediateTwoXBatch(true, true, 1, SurfaceOrigin::Wayland, VK_PRESENT_MODE_IMMEDIATE_KHR),
-            "the experiment gate must admit a native Wayland IMMEDIATE one-output batch");
-        require(!nativeImmediateTwoXBatch(true, true, 1, SurfaceOrigin::Wayland, VK_PRESENT_MODE_FIFO_KHR),
-            "the experiment gate must refuse FIFO (the mode term)");
-        require(!nativeImmediateTwoXBatch(true, true, 1, SurfaceOrigin::Wayland, VK_PRESENT_MODE_MAILBOX_KHR),
-            "the experiment gate must refuse MAILBOX");
-        require(!nativeImmediateTwoXBatch(true, true, 1, SurfaceOrigin::Wayland, VK_PRESENT_MODE_FIFO_LATEST_READY_KHR),
-            "the experiment gate must refuse FIFO_LATEST_READY");
-        require(!nativeImmediateTwoXBatch(true, true, 1, SurfaceOrigin::Xcb, VK_PRESENT_MODE_IMMEDIATE_KHR),
-            "the experiment gate must refuse X11 (the surface term)");
-        require(!nativeImmediateTwoXBatch(true, true, 2, SurfaceOrigin::Wayland, VK_PRESENT_MODE_IMMEDIATE_KHR),
-            "the experiment gate must refuse a batch of two outputs (the 2x term)");
-        require(!nativeImmediateTwoXBatch(false, true, 1, SurfaceOrigin::Wayland, VK_PRESENT_MODE_IMMEDIATE_KHR),
-            "the experiment gate must refuse a batch the worker does not copy");
-        require(!nativeImmediateTwoXBatch(true, false, 1, SurfaceOrigin::Wayland, VK_PRESENT_MODE_IMMEDIATE_KHR),
-            "the experiment gate must refuse a batch without internal images");
     }
 
     // FI4: a batch parks one lower image per output, the generated outputs and the real.
@@ -470,7 +446,6 @@ int main() {
         testCallBudgetFollowsOutputsPerBatch();
         testSpareImages();
         testCallBatchEligibility();
-        testExperimentGate();
         testBatchOutputs();
         testCallImagesForBatch();
         testParkTargetFollowsOutputs();

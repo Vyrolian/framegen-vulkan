@@ -7,15 +7,11 @@
 #include "present_records.hpp"
 
 #include "library_pin.hpp"
-#include "fgvk-common/vulkan/backend_overlap.hpp"
-#include "fgvk-common/vulkan/queue_priority.hpp"
 #include "swapchain/output_margin.hpp"
 #include "swapchain/queue_start_probe.hpp"
 #include "swapchain/release_gate.hpp"
 #include "swapchain/real_present_lead.hpp"
 #include "swapchain/reflex_out_of_band.hpp"
-#include "swapchain/tick_lock.hpp"
-#include "swapchain/transfer_queue.hpp"
 
 #include <algorithm>
 #include <array>
@@ -352,10 +348,8 @@ void appendPacingOutput(std::ostream& line, const uint64_t context, const VkSwap
          << " ready_ns=" << ns(observed.readyAt)
          << " slack_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(observed.slack).count()
          << " offset_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(observed.offset).count();
-    // GP1: the application's own ID. GT1: the tick snap and target tick, zero without the tick lock.
-    line << " app_present_id=" << observed.appPresentId
-         << " tick_snap_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(observed.tickSnap).count()
-         << " target_tick_ns=" << ns(observed.targetTick);
+    // GP1: the application's own ID.
+    line << " app_present_id=" << observed.appPresentId;
     if (observed.copySubmitStarted != Clock::time_point{})
         line << " copy_submit_ns=" << ns(observed.copySubmitStarted)
              << " copy_acquire_return_ns=" << ns(observed.copyAcquireReturned)
@@ -431,7 +425,7 @@ void formatPacingGpuSplit(const PacingGpuSplitPayload& payload, std::ostream& li
 void formatPacingGpuPass(const PacingGpuPassPayload& payload, std::ostream& line) {
     const std::string_view name(payload.name.data());
     line << "framegen-vulkan: present diagnostics: operation=pacing-profile-gpu-pass version=1"
-         << " pid=" << getpid() << " context=" << payload.context << " overlap=" << (payload.overlap ? 1 : 0)
+         << " pid=" << getpid() << " context=" << payload.context
          << " step=" << payload.step << " name=" << name << " batches=" << payload.batches
          << " p50_ns=" << payload.p50Ns << " p95_ns=" << payload.p95Ns << '\n';
 }
@@ -841,28 +835,11 @@ void formatPacingWindowBody(const PacingWindowPayload& payload, const PacingProf
     } else {
         line << " real_offset_us=0";
     }
-    // GT1: tick_lock=1 while the grid is valid on a gamescope surface; misses, early catches and snapped outputs
-    // count since the previous summary.
-    line << " tick_lock=" << (fgvk::layer::tickLockOn.load(std::memory_order_relaxed) ? 1 : 0)
-         << " tick_period_us=" << fgvk::layer::tickLockPeriodNs.load(std::memory_order_relaxed) / 1000
-         << " tick_lead_us=" << fgvk::layer::tickLockLeadNs.load(std::memory_order_relaxed) / 1000
-         << " tick_misses=" << fgvk::layer::tickLockMisses.exchange(0, std::memory_order_relaxed)
-         << " tick_early=" << fgvk::layer::tickLockEarly.exchange(0, std::memory_order_relaxed)
-         << " tick_snapped=" << fgvk::layer::tickLockSnapped.exchange(0, std::memory_order_relaxed);
-    // RL2: the out-of-band type applied to the private present queue (0 none, 1 present, 2 render), and the backend
-    // queue priority that FGVK_BACKEND_QUEUE_PRIORITY selects (1 when unset or rejected), so a capture names its arm.
-    line << " reflex_oob=" << fgvk::layer::reflexOutOfBandApplied.load(std::memory_order_relaxed)
-         << " backend_queue_priority="
-         << vk::parseBackendQueuePriority(std::getenv("FGVK_BACKEND_QUEUE_PRIORITY")).priority;
+    // RL2: the out-of-band type applied to the private present queue (0 none, 1 present, 2 render).
+    line << " reflex_oob=" << fgvk::layer::reflexOutOfBandApplied.load(std::memory_order_relaxed);
     // RP1: real_lead=1 while the real present lead is in effect, and its current lead in microseconds.
     line << " real_lead=" << (fgvk::layer::realPresentLeadOn.load(std::memory_order_relaxed) ? 1 : 0)
          << " real_lead_us=" << fgvk::layer::realPresentLeadNs.load(std::memory_order_relaxed) / 1000;
-    // QH2: 1 when this context's generated copies ran on the transfer queue, and the device created one.
-    line << " transfer_copy="
-         << (window.transferCopy && fgvk::layer::transferCopyApplied.load(std::memory_order_relaxed) ? 1 : 0);
-    // GP2: 1 when FGVK_BACKEND_OVERLAP=1 grouped the backend recording, so a capture names its arm.
-    line << " backend_overlap="
-         << (vk::parseBackendOverlap(std::getenv("FGVK_BACKEND_OVERLAP")) ? 1 : 0);
     // FI1: 1 when this context's generated frames are scheduled on the application's device (on by default,
     // FGVK_FG_INLINE=0 turns it off).
     line << " fg_inline=" << (window.inlineAttached ? 1 : 0);

@@ -533,11 +533,11 @@ void logPacingGpuSplitFrame(const uint64_t context, const uint64_t source, const
 }
 
 void logPacingGpuPass(const uint64_t context, const uint32_t step, const std::string_view name,
-        const bool overlap, const uint64_t batches, const int64_t p50Ns, const int64_t p95Ns) noexcept {
+        const uint64_t batches, const int64_t p50Ns, const int64_t p95Ns) noexcept {
     if (!pacingProfileEnabled()) return;
     try {
         present_records::PacingGpuPassPayload payload{.context = context, .batches = batches,
-            .p50Ns = p50Ns, .p95Ns = p95Ns, .step = step, .overlap = overlap};
+            .p50Ns = p50Ns, .p95Ns = p95Ns, .step = step};
         const auto length = std::min(name.size(), payload.name.size() - 1);
         std::memcpy(payload.name.data(), name.data(), length);
         present_records::enqueue(trace_recorder::RecordKind::PacingGpuPass, payload);

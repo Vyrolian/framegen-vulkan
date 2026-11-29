@@ -41,11 +41,6 @@ namespace fgvk::backend {
         /// @param idx frame index
         void render(const vk::Vulkan& vk, const vk::CommandBuffer& cmd, size_t idx) const;
 
-        /// The dispatch render(idx) records, for grouped recording.
-        [[nodiscard]] std::vector<ManagedDispatch> dispatches(size_t idx) const {
-            return {ManagedDispatch{std::cref(this->sets.at(idx % this->sets.size())), this->dispatchExtent}};
-        }
-
         /// get the generated images
         /// @return vector of images
         [[nodiscard]] const auto& getImages() const { return *this->images; }

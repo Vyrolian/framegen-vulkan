@@ -33,7 +33,6 @@
 #include "swapchain/release_gate.hpp"
 #include "swapchain/screen_samples.hpp"
 #include "swapchain/surface_origin.hpp"
-#include "swapchain/transfer_queue.hpp"
 #include "swapchain/uncapped_auto_cap.hpp"
 
 #include <array>
@@ -67,10 +66,6 @@ namespace fgvk::layer {
         bool winePassThroughHdr{false};
         std::shared_ptr<WaylandPresentationFeedback> waylandPresentation;
         std::shared_ptr<DeferredPresentQueue> deferredPresentQueue;
-        // QH2: the lower images are concurrent with the device's transfer family. transferCopy is that
-        // device queue in that case, and null otherwise.
-        bool transferConcurrent{false};
-        std::shared_ptr<TransferCopyQueue> transferCopy;
         bool ownedPresentTiming{false};
         bool presentMetering{false};
         // Observational device capability state, not a CPU-spacing exclusion.
@@ -287,8 +282,7 @@ namespace fgvk::layer {
 #endif
         /// OS1: decides which producer feeds this lower swapchain's automatic output correction and logs the
         /// decision, once per lower swapchain. `watcherActive` and `gateReason` are the GP1 gate's result.
-        /// GT1: `gamescopeSession` decides the gamescope tick lock with the same inputs (see tick_lock.hpp).
-        void configureScreenCorrection(bool watcherActive, const char* gateReason, bool gamescopeSession);
+        void configureScreenCorrection(bool watcherActive, const char* gateReason);
     private:
 #if defined(VK_KHR_present_wait2) && defined(VK_KHR_present_id2)
         /// GP1: gives the deferred worker the on-screen owner and watcher, when the gate is active.
@@ -377,8 +371,6 @@ namespace fgvk::layer {
             // Value of the batch being scheduled in the current present; the
             // source copy moves it into sourceReleaseTimelineValue.
             uint64_t nextSourceReleaseTimelineValue{0};
-            // Private queue tail value that protects the preceding staging read.
-            uint64_t privateStagingValue{0};
         };
 
         struct RecoveryState {
@@ -451,9 +443,6 @@ namespace fgvk::layer {
             // Binary signal of this pass's worker copy or skip, waited once by the next
             // generated pass of the same batch. Created and released with the staged resources.
             std::optional<vk::Semaphore> copied;
-            // QH2: generatedCopies were recorded from the transfer family's pool. Their jobs submit on
-            // that queue. Reset with generatedCopies.
-            bool generatedOnTransfer{false};
         };
         // One slot per frame-generation batch. A slot is reused only after the
         // fence of the batch three presents earlier signals; source-image
@@ -577,8 +566,6 @@ namespace fgvk::layer {
         // True when the previous application present used an automatic cap value as baseFpsCap.
         bool uncappedAutoCapApplied{false};
         double applicationRefreshHz{0.0};
-        // GT1: the application timing query reported variable refresh (an all-ones refresh interval).
-        bool applicationRefreshVariable{false};
         // X5: refresh of the monitor under an X11 surface. A detached query started at creation fills
         // the cell (x11_refresh.hpp). The present path reads it only when owned and application timing
         // gave no rate. Null for other surfaces.
@@ -738,8 +725,6 @@ namespace fgvk::layer {
         // Declared before onScreen and deferredPresent, so both producers and the worker are gone before it.
         std::shared_ptr<ScreenSampleRing> screenSamples;
         ScreenSource screenSource{ScreenSource::None};
-        // GT1: the gamescope tick lock of this lower swapchain, decided with screenSource (see configureScreenCorrection).
-        bool screenTickLock{};
         // GP1: the on-screen profile of this lower swapchain, when its gate is active. Declared before
         // deferredPresent, so the worker is joined before the owner and watcher are destroyed.
         std::unique_ptr<OnScreenProfile> onScreen;

@@ -78,11 +78,6 @@ void Beta1::prepare(std::vector<VkImage>& images) const {
 }
 
 void Beta1::render(const vk::Vulkan& vk, const vk::CommandBuffer& cmd) const {
-    if (backendOverlapEnabled()) {
-        const auto batch = this->dispatches();
-        ManagedShader::dispatchGroups(vk, cmd, batch);
-        return;
-    }
     this->sets.at(0).dispatch(vk, cmd, this->dispatchExtent0);
     this->sets.at(1).dispatch(vk, cmd, this->dispatchExtent0);
     this->sets.at(2).dispatch(vk, cmd, this->dispatchExtent0);

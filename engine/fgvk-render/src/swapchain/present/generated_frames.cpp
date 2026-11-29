@@ -18,14 +18,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <exception>
-#include <iostream>
 #include <mutex>
 #include <optional>
-#include <sstream>
 #include <span>
-#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -90,26 +86,6 @@ VkResult Swapchain::presentGeneratedFrames(
     for (size_t i = 0; workerCopies && i < plan.scheduledGeneratedFrames.size(); ++i)
         workerCopies = this->recordGeneratedCopies(invocation.vk, this->currentRenderSlot(), i);
 
-    static const bool sameQueueCopies = [] {
-        const auto* value = std::getenv("FGVK_SAME_QUEUE_GENERATED_COPY");
-        return value && std::string_view(value) == "1";
-    }();
-    static const bool directCopies = [] {
-        const auto* value = std::getenv("FGVK_DIRECT_GENERATED_COPY");
-        return value && std::string_view(value) == "1";
-    }();
-    // QH2: any pass of this batch whose copies were recorded on the transfer family makes the batch transfer-recorded.
-    // Their submits never advance the private queue's tail, so the same-queue staging and the direct copy stay off.
-    // Every scheduled pass is checked, since a failed recording can leave a mix of passes.
-    const bool transferCopies = workerCopies && [&] {
-        const auto& batchPasses = this->currentRenderSlot().passes;
-        for (size_t i = 0; i < plan.scheduledGeneratedFrames.size() && i < batchPasses.size(); ++i)
-            if (batchPasses.at(i).generatedOnTransfer) return true;
-        return false;
-    }();
-    // FI4: the opt-in non-inline experiments keep their gate: a worker batch of one output on native Wayland IMMEDIATE.
-    const bool nativeImmediate2x = nativeImmediateTwoXBatch(workerCopies, this->internalPresent != nullptr,
-        plan.scheduledGeneratedFrames.size(), this->info.surfaceOrigin, this->currentPresentMode);
     // FI2 rule 1 / FI4: an attached backend takes the call path on every worker batch, whatever the surface, present mode
     // and multiplier (inlineCallBatchEligible). Its call-held budget replaces canPreacquireGenerated(), and is checked per
     // output below. The budget cap is this batch's call images (FI6: inlineCallImagesForBatch, the create-time count raised
@@ -123,12 +99,8 @@ VkResult Swapchain::presentGeneratedFrames(
             callImages)
         : 0;
     const bool inlineEligible = inlineCallBatchEligible(inlineCalls, workerCopies, this->internalPresent != nullptr,
-        transferCopies, this->info.images.size(), this->info.surfaceMinImageCount, workerHeldLowerImages, callImages);
-    const bool tryDirect = !deadlineAcquireRequested() && (inlineCalls
-        ? inlineEligible
-        : directCopies && !transferCopies && nativeImmediate2x && this->info.surfaceMinImageCount &&
-            this->info.images.size() >= static_cast<size_t>(this->info.surfaceMinImageCount) + layerHeldLowerImages &&
-            this->deferredPresent->canPreacquireGenerated());
+        this->info.images.size(), this->info.surfaceMinImageCount, workerHeldLowerImages, callImages);
+    const bool tryDirect = !deadlineAcquireRequested() && inlineCalls && inlineEligible;
     // FI2: an eligible attached batch. Each of its outputs is counted as copied at the call or as a fallback, and its real
     // is eligible for the call only when every output went direct (rule 5).
     const bool inlineBatch = tryDirect && inlineCalls;
@@ -149,10 +121,6 @@ VkResult Swapchain::presentGeneratedFrames(
     }
     // The parked images of the owner count toward the budget. Zero when no owner parks.
     const auto parkedNow = [parkOwner]() -> size_t { return parkOwner ? parkOwner->parkedCount() : 0; };
-    const bool privateStaging = sameQueueCopies && !transferCopies && nativeImmediate2x &&
-        this->info.deferredPresentQueue->tail != VK_NULL_HANDLE &&
-        // Earlier outputs still need the private queue ahead of this backend wait.
-        !this->deferredPresent->olderBatchPending();
     // FI4: the previous output of this batch was a worker copy or skip, so its signal is its copied semaphore. Any other
     // kind of output signals the post-copy chain (see chainSignalBefore). Only the worker branch and direct outputs read it;
     // a present-thread output always waits the post-copy chain, since a worker refusal converts that chain first.
@@ -250,36 +218,10 @@ VkResult Swapchain::presentGeneratedFrames(
         if (workerCopies && deferredTail && !direct) {
             const bool last = i + 1 == plan.scheduledGeneratedFrames.size();
             auto& slot = this->currentRenderSlot();
-            if (privateStaging) {
-                auto& queue = *this->info.deferredPresentQueue;
-                const VkSemaphore backend = this->syncSemaphore->handle();
-                const VkCommandBuffer command = pass.stagingCopy->handle();
-                const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-                const uint64_t backendValue = this->frameState.backendTimelineIndex;
-                const VkTimelineSemaphoreSubmitInfo timeline{
-                    .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-                    .waitSemaphoreValueCount = 1,
-                    .pWaitSemaphoreValues = &backendValue,
-                };
-                const VkSubmitInfo submit{
-                    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &timeline,
-                    .waitSemaphoreCount = 1, .pWaitSemaphores = &backend, .pWaitDstStageMask = &stage,
-                    .commandBufferCount = 1, .pCommandBuffers = &command,
-                    .signalSemaphoreCount = 1, .pSignalSemaphores = &pass.staged->handle(),
-                };
-                {
-                    const std::lock_guard lock(queue.mutex);
-                    const auto result = submitPrivate(queue, invocation.vk.df().QueueSubmit, submit, VK_NULL_HANDLE);
-                    if (result != VK_SUCCESS)
-                        throw ls::vulkan_error(result, "vkQueueSubmit() failed");
-                    this->frameState.privateStagingValue = queue.tailNext;
-                }
-            } else {
-                // Game-queue order protects this read from the next backend batch.
-                pass.stagingCopy->submit(invocation.vk, {}, this->syncSemaphore->handle(),
-                    this->frameState.backendTimelineIndex, std::array{pass.staged->handle()},
-                    VK_NULL_HANDLE, 0);
-            }
+            // Game-queue order protects this read from the next backend batch.
+            pass.stagingCopy->submit(invocation.vk, {}, this->syncSemaphore->handle(),
+                this->frameState.backendTimelineIndex, std::array{pass.staged->handle()},
+                VK_NULL_HANDLE, 0);
             if (present_diagnostics::pacingProfileEnabled()) {
                 // D7c: the generated value this staging copy waits, before its increment below.
                 present_diagnostics::noteFgStagingWait(this->diagnosticsState.contextId,
@@ -301,8 +243,6 @@ VkResult Swapchain::presentGeneratedFrames(
                 .imageCount = static_cast<uint32_t>(this->info.images.size()),
                 .giveUp = invocation.pacedOutputs->interval / 2,
                 .internalImages = this->internalPresent != nullptr,
-                // QH2: a transfer-recorded pass submits on the device's transfer queue.
-                .transfer = pass.generatedOnTransfer ? this->info.transferCopy.get() : nullptr,
             };
             for (uint32_t k = 0; k < copy.imageCount; ++k) {
                 copy.copies.at(k) = pass.generatedCopies.at(k).handle();
@@ -312,14 +252,7 @@ VkResult Swapchain::presentGeneratedFrames(
                     invocation.pacedOutputs->at(i), copy,
                     DeferredPresent::OutputIdentity{this->frameState.backendFrameIndex - 1, plan.scheduledGeneratedFrames[i]},
                     this->reflexPresentId)) {
-                if (privateStaging && present_diagnostics::pacingGpuSplitProfileEnabled() && this->pacingProfile) {
-                    std::ostringstream record;
-                    record << "framegen-vulkan: same-queue generated copy context=" << this->diagnosticsState.contextId
-                           << " source=" << this->pacingProfile->sourceOrdinal() << '\n';
-                    std::cerr << record.str();
-                }
                 this->deferredOutputQueuedThisFrame = true;
-                if (copy.transfer && this->pacingProfile) this->pacingProfile->transferCopiesActive();
                 if (this->pacingProfile) this->pacingProfile->generatedPresentMode(generatedMode);
                 if (last) slot.inFlight = true;
                 if (i == 0 && slot.outputQueries && this->pacingProfile) {

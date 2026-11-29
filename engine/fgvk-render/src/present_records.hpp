@@ -101,7 +101,6 @@ struct PacingGpuPassPayload {
     int64_t p50Ns{};
     int64_t p95Ns{};
     uint32_t step{};
-    bool overlap{};
     std::array<char, 64> name{};
 };
 

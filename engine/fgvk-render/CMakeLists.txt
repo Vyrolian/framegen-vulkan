@@ -155,7 +155,7 @@ if(BUILD_TESTING)
 
     add_dependencies(fgvk-portable-policy-test-binaries
         fgvk-external-fd-tests fgvk-descriptor-pool-tests fgvk-shader-pipeline-tests
-        fgvk-command-buffer-submit-storage-tests fgvk-backend-queue-priority-tests
+        fgvk-command-buffer-submit-storage-tests
         fgvk-attached-image-tests fgvk-inline-generation-tests)
 
     add_library(fgvk-launch-preload-fixture SHARED
@@ -351,11 +351,6 @@ if(BUILD_TESTING)
     add_test(NAME onscreen-profile COMMAND fgvk-onscreen-profile-tests)
     fgvk_register_portable_policy_test(fgvk-onscreen-profile-tests onscreen-profile)
 
-    # GT1: the gamescope tick grid, the lead and the tick choice (pure; static_asserts and a runtime main).
-    add_executable(fgvk-tick-lock-tests "tests/tick_lock_tests.cpp")
-    target_include_directories(fgvk-tick-lock-tests PRIVATE "src")
-    add_test(NAME tick-lock COMMAND fgvk-tick-lock-tests)
-    fgvk_register_portable_policy_test(fgvk-tick-lock-tests tick-lock)
 
     # OS1: the screen sample ring, the producer mode and the source rule (pure).
     add_executable(fgvk-screen-samples-tests "tests/screen_samples_tests.cpp")
@@ -421,13 +416,6 @@ if(BUILD_TESTING)
     add_test(NAME present-layout COMMAND fgvk-present-layout-tests)
     fgvk_register_portable_policy_test(fgvk-present-layout-tests present-layout)
 
-    # QH2: the transfer family choice, the transfer queue request and the queue families a lower swapchain
-    # shares with it. Pure policy, so no device is needed.
-    add_executable(fgvk-transfer-queue-tests "tests/transfer_queue_tests.cpp")
-    target_include_directories(fgvk-transfer-queue-tests PRIVATE "src")
-    add_test(NAME transfer-queue COMMAND fgvk-transfer-queue-tests)
-    fgvk_register_portable_policy_test(fgvk-transfer-queue-tests transfer-queue)
-
     # fgvk-backend is configured only for layer, CLI or develop builds. Its
     # fence ring is header-only, so the portable policy set builds this backend
     # test from the backend tree and keeps it in the same label.
@@ -436,8 +424,7 @@ if(BUILD_TESTING)
     add_test(NAME backend-fence-ring COMMAND fgvk-backend-fence-ring-tests)
     fgvk_register_portable_policy_test(fgvk-backend-fence-ring-tests backend-fence-ring)
 
-    # GP2 grouping: the in-order run partition behind ManagedShader::dispatchGroups, and the
-    # FGVK_BACKEND_OVERLAP parser. Synthetic barrier lists only; no Vulkan device.
+    # GP2 grouping: the in-order run partition (independentRunEnds). Synthetic barrier lists only; no Vulkan device.
     add_executable(fgvk-backend-dispatch-groups-tests "../fgvk-backend/tests/dispatch_groups_tests.cpp")
     target_include_directories(fgvk-backend-dispatch-groups-tests PRIVATE "../fgvk-backend/src" "../fgvk-common/include")
     add_test(NAME backend-dispatch-groups COMMAND fgvk-backend-dispatch-groups-tests)

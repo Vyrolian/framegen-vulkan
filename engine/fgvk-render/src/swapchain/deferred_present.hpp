@@ -11,8 +11,6 @@
 #include "swapchain/release_gate.hpp"
 #include "swapchain/reflex_present_attribution.hpp"
 #include "swapchain/screen_samples.hpp"
-#include "swapchain/tick_lock.hpp"
-#include "swapchain/transfer_queue.hpp"
 #include "swapchain/create_policy.hpp"
 #include "swapchain/inline_generation.hpp"
 #include "swapchain/retirement.hpp"
@@ -354,15 +352,10 @@ public:
         uint32_t timingFlags{}, timingStage{};
         uint8_t timingKind{};
         double phase{};
-        // GT1: the tick snap of this output (its snapped deadline minus the deadline before the snap) and its
-        // target tick. Both are zero without the tick lock.
-        Clock::duration tickSnap{};
-        Clock::time_point targetTick{};
-        // GT1: the start in unsnapped time. The bookkeeping (BatchPhaseLock, W2, the chain) reads this, never
-        // the actual start, so the snap is a quantization only. Zero snap: the actual start.
-        [[nodiscard]] Clock::time_point startedUnsnapped() const { return started - tickSnap; }
-        // The start in unmoved time: the unsnapped start less the W2/OS1 correction.
-        [[nodiscard]] Clock::time_point unmovedStart() const { return started - tickSnap - offset; }
+        // The start the bookkeeping (BatchPhaseLock, W2, the chain) reads: the actual start.
+        [[nodiscard]] Clock::time_point startedUnsnapped() const { return started; }
+        // The start in unmoved time: the start less the W2/OS1 correction.
+        [[nodiscard]] Clock::time_point unmovedStart() const { return started - offset; }
     };
     struct Completion : Call {
         uint64_t source{};
@@ -431,7 +424,6 @@ public:
         // batch_hold: the phase lock adds its 2 ms margin to the batch's start, just in time or not. Off starts
         // the batch at its readiness, with no lock; a just-in-time batch keeps the quarter-interval guard.
         bool batchHold{false};
-        bool copyBeforeReadiness{};
         bool acquireAtDeadline{};
         // TF1: FIFO with late acquire keeps every output in order; a generated output waits for its lower image.
         // trueFifo (FIFO only) also drives the game hold.
@@ -442,8 +434,6 @@ public:
         // outputs once min(3, limit) of its outputs are unsent; its real takes the first freed slot. Never FIFO or FIFO_RELAXED.
         bool mailbox{};
         Clock::duration outputInterval{};
-        // GT1: the refresh period the cap uses, in nanoseconds (0 when unknown). The tick lock starts from it.
-        int64_t refreshNs{};
         // Diagnostics only: limiter arrival of the batch. Set only with the pacing profile.
         Clock::time_point arrival{};
         // Optional profiling only: observe existing final-copy completion
@@ -520,9 +510,6 @@ public:
         Clock::duration giveUp{};
         // S2: only Fixed FG with internal application images may prepare early.
         bool internalImages{};
-        // QH2: when set, the copy and the skip submit on this device transfer queue instead of the private queue.
-        // Null for every other job.
-        TransferCopyQueue* transfer{};
     };
     // The real output of an internal application image. The worker polls for a
     // lower image at its deadline and never skips the output. The callbacks get
@@ -763,13 +750,8 @@ public:
     void setScreenSamples(std::shared_ptr<ScreenSampleRing> ring) {
         this->screenRing = std::move(ring);
     }
-    // GT1: the gamescope tick lock of this swapchain (see tick_lock.hpp). Set once, before the first job is
-    // admitted, like setScreenSamples; with no screen samples the lock never snaps.
-    void setTickLock(const bool enabled) {
-        this->tickLockEnabled = enabled;
-    }
     // RA1: the driver markers of this worker's lower presents (reflex_present_attribution.hpp). Set once, before the
-    // first job is admitted, like setTickLock.
+    // first job is admitted, like setScreenSamples.
     void setReflexMarkers(const ReflexMarkerSink sink) {
         this->reflexMarkers = sink;
     }
@@ -1547,10 +1529,6 @@ private:
     std::shared_ptr<ScreenSampleRing> screenRing;
     uint64_t screenCursor{};
     ScreenOffsetMode screenMode;
-    // GT1, worker thread only (like the controller): the gamescope tick grid and lead. tickLockEnabled is set once,
-    // before the first job is admitted (setTickLock).
-    bool tickLockEnabled{};
-    TickLock tickLock;
     [[nodiscard]] bool correctionEnabled() const noexcept {
         return (correctionState.value_or(0) & 1) != 0;
     }
@@ -1560,15 +1538,9 @@ private:
         if (correctionState && *correctionState != state) {
             outputOffsetController = {};
             screenMode = {};
-            tickLock = {};
             correctionFirstSource = source;
             realOffsetAutoNs.store(0, std::memory_order_relaxed);
             realOffsetScreen.store(false, std::memory_order_relaxed);
-            if (tickLockEnabled) {
-                tickLockOn.store(false, std::memory_order_relaxed);
-                tickLockPeriodNs.store(0, std::memory_order_relaxed);
-                tickLockLeadNs.store(0, std::memory_order_relaxed);
-            }
         }
         correctionState = state;
     }
@@ -1669,11 +1641,8 @@ private:
             for (size_t i = 0; i < count; ++i) {
                 const ScreenSample& sample = samples[i];
                 if (sample.context != context || sample.source < correctionFirstSource) continue;
-                if (screenMode.sample(now)) {
+                if (screenMode.sample(now))
                     outputOffsetController.forget();
-                    tickLock.resetOutputs();
-                }
-                if (tickLockEnabled) observeTickLockLocked(sample);
                 if (outputOffsetController.observe(sample.generated, sample.source,
                         std::chrono::nanoseconds{sample.screenNs})) {
                     realOffsetScreenSamples.fetch_add(1, std::memory_order_relaxed);
@@ -1684,25 +1653,11 @@ private:
             }
             if (count < samples.size()) break;
         }
-        if (screenMode.expire(now)) {
+        if (screenMode.expire(now))
             outputOffsetController.forget();
-            tickLock.resetOutputs();
-        }
-        if (tickLockEnabled) {
-            tickLockOn.store(tickLock.gridValid(), std::memory_order_relaxed);
-            tickLockPeriodNs.store(tickLock.currentPeriod(), std::memory_order_relaxed);
-            tickLockLeadNs.store(tickLock.currentLead(), std::memory_order_relaxed);
-        }
         realOffsetScreen.store(screenMode.screen(), std::memory_order_relaxed);
         realOffsetScreenDropped.store(screenRing->dropped(), std::memory_order_relaxed);
         return screenMode.screen();
-    }
-    // GT1, caller holds queue->mutex: feeds one screen sample of this context to the tick grid and the lead, and counts
-    // what a snapped output's sample says. Worker thread only; the counts are relaxed atomics read by the summary.
-    void observeTickLockLocked(const ScreenSample& sample) noexcept {
-        const auto verdict = tickLock.observe(TickSample{sample.screenNs, sample.startedNs, sample.targetNs});
-        if (verdict == TickVerdict::miss) tickLockMisses.fetch_add(1, std::memory_order_relaxed);
-        else if (verdict == TickVerdict::early) tickLockEarly.fetch_add(1, std::memory_order_relaxed);
     }
     std::thread worker;
 
@@ -1804,14 +1759,12 @@ private:
     }
     // GP1, caller holds queue->mutex: a successful present with an on-screen lower ID records a
     // real's application ID for translation and pushes the ID to the watcher. Inactive: nothing.
-    // GT1: the watcher also gets the output's start and its target tick (zero when not snapped).
     void noteOnScreenLocked(const Job& job, const Readiness& ready, const uint64_t lowerId,
-            const VkResult result, const Clock::time_point started, const Clock::time_point target) noexcept {
+            const VkResult result) noexcept {
         if (!onScreenIds || !lowerId || result < 0) return;
         if (!job.generated) onScreenIds->record(applicationIdOf(job.metadata), lowerId);
         if (correctionEnabled() || present_diagnostics::pacingProfileEnabled())
-            onScreenWatch->push(lowerId, ready.context, ready.source, job.generated,
-                steadyNanoseconds(target), steadyNanoseconds(started));
+            onScreenWatch->push(lowerId, ready.context, ready.source, job.generated);
     }
 
     // One registry entry per live worker, shared by all of its identified batches.
@@ -1848,8 +1801,7 @@ private:
     // binary staged semaphore, the acquire too when it succeeded, and the preceding
     // copy of the same batch when set. A copy signals that image's present wait and
     // the continuation. A skip signals only the continuation. Every submit signals
-    // the fence. The private queue's tail is signalled too (F9c, see submitPrivate),
-    // except a QH2 transfer job, which submits on the transfer queue and has no tail.
+    // the fence. The private queue's tail is signalled too (F9c, see submitPrivate).
     // D7b: lowerIndex is the lower image of a
     // copy and UINT32_MAX for a skip, which has no image. D7c: reason is the skip's SkipReason
     // (0 for a copy) and source the batch ordinal; both only label the submit's history record.
@@ -1880,12 +1832,6 @@ private:
             .signalSemaphoreCount = signalCount,
             .pSignalSemaphores = signals.data() + (2 - signalCount),
         };
-        // QH2: a transfer job submits with a plain vkQueueSubmit. The transfer queue has no tail value, so the
-        // submit is not in the private queue's history. Its waits and signals are the same binary semaphores.
-        if (copy.transfer) {
-            const std::lock_guard transferLock(copy.transfer->mutex);
-            return copy.submit(copy.transfer->queue, 1, &submit, copy.fence);
-        }
         const bool copying = command != VK_NULL_HANDLE;
         const SubmitTag tag{
             .kind = copying ? submitKindGeneratedCopy : submitKindGeneratedSkip,
@@ -2065,7 +2011,7 @@ private:
         queue->markPresentLocked(ready.context, ready.source, result.feedback, job.generated);
         noteLeadCallLocked(ready, job.generated, result.started, unmoved);
         observeOutputOffsetLocked(ready.context);
-        if (onScreenIds) noteOnScreenLocked(job, ready, *onScreenId, result.result, result.started, result.targetTick);
+        if (onScreenIds) noteOnScreenLocked(job, ready, *onScreenId, result.result);
         // D7d: the lower present is noted with its source, only when history is set.
         if (queue->history)
             queue->noteLower(lowerOpPresentReal, job.swapchain, lowerIndex, result.result, ready.source,
@@ -2203,9 +2149,8 @@ private:
         VkResult readinessResult{VK_SUCCESS};
         Clock::duration workerWait{};
         Clock::time_point readinessStarted{}, readinessFinished{};
-        // Last output of the previous batch on this worker, for cross-batch spacing. previousStarted is the
-        // start in unsnapped time (GT1); previousActualStarted is the actual start, the floor of the tick snap.
-        Clock::time_point previousStarted{}, previousActualStarted{}, previousFinished{}, previousScheduled{};
+        // Last output of the previous batch on this worker, for cross-batch spacing.
+        Clock::time_point previousStarted{}, previousFinished{}, previousScheduled{};
         bool havePrevious{};
         uint32_t heldLowerImages{};
         Clock::time_point lastBatchFinished{};
@@ -2235,7 +2180,6 @@ private:
                     Clock::now() - lastBatchFinished > std::chrono::milliseconds{250})) {
                 outputOffsetController.forget();
                 batchPhase.reset();
-                tickLock.resetOutputs();
                 realPresentLead.forget();
 #if defined(VK_EXT_present_timing)
                 relativeTiming = {};
@@ -2250,8 +2194,6 @@ private:
             const auto ready = batch.readiness;
             if (first) updateCorrection(ready.source);
             if (first) updateRealLead();
-            // GT1: a new refresh period starts the tick grid again (rule 6). Only the first output of a batch asks.
-            if (first && tickLockEnabled && correctionEnabled()) tickLock.setRefresh(ready.refreshNs);
             const size_t limit = batch.limit;
             outputOffsetController.setExpected(limit > 1 ? static_cast<uint32_t>(limit - 1) : 1);
             const bool copyTail = index > 0 &&
@@ -2358,10 +2300,6 @@ private:
                 if (prep.prepared || prep.acquired) ++heldLowerImages;
                 assert(heldLowerImages <= workerHeldLowerImages);
             };
-            // The producer submitted the staging signal before publishing this job. A queued
-            // copy waits on staging and acquire, and owns its present even if the host wait times out.
-            if (!ready.acquireAtDeadline && ready.copyBeforeReadiness && first && limit == 2 && earlyGenerated && ready.wait)
-                prepare();
             // The batch's unmoved deadline after its readiness (today's deadline with no correction).
             auto unmovedReady = unmovedDeadline;
             if (first) {
@@ -2478,7 +2416,7 @@ private:
                 prepare();
             // MB1: vsync off, a ready newer batch drops this worker-copy generated output and every later generated output of
             // the batch (see mailboxDrop). A prepared generated output is never dropped. The dropped output frees its unmoved
-            // slot for the real (step (a) above), and it skips the tick snap and the sleep below.
+            // slot for the real (step (a) above), and it skips the sleep below.
             bool mailboxSkip{};
             if (ready.mailbox && current.generated && current.copyActive && !(earlyGenerated && prep.prepared) &&
                     !prep.settled && !readinessMiss) {
@@ -2493,23 +2431,7 @@ private:
                 mailboxSkip = mailboxDrop(ready.mailbox, started, unstarted, limit, newerReady);
                 if (mailboxSkip) batch.mailboxSlot = std::min(batch.mailboxSlot, unmovedReady);
             }
-            // GT1, rule 4: the snapped deadline is the last rule before the sleep, after OS2 and the W2 move. The deadline
-            // before the snap stays the scheduled time and the bookkeeping reference (Call::unmovedStart). The floor is the
-            // batch's readyAt for its first output and the previous output's actual start plus P/2 for a later one.
             const auto scheduledDeadline = deadline;
-            Clock::duration tickSnap{};
-            Clock::time_point targetTick{};
-            if (!readinessMiss && !prep.settled && !mailboxSkip && tickLockEnabled && correctionEnabled() &&
-                    tickLock.snapping() && scheduledDeadline != Clock::time_point::max()) {
-                const int64_t floorNs = first ? (ready.wait ? steadyNanoseconds(readyAt) : int64_t{0})
-                    : havePrevious ? steadyNanoseconds(previousActualStarted) + tickLock.currentPeriod() / 2
-                    : int64_t{0};
-                const auto slot = tickLock.snap(steadyNanoseconds(deadline), floorNs);
-                targetTick = Clock::time_point{std::chrono::nanoseconds{slot.target}};
-                deadline = Clock::time_point{std::chrono::nanoseconds{slot.deadline}};
-                tickSnap = deadline - scheduledDeadline;
-                tickLockSnapped.fetch_add(1, std::memory_order_relaxed);
-            }
             auto giveUpAt = Clock::time_point::max();
             // TF2 (waitForImage): no give-up window; a generated output waits for its lower image.
             if (!ready.waitForImage && current.copyActive && unmovedReady != Clock::time_point::max()) {
@@ -2671,8 +2593,6 @@ private:
             result.readinessDeadline = ready.deadline;
             result.readinessResult = readinessResult;
             result.scheduled = scheduledDeadline;
-            result.tickSnap = tickSnap;
-            result.targetTick = targetTick;
             result.swapchain = job.swapchain;
             result.generated = job.generated;
             result.appPresentId = job.generated ? 0 : applicationIdOf(metadata);
@@ -2886,7 +2806,7 @@ private:
                         noteLeadCallLocked(ready, job.generated, result.started, unmovedDeadline);
                         observeOutputOffsetLocked(ready.context);
                         if (onScreenIds)
-                            noteOnScreenLocked(job, ready, onScreenLowerId, result.result, result.started, result.targetTick);
+                            noteOnScreenLocked(job, ready, onScreenLowerId, result.result);
                         // D7d: the generated lower present, noted only with history.
                         if (queue->history)
                             queue->noteLower(lowerOpPresentGenerated, job.swapchain, job.image, result.result,
@@ -2962,11 +2882,6 @@ private:
             if (batch.consumed == batch.produced) lastBatchFinished = Clock::now();
             // The worker is done with an internal real job; drop its owner reference.
             batch.jobs[index].internal = {};
-            // GT1: a skipped output presented nothing, so its tick snap is not a start: its bookkeeping stays as today.
-            if (result.skipped) {
-                result.tickSnap = {};
-                result.targetTick = {};
-            }
 #if defined(VK_EXT_present_timing)
             // PT1: a forwarded target is counted once its output presents. A real remembers its own relative target when it
             // presents (rule 3's source). A real without one forgets the remembered target (rule 4), as does a skipped real
@@ -3012,9 +2927,7 @@ private:
             }
 #endif
             if (!result.skipped) {
-                // GT1: the bookkeeping starts are in unsnapped time; the tick floor reads the actual start.
                 previousStarted = result.startedUnsnapped();
-                previousActualStarted = result.started;
                 previousFinished = result.finished;
                 // An early (expedited) output anchors the next batch at its actual start; late wakes keep the schedule.
                 // W2: the anchor is in unmoved time, so a generated output's own correction is taken back.

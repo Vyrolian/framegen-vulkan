@@ -107,7 +107,7 @@ namespace fgvk::backend {
     /// GP1 diagnostics: one BOTTOM_OF_PIPE timestamp after each serial step of a batch, read only after
     /// the batch fence signalled. Window statistics cover generated batches, so every step has a sample there.
     struct PassStepProfilingState {
-        // The prepass has 10 steps and the first generated output at most 33 with overlap, plus the batch start.
+        // The prepass has 10 steps and the first generated output at most 33, plus the batch start.
         static constexpr uint32_t queryCount = 64;
         std::array<std::optional<vk::TimestampQueryPool>, commandPhaseCount> pools;
         // Names recorded with each phase's commands. Query k ends step k - 1: the prepass steps come
@@ -117,7 +117,6 @@ namespace fgvk::backend {
             std::vector<std::string> generated;
         };
         std::array<PhaseNames, commandPhaseCount> names;
-        bool overlap{};
         // Set after a failed read; recorded commands remain valid but are no longer sampled.
         bool failed{};
         std::vector<std::string> stepNames;
@@ -157,20 +156,6 @@ namespace fgvk::backend {
         uint32_t next{};
         std::vector<std::string>* names{};
     };
-
-    /// Names one recorded run from its member labels: each label once, in order, joined with '+'.
-    template<typename Label>
-    std::string passRunName(std::span<const Label> labels, size_t begin, size_t end) {
-        std::string name;
-        for (size_t i = begin; i < end; ++i) {
-            if (i > begin && labels[i] == labels[i - 1])
-                continue;
-            if (!name.empty())
-                name += '+';
-            name += labels[i];
-        }
-        return name;
-    }
 
     error::error(const std::string& msg, const std::exception& inner)
         : std::runtime_error(msg + "\n- " + inner.what()) {}
@@ -1360,7 +1345,6 @@ void Context::enablePassStepProfile() {
         return;
     const auto& vulkan = this->ctx.vk.get();
     auto state = std::make_unique<PassStepProfilingState>();
-    state->overlap = backendOverlapEnabled();
     for (auto& pool : state->pools)
         pool.emplace(vulkan, PassStepProfilingState::queryCount);
     this->passSteps = std::move(state);
@@ -1412,7 +1396,6 @@ void Context::collectPassSteps(const size_t phase) {
                 .batches = samples.size(),
                 .p50Ns = nearestRankNs(samples, 50),
                 .p95Ns = nearestRankNs(samples, 95),
-                .overlap = state.overlap,
             });
             samples.clear();
         }
@@ -1708,11 +1691,6 @@ const vk::CommandBuffer& Context::recordPrepass(bool generated) {
             marks.mark("beta0");
             if (!marks) {
                 this->lossless->beta1.render(ctx.vk, cmdbuf);
-            } else if (backendOverlapEnabled()) {
-                const auto steps = this->lossless->beta1.dispatches();
-                ManagedShader::dispatchGroups(ctx.vk, cmdbuf, steps, [&](size_t begin, size_t end) {
-                    marks.mark(passRunName<std::string_view>(beta1Steps, begin, end));
-                });
             } else {
                 const auto steps = this->lossless->beta1.dispatches();
                 for (size_t set = 0; set < steps.size(); ++set) {
@@ -1898,48 +1876,17 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
                 marks.mark("optical-flow-synthesis");
             } else {
                 const auto& pass = this->passes.at(i);
-                // GP2 (FGVK_BACKEND_OVERLAP=1): Gamma0(j+1) joins the Delta work of level j when the
-                // independence helper accepts it; otherwise the order is today's. Order never changes.
-                const bool overlap = backendOverlapEnabled();
-                std::array<bool, 7> gamma0Recorded{};
                 for (size_t j = 0; j < 7; j++) {
-                    if (!gamma0Recorded.at(j)) {
-                        pass.gamma0.at(j).render(ctx.vk, cmdbuf, this->fidx);
-                        marks.mark(gamma0Steps.at(j));
-                    }
+                    pass.gamma0.at(j).render(ctx.vk, cmdbuf, this->fidx);
+                    marks.mark(gamma0Steps.at(j));
                     pass.gamma1.at(j).render(ctx.vk, cmdbuf);
                     marks.mark(gamma1Steps.at(j));
 
                     if (j < 4) continue;
-                    if (overlap && j < 6) {
-                        auto batch = pass.delta0.at(j - 4).dispatches(this->fidx);
-                        const auto delta1 = pass.delta1.at(j - 4).dispatches();
-                        const auto gamma0 = pass.gamma0.at(j + 1).dispatches(this->fidx);
-                        batch.insert(batch.end(), delta1.begin(), delta1.end());
-                        batch.insert(batch.end(), gamma0.begin(), gamma0.end());
-                        if (marks) {
-                            // Labels follow the batch order: two Delta0, the Delta1 dispatches, then Gamma0(j+1).
-                            std::vector<std::string> labels;
-                            labels.reserve(batch.size());
-                            for (size_t k = 0; k < 2; ++k)
-                                labels.push_back("delta0." + std::to_string(j - 4));
-                            for (size_t k = 0; k < delta1.size(); ++k)
-                                labels.push_back("delta1." + std::to_string(j - 4));
-                            labels.push_back("gamma0." + std::to_string(j + 1));
-                            ManagedShader::dispatchGroups(ctx.vk, cmdbuf, batch,
-                                [&](size_t begin, size_t end) {
-                                    marks.mark(passRunName<std::string>(labels, begin, end));
-                                });
-                        } else {
-                            ManagedShader::dispatchGroups(ctx.vk, cmdbuf, batch);
-                        }
-                        gamma0Recorded.at(j + 1) = true;
-                    } else {
-                        pass.delta0.at(j - 4).render(ctx.vk, cmdbuf, this->fidx);
-                        marks.mark(delta0Steps.at(j - 4));
-                        pass.delta1.at(j - 4).render(ctx.vk, cmdbuf);
-                        marks.mark(delta1Steps.at(j - 4));
-                    }
+                    pass.delta0.at(j - 4).render(ctx.vk, cmdbuf, this->fidx);
+                    marks.mark(delta0Steps.at(j - 4));
+                    pass.delta1.at(j - 4).render(ctx.vk, cmdbuf);
+                    marks.mark(delta1Steps.at(j - 4));
                 }
                 pass.generate->render(ctx.vk, cmdbuf, this->fidx);
                 marks.mark("generate");
@@ -1966,7 +1913,7 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
         auto& recordedDependency = this->prepassDependency.at(this->fidx % commandPhaseCount);
         if (!recordedDependency) {
             // Keep this dependency separate from the phase recordings so the
-            // multiple-output path retains its existing barriers and overlap.
+            // multiple-output path retains its existing barriers.
             vk::CommandBuffer dependency = this->newCommandBuffer();
             dependency.begin(ctx.vk, 0);
             const VkMemoryBarrier barrier{
