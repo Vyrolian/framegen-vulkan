@@ -68,9 +68,15 @@ void main(){
     vec2 winner=vec2(0);
     float best=1e9;
     const int firstSeed=-1, lastSeed=2;
+    const int seedCount=(lastSeed-firstSeed+1)*(lastSeed-firstSeed+1); vec2 seen[seedCount];
     for(int y=firstSeed;y<=lastSeed;y++) for(int x=firstSeed;x<=lastSeed;x++){
         ivec2 tile=clamp(base+ivec2(x,y),ivec2(0),textureSize(coarseMotion,0)-1);
         vec2 v=parentScale*texelFetch(coarseMotion,tile,0).xy;
+        // patchError depends on a seed only through its separation round(2*v). A seed that repeats an
+        // earlier separation has the same error, and the comparison below is strict, so it can never win.
+        const int index=(y-firstSeed)*(lastSeed-firstSeed+1)+(x-firstSeed); vec2 separation=round(2.*v); seen[index]=separation;
+        bool repeat=false; for(int j=0;j<index;j++) repeat=repeat||all(equal(seen[j],separation));
+        if(repeat) continue;
         float error=patchError(p,v);
         if(error<best){best=error;winner=v;}
     }

@@ -1655,18 +1655,22 @@ const vk::CommandBuffer& Context::recordPrepass(bool generated) {
                 0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(sourceAcquires.size()), sourceAcquires.data());
         }
 
-        // Optical flow fits motion from the two source images and keeps no temporal model state.
-        if (this->sourceColorConversion && (!this->opticalFlow || generated)) {
+        // Colour conversion is per source slot. Every batch, history-only or generated, converts only its newest
+        // slot, fidx % 2 (the layer's source index; see OpticalFlow::luma). The converted working images persist
+        // per slot, so the other slot keeps the conversion of its own batch. Lossless converts the same slot.
+        if (this->sourceColorConversion)
             this->sourceColorConversion->render(ctx.vk, cmdbuf, this->fidx);
-            if (this->opticalFlow)
-                this->sourceColorConversion->render(ctx.vk, cmdbuf, this->fidx + 1);
-        }
         if (this->profiling)
             this->profiling->queries.write(cmdbuf.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1);
         if (this->opticalFlow) {
+            // Luma of the newest slot is computed here, in the batch where its frame arrives; the history-only
+            // step stops after it, so the attached history never touches the other slot's layout.
+            this->opticalFlow->luma(ctx, cmdbuf, this->fidx);
+            marks.mark("of-luma");
             if (generated) {
-                this->opticalFlow->fit(ctx, cmdbuf, this->fidx);
-                marks.mark("optical-flow-fit");
+                // Optical flow fits motion from both slots' luma and keeps no temporal model state.
+                const auto mark = [&marks](const std::string_view name) { marks.mark(name); };
+                this->opticalFlow->fit(ctx, cmdbuf, this->fidx, mark);
             }
         } else {
             this->lossless->mipmaps.render(ctx.vk, cmdbuf, this->fidx);

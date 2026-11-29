@@ -229,6 +229,8 @@ VkSemaphore Swapchain::submitPostCopyFallback(const PresentInvocation& invocatio
 void Swapchain::abandonInlineSourceFrame() {
     try {
         this->instance->abandonSourceFrame(this->ctx.get());
+        // The backend consumed this copy's source slot, so the next copy must write the other slot.
+        this->frameState.backendFrameIndex++;
     } catch (const std::exception& error) {
         // A batch was partly submitted before the failure, so the context cannot consume the copy's value.
         std::cerr << "framegen-vulkan: inline backend context is broken; native presentation retained: "

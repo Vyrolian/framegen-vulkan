@@ -71,9 +71,9 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         return ManagedShaderBuilder().sampled(input).storage(output).sampler(nearest)
             .build(ctx.vk, ctx.pool, shaders.filter);
     };
-    luma.push_back(twoSamplers().sampled(sources.first).storage(previousHalf).storage(previousQuarter)
+    lumaPasses.push_back(twoSamplers().sampled(sources.first).storage(previousHalf).storage(previousQuarter)
         .storage(previousEighth).build(ctx.vk, ctx.pool, shaders.luma));
-    luma.push_back(twoSamplers().sampled(sources.second).storage(currentHalf).storage(currentQuarter)
+    lumaPasses.push_back(twoSamplers().sampled(sources.second).storage(currentHalf).storage(currentQuarter)
         .storage(currentEighth).build(ctx.vk, ctx.pool, shaders.luma));
 
     for (size_t phase = 0; phase < motion.size(); ++phase) {
@@ -88,30 +88,30 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         auto& passes = motion.at(phase);
         passes.push_back({twoSamplers().sampled(cCoarse).sampled(aCoarse)
             .sampled(filteredCoarse).storage(rawCoarse).buffer(coarseSearch)
-            .build(ctx.vk, ctx.pool, shaders.search), coarseTiles});
+            .build(ctx.vk, ctx.pool, shaders.search), coarseTiles, "of-coarse-search"});
         passes.push_back({filter(rawCoarse, filteredCoarse),
-            {(coarseTiles.width + 15) / 16, (coarseTiles.height + 3) / 4}});
+            {(coarseTiles.width + 15) / 16, (coarseTiles.height + 3) / 4}, "of-coarse-filter"});
         passes.push_back({ManagedShaderBuilder().sampled(cCoarse).sampled(aCoarse)
             .sampled(filteredCoarse).storage(seed).sampler(nearest)
-            .build(ctx.vk, ctx.pool, shaders.scale), add_shift_extent(quarterTiles, 3, 2)});
+            .build(ctx.vk, ctx.pool, shaders.scale), add_shift_extent(quarterTiles, 3, 2), "of-coarse-scale"});
         passes.push_back({twoSamplers().sampled(c).sampled(a).sampled(seed)
             .storage(rawQuarter).buffer(quarterSearch).build(ctx.vk, ctx.pool, shaders.search),
-            quarterTiles});
+            quarterTiles, "of-quarter-search"});
         passes.push_back({filter(rawQuarter, filteredQuarter),
-            {(quarterTiles.width + 15) / 16, (quarterTiles.height + 3) / 4}});
+            {(quarterTiles.width + 15) / 16, (quarterTiles.height + 3) / 4}, "of-quarter-filter"});
         passes.push_back({twoSamplers().sampled(cHalf).sampled(aHalf).sampled(filteredQuarter)
             .storage(midpoint).buffer(midpointSize).build(ctx.vk, ctx.pool, shaders.midpoint),
-            {(halfTiles.width + 15) / 16, (halfTiles.height + 7) / 8}});
+            {(halfTiles.width + 15) / 16, (halfTiles.height + 7) / 8}, "of-midpoint"});
         passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
             .storage(patchMotion).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.fit),
-            {(patches.width + 15) / 16, (patches.height + 7) / 8}});
+            {(patches.width + 15) / 16, (patches.height + 7) / 8}, "of-fit"});
         passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
             .storage(guide).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.guide),
-            {(quarterTiles.width + 15) / 16, (quarterTiles.height + 7) / 8}});
+            {(quarterTiles.width + 15) / 16, (quarterTiles.height + 7) / 8}, "of-guide"});
         passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(patchMotion)
             .storage(dense).storage(competing).buffer(patchStride)
             .build(ctx.vk, ctx.pool, shaders.aggregate),
-            {(quarter.width + 15) / 16, (quarter.height + 7) / 8}});
+            {(quarter.width + 15) / 16, (quarter.height + 7) / 8}, "of-aggregate"});
 
         for (size_t i = 0; i < outputs.size(); ++i)
             synthesis.at(phase).push_back(twoSamplers().sampled(first).sampled(last)
@@ -126,14 +126,19 @@ void OpticalFlow::prepare(std::vector<VkImage>& images) const {
         images.push_back(image.handle());
 }
 
-void OpticalFlow::fit(const Ctx& ctx, const vk::CommandBuffer& cmd, size_t frame) const {
-    const std::array lumaDispatches{
-        ManagedDispatch{std::cref(luma.at(0)), lumaGroups},
-        ManagedDispatch{std::cref(luma.at(1)), lumaGroups},
-    };
-    ManagedShader::dispatchIndependent(ctx.vk, cmd, lumaDispatches);
-    for (const auto& pass : motion.at(frame % 2))
+void OpticalFlow::luma(const Ctx& ctx, const vk::CommandBuffer& cmd, const size_t frame) const {
+    // The newest source is slot frame % 2: the layer copies batch k into sourceImages[k % 2], and the
+    // recording phases are a multiple of two, so the parity matches each recording. Every batch
+    // computes its newest slot's luma once; the slot's luma images keep it until the slot is written again.
+    lumaPasses.at(frame % 2).dispatch(ctx.vk, cmd, lumaGroups);
+}
+
+void OpticalFlow::fit(const Ctx& ctx, const vk::CommandBuffer& cmd, const size_t frame,
+        const OpticalFlowMark& mark) const {
+    for (const auto& pass : motion.at(frame % 2)) {
         pass.shader.dispatch(ctx.vk, cmd, pass.groups);
+        mark(pass.step);
+    }
 }
 
 void OpticalFlow::synthesize(const Ctx& ctx, const vk::CommandBuffer& cmd,
