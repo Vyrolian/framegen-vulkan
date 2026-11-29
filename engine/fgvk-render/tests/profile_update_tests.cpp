@@ -66,17 +66,13 @@ namespace {
             "an unknown surface minimum must leave the count unchanged");
     }
 
-    // Late acquire keeps the application's lower image count unless ordered FIFO transport needs its own provisioning.
+    // The application's lower image count is kept unless ordered FIFO transport needs its own provisioning.
     void lateAcquireKeepsApplicationImageCount() {
-        expect(keepApplicationLowerImageCount(false, true, false, true),
-            "late acquire without ordered FIFO transport must keep the application's lower image count");
-        expect(!keepApplicationLowerImageCount(false, true, true, true),
-            "ordered FIFO transport must keep its own lower provisioning under late acquire");
-        expect(!keepApplicationLowerImageCount(false, true, false, false),
-            "FGVK_TRUE_FIFO=0 must restore the raised lower count under late acquire");
-        expect(!keepApplicationLowerImageCount(false, false, false, true),
-            "without late acquire the layer must keep its raised lower count");
-        expect(keepApplicationLowerImageCount(true, false, true, true),
+        expect(keepApplicationLowerImageCount(false, false),
+            "without ordered FIFO transport the layer must keep the application's lower image count");
+        expect(!keepApplicationLowerImageCount(false, true),
+            "ordered FIFO transport must keep its own lower provisioning");
+        expect(keepApplicationLowerImageCount(true, true),
             "the compatibility setting must always keep the application's lower image count");
 
         auto fixed = fixedProfile();
@@ -84,16 +80,9 @@ namespace {
 
         VkSwapchainCreateInfoKHR kept{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .minImageCount = 3};
         const bool keptOrdered = applySwapchainCreateProvisioning(fixed, 8, kept, true, false,
-            keepApplicationLowerImageCount(false, true, false, true), 3);
+            keepApplicationLowerImageCount(false, false), 3);
         expect(!keptOrdered && kept.minImageCount == 3,
-            "late acquire must leave the lower swapchain at the application's minimum image count");
-
-        // Raised count: 3 application + 1 generated output = 4, then the floor 3 surface + 2 held = 5.
-        VkSwapchainCreateInfoKHR raised{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .minImageCount = 3};
-        const bool raisedOrdered = applySwapchainCreateProvisioning(fixed, 8, raised, true, false,
-            keepApplicationLowerImageCount(false, false, false, true), 3);
-        expect(!raisedOrdered && raised.minImageCount == 5,
-            "without late acquire the lower swapchain must keep the raised count of five");
+            "the layer must leave the lower swapchain at the application's minimum image count");
     }
 
     // FI4b: the surface minimum of a present-mode group is the largest per-mode minimum; a failed query keeps the plain value.

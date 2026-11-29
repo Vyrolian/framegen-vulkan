@@ -196,12 +196,12 @@ namespace fgvk::layer {
         return count;
     }
 
-    /// Late acquire holds at most one lower image and frame generation renders into internal images, so the lower
-    /// swapchain keeps the application's count. Ordered FIFO transport keeps its own provisioning. True FIFO
-    /// (FGVK_TRUE_FIFO, default on) keeps the application's count; FGVK_TRUE_FIFO=0 restores the raised count.
-    [[nodiscard]] constexpr bool keepApplicationLowerImageCount(const bool compatibility, const bool lateAcquire,
-            const bool orderedFrameGenerationTransport, const bool trueFifo) noexcept {
-        return compatibility || (lateAcquire && trueFifo && !orderedFrameGenerationTransport);
+    /// Frame generation renders into internal images and the worker acquires lower images at delivery time, so the lower
+    /// swapchain keeps the application's count unless ordered FIFO transport needs its own provisioning. The
+    /// compatibility setting always keeps the application's count.
+    [[nodiscard]] constexpr bool keepApplicationLowerImageCount(const bool compatibility,
+            const bool orderedFrameGenerationTransport) noexcept {
+        return compatibility || !orderedFrameGenerationTransport;
     }
 
     /// Apply only the WSI mutations justified by resources provisioned on the

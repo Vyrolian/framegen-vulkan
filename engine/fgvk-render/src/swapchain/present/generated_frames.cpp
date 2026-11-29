@@ -86,47 +86,12 @@ VkResult Swapchain::presentGeneratedFrames(
     for (size_t i = 0; workerCopies && i < plan.scheduledGeneratedFrames.size(); ++i)
         workerCopies = this->recordGeneratedCopies(invocation.vk, this->currentRenderSlot(), i);
 
-    // FI2 rule 1 / FI4: an attached backend takes the call path on every worker batch, whatever the surface, present mode
-    // and multiplier (inlineCallBatchEligible). Its call-held budget replaces canPreacquireGenerated(), and is checked per
-    // output below. The budget cap is this batch's call images (FI6: inlineCallImagesForBatch, the create-time count raised
-    // to the batch's outputs plus two), zero when the swapchain has no call path.
-    // FI5: the budget reserves the worker's one held lower image (workerHeldLowerImages), not the create floor's two.
-    const bool inlineCalls = this->attachedGeneration() && !deadlineAcquireRequested();
-    const uint32_t callImages = inlineCallImagesForBatch(this->info.inlineCall.count,
-        inlineBatchOutputs(plan.scheduledGeneratedFrames.size()));
-    const uint32_t callBudget = inlineCalls
-        ? inlineCallLowerBudget(this->info.images.size(), this->info.surfaceMinImageCount, workerHeldLowerImages,
-            callImages)
-        : 0;
-    const bool inlineEligible = inlineCallBatchEligible(inlineCalls, workerCopies, this->internalPresent != nullptr,
-        this->info.images.size(), this->info.surfaceMinImageCount, workerHeldLowerImages, callImages);
-    const bool tryDirect = !deadlineAcquireRequested() && inlineCalls && inlineEligible;
-    // FI2: an eligible attached batch. Each of its outputs is counted as copied at the call or as a fallback, and its real
-    // is eligible for the call only when every output went direct (rule 5).
-    const bool inlineBatch = tryDirect && inlineCalls;
-    bool inlineAllDirect = inlineBatch;
-    // FI4: the outputs of this batch, its generated outputs and its real. An eligible batch parks one lower image per output.
-    const uint32_t batchOutputs = inlineBatchOutputs(plan.scheduledGeneratedFrames.size());
-    if (this->pacingProfile && inlineBatch) this->pacingProfile->inlineCallBatchOutputs(batchOutputs);
-    // FP2: the owner of this present's internal images parks lower images for an attached batch: target O (see
-    // inlineBatchOutputs) for an eligible batch, 0 otherwise. A direct generated output takes a parked image only when its
-    // acquire is on the owner's lower swapchain (FP2.4: invocation.swapchain is the handle the lower swapchain was created
-    // under, so this holds for every present of the swapchain).
-    InternalSwapchainImages* const parkOwner = inlineCalls && this->internalPresent ? this->internalPresent->owner : nullptr;
-    const bool parkSameSwapchain = parkOwner && parkOwner->lowerSwapchainHandle() == invocation.swapchain;
-    if (parkOwner) {
-        parkOwner->setParkPolicy(inlineBatch ? batchOutputs : 0, callBudget, invocation.vk.queueFamilyIndex());
-        if (this->deferredPresent)
-            this->deferredPresent->setParkHook(this->internalPresent->keepAlive, &internalRealParkAfterPresent);
-    }
-    // The parked images of the owner count toward the budget. Zero when no owner parks.
-    const auto parkedNow = [parkOwner]() -> size_t { return parkOwner ? parkOwner->parkedCount() : 0; };
     // FI4: the previous output of this batch was a worker copy or skip, so its signal is its copied semaphore. Any other
-    // kind of output signals the post-copy chain (see chainSignalBefore). Only the worker branch and direct outputs read it;
-    // a present-thread output always waits the post-copy chain, since a worker refusal converts that chain first.
+    // kind of output signals the post-copy chain (see chainSignalBefore). Only the worker branch reads it; a present-thread
+    // output always waits the post-copy chain, since a worker refusal converts that chain first.
     bool previousWorker = false;
-    // The semaphore the direct copy of output i waits for its predecessor (i > 0).
-    const auto directPredecessor = [this](const size_t index, const bool afterWorker) -> VkSemaphore {
+    // The semaphore the worker copy of output i waits for its predecessor (i > 0).
+    const auto precedingSignal = [this](const size_t index, const bool afterWorker) -> VkSemaphore {
         return chainSignalBefore(index == 0, afterWorker) == ChainSignal::Copied
             ? this->currentRenderSlot().passes.at(index - 1).copied->handle()
             : this->postCopySemaphores.at((this->frameState.sequenceIndex - 1) % this->postCopySemaphores.size()).second.handle();
@@ -140,82 +105,8 @@ VkResult Swapchain::presentGeneratedFrames(
         auto& pass = this->currentRenderSlot().passes.at(i);
         uint32_t acquiredImageIndex{};
         VkResult result{};
-        // FP1: where this output's call copy ended (counted for an attached batch only, below).
-        InlineCallOutcome callOutcome = InlineCallOutcome::None;
-        // FP2 rule 4: a parked image taken for this direct generated output. Its slot's semaphore is waited by the copy.
-        std::optional<ParkedLowerTake> parked;
-        bool direct = false;
-        if (tryDirect) {
-            if (inlineCalls && parkSameSwapchain) {
-                parked = parkOwner->takeParked();
-                // FP4: no parked image yet. The worker's present may park one within inlineCallLowerWait. The wait holds no
-                // fgvk lock (see DeferredPresent::awaitCallLower), and the take after it is the same as the first. FI4: once
-                // a wait of this batch timed out, its later outputs skip the wait (inlineCallWaitAllowed).
-                if (!parked && inlineCallWaitAllowed(this->callWaitTimedOutThisPresent)) {
-                    const auto waited = this->deferredPresent->awaitCallLower(parkedNow);
-                    this->callWaitTimedOutThisPresent = inlineCallWaitBatchTimedOut(this->callWaitTimedOutThisPresent, waited);
-                    parked = parkOwner->takeParked();
-                }
-            }
-            if (parked) {
-                // FP2 rule 4: the parked image is counted by the budget already, so taking it needs no budget check and no
-                // queue lock. The total of call-held and parked outputs does not change.
-                direct = true;
-                acquiredImageIndex = parked->lowerIndex;
-                result = VK_SUCCESS;
-                callOutcome = InlineCallOutcome::Parked;
-            } else {
-                bool budgetFits = !inlineCalls || inlineCallHoldFits(
-                    inlineCallOutputsHeld(this->deferredPresent->callHeldOutputs(), parkedNow()), callBudget);
-                bool lockMissed = false;
-                bool acquired = false;
-                if (budgetFits) {
-                    result = this->deferredPresent->pollAcquire([&] {
-                        // FP2 rule 2: the decisive budget check runs under queue->mutex, where the worker parks.
-                        if (inlineCalls && !inlineCallHoldFits(
-                                inlineCallOutputsHeld(this->deferredPresent->callHeldOutputs(), parkedNow()), callBudget)) {
-                            budgetFits = false;
-                            return VK_NOT_READY;
-                        }
-                        const VkResult acquired = invocation.vk.df().AcquireNextImageKHR(
-                            invocation.vk.dev(), invocation.swapchain, 0,
-                            pass.acquireSemaphore.handle(), VK_NULL_HANDLE, &acquiredImageIndex);
-                        // FP2: the acquired image is in flight from this acquire, counted under queue->mutex so that the
-                        // worker's park check cannot miss it. The count ends when this output's iteration ends.
-                        if (parkOwner && (acquired == VK_SUCCESS || acquired == VK_SUBOPTIMAL_KHR))
-                            parkOwner->beginCallOutput();
-                        return acquired;
-                    }, &lockMissed);
-                    acquired = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
-                }
-                direct = acquired;
-                callOutcome = classifyGeneratedAttempt(budgetFits, lockMissed, acquired,
-                    result == VK_NOT_READY || result == VK_TIMEOUT);
-            }
-        }
-        // FP2: a served output is in flight from its take or acquire until this iteration ends, on every exit (the copy's
-        // enqueue or synchronous present, a failure, or OUT_OF_DATE). The worker counts it in callHeldLocked from its
-        // admission, so the overlap is brief and only over-counts, never under-counts, the held outputs.
-        struct CallOutputScope {
-            InternalSwapchainImages* owner;
-            ~CallOutputScope() {
-                if (owner) owner->endCallOutput();
-            }
-        } const callOutputScope{direct ? parkOwner : nullptr};
-        if (inlineBatch) {
-            if (!inlineCallServed(callOutcome)) inlineAllDirect = false;
-            if (this->pacingProfile) {
-                if (inlineCallServed(callOutcome)) {
-                    this->pacingProfile->inlineCallGeneratedActive();
-                    if (callOutcome == InlineCallOutcome::Parked) this->pacingProfile->inlineCallParkedActive();
-                } else {
-                    this->pacingProfile->inlineCallFallbackActive(inlineCallFallbackReason(callOutcome));
-                }
-            }
-        }
-
         // Any refusal keeps the path below.
-        if (workerCopies && deferredTail && !direct) {
+        if (workerCopies && deferredTail) {
             const bool last = i + 1 == plan.scheduledGeneratedFrames.size();
             auto& slot = this->currentRenderSlot();
             // Game-queue order protects this read from the next backend batch.
@@ -233,8 +124,8 @@ VkResult Swapchain::presentGeneratedFrames(
                 .submit = invocation.vk.df().QueueSubmit,
                 .acquireSemaphore = pass.acquireSemaphore.handle(),
                 .staged = pass.staged->handle(),
-                // FI4: the previous output's signal, by its kind (see directPredecessor).
-                .preceding = i ? directPredecessor(i, previousWorker) : VK_NULL_HANDLE,
+                // FI4: the previous output's signal, by its kind (see precedingSignal).
+                .preceding = i ? precedingSignal(i, previousWorker) : VK_NULL_HANDLE,
                 .continuation = last ? this->postCopySemaphores.at(
                     this->presentationSlotFor(invocation.imageIndex)).first.handle()
                     : pass.copied->handle(),
@@ -273,8 +164,7 @@ VkResult Swapchain::presentGeneratedFrames(
             // consume it here before the present-thread path. For i > 0 after a
             // worker copy, that pass's copied signal is consumed too, and the
             // inter-copy signal that the present-thread path waits for i > 0 is
-            // signalled. After a direct copy the post-copy signal is already there,
-            // so only the staged signal is consumed (FI4).
+            // signalled.
             workerCopies = false;
             const VkSemaphore stagedWait = pass.staged->handle();
             const bool chainedFromWorker = i > 0 && previousWorker;
@@ -298,10 +188,10 @@ VkResult Swapchain::presentGeneratedFrames(
         }
 
         bool acquireBudgetExhausted = false;
-        if (!direct && plan.generatedImagesPreacquired) {
+        if (plan.generatedImagesPreacquired) {
             acquiredImageIndex = plan.preacquiredGeneratedImages.at(i);
             result = VK_SUCCESS;
-        } else if (!direct) {
+        } else {
             // Recovery classification is active even when diagnostics are
             // disabled, so this one clock sample cannot use the opt-in timer.
             const auto acquireStarted = DiagnosticsClock::now();
@@ -479,12 +369,7 @@ VkResult Swapchain::presentGeneratedFrames(
         );
         auto& commandBuffer = pass.commandBuffer;
         auto& slot = this->currentRenderSlot();
-        auto* const outputTimer = direct ? slot.outputQueries.get() : nullptr;
         commandBuffer.begin(invocation.vk);
-        if (outputTimer) {
-            outputTimer->reset(commandBuffer.handle());
-            outputTimer->write(commandBuffer.handle(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0);
-        }
         vk::acquireExternalImage(invocation.vk, commandBuffer.handle(), destinationImage.handle(),
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             vk::sharedImageOwnership(this->attachedGeneration(), invocation.vk.queueFamilyIndex()));
@@ -516,21 +401,13 @@ VkResult Swapchain::presentGeneratedFrames(
             destinationImage.getExtent(),
             postBarriers
         );
-        if (outputTimer)
-            outputTimer->write(commandBuffer.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1);
 
-        // FP2 rule 4: a parked image's copy waits the slot's semaphore, which its acquire signalled, not this pass's.
-        std::array<VkSemaphore, 2> waitSemaphores{
-            parked ? parked->semaphore : pass.acquireSemaphore.handle(), VK_NULL_HANDLE
-        };
+        std::array<VkSemaphore, 2> waitSemaphores{pass.acquireSemaphore.handle(), VK_NULL_HANDLE};
         size_t waitSemaphoreCount = 1;
         if (i) {
-            // FI4: a direct copy after a worker copy waits that copy's signal. Every other copy waits the post-copy chain,
-            // which a direct copy or a refusal (above) signals.
-            const VkSemaphore previous = direct && previousWorker
-                ? slot.passes.at(i - 1).copied->handle()
-                : this->postCopySemaphores.at(
-                    (this->frameState.sequenceIndex - 1) % this->postCopySemaphores.size()).second.handle();
+            // Every copy waits the post-copy chain, which a refusal (above) signals.
+            const VkSemaphore previous = this->postCopySemaphores.at(
+                (this->frameState.sequenceIndex - 1) % this->postCopySemaphores.size()).second.handle();
             waitSemaphores.at(waitSemaphoreCount++) = previous;
         }
         // Presentation waits belong to acquired images, not a frame ring.
@@ -546,41 +423,24 @@ VkResult Swapchain::presentGeneratedFrames(
         const auto generatedSubmitStarted = startPhaseTimer();
         const auto copyFence = i == plan.scheduledGeneratedFrames.size() - 1
             ? this->currentRenderSlot().fence.handle() : VK_NULL_HANDLE;
-        try {
-            present_diagnostics::observeCopySubmission({
-                .context = this->diagnosticsState.contextId,
-                .source = this->pacingProfile ? this->pacingProfile->sourceOrdinal() : 0,
-                .swapchain = invocation.swapchain, .generated = true,
-                .imageIndex = acquiredImageIndex, .pass = static_cast<uint32_t>(i),
-                .device = invocation.vk.dev(), .queue = invocation.vk.queue(), .command = commandBuffer.handle(),
-                .waits = std::span{waitSemaphores}.first(waitSemaphoreCount), .signals = signalSemaphores,
-                .timelineWait = this->syncSemaphore->handle(), .waitValue = this->frameState.backendTimelineIndex,
-                .fence = copyFence,
-            }, [&] {
-                commandBuffer.submit(invocation.vk,
-                    std::span{waitSemaphores}.first(waitSemaphoreCount),
-                    this->syncSemaphore->handle(), this->frameState.backendTimelineIndex,
-                    signalSemaphores, VK_NULL_HANDLE, 0, copyFence
-                );
-            });
-            if (parked) {
-                // FP2 rule 4: an empty submit after the copy signals the slot's fence, so the slot may be acquired again
-                // once the copy has completed. The game thread owns the slot until this returns.
-                const VkResult signalled = parkOwner->finishParkedCopy(invocation.vk.queue(), parked->slot);
-                if (signalled != VK_SUCCESS)
-                    throw ls::vulkan_error(signalled, "vkQueueSubmit() failed");
-            }
-        } catch (...) {
-            if (parked) parkOwner->failParkedTake(parked->slot);
-            throw;
-        }
+        present_diagnostics::observeCopySubmission({
+            .context = this->diagnosticsState.contextId,
+            .source = this->pacingProfile ? this->pacingProfile->sourceOrdinal() : 0,
+            .swapchain = invocation.swapchain, .generated = true,
+            .imageIndex = acquiredImageIndex, .pass = static_cast<uint32_t>(i),
+            .device = invocation.vk.dev(), .queue = invocation.vk.queue(), .command = commandBuffer.handle(),
+            .waits = std::span{waitSemaphores}.first(waitSemaphoreCount), .signals = signalSemaphores,
+            .timelineWait = this->syncSemaphore->handle(), .waitValue = this->frameState.backendTimelineIndex,
+            .fence = copyFence,
+        }, [&] {
+            commandBuffer.submit(invocation.vk,
+                std::span{waitSemaphores}.first(waitSemaphoreCount),
+                this->syncSemaphore->handle(), this->frameState.backendTimelineIndex,
+                signalSemaphores, VK_NULL_HANDLE, 0, copyFence
+            );
+        });
         if (i == plan.scheduledGeneratedFrames.size() - 1)
             slot.inFlight = true;
-        if (outputTimer && this->pacingProfile) {
-            slot.outputSource = this->pacingProfile->sourceOrdinal();
-            slot.outputPending = true;
-            slot.outputDirect = true;
-        }
         generatedSubmitDuration += finishPhaseTimer(
             generatedSubmitStarted
         );
@@ -607,7 +467,6 @@ VkResult Swapchain::presentGeneratedFrames(
                 .scheduled = invocation.pacedOutputs ? invocation.pacedOutputs->at(i)
                     : invocation.originalPresentDeadline.value_or(DiagnosticsClock::time_point{}),
                 .generated = true, .copyExpected = true,
-                .directGenerated = direct,
                 .backendFrame = this->frameState.backendFrameIndex - 1,
                 .phase = plan.scheduledGeneratedFrames[i],
             }
@@ -623,8 +482,6 @@ VkResult Swapchain::presentGeneratedFrames(
             // image through the normal lower present path before propagating
             // OUT_OF_DATE, otherwise a game can block while tearing down an
             // acquired image that never reached the presentation engine.
-            // FI2: the real goes through the worker copy here, not the call, so an eligible batch counts it as a fallback.
-            if (inlineBatch && this->pacingProfile) this->pacingProfile->inlineCallFallbackActive(InlineCallOutcome::Other);
             const auto originalResult = this->presentOriginalImage(
                 invocation, continuationSemaphore,
                 invocation.nextChain,
@@ -650,30 +507,11 @@ VkResult Swapchain::presentGeneratedFrames(
         previousWorker = false;
     }
 
-    // FI2 rule 5: the real may be copied at this call only when the batch is eligible and every output went direct. The
-    // flag is read by enqueueInternalRealPresent and cleared here, so no other present sees it.
-    // FP1: a real of a batch with a fallback is a cascade, and is not attempted at the call.
-    this->inlineRealCall = {
-        .eligible = inlineBatch && inlineAllDirect,
-        .batch = inlineBatch,
-        .outcome = inlineBatch && !inlineAllDirect ? InlineCallOutcome::Cascade : InlineCallOutcome::None,
-        .callBudget = callBudget,
-    };
     const auto result = this->presentOriginalImage(
         invocation, this->postCopySemaphores.at(this->presentationSlotFor(invocation.imageIndex)).first.handle(),
         invocation.nextChain,
         &originalPresentDuration
     );
-    const InlineCallOutcome realOutcome = this->inlineRealCall.outcome;
-    this->inlineRealCall = {};
-    if (inlineBatch && this->pacingProfile) {
-        if (inlineCallServed(realOutcome)) {
-            this->pacingProfile->inlineCallRealActive();
-            if (realOutcome == InlineCallOutcome::Parked) this->pacingProfile->inlineCallParkedActive();
-        } else {
-            this->pacingProfile->inlineCallFallbackActive(inlineCallFallbackReason(realOutcome));
-        }
-    }
     const bool originalPresentRequestedRecreation =
         result == VK_ERROR_OUT_OF_DATE_KHR;
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR &&

@@ -183,10 +183,6 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     this->internalPresent = internal;
     // X3: no application chain has reached a lower present yet in this call.
     this->applicationChainHandedOff = false;
-    // FI2: no real output is eligible for a copy at the call until presentGeneratedFrames sets it.
-    this->inlineRealCall = {};
-    // FI4: the call waits of this present may time out once (see inlineCallWaitAllowed).
-    this->callWaitTimedOutThisPresent = false;
     // RA1: this application present's Reflex ID, taken once. The lower marker sink is filled at the first present.
     if (!this->reflexAttribution) {
         this->reflexAttribution = ReflexPresentAttributionRegistry::get(swapchain);
@@ -717,8 +713,8 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     const auto releasePoint = limiterDeadline + releaseDelay;
     // TF1: true FIFO. While the worker is behind schedule for a free lower image, the release of this present and,
     // when it is not release-gated, its return wait (release_gate.hpp, TrueFifoCompletion below).
-    const bool trueFifo = trueFifoRequested() && deadlineAcquireRequested() &&
-        this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR && effectiveFrameGenerationEnabled(this->profile);
+    const bool trueFifo = this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR &&
+        effectiveFrameGenerationEnabled(this->profile);
     // GPU release (L5, low_latency.hpp): while the release delay runs, the next frame's release
     // point is also no earlier than the predicted GPU release, or a stepping hold without split
     // timestamps. Otherwise every token keeps its deadline.
@@ -1234,10 +1230,6 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
         }
     }
     if (bypassGeneratedFrames) {
-        // FP2: a history-only present takes no call copy, so an attached owner parks nothing for it.
-        if (this->internalPresent && this->internalPresent->owner && this->attachedGeneration() &&
-                !deadlineAcquireRequested())
-            this->internalPresent->owner->setParkPolicy(0, 0, invocation.vk.queueFamilyIndex());
         return this->presentHistoryOnly(invocation, plan);
     }
     this->bridgeOutputBatchSize = plan.scheduledGeneratedFrames.size() + 1;

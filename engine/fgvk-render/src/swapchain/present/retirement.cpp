@@ -149,7 +149,7 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
 
 DeferredPresent::Readiness Swapchain::deferredPresentReadiness() const {
     return {
-        .acquireAtDeadline = deadlineAcquireRequested(),
+        .acquireAtDeadline = true,
         .observer = this->info.waylandPresentation,
         .observe = this->info.waylandPresentation ? &WaylandPresentationFeedback::observe : nullptr,
         .context = this->diagnosticsState.contextId,
@@ -188,10 +188,9 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
     readiness.overlap = overlap;
     readiness.justInTime = justInTime;
     readiness.batchHold = this->profile.batch_hold;
-    readiness.trueFifo = trueFifoRequested() && deadlineAcquireRequested() &&
-            this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR;
+    readiness.trueFifo = this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR;
     // TF2: every present mode waits for the lower image; only FIFO also holds the game (trueFifo).
-    readiness.waitForImage = trueFifoRequested() && deadlineAcquireRequested();
+    readiness.waitForImage = true;
     // MB1: vsync off only. A ready newer batch replaces this batch's unsent generated outputs (see DeferredPresent::mailboxDrop).
     readiness.mailbox = this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
             this->currentPresentMode == VK_PRESENT_MODE_MAILBOX_KHR;
@@ -273,35 +272,9 @@ bool Swapchain::enqueueInternalRealPresent(const vk::Vulkan& vk,
         .rejectPrepared = &internalRealRejectPrepared,
         .applicationIndex = image.applicationIndex,
     };
-    // FI2: the copy at this call, only for a real whose batch's generated output went to the game queue at the call.
-    // Admission decides whether it runs (lock, budget, release order, family); a refusal leaves the worker copy.
-    // FP2 rule 3: a parked image is taken first, through the same owner (see admit).
-    if (this->inlineRealCall.eligible) {
-        copy.callPrepare = &internalRealCallPrepare;
-        copy.callPrepareParked = &internalRealCallPrepareParked;
-        copy.parkedCount = &internalRealParkedCount;
-        copy.callQueue = vk.queue();
-        copy.callFamily = vk.queueFamilyIndex();
-        // FI6: the batch's call budget, which presentGeneratedFrames set with eligible.
-        copy.callBudget = this->inlineRealCall.callBudget;
-    }
-    // FP2: the worker parks lower images for this owner after its lower presents, for an attached swapchain only.
-    if (this->attachedGeneration() && !deadlineAcquireRequested())
-        this->deferredPresent->setParkHook(image.keepAlive, &internalRealParkAfterPresent);
-    // FP4: the real may find no parked image while the worker's present is in flight. The wait holds no fgvk lock (see
-    // DeferredPresent::awaitCallLower), and admission then takes a parked image first, as it always does. FI4: at most one
-    // timed-out wait per batch, shared with the batch's generated outputs (inlineCallWaitAllowed).
-    if (this->inlineRealCall.eligible && inlineCallWaitAllowed(this->callWaitTimedOutThisPresent)) {
-        const auto waited = this->deferredPresent->awaitCallLower([&] { return image.owner->parkedCount(); });
-        this->callWaitTimedOutThisPresent = inlineCallWaitBatchTimedOut(this->callWaitTimedOutThisPresent, waited);
-    }
-    InlineCallOutcome outcome = InlineCallOutcome::None;
     if (!this->deferredPresent->enqueueInternalReal(presentInfo, deadline, copy, {}, this->reflexPresentId,
-            &outcome, &implicitReadiness))
+            nullptr, &implicitReadiness))
         return false;
-    // FP1: an attempted copy sets the outcome. A real that was not eligible keeps the cascade set by its batch.
-    if (this->inlineRealCall.eligible && outcome != InlineCallOutcome::None)
-        this->inlineRealCall.outcome = outcome;
     image.handedOff = true;
     return true;
 }

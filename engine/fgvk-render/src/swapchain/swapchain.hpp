@@ -599,22 +599,6 @@ namespace fgvk::layer {
         // X3: set when the present's application image reaches a lower present or the deferred worker.
         // present() clears it on entry.
         bool applicationChainHandedOff{false};
-        // FI2: set only around the final real present of presentGeneratedFrames, when that batch's generated output went
-        // to the game queue at the call. enqueueInternalRealPresent reads eligible and sets outcome where the real's copy
-        // was attempted at the call. FP1: batch marks an attached batch, whose real is counted. present() clears all on entry.
-        struct InlineRealCall {
-            bool eligible{false};
-            bool batch{false};
-            InlineCallOutcome outcome{InlineCallOutcome::None};
-            // FI6: the batch's call budget, set with eligible. The real's copy at the call is bounded by the same budget as
-            // the batch's generated outputs, not by the create-time count.
-            uint32_t callBudget{};
-        };
-        InlineRealCall inlineRealCall{};
-        // FI4, with FP4: a call wait of the present in progress timed out, so its later call waits are skipped (see
-        // inlineCallWaitAllowed). Reset at each present.
-        bool callWaitTimedOutThisPresent{false};
-
         SwapchainColorPipeline colorPipeline;
         bool fp16Requested{true};
         ls::GameConf profile;
