@@ -140,6 +140,8 @@ void Swapchain::openInlineFrameGenerationContext(const vk::Vulkan& vk,
         }
     );
     this->initializeGpuPacingProfile(backend, this->ctx.get(), this->profile.low_latency);
+    // WU1: the new context's temporal history is empty, so its first frames present real-only until it is warm.
+    this->ensureHistoryWarmup();
 }
 
 Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance* backend,
@@ -281,6 +283,8 @@ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance* backend,
                 );
 
                 this->initializeGpuPacingProfile(*backend, this->ctx.get(), this->profile.low_latency);
+                // WU1: the exported context's temporal history is empty, so its first frames present real-only until it is warm.
+                this->ensureHistoryWarmup();
 
                 // The backend's private VkDevice must outlive this layer on loader
                 // combinations where destroying it during layer unload is unsafe.
