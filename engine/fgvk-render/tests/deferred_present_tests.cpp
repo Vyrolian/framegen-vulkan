@@ -1984,8 +1984,8 @@ void generatedCopyTailKeepsSpacingWithoutLimit(const bool direct) {
     expect(completion && completion->count == 2 && completion->result == VK_SUCCESS &&
         !completion->calls[0].skipped && !completion->calls[1].skipped,
         "unlimited generated copy was skipped");
-    expect(completion->calls[1].started >= completion->calls[0].started + interval,
-        "copy tail lost its full output spacing without a release limit");
+    expect(completion->calls[1].scheduled >= completion->calls[0].scheduled + interval,
+        "copy tail lost its planned output spacing without a release limit");
     if (direct) {
         expect(worker.canPreacquireGenerated(), "presented direct reservation was retained");
         expect(copySubmits.empty() && copyAcquireCalls == 0 && completion->calls[0].generatedPrepared,
@@ -2318,10 +2318,31 @@ void compressedPairsAreCounted() {
         worker.closeBatch();
         const auto completion = worker.finish(UINT64_MAX);
         expect(completion && completion->count == 2 && !completion->calls[0].skipped && !completion->calls[1].skipped &&
-            completion->calls[1].started >= completion->calls[0].started + interval,
-            "spaced pair lost its full interval");
+            completion->calls[1].scheduled >= completion->calls[0].scheduled + interval,
+            "spaced pair lost its planned interval");
+        expect(completion->calls[1].scheduled - completion->calls[0].scheduled == interval,
+            "spaced pair planned spacing is not exactly the output interval");
         expect(completion->compressedGeneratedPairs() == 0, "normally spaced pair was counted as compressed");
     }
+}
+
+// ES1: the copy tail floor keeps the previous output's absolute slot through ordinary wake lateness, and a start over
+// half an interval late rephases it. A start exactly half an interval late keeps the slot.
+void copyTailFloorKeepsAbsoluteSlots() {
+    const auto start = DeferredPresent::Clock::now();
+    const auto interval = 10ms;
+    auto previousScheduled = start;
+    auto previousStarted = start;
+    for (size_t i = 1; i < 1000; ++i) {
+        const auto floor = DeferredPresent::copyTailFloor(previousScheduled, previousStarted, interval);
+        expect(floor == start + i * interval, "normal wake lateness ratcheted the copy tail slot");
+        previousScheduled = floor;
+        previousStarted = floor + 100us;
+    }
+    expect(DeferredPresent::copyTailFloor(start, start + 6ms, interval) == start + 16ms,
+        "a start over half an interval late kept its old slot");
+    expect(DeferredPresent::copyTailFloor(start, start + 5ms, interval) == start + 10ms,
+        "a start exactly half an interval late rephased the slot");
 }
 }
 
@@ -2728,7 +2749,7 @@ void internalRealAfterGeneratedKeepsCopyTail() {
     expect(completion && completion->count == 2 && completion->result == VK_SUCCESS &&
         !completion->calls[0].skipped && !completion->calls[1].skipped,
         "internal output after a generated copy was skipped");
-    expect(completion->calls[1].started >= completion->calls[0].started + interval,
+    expect(completion->calls[1].scheduled >= completion->calls[0].scheduled + interval,
         "the real output after a worker generated copy lost its copy-tail spacing");
     expect(copyPresents.size() == 2 && copyPresents[0] == std::pair{2u, handle<VkSemaphore>(72)} &&
         copyPresents[1] == std::pair{5u, handle<VkSemaphore>(97)},
@@ -3715,14 +3736,14 @@ void generatedChainOutputOffsetsMoveEachOutput() {
         "offset batch failed");
     expect(done->calls[0].scheduled >= first - 1ms && done->calls[0].scheduled < first,
         "the first generated output did not take its own offset");
-    // Each later slot follows the previous output's start in unmoved time, so a late wake
-    // under load moves the slot, not the check.
+    // ES1: each later slot follows the previous output's scheduled slot in unmoved time, so a late wake
+    // under load does not move it.
     const auto secondSlot = std::max(first + 10ms,
-        done->calls[0].started - done->calls[0].offset + 10ms);
+        done->calls[0].scheduled - done->calls[0].offset + 10ms);
     expect(done->calls[1].scheduled >= secondSlot + 1ms && done->calls[1].scheduled < secondSlot + 2ms,
         "the second generated output did not take its own offset alone");
     const auto realSlot = std::max(first + 20ms,
-        done->calls[1].started - done->calls[1].offset + 10ms);
+        done->calls[1].scheduled - done->calls[1].offset + 10ms);
     expect(done->calls[2].offset == DeferredPresent::Clock::duration::zero() &&
         done->calls[2].scheduled >= realSlot && done->calls[2].scheduled < realSlot + 1ms,
         "the real output was moved");
@@ -4351,10 +4372,10 @@ void offsetAppliesAfterReadinessStart() {
     const auto startOf = [](const ReleasedPair& pair) {
         return pair.second->readyAt + pair.second->batchPhaseHold;
     };
-    // The real is one interval after the generated output's unmoved start, whatever the correction.
+    // The real is one interval after the generated output's unmoved scheduled slot (ES1), whatever the correction.
     const auto realFollowsUnmovedStart = [&](const ReleasedPair& pair) {
         const auto& generated = pair.second->calls[0];
-        return pair.second->calls[1].scheduled == generated.started - generated.offset + interval;
+        return pair.second->calls[1].scheduled == generated.scheduled - generated.offset + interval;
     };
     // The -1 ms case needs its start 1 ms or more after readyAt, and the -3 ms case needs it less than 3 ms after.
     expect(zero.second->batchPhaseHold > 1ms && zero.second->batchPhaseHold < 3ms,
@@ -4406,8 +4427,8 @@ void chainedPairOffsetsFromItsUnmovedStart() {
     expect(!earlyGenerated.skipped && earlyGenerated.offset == 1ms &&
             earlyGenerated.scheduled == chainedFloorAfter(*early.first, interval) + 1ms,
         "a chained batch's correction did not move its chained floor by the correction");
-    expect(early.second->calls[1].scheduled == earlyGenerated.started - earlyGenerated.offset + interval,
-        "a chained batch's real output did not follow its generated output's unmoved start");
+    expect(early.second->calls[1].scheduled == earlyGenerated.scheduled - earlyGenerated.offset + interval,
+        "a chained batch's real output did not follow its generated output's unmoved scheduled slot");
 
     const auto late = releasedPair(false, 30ms, 1ms);
     expect(releasedPairCompleted(late), "late-ready chained offset pair did not complete");
@@ -4470,7 +4491,7 @@ void nonOverlapBatchOffsetMovesGeneratedOnly() {
         "a +1 ms correction did not move a non-overlap batch's generated output 1 ms after its readiness start");
     const auto& lateReal = late.calls[1];
     expect(!lateReal.generated && lateReal.offset == 0ns, "a non-overlap batch's real output carries a correction");
-    expect(lateReal.scheduled == lateGenerated.started - lateGenerated.offset + interval,
+    expect(lateReal.scheduled == lateGenerated.scheduled - lateGenerated.offset + interval,
         "a +1 ms correction moved a non-overlap batch's real output off its unmoved slot");
 }
 // OS1b: the controller keeps its pending real across consecutive worker batches without the release gate. Batch A's
@@ -5175,9 +5196,10 @@ void realPresentLeadMovesRealEarlier() {
             !done->calls[1].skipped, "lead batch failed");
         return Outcome{*done, first};
     };
-    // The real is planned one interval after the generated output's start (or its own slot, when that is later).
+    // ES1: the real is planned one interval after the generated output's unmoved scheduled slot (or its own slot, when
+    // that is later), not after its actual start.
     const auto plannedReal = [](const Outcome& outcome, const std::chrono::nanoseconds interval) {
-        return std::max(outcome.first, outcome.done.calls[0].started) + interval;
+        return std::max(outcome.first, outcome.done.calls[0].scheduled - outcome.done.calls[0].offset) + interval;
     };
 
     const auto leadOn = leadBatch(true, 1ms, 10ms);
@@ -5196,7 +5218,9 @@ void realPresentLeadMovesRealEarlier() {
     const auto floorBatch = leadBatch(true, 2500us, 3ms);
     const auto& floorGenerated = floorBatch.done.calls[0];
     const auto& floorReal = floorBatch.done.calls[1];
-    expect(floorReal.scheduled == floorGenerated.unmovedStart() + 750us && floorReal.offset == -2250us,
+    // ES1: the real's unmoved slot is its own first + 3 ms; the lead floor still moves it to the start plus a quarter.
+    expect(floorReal.scheduled == floorGenerated.unmovedStart() + 750us &&
+            floorReal.offset == floorReal.scheduled - (floorBatch.first + 3ms),
         "the real output went before the generated output's start plus a quarter interval");
 }
 
@@ -6775,7 +6799,7 @@ int main(int argc, char** argv) {
     generatedCopyTailKeepsSpacingWithoutLimit(true);
     expeditedOverlapKeepsGeneratedAndTail(); expeditePullsSleepingTail();
     lateGeneratedUsesOneAttempt(); readinessExtensionIsBounded();
-    nonOverlapKeepsSkipBehaviour(); compressedPairsAreCounted();
+    nonOverlapKeepsSkipBehaviour(); compressedPairsAreCounted(); copyTailFloorKeepsAbsoluteSlots();
     unboundedDrainWaitsForLatchedPresent();
     internalRealRetriesThenPresents(); internalRealNeverSkippedUnderExpedite();
     internalRealErrorAbandonsOnce(); internalRealAfterGeneratedKeepsCopyTail();

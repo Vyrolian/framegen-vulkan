@@ -575,6 +575,13 @@ public:
         return previousStarted > previousRequested + interval / 2
             ? std::max(requested, previousStarted + interval) : requested;
     }
+    // ES1: the floor after a copied or direct generated output keeps that output's absolute slot plus the output
+    // interval, through ordinary wake lateness. A start over half a slot late rephases the floor, as nextOutputDeadline
+    // does. Both times are unmoved, so a previous output's own correction is taken back.
+    static Clock::time_point copyTailFloor(Clock::time_point previousScheduled,
+            Clock::time_point previousStarted, Clock::duration interval) {
+        return (previousStarted > previousScheduled + interval / 2 ? previousStarted : previousScheduled) + interval;
+    }
 
     // submit is the device's vkQueueSubmit. X3 uses it to signal an application present fence
     // when the job that carries the fence ends skipped. Production callers always pass it.
@@ -2224,12 +2231,16 @@ private:
                 ? batch.aggregate.calls[index - 1].unmovedStart()
                 : Clock::time_point{};
             if (copyTail) {
-                // The real after a generated output keeps full spacing, but a release limit
+                // The real after a generated output keeps its absolute slot (ES1: the previous output's unmoved
+                // scheduled deadline plus the output interval, see copyTailFloor), but a release limit
                 // may pull it in: no later than latestOutput, and at least a quarter output
                 // interval after the generated present started. Generated outputs may start
                 // up to a quarter output interval before the batch limit. FIFO still shows
                 // each image at least one refresh.
-                deadline = std::max(deadline, unmovedGeneratedStart + ready.outputInterval);
+                const auto previousUnmovedScheduled = batch.aggregate.calls[index - 1].scheduled -
+                    batch.aggregate.calls[index - 1].offset;
+                deadline = std::max(deadline, copyTailFloor(previousUnmovedScheduled, unmovedGeneratedStart,
+                    ready.outputInterval));
                 const auto limitTail = [&](const Clock::time_point at) {
                     return ready.latestOutput == Clock::time_point::max() ? at
                         : std::min(at, std::max(ready.latestOutput, unmovedGeneratedStart + ready.outputInterval / 4));
