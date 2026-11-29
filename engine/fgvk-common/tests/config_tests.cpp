@@ -55,7 +55,6 @@ namespace {
             left.swapchain_image_count_compatibility ==
                 right.swapchain_image_count_compatibility &&
             left.base_fps_cap == right.base_fps_cap &&
-            left.low_latency == right.low_latency &&
             left.batch_hold == right.batch_hold &&
             left.ultra_performance == right.ultra_performance &&
             left.flow_scale == right.flow_scale &&
@@ -340,18 +339,24 @@ dynamic_cadence_probe_interval_seconds = 0.5
             "Rewriting a configuration must drop the retired adaptive_stable_cadence key");
     }
 
-    // low_latency defaults on for a profile that omits it and keeps an explicit off across a rewrite.
-    void testLowLatencyKey(const std::filesystem::path& directory) {
-        const auto path = directory / "low-latency.toml";
-        writeText(path, "version = 2\n[[profile]]\nname = 'game'\n");
-        expect(ls::ConfigFile(path).profiles().front().low_latency,
-            "A profile without low_latency must read as on");
-        writeText(path, "version = 2\n[[profile]]\nname = 'game'\nlow_latency = false\n");
-        const ls::ConfigFile off(path);
-        expect(!off.profiles().front().low_latency, "An explicit low_latency = false must be read");
-        off.write(path);
-        expect(readText(path).find("low_latency = false") != std::string::npos,
-            "Rewriting a configuration must keep low_latency = false");
+    // low_latency is retired: just-in-time release is always on with frame generation at a cap. An
+    // old file that still sets it loads exactly like the same file without it, and a rewrite never
+    // writes it.
+    void testRetiredLowLatencyKey(const std::filesystem::path& directory) {
+        const std::string profile = "version = 2\n[[profile]]\nname = 'game'\nmultiplier = 3\n"
+            "base_fps_cap = 60\nbatch_hold = true\nflow_scale = 0.85\n";
+        const auto retiredPath = directory / "retired-low-latency.toml";
+        writeText(retiredPath, profile + "low_latency = false\n");
+        const auto plainPath = directory / "plain-low-latency.toml";
+        writeText(plainPath, profile);
+        const ls::ConfigFile retired(retiredPath);
+        const ls::ConfigFile plain(plainPath);
+        expect(retired.profiles().size() == 1 && plain.profiles().size() == 1 &&
+                sameGameConf(retired.profiles().front(), plain.profiles().front()),
+            "A retired low_latency = false key must change nothing");
+        retired.write(retiredPath);
+        expect(readText(retiredPath).find("low_latency") == std::string::npos,
+            "Rewriting a configuration must never write the retired low_latency key");
     }
 
     // batch_hold defaults off for a profile that omits it, keeps an explicit on across a rewrite, and
@@ -384,7 +389,6 @@ int main() {
             defaults.swapchain_image_count_compatibility ==
                 ls::GameConfDefaults::swapchainImageCountCompatibility &&
             defaults.base_fps_cap == ls::GameConfDefaults::baseFpsCap &&
-            defaults.low_latency == ls::GameConfDefaults::lowLatency &&
             defaults.batch_hold == ls::GameConfDefaults::batchHold &&
             defaults.ultra_performance ==
                 ls::GameConfDefaults::ultraPerformance &&
@@ -404,7 +408,7 @@ int main() {
     testRetiredHeadroomKey(directory);
     testRetiredAdaptiveKeys(directory);
     testRetiredStableCadenceKey(directory);
-    testLowLatencyKey(directory);
+    testRetiredLowLatencyKey(directory);
     testBatchHoldKey(directory);
     testOptionalLosslessDll(directory);
     testRetiredPowerTables(directory);

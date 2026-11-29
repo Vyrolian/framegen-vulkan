@@ -221,18 +221,16 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, RenderSlot& slot, si
 }
 
 void Swapchain::initializeGpuPacingProfile(backend::Instance& backend,
-        backend::Context& context, const bool lowLatency) noexcept {
+        backend::Context& context) noexcept {
     // Split boundaries are independent of the drained GPU profile: the backend
     // enables only its non-draining state and the context's own fence reads. They
-    // run for the diagnostics log, and for the GPU release of low_latency (L5) with
-    // or without it. Retaining every completed sample is the log's alone.
+    // run for the diagnostics log, and for the GPU release of low_latency (L5).
+    // Retaining every completed sample is the log's alone.
     const bool diagnostics = this->pacingProfile && present_diagnostics::pacingGpuSplitProfileEnabled();
-    if (diagnostics || lowLatency) {
-        try {
-            backend.enableSplitProfile(context, diagnostics);
-        } catch (const std::exception& error) {
-            present_diagnostics::reportPacingGpuSplitUnavailable("queries", error.what());
-        }
+    try {
+        backend.enableSplitProfile(context, diagnostics);
+    } catch (const std::exception& error) {
+        present_diagnostics::reportPacingGpuSplitUnavailable("queries", error.what());
     }
     // GP1 per-step timestamps: diagnostics only, and only on top of the split profile enabled above.
     if (diagnostics && present_diagnostics::pacingGpuPassProfileEnabled()) {
@@ -300,8 +298,7 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
                 backend->closeContext(context);
             }
         );
-        this->initializeGpuPacingProfile(backendInstance, resources.context.get(),
-            resourceProfile.low_latency);
+        this->initializeGpuPacingProfile(backendInstance, resources.context.get());
         return resources;
     }
     resources.sourceImages.reserve(sourceFds.size());
@@ -335,8 +332,7 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
             backend->closeContext(context);
         }
     );
-    this->initializeGpuPacingProfile(backendInstance, resources.context.get(),
-        resourceProfile.low_latency);
+    this->initializeGpuPacingProfile(backendInstance, resources.context.get());
     backend::makeLeaking();
     return resources;
 }

@@ -48,8 +48,7 @@ The window has these controls:
 | Frame generation | `Off` or a fixed `2x` to `5x` multiplier. |
 | Quality (flow scale) | `flow_scale` from 25% to 100%. Higher values track motion more precisely and cost more GPU time. |
 | FPS limit | Optional real-FPS cap, stored as `base_fps_cap`. Turn it off to remove the manual cap. |
-| Low latency | `low_latency` for the selected profile. On by default; starts each capped frame just in time. Applies live. |
-| Batch hold | `batch_hold` for the selected profile. Off by default; on, each output batch starts about 2 ms after its frames are ready, with Low latency on or off. Applies live. |
+| Batch hold | `batch_hold` for the selected profile. Off by default; on, each output batch starts about 2 ms after its frames are ready. Applies live. |
 | Performance mode | `performance_mode` for the selected profile. |
 | Experimental optical flow | `[global] optical_flow`. Selects the built-in source-guide interpolator at the next game launch. |
 | FP16 (faster) | `[global] allow_fp16`. Restart the game to apply. |
@@ -82,8 +81,7 @@ Enable `frame_generation_provisioned` before launching to allow Frame Generation
 | --- | --- |
 | `multiplier` | Fixed output multiplier, 2–5. Start at 2. |
 | `base_fps_cap` | Limits real FPS. Off adds no manual cap. |
-| `low_latency` | On by default. With frame generation at a cap, the game starts each frame later, just in time, instead of queueing up to three frames ahead. It also holds the game's next frame until the GPU is about to finish the previous one, like Reflex. Off keeps the release at the cap deadline. How each output batch starts is set by `batch_hold`. With the game's Reflex on, Reflex holds the game; low latency only starts frame generation just in time. Live. The latency effect is not yet measured in a game run. |
-| `batch_hold` | Off by default. Off starts each output batch at its readiness (or at its schedule, when that is later): up to about 2 ms less latency, slightly less even. On starts each output batch about 2 ms after its frames are ready, phase-locked to the batch cadence, so GPU timing wobble does not show as uneven frames. With low latency off, a batch starts at its schedule or its held readiness, whichever is later. Live. |
+| `batch_hold` | Off by default. Off starts each output batch at its readiness (or at its schedule, when that is later): up to about 2 ms less latency, slightly less even. On starts each output batch about 2 ms after its frames are ready, phase-locked to the batch cadence, so GPU timing wobble does not show as uneven frames. Live. |
 
 Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_auto_base_fps_cap`, `adaptive_fractional_real_frame_priority`, `adaptive_target_refresh_rate`, `target_fps`, `dynamic_cadence_recovery`, and `dynamic_cadence_probe_interval_seconds`. These keys are accepted and ignored: a profile with `adaptive = true` runs Fixed with its `multiplier`, and framegen-vulkan does not write them.
 
@@ -119,7 +117,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 | Timing | Common settings |
 | --- | --- |
 | Restart | Enabling `frame_generation_provisioned`; `dll`; `optical_flow`; `allow_fp16`; `gpu`; `ultra_performance`; `swapchain_image_count_compatibility`; launcher compatibility settings |
-| Live | `pacing_correction`; `real_present_lead`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode`; `low_latency` |
+| Live | `pacing_correction`; `real_present_lead`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 
 Some live changes rebuild resources and may briefly hitch. See [Runtime transitions](RUNTIME-TRANSITIONS.md) for details.
@@ -156,6 +154,8 @@ log_gpu_cost = 0
 The logging switches default to 0 and take only 0 or 1. Enable **Pacing log** under **Logging** in `fgvk`, then restart the game. **Capture analyzer** opens the most recent capture when expanded. Choose another capture or enter a file path to inspect it. The report shows base FPS, latency, output spacing, GPU times when recorded, and presentation issues for each stretch of matching settings. Enter a start and end in seconds from the beginning of the capture to focus on gameplay or a benchmark. Captures are saved in `~/fgvk-logs`, with `${TMPDIR:-/tmp}` as the fallback. Values explicitly set in the game's launch options take priority over the corresponding switches.
 
 The retired `log_present` key from earlier builds is still accepted (0 or 1, no duplicates) and ignored; framegen-vulkan does not write it.
+
+The retired `low_latency` profile key is still accepted and ignored; framegen-vulkan does not write it, because just-in-time release is always on with frame generation at a cap.
 
 Enable host MangoHud with `MANGOHUD=1` in the launch option after installing MangoHud and Python 3. MangoHud reads its own configuration. See [layer ordering](LAYER-CHAINING.md#standalone-framegen-vulkan-with-mangohud).
 

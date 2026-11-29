@@ -205,12 +205,12 @@ void antiLagHoldKeepsJustInTimeAndStepsReleaseDelayAside() {
     const bool antiLagHolds = limit.holdsGame(AntiLagFrameLimit::Clock::now());
     expect(antiLagHolds, "the anti-lag hold was not visible to the present path");
     // The present path passes reflexLowLatency || antiLagHoldsGame; Reflex is off in this test.
-    const auto held = lowLatencyPlan(true, true, true, antiLagHolds);
+    const auto held = lowLatencyPlan(true, true, antiLagHolds);
     expect(held.justInTime, "anti-lag holding turned off the just-in-time batch start");
     expect(!held.releaseDelay, "anti-lag holding left the release delay running");
     expect(held.reflexHolds, "anti-lag holding was not reported as holding the game");
     limit.applicationUpdate(request(VK_ANTI_LAG_MODE_OFF_AMD), driver.send());
-    const auto released = lowLatencyPlan(true, true, true, limit.holdsGame(AntiLagFrameLimit::Clock::now()));
+    const auto released = lowLatencyPlan(true, true, limit.holdsGame(AntiLagFrameLimit::Clock::now()));
     expect(released.releaseDelay && !released.reflexHolds, "OFF did not return the release delay");
 }
 }

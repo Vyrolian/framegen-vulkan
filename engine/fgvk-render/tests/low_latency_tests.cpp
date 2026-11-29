@@ -103,21 +103,19 @@ void hugeNegativeLeadActsAsThreeCapIntervals() {
         "a fresh controller moved its delay or margin on a huge negative lead");
 }
 
-// The setting's parts for one present. The release delay steps aside while Reflex holds the game, and
-// the just-in-time batch start stays on.
-void lowLatencyPlanFollowsSettingCapFrameGenerationAndReflex() {
-    const auto on = lowLatencyPlan(true, true, true, false);
+// The just-in-time parts for one present: on for a capped swapchain with frame generation. The release
+// delay steps aside while Reflex holds the game, and the just-in-time batch start stays on.
+void lowLatencyPlanFollowsCapFrameGenerationAndReflex() {
+    const auto on = lowLatencyPlan(true, true, false);
     expect(on.justInTime && on.releaseDelay && !on.reflexHolds,
-        "the setting on, Reflex off, did not run every part");
-    expect(!lowLatencyPlan(false, true, true, false).justInTime, "the setting off left low latency on");
-    expect(!lowLatencyPlan(false, true, true, true).reflexHolds, "the setting off reported Reflex holding the game");
-    expect(!lowLatencyPlan(true, false, true, false).justInTime, "no cap left low latency on");
-    expect(!lowLatencyPlan(true, true, false, false).justInTime, "frame generation off left low latency on");
-    expect(!lowLatencyPlan(true, false, false, true).reflexHolds, "no cap or frame generation reported Reflex holding");
+        "a capped frame generation present with Reflex off did not run every part");
+    expect(!lowLatencyPlan(false, true, false).justInTime, "no cap left low latency on");
+    expect(!lowLatencyPlan(true, false, false).justInTime, "frame generation off left low latency on");
+    expect(!lowLatencyPlan(false, false, true).reflexHolds, "no cap or frame generation reported Reflex holding");
 }
 
 void reflexKeepsJustInTimeBatchesAndStepsReleaseDelayAside() {
-    const auto plan = lowLatencyPlan(true, true, true, true);
+    const auto plan = lowLatencyPlan(true, true, true);
     expect(plan.justInTime, "Reflex on turned off the just-in-time batch start");
     expect(!plan.releaseDelay, "Reflex on left the release delay running");
     expect(plan.reflexHolds, "Reflex on was not reported as holding the game");
@@ -126,8 +124,8 @@ void reflexKeepsJustInTimeBatchesAndStepsReleaseDelayAside() {
 // Reflex on forces the delay to zero on every present and resets the controller. Reflex off resumes
 // from zero, as a fresh controller would.
 void reflexOnForcesZeroAndReflexOffResumesFromZero() {
-    const auto off = lowLatencyPlan(true, true, true, false);
-    const auto on = lowLatencyPlan(true, true, true, true);
+    const auto off = lowLatencyPlan(true, true, false);
+    const auto on = lowLatencyPlan(true, true, true);
     LowLatencyRelease release;
     Duration delay{};
     for (int i = 0; i < 20; ++i) delay = release.update(off.releaseDelay, 17ms, 100ms);
@@ -593,7 +591,7 @@ int main() {
     noCapResetsDelay();
     lateLeadPullsSettledDelayToZeroWithinTwelvePresents();
     hugeNegativeLeadActsAsThreeCapIntervals();
-    lowLatencyPlanFollowsSettingCapFrameGenerationAndReflex();
+    lowLatencyPlanFollowsCapFrameGenerationAndReflex();
     reflexKeepsJustInTimeBatchesAndStepsReleaseDelayAside();
     reflexOnForcesZeroAndReflexOffResumesFromZero();
     nativeAcquireModelSettlesAtMargin();

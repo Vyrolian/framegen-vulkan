@@ -10,7 +10,7 @@
 
 namespace fgvk::layer {
 
-// Just-in-time release (the low_latency profile setting). A game without a frame
+// Just-in-time release (always on with frame generation at a cap). A game without a frame
 // limit may start its next frame as soon as its previous release point arrives,
 // so a three-frame queue starts frames about two cap intervals before they are
 // needed. Every release point of a capped swapchain is moved later by delay().
@@ -247,8 +247,8 @@ private:
     bool previousBusy{false};
 };
 
-// The parts of low_latency that one present uses. The setting is on for a capped
-// swapchain with frame generation. `justInTime` starts each released output batch at
+// The parts of low_latency that one present uses. It is on for a capped swapchain with
+// frame generation. `justInTime` starts each released output batch at
 // its own readiness (L2, L3: batch_phase.hpp and the worker). `releaseDelay` runs the
 // controller above with its holds: the release point moves by the delay, the DXVK
 // token is recorded and the native acquire fallback holds. The GPU release (L5,
@@ -263,9 +263,9 @@ struct LowLatencyPlan {
     bool reflexHolds{};
 };
 
-[[nodiscard]] constexpr LowLatencyPlan lowLatencyPlan(const bool setting, const bool capped,
+[[nodiscard]] constexpr LowLatencyPlan lowLatencyPlan(const bool capped,
         const bool frameGeneration, const bool reflexLowLatency) noexcept {
-    const bool on = setting && capped && frameGeneration;
+    const bool on = capped && frameGeneration;
     return {
         .justInTime = on,
         .releaseDelay = on && !reflexLowLatency,

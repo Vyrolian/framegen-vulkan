@@ -638,8 +638,7 @@ namespace fgvk::layer {
         [[nodiscard]] static std::optional<uint64_t>
             generatedImageAcquireTimeoutNs();
         void ensureFrameGenerationExecutionResources(const vk::Vulkan& vk);
-        void initializeGpuPacingProfile(backend::Instance& backend, backend::Context& context,
-            bool lowLatency) noexcept;
+        void initializeGpuPacingProfile(backend::Instance& backend, backend::Context& context) noexcept;
         // L5 GPU release of one capped present (present.cpp): the hold its release token carries and
         // the mode it runs in. `active` is the release delay of this present (low_latency.hpp).
         struct GpuRelease {

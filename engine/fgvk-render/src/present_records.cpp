@@ -760,7 +760,7 @@ void formatPacingWindowBody(const PacingWindowPayload& payload, const PacingProf
     for (size_t i = 0; i < timingNames.size(); ++i)
         line << " timing_" << timingNames[i] << "_attempts=" << window.timingAttempts[i];
     line << " present_target_discontinuities=" << window.targetDiscontinuities;
-    // low_latency: the setting, the mean release delay of the capped sources, and which
+    // low_latency: the just-in-time flag, the mean release delay of the capped sources, and which
     // release-token kinds the application has used, in ReleaseGate::kindBit order, then the
     // acquire fallback, then reflex (bit 4: Reflex stepped the release delay aside in the
     // window; low_latency.hpp reflexKindBit). None when there is none.

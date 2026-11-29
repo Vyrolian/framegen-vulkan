@@ -40,7 +40,6 @@ const DEFAULT_ALLOW_FP16: bool = true;
 const DEFAULT_PACING_CORRECTION: bool = true;
 const DEFAULT_REAL_PRESENT_LEAD: bool = true;
 const DEFAULT_PERFORMANCE_MODE: bool = false;
-const DEFAULT_LOW_LATENCY: bool = true;
 const DEFAULT_BATCH_HOLD: bool = false;
 
 /// Chooses the configuration path from an environment lookup.
@@ -125,9 +124,7 @@ pub struct Profile {
     pub flow_scale: f64,
     pub base_fps_cap: i64,
     pub performance_mode: bool,
-    /// Release each capped frame just in time at its cap deadline. Off queues up to three frames.
-    pub low_latency: bool,
-    /// With low latency, start each output batch about 2 ms after its frames are ready. Off starts it at readiness.
+    /// Start each output batch about 2 ms after its frames are ready. Off starts it at readiness.
     pub batch_hold: bool,
 }
 
@@ -366,12 +363,6 @@ impl Config {
         })
     }
 
-    pub fn set_low_latency(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
-        self.edit_profile(key, |table| {
-            set_value(table, "low_latency", Value::from(value));
-        })
-    }
-
     pub fn set_batch_hold(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
         self.edit_profile(key, |table| {
             set_value(table, "batch_hold", Value::from(value));
@@ -566,10 +557,6 @@ fn read_profile(index: usize, table: &Table) -> Profile {
             .get("performance_mode")
             .and_then(Item::as_bool)
             .unwrap_or(DEFAULT_PERFORMANCE_MODE),
-        low_latency: table
-            .get("low_latency")
-            .and_then(Item::as_bool)
-            .unwrap_or(DEFAULT_LOW_LATENCY),
         batch_hold: table
             .get("batch_hold")
             .and_then(Item::as_bool)
@@ -1131,34 +1118,23 @@ mod tests {
     }
 
     #[test]
-    fn low_latency_defaults_on_and_round_trips() {
-        let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\n");
-        assert!(
-            profiles(&doc).remove(0).low_latency,
-            "missing key reads as on"
-        );
-        let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\nlow_latency = 0\n");
-        assert!(
-            profiles(&doc).remove(0).low_latency,
-            "non-boolean reads as on"
-        );
+    fn retired_low_latency_key_reads_and_survives_edits() {
+        let text = "version = 2\n\n[[profile]]\nname = \"Alpha\"\nframe_generation_enabled = true\nmultiplier = 3\nlow_latency = false\n";
+        let doc = parse(text);
+        let profile = profiles(&doc).remove(0);
+        assert_eq!(profile.mode, Mode::Fixed(3));
 
-        let dir = temp_dir("low-latency");
+        let dir = temp_dir("retired-low-latency");
         let path = dir.join(FILE_NAME);
-        fs::write(&path, BASE).expect("write fixture");
+        fs::write(&path, text).expect("write fixture");
         let mut config = Config::open(Ok(path.clone()));
         let alpha = key(0, "Alpha");
-        assert!(ready(&config).profiles[0].low_latency);
         config
-            .set_low_latency(&alpha, false)
-            .expect("low latency off saves");
-        assert!(!ready(&config).profiles[0].low_latency);
+            .set_batch_hold(&alpha, true)
+            .expect("batch hold saves");
         let saved = fs::read_to_string(&path).expect("read saved file");
         assert!(saved.contains("low_latency = false"), "{saved}");
-        config
-            .set_low_latency(&alpha, true)
-            .expect("low latency on saves");
-        assert!(ready(&config).profiles[0].low_latency);
+        assert!(saved.contains("batch_hold = true"), "{saved}");
         fs::remove_dir_all(&dir).ok();
     }
 

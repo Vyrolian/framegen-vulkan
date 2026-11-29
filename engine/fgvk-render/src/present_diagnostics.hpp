@@ -325,13 +325,13 @@ namespace fgvk::layer::present_diagnostics {
             // create-time mode, which applies to presents without one.
             std::array<size_t, PresentModeSlotCount> applicationModes{}, realModes{}, generatedModes{};
             int64_t swapchainPresentMode{-1};
-            // low_latency: whether the setting was on, the release delay of each capped source,
+            // low_latency: whether just-in-time release was on, the release delay of each capped source,
             // and the release-token kinds the application has used (ReleaseGate::kindBit, the
             // acquire bit, and bit 4 for a window where Reflex stepped the release delay aside).
             bool lowLatency{};
             Samples lowLatencyExtra;
             uint32_t lowLatencyKinds{};
-            // Released batches start at their own readiness (the setting, as for low_latency).
+            // Released batches start at their own readiness (the just-in-time flag, as for low_latency).
             bool justInTime{};
             // batch_hold: the profile's batch_hold setting at the window's latest present (1: the 2 ms hold).
             bool batchHold{false};
@@ -448,7 +448,7 @@ namespace fgvk::layer::present_diagnostics {
             window.configuredMultiplier = multiplier;
             window.configuredCapFps = configuredCap;
         }
-        // One call per present; delay samples only the capped sources the setting governs.
+        // One call per present; delay samples only the capped sources that release just in time.
         void lowLatency(bool enabled, Clock::duration delay, uint32_t kinds, bool justInTime, bool batchHold) {
             window.lowLatency = enabled;
             if (enabled) window.lowLatencyExtra.add(delay);

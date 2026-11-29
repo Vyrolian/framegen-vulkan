@@ -8,7 +8,7 @@
 
 namespace fgvk::layer {
 
-// Phase-locked start of a held batch (batch_hold; released and detached ready batches, low_latency on or off).
+// Phase-locked start of a held batch (batch_hold; released and detached ready batches, with or without just-in-time release).
 //
 // A held batch starts at its own readiness plus a margin, but its start is not taken
 // from one readiness alone. The lock follows the batch cadence: the expected start is the

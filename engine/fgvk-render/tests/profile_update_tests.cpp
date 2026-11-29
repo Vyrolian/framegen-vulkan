@@ -891,20 +891,6 @@ int main() {
     }
 
     {
-        // low_latency is live: a change alone applies without a transition, a restart or a recreation.
-        auto current = fixedProfile();
-        current.base_fps_cap = 60;
-        auto next = current;
-        next.low_latency = false;
-        const auto plan = planProfileUpdate(current, next, 3, true);
-        expect(!plan.appliedProfile.low_latency &&
-                plan.decision.action == ProfileUpdateAction::NoRuntimeChange &&
-                !plan.decision.swapchainRecreationDeferred && !plan.decision.processRestartDeferred,
-            "A low_latency change must apply live without a recreation or restart");
-        expect(ls::GameConf{}.low_latency, "low_latency must default to on");
-    }
-
-    {
         // batch_hold is live too: a change alone applies without a transition, a restart or a recreation.
         auto current = fixedProfile();
         current.base_fps_cap = 60;

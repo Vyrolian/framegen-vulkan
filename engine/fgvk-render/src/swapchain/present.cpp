@@ -711,7 +711,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     // cap or frame generation and while the application's Reflex limiter or AMD anti-lag holds the
     // game. The just-in-time batch start stays on with either (latency.justInTime).
     const bool antiLagHoldsGame = this->antiLagFrameLimit(vk.dev()).holdsGame(AntiLagFrameLimit::Clock::now());
-    const auto latency = lowLatencyPlan(this->profile.low_latency, baseFpsCap > 0,
+    const auto latency = lowLatencyPlan(baseFpsCap > 0,
         effectiveFrameGenerationEnabled(this->profile),
         this->reflexFrameLimit(swapchain).reflexLowLatency() || antiLagHoldsGame);
     // A late present's lead is negative by its lateness (lastLateness), so the controller sees how
@@ -1177,7 +1177,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
         // interval, or on the measured source period when a GPU-bound source
         // is slower, while the game continues; the release wait owns the cap.
         const auto count = plan.scheduledGeneratedFrames.size() + 1;
-        // BH3: a held batch (batch_hold) is just in time with or without low_latency.
+        // BH3: a held batch (batch_hold) is just in time whether or not the cap's release asks for it.
         const bool justInTime = latency.justInTime || this->profile.batch_hold;
         invocation.pacedOutputs = this->realFramePacer.scheduleReleasedOutputs(
             DiagnosticsClock::now(), capInterval, count, justInTime);
@@ -1193,7 +1193,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
             // at most a quarter output slot of spacing is kept.
             invocation.readinessDeadline = limiterArrival + 3 * batchPeriod;
             invocation.releasedOverlap = true;
-            // With low_latency or batch_hold the worker starts this batch at its own readiness (see
+            // With just-in-time release or batch_hold the worker starts this batch at its own readiness (see
             // RealFramePacer::scheduleReleasedOutputs and the worker's justInTime rule).
             // Reflex does not change this.
             invocation.justInTime = justInTime;
