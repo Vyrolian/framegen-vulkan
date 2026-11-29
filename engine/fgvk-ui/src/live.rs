@@ -424,6 +424,8 @@ fn summary(fields: &str) -> Option<Summary> {
     for key in SKIP_KEYS {
         skipped = skipped.checked_add(number(fields, key)?)?;
     }
+    // MB1: vsync-off mailbox drops; older logs do not carry the field.
+    skipped = skipped.checked_add(number(fields, "generated_skip_mailbox").unwrap_or(0))?;
     Some(Summary {
         context: number(fields, "context")?,
         window_ms,

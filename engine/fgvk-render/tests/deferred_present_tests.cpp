@@ -2344,6 +2344,113 @@ void copyTailFloorKeepsAbsoluteSlots() {
     expect(DeferredPresent::copyTailFloor(start, start + 5ms, interval) == start + 10ms,
         "a start exactly half an interval late rephased the slot");
 }
+
+// MB1: the drop rule. Vsync off only; a dropped batch keeps dropping; otherwise a ready newer batch and a whole-batch
+// backlog (min(3, limit) unstarted outputs) are both needed.
+void mailboxDropFollowsTheRule() {
+    for (const bool started : {false, true})
+        for (const bool newerReady : {false, true})
+            for (size_t limit = 1; limit <= 5; ++limit)
+                for (size_t unstarted = 0; unstarted <= limit; ++unstarted)
+                    expect(!DeferredPresent::mailboxDrop(false, started, unstarted, limit, newerReady),
+                        "FIFO or vsync-on batch dropped a generated output");
+    for (size_t limit = 1; limit <= 5; ++limit)
+        for (size_t unstarted = 0; unstarted <= limit; ++unstarted)
+            expect(!DeferredPresent::mailboxDrop(true, false, unstarted, limit, false),
+                "a batch dropped an output with no ready newer batch");
+    expect(DeferredPresent::mailboxDrop(true, true, 1, 5, false),
+        "a batch that had dropped an output did not drop the rest");
+    expect(DeferredPresent::mailboxDrop(true, false, 3, 5, true) && DeferredPresent::mailboxDrop(true, false, 5, 5, true),
+        "a whole-batch backlog with a ready newer batch was not dropped");
+    expect(!DeferredPresent::mailboxDrop(true, false, 2, 5, true),
+        "two unstarted outputs of five were dropped; ordinary early readiness must keep them");
+    expect(DeferredPresent::mailboxDrop(true, false, 2, 2, true) && !DeferredPresent::mailboxDrop(true, false, 1, 2, true),
+        "a limit-2 batch used the wrong threshold");
+}
+
+// MB1 worker test. Batch A's first output waits on a readiness latch that the test releases only after the newer batch B
+// is admitted, so the drop decision always sees B. Without the latch the worker could decide before B exists.
+struct MailboxLatch {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool released{};
+};
+MailboxLatch mailboxLatch;
+VkResult VKAPI_CALL mailboxWait(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t) {
+    expect(device == handle<VkDevice>(52) && info->semaphoreCount == 1 &&
+        info->pSemaphores[0] == handle<VkSemaphore>(41), "mailbox readiness waited on the wrong semaphore");
+    std::unique_lock lock(mailboxLatch.mutex);
+    expect(mailboxLatch.changed.wait_for(lock, 5s, [] { return mailboxLatch.released; }),
+        "mailbox readiness latch was never released");
+    return VK_SUCCESS;
+}
+// With vsync off, batch A (limit 4: three worker-copy generated outputs at +40/+50/+60 ms and a real at +70 ms) is
+// backlogged. Newer batch B (one real at +200 ms, no readiness wait) is ready. The three generated outputs are dropped
+// with reason Mailbox and acquire nothing; A's real takes the first freed slot (+40 ms). With mailbox off nothing is
+// dropped and every output presents as before.
+void mailboxReplacesBacklog(const bool mailbox) {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    DeferredPresent worker(queue, recordingPresent);
+    copySubmits.clear(); copyPresents.clear(); copyAcquireCalls = 0; copyAcquireBusyCalls = 0;
+    copyAcquireResult = VK_SUCCESS; copyAcquireImage = 2;
+    {
+        const std::lock_guard lock(mailboxLatch.mutex);
+        mailboxLatch.released = false;
+    }
+    const auto swapchain = handle<VkSwapchainKHR>(11);
+    const auto realWait = handle<VkSemaphore>(12);
+    uint32_t realImage = 4;
+    const VkPresentInfoKHR realInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
+    const auto newerWait = handle<VkSemaphore>(13);
+    uint32_t newerImage = 3;
+    const VkPresentInfoKHR newerInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &newerWait,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &newerImage};
+    const auto copy = generatedCopy();
+    const auto start = DeferredPresent::Clock::now();
+    expect(worker.beginBatch(4, {.device = handle<VkDevice>(52), .semaphore = handle<VkSemaphore>(41), .value = 9,
+            .wait = mailboxWait, .overlap = true, .mailbox = mailbox}),
+        "mailbox batch rejected");
+    expect(worker.enqueueGeneratedCopy(swapchain, nullptr, start + 40ms, copy) &&
+            worker.enqueueGeneratedCopy(swapchain, nullptr, start + 50ms, copy) &&
+            worker.enqueueGeneratedCopy(swapchain, nullptr, start + 60ms, copy) &&
+            worker.enqueue(realInfo, start + 70ms),
+        "backlogged batch outputs rejected");
+    worker.closeBatch();
+    expect(worker.beginBatch(1, {.overlap = true}) && worker.enqueue(newerInfo, start + 200ms),
+        "newer batch rejected");
+    worker.closeBatch();
+    {
+        const std::lock_guard lock(mailboxLatch.mutex);
+        mailboxLatch.released = true;
+    }
+    mailboxLatch.changed.notify_all();
+    const auto backlogged = worker.finish(UINT64_MAX);
+    const auto newer = worker.finish(UINT64_MAX);
+    expect(backlogged && backlogged->count == 4 && backlogged->result == VK_SUCCESS &&
+        newer && newer->count == 1 && !newer->calls[0].skipped && newer->result == VK_SUCCESS,
+        "mailbox batch lost an output or changed the batch result");
+    // Every generated output signals its continuation once, whether it presented or was dropped.
+    expect(copySubmits.size() == 3, "a generated output did not signal its continuation exactly once");
+    if (mailbox) {
+        for (size_t i = 0; i < 3; ++i)
+            expect(backlogged->calls[i].skipped && backlogged->calls[i].skipReason == DeferredPresent::SkipReason::Mailbox,
+                "backlogged generated output was not dropped for the ready newer batch");
+        expect(!backlogged->calls[3].skipped && backlogged->calls[3].started < start + 45ms,
+            "the real output did not take the first freed slot");
+        expect(copyAcquireCalls == 0, "a dropped generated output acquired a lower image");
+        expect(copyPresents.size() == 2, "dropped outputs presented or the real or newer output was lost");
+    } else {
+        for (size_t i = 0; i < 4; ++i)
+            expect(!backlogged->calls[i].skipped && backlogged->calls[i].skipReason != DeferredPresent::SkipReason::Mailbox,
+                "vsync-on batch dropped a generated output");
+        expect(copyAcquireCalls == 3, "vsync-on generated outputs did not each acquire once");
+        expect(copyPresents.size() == 5, "vsync-on batch lost a presented output");
+    }
+}
 }
 
 // Wraps the fake present above. The latch is the only difference from its
@@ -3255,8 +3362,8 @@ void privateSubmitRecordsHistory() {
 
 // D7c: the probe names skip reasons in SkipReason order, and an unknown value has its own name.
 void skipReasonNamesFollowEnumOrder() {
-    const std::array<const char*, 7> expected{
-        "none", "readiness", "stopping", "expedite", "giveup", "acquire", "error"};
+    const std::array<const char*, 8> expected{
+        "none", "readiness", "stopping", "expedite", "giveup", "acquire", "mailbox", "error"};
     for (size_t reason = 0; reason < expected.size(); ++reason)
         expect(std::strcmp(DeferredPresent::skipReasonName(static_cast<uint8_t>(reason)), expected[reason]) == 0,
             "a skip reason name is not in SkipReason order");
@@ -6800,6 +6907,7 @@ int main(int argc, char** argv) {
     expeditedOverlapKeepsGeneratedAndTail(); expeditePullsSleepingTail();
     lateGeneratedUsesOneAttempt(); readinessExtensionIsBounded();
     nonOverlapKeepsSkipBehaviour(); compressedPairsAreCounted(); copyTailFloorKeepsAbsoluteSlots();
+    mailboxDropFollowsTheRule(); mailboxReplacesBacklog(false); mailboxReplacesBacklog(true);
     unboundedDrainWaitsForLatchedPresent();
     internalRealRetriesThenPresents(); internalRealNeverSkippedUnderExpedite();
     internalRealErrorAbandonsOnce(); internalRealAfterGeneratedKeepsCopyTail();

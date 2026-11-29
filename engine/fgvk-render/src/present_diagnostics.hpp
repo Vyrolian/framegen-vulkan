@@ -163,7 +163,7 @@ namespace fgvk::layer::present_diagnostics {
             GoogleTiming, BridgeTiming, OutputTimingCount };
         // Worker-deferred generated outputs that presented no image, by cause.
         enum GeneratedSkip : size_t { SkipReadiness, SkipExpedite, SkipGiveUp, SkipAcquire,
-            SkipOther, GeneratedSkipCount };
+            SkipMailbox, SkipOther, GeneratedSkipCount };
         static constexpr size_t PresentModeSlotCount = 7;
         struct OutputObservation {
             Clock::time_point scheduled{};

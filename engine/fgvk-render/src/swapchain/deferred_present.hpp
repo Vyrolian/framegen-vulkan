@@ -281,12 +281,13 @@ public:
     // Why a call presented no image. None for every presented output. GiveUp is reserved
     // by the F7 taxonomy: a generated output whose give-up window ends with no lower image
     // is Acquire, so no worker path produces GiveUp today.
-    enum class SkipReason { None, Readiness, Stopping, Expedite, GiveUp, Acquire, Error };
+    // MB1: Mailbox is a generated output dropped by a ready newer batch under vsync off (see mailboxDrop).
+    enum class SkipReason { None, Readiness, Stopping, Expedite, GiveUp, Acquire, Mailbox, Error };
 
     // D7c: the name of a SkipReason value in the stall probe, in enum order.
     static const char* skipReasonName(const uint8_t reason) {
-        static constexpr std::array<const char*, 7> names{
-            "none", "readiness", "stopping", "expedite", "giveup", "acquire", "error"};
+        static constexpr std::array<const char*, 8> names{
+            "none", "readiness", "stopping", "expedite", "giveup", "acquire", "mailbox", "error"};
         static_assert(names.size() == static_cast<size_t>(SkipReason::Error) + 1);
         return reason < names.size() ? names[reason] : "unknown";
     }
@@ -437,6 +438,9 @@ public:
         bool trueFifo{};
         // TF2: a generated output waits for its lower image instead of giving up or expediting, in every present mode.
         bool waitForImage{};
+        // MB1, vsync off (IMMEDIATE or MAILBOX): a ready newer batch replaces this batch's unsent worker-copy generated
+        // outputs once min(3, limit) of its outputs are unsent; its real takes the first freed slot. Never FIFO or FIFO_RELAXED.
+        bool mailbox{};
         Clock::duration outputInterval{};
         // GT1: the refresh period the cap uses, in nanoseconds (0 when unknown). The tick lock starts from it.
         int64_t refreshNs{};
@@ -581,6 +585,14 @@ public:
     static Clock::time_point copyTailFloor(Clock::time_point previousScheduled,
             Clock::time_point previousStarted, Clock::duration interval) {
         return (previousStarted > previousScheduled + interval / 2 ? previousStarted : previousScheduled) + interval;
+    }
+    // MB1: vsync off only (IMMEDIATE or MAILBOX). A worker-copy generated output of a backlogged batch is dropped, with every
+    // later generated output of that batch, when a newer batch is ready and at least min(3, limit) of the batch's outputs
+    // are unstarted: the newer batch replaces the backlog instead of queueing behind it. Once one output is dropped
+    // (`started`), the rest follow without another check. Three is the least that drops a whole-batch backlog and keeps an
+    // ordinary early readiness (one output early) from dropping a generated output. FIFO never sets `mailbox`.
+    static bool mailboxDrop(bool mailbox, bool started, size_t unstarted, size_t limit, bool newerReady) {
+        return mailbox && (started || (newerReady && unstarted >= std::min<size_t>(3, limit)));
     }
 
     // submit is the device's vkQueueSubmit. X3 uses it to signal an application present fence
@@ -1467,6 +1479,9 @@ private:
         Completion aggregate{};
         Readiness readiness{};
         Clock::time_point expediteAt{Clock::time_point::max()};
+        // MB1: the unmoved deadline of the first output this batch dropped as a mailbox skip, or max. Worker thread only:
+        // written and read only by run().
+        Clock::time_point mailboxSlot{Clock::time_point::max()};
     };
     // The oldest pending batch is `head`; `count` pending batches follow it in
     // ring order. Only the newest pending batch can still be open.
@@ -1723,6 +1738,7 @@ private:
         batch.open = open;
         batch.aggregate = {};
         batch.expediteAt = Clock::time_point::max();
+        batch.mailboxSlot = Clock::time_point::max();
         batch.readiness = std::move(ready);
         ++count;
         updateQueuedLocked();
@@ -2143,6 +2159,31 @@ private:
         }
     }
 
+    // MB1: whether the newer pending batch's readiness has already passed, without waiting. Only the second pending batch
+    // counts, and only once it has an output. The readiness fields are copied under mutex; Vulkan is called after the
+    // lock is released, with a zero timeout. No readiness wait means the batch is ready. Worker thread only.
+    bool newerBatchReady() {
+        VkDevice device{};
+        VkSemaphore semaphore{};
+        uint64_t value{};
+        PFN_vkWaitSemaphoresKHR wait{};
+        {
+            const std::lock_guard lock(mutex);
+            if (count < 2 || batches[slotAt(1)].produced == 0) return false;
+            const Readiness& newer = batches[slotAt(1)].readiness;
+            device = newer.device;
+            semaphore = newer.semaphore;
+            value = newer.value;
+            wait = newer.wait;
+        }
+        if (!wait) return true;
+        const VkSemaphoreWaitInfo waitInfo{
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1, .pSemaphores = &semaphore,
+            .pValues = &value,
+        };
+        return wait(device, &waitInfo, 0) == VK_SUCCESS;
+    }
     void run() {
         present_diagnostics::registerDeferredWorkerThread();
         std::unique_lock lock(mutex);
@@ -2249,6 +2290,9 @@ private:
             } else {
                 deadline = std::min(deadline, ready.latestOutput);
             }
+            // MB1: a real after a mailbox-skipped output takes the freed slot (the skipped output's unmoved slot), when earlier.
+            if (!current.generated && batch.mailboxSlot != Clock::time_point::max())
+                deadline = std::min(deadline, batch.mailboxSlot);
             // W2: every rule above is unmoved time. A generated output takes its own correction last: bounded
             // by the previous output's actual start (the first output of a stream has no bound), then by the
             // release limit (after a generated output, with its quarter-interval floor). A real output is never
@@ -2432,14 +2476,31 @@ private:
             if (!ready.acquireAtDeadline && (current.internalActive || earlyGenerated) &&
                     !readinessMiss && !prep.prepared && !prep.settled)
                 prepare();
+            // MB1: vsync off, a ready newer batch drops this worker-copy generated output and every later generated output of
+            // the batch (see mailboxDrop). A prepared generated output is never dropped. The dropped output frees its unmoved
+            // slot for the real (step (a) above), and it skips the tick snap and the sleep below.
+            bool mailboxSkip{};
+            if (ready.mailbox && current.generated && current.copyActive && !(earlyGenerated && prep.prepared) &&
+                    !prep.settled && !readinessMiss) {
+                const bool started = batch.mailboxSlot != Clock::time_point::max();
+                size_t unstarted{};
+                {
+                    const std::lock_guard producedLock(mutex);
+                    unstarted = batch.produced - index;
+                }
+                // The newer batch is polled only when the rule can drop this output.
+                const bool newerReady = !started && unstarted >= std::min<size_t>(3, limit) && newerBatchReady();
+                mailboxSkip = mailboxDrop(ready.mailbox, started, unstarted, limit, newerReady);
+                if (mailboxSkip) batch.mailboxSlot = std::min(batch.mailboxSlot, unmovedReady);
+            }
             // GT1, rule 4: the snapped deadline is the last rule before the sleep, after OS2 and the W2 move. The deadline
             // before the snap stays the scheduled time and the bookkeeping reference (Call::unmovedStart). The floor is the
             // batch's readyAt for its first output and the previous output's actual start plus P/2 for a later one.
             const auto scheduledDeadline = deadline;
             Clock::duration tickSnap{};
             Clock::time_point targetTick{};
-            if (!readinessMiss && !prep.settled && tickLockEnabled && correctionEnabled() && tickLock.snapping() &&
-                    scheduledDeadline != Clock::time_point::max()) {
+            if (!readinessMiss && !prep.settled && !mailboxSkip && tickLockEnabled && correctionEnabled() &&
+                    tickLock.snapping() && scheduledDeadline != Clock::time_point::max()) {
                 const int64_t floorNs = first ? (ready.wait ? steadyNanoseconds(readyAt) : int64_t{0})
                     : havePrevious ? steadyNanoseconds(previousActualStarted) + tickLock.currentPeriod() / 2
                     : int64_t{0};
@@ -2461,8 +2522,8 @@ private:
                     giveUpAt = std::min(giveUpAt, ready.latestOutput - ready.outputInterval / 4);
             }
             // TF3: no clear before the deadline wait, so a queued backlog survives the head's first deadline. The
-            // flag is updated when this output finishes.
-            if (!readinessMiss && !prep.settled) {
+            // flag is updated when this output finishes. MB1: a mailbox-skipped output does not wait for its deadline.
+            if (!readinessMiss && !prep.settled && !mailboxSkip) {
                 const auto waitStarted = Clock::now();
                 if (ready.expediteOnJoin && !copyTail) {
                     lock.lock();
@@ -2694,8 +2755,8 @@ private:
                     result.copyAcquireBounds = prep.copyAcquireBounds;
                 }
                 // Why this generated output presents no image, when it does not. Readiness
-                // and stopping skip unprepared outputs. Expedite skips only a non-overlapped batch: an
-                // overlapped batch keeps polling for its lower image (F7 rule 4). A window
+                // and stopping skip unprepared outputs, and so does a mailbox drop (MB1). Expedite skips only a
+                // non-overlapped batch: an overlapped batch keeps polling for its lower image (F7 rule 4). A window
                 // that ends with no lower image is an acquire skip (F7 rule 2). TF2 (waitForImage) never expedites:
                 // the output waits for its lower image until it gets one, errors, or the worker stops.
                 SkipReason skipWhy = SkipReason::None;
@@ -2705,10 +2766,11 @@ private:
                     lock.lock();
                     if (readinessMiss) skipWhy = SkipReason::Readiness;
                     else if (stopping) skipWhy = SkipReason::Stopping;
+                    else if (mailboxSkip) skipWhy = SkipReason::Mailbox;
                     else if (!ready.waitForImage && !ready.overlap && batch.expediteAt != Clock::time_point::max())
                         skipWhy = SkipReason::Expedite;
                     lock.unlock();
-                    // At least one attempt is made unless readiness or stopping already skipped.
+                    // At least one attempt is made unless readiness, stopping or a mailbox drop (MB1) already skipped.
                     while (skipWhy == SkipReason::None) {
                         {
                             const std::lock_guard queueLock(queue->mutex);

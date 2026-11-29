@@ -151,6 +151,7 @@ impl Capture {
                     sources: number(fields, "sources")?,
                     skips: SKIP_KEYS
                         .iter()
+                        .chain(["generated_skip_mailbox"].iter())
                         .filter_map(|key| number::<u64>(fields, key))
                         .fold(0, u64::saturating_add),
                     errors: number(fields, "output_errors").unwrap_or(0),

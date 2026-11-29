@@ -77,6 +77,8 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
                     kind = Profile::SkipGiveUp; reason = "give-up"; break;
                 case DeferredPresent::SkipReason::Acquire:
                     kind = Profile::SkipAcquire; reason = "acquire"; break;
+                case DeferredPresent::SkipReason::Mailbox:
+                    kind = Profile::SkipMailbox; reason = "mailbox"; break;
                 case DeferredPresent::SkipReason::Stopping:
                     reason = "stopping"; break;
                 case DeferredPresent::SkipReason::Error:
@@ -199,6 +201,9 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
             this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR;
     // TF2: every present mode waits for the lower image; only FIFO also holds the game (trueFifo).
     readiness.waitForImage = trueFifoRequested() && deadlineAcquireRequested();
+    // MB1: vsync off only. A ready newer batch replaces this batch's unsent generated outputs (see DeferredPresent::mailboxDrop).
+    readiness.mailbox = this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+            this->currentPresentMode == VK_PRESENT_MODE_MAILBOX_KHR;
     readiness.copyBeforeReadiness = earlyGeneratedCopy && this->info.surfaceOrigin == SurfaceOrigin::Wayland &&
             (this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
              this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR);

@@ -720,6 +720,7 @@ void formatPacingWindowBody(const PacingWindowPayload& payload, const PacingProf
          << " generated_skip_expedite=" << window.generatedSkips[PacingProfile::SkipExpedite]
          << " generated_skip_give_up=" << window.generatedSkips[PacingProfile::SkipGiveUp]
          << " generated_skip_acquire=" << window.generatedSkips[PacingProfile::SkipAcquire]
+         << " generated_skip_mailbox=" << window.generatedSkips[PacingProfile::SkipMailbox]
          << " generated_skip_other=" << window.generatedSkips[PacingProfile::SkipOther]
          << " late_readiness_batches=" << window.lateReadinessBatches
          << " generated_compressed=" << window.generatedCompressed
