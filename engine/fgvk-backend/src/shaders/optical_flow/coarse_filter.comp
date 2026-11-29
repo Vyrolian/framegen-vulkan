@@ -20,7 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-// Adapted from FidelityFX Optical Flow v5. Select the local motion medoid.
+// Adapted from FidelityFX Optical Flow v5. Select the local Manhattan motion medoid, preferring the center on ties.
 #version 450
 layout(local_size_x=16,local_size_y=4) in;
 layout(binding=16) uniform sampler nearestEdge;
@@ -40,10 +40,10 @@ void main() {
     for (int i=0; i<9; ++i) {
         uint cost = 0u;
         for (int j=0; j<9; ++j) {
-            ivec2 delta = neighbors[i]-neighbors[j];
-            cost += uint(delta.x*delta.x+delta.y*delta.y);
+            ivec2 delta = abs(neighbors[i]-neighbors[j]);
+            cost += uint(delta.x+delta.y);
         }
-        if (cost < best) {
+        if (cost < best || (cost == best && i == 4)) {
             best = cost;
             chosen = i;
         }

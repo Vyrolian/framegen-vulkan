@@ -13,6 +13,7 @@ DIRECTORY = Path(__file__).resolve().parents[1] / "fgvk-backend/src/shaders/opti
 OUTPUT = DIRECTORY / "spirv.hpp"
 SHADERS = (
     ("half_luma", "half_luma", ()),
+    ("down_luma", "down_luma", ()),
     ("half_search", "half_search", ()),
     ("half_search_fp16", "half_search", ("USE_FP16",)),
     ("coarse_filter", "coarse_filter", ()),
@@ -23,6 +24,7 @@ SHADERS = (
     ("aggregate_motion", "aggregate_motion", ()),
     ("synth", "synth_forward_guide", ()),
     ("synth_high_precision", "synth_forward_guide", ("HIGH_PRECISION",)),
+    ("synth_pq", "synth_forward_guide", ("HIGH_PRECISION", "ENCODED_PQ")),
 )
 
 

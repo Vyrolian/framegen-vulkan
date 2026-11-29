@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Build one coarse luminance level from the previous level.
+#version 450
+layout(local_size_x=16,local_size_y=8) in;
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=32) uniform utexture2D fineTexture;
+#define fine usampler2D(fineTexture,nearestEdge)
+layout(binding=48,r32ui) uniform writeonly uimage2D coarse;
+
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,imageSize(coarse)))) return;
+    ivec2 last=textureSize(fine,0)-1;
+    uint sum=0u;
+    for(int y=0;y<2;y++) for(int x=0;x<2;x++)
+        sum+=texelFetch(fine,min(2*p+ivec2(x,y),last),0).r;
+    imageStore(coarse,p,uvec4(sum/4u));
+}

@@ -12,8 +12,8 @@ namespace fgvk::backend {
 
     struct OpticalFlowShaders {
         OpticalFlowShaders(const vk::Vulkan& vk, bool fp16);
-        vk::Shader luma, search, filter, scale, midpoint, fit, guide, aggregate;
-        vk::Shader synth, synthHighPrecision, pqToScRgb, scRgbToPq;
+        vk::Shader luma, downLuma, search, filter, scale, midpoint, fit, guide, aggregate;
+        vk::Shader synth, synthHighPrecision, synthPq, pqToScRgb, scRgbToPq;
     };
 
     /// Ends the named GP1 step after the commands recorded since the previous mark (see PassStepMarks).
@@ -25,11 +25,13 @@ namespace fgvk::backend {
     public:
         OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             const std::pair<vk::Image, vk::Image>& sources,
+            const std::pair<vk::Image, vk::Image>& encodedSources,
             const std::vector<vk::Image>& outputs);
 
         void prepare(std::vector<VkImage>& images) const;
         /// Luma of the newest source slot, frame % 2, computed in the batch where that frame arrives.
-        void luma(const Ctx& ctx, const vk::CommandBuffer& cmd, size_t frame) const;
+        void luma(const Ctx& ctx, const vk::CommandBuffer& cmd, size_t frame,
+            const OpticalFlowMark& mark) const;
         /// Motion fit from both slots' luma; `mark` ends each motion step.
         void fit(const Ctx& ctx, const vk::CommandBuffer& cmd, size_t frame,
             const OpticalFlowMark& mark) const;
@@ -43,10 +45,10 @@ namespace fgvk::backend {
             std::string_view step; // GP1 name of this motion pass
         };
         vk::Sampler nearest;
-        vk::Buffer coarseSearch, quarterSearch, midpointSize, patchStride;
+        std::vector<vk::Buffer> searchConstants;
+        vk::Buffer midpointSize, patchStride;
         std::vector<vk::Image> scratch;
-        std::vector<ManagedShader> lumaPasses; // one per source slot: [0] sources.first, [1] sources.second
-        VkExtent2D lumaGroups;
+        std::array<std::vector<Pass>, 2> lumaPasses;
         std::array<std::vector<Pass>, 2> motion;
         std::array<std::vector<ManagedShader>, 2> synthesis;
         VkExtent2D synthesisGroups;

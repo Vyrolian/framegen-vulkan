@@ -948,11 +948,11 @@ namespace {
                 .shaders = shaders ? &*shaders : nullptr,
                 .imageMemoryPool{std::make_shared<vk::ImageMemoryPool>(vk)},
                 .pool{vk, optical ? vk::Limits{
-                    .sets = static_cast<uint32_t>(22 + 3 * count),
-                    .uniform_buffers = static_cast<uint32_t>(12 + 2 * count),
-                    .samplers = static_cast<uint32_t>(36 + 5 * count),
-                    .sampled_images = static_cast<uint32_t>(50 + 11 * count),
-                    .storage_images = static_cast<uint32_t>(28 + 3 * count),
+                    .sets = static_cast<uint32_t>(46 + 3 * count),
+                    .uniform_buffers = static_cast<uint32_t>(18 + 2 * count),
+                    .samplers = static_cast<uint32_t>(66 + 5 * count),
+                    .sampled_images = static_cast<uint32_t>(98 + 15 * count),
+                    .storage_images = static_cast<uint32_t>(52 + 3 * count),
                 } : backend::calculateDescriptorPoolLimits(
                     count, perf, requiresPqConversion(encoding)
                 )},
@@ -1045,7 +1045,7 @@ ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& ex
     );
 
     if (const auto& shaders = instance.opticalFlowShaders()) {
-        this->opticalFlow.emplace(ctx, *shaders, modelSourceImages, modelDestImages);
+        this->opticalFlow.emplace(ctx, *shaders, modelSourceImages, sourceImages, modelDestImages);
     } else {
         this->lossless.emplace(ctx, modelSourceImages);
         // Generated outputs run sequentially on the same compute queue. Keep
@@ -1665,11 +1665,10 @@ const vk::CommandBuffer& Context::recordPrepass(bool generated) {
         if (this->opticalFlow) {
             // Luma of the newest slot is computed here, in the batch where its frame arrives; the history-only
             // step stops after it, so the attached history never touches the other slot's layout.
-            this->opticalFlow->luma(ctx, cmdbuf, this->fidx);
-            marks.mark("of-luma");
+            const auto mark = [&marks](const std::string_view name) { marks.mark(name); };
+            this->opticalFlow->luma(ctx, cmdbuf, this->fidx, mark);
             if (generated) {
                 // Optical flow fits motion from both slots' luma and keeps no temporal model state.
-                const auto mark = [&marks](const std::string_view name) { marks.mark(name); };
                 this->opticalFlow->fit(ctx, cmdbuf, this->fidx, mark);
             }
         } else {

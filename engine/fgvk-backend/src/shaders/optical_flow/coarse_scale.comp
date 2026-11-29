@@ -37,9 +37,11 @@ void main() {
     ivec2 lumaSize = textureSize(usampler2D(currentLuma,nearestEdge),0);
     uint best = 0xffffffffu;
     ivec2 chosen = ivec2(0);
+    // Score in this level's luma coordinates. Double the winner for the next level.
     for (int i=0; i<4; ++i) {
-        ivec2 q = clamp(p/2 + p%2 - 1 + ivec2(i%2,i/2),ivec2(0),coarseSize-1);
-        ivec2 shift = 2*texelFetch(isampler2D(coarseMotion,nearestEdge),q,0).xy;
+        ivec2 q = p/2 + p%2 - 1 + ivec2(i%2,i/2);
+        bool valid = all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,coarseSize));
+        ivec2 shift = valid ? texelFetch(isampler2D(coarseMotion,nearestEdge),q,0).xy : ivec2(0);
         uint cost = 0u;
         for (int y=0; y<4; ++y) for (int x=0; x<4; ++x) {
             ivec2 tap = p*4+ivec2(x,y);
@@ -49,7 +51,7 @@ void main() {
         }
         if (cost < best) {
             best = cost;
-            chosen = shift;
+            chosen = 2*shift;
         }
     }
     imageStore(outputMotion,p,ivec4(chosen,0,0));

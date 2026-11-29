@@ -15,6 +15,10 @@ layout(binding=35) uniform texture2D competingMotionTexture;
 #define competingMotion sampler2D(competingMotionTexture,linearEdge)
 layout(binding=36) uniform texture2D forwardFlowTexture;
 #define forwardFlow sampler2D(forwardFlowTexture,linearEdge)
+#ifdef ENCODED_PQ
+layout(binding=37) uniform texture2D encodedFirst;
+layout(binding=38) uniform texture2D encodedLast;
+#endif
 #ifdef HIGH_PRECISION
 layout(binding=48,rgba16f)
 #else
@@ -34,6 +38,8 @@ float trajectoryError(vec2 position, vec2 shift, vec2 quarterStep, vec2 scale,
 }
 
 vec4 warpColor(vec2 uv, vec2 shift){
+    if(timestamp==.5)
+        return .5*(textureLod(first,uv+shift,0)+textureLod(last,uv-shift,0));
     return mix(textureLod(first,uv+2.*timestamp*shift,0),
                textureLod(last,uv-2.*(1.-timestamp)*shift,0),timestamp);
 }
@@ -60,6 +66,91 @@ vec2 selectWarp(vec2 quarterPos, vec2 baseShift, vec2 scale, out float weight){
     return vec2(0);
 }
 
+// A 64x8 output tile needs two raw halo texels and one eroded halo texel per edge.
+const int rawWidth=68, rawHeight=12, erodedWidth=66, erodedHeight=10;
+shared uint rawStill[rawWidth*rawHeight];
+shared uint erodedStill[erodedWidth*erodedHeight];
+
+vec4 stillFirst(ivec2 p){
+#ifdef ENCODED_PQ
+    return texelFetch(sampler2D(encodedFirst,nearestEdge),p,0);
+#else
+    return texelFetch(first,p,0);
+#endif
+}
+
+vec4 stillLast(ivec2 p){
+#ifdef ENCODED_PQ
+    return texelFetch(sampler2D(encodedLast,nearestEdge),p,0);
+#else
+    return texelFetch(last,p,0);
+#endif
+}
+
+bool endpointStill(vec4 a, vec4 c){
+#ifdef HIGH_PRECISION
+    return all(equal(floatBitsToUint(a),floatBitsToUint(c)));
+#else
+    vec3 d=abs(a.rgb-c.rgb);
+    return max(d.r,max(d.g,d.b))<=1.5/255.;
+#endif
+}
+
+void prepareStillTile(ivec2 p, ivec2 size, out vec4 stillColor[4]){
+    ivec2 local=ivec2(gl_LocalInvocationID.xy)*2;
+    ivec2 origin=p-local;
+    for(int y=0;y<2;y++) for(int x=0;x<2;x++){
+        ivec2 q=p+ivec2(x,y), t=local+ivec2(x+2,y+2);
+        bool still=true;
+        if(all(lessThan(q,size))){
+            vec4 a=stillFirst(q), c=stillLast(q);
+            still=endpointStill(a,c);
+#ifdef HIGH_PRECISION
+            stillColor[2*y+x]=a;
+#else
+            stillColor[2*y+x]=timestamp==.5 ? .5*(a+c) : mix(a,c,timestamp);
+#endif
+        }
+        rawStill[t.y*rawWidth+t.x]=uint(still);
+    }
+
+    const int lanes=32*4, horizontalHalo=4*rawWidth;
+    for(int i=int(gl_LocalInvocationIndex);i<horizontalHalo+4*8;i+=lanes){
+        ivec2 t;
+        if(i<horizontalHalo){
+            int row=i/rawWidth;
+            t=ivec2(i%rawWidth,row<2 ? row : row+8);
+        }else{
+            int side=(i-horizontalHalo)%4;
+            t=ivec2(side<2 ? side : side+64,(i-horizontalHalo)/4+2);
+        }
+        ivec2 q=origin+t-2;
+        bool outside=any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size));
+        rawStill[t.y*rawWidth+t.x]=uint(outside ||
+            endpointStill(stillFirst(q),stillLast(q)));
+    }
+    barrier();
+
+    for(int i=int(gl_LocalInvocationIndex);i<erodedWidth*erodedHeight;i+=lanes){
+        int raw=(i/erodedWidth)*rawWidth+i%erodedWidth;
+        uint still=1u;
+        for(int y=0;y<3;y++) for(int x=0;x<3;x++)
+            still &= rawStill[raw+y*rawWidth+x];
+        erodedStill[i]=still;
+    }
+    barrier();
+}
+
+bool openedStill(ivec2 local){
+    int raw=(local.y+2)*rawWidth+local.x+2;
+    if(rawStill[raw]==0u) return false;
+    int eroded=local.y*erodedWidth+local.x;
+    uint still=0u;
+    for(int y=0;y<3;y++) for(int x=0;x<3;x++)
+        still |= erodedStill[eroded+y*erodedWidth+x];
+    return still!=0u;
+}
+
 void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
                 vec2 chosen, float weight){
     vec2 uv=(vec2(p)+.5)*pixel;
@@ -84,19 +175,32 @@ void main(){
     vec2 scale=motionSize*pixel;
     vec2 quarterStep=1./vec2(textureSize(denseMotion,0));
     p*=2;
+    vec4 stillColor[4];
+    prepareStillTile(p,imageSize(result),stillColor);
     if(any(greaterThanEqual(p,imageSize(result)))) return;
     // A 2x2 block shares the visibility decision, but its four RGB warps
     // still sample the original images and dense motion at each pixel.
     vec2 center=(vec2(p)+1.)/4.;
-    center += (2.*timestamp-1.)*textureLod(denseMotion,center*quarterStep,0).xy;
+    if(timestamp!=.5)
+        center += (2.*timestamp-1.)*textureLod(denseMotion,center*quarterStep,0).xy;
     vec2 centerShift=textureLod(denseMotion,center*quarterStep,0).xy;
     float weight;
     vec2 chosen=selectWarp(center,centerShift,scale,weight);
     for(int y=0;y<2;y++) for(int x=0;x<2;x++){
         ivec2 q=p+ivec2(x,y);
         if(any(greaterThanEqual(q,imageSize(result)))) continue;
+        if(openedStill(ivec2(gl_LocalInvocationID.xy)*2+ivec2(x,y))){
+#ifdef ENCODED_PQ
+            // Compare the encoded endpoints, then fetch the still color in the working space.
+            imageStore(result,q,texelFetch(first,q,0));
+#else
+            imageStore(result,q,stillColor[2*y+x]);
+#endif
+            continue;
+        }
         vec2 quarterPos=(vec2(q)+.5)/4.;
-        quarterPos += (2.*timestamp-1.)*textureLod(denseMotion,quarterPos*quarterStep,0).xy;
+        if(timestamp!=.5)
+            quarterPos += (2.*timestamp-1.)*textureLod(denseMotion,quarterPos*quarterStep,0).xy;
         vec2 baseShift=textureLod(denseMotion,quarterPos*quarterStep,0).xy;
         storePixel(q,pixel,motionPixel,baseShift,chosen,weight);
     }
