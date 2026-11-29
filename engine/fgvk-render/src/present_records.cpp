@@ -622,11 +622,10 @@ void formatReflexMarker(const ReflexMarkerPayload& payload, std::ostream& line) 
 }
 
 void formatReflexSleep(const ReflexSleepPayload& payload, std::ostream& line) {
-    line << "framegen-vulkan: present diagnostics: operation=pacing-profile-reflex-sleep version=4"
+    line << "framegen-vulkan: present diagnostics: operation=pacing-profile-reflex-sleep version=1"
          << " pid=" << getpid() << " tid=" << payload.thread
          << " enter_ns=" << epochNanoseconds(payload.enter) << " exit_ns=" << epochNanoseconds(payload.exit)
-         << " result=" << payload.result << " gate_hold_ns=" << payload.gateHoldNs
-         << " gate_source=" << payload.gateSource << '\n';
+         << " result=" << payload.result << '\n';
 }
 
 void formatReflexMode(const ReflexModePayload& payload, std::ostream& line) {

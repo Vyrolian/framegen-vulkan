@@ -364,13 +364,6 @@ if(BUILD_TESTING)
     add_test(NAME screen-samples COMMAND fgvk-screen-samples-tests)
     fgvk_register_portable_policy_test(fgvk-screen-samples-tests screen-samples)
 
-    # SG1: the screen frames the Reflex sleep gate waits on: the noted source, the waits and stop (pure).
-    add_executable(fgvk-screen-frames-tests "tests/screen_frames_tests.cpp")
-    target_include_directories(fgvk-screen-frames-tests PRIVATE "src")
-    target_link_libraries(fgvk-screen-frames-tests PRIVATE Threads::Threads)
-    add_test(NAME screen-frames COMMAND fgvk-screen-frames-tests)
-    fgvk_register_portable_policy_test(fgvk-screen-frames-tests screen-frames)
-
     # Reflex frame limit: the pure interval rule and the per-swapchain request state.
     add_executable(fgvk-reflex-frame-limit-tests "tests/reflex_frame_limit_tests.cpp")
     target_include_directories(fgvk-reflex-frame-limit-tests PRIVATE "src")

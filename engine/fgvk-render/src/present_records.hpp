@@ -274,9 +274,6 @@ struct ReflexSleepPayload {
     Clock::time_point enter{};
     Clock::time_point exit{};
     VkResult result{};
-    // SG1: the nanoseconds the previous sleep wait's screen gate held, and the source it waited for (0: no gate).
-    int64_t gateHoldNs{};
-    uint64_t gateSource{};
 };
 
 struct ReflexModePayload {

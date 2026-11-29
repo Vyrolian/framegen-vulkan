@@ -6,7 +6,6 @@
 #include <memory>
 #include <vulkan/vulkan_core.h>
 
-#include "swapchain/screen_frames.hpp"
 #include "swapchain/screen_samples.hpp"
 
 struct wl_display;
@@ -35,9 +34,6 @@ public:
     // correction enabled every present asks for feedback. A presented event with a valid
     // timestamp on CLOCK_MONOTONIC is pushed; other clocks give no sample.
     void setScreenSink(std::weak_ptr<ScreenSampleRing> sink) noexcept;
-    // SG1: the frames the Reflex sleep gate reads, held weakly. With an open sink every present asks for feedback, and each
-    // presented or discarded output of the surface is noted with its context and source (screen_frames.hpp).
-    void setFrameSink(std::weak_ptr<ScreenFrames> sink) noexcept;
     // The output refresh in nanoseconds from the last presented feedback; 0 when unknown or variable. Lock-free.
     [[nodiscard]] uint32_t refreshNs() const noexcept;
     // The current-mode rate of the output the surface was last presented on, in mHz; set only while the

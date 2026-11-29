@@ -196,55 +196,6 @@ int main() {
         observer.reset();
         expect(fgvk_test_wayland_objects()==0);
     }
-    // SG1: an open frame sink asks for feedback on every present, and each presented and each discarded output is noted with the
-    // sink under its context and source. Mode 0 dispatches presented event k with present k+1; the discarded one is dispatched by
-    // the present after it, as in the WR2 block.
-    {
-        using namespace std::chrono_literals;
-        using Clock=std::chrono::steady_clock;
-        fgvk_test_wayland_mode(0);
-        auto observer=WaylandPresentationFeedback::create(fgvk_test_wayland_display(),fgvk_test_wayland_surface(),false);
-        expect(static_cast<bool>(observer));
-        auto frames=std::make_shared<fgvk::layer::ScreenFrames>();
-        observer->setFrameSink(frames);
-        lowerResult=VK_SUCCESS;
-        for (int i=0;i<12;++i)
-            expect(WaylandPresentationFeedback::observe(observer.get(),lower,VK_NULL_HANDLE,info,
-                600,static_cast<uint64_t>(i/2+1),i%2)==VK_SUCCESS);
-        expect(fgvk_test_wayland_feedbacks()==12); // every present asks while the frame sink is open
-        // Presented events of presents 0 to 10 were dispatched; their newest source is 6 (present 10).
-        expect(frames->waitShown(600,6,Clock::now()));
-        expect(!frames->waitShown(600,7,Clock::now()+30ms));
-        // A discarded output is noted when its event is dispatched: present 12's, by present 13's dispatch.
-        fgvk_test_wayland_discard_next(1);
-        expect(WaylandPresentationFeedback::observe(observer.get(),lower,VK_NULL_HANDLE,info,600,9,false)==VK_SUCCESS);
-        expect(WaylandPresentationFeedback::observe(observer.get(),lower,VK_NULL_HANDLE,info,600,10,false)==VK_SUCCESS);
-        expect(fgvk_test_wayland_feedbacks()==14);
-        expect(frames->waitShown(600,9,Clock::now()));
-        expect(!frames->waitShown(600,10,Clock::now()+30ms)); // present 13's event is still pending
-        observer->stop();
-        expect(fgvk_test_wayland_objects()==0);
-        observer.reset();
-        expect(fgvk_test_wayland_objects()==0);
-    }
-    // SG1: a closed frame sink (stopped, or its frames gone) asks only on the refresh cadence, as before.
-    for (int variant=0;variant<2;++variant) {
-        fgvk_test_wayland_mode(0);
-        auto observer=WaylandPresentationFeedback::create(fgvk_test_wayland_display(),fgvk_test_wayland_surface(),false);
-        expect(static_cast<bool>(observer));
-        {
-            auto frames=std::make_shared<fgvk::layer::ScreenFrames>();
-            observer->setFrameSink(frames);
-            if (variant==0) frames->stop();
-        }
-        lowerResult=VK_SUCCESS;
-        for (int i=0;i<480;++i)
-            expect(WaylandPresentationFeedback::observe(observer.get(),lower,VK_NULL_HANDLE,info,7,7,false)==VK_SUCCESS);
-        expect(fgvk_test_wayland_feedbacks()==2); // presents 0 and 240 only
-        observer->stop();
-        observer.reset();
-        expect(fgvk_test_wayland_objects()==0);
-    }
     // WR1: a started reader reads the socket and dispatches the feedback without a second present.
     fgvk_test_wayland_mode(0);
     fgvk_test_wayland_reader(1);

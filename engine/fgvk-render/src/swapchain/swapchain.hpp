@@ -28,11 +28,9 @@
 #include "swapchain/low_latency.hpp"
 #include "swapchain/onscreen_watch.hpp"
 #include "swapchain/present_feedback_probe.hpp"
-#include "swapchain/reflex_fifo_hold.hpp"
 #include "swapchain/reflex_frame_limit.hpp"
 #include "swapchain/reflex_present_attribution.hpp"
 #include "swapchain/release_gate.hpp"
-#include "swapchain/screen_frames.hpp"
 #include "swapchain/screen_samples.hpp"
 #include "swapchain/surface_origin.hpp"
 #include "swapchain/transfer_queue.hpp"
@@ -232,12 +230,6 @@ namespace fgvk::layer {
         [[nodiscard]] ReflexFrameLimit& reflexFrameLimit(VkSwapchainKHR swapchain) {
             if (!this->reflexLimit) this->reflexLimit = ReflexFrameLimitRegistry::get(swapchain);
             return *this->reflexLimit;
-        }
-        /// TF3b: this swapchain's Reflex sleep state, which holds the game while the worker has a backlog
-        /// (reflex_fifo_hold.hpp). Fetched at the first present.
-        [[nodiscard]] ReflexFifoHold& reflexFifoHold(VkSwapchainKHR swapchain) {
-            if (!this->reflexFifo) this->reflexFifo = ReflexFifoHoldRegistry::get(swapchain);
-            return *this->reflexFifo;
         }
         /// AMD anti-lag state of this swapchain's device, shared with the anti-lag wrapper
         /// (anti_lag_frame_limit.hpp).
@@ -563,11 +555,6 @@ namespace fgvk::layer {
         // Reflex request of this swapchain, shared with the Reflex wrapper through
         // ReflexFrameLimitRegistry; fetched at the first present.
         std::shared_ptr<ReflexFrameLimit> reflexLimit;
-        // TF3b: the Reflex sleep state shared with the sleep wrappers through ReflexFifoHoldRegistry; fetched at the first present.
-        std::shared_ptr<ReflexFifoHold> reflexFifo;
-        // SG1: the screen frames of this swapchain, noted by the Wayland observer and waited on by the Reflex sleep gate
-        // (screen_frames.hpp). Null without the observer's reader.
-        std::shared_ptr<ScreenFrames> screenFrames;
         // AL1: this device's AMD anti-lag state, shared with the anti-lag wrapper through
         // AntiLagFrameLimitRegistry; fetched at the first present.
         std::shared_ptr<AntiLagFrameLimit> antiLagLimit;

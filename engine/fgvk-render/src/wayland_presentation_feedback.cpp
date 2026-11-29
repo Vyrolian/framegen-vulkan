@@ -153,8 +153,6 @@ struct WaylandPresentationFeedback::Impl {
     // OS1: the screen sink (see setScreenSink) and whether its unsupported-clock line was printed.
     std::weak_ptr<ScreenSampleRing> screenSink;
     bool clockLogged{};
-    // SG1: the frame sink (see setFrameSink). Read under mutex, by before() and by the feedback events.
-    std::weak_ptr<ScreenFrames> frameSink;
 
     // OS1: an open sink asks for every present while correction is enabled.
     bool screenSinkOpen() const {
@@ -176,16 +174,6 @@ struct WaylandPresentationFeedback::Impl {
         }
         ring->push(ScreenSample{sample.context, sample.source, sample.generated,
             static_cast<int64_t>(sample.presented)});
-    }
-
-    // SG1: an open frame sink asks for every present. Caller holds mutex.
-    bool frameSinkOpen() const {
-        const auto frames = frameSink.lock();
-        return frames && frames->accepting();
-    }
-    // SG1: an output that left the queue (presented or discarded) is noted with the frame sink. Caller holds mutex.
-    void noteFrame(const Sample& sample) noexcept {
-        if (const auto frames = frameSink.lock()) frames->note(sample.context, sample.source);
     }
 
     // The mode rate of the only bound output; 0 when no output or several outputs are bound.
@@ -299,7 +287,6 @@ struct WaylandPresentationFeedback::Impl {
         sample.flags = flags;
         item.owner->record(sample);
         if (validTimestamp) item.owner->pushScreenSample(sample);
-        item.owner->noteFrame(sample); // SG1
         if (item.presentId) item.owner->settle(item.swapchain, item.presentId); // WR2
         item.owner->destroy(item.proxy);
         item.proxy = nullptr;
@@ -310,7 +297,6 @@ struct WaylandPresentationFeedback::Impl {
         sample.event = Event::Discarded;
         sample.received = hostNow();
         item.owner->record(sample);
-        item.owner->noteFrame(sample); // SG1: a discarded output has left the queue too
         if (item.presentId) item.owner->settle(item.swapchain, item.presentId); // WR2
         item.owner->destroy(item.proxy);
         item.proxy = nullptr;
@@ -398,9 +384,7 @@ struct WaylandPresentationFeedback::Impl {
         const bool known = refreshNs.load(std::memory_order_relaxed) != 0 ||
             outputMilliHz.load(std::memory_order_relaxed) != 0;
         const bool settles = readerStarted && presentId != 0;
-        // SG1: an open frame sink asks for every present too, so the Reflex sleep gate sees each output.
-        if (!settles && !diagnostics && !screenSinkOpen() && !frameSinkOpen() &&
-                !UncappedAutoCap::waylandFeedbackDue(presentIndex, known))
+        if (!settles && !diagnostics && !screenSinkOpen() && !UncappedAutoCap::waylandFeedbackDue(presentIndex, known))
             return 0;
         Sample sample{.event = Event::Request, .id = ++nextId, .context = context,
             .source = source, .image = image, .generated = generated, .requested = hostNow(), .clock = clockId};
@@ -565,13 +549,6 @@ void WaylandPresentationFeedback::setScreenSink(std::weak_ptr<ScreenSampleRing> 
     try {
         const std::lock_guard lock(impl->mutex);
         impl->screenSink = std::move(sink);
-    } catch (...) {}
-}
-
-void WaylandPresentationFeedback::setFrameSink(std::weak_ptr<ScreenFrames> sink) noexcept {
-    try {
-        const std::lock_guard lock(impl->mutex);
-        impl->frameSink = std::move(sink);
     } catch (...) {}
 }
 

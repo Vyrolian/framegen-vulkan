@@ -21,7 +21,6 @@
 #include "swapchain/present_layout.hpp"
 #include "swapchain/present_marker.hpp"
 #include "swapchain/queue_start_probes.hpp"
-#include "swapchain/reflex_fifo_hold.hpp"
 #include "swapchain/reflex_out_of_band.hpp"
 #include "swapchain/anti_lag_frame_limit.hpp"
 #include "swapchain/past_presentation_ids.hpp"
@@ -1402,21 +1401,6 @@ namespace {
         static thread_local CachedLower<PFN_vkWaitSemaphores, VkDevice> lower;
         const auto next = lower.get(device, [&] {
             return instance_info->funcs.GetDeviceProcAddr(device, Name); });
-        // SG1: the game's Reflex sleep wait returns only once the screen has shown the frame two before its next one (the screen
-        // gate, reflex_fifo_hold.hpp). Only a wait on a recorded sleep signal takes this path, and the gate runs after the lower
-        // wait, outside vkd3d's low-latency lock. Without a gate (no screen frames) it returns at once.
-        if (const auto sleep = reflexSleepWait(info)) {
-            const auto started = ReleaseGate::Clock::now();
-            const auto result = next(device, info, timeout);
-            if (result != VK_SUCCESS) return result;
-            // The caller's timeout end bounds the gate too, as the release waits below do.
-            const auto limit = timeout >= uint64_t{3'600'000'000'000}
-                ? ReleaseGate::Clock::time_point::max() : started + std::chrono::nanoseconds(timeout);
-            const bool measure = present_diagnostics::pacingProfileEnabled();
-            const auto gated = holdForScreenFrames(*sleep, limit, measure);
-            if (measure) sleep->noteHeld(gated);
-            return result;
-        }
         auto& gate = ReleaseGate::global();
         if (gate.empty() || !info) return next(device, info, timeout);
         using Clock = ReleaseGate::Clock;
@@ -1867,13 +1851,7 @@ namespace {
         if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
         const auto entered = present_diagnostics::Clock::now();
         const auto result = next(device, swapchain, info);
-        // SG1: the sleep's signal is what the game's next wait may gate on. Nothing here blocks: vkd3d calls this under its lock.
-        if (result == VK_SUCCESS && info) noteReflexSleepSignal(swapchain, info->signalSemaphore, info->value);
-        // The gate the previous sleep's wait held (pacing profile only; the next sleep record reports it).
-        const auto carried = present_diagnostics::pacingProfileEnabled()
-            ? takeReflexFifoHeld(swapchain) : ScreenGateWait{};
-        present_diagnostics::recordReflexSleep(entered, present_diagnostics::Clock::now(), result,
-            carried.source, std::chrono::duration_cast<std::chrono::nanoseconds>(carried.time).count());
+        present_diagnostics::recordReflexSleep(entered, present_diagnostics::Clock::now(), result);
         recordReflexTimings(device, swapchain);
         return result;
     }
@@ -3269,7 +3247,6 @@ namespace {
             instance_info->nativeSwapchains.contains(swapchain);
         auto context = layer_info->root.takeSwapchainContext(swapchain);
         ReflexFrameLimitRegistry::erase(swapchain);
-        eraseReflexFifoHold(swapchain);
         ReflexPresentAttributionRegistry::erase(swapchain);
         instance_info->swapchainInfos.erase(swapchain);
         static_cast<void>(takePresentWaitObserver(swapchain)); // WR2: no wait is completed from a destroyed swapchain

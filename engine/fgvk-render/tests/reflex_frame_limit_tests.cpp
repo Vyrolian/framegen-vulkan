@@ -1,19 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-#include "swapchain/reflex_fifo_hold.hpp"
 #include "swapchain/reflex_frame_limit.hpp"
 
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
-#include <memory>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 using namespace fgvk::layer;
-using namespace std::chrono_literals;
 
 namespace {
 void expect(bool value, const char* message) {
@@ -220,80 +216,6 @@ void concurrentRequestsKeepDriverState() {
 }
 }
 
-// SG1: a recorded sleep matches only a wait on its own semaphore at its value or later, and a later sleep replaces it.
-std::shared_ptr<ReflexFifoHold> sleepWait(const VkSemaphore semaphore, const uint64_t value) {
-    const VkSemaphoreWaitInfo info{
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-        .semaphoreCount = 1,
-        .pSemaphores = &semaphore,
-        .pValues = &value,
-    };
-    return reflexSleepWait(&info);
-}
-void sleepSignalMatchesOnlyItsWait() {
-    const auto sleepSwapchain = handle<VkSwapchainKHR>(0x3100);
-    const auto semaphore = handle<VkSemaphore>(0x3200);
-    const auto other = handle<VkSemaphore>(0x3201);
-    // No entry before the swapchain's first present: a sleep records nothing.
-    noteReflexSleepSignal(sleepSwapchain, semaphore, 5);
-    expect(!sleepWait(semaphore, 5), "a sleep without an entry was recorded");
-    const auto entry = ReflexFifoHoldRegistry::get(sleepSwapchain);
-    noteReflexSleepSignal(sleepSwapchain, semaphore, 5);
-    expect(sleepWait(semaphore, 5) == entry, "the recorded sleep's own wait did not match");
-    expect(sleepWait(semaphore, 6) == entry, "a later value of the recorded sleep did not match");
-    expect(!sleepWait(semaphore, 4), "an earlier value matched the recorded sleep");
-    expect(!sleepWait(other, 5), "another semaphore matched the recorded sleep");
-    noteReflexSleepSignal(sleepSwapchain, semaphore, 9);
-    expect(!sleepWait(semaphore, 5) && sleepWait(semaphore, 9) == entry,
-        "a later sleep did not replace the recorded value");
-    noteReflexSleepSignal(sleepSwapchain, other, 1);
-    expect(!sleepWait(semaphore, 9) && sleepWait(other, 1) == entry,
-        "a sleep on a new semaphore kept the old one");
-    expect(!ReflexSleepSemaphores::find(semaphore), "the replaced sleep semaphore is still indexed");
-    eraseReflexFifoHold(sleepSwapchain);
-    expect(!ReflexSleepSemaphores::find(other) && !ReflexFifoHoldRegistry::find(sleepSwapchain),
-        "erase left the sleep semaphore or the entry behind");
-}
-
-// SG1: the screen gate waits for the source two before the newest one the present handed over, in that context. With nothing
-// handed over, or no frames, nothing is held. A note of the source, or a new context, releases it. Erasing the swapchain stops
-// its frames.
-void screenGateHoldsForNewestMinusOne() {
-    using Clock = ReleaseGate::Clock;
-    const auto gateSwapchain = handle<VkSwapchainKHR>(0x3300);
-    const auto frames = std::make_shared<ScreenFrames>();
-    const auto entry = ReflexFifoHoldRegistry::get(gateSwapchain);
-    const auto none = holdForScreenFrames(*entry, Clock::time_point::max(), true);
-    expect(none.source == 0 && none.time == Clock::duration::zero(), "a gate without frames was held");
-    entry->setGate(frames, 400, 0);
-    expect(holdForScreenFrames(*entry, Clock::time_point::max(), false).source == 0, "a gate with no source was held");
-    // Newest source 5 waits for 4. Nothing shown yet, so the wait ends at ReleaseGate::maxDelay.
-    frames->note(400, 2);
-    entry->setGate(frames, 400, 5);
-    const auto timedOut = holdForScreenFrames(*entry, Clock::time_point::max(), true);
-    expect(timedOut.source == 4, "the gate did not name the newest source minus one");
-    expect(timedOut.time >= 200ms && timedOut.time < 5s, "the gate did not hold for its bound");
-    // Source 4 shown: the wait returns at once.
-    frames->note(400, 4);
-    const auto shown = holdForScreenFrames(*entry, Clock::time_point::max(), true);
-    expect(shown.source == 4 && shown.time < 5s, "a shown source held the gate");
-    // The caller's timeout end bounds the wait too.
-    entry->setGate(frames, 400, 9);
-    const auto limited = holdForScreenFrames(*entry, Clock::now() + 20ms, false);
-    expect(limited.source == 8, "the limited gate did not name its source");
-    // A new context does not hold.
-    frames->note(401, 1);
-    entry->setGate(frames, 400, 9);
-    expect(holdForScreenFrames(*entry, Clock::time_point::max(), false).source == 8,
-        "a gate on an old context was not named");
-    const auto gated = holdForScreenFrames(*entry, Clock::time_point::max(), true);
-    expect(gated.time < 5s, "a new context held the gate");
-    // Destroy stops the frames, so a waiter returns at once.
-    eraseReflexFifoHold(gateSwapchain);
-    expect(!frames->accepting(), "erase left the screen frames accepting");
-    expect(!ReflexFifoHoldRegistry::find(gateSwapchain), "erase left the entry behind");
-}
-
 int main() {
     intervalRule();
     forwardsOnlyChanges();
@@ -303,7 +225,5 @@ int main() {
     failedCapUpdateIsNotApplied();
     lowLatencyStateFollowsTheLastRequest();
     concurrentRequestsKeepDriverState();
-    sleepSignalMatchesOnlyItsWait();
-    screenGateHoldsForNewestMinusOne();
     std::cout << "reflex frame limit tests passed\n";
 }

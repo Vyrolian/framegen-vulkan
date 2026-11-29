@@ -730,12 +730,6 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     // The token's hold: the GPU hold, and with true FIFO also the worker's behind flag (release_gate.hpp).
     GpuHold tokenHold = gpuRelease.hold;
     if (trueFifo && this->deferredPresent) tokenHold.fifoBehind = this->deferredPresent->behindFlag();
-    // SG1: the screen gate of the Reflex sleep (reflex_fifo_hold.hpp). Every present sets it: the swapchain's screen frames in true
-    // FIFO with a deferred worker, otherwise none. The context and source are those the batch admitted by this present hands to
-    // the Wayland observer (deferredPresentReadiness: diagnosticsState.contextId and sourceSerial, advanced at the top of present).
-    this->reflexFifoHold(swapchain).setGate(
-        trueFifo && this->deferredPresent ? this->screenFrames : std::shared_ptr<ScreenFrames>{},
-        this->diagnosticsState.contextId, this->sourceSerial);
     // The native acquire fallback holds the application's next acquire until this point, one
     // cap interval before this present's release point (entrypoint.cpp).
     this->releaseGate.setAcquireRelease(latency.releaseDelay
