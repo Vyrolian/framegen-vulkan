@@ -4,7 +4,7 @@
 #version 450
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;
-layout(local_size_x=32,local_size_y=4) in;
+layout(local_size_x=32,local_size_y=8) in;
 layout(binding=32) uniform texture2D firstTexture;
 #define first sampler2D(firstTexture,linearEdge)
 layout(binding=33) uniform texture2D lastTexture;
@@ -15,10 +15,6 @@ layout(binding=35) uniform texture2D competingMotionTexture;
 #define competingMotion sampler2D(competingMotionTexture,linearEdge)
 layout(binding=36) uniform texture2D forwardFlowTexture;
 #define forwardFlow sampler2D(forwardFlowTexture,linearEdge)
-#ifdef ENCODED_PQ
-layout(binding=37) uniform texture2D encodedFirst;
-layout(binding=38) uniform texture2D encodedLast;
-#endif
 #ifdef HIGH_PRECISION
 layout(binding=48,rgba16f)
 #else
@@ -66,27 +62,13 @@ vec2 selectWarp(vec2 quarterPos, vec2 baseShift, vec2 scale, out float weight){
     return vec2(0);
 }
 
-// A 64x8 output tile needs two raw halo texels and one eroded halo texel per edge.
-const int rawWidth=68, rawHeight=12, erodedWidth=66, erodedHeight=10;
+// A 64x16 output tile needs two raw halo texels and one eroded halo texel per edge.
+const int tileWidth=64, tileHeight=16;
+const int rawWidth=tileWidth+4, rawHeight=tileHeight+4, erodedWidth=rawWidth-2, erodedHeight=rawHeight-2;
 shared uint rawStill[rawWidth*rawHeight];
 shared uint erodedStill[erodedWidth*erodedHeight];
 
-vec4 stillFirst(ivec2 p){
-#ifdef ENCODED_PQ
-    return texelFetch(sampler2D(encodedFirst,nearestEdge),p,0);
-#else
-    return texelFetch(first,p,0);
-#endif
-}
-
-vec4 stillLast(ivec2 p){
-#ifdef ENCODED_PQ
-    return texelFetch(sampler2D(encodedLast,nearestEdge),p,0);
-#else
-    return texelFetch(last,p,0);
-#endif
-}
-
+// PQ also tests the working pair: conversion is per texel, so equal encoded texels give equal working texels.
 bool endpointStill(vec4 a, vec4 c){
 #ifdef HIGH_PRECISION
     return all(equal(floatBitsToUint(a),floatBitsToUint(c)));
@@ -103,7 +85,7 @@ void prepareStillTile(ivec2 p, ivec2 size, out vec4 stillColor[4]){
         ivec2 q=p+ivec2(x,y), t=local+ivec2(x+2,y+2);
         bool still=true;
         if(all(lessThan(q,size))){
-            vec4 a=stillFirst(q), c=stillLast(q);
+            vec4 a=texelFetch(first,q,0), c=texelFetch(last,q,0);
             still=endpointStill(a,c);
 #ifdef HIGH_PRECISION
             stillColor[2*y+x]=a;
@@ -114,20 +96,20 @@ void prepareStillTile(ivec2 p, ivec2 size, out vec4 stillColor[4]){
         rawStill[t.y*rawWidth+t.x]=uint(still);
     }
 
-    const int lanes=32*4, horizontalHalo=4*rawWidth;
-    for(int i=int(gl_LocalInvocationIndex);i<horizontalHalo+4*8;i+=lanes){
+    const int lanes=32*8, horizontalHalo=4*rawWidth;
+    for(int i=int(gl_LocalInvocationIndex);i<horizontalHalo+4*tileHeight;i+=lanes){
         ivec2 t;
         if(i<horizontalHalo){
             int row=i/rawWidth;
-            t=ivec2(i%rawWidth,row<2 ? row : row+8);
+            t=ivec2(i%rawWidth,row<2 ? row : row+tileHeight);
         }else{
             int side=(i-horizontalHalo)%4;
-            t=ivec2(side<2 ? side : side+64,(i-horizontalHalo)/4+2);
+            t=ivec2(side<2 ? side : side+tileWidth,(i-horizontalHalo)/4+2);
         }
         ivec2 q=origin+t-2;
         bool outside=any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size));
         rawStill[t.y*rawWidth+t.x]=uint(outside ||
-            endpointStill(stillFirst(q),stillLast(q)));
+            endpointStill(texelFetch(first,q,0),texelFetch(last,q,0)));
     }
     barrier();
 
@@ -190,12 +172,7 @@ void main(){
         ivec2 q=p+ivec2(x,y);
         if(any(greaterThanEqual(q,imageSize(result)))) continue;
         if(openedStill(ivec2(gl_LocalInvocationID.xy)*2+ivec2(x,y))){
-#ifdef ENCODED_PQ
-            // Compare the encoded endpoints, then fetch the still color in the working space.
-            imageStore(result,q,texelFetch(first,q,0));
-#else
             imageStore(result,q,stillColor[2*y+x]);
-#endif
             continue;
         }
         vec2 quarterPos=(vec2(q)+.5)/4.;

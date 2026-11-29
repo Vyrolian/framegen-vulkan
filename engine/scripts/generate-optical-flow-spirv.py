@@ -24,7 +24,6 @@ SHADERS = (
     ("aggregate_motion", "aggregate_motion", ()),
     ("synth", "synth_forward_guide", ()),
     ("synth_high_precision", "synth_forward_guide", ("HIGH_PRECISION",)),
-    ("synth_pq", "synth_forward_guide", ("HIGH_PRECISION", "ENCODED_PQ")),
 )
 
 

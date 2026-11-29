@@ -951,7 +951,8 @@ namespace {
                     .sets = static_cast<uint32_t>(46 + 3 * count),
                     .uniform_buffers = static_cast<uint32_t>(18 + 2 * count),
                     .samplers = static_cast<uint32_t>(66 + 5 * count),
-                    .sampled_images = static_cast<uint32_t>(98 + 15 * count),
+                    // Per output: 5 sampled images per synthesis set x 2 phases, plus 1 for the PQ destination conversion.
+                    .sampled_images = static_cast<uint32_t>(98 + 11 * count),
                     .storage_images = static_cast<uint32_t>(52 + 3 * count),
                 } : backend::calculateDescriptorPoolLimits(
                     count, perf, requiresPqConversion(encoding)
@@ -1045,7 +1046,7 @@ ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& ex
     );
 
     if (const auto& shaders = instance.opticalFlowShaders()) {
-        this->opticalFlow.emplace(ctx, *shaders, modelSourceImages, sourceImages, modelDestImages);
+        this->opticalFlow.emplace(ctx, *shaders, modelSourceImages, modelDestImages);
     } else {
         this->lossless.emplace(ctx, modelSourceImages);
         // Generated outputs run sequentially on the same compute queue. Keep

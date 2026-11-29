@@ -21,19 +21,17 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       aggregate(vk, optical_flow::aggregate_motion, 3, 2, 1, 2),
       synth(vk, optical_flow::synth, 5, 1, 1, 2),
       synthHighPrecision(vk, optical_flow::synth_high_precision, 5, 1, 1, 2),
-      synthPq(vk, optical_flow::synth_pq, 7, 1, 1, 2),
       pqToScRgb(vk, embedded::hdr10PqToScRgbSpirv, 1, 1, 0, 1),
       scRgbToPq(vk, embedded::scRgbToHdr10PqSpirv, 1, 1, 0, 1) {}
 
 OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
-        const std::pair<vk::Image, vk::Image>& sources,
-        const std::pair<vk::Image, vk::Image>& encodedSources, const std::vector<vk::Image>& outputs)
+        const std::pair<vk::Image, vk::Image>& sources, const std::vector<vk::Image>& outputs)
     : nearest(ctx.vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_COMPARE_OP_NEVER,
           false, VK_FILTER_NEAREST),
       midpointSize(ctx.vk, std::array<uint32_t, 8>{
           (ctx.sourceExtent.width + 1) / 2, (ctx.sourceExtent.height + 1) / 2}),
       patchStride(ctx.vk, std::array<uint32_t, 8>{0, 0, 0, 0, 0, 3}),
-      synthesisGroups{(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 7) / 8} {
+      synthesisGroups{(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16} {
     constexpr uint32_t levelCount = 7;
     constexpr uint32_t quarterLevel = 2;
     std::array<VkExtent2D, levelCount> extents{}, tiles{};
@@ -82,8 +80,6 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             .build(ctx.vk, ctx.pool, shaders.filter);
     };
     const VkExtent2D lumaGroups{(ctx.sourceExtent.width + 31) / 32, (ctx.sourceExtent.height + 15) / 16};
-    // PQ conversion uses a separate working pair. Read the encoded pair for the still test.
-    const bool pq = &sources != &encodedSources;
     for (size_t phase = 0; phase < motion.size(); ++phase) {
         const auto& newest = luma[phase];
         const auto& oldest = luma[1 - phase];
@@ -137,12 +133,9 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             auto builder = twoSamplers();
             static_cast<void>(builder.sampled(first).sampled(last)
                 .sampled(dense).sampled(competing).sampled(guide));
-            if (pq)
-                static_cast<void>(builder.sampled(phase == 0 ? encodedSources.second : encodedSources.first)
-                    .sampled(phase == 0 ? encodedSources.first : encodedSources.second));
             synthesis.at(phase).push_back(builder.storage(outputs.at(i))
                 .buffer(ctx.constantBuffers.at(i)).build(ctx.vk, ctx.pool,
-                    pq ? shaders.synthPq : ctx.highPrecision ? shaders.synthHighPrecision : shaders.synth));
+                    ctx.highPrecision ? shaders.synthHighPrecision : shaders.synth));
         }
     }
 }

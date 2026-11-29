@@ -13,7 +13,7 @@ namespace fgvk::backend {
     struct OpticalFlowShaders {
         OpticalFlowShaders(const vk::Vulkan& vk, bool fp16);
         vk::Shader luma, downLuma, search, filter, scale, midpoint, fit, guide, aggregate;
-        vk::Shader synth, synthHighPrecision, synthPq, pqToScRgb, scRgbToPq;
+        vk::Shader synth, synthHighPrecision, pqToScRgb, scRgbToPq;
     };
 
     /// Ends the named GP1 step after the commands recorded since the previous mark (see PassStepMarks).
@@ -25,7 +25,6 @@ namespace fgvk::backend {
     public:
         OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             const std::pair<vk::Image, vk::Image>& sources,
-            const std::pair<vk::Image, vk::Image>& encodedSources,
             const std::vector<vk::Image>& outputs);
 
         void prepare(std::vector<VkImage>& images) const;
