@@ -9,6 +9,7 @@ layout(binding=34) uniform utexture2D previousTilesTexture;
 #define hudCore usampler2D(hudCoreTexture,nearestEdge)
 #define currentTiles usampler2D(currentTilesTexture,nearestEdge)
 #define previousTiles usampler2D(previousTilesTexture,nearestEdge)
+layout(binding=35) uniform utexture2D workTexture;
 layout(binding=48,r8ui) uniform writeonly uimage2D hudNear;
 layout(binding=49,r8) uniform writeonly image2D hudTiles;
 // 1 = this tile's hudNear may hold values below 16. A tile is either processed this pass (exact values) or was
@@ -25,6 +26,9 @@ shared uint nearbyCore;
 shared uint dirty;
 
 void main(){
+    // hud_work marks the tiles with nearby core or stale values (the same test as below). The ~90% without
+    // work leave here, before any barrier: the shared-flag test cost ~33 us on all 14,400 tiles at 1440p.
+    if(texelFetch(usampler2D(workTexture,nearestEdge),ivec2(gl_WorkGroupID.xy),0).r==0u) return;
     int lane=int(gl_LocalInvocationIndex);
     ivec2 tile=ivec2(gl_WorkGroupID.xy);
     ivec2 size=imageSize(hudNear);

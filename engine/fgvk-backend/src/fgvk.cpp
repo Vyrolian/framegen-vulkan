@@ -948,13 +948,13 @@ namespace {
                 .shaders = shaders ? &*shaders : nullptr,
                 .imageMemoryPool{std::make_shared<vk::ImageMemoryPool>(vk)},
                 .pool{vk, optical ? vk::Limits{
-                    // The HUD adds four fit sets per phase and two synthesis sets per phase and output.
-                    .sets = static_cast<uint32_t>(54 + 5 * count),
+                    // The HUD adds five fit sets per phase and two synthesis sets per phase and output.
+                    .sets = static_cast<uint32_t>(56 + 5 * count),
                     .uniform_buffers = static_cast<uint32_t>(18 + 4 * count),
-                    .samplers = static_cast<uint32_t>(74 + 9 * count),
+                    .samplers = static_cast<uint32_t>(76 + 9 * count),
                     // Output zero also binds the gate and five evidence storage images in each phase.
-                    .sampled_images = static_cast<uint32_t>(106 + 29 * count),
-                    .storage_images = static_cast<uint32_t>(68 + 7 * count),
+                    .sampled_images = static_cast<uint32_t>(114 + 29 * count),
+                    .storage_images = static_cast<uint32_t>(70 + 7 * count),
                 } : backend::calculateDescriptorPoolLimits(
                     count, perf, requiresPqConversion(encoding)
                 )},

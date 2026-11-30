@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// One lane per 16x16 tile: 1 = hud_near has work (core nearby in either phase, or stale values to clear).
+#version 450
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=32) uniform utexture2D currentTilesTexture;
+layout(binding=33) uniform utexture2D previousTilesTexture;
+layout(binding=34) uniform utexture2D dirtyTexture;
+#define currentTiles usampler2D(currentTilesTexture,nearestEdge)
+#define previousTiles usampler2D(previousTilesTexture,nearestEdge)
+#define dirtyTiles usampler2D(dirtyTexture,nearestEdge)
+layout(binding=48,r8ui) uniform writeonly uimage2D work;
+
+void main(){
+    ivec2 tile=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=imageSize(work);
+    if(any(greaterThanEqual(tile,size))) return;
+    uint flag=texelFetch(dirtyTiles,tile,0).r;
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+        ivec2 q=clamp(tile+ivec2(x,y),ivec2(0),size-1);
+        flag|=texelFetch(currentTiles,q,0).r|texelFetch(previousTiles,q,0).r;
+    }
+    imageStore(work,tile,uvec4(flag!=0u ? 1u : 0u));
+}

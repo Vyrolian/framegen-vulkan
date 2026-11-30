@@ -22,6 +22,7 @@ SHADERS = (
     ("full_fit", "full_fit", ()),
     ("source_patch", "source_patch", ()),
     ("aggregate_motion", "aggregate_motion", ()),
+    ("hud_work", "hud_work", ()),
     ("hud_near", "hud_near", ()),
     ("hud_gate", "hud_gate", ()),
     ("hud_distance_rows", "hud_distance_rows", ()),

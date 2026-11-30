@@ -20,7 +20,8 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       fit(vk, optical_flow::full_fit, 3, 1, 1, 2),
       guide(vk, optical_flow::source_patch, 3, 1, 1, 2),
       aggregate(vk, optical_flow::aggregate_motion, 3, 2, 1, 2),
-      hudNear(vk, optical_flow::hud_near, 3, 3, 0, 1),
+      hudWork(vk, optical_flow::hud_work, 3, 1, 0, 1),
+      hudNear(vk, optical_flow::hud_near, 4, 3, 0, 1),
       hudGate(vk, optical_flow::hud_gate, 1, 1, 0, 1),
       hudDistanceRows(vk, optical_flow::hud_distance_rows, 1, 1, 0, 1),
       hudDistanceCols(vk, optical_flow::hud_distance_cols, 1, 1, 0, 1),
@@ -55,8 +56,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto halfTiles = tiles[1];
     const VkExtent2D patches{(quarter.width + 2) / 3, (quarter.height + 2) / 3};
 
-    // Keep image references stable while creating descriptor sets, including the twelve HUD images.
-    scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 5 + 12);
+    // Keep image references stable while creating descriptor sets, including the thirteen HUD images.
+    scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 5 + 13);
     [[maybe_unused]] const size_t reserved = scratch.capacity();
     const auto image = [&](VkExtent2D extent, VkFormat format,
             VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) -> const vk::Image* {
@@ -98,6 +99,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto& hudNear = *image(ctx.sourceExtent, VK_FORMAT_R8_UINT, clearedUsage);
     const auto& hudGroups = *image(synthesisGroups, VK_FORMAT_R8_UINT);
     const auto& hudTiles = *image(hudBlockExtent, VK_FORMAT_R8_UNORM);
+    const auto& hudWork = *image(hudBlockExtent, VK_FORMAT_R8_UINT);
     const auto& hudRowDistance = *image(hudBlockExtent, VK_FORMAT_R8_UINT);
     const auto& hudDistance = *image(hudBlockExtent, VK_FORMAT_R8_UINT);
     // A reallocation would leave the image pointers above dangling.
@@ -163,10 +165,14 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             .storage(dense).storage(competing).buffer(patchStride)
             .build(ctx.vk, ctx.pool, shaders.aggregate),
             {(quarter.width + 15) / 16, (quarter.height + 7) / 8}, "of-aggregate"});
-        passes.push_back({ManagedShaderBuilder().sampled(hudCore).sampled(*hudCoreTiles[0])
-            .sampled(*hudCoreTiles[1]).sampler(nearest).storage(hudNear).storage(hudTiles).storage(hudNearDirty)
-            .build(ctx.vk, ctx.pool, shaders.hudNear), hudBlockExtent, "of-hud-near"});
         const VkExtent2D hudTileGroups{(hudBlockExtent.width + 15) / 16, (hudBlockExtent.height + 15) / 16};
+        // One lane per tile marks the tiles hud_near must run (about 10%); the rest leave on one fetch.
+        passes.push_back({ManagedShaderBuilder().sampled(*hudCoreTiles[0]).sampled(*hudCoreTiles[1])
+            .sampled(hudNearDirty).sampler(nearest).storage(hudWork).build(ctx.vk, ctx.pool, shaders.hudWork),
+            hudTileGroups, "of-hud-work"});
+        passes.push_back({ManagedShaderBuilder().sampled(hudCore).sampled(*hudCoreTiles[0])
+            .sampled(*hudCoreTiles[1]).sampled(hudWork).sampler(nearest).storage(hudNear).storage(hudTiles)
+            .storage(hudNearDirty).build(ctx.vk, ctx.pool, shaders.hudNear), hudBlockExtent, "of-hud-near"});
         passes.push_back({ManagedShaderBuilder().sampled(hudMoving).sampler(nearest)
             .storage(hudGate).build(ctx.vk, ctx.pool, shaders.hudGate),
             hudTileGroups, "of-hud-gate"});
