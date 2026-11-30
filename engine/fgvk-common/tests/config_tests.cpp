@@ -469,6 +469,16 @@ int main() {
     unleaded.write(precisionPath);
     expect(!ls::ConfigFile(precisionPath).global().real_present_lead,
         "Saving must preserve real_present_lead = false");
+    expect(ls::GlobalConf{}.optical_flow && generatedDefaults.global().optical_flow &&
+            inMemoryDefaults.global().optical_flow && fp32Config.global().optical_flow,
+        "Optical flow must default on, also when the key is missing");
+    writeText(precisionPath, "version = 2\n[global]\noptical_flow = false\n[[profile]]\n");
+    const ls::ConfigFile lossless(precisionPath);
+    expect(!lossless.global().optical_flow,
+        "An explicit optical_flow = false must select Lossless Scaling");
+    lossless.write(precisionPath);
+    expect(!ls::ConfigFile(precisionPath).global().optical_flow,
+        "Saving must preserve optical_flow = false");
     writeText(precisionPath, "version = 2\n[global]\nreflex_queue_drain = false\nallow_fp16 = false\n[[profile]]\n");
     const ls::ConfigFile retiredDrainKey(precisionPath);
     expect(!retiredDrainKey.global().allow_fp16 && retiredDrainKey.global().real_present_lead,

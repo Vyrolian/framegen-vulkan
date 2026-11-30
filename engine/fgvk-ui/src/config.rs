@@ -37,6 +37,7 @@ pub const FLOW_SCALE_RANGE: RangeInclusive<f64> = 0.25..=1.0;
 const DEFAULT_MULTIPLIER: i64 = 2;
 const DEFAULT_FLOW_SCALE: f64 = 0.8;
 const DEFAULT_ALLOW_FP16: bool = true;
+const DEFAULT_OPTICAL_FLOW: bool = true;
 const DEFAULT_PACING_CORRECTION: bool = true;
 const DEFAULT_REAL_PRESENT_LEAD: bool = true;
 const DEFAULT_PERFORMANCE_MODE: bool = false;
@@ -218,7 +219,7 @@ impl Config {
                 default_profile: read_default_profile(doc).map(str::to_owned),
                 dll: read_global_dll(doc),
                 allow_fp16: read_global_allow_fp16(doc),
-                optical_flow: read_global_bool(doc, "optical_flow", false),
+                optical_flow: read_global_bool(doc, "optical_flow", DEFAULT_OPTICAL_FLOW),
                 pacing_correction: read_global_bool(
                     doc,
                     "pacing_correction",
@@ -1072,11 +1073,19 @@ mod tests {
         let dir = temp_dir("optical-flow");
         let path = dir.join(FILE_NAME);
         let fixture = BASE.replace("[global]", "[global]\ndll = '/games/Lossless.dll'");
+        assert!(
+            fixture.ends_with("flow_scale = 0.85\n"),
+            "BASE ends in its profile table"
+        );
+        let fixture = format!("{fixture}performance_mode = true\n");
         fs::write(&path, fixture).expect("write fixture");
         let mut config = Config::open(Ok(path.clone()));
-        assert!(!ready(&config).optical_flow);
+        assert!(
+            ready(&config).optical_flow,
+            "missing key means the built-in optical flow"
+        );
 
-        for enabled in [true, false] {
+        for enabled in [false, true, false] {
             config
                 .set_global_optical_flow(enabled)
                 .expect("save toggle");
@@ -1084,6 +1093,7 @@ mod tests {
             assert_eq!(settings.optical_flow, enabled);
             assert_eq!(settings.dll.as_deref(), Some("/games/Lossless.dll"));
             assert!((settings.profiles[0].flow_scale - 0.85).abs() < f64::EPSILON);
+            assert!(settings.profiles[0].performance_mode);
         }
     }
 

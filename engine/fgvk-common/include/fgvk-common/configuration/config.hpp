@@ -29,8 +29,8 @@ namespace ls {
         bool real_present_lead{true};
         /// optional profile for unmatched games launched through fgvk
         std::optional<std::string> default_profile{};
-        /// Experimental source-guide optical flow, selected at process startup.
-        bool optical_flow{false};
+        /// Built-in source-guide optical flow (the default); false selects Lossless Scaling. Read at process startup.
+        bool optical_flow{true};
     };
 
     /// pacing methods

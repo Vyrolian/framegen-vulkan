@@ -30,9 +30,9 @@ framegen-vulkan activates on the next launch of a matched process. Games without
 
 ### Frame generation backend
 
-The default Lossless backend requires Lossless Scaling's `Lossless.dll`. If framegen-vulkan reports it missing, set `dll` to the `Lossless.dll` path (Browse or Auto-locate in the settings window), then restart the game. framegen-vulkan never searches for it on its own.
+The Lossless backend (`optical_flow = false`) requires Lossless Scaling's `Lossless.dll`. If framegen-vulkan reports it missing, set `dll` to the `Lossless.dll` path (Browse or Auto-locate in the settings window), then restart the game. framegen-vulkan never searches for it on its own.
 
-To try the built-in interpolator, enable **Experimental optical flow** under **Global** in the settings window and restart the game. It uses the same Frame generation multiplier, runs without `Lossless.dll`, and fixes Flow Scale at 100%. Disable the toggle and restart to use your saved Lossless settings.
+The built-in optical-flow interpolator is the default. It uses the same Frame generation multiplier, runs without `Lossless.dll`, and fixes Flow Scale at 100%. Check **Use Lossless Scaling** in the **Lossless Scaling** section of the settings window to switch to Lossless Scaling at the next game launch; its Flow scale, Performance mode and Lossless.dll settings appear under it. Uncheck it to return to the built-in interpolator; the Lossless settings stay saved.
 
 ## Settings window
 
@@ -46,14 +46,14 @@ The window has these controls:
 | Set as default | Makes the selected profile the default for games launched through `fgvk` that have no per-game match. The button is disabled on the default profile, and the default profile cannot be deleted until another profile is set as the default. |
 | Games | Lists the `active_in` entries. Type an executable name and press Add, or choose Pick running… to add a program that is running now. The × button removes an entry. |
 | Frame generation | `Off` or a fixed `2x` to `5x` multiplier. |
-| Quality (flow scale) | `flow_scale` from 25% to 100%. Higher values track motion more precisely and cost more GPU time. |
+| Flow scale | `flow_scale` from 25% to 100%, shown while Use Lossless Scaling is checked. Higher values track motion more precisely and cost more GPU time. |
 | FPS limit | Optional real-FPS cap, stored as `base_fps_cap`. Turn it off to remove the manual cap. |
 | Batch hold | `batch_hold` for the selected profile. Off by default; on, each output batch starts about 2 ms after its frames are ready. Applies live. |
-| Performance mode | `performance_mode` for the selected profile. |
-| Experimental optical flow | `[global] optical_flow`. Selects the built-in source-guide interpolator at the next game launch. |
+| Performance mode | `performance_mode` for the selected profile, shown while Use Lossless Scaling is checked. |
+| Use Lossless Scaling | `[global] optical_flow = false`. Selects Lossless Scaling at the next game launch and shows its Flow scale, Performance mode and Lossless.dll settings. Unchecked (the default) selects the built-in optical flow; the Lossless settings stay saved. |
 | FP16 (faster) | `[global] allow_fp16`. Restart the game to apply. |
 | Pacing correction | `[global] real_present_lead`: presents real frames earlier by their measured GPU wait. Applies while the game is running. The older `[global] pacing_correction` key has no control in the window; edit the file to change it. |
-| Lossless.dll | The `dll` path for Frame Generation. Browse opens the desktop file picker; Auto-locate searches the Steam libraries once, including those in `libraryfolders.vdf`. Leave it empty to remove the setting. |
+| Lossless.dll | The `dll` path for Frame Generation, shown while Use Lossless Scaling is checked. Browse opens the desktop file picker; Auto-locate searches the Steam libraries once, including those in `libraryfolders.vdf`. Leave it empty to remove the setting. |
 
 Typed values apply when you press Enter or leave the field. Sliders apply when you release them, and buttons apply at once. Live settings change a running game; restart-only settings apply the next time the game starts. See [Applying changes](#applying-changes).
 
@@ -95,7 +95,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | `allow_fp16` (restart, `[global]`) | FP16 for supported Frame Generation models; `false` uses FP32. |
 | `pacing_correction` (live, `[global]`) | On by default. Measures when each output gets the GPU after its present and moves each generated frame onto its own ideal point between its two reals, at every multiplier. Real frames are never moved. `FGVK_REAL_OFFSET_US=auto` turns it on; any other value turns it off. `false` keeps the uncorrected timing. |
 | `real_present_lead` (live, `[global]`) | On by default. A real output that follows a generated output presents earlier by the GPU wait its markers measured, at most 2.5 ms, so the GPU spacing stays even. `FGVK_REAL_PRESENT_LEAD=1` or `0` overrides it. |
-| `dll` (restart) | Path required by the Lossless backend. |
+| `dll` (restart) | Path required by the Lossless backend, only with `optical_flow = false`. |
 | `gpu` (restart) | Optional GPU name, vendor/device ID, or PCI bus ID. Multi-GPU Frame Generation is unsupported. |
 
 ## Compatibility

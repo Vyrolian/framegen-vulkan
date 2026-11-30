@@ -25,9 +25,9 @@ void ConfigFile::createDefaultConfigFile(const std::filesystem::path& path) {
         ofs << "version = " << ConfigFile::formatVersion << R"(
 
 [global]
-# dll = '/media/games/Lossless Scaling/Lossless.dll' # required for Lossless frame generation; set it in the fgvk settings window
+# dll = '/media/games/Lossless Scaling/Lossless.dll' # required only when optical_flow = false; set it in the fgvk settings window
 allow_fp16 = true # request FP16 arithmetic; false selects FP32
-optical_flow = false # experimental interpolator with fixed 100% Flow Scale
+optical_flow = true # built-in optical-flow frame generation; false uses Lossless Scaling (needs dll)
 pacing_correction = true # centre generated frames from measured GPU present times
 real_present_lead = true # present real frames earlier by their measured GPU wait
 
@@ -171,7 +171,7 @@ namespace {
             .pacing_correction = tbl["pacing_correction"].value_or(true),
             .real_present_lead = tbl["real_present_lead"].value_or(true),
             .default_profile = tbl["default_profile"].value<std::string>(),
-            .optical_flow = tbl["optical_flow"].value_or(false),
+            .optical_flow = tbl["optical_flow"].value_or(true),
         };
 
         // Availability belongs to LSFG loading, not profile validity.
@@ -261,8 +261,11 @@ namespace {
         };
 
         const char* dll = std::getenv("FGVK_DLL_PATH");
-        if (dll && *dll != '\0')
+        if (dll && *dll != '\0') {
             conf.dll = std::string(dll);
+            // an environment-only setup that names a DLL keeps using Lossless
+            conf.optical_flow = false;
+        }
         const char* no_fp16 = std::getenv("FGVK_NO_FP16");
         if (no_fp16 && *no_fp16 != '\0')
             conf.allow_fp16 = std::string(no_fp16) != "1";
