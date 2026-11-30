@@ -1,9 +1,11 @@
 # framegen-vulkan
 
-framegen-vulkan (`fgvk`) is a Vulkan layer that brings Lossless Scaling frame generation to Linux, with a focus on even frame pacing and low latency. It works with native Vulkan games, Zink, and with Proton games through DXVK and VKD3D-Proton.
+framegen-vulkan (`fgvk`) is a Vulkan layer that brings frame generation to Linux, with a focus on even frame pacing and low latency. It generates frames with its own optical flow and needs no other software; Lossless Scaling frame generation is available as an option if you own it. It works with native Vulkan games, Zink, and with Proton games through DXVK and VKD3D-Proton.
 
 ## Features
 
+- Built-in optical-flow frame generation that keeps game HUDs and overlays steady
+- Optional Lossless Scaling frame generation with your own copy of Lossless Scaling
 - Fixed frame generation multipliers from 2× to 5×
 - NVIDIA Reflex support in games that offer it
 - Configurable FPS cap and an automatic cap based on refresh rate and multiplier
@@ -16,7 +18,7 @@ framegen-vulkan (`fgvk`) is a Vulkan layer that brings Lossless Scaling frame ge
 ### Requirements
 
 - Linux on x86_64 with a Vulkan 1.2 driver. Testing has focused on NVIDIA. AMD and Intel remain unverified.
-- A purchased copy of Lossless Scaling installed through Steam on the default public branch. `fgvk` reads `Lossless.dll` from that installation at runtime. [Lossless Scaling on Steam](https://store.steampowered.com/app/993090/Lossless_Scaling/)
+- Optional, only for Lossless Scaling frame generation: a purchased copy of Lossless Scaling installed through Steam on the default public branch. `fgvk` reads `Lossless.dll` from that installation at runtime; enable it with **Use Lossless Scaling** in the settings window. [Lossless Scaling on Steam](https://store.steampowered.com/app/993090/Lossless_Scaling/)
 
 ### Install a release
 
@@ -131,7 +133,7 @@ For HDR in Proton on Wayland, add `PROTON_ENABLE_WAYLAND=1 DXVK_HDR=1` to the ga
 
 ## Credits
 
-The original project was **lsfg-vk**. **MAKO** forked its GPL-licensed v2 development tree, and **framegen-vulkan** forked MAKO. Each project has since taken its own direction. [lsfg-vk archive](https://git.lsfg-vk.dev/lsfg-vk-archive) · [MAKO](https://github.com/eugeniosegala/MAKO)
+The built-in optical flow derives from [AMD FidelityFX](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) Optical Flow (MIT). The original project was **lsfg-vk**. **MAKO** forked its GPL-licensed v2 development tree, and **framegen-vulkan** forked MAKO. Each project has since taken its own direction. [lsfg-vk archive](https://git.lsfg-vk.dev/lsfg-vk-archive) · [MAKO](https://github.com/eugeniosegala/MAKO)
 
 [Contributors](CONTRIBUTORS.md)
 
