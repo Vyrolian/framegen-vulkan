@@ -55,7 +55,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     std::array<const vk::Image*, levelCount> raw{}, filtered{}, seed{};
     for (uint32_t level = 1; level < levelCount; ++level) {
         for (auto& slot : luma)
-            slot[level] = image(extents[level], VK_FORMAT_R32_UINT);
+            slot[level] = image(extents[level], VK_FORMAT_R8_UINT);
         if (level < quarterLevel)
             continue;
         raw[level] = image(tiles[level], VK_FORMAT_R16G16B16A16_SINT);

@@ -2,6 +2,7 @@
 
 // Fit one full-resolution displacement per 8x8 patch, starting from the half-resolution field.
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
@@ -67,27 +68,51 @@ void main(){
     ivec2 base=ivec2(floor(p/parentStride-.5));
     vec2 winner=vec2(0);
     float best=1e9;
-    const int firstSeed=-1, lastSeed=2;
-    const int seedCount=(lastSeed-firstSeed+1)*(lastSeed-firstSeed+1); vec2 seen[seedCount];
-    for(int y=firstSeed;y<=lastSeed;y++) for(int x=firstSeed;x<=lastSeed;x++){
-        ivec2 tile=clamp(base+ivec2(x,y),ivec2(0),textureSize(coarseMotion,0)-1);
+    // patchError depends on a shift only through its separation round(2*shift). A shift whose separation
+    // was already scored has an error no lower than the current best, and every comparison is strict, so
+    // it can never win. Mark the new separations first and score only those, in their original order:
+    // skipping repeats inside the scoring loop would still run them, because a warp executes the union of
+    // its threads' iterations. Constant indices keep the seeds in registers.
+    const int firstSeed=-1, side=4, seedCount=side*side;
+    vec2 seeds[seedCount];
+    vec2 separations[seedCount];
+    uint fresh=0u;
+    [[unroll]] for(int i=0;i<seedCount;i++){
+        ivec2 tile=clamp(base+ivec2(i%side+firstSeed,i/side+firstSeed),ivec2(0),textureSize(coarseMotion,0)-1);
+        seeds[i]=parentScale*texelFetch(coarseMotion,tile,0).xy;
+        separations[i]=round(2.*seeds[i]);
+        bool repeat=false;
+        [[unroll]] for(int j=0;j<i;j++) repeat=repeat||all(equal(separations[j],separations[i]));
+        if(!repeat) fresh|=1u<<i;
+    }
+    for(uint left=fresh;left!=0u;left&=left-1u){
+        int i=findLSB(left);
+        ivec2 tile=clamp(base+ivec2(i%side+firstSeed,i/side+firstSeed),ivec2(0),textureSize(coarseMotion,0)-1);
         vec2 v=parentScale*texelFetch(coarseMotion,tile,0).xy;
-        // patchError depends on a seed only through its separation round(2*v). A seed that repeats an
-        // earlier separation has the same error, and the comparison below is strict, so it can never win.
-        const int index=(y-firstSeed)*(lastSeed-firstSeed+1)+(x-firstSeed); vec2 separation=round(2.*v); seen[index]=separation;
-        bool repeat=false; for(int j=0;j<index;j++) repeat=repeat||all(equal(seen[j],separation));
-        if(repeat) continue;
         float error=patchError(p,v);
         if(error<best){best=error;winner=v;}
     }
     // Search both axes together. Moving along one axis first can miss an
     // offset on a diagonal edge. First search whole texels, then half texels.
+    // The two passes cannot repeat each other's separations (the second pass moves an odd amount on
+    // at least one axis from the first pass's grid), so only the seeds are checked.
     for(int pass=0;pass<2;pass++){
+        // A zero error cannot be beaten by a strict comparison.
+        if(best==0.) break;
         float step=pass==0 ? 1. : .5;
         vec2 center=winner;
-        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
-            if(x==0 && y==0) continue;
-            vec2 trial=center+step*vec2(x,y);
+        uint trials=0u;
+        [[unroll]] for(int i=0;i<8;i++){
+            int k=i<4 ? i : i+1;
+            vec2 separation=round(2.*(center+step*vec2(k%3-1,k/3-1)));
+            bool repeat=false;
+            [[unroll]] for(int j=0;j<seedCount;j++) repeat=repeat||all(equal(separations[j],separation));
+            if(!repeat) trials|=1u<<i;
+        }
+        for(uint left=trials;left!=0u;left&=left-1u){
+            int i=findLSB(left);
+            int k=i<4 ? i : i+1;
+            vec2 trial=center+step*vec2(k%3-1,k/3-1);
             float error=patchError(p,trial);
             if(error<best){best=error;winner=trial;}
         }

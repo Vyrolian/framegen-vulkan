@@ -6,7 +6,7 @@ layout(local_size_x=16,local_size_y=8) in;
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=32) uniform utexture2D fineTexture;
 #define fine usampler2D(fineTexture,nearestEdge)
-layout(binding=48,r32ui) uniform writeonly uimage2D coarse;
+layout(binding=48,r8ui) uniform writeonly uimage2D coarse;
 
 void main(){
     ivec2 p=ivec2(gl_GlobalInvocationID.xy);

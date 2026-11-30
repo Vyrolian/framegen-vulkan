@@ -7,9 +7,9 @@ layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=32) uniform texture2D sourceTexture;
 #define sourceRgb sampler2D(sourceTexture,linearEdge)
-layout(binding=48,r32ui) uniform writeonly uimage2D fine;
-layout(binding=49,r32ui) uniform writeonly uimage2D middle;
-layout(binding=50,r32ui) uniform writeonly uimage2D coarse;
+layout(binding=48,r8ui) uniform writeonly uimage2D fine;
+layout(binding=49,r8ui) uniform writeonly uimage2D middle;
+layout(binding=50,r8ui) uniform writeonly uimage2D coarse;
 shared uint sums[8][16];
 
 void main(){
