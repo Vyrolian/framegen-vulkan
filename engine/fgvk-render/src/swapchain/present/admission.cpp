@@ -250,7 +250,7 @@ bool Swapchain::prepareRenderFence(const vk::Vulkan& vk) {
         // batch three presents ago must retire before its slot is reused.
         // A worker copy or skip signals that slot's fence only when its submit
         // completes, after the slot's acquire semaphore and staged signal were
-        // consumed; a copy has also read the slot's staging image by then.
+        // consumed; a copy has also read the slot's destination images by then.
         if (this->deferredPresent && this->deferredPresent->overlapRingFull()) {
             // With all three overlap slots pending, the batch three presents ago
             // is the oldest one and may still be waiting for this slot. Its

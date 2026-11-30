@@ -1057,7 +1057,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
         const auto scheduleStarted = startPhaseTimer();
         try {
             this->instance->scheduleFrames(
-                this->ctx.get(), plan.scheduledGeneratedFrames.timestamps()
+                this->ctx.get(), plan.scheduledGeneratedFrames.timestamps(), this->renderSlotIndex
             );
             // A detached copy has not advanced the timeline yet, so S is the value it
             // will signal. An attached copy has advanced it past S, so the same release

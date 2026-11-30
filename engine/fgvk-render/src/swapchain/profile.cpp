@@ -45,7 +45,7 @@ ProfileUpdateDecision Swapchain::updateProfile(
             this->info.requestedMinImageCount, this->info.images.size()
         );
     const bool generatedFrameCapacityGrowthFitsExistingSwapchain =
-        requestedGeneratedFrameCapacity <= this->destinationImages.size() ||
+        requestedGeneratedFrameCapacity <= this->generatedCapacity() ||
         requestedGeneratedFrameCapacity <=
             existingSwapchainGeneratedFrameCapacity;
     const bool privateFrameGenerationRebuildAvailable =
@@ -53,7 +53,7 @@ ProfileUpdateDecision Swapchain::updateProfile(
         this->colorPipeline.generationSupported &&
         generatedFrameCapacityGrowthFitsExistingSwapchain;
     auto plan = planProfileUpdate(
-        this->profile, nextProfile, this->destinationImages.size(),
+        this->profile, nextProfile, this->generatedCapacity(),
         resourcesAvailable,
         privateFrameGenerationRebuildAvailable
     );
@@ -74,7 +74,7 @@ ProfileUpdateDecision Swapchain::updateProfile(
             ls::effectivePerformanceMode(this->profile) ==
                 ls::effectivePerformanceMode(nextProfile) &&
             requestedGeneratedFrameCapacity <=
-                this->destinationImages.size()) {
+                this->generatedCapacity()) {
         this->frameGenerationTransition.cancel();
         this->preparedFrameGenerationResources.reset();
     } else if (!generatedFrameCapacityGrowthFitsExistingSwapchain) {
@@ -131,7 +131,7 @@ ProfileUpdateDecision Swapchain::updateProfile(
     const bool disabling = generationWasEnabled && !generationWillBeEnabled;
     this->profile = std::move(plan.appliedProfile);
     this->configuredFixedGeneratedFrames = fixedGeneratedFrameCount(
-        this->profile.multiplier, this->destinationImages.size()
+        this->profile.multiplier, this->generatedCapacity()
     );
     if (decision.fixedMultiplierChanged ||
             decision.baseFpsCapChanged || enabling || disabling) {

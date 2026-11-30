@@ -20,13 +20,13 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       fit(vk, optical_flow::full_fit, 3, 1, 1, 2),
       guide(vk, optical_flow::source_patch, 3, 1, 1, 2),
       aggregate(vk, optical_flow::aggregate_motion, 3, 2, 1, 2),
-      hudWork(vk, optical_flow::hud_work, 3, 1, 0, 1),
+      hudWork(vk, optical_flow::hud_work, 4, 2, 0, 1),
       hudNear(vk, optical_flow::hud_near, 4, 3, 0, 1),
       hudGate(vk, optical_flow::hud_gate, 1, 1, 0, 1),
       hudDistanceRows(vk, optical_flow::hud_distance_rows, 1, 1, 0, 1),
       hudDistanceCols(vk, optical_flow::hud_distance_cols, 1, 1, 0, 1),
-      synthPlainEvidence(vk, optical_flow::synth_plain_evidence, 7, 7, 1, 2),
-      synthPlainEvidenceHighPrecision(vk, optical_flow::synth_plain_evidence_high_precision, 7, 7, 1, 2),
+      synthPlainEvidence(vk, optical_flow::synth_plain_evidence, 7, 8, 1, 2),
+      synthPlainEvidenceHighPrecision(vk, optical_flow::synth_plain_evidence_high_precision, 7, 8, 1, 2),
       synthPlain(vk, optical_flow::synth_plain, 6, 2, 1, 2),
       synthPlainHighPrecision(vk, optical_flow::synth_plain_high_precision, 6, 2, 1, 2),
       synthHud(vk, optical_flow::synth_hud, 8, 1, 1, 2),
@@ -56,8 +56,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto halfTiles = tiles[1];
     const VkExtent2D patches{(quarter.width + 2) / 3, (quarter.height + 2) / 3};
 
-    // Keep image references stable while creating descriptor sets, including the thirteen HUD images.
-    scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 5 + 13);
+    // Keep image references stable while creating descriptor sets, including the fifteen HUD images.
+    scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 5 + 15);
     [[maybe_unused]] const size_t reserved = scratch.capacity();
     const auto image = [&](VkExtent2D extent, VkFormat format,
             VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) -> const vk::Image* {
@@ -93,19 +93,22 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto& hudGate = *image(hudBlockExtent, VK_FORMAT_R8_UNORM, clearedUsage);
     // One flag per 16x16 block: any overlay texel in the block. Its Chebyshev distance field, in two separable passes.
     const VkExtent2D hudCoreExtent{(ctx.sourceExtent.width + 7) / 8, (ctx.sourceExtent.height + 7) / 8};
-    const auto& hudCore = *image(hudCoreExtent, VK_FORMAT_R32G32_UINT);
+    const auto& hudCore = *image(hudCoreExtent, VK_FORMAT_R32G32_UINT, clearedUsage);
     // 1 = the tile's hudNear texels may hold values below 16 (cleared on the tile's next idle near pass).
     const auto& hudNearDirty = *image(hudBlockExtent, VK_FORMAT_R8_UINT, clearedUsage);
     const auto& hudNear = *image(ctx.sourceExtent, VK_FORMAT_R8_UINT, clearedUsage);
     const auto& hudGroups = *image(synthesisGroups, VK_FORMAT_R8_UINT);
     const auto& hudTiles = *image(hudBlockExtent, VK_FORMAT_R8_UNORM);
     const auto& hudWork = *image(hudBlockExtent, VK_FORMAT_R8_UINT);
+    const auto& hudCoreVersion = *image(hudBlockExtent, VK_FORMAT_R32_UINT, clearedUsage);
+    const auto& hudNearStamp = *image(hudBlockExtent, VK_FORMAT_R32_UINT, clearedUsage);
     const auto& hudRowDistance = *image(hudBlockExtent, VK_FORMAT_R8_UINT);
     const auto& hudDistance = *image(hudBlockExtent, VK_FORMAT_R8_UINT);
     // A reallocation would leave the image pointers above dangling.
     assert(scratch.capacity() == reserved);
     hudImagesToClear = {hudCounters.handle(), hudCoreTiles[0]->handle(), hudCoreTiles[1]->handle(),
-        hudMoving.handle(), hudGate.handle(), hudNearDirty.handle(), hudNear.handle()};
+        hudMoving.handle(), hudGate.handle(), hudNearDirty.handle(), hudCore.handle(),
+        hudCoreVersion.handle(), hudNearStamp.handle(), hudNear.handle()};
 
     const auto twoSamplers = [&]() {
         ManagedShaderBuilder builder;
@@ -168,7 +171,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         const VkExtent2D hudTileGroups{(hudBlockExtent.width + 15) / 16, (hudBlockExtent.height + 15) / 16};
         // One lane per tile marks the tiles hud_near must run (about 10%); the rest leave on one fetch.
         passes.push_back({ManagedShaderBuilder().sampled(*hudCoreTiles[0]).sampled(*hudCoreTiles[1])
-            .sampled(hudNearDirty).sampler(nearest).storage(hudWork).build(ctx.vk, ctx.pool, shaders.hudWork),
+            .sampled(hudNearDirty).sampled(hudCoreVersion).sampler(nearest).storage(hudWork).storage(hudNearStamp)
+            .build(ctx.vk, ctx.pool, shaders.hudWork),
             hudTileGroups, "of-hud-work"});
         passes.push_back({ManagedShaderBuilder().sampled(hudCore).sampled(*hudCoreTiles[0])
             .sampled(*hudCoreTiles[1]).sampled(hudWork).sampler(nearest).storage(hudNear).storage(hudTiles)
@@ -183,15 +187,16 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             .storage(hudDistance).build(ctx.vk, ctx.pool, shaders.hudDistanceCols),
             hudTileGroups, "of-hud-distance-cols"});
 
-        for (size_t i = 0; i < outputs.size(); ++i) {
+        for (size_t outputIndex = 0; outputIndex < outputs.size(); ++outputIndex) {
+            const size_t i = outputIndex % ctx.constantBuffers.size();
             auto plain = twoSamplers();
             static_cast<void>(plain.sampled(first).sampled(last).sampled(dense).sampled(competing)
-                .sampled(guide).sampled(hudDistance).storage(outputs.at(i)).storage(hudGroups)
+                .sampled(guide).sampled(hudDistance).storage(outputs.at(outputIndex)).storage(hudGroups)
                 .buffer(ctx.constantBuffers.at(i)));
             const auto* plainShader = ctx.highPrecision ? &shaders.synthPlainHighPrecision : &shaders.synthPlain;
             if (i == 0) {
                 static_cast<void>(plain.sampled(hudGate).storage(hudCounters).storage(hudCore)
-                    .storage(*hudCoreTiles[0]).storage(hudMoving).storage(*hudCoreTiles[1]));
+                    .storage(*hudCoreTiles[0]).storage(hudMoving).storage(*hudCoreTiles[1]).storage(hudCoreVersion));
                 plainShader = ctx.highPrecision ? &shaders.synthPlainEvidenceHighPrecision : &shaders.synthPlainEvidence;
             }
 
@@ -199,7 +204,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             synthesis.at(phase).push_back({
                 plain.build(ctx.vk, ctx.pool, *plainShader),
                 hud.sampled(first).sampled(last).sampled(dense).sampled(competing).sampled(guide)
-                    .sampled(hudDistance).sampled(hudNear).sampled(hudGroups).storage(outputs.at(i))
+                    .sampled(hudDistance).sampled(hudNear).sampled(hudGroups).storage(outputs.at(outputIndex))
                     .buffer(ctx.constantBuffers.at(i)).build(ctx.vk, ctx.pool,
                         ctx.highPrecision ? shaders.synthHudHighPrecision : shaders.synthHud),
             });

@@ -84,7 +84,7 @@ VkResult Swapchain::presentGeneratedFrames(
     bool workerCopies = deferredTail && invocation.releasedOverlap &&
         !plan.generatedImagesPreacquired && this->deferredPresent;
     for (size_t i = 0; workerCopies && i < plan.scheduledGeneratedFrames.size(); ++i)
-        workerCopies = this->recordGeneratedCopies(invocation.vk, this->currentRenderSlot(), i);
+        workerCopies = this->recordGeneratedCopies(invocation.vk, this->renderSlotIndex, i);
 
     // FI4: the previous output of this batch was a worker copy or skip, so its signal is its copied semaphore. Any other
     // kind of output signals the post-copy chain (see chainSignalBefore). Only the worker branch reads it; a present-thread
@@ -101,7 +101,7 @@ VkResult Swapchain::presentGeneratedFrames(
         auto& postCopy = this->postCopySemaphores.at(
             this->frameState.sequenceIndex % this->postCopySemaphores.size()
         );
-        auto& destinationImage = this->destinationImages.at(i);
+        auto& destinationImage = this->destinationImage(this->renderSlotIndex, i);
         auto& pass = this->currentRenderSlot().passes.at(i);
         uint32_t acquiredImageIndex{};
         VkResult result{};
@@ -109,7 +109,7 @@ VkResult Swapchain::presentGeneratedFrames(
         if (workerCopies && deferredTail) {
             const bool last = i + 1 == plan.scheduledGeneratedFrames.size();
             auto& slot = this->currentRenderSlot();
-            // Game-queue order protects this read from the next backend batch.
+            // Bridge the backend timeline to the worker before it reads the slot destination.
             pass.stagingCopy->submit(invocation.vk, {}, this->syncSemaphore->handle(),
                 this->frameState.backendTimelineIndex, std::array{pass.staged->handle()},
                 VK_NULL_HANDLE, 0);

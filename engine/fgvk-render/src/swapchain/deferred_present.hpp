@@ -459,7 +459,7 @@ public:
     // internal overlap jobs try early; other jobs acquire at their deadline.
     // staged is signalled by the render slot's staging copy on the game queue and
     // is waited exactly once, by the worker's copy or skip. copies[k] is a
-    // pre-recorded, resubmittable copy from the staging image into swapchain
+    // pre-recorded, resubmittable copy from the slot destination image into swapchain
     // image k and signals presentWaits[k] and continuation. On a skip an empty
     // submit waits staged and signals continuation and fence, so the real present
     // and the render slot never wait on an unsignalled object.

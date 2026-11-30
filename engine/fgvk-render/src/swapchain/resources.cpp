@@ -72,14 +72,12 @@ Swapchain::GeneratedAcquireFence::~GeneratedAcquireFence() {
         static_cast<void>(wait(device, 1, &probe.fence, VK_TRUE, UINT64_MAX));
 }
 
-// The worker resubmits these copies, so they are recorded once per destination
-// and swapchain image set. The slot's staging copy runs before the source
-// copy that releases the next backend batch.
-// The worker therefore copies only staging into each swapchain image.
-bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, RenderSlot& slot, size_t pass) {
-    if (pass >= this->destinationImages.size()) return false;
+// Record the worker copies once per slot, output and lower image.
+bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, size_t pass) {
+    if (pass >= this->generatedCapacity()) return false;
+    auto& slot = this->renderSlots.at(slotIndex);
     RenderPass& renderPass = slot.passes.at(pass);
-    if (renderPass.staging && renderPass.generatedCopies.size() == this->info.images.size()) return true;
+    if (renderPass.stagingCopy && renderPass.generatedCopies.size() == this->info.images.size()) return true;
     if (this->destinationImages.empty() ||
             this->info.images.size() > DeferredPresent::maxCopyImages)
         return false;
@@ -96,52 +94,19 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, RenderSlot& slot, si
     }
     vk::TimestampQueryPool* const outputTimer = pass == 0 ? slot.outputQueries.get() : nullptr;
     try {
-        const auto& destinationImage = this->destinationImages.at(pass);
-        const VkExtent2D extent = destinationImage.getExtent();
-        renderPass.staging.emplace(vk, extent, this->info.format,
-            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            std::nullopt, std::nullopt, nullptr);
-        const VkImage stagingImage = renderPass.staging->handle();
+        const auto& destination = this->destinationImage(slotIndex, pass);
         renderPass.staged.emplace(vk);
         renderPass.copied.emplace(vk);
         renderPass.stagingCopy.emplace(vk);
         {
             const auto& command = *renderPass.stagingCopy;
             command.begin(vk, 0);
-            vk::acquireExternalImage(vk, command.handle(), destinationImage.handle(),
-                VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                vk::sharedImageOwnership(this->attachedGeneration(), vk.queueFamilyIndex()));
-            // The staged signal orders this reset before the worker copies' timestamps.
+            // This game-queue ordering point waits for the backend timeline value.
+            // The staged signal orders the reset before the worker copies' timestamps.
             if (outputTimer) {
                 outputTimer->reset(command.handle());
                 outputTimer->write(command.handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, 2);
             }
-            const std::array preBarriers{
-                present_detail::barrierHelper(destinationImage.handle(),
-                    VK_ACCESS_NONE,
-                    VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_IMAGE_LAYOUT_GENERAL,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                ),
-                present_detail::barrierHelper(stagingImage,
-                    VK_ACCESS_NONE,
-                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-                ),
-            };
-            // Leave staging readable by the worker's copies after the staged signal.
-            const std::array postBarriers{
-                present_detail::barrierHelper(stagingImage,
-                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                ),
-            };
-            command.blitImage(vk, preBarriers,
-                {destinationImage.handle(), stagingImage},
-                extent, postBarriers);
             if (outputTimer) outputTimer->write(command.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 3);
             command.end(vk);
         }
@@ -152,7 +117,18 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, RenderSlot& slot, si
             copies.emplace_back(vk);
             const auto& command = copies.back();
             command.begin(vk, 0);
+            if (outputTimer) outputTimer->write(command.handle(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0);
+            // The worker's private queue belongs to the layer Vulkan queue family.
+            vk::acquireExternalImage(vk, command.handle(), destination.handle(),
+                VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk::sharedImageOwnership(this->attachedGeneration(), vk.queueFamilyIndex()));
             const std::array preBarriers{
+                present_detail::barrierHelper(destination.handle(),
+                    VK_ACCESS_NONE,
+                    VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                ),
                 present_detail::barrierHelper(swapchainImage,
                     VK_ACCESS_NONE,
                     VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -168,10 +144,9 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, RenderSlot& slot, si
                     VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
                 ),
             };
-            if (outputTimer) outputTimer->write(command.handle(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0);
             command.blitImage(vk, preBarriers,
-                {stagingImage, swapchainImage},
-                extent, postBarriers);
+                {destination.handle(), swapchainImage},
+                destination.getExtent(), postBarriers);
             if (outputTimer) outputTimer->write(command.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1);
             command.end(vk);
         }
@@ -194,7 +169,6 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, RenderSlot& slot, si
         renderPass.stagingCopy.reset();
         renderPass.staged.reset();
         renderPass.copied.reset();
-        renderPass.staging.reset();
         return false;
     }
 }
@@ -242,7 +216,8 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
     const VkExtent2D extent = this->info.extent;
     std::vector<int> sourceFds(2, -1);
     ls::FileDescriptorScope sourceScope{sourceFds};
-    std::vector<int> destinationFds(generatedFrameCapacityForProfile(resourceProfile), -1);
+    const size_t destinationCount = renderSlotDepth * generatedFrameCapacityForProfile(resourceProfile);
+    std::vector<int> destinationFds(destinationCount, -1);
     ls::FileDescriptorScope destinationScope{destinationFds};
     FrameGenerationResources resources;
     if (backendInstance.attached()) {
@@ -253,7 +228,6 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
                 extent, pipeline.exchangeFormat,
                 backend::sourceExchangeImageUsage);
         }
-        const size_t destinationCount = generatedFrameCapacityForProfile(resourceProfile);
         resources.destinationImages.reserve(destinationCount);
         for (size_t i = 0; i < destinationCount; ++i) {
             resources.destinationImages.emplace_back(vk,
@@ -271,7 +245,7 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
                 destinations, resources.syncSemaphore->handle(),
                 extent.width, extent.height, pipeline.encoding,
                 1.0F / ls::effectiveFlowScale(resourceProfile),
-                ls::effectivePerformanceMode(resourceProfile)
+                ls::effectivePerformanceMode(resourceProfile), renderSlotDepth
             )),
             [backend = &backendInstance](ls::R<backend::Context>& context) {
                 backend->closeContext(context);
@@ -305,7 +279,7 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
             (syncScope.release(), syncFd),
             extent.width, extent.height, pipeline.encoding,
             1.0F / ls::effectiveFlowScale(resourceProfile),
-            ls::effectivePerformanceMode(resourceProfile)
+            ls::effectivePerformanceMode(resourceProfile), renderSlotDepth
         )),
         [backend = &backendInstance](ls::R<backend::Context>& context) {
             backend->closeContext(context);
@@ -351,13 +325,12 @@ void Swapchain::commitFrameGenerationResources(
         // A pending split read belongs to the retired backend context; drop it rather than read unproven work.
         slot.splitPending = false;
         // Recorded copies name the replaced destination and swapchain images.
-        // Release them before the staging image they read.
+        // Release them before the destination images they reference.
         for (auto& pass : slot.passes) {
             pass.generatedCopies.clear();
             pass.stagingCopy.reset();
             pass.staged.reset();
             pass.copied.reset();
-            pass.staging.reset();
         }
         // The output timestamps belong to the copies released above; a pending read is dropped.
         slot.outputPending = false;
@@ -371,7 +344,7 @@ void Swapchain::commitFrameGenerationResources(
     this->fixedRefreshBudget.reset();
     this->realFramePacer.reset();
     this->configuredFixedGeneratedFrames = fixedGeneratedFrameCount(
-        this->profile.multiplier, this->destinationImages.size()
+        this->profile.multiplier, this->generatedCapacity()
     );
 
     this->recoveryState.historyWarmupRemaining = historyWarmupFrameCount;
@@ -434,7 +407,7 @@ bool Swapchain::applyPendingFrameGenerationResources(
     static_cast<void>(this->frameGenerationTransition.committed());
 
     std::cerr << "framegen-vulkan: frame-generation resources changed live: "
-              << "generated_capacity=" << this->destinationImages.size()
+              << "generated_capacity=" << this->generatedCapacity()
               << "; flow_scale=" << ls::effectiveFlowScale(this->profile)
               << "; lighter_model="
               << ls::effectivePerformanceMode(this->profile)

@@ -31,10 +31,11 @@ shared uint crossingGroup;
 layout(binding=38) uniform texture2D hudGateTexture;
 #define hudGate sampler2D(hudGateTexture,nearestEdge)
 layout(binding=50,r8ui) uniform uimage2D hudCounters;
-layout(binding=51,rg32ui) uniform writeonly uimage2D hudCore;
+layout(binding=51,rg32ui) uniform uimage2D hudCore;
 layout(binding=52,r8ui) uniform uimage2D hudCoreTiles;
 layout(binding=53,r8) uniform writeonly image2D hudMoving;
 layout(binding=54,r8ui) uniform writeonly uimage2D previousCoreTiles;
+layout(binding=55,r32ui) uniform uimage2D hudCoreVersion;
 #endif
 #endif
 #ifdef HIGH_PRECISION
@@ -192,6 +193,7 @@ bool endpointStill(vec4 a, vec4 c){
 shared uint lumaEv[rawWidth*rawHeight];
 shared uvec2 coreBits[16];
 shared uint coreTiles[4];
+shared uint changedTiles[4];
 shared uint movingCounts[4];
 
 uint lumaCode(vec3 rgb){
@@ -231,6 +233,7 @@ void prepareStillTile(ivec2 p, ivec2 size, out vec4 stillColor[4]
     if(lane<16u) coreBits[lane]=uvec2(0u);
     if(lane<4u){
         coreTiles[lane]=0u;
+        changedTiles[lane]=0u;
         movingCounts[lane]=0u;
     }
 #endif
@@ -352,12 +355,19 @@ void writeEvidence(ivec2 p, ivec2 size, bool hudStill[4]){
     int lane=int(gl_LocalInvocationIndex);
     if(lane<16){
         ivec2 block=origin/8+ivec2(lane%8,lane/8);
-        if(all(lessThan(block,imageSize(hudCore))))
+        if(all(lessThan(block,imageSize(hudCore))) &&
+                any(notEqual(imageLoad(hudCore,block).xy,coreBits[lane]))){
             imageStore(hudCore,block,uvec4(coreBits[lane],0u,0u));
+            atomicOr(changedTiles[(lane%8)/2],1u);
+        }
     }
+    barrier();
     if(lane<4){
         ivec2 block=origin/16+ivec2(lane,0);
         if(all(lessThan(block,imageSize(hudMoving)))){
+            // Increment once per changed tile, so hud_work can reuse unchanged neighbourhoods.
+            if(changedTiles[lane]!=0u)
+                imageStore(hudCoreVersion,block,uvec4(imageLoad(hudCoreVersion,block).r+1u));
             ivec2 valid=min(size-block*16,ivec2(16));
             // History-only frames can repeat the source phase on successive generated pairs.
             imageStore(previousCoreTiles,block,imageLoad(hudCoreTiles,block));

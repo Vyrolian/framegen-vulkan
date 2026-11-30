@@ -35,15 +35,16 @@ ColorConversion::ColorConversion(const Ctx& ctx, const vk::Shader& shader,
 ColorConversion::ColorConversion(const Ctx& ctx, const vk::Shader& shader,
         const std::vector<vk::Image>& inputs,
         const std::vector<vk::Image>& outputs) {
-    if (inputs.size() != outputs.size())
-        throw std::invalid_argument("colour conversion image counts do not match");
-    if (inputs.empty())
+    if (inputs.empty() || outputs.empty())
         throw std::invalid_argument("colour conversion requires at least one image");
 
-    this->sets.reserve(inputs.size());
-    for (size_t i = 0; i < inputs.size(); ++i)
+    if (outputs.size() % inputs.size() != 0)
+        throw std::invalid_argument("colour conversion outputs must be grouped by input count");
+
+    this->sets.reserve(outputs.size());
+    for (size_t i = 0; i < outputs.size(); ++i)
         this->sets.emplace_back(buildConversionSet(
-            ctx, shader, inputs.at(i), outputs.at(i)
+            ctx, shader, inputs.at(i % inputs.size()), outputs.at(i)
         ));
     this->dispatchExtent = backend::add_shift_extent(ctx.sourceExtent, 7, 3);
 }

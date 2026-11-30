@@ -208,6 +208,7 @@ namespace fgvk::backend {
         /// @param encoding Colour encoding of the exchanged images.
         /// @param flow Inverse motion Flow Scale after profile presets (1..4).
         /// @param perf Whether to enable performance mode.
+        /// @param outputSets Number of equally sized, set-major groups of output images.
         /// @throws backend::error on failure
         ///
         Context& openContext(
@@ -215,7 +216,7 @@ namespace fgvk::backend {
             const std::vector<int>& destFds,
             int syncFd,
             uint32_t width, uint32_t height,
-            FrameEncoding encoding, float flow, bool perf
+            FrameEncoding encoding, float flow, bool perf, uint32_t outputSets = 1
         );
 
         ///
@@ -229,7 +230,8 @@ namespace fgvk::backend {
         ///
         /// @param sources The two source images, alternated between, with the descriptor
         ///                overload's usage and transport format.
-        /// @param destinations The generated output images, in output order.
+        /// @param destinations The generated output images in set-major order.
+        /// @param outputSets Number of equally sized groups of output images.
         /// @param timeline The timeline semaphore shared with the caller (value 1 first).
         /// @throws backend::error on failure, or when this instance is not attached
         ///
@@ -238,7 +240,7 @@ namespace fgvk::backend {
             std::span<const VkImage> destinations,
             VkSemaphore timeline,
             uint32_t width, uint32_t height,
-            FrameEncoding encoding, float flow, bool perf
+            FrameEncoding encoding, float flow, bool perf, uint32_t outputSets = 1
         );
 
         ///
@@ -310,14 +312,15 @@ namespace fgvk::backend {
         /// Schedule generated frames at explicit interpolation timestamps.
         ///
         /// Timestamps must be strictly increasing values between 0 and 1. The
-        /// number of timestamps may not exceed the destination-image capacity
-        /// supplied when the context was opened.
+        /// number of timestamps may not exceed the capacity of one output set.
+        /// The caller must wait for all previous reads of that set before reuse.
         ///
         /// @param context Context to use.
         /// @param timestamps Normalized positions between the previous and current real frame.
+        /// @param outputSet Zero-based group of destination images for this batch.
         /// @throws backend::error on failure
         ///
-        void scheduleFrames(Context& context, std::span<const float> timestamps);
+        void scheduleFrames(Context& context, std::span<const float> timestamps, size_t outputSet = 0);
 
         ///
         /// Update temporal model history without generating output frames.

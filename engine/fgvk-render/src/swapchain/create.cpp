@@ -114,7 +114,7 @@ void Swapchain::openInlineFrameGenerationContext(const vk::Vulkan& vk,
             extent, this->colorPipeline.exchangeFormat,
             backend::sourceExchangeImageUsage);
     }
-    const size_t destinationCount = generatedFrameCapacityForProfile(this->profile);
+    const size_t destinationCount = renderSlotDepth * generatedFrameCapacityForProfile(this->profile);
     this->destinationImages.reserve(destinationCount);
     for (size_t i = 0; i < destinationCount; ++i) {
         this->destinationImages.emplace_back(vk,
@@ -132,7 +132,7 @@ void Swapchain::openInlineFrameGenerationContext(const vk::Vulkan& vk,
             destinations, this->syncSemaphore->handle(),
             extent.width, extent.height, this->colorPipeline.encoding,
             1.0F / ls::effectiveFlowScale(this->profile),
-            ls::effectivePerformanceMode(this->profile)
+            ls::effectivePerformanceMode(this->profile), renderSlotDepth
         )),
         [backend = &backend](ls::R<backend::Context>& ctx) {
             backend->closeContext(ctx);
@@ -235,7 +235,7 @@ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance* backend,
         } else {
             std::vector<int> sourceFds(2, -1);
             ls::FileDescriptorScope sourceScope{sourceFds};
-            std::vector<int> destinationFds(generatedFrameCapacityForProfile(this->profile), -1);
+            std::vector<int> destinationFds(renderSlotDepth * generatedFrameCapacityForProfile(this->profile), -1);
             ls::FileDescriptorScope destinationScope{destinationFds};
             this->sourceImages.reserve(sourceFds.size());
             for (int& fd : sourceFds)
@@ -264,7 +264,7 @@ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance* backend,
                         generationExtent.width, generationExtent.height,
                         this->colorPipeline.encoding,
                         1.0F / ls::effectiveFlowScale(this->profile),
-                        ls::effectivePerformanceMode(this->profile)
+                        ls::effectivePerformanceMode(this->profile), renderSlotDepth
                     )),
                     [backend](ls::R<backend::Context>& ctx) {
                         backend->closeContext(ctx);
@@ -289,7 +289,7 @@ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance* backend,
         this->ensureFrameGenerationExecutionResources(vk);
 
         this->configuredFixedGeneratedFrames = fixedGeneratedFrameCount(
-            this->profile.multiplier, this->destinationImages.size()
+            this->profile.multiplier, this->generatedCapacity()
         );
 
         if (!initialFrameGenerationEnabled)

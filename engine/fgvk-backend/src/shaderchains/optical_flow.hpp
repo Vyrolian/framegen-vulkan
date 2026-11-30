@@ -61,7 +61,7 @@ namespace fgvk::backend {
         std::array<std::vector<Synthesis>, 2> synthesis;
         VkExtent2D synthesisGroups;
         // Persistent HUD state (scratch images, owned by `scratch`): cleared by initialize().
-        std::array<VkImage, 7> hudImagesToClear{};
+        std::array<VkImage, 10> hudImagesToClear{};
     };
 
 }

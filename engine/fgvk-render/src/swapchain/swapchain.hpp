@@ -433,10 +433,9 @@ namespace fgvk::layer {
             // Staging, its binary signal and its recorded game-queue copy are
             // created with generatedCopies and released with them when the
             // destination images are replaced.
-            std::optional<vk::Image> staging;
             std::optional<vk::Semaphore> staged;
             std::optional<vk::CommandBuffer> stagingCopy;
-            // One pre-recorded copy per swapchain image, from staging to that
+            // One pre-recorded copy per swapchain image, from the slot destination to that
             // image, recorded lazily and cleared whenever the destination images
             // are replaced.
             std::vector<vk::CommandBuffer> generatedCopies;
@@ -448,6 +447,12 @@ namespace fgvk::layer {
         // fence of the batch three presents earlier signals; source-image
         // reuse is ordered on the GPU by FrameState::sourceReleaseTimelineValue.
         static constexpr size_t renderSlotDepth = 3;
+        [[nodiscard]] size_t generatedCapacity() const {
+            return this->destinationImages.size() / renderSlotDepth;
+        }
+        [[nodiscard]] vk::Image& destinationImage(size_t slot, size_t pass) {
+            return this->destinationImages.at(slot * this->generatedCapacity() + pass);
+        }
         struct RenderSlot {
             vk::CommandBuffer sourceCopy;
             vk::Fence fence;
@@ -667,7 +672,7 @@ namespace fgvk::layer {
         void recordOutputGpuSplit(const vk::Vulkan& vk, const RenderSlot& slot);
         void collectRenderSplitTimestamps(const vk::Vulkan& vk);
         [[nodiscard]] present_diagnostics::SplitRenderHalf findRenderSplitHalf(uint64_t source) const;
-        [[nodiscard]] bool recordGeneratedCopies(const vk::Vulkan& vk, RenderSlot& slot, size_t pass);
+        [[nodiscard]] bool recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, size_t pass);
         [[nodiscard]] bool renderSlotsInFlight() const;
         [[nodiscard]] bool pollRenderSlotsIdle(const vk::Vulkan& vk);
         void handleRenderFenceBudgetMiss();

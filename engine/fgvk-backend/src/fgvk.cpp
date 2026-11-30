@@ -228,6 +228,7 @@ namespace fgvk::backend {
         std::pair<VkImage, VkImage> sources{VK_NULL_HANDLE, VK_NULL_HANDLE};
         std::span<const VkImage> destinations{};
         VkSemaphore timeline{VK_NULL_HANDLE};
+        uint32_t outputSets{1};
     };
 
     /// context class
@@ -237,7 +238,8 @@ namespace fgvk::backend {
         /// (see fgvk documentation)
         ContextImpl(const InstanceImpl& instance,
             ls::FileDescriptorScope& sourceFds, ls::FileDescriptorScope& destFds,
-            ls::FileDescriptorScope& syncFd, VkExtent2D extent, FrameEncoding encoding, float flow, bool perf);
+            ls::FileDescriptorScope& syncFd, VkExtent2D extent, FrameEncoding encoding, float flow, bool perf,
+            uint32_t outputSets);
         /// create a context from either exchange kind (see ContextExchange)
         ContextImpl(const InstanceImpl& instance, const ContextExchange& exchange,
             VkExtent2D extent, FrameEncoding encoding, float flow, bool perf);
@@ -268,7 +270,7 @@ namespace fgvk::backend {
         void pollSplitProfiles();
 
         /// schedule a variable number of frames at explicit timestamps
-        void scheduleFrames(std::span<const float> timestamps);
+        void scheduleFrames(std::span<const float> timestamps, size_t outputSet);
 
         /// update temporal history without generating output frames
         /// (see fgvk documentation)
@@ -305,6 +307,8 @@ namespace fgvk::backend {
             return vk::sharedImageOwnership(this->attached, this->ctx.vk.get().queueFamilyIndex());
         }
 
+        const uint32_t outputSets;
+        const size_t capacity;
         std::pair<vk::Image, vk::Image> sourceImages;
         std::vector<vk::Image> destImages;
         std::optional<vk::Image> blackImage;
@@ -386,7 +390,7 @@ namespace fgvk::backend {
 
             std::vector<Delta0> delta0;
             std::vector<Delta1> delta1;
-            ls::lazy<Generate> generate;
+            std::vector<Generate> generate;
         };
         std::vector<Pass> passes;
     };
@@ -664,7 +668,7 @@ InstanceImpl::InstanceImpl(const vk::Vulkan& device,
 
 Context& Instance::openContext(std::pair<int, int> sourceFds, const std::vector<int>& destFds,
         int syncFd, uint32_t width, uint32_t height,
-        const FrameEncoding encoding, float flow, bool perf) {
+        const FrameEncoding encoding, float flow, bool perf, uint32_t outputSets) {
     // Take the complete batch before any operation that can fail. Individual
     // import wrappers consume their descriptor even on failure; unattempted
     // descriptors remain here until construction succeeds or unwinds.
@@ -683,7 +687,7 @@ Context& Instance::openContext(std::pair<int, int> sourceFds, const std::vector<
     const VkExtent2D extent{ width, height };
     auto context = std::make_unique<ContextImpl>(*this->m_impl,
         sourceScope, destinationScope, syncScope,
-        extent, encoding, flow, perf
+        extent, encoding, flow, perf, outputSets
     );
     if (usesHdrModel(encoding)) {
         std::clog << "framegen-vulkan: HDR generation: encoding="
@@ -706,7 +710,7 @@ bool Instance::attached() const {
 Context& Instance::openContext(std::pair<VkImage, VkImage> sources,
         std::span<const VkImage> destinations, VkSemaphore timeline,
         uint32_t width, uint32_t height,
-        const FrameEncoding encoding, float flow, bool perf) {
+        const FrameEncoding encoding, float flow, bool perf, uint32_t outputSets) {
     if (!this->m_impl->attached())
         throw backend::error("same-device openContext needs an attached instance");
     if (sources.first == VK_NULL_HANDLE || sources.second == VK_NULL_HANDLE ||
@@ -725,6 +729,7 @@ Context& Instance::openContext(std::pair<VkImage, VkImage> sources,
         .sources = sources,
         .destinations = destinations,
         .timeline = timeline,
+        .outputSets = outputSets,
     };
     auto context = std::make_unique<ContextImpl>(*this->m_impl, exchange,
         extent, encoding, flow, perf
@@ -841,6 +846,12 @@ namespace {
     size_t exchangeDestinationCount(const ContextExchange& exchange) {
         return exchange.attached ? exchange.destinations.size() : exchange.destFds->size();
     }
+    size_t exchangeOutputCapacity(const ContextExchange& exchange) {
+        const size_t count = exchangeDestinationCount(exchange);
+        if (exchange.outputSets == 0 || count % exchange.outputSets != 0)
+            throw backend::error("Destination count must divide evenly into nonzero output sets");
+        return count / exchange.outputSets;
+    }
     /// create one fence per in-flight batch slot
     std::vector<vk::Fence> createCmdbufFences(const vk::Vulkan& vulkan, const size_t count) {
         std::vector<vk::Fence> fences;
@@ -923,7 +934,7 @@ namespace {
     }
 
     Ctx createCtx(const InstanceImpl& instance, VkExtent2D extent,
-            const FrameEncoding encoding, float flow, bool perf, size_t count) {
+            const FrameEncoding encoding, float flow, bool perf, size_t count, uint32_t outputSets) {
         const auto& vk = instance.getVulkan();
         const auto& shaders = instance.getShaderRegistry();
 
@@ -932,6 +943,33 @@ namespace {
             flow = 1.0F;
             perf = false;
         }
+        const bool conversion = requiresPqConversion(encoding);
+        const size_t extraSets = outputSets - 1;
+        const size_t extraModelOutputs = conversion ? 0 : count * extraSets;
+        const size_t extraEncoders = conversion ? count * extraSets : 0;
+        const size_t extraEvidenceSets = extraModelOutputs != 0 ? extraSets : 0;
+        auto limits = optical ? vk::Limits{
+            // Each extra model output needs plain and HUD sets in two phases.
+            .sets = static_cast<uint32_t>(56 + 5 * count + 4 * extraModelOutputs),
+            .uniform_buffers = static_cast<uint32_t>(18 + 4 * (count + extraModelOutputs)),
+            .samplers = static_cast<uint32_t>(76 + 9 * count + 8 * extraModelOutputs),
+            // The first output of each set also binds the HUD evidence images.
+            .sampled_images = static_cast<uint32_t>(116 + 29 * count + 28 * extraModelOutputs + 2 * extraEvidenceSets),
+            .storage_images = static_cast<uint32_t>(74 + 7 * count + 6 * extraModelOutputs + 12 * extraEvidenceSets),
+        } : backend::calculateDescriptorPoolLimits(count, perf, conversion);
+        if (!optical) {
+            // Each extra Lossless output needs only the two Generate descriptor sets.
+            const auto extraGenerateSets = static_cast<uint32_t>(2 * extraModelOutputs);
+            limits.sets += extraGenerateSets;
+            limits.uniform_buffers += extraGenerateSets;
+            limits.samplers += 2 * extraGenerateSets;
+            limits.sampled_images += 5 * extraGenerateSets;
+            limits.storage_images += extraGenerateSets;
+        }
+        limits.sets += static_cast<uint32_t>(extraEncoders);
+        limits.samplers += static_cast<uint32_t>(extraEncoders);
+        limits.sampled_images += static_cast<uint32_t>(extraEncoders);
+        limits.storage_images += static_cast<uint32_t>(extraEncoders);
         try {
             std::vector<vk::Buffer> constantBuffers{};
             constantBuffers.reserve(count);
@@ -947,17 +985,7 @@ namespace {
                 .vk = std::ref(vk),
                 .shaders = shaders ? &*shaders : nullptr,
                 .imageMemoryPool{std::make_shared<vk::ImageMemoryPool>(vk)},
-                .pool{vk, optical ? vk::Limits{
-                    // The HUD adds five fit sets per phase and two synthesis sets per phase and output.
-                    .sets = static_cast<uint32_t>(56 + 5 * count),
-                    .uniform_buffers = static_cast<uint32_t>(18 + 4 * count),
-                    .samplers = static_cast<uint32_t>(76 + 9 * count),
-                    // Output zero also binds the gate and five evidence storage images in each phase.
-                    .sampled_images = static_cast<uint32_t>(114 + 29 * count),
-                    .storage_images = static_cast<uint32_t>(70 + 7 * count),
-                } : backend::calculateDescriptorPoolLimits(
-                    count, perf, requiresPqConversion(encoding)
-                )},
+                .pool{vk, limits},
                 .constantBuffer{vk, backend::getDefaultConstantBuffer(
                     0, 1, usesHdrModel(encoding), flow
                 )},
@@ -1009,8 +1037,10 @@ ContextImpl::LosslessPrepass::LosslessPrepass(
 
 ContextImpl::ContextImpl(const InstanceImpl& instance,
             ls::FileDescriptorScope& sourceFds, ls::FileDescriptorScope& destFds,
-            ls::FileDescriptorScope& syncFd, VkExtent2D extent, const FrameEncoding encoding, float flow, bool perf) :
-        ContextImpl(instance, ContextExchange{.sourceFds = &sourceFds, .destFds = &destFds, .syncFd = &syncFd},
+            ls::FileDescriptorScope& syncFd, VkExtent2D extent, const FrameEncoding encoding, float flow, bool perf,
+            uint32_t outputSets) :
+        ContextImpl(instance, ContextExchange{.sourceFds = &sourceFds, .destFds = &destFds, .syncFd = &syncFd,
+            .outputSets = outputSets},
             extent, encoding, flow, perf) {}
 
 ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& exchange,
@@ -1018,6 +1048,8 @@ ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& ex
         attached(exchange.attached),
         commandPool(instance.commandPool()),
         commandPoolLock(&instance.commandPoolLock()),
+        outputSets(exchange.outputSets),
+        capacity(exchangeOutputCapacity(exchange)),
         sourceImages(exchangeSourceImages(instance.getVulkan(), exchange,
             extent, transportFormat(encoding))),
         destImages(exchangeDestinationImages(instance.getVulkan(), exchange,
@@ -1028,10 +1060,10 @@ ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& ex
         prepassSemaphore(createPrepassSemaphore(instance.getVulkan())),
         cmdbufs(exchangeDestinationCount(exchange) + 1),
         cmdbufFences(createCmdbufFences(instance.getVulkan(), inFlightDepth)),
-        ctx(createCtx(instance, extent, encoding, flow, perf, exchangeDestinationCount(exchange))),
+        ctx(createCtx(instance, extent, encoding, flow, perf, capacity, outputSets)),
         workingSourceImages(createWorkingSourceImages(ctx, extent, encoding)),
         workingDestImages(createWorkingDestImages(
-            ctx, extent, encoding, destImages.size()
+            ctx, extent, encoding, capacity
         )),
         sourceColorConversion(createSourceColorConversion(
             ctx, instance, sourceImages, workingSourceImages
@@ -1054,7 +1086,7 @@ ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& ex
         // descriptors/uniforms per output, but share the intermediate images.
         // Compute dependencies order the previous readers and writers.
         // build main passes
-        for (size_t i = 0; i < destImages.size(); ++i) {
+        for (size_t i = 0; i < capacity; ++i) {
             auto& pass = this->passes.emplace_back();
 
             pass.gamma0.reserve(7);
@@ -1131,13 +1163,17 @@ ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& ex
                 }
             }
 
-            pass.generate.emplace(ctx, i,
-                modelSourceImages,
-                pass.gamma1.at(6).getImage(),
-                pass.delta1.at(2).getImage0(),
-                pass.delta1.at(2).getImage1(),
-                modelDestImages.at(i)
-            );
+            const size_t modelSets = modelDestImages.size() / capacity;
+            pass.generate.reserve(modelSets);
+            for (size_t set = 0; set < modelSets; ++set) {
+                pass.generate.emplace_back(ctx, i,
+                    modelSourceImages,
+                    pass.gamma1.at(6).getImage(),
+                    pass.delta1.at(2).getImage0(),
+                    pass.delta1.at(2).getImage1(),
+                    modelDestImages.at(set * capacity + i)
+                );
+            }
         }
 
     }
@@ -1473,7 +1509,7 @@ void Context::collectSplitProfiles(const std::array<bool, inFlightDepth>& signal
 void Context::enableFrameProfiling(const bool collectCompleted) {
     if (this->fidx != 0 || this->hasScheduledWork() || this->profiling)
         throw backend::error("Frame profiling requires a fresh unscheduled context");
-    this->profiling = std::make_unique<FrameProfilingState>(this->ctx.vk, this->destImages.size(), collectCompleted);
+    this->profiling = std::make_unique<FrameProfilingState>(this->ctx.vk, this->capacity, collectCompleted);
 }
 
 std::optional<FrameProfile> Context::takeCompletedFrameProfile() {
@@ -1509,7 +1545,7 @@ FrameProfile Context::readFrameProfile() const {
     return result;
 }
 
-void Instance::scheduleFrames(Context& context, std::span<const float> timestamps) { // NOLINT (static)
+void Instance::scheduleFrames(Context& context, std::span<const float> timestamps, size_t outputSet) { // NOLINT (static)
     if (timestamps.empty())
         throw backend::error("At least one interpolation timestamp is required");
 #ifdef FGVK_TESTING_RENDERDOC
@@ -1521,7 +1557,7 @@ void Instance::scheduleFrames(Context& context, std::span<const float> timestamp
     }
 #endif
     try {
-        context.scheduleFrames(timestamps);
+        context.scheduleFrames(timestamps, outputSet);
     } catch (const std::exception& e) {
         context.markScheduleFailure();
         throw backend::error("Unable to schedule frames", e);
@@ -1779,15 +1815,18 @@ void Context::schedulePrepass(const VkFence completionFence, const bool generate
 }
 
 void Context::scheduleFrames() {
-    this->scheduleFrames({});
+    this->scheduleFrames({}, 0);
 }
 
-void Context::scheduleFrames(std::span<const float> timestamps) {
+void Context::scheduleFrames(std::span<const float> timestamps, size_t outputSet) {
+    if (outputSet >= this->outputSets)
+        throw backend::error("Output set is out of range");
+    const size_t outputOffset = outputSet * this->capacity;
     const bool explicitTimestamps = !timestamps.empty();
     const size_t generatedFrameCount = explicitTimestamps
         ? timestamps.size()
-        : this->destImages.size();
-    if (generatedFrameCount > this->destImages.size())
+        : this->capacity;
+    if (generatedFrameCount > this->capacity)
         throw backend::error("Too many interpolation timestamps for this context");
     if (generatedFrameCount == 0) {
         this->scheduleFrameHistory();
@@ -1844,7 +1883,7 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
     if (this->passSteps)
         static_cast<void>(this->recordPrepass(true));
     for (size_t i = 0; i < generatedFrameCount; i++) {
-        auto& recorded = this->cmdbufs.at(i + 1).at(this->fidx % commandPhaseCount);
+        auto& recorded = this->cmdbufs.at(1 + outputOffset + i).at(this->fidx % commandPhaseCount);
         if (!recorded) {
             vk::CommandBuffer cmdbuf = this->newCommandBuffer();
             cmdbuf.begin(ctx.vk, 0);
@@ -1861,7 +1900,7 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
                 .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = this->destImages.at(i).handle(),
+                .image = this->destImages.at(outputOffset + i).handle(),
                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
             };
             ctx.vk.get().df().CmdPipelineBarrier(cmdbuf.handle(),
@@ -1879,7 +1918,8 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
                     names.generated);
             }
             if (this->opticalFlow) {
-                this->opticalFlow->synthesize(ctx, cmdbuf, this->fidx, i,
+                this->opticalFlow->synthesize(ctx, cmdbuf, this->fidx,
+                    this->workingDestImages ? i : outputOffset + i,
                     [&marks](std::string_view name) { marks.mark(name); });
             } else {
                 const auto& pass = this->passes.at(i);
@@ -1895,15 +1935,15 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
                     pass.delta1.at(j - 4).render(ctx.vk, cmdbuf);
                     marks.mark(delta1Steps.at(j - 4));
                 }
-                pass.generate->render(ctx.vk, cmdbuf, this->fidx);
+                pass.generate.at(this->workingDestImages ? 0 : outputSet).render(ctx.vk, cmdbuf, this->fidx);
                 marks.mark("generate");
             }
             if (this->profiling)
                 this->profiling->queries.write(cmdbuf.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, static_cast<uint32_t>(5 + i * 3));
             if (this->destColorConversion)
-                this->destColorConversion->render(ctx.vk, cmdbuf, i);
+                this->destColorConversion->render(ctx.vk, cmdbuf, outputOffset + i);
 
-            vk::releaseExternalImage(ctx.vk, cmdbuf.handle(), this->destImages.at(i).handle(),
+            vk::releaseExternalImage(ctx.vk, cmdbuf.handle(), this->destImages.at(outputOffset + i).handle(),
                 VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_IMAGE_LAYOUT_GENERAL, this->sharedOwnership());
 
@@ -1936,7 +1976,7 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
         }
         const std::array commands{
             prepass.handle(), recordedDependency->handle(),
-            this->cmdbufs.at(1).at(this->fidx % commandPhaseCount)->handle(),
+            this->cmdbufs.at(1 + outputOffset).at(this->fidx % commandPhaseCount)->handle(),
             sourceReleaseCommand.handle(),
         };
         // Finish fallible recording before resetting the completion fence.
@@ -1956,7 +1996,7 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
         this->schedulePrepass(VK_NULL_HANDLE, true);
         const auto start = this->profiling ? ProfileClock::now() : ProfileClock::time_point{};
         for (size_t i = 0; i < generatedFrameCount; i++) {
-            const auto& cmdbuf = *this->cmdbufs.at(i + 1).at(this->fidx % commandPhaseCount);
+            const auto& cmdbuf = *this->cmdbufs.at(1 + outputOffset + i).at(this->fidx % commandPhaseCount);
             const std::array commands{cmdbuf.handle(), sourceReleaseCommand.handle()};
             vk::CommandBuffer::submitCommands(this->ctx.vk,
                 std::span{commands}.first(i == generatedFrameCount - 1 ? 2 : 1),
