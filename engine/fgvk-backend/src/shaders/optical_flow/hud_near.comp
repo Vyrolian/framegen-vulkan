@@ -11,22 +11,30 @@ layout(binding=34) uniform utexture2D previousTilesTexture;
 #define previousTiles usampler2D(previousTilesTexture,nearestEdge)
 layout(binding=48,r8ui) uniform writeonly uimage2D hudNear;
 layout(binding=49,r8) uniform writeonly image2D hudTiles;
+// 1 = this tile's hudNear may hold values below 16. A tile is either processed this pass (exact values) or was
+// cleared to 16 on its first idle pass after its last processing, so every hudNear texel is exact or 16 and the
+// crossing march may read it without the tile-distance gate.
+layout(binding=50,r8ui) uniform uimage2D hudNearDirty;
 
-const int halo=5, span=16+2*halo;
-shared uint coreRows[span];
-shared uvec2 coreBlocks[16];
+const int halo=16, span=16+2*halo, blocks=span/8;
+shared uvec2 coreRows[span];
+shared uvec2 coreBlocks[blocks*blocks];
 shared uint rowDistance[span*16];
 shared uint overlay;
 shared uint nearbyCore;
+shared uint dirty;
 
 void main(){
     int lane=int(gl_LocalInvocationIndex);
     ivec2 tile=ivec2(gl_WorkGroupID.xy);
     ivec2 size=imageSize(hudNear);
     ivec2 origin=tile*16;
-    // The union includes tiles that must be cleared after their nearby core disappears. The halo is under one
+    // The union includes tiles that must be cleared after their nearby core disappears. The halo is one
     // tile, so the 3x3 tile neighbourhood in both phases decides; 18 lanes read it into one shared flag.
-    if(lane==0) nearbyCore=0u;
+    if(lane==0){
+        nearbyCore=0u;
+        dirty=imageLoad(hudNearDirty,tile).r;
+    }
     barrier();
     if(lane<18){
         ivec2 q=clamp(tile+ivec2(lane%3-1,(lane/3)%3-1),ivec2(0),textureSize(currentTiles,0)-1);
@@ -35,47 +43,61 @@ void main(){
     }
     barrier();
     if(nearbyCore==0u){
-        if(lane==0) imageStore(hudTiles,tile,vec4(0.));
+        if(dirty!=0u){
+            ivec2 p=origin+ivec2(gl_LocalInvocationID.xy);
+            if(all(lessThan(p,size))) imageStore(hudNear,p,uvec4(16u));
+        }
+        if(lane==0){
+            imageStore(hudTiles,tile,vec4(0.));
+            if(dirty!=0u) imageStore(hudNearDirty,tile,uvec4(0u));
+        }
         return;
     }
 
     if(lane==0) overlay=0u;
-    if(lane<16){
-        ivec2 block=tile*2+ivec2(lane%4,lane/4)-1;
+    if(lane<blocks*blocks){
+        ivec2 block=tile*2+ivec2(lane%blocks,lane/blocks)-halo/8;
         bool inside=all(greaterThanEqual(block,ivec2(0))) && all(lessThan(block,textureSize(hudCore,0)));
         coreBlocks[lane]=inside ? texelFetch(hudCore,block,0).xy : uvec2(0u);
     }
     barrier();
     if(lane<span){
-        int y=lane+8-halo;
-        uint row=0u;
-        for(int x=0;x<4;x++)
-            row|=((coreBlocks[(y/8)*4+x][(y&7)/4]>>((y&3)*8))&255u)<<(x*8);
-        coreRows[lane]=row>>(8-halo);
+        uvec2 row=uvec2(0u);
+        for(int x=0;x<blocks;x++){
+            uint bits=coreBlocks[(lane/8)*blocks+x][(lane&7)/4]>>((lane&3)*8);
+            row[x/4]|=(bits&255u)<<((x%4)*8);
+        }
+        coreRows[lane]=row;
     }
     barrier();
 
-    // Find the nearest set bit on either side of each column in each staged row.
+    // Output columns occupy bits 16 through 31. Only the right search can reach the high word.
     for(int i=lane;i<span*16;i+=256){
         int x=i%16+halo;
-        uint row=coreRows[i/16];
-        int right=findLSB(row>>x);
-        int left=findMSB(row&((1u<<(x+1))-1u));
-        rowDistance[i]=uint(min(left<0 ? halo : x-left,right<0 ? halo : min(right,halo)));
+        uvec2 row=coreRows[i/16];
+        int right=findLSB(row.x>>x);
+        int left=findMSB(row.x&(0xffffffffu>>(31-x)));
+        int high=findLSB(row.y);
+        if(right<0) right=high<0 ? halo : 32-x+high;
+        rowDistance[i]=uint(min(left<0 ? halo : x-left,min(right,halo)));
     }
     barrier();
 
     ivec2 local=ivec2(gl_LocalInvocationID.xy);
     ivec2 p=origin+local;
     if(all(lessThan(p,size))){
-        uint d=uint(halo);
-        for(int dy=1-halo;dy<halo;dy++){
-            uint dx=rowDistance[(local.y+halo+dy)*16+local.x];
-            d=min(d,max(dx,uint(abs(dy))));
+        int row=(local.y+halo)*16+local.x;
+        uint d=rowDistance[row];
+        for(int dy=1;uint(dy)<d;dy++){
+            uint dx=min(rowDistance[row-dy*16],rowDistance[row+dy*16]);
+            d=min(d,max(dx,uint(dy)));
         }
         imageStore(hudNear,p,uvec4(d));
         if(d<=1u) atomicOr(overlay,1u);
     }
     barrier();
-    if(lane==0) imageStore(hudTiles,tile,vec4(float(overlay)));
+    if(lane==0){
+        imageStore(hudTiles,tile,vec4(float(overlay)));
+        imageStore(hudNearDirty,tile,uvec4(1u));
+    }
 }

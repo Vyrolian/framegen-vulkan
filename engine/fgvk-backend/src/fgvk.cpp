@@ -954,7 +954,7 @@ namespace {
                     .samplers = static_cast<uint32_t>(74 + 9 * count),
                     // Output zero also binds the gate and five evidence storage images in each phase.
                     .sampled_images = static_cast<uint32_t>(106 + 29 * count),
-                    .storage_images = static_cast<uint32_t>(66 + 7 * count),
+                    .storage_images = static_cast<uint32_t>(68 + 7 * count),
                 } : backend::calculateDescriptorPoolLimits(
                     count, perf, requiresPqConversion(encoding)
                 )},

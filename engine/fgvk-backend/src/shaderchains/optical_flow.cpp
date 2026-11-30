@@ -20,7 +20,7 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       fit(vk, optical_flow::full_fit, 3, 1, 1, 2),
       guide(vk, optical_flow::source_patch, 3, 1, 1, 2),
       aggregate(vk, optical_flow::aggregate_motion, 3, 2, 1, 2),
-      hudNear(vk, optical_flow::hud_near, 3, 2, 0, 1),
+      hudNear(vk, optical_flow::hud_near, 3, 3, 0, 1),
       hudGate(vk, optical_flow::hud_gate, 1, 1, 0, 1),
       hudDistanceRows(vk, optical_flow::hud_distance_rows, 1, 1, 0, 1),
       hudDistanceCols(vk, optical_flow::hud_distance_cols, 1, 1, 0, 1),
@@ -55,8 +55,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto halfTiles = tiles[1];
     const VkExtent2D patches{(quarter.width + 2) / 3, (quarter.height + 2) / 3};
 
-    // Keep image references stable while creating descriptor sets, including the eleven HUD images.
-    scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 5 + 11);
+    // Keep image references stable while creating descriptor sets, including the twelve HUD images.
+    scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 5 + 12);
     [[maybe_unused]] const size_t reserved = scratch.capacity();
     const auto image = [&](VkExtent2D extent, VkFormat format,
             VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) -> const vk::Image* {
@@ -93,6 +93,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     // One flag per 16x16 block: any overlay texel in the block. Its Chebyshev distance field, in two separable passes.
     const VkExtent2D hudCoreExtent{(ctx.sourceExtent.width + 7) / 8, (ctx.sourceExtent.height + 7) / 8};
     const auto& hudCore = *image(hudCoreExtent, VK_FORMAT_R32G32_UINT);
+    // 1 = the tile's hudNear texels may hold values below 16 (cleared on the tile's next idle near pass).
+    const auto& hudNearDirty = *image(hudBlockExtent, VK_FORMAT_R8_UINT, clearedUsage);
     const auto& hudNear = *image(ctx.sourceExtent, VK_FORMAT_R8_UINT, clearedUsage);
     const auto& hudGroups = *image(synthesisGroups, VK_FORMAT_R8_UINT);
     const auto& hudTiles = *image(hudBlockExtent, VK_FORMAT_R8_UNORM);
@@ -101,7 +103,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     // A reallocation would leave the image pointers above dangling.
     assert(scratch.capacity() == reserved);
     hudImagesToClear = {hudCounters.handle(), hudCoreTiles[0]->handle(), hudCoreTiles[1]->handle(),
-        hudMoving.handle(), hudGate.handle(), hudNear.handle()};
+        hudMoving.handle(), hudGate.handle(), hudNearDirty.handle(), hudNear.handle()};
 
     const auto twoSamplers = [&]() {
         ManagedShaderBuilder builder;
@@ -162,7 +164,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             .build(ctx.vk, ctx.pool, shaders.aggregate),
             {(quarter.width + 15) / 16, (quarter.height + 7) / 8}, "of-aggregate"});
         passes.push_back({ManagedShaderBuilder().sampled(hudCore).sampled(*hudCoreTiles[0])
-            .sampled(*hudCoreTiles[1]).sampler(nearest).storage(hudNear).storage(hudTiles)
+            .sampled(*hudCoreTiles[1]).sampler(nearest).storage(hudNear).storage(hudTiles).storage(hudNearDirty)
             .build(ctx.vk, ctx.pool, shaders.hudNear), hudBlockExtent, "of-hud-near"});
         const VkExtent2D hudTileGroups{(hudBlockExtent.width + 15) / 16, (hudBlockExtent.height + 15) / 16};
         passes.push_back({ManagedShaderBuilder().sampled(hudMoving).sampler(nearest)
@@ -237,7 +239,7 @@ void OpticalFlow::initialize(const vk::Vulkan& vk, const VkCommandBuffer cmd) co
     // Start with zero counters and a closed gate for the first pair.
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     const VkClearColorValue zero{};
-    const VkClearColorValue far{.uint32 = {5}};
+    const VkClearColorValue far{.uint32 = {16}};
     std::array<VkImageMemoryBarrier, std::tuple_size_v<decltype(hudImagesToClear)>> barriers{};
     for (size_t i = 0; i < barriers.size(); ++i) {
         const auto& value = i + 1 == barriers.size() ? far : zero;

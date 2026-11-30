@@ -76,21 +76,19 @@ uint overlayDistance(vec2 uv){
 bool overlayAt(vec2 uv){
     return overlayDistance(uv)<=1u;
 }
-bool overlayWithin(vec2 uv, int h){
-    return overlayDistance(uv)<=uint(h)+1u;
-}
-
 bool overlayCrossed(vec2 uv, vec2 uvS){
     float len=warpLength(uv,uvS);
     uint k0=texelFetch(hudDistance,overlayTexel(uv)/16,0).r;
     if(outsideOverlayReach(len,k0)) return false;
-    int m=max(int(ceil(len/6.)),1);
-    int h=int(ceil(len/float(2*m)));
-    int n=int(ceil(len));
-    for(int i=1;i<=min(h,n);i++)
-        if(overlayAt(uv+(uvS-uv)*(float(i)/float(n)))) return true;
-    for(int j=1;j<m;j++)
-        if(overlayWithin(uv+(uvS-uv)*(float(j)/float(m)),h)) return true;
+    vec2 dir=(uvS-uv)/max(len,1e-6);
+    float t=0.;
+    for(int i=0;i<24;i++){
+        uint d=overlayDistance(uv+dir*t);
+        if(t>0. && d<=1u) return true;
+        if(t>=len) return false;
+        // Continuous motion may advance the texel index by floor(step)+1.
+        t=min(t+max(float(d)-2.,1.),len);
+    }
     return overlayAt(uvS);
 }
 #endif
@@ -463,7 +461,7 @@ void main(){
         }
         vec2 uvQ=(vec2(q)+.5)*pixel;
         // A nonzero tile distance excludes both core and rim anywhere in this tile.
-        uint near=texelFetch(hudDistance,q/16,0).r==0u ? overlayDistance(uvQ) : 5u;
+        uint near=texelFetch(hudDistance,q/16,0).r==0u ? overlayDistance(uvQ) : 16u;
         if(near==0u){
             imageStore(result,q,stayColor(q));
             continue;
