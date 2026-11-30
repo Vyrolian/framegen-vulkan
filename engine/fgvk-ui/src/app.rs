@@ -1170,7 +1170,7 @@ fn mode_label(mode: Mode) -> String {
     }
 }
 
-/// Framed option button that returns true when clicked. The selected option gets a 1.5 px mauve
+/// Framed option button that returns true when clicked. The selected option gets a 1.5 px accent
 /// border painted over its frame. A stroke override on the button would change its layout size.
 fn option_button(ui: &mut Ui, label: String, selected: bool) -> bool {
     let palette = theme::current(ui.ctx());

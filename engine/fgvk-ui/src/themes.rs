@@ -816,7 +816,7 @@ mod tests {
         fs::write(&ui, "theme = \"Gone\"\ncatppuccin_accent = \"violet\"\n").expect("write");
         let catalog = Catalog::open(Ok(themes_dir(&dir)), Ok(ui));
         assert_eq!(catalog.current().name, theme::DEFAULT_THEME);
-        assert_eq!(catalog.accent(), Accent::Mauve);
+        assert_eq!(catalog.accent(), Accent::Blue);
         assert_eq!(catalog.notes().len(), 2, "{:?}", catalog.notes());
         fs::remove_dir_all(&dir).ok();
     }

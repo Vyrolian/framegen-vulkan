@@ -2,6 +2,12 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
+## 1.5.1
+
+- **Cheaper frame generation:** generated frames are written straight into per-slot output images, removing one full-frame GPU copy per generated frame (about 75 µs at 1440p), and unchanged HUD regions are no longer recomputed. Output is identical.
+- **Larger settings window:** `fgvk` opens at 540×760 instead of 460×660.
+- **Blue by default:** a fresh settings window uses Catppuccin Mocha with the Blue accent instead of Mauve. A saved accent is kept.
+
 ## 1.5.0
 
 - **Built-in optical flow:** frame generation works without Lossless Scaling and is the default. On an RTX 4060 Laptop GPU at 1440p and 2×, it costs less GPU time than Lossless Scaling in Performance mode at 80% flow scale.

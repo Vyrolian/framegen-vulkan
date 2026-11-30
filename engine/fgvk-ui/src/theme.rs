@@ -114,8 +114,8 @@ impl Accent {
         Accent::Lavender,
     ];
 
-    /// Mauve, so the default look is the one the window always had.
-    pub const DEFAULT: Accent = Accent::Mauve;
+    /// Blue, the accent a fresh window starts with.
+    pub const DEFAULT: Accent = Accent::Blue;
 
     /// The lowercase name written to `ui.toml` and theme files.
     pub fn key(self) -> &'static str {
@@ -272,7 +272,7 @@ pub const MACCHIATO: Flavour = Flavour {
     ],
 };
 
-/// Catppuccin Mocha, the dark flavour the window has always used. Its mauve is the default accent.
+/// Catppuccin Mocha, the default dark flavour. Its blue is the default accent.
 pub const MOCHA: Flavour = Flavour {
     name: "Catppuccin Mocha",
     dark: true,
@@ -732,7 +732,7 @@ mod tests {
         }
         assert_eq!(Accent::from_key("Mauve"), None, "keys are lowercase");
         assert_eq!(Accent::from_key("violet"), None);
-        assert_eq!(Accent::DEFAULT, Accent::Mauve);
+        assert_eq!(Accent::DEFAULT, Accent::Blue);
     }
 
     #[test]
