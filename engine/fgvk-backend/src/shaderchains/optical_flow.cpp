@@ -143,12 +143,12 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
                 .sampled(prediction).storage(*raw[level]).buffer(searchConstants.at(level - quarterLevel))
                 .build(ctx.vk, ctx.pool, shaders.search), extent,
                 quarterSearch ? "of-quarter-search" : "of-coarse-search"});
-            passes.push_back({filter(*raw[level], *filtered[level]),
-                {(extent.width + 15) / 16, (extent.height + 3) / 4},
-                quarterSearch ? "of-quarter-filter" : "of-coarse-filter"});
-            if (!quarterSearch)
+            if (quarterSearch)
+                passes.push_back({filter(*raw[level], *filtered[level]),
+                    {(extent.width + 15) / 16, (extent.height + 3) / 4}, "of-quarter-filter"});
+            else
                 passes.push_back({ManagedShaderBuilder().sampled(*newest[level]).sampled(*oldest[level])
-                    .sampled(*filtered[level]).storage(*seed[level - 1]).sampler(nearest)
+                    .sampled(*raw[level]).storage(*seed[level - 1]).sampler(nearest)
                     .build(ctx.vk, ctx.pool, shaders.scale),
                     add_shift_extent(tiles[level - 1], 3, 2), "of-coarse-scale"});
         }

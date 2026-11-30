@@ -22,18 +22,42 @@
 
 // Adapted from FidelityFX Optical Flow v5. Score four neighboring coarse
 // vectors against the current 4x4 luma patch before doubling the winner.
+// The coarse vectors are the 3x3 Manhattan medoid of the raw search result (coarse_filter.comp's rule),
+// computed here because this pass is their only reader; a separate filter pass cost ~5 us per level.
 #version 450
 layout(local_size_x=4,local_size_y=4) in;
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=32) uniform utexture2D currentLuma;
 layout(binding=33) uniform utexture2D previousLuma;
-layout(binding=34) uniform itexture2D coarseMotion;
+layout(binding=34) uniform itexture2D rawMotion;
 layout(binding=48,rgba16i) uniform writeonly iimage2D outputMotion;
+
+// Same selection as coarse_filter.comp: least summed Manhattan distance, centre wins ties.
+ivec2 medoid(ivec2 p, ivec2 size){
+    ivec2 neighbors[9];
+    for (int x=-1; x<=1; ++x) for (int y=-1; y<=1; ++y)
+        neighbors[(x+1)*3+y+1] = texelFetch(isampler2D(rawMotion,nearestEdge),
+            clamp(p+ivec2(x,y),ivec2(0),size-1),0).xy;
+    uint best = 0xffffffffu;
+    int chosen = 0;
+    for (int i=0; i<9; ++i) {
+        uint cost = 0u;
+        for (int j=0; j<9; ++j) {
+            ivec2 delta = abs(neighbors[i]-neighbors[j]);
+            cost += uint(delta.x+delta.y);
+        }
+        if (cost < best || (cost == best && i == 4)) {
+            best = cost;
+            chosen = i;
+        }
+    }
+    return neighbors[chosen];
+}
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p,imageSize(outputMotion)))) return;
-    ivec2 coarseSize = textureSize(isampler2D(coarseMotion,nearestEdge),0);
+    ivec2 coarseSize = textureSize(isampler2D(rawMotion,nearestEdge),0);
     ivec2 lumaSize = textureSize(usampler2D(currentLuma,nearestEdge),0);
     uint best = 0xffffffffu;
     ivec2 chosen = ivec2(0);
@@ -41,7 +65,7 @@ void main() {
     for (int i=0; i<4; ++i) {
         ivec2 q = p/2 + p%2 - 1 + ivec2(i%2,i/2);
         bool valid = all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,coarseSize));
-        ivec2 shift = valid ? texelFetch(isampler2D(coarseMotion,nearestEdge),q,0).xy : ivec2(0);
+        ivec2 shift = valid ? medoid(q,coarseSize) : ivec2(0);
         uint cost = 0u;
         for (int y=0; y<4; ++y) for (int x=0; x<4; ++x) {
             ivec2 tap = p*4+ivec2(x,y);
