@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=32) uniform utexture2D hudCoreTexture;
+layout(binding=33) uniform utexture2D currentTilesTexture;
+layout(binding=34) uniform utexture2D previousTilesTexture;
+#define hudCore usampler2D(hudCoreTexture,nearestEdge)
+#define currentTiles usampler2D(currentTilesTexture,nearestEdge)
+#define previousTiles usampler2D(previousTilesTexture,nearestEdge)
+layout(binding=48,r8ui) uniform writeonly uimage2D hudNear;
+layout(binding=49,r8) uniform writeonly image2D hudTiles;
+
+const int halo=5, span=16+2*halo;
+shared uint coreRows[span];
+shared uvec2 coreBlocks[16];
+shared uint rowDistance[span*16];
+shared uint overlay;
+shared uint nearbyCore;
+
+void main(){
+    int lane=int(gl_LocalInvocationIndex);
+    ivec2 tile=ivec2(gl_WorkGroupID.xy);
+    ivec2 size=imageSize(hudNear);
+    ivec2 origin=tile*16;
+    // The union includes tiles that must be cleared after their nearby core disappears. The halo is under one
+    // tile, so the 3x3 tile neighbourhood in both phases decides; 18 lanes read it into one shared flag.
+    if(lane==0) nearbyCore=0u;
+    barrier();
+    if(lane<18){
+        ivec2 q=clamp(tile+ivec2(lane%3-1,(lane/3)%3-1),ivec2(0),textureSize(currentTiles,0)-1);
+        uint flag=lane<9 ? texelFetch(currentTiles,q,0).r : texelFetch(previousTiles,q,0).r;
+        if(flag!=0u) atomicOr(nearbyCore,1u);
+    }
+    barrier();
+    if(nearbyCore==0u){
+        if(lane==0) imageStore(hudTiles,tile,vec4(0.));
+        return;
+    }
+
+    if(lane==0) overlay=0u;
+    if(lane<16){
+        ivec2 block=tile*2+ivec2(lane%4,lane/4)-1;
+        bool inside=all(greaterThanEqual(block,ivec2(0))) && all(lessThan(block,textureSize(hudCore,0)));
+        coreBlocks[lane]=inside ? texelFetch(hudCore,block,0).xy : uvec2(0u);
+    }
+    barrier();
+    if(lane<span){
+        int y=lane+8-halo;
+        uint row=0u;
+        for(int x=0;x<4;x++)
+            row|=((coreBlocks[(y/8)*4+x][(y&7)/4]>>((y&3)*8))&255u)<<(x*8);
+        coreRows[lane]=row>>(8-halo);
+    }
+    barrier();
+
+    // Find the nearest set bit on either side of each column in each staged row.
+    for(int i=lane;i<span*16;i+=256){
+        int x=i%16+halo;
+        uint row=coreRows[i/16];
+        int right=findLSB(row>>x);
+        int left=findMSB(row&((1u<<(x+1))-1u));
+        rowDistance[i]=uint(min(left<0 ? halo : x-left,right<0 ? halo : min(right,halo)));
+    }
+    barrier();
+
+    ivec2 local=ivec2(gl_LocalInvocationID.xy);
+    ivec2 p=origin+local;
+    if(all(lessThan(p,size))){
+        uint d=uint(halo);
+        for(int dy=1-halo;dy<halo;dy++){
+            uint dx=rowDistance[(local.y+halo+dy)*16+local.x];
+            d=min(d,max(dx,uint(abs(dy))));
+        }
+        imageStore(hudNear,p,uvec4(d));
+        if(d<=1u) atomicOr(overlay,1u);
+    }
+    barrier();
+    if(lane==0) imageStore(hudTiles,tile,vec4(float(overlay)));
+}

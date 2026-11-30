@@ -13,7 +13,10 @@ namespace fgvk::backend {
     struct OpticalFlowShaders {
         OpticalFlowShaders(const vk::Vulkan& vk, bool fp16);
         vk::Shader luma, downLuma, search, filter, scale, midpoint, fit, guide, aggregate;
-        vk::Shader synth, synthHighPrecision, pqToScRgb, scRgbToPq;
+        vk::Shader hudNear, hudGate, hudDistanceRows, hudDistanceCols;
+        vk::Shader synthPlainEvidence, synthPlainEvidenceHighPrecision;
+        vk::Shader synthPlain, synthPlainHighPrecision, synthHud, synthHudHighPrecision;
+        vk::Shader pqToScRgb, scRgbToPq;
     };
 
     /// Ends the named GP1 step after the commands recorded since the previous mark (see PassStepMarks).
@@ -35,7 +38,9 @@ namespace fgvk::backend {
         void fit(const Ctx& ctx, const vk::CommandBuffer& cmd, size_t frame,
             const OpticalFlowMark& mark) const;
         void synthesize(const Ctx& ctx, const vk::CommandBuffer& cmd,
-            size_t frame, size_t output) const;
+            size_t frame, size_t output, const OpticalFlowMark& mark) const;
+        /// Initialize the persistent HUD state. The images must be in GENERAL layout (see prepare()).
+        void initialize(const vk::Vulkan& vk, VkCommandBuffer cmd) const;
 
     private:
         struct Pass {
@@ -49,8 +54,14 @@ namespace fgvk::backend {
         std::vector<vk::Image> scratch;
         std::array<std::vector<Pass>, 2> lumaPasses;
         std::array<std::vector<Pass>, 2> motion;
-        std::array<std::vector<ManagedShader>, 2> synthesis;
+        struct Synthesis {
+            ManagedShader plain;
+            ManagedShader hud;
+        };
+        std::array<std::vector<Synthesis>, 2> synthesis;
         VkExtent2D synthesisGroups;
+        // Persistent HUD state (scratch images, owned by `scratch`): cleared by initialize().
+        std::array<VkImage, 6> hudImagesToClear{};
     };
 
 }

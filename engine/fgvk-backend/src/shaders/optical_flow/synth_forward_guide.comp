@@ -15,6 +15,28 @@ layout(binding=35) uniform texture2D competingMotionTexture;
 #define competingMotion sampler2D(competingMotionTexture,linearEdge)
 layout(binding=36) uniform texture2D forwardFlowTexture;
 #define forwardFlow sampler2D(forwardFlowTexture,linearEdge)
+// Chebyshev distance to the nearest HUD tile, capped at 16.
+layout(binding=37) uniform utexture2D hudDistanceTexture;
+#define hudDistance usampler2D(hudDistanceTexture,nearestEdge)
+#ifdef HUD
+layout(binding=38) uniform utexture2D hudNearTexture;
+layout(binding=39) uniform utexture2D hudGroupsTexture;
+#define hudNear usampler2D(hudNearTexture,nearestEdge)
+#define hudGroups usampler2D(hudGroupsTexture,nearestEdge)
+#else
+layout(binding=49,r8ui) uniform writeonly uimage2D hudGroups;
+shared uint nearGroup;
+shared uint crossingGroup;
+#ifdef EVIDENCE
+layout(binding=38) uniform texture2D hudGateTexture;
+#define hudGate sampler2D(hudGateTexture,nearestEdge)
+layout(binding=50,r8ui) uniform uimage2D hudCounters;
+layout(binding=51,rg32ui) uniform writeonly uimage2D hudCore;
+layout(binding=52,r8ui) uniform uimage2D hudCoreTiles;
+layout(binding=53,r8) uniform writeonly image2D hudMoving;
+layout(binding=54,r8ui) uniform writeonly uimage2D previousCoreTiles;
+#endif
+#endif
 #ifdef HIGH_PRECISION
 layout(binding=48,rgba16f)
 #else
@@ -33,12 +55,99 @@ float trajectoryError(vec2 position, vec2 shift, vec2 quarterStep, vec2 scale,
     return dot(residual,residual);
 }
 
-vec4 warpColor(vec2 uv, vec2 shift){
-    if(timestamp==.5)
-        return .5*(textureLod(first,uv+shift,0)+textureLod(last,uv-shift,0));
-    return mix(textureLod(first,uv+2.*timestamp*shift,0),
-               textureLod(last,uv-2.*(1.-timestamp)*shift,0),timestamp);
+float warpLength(vec2 uv, vec2 uvS){
+    vec2 d=(uvS-uv)*vec2(imageSize(result));
+    return max(abs(d.x),abs(d.y));
 }
+
+bool outsideOverlayReach(float len, uint k){
+    // A HUD tile k tiles away leaves k-1 whole tiles between it and this tile.
+    return k>=2u && len+1.<=float(k-1u)*16.;
+}
+
+#ifdef HUD
+ivec2 overlayTexel(vec2 uv){
+    ivec2 size=imageSize(result);
+    return clamp(ivec2(floor(uv*vec2(size))),ivec2(0),size-1);
+}
+uint overlayDistance(vec2 uv){
+    return texelFetch(hudNear,overlayTexel(uv),0).r;
+}
+bool overlayAt(vec2 uv){
+    return overlayDistance(uv)<=1u;
+}
+bool overlayWithin(vec2 uv, int h){
+    return overlayDistance(uv)<=uint(h)+1u;
+}
+
+bool overlayCrossed(vec2 uv, vec2 uvS){
+    float len=warpLength(uv,uvS);
+    uint k0=texelFetch(hudDistance,overlayTexel(uv)/16,0).r;
+    if(outsideOverlayReach(len,k0)) return false;
+    int m=max(int(ceil(len/6.)),1);
+    int h=int(ceil(len/float(2*m)));
+    int n=int(ceil(len));
+    for(int i=1;i<=min(h,n);i++)
+        if(overlayAt(uv+(uvS-uv)*(float(i)/float(n)))) return true;
+    for(int j=1;j<m;j++)
+        if(overlayWithin(uv+(uvS-uv)*(float(j)/float(m)),h)) return true;
+    return overlayAt(uvS);
+}
+#endif
+
+// A warp samples the first image at uvA and the last image at uvC.
+void warpEndpoints(vec2 uv, vec2 shift, out vec2 uvA, out vec2 uvC){
+    uvA=uv+2.*timestamp*shift;
+    uvC=uv-2.*(1.-timestamp)*shift;
+}
+
+#ifndef HUD
+bool warpNeedsCrossing(vec2 uv, vec2 shift, uint k){
+    vec2 uvA,uvC;
+    warpEndpoints(uv,shift,uvA,uvC);
+    return !outsideOverlayReach(max(warpLength(uv,uvA),warpLength(uv,uvC)),k);
+}
+#endif
+
+#ifdef HUD
+// Zero motion: the endpoint texels at p blended at the timestamp.
+vec4 stayColor(ivec2 p){
+    vec4 a=texelFetch(first,p,0), c=texelFetch(last,p,0);
+    return timestamp==.5 ? .5*(a+c) : mix(a,c,timestamp);
+}
+
+#endif
+
+vec4 warpColor(vec2 uv, vec2 shift){
+    vec2 uvA, uvC;
+    warpEndpoints(uv,shift,uvA,uvC);
+    vec4 a=textureLod(first,uvA,0), c=textureLod(last,uvC,0);
+#ifdef HUD
+    // The HUD is never a warp source: a sample whose path from uv crosses the overlay is replaced by the other
+    // endpoint's sample. A translucent panel's fill is not on the map, but the scene seen through it is composited
+    // differently from the scene outside, so a sample may not come from across the panel's outline.
+    // If both paths cross, the warp has no scene sample: the endpoints at uv itself, blended (zero motion).
+    bool overlayA=overlayCrossed(uv,uvA), overlayC=overlayCrossed(uv,uvC);
+    if(overlayA && overlayC){
+        a=textureLod(first,uv,0);
+        c=textureLod(last,uv,0);
+    }
+    else if(overlayA) return c;
+    else if(overlayC) return a;
+#endif
+    if(timestamp==.5) return .5*(a+c);
+    return mix(a,c,timestamp);
+}
+
+#ifdef HUD
+// Mean channel disagreement of one warp's endpoint samples: a warp that explains the endpoints scores low.
+float warpDisagreement(vec2 uv, vec2 shift){
+    vec2 uvA, uvC;
+    warpEndpoints(uv,shift,uvA,uvC);
+    return dot(abs(textureLod(first,uvA,0).rgb-textureLod(last,uvC,0).rgb),vec3(1./3.));
+}
+
+#endif
 
 vec2 selectWarp(vec2 quarterPos, vec2 baseShift, vec2 scale, out float weight){
     vec2 quarterSize=vec2(textureSize(denseMotion,0));
@@ -78,14 +187,67 @@ bool endpointStill(vec4 a, vec4 c){
 #endif
 }
 
-void prepareStillTile(ivec2 p, ivec2 size, out vec4 stillColor[4]){
+#ifdef EVIDENCE
+shared uint lumaEv[rawWidth*rawHeight];
+shared uvec2 coreBits[16];
+shared uint coreTiles[4];
+shared uint movingCounts[4];
+
+uint lumaCode(vec3 rgb){
+    return uint(clamp(dot(rgb,vec3(.2126,.7152,.0722)),0.,1.)*255.);
+}
+uint packLuma(vec4 a, vec4 c){
+    return lumaCode(a.rgb)|(lumaCode(c.rgb)<<8);
+}
+bool evidenceStill(vec4 a, vec4 c){
+#ifdef HIGH_PRECISION
+    return endpointStill(a,c);
+#else
+    vec3 d=abs(a.rgb-c.rgb);
+    return max(d.r,max(d.g,d.b))<=2.5/255.;
+#endif
+}
+#endif
+
+void prepareStillTile(ivec2 p, ivec2 size, out vec4 stillColor[4]
+#ifdef EVIDENCE
+        , out bool hudStill[4]
+#endif
+        ){
+    uint lane=gl_LocalInvocationIndex;
+#ifndef HUD
+    if(lane==0u){
+        nearGroup=0u;
+        crossingGroup=0u;
+        ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1);
+        int width=textureSize(hudDistance,0).x;
+        for(int x=0;x<4 && tile.x+x<width;x++){
+            if(texelFetch(hudDistance,tile+ivec2(x,0),0).r<=1u) nearGroup=1u;
+        }
+    }
+#endif
+#ifdef EVIDENCE
+    if(lane<16u) coreBits[lane]=uvec2(0u);
+    if(lane<4u){
+        coreTiles[lane]=0u;
+        movingCounts[lane]=0u;
+    }
+#endif
     ivec2 local=ivec2(gl_LocalInvocationID.xy)*2;
     ivec2 origin=p-local;
     for(int y=0;y<2;y++) for(int x=0;x<2;x++){
         ivec2 q=p+ivec2(x,y), t=local+ivec2(x+2,y+2);
         bool still=true;
+#ifdef EVIDENCE
+        ivec2 edge=min(q,size-1);
+        vec4 a=texelFetch(first,edge,0), c=texelFetch(last,edge,0);
+        lumaEv[t.y*rawWidth+t.x]=packLuma(a,c);
+        hudStill[2*y+x]=evidenceStill(a,c);
+#endif
         if(all(lessThan(q,size))){
+#ifndef EVIDENCE
             vec4 a=texelFetch(first,q,0), c=texelFetch(last,q,0);
+#endif
             still=endpointStill(a,c);
 #ifdef HIGH_PRECISION
             stillColor[2*y+x]=a;
@@ -108,8 +270,15 @@ void prepareStillTile(ivec2 p, ivec2 size, out vec4 stillColor[4]){
         }
         ivec2 q=origin+t-2;
         bool outside=any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size));
+#ifdef EVIDENCE
+        ivec2 edge=clamp(q,ivec2(0),size-1);
+        vec4 a=texelFetch(first,edge,0), c=texelFetch(last,edge,0);
+        lumaEv[t.y*rawWidth+t.x]=packLuma(a,c);
+        rawStill[t.y*rawWidth+t.x]=uint(outside || endpointStill(a,c));
+#else
         rawStill[t.y*rawWidth+t.x]=uint(outside ||
             endpointStill(texelFetch(first,q,0),texelFetch(last,q,0)));
+#endif
     }
     barrier();
 
@@ -123,6 +292,83 @@ void prepareStillTile(ivec2 p, ivec2 size, out vec4 stillColor[4]){
     barrier();
 }
 
+#ifdef EVIDENCE
+ivec2 lumaAt(int i){
+    uint packed=lumaEv[i];
+    return ivec2(packed&255u,packed>>8);
+}
+
+void gradients(int i, out vec2 ga, out vec2 gc){
+    ivec2 tl=lumaAt(i-rawWidth-1), tc=lumaAt(i-rawWidth), tr=lumaAt(i-rawWidth+1);
+    ivec2 ml=lumaAt(i-1), mr=lumaAt(i+1);
+    ivec2 bl=lumaAt(i+rawWidth-1), bc=lumaAt(i+rawWidth), br=lumaAt(i+rawWidth+1);
+    ivec2 gx=(tr-tl)+2*(mr-ml)+(br-bl);
+    ivec2 gy=(bl-tl)+2*(bc-tc)+(br-tr);
+    ga=vec2(gx.x,gy.x);
+    gc=vec2(gx.y,gy.y);
+}
+
+int updateCounter(int counter, bool match){
+    return match ? min(counter+1,15) : max(counter-2,0);
+}
+
+void writeEvidence(ivec2 p, ivec2 size, bool hudStill[4]){
+    ivec2 local=ivec2(gl_LocalInvocationID.xy)*2;
+    ivec2 origin=p-local;
+    int tile=local.x/16;
+    bool gate=texelFetch(hudGate,min(p/16,textureSize(hudGate,0)-1),0).r>.5;
+    uint moved=0u;
+    uvec2 bits=uvec2(0u);
+    for(int y=0;y<2;y++) for(int x=0;x<2;x++){
+        ivec2 q=p+ivec2(x,y);
+        if(any(greaterThanEqual(q,size))) continue;
+        ivec2 t=local+ivec2(x,y);
+        bool still=hudStill[2*y+x];
+        vec2 ga,gc;
+        gradients((t.y+2)*rawWidth+t.x+2,ga,gc);
+        float ma=length(ga), mc=length(gc);
+        bool edge=ma>32. && mc>32. && dot(ga,gc)>=.9*ma*mc;
+        int packed=int(imageLoad(hudCounters,q).r);
+        int cs=packed&15, ce=packed>>4;
+        if(gate){
+            cs=updateCounter(cs,still);
+            ce=updateCounter(ce,edge);
+            int updated=cs|(ce<<4);
+            if(updated!=packed) imageStore(hudCounters,q,uvec4(uint(updated)));
+        }
+        if((cs>=8 && still) || (ce>=12 && edge))
+            bits[(t.y&7)/4]|=1u<<uint((t.y&3)*8+(t.x&7));
+        moved+=uint(!still);
+    }
+    if((bits.x|bits.y)!=0u){
+        int block=(local.y/8)*8+local.x/8;
+        atomicOr(coreBits[block][(local.y&7)/4],bits[(local.y&7)/4]);
+        atomicAdd(coreTiles[tile],uint(bitCount(bits.x)+bitCount(bits.y)));
+    }
+    if(moved!=0u) atomicAdd(movingCounts[tile],moved);
+    barrier();
+
+    int lane=int(gl_LocalInvocationIndex);
+    if(lane<16){
+        ivec2 block=origin/8+ivec2(lane%8,lane/8);
+        if(all(lessThan(block,imageSize(hudCore))))
+            imageStore(hudCore,block,uvec4(coreBits[lane],0u,0u));
+    }
+    if(lane<4){
+        ivec2 block=origin/16+ivec2(lane,0);
+        if(all(lessThan(block,imageSize(hudMoving)))){
+            ivec2 valid=min(size-block*16,ivec2(16));
+            // History-only frames can repeat the source phase on successive generated pairs.
+            imageStore(previousCoreTiles,block,imageLoad(hudCoreTiles,block));
+            // Scattered still texels in slow scenery rarely reach 16 per tile; overlay tiles do (measured on the
+            // timing clip: HUD groups 23% -> 10% of the screen with the HUD still covered).
+            imageStore(hudCoreTiles,block,uvec4(uint(coreTiles[lane]>=16u)));
+            imageStore(hudMoving,block,vec4(float(movingCounts[lane])/float(valid.x*valid.y)));
+        }
+    }
+}
+#endif
+
 bool openedStill(ivec2 local){
     int raw=(local.y+2)*rawWidth+local.x+2;
     if(rawStill[raw]==0u) return false;
@@ -134,11 +380,12 @@ bool openedStill(ivec2 local){
 }
 
 void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
-                vec2 chosen, float weight){
+                vec2 chosen, float weight, bool rim){
     vec2 uv=(vec2(p)+.5)*pixel;
-    vec4 base=warpColor(uv,baseShift*4.*motionPixel);
+    vec2 baseWarp=baseShift*4.*motionPixel, candidateWarp=chosen*4.*motionPixel;
+    vec4 base=warpColor(uv,baseWarp);
     if(weight>0.){
-        vec4 candidate=warpColor(uv,chosen*4.*motionPixel);
+        vec4 candidate=warpColor(uv,candidateWarp);
         // Match the review, which blended the separately rounded RGB8 renders.
 #ifdef HIGH_PRECISION
         base=mix(base,candidate,weight);
@@ -146,20 +393,50 @@ void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
         base=mix(roundEven(base*255.),roundEven(candidate*255.),weight)/255.;
 #endif
     }
+#ifdef HUD
+    // A rim texel stays put unless the warp explains its endpoints better. Zero motion wins ties.
+    if(rim){
+        vec4 a=texelFetch(first,p,0), c=texelFetch(last,p,0);
+        float zeroCost=dot(abs(a.rgb-c.rgb),vec3(1./3.));
+        float warpCost=warpDisagreement(uv,baseWarp);
+        if(weight>0.) warpCost=min(warpCost,warpDisagreement(uv,candidateWarp));
+        if(zeroCost<=warpCost){
+            imageStore(result,p,stayColor(p));
+            return;
+        }
+    }
+#endif
     imageStore(result,p,base);
 }
 
 void main(){
-    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
-    vec2 pixel=1./vec2(imageSize(result));
-    vec2 motionSize=vec2(imageSize(result));
+    ivec2 group=ivec2(gl_WorkGroupID.xy);
+#ifdef HUD
+    if(texelFetch(hudGroups,group,0).r==0u) return;
+#endif
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy)*2;
+    ivec2 size=imageSize(result);
+    vec2 pixel=1./vec2(size);
+    vec2 motionSize=vec2(size);
     vec2 motionPixel=1./motionSize;
     vec2 scale=motionSize*pixel;
     vec2 quarterStep=1./vec2(textureSize(denseMotion,0));
-    p*=2;
     vec4 stillColor[4];
-    prepareStillTile(p,imageSize(result),stillColor);
-    if(any(greaterThanEqual(p,imageSize(result)))) return;
+#ifdef EVIDENCE
+    bool hudStill[4];
+    prepareStillTile(p,size,stillColor,hudStill);
+    writeEvidence(p,size,hudStill);
+#else
+    prepareStillTile(p,size,stillColor);
+#endif
+#ifdef HUD
+    if(any(greaterThanEqual(p,size))) return;
+#else
+    if(nearGroup!=0u){
+        if(gl_LocalInvocationIndex==0u) imageStore(hudGroups,group,uvec4(1u));
+        return;
+    }
+#endif
     // A 2x2 block shares the visibility decision, but its four RGB warps
     // still sample the original images and dense motion at each pixel.
     vec2 center=(vec2(p)+1.)/4.;
@@ -168,17 +445,57 @@ void main(){
     vec2 centerShift=textureLod(denseMotion,center*quarterStep,0).xy;
     float weight;
     vec2 chosen=selectWarp(center,centerShift,scale,weight);
+#ifndef HUD
+    uint k=texelFetch(hudDistance,min(p/16,textureSize(hudDistance,0)-1),0).r;
+    vec2 shifts[4];
+    bool stillPixels[4];
+    bool crosses=false;
+#endif
     for(int y=0;y<2;y++) for(int x=0;x<2;x++){
         ivec2 q=p+ivec2(x,y);
-        if(any(greaterThanEqual(q,imageSize(result)))) continue;
-        if(openedStill(ivec2(gl_LocalInvocationID.xy)*2+ivec2(x,y))){
-            imageStore(result,q,stillColor[2*y+x]);
+        if(any(greaterThanEqual(q,size))) continue;
+        int i=2*y+x;
+        bool still=openedStill(ivec2(gl_LocalInvocationID.xy)*2+ivec2(x,y));
+#ifdef HUD
+        if(still){
+            imageStore(result,q,stillColor[i]);
             continue;
         }
+        vec2 uvQ=(vec2(q)+.5)*pixel;
+        // A nonzero tile distance excludes both core and rim anywhere in this tile.
+        uint near=texelFetch(hudDistance,q/16,0).r==0u ? overlayDistance(uvQ) : 5u;
+        if(near==0u){
+            imageStore(result,q,stayColor(q));
+            continue;
+        }
+#else
+        stillPixels[i]=still;
+        if(still) continue;
+#endif
         vec2 quarterPos=(vec2(q)+.5)/4.;
         if(timestamp!=.5)
             quarterPos += (2.*timestamp-1.)*textureLod(denseMotion,quarterPos*quarterStep,0).xy;
         vec2 baseShift=textureLod(denseMotion,quarterPos*quarterStep,0).xy;
-        storePixel(q,pixel,motionPixel,baseShift,chosen,weight);
+#ifdef HUD
+        storePixel(q,pixel,motionPixel,baseShift,chosen,weight,near==1u);
+#else
+        shifts[i]=baseShift;
+        vec2 uv=(vec2(q)+.5)*pixel;
+        crosses=crosses || warpNeedsCrossing(uv,baseShift*4.*motionPixel,k) ||
+            (weight>0. && warpNeedsCrossing(uv,chosen*4.*motionPixel,k));
+#endif
     }
+#ifndef HUD
+    if(crosses) atomicOr(crossingGroup,1u);
+    barrier();
+    if(gl_LocalInvocationIndex==0u) imageStore(hudGroups,group,uvec4(crossingGroup));
+    if(crossingGroup!=0u) return;
+    for(int y=0;y<2;y++) for(int x=0;x<2;x++){
+        ivec2 q=p+ivec2(x,y);
+        if(any(greaterThanEqual(q,size))) continue;
+        int i=2*y+x;
+        if(stillPixels[i]) imageStore(result,q,stillColor[i]);
+        else storePixel(q,pixel,motionPixel,shifts[i],chosen,weight,false);
+    }
+#endif
 }

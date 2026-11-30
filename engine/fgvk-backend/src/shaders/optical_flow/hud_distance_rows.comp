@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Per 16x16 tile, the distance in tiles to the nearest HUD tile in the same row capped at 16.
+#version 450
+layout(binding=16) uniform sampler nearestEdge;
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=32) uniform texture2D hudTilesTexture;
+#define hudTiles sampler2D(hudTilesTexture,nearestEdge)
+layout(binding=48,r8ui) uniform writeonly uimage2D hudRowDistance;
+
+void main(){
+    ivec2 t=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=imageSize(hudRowDistance);
+    if(any(greaterThanEqual(t,size))) return;
+    uint best=16u;
+    for(int x=max(0,t.x-15);x<min(size.x,t.x+16);x++)
+        if(texelFetch(hudTiles,ivec2(x,t.y),0).r>.5) best=min(best,uint(abs(x-t.x)));
+    imageStore(hudRowDistance,t,uvec4(best));
+}

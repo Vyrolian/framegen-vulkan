@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Gate each block on the mean of its 16x16 moving fractions, repeating edge blocks.
+#version 450
+layout(binding=16) uniform sampler nearestEdge;
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=32) uniform texture2D movingTexture;
+#define moving sampler2D(movingTexture,nearestEdge)
+layout(binding=48,r8) uniform writeonly image2D hudGate;
+
+const int lanes=16*16, tileWidth=31;
+shared uint fractions[tileWidth*tileWidth];
+shared uint rowSums[tileWidth*16];
+
+void main(){
+    ivec2 origin=ivec2(gl_WorkGroupID.xy)*16-8;
+    ivec2 size=imageSize(hudGate);
+    int lane=int(gl_LocalInvocationIndex);
+    for(int i=lane;i<tileWidth*tileWidth;i+=lanes){
+        ivec2 p=clamp(origin+ivec2(i%tileWidth,i/tileWidth),ivec2(0),size-1);
+        fractions[i]=uint(round(texelFetch(moving,p,0).r*255.));
+    }
+    barrier();
+
+    for(int i=lane;i<tileWidth*16;i+=lanes){
+        int start=(i/16)*tileWidth+i%16;
+        uint sum=0u;
+        for(int x=0;x<16;x++) sum+=fractions[start+x];
+        rowSums[i]=sum;
+    }
+    barrier();
+
+    ivec2 b=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(b,size))) return;
+    uint sum=0u;
+    for(int y=0;y<16;y++) sum+=rowSums[lane+y*16];
+    imageStore(hudGate,b,vec4(sum>=128u*255u ? 1. : 0.));
+}

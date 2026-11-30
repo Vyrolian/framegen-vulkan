@@ -948,12 +948,13 @@ namespace {
                 .shaders = shaders ? &*shaders : nullptr,
                 .imageMemoryPool{std::make_shared<vk::ImageMemoryPool>(vk)},
                 .pool{vk, optical ? vk::Limits{
-                    .sets = static_cast<uint32_t>(46 + 3 * count),
-                    .uniform_buffers = static_cast<uint32_t>(18 + 2 * count),
-                    .samplers = static_cast<uint32_t>(66 + 5 * count),
-                    // Per output: 5 sampled images per synthesis set x 2 phases, plus 1 for the PQ destination conversion.
-                    .sampled_images = static_cast<uint32_t>(98 + 11 * count),
-                    .storage_images = static_cast<uint32_t>(52 + 3 * count),
+                    // The HUD adds four fit sets per phase and two synthesis sets per phase and output.
+                    .sets = static_cast<uint32_t>(54 + 5 * count),
+                    .uniform_buffers = static_cast<uint32_t>(18 + 4 * count),
+                    .samplers = static_cast<uint32_t>(74 + 9 * count),
+                    // Output zero also binds the gate and five evidence storage images in each phase.
+                    .sampled_images = static_cast<uint32_t>(106 + 29 * count),
+                    .storage_images = static_cast<uint32_t>(66 + 7 * count),
                 } : backend::calculateDescriptorPoolLimits(
                     count, perf, requiresPqConversion(encoding)
                 )},
@@ -1219,6 +1220,8 @@ void ContextImpl::initializeImages() {
     const vk::CommandBuffer cmdbuf = this->newCommandBuffer();
     cmdbuf.begin(ctx.vk);
     cmdbuf.insertBarriers(ctx.vk, barriers);
+    if (this->opticalFlow)
+        this->opticalFlow->initialize(ctx.vk, cmdbuf.handle());
     if (this->blackImage)
         backend::initializeBlackImage(ctx.vk.get().df(), cmdbuf.handle(), this->blackImage->handle());
     // The exporter may overwrite either source before the first scheduled
@@ -1669,7 +1672,7 @@ const vk::CommandBuffer& Context::recordPrepass(bool generated) {
             const auto mark = [&marks](const std::string_view name) { marks.mark(name); };
             this->opticalFlow->luma(ctx, cmdbuf, this->fidx, mark);
             if (generated) {
-                // Optical flow fits motion from both slots' luma and keeps no temporal model state.
+                // Optical flow fits motion from both slots and prepares the previous pair's HUD map.
                 this->opticalFlow->fit(ctx, cmdbuf, this->fidx, mark);
             }
         } else {
@@ -1876,8 +1879,8 @@ void Context::scheduleFrames(std::span<const float> timestamps) {
                     names.generated);
             }
             if (this->opticalFlow) {
-                this->opticalFlow->synthesize(ctx, cmdbuf, this->fidx, i);
-                marks.mark("optical-flow-synthesis");
+                this->opticalFlow->synthesize(ctx, cmdbuf, this->fidx, i,
+                    [&marks](std::string_view name) { marks.mark(name); });
             } else {
                 const auto& pass = this->passes.at(i);
                 for (size_t j = 0; j < 7; j++) {

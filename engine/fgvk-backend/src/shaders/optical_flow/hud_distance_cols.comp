@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Per 16x16 tile, the Chebyshev distance in tiles to the nearest HUD tile capped at 16. Separable: the minimum over
+// rows y' of max(row distance at y', |y - y'|) is the minimum over all HUD tiles of max(|dx|, |dy|).
+#version 450
+layout(binding=16) uniform sampler nearestEdge;
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=32) uniform utexture2D rowTexture;
+#define rows usampler2D(rowTexture,nearestEdge)
+layout(binding=48,r8ui) uniform writeonly uimage2D hudDistance;
+
+void main(){
+    ivec2 t=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=imageSize(hudDistance);
+    if(any(greaterThanEqual(t,size))) return;
+    uint best=16u;
+    for(int y=max(0,t.y-15);y<min(size.y,t.y+16);y++)
+        best=min(best,max(texelFetch(rows,ivec2(t.x,y),0).r,uint(abs(y-t.y))));
+    imageStore(hudDistance,t,uvec4(best));
+}

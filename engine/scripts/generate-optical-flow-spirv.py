@@ -22,8 +22,16 @@ SHADERS = (
     ("full_fit", "full_fit", ()),
     ("source_patch", "source_patch", ()),
     ("aggregate_motion", "aggregate_motion", ()),
-    ("synth", "synth_forward_guide", ()),
-    ("synth_high_precision", "synth_forward_guide", ("HIGH_PRECISION",)),
+    ("hud_near", "hud_near", ()),
+    ("hud_gate", "hud_gate", ()),
+    ("hud_distance_rows", "hud_distance_rows", ()),
+    ("hud_distance_cols", "hud_distance_cols", ()),
+    ("synth_plain_evidence", "synth_forward_guide", ("EVIDENCE",)),
+    ("synth_plain_evidence_high_precision", "synth_forward_guide", ("EVIDENCE", "HIGH_PRECISION")),
+    ("synth_plain", "synth_forward_guide", ()),
+    ("synth_plain_high_precision", "synth_forward_guide", ("HIGH_PRECISION",)),
+    ("synth_hud", "synth_forward_guide", ("HUD",)),
+    ("synth_hud_high_precision", "synth_forward_guide", ("HUD", "HIGH_PRECISION")),
 )
 
 

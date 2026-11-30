@@ -5,6 +5,7 @@
 #include "../shaders/optical_flow/spirv.hpp"
 
 #include <algorithm>
+#include <cassert>
 
 using namespace fgvk::backend;
 
@@ -19,8 +20,16 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       fit(vk, optical_flow::full_fit, 3, 1, 1, 2),
       guide(vk, optical_flow::source_patch, 3, 1, 1, 2),
       aggregate(vk, optical_flow::aggregate_motion, 3, 2, 1, 2),
-      synth(vk, optical_flow::synth, 5, 1, 1, 2),
-      synthHighPrecision(vk, optical_flow::synth_high_precision, 5, 1, 1, 2),
+      hudNear(vk, optical_flow::hud_near, 3, 2, 0, 1),
+      hudGate(vk, optical_flow::hud_gate, 1, 1, 0, 1),
+      hudDistanceRows(vk, optical_flow::hud_distance_rows, 1, 1, 0, 1),
+      hudDistanceCols(vk, optical_flow::hud_distance_cols, 1, 1, 0, 1),
+      synthPlainEvidence(vk, optical_flow::synth_plain_evidence, 7, 7, 1, 2),
+      synthPlainEvidenceHighPrecision(vk, optical_flow::synth_plain_evidence_high_precision, 7, 7, 1, 2),
+      synthPlain(vk, optical_flow::synth_plain, 6, 2, 1, 2),
+      synthPlainHighPrecision(vk, optical_flow::synth_plain_high_precision, 6, 2, 1, 2),
+      synthHud(vk, optical_flow::synth_hud, 8, 1, 1, 2),
+      synthHudHighPrecision(vk, optical_flow::synth_hud_high_precision, 8, 1, 1, 2),
       pqToScRgb(vk, embedded::hdr10PqToScRgbSpirv, 1, 1, 0, 1),
       scRgbToPq(vk, embedded::scRgbToHdr10PqSpirv, 1, 1, 0, 1) {}
 
@@ -46,10 +55,12 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto halfTiles = tiles[1];
     const VkExtent2D patches{(quarter.width + 2) / 3, (quarter.height + 2) / 3};
 
-    // Keep image references stable while creating descriptor sets.
-    scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 5);
-    const auto image = [&](VkExtent2D extent, VkFormat format) -> const vk::Image* {
-        return &scratch.emplace_back(ctx.vk, extent, ctx.imageMemoryPool, format);
+    // Keep image references stable while creating descriptor sets, including the eleven HUD images.
+    scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 5 + 11);
+    [[maybe_unused]] const size_t reserved = scratch.capacity();
+    const auto image = [&](VkExtent2D extent, VkFormat format,
+            VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) -> const vk::Image* {
+        return &scratch.emplace_back(ctx.vk, extent, ctx.imageMemoryPool, format, usage);
     };
     std::array<std::array<const vk::Image*, levelCount>, 2> luma{};
     std::array<const vk::Image*, levelCount> raw{}, filtered{}, seed{};
@@ -69,6 +80,28 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto& guide = *image(quarterTiles, VK_FORMAT_R16G16B16A16_SFLOAT);
     const auto& dense = *image(quarter, VK_FORMAT_R16G16B16A16_SFLOAT);
     const auto& competing = *image(quarter, VK_FORMAT_R16G16B16A16_SFLOAT);
+    const VkExtent2D hudBlockExtent{(ctx.sourceExtent.width + 15) / 16, (ctx.sourceExtent.height + 15) / 16};
+    constexpr auto clearedUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+        | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const auto& hudCounters = *image(ctx.sourceExtent, VK_FORMAT_R8_UINT, clearedUsage);
+    const std::array hudCoreTiles{
+        image(hudBlockExtent, VK_FORMAT_R8_UINT, clearedUsage),
+        image(hudBlockExtent, VK_FORMAT_R8_UINT, clearedUsage),
+    };
+    const auto& hudMoving = *image(hudBlockExtent, VK_FORMAT_R8_UNORM, clearedUsage);
+    const auto& hudGate = *image(hudBlockExtent, VK_FORMAT_R8_UNORM, clearedUsage);
+    // One flag per 16x16 block: any overlay texel in the block. Its Chebyshev distance field, in two separable passes.
+    const VkExtent2D hudCoreExtent{(ctx.sourceExtent.width + 7) / 8, (ctx.sourceExtent.height + 7) / 8};
+    const auto& hudCore = *image(hudCoreExtent, VK_FORMAT_R32G32_UINT);
+    const auto& hudNear = *image(ctx.sourceExtent, VK_FORMAT_R8_UINT, clearedUsage);
+    const auto& hudGroups = *image(synthesisGroups, VK_FORMAT_R8_UINT);
+    const auto& hudTiles = *image(hudBlockExtent, VK_FORMAT_R8_UNORM);
+    const auto& hudRowDistance = *image(hudBlockExtent, VK_FORMAT_R8_UINT);
+    const auto& hudDistance = *image(hudBlockExtent, VK_FORMAT_R8_UINT);
+    // A reallocation would leave the image pointers above dangling.
+    assert(scratch.capacity() == reserved);
+    hudImagesToClear = {hudCounters.handle(), hudCoreTiles[0]->handle(), hudCoreTiles[1]->handle(),
+        hudMoving.handle(), hudGate.handle(), hudNear.handle()};
 
     const auto twoSamplers = [&]() {
         ManagedShaderBuilder builder;
@@ -128,14 +161,40 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             .storage(dense).storage(competing).buffer(patchStride)
             .build(ctx.vk, ctx.pool, shaders.aggregate),
             {(quarter.width + 15) / 16, (quarter.height + 7) / 8}, "of-aggregate"});
+        passes.push_back({ManagedShaderBuilder().sampled(hudCore).sampled(*hudCoreTiles[0])
+            .sampled(*hudCoreTiles[1]).sampler(nearest).storage(hudNear).storage(hudTiles)
+            .build(ctx.vk, ctx.pool, shaders.hudNear), hudBlockExtent, "of-hud-near"});
+        const VkExtent2D hudTileGroups{(hudBlockExtent.width + 15) / 16, (hudBlockExtent.height + 15) / 16};
+        passes.push_back({ManagedShaderBuilder().sampled(hudMoving).sampler(nearest)
+            .storage(hudGate).build(ctx.vk, ctx.pool, shaders.hudGate),
+            hudTileGroups, "of-hud-gate"});
+        passes.push_back({ManagedShaderBuilder().sampled(hudTiles).sampler(nearest)
+            .storage(hudRowDistance).build(ctx.vk, ctx.pool, shaders.hudDistanceRows),
+            hudTileGroups, "of-hud-distance-rows"});
+        passes.push_back({ManagedShaderBuilder().sampled(hudRowDistance).sampler(nearest)
+            .storage(hudDistance).build(ctx.vk, ctx.pool, shaders.hudDistanceCols),
+            hudTileGroups, "of-hud-distance-cols"});
 
         for (size_t i = 0; i < outputs.size(); ++i) {
-            auto builder = twoSamplers();
-            static_cast<void>(builder.sampled(first).sampled(last)
-                .sampled(dense).sampled(competing).sampled(guide));
-            synthesis.at(phase).push_back(builder.storage(outputs.at(i))
-                .buffer(ctx.constantBuffers.at(i)).build(ctx.vk, ctx.pool,
-                    ctx.highPrecision ? shaders.synthHighPrecision : shaders.synth));
+            auto plain = twoSamplers();
+            static_cast<void>(plain.sampled(first).sampled(last).sampled(dense).sampled(competing)
+                .sampled(guide).sampled(hudDistance).storage(outputs.at(i)).storage(hudGroups)
+                .buffer(ctx.constantBuffers.at(i)));
+            const auto* plainShader = ctx.highPrecision ? &shaders.synthPlainHighPrecision : &shaders.synthPlain;
+            if (i == 0) {
+                static_cast<void>(plain.sampled(hudGate).storage(hudCounters).storage(hudCore)
+                    .storage(*hudCoreTiles[0]).storage(hudMoving).storage(*hudCoreTiles[1]));
+                plainShader = ctx.highPrecision ? &shaders.synthPlainEvidenceHighPrecision : &shaders.synthPlainEvidence;
+            }
+
+            auto hud = twoSamplers();
+            synthesis.at(phase).push_back({
+                plain.build(ctx.vk, ctx.pool, *plainShader),
+                hud.sampled(first).sampled(last).sampled(dense).sampled(competing).sampled(guide)
+                    .sampled(hudDistance).sampled(hudNear).sampled(hudGroups).storage(outputs.at(i))
+                    .buffer(ctx.constantBuffers.at(i)).build(ctx.vk, ctx.pool,
+                        ctx.highPrecision ? shaders.synthHudHighPrecision : shaders.synthHud),
+            });
         }
     }
 }
@@ -165,6 +224,37 @@ void OpticalFlow::fit(const Ctx& ctx, const vk::CommandBuffer& cmd, const size_t
 }
 
 void OpticalFlow::synthesize(const Ctx& ctx, const vk::CommandBuffer& cmd,
-        size_t frame, size_t output) const {
-    synthesis.at(frame % 2).at(output).dispatch(ctx.vk, cmd, synthesisGroups);
+        size_t frame, size_t output, const OpticalFlowMark& mark) const {
+    const auto& passes = synthesis.at(frame % 2).at(output);
+    passes.plain.dispatch(ctx.vk, cmd, synthesisGroups);
+    mark("optical-flow-synthesis");
+    // ManagedShader inserts the compute dependency before reading the plain pass's group flags.
+    passes.hud.dispatch(ctx.vk, cmd, synthesisGroups);
+    mark("optical-flow-synthesis-hud");
+}
+
+void OpticalFlow::initialize(const vk::Vulkan& vk, const VkCommandBuffer cmd) const {
+    // Start with zero counters and a closed gate for the first pair.
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkClearColorValue zero{};
+    const VkClearColorValue far{.uint32 = {5}};
+    std::array<VkImageMemoryBarrier, std::tuple_size_v<decltype(hudImagesToClear)>> barriers{};
+    for (size_t i = 0; i < barriers.size(); ++i) {
+        const auto& value = i + 1 == barriers.size() ? far : zero;
+        vk.df().CmdClearColorImage(cmd, hudImagesToClear[i], VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+        barriers[i] = VkImageMemoryBarrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = hudImagesToClear[i],
+            .subresourceRange = range,
+        };
+    }
+    vk.df().CmdPipelineBarrier(cmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(barriers.size()), barriers.data());
 }
