@@ -2344,27 +2344,11 @@ void copyTailFloorKeepsAbsoluteSlots() {
         "a start exactly half an interval late rephased the slot");
 }
 
-// MB1: the drop rule. Vsync off only; a dropped batch keeps dropping; otherwise a ready newer batch and a whole-batch
-// backlog (min(3, limit) unstarted outputs) are both needed.
 void mailboxDropFollowsTheRule() {
-    for (const bool started : {false, true})
-        for (const bool newerReady : {false, true})
-            for (size_t limit = 1; limit <= 5; ++limit)
-                for (size_t unstarted = 0; unstarted <= limit; ++unstarted)
-                    expect(!DeferredPresent::mailboxDrop(false, started, unstarted, limit, newerReady),
-                        "FIFO or vsync-on batch dropped a generated output");
-    for (size_t limit = 1; limit <= 5; ++limit)
-        for (size_t unstarted = 0; unstarted <= limit; ++unstarted)
-            expect(!DeferredPresent::mailboxDrop(true, false, unstarted, limit, false),
-                "a batch dropped an output with no ready newer batch");
-    expect(DeferredPresent::mailboxDrop(true, true, 1, 5, false),
-        "a batch that had dropped an output did not drop the rest");
-    expect(DeferredPresent::mailboxDrop(true, false, 3, 5, true) && DeferredPresent::mailboxDrop(true, false, 5, 5, true),
-        "a whole-batch backlog with a ready newer batch was not dropped");
-    expect(!DeferredPresent::mailboxDrop(true, false, 2, 5, true),
-        "two unstarted outputs of five were dropped; ordinary early readiness must keep them");
-    expect(DeferredPresent::mailboxDrop(true, false, 2, 2, true) && !DeferredPresent::mailboxDrop(true, false, 1, 2, true),
-        "a limit-2 batch used the wrong threshold");
+    for (const bool stale : {false, true})
+        expect(!DeferredPresent::mailboxDrop(false, stale), "vsync-on batch dropped a generated output");
+    expect(!DeferredPresent::mailboxDrop(true, false), "a current batch dropped a generated output");
+    expect(DeferredPresent::mailboxDrop(true, true), "a stale batch kept its generated output");
 }
 
 // MB1 worker test. Batch A's first output waits on a readiness latch that the test releases only after the newer batch B
@@ -2450,6 +2434,126 @@ void mailboxReplacesBacklog(const bool mailbox) {
         expect(copyPresents.size() == 5, "vsync-on batch lost a presented output");
     }
 }
+
+struct MailboxNextReadiness {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool released{};
+    unsigned polls{};
+};
+MailboxNextReadiness mailboxNextReadiness;
+VkResult VKAPI_CALL mailboxNextWait(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t timeout) {
+    expect(device == handle<VkDevice>(52) && info->semaphoreCount == 1 &&
+        info->pSemaphores[0] == handle<VkSemaphore>(42), "mailbox next batch waited on the wrong semaphore");
+    std::unique_lock lock(mailboxNextReadiness.mutex);
+    if (timeout == 0) {
+        ++mailboxNextReadiness.polls;
+        mailboxNextReadiness.changed.notify_all();
+        return mailboxNextReadiness.released ? VK_SUCCESS : VK_TIMEOUT;
+    }
+    expect(mailboxNextReadiness.changed.wait_for(lock, 5s, [] { return mailboxNextReadiness.released; }),
+        "mailbox next batch was never released");
+    return VK_SUCCESS;
+}
+
+void mailboxAtTwoX(const bool stale) {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    DeferredPresent worker(queue, recordingPresent);
+    copySubmits.clear(); copyPresents.clear(); copyAcquireCalls = 0; copyAcquireBusyCalls = 0;
+    copyAcquireResult = VK_SUCCESS; copyAcquireImage = 2;
+    {
+        const std::lock_guard lock(mailboxLatch.mutex);
+        mailboxLatch.released = false;
+    }
+    {
+        const std::lock_guard lock(mailboxNextReadiness.mutex);
+        mailboxNextReadiness.released = stale;
+        mailboxNextReadiness.polls = 0;
+    }
+    const auto swapchain = handle<VkSwapchainKHR>(11);
+    const auto realWait = handle<VkSemaphore>(12);
+    const uint32_t realImage = 4;
+    const VkPresentInfoKHR realInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
+    const auto newerWait = handle<VkSemaphore>(13);
+    const uint32_t newerImage = 3;
+    auto newerInfo = realInfo;
+    newerInfo.pWaitSemaphores = &newerWait;
+    newerInfo.pImageIndices = &newerImage;
+    const auto copy = generatedCopy();
+    const auto slot = DeferredPresent::Clock::now() + 100ms;
+    const DeferredPresent::Readiness readiness{
+        .device = handle<VkDevice>(52), .semaphore = handle<VkSemaphore>(41), .value = 9,
+        .wait = mailboxWait, .deadline = slot + 1s, .overlap = true,
+        .acquireAtDeadline = true, .waitForImage = true, .mailbox = true, .outputInterval = 10ms,
+    };
+    expect(worker.beginBatch(2, readiness) && worker.enqueueGeneratedCopy(swapchain, nullptr, slot, copy) &&
+        worker.enqueue(realInfo, slot + 10ms), "first 2x mailbox batch rejected");
+    worker.closeBatch();
+
+    auto newerReadiness = readiness;
+    newerReadiness.semaphore = handle<VkSemaphore>(42);
+    newerReadiness.wait = mailboxNextWait;
+    expect(worker.beginBatch(2, newerReadiness) &&
+        worker.enqueueGeneratedCopy(swapchain, nullptr, slot + 20ms, copy) &&
+        worker.enqueue(newerInfo, slot + 30ms), "next 2x mailbox batch rejected");
+    worker.closeBatch();
+    {
+        const std::lock_guard lock(mailboxLatch.mutex);
+        mailboxLatch.released = true;
+    }
+    mailboxLatch.changed.notify_all();
+    {
+        std::unique_lock lock(mailboxNextReadiness.mutex);
+        expect(mailboxNextReadiness.changed.wait_for(lock, 5s, [] { return mailboxNextReadiness.polls > 0; }),
+            "next 2x batch was not polled at the first batch's start");
+        expect(DeferredPresent::Clock::now() < slot, "readiness poll finished after the first generated slot");
+        mailboxNextReadiness.released = true;
+    }
+    mailboxNextReadiness.changed.notify_all();
+
+    const auto first = worker.finish(UINT64_MAX);
+    const auto newer = worker.finish(UINT64_MAX);
+    expect(first && first->count == 2 && first->result == VK_SUCCESS &&
+        newer && newer->count == 2 && newer->result == VK_SUCCESS, "2x mailbox test lost a batch or changed its result");
+    {
+        const std::lock_guard lock(mailboxNextReadiness.mutex);
+        expect(mailboxNextReadiness.polls == 1, "next 2x batch was polled more than once");
+    }
+    const auto presented = [](const auto& call) {
+        return !call.skipped && call.skipReason != DeferredPresent::SkipReason::Mailbox;
+    };
+    expect(presented(first->calls[1]) && presented(newer->calls[0]) && presented(newer->calls[1]),
+        "2x mailbox dropped a real output or an output of the next batch");
+    const auto generated = std::pair{2u, handle<VkSemaphore>(72)};
+    if (stale) {
+        expect(first->calls[0].skipped && first->calls[0].skipReason == DeferredPresent::SkipReason::Mailbox &&
+            first->calls[1].scheduled == slot, "stale 2x batch did not give its generated slot to the real output");
+        expect(copyAcquireCalls == 1 && copySubmits.size() == 2 &&
+            copySubmits[0].count == 0 && copySubmits[1].count == 1,
+            "stale 2x generated output acquired an image or queued a copy");
+        expect(copyPresents == decltype(copyPresents){{4u, realWait}, generated, {3u, newerWait}},
+            "stale 2x batch presented the wrong outputs or order");
+    } else {
+        expect(presented(first->calls[0]), "late readiness of the next batch dropped an on-time 2x output");
+        expect(copyAcquireCalls == 2 && copySubmits.size() == 2 &&
+            copySubmits[0].count == 1 && copySubmits[1].count == 1,
+            "on-time 2x generated outputs did not each acquire and copy once");
+        expect(copyPresents == decltype(copyPresents){generated, {4u, realWait}, generated, {3u, newerWait}},
+            "on-time 2x batches presented the wrong outputs or order");
+    }
+}
+
+void mailboxKeepsOnTimeOutput() {
+    mailboxAtTwoX(false);
+}
+
+void mailboxStaleBatchAtTwoX() {
+    mailboxAtTwoX(true);
+}
+
 }
 
 // Wraps the fake present above. The latch is the only difference from its

@@ -191,9 +191,11 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
     readiness.trueFifo = this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR;
     // TF2: every present mode waits for the lower image; only FIFO also holds the game (trueFifo).
     readiness.waitForImage = true;
-    // MB1: vsync off only. A ready newer batch replaces this batch's unsent generated outputs (see DeferredPresent::mailboxDrop).
+    // MB3: unthrottled modes only (IMMEDIATE, MAILBOX, FIFO_LATEST_READY). The worker checks for a ready next batch at
+    // batch start (see DeferredPresent::mailboxDrop).
     readiness.mailbox = this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
-            this->currentPresentMode == VK_PRESENT_MODE_MAILBOX_KHR;
+            this->currentPresentMode == VK_PRESENT_MODE_MAILBOX_KHR ||
+            this->currentPresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
     readiness.outputInterval = outputInterval;
     readiness.arrival = this->pacingProfile ? arrival : DiagnosticsClock::time_point{};
     if (this->pacingProfile && present_diagnostics::pacingGpuProfileEnabled()) {

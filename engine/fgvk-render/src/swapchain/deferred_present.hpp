@@ -430,8 +430,8 @@ public:
         bool trueFifo{};
         // TF2: a generated output waits for its lower image instead of giving up or expediting, in every present mode.
         bool waitForImage{};
-        // MB1, vsync off (IMMEDIATE or MAILBOX): a ready newer batch replaces this batch's unsent worker-copy generated
-        // outputs once min(3, limit) of its outputs are unsent; its real takes the first freed slot. Never FIFO or FIFO_RELAXED.
+        // MB3: IMMEDIATE, MAILBOX or FIFO_LATEST_READY: drop worker-copy generated outputs if the next
+        // batch is ready at this batch's start. The real takes the first freed slot.
         bool mailbox{};
         Clock::duration outputInterval{};
         // Diagnostics only: limiter arrival of the batch. Set only with the pacing profile.
@@ -573,13 +573,12 @@ public:
             Clock::time_point previousStarted, Clock::duration interval) {
         return (previousStarted > previousScheduled + interval / 2 ? previousStarted : previousScheduled) + interval;
     }
-    // MB1: vsync off only (IMMEDIATE or MAILBOX). A worker-copy generated output of a backlogged batch is dropped, with every
-    // later generated output of that batch, when a newer batch is ready and at least min(3, limit) of the batch's outputs
-    // are unstarted: the newer batch replaces the backlog instead of queueing behind it. Once one output is dropped
-    // (`started`), the rest follow without another check. Three is the least that drops a whole-batch backlog and keeps an
-    // ordinary early readiness (one output early) from dropping a generated output. FIFO never sets `mailbox`.
-    static bool mailboxDrop(bool mailbox, bool started, size_t unstarted, size_t limit, bool newerReady) {
-        return mailbox && (started || (newerReady && unstarted >= std::min<size_t>(3, limit)));
+    // MB3: IMMEDIATE, MAILBOX or FIFO_LATEST_READY. A batch is stale if the next batch is already ready
+    // when the worker starts it, after its readiness wait. Drop its worker-copy generated outputs and
+    // give its real the first freed slot. Readiness later in the batch never triggers a drop.
+    // FIFO and FIFO_RELAXED never set mailbox.
+    static bool mailboxDrop(bool mailbox, bool stale) {
+        return mailbox && stale;
     }
 
     // submit is the device's vkQueueSubmit. X3 uses it to signal an application present fence
@@ -2105,9 +2104,9 @@ private:
         }
     }
 
-    // MB1: whether the newer pending batch's readiness has already passed, without waiting. Only the second pending batch
-    // counts, and only once it has an output. The readiness fields are copied under mutex; Vulkan is called after the
-    // lock is released, with a zero timeout. No readiness wait means the batch is ready. Worker thread only.
+    // MB3: poll once at batch start, after its own readiness wait. Only the second pending batch
+    // counts, once it has an output. Copy the readiness fields under mutex, then poll Vulkan with a zero
+    // timeout after releasing the mutex. A batch without a readiness wait is ready. Worker thread only.
     bool newerBatchReady() {
         VkDevice device{};
         VkSemaphore semaphore{};
@@ -2144,6 +2143,7 @@ private:
         // outputs of the same batch keep their requested spacing from it.
         Clock::duration batchShift{};
         bool readinessMiss{};
+        bool staleBatch{};
         // F7 rule 3: the first output's readiness succeeded only in the extension.
         bool lateReadiness{};
         VkResult readinessResult{VK_SUCCESS};
@@ -2316,6 +2316,7 @@ private:
                 batchPhaseJustInTime = ready.justInTime;
                 batchShift = {};
                 readinessMiss = false;
+                staleBatch = false;
                 lateReadiness = false;
                 readinessResult = VK_SUCCESS;
                 readinessStarted = readinessFinished = {};
@@ -2404,6 +2405,7 @@ private:
                         }
                     }
                 }
+                staleBatch = ready.mailbox && !readinessMiss && newerBatchReady();
                 batchShift = unmovedReady - current.deadline;
             }
             if (prep.acquired && current.copy.acquireProbe)
@@ -2414,21 +2416,12 @@ private:
             if (!ready.acquireAtDeadline && (current.internalActive || earlyGenerated) &&
                     !readinessMiss && !prep.prepared && !prep.settled)
                 prepare();
-            // MB1: vsync off, a ready newer batch drops this worker-copy generated output and every later generated output of
-            // the batch (see mailboxDrop). A prepared generated output is never dropped. The dropped output frees its unmoved
-            // slot for the real (step (a) above), and it skips the sleep below.
+            // MB3: drop eligible generated outputs only if the batch was stale at its start.
+            // A dropped output skips the wait below and frees its unmoved slot for the real.
             bool mailboxSkip{};
             if (ready.mailbox && current.generated && current.copyActive && !(earlyGenerated && prep.prepared) &&
                     !prep.settled && !readinessMiss) {
-                const bool started = batch.mailboxSlot != Clock::time_point::max();
-                size_t unstarted{};
-                {
-                    const std::lock_guard producedLock(mutex);
-                    unstarted = batch.produced - index;
-                }
-                // The newer batch is polled only when the rule can drop this output.
-                const bool newerReady = !started && unstarted >= std::min<size_t>(3, limit) && newerBatchReady();
-                mailboxSkip = mailboxDrop(ready.mailbox, started, unstarted, limit, newerReady);
+                mailboxSkip = mailboxDrop(ready.mailbox, staleBatch);
                 if (mailboxSkip) batch.mailboxSlot = std::min(batch.mailboxSlot, unmovedReady);
             }
             const auto scheduledDeadline = deadline;
