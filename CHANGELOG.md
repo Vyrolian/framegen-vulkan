@@ -2,6 +2,17 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
+## 1.5.0
+
+- **Built-in optical flow:** frame generation works without Lossless Scaling and is the default. On an RTX 4060 Laptop GPU at 1440p and 2×, it costs less GPU time than Lossless Scaling in Performance mode at 80% flow scale.
+- **Steady HUDs and overlays:** the built-in optical flow detects static game overlays and never warps pixels across them.
+- **Lossless Scaling is opt-in:** check **Use Lossless Scaling** in the settings window to use it. Its Flow scale, Performance mode and Lossless.dll settings appear under the checkbox and stay saved when it is turned off. Upgrading switches to the built-in optical flow; check **Use Lossless Scaling** to keep using Lossless.
+- **Every frame shown with VSync:** in FIFO, every generated and real frame is shown in order instead of being skipped when the screen is busy.
+- **No lingering backlog with VSync off:** after a hitch, a queued batch drops its unsent generated frames instead of staying behind for seconds.
+- **Clean first frames:** a game that starts with frame generation on no longer shows generated frames built from empty history.
+- **Low latency is always on:** just-in-time release at a cap is permanent and the **Low latency** checkbox is removed; existing `low_latency` keys are ignored.
+- **Wayland swapchain recovery:** replacing a Wayland swapchain and recovering from rejected presents no longer waits on retired fences.
+
 ## 1.4.0
 
 - **Lossless.dll is chosen, not searched:** games use only the configured `dll` path; without one, frame generation stays off and the log says that no path is set.
