@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Build three luma levels with the original floor average at each level.
+#version 450
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=32) uniform utexture2D fineTexture;
+#define fine usampler2D(fineTexture,nearestEdge)
+layout(binding=48,r8ui) uniform writeonly uimage2D level4;
+layout(binding=49,r8ui) uniform writeonly uimage2D level5;
+layout(binding=50,r8ui) uniform writeonly uimage2D level6;
+
+shared uint luma4[16][16];
+shared uint luma5[8][8];
+
+void main() {
+    ivec2 lane = ivec2(gl_LocalInvocationID.xy);
+    ivec2 group = ivec2(gl_WorkGroupID.xy);
+    ivec2 p4 = group*16 + lane;
+    ivec2 size4 = imageSize(level4);
+    if (all(lessThan(p4,size4))) {
+        ivec2 last = textureSize(fine,0)-1;
+        uint sum = 0u;
+        for (int y=0; y<2; ++y) for (int x=0; x<2; ++x)
+            sum += texelFetch(fine,min(2*p4+ivec2(x,y),last),0).r;
+        luma4[lane.y][lane.x] = sum/4u;
+        imageStore(level4,p4,uvec4(sum/4u));
+    }
+    barrier();
+
+    // Aligned blocks keep all 2x2 parents local. Clamp in image coordinates
+    // so a level that has already shrunk to one texel repeats that texel.
+    ivec2 p5 = group*8 + lane;
+    ivec2 size5 = imageSize(level5);
+    if (all(lessThan(lane,ivec2(8))) && all(lessThan(p5,size5))) {
+        uint sum = 0u;
+        for (int y=0; y<2; ++y) for (int x=0; x<2; ++x) {
+            ivec2 q = min(2*p5+ivec2(x,y),size4-1) - group*16;
+            sum += luma4[q.y][q.x];
+        }
+        luma5[lane.y][lane.x] = sum/4u;
+        imageStore(level5,p5,uvec4(sum/4u));
+    }
+    barrier();
+
+    ivec2 p6 = group*4 + lane;
+    if (all(lessThan(lane,ivec2(4))) && all(lessThan(p6,imageSize(level6)))) {
+        uint sum = 0u;
+        for (int y=0; y<2; ++y) for (int x=0; x<2; ++x) {
+            ivec2 q = min(2*p6+ivec2(x,y),size5-1) - group*8;
+            sum += luma5[q.y][q.x];
+        }
+        imageStore(level6,p6,uvec4(sum/4u));
+    }
+}

@@ -11,7 +11,7 @@ using namespace fgvk::backend;
 
 OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
     : luma(vk, optical_flow::half_luma, 1, 3, 0, 2),
-      downLuma(vk, optical_flow::down_luma, 1, 1, 0, 1),
+      downLuma(vk, optical_flow::down_luma3, 1, 3, 0, 1),
       search(vk, fp16 ? std::span<const uint32_t>(optical_flow::half_search_fp16)
                       : std::span<const uint32_t>(optical_flow::half_search), 3, 1, 1, 2),
       filter(vk, optical_flow::coarse_filter, 1, 1, 0, 1),
@@ -122,10 +122,10 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         auto& pyramid = lumaPasses[phase];
         pyramid.push_back({twoSamplers().sampled(source).storage(*newest[1]).storage(*newest[2])
             .storage(*newest[3]).build(ctx.vk, ctx.pool, shaders.luma), lumaGroups, "of-luma"});
-        for (uint32_t level = 4; level < levelCount; ++level)
-            pyramid.push_back({ManagedShaderBuilder().sampled(*newest[level - 1])
-                .storage(*newest[level]).sampler(nearest).build(ctx.vk, ctx.pool, shaders.downLuma),
-                {(extents[level].width + 15) / 16, (extents[level].height + 7) / 8}, "of-down-luma"});
+        pyramid.push_back({ManagedShaderBuilder().sampled(*newest[3])
+            .storage(*newest[4]).storage(*newest[5]).storage(*newest[6])
+            .sampler(nearest).build(ctx.vk, ctx.pool, shaders.downLuma),
+            add_shift_extent(extents[4], 15, 4), "of-down-luma"});
         const auto& aHalf = *oldest[1];
         const auto& cHalf = *newest[1];
         const auto& a = *oldest[quarterLevel];
