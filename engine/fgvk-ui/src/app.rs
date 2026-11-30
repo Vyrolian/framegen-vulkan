@@ -684,7 +684,7 @@ impl App {
         }
         hint(
             ui,
-            "Off: the built-in optical flow at 100% flow scale. On: Lossless Scaling with the settings below. Applies to all profiles at the next game launch; turning it off keeps these settings.",
+            "Replaces the built-in optical flow. Applies to all profiles at the next game launch.",
         );
         if !lossless {
             self.quality = None;
