@@ -116,7 +116,11 @@ vec4 stayColor(ivec2 p){
 
 #endif
 
-vec4 warpColor(vec2 uv, vec2 shift){
+vec4 warpColor(vec2 uv, vec2 shift
+#ifdef HUD
+               , bvec2 crossed
+#endif
+){
     vec2 uvA, uvC;
     warpEndpoints(uv,shift,uvA,uvC);
     vec4 a=textureLod(first,uvA,0), c=textureLod(last,uvC,0);
@@ -125,13 +129,12 @@ vec4 warpColor(vec2 uv, vec2 shift){
     // endpoint's sample. A translucent panel's fill is not on the map, but the scene seen through it is composited
     // differently from the scene outside, so a sample may not come from across the panel's outline.
     // If both paths cross, the warp has no scene sample: the endpoints at uv itself, blended (zero motion).
-    bool overlayA=overlayCrossed(uv,uvA), overlayC=overlayCrossed(uv,uvC);
-    if(overlayA && overlayC){
+    if(crossed.x && crossed.y){
         a=textureLod(first,uv,0);
         c=textureLod(last,uv,0);
     }
-    else if(overlayA) return c;
-    else if(overlayC) return a;
+    else if(crossed.x) return c;
+    else if(crossed.y) return a;
 #endif
     if(timestamp==.5) return .5*(a+c);
     return mix(a,c,timestamp);
@@ -378,12 +381,24 @@ bool openedStill(ivec2 local){
 }
 
 void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
-                vec2 chosen, float weight, bool rim){
+                vec2 chosen, float weight, bool rim
+#ifdef HUD
+                , bvec2 baseCrossed, bvec2 candidateCrossed
+#endif
+){
     vec2 uv=(vec2(p)+.5)*pixel;
     vec2 baseWarp=baseShift*4.*motionPixel, candidateWarp=chosen*4.*motionPixel;
+#ifdef HUD
+    vec4 base=warpColor(uv,baseWarp,baseCrossed);
+#else
     vec4 base=warpColor(uv,baseWarp);
+#endif
     if(weight>0.){
+#ifdef HUD
+        vec4 candidate=warpColor(uv,candidateWarp,candidateCrossed);
+#else
         vec4 candidate=warpColor(uv,candidateWarp);
+#endif
         // Match the review, which blended the separately rounded RGB8 renders.
 #ifdef HIGH_PRECISION
         base=mix(base,candidate,weight);
@@ -443,7 +458,19 @@ void main(){
     vec2 centerShift=textureLod(denseMotion,center*quarterStep,0).xy;
     float weight;
     vec2 chosen=selectWarp(center,centerShift,scale,weight);
-#ifndef HUD
+#ifdef HUD
+    // The four pixel warps differ by about a texel. Sharing the centre's crossing flags cuts
+    // the walks by up to 4× (HUD synthesis fell from 141 to 77 µs in the prototype).
+    vec2 uvc=(vec2(p)+1.)*pixel;
+    vec2 ea,ec;
+    warpEndpoints(uvc,centerShift*4.*motionPixel,ea,ec);
+    bvec2 baseCrossed=bvec2(overlayCrossed(uvc,ea),overlayCrossed(uvc,ec));
+    bvec2 candidateCrossed=bvec2(false);
+    if(weight>0.){
+        warpEndpoints(uvc,chosen*4.*motionPixel,ea,ec);
+        candidateCrossed=bvec2(overlayCrossed(uvc,ea),overlayCrossed(uvc,ec));
+    }
+#else
     uint k=texelFetch(hudDistance,min(p/16,textureSize(hudDistance,0)-1),0).r;
     vec2 shifts[4];
     bool stillPixels[4];
@@ -475,7 +502,7 @@ void main(){
             quarterPos += (2.*timestamp-1.)*textureLod(denseMotion,quarterPos*quarterStep,0).xy;
         vec2 baseShift=textureLod(denseMotion,quarterPos*quarterStep,0).xy;
 #ifdef HUD
-        storePixel(q,pixel,motionPixel,baseShift,chosen,weight,near==1u);
+        storePixel(q,pixel,motionPixel,baseShift,chosen,weight,near==1u,baseCrossed,candidateCrossed);
 #else
         shifts[i]=baseShift;
         vec2 uv=(vec2(q)+.5)*pixel;

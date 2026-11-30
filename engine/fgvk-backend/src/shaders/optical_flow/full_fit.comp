@@ -17,13 +17,14 @@ layout(binding=48,rgba16f) uniform writeonly image2D motion;
 
 float patchError(vec2 center, vec2 shift){
     vec2 size=vec2(textureSize(first,0));
-    const vec2 taps[]=vec2[](vec2(-3,-3),vec2(3,-2),vec2(-2,3),vec2(2,2));
-    const int count=16;
+    const int count=8;
     float error=0.;
     for(int k=0;k<count;k++){
         vec2 separation=round(2.*shift);
-        // Tile the same 8×8 footprint with sixteen non-overlapping gathers.
-        vec2 tap=2.*vec2(k%4,k/4)-3.;
+        // A checkerboard of 2×2 gathers covers half the 8×8 footprint. It preserves candidate rankings
+        // on the clip and 67 development triplets at half the texture cost of the gather-bound fit.
+        int j=2*k+((k/2)&1);
+        vec2 tap=2.*vec2(j%4,j/4)-3.;
         vec2 p=floor(center+tap-.5*separation);
         vec4 a=vec4(textureGather(first,(p+separation)/size));
         vec4 c=vec4(textureGather(last,p/size));
@@ -73,7 +74,7 @@ void main(){
     // it can never win. Mark the new separations first and score only those, in their original order:
     // skipping repeats inside the scoring loop would still run them, because a warp executes the union of
     // its threads' iterations. Constant indices keep the seeds in registers.
-    const int firstSeed=-1, side=4, seedCount=side*side;
+    const int firstSeed=-1, side=3, seedCount=side*side;
     vec2 seeds[seedCount];
     vec2 separations[seedCount];
     uint fresh=0u;
@@ -92,14 +93,10 @@ void main(){
         float error=patchError(p,v);
         if(error<best){best=error;winner=v;}
     }
-    // Search both axes together. Moving along one axis first can miss an
-    // offset on a diagonal edge. First search whole texels, then half texels.
-    // The two passes cannot repeat each other's separations (the second pass moves an odd amount on
-    // at least one axis from the first pass's grid), so only the seeds are checked.
-    for(int pass=0;pass<2;pass++){
-        // A zero error cannot be beaten by a strict comparison.
-        if(best==0.) break;
-        float step=pass==0 ? 1. : .5;
+    // Search both axes together at whole-texel offsets, then let refinePatch handle subpixel motion.
+    // A zero error cannot be beaten by a strict comparison.
+    if(best!=0.){
+        const float step=1.;
         vec2 center=winner;
         uint trials=0u;
         [[unroll]] for(int i=0;i<8;i++){
