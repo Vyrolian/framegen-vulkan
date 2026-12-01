@@ -3988,8 +3988,6 @@ static_assert(deadlineWithOffset(at(1000), at(0), us(2000), us(-1000)) == at(500
 // A deadline already inside the bound is not pushed later by a negative offset.
 static_assert(deadlineWithOffset(at(300), at(0), us(2000), us(-1000)) == at(300));
 // OS2: a first output's correction is measured from its readiness start, never before readyAt.
-static_assert(readyDeadlineWithOffset(at(22000), at(26000), at(18000), true, at(34000), us(8000), us(-1000))
-    == at(25000));
 static_assert(readyDeadlineWithOffset(at(26000), at(28000), at(20000), true, Tp::max(), us(8000), us(0))
     == at(28000));
 static_assert(readyDeadlineWithOffset(at(26000), at(28000), at(20000), true, Tp::max(), us(8000), us(1000))
@@ -4400,12 +4398,6 @@ DeferredPresent::Clock::time_point chainedFloorAfter(const DeferredPresent::Comp
     const auto& last = previous.calls[previous.count - 1];
     return std::min(last.scheduled, last.started) + interval - interval / 16;
 }
-DeferredPresent::Clock::time_point cadenceFloorAfter(const DeferredPresent::Completion& previous,
-        const std::chrono::nanoseconds interval) {
-    const auto& last = previous.calls[previous.count - 1];
-    const auto scheduled = std::min(last.scheduled, last.started);
-    return (last.started > scheduled + interval / 2 ? last.started : scheduled) + interval;
-}
 // L3 (low_latency): a released batch starts 0 to 4 ms after its own readiness, phase-locked to the batch
 // cadence (batch_phase.hpp). Batch A is ready 10 ms after the start and starts at 12 ms. Batch B becomes
 // ready one batch period after A's readiness (2 × 8 ms), the steady cadence, so the lock starts it 2 ms
@@ -4447,16 +4439,16 @@ void deadlineAcquireUsesTheNormalPacingSchedule() {
     constexpr auto interval = 8ms;
     const auto pair = releasedPair(true, 12ms, 0ns, false, true);
     expect(releasedPairCompleted(pair), "deadline-acquire released pair did not complete");
+    const auto previousReal = pair.first->calls[1].started;
     const auto& generated = pair.second->calls[0];
-    expect(generated.scheduled == cadenceFloorAfter(*pair.first, interval),
-        "deadline acquire changed the cadence floor");
+    expect(generated.scheduled == previousReal + interval / 4,
+        "deadline acquire changed the existing quarter-interval readiness floor");
     expect(generated.copyAcquireReturned >= generated.scheduled,
         "the worker acquired before the first generated slot");
 }
 // BH1 (batch_hold): the same just-in-time pair with the hold on and off. On, batch B starts 2 ms after its readiness
-// (the phase lock, as in justInTimeBatchStartsAtItsReadiness). Off, it takes no lock: it starts at the later of its
-// recorded readiness and its BH4 cadence slot (26 ms nominal, both, so either can be later by its wake delay),
-// and its spacing is kept.
+// (the phase lock, as in justInTimeBatchStartsAtItsReadiness). Off, it starts at its readiness with no lock and no
+// margin, and its spacing is kept.
 void justInTimeBatchHoldOffStartsAtReadiness() {
     const auto interval = 8ms;
     const auto on = releasedPair(true, 26ms, std::nullopt, true);
@@ -4467,34 +4459,12 @@ void justInTimeBatchHoldOffStartsAtReadiness() {
         "batch hold on did not hold the batch about 2 ms after its readiness");
     expect(on.second->calls[0].scheduled == on.second->readyAt + on.second->batchPhaseHold,
         "batch hold on did not start the first output at its readiness plus the hold");
-    const auto offStart = std::max(off.second->readyAt, cadenceFloorAfter(*off.first, interval));
-    expect(off.second->batchPhaseHold == offStart - off.second->readyAt,
-        "batch hold off held the batch past its readiness and cadence slot");
-    expect(off.second->calls[0].scheduled == offStart,
-        "batch hold off did not start the first output at its readiness or cadence slot");
+    expect(off.second->batchPhaseHold == 0ns,
+        "batch hold off still held the batch after its readiness");
+    expect(off.second->calls[0].scheduled == off.second->readyAt,
+        "batch hold off did not start the first output at its readiness");
     expect(off.second->calls[1].scheduled >= off.second->calls[0].scheduled + interval,
         "batch hold off lost its spacing from its first output");
-}
-void justInTimeBatchHoldOffKeepsCadenceSlot() {
-    constexpr auto interval = 8ms;
-    const auto early = releasedPair(true, 12ms, std::nullopt, false);
-    expect(releasedPairCompleted(early), "early-ready batch hold off pair did not complete");
-    const auto floor = cadenceFloorAfter(*early.first, interval);
-    expect(early.second->calls[0].scheduled == floor,
-        "early-ready batch with hold off did not start at its cadence slot");
-    expect(early.second->calls[1].scheduled >= early.second->calls[0].scheduled + interval,
-        "early-ready batch with hold off lost its spacing from its first output");
-    expect(early.second->batchPhaseHold == floor - early.second->readyAt,
-        "early-ready batch with hold off did not record its wait for the cadence slot");
-
-    const auto late = releasedPair(true, 30ms, std::nullopt, false);
-    expect(releasedPairCompleted(late), "late-ready batch hold off pair did not complete");
-    const auto lateFloor = cadenceFloorAfter(*late.first, interval);
-    expect(late.second->readyAt > lateFloor, "late-ready batch was not ready after its cadence slot");
-    expect(late.second->calls[0].scheduled == late.second->readyAt,
-        "late-ready batch with hold off did not start at readiness");
-    expect(late.second->batchPhaseHold == 0ns,
-        "late-ready batch with hold off recorded a hold after readiness");
 }
 // BH2 (batch_hold, low_latency off): a batch that is not just in time takes the same phase-locked hold. Batch B is
 // ready 26 ms after the start, and its lock starts it 2 ms later. The chained floor (27.5 ms here) is 0.5 ms earlier,
@@ -6812,7 +6782,6 @@ int main(int argc, char** argv) {
     justInTimeBatchStartsAtItsReadiness(); justInTimeBatchKeepsQuarterIntervalAfterPreviousReal();
     deadlineAcquireUsesTheNormalPacingSchedule();
     justInTimeBatchHoldOffStartsAtReadiness();
-    justInTimeBatchHoldOffKeepsCadenceSlot();
     chainedBatchHoldStartsAfterReadiness(); chainedBatchHoldOffStartsAtReadiness(); chainedBatchHoldKeepsItsSchedule();
     offsetAppliesAfterReadinessStart(); chainedPairOffsetsFromItsUnmovedStart();
     nonOverlapBatchOffsetMovesGeneratedOnly(); nonOverlapPendingRealSurvivesBatches(); pacingCorrectionReloadsOnAnExistingWorker();

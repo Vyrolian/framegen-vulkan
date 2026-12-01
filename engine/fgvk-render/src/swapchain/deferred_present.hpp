@@ -416,11 +416,13 @@ public:
         // are skipped only for readiness, stopping, or no lower image at the end of
         // their give-up window. Late readiness gets one bounded extension.
         bool overlap{};
-        // Just in time: released and detached ready batches with low_latency or batch_hold (BH3).
+        // Just in time: released batches with low_latency or batch_hold, and detached ready batches with
+        // low_latency or batch_hold (BH3). The first output starts at a phase-locked time just after the batch's
+        // readiness (BatchPhaseLock). Only the previous real output's start plus a quarter interval can
+        // hold it later (see run()). The chain floor from the previous batch's planned phase is not applied.
         bool justInTime{};
-        // batch_hold: the phase lock adds its 2 ms margin to the batch's start, just in time or not.
-        // Off starts a just-in-time batch at the later of readiness and the cadence slot
-        // (one output interval after the previous slot, computed by copyTailFloor).
+        // batch_hold: the phase lock adds its 2 ms margin to the batch's start, just in time or not. Off starts
+        // the batch at its readiness, with no lock; a just-in-time batch keeps the quarter-interval guard.
         bool batchHold{false};
         bool acquireAtDeadline{};
         // TF1: FIFO with late acquire keeps every output in order; a generated output waits for its lower image.
@@ -2358,30 +2360,28 @@ private:
                     } else {
                         readyAt = Clock::now();
                         slack = unmovedReady - readyAt;
-                        // L3: with batch_hold on, a just-in-time batch starts at its phase-locked time.
-                        // The quarter-interval guard after the previous actual start can hold it later,
-                        // and the lock then follows that start.
-                        // BH4: with batch_hold off, a just-in-time batch starts at the later of readiness
-                        // and the cadence slot, one interval after the previous slot (copyTailFloor).
-                        // BH2: a cap-scheduled batch with batch_hold on takes the phase-locked start;
-                        // its scheduled deadline can hold it later. batchShift carries the readiness
-                        // shift to the batch's later outputs.
+                        // L3: a just-in-time batch starts at its phase-locked time after its readiness
+                        // (batch_phase.hpp). Only the quarter-interval guard after the previous real
+                        // output's actual start can hold it later, and the lock then follows that start.
+                        // BH2: a batch that is not just in time (only the cap-scheduled path, whose deadlines are the
+                        // cap grid, since BH3) takes the same phase-locked start with batch_hold on, and no guard
+                        // (the schedule spaces those). Its scheduled deadline below can hold it later.
+                        // batchShift below carries the start to the batch's later outputs.
+                        // batch_hold off: the start is the readiness itself, with no lock and no margin.
+                        // The lock stays reset, so a later batch_hold on starts from no phase.
                         auto start = readyAt;
                         if (ready.justInTime) {
                             if (ready.batchHold) {
                                 start = batchPhase.start(readyAt, ready.outputInterval * static_cast<int64_t>(limit));
-                                if (havePrevious) {
-                                    const auto guard = previousStarted + ready.outputInterval / 4;
-                                    if (guard > start) {
-                                        start = guard;
-                                        batchPhase.forceStart(start);
-                                    }
-                                }
                             } else {
                                 batchPhase.reset();
-                                if (havePrevious && ready.outputInterval > Clock::duration::zero())
-                                    start = std::max(start, copyTailFloor(previousScheduled, previousStarted,
-                                        ready.outputInterval));
+                            }
+                            if (havePrevious) {
+                                const auto guard = previousStarted + ready.outputInterval / 4;
+                                if (guard > start) {
+                                    start = guard;
+                                    if (ready.batchHold) batchPhase.forceStart(start);
+                                }
                             }
                         } else if (ready.batchHold) {
                             start = batchPhase.start(readyAt, ready.outputInterval * static_cast<int64_t>(limit));
