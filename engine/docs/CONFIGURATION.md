@@ -48,7 +48,7 @@ The window has these controls:
 | Frame generation | `Off` or a fixed `2x` to `5x` multiplier. |
 | Flow scale | `flow_scale` from 25% to 100%, shown while Use Lossless Scaling is checked. Higher values track motion more precisely and cost more GPU time. |
 | FPS limit | Optional real-FPS cap, stored as `base_fps_cap`. Turn it off to remove the manual cap. |
-| Batch hold | `batch_hold` for the selected profile. Off by default; on, each output batch starts about 2 ms after its frames are ready. Applies live. |
+| Batch hold | `batch_hold` for the selected profile. On by default:  each output batch starts about 2 ms after its frames are ready. Applies live. |
 | Performance mode | `performance_mode` for the selected profile, shown while Use Lossless Scaling is checked. |
 | Use Lossless Scaling | `[global] optical_flow = false`. Selects Lossless Scaling at the next game launch and shows its Flow scale, Performance mode and Lossless.dll settings. Unchecked (the default) selects the built-in optical flow; the Lossless settings stay saved. |
 | FP16 (faster) | `[global] allow_fp16`. Restart the game to apply. |
@@ -81,7 +81,7 @@ Enable `frame_generation_provisioned` before launching to allow Frame Generation
 | --- | --- |
 | `multiplier` | Fixed output multiplier, 2–5. Start at 2. |
 | `base_fps_cap` | Limits real FPS. Off adds no manual cap. |
-| `batch_hold` | Off by default. Off starts each output batch at its readiness (or at its schedule, when that is later): up to about 2 ms less latency, slightly less even. On starts each output batch about 2 ms after its frames are ready, phase-locked to the batch cadence, so GPU timing wobble does not show as uneven frames. Live. |
+| `batch_hold` | On by default. Off starts each output batch at its readiness (or at its schedule, when that is later): up to about 2 ms less latency, slightly less even. On starts each output batch about 2 ms after its frames are ready, phase-locked to the batch cadence, so GPU timing wobble does not show as uneven frames. Live. |
 
 Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_auto_base_fps_cap`, `adaptive_fractional_real_frame_priority`, `adaptive_target_refresh_rate`, `target_fps`, `dynamic_cadence_recovery`, and `dynamic_cadence_probe_interval_seconds`. These keys are accepted and ignored: a profile with `adaptive = true` runs Fixed with its `multiplier`, and framegen-vulkan does not write them.
 

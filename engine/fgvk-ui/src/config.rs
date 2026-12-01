@@ -41,7 +41,7 @@ const DEFAULT_OPTICAL_FLOW: bool = true;
 const DEFAULT_PACING_CORRECTION: bool = true;
 const DEFAULT_REAL_PRESENT_LEAD: bool = true;
 const DEFAULT_PERFORMANCE_MODE: bool = false;
-const DEFAULT_BATCH_HOLD: bool = false;
+const DEFAULT_BATCH_HOLD: bool = true;
 
 /// Chooses the configuration path from an environment lookup.
 ///
@@ -1149,16 +1149,16 @@ mod tests {
     }
 
     #[test]
-    fn batch_hold_defaults_off_and_round_trips() {
+    fn batch_hold_defaults_on_and_round_trips() {
         let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\n");
         assert!(
-            !profiles(&doc).remove(0).batch_hold,
-            "missing key reads as off"
+            profiles(&doc).remove(0).batch_hold,
+            "missing key reads as on"
         );
         let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\nbatch_hold = 0\n");
         assert!(
-            !profiles(&doc).remove(0).batch_hold,
-            "non-boolean reads as off"
+            profiles(&doc).remove(0).batch_hold,
+            "non-boolean reads as the default (on)"
         );
 
         let dir = temp_dir("batch-hold");
@@ -1166,7 +1166,7 @@ mod tests {
         fs::write(&path, BASE).expect("write fixture");
         let mut config = Config::open(Ok(path.clone()));
         let alpha = key(0, "Alpha");
-        assert!(!ready(&config).profiles[0].batch_hold);
+        assert!(ready(&config).profiles[0].batch_hold);
         config
             .set_batch_hold(&alpha, true)
             .expect("batch hold on saves");

@@ -2,6 +2,11 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
+## 1.5.2
+
+- **Batch hold on by default:** each output batch starts about 2 ms after its frames are ready, phase-locked to the batch cadence, so generated frames stay evenly spaced (at 4×, 99% of frames on screen for exactly one refresh). New installs and profiles without a saved `batch_hold` use it; a saved value is kept.
+- **No lingering backlog with VSync off, without dropping on-time frames:** generated frames are dropped only when a batch is already stale when it starts, so IMMEDIATE and MAILBOX show every on-time frame.
+
 ## 1.5.1
 
 - **Cheaper frame generation:** generated frames are written straight into per-slot output images, removing one full-frame GPU copy per generated frame (about 75 µs at 1440p), and unchanged HUD regions are no longer recomputed. Output is identical.
