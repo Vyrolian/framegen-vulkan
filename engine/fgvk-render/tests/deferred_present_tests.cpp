@@ -4329,11 +4329,11 @@ struct ReleasedPair {
 };
 // Two overlapped released batches of two real outputs each, 8 ms apart. Batch A is ready 10 ms after
 // the start and batch B `readyB` after it. B is admitted while A is still outputting. With
-// `generatedOffset`, B's first output is a generated output (internal images) with that automatic
-// correction, and B's second output is the real one.
+// `generatedOffset`, B has generated copies before its real output and the first copy takes the correction.
 ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds readyB,
         const std::optional<std::chrono::nanoseconds> generatedOffset = std::nullopt,
-        const bool batchHold = true, const bool acquireAtDeadline = false) {
+        const bool batchHold = true, const bool acquireAtDeadline = false,
+        const size_t secondCount = 2, const std::chrono::milliseconds interval = 8ms) {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
     VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
@@ -4345,7 +4345,6 @@ ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds
     DeferredPresent worker(queue, timedPresent);
     ReleasedPair pair;
     pair.start = DeferredPresent::Clock::now();
-    const auto interval = 8ms;
     simulatedReady[1] = pair.start + 10ms;
     simulatedReady[2] = pair.start + readyB;
     // OS2: the automatic correction is on for this pair only; the offset is set before B is admitted.
@@ -4364,7 +4363,7 @@ ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds
     image = 1;
     expect(worker.enqueue(info, pair.start + interval), "first released batch's second output rejected");
     worker.closeBatch();
-    expect(worker.beginBatch(2, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31),
+    expect(worker.beginBatch(secondCount, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31),
             .value = 2, .wait = readyAtInstant, .deadline = pair.start + 1s, .overlap = true,
             .justInTime = justInTime, .batchHold = batchHold, .acquireAtDeadline = acquireAtDeadline,
             .outputInterval = interval, .profile = acquireAtDeadline}),
@@ -4372,14 +4371,16 @@ ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds
     if (generatedOffset) {
         auto copy = generatedCopy();
         copy.internalImages = true;
-        expect(worker.enqueueGeneratedCopy(swapchain, nullptr, pair.start, copy),
-            "second released batch's generated output rejected");
+        for (size_t index = 0; index + 1 < secondCount; ++index)
+            expect(worker.enqueueGeneratedCopy(swapchain, nullptr, pair.start + interval * static_cast<int64_t>(index),
+                copy), "second released batch's generated output rejected");
     } else {
         image = 2;
         expect(worker.enqueue(info, pair.start), "second released batch's first output rejected");
     }
     image = 3;
-    expect(worker.enqueue(info, pair.start + interval), "second released batch's second output rejected");
+    expect(worker.enqueue(info, pair.start + interval * static_cast<int64_t>(secondCount - 1)),
+        "second released batch's real output rejected");
     worker.closeBatch();
     pair.first = worker.finish(UINT64_MAX);
     pair.second = worker.finish(UINT64_MAX);
@@ -4441,10 +4442,30 @@ void deadlineAcquireUsesTheNormalPacingSchedule() {
     expect(releasedPairCompleted(pair), "deadline-acquire released pair did not complete");
     const auto previousReal = pair.first->calls[1].started;
     const auto& generated = pair.second->calls[0];
-    expect(generated.scheduled == previousReal + interval / 4,
-        "deadline acquire changed the existing quarter-interval readiness floor");
+    const auto realSlot = std::max(pair.second->readyAt, previousReal + interval / 4) + interval;
+    const auto midpoint = previousReal + (realSlot - previousReal) / 2;
+    expect(generated.scheduled >= midpoint - 1ns && generated.scheduled <= midpoint + 1ns,
+        "deadline acquire did not distribute the early gap across both slots");
     expect(generated.copyAcquireReturned >= generated.scheduled,
         "the worker acquired before the first generated slot");
+}
+void holdOffSpreadsAnEarlyGapAcrossThreeGeneratedSlots() {
+    constexpr auto interval = 20ms;
+    const auto pair = releasedPair(true, 12ms, 0ns, false, true, 4, interval);
+    expect(pair.first && pair.second && pair.first->count == 2 && pair.second->count == 4,
+        "four-output hold-off batch did not complete");
+    const auto previousReal = pair.first->calls[1].started;
+    const auto& batch = *pair.second;
+    const auto realSlot = std::max(batch.readyAt, previousReal + interval / 4) + 3 * interval;
+    const auto spacedInterval = (realSlot - previousReal) / 4;
+    for (size_t index = 0; index < batch.count; ++index) {
+        const auto& call = batch.calls[index];
+        expect(!call.skipped && call.generated == (index < 3), "hold-off output order changed");
+        const auto expected = realSlot - spacedInterval * static_cast<int64_t>(3 - index);
+        const auto rounding = index < 3 ? 3ns : 0ns;
+        expect(call.scheduled >= expected - rounding && call.scheduled <= expected + rounding,
+            "hold-off batch did not evenly distribute its generated slots around the original real slot");
+    }
 }
 // BH1 (batch_hold): the same just-in-time pair with the hold on and off. On, batch B starts 2 ms after its readiness
 // (the phase lock, as in justInTimeBatchStartsAtItsReadiness). Off, it starts at its readiness with no lock and no
@@ -6781,6 +6802,7 @@ int main(int argc, char** argv) {
     overlappedChainShiftsLaterOutputs(); expeditedOutputAnchorsNextBatch();
     justInTimeBatchStartsAtItsReadiness(); justInTimeBatchKeepsQuarterIntervalAfterPreviousReal();
     deadlineAcquireUsesTheNormalPacingSchedule();
+    holdOffSpreadsAnEarlyGapAcrossThreeGeneratedSlots();
     justInTimeBatchHoldOffStartsAtReadiness();
     chainedBatchHoldStartsAfterReadiness(); chainedBatchHoldOffStartsAtReadiness(); chainedBatchHoldKeepsItsSchedule();
     offsetAppliesAfterReadinessStart(); chainedPairOffsetsFromItsUnmovedStart();

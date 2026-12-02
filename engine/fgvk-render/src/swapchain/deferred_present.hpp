@@ -418,11 +418,10 @@ public:
         bool overlap{};
         // Just in time: released batches with low_latency or batch_hold, and detached ready batches with
         // low_latency or batch_hold (BH3). The first output starts at a phase-locked time just after the batch's
-        // readiness (BatchPhaseLock). Only the previous real output's start plus a quarter interval can
-        // hold it later (see run()). The chain floor from the previous batch's planned phase is not applied.
+        // readiness. With batch hold, the phase lock sets the start. Without it, an early batch can
+        // spread its timing across the generated slots (see run()).
         bool justInTime{};
-        // batch_hold: the phase lock adds its 2 ms margin to the batch's start, just in time or not. Off starts
-        // the batch at its readiness, with no lock; a just-in-time batch keeps the quarter-interval guard.
+        // batch_hold: the phase lock adds its 2 ms margin to the batch's start, just in time or not.
         bool batchHold{false};
         bool acquireAtDeadline{};
         // TF1: FIFO with late acquire keeps every output in order; a generated output waits for its lower image.
@@ -2139,9 +2138,10 @@ private:
         Clock::duration batchPhaseHold{};
         // BH2: the first output's readiness block took the phase-locked hold.
         bool batchHeld{};
-        // Shift from the batch's first output to its final deadline. Later
-        // outputs of the same batch keep their requested spacing from it.
+        // Readiness shift shared by the batch. An early hold-off batch can shorten its
+        // generated intervals to spread the timing without shifting the real slot.
         Clock::duration batchShift{};
+        Clock::duration slotCompression{};
         bool readinessMiss{};
         bool staleBatch{};
         // F7 rule 3: the first output's readiness succeeded only in the extension.
@@ -2152,6 +2152,7 @@ private:
         // Last output of the previous batch on this worker, for cross-batch spacing.
         Clock::time_point previousStarted{}, previousFinished{}, previousScheduled{};
         bool havePrevious{};
+        VkSwapchainKHR previousRealSwapchain{};
         uint32_t heldLowerImages{};
         Clock::time_point lastBatchFinished{};
 #if defined(VK_EXT_present_timing)
@@ -2199,10 +2200,16 @@ private:
             const bool copyTail = index > 0 &&
                 (batch.jobs[index - 1].copyActive || batch.jobs[index - 1].directGenerated) &&
                 !batch.aggregate.calls[index - 1].skipped;
-            auto deadline = first ? current.deadline :
-                nextOutputDeadline(current.deadline + batchShift,
+            auto deadline = current.deadline;
+            if (!first && slotCompression > Clock::duration::zero()) {
+                deadline = std::max(current.deadline + batchShift +
+                        slotCompression * static_cast<int64_t>(limit - 1 - index),
+                    batch.aggregate.calls[index - 1].unmovedStart() + ready.outputInterval / 4);
+            } else if (!first) {
+                deadline = nextOutputDeadline(current.deadline + batchShift,
                     batch.jobs[index - 1].deadline + batchShift,
                     batch.aggregate.calls[index - 1].unmovedStart());
+            }
             // A just-in-time batch does not chain from the previous batch's planned phase (see the readiness below).
             if (first && havePrevious && ready.overlap && !ready.justInTime &&
                     ready.outputInterval > Clock::duration::zero() &&
@@ -2222,8 +2229,9 @@ private:
                 // each image at least one refresh.
                 const auto previousUnmovedScheduled = batch.aggregate.calls[index - 1].scheduled -
                     batch.aggregate.calls[index - 1].offset;
-                deadline = std::max(deadline, copyTailFloor(previousUnmovedScheduled, unmovedGeneratedStart,
-                    ready.outputInterval));
+                if (slotCompression == Clock::duration::zero())
+                    deadline = std::max(deadline, copyTailFloor(previousUnmovedScheduled, unmovedGeneratedStart,
+                        ready.outputInterval));
                 const auto limitTail = [&](const Clock::time_point at) {
                     return ready.latestOutput == Clock::time_point::max() ? at
                         : std::min(at, std::max(ready.latestOutput, unmovedGeneratedStart + ready.outputInterval / 4));
@@ -2315,6 +2323,7 @@ private:
                     batchPhase.reset();
                 batchPhaseJustInTime = ready.justInTime;
                 batchShift = {};
+                slotCompression = {};
                 readinessMiss = false;
                 staleBatch = false;
                 lateReadiness = false;
@@ -2366,9 +2375,7 @@ private:
                         // BH2: a batch that is not just in time (only the cap-scheduled path, whose deadlines are the
                         // cap grid, since BH3) takes the same phase-locked start with batch_hold on, and no guard
                         // (the schedule spaces those). Its scheduled deadline below can hold it later.
-                        // batchShift below carries the start to the batch's later outputs.
-                        // batch_hold off: the start is the readiness itself, with no lock and no margin.
-                        // The lock stays reset, so a later batch_hold on starts from no phase.
+                        // batchShift below carries readiness to the batch's later outputs.
                         auto start = readyAt;
                         if (ready.justInTime) {
                             if (ready.batchHold) {
@@ -2396,17 +2403,30 @@ private:
                         if (!ready.justInTime && ready.batchHold && deadline > start &&
                                 deadline != Clock::time_point::max())
                             batchPhase.forceStart(deadline);
-                        if (offsetAfterReadiness) {
-                            // OS2: the correction moves the readiness start, never before readyAt. Its
-                            // effective part is measured from unmovedReady (rule 3 below).
-                            deadline = readyDeadlineWithOffset(readyAt, unmovedReady, previousStarted, havePrevious,
-                                ready.latestOutput, ready.outputInterval, commandedOffset);
-                            appliedOffset = deadline - unmovedReady;
-                        }
                     }
                 }
                 staleBatch = ready.mailbox && !readinessMiss && newerBatchReady();
                 batchShift = unmovedReady - current.deadline;
+                if (ready.wait && !readinessMiss) {
+                    if (ready.justInTime && !ready.batchHold && !staleBatch && current.generated &&
+                            limit > 1 && previousRealSwapchain == current.swapchain &&
+                            previousRealSwapchain != VK_NULL_HANDLE &&
+                            unmovedReady + ready.outputInterval * static_cast<int64_t>(limit - 1) <= ready.latestOutput) {
+                        // When G1 can run early, divide the window from the previous real's start
+                        // to this batch's real slot evenly. The quarter-slot guard already applied
+                        // to G1 bounds how much these intervals can shrink.
+                        slotCompression = std::max(Clock::duration{},
+                            (ready.outputInterval - (unmovedReady - previousStarted)) / static_cast<int64_t>(limit));
+                        unmovedReady += slotCompression * static_cast<int64_t>(limit - 1);
+                        deadline = std::max(deadline, unmovedReady);
+                    }
+                    if (offsetAfterReadiness) {
+                        // OS2: move the readiness-adjusted slot, never before readyAt.
+                        deadline = readyDeadlineWithOffset(readyAt, unmovedReady, previousStarted, havePrevious,
+                            ready.latestOutput, ready.outputInterval, commandedOffset);
+                        appliedOffset = deadline - unmovedReady;
+                    }
+                }
             }
             if (prep.acquired && current.copy.acquireProbe)
                 current.copy.acquireProbe->sample(current.copy.device,
@@ -2927,6 +2947,8 @@ private:
                 previousScheduled = std::min(result.scheduled, result.startedUnsnapped()) - result.offset;
                 havePrevious = true;
             }
+            previousRealSwapchain = !current.generated && !result.skipped && result.result >= VK_SUCCESS
+                ? current.swapchain : VK_NULL_HANDLE;
             retireFinishedHeadsLocked();
             changed.notify_all();
         }
