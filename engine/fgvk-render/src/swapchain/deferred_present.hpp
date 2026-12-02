@@ -81,8 +81,6 @@ inline constexpr uint8_t lowerOpPresentReal = 4;
 inline constexpr uint8_t lowerOpPresentGenerated = 5;
 inline constexpr uint8_t lowerOpPresentSync = 6;
 inline constexpr uint8_t lowerOpAcquireCall = 7;
-// FP2: an acquire the worker makes after a lower present, to park one image for a later call (see parkAfterPresent).
-inline constexpr uint8_t lowerOpAcquirePark = 8;
 // D7d: one finished lower acquire or present, with the private queue's tail value at its record.
 // A zero startNs marks an entry that was never written. Times are steady-clock nanoseconds.
 struct LowerRecord {
@@ -544,12 +542,6 @@ public:
         VkQueue callQueue{};
         uint32_t callFamily{};
         uint32_t callBudget{};
-        // FP2 rule 3: takes a parked lower image for the call copy without queue->mutex (see
-        // InternalSwapchainImages::callPrepareParked). Null when the owner does not park.
-        VkResult (*callPrepareParked)(void* owner, VkQueue callQueue, uint32_t callFamily, uint32_t applicationIndex,
-            VkSemaphore continuation, uint32_t* lowerIndex, VkSemaphore* presentWait, bool* consumed) = nullptr;
-        // FP2: the owner's parked images, counted by the call budget (see admit and the direct generated output).
-        size_t (*parkedCount)(void* owner) = nullptr;
         bool prepared{};
         uint32_t preparedLower{};
         VkSemaphore preparedWait{};
@@ -792,19 +784,10 @@ public:
         const std::lock_guard lock(mutex);
         return callHeldLocked();
     }
-    // FP3: the park counters since the last take, for the pacing profile's window. Relaxed atomics: any thread may take
-    // them while the worker parks, and each count lands in the window that takes it.
-    [[nodiscard]] ParkCounts takeParkCounts() noexcept {
-        ParkCounts counts;
-        for (size_t i = 0; i < parkCountedOutcomeCount; ++i)
-            counts.outcomes[i] = parkOutcomeCounts[i].exchange(0, std::memory_order_relaxed);
-        return counts;
-    }
     // XH2a: the worker's real polls that found no lower image, and the longest real wait, since the last take, for the pacing
-    // profile's window (see WorkerRealPollCounts). Relaxed atomics, like takeParkCounts.
+    // profile's window (see WorkerRealPollCounts).
     [[nodiscard]] WorkerRealPollCounts takeWorkerRealPollCounts() noexcept {
         WorkerRealPollCounts counts;
-        counts.slotBusy = workerRealPollSlotBusy.exchange(0, std::memory_order_relaxed);
         counts.fence = workerRealPollFence.exchange(0, std::memory_order_relaxed);
         counts.acquire = workerRealPollAcquire.exchange(0, std::memory_order_relaxed);
         counts.error = workerRealPollError.exchange(0, std::memory_order_relaxed);
@@ -831,18 +814,6 @@ public:
         counts.appAbsolute = timingAppAbsolute.exchange(0, std::memory_order_relaxed);
         counts.appZero = timingAppZero.exchange(0, std::memory_order_relaxed);
         return counts;
-    }
-    // FP2: the owner that parks lower images after this worker's lower presents (see parkAfterPresentLocked). The swapchain
-    // sets it before its first internal present. One swapchain has one owner, so the first one set is kept.
-    // FP3: park returns why it did or did not park (see ParkOutcome).
-    struct ParkHook {
-        std::shared_ptr<void> owner;
-        ParkOutcome (*park)(void* owner, size_t callHeld) = nullptr;
-    };
-    void setParkHook(std::shared_ptr<void> owner, ParkOutcome (*park)(void* owner, size_t callHeld)) {
-        if (!owner || !park) return;
-        const std::lock_guard lock(mutex);
-        if (!parkHook.owner) parkHook = ParkHook{std::move(owner), park};
     }
     // The real output of an internal application image. Admission matches
     // enqueue. The worker acquires a lower image, copies the application image
@@ -997,24 +968,18 @@ private:
     // XH2a: one worker real's polls for a lower image, kept by presentInternalReal until the real ends. The wait runs from the
     // first poll that found no image to the poll that ends the real: an acquire, an error, or a stop. Worker thread only.
     struct WorkerRealWait {
-        size_t polls{}, slotBusy{}, fence{}, acquire{};
+        size_t polls{}, fence{}, acquire{};
         bool waiting{};
         Clock::time_point started{};
-        // The owner's parked images and call-held outputs at the first poll that found no image.
-        size_t parked{}, callHeld{};
+        size_t callHeld{};
     };
     // XH2a, caller holds queue->mutex: notes one poll of a worker real. An acquired poll is not counted, it ends the wait. The
     // other reasons are counted per window with one relaxed add each. The first poll that finds no image starts the wait and
-    // reads the owner's parked images and call-held outputs. A poll that finds no image changes neither, so these reads, made
-    // just after it, are the values at that first poll.
-    void notePollLocked(WorkerRealWait& wait, const InternalRealCopy& copy, const LowerPoll poll) {
+    // records how many outputs already hold an image.
+    void notePollLocked(WorkerRealWait& wait, const LowerPoll poll) {
         ++wait.polls;
         switch (poll) {
         case LowerPoll::Acquired: return;
-        case LowerPoll::SlotBusy:
-            ++wait.slotBusy;
-            workerRealPollSlotBusy.fetch_add(1, std::memory_order_relaxed);
-            break;
         case LowerPoll::Fence:
             ++wait.fence;
             workerRealPollFence.fetch_add(1, std::memory_order_relaxed);
@@ -1030,7 +995,6 @@ private:
         if (wait.waiting) return;
         wait.waiting = true;
         wait.started = Clock::now();
-        wait.parked = copy.parkedCount ? copy.parkedCount(copy.owner.get()) : 0;
         wait.callHeld = callHeldOutputs();
     }
     // XH2a, caller holds queue->mutex: ends a worker real's wait, if it had one. Its length is kept as the window's maximum.
@@ -1048,8 +1012,8 @@ private:
         workerRealLogged = now;
         std::clog << "framegen-vulkan: worker real waited: source=" << ready.source << " wait_ms="
                   << std::chrono::duration<double, std::milli>(waited).count() << " polls=" << wait.polls
-                  << " slot_busy=" << wait.slotBusy << " fence=" << wait.fence << " acquire=" << wait.acquire
-                  << " parked=" << wait.parked << " call_held=" << wait.callHeld << '\n';
+                  << " slot_busy=0 fence=" << wait.fence << " acquire=" << wait.acquire
+                  << " parked=0 call_held=" << wait.callHeld << '\n';
     }
 
     // Test seam only. Production sets stopping in ~DeferredPresent, after every batch
@@ -1337,49 +1301,27 @@ private:
             job.phase = identity.phase;
             job.directGenerated = directGenerated;
             job.reflexPresentId = reflexPresentId;
-            // FI2/FP2: the copy at the present call. Every admission check above has passed, so the job is queued below
-            // whatever the copy returns, and a consumed image is never left for the worker. FP2 rule 3: a parked image is
-            // taken first, without queue->mutex. It is already counted by the budget, so it needs no budget check. Without one,
-            // the fresh copy needs room for one more output, with the parked images counted. The queue try-lock never waits:
-            // a busy queue leaves the job to the worker, as before. The budget is checked again under the lock, because the
-            // worker parks only with that lock, so the parked count cannot grow once it is held.
+            // A call-side copy leaves the output to the worker if the queue or lower image is unavailable.
             if (internal && internal->callPrepare && internal->callQueue && internal->owner) {
                 uint32_t lowerIndex{};
                 VkSemaphore presentWait{};
                 bool consumed{};
                 VkResult result = VK_NOT_READY;
-                InlineCallOutcome callOutcome = InlineCallOutcome::None;
-                const size_t parked = internal->parkedCount ? internal->parkedCount(internal->owner.get()) : 0;
-                if (parked > 0 && internal->callPrepareParked) {
-                    result = internal->callPrepareParked(internal->owner.get(), internal->callQueue,
-                        internal->callFamily, internal->applicationIndex, info.pWaitSemaphores[0],
-                        &lowerIndex, &presentWait, &consumed);
-                    if (consumed)
-                        callOutcome = result == VK_SUCCESS ? InlineCallOutcome::Parked : InlineCallOutcome::Other;
-                }
-                if (!consumed) {
-                    bool budgetFits = inlineCallHoldFits(inlineCallOutputsHeld(callHeldLocked(), parked), internal->callBudget);
-                    bool lockMissed = false;
-                    CallCopyStatus status = CallCopyStatus::Error;
-                    if (budgetFits) {
-                        std::unique_lock queueLock(queue->mutex, std::try_to_lock);
-                        lockMissed = !queueLock.owns_lock();
-                        if (!lockMissed) {
-                            const size_t parkedNow = internal->parkedCount ? internal->parkedCount(internal->owner.get()) : 0;
-                            budgetFits = inlineCallHoldFits(inlineCallOutputsHeld(callHeldLocked(), parkedNow),
-                                internal->callBudget);
-                            if (budgetFits) {
-                                result = internal->callPrepare(internal->owner.get(), internal->callQueue,
-                                    internal->callFamily, internal->applicationIndex, info.pWaitSemaphores[0],
-                                    &lowerIndex, &presentWait, &consumed);
-                                if (consumed)
-                                    status = result == VK_SUCCESS ? CallCopyStatus::Done : CallCopyStatus::Error;
-                                else
-                                    status = result == VK_NOT_READY ? CallCopyStatus::NotReady : CallCopyStatus::Error;
-                            }
-                        }
+                const bool budgetFits = inlineCallHoldFits(callHeldLocked(), internal->callBudget);
+                bool lockMissed = false;
+                CallCopyStatus status = CallCopyStatus::Error;
+                if (budgetFits) {
+                    std::unique_lock queueLock(queue->mutex, std::try_to_lock);
+                    lockMissed = !queueLock.owns_lock();
+                    if (!lockMissed) {
+                        result = internal->callPrepare(internal->owner.get(), internal->callQueue,
+                            internal->callFamily, internal->applicationIndex, info.pWaitSemaphores[0],
+                            &lowerIndex, &presentWait, &consumed);
+                        if (consumed)
+                            status = result == VK_SUCCESS ? CallCopyStatus::Done : CallCopyStatus::Error;
+                        else
+                            status = result == VK_NOT_READY ? CallCopyStatus::NotReady : CallCopyStatus::Error;
                     }
-                    callOutcome = classifyRealAttempt(true, budgetFits, lockMissed, status);
                 }
                 if (consumed) {
                     job.internal.prepared = true;
@@ -1387,7 +1329,7 @@ private:
                     job.internal.preparedWait = presentWait;
                     job.internal.preparedError = result;
                 }
-                if (outcome) *outcome = callOutcome;
+                if (outcome) *outcome = classifyRealAttempt(true, budgetFits, lockMissed, status);
             }
             batch.jobs[batch.produced++] = std::move(job);
         }
@@ -1414,8 +1356,6 @@ private:
     // retiring batch finds a free entry.
     std::array<std::optional<Completion>, 4> completedQueue{};
     std::shared_ptr<DeferredPresentQueue> queue;
-    // FP2: the owner that parks lower images (see setParkHook). Read under mutex.
-    ParkHook parkHook;
     PFN_vkQueuePresentKHR present;
     // RA1: the lower markers of this worker's presents, set once by setReflexMarkers.
     ReflexMarkerSink reflexMarkers;
@@ -1428,12 +1368,9 @@ private:
     std::shared_ptr<FifoBehind> behind = std::make_shared<FifoBehind>();
     // TF1b, under mutex: a due generated output is in its lower-image poll. Set with behind, cleared when it finishes.
     bool lowerWaiting{};
-    // FP3: the park outcomes since the last take. Relaxed atomics: the worker adds to them under mutex, and takeParkCounts
-    // exchanges them without it.
-    std::array<std::atomic<size_t>, parkCountedOutcomeCount> parkOutcomeCounts{};
     // XH2a: the worker's real polls that found no lower image by reason, and the longest worker real wait (us), since the last
     // take. Relaxed atomics: the worker adds to them under queue->mutex and takeWorkerRealPollCounts exchanges them without it.
-    std::atomic<size_t> workerRealPollSlotBusy{}, workerRealPollFence{}, workerRealPollAcquire{}, workerRealPollError{};
+    std::atomic<size_t> workerRealPollFence{}, workerRealPollAcquire{}, workerRealPollError{};
     std::atomic<size_t> workerRealWaitMaxUs{};
     // XH2a, worker thread only: when the last worker real wait over 50 ms was logged. At most one log line a second.
     Clock::time_point workerRealLogged{};
@@ -1510,21 +1447,6 @@ private:
         outputOffsetController.limited = {};
         outputOffsetController.forget();
         realOffsetAutoNs.store(0, std::memory_order_relaxed);
-    }
-    // FP2, caller holds queue->mutex, right after a lower present of this worker. Hands the owner the outputs call-held after
-    // this present. The presented output is not counted when it was call-held: its lower image is out of the layer's hands
-    // once presented. Nothing is parked while stopping.
-    void parkAfterPresentLocked(const bool presentedCallHeld) {
-        // The mutex is held across the park, so the owner's parked and in-flight counts are read in step with the
-        // admissions, which hold this mutex too (lock order: queue->mutex, this mutex, then the owner's leaf mutex).
-        const std::lock_guard lock(mutex);
-        if (stopping || !parkHook.owner || !parkHook.park) return;
-        size_t held = callHeldLocked();
-        if (presentedCallHeld && held > 0) --held;
-        const ParkOutcome outcome = parkHook.park(parkHook.owner.get(), held);
-        // FP3: every outcome but Drained is counted (see takeParkCounts).
-        if (outcome != ParkOutcome::Drained)
-            parkOutcomeCounts[static_cast<size_t>(outcome)].fetch_add(1, std::memory_order_relaxed);
     }
     // RP1, caller holds queue->mutex, right after a worker present was marked: the lead's call record of that present.
     // The marker of the present is read later, by observeOutputOffsetLocked. Nothing is recorded with the lead off.
@@ -1960,8 +1882,6 @@ private:
             result.copyStatus = ready.copyStatus(ready.device, ready.copyFence);
             result.copySampledAt = Clock::now();
         }
-        // FP2: the lower present is done and queue->mutex is still held, so the owner may park one lower image.
-        parkAfterPresentLocked(job.internalActive && job.internal.prepared);
     }
 
     // The real output of an internal application image, produced by this worker
@@ -2002,7 +1922,7 @@ private:
                     const VkResult acquired = profiledLockCall(ready.profile, result.lockAcquireNs, [&] {
                         return copy.tryAcquire(owner, &lowerIndex, &poll);
                     });
-                    notePollLocked(wait, copy, acquired == VK_SUCCESS ? LowerPoll::Acquired : poll);
+                    notePollLocked(wait, acquired == VK_SUCCESS ? LowerPoll::Acquired : poll);
                     if (acquired == VK_SUCCESS) {
                         finishWorkerRealWait(wait, ready);
                         const VkResult submitted = profiledLockCall(ready.profile, result.lockSubmitNs, [&] {
@@ -2769,8 +2689,6 @@ private:
                             result.copyStatus = ready.copyStatus(ready.device, ready.copyFence);
                             result.copySampledAt = Clock::now();
                         }
-                        // FP2: the generated lower present is done and queue->mutex is still held: the owner may park one image.
-                        parkAfterPresentLocked(job.directGenerated);
                     } else {
                         result.skipped = true;
                         // An acquire, copy or signal error outranks the skip decision.

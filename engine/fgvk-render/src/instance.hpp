@@ -39,8 +39,6 @@ namespace fgvk::layer {
     struct SwapchainCreateModification {
         bool privateOrderedTransport{false};
         bool swapchainImageCountCompatibility{false};
-        // FI4: the call path's lower images for this create (see InlineCallImages).
-        InlineCallImages inlineCall{};
         // Surface minimum M: the plain minimum, or the per-mode maximum over the lower present-mode group (FI4b).
         uint32_t surfaceMinImageCount{};
         VkExtent2D applicationExtent{};

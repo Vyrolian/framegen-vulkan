@@ -69,8 +69,7 @@ bool layer::context_ModifySwapchainCreateInfo(const ls::GameConf& profile,
         VkSwapchainCreateInfoKHR& createInfo,
         const bool frameGenerationInteropEnabled,
         const bool winePassThroughHdr,
-        const uint32_t surfaceMinImages,
-        InlineCallImages* const inlineCall) {
+        const uint32_t surfaceMinImages) {
     const auto colorPipeline = classifySwapchainColor(
         createInfo.imageFormat, createInfo.imageColorSpace, winePassThroughHdr
     );
@@ -85,22 +84,13 @@ bool layer::context_ModifySwapchainCreateInfo(const ls::GameConf& profile,
         frameGenerationProvisioned &&
         !directUnthrottledPresentation(createInfo.presentMode);
     const bool orderedFrameGenerationTransport = orderedSdrCandidate && !group.unthrottled;
-    // FI4: the call path's lower images: outputs per batch at the profile's capacity, on a worker-path swapchain only.
-    const InlineCallImages callImages = inlineCallSpareImages(
-        false, frameGenerationProvisioned,
-        orderedFrameGenerationTransport, profile.swapchain_image_count_compatibility,
-        generatedFrameCapacityForProfile(profile));
-    if (inlineCall)
-        *inlineCall = callImages;
-
     return applySwapchainCreateProvisioning(
         profile, maxImages, createInfo,
         frameGenerationProvisioned,
         orderedFrameGenerationTransport,
         keepApplicationLowerImageCount(profile.swapchain_image_count_compatibility, orderedFrameGenerationTransport),
         surfaceMinImages,
-        orderedSdrCandidate && group.unthrottled && group.fifo,
-        callImages.count
+        orderedSdrCandidate && group.unthrottled && group.fifo
     );
 }
 
@@ -159,7 +149,6 @@ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance* backend,
         present_diagnostics::initializePacingProfileLog();
         try {
             this->pacingProfile = std::make_unique<present_diagnostics::PacingProfile>();
-            this->pacingProfile->inlineCallSpareImages(this->info.inlineCall.count);
         } catch (...) {} // Optional observations cannot prevent swapchain creation.
     }
     const DiagnosticsContextScope diagnosticsContext(
@@ -207,11 +196,6 @@ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance* backend,
             "the frame-generation backend is unavailable";
     }
 
-    // FI4: one line per swapchain create: the call path's lower images and why this swapchain has them or not.
-    std::clog << "framegen-vulkan: inline call: spare_images=" << this->info.inlineCall.count
-              << " images=" << this->info.images.size()
-              << " surface_min=" << this->info.surfaceMinImageCount
-              << " reason=" << inlineCallReasonName(this->info.inlineCall.reason) << '\n';
     std::cerr << "framegen-vulkan: swapchain colour pipeline: format="
               << static_cast<int>(this->info.format)
               << "; color-space=" << static_cast<int>(this->info.colorSpace)

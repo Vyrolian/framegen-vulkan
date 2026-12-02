@@ -157,10 +157,9 @@ namespace {
                 )) {
             return false;
         }
-        // FP2 rule 6: the parked lower images are drained before the lower swapchain is destroyed. A drain still running
-        // is retried on the next call.
+        // Retry retirement on the next call if a rejected real's release is pending.
         if (retired->second.internalImages &&
-                retired->second.internalImages->retireParked(remainingTimeoutNs) == VK_TIMEOUT) {
+                retired->second.internalImages->waitForRejectedRealRelease(remainingTimeoutNs) == VK_TIMEOUT) {
             return false;
         }
 
@@ -297,9 +296,8 @@ namespace {
         // GP1: the on-screen watcher is joined before the lower swapchain is destroyed.
         if (state.context) state.context->stopOnScreenProfile();
         state.context.reset();
-        // FP2 rule 6: the parked lower images are drained before the lower swapchain is destroyed.
         if (state.internalImages)
-            static_cast<void>(state.internalImages->retireParked(2'000'000'000ULL));
+            static_cast<void>(state.internalImages->waitForRejectedRealRelease(2'000'000'000ULL));
         state.vk.get().df().DestroySwapchainKHR(
             state.device, swapchain, VK_NULL_HANDLE
         );
@@ -2253,8 +2251,6 @@ namespace {
             // extension on the instance. Both flags are ANDed over every shared instance (see InstanceInfo).
             const bool presentModeSurfaceQueries = instance_info->surfaceCapabilities2 &&
                 (instance_info->surfaceMaintenance1.khr || instance_info->surfaceMaintenance1.ext);
-            // FI4c: the lower create succeeded only with the application's count, so this swapchain has no call images.
-            bool applicationMinimumFallback = false;
             auto modification =
                 layer_info->root.modifySwapchainCreateInfo(
                     it->second, newInfo, winePassThroughHdr, presentModeSurfaceQueries,
@@ -2377,7 +2373,6 @@ namespace {
                         }
                         if (attempt != LowerCreateAttempt::AsBuilt) {
                             newInfo->minImageCount = attemptInfo.minImageCount;
-                            applicationMinimumFallback = true;
                         }
                         if (attempt == LowerCreateAttempt::ApplicationCountWithoutOwnedTiming) {
                             // FI4c: from here on this swapchain behaves as one that never had owned present timing.
@@ -2388,10 +2383,6 @@ namespace {
                         lowerSwapchainCreated = true;
                     }
                 );
-            // FI4c: the call images were planned for the layer's count, which the driver refused. The worker copy stays.
-            if (applicationMinimumFallback)
-                modification.inlineCall = InlineCallImages{0, InlineCallImagesReason::Fallback};
-
             // get all swapchain images
             uint32_t imageCount{};
             auto res = it->second.df().GetSwapchainImagesKHR(device, *swapchain,
@@ -2454,7 +2445,6 @@ namespace {
                 .colorSpace = newInfo.imageColorSpace,
                 .requestedMinImageCount = info->minImageCount,
                 .provisionedMinImageCount = newInfo.minImageCount,
-                .surfaceMinImageCount = modification.surfaceMinImageCount,
                 .swapchainImageCountCompatibility =
                     modification.swapchainImageCountCompatibility,
                 .applicationOldSwapchainProvided =
@@ -2465,7 +2455,6 @@ namespace {
                 .presentMode = newInfo.presentMode,
                 .privateOrderedTransport =
                     modification.privateOrderedTransport,
-                .inlineCall = modification.inlineCall,
                 .replacement = swapchainCreateIsReplacement(
                     newInfo.oldSwapchain, retainedOldSwapchain.has_value()
                 ),
@@ -3190,9 +3179,8 @@ namespace {
                         // GP1: the on-screen watcher is joined before the lower swapchain is destroyed.
                         if (context) context->stopOnScreenProfile();
                         context.reset();
-                        // FP2 rule 6: the parked lower images are drained before the lower swapchain is destroyed.
                         if (internalImages)
-                            static_cast<void>(internalImages->retireParked(2'000'000'000ULL));
+                            static_cast<void>(internalImages->waitForRejectedRealRelease(2'000'000'000ULL));
                         it->second.df().DestroySwapchainKHR(device, swapchain, alloc);
                         return;
                     }
@@ -3246,9 +3234,8 @@ namespace {
         // GP1: the on-screen watcher is joined before the lower swapchain is destroyed.
         if (context) context->stopOnScreenProfile();
         context.reset();
-        // FP2 rule 6: the parked lower images are drained before the lower swapchain is destroyed.
         if (internalImages)
-            static_cast<void>(internalImages->retireParked(2'000'000'000ULL));
+            static_cast<void>(internalImages->waitForRejectedRealRelease(2'000'000'000ULL));
         it->second.df().DestroySwapchainKHR(device, swapchain, alloc);
     }
 }

@@ -2693,16 +2693,6 @@ struct InternalFake {
     VkSemaphore callWait{};
     VkQueue callQueue{};
     VkSemaphore callContinuation{};
-    // FP2: parked images. parkedReported is what the owner's count returns, parkedAvailable is how many the parked take
-    // can consume, and parkedLower and parkedWait are the image it returns.
-    int parkedCalls{};
-    size_t parkedReported{};
-    size_t parkedAvailable{};
-    uint32_t parkedLower{4};
-    VkSemaphore parkedWait{};
-    // FP2: the park hook. Each call records the outputs call-held when it ran.
-    int parks{};
-    size_t parkHeld{};
     // XH2 repro: while set and false, the lower acquire is not ready (see internalRealStallHoldsNextBatch).
     std::atomic_bool* gate{};
 };
@@ -2776,44 +2766,6 @@ VkResult fakeCallPrepare(void* owner, VkQueue callQueue, [[maybe_unused]] uint32
     *lowerIndex = state.callLower;
     *presentWait = state.callWait;
     return state.callResult;
-}
-// FP2: the parked take. It consumes one parked image when one is available and reports NOT_READY otherwise. It never takes
-// a queue lock, so the test can hold queue->mutex across it.
-VkResult fakeCallPrepareParked(void* owner, VkQueue callQueue, [[maybe_unused]] uint32_t callFamily,
-        [[maybe_unused]] uint32_t applicationIndex, VkSemaphore continuation, uint32_t* lowerIndex,
-        VkSemaphore* presentWait, bool* consumed) {
-    auto& state = *static_cast<InternalFake*>(owner);
-    ++state.parkedCalls;
-    state.callQueue = callQueue;
-    state.callContinuation = continuation;
-    *consumed = state.parkedAvailable > 0;
-    if (!*consumed) return VK_NOT_READY;
-    --state.parkedAvailable;
-    --state.parkedReported;
-    *lowerIndex = state.parkedLower;
-    *presentWait = state.parkedWait;
-    return VK_SUCCESS;
-}
-size_t fakeParkedCount(void* owner) {
-    return static_cast<InternalFake*>(owner)->parkedReported;
-}
-ParkOutcome recordPark(void* owner, size_t callHeld) {
-    auto& state = *static_cast<InternalFake*>(owner);
-    ++state.parks;
-    state.parkHeld = callHeld;
-    return ParkOutcome::Parked;
-}
-DeferredPresent::InternalRealCopy internalParkedCallCopy(const std::shared_ptr<InternalFake>& fake,
-        uint32_t applicationIndex, uint32_t callBudget) {
-    auto copy = DeferredPresent::InternalRealCopy{
-        .owner = fake, .tryAcquire = fakeTryAcquire, .submit = fakeSubmit,
-        .abandon = fakeAbandon, .applicationIndex = applicationIndex,
-        .callPrepare = fakeCallPrepare, .callQueue = handle<VkQueue>(9), .callFamily = 0,
-        .callBudget = callBudget,
-    };
-    copy.callPrepareParked = fakeCallPrepareParked;
-    copy.parkedCount = fakeParkedCount;
-    return copy;
 }
 DeferredPresent::InternalRealCopy internalCallCopy(const std::shared_ptr<InternalFake>& fake, uint32_t applicationIndex,
         uint32_t callBudget) {
@@ -5544,45 +5496,7 @@ void internalRealCallBudgetLimitsSecondReal() {
         "the budget-limited batch was not presented once per real with its own lower image");
 }
 
-// FP2 rule 3: a parked image serves the real at the call without queue->mutex. The test holds the mutex across the
-// admission, so a try-lock would have failed. The parked image is presented with its own index and wait.
-void internalRealParkedTakeIsLockFree() {
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, recordingPresent);
-    copyPresents.clear();
-    const auto swapchain = handle<VkSwapchainKHR>(11);
-    const auto continuation = handle<VkSemaphore>(12);
-    uint32_t applicationImage = 1;
-    const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &continuation,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &applicationImage};
-    auto fake = std::make_shared<InternalFake>();
-    fake->parkedReported = fake->parkedAvailable = 1;
-    fake->parkedLower = 4;
-    fake->parkedWait = handle<VkSemaphore>(97);
-    expect(worker.beginBatch(1), "parked batch rejected");
-    InlineCallOutcome outcome{};
-    {
-        const std::lock_guard held(queue->mutex);
-        expect(worker.enqueueInternalReal(info, DeferredPresent::Clock::now() + 5ms,
-                internalParkedCallCopy(fake, 1, 4), {}, 0, &outcome), "parked real rejected");
-    }
-    expect(outcome == InlineCallOutcome::Parked && fake->parkedCalls == 1 && fake->callCalls == 0,
-        "a parked real was not served from the parked image without the queue lock");
-    expect(fake->parkedReported == 0, "the parked image was not consumed by the call");
-    expect(worker.callHeldOutputs() == 1, "a parked real was not call-held from admission");
-    worker.closeBatch();
-    const auto completion = worker.finish(UINT64_MAX);
-    expect(completion && completion->count == 1 && completion->result == VK_SUCCESS &&
-        !completion->calls[0].skipped && completion->calls[0].callPrepared &&
-        completion->calls[0].imageIndex == 4, "a parked real did not present from its parked image");
-    expect(fake->tryCalls == 0 && fake->submits == 0, "a parked real called the worker's acquire or submit");
-    expect(copyPresents.size() == 1 && copyPresents[0] == std::pair{4u, handle<VkSemaphore>(97)},
-        "a parked real was not presented once with its parked index and wait");
-}
-
-// FP1: with no parked image and the queue held by the worker, the call falls back as lock, and never calls the copy.
+// A busy queue leaves the copy for the worker.
 void internalRealCallLockMissFallsBack() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
@@ -5602,10 +5516,10 @@ void internalRealCallLockMissFallsBack() {
     {
         const std::lock_guard held(queue->mutex);
         expect(worker.enqueueInternalReal(info, DeferredPresent::Clock::now() + 5ms,
-                internalParkedCallCopy(fake, 1, 4), {}, 0, &outcome), "lock-miss real rejected");
+                internalCallCopy(fake, 1, 4), {}, 0, &outcome), "lock-miss real rejected");
     }
-    expect(outcome == InlineCallOutcome::Lock && fake->callCalls == 0 && fake->parkedCalls == 0,
-        "a call with no parked image and a busy queue was not classified as lock");
+    expect(outcome == InlineCallOutcome::Lock && fake->callCalls == 0,
+        "a busy queue was not classified as lock");
     worker.closeBatch();
     const auto completion = worker.finish(UINT64_MAX);
     expect(completion && completion->count == 1 && !completion->calls[0].skipped &&
@@ -5613,135 +5527,6 @@ void internalRealCallLockMissFallsBack() {
         "a lock-miss real did not fall back to the worker copy");
     expect(copyPresents.size() == 1 && copyPresents[0] == std::pair{6u, handle<VkSemaphore>(95)},
         "a lock-miss real was not presented once by the worker");
-}
-
-// FP2 rule 2, the mutation check: parked images count toward the budget. One parked image fills a budget of one, so a
-// fresh copy at the call is refused as budget and never asked for. Dropping the parked count admits it.
-void internalRealParkedCountsTowardBudget() {
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, recordingPresent);
-    copyPresents.clear();
-    const auto swapchain = handle<VkSwapchainKHR>(11);
-    const auto continuation = handle<VkSemaphore>(12);
-    uint32_t applicationImage = 1;
-    const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &continuation,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &applicationImage};
-    auto fake = std::make_shared<InternalFake>();
-    fake->parkedReported = 1;   // one parked image, none available to the take
-    fake->parkedAvailable = 0;
-    fake->lowerIndex = 6;
-    fake->presentWait = handle<VkSemaphore>(95);
-    expect(worker.beginBatch(1), "budget batch rejected");
-    InlineCallOutcome outcome{};
-    expect(worker.enqueueInternalReal(info, DeferredPresent::Clock::now() + 5ms,
-            internalParkedCallCopy(fake, 1, 1), {}, 0, &outcome), "budget real rejected");
-    expect(outcome == InlineCallOutcome::Budget && fake->callCalls == 0,
-        "a parked image did not count toward the call budget");
-    worker.closeBatch();
-    const auto completion = worker.finish(UINT64_MAX);
-    expect(completion && completion->count == 1 && !completion->calls[0].skipped && completion->calls[0].workerCopy,
-        "a budget-refused real did not fall back to the worker copy");
-}
-
-// FP2 rule 2: the park hook runs after a lower present with queue->mutex held, and reports the outputs call-held after
-// that present. The output just presented is not counted: a call-prepared one leaves the count.
-void parkHookReceivesHeldOutputs() {
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, recordingPresent);
-    copyPresents.clear();
-    const auto swapchain = handle<VkSwapchainKHR>(11);
-    const auto continuation = handle<VkSemaphore>(12);
-    uint32_t applicationImage = 1;
-    const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &continuation,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &applicationImage};
-    auto fake = std::make_shared<InternalFake>();
-    fake->callLower = 5;
-    fake->callWait = handle<VkSemaphore>(96);
-    worker.setParkHook(fake, &recordPark);
-    expect(worker.beginBatch(1), "park hook batch rejected");
-    InlineCallOutcome outcome{};
-    expect(worker.enqueueInternalReal(info, DeferredPresent::Clock::now() + 5ms, internalCallCopy(fake, 1, 4),
-            {}, 0, &outcome) && outcome == InlineCallOutcome::Call, "park hook call real rejected");
-    worker.closeBatch();
-    const auto completion = worker.finish(UINT64_MAX);
-    expect(completion && completion->count == 1 && !completion->calls[0].skipped, "park hook real was skipped");
-    expect(fake->parks == 1 && fake->parkHeld == 0,
-        "the park hook did not run once after the call-prepared present, with that output excluded");
-}
-
-// FP3: a park hook with scripted outcomes. The outcomes are set before the hook is installed, and the last one repeats.
-struct ParkScript {
-    std::vector<ParkOutcome> outcomes;
-    std::atomic<size_t> calls{};
-};
-ParkOutcome scriptedPark(void* owner, size_t) {
-    auto& script = *static_cast<ParkScript*>(owner);
-    const size_t call = script.calls.fetch_add(1);
-    return script.outcomes[std::min(call, script.outcomes.size() - 1)];
-}
-// FP3: polls for at most two seconds, so each test waits on the worker's own steps and never on a fixed sleep.
-template<class Condition>
-bool awaitCondition(const Condition& condition) {
-    const auto until = DeferredPresent::Clock::now() + 2s;
-    while (!condition()) {
-        if (DeferredPresent::Clock::now() >= until) return false;
-        std::this_thread::sleep_for(100us);
-    }
-    return true;
-}
-void addParkCounts(ParkCounts& total, const ParkCounts& next) {
-    for (size_t i = 0; i < next.outcomes.size(); ++i) total.outcomes[i] += next.outcomes[i];
-}
-// FP3: the present an admission carries. The pointers must outlive the admission.
-VkPresentInfoKHR parkTestInfo(const VkSwapchainKHR* swapchain, const VkSemaphore* continuation, const uint32_t* image) {
-    return VkPresentInfoKHR{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = nullptr,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = continuation,
-        .swapchainCount = 1, .pSwapchains = swapchain, .pImageIndices = image, .pResults = nullptr};
-}
-
-// FP3: each park outcome is counted in its own field, and Drained is never counted. Each present makes one park attempt.
-void parkCountersKeepEachOutcome() {
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, recordingPresent);
-    copyPresents.clear();
-    const auto swapchain = handle<VkSwapchainKHR>(11);
-    const auto continuation = handle<VkSemaphore>(12);
-    auto fake = std::make_shared<InternalFake>();
-    auto script = std::make_shared<ParkScript>();
-    script->outcomes = {ParkOutcome::Parked, ParkOutcome::Full, ParkOutcome::Budget, ParkOutcome::Error,
-        ParkOutcome::Drained};
-    worker.setParkHook(script, &scriptedPark);
-    ParkCounts total{};
-    for (uint32_t image = 1; image <= script->outcomes.size(); ++image) {
-        const VkPresentInfoKHR info = parkTestInfo(&swapchain, &continuation, &image);
-        expect(worker.beginBatch(1), "park counter batch rejected");
-        expect(worker.enqueueInternalReal(info, DeferredPresent::Clock::now(), internalCopy(fake, 1)),
-            "park counter real rejected");
-        worker.closeBatch();
-        const auto completion = worker.finish(UINT64_MAX);
-        expect(completion && completion->count == 1 && !completion->calls[0].skipped, "park counter real was skipped");
-        addParkCounts(total, worker.takeParkCounts());
-    }
-    expect(script->calls.load() == 5, "a present did not make exactly one park attempt");
-    expect(total.outcomes[static_cast<size_t>(ParkOutcome::Parked)] == 1 &&
-        total.outcomes[static_cast<size_t>(ParkOutcome::Full)] == 1 &&
-        total.outcomes[static_cast<size_t>(ParkOutcome::Budget)] == 1 &&
-        total.outcomes[static_cast<size_t>(ParkOutcome::Error)] == 1 &&
-        total.outcomes[static_cast<size_t>(ParkOutcome::SlotBusy)] == 0 &&
-        total.outcomes[static_cast<size_t>(ParkOutcome::Fence)] == 0 &&
-        total.outcomes[static_cast<size_t>(ParkOutcome::Acquire)] == 0,
-        "a park outcome was counted in the wrong field");
-    size_t counted = 0;
-    for (const size_t value : total.outcomes) counted += value;
-    expect(counted == 4, "Drained was counted, or a park outcome was lost");
-    const auto again = worker.takeParkCounts();
-    expect(std::all_of(again.outcomes.begin(), again.outcomes.end(),
-        [](size_t value) { return value == 0; }), "a take did not reset the park counts");
 }
 
 namespace {
@@ -5816,29 +5601,28 @@ void workerRealPollsAreCounted() {
     // The take-time preparation's poll is the only one: the deadline poll acquires at once. Nothing is counted, no wait.
     const auto fast = runReal({LowerPoll::Acquire});
     expect(!fast.skipped && fast.script->submits == 1 && fast.script->abandons == 0, "the fast real was not presented once");
-    expect(fast.counts.slotBusy == 0 && fast.counts.fence == 0 && fast.counts.acquire == 0 && fast.counts.error == 0 &&
+    expect(fast.counts.fence == 0 && fast.counts.acquire == 0 && fast.counts.error == 0 &&
         fast.counts.waitMaxUs == 0, "a poll that acquired at once was counted or waited");
-    // Preparation, then two slot-busy polls, a fence poll and an acquire poll, then the acquire.
-    const auto waited = runReal({LowerPoll::Acquire, LowerPoll::SlotBusy, LowerPoll::SlotBusy, LowerPoll::Fence,
+    // Preparation, then two fence and two acquire misses, then a successful acquire.
+    const auto waited = runReal({LowerPoll::Acquire, LowerPoll::Fence, LowerPoll::Fence, LowerPoll::Acquire,
         LowerPoll::Acquire});
     expect(!waited.skipped && waited.script->submits == 1 && waited.script->abandons == 0 && waited.script->next == 5,
         "the waiting real was not presented once after its polls");
-    expect(waited.counts.slotBusy == 2 && waited.counts.fence == 1 && waited.counts.acquire == 1 &&
+    expect(waited.counts.fence == 2 && waited.counts.acquire == 2 &&
         waited.counts.error == 0, "the waiting real's polls were counted under the wrong reason");
     expect(waited.counts.waitMaxUs >= 15000, "the real's wait was shorter than its scripted sleeps");
-    // Preparation, then a slot-busy poll and an error: the real is abandoned, and the error is counted.
-    const auto errored = runReal({LowerPoll::Acquire, LowerPoll::SlotBusy, LowerPoll::Error});
+    // Preparation, then an acquire miss and an error that abandons the real.
+    const auto errored = runReal({LowerPoll::Acquire, LowerPoll::Acquire, LowerPoll::Error});
     expect(errored.skipped && errored.script->submits == 0 && errored.script->abandons == 1,
         "the errored real was not abandoned once");
-    expect(errored.counts.slotBusy == 1 && errored.counts.error == 1 && errored.counts.fence == 0 &&
-        errored.counts.acquire == 0, "the errored real's polls were counted under the wrong reason");
+    expect(errored.counts.error == 1 && errored.counts.fence == 0 &&
+        errored.counts.acquire == 1, "the errored real's polls were counted under the wrong reason");
     const auto again = worker.takeWorkerRealPollCounts();
-    expect(again.slotBusy == 0 && again.fence == 0 && again.acquire == 0 && again.error == 0 && again.waitMaxUs == 0,
+    expect(again.fence == 0 && again.acquire == 0 && again.error == 0 && again.waitMaxUs == 0,
         "a take did not reset the worker real poll counts");
 }
 
-// FP4: the worker's present of a lower image blocks until the test opens the gate, while it holds queue->mutex. A call that
-// starts its wait then finds the queue locked and nothing parked, and the worker's park is still to come.
+// The worker holds queue->mutex while this fake present waits for the test to open the gate.
 std::atomic<bool> presentGate{};
 std::atomic<bool> presentEntered{};
 VkResult VKAPI_CALL gatedPresent(VkQueue queue, const VkPresentInfoKHR* info) {
@@ -6722,9 +6506,7 @@ int main(int argc, char** argv) {
     internalRealPreparationSubmitErrorSkipsWithoutAbandon(); internalRealLockSplitIsProfileOnly();
     internalRealCallPreparedAtCall(); internalRealCallPreparedWhileStopping(); internalRealCallRefusedFallsBack();
     internalRealCallSubmitErrorSettles(); internalRealCallBudgetLimitsSecondReal();
-    internalRealParkedTakeIsLockFree(); internalRealCallLockMissFallsBack();
-    internalRealParkedCountsTowardBudget(); parkHookReceivesHeldOutputs();
-    parkCountersKeepEachOutcome(); workerRealPollsAreCounted();
+    internalRealCallLockMissFallsBack(); workerRealPollsAreCounted();
     lowerRecordsFollowHistory(); inFlightCallFollowsHistory(); synchronousPresentIsNoted();
     presentsAreNotedWithHistory();
     // X3 last: presentedJobsKeepTheirFenceForTheLowerPresent uses the shared `present` fake, which

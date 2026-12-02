@@ -183,14 +183,12 @@ namespace fgvk::layer {
     /// image). Used as a floor, so the application-derived count, which the
     /// direct path and the generated capacity check rely on, never shrinks.
     /// surfaceMinImages == 0 leaves the count unchanged.
-    /// FI4: callImages adds the lower images of the call path to the floor (see
-    /// inlineCallSpareImages). Zero for a swapchain without the call path.
     [[nodiscard]] constexpr uint32_t lowerImageCountWithLayerFloor(
             const uint32_t current, const uint32_t surfaceMinImages,
-            const uint32_t maxImages, const uint32_t callImages = 0) noexcept {
+            const uint32_t maxImages) noexcept {
         if (surfaceMinImages == 0)
             return current;
-        uint32_t count = std::max(current, surfaceMinImages + layerHeldLowerImages + callImages);
+        uint32_t count = std::max(current, surfaceMinImages + layerHeldLowerImages);
         if (maxImages && count > maxImages)
             count = maxImages;
         return count;
@@ -214,8 +212,7 @@ namespace fgvk::layer {
             const bool orderedFrameGenerationTransport,
             const bool swapchainImageCountCompatibility = false,
             const uint32_t surfaceMinImages = 0,
-            const bool fifoGroupRelief = false,
-            const uint32_t inlineCallImages = 0) {
+            const bool fifoGroupRelief = false) {
         if (!frameGenerationProvisioned)
             return false;
 
@@ -247,7 +244,7 @@ namespace fgvk::layer {
                     if (maxImages && createInfo.minImageCount > maxImages)
                         createInfo.minImageCount = maxImages;
                     createInfo.minImageCount = lowerImageCountWithLayerFloor(
-                        createInfo.minImageCount, surfaceMinImages, maxImages, inlineCallImages);
+                        createInfo.minImageCount, surfaceMinImages, maxImages);
                 }
                 if (orderedFrameGenerationTransport) {
                     createInfo.presentMode = VK_PRESENT_MODE_FIFO_KHR;

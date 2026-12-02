@@ -58,13 +58,8 @@ void profileScenario() {
     profile.gpuMicroseconds(PacingProfile::GpuSpan, 12000);
     profile.gpuMicroseconds(PacingProfile::GpuReadback, 20);
     profile.completedWorkerBatch(true);
-    // FP3: the worker's park counts for this window, by ParkOutcome (Drained is the last entry and is not written).
-    profile.parkCounts(fgvk::layer::ParkCounts{
-        .outcomes = {2, 1, 1, 0, 1, 0, 3},
-    });
     // XH2a: the worker's real polls that found no lower image in this window, by reason, and the longest worker real wait.
     profile.workerRealPollCounts(fgvk::layer::WorkerRealPollCounts{
-        .slotBusy = 2,
         .fence = 1,
         .acquire = 3,
         .error = 1,

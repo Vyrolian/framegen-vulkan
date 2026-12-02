@@ -707,8 +707,7 @@ SwapchainCreateModification Root::modifySwapchainCreateInfo(const vk::Vulkan& vk
         createInfo,
         vk.frameGenerationInteropEnabled(),
         winePassThroughHdr,
-        floorMinImages,
-        &modification.inlineCall
+        floorMinImages
     );
 
     // Some WSI layers forward both a MAILBOX base mode and a MAILBOX-only

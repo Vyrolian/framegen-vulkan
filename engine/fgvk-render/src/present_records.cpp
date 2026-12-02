@@ -846,32 +846,21 @@ void formatPacingWindowBody(const PacingWindowPayload& payload, const PacingProf
     // FI2: outputs of attached, eligible batches copied at the call (generated, real), and worker fallbacks.
     line << " inline_call_gen=" << window.inlineCallGenerated << " inline_call_real=" << window.inlineCallReal
          << " inline_call_fallback=" << window.inlineCallFallback;
-    // FP1: the fallbacks by reason (they sum to inline_call_fallback), and the outputs served from a parked image.
+    // FP1: the fallbacks by reason (they sum to inline_call_fallback).
     line << " inline_call_fallback_lock=" << window.inlineCallFallbackLock
          << " inline_call_fallback_acquire=" << window.inlineCallFallbackAcquire
          << " inline_call_fallback_budget=" << window.inlineCallFallbackBudget
          << " inline_call_fallback_cascade=" << window.inlineCallFallbackCascade
          << " inline_call_fallback_other=" << window.inlineCallFallbackOther
-         << " inline_call_parked=" << window.inlineCallParked;
+         << " inline_call_parked=0";
     // Retired call-wait fields kept in version 2 records.
     line << " inline_call_wait=0 inline_call_wait_parked=0 inline_call_wait_unlocked=0"
          << " inline_call_wait_timeout=0 inline_call_wait_us=0";
-    // FI4: the outputs of the last batch that took the call path (generated outputs plus the real), and the swapchain's call
-    // images (outputs per batch at the profile's capacity, zero where the worker path cannot run).
-    line << " inline_call_outputs=" << window.inlineCallOutputs << " inline_call_spare=" << window.inlineCallSpare;
-    // FP3: the worker's lower park outcomes (Drained is not counted). Each outcome is its own field.
-    const auto parkOutcome = [&window](const fgvk::layer::ParkOutcome outcome) {
-        return window.parkOutcomes[static_cast<size_t>(outcome)];
-    };
-    line << " park_ok=" << parkOutcome(fgvk::layer::ParkOutcome::Parked)
-         << " park_full=" << parkOutcome(fgvk::layer::ParkOutcome::Full)
-         << " park_budget=" << parkOutcome(fgvk::layer::ParkOutcome::Budget)
-         << " park_slot_busy=" << parkOutcome(fgvk::layer::ParkOutcome::SlotBusy)
-         << " park_fence=" << parkOutcome(fgvk::layer::ParkOutcome::Fence)
-         << " park_acquire=" << parkOutcome(fgvk::layer::ParkOutcome::Acquire)
-         << " park_error=" << parkOutcome(fgvk::layer::ParkOutcome::Error);
+    line << " inline_call_outputs=" << window.inlineCallOutputs << " inline_call_spare=0";
+    // Keep the retired parking fields in the record format.
+    line << " park_ok=0 park_full=0 park_budget=0 park_slot_busy=0 park_fence=0 park_acquire=0 park_error=0";
     // XH2a: the worker's real polls that found no lower image, by reason, and the longest worker real wait in us.
-    line << " worker_real_poll_slot_busy=" << window.workerRealPollSlotBusy
+    line << " worker_real_poll_slot_busy=0"
          << " worker_real_poll_fence=" << window.workerRealPollFence
          << " worker_real_poll_acquire=" << window.workerRealPollAcquire
          << " worker_real_poll_error=" << window.workerRealPollError

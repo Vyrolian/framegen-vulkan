@@ -232,12 +232,10 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
             if (present_diagnostics::pacingFrameTraceEnabled())
                 present_diagnostics::logPacingSource(owner.diagnosticsState.contextId, swapchain,
                     owner.pacingProfile->sourceSample(now));
-            // FP3: the worker's park counts since the last present join this window before it is finished.
-            // XH2a: and the worker's real polls for a lower image (see DeferredPresent::takeWorkerRealPollCounts).
+            // XH2a: the worker's real polls for a lower image (see DeferredPresent::takeWorkerRealPollCounts).
             // PT1: and the relative targets the worker forwarded (see DeferredPresent::takeTimingRelativeCounts).
             // PT2: and the absolute shares and application target kinds (see DeferredPresent::takeTimingAbsoluteCounts).
             if (owner.deferredPresent) {
-                owner.pacingProfile->parkCounts(owner.deferredPresent->takeParkCounts());
                 owner.pacingProfile->workerRealPollCounts(owner.deferredPresent->takeWorkerRealPollCounts());
                 owner.pacingProfile->timingRelativeCounts(owner.deferredPresent->takeTimingRelativeCounts());
                 owner.pacingProfile->timingAbsoluteCounts(owner.deferredPresent->takeTimingAbsoluteCounts());

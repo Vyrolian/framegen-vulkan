@@ -281,17 +281,14 @@ namespace fgvk::layer::present_diagnostics {
             // FI2: outputs of attached, eligible batches copied at the call (generated, real), and outputs of those batches
             // that fell back to the worker copy.
             size_t inlineCallGenerated{}, inlineCallReal{}, inlineCallFallback{};
-            // FP1: the fallbacks by reason (the five sum to inlineCallFallback), and the outputs served from a parked image.
+            // FP1: the fallbacks by reason (the five sum to inlineCallFallback).
             size_t inlineCallFallbackLock{}, inlineCallFallbackAcquire{}, inlineCallFallbackBudget{};
-            size_t inlineCallFallbackCascade{}, inlineCallFallbackOther{}, inlineCallParked{};
-            // FI4: the outputs of the last eligible batch (its generated outputs and its real), and the swapchain's call images.
-            size_t inlineCallOutputs{}, inlineCallSpare{};
-            // FP3: the worker's lower park outcomes by ParkOutcome (Drained is not kept). Taken from the worker at each present
-            // (see parkCounts).
-            std::array<size_t, fgvk::layer::parkCountedOutcomeCount> parkOutcomes{};
+            size_t inlineCallFallbackCascade{}, inlineCallFallbackOther{};
+            // FI4: the outputs of the last eligible batch (its generated outputs and its real).
+            size_t inlineCallOutputs{};
             // XH2a: the worker's real polls that found no lower image, by reason, and the longest worker real wait in us (the
             // window's maximum). Taken from the worker at each present (see workerRealPollCounts).
-            size_t workerRealPollSlotBusy{}, workerRealPollFence{}, workerRealPollAcquire{}, workerRealPollError{};
+            size_t workerRealPollFence{}, workerRealPollAcquire{}, workerRealPollError{};
             size_t workerRealWaitMaxUs{};
             // PT1: the relative application targets the worker forwarded, the reals split by their batch and the generated
             // outputs given their share, and the last forwarded target of each in ns. Taken from the worker at each present
@@ -503,16 +500,9 @@ namespace fgvk::layer::present_diagnostics {
             default: ++window.inlineCallFallbackOther; break;
             }
         }
-        // FP1: one output served from an image the worker parked.
-        void inlineCallParkedActive() { ++window.inlineCallParked; }
-        // FP3: the worker's park counters taken since the last call (DeferredPresent::takeParkCounts), added to this window.
-        void parkCounts(const fgvk::layer::ParkCounts& counts) {
-            for (size_t i = 0; i < counts.outcomes.size(); ++i) window.parkOutcomes[i] += counts.outcomes[i];
-        }
         // XH2a: the worker's real polls taken since the last call (DeferredPresent::takeWorkerRealPollCounts), added to this
         // window. The wait is a maximum over the window, not a sum.
         void workerRealPollCounts(const fgvk::layer::WorkerRealPollCounts& counts) {
-            window.workerRealPollSlotBusy += counts.slotBusy;
             window.workerRealPollFence += counts.fence;
             window.workerRealPollAcquire += counts.acquire;
             window.workerRealPollError += counts.error;
@@ -539,8 +529,6 @@ namespace fgvk::layer::present_diagnostics {
         void internalImagesActive() { internalImages = true; }
         // FI1: persistent for this swapchain: set once a generated frame is scheduled on the attached backend.
         void inlineAttachedActive() { inlineAttached = true; }
-        // FI4: persistent for this swapchain: the call images the swapchain was created with (set at create).
-        void inlineCallSpareImages(const size_t count) { inlineSpare = count; }
         // FI4: persistent for this swapchain: the outputs of the last batch that took the call path.
         void inlineCallBatchOutputs(const size_t outputs) { inlineOutputs = outputs; }
         std::optional<Window> finishSource(Clock::time_point now) {
@@ -552,7 +540,6 @@ namespace fgvk::layer::present_diagnostics {
             window.internalImages = internalImages;
             window.inlineAttached = inlineAttached;
             window.inlineCallOutputs = inlineOutputs;
-            window.inlineCallSpare = inlineSpare;
             const auto completed = window;
             window = {};
             windowStarted = now;
@@ -569,7 +556,7 @@ namespace fgvk::layer::present_diagnostics {
         size_t batch{}, previousBatch{}, outputOrdinal{};
         bool internalImages{};
         bool inlineAttached{};
-        size_t inlineOutputs{}, inlineSpare{};
+        size_t inlineOutputs{};
         std::optional<Clock::time_point> windowStarted, sourceStarted, sourceFinished, previousOutput;
         std::optional<Clock::time_point> previousTarget;
         OutputTiming previousTimingOwner{DriverTiming};
