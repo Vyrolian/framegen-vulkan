@@ -6,8 +6,6 @@
 #include <memory>
 #include <vulkan/vulkan_core.h>
 
-#include "swapchain/screen_samples.hpp"
-
 struct wl_display;
 struct wl_surface;
 
@@ -30,10 +28,6 @@ public:
     bool waitSettled(VkSwapchainKHR swapchain, uint64_t presentId, std::chrono::nanoseconds timeout) noexcept;
     // WR2: true from startReader() until stop(). Lock: the observer mutex only.
     [[nodiscard]] bool readerRunning() const noexcept;
-    // OS1: the ring that presented outputs of this surface are pushed to, held weakly. With an open sink and
-    // correction enabled every present asks for feedback. A presented event with a valid
-    // timestamp on CLOCK_MONOTONIC is pushed; other clocks give no sample.
-    void setScreenSink(std::weak_ptr<ScreenSampleRing> sink) noexcept;
     // The output refresh in nanoseconds from the last presented feedback; 0 when unknown or variable. Lock-free.
     [[nodiscard]] uint32_t refreshNs() const noexcept;
     // The current-mode rate of the output the surface was last presented on, in mHz; set only while the

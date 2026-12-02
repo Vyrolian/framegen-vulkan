@@ -767,8 +767,6 @@ impl App {
         );
 
         let mut lead = real_present_lead;
-        // The `[global] real_present_lead` key; the older `pacing_correction` key stays in the config but has no
-        // control here.
         if ui.checkbox(&mut lead, "Pacing correction").changed() {
             let result = self.config.set_global_real_present_lead(lead);
             self.report(result);

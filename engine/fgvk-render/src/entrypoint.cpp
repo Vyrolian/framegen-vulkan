@@ -1069,13 +1069,13 @@ namespace {
                           << " acquire_tail=" << (privateQueue->tail != VK_NULL_HANDLE ? 1 : 0)
                           << " host_acquire=" << (hostAcquireAvailable ? 1 : 0)
                           << '\n';
-                // T4, GPU split profile, and S8b auto real offset: the marker after each lower present.
+                // GPU timestamps for the real present lead and split profiling.
                 if (privateQueue->queue) {
                     privateQueue->marker = createPresentMarker(wrapper->second,
                         instance_info->copyCalibrationDevices.contains(*device));
                     if (privateQueue->marker) {
                         privateQueue->markAfterPresent = &presentMarkerAfterPresent;
-                        if (realOffsetMayEnable()) privateQueue->readMarkerSamples = &readPresentMarkerSamples;
+                        if (realPresentLeadEnvironment() != 0) privateQueue->readMarkerSamples = &readPresentMarkerSamples;
                     }
                 }
                 // RL2: an out-of-band queue type on the private present queue only (never the application's queues),
@@ -1438,7 +1438,6 @@ namespace {
                 owned != instance_info->deferredPresentQueues.end()) {
             const std::lock_guard lock(owned->second->mutex);
             owned->second->markAfterPresent = nullptr;
-            owned->second->readMarkerSamples = nullptr;
             owned->second->marker.reset();
         }
         instance_info->deferredPresentQueues.erase(device);
@@ -2497,9 +2496,6 @@ namespace {
             }
 
 #if defined(VK_KHR_present_wait2) && defined(VK_KHR_present_id2)
-            // OS1: the screen source of the automatic correction is chosen from the gate's result below.
-            bool screenWatcher{};
-            const char* screenGateReason{"headers"};
             // GP1: the gamescope on-screen gate, decided once per lower swapchain from the application's own
             // create flags. Owned present timing already adds a VkPresentId2KHR node of its own, so that
             // case stays unavailable until its ID is owned too (see the GP1 report).
@@ -2507,16 +2503,13 @@ namespace {
                 const auto nextWaitForPresent2 = reinterpret_cast<PFN_vkWaitForPresent2KHR>(
                     instance_info->funcs.GetDeviceProcAddr(device, "vkWaitForPresent2KHR"));
                 const bool profiling = present_diagnostics::pacingProfileEnabled();
-                // Keep the lower present ID mapping stable if correction is enabled after creation.
-                const bool correction = realOffsetMayEnable() && onScreenCorrectionEnvironment();
                 // The session kind: a gamescope session first, else an X11 surface (Xwayland or plain X11).
                 // Native Wayland surfaces outside gamescope have no kind and never take the watcher.
                 const auto origin = surfaceOrigin(info->surface);
                 const OnScreenKind kind = layer_info->root.gamescopeSession() ? OnScreenKind::Gamescope
                     : origin == SurfaceOrigin::Xlib || origin == SurfaceOrigin::Xcb ? OnScreenKind::X11
                     : OnScreenKind::None;
-                // The gate's enable: the profile (records) or the correction (OS1).
-                auto gate = onScreenGate(profiling || correction, kind,
+                auto gate = onScreenGate(profiling, kind,
                     (newInfo.flags & VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR) != 0,
                     (newInfo.flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR) != 0,
                     nextWaitForPresent2 != nullptr);
@@ -2541,12 +2534,8 @@ namespace {
                         std::clog << " kind=" << onScreenKindName(kind);
                     std::clog << '\n';
                 }
-                screenWatcher = gate.active;
-                screenGateReason = gate.reason;
             }
 #endif
-            if (auto* context = layer_info->root.findSwapchainContext(*swapchain))
-                context->configureScreenCorrection(screenWatcher, screenGateReason);
             installInternalSwapchainImages(it->second, *info, *swapchain,
                 swapchainInfo);
 

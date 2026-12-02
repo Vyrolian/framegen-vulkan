@@ -5,12 +5,10 @@
 #include "swapchain/batch_phase.hpp"
 #include "swapchain/onscreen_ids.hpp"
 #include "swapchain/onscreen_watch.hpp"
-#include "swapchain/output_margin.hpp"
 #include "swapchain/present_marker.hpp"
 #include "swapchain/real_present_lead.hpp"
 #include "swapchain/release_gate.hpp"
 #include "swapchain/reflex_present_attribution.hpp"
-#include "swapchain/screen_samples.hpp"
 #include "swapchain/create_policy.hpp"
 #include "swapchain/inline_generation.hpp"
 #include "swapchain/retirement.hpp"
@@ -141,21 +139,20 @@ struct DeferredPresentQueue {
     std::atomic<uint32_t> callLower{UINT32_MAX};
     std::atomic<int64_t> callSinceNs{0};
 
-    // T4, GPU split profile only: a GPU marker submitted on queue right after each observed
-    // lower present, under mutex. Set once at device creation before any present, released at
-    // device destruction; null otherwise.
-    // S8b: also set when live correction is available; readMarkerSamples returns finished markers.
+    // GPU markers for the real present lead and split profiling. Submits run under mutex
+    // after a lower present. The device owns the marker from setup through teardown.
     std::shared_ptr<void> marker;
     void (*markAfterPresent)(void*, VkQueue, uint64_t, uint64_t, uint64_t, bool) noexcept {};
+    // Set only at device creation. Resetting marker under mutex ends sampling at teardown.
     size_t (*readMarkerSamples)(void*, uint64_t*, PresentMarkerSample*, size_t) noexcept {};
     // Caller holds mutex. A present without a feedback id cannot be joined in the profile and is
-    // not marked, unless the auto real offset needs every present.
+    // not marked, unless the real present lead needs every present.
     void markPresentLocked(const uint64_t context, const uint64_t source, const uint64_t feedback,
             const bool generated) noexcept {
         if (marker && markAfterPresent && (feedback != 0 || readMarkerSamples))
             markAfterPresent(marker.get(), queue, context, source, feedback, generated);
     }
-    // Caller holds mutex. S8b: finished markers newer than *cursor; 0 without the auto offset.
+    // Caller holds mutex. Finished markers newer than *cursor.
     size_t readMarkerSamplesLocked(uint64_t* const cursor, PresentMarkerSample* const out,
             const size_t max) noexcept {
         return marker && readMarkerSamples ? readMarkerSamples(marker.get(), cursor, out, max) : 0;
@@ -302,9 +299,7 @@ public:
         VkResult result{VK_SUCCESS};
         Clock::time_point started{}, finished{};
         Clock::time_point scheduled{};
-        // W2: the effective pacing correction of a generated output (its scheduled time minus its
-        // unmoved deadline). RP1: a real's offset is its present lead (negative) when it presented with one.
-        // Zero otherwise: for skipped outputs, and when the correction is off.
+        // RP1: a real's applied present lead, stored as a negative offset.
         Clock::duration offset{};
         uint32_t imageIndex{};
         VkSwapchainKHR swapchain{};
@@ -352,7 +347,7 @@ public:
         double phase{};
         // The start the bookkeeping (BatchPhaseLock, W2, the chain) reads: the actual start.
         [[nodiscard]] Clock::time_point startedUnsnapped() const { return started; }
-        // The start in unmoved time: the start less the W2/OS1 correction.
+        // The start with any real present lead taken back.
         [[nodiscard]] Clock::time_point unmovedStart() const { return started - offset; }
     };
     struct Completion : Call {
@@ -579,8 +574,6 @@ public:
             PFN_vkQueueSubmit submit = nullptr) :
             device(device), queue(std::move(queue)), present(present), queueSubmit(submit),
             worker() {
-        // Initialize and report the setting before the worker can use it.
-        static_cast<void>(realOffsetAuto());
         worker = std::thread([this] { run(); });
     }
     DeferredPresent(const DeferredPresent&) = delete;
@@ -594,8 +587,6 @@ public:
         }
         changed.notify_one();
         worker.join();
-        // OS1: the producers may still hold the ring; after this their pushes are no-ops.
-        if (screenRing) screenRing->close();
         if (registeredSwapchain) {
             const std::lock_guard lock(deliveriesMutex());
             const DeliveryKey key{device, registeredSwapchain};
@@ -735,13 +726,7 @@ public:
         this->onScreenIds = ids;
         this->onScreenWatch = watch;
     }
-    // OS1: the screen ring this worker reads for its automatic correction, or null for none. Set once, before the
-    // first job is admitted, like setOnScreen.
-    void setScreenSamples(std::shared_ptr<ScreenSampleRing> ring) {
-        this->screenRing = std::move(ring);
-    }
-    // RA1: the driver markers of this worker's lower presents (reflex_present_attribution.hpp). Set once, before the
-    // first job is admitted, like setScreenSamples.
+    // Set the driver markers before admitting the first job.
     void setReflexMarkers(const ReflexMarkerSink sink) {
         this->reflexMarkers = sink;
     }
@@ -1382,45 +1367,19 @@ private:
     // worker reals that presented (relaxed atomics, like the PT1 counts).
     std::atomic<size_t> timingAbsoluteGenerated{}, timingAppRelative{}, timingAppAbsolute{}, timingAppZero{};
     std::atomic<uint64_t> timingAbsoluteGeneratedLeadNs{};
-    // W2, FGVK_REAL_OFFSET_US=auto: worker thread only; the cursor is used under queue->mutex.
-    OutputOffsetController outputOffsetController;
-    std::optional<uint64_t> correctionState;
-    uint64_t correctionFirstSource{};
-    // RP1, worker thread only, like the controller: the real present lead, the last setting read, and whether the
-    // lead is in effect for this batch. The setting stays unset until the first batch, so a preset lead is kept there.
+    // RP1: the lead and its config snapshot belong to the worker. The snapshot is unset until the first batch.
     RealPresentLead realPresentLead;
     std::optional<uint64_t> realLeadState;
     bool realLeadOn{};
-    // L3, low_latency: worker thread only, like outputOffsetController. The phase of consecutive
+    // L3, worker thread only: the phase of consecutive
     // batches that take the hold (BH2: just in time or not, with batch_hold on).
     BatchPhaseLock batchPhase;
     // BH2, worker thread only: whether the batch that last reached batchPhase was just in time.
     // A change between just in time and not starts the next batch from no phase.
     bool batchPhaseJustInTime{};
     uint64_t markerCursor{};
-    // OS1, worker thread only (with outputOffsetController): the screen ring and its cursor, and the
-    // producer mode of this context's correction.
-    std::shared_ptr<ScreenSampleRing> screenRing;
-    uint64_t screenCursor{};
-    ScreenOffsetMode screenMode;
-    [[nodiscard]] bool correctionEnabled() const noexcept {
-        return (correctionState.value_or(0) & 1) != 0;
-    }
 
-    void updateCorrection(const uint64_t source) noexcept {
-        const auto state = realOffsetAutoState();
-        if (correctionState && *correctionState != state) {
-            outputOffsetController = {};
-            screenMode = {};
-            correctionFirstSource = source;
-            realOffsetAutoNs.store(0, std::memory_order_relaxed);
-            realOffsetScreen.store(false, std::memory_order_relaxed);
-        }
-        correctionState = state;
-    }
-    // RP1, worker thread only, read on each batch's first output like updateCorrection. A change of setting resets the
-    // lead. The lead is in effect only with markers, which the FGVK_REAL_OFFSET_US gate creates: a lead asked for
-    // without them is reported once and stays off.
+    // Refresh the lead setting at the start of each batch.
     void updateRealLead() noexcept {
         const auto state = realPresentLeadState();
         if (realLeadState && *realLeadState != state) {
@@ -1429,27 +1388,16 @@ private:
         }
         realLeadState = state;
         const bool requested = (state & 1) != 0;
-        if (requested && !realOffsetMayEnable()) {
+        if (requested && !queue->readMarkerSamples) {
             static std::atomic<bool> reported{false};
             if (!reported.exchange(true, std::memory_order_relaxed))
                 std::clog << "framegen-vulkan: real present lead unavailable reason=no-markers\n";
         }
-        realLeadOn = requested && realOffsetMayEnable();
+        realLeadOn = requested && queue->readMarkerSamples;
         realPresentLeadOn.store(realLeadOn, std::memory_order_relaxed);
-        // RF1: with the lead in effect, marker correction (no screen samples) holds at zero from the batch's first output.
-        if (realLeadOn && correctionEnabled() && !screenMode.screen()) holdMarkerCorrectionAtZero();
-    }
-    // RF1, worker thread only: the marker correction's offsets and holds go to zero and its pending markers are dropped.
-    // The lead and the marker correction would integrate the same error, so while the lead is in effect the correction
-    // gets no marker samples (observeOutputOffsetLocked). Screen-mode correction is not held.
-    void holdMarkerCorrectionAtZero() noexcept {
-        outputOffsetController.offset = {};
-        outputOffsetController.limited = {};
-        outputOffsetController.forget();
-        realOffsetAutoNs.store(0, std::memory_order_relaxed);
     }
     // RP1, caller holds queue->mutex, right after a worker present was marked: the lead's call record of that present.
-    // The marker of the present is read later, by observeOutputOffsetLocked. Nothing is recorded with the lead off.
+    // The marker is read after it completes. Nothing is recorded with the lead off.
     void noteLeadCallLocked(const Readiness& ready, const bool generated, const Clock::time_point started,
             const Clock::time_point unmoved) noexcept {
         if (!realLeadOn) return;
@@ -1457,66 +1405,19 @@ private:
             std::chrono::nanoseconds{steadyNanoseconds(started)},
             std::chrono::nanoseconds{steadyNanoseconds(unmoved)});
     }
-    // Caller holds queue->mutex, right after a worker present was marked. One drain reads the marker samples. OS1: the
-    // screen samples of this context are read first; while they drive the correction, the marker samples are ignored
-    // by it. RP1: the real present lead takes every marker of this context, screen mode or not. RF1: with the lead in
-    // effect and no screen samples, the marker correction gets no samples and holds at zero.
-    void observeOutputOffsetLocked(const uint64_t context) noexcept {
-        const bool correction = correctionEnabled();
-        if (!correction && !realLeadOn) return;
-        const bool screen = correction && screenRing && observeScreenSamplesLocked(context);
-        const bool markerHeld = correction && realLeadOn && !screen;
-        if (markerHeld) holdMarkerCorrectionAtZero();
+    // Caller holds queue->mutex. Only markers from this swapchain feed its real present lead.
+    void observeRealLeadLocked(const uint64_t context) noexcept {
+        if (!realLeadOn) return;
         std::array<PresentMarkerSample, 16> samples;
         for (;;) {
             const auto count = queue->readMarkerSamplesLocked(&markerCursor, samples.data(), samples.size());
             for (size_t i = 0; i < count; ++i) {
                 const auto& sample = samples[i];
-                if (sample.context != context) continue;
-                if (realLeadOn && realPresentLead.observe(sample))
+                if (sample.context == context && realPresentLead.observe(sample))
                     realPresentLeadNs.store(realPresentLead.lead.count(), std::memory_order_relaxed);
-                if (!correction || screen || markerHeld || sample.source < correctionFirstSource) continue;
-                const auto heldBefore = outputOffsetController.held;
-                if (outputOffsetController.observe(sample.generated, sample.source,
-                        std::chrono::nanoseconds{sample.gpuNs})) {
-                    realOffsetAutoNs.store(outputOffsetController.equivalentRealOffset().count(),
-                        std::memory_order_relaxed);
-                    realOffsetAutoSamples.fetch_add(1, std::memory_order_relaxed);
-                }
-                if (outputOffsetController.held != heldBefore)
-                    realOffsetAutoHeld.fetch_add(outputOffsetController.held - heldBefore, std::memory_order_relaxed);
             }
             if (count < samples.size()) return;
         }
-    }
-    // OS1, caller holds queue->mutex: feeds this context's screen samples to the controller in present order.
-    // The first sample starts screen mode and each switch forgets the pending markers (offsets are kept). No
-    // sample for ScreenOffsetMode::timeoutNs ends it. Returns whether screen mode is on after this call.
-    bool observeScreenSamplesLocked(const uint64_t context) noexcept {
-        const int64_t now = steadyNanoseconds(Clock::now());
-        std::array<ScreenSample, 16> samples;
-        for (;;) {
-            const size_t count = screenRing->read(&screenCursor, samples.data(), samples.size());
-            for (size_t i = 0; i < count; ++i) {
-                const ScreenSample& sample = samples[i];
-                if (sample.context != context || sample.source < correctionFirstSource) continue;
-                if (screenMode.sample(now))
-                    outputOffsetController.forget();
-                if (outputOffsetController.observe(sample.generated, sample.source,
-                        std::chrono::nanoseconds{sample.screenNs})) {
-                    realOffsetScreenSamples.fetch_add(1, std::memory_order_relaxed);
-                    realOffsetAutoNs.store(outputOffsetController.equivalentRealOffset().count(),
-                        std::memory_order_relaxed);
-                    realOffsetAutoSamples.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-            if (count < samples.size()) break;
-        }
-        if (screenMode.expire(now))
-            outputOffsetController.forget();
-        realOffsetScreen.store(screenMode.screen(), std::memory_order_relaxed);
-        realOffsetScreenDropped.store(screenRing->dropped(), std::memory_order_relaxed);
-        return screenMode.screen();
     }
     std::thread worker;
 
@@ -1622,8 +1523,7 @@ private:
             const VkResult result) noexcept {
         if (!onScreenIds || !lowerId || result < 0) return;
         if (!job.generated) onScreenIds->record(applicationIdOf(job.metadata), lowerId);
-        if (correctionEnabled() || present_diagnostics::pacingProfileEnabled())
-            onScreenWatch->push(lowerId, ready.context, ready.source, job.generated);
+        onScreenWatch->push(lowerId, ready.context);
     }
 
     // One registry entry per live worker, shared by all of its identified batches.
@@ -1869,7 +1769,7 @@ private:
         result.finished = Clock::now();
         queue->markPresentLocked(ready.context, ready.source, result.feedback, job.generated);
         noteLeadCallLocked(ready, job.generated, result.started, unmoved);
-        observeOutputOffsetLocked(ready.context);
+        observeRealLeadLocked(ready.context);
         if (onScreenIds) noteOnScreenLocked(job, ready, *onScreenId, result.result);
         // D7d: the lower present is noted with its source, only when history is set.
         if (queue->history)
@@ -2043,7 +1943,6 @@ private:
             // F7 rule 4: a join during this tail pulls it in to at least a quarter
             // output interval after its generated start. The bound is recomputed on
             // every wake and never exceeds the normal deadline.
-            // W2: in unmoved time, like the copyTail floor and limitTail.
             lock.lock();
             for (;;) {
                 const auto until = std::min(deadline, std::max(batch.expediteAt,
@@ -2215,7 +2114,6 @@ private:
             const bool first = index == 0;
             if (first && (lastBatchFinished != Clock::time_point{} &&
                     Clock::now() - lastBatchFinished > std::chrono::milliseconds{250})) {
-                outputOffsetController.forget();
                 batchPhase.reset();
                 realPresentLead.forget();
 #if defined(VK_EXT_present_timing)
@@ -2229,10 +2127,8 @@ private:
             if (absoluteTiming.valid && absoluteTiming.swapchain != current.swapchain) absoluteTiming = {};
 #endif
             const auto ready = batch.readiness;
-            if (first) updateCorrection(ready.source);
             if (first) updateRealLead();
             const size_t limit = batch.limit;
-            outputOffsetController.setExpected(limit > 1 ? static_cast<uint32_t>(limit - 1) : 1);
             const bool copyTail = index > 0 &&
                 (batch.jobs[index - 1].copyActive || batch.jobs[index - 1].directGenerated) &&
                 !batch.aggregate.calls[index - 1].skipped;
@@ -2279,42 +2175,17 @@ private:
             // MB1: a real after a mailbox-skipped output takes the freed slot (the skipped output's unmoved slot), when earlier.
             if (!current.generated && batch.mailboxSlot != Clock::time_point::max())
                 deadline = std::min(deadline, batch.mailboxSlot);
-            // W2: every rule above is unmoved time. A generated output takes its own correction last: bounded
-            // by the previous output's actual start (the first output of a stream has no bound), then by the
-            // release limit (after a generated output, with its quarter-interval floor). A real output is never
-            // moved. OS1c: a plain deferred generated present (no worker copy, `!copyActive`) takes it too. Its
-            // lower image is already acquired and copied, so a later present holds only that image and changes
-            // no semaphore order. OS2: the first output of a batch with a readiness wait takes it after that wait
-            // instead, from its readiness start.
             const auto unmovedDeadline = deadline;
-            Clock::duration commandedOffset{}, appliedOffset{};
-            const bool offsetOutput = current.generated && (!current.copyActive || current.copy.internalImages) &&
-                correctionEnabled() && index < OutputOffsetController::maxPositions;
-            // OS2: the first output of a batch with a readiness wait takes its correction after that wait (in the
-            // readiness block below). Its move here would be replaced by the readiness start.
-            const bool offsetAfterReadiness = offsetOutput && first && ready.wait;
-            if (offsetOutput) commandedOffset = outputOffsetController.offset[index];
-            if (offsetOutput && !offsetAfterReadiness) {
-                const bool hasPrevious = index > 0 || havePrevious;
-                const auto previousActual = index > 0 ? batch.aggregate.calls[index - 1].startedUnsnapped() : previousStarted;
-                const auto moved = hasPrevious
-                    ? deadlineWithOffset(unmovedDeadline, previousActual, ready.outputInterval, commandedOffset)
-                    : unmovedDeadline + commandedOffset;
-                const auto cap = copyTail
-                    ? std::max(ready.latestOutput, unmovedGeneratedStart + ready.outputInterval / 4)
-                    : ready.latestOutput;
-                deadline = std::min(moved, cap);
-                appliedOffset = deadline - unmovedDeadline;
-            }
             // RP1: a real after a generated output of its batch presents earlier by the measured lead, but never before
             // the generated output's unmoved start plus a quarter interval. limitTail already keeps the unmoved deadline at
             // or after that floor, so the applied offset is zero or negative. It is kept with the call (see below). A real
             // without a lead is unchanged.
             const bool leadOutput = realLeadOn && copyTail && !current.generated;
+            Clock::duration appliedLead{};
             if (leadOutput) {
                 deadline = std::max(unmovedDeadline - realPresentLead.lead,
                     unmovedGeneratedStart + ready.outputInterval / 4);
-                appliedOffset = deadline - unmovedDeadline;
+                appliedLead = deadline - unmovedDeadline;
             }
             lock.unlock();
             // A preparation holds at most one lower image for the current output.
@@ -2423,12 +2294,6 @@ private:
                         unmovedReady += slotCompression * static_cast<int64_t>(limit - 1);
                         deadline = std::max(deadline, unmovedReady);
                     }
-                    if (offsetAfterReadiness) {
-                        // OS2: move the readiness-adjusted slot, never before readyAt.
-                        deadline = readyDeadlineWithOffset(readyAt, unmovedReady, previousStarted, havePrevious,
-                            ready.latestOutput, ready.outputInterval, commandedOffset);
-                        appliedOffset = deadline - unmovedReady;
-                    }
                 }
             }
             if (prep.acquired && current.copy.acquireProbe)
@@ -2451,9 +2316,7 @@ private:
             auto giveUpAt = Clock::time_point::max();
             // TF2 (waitForImage): no give-up window; a generated output waits for its lower image.
             if (!ready.waitForImage && current.copyActive && unmovedReady != Clock::time_point::max()) {
-                // OS1b: the window follows the corrected slot, so a generated output moved later keeps
-                // its full acquire window (an earlier move keeps the unmoved one).
-                giveUpAt = unmovedReady + std::max(appliedOffset, Clock::duration{}) + current.copy.giveUp;
+                giveUpAt = unmovedReady + current.copy.giveUp;
                 // Generated outputs may start up to a quarter output interval before the
                 // batch limit. FIFO still shows each image at least one refresh.
                 if (ready.latestOutput != Clock::time_point::max())
@@ -2734,7 +2597,7 @@ private:
                                 result.copyAcquireReturned, result.copyAcquireBounds);
                         queue->markPresentLocked(ready.context, ready.source, result.feedback, job.generated);
                         noteLeadCallLocked(ready, job.generated, result.started, unmovedDeadline);
-                        observeOutputOffsetLocked(ready.context);
+                        observeRealLeadLocked(ready.context);
                         if (onScreenIds)
                             noteOnScreenLocked(job, ready, onScreenLowerId, result.result);
                         // D7d: the generated lower present, noted only with history.
@@ -2758,14 +2621,8 @@ private:
                     }
                 }
             }
-            // W2: a generated output that presented keeps the effective part of its own correction.
-            if (offsetOutput && !result.skipped) {
-                result.offset = outputOffsetEffective(appliedOffset, unmovedReady, result.scheduled,
-                    result.startedUnsnapped());
-                outputOffsetController.limited[index] = outputOffsetLimited(commandedOffset, result.offset);
-            }
             // RP1: a real that presented with its lead keeps the lead as its offset, so unmovedStart() stays the unmoved start.
-            if (leadOutput && !result.skipped) result.offset = appliedOffset;
+            if (leadOutput && !result.skipped) result.offset = appliedLead;
             // A prepared output still presents during stop/retirement unless the lower
             // swapchain has already failed and the copy wait was drained locally.
             heldLowerImages = 0;
@@ -2817,7 +2674,7 @@ private:
                 previousStarted = result.startedUnsnapped();
                 previousFinished = result.finished;
                 // An early (expedited) output anchors the next batch at its actual start; late wakes keep the schedule.
-                // W2: the anchor is in unmoved time, so a generated output's own correction is taken back.
+                // Take back any real present lead to keep the next batch on the planned cadence.
                 previousScheduled = std::min(result.scheduled, result.startedUnsnapped()) - result.offset;
                 havePrevious = true;
             }

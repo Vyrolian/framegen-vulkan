@@ -7,7 +7,6 @@
 #include "pnext_chain.hpp"
 #include "present_diagnostics.hpp"
 #include "swapchain/create_policy.hpp"
-#include "swapchain/output_margin.hpp"
 #include "swapchain/real_present_lead.hpp"
 #include "swapchain/swapchain.hpp"
 
@@ -270,7 +269,6 @@ namespace {
 Root::Root() {
     this->fp16AtStartup = this->config.get().global().allow_fp16;
     this->opticalFlowAtStartup = this->config.get().global().optical_flow;
-    fgvk::layer::setRealOffsetAutoConfigured(this->config.get().global().pacing_correction);
     fgvk::layer::setRealPresentLeadConfigured(this->config.get().global().real_present_lead);
     std::cerr << fgvkBuildIdentity << '\n';
 
@@ -389,11 +387,6 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
 
     result.reloaded = true;
     const auto& currentGlobal = this->config.get().global();
-    const auto previousCorrection = realOffsetAutoState();
-    setRealOffsetAutoConfigured(currentGlobal.pacing_correction);
-    if (previousCorrection != realOffsetAutoState())
-        std::clog << "framegen-vulkan: pacing correction reloaded: "
-                  << (realOffsetAuto() ? "on" : "off") << '\n';
     const auto previousLead = fgvk::layer::realPresentLeadState();
     fgvk::layer::setRealPresentLeadConfigured(currentGlobal.real_present_lead);
     if (previousLead != fgvk::layer::realPresentLeadState())

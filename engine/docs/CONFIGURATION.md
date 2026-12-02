@@ -15,7 +15,6 @@ version = 2
 
 [global]
 allow_fp16 = true
-pacing_correction = true
 
 [[profile]]
 name = "My game"
@@ -52,7 +51,7 @@ The window has these controls:
 | Performance mode | `performance_mode` for the selected profile, shown while Use Lossless Scaling is checked. |
 | Use Lossless Scaling | `[global] optical_flow = false`. Selects Lossless Scaling at the next game launch and shows its Flow scale, Performance mode and Lossless.dll settings. Unchecked (the default) selects the built-in optical flow; the Lossless settings stay saved. |
 | FP16 (faster) | `[global] allow_fp16`. Restart the game to apply. |
-| Pacing correction | `[global] real_present_lead`: presents real frames earlier by their measured GPU wait. Applies while the game is running. The older `[global] pacing_correction` key has no control in the window; edit the file to change it. |
+| Pacing correction | `[global] real_present_lead`: presents real frames earlier by their measured GPU wait. Applies while the game is running. |
 | Lossless.dll | The `dll` path for Frame Generation, shown while Use Lossless Scaling is checked. Browse opens the desktop file picker; Auto-locate searches the Steam libraries once, including those in `libraryfolders.vdf`. Leave it empty to remove the setting. |
 
 Typed values apply when you press Enter or leave the field. Sliders apply when you release them, and buttons apply at once. Live settings change a running game; restart-only settings apply the next time the game starts. See [Applying changes](#applying-changes).
@@ -93,7 +92,6 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | `flow_scale` | 25–100% motion-estimation resolution; lower saves GPU work at a quality cost. Ultra Performance fixes it at 70%. |
 | `performance_mode = true` | Uses the lighter Frame Generation model, which reduces GPU work with potentially more artifacts. |
 | `allow_fp16` (restart, `[global]`) | FP16 for supported Frame Generation models; `false` uses FP32. |
-| `pacing_correction` (live, `[global]`) | On by default. Measures when each output gets the GPU after its present and moves each generated frame onto its own ideal point between its two reals, at every multiplier. Real frames are never moved. `FGVK_REAL_OFFSET_US=auto` turns it on; any other value turns it off. `false` keeps the uncorrected timing. |
 | `real_present_lead` (live, `[global]`) | On by default. A real output that follows a generated output presents earlier by the GPU wait its markers measured, at most 2.5 ms, so the GPU spacing stays even. `FGVK_REAL_PRESENT_LEAD=1` or `0` overrides it. |
 | `dll` (restart) | Path required by the Lossless backend, only with `optical_flow = false`. |
 | `gpu` (restart) | Optional GPU name, vendor/device ID, or PCI bus ID. Multi-GPU Frame Generation is unsupported. |
@@ -117,7 +115,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 | Timing | Common settings |
 | --- | --- |
 | Restart | Enabling `frame_generation_provisioned`; `dll`; `optical_flow`; `allow_fp16`; `gpu`; `ultra_performance`; `swapchain_image_count_compatibility`; launcher compatibility settings |
-| Live | `pacing_correction`; `real_present_lead`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode` |
+| Live | `real_present_lead`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 
 Some live changes rebuild resources and may briefly hitch. See [Runtime transitions](RUNTIME-TRANSITIONS.md) for details.

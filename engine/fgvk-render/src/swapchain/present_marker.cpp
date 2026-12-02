@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "swapchain/present_marker.hpp"
 #include "present_diagnostics.hpp"
-#include "swapchain/output_margin.hpp"
+#include "swapchain/real_present_lead.hpp"
 #include "fgvk-common/vulkan/command_buffer.hpp"
 #include "fgvk-common/vulkan/fence.hpp"
 #include "fgvk-common/vulkan/gpu_clock.hpp"
@@ -109,7 +109,7 @@ struct PresentMarker {
 std::shared_ptr<void> createPresentMarker(const vk::Vulkan& vk, const bool calibration) noexcept {
     const bool log = present_diagnostics::pacingProfileEnabled() &&
         present_diagnostics::pacingGpuSplitProfileEnabled();
-    const bool keep = realOffsetMayEnable();
+    const bool keep = realPresentLeadEnvironment() != 0;
     if (!log && !keep) return nullptr;
     try {
         auto marker = std::make_shared<PresentMarker>();
@@ -143,10 +143,10 @@ std::shared_ptr<void> createPresentMarker(const vk::Vulkan& vk, const bool calib
         return marker;
     } catch (const std::exception& error) {
         if (log) present_diagnostics::reportPacingGpuSplitUnavailable("present-marker", error.what());
-        if (keep) std::fprintf(stderr, "framegen-vulkan: real offset: auto unavailable reason=%s\n", error.what());
+        if (keep) std::fprintf(stderr, "framegen-vulkan: real present lead unavailable reason=%s\n", error.what());
     } catch (...) {
         if (log) present_diagnostics::reportPacingGpuSplitUnavailable("present-marker", "unknown error");
-        if (keep) std::fprintf(stderr, "framegen-vulkan: real offset: auto unavailable reason=unknown\n");
+        if (keep) std::fprintf(stderr, "framegen-vulkan: real present lead unavailable reason=unknown\n");
     }
     return nullptr;
 }
@@ -165,7 +165,7 @@ size_t readPresentMarkerSamples(void* const owner, uint64_t* const cursor, Prese
 void presentMarkerAfterPresent(void* const owner, const VkQueue queue, const uint64_t context,
         const uint64_t source, const uint64_t feedback, const bool generated) noexcept {
     auto& marker = *static_cast<PresentMarker*>(owner);
-    if (!(marker.keep && realOffsetAuto()) && !(marker.log && feedback != 0)) return;
+    if (!(marker.keep && (realPresentLeadState() & 1) != 0) && !(marker.log && feedback != 0)) return;
     marker.collect();
     for (auto& slot : marker.slots) {
         if (slot.busy || !slot.fence) continue;

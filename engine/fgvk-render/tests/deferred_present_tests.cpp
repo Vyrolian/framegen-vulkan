@@ -2642,23 +2642,6 @@ struct DeferredPresentTestAccess {
         }
         worker.changed.notify_all();
     }
-    // Sets the automatic output corrections before a batch is admitted; the worker reads them only after
-    // admission. The expected count is set first, so the worker's own setExpected keeps the offsets.
-    static void setOutputOffsets(DeferredPresent& worker, uint32_t expected,
-            std::array<std::chrono::nanoseconds, 4> offsets) {
-        const std::lock_guard lock(worker.mutex);
-        worker.outputOffsetController.setExpected(expected);
-        worker.outputOffsetController.offset = offsets;
-    }
-    // OS1b: accepted correction samples of the worker's controller. Read only after the worker's batch was finished:
-    // finish takes the worker mutex that orders the controller's writes before this read.
-    static uint64_t acceptedOffsetSamples(const DeferredPresent& worker) {
-        return worker.outputOffsetController.accepted;
-    }
-    // OS1c: a copy of the worker's controller, read only after the batch was finished (see acceptedOffsetSamples).
-    static OutputOffsetController offsetController(const DeferredPresent& worker) {
-        return worker.outputOffsetController;
-    }
     // RP1: presets the worker's real present lead before a batch is admitted (the worker reads it on the batch's first output).
     static void setRealLead(DeferredPresent& worker, const std::chrono::nanoseconds lead) {
         const std::lock_guard lock(worker.mutex);
@@ -3794,55 +3777,6 @@ void generatedPreparedOrderAndBudget() {
     }
 }
 
-// W2: in a three-output batch each generated output takes its own correction and the real is never
-// moved. The first generated output moves 1 ms earlier from its own slot. The second moves 1 ms later
-// from its own slot, so the first's move does not push it. The real keeps its slot, so the second's
-// move does not push it.
-void generatedChainOutputOffsetsMoveEachOutput() {
-    auto pool = std::make_shared<PreparedPool>();
-    preparedPool = pool.get();
-    copySubmits.clear();
-    setRealOffsetAutoConfigured(true);
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, preparedPresent);
-    DeferredPresentTestAccess::setOutputOffsets(worker, 2, {-1000us, 1000us, 0ns, 0ns});
-    const auto swapchain = handle<VkSwapchainKHR>(11);
-    const auto wait = handle<VkSemaphore>(12);
-    const uint32_t image = 4;
-    const VkPresentInfoKHR real{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
-    const auto first = DeferredPresent::Clock::now() + 60ms;
-    expect(worker.beginBatch(3, {.overlap = true, .outputInterval = 10ms}), "offset batch rejected");
-    expect(worker.enqueueGeneratedCopy(swapchain, nullptr, first, preparedCopy()) &&
-        worker.enqueueGeneratedCopy(swapchain, nullptr, first + 10ms, preparedCopy()),
-        "offset batch generated outputs rejected");
-    const DeferredPresent::InternalRealCopy realCopy{.owner = pool, .tryAcquire = poolRealAcquire,
-        .submit = poolRealSubmit, .abandon = poolRealAbandon};
-    expect(worker.enqueueInternalReal(real, first + 20ms, realCopy), "offset batch real rejected");
-    worker.closeBatch();
-    const auto done = worker.finish(UINT64_MAX, false);
-    setRealOffsetAutoConfigured(false);
-    expect(done && done->count == 3 && done->result == VK_SUCCESS &&
-        !done->calls[0].skipped && !done->calls[1].skipped && !done->calls[2].skipped,
-        "offset batch failed");
-    expect(done->calls[0].scheduled >= first - 1ms && done->calls[0].scheduled < first,
-        "the first generated output did not take its own offset");
-    // ES1: each later slot follows the previous output's scheduled slot in unmoved time, so a late wake
-    // under load does not move it.
-    const auto secondSlot = std::max(first + 10ms,
-        done->calls[0].scheduled - done->calls[0].offset + 10ms);
-    expect(done->calls[1].scheduled >= secondSlot + 1ms && done->calls[1].scheduled < secondSlot + 2ms,
-        "the second generated output did not take its own offset alone");
-    const auto realSlot = std::max(first + 20ms,
-        done->calls[1].scheduled - done->calls[1].offset + 10ms);
-    expect(done->calls[2].offset == DeferredPresent::Clock::duration::zero() &&
-        done->calls[2].scheduled >= realSlot && done->calls[2].scheduled < realSlot + 1ms,
-        "the real output was moved");
-    expect(done->calls[0].offset == -1ms && done->calls[1].offset == 1ms && done->calls[2].offset == 0ns,
-        "the recorded corrections are not the effective moves");
-}
 // A failed early acquire must not consume staged work. The existing deadline
 // acquire then submits exactly once. The direct and non-overlap gates do not try early.
 void generatedPreparationFallbackAndGates(bool disabled = false) {
@@ -3924,39 +3858,6 @@ void generatedPreparedStop() {
         !done->calls[0].skipped && pool.held == 0 && pool.order.size() == 1 && copySubmits.size() == 1,
         "stop stranded a prepared image or failed to finish");
 }
-// W2: a generated output's own correction keeps a quarter interval after the previous output's start,
-// and changes nothing when it is zero.
-namespace output_offset_checks {
-using Ns = std::chrono::nanoseconds;
-using Tp = std::chrono::time_point<std::chrono::steady_clock, Ns>;
-constexpr Tp at(const int64_t us) { return Tp{std::chrono::microseconds{us}}; }
-constexpr Ns us(const int64_t value) { return std::chrono::microseconds{value}; }
-static_assert(deadlineWithOffset(at(6500), at(0), us(6500), us(0)) == at(6500));
-static_assert(deadlineWithOffset(at(6500), at(0), us(6500), us(-550)) == at(5950));
-static_assert(deadlineWithOffset(at(6500), at(0), us(6500), us(400)) == at(6900));
-// Short interval: the quarter-interval bound holds.
-static_assert(deadlineWithOffset(at(2000), at(0), us(2000), us(-1000)) == at(1000));
-static_assert(deadlineWithOffset(at(1000), at(0), us(2000), us(-1000)) == at(500));
-// A deadline already inside the bound is not pushed later by a negative offset.
-static_assert(deadlineWithOffset(at(300), at(0), us(2000), us(-1000)) == at(300));
-// OS2: a first output's correction is measured from its readiness start, never before readyAt.
-static_assert(readyDeadlineWithOffset(at(26000), at(28000), at(20000), true, Tp::max(), us(8000), us(0))
-    == at(28000));
-static_assert(readyDeadlineWithOffset(at(26000), at(28000), at(20000), true, Tp::max(), us(8000), us(1000))
-    == at(29000));
-static_assert(readyDeadlineWithOffset(at(26000), at(28000), at(20000), true, Tp::max(), us(8000), us(-1000))
-    == at(27000));
-static_assert(readyDeadlineWithOffset(at(26000), at(28000), at(20000), true, Tp::max(), us(8000), us(-3000))
-    == at(26000));
-static_assert(readyDeadlineWithOffset(at(26000), at(28000), at(0), false, Tp::max(), us(8000), us(-1000))
-    == at(27000));
-// A positive correction stops at the release limit, or at the unmoved start when that is already later.
-static_assert(readyDeadlineWithOffset(at(26000), at(28000), at(20000), true, at(28500), us(8000), us(1000))
-    == at(28500));
-static_assert(readyDeadlineWithOffset(at(26000), at(28000), at(20000), true, at(27000), us(8000), us(1000))
-    == at(28000));
-}
-
 // Errors must consume the staging/continuation contract once without retrying
 // an acquire or submitting a failed copy twice.
 void generatedPreparationErrors() {
@@ -3985,283 +3886,6 @@ void generatedPreparationErrors() {
 }
 
 namespace {
-// W2: markers of real k-1, generated k, real k at a 13 ms source period. The reals stay on their
-// slots. The generated output lands `bias` after the midpoint of its reals, plus its own correction
-// (its response). Noise moves the reals in pairs and the generated output alternately, so the
-// midpoint itself moves. The correction converges to -bias: the output moves earlier by the bias.
-constexpr bool outputOffsetSimulation(std::chrono::nanoseconds bias, bool noisy = false) {
-    using namespace std::chrono_literals;
-    OutputOffsetController controller;
-    constexpr std::chrono::nanoseconds period = 13ms; // nanoseconds: half of it is exact
-    const auto realAt = [&](int k) {
-        return period * k + (noisy ? ((k / 2) % 2 ? 500us : -500us) : 0us);
-    };
-    (void)controller.observe(false, 0, realAt(0));
-    for (int k = 1; k <= 400; ++k) {
-        const auto generated = period * k - period / 2 + bias + controller.offset[0] +
-            (noisy ? (k % 2 ? 300us : -300us) : 0us);
-        (void)controller.observe(true, static_cast<uint64_t>(k), generated);
-        if (!controller.observe(false, static_cast<uint64_t>(k), realAt(k))) return false;
-        if (controller.offset[0] > OutputOffsetController::limit ||
-                controller.offset[0] < -OutputOffsetController::limit)
-            return false;
-    }
-    const auto miss = controller.offset[0] + bias;
-    return controller.accepted == 400 && miss <= 50us && miss >= -50us;
-}
-static_assert(outputOffsetSimulation(500us));
-static_assert(outputOffsetSimulation(-500us));
-static_assert(outputOffsetSimulation(0us));
-static_assert(outputOffsetSimulation(400us, true));
-static_assert(outputOffsetSimulation(-600us, true));
-// OS1: the swapchain's source counter starts at 0 and advances once per present, with or without the pacing
-// profile. Its values are nonzero and consecutive, so each batch's real carries the previous present's source
-// and its generated output and closing real carry this one. The controller integrates with no profile at all.
-constexpr bool unprofiledSourcesIntegrate(std::chrono::nanoseconds bias) {
-    using namespace std::chrono_literals;
-    OutputOffsetController controller;
-    constexpr std::chrono::nanoseconds period = 13ms;
-    uint64_t sourceSerial{};
-    uint64_t previous{};
-    for (int k = 1; k <= 400; ++k) {
-        // The present advances the counter before its batch is marked, as Swapchain::present does.
-        const uint64_t source = ++sourceSerial;
-        if (source == 0 || source != previous + 1) return false;
-        previous = source;
-        const auto generated = period * k - period / 2 + bias + controller.offset[0];
-        (void)controller.observe(true, source, generated);
-        // The first closing real has no opener yet, so it only starts the chain.
-        const bool used = controller.observe(false, source, period * k);
-        if (k > 1 && !used) return false;
-        if (controller.offset[0] > OutputOffsetController::limit ||
-                controller.offset[0] < -OutputOffsetController::limit)
-            return false;
-    }
-    const auto miss = controller.offset[0] + bias;
-    return controller.accepted == 399 && previous == 400 && miss <= 50us && miss >= -50us;
-}
-static_assert(unprofiledSourcesIntegrate(500us));
-static_assert(unprofiledSourcesIntegrate(-500us));
-// W2: at 4x each generated position has its own bias. Each converges to its own bias, within 10 us,
-// and the mean of the biases alone would not give that (it would leave every position off by its
-// own deviation from the mean).
-constexpr bool fourXOutputOffsetSimulation(std::array<std::chrono::nanoseconds, 3> bias) {
-    using namespace std::chrono_literals;
-    OutputOffsetController c;
-    c.setExpected(3);
-    constexpr std::chrono::nanoseconds period = 12ms; // three generated positions at 3, 6 and 9 ms
-    (void)c.observe(false, 0, std::chrono::nanoseconds{});
-    for (int k = 1; k <= 400; ++k) {
-        const auto previous = period * (k - 1);
-        for (uint32_t j = 0; j < 3; ++j)
-            (void)c.observe(true, static_cast<uint64_t>(k),
-                previous + period * (j + 1) / 4 + bias[j] + c.offset[j]);
-        if (!c.observe(false, static_cast<uint64_t>(k), period * k)) return false;
-    }
-    for (uint32_t j = 0; j < 3; ++j) {
-        const auto miss = c.offset[j] + bias[j];
-        if (miss > 10us || miss < -10us) return false;
-    }
-    return c.accepted == 400 && c.held == 0;
-}
-static_assert(fourXOutputOffsetSimulation({-120us, -160us, 170us}));
-static_assert(fourXOutputOffsetSimulation({500us, -500us, 0us}));
-static_assert([] {
-    using namespace std::chrono_literals;
-    using C = OutputOffsetController;
-    C c;
-    // A sample needs real k-1, generated k, real k in that order (midpoint = real k-1 + 6.5 ms).
-    (void)c.observe(false, 1, 13ms);
-    if (c.observe(false, 2, 26ms)) return false;                     // no generated
-    (void)c.observe(true, 3, 32ms);
-    if (c.observe(false, 4, 39ms)) return false;                     // generated of another source
-    (void)c.observe(true, 6, 45ms);
-    if (c.observe(false, 6, 52ms)) return false;                     // source gap 4 -> 6
-    (void)c.observe(true, 7, 70ms);
-    if (c.observe(false, 7, 78ms)) return false;                     // step 26 ms > 25
-    (void)c.observe(true, 8, 81ms);
-    if (c.observe(false, 8, 85ms)) return false;                     // step 7 ms < 8
-    (void)c.observe(true, 9, 85ms + 6500us + 3500us);
-    if (c.observe(false, 9, 98ms)) return false;                     // error +3.5 ms
-    (void)c.observe(true, 10, 98ms + 6500us - 3500us);
-    if (c.observe(false, 10, 111ms)) return false;                   // error -3.5 ms
-    (void)c.observe(true, 11, 112ms);
-    if (c.observe(false, 11, 111ms)) return false;                   // real not after generated
-    if (c.offset[0] != 0ns || c.accepted != 0) return false;
-    (void)c.observe(true, 12, 111ms + 6500us + 3ms);
-    if (!c.observe(false, 12, 124ms)) return false;                  // error +3 ms, clamped to 1 ms
-    if (c.offset[0] != -(C::Duration{1ms} / C::gain) || c.lastError != 3ms) return false;  // late: earlier
-    c.forget();
-    (void)c.observe(true, 13, 130ms);
-    if (c.observe(false, 13, 137ms)) return false;                   // history dropped
-    if (c.offset[0] != -(C::Duration{1ms} / C::gain)) return false;                       // offset kept
-    for (int k = 14; k < 400; ++k) {                                 // +1 ms each: saturates
-        const auto previous = 137ms + 13ms * (k - 14);
-        (void)c.observe(true, static_cast<uint64_t>(k), previous + 6500us + 1ms);
-        if (!c.observe(false, static_cast<uint64_t>(k), previous + 13ms)) return false;
-    }
-    return c.offset[0] == -C::limit;
-}());
-// W2: a generated output's move counts for the part that took effect. A later move counts up to its
-// final scheduled deadline, and an earlier move only as far as that deadline went: a raise that undoes
-// part of it leaves the rest, and a raise past the unmoved slot leaves none.
-namespace output_offset_checks {
-static_assert(outputOffsetEffective(us(1000), at(4300), at(5300), at(4600)) == us(300));
-static_assert(outputOffsetEffective(us(1000), at(4300), at(5300), at(4000)) == us(0));     // before unmoved
-static_assert(outputOffsetEffective(us(1000), at(4300), at(5300), at(5400)) == us(1000));  // late wake
-static_assert(outputOffsetEffective(us(-500), at(4300), at(3800), at(3000)) == us(-500));  // earlier: kept
-static_assert(outputOffsetEffective(us(0), at(4300), at(4300), at(4000)) == us(0));
-static_assert(outputOffsetEffective(us(-1000), at(4300), at(3300), at(3300)) == us(-1000)); // at the moved slot
-static_assert(outputOffsetEffective(us(-1000), at(4300), at(3800), at(3800)) == us(-500));  // raised half way
-static_assert(outputOffsetEffective(us(-1000), at(4300), at(4400), at(4400)) == us(0));     // raised past unmoved
-static_assert(outputOffsetEffective(us(-1000), at(4300), at(3300), at(3500)) == us(-1000)); // late wake ignored
-static_assert(outputOffsetLimited(us(1000), us(300)) == 1);
-static_assert(outputOffsetLimited(us(1000), us(960)) == 0);
-static_assert(outputOffsetLimited(us(-600), us(-200)) == -1);
-static_assert(outputOffsetLimited(us(-600), us(-600)) == 0);
-static_assert(outputOffsetLimited(us(0), us(0)) == 0);
-}
-// W2: while a position is limited one way, samples pushing that way are held; the other way integrates.
-static_assert([] {
-    using namespace std::chrono_literals;
-    using C = OutputOffsetController;
-    C c;
-    const auto sample = [&](int k, std::chrono::nanoseconds error) {
-        const auto previous = 13ms * k;
-        (void)c.observe(false, static_cast<uint64_t>(k), previous);
-        (void)c.observe(true, static_cast<uint64_t>(k + 1), previous + 6500us + error);
-        return c.observe(false, static_cast<uint64_t>(k + 1), previous + 13ms);
-    };
-    if (!sample(1, 640us) || c.offset[0] != C::Duration{-10us}) return false; // late: moves earlier
-    c.limited[0] = -1;                                               // could not move earlier
-    for (int k = 3; k < 300; k += 2)
-        if (sample(k, 640us)) return false;                          // pushes earlier: held, never accepted
-    if (c.offset[0] != C::Duration{-10us} || c.held != 149 || c.accepted != 1) return false;
-    if (!sample(301, -640us) || c.offset[0] != 0ns) return false;    // pushes later: integrates
-    c.limited[0] = 1;                                                // could not move later
-    if (sample(303, -640us) || !sample(305, 640us)) return false;    // pushes later: held; earlier: integrates
-    c.forget();
-    if (c.limited[0] != 1) return false;                             // forget keeps it
-    c.limited[0] = 0;
-    return sample(307, 640us) && c.offset[0] == C::Duration{-20us} && c.held == 150;
-}());
-// W1: N - 1 generated outputs per source, evenly placed between two reals 12 ms apart. Each is at its
-// ideal point, moved by `late`. `dropLast` omits the last generated output of each source.
-constexpr OutputOffsetController evenlySpacedOutputs(uint32_t expected, std::chrono::nanoseconds late,
-        bool dropLast = false) {
-    using namespace std::chrono_literals;
-    OutputOffsetController c;
-    c.setExpected(expected);
-    constexpr std::chrono::nanoseconds period = 12ms;
-    const auto step = period / static_cast<int64_t>(expected + 1);
-    (void)c.observe(false, 0, std::chrono::nanoseconds{});
-    for (int k = 1; k <= 20; ++k) {
-        const auto previous = period * (k - 1);
-        for (uint32_t j = 1; j <= expected; ++j)
-            if (!dropLast || j < expected)
-                (void)c.observe(true, static_cast<uint64_t>(k), previous + step * j + late);
-        (void)c.observe(false, static_cast<uint64_t>(k), period * k);
-    }
-    return c;
-}
-constexpr bool allPositionsZero(const std::array<std::chrono::nanoseconds, 4>& offsets, uint32_t count) {
-    for (uint32_t k = 0; k < count; ++k)
-        if (offsets[k] != std::chrono::nanoseconds{}) return false;
-    return true;
-}
-static_assert([] {
-    using namespace std::chrono_literals;
-    using C = OutputOffsetController;
-    for (const uint32_t expected : {2u, 4u}) {
-        const auto even = evenlySpacedOutputs(expected, 0ns);
-        if (even.accepted != 20 || !allPositionsZero(even.offset, expected) || even.lastError != 0ns) return false;
-        // Every position is late by 2 ms: each takes the clamped 1 ms error once per source.
-        const auto late = evenlySpacedOutputs(expected, 2ms);
-        if (late.accepted != 20 || late.lastError != 2ms) return false;
-        for (uint32_t k = 0; k < expected; ++k)
-            if (late.offset[k] != -20 * (C::Duration{1ms} / C::gain)) return false;
-        const auto fewer = evenlySpacedOutputs(expected, 2ms, true);
-        if (fewer.accepted != 0 || !allPositionsZero(fewer.offset, expected)) return false; // one short: no sample
-    }
-    // expectedGenerated 1 is today's rule: a second generated marker of the same source gives no sample.
-    C c;
-    (void)c.observe(false, 0, 0ms);
-    (void)c.observe(true, 1, 4ms);
-    (void)c.observe(true, 1, 8ms);
-    if (c.observe(false, 1, 12ms) || c.accepted != 0) return false;
-    return true;
-}());
-// W2: a hold stops only the position it limits. Three generated outputs in a 12 ms step, each 640 us
-// late: position 1 is held, positions 0 and 2 integrate.
-static_assert([] {
-    using namespace std::chrono_literals;
-    using C = OutputOffsetController;
-    C c;
-    c.setExpected(3);
-    c.limited[1] = -1;                                               // position 1 could not move earlier
-    (void)c.observe(false, 0, 0ms);
-    for (uint32_t j = 0; j < 3; ++j)
-        (void)c.observe(true, 1, 3ms * (j + 1) + 640us);
-    if (!c.observe(false, 1, 12ms)) return false;
-    return c.offset[0] == -10us && c.offset[1] == 0ns && c.offset[2] == -10us &&
-        c.held == 1 && c.accepted == 1 && c.lastError == 640us;
-}());
-// W2: setExpected with a new count starts every position again; the same count keeps them.
-static_assert([] {
-    using namespace std::chrono_literals;
-    using C = OutputOffsetController;
-    C c;
-    c.setExpected(2);
-    c.offset[0] = 10us;
-    c.offset[1] = -20us;
-    c.limited[1] = 1;
-    c.setExpected(2);
-    if (c.offset[0] != 10us || c.offset[1] != -20us || c.limited[1] != 1) return false;
-    c.setExpected(3);
-    return c.expectedGenerated == 3 && allPositionsZero(c.offset, 4) && c.limited[1] == 0;
-}());
-// W2: a fifth generated marker gives no sample, and four do (every position at its ideal point).
-static_assert([] {
-    using namespace std::chrono_literals;
-    using C = OutputOffsetController;
-    C c;
-    c.setExpected(4);
-    (void)c.observe(false, 0, 0ms);
-    for (uint32_t j = 0; j < 4; ++j)
-        (void)c.observe(true, 1, 12000us * (j + 1) / 5);   // 2.4, 4.8, 7.2, 9.6 ms: exact in microseconds
-    if (!c.observe(false, 1, 12ms) || c.accepted != 1 || !allPositionsZero(c.offset, 4)) return false;
-    C five;
-    five.setExpected(4);
-    (void)five.observe(false, 0, 0ms);
-    for (uint32_t j = 0; j < 5; ++j)
-        (void)five.observe(true, 1, 2ms * (j + 1));
-    return !five.observe(false, 1, 12ms) && five.accepted == 0 && allPositionsZero(five.offset, 4);
-}());
-// W2: the cap-bound windup. A generated output cannot move earlier than `reach` before its unmoved slot
-// (the previous output's start plus a quarter interval), so the error stays at `bias - reach` once the
-// offset passes `-reach`. With the hold the offset stops past the reach; without it, it runs to the limit.
-constexpr std::chrono::nanoseconds outputOffsetWindup(bool hold) {
-    using namespace std::chrono_literals;
-    OutputOffsetController c;
-    constexpr std::chrono::nanoseconds period = 8600us, bias = 650us, reach = 200us;
-    for (int k = 1; k <= 600; ++k) {
-        const auto effective = std::max(c.offset[0], -reach);
-        const auto previous = period * k;
-        (void)c.observe(false, static_cast<uint64_t>(k), previous);
-        (void)c.observe(true, static_cast<uint64_t>(k + 1), previous + period / 2 + bias + effective);
-        (void)c.observe(false, static_cast<uint64_t>(k + 1), previous + period);
-        if (hold) c.limited[0] = outputOffsetLimited(c.offset[0], effective);
-        c.forget();
-    }
-    return c.offset[0];
-}
-static_assert(outputOffsetWindup(false) == -OutputOffsetController::limit);
-static_assert(outputOffsetWindup(true) >= -std::chrono::microseconds{270});
-static_assert(outputOffsetWindup(true) <= -std::chrono::microseconds{200});
-// OS1: the controller limit is 2.5 ms. The scheduler separately bounds the
-// applied offset against readiness, the previous output and the release limit.
-static_assert(OutputOffsetController::limit == std::chrono::microseconds{2500});
-
 // L2 (low_latency): readiness at a simulated instant. The wait returns once the value's instant has
 // passed, within its timeout, and otherwise times out at the timeout.
 std::array<DeferredPresent::Clock::time_point, 3> simulatedReady{};
@@ -4279,11 +3903,10 @@ struct ReleasedPair {
     std::optional<DeferredPresent::Completion> first, second;
     DeferredPresent::Clock::time_point start{};
 };
-// Two overlapped released batches of two real outputs each, 8 ms apart. Batch A is ready 10 ms after
-// the start and batch B `readyB` after it. B is admitted while A is still outputting. With
-// `generatedOffset`, B has generated copies before its real output and the first copy takes the correction.
+// Batch A is ready 10 ms after the start and batch B `readyB` after it.
+// B is admitted while A is still outputting and can start with generated copies.
 ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds readyB,
-        const std::optional<std::chrono::nanoseconds> generatedOffset = std::nullopt,
+        const bool generated = false,
         const bool batchHold = true, const bool acquireAtDeadline = false,
         const size_t secondCount = 2, const std::chrono::milliseconds interval = 8ms,
         const PFN_vkAcquireNextImageKHR secondGeneratedAcquire = copyAcquire) {
@@ -4300,13 +3923,10 @@ ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds
     pair.start = DeferredPresent::Clock::now();
     simulatedReady[1] = pair.start + 10ms;
     simulatedReady[2] = pair.start + readyB;
-    // OS2: the automatic correction is on for this pair only; the offset is set before B is admitted.
-    if (generatedOffset) {
-        setRealOffsetAutoConfigured(true);
+    if (generated) {
         copySubmits.clear();
         copyAcquireResult = VK_SUCCESS;
         copyAcquireImage = 2;
-        DeferredPresentTestAccess::setOutputOffsets(worker, 1, {*generatedOffset, 0ns, 0ns, 0ns});
     }
     expect(worker.beginBatch(2, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31),
             .value = 1, .wait = readyAtInstant, .deadline = pair.start + 1s, .overlap = true,
@@ -4321,7 +3941,7 @@ ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds
             .justInTime = justInTime, .batchHold = batchHold, .acquireAtDeadline = acquireAtDeadline,
             .outputInterval = interval, .profile = acquireAtDeadline}),
         "second released batch rejected while the first was outputting");
-    if (generatedOffset) {
+    if (generated) {
         auto copy = generatedCopy();
         copy.internalImages = true;
         for (size_t index = 0; index + 1 < secondCount; ++index) {
@@ -4339,7 +3959,6 @@ ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds
     worker.closeBatch();
     pair.first = worker.finish(UINT64_MAX);
     pair.second = worker.finish(UINT64_MAX);
-    setRealOffsetAutoConfigured(false);
     return pair;
 }
 bool releasedPairCompleted(const ReleasedPair& pair) {
@@ -4393,7 +4012,7 @@ void justInTimeBatchKeepsQuarterIntervalAfterPreviousReal() {
 
 void deadlineAcquireUsesTheNormalPacingSchedule() {
     constexpr auto interval = 8ms;
-    const auto pair = releasedPair(true, 12ms, 0ns, false, true);
+    const auto pair = releasedPair(true, 12ms, true, false, true);
     expect(releasedPairCompleted(pair), "deadline-acquire released pair did not complete");
     const auto previousReal = pair.first->calls[1].started;
     const auto& generated = pair.second->calls[0];
@@ -4406,7 +4025,7 @@ void deadlineAcquireUsesTheNormalPacingSchedule() {
 }
 void holdOffSpreadsAnEarlyGapAcrossThreeGeneratedSlots() {
     constexpr auto interval = 20ms;
-    const auto pair = releasedPair(true, 12ms, 0ns, false, true, 4, interval);
+    const auto pair = releasedPair(true, 12ms, true, false, true, 4, interval);
     expect(pair.first && pair.second && pair.first->count == 2 && pair.second->count == 4,
         "four-output hold-off batch did not complete");
     const auto previousReal = pair.first->calls[1].started;
@@ -4429,7 +4048,7 @@ VkResult VKAPI_CALL stalledCopyAcquire(VkDevice device, VkSwapchainKHR swapchain
 }
 void holdOffRecoversAfterSecondGeneratedAcquireStalls() {
     constexpr auto interval = 20ms;
-    const auto pair = releasedPair(true, 12ms, 0ns, false, true, 4, interval, stalledCopyAcquire);
+    const auto pair = releasedPair(true, 12ms, true, false, true, 4, interval, stalledCopyAcquire);
     expect(pair.first && pair.second && pair.first->count == 2 && pair.second->count == 4,
         "stalled four-output batch did not complete");
     const auto& batch = *pair.second;
@@ -4454,8 +4073,8 @@ void holdOffRecoversAfterSecondGeneratedAcquireStalls() {
 // margin, and its spacing is kept.
 void justInTimeBatchHoldOffStartsAtReadiness() {
     const auto interval = 8ms;
-    const auto on = releasedPair(true, 26ms, std::nullopt, true);
-    const auto off = releasedPair(true, 26ms, std::nullopt, false);
+    const auto on = releasedPair(true, 26ms, false, true);
+    const auto off = releasedPair(true, 26ms, false, false);
     expect(releasedPairCompleted(on) && releasedPairCompleted(off),
         "batch hold pair did not complete");
     expect(on.second->batchPhaseHold > 1ms && on.second->batchPhaseHold < 3ms,
@@ -4474,7 +4093,7 @@ void justInTimeBatchHoldOffStartsAtReadiness() {
 // so the hold sets the start, and the batch starts at its readiness plus the recorded hold.
 void chainedBatchHoldStartsAfterReadiness() {
     const auto interval = 8ms;
-    const auto on = releasedPair(false, 26ms, std::nullopt, true);
+    const auto on = releasedPair(false, 26ms, false, true);
     expect(releasedPairCompleted(on), "low-latency-off batch hold pair did not complete");
     expect(on.second->batchPhaseHold > 1ms && on.second->batchPhaseHold < 3ms,
         "batch hold on did not hold a batch that is not just in time about 2 ms after its readiness");
@@ -4486,7 +4105,7 @@ void chainedBatchHoldStartsAfterReadiness() {
 // BH2: the same batch shape with the hold off, ready 30 ms after the start (after the chained floor): it starts at its
 // readiness, with no lock and no margin.
 void chainedBatchHoldOffStartsAtReadiness() {
-    const auto off = releasedPair(false, 30ms, std::nullopt, false);
+    const auto off = releasedPair(false, 30ms, false, false);
     expect(releasedPairCompleted(off), "low-latency-off batch hold off pair did not complete");
     expect(off.second->batchPhaseHold == 0ns,
         "batch hold off still held a batch that is not just in time after its readiness");
@@ -4498,344 +4117,13 @@ void chainedBatchHoldOffStartsAtReadiness() {
 void chainedBatchHoldKeepsItsSchedule() {
     const auto interval = 8ms;
     for (const bool batchHold : {true, false}) {
-        const auto pair = releasedPair(false, 20ms, std::nullopt, batchHold);
+        const auto pair = releasedPair(false, 20ms, false, batchHold);
         expect(releasedPairCompleted(pair), "low-latency-off batch schedule pair did not complete");
         expect(pair.second->calls[0].scheduled == chainedFloorAfter(*pair.first, interval),
             "a batch ready well before its schedule was moved off its schedule by the batch hold");
     }
 }
-// OS2: a just-in-time batch's first generated output takes its automatic correction after the batch's readiness
-// start (readyAt plus the phase-locked hold, 2 ms here). The start replaces the unmoved deadline, so a correction
-// taken before it was lost. The real after the output keeps its unmoved spacing in every run.
-void offsetAppliesAfterReadinessStart() {
-    const auto interval = 8ms;
-    const auto zero = releasedPair(true, 26ms, 0ns);
-    const auto late = releasedPair(true, 26ms, 1ms);
-    const auto early = releasedPair(true, 26ms, -1ms);
-    const auto deep = releasedPair(true, 26ms, -3ms);
-    for (const auto* pair : {&zero, &late, &early, &deep})
-        expect(releasedPairCompleted(*pair), "offset just-in-time released pair did not complete");
-    const auto startOf = [](const ReleasedPair& pair) {
-        return pair.second->readyAt + pair.second->batchPhaseHold;
-    };
-    // The real is one interval after the generated output's unmoved scheduled slot (ES1), whatever the correction.
-    const auto realFollowsUnmovedStart = [&](const ReleasedPair& pair) {
-        const auto& generated = pair.second->calls[0];
-        return pair.second->calls[1].scheduled == generated.scheduled - generated.offset + interval;
-    };
-    // The -1 ms case needs its start 1 ms or more after readyAt, and the -3 ms case needs it less than 3 ms after.
-    expect(zero.second->batchPhaseHold > 1ms && zero.second->batchPhaseHold < 3ms,
-        "the readiness hold is outside the 1 to 3 ms this test needs");
 
-    // Zero correction: the first generated output starts at its readiness start, as before.
-    const auto& zeroGenerated = zero.second->calls[0];
-    expect(zeroGenerated.generated && !zeroGenerated.skipped && zeroGenerated.offset == 0ns &&
-            zeroGenerated.scheduled == startOf(zero),
-        "a zero correction moved the first generated output off its readiness start");
-    expect(realFollowsUnmovedStart(zero), "a zero correction moved the real output");
-
-    // +1 ms: 1 ms after the readiness start, and the recorded offset is the 1 ms taken.
-    const auto& lateGenerated = late.second->calls[0];
-    expect(!lateGenerated.skipped && lateGenerated.offset == 1ms &&
-            lateGenerated.scheduled == startOf(late) + 1ms,
-        "a +1 ms correction did not move the first generated output 1 ms after its readiness start");
-    expect(realFollowsUnmovedStart(late), "a +1 ms correction moved the real output");
-    const auto lateReal = late.second->calls[1].scheduled - startOf(late);
-    const auto zeroReal = zero.second->calls[1].scheduled - startOf(zero);
-    expect(lateReal - zeroReal < 2ms && zeroReal - lateReal < 2ms,
-        "the real output after a +1 ms correction is not where the zero-correction run puts it");
-
-    // -1 ms: earlier than the start, never before readyAt; the offset is the part taken.
-    const auto& earlyGenerated = early.second->calls[0];
-    expect(!earlyGenerated.skipped && earlyGenerated.offset == -1ms &&
-            earlyGenerated.scheduled == startOf(early) - 1ms &&
-            earlyGenerated.scheduled >= early.second->readyAt,
-        "a -1 ms correction did not move the first generated output 1 ms earlier, not before readyAt");
-    expect(realFollowsUnmovedStart(early), "a -1 ms correction moved the real output");
-
-    // -3 ms, deeper than the hold: the output stops at readyAt and the offset records the 2 ms taken.
-    const auto& deepGenerated = deep.second->calls[0];
-    expect(!deepGenerated.skipped && deepGenerated.scheduled == deep.second->readyAt &&
-            deepGenerated.offset == -deep.second->batchPhaseHold,
-        "a correction deeper than the readiness hold moved the first generated output before readyAt, "
-        "or recorded more than it took");
-    expect(realFollowsUnmovedStart(deep), "a deep correction moved the real output");
-}
-// OS2: the same correction on a non-just-in-time overlap pair. Where its readiness is before the chained floor
-// (chainedFloorAfter: the previous real output's scheduled or actual start, whichever is earlier, plus the interval
-// less a sixteenth), the output is at that floor plus the correction, as before OS2. Where its readiness is after
-// the floor, the output is at its readiness start plus the correction: that start is its unmoved slot.
-void chainedPairOffsetsFromItsUnmovedStart() {
-    const auto interval = 8ms;
-    const auto early = releasedPair(false, 20ms, 1ms);
-    expect(releasedPairCompleted(early), "chained offset pair did not complete");
-    const auto& earlyGenerated = early.second->calls[0];
-    expect(!earlyGenerated.skipped && earlyGenerated.offset == 1ms &&
-            earlyGenerated.scheduled == chainedFloorAfter(*early.first, interval) + 1ms,
-        "a chained batch's correction did not move its chained floor by the correction");
-    expect(early.second->calls[1].scheduled == earlyGenerated.scheduled - earlyGenerated.offset + interval,
-        "a chained batch's real output did not follow its generated output's unmoved scheduled slot");
-
-    const auto late = releasedPair(false, 30ms, 1ms);
-    expect(releasedPairCompleted(late), "late-ready chained offset pair did not complete");
-    const auto& lateGenerated = late.second->calls[0];
-    expect(!lateGenerated.skipped && lateGenerated.offset == 1ms &&
-            lateGenerated.scheduled == late.second->readyAt + 1ms,
-        "a chained batch ready after its floor did not take its correction after its readiness start");
-}
-// OS1b: one worker batch without the release gate (overlap false): a generated output with internal images, then its
-// real. Its readiness is 10 ms after the start, and the batch is just in time with batch_hold on, as a detached ready
-// batch is with low_latency. The generated output takes `generatedOffset` after its readiness start.
-DeferredPresent::Completion nonOverlapGeneratedBatch(const std::chrono::nanoseconds generatedOffset) {
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
-    VkSemaphore wait = handle<VkSemaphore>(12);
-    uint32_t image = 0;
-    VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
-    DeferredPresent worker(queue, timedPresent);
-    const auto start = DeferredPresent::Clock::now();
-    const auto interval = 8ms;
-    simulatedReady[1] = start + 10ms;
-    setRealOffsetAutoConfigured(true);
-    copySubmits.clear();
-    copyAcquireResult = VK_SUCCESS;
-    copyAcquireImage = 2;
-    DeferredPresentTestAccess::setOutputOffsets(worker, 1, {generatedOffset, 0ns, 0ns, 0ns});
-    expect(worker.beginBatch(2, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31),
-            .value = 1, .wait = readyAtInstant, .deadline = start + 1s, .overlap = false,
-            .justInTime = true, .batchHold = true, .outputInterval = interval}),
-        "non-overlap batch rejected");
-    auto copy = generatedCopy();
-    copy.internalImages = true;
-    expect(worker.enqueueGeneratedCopy(swapchain, nullptr, start, copy),
-        "non-overlap batch's generated output rejected");
-    image = 1;
-    expect(worker.enqueue(info, start + interval), "non-overlap batch's real output rejected");
-    worker.closeBatch();
-    auto completion = worker.finish(UINT64_MAX);
-    setRealOffsetAutoConfigured(false);
-    expect(completion && completion->count == 2 && !completion->calls[0].skipped && !completion->calls[1].skipped,
-        "non-overlap batch did not complete");
-    return *completion;
-}
-// OS1b: a worker batch without the release gate takes the automatic correction of its generated output, as a released
-// batch does. +1 ms moves that output 1 ms after its readiness start; its real output keeps its unmoved slot.
-void nonOverlapBatchOffsetMovesGeneratedOnly() {
-    const auto interval = 8ms;
-    const auto startOf = [](const DeferredPresent::Completion& batch) { return batch.readyAt + batch.batchPhaseHold; };
-    const auto zero = nonOverlapGeneratedBatch(0ns);
-    const auto& zeroGenerated = zero.calls[0];
-    expect(zeroGenerated.generated && zeroGenerated.offset == 0ns && zeroGenerated.scheduled == startOf(zero),
-        "a zero correction moved a non-overlap batch's generated output off its readiness start");
-
-    const auto late = nonOverlapGeneratedBatch(1ms);
-    const auto& lateGenerated = late.calls[0];
-    expect(lateGenerated.generated && lateGenerated.offset == 1ms && lateGenerated.scheduled == startOf(late) + 1ms,
-        "a +1 ms correction did not move a non-overlap batch's generated output 1 ms after its readiness start");
-    const auto& lateReal = late.calls[1];
-    expect(!lateReal.generated && lateReal.offset == 0ns, "a non-overlap batch's real output carries a correction");
-    expect(lateReal.scheduled == lateGenerated.scheduled - lateGenerated.offset + interval,
-        "a +1 ms correction moved a non-overlap batch's real output off its unmoved slot");
-}
-// OS1b: the controller keeps its pending real across consecutive worker batches without the release gate. Batch A's
-// real screen sample is read at batch B's first present, after B was admitted. With A's generated output (source 1,
-// midway between the reals) it completes a sample, which is accepted. The batch boundary used to forget that real.
-void nonOverlapPendingRealSurvivesBatches() {
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
-    VkSemaphore wait = handle<VkSemaphore>(12);
-    uint32_t image = 0;
-    VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
-    DeferredPresent worker(queue, timedPresent);
-    auto ring = std::make_shared<ScreenSampleRing>();
-    worker.setScreenSamples(ring);
-    setRealOffsetAutoConfigured(true);
-    const int64_t base = steadyNanoseconds(DeferredPresent::Clock::now());
-    const auto push = [&](const uint64_t source, const bool generated, const int64_t offsetNs) {
-        ring->push(ScreenSample{0, source, generated, base + offsetNs});
-    };
-    const auto admit = [&](const bool second) {
-        expect(worker.beginBatch(2, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31),
-                .value = 1, .overlap = false, .outputInterval = 8ms}),
-            second ? "second non-overlap batch rejected after the first was finished"
-                   : "first non-overlap batch rejected");
-    };
-    const auto now = DeferredPresent::Clock::now();
-
-    // Batch A: the real of source 0 and the generated output of source 1 are read at A's first present.
-    push(0, false, 0);
-    push(1, true, 6'500'000);
-    admit(false);
-    expect(worker.enqueue(info, now), "first non-overlap batch's first output rejected");
-    image = 1;
-    expect(worker.enqueue(info, now + 8ms), "first non-overlap batch's second output rejected");
-    worker.closeBatch();
-    expect(worker.finish(UINT64_MAX).has_value(), "first non-overlap batch did not finish");
-
-    // Batch B is admitted, then the real of source 1 arrives. Its first present reads that sample.
-    admit(true);
-    push(1, false, 13'000'000);
-    expect(worker.enqueue(info, now), "second non-overlap batch's first output rejected");
-    image = 2;
-    expect(worker.enqueue(info, now + 8ms), "second non-overlap batch's second output rejected");
-    worker.closeBatch();
-    expect(worker.finish(UINT64_MAX).has_value(), "second non-overlap batch did not finish");
-    const auto accepted = DeferredPresentTestAccess::acceptedOffsetSamples(worker);
-    setRealOffsetAutoConfigured(false);
-    expect(accepted == 1,
-        "a screen sample of the previous non-overlap batch's real was not accepted across the batch boundary");
-}
-
-void pacingCorrectionReloadsOnAnExistingWorker() {
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, timedPresent);
-    auto ring = std::make_shared<ScreenSampleRing>();
-    worker.setScreenSamples(ring);
-    const auto swapchain = handle<VkSwapchainKHR>(11);
-    const auto wait = handle<VkSemaphore>(12);
-    const uint32_t image = 0;
-    const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
-    const auto batch = [&](const uint64_t source) {
-        const auto at = DeferredPresent::Clock::now() + 2ms;
-        expect(worker.beginBatch(2, {.outputInterval = 5ms, .source = source}),
-            "live correction batch was rejected");
-        expect(worker.enqueue(info, at, true) && worker.enqueue(info, at + 5ms),
-            "live correction outputs were rejected");
-        worker.closeBatch();
-        const auto done = worker.finish(UINT64_MAX);
-        expect(done && done->count == 2 && done->calls[1].offset == 0ns,
-            "live correction changed the real output's offset");
-        return done->calls[0].offset;
-    };
-    const auto base = steadyNanoseconds(DeferredPresent::Clock::now());
-    const auto sample = [&](const uint64_t source, const bool generated, const int64_t ms) {
-        ring->push(ScreenSample{0, source, generated, base + ms * 1'000'000});
-    };
-
-    setRealOffsetAutoConfigured(false);
-    expect(batch(1) == 0ns, "a worker started with correction disabled moved an output");
-    sample(0, false, 0);
-    sample(1, true, 7);
-    sample(1, false, 12);
-    setRealOffsetAutoConfigured(true);
-    expect(batch(2) == 0ns && DeferredPresentTestAccess::acceptedOffsetSamples(worker) == 0,
-        "enabling correction consumed feedback from earlier batches");
-    sample(2, false, 24);
-    sample(3, true, 31);
-    sample(3, false, 36);
-    static_cast<void>(batch(3));
-    expect(batch(4) < 0ns, "fresh feedback did not drive the existing worker after enabling");
-    setRealOffsetAutoConfigured(false);
-    expect(batch(5) == 0ns, "disabling correction left a generated offset active");
-    setRealOffsetAutoConfigured(true);
-    expect(batch(6) == 0ns, "re-enabling correction reused its old offset");
-    setRealOffsetAutoConfigured(false);
-}
-
-// OS1c: one worker batch whose first output is a plain deferred generated present (no worker copy: its lower image is
-// acquired and copied before admission), then its real output. Readiness is `ready` after the start, and the batch is
-// just in time with batch_hold on. The generated output takes `generatedOffset`. `expedite` joins the batch at once, as
-// a released batch does (expediteOnJoin is set on released batches only, retirement.cpp). The result holds the batch,
-// the worker's controller read after the batch finished, and every lower present in presentation order.
-struct PlainGeneratedBatch {
-    DeferredPresent::Completion batch;
-    OutputOffsetController controller;
-    std::vector<std::pair<uint32_t, VkSemaphore>> presents;
-};
-PlainGeneratedBatch plainGeneratedBatch(const std::chrono::nanoseconds generatedOffset,
-        const std::chrono::milliseconds ready, const bool overlap, const bool expedite) {
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
-    VkSemaphore generatedWait = handle<VkSemaphore>(71);
-    VkSemaphore realWait = handle<VkSemaphore>(12);
-    uint32_t generatedImage = 2, realImage = 1;
-    VkPresentInfoKHR generatedInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &generatedWait,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &generatedImage};
-    VkPresentInfoKHR realInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
-    copyPresents.clear();
-    DeferredPresent worker(queue, recordingPresent);
-    const auto start = DeferredPresent::Clock::now();
-    const auto interval = 8ms;
-    simulatedReady[1] = start + ready;
-    setRealOffsetAutoConfigured(true);
-    DeferredPresentTestAccess::setOutputOffsets(worker, 1, {generatedOffset, 0ns, 0ns, 0ns});
-    expect(worker.beginBatch(2, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31),
-            .value = 1, .wait = readyAtInstant, .deadline = start + 1s, .expediteOnJoin = expedite,
-            .overlap = overlap, .justInTime = true, .batchHold = true, .outputInterval = interval}),
-        "plain generated batch rejected");
-    expect(worker.enqueue(generatedInfo, start, true), "plain generated output rejected");
-    expect(worker.enqueue(realInfo, start + interval), "plain batch's real output rejected");
-    worker.closeBatch();
-    auto completion = worker.finish(UINT64_MAX);
-    PlainGeneratedBatch result;
-    result.controller = DeferredPresentTestAccess::offsetController(worker);
-    setRealOffsetAutoConfigured(false);
-    expect(completion && completion->count == 2 && !completion->calls[0].skipped && !completion->calls[1].skipped,
-        "plain generated batch did not complete");
-    result.batch = *completion;
-    result.presents = copyPresents;
-    return result;
-}
-// OS1c: a plain deferred generated present takes the automatic correction in a non-overlap batch. +1 ms moves it 1 ms
-// after its readiness start, and the recorded offset is that 1 ms. The real keeps its unmoved slot. The presents go out
-// in admission order, each with the image and wait it was admitted with.
-void plainGeneratedPresentOffsetMoves() {
-    const auto interval = 8ms;
-    const auto startOf = [](const DeferredPresent::Completion& batch) { return batch.readyAt + batch.batchPhaseHold; };
-    const auto zero = plainGeneratedBatch(0ns, 10ms, false, false);
-    const auto& zeroGenerated = zero.batch.calls[0];
-    expect(zeroGenerated.generated && zeroGenerated.offset == 0ns && zeroGenerated.scheduled == startOf(zero.batch),
-        "a zero correction moved a plain generated present off its readiness start");
-
-    const auto late = plainGeneratedBatch(1ms, 10ms, false, false);
-    const auto& lateGenerated = late.batch.calls[0];
-    expect(lateGenerated.generated && !lateGenerated.skipped && lateGenerated.offset == 1ms &&
-            lateGenerated.scheduled == startOf(late.batch) + 1ms,
-        "a +1 ms correction did not move a plain generated present 1 ms after its readiness start");
-    const auto& lateReal = late.batch.calls[1];
-    expect(!lateReal.generated && lateReal.offset == 0ns && lateReal.scheduled == startOf(late.batch) + interval,
-        "a +1 ms correction moved the real output of a plain generated batch off its unmoved slot");
-    const std::vector<std::pair<uint32_t, VkSemaphore>> admitted{
-        {2, handle<VkSemaphore>(71)}, {1, handle<VkSemaphore>(12)}};
-    expect(late.presents == admitted,
-        "a plain generated present went out with an image or wait other than the one it was admitted with");
-}
-// OS1c: a plain generated move that is cut sets `limited`, so the controller holds further positive integration. The
-// expedite joins the batch before its readiness: the output starts at readiness, before its moved slot, so the
-// correction records only the part taken (zero here) and the limit is set in the direction of the move.
-void plainGeneratedPresentCutLimitsOffset() {
-    const auto cut = plainGeneratedBatch(1ms, 40ms, true, true);
-    const auto& generated = cut.batch.calls[0];
-    expect(generated.generated && !generated.skipped && generated.started < generated.scheduled &&
-            generated.offset < 1ms,
-        "an expedited +1 ms plain generated present kept its whole move");
-    expect(cut.controller.limited[0] == 1, "a cut plain generated move did not set its limit");
-
-    // Further positive integration is held. A generated output landing 0.5 ms before its ideal point (8 ms step,
-    // ideal at 4 ms) would raise the offset, so it is counted as held and the offset stays.
-    OutputOffsetController controller = cut.controller;
-    controller.forget();
-    const auto heldBefore = controller.held;
-    const auto offsetBefore = controller.offset[0];
-    (void)controller.observe(false, 100, 0ns);
-    (void)controller.observe(true, 101, 3500us);
-    (void)controller.observe(false, 101, 8ms);
-    expect(controller.held == heldBefore + 1 && controller.offset[0] == offsetBefore,
-        "a cut plain generated move did not hold further positive integration");
-}
 }
 
 // X3: the empty submits the worker makes to signal an application present fence that no lower
@@ -5154,12 +4442,18 @@ void realPresentLeadMovesRealEarlier() {
         DeferredPresent::Clock::time_point first;
     };
     const auto leadBatch = [](const bool on, const std::chrono::nanoseconds preset,
-            const std::chrono::nanoseconds interval) {
+            const std::chrono::nanoseconds interval, const bool markersAvailable = true) {
         auto pool = std::make_shared<PreparedPool>();
         preparedPool = pool.get();
         copySubmits.clear();
         auto queue = std::make_shared<DeferredPresentQueue>();
         queue->queue = handle<VkQueue>(7);
+        if (markersAvailable) {
+            queue->marker = std::make_shared<int>(0);
+            queue->readMarkerSamples = [](void*, uint64_t*, PresentMarkerSample*, size_t) noexcept -> size_t {
+                return 0;
+            };
+        }
         setRealPresentLeadConfigured(on);
         DeferredPresent worker(queue, preparedPresent);
         DeferredPresentTestAccess::setRealLead(worker, preset);
@@ -5200,6 +4494,11 @@ void realPresentLeadMovesRealEarlier() {
     expect(leadOff.done.calls[1].offset == 0ns && leadOff.done.calls[1].scheduled == plannedReal(leadOff, 10ms),
         "the real output moved with the lead off");
 
+    const auto noMarkers = leadBatch(true, 1ms, 10ms, false);
+    expect(noMarkers.done.calls[1].offset == 0ns &&
+            noMarkers.done.calls[1].scheduled == plannedReal(noMarkers, 10ms),
+        "the real output moved without an available marker stream");
+
     // A 3 ms interval and a 2.5 ms lead: the lead would reach 0.5 ms after the generated start, under the quarter-interval
     // floor of 0.75 ms, so the real stops at that floor.
     const auto floorBatch = leadBatch(true, 2500us, 3ms);
@@ -5209,103 +4508,6 @@ void realPresentLeadMovesRealEarlier() {
     expect(floorReal.scheduled == floorGenerated.unmovedStart() + 750us &&
             floorReal.offset == floorReal.scheduled - (floorBatch.first + 3ms),
         "the real output went before the generated output's start plus a quarter interval");
-}
-
-// RF1: while the real present lead is in effect, the marker correction gets no samples and holds at zero. The lead and
-// the marker correction would integrate the same error. Screen samples keep driving the correction with or without the
-// lead, and then the lead's markers do not change its offsets.
-namespace {
-std::vector<PresentMarkerSample> holdMarkers;
-size_t holdMarkerRead(void*, uint64_t* const cursor, PresentMarkerSample* const out, const size_t max) noexcept {
-    size_t count = 0;
-    while (*cursor < holdMarkers.size() && count < max) out[count++] = holdMarkers[(*cursor)++];
-    return count;
-}
-PresentMarkerSample holdMarker(const uint64_t source, const bool generated, const std::chrono::nanoseconds at) {
-    return PresentMarkerSample{.context = 0, .source = source, .gpuNs = at.count(), .generated = generated};
-}
-struct HoldOutcome {
-    std::array<std::chrono::nanoseconds, OutputOffsetController::maxPositions> offsets{};
-    uint64_t accepted{};
-    std::vector<std::chrono::nanoseconds> generatedOffsets;
-    // Any nonzero `limited` seen after a batch (the controller's per-position flag), kept over all batches.
-    std::array<int, OutputOffsetController::maxPositions> limited{};
-};
-// Six batches (sources 1 to 6) of one generated and one real output. On the GPU clock the reals are 20 ms apart and each
-// generated marker is 12 ms after the previous real, 2 ms after the ideal midpoint. The same times are the screen samples.
-HoldOutcome holdOutcome(const bool lead, const bool screen) {
-    holdMarkers.clear();
-    auto ring = std::make_shared<ScreenSampleRing>();
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    queue->marker = std::make_shared<int>(0);
-    queue->readMarkerSamples = holdMarkerRead;
-    DeferredPresent worker(queue, timedPresent);
-    if (screen) worker.setScreenSamples(ring);
-    setRealOffsetAutoConfigured(true);
-    setRealPresentLeadConfigured(lead);
-    const auto swapchain = handle<VkSwapchainKHR>(11);
-    const auto wait = handle<VkSemaphore>(12);
-    const uint32_t image = 0;
-    const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = nullptr,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image, .pResults = nullptr};
-    HoldOutcome outcome;
-    holdMarkers.push_back(holdMarker(0, false, 0ms));
-    ring->push(ScreenSample{0, 0, false, 0});
-    for (uint64_t source = 1; source <= 6; ++source) {
-        const auto previous = 20ms * static_cast<int64_t>(source - 1);
-        const auto generatedAt = previous + 12ms;
-        const auto realAt = previous + 20ms;
-        holdMarkers.push_back(holdMarker(source, true, generatedAt));
-        holdMarkers.push_back(holdMarker(source, false, realAt));
-        ring->push(ScreenSample{0, source, true, std::chrono::nanoseconds{generatedAt}.count()});
-        ring->push(ScreenSample{0, source, false, std::chrono::nanoseconds{realAt}.count()});
-        // The generated output is due 6 ms after now, not 2 ms. Its moved deadline (the unmoved one less 2.5 ms at most)
-        // then stays after the quarter-interval floor of the previous real (that real's actual start plus 2.5 ms), so
-        // the floor never limits the correction, however fast the test thread loops.
-        const auto at = DeferredPresent::Clock::now() + 6ms;
-        expect(worker.beginBatch(2, {.outputInterval = 10ms, .source = source}), "a marker-hold batch was rejected");
-        expect(worker.enqueue(info, at, true) && worker.enqueue(info, at + 10ms),
-            "a marker-hold batch output was rejected");
-        worker.closeBatch();
-        const auto done = worker.finish(UINT64_MAX);
-        expect(done && done->count == 2 && done->result == VK_SUCCESS, "a marker-hold batch failed");
-        outcome.generatedOffsets.push_back(done->calls[0].offset);
-        const auto controllerAfter = DeferredPresentTestAccess::offsetController(worker);
-        for (size_t k = 0; k < controllerAfter.limited.size(); ++k)
-            if (controllerAfter.limited[k] != 0) outcome.limited[k] = controllerAfter.limited[k];
-    }
-    setRealPresentLeadConfigured(false);
-    setRealOffsetAutoConfigured(false);
-    outcome.offsets = DeferredPresentTestAccess::offsetController(worker).offset;
-    outcome.accepted = DeferredPresentTestAccess::acceptedOffsetSamples(worker);
-    return outcome;
-}
-}
-
-static void realLeadHoldsMarkerCorrection() {
-    const auto markersOff = holdOutcome(false, false);
-    expect(markersOff.accepted > 0 && markersOff.offsets[0] != 0ns,
-        "the marker correction did not move without the lead, so the fixture does not drive it");
-    const auto markersOn = holdOutcome(true, false);
-    expect(markersOn.accepted == 0, "the marker correction took samples with the real present lead on");
-    for (const auto offset : markersOn.offsets)
-        expect(offset == 0ns, "the marker correction's offset was not held at zero with the real present lead on");
-    for (const auto offset : markersOn.generatedOffsets)
-        expect(offset == 0ns, "a generated output took a marker offset with the real present lead on");
-
-    const auto screenOff = holdOutcome(false, true);
-    const auto screenOn = holdOutcome(true, true);
-    expect(screenOff.accepted > 0 && screenOff.offsets[0] != 0ns,
-        "the screen correction did not move in the fixture");
-    expect(screenOn.accepted == screenOff.accepted && screenOn.offsets == screenOff.offsets,
-        "the screen-mode correction changed with the real present lead on");
-    // The fixture gives every screen-mode generated output room to move, so none is limited.
-    for (const int limited : screenOff.limited)
-        expect(limited == 0, "a screen-mode generated output was limited with the real present lead off");
-    for (const int limited : screenOn.limited)
-        expect(limited == 0, "a screen-mode generated output was limited with the real present lead on");
 }
 
 // FI2: a real copied at its present call on the game queue. The copy is made at admission, so the worker never calls
@@ -6456,7 +5658,6 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--repro-xh2") == 0) return internalRealStallHoldsNextBatch();
     generatedPreparedOrderAndBudget(); generatedPreparationFallbackAndGates();
-    generatedChainOutputOffsetsMoveEachOutput();
     generatedPreparedRetirement(); generatedPreparedStop(); generatedPreparationErrors();
     queueRequest();
     privateSubmitWithoutTailIsUnchanged(); privateSubmitAppendsTail();
@@ -6481,9 +5682,6 @@ int main(int argc, char** argv) {
     holdOffRecoversAfterSecondGeneratedAcquireStalls();
     justInTimeBatchHoldOffStartsAtReadiness();
     chainedBatchHoldStartsAfterReadiness(); chainedBatchHoldOffStartsAtReadiness(); chainedBatchHoldKeepsItsSchedule();
-    offsetAppliesAfterReadinessStart(); chainedPairOffsetsFromItsUnmovedStart();
-    nonOverlapBatchOffsetMovesGeneratedOnly(); nonOverlapPendingRealSurvivesBatches(); pacingCorrectionReloadsOnAnExistingWorker();
-    plainGeneratedPresentOffsetMoves(); plainGeneratedPresentCutLimitsOffset();
     generatedCopyPresentsAcquiredImage(); generatedCopySkipsWithoutImage(); generatedCopySkipsOutOfRangeImage();
     generatedCopyNeedsOpenBatch(); generatedCopyChainWaitsPreceding(); generatedCopyChainSkipWaitsPreceding();
     generatedCopyAddsPrivateTail(); generatedSkipAddsPrivateTail();
@@ -6516,7 +5714,6 @@ int main(int argc, char** argv) {
     presentedJobsKeepTheirFenceForTheLowerPresent(); skippedGeneratedCopySignalsItsFenceOnce();
     reflexMarkersEncloseEachWorkerPresent();
     realPresentLeadMovesRealEarlier();
-    realLeadHoldsMarkerCorrection();
     // PT1 last: each test clears the timing log it reads; the copy fixtures they use are reset at their end.
     relativeTargetSplitsAcrossBatch(); skippedGeneratedGivesRealFullTarget();
     nonRelativeTimingIsForwardedUnchanged(); relativeTargetForgottenAfterAbsoluteReal();

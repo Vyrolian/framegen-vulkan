@@ -28,7 +28,6 @@ void ConfigFile::createDefaultConfigFile(const std::filesystem::path& path) {
 # dll = '/media/games/Lossless Scaling/Lossless.dll' # required only when optical_flow = false; set it in the fgvk settings window
 allow_fp16 = true # request FP16 arithmetic; false selects FP32
 optical_flow = true # built-in optical-flow frame generation; false uses Lossless Scaling (needs dll)
-pacing_correction = true # centre generated frames from measured GPU present times
 real_present_lead = true # present real frames earlier by their measured GPU wait
 
 [[profile]]
@@ -64,7 +63,6 @@ multiplier = 2
 ConfigFile::ConfigFile() {
     this->globalConf = {
         .allow_fp16 = true,
-        .pacing_correction = true,
         .real_present_lead = true
     };
     this->profileConfs.emplace_back(GameConf {
@@ -168,7 +166,6 @@ namespace {
         const GlobalConf conf{
             .dll = tbl["dll"].value<std::string>(),
             .allow_fp16 = tbl["allow_fp16"].value_or(true),
-            .pacing_correction = tbl["pacing_correction"].value_or(true),
             .real_present_lead = tbl["real_present_lead"].value_or(true),
             .default_profile = tbl["default_profile"].value<std::string>(),
             .optical_flow = tbl["optical_flow"].value_or(true),
@@ -256,7 +253,6 @@ namespace {
         GlobalConf conf{
             .dll = std::nullopt,
             .allow_fp16 = true,
-            .pacing_correction = true,
             .real_present_lead = true
         };
 
@@ -368,7 +364,6 @@ void ConfigFile::write(const std::filesystem::path& path) const {
         global.insert("dll", *this->globalConf.dll);
     global.insert("allow_fp16", this->globalConf.allow_fp16);
     global.insert("optical_flow", this->globalConf.optical_flow);
-    global.insert("pacing_correction", this->globalConf.pacing_correction);
     global.insert("real_present_lead", this->globalConf.real_present_lead);
     if (this->globalConf.default_profile)
         global.insert("default_profile", *this->globalConf.default_profile);

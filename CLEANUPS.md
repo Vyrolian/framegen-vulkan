@@ -8,6 +8,8 @@ AC/battery profile tables (`[profile.handheld]` and `[profile.docked]`) are reti
 
 GPU Headroom is retired: old files accept and ignore `gpu_headroom_percent`, `FGVK_GPU_HEADROOM_PERCENT` is no longer read, and framegen-vulkan no longer writes the key or the schema-5 `gpu_headroom_state` and profile `gpu_headroom_percent` fields; `schema_version` stays 5 because nothing in the repository reads the removed fields.
 
+Generated-frame correction is retired. Old `conf.toml` files accept and ignore `pacing_correction`, and the Renderer writer omits it. The `FGVK_REAL_OFFSET_US` and `FGVK_ONSCREEN_CORRECTION` overrides are no longer read. `real_present_lead` uses Vulkan GPU timestamps.
+
 Adaptive frame generation is retired: old `conf.toml` files accept and ignore `adaptive`, `adaptive_max_multiplier`, `adaptive_auto_base_fps_cap`, `adaptive_fractional_real_frame_priority`, `adaptive_target_refresh_rate`, `target_fps`, `dynamic_cadence_recovery`, and `dynamic_cadence_probe_interval_seconds`. The `FGVK_*` overrides for them are no longer read, framegen-vulkan no longer writes them, and a profile with `adaptive = true` runs Fixed with its `multiplier`.
 
 The shader editor adds optional `fgvk-shader-tool` payload discovery while published older Renderer archives remain installable. Older archives cannot open the new editor; installing one removes a stale private helper, with rollback preserving it on failure. Remove this optional-package branch only when all supported install/rollback targets include the matching helper and effect-local parameter runtime. Legacy bare-name shader overrides are persisted user data and remain readable until a tested migration preserves their values for every effect.

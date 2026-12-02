@@ -449,24 +449,16 @@ int main() {
     fp32Config.write(precisionPath);
     expect(!ls::ConfigFile(precisionPath).global().allow_fp16,
         "Saving an existing FP32 configuration must preserve its precision");
-    expect(ls::GlobalConf{}.pacing_correction && generatedDefaults.global().pacing_correction &&
-            inMemoryDefaults.global().pacing_correction && fp32Config.global().pacing_correction,
-        "Pacing correction must default on, also when the key is missing");
-    writeText(precisionPath, "version = 2\n[global]\npacing_correction = false\n[[profile]]\n");
-    const ls::ConfigFile uncorrected(precisionPath);
-    expect(!uncorrected.global().pacing_correction && uncorrected.global().allow_fp16,
-        "An explicit pacing_correction = false must be read");
-    uncorrected.write(precisionPath);
-    expect(!ls::ConfigFile(precisionPath).global().pacing_correction,
-        "Saving must preserve pacing_correction = false");
     expect(ls::GlobalConf{}.real_present_lead && generatedDefaults.global().real_present_lead &&
             inMemoryDefaults.global().real_present_lead && fp32Config.global().real_present_lead,
         "Real present lead must default on, also when the key is missing");
-    writeText(precisionPath, "version = 2\n[global]\nreal_present_lead = false\n[[profile]]\n");
+    writeText(precisionPath, "version = 2\n[global]\npacing_correction = true\nreal_present_lead = false\n[[profile]]\n");
     const ls::ConfigFile unleaded(precisionPath);
-    expect(!unleaded.global().real_present_lead && unleaded.global().pacing_correction,
-        "An explicit real_present_lead = false must be read, and pacing correction keeps its default");
+    expect(!unleaded.global().real_present_lead,
+        "The retired pacing_correction key must not affect real_present_lead");
     unleaded.write(precisionPath);
+    expect(readText(precisionPath).find("pacing_correction") == std::string::npos,
+        "Saving must omit the retired pacing_correction key");
     expect(!ls::ConfigFile(precisionPath).global().real_present_lead,
         "Saving must preserve real_present_lead = false");
     expect(ls::GlobalConf{}.optical_flow && generatedDefaults.global().optical_flow &&

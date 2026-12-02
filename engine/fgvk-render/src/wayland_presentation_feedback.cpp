@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "wayland_presentation_feedback.hpp"
-#include "swapchain/output_margin.hpp"
 #include "wayland_client_abi.hpp"
 #include "present_diagnostics.hpp"
 #include "swapchain/uncapped_auto_cap.hpp"
@@ -150,32 +149,6 @@ struct WaylandPresentationFeedback::Impl {
     // mutex by presented(), read lock-free by the present path's refresh query.
     std::atomic<uint32_t> outputMilliHz{0};
     uint64_t presents{};
-    // OS1: the screen sink (see setScreenSink) and whether its unsupported-clock line was printed.
-    std::weak_ptr<ScreenSampleRing> screenSink;
-    bool clockLogged{};
-
-    // OS1: an open sink asks for every present while correction is enabled.
-    bool screenSinkOpen() const {
-        if (!realOffsetAuto()) return false;
-        const auto ring = screenSink.lock();
-        return ring && ring->accepting();
-    }
-    // OS1: a presented event with a valid timestamp feeds the sink, on CLOCK_MONOTONIC only. Caller holds mutex.
-    void pushScreenSample(const Sample& sample) noexcept {
-        if (!realOffsetAuto()) return;
-        const auto ring = screenSink.lock();
-        if (!ring) return;
-        if (!screenSampleClockSupported(clockId)) {
-            if (!clockLogged) {
-                clockLogged = true;
-                std::clog << "framegen-vulkan: on-screen correction: wayland clock=" << clockId << " unsupported\n";
-            }
-            return;
-        }
-        ring->push(ScreenSample{sample.context, sample.source, sample.generated,
-            static_cast<int64_t>(sample.presented)});
-    }
-
     // The mode rate of the only bound output; 0 when no output or several outputs are bound.
     uint32_t onlyOutputMilliHz() const noexcept {
         const Output* only{};
@@ -286,7 +259,6 @@ struct WaylandPresentationFeedback::Impl {
         sample.refresh = refresh;
         sample.flags = flags;
         item.owner->record(sample);
-        if (validTimestamp) item.owner->pushScreenSample(sample);
         if (item.presentId) item.owner->settle(item.swapchain, item.presentId); // WR2
         item.owner->destroy(item.proxy);
         item.proxy = nullptr;
@@ -377,14 +349,14 @@ struct WaylandPresentationFeedback::Impl {
         }
         requestedId = 0;
         // Without diagnostics only the refresh source asks, on the UncappedAutoCap cadence. A rate is known
-        // from the refresh (X6) or from the output's mode while the refresh is 0 (X7). OS1: an open screen
-        // sink asks for every present. WR2: with the reader started, every present with an ID asks, so the
+        // from the refresh (X6) or from the output's mode while the refresh is 0 (X7).
+        // WR2: with the reader started, every present with an ID asks, so the
         // compositor's feedback can complete its present wait.
         const uint64_t presentIndex = presents++;
         const bool known = refreshNs.load(std::memory_order_relaxed) != 0 ||
             outputMilliHz.load(std::memory_order_relaxed) != 0;
         const bool settles = readerStarted && presentId != 0;
-        if (!settles && !diagnostics && !screenSinkOpen() && !UncappedAutoCap::waylandFeedbackDue(presentIndex, known))
+        if (!settles && !diagnostics && !UncappedAutoCap::waylandFeedbackDue(presentIndex, known))
             return 0;
         Sample sample{.event = Event::Request, .id = ++nextId, .context = context,
             .source = source, .image = image, .generated = generated, .requested = hostNow(), .clock = clockId};
@@ -543,13 +515,6 @@ uint32_t WaylandPresentationFeedback::refreshNs() const noexcept {
 
 uint32_t WaylandPresentationFeedback::outputMilliHz() const noexcept {
     return impl->outputMilliHz.load(std::memory_order_acquire);
-}
-
-void WaylandPresentationFeedback::setScreenSink(std::weak_ptr<ScreenSampleRing> sink) noexcept {
-    try {
-        const std::lock_guard lock(impl->mutex);
-        impl->screenSink = std::move(sink);
-    } catch (...) {}
 }
 
 std::shared_ptr<WaylandPresentationFeedback> WaylandPresentationFeedback::create(

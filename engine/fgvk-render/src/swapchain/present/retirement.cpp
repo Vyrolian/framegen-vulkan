@@ -173,7 +173,6 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
             this->deferredPresent->setOwnedPresentIdStorage(&this->presentFeedbackTag);
             this->deferredPresent->setReflexMarkers(this->reflexMarkers);
             this->attachDeferredOnScreen();
-            this->attachScreenSamples();
         } catch (const std::exception&) { return false; }
     }
     auto readiness = this->deferredPresentReadiness();
@@ -368,7 +367,6 @@ VkResult Swapchain::queuePresentWithRetirementFence(
                     this->deferredPresent->setOwnedPresentIdStorage(&this->presentFeedbackTag);
                     this->deferredPresent->setReflexMarkers(this->reflexMarkers);
                     this->attachDeferredOnScreen();
-                    this->attachScreenSamples();
                 } catch (const std::exception&) {
                     // Thread/resource exhaustion retains synchronous delivery.
                 }
@@ -514,8 +512,7 @@ VkResult Swapchain::queuePresentWithRetirementFence(
 #if defined(VK_KHR_present_id2)
             if (presented >= 0 && this->onScreen && onScreenLowerId) {
                 this->onScreen->lowerIds().record(applicationId, onScreenLowerId);
-                this->onScreen->watch().push(onScreenLowerId, this->diagnosticsState.contextId,
-                    this->sourceSerial, observation.generated);
+                this->onScreen->watch().push(onScreenLowerId, this->diagnosticsState.contextId);
             }
 #endif
             return presented;

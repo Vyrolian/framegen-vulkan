@@ -7,7 +7,6 @@
 #include "present_records.hpp"
 
 #include "library_pin.hpp"
-#include "swapchain/output_margin.hpp"
 #include "swapchain/queue_start_probe.hpp"
 #include "swapchain/release_gate.hpp"
 #include "swapchain/real_present_lead.hpp"
@@ -823,18 +822,6 @@ void formatPacingWindowBody(const PacingWindowPayload& payload, const PacingProf
     }
     if (const auto presentIdReleases = fgvk::layer::ReleaseGate::global().presentIdReleases(); presentIdReleases)
         line << " present_id_gate_releases=" << presentIdReleases;
-    if (fgvk::layer::realOffsetAuto()) {
-        // OS1: screen_samples counts the screen samples accepted since the previous summary.
-        line << " real_offset_us=" << fgvk::layer::realOffsetAutoNs.load(std::memory_order_relaxed) / 1000
-             << " real_offset_auto=1 real_offset_samples="
-             << fgvk::layer::realOffsetAutoSamples.load(std::memory_order_relaxed)
-             << " real_offset_held=" << fgvk::layer::realOffsetAutoHeld.load(std::memory_order_relaxed)
-             << " offset_source=" << (fgvk::layer::realOffsetScreen.load(std::memory_order_relaxed) ? "screen" : "marker")
-             << " screen_samples=" << fgvk::layer::realOffsetScreenSamples.exchange(0, std::memory_order_relaxed)
-             << " screen_dropped=" << fgvk::layer::realOffsetScreenDropped.load(std::memory_order_relaxed);
-    } else {
-        line << " real_offset_us=0";
-    }
     // RL2: the out-of-band type applied to the private present queue (0 none, 1 present, 2 render).
     line << " reflex_oob=" << fgvk::layer::reflexOutOfBandApplied.load(std::memory_order_relaxed);
     // RP1: real_lead=1 while the real present lead is in effect, and its current lead in microseconds.

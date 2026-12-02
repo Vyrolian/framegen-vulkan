@@ -192,7 +192,7 @@ namespace fgvk::layer::present_diagnostics {
             // before the shift.
             Clock::time_point readyAt{};
             Clock::duration slack{};
-            // W2: the effective pacing correction of a generated output; zero otherwise.
+            // Applied real present lead, stored as a negative offset.
             Clock::duration offset{};
             // GP1: the application's own present ID for a real output (0 otherwise). present_id above
             // is the lower ID the output was presented with.

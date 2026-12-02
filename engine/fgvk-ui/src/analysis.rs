@@ -161,7 +161,9 @@ impl Capture {
                     configured_cap: number(fields, "configured_base_cap_fps").unwrap_or(0),
                     mode: number(fields, "present_mode").unwrap_or(u8::MAX),
                     hold: field(fields, "batch_hold") == Some("1"),
-                    correction: field(fields, "real_offset_auto") == Some("1"),
+                    correction: field(fields, "real_lead")
+                        .or_else(|| field(fields, "real_offset_auto"))
+                        == Some("1"),
                 });
             }
             ("pacing-profile-app-frame", Some("1")) => {
@@ -843,6 +845,33 @@ pub fn analyze(path: &Path, uid: u32, range: Option<(f64, f64)>) -> io::Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacing_correction_reports_real_lead_with_legacy_fallback() {
+        let mut capture = Capture::default();
+        let fields = [
+            "real_lead=1",
+            "real_lead=0 real_offset_auto=1",
+            "real_offset_auto=1",
+        ];
+        for field in fields {
+            capture
+                .read_record(&format!(
+                    "{OPERATION}pacing-profile version=2 pid=1 context=1 \
+                     sample_end_monotonic_ms=1000 window_ms=1000 sources=60 \
+                     frame_generation_enabled=1 configured_multiplier=4 {field}"
+                ))
+                .expect("pacing summary");
+        }
+        assert_eq!(
+            capture
+                .windows
+                .iter()
+                .map(|w| w.correction)
+                .collect::<Vec<_>>(),
+            [true, false, true]
+        );
+    }
 
     #[test]
     fn latency_joins_keep_recreated_swapchains_separate() {

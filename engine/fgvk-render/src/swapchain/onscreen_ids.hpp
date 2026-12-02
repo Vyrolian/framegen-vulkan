@@ -41,8 +41,7 @@ struct OnScreenGate {
 
 // The gate's inputs are checked in this order, so the reason names the first missing one.
 // The owned-present-timing reason is not an input here: the caller adds it (see entrypoint.cpp).
-// `enabled` is the watcher's enable: the pacing profile (its records) or the automatic output correction (OS1),
-// which needs the watcher's screen samples and no profile. With neither, the reason is "disabled".
+// The pacing profile enables the watcher.
 [[nodiscard]] constexpr OnScreenGate onScreenGate(const bool enabled, const OnScreenKind sessionKind,
         const bool presentId2Flag, const bool presentWait2Flag, const bool waitFunction) {
     if (!enabled) return {false, "disabled", sessionKind};
