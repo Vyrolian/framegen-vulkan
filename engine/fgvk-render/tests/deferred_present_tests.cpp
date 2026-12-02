@@ -4333,7 +4333,8 @@ struct ReleasedPair {
 ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds readyB,
         const std::optional<std::chrono::nanoseconds> generatedOffset = std::nullopt,
         const bool batchHold = true, const bool acquireAtDeadline = false,
-        const size_t secondCount = 2, const std::chrono::milliseconds interval = 8ms) {
+        const size_t secondCount = 2, const std::chrono::milliseconds interval = 8ms,
+        const PFN_vkAcquireNextImageKHR secondGeneratedAcquire = copyAcquire) {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
     VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
@@ -4371,9 +4372,11 @@ ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds
     if (generatedOffset) {
         auto copy = generatedCopy();
         copy.internalImages = true;
-        for (size_t index = 0; index + 1 < secondCount; ++index)
+        for (size_t index = 0; index + 1 < secondCount; ++index) {
+            copy.acquire = index == 1 ? secondGeneratedAcquire : copyAcquire;
             expect(worker.enqueueGeneratedCopy(swapchain, nullptr, pair.start + interval * static_cast<int64_t>(index),
                 copy), "second released batch's generated output rejected");
+        }
     } else {
         image = 2;
         expect(worker.enqueue(info, pair.start), "second released batch's first output rejected");
@@ -4466,6 +4469,33 @@ void holdOffSpreadsAnEarlyGapAcrossThreeGeneratedSlots() {
         expect(call.scheduled >= expected - rounding && call.scheduled <= expected + rounding,
             "hold-off batch did not evenly distribute its generated slots around the original real slot");
     }
+}
+VkResult VKAPI_CALL stalledCopyAcquire(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+        VkSemaphore semaphore, VkFence fence, uint32_t* image) {
+    std::this_thread::sleep_for(20ms);
+    return copyAcquire(device, swapchain, timeout, semaphore, fence, image);
+}
+void holdOffRecoversAfterSecondGeneratedAcquireStalls() {
+    constexpr auto interval = 20ms;
+    const auto pair = releasedPair(true, 12ms, 0ns, false, true, 4, interval, stalledCopyAcquire);
+    expect(pair.first && pair.second && pair.first->count == 2 && pair.second->count == 4,
+        "stalled four-output batch did not complete");
+    const auto& batch = *pair.second;
+    for (size_t index = 0; index < batch.count; ++index)
+        expect(!batch.calls[index].skipped && batch.calls[index].generated == (index < 3),
+            "stalled batch skipped or reordered an output");
+    const auto previousReal = pair.first->calls[1].started;
+    const auto firstSlot = std::max(batch.readyAt, previousReal + interval / 4);
+    expect(batch.calls[0].scheduled > firstSlot, "test batch did not compress its generated slots");
+    const auto& stalled = batch.calls[1];
+    const auto& next = batch.calls[2];
+    expect(stalled.copyAcquireReturned >= stalled.scheduled + interval,
+        "second generated acquire did not stall for a full slot");
+    expect(next.scheduled == stalled.started + interval / 4,
+        "worker did not schedule the next frame a quarter interval after the late present");
+    const auto originalRealSlot = firstSlot + 3 * interval;
+    expect(batch.calls[3].scheduled == std::max(originalRealSlot, next.started + interval / 4),
+        "worker shifted the real frame beyond its original slot and minimum spacing");
 }
 // BH1 (batch_hold): the same just-in-time pair with the hold on and off. On, batch B starts 2 ms after its readiness
 // (the phase lock, as in justInTimeBatchStartsAtItsReadiness). Off, it starts at its readiness with no lock and no
@@ -6803,6 +6833,7 @@ int main(int argc, char** argv) {
     justInTimeBatchStartsAtItsReadiness(); justInTimeBatchKeepsQuarterIntervalAfterPreviousReal();
     deadlineAcquireUsesTheNormalPacingSchedule();
     holdOffSpreadsAnEarlyGapAcrossThreeGeneratedSlots();
+    holdOffRecoversAfterSecondGeneratedAcquireStalls();
     justInTimeBatchHoldOffStartsAtReadiness();
     chainedBatchHoldStartsAfterReadiness(); chainedBatchHoldOffStartsAtReadiness(); chainedBatchHoldKeepsItsSchedule();
     offsetAppliesAfterReadinessStart(); chainedPairOffsetsFromItsUnmovedStart();
