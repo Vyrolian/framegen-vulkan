@@ -1987,6 +1987,186 @@ private:
         };
         return wait(device, &waitInfo, 0) == VK_SUCCESS;
     }
+
+    struct ReadinessWait {
+        VkResult result{VK_SUCCESS};
+        Clock::time_point started{}, finished{};
+        Clock::duration elapsed{};
+        bool readyInExtension{};
+    };
+
+    static ReadinessWait waitForBatchReadiness(const Readiness& ready, const size_t limit) {
+        ReadinessWait wait{.started = Clock::now()};
+        const VkSemaphoreWaitInfo waitInfo{
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1, .pSemaphores = &ready.semaphore,
+            .pValues = &ready.value,
+        };
+        // Backend signals have already been submitted. Keep the
+        // producer free to start its next frame; timeout retains
+        // ordinary semaphore-protected delivery of every image.
+        const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::max(Clock::duration{}, ready.deadline - Clock::now())).count();
+        wait.result = ready.wait(ready.device, &waitInfo,
+            static_cast<uint64_t>(std::min(int64_t{50'000'000}, remaining)));
+        wait.finished = Clock::now();
+        wait.elapsed = wait.finished - wait.started;
+        // F7 rule 3: a released batch waits once more on the same value,
+        // bounded by its output budget and the 50 ms cap already spent.
+        // Only a timeout qualifies; errors and the second timeout stay misses.
+        if (wait.result == VK_TIMEOUT && ready.overlap &&
+                ready.outputInterval > Clock::duration::zero()) {
+            const auto extension = std::min(ready.outputInterval * static_cast<int64_t>(limit),
+                std::chrono::milliseconds{50} - wait.elapsed);
+            if (extension > Clock::duration::zero()) {
+                const auto extensionStarted = Clock::now();
+                wait.result = ready.wait(ready.device, &waitInfo, static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(extension).count()));
+                wait.finished = Clock::now();
+                wait.elapsed += wait.finished - extensionStarted;
+                wait.readyInExtension = wait.result == VK_SUCCESS;
+            }
+        }
+        return wait;
+    }
+
+    // The worker enters and leaves with the batch mutex unlocked.
+    void waitForOutputDeadline(std::unique_lock<std::mutex>& lock, const Batch& batch, const Readiness& ready,
+            const Clock::time_point deadline, const bool copyTail, const Clock::time_point unmovedGeneratedStart) {
+        if (ready.expediteOnJoin && !copyTail) {
+            lock.lock();
+            for (auto until = std::min(deadline, batch.expediteAt);
+                    !stopping && Clock::now() < until; until = std::min(deadline, batch.expediteAt))
+                changed.wait_until(lock, until);
+            lock.unlock();
+        } else if (copyTail && ready.overlap && ready.expediteOnJoin) {
+            // F7 rule 4: a join during this tail pulls it in to at least a quarter
+            // output interval after its generated start. The bound is recomputed on
+            // every wake and never exceeds the normal deadline.
+            // W2: in unmoved time, like the copyTail floor and limitTail.
+            lock.lock();
+            for (;;) {
+                const auto until = std::min(deadline, std::max(batch.expediteAt,
+                    unmovedGeneratedStart + ready.outputInterval / 4));
+                if (stopping || Clock::now() >= until) break;
+                changed.wait_until(lock, until);
+            }
+            lock.unlock();
+        } else {
+            std::this_thread::sleep_until(deadline);
+        }
+    }
+
+#if defined(VK_EXT_present_timing)
+    // PT4: these values are written to the output trace.
+    enum class TimingKind : uint8_t {
+        None = 0, Application = 1, RelativeReal = 2, RelativeGenerated = 3, AbsoluteGenerated = 4,
+    };
+    struct OutputTiming {
+        VkPresentTimingInfoEXT info{};
+        TimingKind kind{TimingKind::None};
+        uint64_t absoluteLeadNs{};
+    };
+
+    // PT1 and PT2: split application targets across a batch using a local copy of the timing metadata.
+    static OutputTiming timingForOutput(const Job& job, const Batch& batch, const RelativeTiming& relativeTiming,
+            const AbsoluteTiming& absoluteTiming) {
+        const auto& metadata = job.metadata;
+        const size_t limit = batch.limit;
+        const size_t index = batch.consumed;
+        OutputTiming timing{
+            .info = metadata.timing,
+            .kind = metadata.hasTiming ? TimingKind::Application : TimingKind::None,
+        };
+        if (limit <= 1) return timing;
+        if (job.generated && !metadata.hasTiming) {
+            uint64_t interval{};
+            if (relativeTiming.valid) {
+                // Inherit one share of the remembered relative target, without reserving feedback.
+                timing.info = VkPresentTimingInfoEXT{
+                    .sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
+                    .flags = relativeTiming.flags,
+                    .targetTime = relativeTiming.targetTime / limit,
+                    .timeDomainId = relativeTiming.timeDomainId,
+                    .presentStageQueries = 0,
+                    .targetTimeDomainPresentStage = relativeTiming.stage,
+                };
+                timing.kind = TimingKind::RelativeGenerated;
+            } else if (absoluteInterval(absoluteTiming, interval)) {
+                // Count every earlier generated output, including skips, to place this absolute share.
+                size_t before{};
+                for (size_t i = 0; i < index; ++i)
+                    before += batch.aggregate.calls[i].generated ? 1 : 0;
+                const uint64_t place = std::min<uint64_t>(before + 1, limit - 1);
+                const uint64_t offset = relativeShare(interval, place, limit);
+                timing.info = VkPresentTimingInfoEXT{
+                    .sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
+                    .flags = absoluteTiming.flags,
+                    .targetTime = absoluteTiming.newerTargetTime + offset,
+                    .timeDomainId = absoluteTiming.timeDomainId,
+                    .presentStageQueries = 0,
+                    .targetTimeDomainPresentStage = absoluteTiming.stage,
+                };
+                timing.kind = TimingKind::AbsoluteGenerated;
+                timing.absoluteLeadNs = offset;
+            }
+        } else if (!job.generated && metadata.hasTiming && relativeRequest(metadata.timing)) {
+            // The real takes the relative target less the shares of the generated outputs that presented.
+            size_t presented{};
+            for (size_t i = 0; i < index; ++i)
+                presented += batch.aggregate.calls[i].generated && !batch.aggregate.calls[i].skipped ? 1 : 0;
+            timing.info.targetTime = relativeShare(metadata.timing.targetTime,
+                limit - std::min(presented, limit - 1), limit);
+            timing.kind = TimingKind::RelativeReal;
+        }
+        return timing;
+    }
+
+    void recordOutputTimingLocked(const Job& job, const Completion& result, const OutputTiming& timing,
+            RelativeTiming& relativeTiming, AbsoluteTiming& absoluteTiming) {
+        if (job.generated) {
+            if (result.skipped) return;
+            if (timing.kind == TimingKind::RelativeGenerated) {
+                timingRelativeGenerated.fetch_add(1, std::memory_order_relaxed);
+                timingRelativeGeneratedLastNs.store(timing.info.targetTime, std::memory_order_relaxed);
+            } else if (timing.kind == TimingKind::AbsoluteGenerated) {
+                timingAbsoluteGenerated.fetch_add(1, std::memory_order_relaxed);
+                timingAbsoluteGeneratedLeadNs.store(timing.absoluteLeadNs, std::memory_order_relaxed);
+            }
+            return;
+        }
+
+        if (timing.kind == TimingKind::RelativeReal && !result.skipped) {
+            timingRelativeReal.fetch_add(1, std::memory_order_relaxed);
+            timingRelativeRealLastNs.store(timing.info.targetTime, std::memory_order_relaxed);
+        }
+        const auto& metadata = job.metadata;
+        // PT1 and PT2: a presented real remembers its own target. A skipped real with
+        // a target of that kind keeps the corresponding history. Other reals clear it.
+        const bool relative = metadata.hasTiming && relativeRequest(metadata.timing);
+        const bool absolute = metadata.hasTiming && absoluteRequest(metadata.timing);
+        if (!relative) {
+            relativeTiming = {};
+        } else if (!result.skipped) {
+            relativeTiming = RelativeTiming{
+                .valid = true, .swapchain = job.swapchain, .flags = metadata.timing.flags,
+                .targetTime = metadata.timing.targetTime, .timeDomainId = metadata.timing.timeDomainId,
+                .stage = metadata.timing.targetTimeDomainPresentStage,
+            };
+        }
+        if (!absolute) {
+            absoluteTiming = {};
+        } else if (!result.skipped) {
+            recordAbsolute(absoluteTiming, metadata.timing, job.swapchain);
+        }
+        if (metadata.hasTiming && !result.skipped) {
+            if (metadata.timing.targetTime == 0) timingAppZero.fetch_add(1, std::memory_order_relaxed);
+            else if (relative) timingAppRelative.fetch_add(1, std::memory_order_relaxed);
+            else timingAppAbsolute.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+#endif
+
     void run() {
         present_diagnostics::registerDeferredWorkerThread();
         std::unique_lock lock(mutex);
@@ -2003,11 +2183,8 @@ private:
         Clock::duration slotCompression{};
         bool readinessMiss{};
         bool staleBatch{};
-        // F7 rule 3: the first output's readiness succeeded only in the extension.
-        bool lateReadiness{};
-        VkResult readinessResult{VK_SUCCESS};
+        ReadinessWait readinessWait;
         Clock::duration workerWait{};
-        Clock::time_point readinessStarted{}, readinessFinished{};
         // Last output of the previous batch on this worker, for cross-batch spacing.
         Clock::time_point previousStarted{}, previousFinished{}, previousScheduled{};
         bool havePrevious{};
@@ -2185,44 +2362,11 @@ private:
                 slotCompression = {};
                 readinessMiss = false;
                 staleBatch = false;
-                lateReadiness = false;
-                readinessResult = VK_SUCCESS;
-                readinessStarted = readinessFinished = {};
+                readinessWait = {};
                 if (ready.wait) {
-                    const auto waitStarted = Clock::now();
-                    readinessStarted = waitStarted;
-                    const VkSemaphoreWaitInfo waitInfo{
-                        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                        .semaphoreCount = 1, .pSemaphores = &ready.semaphore,
-                        .pValues = &ready.value,
-                    };
-                    // Backend signals have already been submitted. Keep the
-                    // producer free to start its next frame; timeout retains
-                    // ordinary semaphore-protected delivery of every image.
-                    const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::max(Clock::duration{}, ready.deadline - Clock::now())).count();
-                    readinessResult = ready.wait(ready.device, &waitInfo,
-                        static_cast<uint64_t>(std::min(int64_t{50'000'000}, remaining)));
-                    readinessFinished = Clock::now();
-                    workerWait += readinessFinished - waitStarted;
-                    // F7 rule 3: a released batch waits once more on the same value,
-                    // bounded by its output budget and the 50 ms cap already spent.
-                    // Only a timeout qualifies; errors and the second timeout stay misses.
-                    if (readinessResult == VK_TIMEOUT && ready.overlap &&
-                            ready.outputInterval > Clock::duration::zero()) {
-                        const auto waited = readinessFinished - waitStarted;
-                        const auto extension = std::min(ready.outputInterval * static_cast<int64_t>(limit),
-                            std::chrono::milliseconds{50} - waited);
-                        if (extension > Clock::duration::zero()) {
-                            const auto extensionStarted = Clock::now();
-                            readinessResult = ready.wait(ready.device, &waitInfo, static_cast<uint64_t>(
-                                std::chrono::duration_cast<std::chrono::nanoseconds>(extension).count()));
-                            readinessFinished = Clock::now();
-                            workerWait += readinessFinished - extensionStarted;
-                            lateReadiness = readinessResult == VK_SUCCESS;
-                        }
-                    }
-                    readinessMiss = readinessResult != VK_SUCCESS;
+                    readinessWait = waitForBatchReadiness(ready, limit);
+                    workerWait += readinessWait.elapsed;
+                    readinessMiss = readinessWait.result != VK_SUCCESS;
                     if (readinessMiss) {
                         batchPhase.reset();
                     } else {
@@ -2319,29 +2463,7 @@ private:
             // flag is updated when this output finishes. MB1: a mailbox-skipped output does not wait for its deadline.
             if (!readinessMiss && !prep.settled && !mailboxSkip) {
                 const auto waitStarted = Clock::now();
-                if (ready.expediteOnJoin && !copyTail) {
-                    lock.lock();
-                    for (auto until = std::min(deadline, batch.expediteAt);
-                            !stopping && Clock::now() < until; until = std::min(deadline, batch.expediteAt))
-                        changed.wait_until(lock, until);
-                    lock.unlock();
-                } else if (copyTail && ready.overlap && ready.expediteOnJoin) {
-                    // F7 rule 4: a join during this tail pulls it in to at least a quarter
-                    // output interval after its generated start. The bound is recomputed on
-                    // every wake and never exceeds the normal deadline.
-                    // W2: in unmoved time, like the copyTail floor and limitTail.
-                    const auto generatedStarted = unmovedGeneratedStart;
-                    lock.lock();
-                    for (;;) {
-                        const auto until = std::min(deadline, std::max(batch.expediteAt,
-                            generatedStarted + ready.outputInterval / 4));
-                        if (stopping || Clock::now() >= until) break;
-                        changed.wait_until(lock, until);
-                    }
-                    lock.unlock();
-                } else {
-                    std::this_thread::sleep_until(deadline);
-                }
+                waitForOutputDeadline(lock, batch, ready, deadline, copyTail, unmovedGeneratedStart);
                 workerWait += Clock::now() - waitStarted;
             }
             const auto& metadata = current.metadata;
@@ -2384,86 +2506,22 @@ private:
             };
             if (metadata.hasMode) chain = &mode;
 #if defined(VK_EXT_present_timing)
-            // PT1 rules 1 to 3: the timing this output forwards. A relative application target of a batch with outputs of its
-            // own is split (a real takes what its generated outputs did not), a generated output takes its share of the
-            // remembered target, and every other request is forwarded as the application wrote it. The timing info is a
-            // local copy, so the application's and the job's metadata are never changed.
-            VkPresentTimingInfoEXT timingInfo = metadata.timing;
-            bool timingRequested = metadata.hasTiming;
-            // A relative target forwarded by rule 2 or 3 is counted once its output presents, with its value.
-            bool relativeForwarded{};
-            uint64_t relativeForwardedNs{};
-            // PT2 rule 3: an absolute share is counted the same way, with the share's offset from the newer absolute target.
-            bool absoluteForwarded{};
-            uint64_t absoluteForwardedNs{};
-            // PT4: the kind of the forwarded request, as Call::timingKind records it.
-            uint8_t timingKind{};
-            if (current.generated) {
-                uint64_t interval{};
-                if (!metadata.hasTiming && limit > 1 && relativeTiming.valid) {
-                    // Rule 3: the share of the remembered target, with the remembered fields. No feedback slot is reserved.
-                    timingInfo = VkPresentTimingInfoEXT{
-                        .sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
-                        .flags = relativeTiming.flags,
-                        .targetTime = relativeTiming.targetTime / limit,
-                        .timeDomainId = relativeTiming.timeDomainId,
-                        .presentStageQueries = 0,
-                        .targetTimeDomainPresentStage = relativeTiming.stage,
-                    };
-                    timingRequested = true;
-                    relativeForwarded = true;
-                    relativeForwardedNs = timingInfo.targetTime;
-                    timingKind = 3;
-                } else if (!metadata.hasTiming && limit > 1 && absoluteInterval(absoluteTiming, interval)) {
-                    // PT2 rule 3: the newer absolute target plus this output's share of the interval. The output's place is
-                    // the generated outputs of this batch before it, presented or skipped, plus one, never past limit - 1.
-                    size_t before{};
-                    for (size_t i = 0; i < index; ++i)
-                        before += batch.aggregate.calls[i].generated ? 1 : 0;
-                    const uint64_t place = std::min<uint64_t>(before + 1, limit - 1);
-                    const uint64_t offset = relativeShare(interval, place, limit);
-                    timingInfo = VkPresentTimingInfoEXT{
-                        .sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
-                        .flags = absoluteTiming.flags,
-                        .targetTime = absoluteTiming.newerTargetTime + offset,
-                        .timeDomainId = absoluteTiming.timeDomainId,
-                        .presentStageQueries = 0,
-                        .targetTimeDomainPresentStage = absoluteTiming.stage,
-                    };
-                    timingRequested = true;
-                    absoluteForwarded = true;
-                    absoluteForwardedNs = offset;
-                    timingKind = 4;
-                }
-            } else if (metadata.hasTiming && limit > 1 && relativeRequest(metadata.timing)) {
-                // Rule 2: the real takes the target less the shares of the generated outputs presented before it in this
-                // batch. Each one is presented or skipped in order, so the count is complete here.
-                size_t presented{};
-                for (size_t i = 0; i < index; ++i)
-                    presented += batch.aggregate.calls[i].generated && !batch.aggregate.calls[i].skipped ? 1 : 0;
-                timingInfo.targetTime = relativeShare(metadata.timing.targetTime,
-                    limit - std::min(presented, limit - 1), limit);
-                relativeForwarded = true;
-                relativeForwardedNs = timingInfo.targetTime;
-                timingKind = 2;
-            }
-            // PT4: any other request is forwarded as the application wrote it.
-            if (timingRequested && !timingKind) timingKind = 1;
+            const auto timing = timingForOutput(current, batch, relativeTiming, absoluteTiming);
             VkPresentTimingsInfoEXT timings{
                 .sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
-                .pNext = chain, .swapchainCount = 1, .pTimingInfos = &timingInfo,
+                .pNext = chain, .swapchainCount = 1, .pTimingInfos = &timing.info,
             };
-            if (timingRequested) chain = &timings;
+            if (timing.kind != TimingKind::None) chain = &timings;
 #endif
             auto job = current;
             Completion result;
             result.source = ready.source;
             result.enqueued = current.enqueued;
             result.readinessChecked = first && ready.wait;
-            result.readinessStarted = readinessStarted;
-            result.readinessFinished = readinessFinished;
+            result.readinessStarted = readinessWait.started;
+            result.readinessFinished = readinessWait.finished;
             result.readinessDeadline = ready.deadline;
-            result.readinessResult = readinessResult;
+            result.readinessResult = readinessWait.result;
             result.scheduled = scheduledDeadline;
             result.swapchain = job.swapchain;
             result.generated = job.generated;
@@ -2474,17 +2532,17 @@ private:
             result.callPrepared = job.internalActive && job.internal.prepared;
             result.generatedPrepared = job.directGenerated;
             result.outputQueue = queue->queue;
-            result.lateReadiness = first && lateReadiness;
+            result.lateReadiness = first && readinessWait.readyInExtension;
             result.arrival = first ? ready.arrival : Clock::time_point{};
 #if defined(VK_EXT_present_timing)
             // PT4: the timing this output forwards, copied for its output record. The three present paths below all use the chain
             // built above, so one copy covers them. Without a request the fields stay zero.
-            if (timingRequested) {
-                result.timingTarget = timingInfo.targetTime;
-                result.timingFlags = timingInfo.flags;
-                result.timingStage = timingInfo.targetTimeDomainPresentStage;
-                result.timingDomainId = timingInfo.timeDomainId;
-                result.timingKind = timingKind;
+            if (timing.kind != TimingKind::None) {
+                result.timingTarget = timing.info.targetTime;
+                result.timingFlags = timing.info.flags;
+                result.timingStage = timing.info.targetTimeDomainPresentStage;
+                result.timingDomainId = timing.info.timeDomainId;
+                result.timingKind = static_cast<uint8_t>(timing.kind);
             }
 #endif
             // A generated output without an early preparation takes its image at the deadline. Polling
@@ -2739,7 +2797,7 @@ private:
             batch.aggregate.readyAt = readyAt;
             batch.aggregate.slack = slack;
             batch.aggregate.readinessMiss = readinessMiss;
-            if (readinessResult < 0) batch.aggregate.result = readinessResult;
+            if (readinessWait.result < 0) batch.aggregate.result = readinessWait.result;
             if (batch.aggregate.count == 0) batch.aggregate.started = result.started;
             batch.aggregate.finished = result.finished;
             if (batch.aggregate.result >= 0 && (result.result < 0 || batch.aggregate.result == VK_SUCCESS))
@@ -2753,48 +2811,7 @@ private:
             // The worker is done with an internal real job; drop its owner reference.
             batch.jobs[index].internal = {};
 #if defined(VK_EXT_present_timing)
-            // PT1: a forwarded target is counted once its output presents. A real remembers its own relative target when it
-            // presents (rule 3's source). A real without one forgets the remembered target (rule 4), as does a skipped real
-            // without one; a skipped real with one leaves the remembered target as it was.
-            if (relativeForwarded && !result.skipped) {
-                if (current.generated) {
-                    timingRelativeGenerated.fetch_add(1, std::memory_order_relaxed);
-                    timingRelativeGeneratedLastNs.store(relativeForwardedNs, std::memory_order_relaxed);
-                } else {
-                    timingRelativeReal.fetch_add(1, std::memory_order_relaxed);
-                    timingRelativeRealLastNs.store(relativeForwardedNs, std::memory_order_relaxed);
-                }
-            }
-            if (!current.generated) {
-                if (!metadata.hasTiming || !relativeRequest(metadata.timing)) {
-                    relativeTiming = {};
-                } else if (!result.skipped) {
-                    relativeTiming = RelativeTiming{
-                        .valid = true, .swapchain = current.swapchain, .flags = metadata.timing.flags,
-                        .targetTime = metadata.timing.targetTime, .timeDomainId = metadata.timing.timeDomainId,
-                        .stage = metadata.timing.targetTimeDomainPresentStage,
-                    };
-                }
-            }
-            // PT2: an absolute share is counted once its output presents. A presented absolute real joins the pair (rule 2) and
-            // a real without an absolute target forgets it (rule 4); a skipped absolute real leaves the pair as it was. The
-            // application's target kind is counted for each real that presented.
-            if (absoluteForwarded && !result.skipped && current.generated) {
-                timingAbsoluteGenerated.fetch_add(1, std::memory_order_relaxed);
-                timingAbsoluteGeneratedLeadNs.store(absoluteForwardedNs, std::memory_order_relaxed);
-            }
-            if (!current.generated) {
-                if (!metadata.hasTiming || !absoluteRequest(metadata.timing)) {
-                    absoluteTiming = {};
-                } else if (!result.skipped) {
-                    recordAbsolute(absoluteTiming, metadata.timing, current.swapchain);
-                }
-                if (metadata.hasTiming && !result.skipped) {
-                    if (metadata.timing.targetTime == 0) timingAppZero.fetch_add(1, std::memory_order_relaxed);
-                    else if (relativeRequest(metadata.timing)) timingAppRelative.fetch_add(1, std::memory_order_relaxed);
-                    else timingAppAbsolute.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
+            recordOutputTimingLocked(current, result, timing, relativeTiming, absoluteTiming);
 #endif
             if (!result.skipped) {
                 previousStarted = result.startedUnsnapped();
