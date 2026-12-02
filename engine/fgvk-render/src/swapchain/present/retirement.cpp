@@ -41,7 +41,7 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
         const bool retainNewest) {
     if (!this->deferredPresent) return this->deferredPresentResult;
     const auto started = acquisition ? DiagnosticsClock::now() : DiagnosticsClock::time_point{};
-    const auto first = this->deferredPresent->finish(timeoutNs, true, retainNewest);
+    const auto first = this->deferredPresent->finish(timeoutNs, retainNewest);
     if (acquisition && (!first || first->finished > started))
         this->realFramePacer.recordAcquireWait(DiagnosticsClock::now() - started);
     if (!first) return timeoutNs == 0 ? VK_NOT_READY : VK_TIMEOUT;
@@ -140,7 +140,7 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
     report(*first);
     // Drain every other finished batch in the same call, oldest first.
     while (this->deferredPresent->hasCompletion()) {
-        const auto next = this->deferredPresent->finish(0, false, true);
+        const auto next = this->deferredPresent->finish(0, true);
         if (!next) break;
         report(*next);
     }
@@ -162,7 +162,6 @@ DeferredPresent::Readiness Swapchain::deferredPresentReadiness() const {
 bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t limit,
         const uint64_t readyValue, const DiagnosticsClock::time_point readyDeadline,
         const std::optional<DiagnosticsClock::time_point> releasedOutputLimit,
-        const DiagnosticsClock::duration releasedJoinTolerance,
         const bool overlap, const bool justInTime, const DiagnosticsClock::duration outputInterval,
         const DiagnosticsClock::time_point arrival) {
     if (!this->info.deferredPresentQueue) return false;
@@ -182,8 +181,6 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
     readiness.wait = vk.df().WaitSemaphoresKHR;
     readiness.deadline = readyDeadline;
     readiness.latestOutput = releasedOutputLimit.value_or(DiagnosticsClock::time_point::max());
-    readiness.joinTolerance = releasedJoinTolerance;
-    readiness.expediteOnJoin = releasedOutputLimit.has_value();
     readiness.overlap = overlap;
     readiness.justInTime = justInTime;
     readiness.batchHold = this->profile.batch_hold;

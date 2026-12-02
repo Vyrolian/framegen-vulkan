@@ -165,7 +165,6 @@ namespace fgvk::layer {
         [[nodiscard]] bool beginDeferredPresentBatch(const vk::Vulkan& vk, size_t limit,
             uint64_t readyValue, std::chrono::steady_clock::time_point readyDeadline,
             std::optional<std::chrono::steady_clock::time_point> releasedOutputLimit = std::nullopt,
-            std::chrono::steady_clock::duration releasedJoinTolerance = {},
             bool overlap = false, bool justInTime = false,
             std::chrono::steady_clock::duration outputInterval = {},
             std::chrono::steady_clock::time_point arrival = {});
@@ -304,7 +303,6 @@ namespace fgvk::layer {
             // Release-gated worker batches: latest output around the next
             // expected source present, and how long its join may keep spacing.
             std::optional<std::chrono::steady_clock::time_point> releasedOutputLimit;
-            std::chrono::steady_clock::duration releasedJoinTolerance{};
             // The released batch may keep spacing while one newer source batch is admitted.
             bool releasedOverlap{false};
             // low_latency with a released batch: the worker starts the batch at its own readiness.

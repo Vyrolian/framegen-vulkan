@@ -1172,20 +1172,14 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
         if (invocation.pacedOutputs) {
             const auto batchPeriod = invocation.pacedOutputs->interval * static_cast<int64_t>(count);
             invocation.readyOutputPacing = true;
-            // Two older batches may keep spacing while the next two sources are
-            // admitted, so a GPU frame ending up to about two batch periods
-            // after Present keeps even spacing. Late readiness otherwise shifts
-            // the real output past the next source present, whose start-of-
-            // present join then sleeps through output spacing on VKD3D's D3D12
-            // queue thread. The join at the third source after is still bounded:
-            // at most a quarter output slot of spacing is kept.
+            // Allow two newer sources to overlap this batch. Bound its planned
+            // slots so the next Present that has to join it has less spacing to wait through.
             invocation.readinessDeadline = limiterArrival + 3 * batchPeriod;
             invocation.releasedOverlap = true;
             // With just-in-time release or batch_hold the worker starts this batch at its own readiness (see
             // RealFramePacer::scheduleReleasedOutputs and the worker's justInTime rule).
             // Reflex does not change this.
             invocation.justInTime = justInTime;
-            invocation.releasedJoinTolerance = invocation.pacedOutputs->interval / 4;
             invocation.releasedOutputLimit = limiterArrival + 3 * batchPeriod +
                 invocation.pacedOutputs->interval / 8;
             invocation.originalPresentDeadline = invocation.pacedOutputs->at(count - 1);

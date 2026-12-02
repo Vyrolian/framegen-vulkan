@@ -391,23 +391,12 @@ public:
         uint64_t value{};
         PFN_vkWaitSemaphoresKHR wait{};
         Clock::time_point deadline{Clock::time_point::max()};
-        // Release-gated batches only (see release_gate.hpp): the producing
-        // thread is free during the batch, and its next present or blocking
-        // acquire must not sleep through output spacing. No output is
-        // scheduled after `latestOutput`, except that a real output keeps at
-        // least a quarter output interval after a late generated present
-        // that started near the limit; a blocking join keeps spacing for
-        // at most `joinTolerance`, then drops the remaining sleeps.
-        // Readiness and semaphore order still hold.
+        // Limit the planned slots for a release-gated batch. A real output
+        // keeps at least a quarter output interval after a late generated present.
         Clock::time_point latestOutput{Clock::time_point::max()};
-        Clock::duration joinTolerance{};
-        bool expediteOnJoin{};
-        // Overlap is set only by the release gate. An overlapping batch may keep
-        // outputting while one newer batch is admitted. Its planned spacing also
-        // chains its first output after the previous batch's last output.
-        // Its generated outputs are never skipped for give-up or expedite: they
-        // are skipped only for readiness, stopping, or no lower image at the end of
-        // their give-up window. Late readiness gets one bounded extension.
+        // An overlapping batch may keep outputting while newer batches are
+        // admitted. Its first planned slot can chain from the previous batch's
+        // last output, and late readiness gets one bounded extension.
         bool overlap{};
         // Just in time: released batches with low_latency or batch_hold, and detached ready batches with
         // low_latency or batch_hold (BH3). The first output starts at a phase-locked time just after the batch's
@@ -580,7 +569,7 @@ public:
     DeferredPresent& operator=(const DeferredPresent&) = delete;
     ~DeferredPresent() {
         // Preserve the deadline and submit the retained image before teardown.
-        static_cast<void>(finish(UINT64_MAX, false));
+        static_cast<void>(finish(UINT64_MAX));
         {
             const std::lock_guard lock(mutex);
             stopping = true;
@@ -842,21 +831,9 @@ public:
     // retainNewest waits only for the batches older than the ones it keeps (see
     // retainedBatchesLocked). Kept batches remain outputting, so their join is
     // left to a later call.
-    std::optional<Completion> finish(uint64_t timeoutNs, bool allowExpedite = true, bool retainNewest = false) {
+    std::optional<Completion> finish(uint64_t timeoutNs, bool retainNewest = false) {
         std::unique_lock lock(mutex);
         const size_t allowed = retainNewest ? retainedBatchesLocked() : 0;
-        if (timeoutNs && allowExpedite && count > allowed) {
-            bool expedited{};
-            const auto now = Clock::now();
-            for (size_t i = 0; i < count - allowed; ++i) {
-                auto& batch = batches[slotAt(i)];
-                if (batch.readiness.expediteOnJoin && batch.expediteAt == Clock::time_point::max()) {
-                    batch.expediteAt = now + batch.readiness.joinTolerance;
-                    expedited = true;
-                }
-            }
-            if (expedited) changed.notify_all();
-        }
         const auto settled = [this, allowed] { return count <= allowed; };
         if (!settled()) {
             if (timeoutNs == UINT64_MAX) changed.wait(lock, settled);
@@ -1327,7 +1304,6 @@ private:
         bool open{};
         Completion aggregate{};
         Readiness readiness{};
-        Clock::time_point expediteAt{Clock::time_point::max()};
         // MB1: the unmoved deadline of the first output this batch dropped as a mailbox skip, or max. Worker thread only:
         // written and read only by run().
         Clock::time_point mailboxSlot{Clock::time_point::max()};
@@ -1452,7 +1428,6 @@ private:
         batch.limit = limit;
         batch.open = open;
         batch.aggregate = {};
-        batch.expediteAt = Clock::time_point::max();
         batch.mailboxSlot = Clock::time_point::max();
         batch.readiness = std::move(ready);
         ++count;
@@ -1931,29 +1906,15 @@ private:
     }
 
     // The worker enters and leaves with the batch mutex unlocked.
-    void waitForOutputDeadline(std::unique_lock<std::mutex>& lock, const Batch& batch, const Readiness& ready,
-            const Clock::time_point deadline, const bool copyTail, const Clock::time_point unmovedGeneratedStart) {
-        if (ready.expediteOnJoin && !copyTail) {
-            lock.lock();
-            for (auto until = std::min(deadline, batch.expediteAt);
-                    !stopping && Clock::now() < until; until = std::min(deadline, batch.expediteAt))
-                changed.wait_until(lock, until);
-            lock.unlock();
-        } else if (copyTail && ready.overlap && ready.expediteOnJoin) {
-            // F7 rule 4: a join during this tail pulls it in to at least a quarter
-            // output interval after its generated start. The bound is recomputed on
-            // every wake and never exceeds the normal deadline.
-            lock.lock();
-            for (;;) {
-                const auto until = std::min(deadline, std::max(batch.expediteAt,
-                    unmovedGeneratedStart + ready.outputInterval / 4));
-                if (stopping || Clock::now() >= until) break;
-                changed.wait_until(lock, until);
-            }
-            lock.unlock();
-        } else {
+    void waitForOutputDeadline(std::unique_lock<std::mutex>& lock, const Readiness& ready,
+            const Clock::time_point deadline) {
+        if (ready.latestOutput == Clock::time_point::max()) {
             std::this_thread::sleep_until(deadline);
+            return;
         }
+        lock.lock();
+        changed.wait_until(lock, deadline, [this] { return stopping; });
+        lock.unlock();
     }
 
 #if defined(VK_EXT_present_timing)
@@ -2326,7 +2287,7 @@ private:
             // flag is updated when this output finishes. MB1: a mailbox-skipped output does not wait for its deadline.
             if (!readinessMiss && !prep.settled && !mailboxSkip) {
                 const auto waitStarted = Clock::now();
-                waitForOutputDeadline(lock, batch, ready, deadline, copyTail, unmovedGeneratedStart);
+                waitForOutputDeadline(lock, ready, deadline);
                 workerWait += Clock::now() - waitStarted;
             }
             const auto& metadata = current.metadata;
@@ -2467,11 +2428,9 @@ private:
                     result.copySubmitReturned = prep.copySubmitReturned;
                     result.copyAcquireBounds = prep.copyAcquireBounds;
                 }
-                // Why this generated output presents no image, when it does not. Readiness
-                // and stopping skip unprepared outputs, and so does a mailbox drop (MB1). Expedite skips only a
-                // non-overlapped batch: an overlapped batch keeps polling for its lower image (F7 rule 4). A window
-                // that ends with no lower image is an acquire skip (F7 rule 2). TF2 (waitForImage) never expedites:
-                // the output waits for its lower image until it gets one, errors, or the worker stops.
+                // Readiness, stopping and mailbox replacement can skip unprepared outputs.
+                // With waitForImage, polling continues until an image is available, an error occurs,
+                // or the worker stops.
                 SkipReason skipWhy = SkipReason::None;
                 if (job.copyActive && !generatedPrepared && !prep.settled) {
                     uint32_t image{};
@@ -2480,8 +2439,6 @@ private:
                     if (readinessMiss) skipWhy = SkipReason::Readiness;
                     else if (stopping) skipWhy = SkipReason::Stopping;
                     else if (mailboxSkip) skipWhy = SkipReason::Mailbox;
-                    else if (!ready.waitForImage && !ready.overlap && batch.expediteAt != Clock::time_point::max())
-                        skipWhy = SkipReason::Expedite;
                     lock.unlock();
                     // At least one attempt is made unless readiness, stopping or a mailbox drop (MB1) already skipped.
                     while (skipWhy == SkipReason::None) {
@@ -2520,11 +2477,8 @@ private:
                         }
                         lock.lock();
                         const bool stopped = stopping;
-                        const bool expedited = !ready.waitForImage && !ready.overlap &&
-                            batch.expediteAt != Clock::time_point::max();
                         lock.unlock();
                         if (stopped) { skipWhy = SkipReason::Stopping; break; }
-                        if (expedited) { skipWhy = SkipReason::Expedite; break; }
                         std::this_thread::sleep_for(std::chrono::microseconds{250});
                     }
                     acquired = acquireResult == VK_SUCCESS || acquireResult == VK_SUBOPTIMAL_KHR;
@@ -2673,7 +2627,7 @@ private:
             if (!result.skipped) {
                 previousStarted = result.startedUnsnapped();
                 previousFinished = result.finished;
-                // An early (expedited) output anchors the next batch at its actual start; late wakes keep the schedule.
+                // Use the earlier of the scheduled slot and the actual start as the next batch anchor.
                 // Take back any real present lead to keep the next batch on the planned cadence.
                 previousScheduled = std::min(result.scheduled, result.startedUnsnapped()) - result.offset;
                 havePrevious = true;

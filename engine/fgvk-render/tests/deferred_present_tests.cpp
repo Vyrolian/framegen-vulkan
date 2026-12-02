@@ -666,7 +666,7 @@ void observerLifetimeAndForwarding() {
     expect(weak.expired(), "destroyed worker retained observation state");
 }
 }
-void releasedBatchBoundsAndExpedites() {
+void releasedBatchKeepsSlotsOnJoin() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
     VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
@@ -676,43 +676,18 @@ void releasedBatchBoundsAndExpedites() {
         .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
         .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
     DeferredPresent worker(queue, present);
-    // No output is scheduled after the next expected source present.
-    auto start = DeferredPresent::Clock::now();
+    const auto start = DeferredPresent::Clock::now();
+    const auto generatedSlot = start + 20ms;
     const auto limit = start + 40ms;
-    expect(worker.beginBatch(2, {.latestOutput = limit, .expediteOnJoin = true}), "released batch rejected");
-    expect(worker.enqueue(info, start + 5ms, true) && worker.enqueue(info, start + 2s),
+    expect(worker.beginBatch(2, {.latestOutput = limit, .overlap = true}), "released batch rejected");
+    expect(worker.enqueue(info, generatedSlot, true) && worker.enqueue(info, start + 180ms),
         "released outputs rejected");
     worker.closeBatch();
-    while (!worker.finish(0)) std::this_thread::sleep_for(1ms);
-    expect(DeferredPresent::Clock::now() - start < 1s && observedAt >= limit,
-        "released real output was scheduled past the next source present");
-    // A blocking join from the next present drops the remaining spacing.
-    start = DeferredPresent::Clock::now();
-    expect(worker.beginBatch(2, {.expediteOnJoin = true}), "expedited batch rejected");
-    expect(worker.enqueue(info, start + 2s, true) && worker.enqueue(info, start + 4s),
-        "expedited outputs rejected");
-    worker.closeBatch();
-    expect(!worker.finish(0), "poll expedited a released batch");
+    expect(!worker.finish(1'000'000), "short join finished before the released batch's slots");
     const auto joined = worker.finish(UINT64_MAX);
-    expect(joined && joined->count == 2 && DeferredPresent::Clock::now() - start < 1s,
-        "join slept through released output spacing");
-    expect(joined->calls[1].started >= joined->calls[0].started, "expedite reordered outputs");
-    // A tolerated join keeps spacing for its bound, then expedites.
-    start = DeferredPresent::Clock::now();
-    expect(worker.beginBatch(2, {.joinTolerance = 60ms, .expediteOnJoin = true}), "tolerant batch rejected");
-    expect(worker.enqueue(info, start + 2s, true) && worker.enqueue(info, start + 4s),
-        "tolerant outputs rejected");
-    worker.closeBatch();
-    const auto tolerated = worker.finish(UINT64_MAX);
-    const auto toleratedFor = DeferredPresent::Clock::now() - start;
-    expect(tolerated && tolerated->count == 2 && toleratedFor >= 60ms && toleratedFor < 1s,
-        "tolerated join did not bound output spacing");
-    // Ordinary batches keep their absolute output deadlines on join.
-    start = DeferredPresent::Clock::now();
-    expect(worker.beginBatch(1), "ordinary batch rejected");
-    expect(worker.enqueue(info, start + 30ms), "ordinary output rejected");
-    worker.closeBatch();
-    expect(worker.finish(UINT64_MAX) && observedAt >= start + 30ms, "ordinary join compressed spacing");
+    expect(joined && joined->count == 2 && joined->calls[0].scheduled == generatedSlot &&
+        joined->calls[0].started >= generatedSlot && joined->calls[1].scheduled == limit &&
+        joined->calls[1].started >= limit, "join changed a released output slot or bypassed the batch limit");
 }
 std::vector<std::pair<uint32_t, DeferredPresent::Clock::time_point>> timedImages;
 VkResult VKAPI_CALL timedPresent(VkQueue, const VkPresentInfoKHR* info) {
@@ -738,7 +713,7 @@ void overlappingBatchRetainsOlder() {
     worker.closeBatch();
     expect(worker.retainable(), "sealed overlapping batch was not retainable");
     const auto retainStarted = DeferredPresent::Clock::now();
-    expect(worker.finish(UINT64_MAX, true, true).has_value(), "retained wait failed");
+    expect(worker.finish(UINT64_MAX, true).has_value(), "retained wait failed");
     expect(DeferredPresent::Clock::now() - retainStarted < 5ms,
         "retained wait waited for the older overlapping batch");
     expect(worker.beginBatch(2, {.overlap = true}), "overlapping batch B rejected");
@@ -961,11 +936,11 @@ void overlapAcquireDoesNotDrainFutureOutputs() {
         .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
     timedImages.clear();
     const auto start = DeferredPresent::Clock::now();
-    expect(worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}) &&
+    expect(worker.beginBatch(1, {.overlap = true}) &&
         worker.enqueue(info, start + 10ms), "overlap acquire first batch rejected");
     worker.closeBatch();
     ++image;
-    expect(worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}) &&
+    expect(worker.beginBatch(1, {.overlap = true}) &&
         worker.enqueue(info, start + 1s), "overlap acquire future batch rejected");
     worker.closeBatch();
     unsigned polls{};
@@ -1018,38 +993,32 @@ void overlapRingOfThree() {
     identified.pNext = &ids;
     DeferredPresent worker(queue, timedPresent);
     timedImages.clear();
-    // Every output is due two seconds away, so only a join may present it early.
-    const auto due = DeferredPresent::Clock::now() + 2s;
+    const auto due = DeferredPresent::Clock::now() + 150ms;
     image = 0;
-    expect(worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}), "first ring batch rejected");
+    expect(worker.beginBatch(1, {.overlap = true}), "first ring batch rejected");
     expect(worker.enqueue(info, due), "first ring output rejected");
     worker.closeBatch();
     // The second and third batches carry identified outputs, which overlap the pending
     // batches ahead of them and register their own present IDs.
-    expect(worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}), "second ring batch rejected");
+    expect(worker.beginBatch(1, {.overlap = true}), "second ring batch rejected");
     image = 1;
-    expect(worker.enqueue(identified, due + 1ms), "identified image rejected behind a pending batch");
+    expect(worker.enqueue(identified, due + 200ms), "identified image rejected behind a pending batch");
     worker.closeBatch();
-    expect(worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}), "third ring batch rejected");
+    expect(worker.beginBatch(1, {.overlap = true}), "third ring batch rejected");
     uint64_t thirdId = 202;
     VkPresentIdKHR thirdIds{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
         .swapchainCount = 1, .pPresentIds = &thirdId};
     VkPresentInfoKHR thirdIdentified = info;
     thirdIdentified.pNext = &thirdIds;
     image = 2;
-    expect(worker.enqueue(thirdIdentified, due + 2ms), "identified image rejected with two pending batches");
+    expect(worker.enqueue(thirdIdentified, due + 201ms), "identified image rejected with two pending batches");
     worker.closeBatch();
-    expect(!worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}),
+    expect(!worker.beginBatch(1, {.overlap = true}),
         "fourth overlapped batch admitted beside three pending batches");
-    expect(worker.pending() && timedImages.empty(), "ring batch presented before any join");
-    // Retaining the newest two joins and expedites only the oldest pending batch.
-    const auto retainStarted = DeferredPresent::Clock::now();
-    const auto oldest = worker.finish(UINT64_MAX, true, true);
+    // A retained join waits for the oldest slot while the two newer batches stay queued.
+    const auto oldest = worker.finish(UINT64_MAX, true);
     expect(oldest && oldest->count == 1 && oldest->calls[0].imageIndex == 0 &&
-            DeferredPresent::Clock::now() - retainStarted < 1s,
-        "retained join did not complete the oldest batch");
-    expect(timedImages.size() == 1 && timedImages[0].first == 0,
-        "retained join presented a newer batch early");
+        oldest->calls[0].started >= due, "retained join changed the oldest output's slot");
     expect(!worker.finish(0) && worker.pending(), "retained join awaited a newer batch");
     // The remaining batches complete oldest first.
     const auto second = worker.finish(UINT64_MAX);
@@ -1072,13 +1041,12 @@ void overlapAcceptsPresentId() {
         .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
         .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
     DeferredPresent worker(queue, timedPresent);
-    // Far deadlines keep the head pending until the join, so overlap is
-    // deterministic; expediteOnJoin lets finish() release it at once.
-    const auto start = DeferredPresent::Clock::now() + 1h;
-    expect(worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}), "overlapping head batch rejected");
+    // Leave time to admit the newer batch before the head's slot.
+    const auto start = DeferredPresent::Clock::now() + 150ms;
+    expect(worker.beginBatch(1, {.overlap = true}), "overlapping head batch rejected");
     expect(worker.enqueue(info, start), "overlapping head image rejected");
     worker.closeBatch();
-    expect(worker.beginBatch(2, {.expediteOnJoin = true, .overlap = true}), "overlapping second batch rejected");
+    expect(worker.beginBatch(2, {.overlap = true}), "overlapping second batch rejected");
     uint64_t id = 101;
     VkPresentIdKHR ids{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
         .swapchainCount = 1, .pPresentIds = &id};
@@ -1154,12 +1122,11 @@ void twoIdentifiedBatchesJoinTheirOwnRecords() {
     DeferredPresent worker(queue, present, device);
     clearPresentLog();
     lowerResult = VK_SUCCESS;
-    // Far deadlines: only a join presents a batch.
-    const auto due = DeferredPresent::Clock::now() + 2s;
-    expect(worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}) && worker.enqueue(infos[0], due),
+    const auto due = DeferredPresent::Clock::now() + 150ms;
+    expect(worker.beginBatch(1, {.overlap = true}) && worker.enqueue(infos[0], due),
         "first identified batch rejected");
     worker.closeBatch();
-    expect(worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}) && worker.enqueue(infos[1], due),
+    expect(worker.beginBatch(1, {.overlap = true}) && worker.enqueue(infos[1], due),
         "overlapping identified batch rejected");
     worker.closeBatch();
     expect(worker.retainable() && presentedIds().empty(), "overlapping identified batches presented before a join");
@@ -1215,13 +1182,14 @@ void threeIdentifiedBatchesJoinInAnyOrder() {
     DeferredPresent worker(queue, present, device);
     clearPresentLog();
     lowerResult = VK_SUCCESS;
-    const auto due = DeferredPresent::Clock::now() + 2s;
+    auto due = DeferredPresent::Clock::now() + 150ms;
     for (const auto& info : infos) {
-        expect(worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}) && worker.enqueue(info, due),
+        expect(worker.beginBatch(1, {.overlap = true}) && worker.enqueue(info, due),
             "overlapping identified batch rejected");
+        due += 150ms;
         worker.closeBatch();
     }
-    expect(!worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}),
+    expect(!worker.beginBatch(1, {.overlap = true}),
         "a fourth batch was admitted beside three pending batches");
 
     // Retaining the newest two joins only the oldest batch.
@@ -1229,7 +1197,7 @@ void threeIdentifiedBatchesJoinInAnyOrder() {
     std::thread oldestWaiter([&] {
         oldest = DeferredPresent::waitForPresent(device, swapchain, ids[0], UINT64_MAX, awaitedPresent(ids[0]));
     });
-    const auto joinedOldest = worker.finish(UINT64_MAX, true, true);
+    const auto joinedOldest = worker.finish(UINT64_MAX, true);
     oldestWaiter.join();
     expect(joinedOldest.has_value() && joinedOldest->count == 1 && joinedOldest->calls[0].imageIndex == 0,
         "retained join did not complete the oldest batch");
@@ -1415,39 +1383,6 @@ void overlappedChainShiftsLaterOutputs() {
     const auto requestedTail = head.scheduled + 4ms;
     const auto error = tail.scheduled > requestedTail ? tail.scheduled - requestedTail : requestedTail - tail.scheduled;
     expect(error <= tolerance, "chained first output changed the second output's requested spacing");
-}
-void expeditedOutputAnchorsNextBatch() {
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
-    VkSemaphore wait = handle<VkSemaphore>(12);
-    uint32_t image = 0;
-    VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
-    DeferredPresent worker(queue, timedPresent);
-    timedImages.clear();
-    const auto interval = 40ms;
-    // The head output is scheduled 100 ms ahead and leaves only because the
-    // join expedites it. Its actual start, not the unreached schedule, anchors
-    // the next overlapped batch.
-    const auto due = DeferredPresent::Clock::now() + 100ms;
-    expect(worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true, .outputInterval = interval}),
-        "expedited head batch rejected");
-    expect(worker.enqueue(info, due), "expedited head output rejected");
-    worker.closeBatch();
-    const auto head = worker.finish(UINT64_MAX);
-    expect(head && head->count == 1 && head->calls[0].started < due - 50ms,
-        "join did not expedite the overlapped head output");
-    const auto anchor = head->calls[0].started;
-    // The successor is requested now. Its first output may follow the expedited
-    // output by one planned slot, but not by the 100 ms schedule it never reached.
-    expect(worker.beginBatch(1, {.overlap = true, .outputInterval = interval}), "successor batch rejected");
-    expect(worker.enqueue(info, DeferredPresent::Clock::now()), "successor output rejected");
-    worker.closeBatch();
-    const auto successor = worker.finish(UINT64_MAX);
-    expect(successor && successor->count == 1 && successor->calls[0].scheduled <= anchor + interval,
-        "successor chained from the expedited output's unreached schedule");
 }
 namespace {
 struct CopySubmit {
@@ -1749,11 +1684,10 @@ void generatedCopyChainSkipWaitsPreceding() {
 VkResult VKAPI_CALL copyReadinessTimeout(VkDevice, const VkSemaphoreWaitInfo*, uint64_t) {
     return VK_TIMEOUT;
 }
-// Readiness still skips a generated output. For an overlapped batch an expedite or a
-// passed batch limit no longer skips it (F7 rules 2 and 4): it presents from a free
-// lower image, and the real output after it follows (see generatedCopyTailSurvivesAJoin).
+// A readiness miss skips the generated output. The batch limit still allows
+// an available generated image to present ahead of the real output.
 void generatedCopyUnsafeSpacingModes() {
-    for (unsigned mode = 0; mode < 3; ++mode) {
+    for (unsigned mode = 0; mode < 2; ++mode) {
         auto queue = std::make_shared<DeferredPresentQueue>();
         queue->queue = handle<VkQueue>(7);
         DeferredPresent worker(queue, recordingPresent);
@@ -1765,17 +1699,15 @@ void generatedCopyUnsafeSpacingModes() {
             .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
             .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
         const auto now = DeferredPresent::Clock::now();
-        const auto due = mode == 1 ? now + 1s : now;
         DeferredPresent::Readiness ready{
             .wait = mode == 0 ? copyReadinessTimeout : nullptr,
             .deadline = now,
-            .latestOutput = mode == 2 ? now : DeferredPresent::Clock::time_point::max(),
-            .expediteOnJoin = mode == 1,
+            .latestOutput = mode == 1 ? now : DeferredPresent::Clock::time_point::max(),
             .overlap = true, .outputInterval = 10ms,
         };
         expect(worker.beginBatch(2, ready), "pressure copy batch rejected");
-        expect(worker.enqueueGeneratedCopy(swapchain, nullptr, due, generatedCopy()) &&
-            worker.enqueue(info, due + 10ms), "pressure copy outputs rejected");
+        expect(worker.enqueueGeneratedCopy(swapchain, nullptr, now, generatedCopy()) &&
+            worker.enqueue(info, now + 10ms), "pressure copy outputs rejected");
         worker.closeBatch();
         const auto completion = worker.finish(UINT64_MAX);
         expect(completion && completion->count == 2 && !completion->calls[1].skipped &&
@@ -1813,8 +1745,7 @@ void generatedCopyTailSurvivesAJoin() {
     const auto now = DeferredPresent::Clock::now();
     auto copy = generatedCopy();
     copy.giveUp = 1s;
-    expect(worker.beginBatch(2, {.latestOutput = now + 60ms, .joinTolerance = 0ns,
-        .expediteOnJoin = true, .overlap = true, .outputInterval = 30ms}), "paced copy batch rejected");
+    expect(worker.beginBatch(2, {.latestOutput = now + 100ms, .overlap = true, .outputInterval = 30ms}), "paced copy batch rejected");
     expect(worker.enqueueGeneratedCopy(swapchain, nullptr, now, copy) &&
         worker.enqueue(info, now + 30ms), "paced copy outputs rejected");
     worker.closeBatch();
@@ -1824,12 +1755,10 @@ void generatedCopyTailSurvivesAJoin() {
             "generated output never reached the lower present");
     }
     const auto completion = worker.finish(UINT64_MAX);
-    // F7 rule 4: the join may pull the tail to a quarter interval after its generated
-    // output, never earlier, and never past its normal deadline.
     expect(completion && completion->count == 2 && !completion->calls[0].skipped && !completion->calls[1].skipped &&
-        completion->calls[1].started >= completion->calls[0].started + 7500us &&
-        completion->calls[1].started <= completion->calls[1].scheduled + 5ms,
-        "join did not pull the tail to a quarter interval, or the tail passed its normal deadline");
+        completion->calls[1].scheduled == now + 30ms &&
+        completion->calls[1].started >= completion->calls[1].scheduled,
+        "join changed the real output's slot or skipped an output");
 }
 // Release-gated overlap: a generated output due between latest - interval and
 // latest - interval / 4 is still presented, and the real after it is pulled to
@@ -2009,83 +1938,6 @@ VkResult VKAPI_CALL scriptedReadiness(VkDevice device, const VkSemaphoreWaitInfo
     return scriptedResults[call];
 }
 
-// (a) An overlapped batch expedited before its generated deadline presents the
-// generated output at once, then the real output no earlier than a quarter interval
-// after it and no later than its normal deadline. Neither output is skipped.
-void expeditedOverlapKeepsGeneratedAndTail() {
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, recordingPresent);
-    copySubmits.clear(); copyPresents.clear(); copyAcquireCalls = 0;
-    copyAcquireResult = VK_SUCCESS; copyAcquireImage = 2;
-    const auto swapchain = handle<VkSwapchainKHR>(11);
-    const auto realWait = handle<VkSemaphore>(12);
-    uint32_t realImage = 4;
-    const VkPresentInfoKHR realInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
-    const auto interval = 40ms;
-    const auto now = DeferredPresent::Clock::now();
-    expect(worker.beginBatch(2, {.joinTolerance = 0ns, .expediteOnJoin = true, .overlap = true,
-        .outputInterval = interval}), "expedited overlapped batch rejected");
-    expect(worker.enqueueGeneratedCopy(swapchain, nullptr, now + 2s, generatedCopy()) &&
-        worker.enqueue(realInfo, now + 2s + 1ms), "expedited overlapped outputs rejected");
-    worker.closeBatch();
-    expect(!worker.finish(0), "poll expedited a released batch before its join");
-    const auto completion = worker.finish(UINT64_MAX);
-    expect(completion && completion->count == 2 && completion->result == VK_SUCCESS &&
-        !completion->calls[0].skipped && !completion->calls[1].skipped,
-        "expedite skipped the generated or the real output");
-    const auto& generated = completion->calls[0];
-    const auto& real = completion->calls[1];
-    expect(generated.started < now + 1s, "expedite did not present the generated output before its deadline");
-    expect(real.started >= generated.started + interval / 4 && real.started < now + 1s,
-        "real output was not pulled to a quarter interval after its generated output, or waited for its normal deadline");
-    expect(copyAcquireCalls == 1 && copyPresents.size() == 2 &&
-        copyPresents[0] == std::pair{2u, handle<VkSemaphore>(72)} && copyPresents[1] == std::pair{4u, realWait},
-        "expedited generated and real outputs were presented out of order");
-}
-
-// (b) An expedite that arrives while the real output's tail is sleeping pulls it in.
-void expeditePullsSleepingTail() {
-    auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, recordingPresent);
-    copySubmits.clear(); copyPresents.clear(); copyAcquireCalls = 0;
-    copyAcquireResult = VK_SUCCESS; copyAcquireImage = 2;
-    { const std::lock_guard lock(copyObservationMutex); copyPresented = false; }
-    const auto swapchain = handle<VkSwapchainKHR>(11);
-    const auto realWait = handle<VkSemaphore>(12);
-    uint32_t realImage = 4;
-    const VkPresentInfoKHR realInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
-    const auto interval = 40ms;
-    const auto now = DeferredPresent::Clock::now();
-    expect(worker.beginBatch(2, {.joinTolerance = 0ns, .expediteOnJoin = true, .overlap = true,
-        .outputInterval = interval}), "tail batch rejected");
-    expect(worker.enqueueGeneratedCopy(swapchain, nullptr, now, generatedCopy()) &&
-        worker.enqueue(realInfo, now + 2s), "tail outputs rejected");
-    worker.closeBatch();
-    {
-        std::unique_lock lock(copyObservationMutex);
-        expect(copyObservationChanged.wait_for(lock, 5s, [] { return copyPresented; }),
-            "generated output was not presented before the join");
-    }
-    // The real output now sleeps toward its normal deadline, two seconds away.
-    std::this_thread::sleep_for(20ms);
-    const auto joinStarted = DeferredPresent::Clock::now();
-    const auto completion = worker.finish(UINT64_MAX);
-    expect(completion && completion->count == 2 && !completion->calls[0].skipped && !completion->calls[1].skipped,
-        "join during the sleeping tail skipped an output");
-    expect(completion->calls[1].started >= joinStarted && completion->calls[1].started < now + 1s,
-        "join did not pull the sleeping tail in, or it waited for its normal deadline");
-    expect(completion->calls[1].started >= completion->calls[0].started + interval / 4,
-        "the pulled-in tail came before a quarter interval after its generated output");
-    expect(copyPresents.size() == 2 && copyPresents[1] == std::pair{4u, realWait},
-        "pulled-in tail was presented with the wrong image");
-}
-
 // (c) A generated output reaching the worker after its give-up point is presented
 // when a lower image is free, and skipped for acquire when none is.
 void lateGeneratedUsesOneAttempt() {
@@ -2178,9 +2030,7 @@ void readinessExtensionIsBounded() {
     }
 }
 
-// (e) Outside an overlapped batch, expedite still skips a generated output, a
-// generated output that polls out its give-up window is skipped, and an arrival past
-// its give-up point with a free image is still presented.
+// A non-overlapped batch keeps its acquire and readiness timeout behavior.
 void nonOverlapKeepsSkipBehaviour() {
     const auto swapchain = handle<VkSwapchainKHR>(11);
     const auto realWait = handle<VkSemaphore>(12);
@@ -2188,24 +2038,6 @@ void nonOverlapKeepsSkipBehaviour() {
     const VkPresentInfoKHR realInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
         .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
-    {
-        auto queue = std::make_shared<DeferredPresentQueue>();
-        queue->queue = handle<VkQueue>(7);
-        DeferredPresent worker(queue, recordingPresent);
-        copySubmits.clear(); copyPresents.clear(); copyAcquireCalls = 0;
-        copyAcquireResult = VK_SUCCESS; copyAcquireImage = 2;
-        const auto now = DeferredPresent::Clock::now();
-        expect(worker.beginBatch(2, {.expediteOnJoin = true, .outputInterval = 10ms}), "expedited batch rejected");
-        expect(worker.enqueueGeneratedCopy(swapchain, nullptr, now + 2s, generatedCopy()) &&
-            worker.enqueue(realInfo, now + 2s + 1ms), "expedited non-overlap outputs rejected");
-        worker.closeBatch();
-        const auto completion = worker.finish(UINT64_MAX);
-        expect(completion && completion->count == 2 && completion->calls[0].skipped &&
-            completion->calls[0].skipReason == DeferredPresent::SkipReason::Expedite &&
-            !completion->calls[1].skipped && copyAcquireCalls == 0 && copyPresents.size() == 1 &&
-            copyPresents[0] == std::pair{4u, realWait},
-            "non-overlapped expedite no longer skipped its generated output");
-    }
     {
         auto queue = std::make_shared<DeferredPresentQueue>();
         queue->queue = handle<VkQueue>(7);
@@ -2804,9 +2636,8 @@ void internalRealRetriesThenPresents() {
         "internal real output was not presented exactly once with the lower index and presentWait");
 }
 
-// (b) Expedite and joins never skip an internal real output. The worker keeps
-// polling while the caller finishes with a timeout, and the output still presents.
-void internalRealNeverSkippedUnderExpedite() {
+// (b) The worker keeps polling for a real output when the join times out.
+void internalRealSurvivesJoinTimeout() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
     DeferredPresent worker(queue, recordingPresent);
@@ -2822,18 +2653,18 @@ void internalRealNeverSkippedUnderExpedite() {
     fake->lowerIndex = 3;
     fake->presentWait = handle<VkSemaphore>(96);
     const auto now = DeferredPresent::Clock::now();
-    expect(worker.beginBatch(1, {.latestOutput = now, .expediteOnJoin = true,
-        .outputInterval = 10ms}), "expedited internal batch rejected");
-    expect(worker.enqueueInternalReal(info, now, internalCopy(fake, 0)), "expedited internal output rejected");
+    expect(worker.beginBatch(1, {.latestOutput = now,
+        .outputInterval = 10ms}), "internal batch rejected");
+    expect(worker.enqueueInternalReal(info, now, internalCopy(fake, 0)), "internal output rejected");
     worker.closeBatch();
     std::optional<DeferredPresent::Completion> completion;
     for (int attempt = 0; attempt < 5000 && !completion; ++attempt)
         completion = worker.finish(1'000'000);
     expect(completion && completion->count == 1 && completion->result == VK_SUCCESS &&
-        !completion->calls[0].skipped, "expedite skipped the internal real output");
+        !completion->calls[0].skipped, "join timeout skipped the internal real output");
     expect(fake->abandons == 0 && fake->submits == 1 && copyPresents.size() == 1 &&
         copyPresents[0] == std::pair{3u, handle<VkSemaphore>(96)},
-        "expedite did not present the internal real output exactly once");
+        "internal real output did not present exactly once after the join timeout");
 }
 
 // (c) A lower error abandons the application image once and the batch carries the error.
@@ -3755,7 +3586,7 @@ void generatedPreparedOrderAndBudget() {
         expect(worker.enqueueInternalReal(real, first + 10ms * (multiplier - 1), realCopy),
             "prepared internal real rejected");
         worker.closeBatch();
-        const auto done = worker.finish(UINT64_MAX, false);
+        const auto done = worker.finish(UINT64_MAX);
         expect(done && done->count == multiplier && done->result == VK_SUCCESS,
             "prepared multiplier batch failed");
         expect(done->readyAt == DeferredPresent::Clock::time_point{} &&
@@ -3795,7 +3626,7 @@ void generatedPreparationFallbackAndGates(bool disabled = false) {
         expect(worker.enqueueGeneratedCopy(handle<VkSwapchainKHR>(11), nullptr, due, copy),
             "fallback generated output rejected");
         worker.closeBatch();
-        const auto done = worker.finish(UINT64_MAX, false);
+        const auto done = worker.finish(UINT64_MAX);
         expect(done && done->count == 1 && !done->calls[0].skipped &&
             !done->calls[0].generatedPrepared && pool.held == 0 &&
             pool.attempts == (mode == 0 ? 2u : 1u) && copySubmits.size() == 1 &&
@@ -3843,9 +3674,10 @@ void generatedPreparedStop() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
     DeferredPresent worker(queue, preparedPresent);
-    expect(worker.beginBatch(1, {.expediteOnJoin = true, .overlap = true}), "stop batch rejected");
+    const auto due = DeferredPresent::Clock::now() + 2s;
+    expect(worker.beginBatch(1, {.latestOutput = due, .overlap = true}), "stop batch rejected");
     expect(worker.enqueueGeneratedCopy(handle<VkSwapchainKHR>(11), nullptr,
-        DeferredPresent::Clock::now() + 2s, preparedCopy()), "stop copy rejected");
+        due, preparedCopy()), "stop copy rejected");
     worker.closeBatch();
     const auto limit = DeferredPresent::Clock::now() + 2s;
     while (!pool.submitted.load() && DeferredPresent::Clock::now() < limit)
@@ -3853,7 +3685,7 @@ void generatedPreparedStop() {
     expect(pool.submitted.load() == 1, "stop did not reach early preparation");
     DeferredPresentTestAccess::requestStop(worker);
     pool.releaseSubmission = true;
-    const auto done = worker.finish(1'000'000'000, false);
+    const auto done = worker.finish(1'000'000'000);
     expect(done && done->count == 1 && done->calls[0].generatedPrepared &&
         !done->calls[0].skipped && pool.held == 0 && pool.order.size() == 1 && copySubmits.size() == 1,
         "stop stranded a prepared image or failed to finish");
@@ -3874,7 +3706,7 @@ void generatedPreparationErrors() {
         expect(worker.enqueueGeneratedCopy(handle<VkSwapchainKHR>(11), nullptr,
             DeferredPresent::Clock::now() + 60ms, preparedCopy()), "error preparation rejected");
         worker.closeBatch();
-        const auto done = worker.finish(UINT64_MAX, false);
+        const auto done = worker.finish(UINT64_MAX);
         expect(done && done->count == 1 && done->calls[0].skipped && done->result < 0 &&
             pool.attempts == 1 && pool.order.empty() && copySubmits.size() == 1 &&
             copySubmits[0].count == 0 && copySubmits[0].waits == (submitFailure ? 2u : 1u) &&
@@ -4471,7 +4303,7 @@ void realPresentLeadMovesRealEarlier() {
             .submit = poolRealSubmit, .abandon = poolRealAbandon};
         expect(worker.enqueueInternalReal(real, first + interval, realCopy), "lead real rejected");
         worker.closeBatch();
-        const auto done = worker.finish(UINT64_MAX, false);
+        const auto done = worker.finish(UINT64_MAX);
         setRealPresentLeadConfigured(false);
         expect(done && done->count == 2 && done->result == VK_SUCCESS && !done->calls[0].skipped &&
             !done->calls[1].skipped, "lead batch failed");
@@ -4881,7 +4713,7 @@ int internalRealStallHoldsNextBatch() {
     // The next present call arrives at t0 + 6 ms, while the worker is polling A's real.
     std::this_thread::sleep_until(t0 + 6ms);
     require(worker.pending() && !worker.hasCompletion(), "batch A finished before the next batch was admitted");
-    static_cast<void>(worker.finish(UINT64_MAX, false, true));
+    static_cast<void>(worker.finish(UINT64_MAX, true));
     // Batch B: a generated output due at t0 + 7 ms, then two reals due at t0 + 8 and t0 + 12 ms.
     require(worker.beginBatch(3, {.overlap = true}), "batch B was not admitted while batch A was outputting");
     require(worker.enqueueGeneratedCopy(swapchain, nullptr, t0 + 7ms, generatedCopy()),
@@ -5666,7 +5498,7 @@ int main(int argc, char** argv) {
     privateSubmitWithoutHistoryRecordsNothing(); skipReasonNamesFollowEnumOrder();
     lifecycle(); boundedBatch(); completePresentationOrder(); readinessDoesNotBlockProducer();
     waitForRetainedId(); observeCopiesWithoutChangingDelivery(); observerLifetimeAndForwarding();
-    releasedBatchBoundsAndExpedites(); overlappingBatchRetainsOlder(); overlappingBatchAdmitsAfterWorkerRetires();
+    releasedBatchKeepsSlotsOnJoin(); overlappingBatchRetainsOlder(); overlappingBatchAdmitsAfterWorkerRetires();
     nonOverlappableDoesNotRetain();
     trueFifoBehindFlag();
     trueFifoQueuedBatchHoldsUntilHeadPresents(); trueFifoQueuedMiddleBatchHoldsGame();
@@ -5675,7 +5507,7 @@ int main(int argc, char** argv) {
     overlapRingOfThree(); overlapAcceptsPresentId(); overlapAcceptsOwnedPresentId(); crossBatchChaining();
     twoIdentifiedBatchesJoinTheirOwnRecords(); threeIdentifiedBatchesJoinInAnyOrder();
     timingRequestIsCopiedAndRebuilt(); sixKnownNodesAreAccepted();
-    overlappedChainShiftsLaterOutputs(); expeditedOutputAnchorsNextBatch();
+    overlappedChainShiftsLaterOutputs();
     justInTimeBatchStartsAtItsReadiness(); justInTimeBatchKeepsQuarterIntervalAfterPreviousReal();
     deadlineAcquireUsesTheNormalPacingSchedule();
     holdOffSpreadsAnEarlyGapAcrossThreeGeneratedSlots();
@@ -5690,12 +5522,11 @@ int main(int argc, char** argv) {
     waitForImageWaitsForLowerImage();
     generatedCopyTailKeepsSpacingWithoutLimit(false);
     generatedCopyTailKeepsSpacingWithoutLimit(true);
-    expeditedOverlapKeepsGeneratedAndTail(); expeditePullsSleepingTail();
     lateGeneratedUsesOneAttempt(); readinessExtensionIsBounded();
     nonOverlapKeepsSkipBehaviour(); compressedPairsAreCounted(); copyTailFloorKeepsAbsoluteSlots();
     mailboxDropFollowsTheRule(); mailboxReplacesBacklog(false); mailboxReplacesBacklog(true);
     unboundedDrainWaitsForLatchedPresent();
-    internalRealRetriesThenPresents(); internalRealNeverSkippedUnderExpedite();
+    internalRealRetriesThenPresents(); internalRealSurvivesJoinTimeout();
     internalRealErrorAbandonsOnce(); internalRealAfterGeneratedKeepsCopyTail();
     internalRealTeardownPresentsOrAbandons();
     internalRealPreparedBeforeDeadline(); internalRealNotPreparedPollsAtDeadline();

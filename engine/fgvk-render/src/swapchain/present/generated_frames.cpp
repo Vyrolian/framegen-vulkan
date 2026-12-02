@@ -56,7 +56,7 @@ VkResult Swapchain::presentGeneratedFrames(
             plan.scheduledGeneratedFrames.size() + (deferredFirst ? 1 : 0),
             this->frameState.backendTimelineIndex + plan.scheduledGeneratedFrames.size() - 1,
             invocation.readinessDeadline,
-            invocation.releasedOutputLimit, invocation.releasedJoinTolerance,
+            invocation.releasedOutputLimit,
             invocation.releasedOverlap, invocation.justInTime,
             invocation.pacedOutputs ? invocation.pacedOutputs->interval : DiagnosticsClock::duration{},
             invocation.limiterArrival);
