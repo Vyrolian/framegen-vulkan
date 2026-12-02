@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -266,25 +265,6 @@ struct ParkCounts {
     std::array<size_t, parkCountedOutcomeCount> outcomes{};
 };
 
-// FP4: what DeferredPresent::awaitCallLower found. None: no wait, because an image was already parked or the queue lock was
-// free at once. Parked: an image was parked during the wait. Unlocked: the queue lock was free during the wait, so the
-// worker's present and its park were over. Timeout: neither happened within inlineCallLowerWait.
-enum class CallLowerWait : uint8_t { None, Parked, Unlocked, Timeout };
-
-// FP4: the longest wait at a present call for the worker's present of a lower image. The FP measurements put that present at
-// p50 0.105 ms and p99 0.52 ms, so this wait covers almost every present that the call collides with.
-inline constexpr std::chrono::microseconds inlineCallLowerWait{500};
-
-// FP4: the call waits taken from the worker for one window, generated and real together. waits counts the waits that did not
-// return None, each outcome is counted in its own field, and waitUs is the sum of their durations.
-struct CallWaitCounts {
-    size_t waits{};
-    size_t parked{};
-    size_t unlocked{};
-    size_t timeout{};
-    size_t waitUs{};
-};
-
 // XH2a: the worker's polls of a real for a lower image that found none, taken for one window, by LowerPoll reason (Acquired is
 // the success and is not counted). waitMaxUs is the longest wait of a worker real, from its first poll that found none to the
 // poll that ended it, in us. The window keeps the maximum of the takes it is given.
@@ -316,16 +296,5 @@ struct TimingAbsoluteCounts {
     size_t appAbsolute{};
     size_t appZero{};
 };
-
-// FI4, with FP4: at most one call wait times out per batch. A call output may wait only while no earlier wait of its batch
-// timed out, so later outputs of that batch take the poll and the worker fallback as they do without a wait.
-[[nodiscard]] constexpr bool inlineCallWaitAllowed(const bool batchTimedOut) noexcept {
-    return !batchTimedOut;
-}
-
-// FI4: the batch's timeout state after one wait of that batch. A Timeout ends the batch's waits, and so does a timeout before.
-[[nodiscard]] constexpr bool inlineCallWaitBatchTimedOut(const bool batchTimedOut, const CallLowerWait wait) noexcept {
-    return batchTimedOut || wait == CallLowerWait::Timeout;
-}
 
 }  // namespace fgvk::layer

@@ -252,22 +252,6 @@ namespace {
         }
     }
 
-    // FI4 with FP4: at most one call wait per batch times out. Only a timeout ends the batch's waits, and a wait that
-    // returns None or a parked or unlocked result never does.
-    void testCallWaitOncePerBatch() {
-        using namespace fgvk::layer;
-        require(inlineCallWaitAllowed(false), "the first call wait of a batch must be allowed");
-        require(!inlineCallWaitAllowed(true), "a call wait after a timed-out wait of the batch must be skipped");
-        require(inlineCallWaitBatchTimedOut(false, CallLowerWait::Timeout),
-            "a timed-out call wait must end the batch's waits");
-        require(!inlineCallWaitBatchTimedOut(false, CallLowerWait::Parked) &&
-                !inlineCallWaitBatchTimedOut(false, CallLowerWait::Unlocked) &&
-                !inlineCallWaitBatchTimedOut(false, CallLowerWait::None),
-            "a parked, unlocked or unwaited call must keep the batch's waits allowed");
-        require(inlineCallWaitBatchTimedOut(true, CallLowerWait::Parked),
-            "a timeout must stay recorded for the rest of the batch");
-    }
-
     // FI4: each output waits what its predecessor signalled. A worker copy is followed by a copied signal, a direct or
     // present-thread copy by the post-copy chain, and the first output waits nothing.
     void testChainSignalBefore() {
@@ -396,17 +380,6 @@ void testParkOutcomes() {
     require(empty.outcomes[0] == 0 && empty.outcomes.back() == 0, "fresh park counts are not zero");
 }
 
-// FP4: the call wait is bounded at 0.5 ms, and its counts start at zero. The wait itself is tested in deferred_present_tests.
-void testCallLowerWaitBounds() {
-    using namespace fgvk::layer;
-    require(inlineCallLowerWait == std::chrono::microseconds{500}, "the call wait for the worker's present is not 0.5 ms");
-    const CallWaitCounts empty{};
-    require(empty.waits == 0 && empty.parked == 0 && empty.unlocked == 0 && empty.timeout == 0 && empty.waitUs == 0,
-        "fresh call wait counts are not zero");
-    require(CallLowerWait::None != CallLowerWait::Parked && CallLowerWait::Unlocked != CallLowerWait::Timeout,
-        "the call wait outcomes are not distinct");
-}
-
 // FP2 rules 4 and 5 (fixed): an acquire takes the oldest parked image before a fresh acquire, whatever the park target.
 // A sticky owner takes none, because its parked images are drained on the error path.
 void testAcquireTakesParkedFirst() {
@@ -430,7 +403,6 @@ int main() {
         testBatchOutputs();
         testCallImagesForBatch();
         testParkTargetFollowsOutputs();
-        testCallWaitOncePerBatch();
         testChainSignalBefore();
         testCallHoldFits();
         testGeneratedClassification();
@@ -439,7 +411,6 @@ int main() {
         testParkBudget();
         testParkAfterPresentAction();
         testParkOutcomes();
-        testCallLowerWaitBounds();
         testAcquireTakesParkedFirst();
     } catch (const std::exception& error) {
         std::cerr << "Inline generation test failed: " << error.what() << '\n';

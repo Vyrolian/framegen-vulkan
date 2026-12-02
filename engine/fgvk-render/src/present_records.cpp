@@ -853,12 +853,9 @@ void formatPacingWindowBody(const PacingWindowPayload& payload, const PacingProf
          << " inline_call_fallback_cascade=" << window.inlineCallFallbackCascade
          << " inline_call_fallback_other=" << window.inlineCallFallbackOther
          << " inline_call_parked=" << window.inlineCallParked;
-    // FP4: the waits for the worker's present at a call output: those that did not return None, by outcome, and their total in us.
-    line << " inline_call_wait=" << window.inlineCallWait
-         << " inline_call_wait_parked=" << window.inlineCallWaitParked
-         << " inline_call_wait_unlocked=" << window.inlineCallWaitUnlocked
-         << " inline_call_wait_timeout=" << window.inlineCallWaitTimeout
-         << " inline_call_wait_us=" << window.inlineCallWaitUs;
+    // Retired call-wait fields kept in version 2 records.
+    line << " inline_call_wait=0 inline_call_wait_parked=0 inline_call_wait_unlocked=0"
+         << " inline_call_wait_timeout=0 inline_call_wait_us=0";
     // FI4: the outputs of the last batch that took the call path (generated outputs plus the real), and the swapchain's call
     // images (outputs per batch at the profile's capacity, zero where the worker path cannot run).
     line << " inline_call_outputs=" << window.inlineCallOutputs << " inline_call_spare=" << window.inlineCallSpare;

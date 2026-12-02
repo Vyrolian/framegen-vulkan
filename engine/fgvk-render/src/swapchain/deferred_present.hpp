@@ -800,16 +800,6 @@ public:
             counts.outcomes[i] = parkOutcomeCounts[i].exchange(0, std::memory_order_relaxed);
         return counts;
     }
-    // FP4: the call waits since the last take, for the pacing profile's window. Relaxed atomics, like takeParkCounts.
-    [[nodiscard]] CallWaitCounts takeCallWaitCounts() noexcept {
-        CallWaitCounts counts;
-        counts.waits = callWaits.exchange(0, std::memory_order_relaxed);
-        counts.parked = callWaitParked.exchange(0, std::memory_order_relaxed);
-        counts.unlocked = callWaitUnlocked.exchange(0, std::memory_order_relaxed);
-        counts.timeout = callWaitTimeout.exchange(0, std::memory_order_relaxed);
-        counts.waitUs = callWaitUs.exchange(0, std::memory_order_relaxed);
-        return counts;
-    }
     // XH2a: the worker's real polls that found no lower image, and the longest real wait, since the last take, for the pacing
     // profile's window (see WorkerRealPollCounts). Relaxed atomics, like takeParkCounts.
     [[nodiscard]] WorkerRealPollCounts takeWorkerRealPollCounts() noexcept {
@@ -1003,55 +993,7 @@ public:
         }
     }
 
-    // FP4: waits up to inlineCallLowerWait for the worker's present of a lower image to park one for a call output, which
-    // then takes the parked image (see InternalSwapchainImages::takeParked). parkedNow() returns the owner's parked images.
-    // The caller holds neither queue->mutex nor the DeferredPresent mutex, and the wait holds neither either: the worker
-    // takes queue->mutex for its present and parks under the DeferredPresent mutex, so holding either would stop the park it
-    // waits for. The wait polls with yield and a zero-timeout try-lock on queue->mutex, and never sleeps or blocks. It ends
-    // at the first of: a parked image (Parked), the queue lock free (Unlocked: the worker's present and park are over), or
-    // the timeout (Timeout). It returns None at once when an image is parked or the queue lock is free.
-    template<typename ParkedNow>
-    CallLowerWait awaitCallLower(ParkedNow&& parkedNow) {
-        if (parkedNow() > 0 || queueLockFree()) return CallLowerWait::None;
-        const auto started = Clock::now();
-        CallLowerWait result = CallLowerWait::Timeout;
-        for (;;) {
-            std::this_thread::yield();
-            if (parkedNow() > 0) {
-                result = CallLowerWait::Parked;
-                break;
-            }
-            if (queueLockFree()) {
-                // The worker parks under queue->mutex, so a free lock means its park is already visible here.
-                result = parkedNow() > 0 ? CallLowerWait::Parked : CallLowerWait::Unlocked;
-                break;
-            }
-            if (Clock::now() - started >= inlineCallLowerWait) break;
-        }
-        noteCallLowerWait(result, Clock::now() - started);
-        return result;
-    }
-
 private:
-    // FP4: true when queue->mutex was free at this try-lock. The lock is released at once, so nothing is held after the call.
-    [[nodiscard]] bool queueLockFree() {
-        const std::unique_lock queueLock(queue->mutex, std::try_to_lock);
-        return queueLock.owns_lock();
-    }
-    // FP4: counts one wait of awaitCallLower. A None return is not a wait and is not counted.
-    void noteCallLowerWait(const CallLowerWait result, const Clock::duration waited) noexcept {
-        if (result == CallLowerWait::None) return;
-        const auto micros = static_cast<size_t>(std::chrono::duration_cast<std::chrono::microseconds>(waited).count());
-        callWaits.fetch_add(1, std::memory_order_relaxed);
-        callWaitUs.fetch_add(micros, std::memory_order_relaxed);
-        switch (result) {
-        case CallLowerWait::Parked: callWaitParked.fetch_add(1, std::memory_order_relaxed); break;
-        case CallLowerWait::Unlocked: callWaitUnlocked.fetch_add(1, std::memory_order_relaxed); break;
-        case CallLowerWait::Timeout: callWaitTimeout.fetch_add(1, std::memory_order_relaxed); break;
-        case CallLowerWait::None: break;
-        }
-    }
-
     // XH2a: one worker real's polls for a lower image, kept by presentInternalReal until the real ends. The wait runs from the
     // first poll that found no image to the poll that ends the real: an acquire, an error, or a stop. Worker thread only.
     struct WorkerRealWait {
@@ -1489,9 +1431,6 @@ private:
     // FP3: the park outcomes since the last take. Relaxed atomics: the worker adds to them under mutex, and takeParkCounts
     // exchanges them without it.
     std::array<std::atomic<size_t>, parkCountedOutcomeCount> parkOutcomeCounts{};
-    // FP4: the call waits since the last take (see awaitCallLower). Relaxed atomics, like parkOutcomeCounts: the waits run
-    // on the present thread, and takeCallWaitCounts exchanges them without a lock.
-    std::atomic<size_t> callWaits{}, callWaitParked{}, callWaitUnlocked{}, callWaitTimeout{}, callWaitUs{};
     // XH2a: the worker's real polls that found no lower image by reason, and the longest worker real wait (us), since the last
     // take. Relaxed atomics: the worker adds to them under queue->mutex and takeWorkerRealPollCounts exchanges them without it.
     std::atomic<size_t> workerRealPollSlotBusy{}, workerRealPollFence{}, workerRealPollAcquire{}, workerRealPollError{};

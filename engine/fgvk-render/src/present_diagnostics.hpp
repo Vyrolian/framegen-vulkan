@@ -284,10 +284,6 @@ namespace fgvk::layer::present_diagnostics {
             // FP1: the fallbacks by reason (the five sum to inlineCallFallback), and the outputs served from a parked image.
             size_t inlineCallFallbackLock{}, inlineCallFallbackAcquire{}, inlineCallFallbackBudget{};
             size_t inlineCallFallbackCascade{}, inlineCallFallbackOther{}, inlineCallParked{};
-            // FP4: the waits for the worker's present at a call output (generated and real) that did not return None, by
-            // outcome, and their total in us. Taken from the worker at each present (see callWaitCounts).
-            size_t inlineCallWait{}, inlineCallWaitParked{}, inlineCallWaitUnlocked{}, inlineCallWaitTimeout{};
-            size_t inlineCallWaitUs{};
             // FI4: the outputs of the last eligible batch (its generated outputs and its real), and the swapchain's call images.
             size_t inlineCallOutputs{}, inlineCallSpare{};
             // FP3: the worker's lower park outcomes by ParkOutcome (Drained is not kept). Taken from the worker at each present
@@ -512,14 +508,6 @@ namespace fgvk::layer::present_diagnostics {
         // FP3: the worker's park counters taken since the last call (DeferredPresent::takeParkCounts), added to this window.
         void parkCounts(const fgvk::layer::ParkCounts& counts) {
             for (size_t i = 0; i < counts.outcomes.size(); ++i) window.parkOutcomes[i] += counts.outcomes[i];
-        }
-        // FP4: the call waits taken since the last call (DeferredPresent::takeCallWaitCounts), added to this window.
-        void callWaitCounts(const fgvk::layer::CallWaitCounts& counts) {
-            window.inlineCallWait += counts.waits;
-            window.inlineCallWaitParked += counts.parked;
-            window.inlineCallWaitUnlocked += counts.unlocked;
-            window.inlineCallWaitTimeout += counts.timeout;
-            window.inlineCallWaitUs += counts.waitUs;
         }
         // XH2a: the worker's real polls taken since the last call (DeferredPresent::takeWorkerRealPollCounts), added to this
         // window. The wait is a maximum over the window, not a sum.

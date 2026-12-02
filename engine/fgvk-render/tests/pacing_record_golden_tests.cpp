@@ -62,14 +62,6 @@ void profileScenario() {
     profile.parkCounts(fgvk::layer::ParkCounts{
         .outcomes = {2, 1, 1, 0, 1, 0, 3},
     });
-    // FP4: the call waits of this window: three that did not return None, one parked, one unlocked and one timed out.
-    profile.callWaitCounts(fgvk::layer::CallWaitCounts{
-        .waits = 3,
-        .parked = 1,
-        .unlocked = 1,
-        .timeout = 1,
-        .waitUs = 612,
-    });
     // XH2a: the worker's real polls that found no lower image in this window, by reason, and the longest worker real wait.
     profile.workerRealPollCounts(fgvk::layer::WorkerRealPollCounts{
         .slotBusy = 2,
