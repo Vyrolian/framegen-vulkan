@@ -247,7 +247,7 @@ std::string runScenario(const std::filesystem::path& root, const char* name, boo
         setenv("FGVK_PACING_PROFILE", profile ? "1" : "0", 1);
         if (!profile) setenv("FGVK_PACING_PROFILE_TRACE", "1", 1);
         setenv("FGVK_PACING_PROFILE_LOG", log.c_str(), 1);
-        initializePacingProfileLog();
+        initializePacingRecorder();
         if (profile) profileScenario(); else traceScenario();
         flushPacingProfileForTests();
         std::exit(0);

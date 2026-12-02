@@ -336,6 +336,8 @@ fgvk_launch_enable_zink=0
 fgvk_launch_force_alsa_audio=0
 fgvk_launch_enable_zink_seen=0
 fgvk_launch_force_alsa_audio_seen=0
+fgvk_launch_live_readings=0
+fgvk_launch_live_readings_seen=0
 fgvk_launch_log_pacing=0
 fgvk_launch_log_trace=0
 fgvk_launch_log_wayland=0
@@ -410,6 +412,15 @@ if [[ -f "$fgvk_launch_config_path" ]]; then
                 fgvk_launch_force_alsa_audio="$fgvk_launch_value"
                 fgvk_launch_force_alsa_audio_seen=1
                 ;;
+            live_readings)
+                if [[ "$fgvk_launch_live_readings_seen" != 0 ||
+                        "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
+                    fgvk_launch_config_valid=0
+                    break
+                fi
+                fgvk_launch_live_readings="$fgvk_launch_value"
+                fgvk_launch_live_readings_seen=1
+                ;;
             log_pacing)
                 if [[ "$fgvk_launch_log_pacing_seen" != 0 ||
                         "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
@@ -470,6 +481,7 @@ if [[ -f "$fgvk_launch_config_path" ]]; then
         fgvk_launch_enable_zink=0
         fgvk_launch_force_alsa_audio=0
         fgvk_disable_steam_overlay=1
+        fgvk_launch_live_readings=0
         fgvk_launch_log_pacing=0
         fgvk_launch_log_trace=0
         fgvk_launch_log_wayland=0
@@ -479,6 +491,7 @@ fi
 unset fgvk_launch_config_path fgvk_launch_line fgvk_launch_key fgvk_launch_value
 unset fgvk_launch_version_seen fgvk_launch_config_valid
 unset fgvk_launch_enable_zink_seen fgvk_launch_force_alsa_audio_seen
+unset fgvk_launch_live_readings_seen
 unset fgvk_launch_log_pacing_seen fgvk_launch_log_trace_seen fgvk_launch_log_wayland_seen
 unset fgvk_launch_log_gpu_cost_seen fgvk_launch_log_present_seen
 unset fgvk_disable_steam_overlay_seen
@@ -507,6 +520,9 @@ unset fgvk_launch_enable_zink fgvk_launch_force_alsa_audio
 # and nothing is exported when framegen-vulkan is disabled. FGVK_PACING_PROFILE=1
 # is also required by GPU split timing, so either pacing or GPU cost exports it.
 if [[ "${DISABLE_FGVK:-0}" != 1 ]]; then
+    if [[ "$fgvk_launch_live_readings" == 1 && -z "${FGVK_LIVE_READINGS+x}" ]]; then
+        export FGVK_LIVE_READINGS=1
+    fi
     if [[ "$fgvk_launch_log_pacing" == 1 || "$fgvk_launch_log_gpu_cost" == 1 ]] &&
             [[ -z "${FGVK_PACING_PROFILE+x}" ]]; then
         export FGVK_PACING_PROFILE=1
@@ -521,6 +537,7 @@ if [[ "${DISABLE_FGVK:-0}" != 1 ]]; then
         export FGVK_PACING_PROFILE_GPU_SPLIT=1
     fi
 fi
+unset fgvk_launch_live_readings
 unset fgvk_launch_log_pacing fgvk_launch_log_trace fgvk_launch_log_wayland
 unset fgvk_launch_log_gpu_cost
 

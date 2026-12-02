@@ -7,6 +7,7 @@
 #include "present_records.hpp"
 
 #include "library_pin.hpp"
+#include "live_readings.hpp"
 #include "swapchain/queue_start_probe.hpp"
 #include "swapchain/release_gate.hpp"
 #include "swapchain/real_present_lead.hpp"
@@ -57,7 +58,9 @@ using present_diagnostics::ApplicationPresentWait;
 using present_diagnostics::PresentWaitApi;
 using present_diagnostics::WaylandEvent;
 using present_diagnostics::WaylandSample;
+using present_diagnostics::liveReadingsEnabled;
 using present_diagnostics::pacingFrameTraceEnabled;
+using present_diagnostics::pacingProfileEnabled;
 using present_diagnostics::pacingGpuProfileEnabled;
 using present_diagnostics::pacingWaylandProfileEnabled;
 
@@ -141,6 +144,7 @@ size_t captureLimitBytes(const bool retainBeginning) {
 class PacingSink {
 public:
     PacingSink() {
+        if (!pacingProfileEnabled()) return;
         try {
             retainBeginning = pacingWaylandProfileEnabled();
             byteLimit = captureLimitBytes(retainBeginning);
@@ -270,6 +274,97 @@ private:
     std::string pending;
 };
 
+// An atomic snapshot in the login session's private runtime directory. Keep only
+// the newest complete windows needed by the settings window's cadence calculations.
+class LiveSnapshot {
+public:
+    LiveSnapshot() {
+        if (!liveReadingsEnabled()) return;
+        const char* runtime = std::getenv("XDG_RUNTIME_DIR");
+        const auto uid = geteuid();
+        const auto directory = runtime && *runtime == '/' ? std::string(runtime)
+            : "/run/user/" + std::to_string(uid);
+        name = "fgvk-live-" + std::to_string(uid) + "-" + std::to_string(getpid()) + "-" +
+            std::to_string(epochNanoseconds(Clock::now())) + ".snapshot";
+        temporary = name + ".new";
+        const int parent = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (parent < 0) return;
+        if (isPrivate(parent, uid) && (::mkdirat(parent, "fgvk-live", 0700) == 0 || errno == EEXIST))
+            folder = ::openat(parent, "fgvk-live", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        ::close(parent);
+        if (folder >= 0 && !isPrivate(folder, uid)) {
+            ::close(folder);
+            folder = -1;
+        }
+    }
+
+    [[nodiscard]] bool enabled() const { return folder >= 0; }
+
+    void append(std::string_view line) {
+        if (pending.size() + line.size() <= windowLimit) pending.append(line);
+    }
+
+    void finishWindow(std::string_view summary, Clock::time_point at) {
+        pending.append(summary);
+        pending.swap(windows[next]);
+        pending.clear();
+        next = (next + 1) % windows.size();
+        lastWindow = at;
+    }
+
+    void publish(Clock::time_point now) {
+        if (!enabled() || lastWindow == Clock::time_point{}) return;
+        const bool idle = now - lastWindow >= std::chrono::seconds(2);
+        auto stats = classicStream();
+        latency.write(stats, now);
+        if (idle) stats << "fgvk-live-idle\n";
+        const int file = ::openat(folder, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL |
+            O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+        if (file < 0) return;
+        bool complete = writeAll(file, stats.str());
+        if (!idle) {
+            for (size_t offset = 0; complete && offset < windows.size(); ++offset)
+                complete = writeAll(file, windows[(next + offset) % windows.size()]);
+        }
+        const bool closed = ::close(file) == 0;
+        if (complete && closed && ::renameat(folder, temporary.c_str(), folder, name.c_str()) == 0)
+            return;
+        ::unlinkat(folder, temporary.c_str(), 0);
+    }
+
+    void close() {
+        if (!enabled()) return;
+        ::unlinkat(folder, name.c_str(), 0);
+        ::close(folder);
+        folder = -1;
+    }
+
+    LiveLatency latency;
+
+private:
+    static bool isPrivate(int descriptor, uid_t uid) {
+        struct stat info{};
+        return ::fstat(descriptor, &info) == 0 && info.st_uid == uid && (info.st_mode & 0077) == 0;
+    }
+
+    static bool writeAll(int file, std::string_view data) {
+        while (!data.empty()) {
+            const auto count = ::write(file, data.data(), data.size());
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return false;
+            data.remove_prefix(static_cast<size_t>(count));
+        }
+        return true;
+    }
+
+    static constexpr size_t windowLimit = 512 * 1024;
+    std::array<std::string, 3> windows;
+    std::string pending, name, temporary;
+    size_t next{};
+    int folder{-1};
+    Clock::time_point lastWindow{};
+};
+
 struct SecondState {
     Clock::time_point start{};
     uint64_t enqueued{};
@@ -295,6 +390,7 @@ struct Recorder {
     TraceRecorder recorder;
     Pools pools;
     PacingSink sink;
+    LiveSnapshot live;
     std::mutex writeMutex;
     SecondState second;
     std::array<std::atomic<uint32_t>, 8> workers{};
@@ -969,10 +1065,13 @@ void handleRecord(Recorder& s, const trace_recorder::TraceRecord& record, const 
     const auto load = [&](auto& value) {
         std::memcpy(&value, record.payload.data(), sizeof(value));
     };
-    const auto emit = [&](auto&& format) {
+    const auto emit = [&](auto&& format, bool live = false) {
+        if (!pacingProfileEnabled() && !live) return;
         auto line = classicStream();
         format(line);
-        s.sink.append(line.str());
+        const auto text = line.view();
+        s.sink.append(text);
+        if (live) s.live.append(text);
     };
     switch (record.kind) {
     case RecordKind::None:
@@ -992,7 +1091,10 @@ void handleRecord(Recorder& s, const trace_recorder::TraceRecord& record, const 
         PacingWindowPayload payload{};
         load(payload);
         const auto& window = s.pools.pacingWindows.at(payload.slot);
-        emit([&](std::ostream& line) { formatPacingWindow(payload, window, line); });
+        auto line = classicStream();
+        formatPacingWindow(payload, window, line);
+        s.sink.append(line.view());
+        if (s.live.enabled()) s.live.finishWindow(line.view(), payload.finished);
         s.pools.pacingWindows.release(payload.slot);
         break;
     }
@@ -1023,7 +1125,7 @@ void handleRecord(Recorder& s, const trace_recorder::TraceRecord& record, const 
     case RecordKind::PacingGpuSplit: {
         PacingGpuSplitPayload payload{};
         load(payload);
-        emit([&](std::ostream& line) { formatPacingGpuSplit(payload, line); });
+        emit([&](std::ostream& line) { formatPacingGpuSplit(payload, line); }, s.live.enabled());
         break;
     }
     case RecordKind::PacingGpuPass: {
@@ -1047,7 +1149,7 @@ void handleRecord(Recorder& s, const trace_recorder::TraceRecord& record, const 
     case RecordKind::PacingPresentMarkerGpu: {
         PacingPresentMarkerPayload payload{};
         load(payload);
-        emit([&](std::ostream& line) { formatPacingPresentMarkerGpu(payload, line); });
+        emit([&](std::ostream& line) { formatPacingPresentMarkerGpu(payload, line); }, s.live.enabled());
         break;
     }
     case RecordKind::PacingAcquireDriver: {
@@ -1150,10 +1252,22 @@ void handleRecord(Recorder& s, const trace_recorder::TraceRecord& record, const 
         emit([&](std::ostream& line) { formatReflexTiming(payload, line); });
         break;
     }
+    case RecordKind::LiveMode: {
+        LiveModePayload payload{};
+        load(payload);
+        s.live.latency.setMode(payload.context, payload.firstSource, payload.multiplier);
+        break;
+    }
     case RecordKind::WaylandSample: {
         WaylandSamplePayload payload{};
         load(payload);
-        emit([&](std::ostream& line) { formatWaylandSample(payload, line); });
+        const auto event = payload.sample.event;
+        if (s.live.enabled())
+            s.live.latency.observe(payload.sample, Clock::time_point{std::chrono::nanoseconds{cycleStartNs}});
+        const bool live = s.live.enabled() && (event == WaylandEvent::Request ||
+            event == WaylandEvent::Presented || event == WaylandEvent::Discarded ||
+            event == WaylandEvent::Abandoned);
+        emit([&](std::ostream& line) { formatWaylandSample(payload, line); }, live);
         break;
     }
     case RecordKind::WaylandGap: {
@@ -1207,8 +1321,11 @@ void writeCycle(Recorder& s) {
     s.sink.flush();
     const auto finished = Clock::now();
     s.second.cycleMaxNs = std::max(s.second.cycleMaxNs, nanosecondsOf(finished - started));
-    if (finished - s.second.start >= std::chrono::seconds(1))
-        writeRecorderSecond(s, finished);
+    if (finished - s.second.start >= std::chrono::seconds(1)) {
+        s.live.publish(finished);
+        if (pacingProfileEnabled()) writeRecorderSecond(s, finished);
+        else s.second.start = finished;
+    }
 }
 
 void writerMain(Recorder& s) {
@@ -1222,7 +1339,7 @@ void writerMain(Recorder& s) {
     }
     for (;;) {
         std::this_thread::sleep_for(writerPeriod);
-        writeCycle(s);
+        try { writeCycle(s); } catch (...) {} // A failed diagnostic snapshot is optional.
     }
 }
 
@@ -1232,8 +1349,11 @@ void drainAtExit() {
     if (!s) return;
     for (int attempt = 0; attempt < 20; ++attempt) {
         if (s->writeMutex.try_lock()) {
-            drainLocked(*s);
-            s->sink.flush();
+            try {
+                drainLocked(*s);
+                s->sink.flush();
+            } catch (...) {}
+            s->live.close();
             s->writeMutex.unlock();
             return;
         }
@@ -1285,6 +1405,7 @@ void flushRecords() noexcept {
         const std::lock_guard lock(s->writeMutex);
         drainLocked(*s);
         s->sink.flush();
+        s->live.publish(Clock::now());
     } catch (...) {}
 }
 

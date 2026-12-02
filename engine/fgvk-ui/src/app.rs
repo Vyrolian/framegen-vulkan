@@ -111,7 +111,7 @@ pub struct App {
     /// Exists only while the "Pick a running program" window is open for the selected profile.
     picker: Option<Picker>,
     last_poll: Instant,
-    /// The Live section's reader of the newest fresh pacing log. Polled with `last_poll`.
+    /// The Live section's renderer snapshot, refreshed with `last_poll`.
     live: live::Follower,
     captures: Captures,
     /// Where the selected profile's name is remembered. `None` when no state directory is known.
@@ -136,6 +136,7 @@ impl App {
         themes: Catalog,
     ) -> Self {
         let remembered = state_path.as_deref().and_then(state::load);
+        let uid = live::own_uid();
         Self {
             config: Config::open(path),
             launcher: LauncherConf::open(launcher_path),
@@ -152,11 +153,7 @@ impl App {
             new_game: String::new(),
             picker: None,
             last_poll: Instant::now(),
-            live: live::Follower::new(
-                live::log_directory(|key| std::env::var_os(key)),
-                live::own_uid(),
-            )
-            .with_saved_directory(live::saved_log_directory(|key| std::env::var_os(key))),
+            live: live::Follower::new(live::runtime_directory(uid.unwrap_or_default()), uid),
             captures: Captures::default(),
             state_path,
             remembered,
@@ -790,13 +787,17 @@ impl App {
         }
     }
 
-    /// Readings from the pacing log of the game that is running, refreshed by the poll in `logic`.
-    /// Nothing is read from processes or windows: the log file is the only input.
     fn live_readings(&mut self, ui: &mut Ui) {
         let palette = theme::current(ui.ctx());
         section(ui, "Live");
+        let mut enabled = self.launcher.view().unwrap_or_default().get(Switch::Live);
+        if ui.checkbox(&mut enabled, "Live readings").changed() {
+            let result = self.launcher.set(Switch::Live, enabled);
+            self.report(result);
+        }
         match self.live.view() {
-            View::NoGame => hint(ui, "No game is logging right now"),
+            View::NoGame if enabled => hint(ui, "Start a game with fgvk to see live readings."),
+            View::NoGame => hint(ui, "Applies when the game starts."),
             View::Readings(rows) => {
                 for row in rows {
                     match row {

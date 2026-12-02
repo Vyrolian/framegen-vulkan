@@ -84,8 +84,8 @@ size_t insideBucket(const LayerCall call) {
 }
 }
 
-void initializePacingProfileLog() noexcept {
-    if (!pacingProfileEnabled()) return;
+void initializePacingRecorder() noexcept {
+    if (!pacingProfileEnabled() && !liveReadingsEnabled()) return;
     present_records::initialize();
 }
 
@@ -415,6 +415,14 @@ void traceVulkanSurface(std::string_view role, std::string_view api,
         out << " handle=" << surface << " instance=" << instance << " api=" << api << '\n';
         writePacingProfileRecords(out.str());
     } catch (...) {}
+}
+
+bool liveReadingsEnabled() {
+    static const bool value = [] {
+        const char* environment = std::getenv("FGVK_LIVE_READINGS");
+        return environment && std::string_view(environment) == "1";
+    }();
+    return value;
 }
 
 bool pacingProfileEnabled() {
@@ -856,14 +864,19 @@ void recordReflexMode(const VkBool32 lowLatency, const VkBool32 boost,
         lowLatency, boost, minimumIntervalUs, result});
 }
 
+bool recordLiveMode(uint64_t context, uint64_t source, size_t multiplier) noexcept {
+    return present_records::enqueue(trace_recorder::RecordKind::LiveMode,
+        present_records::LiveModePayload{context, source, multiplier});
+}
+
 bool recordWaylandSample(const uint64_t token, const WaylandSample& sample) noexcept {
-    if (!pacingProfileEnabled()) return false;
+    if (!pacingProfileEnabled() && !liveReadingsEnabled()) return false;
     return present_records::enqueue(trace_recorder::RecordKind::WaylandSample,
         present_records::WaylandSamplePayload{token, sample});
 }
 
 bool recordWaylandGap(const uint64_t token, const uint64_t lost) noexcept {
-    if (!pacingProfileEnabled()) return false;
+    if (!pacingProfileEnabled() && !liveReadingsEnabled()) return false;
     return present_records::enqueue(trace_recorder::RecordKind::WaylandGap,
         present_records::WaylandGapPayload{token, lost});
 }

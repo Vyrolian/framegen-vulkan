@@ -748,6 +748,24 @@ expect_logging() {
     fi
 }
 
+live_on="$test_root/live-on.conf"
+printf '%s\n' 'version=1' 'live_readings=1' > "$live_on"
+expect_logging "live readings enable no capture variables" 'unset|unset|unset|unset' "$live_on"
+for live_case in enabled caller-off layer-off; do
+    live_args=()
+    live_expected=1
+    case "$live_case" in
+        caller-off) live_args=(FGVK_LIVE_READINGS=0); live_expected=0 ;;
+        layer-off) live_args=(DISABLE_FGVK=1); live_expected=unset ;;
+    esac
+    live_actual="$(env -u FGVK_LIVE_READINGS -u DISABLE_FGVK FGVK_LAUNCH_CONFIG="$live_on" \
+        XDG_DATA_HOME="$test_data_home" "${live_args[@]}" "$launcher" \
+        bash -c 'printf "%s" "${FGVK_LIVE_READINGS-unset}"')" ||
+        fail "live readings launch failed: $live_case"
+    [[ "$live_actual" == "$live_expected" ]] ||
+        fail "live readings $live_case: expected $live_expected, got $live_actual"
+done
+
 logging_keys=(log_pacing log_trace log_wayland log_gpu_cost)
 logging_on_expected=('1|unset|unset|unset' 'unset|1|unset|unset' 'unset|unset|1|unset' '1|unset|unset|1')
 for index in "${!logging_keys[@]}"; do

@@ -29,6 +29,8 @@ namespace fgvk::layer::present_diagnostics {
 
     [[nodiscard]] uint64_t allocateContextId();
     [[nodiscard]] bool pacingProfileEnabled();
+    [[nodiscard]] bool liveReadingsEnabled();
+    [[nodiscard]] bool recordLiveMode(uint64_t context, uint64_t source, size_t multiplier) noexcept;
     [[nodiscard]] bool pacingGpuProfileEnabled();
     /// Non-draining split GPU boundaries; active only with FGVK_PACING_PROFILE=1 and FGVK_PACING_PROFILE_GPU_SPLIT=1.
     [[nodiscard]] bool pacingGpuSplitProfileEnabled();
@@ -39,7 +41,7 @@ namespace fgvk::layer::present_diagnostics {
     /// Publish already-buffered, structured observer records to the same bounded sink.
     void writePacingProfileRecords(std::string_view records) noexcept;
     /// Prepare the private capture outside presentation; never capture game stdout.
-    void initializePacingProfileLog() noexcept;
+    void initializePacingRecorder() noexcept;
     /// Test hook: writes every queued pacing record before returning. Production never calls it.
     void flushPacingProfileForTests() noexcept;
     /// Records one Wayland feedback sample or lost-sample gap, keyed by the observer's token.

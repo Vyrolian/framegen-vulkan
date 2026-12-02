@@ -60,6 +60,7 @@ enum class RecordKind : uint16_t {
     QueueFrame,
     /// PT4: one entry of a past presentation timing result, with the application ID it was rewritten to.
     PacingPastTiming,
+    LiveMode,
     Count
 };
 

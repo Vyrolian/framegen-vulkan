@@ -19,7 +19,7 @@ int main() {
         return 1;
     }
     if (!std::freopen("/dev/null", "w", stderr)) return 1;
-    initializePacingProfileLog();
+    initializePacingRecorder();
     constexpr size_t frames = 120000;
     constexpr auto period = 16666666ns;
     size_t sample{};

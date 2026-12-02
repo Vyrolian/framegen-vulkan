@@ -368,6 +368,7 @@ namespace fgvk::layer {
 
         struct DiagnosticsState {
             uint64_t contextId{0};
+            std::optional<size_t> liveMultiplier;
         };
 
         struct FrameGenerationResourceRequest {

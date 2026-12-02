@@ -145,8 +145,8 @@ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance* backend,
         profile(std::move(profile)), info(std::move(info)) {
     this->presentFeedback.configure(this->info.applicationPresentFeedback);
     this->diagnosticsState.contextId = allocateDiagnosticsContextId();
-    if (present_diagnostics::pacingProfileEnabled()) {
-        present_diagnostics::initializePacingProfileLog();
+    if (present_diagnostics::pacingProfileEnabled() || present_diagnostics::liveReadingsEnabled()) {
+        present_diagnostics::initializePacingRecorder();
         try {
             this->pacingProfile = std::make_unique<present_diagnostics::PacingProfile>();
         } catch (...) {} // Optional observations cannot prevent swapchain creation.

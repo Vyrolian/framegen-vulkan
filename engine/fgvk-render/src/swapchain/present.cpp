@@ -249,6 +249,14 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     } profileCompletion{*this, swapchain};
     // Keep source IDs for GPU lead samples with or without profiling.
     ++this->sourceSerial;
+    if (present_diagnostics::liveReadingsEnabled()) {
+        const size_t multiplier = effectiveFrameGenerationEnabled(this->profile)
+            ? this->profile.multiplier : 0;
+        auto& previous = this->diagnosticsState.liveMultiplier;
+        if (previous != multiplier && present_diagnostics::recordLiveMode(
+                this->diagnosticsState.contextId, this->sourceSerial, multiplier))
+            previous = multiplier;
+    }
     if (this->pacingProfile) {
         this->pacingProfile->beginSource(DiagnosticsClock::now());
         present_diagnostics::bindApplicationPresentSource(this->diagnosticsState.contextId,

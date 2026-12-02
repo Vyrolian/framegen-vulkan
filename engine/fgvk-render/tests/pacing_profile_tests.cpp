@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "live_readings.hpp"
 #include "present_diagnostics.hpp"
 #include "swapchain/present/internal.hpp"
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -185,7 +187,7 @@ void detailedTrace() {
         "the full trace must activate its observers");
     // Backend GPU timing drains every in-flight batch, so the trace must not imply it.
     expect(!pacingGpuProfileEnabled(), "the full trace must not enable backend GPU timing");
-    initializePacingProfileLog();
+    initializePacingRecorder();
     PacingProfile profile;
     {
         ApplicationPresentScope outer({}, {}, 3);
@@ -440,6 +442,77 @@ void traceSwitchOnly() {
     expect(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
         "trace switch regression failed");
 }
+void liveLatencyResetsAtModeBoundary() {
+    fgvk::layer::present_records::LiveLatency latency;
+    const Clock::time_point start{20s};
+    const auto sample = [](uint64_t source, uint64_t delay, bool generated = false) {
+        return WaylandSample{.event = WaylandEvent::Presented, .context = 17, .source = source,
+            .generated = generated, .presentationNow = 10'000'000, .presented = 10'000'000 + delay};
+    };
+    const auto values = [&](Clock::time_point now) {
+        std::ostringstream out;
+        latency.write(out, now);
+        return out.str();
+    };
+
+    latency.setMode(17, 1, 2);
+    latency.observe(sample(1, 2'000'000), start);
+    latency.observe(sample(2, 6'000'000), start + 2s);
+    latency.observe(sample(2, 3'000'000, true), start + 2s);
+    expect(values(start + 5s) == "fgvk-live-latency version=1 real 4 6 generated 3 3\n",
+        "recent latency should expire older samples without changing the session average");
+
+    latency.setMode(17, 3, 4);
+    latency.observe(sample(2, 88'000'000, true), start + 5s);
+    expect(values(start + 5s) == "fgvk-live-latency version=1 real - - generated - -\n",
+        "a mode switch should reset latency and ignore in-flight feedback for the previous mode");
+    latency.observe(sample(3, 13'000'000), start + 6s);
+    latency.setMode(18, 1, 4);
+    expect(values(start + 6s) == "fgvk-live-latency version=1 real 13 13 generated - -\n",
+        "same-mode swapchain recreation should preserve session latency");
+    latency.setMode(18, 2, 0);
+    expect(values(start + 6s) == "fgvk-live-latency version=1 real - - generated - -\n",
+        "disabling frame generation should reset latency");
+}
+
+void liveSnapshotNeedsNoCapture(const std::filesystem::path& root) {
+    const auto child = fork();
+    expect(child >= 0, "cannot fork live-only renderer scenario");
+    if (child == 0) {
+        const auto capture = root / "unexpected-capture.log";
+        setenv("XDG_RUNTIME_DIR", root.c_str(), 1);
+        setenv("FGVK_LIVE_READINGS", "1", 1);
+        setenv("FGVK_PACING_PROFILE_LOG", capture.c_str(), 1);
+        setenv("FGVK_PACING_PROFILE", "0", 1);
+        setenv("FGVK_PACING_PROFILE_TRACE", "0", 1);
+        setenv("FGVK_PACING_PROFILE_WAYLAND", "0", 1);
+        setenv("FGVK_PACING_PROFILE_GPU", "0", 1);
+        initializePacingRecorder();
+        expect(recordLiveMode(17, 1, 2), "could not record the initial live mode");
+        expect(recordWaylandSample(1, WaylandSample{
+            .event = WaylandEvent::Presented, .context = 17, .source = 1,
+            .presentationNow = 10'000'000, .presented = 15'000'000}),
+            "live-only process did not enqueue timing feedback");
+        PacingProfile::Window window{};
+        window.elapsed = 1s;
+        logPacingProfile(17, VK_PRESENT_MODE_FIFO_KHR, Clock::now(), window, VK_NULL_HANDLE);
+        flushPacingProfileForTests();
+        const auto folder = root / "fgvk-live";
+        const auto entry = std::filesystem::directory_iterator(folder);
+        expect(entry != std::filesystem::directory_iterator{}, "live snapshot was not created");
+        const auto snapshot = read(entry->path());
+        expect(snapshot.find("fgvk-live-latency version=1 real 5 5 generated - -") != std::string::npos,
+            "live snapshot did not contain compositor timing");
+        expect(snapshot.find("operation=pacing-profile version=2 context=17") != std::string::npos,
+            "live snapshot did not contain the pacing window");
+        expect(!std::filesystem::exists(capture), "live-only process created a capture log");
+        std::exit(0);
+    }
+    int status{};
+    expect(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "live-only renderer scenario failed");
+    expect(std::filesystem::is_empty(root / "fgvk-live"), "exited process left a live snapshot");
+}
 }
 int main() {
     // Before any gate is read here: the forked profile-on child must read its own environment.
@@ -451,6 +524,8 @@ int main() {
     char directory[] = "/tmp/fgvk-pacing-tests.XXXXXX";
     expect(mkdtemp(directory) != nullptr, "cannot create temporary fixture");
     const std::filesystem::path root{directory};
+    liveLatencyResetsAtModeBoundary();
+    liveSnapshotNeedsNoCapture(root);
     const auto sentinel = root / "sentinel";
     { std::ofstream stream(sentinel); stream << "preserve"; }
     const auto link = root / "capture-link";
@@ -470,7 +545,7 @@ int main() {
             setenv("FGVK_PACING_PROFILE_LIMIT_MB", "16", 1);
             expect(pacingProfileEnabled(), "the pacing profile did not enable its observers");
             expect(pacingGpuProfileEnabled() == gpuOnly, "GPU timing must remain separately opt-in");
-            initializePacingProfileLog();
+            initializePacingRecorder();
             setupFixture();
             emit();
             std::exit(0);
@@ -513,7 +588,7 @@ int main() {
         setenv("FGVK_PACING_PROFILE_GPU", "0", 1);
         setenv("FGVK_PACING_PROFILE_WAYLAND", "1", 1);
         setenv("FGVK_PACING_PROFILE_LOG", retained.c_str(), 1);
-        initializePacingProfileLog();
+        initializePacingRecorder();
         writePacingProfileRecords("framegen-vulkan: present diagnostics: operation=pacing-profile-test phase=fg-on\n");
         writePacingProfileRecords("framegen-vulkan: present diagnostics: operation=pacing-profile-test phase=fg-off\n");
         const std::string filler(1024 * 1024, 'x');

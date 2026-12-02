@@ -331,6 +331,11 @@ struct QueueFramePayload {
 };
 static_assert(sizeof(QueueFramePayload) <= trace_recorder::payloadCapacity);
 
+struct LiveModePayload {
+    uint64_t context{}, firstSource{};
+    size_t multiplier{};
+};
+
 struct WaylandSamplePayload {
     uint64_t token{};
     present_diagnostics::WaylandSample sample{};

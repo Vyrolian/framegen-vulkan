@@ -1,21 +1,11 @@
-//! Live readings for the settings window, taken from the pacing log that a game's layer writes.
-//!
-//! The window reads only the file the layer already writes. Once a second while the window is
-//! open, `Follower::poll` picks a recent `fgvk-pacing-<uid>-*.log` in the log directories.
-//! The file must be a regular file owned by this user, not a symbolic link, and modified in the
-//! last three seconds. Only the bytes added since the previous poll are read, and the readings
-//! keep only the window they show plus the records that finish it. No process, window or desktop
-//! is queried.
-//!
-//! The layer writes records in order, so the records between two `pacing-profile` summaries
-//! describe the second that the later summary reports. The section shows the newest summary's
-//! second with the records written before that summary.
+//! Live readings from the renderer's bounded runtime snapshots. Saved capture discovery
+//! is also shared with the capture analyzer.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -23,15 +13,11 @@ use std::time::{Duration, SystemTime};
 
 const FILE_PREFIX: &str = "fgvk-pacing-";
 const FILE_SUFFIX: &str = ".log";
-/// A log modified this recently belongs to a game that is running now.
 const FRESH: Duration = Duration::from_secs(3);
-/// A new log starts this many bytes before its end, and a skip lands here.
-const TAIL_BYTES: u64 = 4 << 20;
-/// More new bytes than this in one poll means skipping ahead to the tail.
-const MAX_READ: u64 = 8 << 20;
-/// A partial line longer than this is dropped. Every pacing record is far shorter.
+const MAX_SNAPSHOT: u64 = 2 << 20;
+const SNAPSHOT_PREFIX: &str = "fgvk-live-";
+const SNAPSHOT_SUFFIX: &str = ".snapshot";
 pub(crate) const MAX_LINE: usize = 256 << 10;
-const READ_CHUNK: usize = 32 << 10;
 pub(crate) const OPERATION: &str = "framegen-vulkan: present diagnostics: operation=";
 /// `O_NOFOLLOW | O_NONBLOCK`, checked on x86_64. The latter keeps a replaced FIFO from blocking.
 /// Aarch64 and riscv64 use the same values. The identity check also verifies the file on other targets.
@@ -62,7 +48,7 @@ const ZERO_COPY: u64 = 0x8;
 /// What the settings window shows for the live section.
 #[derive(Debug, PartialEq)]
 pub enum View {
-    /// No fresh pacing log exists: no game is logging right now.
+    /// No game has published a fresh snapshot.
     NoGame,
     Readings(Vec<Row>),
 }
@@ -87,96 +73,118 @@ impl fmt::Display for Row {
     }
 }
 
-/// The followed log, the readings from it and whether the last poll found it fresh.
+/// The newest complete live snapshot, refreshed once a second.
 pub struct Follower {
-    directories: Vec<PathBuf>,
+    directory: PathBuf,
     uid: Option<u32>,
-    tail: Option<Tail>,
-    readings: Readings,
-    fresh: bool,
+    view: View,
 }
 
 impl Follower {
-    /// `uid` is the owner the layer gives its logs. `None` (no uid could be read) follows nothing.
     pub fn new(directory: PathBuf, uid: Option<u32>) -> Self {
         Self {
-            directories: vec![directory],
+            directory,
             uid,
-            tail: None,
-            readings: Readings::default(),
-            fresh: false,
+            view: View::NoGame,
         }
     }
 
-    pub fn with_saved_directory(mut self, directory: Option<PathBuf>) -> Self {
-        if let Some(path) = directory.filter(|path| !self.directories.contains(path)) {
-            self.directories.insert(0, path);
-        }
-        self
-    }
-
-    /// Reads what was appended since the previous poll. Call once a second.
     pub fn poll(&mut self, now: SystemTime) {
-        self.fresh = false;
-        let Some(uid) = self.uid else { return };
-        let Some((path, listed)) = self
-            .directories
-            .iter()
-            .filter_map(|path| newest_log(path, uid))
-            .filter(|(_, meta)| meta.modified().is_ok_and(|time| is_fresh(time, now)))
-            .max_by_key(|(_, meta)| (meta.len(), meta.modified().ok()))
-        else {
-            return;
-        };
-        let Some((mut file, meta)) = open_checked(&path, uid, &listed) else {
-            return;
-        };
-        self.fresh = true;
-        let identity = (meta.dev(), meta.ino());
-        let len = meta.len();
-        if !matches!(&self.tail, Some(tail) if tail.identity == identity) {
-            // A log this follower has not read before (a new game): begin near its end.
-            self.tail = Some(Tail::starting_at(identity, len.saturating_sub(TAIL_BYTES)));
-            self.readings = Readings::default();
-        }
-        let Some(tail) = self.tail.as_mut() else {
-            return;
-        };
-        if len < tail.offset {
-            // The layer truncated the log when it wrapped: read it again from the start.
-            *tail = Tail::starting_at(identity, 0);
-            self.readings = Readings::default();
-        } else if len - tail.offset > MAX_READ {
-            // Too much was appended to read in one poll: skip to the tail, as on first attach.
-            *tail = Tail::starting_at(identity, len - TAIL_BYTES);
-            self.readings = Readings::default();
-        }
-        let wanted = len - tail.offset;
-        if file.seek(SeekFrom::Start(tail.offset)).is_err() {
-            return;
-        }
-        let mut input = file.take(wanted);
-        let mut buffer = [0; READ_CHUNK];
-        loop {
-            match input.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    tail.offset += count as u64;
-                    consume(tail, &mut self.readings, &buffer[..count]);
+        self.view = self.read_snapshot(now).unwrap_or(View::NoGame);
+    }
+
+    fn read_snapshot(&self, now: SystemTime) -> Option<View> {
+        let uid = self.uid?;
+        let mut candidates: Vec<_> = files(&self.directory, uid, SNAPSHOT_PREFIX, SNAPSHOT_SUFFIX)
+            .filter(|(_, meta)| meta.len() <= MAX_SNAPSHOT)
+            .filter_map(|(path, meta)| {
+                let modified = meta.modified().ok()?;
+                is_fresh(modified, now).then_some((modified, path, meta))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(modified, _, _)| std::cmp::Reverse(*modified));
+        let mut idle_view = None;
+        for (_, path, listed) in candidates {
+            let Some((file, _)) = open_checked(&path, uid, &listed) else {
+                continue;
+            };
+            if let Some((idle, view)) = Self::parse_snapshot(file) {
+                if !idle {
+                    return Some(view);
                 }
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                idle_view.get_or_insert(view);
             }
         }
+        idle_view
     }
 
-    pub fn view(&self) -> View {
-        if self.fresh {
-            View::Readings(self.readings.rows())
+    fn parse_snapshot(file: File) -> Option<(bool, View)> {
+        let mut snapshot = String::new();
+        file.take(MAX_SNAPSHOT + 1)
+            .read_to_string(&mut snapshot)
+            .ok()?;
+        if snapshot.len() as u64 > MAX_SNAPSHOT || !snapshot.ends_with('\n') {
+            return None;
+        }
+        let mut readings = Readings::default();
+        let mut latency = Vec::new();
+        let mut idle = false;
+        for line in snapshot.lines().filter(|line| line.len() <= MAX_LINE) {
+            if let Some(record) = parse_line(line) {
+                readings.apply(record);
+            } else if let Some(values) = line.strip_prefix("fgvk-live-latency version=1 ") {
+                latency = latency_rows(values).unwrap_or_default();
+            } else if line == "fgvk-live-idle" {
+                idle = true;
+            }
+        }
+        let mut rows = if idle {
+            vec![Row::Text("Waiting for frames".to_owned())]
         } else {
-            View::NoGame
+            readings.latest.as_ref()?;
+            readings.rows()
+        };
+        rows.extend(latency);
+        Some((idle, View::Readings(rows)))
+    }
+
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+}
+
+fn latency_rows(values: &str) -> Option<Vec<Row>> {
+    let mut fields = values.split_whitespace();
+    let mut rows = Vec::new();
+    for role in ["real", "generated"] {
+        if fields.next()? != role {
+            return None;
+        }
+        let mut mean = || {
+            let field = fields.next()?;
+            if field == "-" {
+                return Some("—".to_owned());
+            }
+            let value: f64 = field.parse().ok()?;
+            (value.is_finite() && value >= 0.0).then(|| format!("{value:.1} ms"))
+        };
+        let session = mean()?;
+        let recent = mean()?;
+        if role == "real" || session != "—" {
+            rows.push(Row::Text(format!(
+                "Present-to-screen latency, {role} · Session {session} · Last 5 s {recent}"
+            )));
         }
     }
+    fields.next().is_none().then_some(rows)
+}
+
+pub fn runtime_directory(uid: u32) -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")))
+        .join("fgvk-live")
 }
 
 /// `${TMPDIR:-/tmp}` as the layer chooses it: an empty or relative TMPDIR means `/tmp`.
@@ -199,26 +207,6 @@ pub fn own_uid() -> Option<u32> {
     fs::metadata("/proc/self").ok().map(|meta| meta.uid())
 }
 
-/// A file being followed: its identity, the offset read up to, and the bytes after the last
-/// newline. `skipping` is set after a skip, until the newline that ends the cut line.
-struct Tail {
-    identity: (u64, u64),
-    offset: u64,
-    partial: Vec<u8>,
-    skipping: bool,
-}
-
-impl Tail {
-    fn starting_at(identity: (u64, u64), offset: u64) -> Self {
-        Self {
-            identity,
-            offset,
-            partial: Vec::new(),
-            skipping: offset > 0,
-        }
-    }
-}
-
 fn is_fresh(modified: SystemTime, now: SystemTime) -> bool {
     // A modification time after `now` (a clock step) counts as fresh.
     match now.duration_since(modified) {
@@ -227,13 +215,17 @@ fn is_fresh(modified: SystemTime, now: SystemTime) -> bool {
     }
 }
 
-/// The newest regular file named for `uid`, judged by its own metadata (not a followed link).
-fn newest_log(directory: &Path, uid: u32) -> Option<(PathBuf, fs::Metadata)> {
-    log_files(directory, uid).max_by_key(|(_, meta)| meta.modified().ok())
+pub fn log_files(directory: &Path, uid: u32) -> impl Iterator<Item = (PathBuf, fs::Metadata)> {
+    files(directory, uid, FILE_PREFIX, FILE_SUFFIX)
 }
 
-pub fn log_files(directory: &Path, uid: u32) -> impl Iterator<Item = (PathBuf, fs::Metadata)> {
-    let prefix = format!("{FILE_PREFIX}{uid}-");
+fn files<'a>(
+    directory: &Path,
+    uid: u32,
+    prefix: &str,
+    suffix: &'a str,
+) -> impl Iterator<Item = (PathBuf, fs::Metadata)> + 'a {
+    let prefix = format!("{prefix}{uid}-");
     fs::read_dir(directory)
         .ok()
         .into_iter()
@@ -242,7 +234,7 @@ pub fn log_files(directory: &Path, uid: u32) -> impl Iterator<Item = (PathBuf, f
         .filter_map(move |entry| {
             let name = entry.file_name();
             let name = name.to_str()?;
-            if !(name.starts_with(&prefix) && name.ends_with(FILE_SUFFIX)) {
+            if !(name.starts_with(&prefix) && name.ends_with(suffix)) {
                 return None;
             }
             let path = entry.path();
@@ -269,34 +261,6 @@ pub(crate) fn open_checked(
     let meta = file.metadata().ok()?;
     let same_file = meta.dev() == listed.dev() && meta.ino() == listed.ino();
     (same_file && meta.file_type().is_file() && meta.uid() == uid).then_some((file, meta))
-}
-
-/// Parse complete lines directly from each read. Only a line split across reads or polls needs
-/// storage. A cut or oversized line is skipped through its next newline.
-fn consume(tail: &mut Tail, readings: &mut Readings, bytes: &[u8]) {
-    for part in bytes.split_inclusive(|&byte| byte == b'\n') {
-        let line = part.strip_suffix(b"\n");
-        let fragment = line.unwrap_or(part);
-        if tail.skipping || tail.partial.len() + fragment.len() > MAX_LINE {
-            tail.partial.clear();
-            tail.skipping = line.is_none();
-            continue;
-        }
-        let Some(line) = line else {
-            tail.partial.extend_from_slice(fragment);
-            break;
-        };
-        let complete = if tail.partial.is_empty() {
-            line
-        } else {
-            tail.partial.extend_from_slice(line);
-            &tail.partial
-        };
-        if let Some(record) = std::str::from_utf8(complete).ok().and_then(parse_line) {
-            readings.apply(record);
-        }
-        tail.partial.clear();
-    }
 }
 
 /// The record kinds the live section reads. Other operations are skipped.
@@ -346,14 +310,11 @@ struct Request {
     context: u64,
     source: u64,
     generated: bool,
-    requested_ns: u64,
-    clock_id: u64,
 }
 
 #[derive(Debug, PartialEq)]
 struct Presented {
     presented_ns: u64,
-    clock_id: u64,
     refresh_ns: u64,
     flags: u64,
 }
@@ -477,8 +438,6 @@ fn wayland(fields: &str) -> Option<Record> {
                 context: number(fields, "context")?,
                 source: number(fields, "source")?,
                 generated: flag(fields, "generated")?,
-                requested_ns: number(fields, "requested_ns")?,
-                clock_id: number(fields, "clock_id")?,
             },
         }),
         "presented" => {
@@ -490,7 +449,6 @@ fn wayland(fields: &str) -> Option<Record> {
                 key,
                 presented: Presented {
                     presented_ns,
-                    clock_id: number(fields, "clock_id")?,
                     refresh_ns: number(fields, "refresh_ns")?,
                     flags: number(fields, "flags")?,
                 },
@@ -549,10 +507,7 @@ struct Output {
     key: SourceKey,
     generated: bool,
     feedback: u64,
-    requested_ns: u64,
-    request_clock: u64,
     presented_ns: u64,
-    presented_clock: u64,
     refresh_ns: u64,
     flags: u64,
 }
@@ -580,7 +535,7 @@ struct Split {
     generated_end_ns: u64,
 }
 
-/// The records the live section needs. Records carry the tag of the window they belong to: the
+/// Records carry the tag of the window they belong to: the
 /// number of summaries read before them. The window of tag `t` is the one the summary that ends it
 /// reports, so the shown window is tag `summaries - 1`.
 #[derive(Default)]
@@ -649,10 +604,7 @@ impl Readings {
                         },
                         generated: request.generated,
                         feedback: key.feedback,
-                        requested_ns: request.requested_ns,
-                        request_clock: request.clock_id,
                         presented_ns: presented.presented_ns,
-                        presented_clock: presented.clock_id,
                         refresh_ns: presented.refresh_ns,
                         flags: presented.flags,
                     });
@@ -703,16 +655,7 @@ impl Readings {
                     summary.skipped
                 )));
             }
-            None => {
-                rows.push(Row::Needs {
-                    reading: "Present mode",
-                    checkbox: "Pacing log",
-                });
-                rows.push(Row::Needs {
-                    reading: "Rates",
-                    checkbox: "Pacing log",
-                });
-            }
+            None => return rows,
         }
         let multiplier = self
             .latest
@@ -759,10 +702,7 @@ impl Readings {
                     "Generated frame: {}, GPU clock",
                     placed.text()
                 ))),
-                None => rows.push(Row::Needs {
-                    reading: "Generated frame",
-                    checkbox: "On-screen times",
-                }),
+                None => {}
             },
         }
         let real_outputs: Vec<&Output> = shown_outputs
@@ -778,42 +718,10 @@ impl Readings {
 
         let discarded = self.discards.iter().filter(|&&tag| tag == shown).count();
         if shown_outputs.is_empty() {
-            rows.push(Row::Needs {
-                reading: "Present to screen",
-                checkbox: "On-screen times",
-            });
-            // Discards are records too: with only discards, the count is the reading.
             if discarded > 0 {
                 rows.push(Row::Text(format!("Discarded: {discarded}")));
-            } else {
-                rows.push(Row::Needs {
-                    reading: "Scanout",
-                    checkbox: "On-screen times",
-                });
             }
             return;
-        }
-        for generated in [false, true] {
-            let delays: Vec<f64> = shown_outputs
-                .iter()
-                .filter(|output| output.generated == generated)
-                .filter(|output| output.request_clock == output.presented_clock)
-                .map(|output| (output.presented_ns as f64 - output.requested_ns as f64) / 1e6)
-                .collect();
-            let reading = if generated {
-                "Present to screen, generated"
-            } else {
-                "Present to screen, real"
-            };
-            match summarize(&delays) {
-                Some((mean, worst)) => rows.push(Row::Text(format!(
-                    "{reading}: {mean:.1} ms (worst {worst:.1})"
-                ))),
-                None => rows.push(Row::Needs {
-                    reading,
-                    checkbox: "On-screen times",
-                }),
-            }
         }
         let count = shown_outputs.len() as f64;
         let share = |bit: u64| {
@@ -992,7 +900,6 @@ fn refresh_ratio(reals: &[&Output]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::process;
     use std::time::UNIX_EPOCH;
 
@@ -1039,8 +946,8 @@ mod tests {
         own_uid().expect("own uid")
     }
 
-    fn log_name(uid: u32) -> String {
-        format!("{FILE_PREFIX}{uid}-4242-1.log")
+    fn snapshot_name(uid: u32) -> String {
+        format!("{SNAPSHOT_PREFIX}{uid}-4242-1{SNAPSHOT_SUFFIX}")
     }
 
     fn write_lines(path: &Path, lines: &[String]) {
@@ -1183,8 +1090,6 @@ mod tests {
         assert_eq!(request.context, 17);
         assert_eq!(request.source, 3);
         assert!(request.generated);
-        assert_eq!(request.requested_ns, 500);
-        assert_eq!(request.clock_id, 1);
 
         let Some(Record::Presented { presented, .. }) = parse_line(&presented(7, 900, 15)) else {
             panic!("presented parses");
@@ -1221,7 +1126,7 @@ mod tests {
     #[test]
     fn midpoint_error_has_a_known_answer_at_multiplier_two() {
         let dir = Scratch::new("midpoint");
-        let name = log_name(own());
+        let name = snapshot_name(own());
         let path = dir.path().join(&name);
         // Reals on screen at 10 and 20 ms; the generated frame at 16 ms is 1 ms after the midpoint 15.
         let records = [
@@ -1235,20 +1140,18 @@ mod tests {
         write_lines(&path, &window(&records, 2));
         let mut follower = follow(dir.path(), own());
         poll_path(&mut follower, &path);
-        let texts = texts(&follower.view());
+        let texts = texts(follower.view());
         assert_row(
             &texts,
             "Generated frame: +1.00 ms late (worst 1.00), on screen",
         );
         assert_row(&texts, "Real frames: 2.0 refreshes apart");
-        assert_row(&texts, "Present to screen, real: 1.0 ms (worst 1.0)");
-        assert_row(&texts, "Present to screen, generated: 0.5 ms (worst 0.5)");
     }
 
     #[test]
     fn multiplier_three_uses_evenly_spaced_targets() {
         let dir = Scratch::new("multiplier-three");
-        let name = log_name(own());
+        let name = snapshot_name(own());
         let path = dir.path().join(&name);
         // Reals at 100 and 130 ms; two generated frames between them with targets 110 and 120 ms.
         let records = [
@@ -1265,7 +1168,7 @@ mod tests {
         let mut follower = follow(dir.path(), own());
         poll_path(&mut follower, &path);
         assert_row(
-            &texts(&follower.view()),
+            &texts(follower.view()),
             "Generated frame: 1.00 ms early (worst 3.00), on screen",
         );
     }
@@ -1273,7 +1176,7 @@ mod tests {
     #[test]
     fn flag_shares_and_discards_come_from_presented_records() {
         let dir = Scratch::new("flags");
-        let name = log_name(own());
+        let name = snapshot_name(own());
         let path = dir.path().join(&name);
         // Flags 15 and 14 both carry ZERO_COPY (0x8); only 15 carries VSYNC (0x1).
         let records = [
@@ -1287,7 +1190,7 @@ mod tests {
         write_lines(&path, &window(&records, 2));
         let mut follower = follow(dir.path(), own());
         poll_path(&mut follower, &path);
-        let texts = texts(&follower.view());
+        let texts = texts(follower.view());
         assert_row(&texts, "Direct scanout: 100%");
         assert_row(&texts, "Compositor sync flag: 50%");
         assert_row(&texts, "Discarded: 1");
@@ -1300,14 +1203,13 @@ mod tests {
     #[test]
     fn discards_alone_are_counted_without_a_scanout_reading() {
         let dir = Scratch::new("discards-only");
-        let name = log_name(own());
+        let name = snapshot_name(own());
         let path = dir.path().join(&name);
         let records = [request(4, 4, 0, 1_000_000), discarded(4)];
         write_lines(&path, &window(&records, 2));
         let mut follower = follow(dir.path(), own());
         poll_path(&mut follower, &path);
-        let texts = texts(&follower.view());
-        assert_row(&texts, "Present to screen: needs \"On-screen times\"");
+        let texts = texts(follower.view());
         assert_row(&texts, "Discarded: 1");
         assert!(texts.iter().all(|text| !text.starts_with("Scanout")));
     }
@@ -1315,7 +1217,7 @@ mod tests {
     #[test]
     fn marker_placement_is_labelled_as_gpu_clock() {
         let dir = Scratch::new("markers");
-        let name = log_name(own());
+        let name = snapshot_name(own());
         let path = dir.path().join(&name);
         let records = [
             marker(1, 0, 10_000_000),
@@ -1326,7 +1228,7 @@ mod tests {
         let mut follower = follow(dir.path(), own());
         poll_path(&mut follower, &path);
         assert_row(
-            &texts(&follower.view()),
+            &texts(follower.view()),
             "Generated frame: +1.00 ms late (worst 1.00), GPU clock",
         );
     }
@@ -1334,7 +1236,7 @@ mod tests {
     #[test]
     fn gpu_cost_is_generated_end_minus_fg_start() {
         let dir = Scratch::new("gpu");
-        let name = log_name(own());
+        let name = snapshot_name(own());
         let path = dir.path().join(&name);
         write_lines(
             &path,
@@ -1343,7 +1245,7 @@ mod tests {
         let mut follower = follow(dir.path(), own());
         poll_path(&mut follower, &path);
         assert_row(
-            &texts(&follower.view()),
+            &texts(follower.view()),
             "Generated frame GPU: 2.5 ms (worst 2.5), prepass 1.5",
         );
     }
@@ -1351,36 +1253,20 @@ mod tests {
     #[test]
     fn missing_records_show_the_checkbox_that_writes_them() {
         let dir = Scratch::new("needs");
-        let name = log_name(own());
+        let name = snapshot_name(own());
         let path = dir.path().join(&name);
         write_lines(&path, &window(&[], 2));
         let mut follower = follow(dir.path(), own());
         poll_path(&mut follower, &path);
-        let texts = texts(&follower.view());
-        assert_row(&texts, "Generated frame: needs \"On-screen times\"");
-        assert_row(&texts, "Present to screen: needs \"On-screen times\"");
-        assert_row(&texts, "Scanout: needs \"On-screen times\"");
+        let texts = texts(follower.view());
         assert_row(&texts, "Generated frame GPU: needs \"GPU cost\"");
         assert!(texts.iter().all(|text| !text.contains("Real frames")));
     }
 
     #[test]
-    fn a_log_with_no_summary_needs_the_pacing_log() {
-        let dir = Scratch::new("no-summary");
-        let name = log_name(own());
-        let path = dir.path().join(&name);
-        write_lines(&path, &[request(1, 1, 0, 9_000_000)]);
-        let mut follower = follow(dir.path(), own());
-        poll_path(&mut follower, &path);
-        let texts = texts(&follower.view());
-        assert_row(&texts, "Present mode: needs \"Pacing log\"");
-        assert_row(&texts, "Rates: needs \"Pacing log\"");
-    }
-
-    #[test]
     fn summary_rates_and_modes_come_from_the_newest_summary() {
         let dir = Scratch::new("rates");
-        let name = log_name(own());
+        let name = snapshot_name(own());
         let path = dir.path().join(&name);
         write_lines(
             &path,
@@ -1391,7 +1277,7 @@ mod tests {
         );
         let mut follower = follow(dir.path(), own());
         poll_path(&mut follower, &path);
-        let texts = texts(&follower.view());
+        let texts = texts(follower.view());
         assert_row(
             &texts,
             "Game: immediate+fifo · Real: immediate · Generated: immediate",
@@ -1401,132 +1287,83 @@ mod tests {
     }
 
     #[test]
-    fn partial_last_line_waits_for_its_newline() {
-        let dir = Scratch::new("partial");
-        let name = log_name(own());
-        let path = dir.path().join(&name);
-        let line = summary_line(17, 40, 2, "immediate:40");
-        let (head, tail) = line.split_at(line.len() / 2);
-        fs::write(&path, head).expect("write head");
+    fn complete_snapshot_replaces_readings_and_carries_session_latency() {
+        let dir = Scratch::new("latency");
+        let path = dir.path().join(snapshot_name(own()));
         let mut follower = follow(dir.path(), own());
-        poll_path(&mut follower, &path);
-        assert_row(
-            &texts(&follower.view()),
-            "Present mode: needs \"Pacing log\"",
-        );
-
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .expect("append");
-        file.write_all(tail.as_bytes()).expect("write tail");
-        file.write_all(b"\n").expect("write newline");
-        drop(file);
-        poll_path(&mut follower, &path);
-        assert_row(
-            &texts(&follower.view()),
-            "Real 40 fps · Output 80 fps · Skipped 0",
-        );
-    }
-
-    #[test]
-    fn a_summary_crossing_the_read_boundary_survives_an_oversized_line() {
-        let dir = Scratch::new("chunk-boundary");
-        let path = dir.path().join(log_name(own()));
-        let prefix = "x".repeat(MAX_LINE + READ_CHUNK - 9);
-        write_lines(&path, &[prefix, summary_line(17, 40, 2, "immediate:40")]);
-        let mut follower = follow(dir.path(), own());
-        poll_path(&mut follower, &path);
-        assert_row(
-            &texts(&follower.view()),
-            "Real 40 fps · Output 80 fps · Skipped 0",
-        );
-    }
-
-    #[test]
-    fn a_shrunken_file_restarts_at_zero() {
-        let dir = Scratch::new("wrap");
-        let name = log_name(own());
-        let path = dir.path().join(&name);
         write_lines(
             &path,
             &[
-                summary_line(17, 2, 2, "immediate:2"),
-                summary_line(17, 5, 2, "immediate:5"),
-                "x".repeat(200),
+                "fgvk-live-latency version=1 real 7.2 6.1 generated 4.8 5.3".into(),
+                summary_line(17, 60, 2, "immediate:60"),
+            ],
+        );
+        poll_path(&mut follower, &path);
+        let rows = texts(follower.view());
+        assert_row(
+            &rows,
+            "Present-to-screen latency, real · Session 7.2 ms · Last 5 s 6.1 ms",
+        );
+        assert_row(
+            &rows,
+            "Present-to-screen latency, generated · Session 4.8 ms · Last 5 s 5.3 ms",
+        );
+        write_lines(
+            &path,
+            &[
+                "fgvk-live-latency version=1 real 3.0 - generated - -".into(),
+                summary_line(17, 60, 4, "immediate:60"),
+            ],
+        );
+        poll_path(&mut follower, &path);
+        let rows = texts(follower.view());
+        assert_row(
+            &rows,
+            "Present-to-screen latency, real · Session 3.0 ms · Last 5 s —",
+        );
+        assert!(rows
+            .iter()
+            .all(|row| !row.starts_with("Present-to-screen latency, generated")));
+    }
+
+    #[test]
+    fn idle_snapshot_keeps_the_session_average() {
+        let dir = Scratch::new("idle");
+        let path = dir.path().join(snapshot_name(own()));
+        write_lines(
+            &path,
+            &[
+                "fgvk-live-latency version=1 real 7.2 - generated - -".into(),
+                "fgvk-live-idle".into(),
             ],
         );
         let mut follower = follow(dir.path(), own());
         poll_path(&mut follower, &path);
+        let rows = texts(follower.view());
+        assert_row(&rows, "Waiting for frames");
         assert_row(
-            &texts(&follower.view()),
-            "Real 5 fps · Output 10 fps · Skipped 0",
+            &rows,
+            "Present-to-screen latency, real · Session 7.2 ms · Last 5 s —",
         );
-
-        // The layer's wrap truncates the file and writes from the beginning again.
-        write_lines(&path, &[summary_line(17, 9, 2, "immediate:9")]);
-        poll_path(&mut follower, &path);
-        assert_row(
-            &texts(&follower.view()),
-            "Real 9 fps · Output 18 fps · Skipped 0",
-        );
+        assert!(rows.iter().all(|row| !row.contains("fps")));
     }
 
     #[test]
-    fn a_large_append_skips_to_the_tail_and_drops_the_cut_line() {
-        let dir = Scratch::new("skip");
-        let name = log_name(own());
-        let path = dir.path().join(&name);
-        write_lines(&path, &[summary_line(17, 2, 2, "immediate:2")]);
+    fn saved_log_does_not_feed_live_readings() {
+        let dir = Scratch::new("saved-log");
+        let path = dir
+            .path()
+            .join(format!("{FILE_PREFIX}{}-4242-1.log", own()));
+        write_lines(&path, &window(&[], 2));
         let mut follower = follow(dir.path(), own());
         poll_path(&mut follower, &path);
-
-        let filler = "f".repeat(1023);
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .expect("append");
-        for _ in 0..(9 << 10) {
-            file.write_all(filler.as_bytes()).expect("filler");
-            file.write_all(b"\n").expect("newline");
-        }
-        file.write_all(summary_line(17, 7, 2, "immediate:7").as_bytes())
-            .expect("summary");
-        file.write_all(b"\n").expect("newline");
-        drop(file);
-        poll_path(&mut follower, &path);
-        assert_row(
-            &texts(&follower.view()),
-            "Real 7 fps · Output 14 fps · Skipped 0",
-        );
+        assert_eq!(follower.view(), &View::NoGame);
     }
 
     #[test]
-    fn a_fresh_log_is_read_from_its_end_on_first_attach() {
-        let dir = Scratch::new("attach");
-        let name = log_name(own());
-        let path = dir.path().join(&name);
-        let filler = "f".repeat(1023);
-        let mut text = String::new();
-        for _ in 0..(6 << 10) {
-            text.push_str(&filler);
-            text.push('\n');
-        }
-        text.push_str(&summary_line(17, 3, 2, "immediate:3"));
-        text.push('\n');
-        fs::write(&path, text).expect("write large log");
-        let mut follower = follow(dir.path(), own());
-        poll_path(&mut follower, &path);
-        assert_row(
-            &texts(&follower.view()),
-            "Real 3 fps · Output 6 fps · Skipped 0",
-        );
-    }
-
-    #[test]
-    fn a_stale_log_gives_no_game() {
+    fn a_stale_snapshot_gives_no_game() {
         let dir = Scratch::new("stale");
-        let name = log_name(own());
+        let name = snapshot_name(own());
         let path = dir.path().join(&name);
         write_lines(&path, &window(&[], 2));
         let modified = fs::metadata(&path)
@@ -1535,16 +1372,16 @@ mod tests {
             .expect("mtime");
         let mut follower = follow(dir.path(), own());
         follower.poll(modified + Duration::from_secs(10));
-        assert_eq!(follower.view(), View::NoGame);
+        assert_eq!(follower.view(), &View::NoGame);
         follower.poll(modified + Duration::from_secs(2));
-        assert_ne!(follower.view(), View::NoGame, "two seconds old is fresh");
+        assert_ne!(follower.view(), &View::NoGame, "two seconds old is fresh");
     }
 
     #[test]
     fn nothing_is_shown_before_the_first_poll() {
         let dir = Scratch::new("first");
         let follower = follow(dir.path(), own());
-        assert_eq!(follower.view(), View::NoGame);
+        assert_eq!(follower.view(), &View::NoGame);
     }
 
     #[test]
@@ -1552,43 +1389,43 @@ mod tests {
         let dir = Scratch::new("symlink");
         let target = dir.path().join("target.txt");
         write_lines(&target, &window(&[], 2));
-        let link = dir.path().join(log_name(own()));
+        let link = dir.path().join(snapshot_name(own()));
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
         let mut follower = follow(dir.path(), own());
         follower.poll(fresh_time(&target));
-        assert_eq!(follower.view(), View::NoGame);
+        assert_eq!(follower.view(), &View::NoGame);
     }
 
     #[test]
-    fn a_log_named_for_another_uid_is_ignored() {
+    fn a_snapshot_named_for_another_uid_is_ignored() {
         let dir = Scratch::new("other-uid");
-        let path = dir.path().join(log_name(own().wrapping_add(1)));
+        let path = dir.path().join(snapshot_name(own().wrapping_add(1)));
         write_lines(&path, &window(&[], 2));
         let mut follower = follow(dir.path(), own());
         follower.poll(fresh_time(&path));
-        assert_eq!(follower.view(), View::NoGame);
+        assert_eq!(follower.view(), &View::NoGame);
     }
 
     #[test]
-    fn a_log_owned_by_another_uid_is_ignored() {
+    fn a_snapshot_owned_by_another_uid_is_ignored() {
         // Only the file owner can be checked without root: follow a uid this user does not own.
         let dir = Scratch::new("owner");
         let other = own().wrapping_add(1);
-        let path = dir.path().join(log_name(other));
+        let path = dir.path().join(snapshot_name(other));
         write_lines(&path, &window(&[], 2));
         let mut follower = Follower::new(dir.path().to_path_buf(), Some(other));
         follower.poll(fresh_time(&path));
-        assert_eq!(follower.view(), View::NoGame);
+        assert_eq!(follower.view(), &View::NoGame);
     }
 
     #[test]
     fn a_missing_uid_follows_nothing() {
         let dir = Scratch::new("no-uid");
-        let path = dir.path().join(log_name(own()));
+        let path = dir.path().join(snapshot_name(own()));
         write_lines(&path, &window(&[], 2));
         let mut follower = Follower::new(dir.path().to_path_buf(), None);
         follower.poll(fresh_time(&path));
-        assert_eq!(follower.view(), View::NoGame);
+        assert_eq!(follower.view(), &View::NoGame);
     }
 
     #[test]

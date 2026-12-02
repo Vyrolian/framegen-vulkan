@@ -28,6 +28,7 @@ const WHITESPACE: &[char] = &[' ', '\t', '\r', '\n'];
 /// renderer diagnostic variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch {
+    Live,
     Pacing,
     Trace,
     Wayland,
@@ -36,7 +37,8 @@ pub enum Switch {
 
 impl Switch {
     /// The order the window shows the switches and the launcher writes them.
-    pub const ALL: [Switch; 4] = [
+    pub const ALL: [Switch; 5] = [
+        Switch::Live,
         Switch::Pacing,
         Switch::Trace,
         Switch::Wayland,
@@ -45,6 +47,7 @@ impl Switch {
 
     pub fn key(self) -> &'static str {
         match self {
+            Switch::Live => "live_readings",
             Switch::Pacing => "log_pacing",
             Switch::Trace => "log_trace",
             Switch::Wayland => "log_wayland",
@@ -55,7 +58,7 @@ impl Switch {
 
 /// The logging switches. A key the file leaves out is off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Logging([bool; 4]);
+pub struct Logging([bool; 5]);
 
 impl Logging {
     pub fn get(self, switch: Switch) -> bool {
@@ -326,14 +329,14 @@ mod tests {
             "version=1\ndisable_hdr_exposure=1\ndisable_steam_overlay=0\nenable_zink=1\nforce_alsa_audio=0\nlog_trace=1\nlog_present=1\n",
         )
         .expect("valid file");
-        assert_eq!(switch_states(logging), [false, true, false, false]);
+        assert_eq!(switch_states(logging), [false, false, true, false, false]);
     }
 
     #[test]
     fn parse_matches_the_launcher_spacing_and_line_endings() {
         let logging = parse("  version = 1  \n# comment\n\nlog_wayland = 1\r\nlog_present=0")
             .expect("valid file");
-        assert_eq!(switch_states(logging), [false, false, true, false]);
+        assert_eq!(switch_states(logging), [false, false, false, true, false]);
     }
 
     #[test]
@@ -367,11 +370,11 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).expect("read back"),
             "version=1\ndisable_steam_overlay=1\nenable_zink=0\nforce_alsa_audio=0\n\
-             log_pacing=0\nlog_trace=1\nlog_wayland=0\nlog_gpu_cost=0\n"
+             live_readings=0\nlog_pacing=0\nlog_trace=1\nlog_wayland=0\nlog_gpu_cost=0\n"
         );
         assert_eq!(
             switch_states(conf.view().expect("valid")),
-            [false, true, false, false]
+            [false, false, true, false, false]
         );
         fs::remove_dir_all(&dir).ok();
     }
