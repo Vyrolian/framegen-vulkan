@@ -253,7 +253,6 @@ impl App {
             dll,
             allow_fp16,
             optical_flow,
-            pacing_correction: _,
             real_present_lead,
         } = settings;
         if !self.restored {

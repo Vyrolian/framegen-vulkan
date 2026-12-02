@@ -38,7 +38,6 @@ const DEFAULT_MULTIPLIER: i64 = 2;
 const DEFAULT_FLOW_SCALE: f64 = 0.8;
 const DEFAULT_ALLOW_FP16: bool = true;
 const DEFAULT_OPTICAL_FLOW: bool = true;
-const DEFAULT_PACING_CORRECTION: bool = true;
 const DEFAULT_REAL_PRESENT_LEAD: bool = true;
 const DEFAULT_PERFORMANCE_MODE: bool = false;
 const DEFAULT_BATCH_HOLD: bool = true;
@@ -137,7 +136,6 @@ pub struct Settings {
     pub dll: Option<String>,
     pub allow_fp16: bool,
     pub optical_flow: bool,
-    pub pacing_correction: bool,
     pub real_present_lead: bool,
 }
 
@@ -220,11 +218,6 @@ impl Config {
                 dll: read_global_dll(doc),
                 allow_fp16: read_global_allow_fp16(doc),
                 optical_flow: read_global_bool(doc, "optical_flow", DEFAULT_OPTICAL_FLOW),
-                pacing_correction: read_global_bool(
-                    doc,
-                    "pacing_correction",
-                    DEFAULT_PACING_CORRECTION,
-                ),
                 real_present_lead: read_global_bool(
                     doc,
                     "real_present_lead",
@@ -394,18 +387,6 @@ impl Config {
         self.edit(|doc| {
             if let Some(global) = global_mut(doc) {
                 set_value(global, "optical_flow", Value::from(value));
-            }
-            Ok(())
-        })
-    }
-
-    /// Writes `[global] pacing_correction`. The `[global]` table is created when the file has none.
-    /// Parked: the window no longer shows this setting; kept in case it comes back.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn set_global_pacing_correction(&mut self, value: bool) -> Result<(), String> {
-        self.edit(|doc| {
-            if let Some(global) = global_mut(doc) {
-                set_value(global, "pacing_correction", Value::from(value));
             }
             Ok(())
         })
@@ -1181,60 +1162,6 @@ mod tests {
     }
 
     #[test]
-    fn pacing_correction_defaults_on_and_round_trips() {
-        let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\n");
-        assert!(read_global_bool(
-            &doc,
-            "pacing_correction",
-            DEFAULT_PACING_CORRECTION
-        ));
-        let doc = parse("version = 2\n\n[global]\npacing_correction = 1\n");
-        assert!(
-            read_global_bool(&doc, "pacing_correction", DEFAULT_PACING_CORRECTION),
-            "non-boolean reads as on"
-        );
-
-        let dir = temp_dir("pacing-correction");
-        let path = dir.join(FILE_NAME);
-        let text = "version = 2\n\n[global]\n# fp16 note\nallow_fp16 = false # keep\nfuture_global = 7\n\n[[profile]]\nname = \"Alpha\"\n";
-        fs::write(&path, text).expect("write fixture");
-        let mut config = Config::open(Ok(path.clone()));
-        assert!(ready(&config).pacing_correction, "missing key reads as on");
-
-        config
-            .set_global_pacing_correction(false)
-            .expect("pacing correction off saves");
-        let settings = ready(&config);
-        assert!(!settings.pacing_correction);
-        assert!(!settings.allow_fp16, "other global keys are kept");
-        let out = fs::read_to_string(&path).expect("read back");
-        assert!(out.contains("pacing_correction = false"), "{out}");
-        assert!(out.contains("allow_fp16 = false # keep"), "{out}");
-        assert!(
-            out.contains("# fp16 note") && out.contains("future_global = 7"),
-            "{out}"
-        );
-
-        config
-            .set_global_pacing_correction(true)
-            .expect("pacing correction on saves");
-        assert!(ready(&config).pacing_correction);
-
-        let bare = dir.join("bare.toml");
-        fs::write(&bare, "version = 2\n\n[[profile]]\nname = \"Alpha\"\n").expect("write fixture");
-        let mut config = Config::open(Ok(bare.clone()));
-        config
-            .set_global_pacing_correction(false)
-            .expect("creates [global]");
-        let saved = fs::read_to_string(&bare).expect("read back");
-        assert!(
-            saved.contains("[global]\npacing_correction = false"),
-            "{saved}"
-        );
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
     fn real_present_lead_defaults_on_and_round_trips() {
         let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\n");
         assert!(read_global_bool(
@@ -1256,9 +1183,9 @@ mod tests {
             .expect("real present lead off saves");
         let settings = ready(&config);
         assert!(!settings.real_present_lead);
-        assert!(!settings.pacing_correction, "other global keys are kept");
         let out = fs::read_to_string(&path).expect("read back");
         assert!(out.contains("real_present_lead = false"), "{out}");
+        assert!(out.contains("pacing_correction = false"), "{out}");
 
         config
             .set_global_real_present_lead(true)
