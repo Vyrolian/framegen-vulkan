@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -32,6 +33,14 @@ constexpr uint32_t ringQueries = 256;
 constexpr int64_t calibrationSlackNs = 2'000'000;
 // Results still unavailable this long after the frame's last submit are dropped.
 constexpr int64_t unavailableLimitNs = 1'000'000'000;
+
+bool perSubmitEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("FGVK_PACING_PROFILE_QUEUE_SUBMITS");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
 
 int64_t nowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
@@ -87,7 +96,8 @@ public:
     }
 
 private:
-    Probe(const VkQueue queue, const uint32_t family) : queue(queue), family(family), ring(ringQueries) {}
+    Probe(const VkQueue queue, const uint32_t family)
+        : queue(queue), family(family), ring(ringQueries, perSubmitEnabled()) {}
 
     bool initialize(const vk::Vulkan& vk, const bool calibration) {
         this->device = vk.dev();
@@ -215,14 +225,14 @@ private:
                 if (startNs != 0 && endNs >= startNs && startNs + calibrationSlackNs >= frame->submitNs &&
                         endNs + calibrationSlackNs >= frame->lastSubmitNs) {
                     present_diagnostics::recordQueueFrame(this->queue, this->family, frame->presentId,
-                        frame->submits, frame->submitNs, frame->lastSubmitNs, startNs, endNs, true);
+                        frame->submits, frame->submitNs, frame->lastSubmitNs, startNs, endNs, true, perSubmitEnabled());
                     this->ring.retireOldest();
                     continue;
                 }
             }
             if (now - frame->lastSubmitNs <= unavailableLimitNs) break;
             present_diagnostics::recordQueueFrame(this->queue, this->family, frame->presentId, frame->submits,
-                frame->submitNs, frame->lastSubmitNs, 0, 0, false);
+                frame->submitNs, frame->lastSubmitNs, 0, 0, false, perSubmitEnabled());
             queueFrameDropped.fetch_add(1, std::memory_order_relaxed);
             this->ring.retireOldest();
         }
@@ -279,6 +289,9 @@ std::span<const VkSubmitInfo2> prepare(const VkQueue queue, const std::span<cons
         if (submits.empty()) return submits;
         for (const auto& submit : submits)
             if (submit.flags & VK_SUBMIT_PROTECTED_BIT) return submits;
+        if (perSubmitEnabled() && std::ranges::none_of(submits, [](const VkSubmitInfo2& submit) {
+                return submit.commandBufferInfoCount != 0;
+            })) return submits;
         // The probe lives until destroyDevice, which the application cannot call while it submits on the device.
         auto* probe = findOrCreate(queue, resolve);
         if (!probe) return submits;

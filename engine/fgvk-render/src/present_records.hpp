@@ -329,6 +329,7 @@ struct QueueFramePayload {
     int64_t lastSubmitNs{};
     int64_t gpuStartNs{};
     int64_t gpuEndNs{};
+    bool perSubmit{};
 };
 static_assert(sizeof(QueueFramePayload) <= trace_recorder::payloadCapacity);
 

@@ -50,6 +50,27 @@ void untaggedFirstFrame() {
     expect(ring.oldest() && ring.oldest()->presentId == 0, "untagged frame did not close with ID 0");
 }
 
+void perSubmitKeepsCallsSeparate() {
+    QueueFrameRing ring(8, true);
+    const auto first = ring.begin(5, 100);
+    const auto second = ring.begin(5, 200);
+    const auto third = ring.begin(0, 300);
+    expect(first && second && third && first->start && second->start && third->start,
+        "per-submit capture did not bracket every call");
+    const auto* record = ring.oldest();
+    expect(record && record->presentId == 5 && record->submits == 1 && record->submitNs == 100 &&
+        record->lastSubmitNs == 100 && record->endQuery == first->endQuery, "first call was merged");
+    ring.retireOldest();
+    record = ring.oldest();
+    expect(record && record->presentId == 5 && record->submits == 1 && record->submitNs == 200 &&
+        record->endQuery == second->endQuery, "second call was merged");
+    ring.retireOldest();
+    static_cast<void>(ring.begin(6, 400));
+    record = ring.oldest();
+    expect(record && record->presentId == 0 && record->submitNs == 300,
+        "untagged call did not retain its own identity");
+}
+
 // A held query blocks reuse: the call carries nothing and its frame counts as skipped.
 void heldQuerySkipsFrame() {
     QueueFrameRing ring(4);
@@ -159,6 +180,7 @@ int main() {
     firstCallOpensFrame();
     sameTagAndUntaggedExtend();
     untaggedFirstFrame();
+    perSubmitKeepsCallsSeparate();
     heldQuerySkipsFrame();
     extendWithoutQueryDropsFrame();
     pendingOverflowDropsOldest();

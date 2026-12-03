@@ -760,8 +760,9 @@ void formatSubmitTag(const SubmitTagPayload& payload, std::ostream& line) {
 }
 
 void formatQueueFrame(const QueueFramePayload& payload, std::ostream& line) {
-    line << "framegen-vulkan: present diagnostics: operation=pacing-profile-queue-frame version=1"
-         << " pid=" << getpid() << " queue=" << payload.queue << " family=" << payload.family
+    line << "framegen-vulkan: present diagnostics: operation=pacing-profile-queue-"
+         << (payload.perSubmit ? "submit" : "frame")
+         << " version=1 pid=" << getpid() << " queue=" << payload.queue << " family=" << payload.family
          << " present_id=" << payload.presentId << " submits=" << payload.submits
          << " submit_ns=" << payload.submitNs << " last_submit_ns=" << payload.lastSubmitNs
          << " gpu_start_ns=" << payload.gpuStartNs << " gpu_end_ns=" << payload.gpuEndNs

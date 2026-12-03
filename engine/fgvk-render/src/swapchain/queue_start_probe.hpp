@@ -55,11 +55,12 @@ class QueueFrameRing {
 public:
     static constexpr size_t maximumPending = 64;
 
-    explicit QueueFrameRing(const uint32_t queries) : held(queries, false) {}
+    explicit QueueFrameRing(const uint32_t queries, const bool perSubmit = false)
+        : perSubmit(perSubmit), held(queries, false) {}
 
     // One submit call with frame tag `tag` (0 when untagged) at `nowNs`. Returns what the call carries, or nothing.
     [[nodiscard]] std::optional<QueueFramePlan> begin(const uint64_t tag, const int64_t nowNs) {
-        const bool opens = !this->open || (tag != 0 && tag != this->current.presentId);
+        const bool opens = this->perSubmit || !this->open || (tag != 0 && tag != this->current.presentId);
         if (opens) {
             this->closeCurrent();
             const auto start = this->take();
@@ -141,6 +142,7 @@ private:
         ++this->pendingCount;
     }
 
+    const bool perSubmit;
     std::vector<bool> held;
     uint64_t next{};
     QueueFrame current{};
