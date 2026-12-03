@@ -21,6 +21,9 @@ struct QueueSource {
 };
 using ResolveQueue = QueueSource (*)(VkQueue queue);
 
+// The opt-in per-submit capture also needs calibration on an observer device.
+[[nodiscard]] bool perSubmitEnabled();
+
 // GQ1, pacing profile only: called by the application's vkQueueSubmit2 wrapper right before the lower call. Returns
 // the submit infos to pass down: `submits` with the frame's timestamp command buffers added, or `submits` unchanged.
 // The returned storage is thread-local and stays valid until this thread's next call. Reads back earlier frames of

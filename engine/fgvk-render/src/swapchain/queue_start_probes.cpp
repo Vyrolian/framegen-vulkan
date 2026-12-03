@@ -34,14 +34,6 @@ constexpr int64_t calibrationSlackNs = 2'000'000;
 // Results still unavailable this long after the frame's last submit are dropped.
 constexpr int64_t unavailableLimitNs = 1'000'000'000;
 
-bool perSubmitEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("FGVK_PACING_PROFILE_QUEUE_SUBMITS");
-        return value && value[0] == '1' && value[1] == '\0';
-    }();
-    return enabled;
-}
-
 int64_t nowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
 }
@@ -281,6 +273,14 @@ Probe* findOrCreate(const VkQueue queue, const ResolveQueue resolve) {
     return raw;
 }
 
+}
+
+bool perSubmitEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("FGVK_PACING_PROFILE_QUEUE_SUBMITS");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
 }
 
 std::span<const VkSubmitInfo2> prepare(const VkQueue queue, const std::span<const VkSubmitInfo2> submits,

@@ -903,11 +903,13 @@ namespace {
                 newInfo.pNext = &meteringFeatures;
             }
 #endif
-            // GPU split diagnostics only (FGVK_PACING_PROFILE_GPU_SPLIT=1). Negotiate a supported
-            // calibration alias and known clock domains without adding any feature node.
+            // The per-submit probe can also observe a presentation device with frame generation off.
+            // Negotiate the calibration extension without adding a feature node.
+            const bool captureQueueSubmits = presentationDevice && layer_info->root.active() &&
+                present_diagnostics::pacingProfileEnabled() && queue_start::perSubmitEnabled();
             std::vector<const char*> copyCalibrationExtensions;
-            if (frameGenerationInteropEnabled &&
-                    (present_diagnostics::pacingGpuSplitProfileEnabled() || inlineRequested)) {
+            if (captureQueueSubmits || (frameGenerationInteropEnabled &&
+                    (present_diagnostics::pacingGpuSplitProfileEnabled() || inlineRequested))) {
                 const auto supported = lowerDeviceExtensions(physdev);
                 const char* calibrationExtension{};
                 for (const auto* name : {VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME})
