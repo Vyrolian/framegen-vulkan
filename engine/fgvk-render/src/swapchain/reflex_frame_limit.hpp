@@ -5,11 +5,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -37,6 +39,9 @@ namespace fgvk::layer {
 // the decisions in the order they were made.
 class ReflexFrameLimit {
 public:
+    ReflexFrameLimit() : ReflexFrameLimit(reflexCapEnabled()) {}
+    explicit ReflexFrameLimit(const bool forwardCap) : forwardCap(forwardCap) {}
+
     // One driver call: what it carries, and why it happens.
     struct Forward {
         VkLatencySleepModeInfoNV info{};
@@ -88,9 +93,9 @@ public:
         const std::lock_guard lock(this->mutex);
         const bool frameGenerationChanged = frameGeneration != this->frameGeneration;
         this->frameGeneration = frameGeneration;
-        this->capFps = capFps;
+        this->capFps = this->forwardCap ? capFps : 0.0;
         if (!this->request) return;
-        const auto interval = reflexMinimumIntervalUs(*this->request, frameGeneration, capFps);
+        const auto interval = reflexMinimumIntervalUs(*this->request, frameGeneration, this->capFps);
         if (interval == this->forwardedIntervalUs) return;
         Forward forward{
             .info = *this->request,
@@ -109,6 +114,16 @@ public:
     }
 
 private:
+    [[nodiscard]] static bool reflexCapEnabled() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("FGVK_REFLEX_CAP");
+            if (!value || std::string_view{value} != "0") return true;
+            std::clog << "framegen-vulkan: Reflex cap override disabled by FGVK_REFLEX_CAP=0\n";
+            return false;
+        }();
+        return enabled;
+    }
+
     template<typename Send>
     VkResult forwardLocked(const VkSwapchainKHR swapchain, Forward forward, Send& send) {
         forward.previousIntervalUs = this->forwardedIntervalUs;
@@ -126,6 +141,7 @@ private:
         return result;
     }
 
+    const bool forwardCap;
     mutable std::mutex mutex;
     std::optional<VkLatencySleepModeInfoNV> request;
     bool frameGeneration{false};

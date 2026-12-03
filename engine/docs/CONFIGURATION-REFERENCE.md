@@ -144,6 +144,8 @@ Presentation is true FIFO. In FIFO present mode every output is shown in order, 
 
 `FGVK_REAL_PRESENT_LEAD=1` turns the real present lead on (see `real_present_lead`), and `FGVK_REAL_PRESENT_LEAD=0` turns it off. Any other value, or unset, keeps the `[global] real_present_lead` setting. The variable is read once.
 
+`FGVK_REFLEX_CAP=0` is a process-start diagnostic switch that forwards the application's Reflex minimum interval unchanged. The configured fgvk cap continues to apply through the layer's existing limiter. Reflex sleep mode, Boost and frame attribution retain their usual behavior. Leave the variable unset for the baseline, where fgvk can raise the forwarded interval to match its effective base cap.
+
 Unset marks fgvk's private present queue as the Reflex out-of-band present queue (`vkQueueNotifyOutOfBandNV`), and so does `FGVK_REFLEX_OUT_OF_BAND=present` or any other value that is not listed here. `FGVK_REFLEX_OUT_OF_BAND=render` marks the render queue, and `FGVK_REFLEX_OUT_OF_BAND=off` marks nothing. Read once. It applies only to a device whose application enabled `VK_NV_low_latency2`, and never to the application's own queues. The per-second pacing summary prints `reflex_oob=` (0 none, 1 present, 2 render).
 
 ## Presentation acquisition timeout

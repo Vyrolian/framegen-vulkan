@@ -194,6 +194,21 @@ void lowLatencyStateFollowsTheLastRequest() {
     expect(limit.reflexLowLatency(), "a second Reflex-on request was not reported");
 }
 
+void capOverrideCanBeDisabledWithoutDisablingReflex() {
+    ReflexFrameLimit limit{false};
+    Recorder driver;
+    limit.applicationRequest(swapchain, request(true, 0), driver.send());
+    limit.observe(swapchain, true, 60.0, driver.send());
+    expect(driver.calls.size() == 1 && driver.calls.back().info.minimumIntervalUs == 0,
+        "the diagnostic override changed the driver interval during present");
+
+    limit.applicationRequest(swapchain, request(true, 10000, true), driver.send());
+    limit.observe(swapchain, true, 48.0, driver.send());
+    expect(driver.calls.size() == 2 && driver.calls.back().info.minimumIntervalUs == 10000 &&
+            driver.calls.back().info.lowLatencyBoost == VK_TRUE && limit.reflexLowLatency(),
+        "the diagnostic override did not preserve the application's Reflex request");
+}
+
 // The application calls from another thread while presents observe the cap. Every driver call
 // happens under the lock, so the final driver state matches the last decision.
 void concurrentRequestsKeepDriverState() {
@@ -224,6 +239,7 @@ int main() {
     nullRequestDisablesReflex();
     failedCapUpdateIsNotApplied();
     lowLatencyStateFollowsTheLastRequest();
+    capOverrideCanBeDisabledWithoutDisablingReflex();
     concurrentRequestsKeepDriverState();
     std::cout << "reflex frame limit tests passed\n";
 }
