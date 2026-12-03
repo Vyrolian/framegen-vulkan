@@ -75,15 +75,15 @@ impl fmt::Display for Row {
 
 /// The newest complete live snapshot, refreshed once a second.
 pub struct Follower {
-    directory: PathBuf,
+    directories: Vec<PathBuf>,
     uid: Option<u32>,
     view: View,
 }
 
 impl Follower {
-    pub fn new(directory: PathBuf, uid: Option<u32>) -> Self {
+    pub fn new(directories: Vec<PathBuf>, uid: Option<u32>) -> Self {
         Self {
-            directory,
+            directories,
             uid,
             view: View::NoGame,
         }
@@ -95,7 +95,10 @@ impl Follower {
 
     fn read_snapshot(&self, now: SystemTime) -> Option<View> {
         let uid = self.uid?;
-        let mut candidates: Vec<_> = files(&self.directory, uid, SNAPSHOT_PREFIX, SNAPSHOT_SUFFIX)
+        let mut candidates: Vec<_> = self
+            .directories
+            .iter()
+            .flat_map(|dir| files(dir, uid, SNAPSHOT_PREFIX, SNAPSHOT_SUFFIX))
             .filter(|(_, meta)| meta.len() <= MAX_SNAPSHOT)
             .filter_map(|(path, meta)| {
                 let modified = meta.modified().ok()?;
@@ -127,13 +130,20 @@ impl Follower {
             return None;
         }
         let mut readings = Readings::default();
-        let mut latency = Vec::new();
+        let mut simulation = Latency::default();
+        let mut application = Latency::default();
         let mut idle = false;
         for line in snapshot.lines().filter(|line| line.len() <= MAX_LINE) {
             if let Some(record) = parse_line(line) {
                 readings.apply(record);
-            } else if let Some(values) = line.strip_prefix("fgvk-live-latency version=1 ") {
-                latency = latency_rows(values).unwrap_or_default();
+            } else if let Some(values) =
+                line.strip_prefix("fgvk-live-latency version=2 simulation ")
+            {
+                simulation = parse_latency(values).unwrap_or_default();
+            } else if let Some(values) =
+                line.strip_prefix("fgvk-live-latency version=2 application ")
+            {
+                application = parse_latency(values).unwrap_or_default();
             } else if line == "fgvk-live-idle" {
                 idle = true;
             }
@@ -144,7 +154,7 @@ impl Follower {
             readings.latest.as_ref()?;
             readings.rows()
         };
-        rows.extend(latency);
+        rows.extend(latency_rows(simulation, application));
         Some((idle, View::Readings(rows)))
     }
 
@@ -153,38 +163,72 @@ impl Follower {
     }
 }
 
-fn latency_rows(values: &str) -> Option<Vec<Row>> {
+#[derive(Clone, Copy, Default)]
+struct LatencyAverage {
+    session: Option<f64>,
+    recent: Option<f64>,
+}
+
+type Latency = [LatencyAverage; 2];
+
+fn parse_latency(values: &str) -> Option<Latency> {
     let mut fields = values.split_whitespace();
-    let mut rows = Vec::new();
-    for role in ["real", "generated"] {
+    let mut results = Latency::default();
+    for (result, role) in results.iter_mut().zip(["real", "generated"]) {
         if fields.next()? != role {
             return None;
         }
         let mut mean = || {
             let field = fields.next()?;
             if field == "-" {
-                return Some("—".to_owned());
+                return Some(None);
             }
             let value: f64 = field.parse().ok()?;
-            (value.is_finite() && value >= 0.0).then(|| format!("{value:.1} ms"))
+            (value.is_finite() && value >= 0.0).then_some(Some(value))
         };
-        let session = mean()?;
-        let recent = mean()?;
-        if role == "real" || session != "—" {
-            rows.push(Row::Text(format!(
-                "Present-to-screen latency, {role} · Session {session} · Last 5 s {recent}"
-            )));
-        }
+        result.session = mean()?;
+        result.recent = mean()?;
     }
-    fields.next().is_none().then_some(rows)
+    fields.next().is_none().then_some(results)
 }
 
-pub fn runtime_directory(uid: u32) -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
+fn latency_rows(simulation: Latency, application: Latency) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (index, role) in ["real", "generated"].into_iter().enumerate() {
+        let sim = simulation[index];
+        let app = application[index];
+        let mut row = |label: &str, average: LatencyAverage| {
+            let format = |value: Option<f64>| {
+                value.map_or_else(|| "—".to_owned(), |value| format!("{value:.1} ms"))
+            };
+            rows.push(Row::Text(format!(
+                "{label}, {role} · Session {} · Last 5 s {}",
+                format(average.session),
+                format(average.recent),
+            )));
+        };
+        if sim.session.is_some() {
+            row("Simulation-to-screen latency", sim);
+        }
+        if app.session.is_some()
+            && (sim.session.is_none() || sim.recent.is_none() && app.recent.is_some())
+        {
+            row("Application present-to-screen latency", app);
+        }
+    }
+    if rows.is_empty() {
+        rows.push(Row::Text("Screen latency unavailable".to_owned()));
+    }
+    rows
+}
+
+pub fn runtime_directories(uid: u32) -> Vec<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")))
-        .join("fgvk-live")
+        .join("fgvk-live");
+    vec![PathBuf::from(format!("/dev/shm/fgvk-live-{uid}")), runtime]
 }
 
 /// `${TMPDIR:-/tmp}` as the layer chooses it: an empty or relative TMPDIR means `/tmp`.
@@ -1018,7 +1062,7 @@ mod tests {
     }
 
     fn follow(directory: &Path, uid: u32) -> Follower {
-        Follower::new(directory.to_path_buf(), Some(uid))
+        Follower::new(vec![directory.to_path_buf()], Some(uid))
     }
 
     fn poll_path(follower: &mut Follower, path: &Path) {
@@ -1294,7 +1338,7 @@ mod tests {
         write_lines(
             &path,
             &[
-                "fgvk-live-latency version=1 real 7.2 6.1 generated 4.8 5.3".into(),
+                "fgvk-live-latency version=2 simulation real 7.2 6.1 generated 4.8 5.3".into(),
                 summary_line(17, 60, 2, "immediate:60"),
             ],
         );
@@ -1302,16 +1346,16 @@ mod tests {
         let rows = texts(follower.view());
         assert_row(
             &rows,
-            "Present-to-screen latency, real · Session 7.2 ms · Last 5 s 6.1 ms",
+            "Simulation-to-screen latency, real · Session 7.2 ms · Last 5 s 6.1 ms",
         );
         assert_row(
             &rows,
-            "Present-to-screen latency, generated · Session 4.8 ms · Last 5 s 5.3 ms",
+            "Simulation-to-screen latency, generated · Session 4.8 ms · Last 5 s 5.3 ms",
         );
         write_lines(
             &path,
             &[
-                "fgvk-live-latency version=1 real 3.0 - generated - -".into(),
+                "fgvk-live-latency version=2 application real 3.0 - generated - -".into(),
                 summary_line(17, 60, 4, "immediate:60"),
             ],
         );
@@ -1319,11 +1363,50 @@ mod tests {
         let rows = texts(follower.view());
         assert_row(
             &rows,
-            "Present-to-screen latency, real · Session 3.0 ms · Last 5 s —",
+            "Application present-to-screen latency, real · Session 3.0 ms · Last 5 s —",
         );
         assert!(rows
             .iter()
-            .all(|row| !row.starts_with("Present-to-screen latency, generated")));
+            .all(|row| !row.starts_with("Simulation-to-screen latency, generated")));
+    }
+
+    #[test]
+    fn live_latency_falls_back_without_mixing_the_two_measurements() {
+        let sim = parse_latency("real 33 - generated - -").unwrap();
+        let app = parse_latency("real 6 7 generated 9 10").unwrap();
+        let rows: Vec<_> = latency_rows(sim, app)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_row(
+            &rows,
+            "Simulation-to-screen latency, real · Session 33.0 ms · Last 5 s —",
+        );
+        assert_row(
+            &rows,
+            "Application present-to-screen latency, real · Session 6.0 ms · Last 5 s 7.0 ms",
+        );
+        assert_row(
+            &rows,
+            "Application present-to-screen latency, generated · Session 9.0 ms · Last 5 s 10.0 ms",
+        );
+    }
+
+    #[test]
+    fn follows_a_snapshot_outside_the_login_runtime_directory() {
+        let runtime = Scratch::new("private-runtime");
+        let shared = Scratch::new("shared-runtime");
+        let path = shared.path().join(snapshot_name(own()));
+        write_lines(&path, &window(&[], 2));
+        let mut follower = Follower::new(
+            vec![runtime.path().into(), shared.path().into()],
+            Some(own()),
+        );
+        poll_path(&mut follower, &path);
+        assert_row(
+            &texts(follower.view()),
+            "Real 2 fps · Output 4 fps · Skipped 0",
+        );
     }
 
     #[test]
@@ -1333,7 +1416,7 @@ mod tests {
         write_lines(
             &path,
             &[
-                "fgvk-live-latency version=1 real 7.2 - generated - -".into(),
+                "fgvk-live-latency version=2 simulation real 7.2 - generated - -".into(),
                 "fgvk-live-idle".into(),
             ],
         );
@@ -1343,7 +1426,7 @@ mod tests {
         assert_row(&rows, "Waiting for frames");
         assert_row(
             &rows,
-            "Present-to-screen latency, real · Session 7.2 ms · Last 5 s —",
+            "Simulation-to-screen latency, real · Session 7.2 ms · Last 5 s —",
         );
         assert!(rows.iter().all(|row| !row.contains("fps")));
     }
@@ -1413,7 +1496,7 @@ mod tests {
         let other = own().wrapping_add(1);
         let path = dir.path().join(snapshot_name(other));
         write_lines(&path, &window(&[], 2));
-        let mut follower = Follower::new(dir.path().to_path_buf(), Some(other));
+        let mut follower = Follower::new(vec![dir.path().to_path_buf()], Some(other));
         follower.poll(fresh_time(&path));
         assert_eq!(follower.view(), &View::NoGame);
     }
@@ -1423,7 +1506,7 @@ mod tests {
         let dir = Scratch::new("no-uid");
         let path = dir.path().join(snapshot_name(own()));
         write_lines(&path, &window(&[], 2));
-        let mut follower = Follower::new(dir.path().to_path_buf(), None);
+        let mut follower = Follower::new(vec![dir.path().to_path_buf()], None);
         follower.poll(fresh_time(&path));
         assert_eq!(follower.view(), &View::NoGame);
     }

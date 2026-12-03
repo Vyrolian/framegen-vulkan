@@ -31,6 +31,8 @@ namespace fgvk::layer::present_diagnostics {
     [[nodiscard]] bool pacingProfileEnabled();
     [[nodiscard]] bool liveReadingsEnabled();
     [[nodiscard]] bool recordLiveMode(uint64_t context, uint64_t source, size_t multiplier) noexcept;
+    void recordLiveSource(VkSwapchainKHR swapchain, uint64_t context, uint64_t source,
+        uint64_t reflexId, Clock::time_point entered) noexcept;
     [[nodiscard]] bool pacingGpuProfileEnabled();
     /// Non-draining split GPU boundaries; active only with FGVK_PACING_PROFILE=1 and FGVK_PACING_PROFILE_GPU_SPLIT=1.
     [[nodiscard]] bool pacingGpuSplitProfileEnabled();
@@ -682,10 +684,9 @@ namespace fgvk::layer::present_diagnostics {
         std::array<int64_t, 4> inside{};
         Clock::time_point previousExit{};
     };
-    /// Reflex markers and mode calls, recorded only with the pacing profile. `layer` marks a marker fgvk sent
-    /// around its own lower present (origin=layer), not the application's (origin=app).
+    /// Live readings use application simulation-start markers. The capture can also record layer markers.
     void recordReflexMarker(uint64_t presentId, VkLatencyMarkerNV marker, Clock::time_point at,
-        bool layer = false) noexcept;
+        bool layer = false, VkSwapchainKHR swapchain = VK_NULL_HANDLE) noexcept;
     /// A marker fgvk sent, stamped now (ReflexMarkerSink::record).
     void recordLayerReflexMarker(uint64_t presentId, VkLatencyMarkerNV marker) noexcept;
     void recordReflexSleep(Clock::time_point entered, Clock::time_point exited, VkResult result) noexcept;

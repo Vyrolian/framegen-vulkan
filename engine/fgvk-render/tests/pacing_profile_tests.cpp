@@ -447,7 +447,9 @@ void liveLatencyResetsAtModeBoundary() {
     const Clock::time_point start{20s};
     const auto sample = [](uint64_t source, uint64_t delay, bool generated = false) {
         return WaylandSample{.event = WaylandEvent::Presented, .context = 17, .source = source,
-            .generated = generated, .presentationNow = 10'000'000, .presented = 10'000'000 + delay};
+            .generated = generated, .requested = 12'000'000,
+            .presentationNow = 10'000'000, .calibrationSpan = 2'000'000,
+            .presented = 10'000'000 + delay};
     };
     const auto values = [&](Clock::time_point now) {
         std::ostringstream out;
@@ -456,23 +458,52 @@ void liveLatencyResetsAtModeBoundary() {
     };
 
     latency.setMode(17, 1, 2);
+    latency.startSimulation(VK_NULL_HANDLE, 91, 9'000'000);
+    latency.startSource(VK_NULL_HANDLE, 17, 1, 91, 11'000'000);
+    latency.startSource(VK_NULL_HANDLE, 17, 2, 0, 11'000'000);
     latency.observe(sample(1, 2'000'000), start);
+    latency.observe(sample(1, 3'000'000, true), start);
     latency.observe(sample(2, 6'000'000), start + 2s);
-    latency.observe(sample(2, 3'000'000, true), start + 2s);
-    expect(values(start + 5s) == "fgvk-live-latency version=1 real 4 6 generated 3 3\n",
-        "recent latency should expire older samples without changing the session average");
+    expect(values(start + 2s) ==
+        "fgvk-live-latency version=2 simulation real 6 6 generated 7 7\n"
+        "fgvk-live-latency version=2 application real 6 6 generated 5 5\n",
+        "one Reflex marker must time both source outputs, while app present also covers sources without it");
+    expect(values(start + 5s) ==
+        "fgvk-live-latency version=2 simulation real 6 - generated 7 -\n"
+        "fgvk-live-latency version=2 application real 6 8 generated 5 -\n",
+        "recent latency should expire older samples without changing either session average");
 
+    const std::string empty =
+        "fgvk-live-latency version=2 simulation real - - generated - -\n"
+        "fgvk-live-latency version=2 application real - - generated - -\n";
+    latency.startSimulation(VK_NULL_HANDLE, 93, 7'000'000);
     latency.setMode(17, 3, 4);
     latency.observe(sample(2, 88'000'000, true), start + 5s);
-    expect(values(start + 5s) == "fgvk-live-latency version=1 real - - generated - -\n",
-        "a mode switch should reset latency and ignore in-flight feedback for the previous mode");
+    expect(values(start + 5s) == empty,
+        "a mode switch should reset both measurements and reject late previous-mode feedback");
+    latency.startSource(VK_NULL_HANDLE, 17, 3, 93, 11'000'000);
     latency.observe(sample(3, 13'000'000), start + 6s);
     latency.setMode(18, 1, 4);
-    expect(values(start + 6s) == "fgvk-live-latency version=1 real 13 13 generated - -\n",
-        "same-mode swapchain recreation should preserve session latency");
+    expect(values(start + 6s) ==
+        "fgvk-live-latency version=2 simulation real 19 19 generated - -\n"
+        "fgvk-live-latency version=2 application real 15 15 generated - -\n",
+        "same-mode swapchain recreation should preserve the session across both measurements");
     latency.setMode(18, 2, 0);
-    expect(values(start + 6s) == "fgvk-live-latency version=1 real - - generated - -\n",
-        "disabling frame generation should reset latency");
+    expect(values(start + 6s) == empty, "disabling frame generation should reset both measurements");
+}
+
+std::filesystem::path liveSnapshotFor(pid_t pid, const std::filesystem::path& runtime) {
+    const auto name = "fgvk-live-" + std::to_string(geteuid());
+    const auto prefix = name + "-" + std::to_string(pid) + "-";
+    for (const auto& dir : {std::filesystem::path("/dev/shm") / name, runtime / "fgvk-live"}) {
+        std::error_code error;
+        for (auto it = std::filesystem::directory_iterator(dir, error);
+                !error && it != std::filesystem::directory_iterator{}; it.increment(error)) {
+            if (it->path().filename().string().starts_with(prefix) && it->path().extension() == ".snapshot")
+                return it->path();
+        }
+    }
+    return {};
 }
 
 void liveSnapshotNeedsNoCapture(const std::filesystem::path& root) {
@@ -489,20 +520,22 @@ void liveSnapshotNeedsNoCapture(const std::filesystem::path& root) {
         setenv("FGVK_PACING_PROFILE_GPU", "0", 1);
         initializePacingRecorder();
         expect(recordLiveMode(17, 1, 2), "could not record the initial live mode");
+        recordLiveSource(VK_NULL_HANDLE, 17, 1, 0, Clock::time_point{8ms});
         expect(recordWaylandSample(1, WaylandSample{
-            .event = WaylandEvent::Presented, .context = 17, .source = 1,
+            .event = WaylandEvent::Presented, .context = 17, .source = 1, .requested = 10'000'000,
             .presentationNow = 10'000'000, .presented = 15'000'000}),
             "live-only process did not enqueue timing feedback");
         PacingProfile::Window window{};
         window.elapsed = 1s;
         logPacingProfile(17, VK_PRESENT_MODE_FIFO_KHR, Clock::now(), window, VK_NULL_HANDLE);
         flushPacingProfileForTests();
-        const auto folder = root / "fgvk-live";
-        const auto entry = std::filesystem::directory_iterator(folder);
-        expect(entry != std::filesystem::directory_iterator{}, "live snapshot was not created");
-        const auto snapshot = read(entry->path());
-        expect(snapshot.find("fgvk-live-latency version=1 real 5 5 generated - -") != std::string::npos,
-            "live snapshot did not contain compositor timing");
+        const auto path = liveSnapshotFor(getpid(), root);
+        expect(!path.empty(), "live snapshot was not created");
+        const auto snapshot = read(path);
+        expect(snapshot.find("fgvk-live-latency version=2 application real 7 7 generated - -") != std::string::npos,
+            "live snapshot did not contain compositor timing without Reflex");
+        expect(snapshot.find("fgvk-live-latency version=2 simulation real - - generated - -") != std::string::npos,
+            "live snapshot mislabeled application timing as simulation timing");
         expect(snapshot.find("operation=pacing-profile version=2 context=17") != std::string::npos,
             "live snapshot did not contain the pacing window");
         expect(!std::filesystem::exists(capture), "live-only process created a capture log");
@@ -511,7 +544,7 @@ void liveSnapshotNeedsNoCapture(const std::filesystem::path& root) {
     int status{};
     expect(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
         "live-only renderer scenario failed");
-    expect(std::filesystem::is_empty(root / "fgvk-live"), "exited process left a live snapshot");
+    expect(liveSnapshotFor(child, root).empty(), "exited process left a live snapshot");
 }
 }
 int main() {

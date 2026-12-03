@@ -148,6 +148,7 @@ namespace fgvk::layer {
             VkQueue queue, VkSwapchainKHR swapchain,
             void* next_chain, uint32_t imageIdx,
             std::span<const VkSemaphore> semaphores,
+            present_diagnostics::Clock::time_point livePresentEntered,
             InternalPresentImage* internal = nullptr);
         // A spare image can be acquired before the deferred deadline. Join
         // before blocking acquisition or reusing presentation resources.

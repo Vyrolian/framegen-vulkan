@@ -1795,7 +1795,7 @@ namespace {
             return instance_info->funcs.GetDeviceProcAddr(device, "vkSetLatencyMarkerNV"); });
         if (!next) return;
         if (info) present_diagnostics::recordReflexMarker(info->presentID, info->marker,
-            present_diagnostics::Clock::now());
+            present_diagnostics::Clock::now(), false, swapchain);
         // A managed swapchain's out-of-band pair is fgvk's own (reflex_present_attribution.hpp).
         if (info) {
             const auto attribution = ReflexPresentAttributionRegistry::find(swapchain);
@@ -2563,14 +2563,19 @@ namespace {
     VkResult presentInternalSwapchainImage(Swapchain& context, vk::Vulkan& vk,
         VkQueue queue, VkSwapchainKHR swapchain,
         const std::shared_ptr<InternalSwapchainImages>& internal,
-        const VkPresentInfoKHR& presentInfo, uint32_t presentIndex);
+        const VkPresentInfoKHR& presentInfo, uint32_t presentIndex,
+        present_diagnostics::Clock::time_point livePresentEntered);
 
-    VkResult myvkQueuePresentKHRBody(VkQueue queue, const VkPresentInfoKHR* info);
+    VkResult myvkQueuePresentKHRBody(VkQueue queue, const VkPresentInfoKHR* info,
+            present_diagnostics::Clock::time_point livePresentEntered);
     VkResult myvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
+        const auto livePresentEntered = present_diagnostics::liveReadingsEnabled()
+            ? present_diagnostics::Clock::now() : present_diagnostics::Clock::time_point{};
         present_diagnostics::LayerCallSpan span(present_diagnostics::LayerCall::QueuePresent);
-        return span.returned(myvkQueuePresentKHRBody(queue, info));
+        return span.returned(myvkQueuePresentKHRBody(queue, info, livePresentEntered));
     }
-    VkResult myvkQueuePresentKHRBody(VkQueue queue, const VkPresentInfoKHR* info) {
+    VkResult myvkQueuePresentKHRBody(VkQueue queue, const VkPresentInfoKHR* info,
+            const present_diagnostics::Clock::time_point livePresentEntered) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-warning-option"
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
@@ -2726,13 +2731,13 @@ namespace {
                     const auto internal = found->second;
                     internalPresent = true;
                     result = presentInternalSwapchainImage(context, it->second,
-                        queue, swapchain, internal, *info, static_cast<uint32_t>(i));
+                        queue, swapchain, internal, *info, static_cast<uint32_t>(i), livePresentEntered);
                 } else {
                     result = context.present(it->second,
                         queue, swapchain,
                         const_cast<void*>(info->pNext),
                         info->pImageIndices[i],
-                        waitSemaphores
+                        waitSemaphores, livePresentEntered
                     );
                 }
                 const bool liveProfileRecreationRequested =
@@ -2863,7 +2868,8 @@ namespace {
     VkResult presentInternalSwapchainImage(Swapchain& context, vk::Vulkan& vk,
             const VkQueue queue, const VkSwapchainKHR swapchain,
             const std::shared_ptr<InternalSwapchainImages>& internal,
-            const VkPresentInfoKHR& presentInfo, const uint32_t presentIndex) {
+            const VkPresentInfoKHR& presentInfo, const uint32_t presentIndex,
+            const present_diagnostics::Clock::time_point livePresentEntered) {
         InternalSwapchainImages& images = *internal;
         const uint32_t applicationIndex = presentInfo.pImageIndices[presentIndex];
         const auto applicationWaits = presentInfo.waitSemaphoreCount > 0
@@ -2915,7 +2921,7 @@ namespace {
         try {
             result = context.present(vk, queue, swapchain,
                 const_cast<void*>(presentInfo.pNext), applicationIndex,
-                applicationWaits, &descriptor);
+                applicationWaits, livePresentEntered, &descriptor);
         } catch (...) {
             if (!descriptor.handedOff) {
                 images.releaseNotHandedOff(queue, applicationIndex);

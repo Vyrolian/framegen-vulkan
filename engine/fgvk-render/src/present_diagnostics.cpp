@@ -809,10 +809,11 @@ void recordApplicationPresentWait(const VkDevice device, const VkSwapchainKHR sw
 }
 
 void recordReflexMarker(const uint64_t presentId, const VkLatencyMarkerNV marker,
-        const Clock::time_point at, const bool layer) noexcept {
-    if (!pacingProfileEnabled()) return;
+        const Clock::time_point at, const bool layer, const VkSwapchainKHR swapchain) noexcept {
+    if (!pacingProfileEnabled() && !(liveReadingsEnabled() && !layer &&
+            marker == VK_LATENCY_MARKER_SIMULATION_START_NV && swapchain && presentId)) return;
     present_records::enqueue(trace_recorder::RecordKind::ReflexMarker, present_records::ReflexMarkerPayload{
-        trace_recorder::currentThreadId(), presentId, marker, trace_recorder::nanoseconds(at), layer});
+        trace_recorder::currentThreadId(), presentId, marker, trace_recorder::nanoseconds(at), layer, swapchain});
 }
 
 void recordLayerReflexMarker(const uint64_t presentId, const VkLatencyMarkerNV marker) noexcept {
@@ -867,6 +868,13 @@ void recordReflexMode(const VkBool32 lowLatency, const VkBool32 boost,
 bool recordLiveMode(uint64_t context, uint64_t source, size_t multiplier) noexcept {
     return present_records::enqueue(trace_recorder::RecordKind::LiveMode,
         present_records::LiveModePayload{context, source, multiplier});
+}
+
+void recordLiveSource(VkSwapchainKHR swapchain, uint64_t context, uint64_t source,
+        uint64_t reflexId, Clock::time_point entered) noexcept {
+    present_records::enqueue(trace_recorder::RecordKind::LiveSource,
+        present_records::LiveSourcePayload{swapchain, context, source, reflexId,
+            static_cast<uint64_t>(trace_recorder::nanoseconds(entered))});
 }
 
 bool recordWaylandSample(const uint64_t token, const WaylandSample& sample) noexcept {

@@ -153,7 +153,7 @@ impl App {
             new_game: String::new(),
             picker: None,
             last_poll: Instant::now(),
-            live: live::Follower::new(live::runtime_directory(uid.unwrap_or_default()), uid),
+            live: live::Follower::new(live::runtime_directories(uid.unwrap_or_default()), uid),
             captures: Captures::default(),
             state_path,
             remembered,

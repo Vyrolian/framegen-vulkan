@@ -266,6 +266,7 @@ struct ReflexMarkerPayload {
     VkLatencyMarkerNV marker{};
     int64_t ns{};
     bool layer{};
+    VkSwapchainKHR swapchain{};
 };
 
 struct ReflexSleepPayload {
@@ -330,6 +331,11 @@ struct QueueFramePayload {
     int64_t gpuEndNs{};
 };
 static_assert(sizeof(QueueFramePayload) <= trace_recorder::payloadCapacity);
+
+struct LiveSourcePayload {
+    VkSwapchainKHR swapchain{};
+    uint64_t context{}, source{}, reflexId{}, enteredNs{};
+};
 
 struct LiveModePayload {
     uint64_t context{}, firstSource{};

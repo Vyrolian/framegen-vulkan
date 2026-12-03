@@ -274,28 +274,23 @@ private:
     std::string pending;
 };
 
-// An atomic snapshot in the login session's private runtime directory. Keep only
-// the newest complete windows needed by the settings window's cadence calculations.
+// Steam Linux Runtime may mount a private XDG_RUNTIME_DIR. Prefer the shared
+// tmpfs, with a private directory per uid, and fall back to the login runtime.
 class LiveSnapshot {
 public:
     LiveSnapshot() {
         if (!liveReadingsEnabled()) return;
-        const char* runtime = std::getenv("XDG_RUNTIME_DIR");
         const auto uid = geteuid();
-        const auto directory = runtime && *runtime == '/' ? std::string(runtime)
-            : "/run/user/" + std::to_string(uid);
-        name = "fgvk-live-" + std::to_string(uid) + "-" + std::to_string(getpid()) + "-" +
+        const auto prefix = "fgvk-live-" + std::to_string(uid);
+        name = prefix + "-" + std::to_string(getpid()) + "-" +
             std::to_string(epochNanoseconds(Clock::now())) + ".snapshot";
         temporary = name + ".new";
-        const int parent = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        if (parent < 0) return;
-        if (isPrivate(parent, uid) && (::mkdirat(parent, "fgvk-live", 0700) == 0 || errno == EEXIST))
-            folder = ::openat(parent, "fgvk-live", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        ::close(parent);
-        if (folder >= 0 && !isPrivate(folder, uid)) {
-            ::close(folder);
-            folder = -1;
-        }
+        folder = openFolder("/dev/shm", prefix.c_str(), uid, true);
+        if (folder >= 0) return;
+        const char* runtime = std::getenv("XDG_RUNTIME_DIR");
+        const auto directory = runtime && *runtime == '/' ? std::string(runtime)
+            : "/run/user/" + std::to_string(uid);
+        folder = openFolder(directory.c_str(), "fgvk-live", uid, false);
     }
 
     [[nodiscard]] bool enabled() const { return folder >= 0; }
@@ -345,6 +340,25 @@ private:
     static bool isPrivate(int descriptor, uid_t uid) {
         struct stat info{};
         return ::fstat(descriptor, &info) == 0 && info.st_uid == uid && (info.st_mode & 0077) == 0;
+    }
+
+    static int openFolder(const char* directory, const char* child, uid_t uid, bool shared) {
+        constexpr int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+        const int parent = ::open(directory, flags);
+        if (parent < 0) return -1;
+        struct stat info{};
+        const bool trusted = shared
+            ? ::fstat(parent, &info) == 0 && (info.st_mode & S_ISVTX)
+            : isPrivate(parent, uid);
+        int result = -1;
+        if (trusted && (::mkdirat(parent, child, 0700) == 0 || errno == EEXIST))
+            result = ::openat(parent, child, flags);
+        ::close(parent);
+        if (result >= 0 && !isPrivate(result, uid)) {
+            ::close(result);
+            return -1;
+        }
+        return result;
     }
 
     static bool writeAll(int file, std::string_view data) {
@@ -1228,8 +1242,13 @@ void handleRecord(Recorder& s, const trace_recorder::TraceRecord& record, const 
     case RecordKind::ReflexMarker: {
         ReflexMarkerPayload payload{};
         load(payload);
-        noteThread(s, payload.thread);
-        emit([&](std::ostream& line) { formatReflexMarker(payload, line); });
+        if (s.live.enabled() && !payload.layer && payload.marker == VK_LATENCY_MARKER_SIMULATION_START_NV &&
+                payload.swapchain && payload.presentId && payload.ns > 0)
+            s.live.latency.startSimulation(payload.swapchain, payload.presentId, static_cast<uint64_t>(payload.ns));
+        if (pacingProfileEnabled()) {
+            noteThread(s, payload.thread);
+            emit([&](std::ostream& line) { formatReflexMarker(payload, line); });
+        }
         break;
     }
     case RecordKind::ReflexSleep: {
@@ -1256,6 +1275,14 @@ void handleRecord(Recorder& s, const trace_recorder::TraceRecord& record, const 
         LiveModePayload payload{};
         load(payload);
         s.live.latency.setMode(payload.context, payload.firstSource, payload.multiplier);
+        break;
+    }
+    case RecordKind::LiveSource: {
+        LiveSourcePayload payload{};
+        load(payload);
+        if (s.live.enabled())
+            s.live.latency.startSource(payload.swapchain, payload.context, payload.source,
+                payload.reflexId, payload.enteredNs);
         break;
     }
     case RecordKind::WaylandSample: {
