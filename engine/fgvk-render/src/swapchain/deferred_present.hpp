@@ -1634,7 +1634,7 @@ private:
         // XH2a: the preparation's poll is not counted (only presentInternalReal's polls are, see notePollLocked).
         const VkResult acquired = profiledLockCall(profile, prep.acquireNs, [&] {
             return copy.tryAcquire(owner, &lowerIndex, nullptr);
-        });
+        }, &prep.copyAcquireReturned);
         if (acquired < 0) {
             prep.settled = true;
             prep.error = acquired;
@@ -1648,7 +1648,7 @@ private:
         const VkResult submitted = profiledLockCall(profile, prep.submitNs, [&] {
             return copy.submit(owner, queue->queue, copy.applicationIndex, lowerIndex,
                 job.wait, &prep.presentWait);
-        });
+        }, &prep.copySubmitReturned, &prep.copySubmitStarted);
         if (submitted < 0) {
             prep.settled = true;
             prep.error = submitted;
@@ -1796,14 +1796,14 @@ private:
                     LowerPoll poll = LowerPoll::Error;
                     const VkResult acquired = profiledLockCall(ready.profile, result.lockAcquireNs, [&] {
                         return copy.tryAcquire(owner, &lowerIndex, &poll);
-                    });
+                    }, &result.copyAcquireReturned);
                     notePollLocked(wait, acquired == VK_SUCCESS ? LowerPoll::Acquired : poll);
                     if (acquired == VK_SUCCESS) {
                         finishWorkerRealWait(wait, ready);
                         const VkResult submitted = profiledLockCall(ready.profile, result.lockSubmitNs, [&] {
                             return copy.submit(owner, queue->queue, copy.applicationIndex, lowerIndex,
                                 job.wait, &presentWait);
-                        });
+                        }, &result.copySubmitReturned, &result.copySubmitStarted);
                         if (submitted < 0) {
                             result.imageIndex = lowerIndex;
                             result.skipped = true;
@@ -2391,6 +2391,9 @@ private:
                 result.internalPrepared = true;
                 result.lockAcquireNs = prep.acquireNs;
                 result.lockSubmitNs = prep.submitNs;
+                result.copyAcquireReturned = prep.copyAcquireReturned;
+                result.copySubmitStarted = prep.copySubmitStarted;
+                result.copySubmitReturned = prep.copySubmitReturned;
                 if (ready.trace) result.queueLockStarted = Clock::now();
                 const std::lock_guard queueLock(queue->mutex);
                 if (ready.trace) result.queueLockAcquired = Clock::now();
