@@ -31,6 +31,7 @@ struct MarkerSlot {
     bool busy{};
     uint64_t context{}, source{}, feedback{};
     uint64_t sequence{}; // S8b: submit order; slots are reused in array order, not present order.
+    int64_t submitStartNs{}, submitEndNs{};
     bool generated{};
 };
 
@@ -56,7 +57,7 @@ struct PresentMarker {
     void emit(const MarkerSlot& slot, const bool available, const int64_t startNs, const int64_t endNs) noexcept {
         if (log && slot.feedback != 0)
             present_diagnostics::logPacingPresentMarkerGpu(slot.context, slot.source, slot.feedback,
-                slot.generated, available, startNs, endNs);
+                slot.generated, available, startNs, endNs, slot.submitStartNs, slot.submitEndNs);
     }
 
     void collect() noexcept {
@@ -181,7 +182,16 @@ void presentMarkerAfterPresent(void* const owner, const VkQueue queue, const uin
             .pCommandBuffers = &command,
         };
         // Untailed on purpose: the emulated acquire does not wait this marker.
-        if (marker.submit(queue, 1, &submit, slot.fence->handle()) == VK_SUCCESS)
+        // Measure the existing submit only for captured outputs with a matching feedback ID.
+        const bool measured = marker.log && feedback != 0;
+        const auto nowNs = [] {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                present_diagnostics::Clock::now().time_since_epoch()).count();
+        };
+        slot.submitStartNs = measured ? nowNs() : 0;
+        const auto result = marker.submit(queue, 1, &submit, slot.fence->handle());
+        slot.submitEndNs = measured ? nowNs() : 0;
+        if (result == VK_SUCCESS)
             slot.busy = true;
         else
             marker.emit(slot, false, 0, 0);

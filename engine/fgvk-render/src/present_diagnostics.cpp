@@ -570,11 +570,12 @@ void logPacingRealCopyGpu(const uint64_t context, const uint64_t source, const b
 }
 
 void logPacingPresentMarkerGpu(const uint64_t context, const uint64_t source, const uint64_t feedback,
-        const bool generated, const bool available, const int64_t markerStartNs, const int64_t markerEndNs) noexcept {
+        const bool generated, const bool available, const int64_t markerStartNs, const int64_t markerEndNs,
+        const int64_t submitStartNs, const int64_t submitEndNs) noexcept {
     if (!pacingProfileEnabled()) return;
     present_records::enqueue(trace_recorder::RecordKind::PacingPresentMarkerGpu,
         present_records::PacingPresentMarkerPayload{context, source, feedback, generated, available,
-            available ? markerStartNs : 0, available ? markerEndNs : 0});
+            available ? markerStartNs : 0, available ? markerEndNs : 0, submitStartNs, submitEndNs});
 }
 
 SteamOverlayLibraries steamOverlayLibraries() {

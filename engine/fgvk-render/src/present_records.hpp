@@ -124,6 +124,8 @@ struct PacingPresentMarkerPayload {
     bool available{};
     int64_t markerStartNs{};
     int64_t markerEndNs{};
+    int64_t submitStartNs{};
+    int64_t submitEndNs{};
 };
 
 struct PacingAcquireDriverPayload {

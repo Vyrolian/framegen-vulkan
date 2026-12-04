@@ -132,8 +132,9 @@ void profileScenario() {
     // T3b: the real copy's timestamps share the format under their own operation.
     logPacingRealCopyGpu(17, 3, true, 10007000, 10007100, false);
     // T4: the private queue marker after a lower present; unavailable keeps no times.
-    logPacingPresentMarkerGpu(17, 4, 9, true, true, 10008000, 10008050);
-    logPacingPresentMarkerGpu(17, 5, 10, false, false, 10009000, 10009050);
+    logPacingPresentMarkerGpu(17, 4, 9, true, true, 10008000, 10008050, 10007200, 10007250);
+    logPacingPresentMarkerGpu(17, 5, 10, false, false, 10009000, 10009050, 10008200, 10008250);
+    logPacingPresentMarkerGpu(17, 6, 11, false, false, 0, 0, 0, 0);
     // PT4: one gated entry with two stages, one dropped entry with none, and a second swapchain. Each swapchain writes its time
     // domain once, from its first entry; the second call on the first swapchain writes none.
     const std::array past{

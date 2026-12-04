@@ -633,9 +633,11 @@ namespace fgvk::layer::present_diagnostics {
     void logPacingRealCopyGpu(uint64_t context, uint64_t source, bool available,
         int64_t copyStartNs, int64_t copyEndNs, bool gameQueue) noexcept;
     /// T4: the private queue's GPU marker submitted right after a lower present, joined by its
-    /// feedback id. Unavailable markers keep no times.
+    /// feedback id. Unavailable GPU timestamps are zero. The CPU submit bounds describe the
+    /// attempted call, and are zero if no marker slot was available.
     void logPacingPresentMarkerGpu(uint64_t context, uint64_t source, uint64_t feedback, bool generated,
-        bool available, int64_t markerStartNs, int64_t markerEndNs) noexcept;
+        bool available, int64_t markerStartNs, int64_t markerEndNs,
+        int64_t submitStartNs, int64_t submitEndNs) noexcept;
     /// Diagnostic: one line per process for the first split step that cannot start.
     void reportPacingGpuSplitUnavailable(std::string_view reason, std::string_view detail) noexcept;
 

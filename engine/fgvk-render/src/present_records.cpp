@@ -562,7 +562,9 @@ void formatPacingPresentMarkerGpu(const PacingPresentMarkerPayload& payload, std
          << " pid=" << getpid() << " context=" << payload.context << " source=" << payload.source
          << " feedback=" << payload.feedback << " generated=" << payload.generated
          << " available=" << payload.available << " marker_start_ns=" << payload.markerStartNs
-         << " marker_end_ns=" << payload.markerEndNs << '\n';
+         << " marker_end_ns=" << payload.markerEndNs
+         << " marker_submit_start_ns=" << payload.submitStartNs
+         << " marker_submit_end_ns=" << payload.submitEndNs << '\n';
 }
 
 void formatAcquireDriver(const PacingAcquireDriverPayload& payload, std::ostream& line) {
