@@ -2,6 +2,12 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
+## 1.6.0
+
+- **Per-game settings:** choose the frame generation backend, Lossless Scaling DLL and precision for each profile. Existing global values still apply when a profile has no override. FP32 is the factory default. New profiles carry over the selected profile's FP16 setting and use factory settings for everything else.
+- **Pacing:** Batch hold and Pacing correction are in the profile's Experimental section and default to Off. With Batch hold off, early generated frames are spread between real frames. When an output batch joins one already in progress, it preserves the scheduled slots.
+- **Live readings:** the settings window can show FPS, skipped frames, presentation modes and latency without a pacing capture. On native Wayland, latency starts at the game's simulation marker when available and falls back to its Vulkan present call.
+
 ## 1.5.2
 
 - **Batch hold on by default:** each output batch starts about 2 ms after its frames are ready, phase-locked to the batch cadence, so generated frames stay evenly spaced (at 4×, 99% of frames on screen for exactly one refresh). New installs and profiles without a saved `batch_hold` use it; a saved value is kept.
