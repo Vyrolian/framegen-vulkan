@@ -2691,15 +2691,12 @@ namespace {
                           << configurationUpdate.recreationRequestedContexts
                           << '\n';
             if (configurationUpdate.processRestartDeferredContexts > 0 ||
-                    configurationUpdate.processProfileChangeDeferred ||
-                    configurationUpdate.globalChangeDeferred) {
+                    configurationUpdate.processProfileChangeDeferred) {
                 std::cerr << "framegen-vulkan: process-static backend configuration remains "
                              "pending until the game restarts; contexts="
                           << configurationUpdate.processRestartDeferredContexts
                           << "; profile="
-                          << configurationUpdate.processProfileChangeDeferred
-                          << "; global="
-                          << configurationUpdate.globalChangeDeferred << '\n';
+                          << configurationUpdate.processProfileChangeDeferred << '\n';
             }
         }
 

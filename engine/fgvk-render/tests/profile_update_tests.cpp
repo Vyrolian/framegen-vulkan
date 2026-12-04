@@ -402,17 +402,6 @@ int main() {
     expect(existingBackendProfile.gpu == backendProfile.gpu,
         "A swapchain recreation lost the process-wide backend GPU identity");
 
-    const ls::GlobalConf backendGlobal{
-        .dll = "/first/Lossless.dll",
-        .allow_fp16 = true,
-    };
-    auto requestedGlobal = backendGlobal;
-    requestedGlobal.allow_fp16 = false;
-    expect(backendGlobalChangePending(backendGlobal, requestedGlobal),
-        "A process-static global change was not retained as pending");
-    expect(!backendGlobalChangePending(backendGlobal, backendGlobal) &&
-            !backendGlobalChangePending(std::nullopt, requestedGlobal),
-        "An applied or not-yet-constructed backend was marked pending");
     expect(backendProfileChangePending(
             backendProfile, requestedBackendProfile),
         "A process-static profile change was not retained as pending");
@@ -867,13 +856,13 @@ int main() {
         auto current = fixedProfile();
         current.base_fps_cap = 60;
         auto next = current;
-        next.batch_hold = false;
+        next.batch_hold = true;
         const auto plan = planProfileUpdate(current, next, 3, true);
-        expect(!plan.appliedProfile.batch_hold &&
+        expect(plan.appliedProfile.batch_hold &&
                 plan.decision.action == ProfileUpdateAction::NoRuntimeChange &&
                 !plan.decision.swapchainRecreationDeferred && !plan.decision.processRestartDeferred,
             "A batch_hold change must apply live without a recreation or restart");
-        expect(ls::GameConf{}.batch_hold, "batch_hold must default to on");
+        expect(!ls::GameConf{}.batch_hold, "batch_hold must default to off");
     }
 
     std::cout << "profile update tests passed\n";

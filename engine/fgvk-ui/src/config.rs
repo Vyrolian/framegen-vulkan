@@ -36,11 +36,11 @@ pub const FLOW_SCALE_RANGE: RangeInclusive<f64> = 0.25..=1.0;
 /// Values shown for keys the file leaves out. They match the Renderer defaults.
 const DEFAULT_MULTIPLIER: i64 = 2;
 const DEFAULT_FLOW_SCALE: f64 = 0.8;
-const DEFAULT_ALLOW_FP16: bool = true;
+const DEFAULT_ALLOW_FP16: bool = false;
 const DEFAULT_OPTICAL_FLOW: bool = true;
-const DEFAULT_REAL_PRESENT_LEAD: bool = true;
+const DEFAULT_REAL_PRESENT_LEAD: bool = false;
 const DEFAULT_PERFORMANCE_MODE: bool = false;
-const DEFAULT_BATCH_HOLD: bool = true;
+const DEFAULT_BATCH_HOLD: bool = false;
 
 /// Chooses the configuration path from an environment lookup.
 ///
@@ -126,6 +126,10 @@ pub struct Profile {
     pub performance_mode: bool,
     /// Start each output batch about 2 ms after its frames are ready. Off starts it at readiness.
     pub batch_hold: bool,
+    pub real_present_lead: bool,
+    pub dll: Option<String>,
+    pub allow_fp16: bool,
+    pub optical_flow: bool,
 }
 
 /// Typed snapshot of the parts of the file the window edits.
@@ -133,10 +137,6 @@ pub struct Profile {
 pub struct Settings {
     pub profiles: Vec<Profile>,
     pub default_profile: Option<String>,
-    pub dll: Option<String>,
-    pub allow_fp16: bool,
-    pub optical_flow: bool,
-    pub real_present_lead: bool,
 }
 
 /// What the window should show for the file right now.
@@ -215,14 +215,6 @@ impl Config {
             Document::Ready(doc) => ConfigView::Ready(Settings {
                 profiles: read_profiles(doc),
                 default_profile: read_default_profile(doc).map(str::to_owned),
-                dll: read_global_dll(doc),
-                allow_fp16: read_global_allow_fp16(doc),
-                optical_flow: read_global_bool(doc, "optical_flow", DEFAULT_OPTICAL_FLOW),
-                real_present_lead: read_global_bool(
-                    doc,
-                    "real_present_lead",
-                    DEFAULT_REAL_PRESENT_LEAD,
-                ),
             }),
         }
     }
@@ -270,9 +262,13 @@ impl Config {
         outcome
     }
 
-    pub fn add_profile(&mut self, name: &str) -> Result<ProfileKey, String> {
+    pub fn add_profile(
+        &mut self,
+        name: &str,
+        precision_source: Option<&ProfileKey>,
+    ) -> Result<ProfileKey, String> {
         let name = clean_name(name)?.to_owned();
-        let index = self.edit(|doc| append_profile(doc, &name))?;
+        let index = self.edit(|doc| append_profile(doc, &name, precision_source))?;
         Ok(ProfileKey { index, name })
     }
 
@@ -363,42 +359,27 @@ impl Config {
         })
     }
 
-    /// `None` removes the `dll` key. The `[global]` table is created only when a path is set.
-    pub fn set_global_dll(&mut self, dll: Option<&str>) -> Result<(), String> {
-        let dll = dll.map(str::trim).filter(|dll| !dll.is_empty());
-        self.edit(|doc| {
-            write_global_dll(doc, dll);
-            Ok(())
+    pub fn set_dll(&mut self, key: &ProfileKey, dll: &str) -> Result<(), String> {
+        self.edit_profile(key, |table| {
+            set_value(table, "dll", Value::from(dll.trim()));
         })
     }
 
-    /// Writes `[global] allow_fp16`. The `[global]` table is created when the file has none.
-    pub fn set_global_allow_fp16(&mut self, value: bool) -> Result<(), String> {
-        self.edit(|doc| {
-            if let Some(global) = global_mut(doc) {
-                set_value(global, "allow_fp16", Value::from(value));
-            }
-            Ok(())
+    pub fn set_allow_fp16(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
+        self.edit_profile(key, |table| {
+            set_value(table, "allow_fp16", Value::from(value));
         })
     }
 
-    /// Writes `[global] optical_flow`. The `[global]` table is created when the file has none.
-    pub fn set_global_optical_flow(&mut self, value: bool) -> Result<(), String> {
-        self.edit(|doc| {
-            if let Some(global) = global_mut(doc) {
-                set_value(global, "optical_flow", Value::from(value));
-            }
-            Ok(())
+    pub fn set_optical_flow(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
+        self.edit_profile(key, |table| {
+            set_value(table, "optical_flow", Value::from(value));
         })
     }
 
-    /// Writes `[global] real_present_lead`. The `[global]` table is created when the file has none.
-    pub fn set_global_real_present_lead(&mut self, value: bool) -> Result<(), String> {
-        self.edit(|doc| {
-            if let Some(global) = global_mut(doc) {
-                set_value(global, "real_present_lead", Value::from(value));
-            }
-            Ok(())
+    pub fn set_real_present_lead(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
+        self.edit_profile(key, |table| {
+            set_value(table, "real_present_lead", Value::from(value));
         })
     }
 
@@ -506,22 +487,35 @@ fn new_profile(name: &str) -> Table {
     table.insert("multiplier", value(DEFAULT_MULTIPLIER));
     table.insert("flow_scale", value(DEFAULT_FLOW_SCALE));
     table.insert("base_fps_cap", value(0_i64));
+    // Explicit defaults keep legacy global values from leaking into new profiles.
+    table.insert("dll", value(""));
+    table.insert("allow_fp16", value(DEFAULT_ALLOW_FP16));
+    table.insert("optical_flow", value(DEFAULT_OPTICAL_FLOW));
+    table.insert("real_present_lead", value(DEFAULT_REAL_PRESENT_LEAD));
     table
 }
 
 fn read_profiles(doc: &DocumentMut) -> Vec<Profile> {
+    let legacy = doc.get("global").and_then(Item::as_table_like);
     profiles_ref(doc)
         .map(|profiles| {
             profiles
                 .iter()
                 .enumerate()
-                .map(|(index, table)| read_profile(index, table))
+                .map(|(index, table)| read_profile(index, table, legacy))
                 .collect()
         })
         .unwrap_or_default()
 }
 
-fn read_profile(index: usize, table: &Table) -> Profile {
+fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> Profile {
+    let profile_bool = |key, default| {
+        table
+            .get(key)
+            .and_then(Item::as_bool)
+            .or_else(|| legacy?.get(key)?.as_bool())
+            .unwrap_or(default)
+    };
     let enabled = table
         .get("frame_generation_enabled")
         .and_then(Item::as_bool)
@@ -543,6 +537,15 @@ fn read_profile(index: usize, table: &Table) -> Profile {
             .get("batch_hold")
             .and_then(Item::as_bool)
             .unwrap_or(DEFAULT_BATCH_HOLD),
+        real_present_lead: profile_bool("real_present_lead", DEFAULT_REAL_PRESENT_LEAD),
+        dll: table
+            .get("dll")
+            .and_then(Item::as_str)
+            .or_else(|| legacy?.get("dll")?.as_str())
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned),
+        allow_fp16: profile_bool("allow_fp16", DEFAULT_ALLOW_FP16),
+        optical_flow: profile_bool("optical_flow", DEFAULT_OPTICAL_FLOW),
     }
 }
 
@@ -574,28 +577,6 @@ fn write_default_profile(doc: &mut DocumentMut, name: &str) {
     if let Some(global) = global_mut(doc) {
         set_value(global, "default_profile", Value::from(name));
     }
-}
-
-fn read_global_dll(doc: &DocumentMut) -> Option<String> {
-    doc.get("global")?
-        .as_table_like()?
-        .get("dll")?
-        .as_str()
-        .map(str::to_owned)
-}
-
-/// A missing table, a missing key and a non-boolean value all read as the renderer default.
-fn read_global_allow_fp16(doc: &DocumentMut) -> bool {
-    read_global_bool(doc, "allow_fp16", DEFAULT_ALLOW_FP16)
-}
-
-/// A missing table, a missing key and a non-boolean value all read as `default`.
-fn read_global_bool(doc: &DocumentMut, key: &str, default: bool) -> bool {
-    doc.get("global")
-        .and_then(Item::as_table_like)
-        .and_then(|global| global.get(key))
-        .and_then(Item::as_bool)
-        .unwrap_or(default)
 }
 
 fn int_or(table: &Table, key: &str, default: i64) -> i64 {
@@ -636,13 +617,27 @@ fn ensure_profiles(doc: &mut DocumentMut) -> Result<&mut ArrayOfTables, String> 
     profiles_mut(doc)
 }
 
-/// Appends a profile with the specified defaults and returns its index.
-fn append_profile(doc: &mut DocumentMut, name: &str) -> Result<usize, String> {
+/// Appends a fresh profile, carrying over only the selected precision.
+fn append_profile(
+    doc: &mut DocumentMut,
+    name: &str,
+    precision_source: Option<&ProfileKey>,
+) -> Result<usize, String> {
+    let mut profile = new_profile(name);
+    if let Some(source) = precision_source {
+        let index = verified_index(doc, source)?;
+        let selected = profiles_ref(doc)
+            .and_then(|profiles| profiles.get(index))
+            .ok_or_else(|| STALE_PROFILE.to_owned())?;
+        let legacy = doc.get("global").and_then(Item::as_table_like);
+        let allow_fp16 = read_profile(index, selected, legacy).allow_fp16;
+        set_value(&mut profile, "allow_fp16", Value::from(allow_fp16));
+    }
     let profiles = ensure_profiles(doc)?;
     if name_taken(profiles, name, None) {
         return Err(taken(name));
     }
-    profiles.push(new_profile(name));
+    profiles.push(profile);
     Ok(profiles.len() - 1)
 }
 
@@ -751,24 +746,6 @@ fn global_mut(doc: &mut DocumentMut) -> Option<&mut dyn TableLike> {
         doc.insert("global", Item::Table(Table::new()));
     }
     doc.get_mut("global")?.as_table_like_mut()
-}
-
-fn write_global_dll(doc: &mut DocumentMut, dll: Option<&str>) {
-    match dll {
-        Some(path) => {
-            if let Some(global) = global_mut(doc) {
-                set_value(global, "dll", Value::from(path));
-            }
-        }
-        None => {
-            if let Some(global) = doc
-                .get_mut("global")
-                .and_then(|item| item.as_table_like_mut())
-            {
-                global.remove("dll");
-            }
-        }
-    }
 }
 
 /// Writes `conf.toml.tmp` beside the target, syncs it, then renames it over the target.
@@ -980,7 +957,7 @@ mod tests {
         let profile = profile_mut(&mut doc, &key(0, "Alpha")).expect("profile");
         Mode::Fixed(4).write(profile);
         write_active_in(profile, &["Game.exe".to_owned(), "New.exe".to_owned()]);
-        write_global_dll(&mut doc, Some("C:/games/Lossless.dll"));
+        set_value(profile, "dll", Value::from("C:/games/Lossless.dll"));
         let out = doc.to_string();
 
         assert!(out.contains("# top comment"));
@@ -996,30 +973,6 @@ mod tests {
         assert!(out.contains("dll = \"C:/games/Lossless.dll\""));
     }
 
-    #[test]
-    fn global_table_is_created_only_when_the_dll_path_is_set() {
-        let mut doc = parse("version = 2\n\n[[profile]]\nname = \"Alpha\"\n");
-        write_global_dll(&mut doc, None);
-        assert!(
-            doc.get("global").is_none(),
-            "clearing without a table creates nothing"
-        );
-
-        write_global_dll(&mut doc, Some("C:/Lossless.dll"));
-        assert_eq!(
-            doc["global"]["dll"].as_str(),
-            Some("C:/Lossless.dll"),
-            "setting a path creates the table"
-        );
-
-        write_global_dll(&mut doc, None);
-        assert!(doc["global"]
-            .as_table_like()
-            .expect("table")
-            .get("dll")
-            .is_none());
-    }
-
     fn ready(config: &Config) -> Settings {
         match config.view() {
             ConfigView::Ready(settings) => settings,
@@ -1031,8 +984,8 @@ mod tests {
     fn missing_fp16_and_performance_keys_read_as_defaults() {
         let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\n");
         assert!(
-            read_global_allow_fp16(&doc),
-            "missing [global] reads as allowed"
+            !profiles(&doc)[0].allow_fp16,
+            "missing precision setting reads as FP32"
         );
         assert!(
             !profiles(&doc).remove(0).performance_mode,
@@ -1042,7 +995,7 @@ mod tests {
         let doc = parse(
             "version = 2\n\n[global]\nallow_fp16 = \"no\"\n\n[[profile]]\nname = \"Bare\"\nperformance_mode = 1\n",
         );
-        assert!(read_global_allow_fp16(&doc), "non-boolean reads as allowed");
+        assert!(!profiles(&doc)[0].allow_fp16, "non-boolean reads as FP32");
         assert!(
             !profiles(&doc).remove(0).performance_mode,
             "non-boolean reads as off"
@@ -1062,17 +1015,20 @@ mod tests {
         fs::write(&path, fixture).expect("write fixture");
         let mut config = Config::open(Ok(path.clone()));
         assert!(
-            ready(&config).optical_flow,
+            ready(&config).profiles[0].optical_flow,
             "missing key means the built-in optical flow"
         );
 
         for enabled in [false, true, false] {
             config
-                .set_global_optical_flow(enabled)
+                .set_optical_flow(&key(0, "Alpha"), enabled)
                 .expect("save toggle");
             let settings = ready(&Config::open(Ok(path.clone())));
-            assert_eq!(settings.optical_flow, enabled);
-            assert_eq!(settings.dll.as_deref(), Some("/games/Lossless.dll"));
+            assert_eq!(settings.profiles[0].optical_flow, enabled);
+            assert_eq!(
+                settings.profiles[0].dll.as_deref(),
+                Some("/games/Lossless.dll")
+            );
             assert!((settings.profiles[0].flow_scale - 0.85).abs() < f64::EPSILON);
             assert!(settings.profiles[0].performance_mode);
         }
@@ -1087,23 +1043,28 @@ mod tests {
         let alpha = key(0, "Alpha");
 
         let settings = ready(&config);
-        assert!(settings.allow_fp16, "BASE writes allow_fp16 = true");
+        assert!(
+            settings.profiles[0].allow_fp16,
+            "BASE writes allow_fp16 = true"
+        );
         assert!(!settings.profiles[0].performance_mode);
 
-        config.set_global_allow_fp16(false).expect("fp16 off saves");
+        config
+            .set_allow_fp16(&key(0, "Alpha"), false)
+            .expect("fp16 off saves");
         config
             .set_performance_mode(&alpha, true)
             .expect("performance mode on saves");
         let settings = ready(&config);
-        assert!(!settings.allow_fp16);
+        assert!(!settings.profiles[0].allow_fp16);
         assert!(settings.profiles[0].performance_mode);
 
-        config.set_global_allow_fp16(true).expect("fp16 on saves");
+        config.set_allow_fp16(&alpha, true).expect("fp16 on saves");
         config
             .set_performance_mode(&alpha, false)
             .expect("performance mode off saves");
         let settings = ready(&config);
-        assert!(settings.allow_fp16);
+        assert!(settings.profiles[0].allow_fp16);
         assert!(!settings.profiles[0].performance_mode);
         fs::remove_dir_all(&dir).ok();
     }
@@ -1130,16 +1091,16 @@ mod tests {
     }
 
     #[test]
-    fn batch_hold_defaults_on_and_round_trips() {
+    fn batch_hold_defaults_off_and_round_trips() {
         let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\n");
         assert!(
-            profiles(&doc).remove(0).batch_hold,
-            "missing key reads as on"
+            !profiles(&doc).remove(0).batch_hold,
+            "missing key reads as off"
         );
         let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\nbatch_hold = 0\n");
         assert!(
-            profiles(&doc).remove(0).batch_hold,
-            "non-boolean reads as the default (on)"
+            !profiles(&doc).remove(0).batch_hold,
+            "non-boolean reads as the default (off)"
         );
 
         let dir = temp_dir("batch-hold");
@@ -1147,7 +1108,7 @@ mod tests {
         fs::write(&path, BASE).expect("write fixture");
         let mut config = Config::open(Ok(path.clone()));
         let alpha = key(0, "Alpha");
-        assert!(ready(&config).profiles[0].batch_hold);
+        assert!(!ready(&config).profiles[0].batch_hold);
         config
             .set_batch_hold(&alpha, true)
             .expect("batch hold on saves");
@@ -1162,65 +1123,52 @@ mod tests {
     }
 
     #[test]
-    fn real_present_lead_defaults_on_and_round_trips() {
-        let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\n");
-        assert!(read_global_bool(
-            &doc,
-            "real_present_lead",
-            DEFAULT_REAL_PRESENT_LEAD
-        ));
-
-        let dir = temp_dir("real-present-lead");
+    fn profile_settings_override_legacy_values_and_stay_independent() {
+        let dir = temp_dir("profile-settings");
         let path = dir.join(FILE_NAME);
-        let text =
-            "version = 2\n\n[global]\npacing_correction = false\n\n[[profile]]\nname = \"Alpha\"\n";
+        let text = "version = 2\n[global]\nallow_fp16 = true\noptical_flow = false\ndll = '/shared/Lossless.dll'\nreal_present_lead = true\n[[profile]]\nname = 'Alpha'\n[[profile]]\nname = 'Beta'\n";
         fs::write(&path, text).expect("write fixture");
         let mut config = Config::open(Ok(path.clone()));
-        assert!(ready(&config).real_present_lead, "missing key reads as on");
+        let alpha = key(0, "Alpha");
+        let beta = ready(&config).profiles[1].clone();
+        assert!(beta.real_present_lead && beta.allow_fp16 && !beta.optical_flow);
+        assert_eq!(beta.dll.as_deref(), Some("/shared/Lossless.dll"));
 
         config
-            .set_global_real_present_lead(false)
-            .expect("real present lead off saves");
-        let settings = ready(&config);
-        assert!(!settings.real_present_lead);
-        let out = fs::read_to_string(&path).expect("read back");
-        assert!(out.contains("real_present_lead = false"), "{out}");
-        assert!(out.contains("pacing_correction = false"), "{out}");
-
+            .set_real_present_lead(&alpha, false)
+            .expect("save correction");
         config
-            .set_global_real_present_lead(true)
-            .expect("real present lead on saves");
-        assert!(ready(&config).real_present_lead);
-
-        let bare = dir.join("bare.toml");
-        fs::write(&bare, "version = 2\n\n[[profile]]\nname = \"Alpha\"\n").expect("write fixture");
-        let mut config = Config::open(Ok(bare.clone()));
-        config
-            .set_global_real_present_lead(true)
-            .expect("creates [global]");
-        let saved = fs::read_to_string(&bare).expect("read back");
-        assert!(
-            saved.contains("[global]\nreal_present_lead = true"),
-            "{saved}"
-        );
+            .set_allow_fp16(&alpha, false)
+            .expect("save precision");
+        config.set_optical_flow(&alpha, true).expect("save backend");
+        config.set_dll(&alpha, "").expect("clear inherited DLL");
+        let settings = ready(&Config::open(Ok(path)));
+        assert_eq!(settings.profiles[1], beta);
+        let changed = &settings.profiles[0];
+        assert!(!changed.real_present_lead && !changed.allow_fp16 && changed.optical_flow);
+        assert!(changed.dll.is_none());
         fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn fp16_setter_creates_global_when_the_file_has_none() {
-        let dir = temp_dir("fp16-create");
-        let path = dir.join(FILE_NAME);
-        fs::write(&path, "version = 2\n\n[[profile]]\nname = \"Alpha\"\n").expect("write fixture");
-        let mut config = Config::open(Ok(path.clone()));
-        assert!(ready(&config).allow_fp16, "missing table reads as allowed");
+    fn new_profile_uses_factory_values_with_a_custom_default_profile() {
+        let mut doc = parse("version = 2\n[global]\ndefault_profile = 'Beta'\ndll = '/shared/Lossless.dll'\nallow_fp16 = true\noptical_flow = false\nreal_present_lead = true\n[[profile]]\nname = 'Alpha'\nbatch_hold = true\nmultiplier = 4\n[[profile]]\nname = 'Beta'\nactive_in = ['Beta.exe']\nallow_fp16 = false\nbase_fps_cap = 60\n");
+        let existing = read_profiles(&doc);
+        let mut expected = read_profiles(&default_document()).remove(0);
+        let index = append_profile(&mut doc, "New", None).expect("add profile");
+        expected.key = key(index, "New");
+        let profiles = read_profiles(&doc);
+        assert_eq!(profiles[..index], existing);
+        assert_eq!(profiles[index], expected);
+        assert!(profiles[index].active_in.is_empty());
+        assert!(profiles[index].dll.is_none());
+        assert!(!profiles[index].allow_fp16);
+        assert_eq!(read_default_profile(&doc), Some("Beta"));
 
-        config.set_global_allow_fp16(false).expect("fp16 off saves");
-        let saved = fs::read_to_string(&path).expect("read back");
-        assert!(saved.contains("[global]\nallow_fp16 = false"), "{saved}");
-        let settings = ready(&config);
-        assert!(!settings.allow_fp16);
-        assert_eq!(settings.profiles[0].key.name, "Alpha", "profile is kept");
-        fs::remove_dir_all(&dir).ok();
+        let index = append_profile(&mut doc, "FP16", Some(&key(0, "Alpha"))).expect("add profile");
+        expected.key = key(index, "FP16");
+        expected.allow_fp16 = true;
+        assert_eq!(read_profiles(&doc)[index], expected);
     }
 
     #[test]
@@ -1231,7 +1179,9 @@ mod tests {
         fs::write(&path, text).expect("write fixture");
         let mut config = Config::open(Ok(path.clone()));
 
-        config.set_global_allow_fp16(false).expect("fp16 off saves");
+        config
+            .set_allow_fp16(&key(0, "Alpha"), false)
+            .expect("fp16 off saves");
         config
             .set_performance_mode(&key(0, "Alpha"), true)
             .expect("performance mode on saves");
@@ -1241,7 +1191,8 @@ mod tests {
         assert!(out.contains("future_root = \"keep\""));
         assert!(out.contains("# fp16 note"));
         assert!(
-            out.contains("allow_fp16 = false # trailing fp16 note"),
+            out.contains("allow_fp16 = true # trailing fp16 note")
+                && out.contains("allow_fp16 = false"),
             "{out}"
         );
         assert!(out.contains("future_global = 7"));
@@ -1333,8 +1284,8 @@ mod tests {
         rename_profile_in(&mut doc, &key(0, "One"), "One")
             .expect("keeping the same name is allowed");
         rename_profile_in(&mut doc, &key(1, "Two"), "Three").expect("unique rename succeeds");
-        assert_eq!(append_profile(&mut doc, "One"), Err(taken("One")));
-        assert_eq!(append_profile(&mut doc, "Four"), Ok(2));
+        assert_eq!(append_profile(&mut doc, "One", None), Err(taken("One")));
+        assert_eq!(append_profile(&mut doc, "Four", None), Ok(2));
         let names: Vec<String> = profiles(&doc).into_iter().map(|p| p.key.name).collect();
         assert_eq!(names, ["One", "Three", "Four"]);
     }
@@ -1385,7 +1336,9 @@ mod tests {
         fs::write(&path, BASE).expect("write fixture");
         let mut config = Config::open(Ok(path.clone()));
         let alpha = key(0, "Alpha");
-        let beta = config.add_profile("Beta").expect("add second profile");
+        let beta = config
+            .add_profile("Beta", None)
+            .expect("add second profile");
 
         config
             .set_default_profile(&alpha, true)
@@ -1457,8 +1410,8 @@ mod tests {
             config.create_default().is_err(),
             "create refuses to replace a file"
         );
-        assert!(config.set_global_dll(Some("C:/x.dll")).is_err());
-        assert!(config.set_global_allow_fp16(false).is_err());
+        assert!(config.set_dll(&key(0, "Alpha"), "C:/x.dll").is_err());
+        assert!(config.set_allow_fp16(&key(0, "Alpha"), false).is_err());
         assert!(config.set_performance_mode(&key(0, "oops"), true).is_err());
 
         assert_eq!(fs::read_to_string(&path).expect("read back"), broken);

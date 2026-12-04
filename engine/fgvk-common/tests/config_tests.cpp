@@ -59,7 +59,9 @@ namespace {
             left.ultra_performance == right.ultra_performance &&
             left.flow_scale == right.flow_scale &&
             left.performance_mode == right.performance_mode &&
-            left.pacing == right.pacing;
+            left.pacing == right.pacing &&
+            left.backend == right.backend &&
+            left.real_present_lead == right.real_present_lead;
     }
 
     // GPU Headroom was removed. Files that still carry its key load whatever
@@ -82,8 +84,8 @@ namespace {
         const auto dll = directory / "removed-Lossless.dll";
         const auto path = directory / "optional-lossless.toml";
         ls::ConfigFile fixture;
-        fixture.global().dll = dll.string();
         ls::GameConf game;
+        game.backend.dll = dll.string();
         game.name = "dll-optional";
         game.active_in = {"Game.exe"};
         game.frame_generation_provisioned = false;
@@ -93,7 +95,7 @@ namespace {
             if (installed) writeText(dll, "synthetic input");
             else std::filesystem::remove(dll);
             ls::ConfigFile parsed(path);
-            expect(parsed.global().dll == dll.string() && sameGameConf(parsed.profiles().front(), game),
+            expect(sameGameConf(parsed.profiles().front(), game),
                 "DLL removal must not invalidate or reset a profile without frame generation");
             parsed.write(path);
         }
@@ -105,7 +107,7 @@ namespace {
         setenv("FGVK_DLL_PATH", dll.c_str(), 1);
         setenv("FGVK_FRAME_GENERATION_PROVISIONED", "0", 1);
         const ls::WatchedConfig environment;
-        expect(environment.get().global().dll == dll.string() &&
+        expect(environment.get().profiles().front().backend.dll == dll.string() &&
                 !environment.get().profiles().front().frame_generation_provisioned,
             "A missing environment DLL must not block a profile without frame generation");
         unsetenv("FGVK_ENV");
@@ -359,24 +361,24 @@ dynamic_cadence_probe_interval_seconds = 0.5
             "Rewriting a configuration must never write the retired low_latency key");
     }
 
-    // batch_hold defaults on for a profile that omits it, keeps an explicit off across a rewrite, and
+    // batch_hold defaults off for a profile that omits it, keeps an explicit on across a rewrite, and
     // sameGameConf tells the two apart.
     void testBatchHoldKey(const std::filesystem::path& directory) {
         const auto path = directory / "batch-hold.toml";
         writeText(path, "version = 2\n[[profile]]\nname = 'game'\n");
         const ls::ConfigFile omitted(path);
-        expect(omitted.profiles().front().batch_hold,
-            "A profile without batch_hold must read as on");
-        writeText(path, "version = 2\n[[profile]]\nname = 'game'\nbatch_hold = false\n");
-        const ls::ConfigFile off(path);
-        expect(!off.profiles().front().batch_hold, "An explicit batch_hold = false must be read");
-        expect(!sameGameConf(omitted.profiles().front(), off.profiles().front()),
+        expect(!omitted.profiles().front().batch_hold,
+            "A profile without batch_hold must read as off");
+        writeText(path, "version = 2\n[[profile]]\nname = 'game'\nbatch_hold = true\n");
+        const ls::ConfigFile on(path);
+        expect(on.profiles().front().batch_hold, "An explicit batch_hold = true must be read");
+        expect(!sameGameConf(omitted.profiles().front(), on.profiles().front()),
             "sameGameConf must distinguish batch_hold");
-        off.write(path);
-        expect(readText(path).find("batch_hold = false") != std::string::npos,
-            "Rewriting a configuration must keep batch_hold = false");
-        expect(!ls::ConfigFile(path).profiles().front().batch_hold,
-            "A rewritten batch_hold = false must read back as off");
+        on.write(path);
+        expect(readText(path).find("batch_hold = true") != std::string::npos,
+            "Rewriting a configuration must keep batch_hold = true");
+        expect(ls::ConfigFile(path).profiles().front().batch_hold,
+            "A rewritten batch_hold = true must read back as on");
     }
 
 int main() {
@@ -420,61 +422,47 @@ int main() {
     ls::ConfigFile::createDefaultConfigFile(defaultPath);
     const ls::ConfigFile generatedDefaults(defaultPath);
     const ls::ConfigFile inMemoryDefaults;
-    expect(ls::GlobalConf{}.allow_fp16 &&
-            generatedDefaults.global().allow_fp16 &&
-            inMemoryDefaults.global().allow_fp16,
-        "Renderer defaults must allow FP16 on supported hardware");
-    expect(generatedDefaults.global().dll == inMemoryDefaults.global().dll &&
-            generatedDefaults.global().allow_fp16 ==
-                inMemoryDefaults.global().allow_fp16 &&
-            std::ranges::equal(
-                generatedDefaults.profiles(), inMemoryDefaults.profiles(),
-                sameGameConf
-            ),
+    expect(std::ranges::equal(
+               generatedDefaults.profiles(), inMemoryDefaults.profiles(), sameGameConf),
         "The documented default TOML and in-memory examples must stay equivalent");
+    for (const auto& profile : generatedDefaults.profiles()) {
+        expect(!profile.backend.allow_fp16 && profile.backend.optical_flow &&
+               !profile.backend.dll && !profile.real_present_lead,
+            "New profiles default to FP32, built-in optical flow, and correction off");
+    }
 
     const auto precisionPath = directory / "precision.toml";
-    writeText(precisionPath, "version = 2\n[[profile]]\nname = 'legacy'\nhdr_quality = 'performance'\nmultiplier = 3\n");
-    expect(ls::ConfigFile(precisionPath).profiles().front().multiplier == 3,
-        "A retired profile key must not prevent loading supported settings");
-    for (const std::string_view global : {"", "[global]\n", "[global]\nallow_fp16 = true\n"}) {
-        writeText(precisionPath, "version = 2\n" + std::string(global) + "[[profile]]\n");
-        expect(ls::ConfigFile(precisionPath).global().allow_fp16,
-            "Omitting the global section or FP16 setting must still allow FP16");
-    }
-    writeText(precisionPath, "version = 2\n[global]\nallow_fp16 = false\n[[profile]]\n");
-    const ls::ConfigFile fp32Config(precisionPath);
-    expect(!fp32Config.global().allow_fp16,
-        "An explicit FP32 setting must override the FP16 default");
-    fp32Config.write(precisionPath);
-    expect(!ls::ConfigFile(precisionPath).global().allow_fp16,
-        "Saving an existing FP32 configuration must preserve its precision");
-    expect(ls::GlobalConf{}.real_present_lead && generatedDefaults.global().real_present_lead &&
-            inMemoryDefaults.global().real_present_lead && fp32Config.global().real_present_lead,
-        "Real present lead must default on, also when the key is missing");
-    writeText(precisionPath, "version = 2\n[global]\npacing_correction = true\nreal_present_lead = false\n[[profile]]\n");
+    writeText(precisionPath, "version = 2\n[global]\nallow_fp16 = false\noptical_flow = false\n"
+        "dll = '/shared/Lossless.dll'\nreal_present_lead = true\nreflex_queue_drain = false\n"
+        "[[profile]]\nname = 'legacy'\nhdr_quality = 'performance'\nmultiplier = 3\n"
+        "[[profile]]\nname = 'override'\nallow_fp16 = true\noptical_flow = true\n"
+        "dll = ''\nreal_present_lead = false\n");
+    const ls::ConfigFile profilesWithLegacyDefaults(precisionPath);
+    const auto& legacy = profilesWithLegacyDefaults.profiles()[0];
+    const auto& explicitProfile = profilesWithLegacyDefaults.profiles()[1];
+    expect(!legacy.backend.allow_fp16 && !legacy.backend.optical_flow &&
+            legacy.backend.dll == "/shared/Lossless.dll" && legacy.real_present_lead &&
+            legacy.multiplier == 3,
+        "Existing profiles inherit their previous global values");
+    expect(explicitProfile.backend == ls::ProfileBackend{.allow_fp16 = true} && !explicitProfile.real_present_lead,
+        "Explicit profile settings override global values, including a cleared DLL");
+    profilesWithLegacyDefaults.write(precisionPath);
+    const ls::ConfigFile rewritten(precisionPath);
+    expect(std::ranges::equal(profilesWithLegacyDefaults.profiles(), rewritten.profiles(), sameGameConf),
+        "Writing per-profile settings preserves both inherited values and overrides");
+    const auto saved = readText(precisionPath);
+    expect(saved.find("real_present_lead") > saved.find("[[profile]]") &&
+            saved.find("allow_fp16") > saved.find("[[profile]]") &&
+            saved.find("reflex_queue_drain") == std::string::npos,
+        "Writing migrates supported settings into profiles and drops retired keys");
+
+    writeText(precisionPath, "version = 2\n[global]\npacing_correction = true\n[[profile]]\n");
     const ls::ConfigFile unleaded(precisionPath);
-    expect(!unleaded.global().real_present_lead,
+    expect(!unleaded.profiles().front().real_present_lead,
         "The retired pacing_correction key must not affect real_present_lead");
     unleaded.write(precisionPath);
     expect(readText(precisionPath).find("pacing_correction") == std::string::npos,
         "Saving must omit the retired pacing_correction key");
-    expect(!ls::ConfigFile(precisionPath).global().real_present_lead,
-        "Saving must preserve real_present_lead = false");
-    expect(ls::GlobalConf{}.optical_flow && generatedDefaults.global().optical_flow &&
-            inMemoryDefaults.global().optical_flow && fp32Config.global().optical_flow,
-        "Optical flow must default on, also when the key is missing");
-    writeText(precisionPath, "version = 2\n[global]\noptical_flow = false\n[[profile]]\n");
-    const ls::ConfigFile lossless(precisionPath);
-    expect(!lossless.global().optical_flow,
-        "An explicit optical_flow = false must select Lossless Scaling");
-    lossless.write(precisionPath);
-    expect(!ls::ConfigFile(precisionPath).global().optical_flow,
-        "Saving must preserve optical_flow = false");
-    writeText(precisionPath, "version = 2\n[global]\nreflex_queue_drain = false\nallow_fp16 = false\n[[profile]]\n");
-    const ls::ConfigFile retiredDrainKey(precisionPath);
-    expect(!retiredDrainKey.global().allow_fp16 && retiredDrainKey.global().real_present_lead,
-        "A file with a retired reflex_queue_drain key must still load, and its other global keys must still be read");
 
     const auto path = directory / "conf.toml";
     writeText(path, validConfiguration);
@@ -813,13 +801,13 @@ flow_scale = 0.95
 
     setenv("FGVK_ENV", "1", 1);
     unsetenv("FGVK_NO_FP16");
-    expect(ls::WatchedConfig{}.get().global().allow_fp16,
-        "Environment-only configuration must allow FP16 by default");
+    expect(!ls::WatchedConfig{}.get().profiles().front().backend.allow_fp16,
+        "Environment-only configuration must default to FP32");
     setenv("FGVK_NO_FP16", "1", 1);
-    expect(!ls::WatchedConfig{}.get().global().allow_fp16,
+    expect(!ls::WatchedConfig{}.get().profiles().front().backend.allow_fp16,
         "FGVK_NO_FP16=1 must preserve the explicit FP32 override");
     setenv("FGVK_NO_FP16", "0", 1);
-    expect(ls::WatchedConfig{}.get().global().allow_fp16,
+    expect(ls::WatchedConfig{}.get().profiles().front().backend.allow_fp16,
         "FGVK_NO_FP16=0 must allow FP16");
     unsetenv("FGVK_NO_FP16");
     setenv("FGVK_BASE_FPS_CAP", "30", 1);

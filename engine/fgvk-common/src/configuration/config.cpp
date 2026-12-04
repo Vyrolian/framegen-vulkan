@@ -24,14 +24,12 @@ void ConfigFile::createDefaultConfigFile(const std::filesystem::path& path) {
 
         ofs << "version = " << ConfigFile::formatVersion << R"(
 
-[global]
-# dll = '/media/games/Lossless Scaling/Lossless.dll' # required only when optical_flow = false; set it in the fgvk settings window
-allow_fp16 = true # request FP16 arithmetic; false selects FP32
-optical_flow = true # built-in optical-flow frame generation; false uses Lossless Scaling (needs dll)
-real_present_lead = true # present real frames earlier by their measured GPU wait
-
 [[profile]]
 name = "4x FG / 85% [Performance]"
+# dll = '/media/games/Lossless Scaling/Lossless.dll' # required only when optical_flow = false
+allow_fp16 = false # opt in to FP16 on supported hardware
+optical_flow = true # false selects Lossless Scaling
+real_present_lead = false # experimental; advances real presents to compensate for GPU queue delay
 active_in = [ # see the wiki for more info
     'vkcube',
     'vkcubepp'
@@ -42,7 +40,7 @@ frame_generation_provisioned = true
 frame_generation_enabled = true
 swapchain_image_count_compatibility = false
 base_fps_cap = 0
-batch_hold = true # true starts each output batch about 2 ms after its frames are ready
+batch_hold = false # experimental; true holds each output batch about 2 ms after its frames are ready
 ultra_performance = false
 flow_scale = 0.85
 performance_mode = true
@@ -61,10 +59,6 @@ multiplier = 2
 }
 
 ConfigFile::ConfigFile() {
-    this->globalConf = {
-        .allow_fp16 = true,
-        .real_present_lead = true
-    };
     this->profileConfs.emplace_back(GameConf {
         .name = "4x FG / 85% [Performance]",
         .active_in = {
@@ -161,22 +155,8 @@ namespace {
             );
         }
     }
-    /// parse the global configuration
-    GlobalConf parseGlobalConf(const toml::table& tbl) {
-        const GlobalConf conf{
-            .dll = tbl["dll"].value<std::string>(),
-            .allow_fp16 = tbl["allow_fp16"].value_or(true),
-            .real_present_lead = tbl["real_present_lead"].value_or(true),
-            .default_profile = tbl["default_profile"].value<std::string>(),
-            .optical_flow = tbl["optical_flow"].value_or(true),
-        };
-
-        // Availability belongs to LSFG loading, not profile validity.
-        // Preserve missing paths so the global section still loads.
-        return conf;
-    }
     /// parse a game profile configuration
-    GameConf parseGameConf(const toml::table& tbl) {
+    GameConf parseGameConf(const toml::table& tbl, const toml::table& legacy) {
         GameConf conf{
             .name = tbl["name"].value_or<std::string>("unnamed"),
             .active_in = activityFromString(tbl["active_in"]),
@@ -202,10 +182,17 @@ namespace {
             .performance_mode = tbl["performance_mode"].value_or(
                 GameConfDefaults::performanceMode
             ),
-            .pacing = parcingFromString(tbl["pacing"].value_or<std::string>("none"))
+            .pacing = parcingFromString(tbl["pacing"].value_or<std::string>("none")),
+            .backend = {
+                .dll = tbl["dll"].value_or(legacy["dll"].value_or<std::string>("")),
+                .allow_fp16 = tbl["allow_fp16"].value_or(legacy["allow_fp16"].value_or(ProfileBackend{}.allow_fp16)),
+                .optical_flow = tbl["optical_flow"].value_or(legacy["optical_flow"].value_or(true)),
+            },
+            .real_present_lead = tbl["real_present_lead"].value_or(legacy["real_present_lead"].value_or(false)),
         };
 
         if (conf.gpu && conf.gpu->empty()) conf.gpu.reset();
+        if (conf.backend.dll && conf.backend.dll->empty()) conf.backend.dll.reset();
         validateGameConf(conf);
         return conf;
     }
@@ -240,6 +227,11 @@ namespace {
         profile.insert("ultra_performance", conf.ultra_performance);
         profile.insert("flow_scale", conf.flow_scale);
         profile.insert("performance_mode", conf.performance_mode);
+        if (conf.backend.dll)
+            profile.insert("dll", *conf.backend.dll);
+        profile.insert("allow_fp16", conf.backend.allow_fp16);
+        profile.insert("optical_flow", conf.backend.optical_flow);
+        profile.insert("real_present_lead", conf.real_present_lead);
         switch (conf.pacing) {
             case Pacing::None:
                 profile.insert("pacing", "none");
@@ -247,26 +239,6 @@ namespace {
         }
 
         return profile;
-    }
-    /// parse the global configuration from the environment
-    GlobalConf parseGlobalConfFromEnv() {
-        GlobalConf conf{
-            .dll = std::nullopt,
-            .allow_fp16 = true,
-            .real_present_lead = true
-        };
-
-        const char* dll = std::getenv("FGVK_DLL_PATH");
-        if (dll && *dll != '\0') {
-            conf.dll = std::string(dll);
-            // an environment-only setup that names a DLL keeps using Lossless
-            conf.optical_flow = false;
-        }
-        const char* no_fp16 = std::getenv("FGVK_NO_FP16");
-        if (no_fp16 && *no_fp16 != '\0')
-            conf.allow_fp16 = std::string(no_fp16) != "1";
-
-        return conf;
     }
     /// parse a game profile configuration from the environment
     GameConf parseGameConfFromEnv() {
@@ -320,6 +292,14 @@ namespace {
         if (performance) conf.performance_mode = std::string(performance) == "1";
         const char* pacing = std::getenv("FGVK_PACING");
         if (pacing) conf.pacing = parcingFromString(std::string(pacing));
+        const char* dll = std::getenv("FGVK_DLL_PATH");
+        if (dll && *dll != '\0') {
+            conf.backend.dll = std::string(dll);
+            conf.backend.optical_flow = false;
+        }
+        const char* no_fp16 = std::getenv("FGVK_NO_FP16");
+        if (no_fp16 && *no_fp16 != '\0')
+            conf.backend.allow_fp16 = std::string(no_fp16) != "1";
 
         validateGameConf(conf);
         return conf;
@@ -340,16 +320,16 @@ ConfigFile::ConfigFile(const std::filesystem::path& path) {
         throw ls::error("unsupported configuration version");
     }
 
-    auto global = table["global"];
-    if (global && global.is_table()) {
-        this->globalConf = parseGlobalConf(*global.as_table());
-    }
+    const auto* global = table["global"].as_table();
+    const toml::table empty;
+    const auto& legacy = global ? *global : empty;
+    this->globalConf.default_profile = legacy["default_profile"].value<std::string>();
 
     auto profiles = table["profile"];
     if (profiles && profiles.is_array_of_tables()) {
         for (const auto& profile : *profiles.as_array()) {
             const auto& base = *profile.as_table();
-            auto conf = parseGameConf(base);
+            auto conf = parseGameConf(base, legacy);
             this->profileConfs.push_back(std::move(conf));
         }
     }
@@ -360,11 +340,6 @@ void ConfigFile::write(const std::filesystem::path& path) const {
     table.insert("version", ConfigFile::formatVersion);
 
     toml::table global;
-    if (this->globalConf.dll)
-        global.insert("dll", *this->globalConf.dll);
-    global.insert("allow_fp16", this->globalConf.allow_fp16);
-    global.insert("optical_flow", this->globalConf.optical_flow);
-    global.insert("real_present_lead", this->globalConf.real_present_lead);
     if (this->globalConf.default_profile)
         global.insert("default_profile", *this->globalConf.default_profile);
     table.insert("global", global);
@@ -394,7 +369,7 @@ WatchedConfig::WatchedConfig()
     : path(findConfigurationFile()) {
     if (std::getenv("FGVK_ENV")) {
         auto& config = this->configFile;
-        config.global() = parseGlobalConfFromEnv();
+        config.global() = {};
         config.profiles() = { parseGameConfFromEnv() };
 
         return;

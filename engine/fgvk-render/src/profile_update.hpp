@@ -283,15 +283,6 @@ namespace fgvk::layer {
         return applied;
     }
 
-    [[nodiscard]] inline bool backendGlobalChangePending(
-            const std::optional<ls::GlobalConf>& backendGlobal,
-            const ls::GlobalConf& requestedGlobal) {
-        return backendGlobal && (
-            backendGlobal->dll != requestedGlobal.dll ||
-            backendGlobal->allow_fp16 != requestedGlobal.allow_fp16
-        );
-    }
-
     [[nodiscard]] inline bool backendProfileChangePending(
             const std::optional<ls::GameConf>& backendProfile,
             const ls::GameConf& requestedProfile) {

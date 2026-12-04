@@ -172,4 +172,4 @@ Inside Gamescope with `FGVK_PACING_PROFILE=1` the layer owns the lower present I
 
 ## Real-frame pacing correction
 
-The **Pacing correction** checkbox enables `real_present_lead`. Vulkan GPU timestamps after the lower presents measure extra GPU wait between the final generated output and its real output. The worker advances the real output by the measured wait, up to 2.5 ms. Pacing summaries report whether the lead is active (`real_lead`) and its current value in microseconds (`real_lead_us`).
+The **Pacing correction** checkbox enables `real_present_lead` for the selected profile. Vulkan GPU timestamps after the lower presents measure extra GPU wait between the final generated output and its real output. The worker advances the real output by the measured wait, up to 2.5 ms. Pacing summaries report whether the lead is active (`real_lead`) and its current value in microseconds (`real_lead_us`).

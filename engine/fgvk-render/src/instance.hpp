@@ -33,7 +33,6 @@ namespace fgvk::layer {
         size_t processRestartDeferredContexts{0};
         size_t recreationRequestedContexts{0};
         bool processProfileChangeDeferred{false};
-        bool globalChangeDeferred{false};
     };
 
     struct SwapchainCreateModification {
@@ -64,7 +63,7 @@ namespace fgvk::layer {
         }
 
         [[nodiscard]] bool fp16RequestedAtStartup() const {
-            return this->fp16AtStartup;
+            return this->backendAtStartup.allow_fp16;
         }
 
         /// Whether the process was started inside a Gamescope session, detected once at layer init.
@@ -148,8 +147,7 @@ namespace fgvk::layer {
         ls::WatchedConfig config;
         std::optional<ls::GameConf> active_profile;
         bool frameGenerationInteropProvisionedAtStartup{false};
-        bool fp16AtStartup{true};
-        bool opticalFlowAtStartup{false};
+        ls::ProfileBackend backendAtStartup;
         bool gamescopeSessionAtStartup{false};
         bool wineProcessAtStartup{false};
         bool swapchainImageCountCompatibilityConfiguredAtStartup{false};
@@ -158,7 +156,6 @@ namespace fgvk::layer {
         // FI1: one attached backend per application device, created at its first frame-generation swapchain.
         std::unordered_map<VkDevice, std::unique_ptr<backend::Instance>> attachedBackends;
         std::unordered_set<VkDevice> attachedUnavailable;
-        std::optional<ls::GlobalConf> backendGlobal;
         std::optional<ls::GameConf> backendProfile;
         std::unordered_map<VkSwapchainKHR, Swapchain> swapchains;
         std::optional<std::chrono::steady_clock::time_point> lastConfigurationPoll;

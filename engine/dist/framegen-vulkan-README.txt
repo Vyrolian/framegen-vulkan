@@ -23,15 +23,13 @@ Installing framegen-vulkan does not activate it for every game. A standalone nat
 
     version = 2
 
-    [global]
-    allow_fp16 = true
-
     [[profile]]
     name = "My game"
     active_in = ["Game.exe"]
     frame_generation_provisioned = true
     frame_generation_enabled = true
     multiplier = 2
+    allow_fp16 = false
 
 2. Enable Frame Generation in the profile. Set dll to your Lossless.dll path if automatic discovery fails. Settings that need a restart take effect the next time the game starts.
 3. Check the file with ~/.local/bin/fgvk cli validate.

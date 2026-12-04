@@ -39,9 +39,6 @@ const GAMES_BOX_WIDTH: f32 = 380.0;
 /// Space between an entry's name and its Remove button.
 const REMOVE_GAP: f32 = 2.0;
 const NO_GAMES: &str = "No games yet. Add an executable name or pick a running program.";
-const BATCH_HOLD_HINT: &str =
-    "Waits about 2 ms after frames are ready so GPU timing wobble does not show as uneven frames. \
-    Off: up to about 2 ms less latency, slightly less even.";
 const MODES: [Mode; 5] = [
     Mode::Off,
     Mode::Fixed(2),
@@ -80,7 +77,7 @@ enum Status {
 }
 
 enum NameTarget {
-    New,
+    New(Option<ProfileKey>),
     Rename(ProfileKey),
 }
 
@@ -106,7 +103,7 @@ pub struct App {
     quality: Option<f64>,
     dll_text: Option<String>,
     /// The open file picker's answer: Some(path), or None when it was cancelled.
-    dll_pick: Option<Receiver<Option<PathBuf>>>,
+    dll_pick: Option<(ProfileKey, Receiver<Option<PathBuf>>)>,
     new_game: String,
     /// Exists only while the "Pick a running program" window is open for the selected profile.
     picker: Option<Picker>,
@@ -184,6 +181,7 @@ impl App {
         self.fps_slider = None;
         self.fps_text = None;
         self.quality = None;
+        self.dll_text = None;
         // The picker adds to the selected profile, so it closes when that profile goes away.
         self.picker = None;
     }
@@ -223,8 +221,6 @@ impl App {
                     }
                     ConfigView::Ready(settings) => self.editor(ui, settings),
                 }
-                // The launcher settings are separate from conf.toml, so this section shows
-                // whatever state the profile file is in.
                 self.live_readings(ui);
                 self.logging(ui);
                 self.appearance(ui);
@@ -247,10 +243,6 @@ impl App {
         let Settings {
             profiles,
             default_profile,
-            dll,
-            allow_fp16,
-            optical_flow,
-            real_present_lead,
         } = settings;
         if !self.restored {
             self.select(initial_index(&profiles, self.remembered.as_deref()));
@@ -282,22 +274,19 @@ impl App {
                     self.report(result);
                 }
                 self.profile_fields(ui, profile);
-                self.lossless(
-                    ui,
-                    Some(profile),
-                    !optical_flow,
-                    dll.clone().unwrap_or_default(),
-                );
+                self.lossless(ui, profile);
+                section(ui, "Precision");
+                self.precision(ui, profile);
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new("Experimental").show(ui, |ui| {
+                    self.experimental_options(ui, profile);
+                });
             }
             None => {
                 self.clear_profile_drafts();
                 hint(ui, "No profiles. Use New to add one.");
-                self.lossless(ui, None, !optical_flow, dll.clone().unwrap_or_default());
             }
         }
-
-        section(ui, "Global");
-        self.global(ui, allow_fp16, real_present_lead);
     }
 
     fn profile_row(&mut self, ui: &mut Ui, profiles: &[Profile], default_profile: Option<&str>) {
@@ -353,7 +342,10 @@ impl App {
         }
         if new_clicked {
             let name = default_name(profiles);
-            self.open_name_editor(NameTarget::New, name);
+            let source = profiles
+                .get(self.selected)
+                .map(|profile| profile.key.clone());
+            self.open_name_editor(NameTarget::New(source), name);
         }
         if let (true, Some(key)) = (rename_clicked, rename_target) {
             let name = key.name.clone();
@@ -404,8 +396,8 @@ impl App {
 
     fn submit_name(&mut self, edit: &NameEdit) -> Result<(), String> {
         match &edit.target {
-            NameTarget::New => {
-                let key = self.config.add_profile(&edit.text)?;
+            NameTarget::New(source) => {
+                let key = self.config.add_profile(&edit.text, source.as_ref())?;
                 self.select(key.index);
                 Ok(())
             }
@@ -466,7 +458,6 @@ impl App {
 
         ui.add_space(6.0);
         self.fps_limit(ui, profile);
-        self.batch_hold(ui, profile);
     }
 
     fn games(&mut self, ui: &mut Ui, profile: &Profile) {
@@ -614,17 +605,6 @@ impl App {
         }
     }
 
-    /// Holds each output batch about 2 ms after its frames are ready.
-    /// The explanation stays visible under it.
-    fn batch_hold(&mut self, ui: &mut Ui, profile: &Profile) {
-        let mut on = profile.batch_hold;
-        if ui.checkbox(&mut on, "Batch hold").changed() {
-            let result = self.config.set_batch_hold(&profile.key, on);
-            self.report(result);
-        }
-        hint(ui, BATCH_HOLD_HINT);
-    }
-
     fn fps_limit(&mut self, ui: &mut Ui, profile: &Profile) {
         let shown_on = profile.base_fps_cap > 0;
         let mut on = shown_on;
@@ -669,36 +649,41 @@ impl App {
         }
     }
 
-    /// `[global] optical_flow = false` selects Lossless Scaling; its settings show only while it is selected.
-    /// Turning it off writes only `optical_flow`, so `dll`, `flow_scale` and `performance_mode` stay in the file.
-    fn lossless(&mut self, ui: &mut Ui, profile: Option<&Profile>, lossless: bool, dll: String) {
+    fn lossless(&mut self, ui: &mut Ui, profile: &Profile) {
         section(ui, "Lossless Scaling");
+        let lossless = !profile.optical_flow;
         let mut on = lossless;
         if ui.checkbox(&mut on, "Use Lossless Scaling").changed() {
-            let result = self.config.set_global_optical_flow(!on);
+            let result = self.config.set_optical_flow(&profile.key, !on);
             self.report(result);
         }
         hint(
             ui,
-            "Replaces the built-in optical flow. Applies to all profiles at the next game launch.",
+            "Uses Lossless Scaling for this profile at the next game launch.",
         );
+        if let Some((key, receiver)) = self.dll_pick.take() {
+            match receiver.try_recv() {
+                Ok(Some(path)) => self.use_dll(&key, &path),
+                Ok(None) | Err(TryRecvError::Disconnected) => {}
+                Err(TryRecvError::Empty) => self.dll_pick = Some((key, receiver)),
+            }
+        }
         if !lossless {
             self.quality = None;
             self.dll_text = None;
             return;
         }
-        if let Some(profile) = profile {
-            ui.label("Flow scale");
-            self.quality(ui, profile);
-            hint(ui, "Higher = better motion quality, more GPU");
-            self.performance_mode(ui, profile);
-            hint(ui, "Lighter model: more FPS, lower quality. Applies live.");
-        }
+        ui.label("Flow scale");
+        self.quality(ui, profile);
+        hint(ui, "Higher = better motion quality, more GPU");
+        self.performance_mode(ui, profile);
+        hint(ui, "Lighter model: more FPS, lower quality. Applies live.");
 
         ui.label("Lossless.dll");
-        let typed = text_commit(ui, &mut self.dll_text, &dll, 360.0, "Path to Lossless.dll");
+        let dll = profile.dll.as_deref().unwrap_or_default();
+        let typed = text_commit(ui, &mut self.dll_text, dll, 360.0, "Path to Lossless.dll");
         if let Some(text) = typed.filter(|text| text.trim() != dll.trim()) {
-            let result = self.config.set_global_dll(Some(text.trim()));
+            let result = self.config.set_dll(&profile.key, &text);
             self.report(result);
         }
         let (browse, locate) = ui
@@ -723,21 +708,11 @@ impl App {
                     .pick_file();
                 let _ = sender.send(file);
             });
-            self.dll_pick = Some(receiver);
-        }
-        if let Some(receiver) = &self.dll_pick {
-            match receiver.try_recv() {
-                Ok(Some(path)) => {
-                    self.dll_pick = None;
-                    self.use_dll(&path);
-                }
-                Ok(None) | Err(TryRecvError::Disconnected) => self.dll_pick = None,
-                Err(TryRecvError::Empty) => {}
-            }
+            self.dll_pick = Some((profile.key.clone(), receiver));
         }
         if locate {
             match dll_locate::locate_from_env() {
-                Some(path) => self.use_dll(&path),
+                Some(path) => self.use_dll(&profile.key, &path),
                 None => {
                     self.status = Status::Error(
                         "Lossless.dll was not found in any Steam library. Use Browse to choose it."
@@ -752,33 +727,49 @@ impl App {
         );
     }
 
-    fn global(&mut self, ui: &mut Ui, allow_fp16: bool, real_present_lead: bool) {
-        let mut fp16 = allow_fp16;
+    fn precision(&mut self, ui: &mut Ui, profile: &Profile) {
+        let mut fp16 = profile.allow_fp16;
         if ui.checkbox(&mut fp16, "FP16 (faster)").changed() {
-            let result = self.config.set_global_allow_fp16(fp16);
+            let result = self.config.set_allow_fp16(&profile.key, fp16);
             self.report(result);
         }
         hint(
             ui,
-            "Half precision for frame generation. Restart the game to apply.",
-        );
-
-        let mut lead = real_present_lead;
-        if ui.checkbox(&mut lead, "Pacing correction").changed() {
-            let result = self.config.set_global_real_present_lead(lead);
-            self.report(result);
-        }
-        hint(
-            ui,
-            "Presents real frames earlier by their measured GPU wait. Applies while the game is running.",
+            "Uses half precision on supported GPUs. Off uses FP32. Restart the game to apply.",
         );
     }
 
-    fn use_dll(&mut self, path: &std::path::Path) {
-        self.dll_text = None;
+    fn experimental_options(&mut self, ui: &mut Ui, profile: &Profile) {
+        hint(
+            ui,
+            "Leave both Off for most games. Changes apply while the game is running.",
+        );
+
+        let mut hold = profile.batch_hold;
+        if ui.checkbox(&mut hold, "Batch hold").changed() {
+            let result = self.config.set_batch_hold(&profile.key, hold);
+            self.report(result);
+        }
+        hint(
+            ui,
+            "Can steady uneven frame groups by waiting about 2 ms after they are ready, adding latency.",
+        );
+
+        let mut lead = profile.real_present_lead;
+        if ui.checkbox(&mut lead, "Pacing correction").changed() {
+            let result = self.config.set_real_present_lead(&profile.key, lead);
+            self.report(result);
+        }
+        hint(
+            ui,
+            "Sends real frames earlier to compensate for GPU queue delay. It can reduce latency or improve some gaps, and can make other gaps less even.",
+        );
+    }
+
+    fn use_dll(&mut self, key: &ProfileKey, path: &std::path::Path) {
         match path.to_str() {
             Some(text) => {
-                let result = self.config.set_global_dll(Some(text));
+                let result = self.config.set_dll(key, text);
                 self.report(result);
             }
             None => {
@@ -1269,6 +1260,10 @@ mod tests {
             base_fps_cap: 0,
             performance_mode: false,
             batch_hold: false,
+            real_present_lead: false,
+            dll: None,
+            allow_fp16: false,
+            optical_flow: true,
         }
     }
 

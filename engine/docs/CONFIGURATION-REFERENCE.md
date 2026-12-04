@@ -13,15 +13,13 @@ Only `version = 2` is supported. Unknown keys are ignored. Launcher compatibilit
 ```toml
 version = 2
 
-[global]
-allow_fp16 = true
-
 [[profile]]
 name = "My game"
 active_in = ["Game.exe"]
 frame_generation_provisioned = true
 frame_generation_enabled = true
 multiplier = 2
+allow_fp16 = false
 ```
 
 ### Launcher exclusions
@@ -32,13 +30,11 @@ Known launchers and helpers stay inactive while their child games can match. The
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `dll` | Unset | Absolute path to `Lossless.dll`. The Lossless backend requires it only with `optical_flow = false`. |
-| `optical_flow` | `true` | Selects the built-in optical flow for every profile (the default). Flow Scale is fixed at 100%, and Lossless performance presets are inactive. `false` selects Lossless Scaling, which needs `dll`. Requires restart. |
 | `default_profile` | Unset | Exact profile name to use for unmatched games started through `fgvk`. The settings window updates this name on rename and clears it on deletion. |
-| `allow_fp16` | `true` | Selects FP16 for the optical-flow coarse search and supported LSFG models; `false` selects FP32. If a model lacks native FP16, select FP32. Requires restart; Ultra Performance respects this choice. [Experimental source builds](BUILDING-FROM-SOURCE.md#experimental-forced-lsfg-fp16) have separate limits. |
-| `real_present_lead` | `true` | Presents a real output after a generated output earlier by its measured GPU wait, up to 2.5 ms. The settings window calls this Pacing correction. Changes apply to the next worker batch after configuration reload. `FGVK_REAL_PRESENT_LEAD` overrides it. |
 
 ## Profile settings
+
+If an older file has `dll`, `optical_flow`, `allow_fp16`, or `real_present_lead` under `[global]`, those values supply settings omitted by a profile. The launcher saves edits on the selected profile. Use `dll = ""` to clear an inherited DLL path.
 
 ### Frame Generation
 
@@ -47,7 +43,11 @@ Known launchers and helpers stay inactive while their child games can match. The
 | `frame_generation_provisioned` | `true` | Prepares Frame Generation at process start. Set `false` to skip Frame Generation interop. Requires restart. |
 | `frame_generation_enabled` | `true` | Live execution state. `false` pauses generation. |
 | `multiplier` | `2` | Fixed total output multiplier, from 2–5. |
-| `batch_hold` | `true` | `false` removes the phase-locked hold. For a just-in-time batch that is ready early, the worker spreads the generated slots between the previous real and the current real's scheduled slot. `true` starts each released output batch about 2 ms after its frames are ready, phase-locked to the batch cadence. Applies live. |
+| `batch_hold` | `false` | With the hold off, the worker spreads early just-in-time generated slots between the previous real and the current real's scheduled slot. `true` starts each released output batch about 2 ms after its frames are ready, phase-locked to the batch cadence. Available in the Experimental section. Applies live. |
+| `real_present_lead` | `false` | Advances a real output up to 2.5 ms based on recent GPU marker spacing. The Experimental section calls this Pacing correction. Applies live. `FGVK_REAL_PRESENT_LEAD` overrides it. |
+| `dll` | Unset | Absolute path to `Lossless.dll`. Required for Lossless Scaling. Requires restart. |
+| `optical_flow` | `true` | Built-in optical flow with fixed 100% Flow Scale. `false` selects Lossless Scaling and uses the profile's Lossless settings. Requires restart. |
+| `allow_fp16` | `false` | Defaults to FP32. Set `true` to request FP16 for the optical-flow coarse search and compatible LSFG models. The renderer uses FP32 when the GPU lacks the feature. Requires restart. [Experimental source builds](BUILDING-FROM-SOURCE.md#experimental-forced-lsfg-fp16) have separate limits. |
 | `base_fps_cap` | `0` | Real-frame cap; `0` disables it. With Frame Generation on, the minimum frame interval a Reflex-enabled game requests is raised to this cap's interval, so the game holds the cap itself. With Frame Generation on, an AMD anti-lag `maxFPS` the game sets is limited to this cap, rounded up. |
 
 HDR10/PQ swapchains (`A2B10G10R10_UNORM_PACK32` or `A2R10G10B10_UNORM_PACK32` with `HDR10_ST2084_EXT`) and linear scRGB swapchains (`R16G16B16A16_SFLOAT` with `EXTENDED_SRGB_LINEAR_EXT`) get frame generation in linear light, with no setting to choose it. Other HDR colour spaces (HLG, Dolby Vision, extended sRGB nonlinear) pass through without frame generation. Under Wine on native Wayland, the same two HDR pairs arrive as `PASS_THROUGH` and get frame generation too.
@@ -82,7 +82,7 @@ The Adaptive keys `adaptive`, `adaptive_max_multiplier`, `adaptive_auto_base_fps
 | --- | --- | --- |
 | `flow_scale` | `0.8` | LSFG motion-estimation resolution from 0.25–1.0. Lower values reduce GPU cost and may reduce quality. |
 | `performance_mode` | `false` | Uses the lighter LSFG model. |
-| `ultra_performance` | `false` | Restart-bound lighter preset using 70% Flow Scale and the lighter model. Respects the global precision choice. |
+| `ultra_performance` | `false` | Restart-bound lighter preset using 70% Flow Scale and the lighter model. Respects the profile's precision choice. |
 | `gpu` | Automatic | Optional GPU name, vendor/device ID, or PCI bus ID. Cross-GPU Frame Generation is unsupported. |
 | `pacing` | `none` | Compatibility field; `none` is the only supported value. |
 
@@ -118,7 +118,7 @@ A live readings or logging key exports its variable only when the caller has not
 
 Set `FGVK_ENV=1` to build one profile from environment variables instead of TOML:
 
-- global: `FGVK_DLL_PATH`, `FGVK_NO_FP16`;
+- backend: `FGVK_DLL_PATH`, `FGVK_NO_FP16` (`0` requests FP16, `1` or unset uses FP32);
 - Fixed and identity: `FGVK_GPU`, `FGVK_MULTIPLIER`, `FGVK_FRAME_GENERATION_PROVISIONED`, `FGVK_FRAME_GENERATION_ENABLED`, `FGVK_BASE_FPS_CAP`;
 - Compatibility: `FGVK_SWAPCHAIN_IMAGE_COUNT_COMPATIBILITY`; and
 - resources: `FGVK_ULTRA_PERFORMANCE`, `FGVK_FLOW_SCALE`, `FGVK_PERFORMANCE_MODE`, `FGVK_PACING`.
@@ -142,7 +142,7 @@ Presentation is true FIFO. In FIFO present mode every output is shown in order, 
 
 `FGVK_PACING_PROFILE_WAYLAND=1` implies CPU capture and adds native Wayland `wp_presentation` feedback on the application's borrowed surface. It records compositor-reported presentation timestamps/discards separately from lower-call timing, without GPU queries, commits or target-time changes. It uses a private event queue, read by the layer's socket reader thread on that display (see [WSI isolation](WSI-ISOLATION.md)) and by the application's own reader. The [capture guide](COLLECT_DIAGNOSTICS.md#lightweight-minecraft-pacing-capture) describes clock domains, bounded storage, protocol/callback gaps and ambiguous commit association. This process-start observer adds protocol and dispatch overhead; remove it after the capture.
 
-`FGVK_REAL_PRESENT_LEAD=1` turns the real present lead on (see `real_present_lead`), and `FGVK_REAL_PRESENT_LEAD=0` turns it off. Any other value, or unset, keeps the `[global] real_present_lead` setting. The variable is read once.
+`FGVK_REAL_PRESENT_LEAD=1` turns the real present lead on (see `real_present_lead`), and `FGVK_REAL_PRESENT_LEAD=0` turns it off. Any other value, or unset, uses the active profile's `real_present_lead` setting. The variable is read once.
 
 `FGVK_REFLEX_CAP=0` is a process-start diagnostic switch that forwards the application's Reflex minimum interval unchanged. The configured fgvk cap continues to apply through the layer's existing limiter. Reflex sleep mode, Boost and frame attribution retain their usual behavior. Leave the variable unset for the baseline, where fgvk can raise the forwarded interval to match its effective base cap.
 

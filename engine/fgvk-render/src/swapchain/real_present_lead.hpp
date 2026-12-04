@@ -97,7 +97,7 @@ private:
 };
 
 // FGVK_REAL_PRESENT_LEAD=1 turns the real present lead on and =0 turns it off. Any other value, or unset, leaves the
-// [global] real_present_lead setting in charge. Read once.
+// active profile's real_present_lead setting in charge. Read once.
 [[nodiscard]] inline int realPresentLeadEnvironment() noexcept {
     static const int fromEnvironment = [] {
         const char* text = std::getenv("FGVK_REAL_PRESENT_LEAD");

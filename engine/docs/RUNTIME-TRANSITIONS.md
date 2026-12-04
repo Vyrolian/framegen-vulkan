@@ -10,13 +10,13 @@ Saving a clone under a new name changes the runtime profile identity without res
 
 | Boundary | State | Completion |
 | --- | --- | --- |
-| Process start | Frame Generation provisioning, Game Swapchain Images compatibility, layer membership and order, Zink, audio compatibility, and the shared FP16 precision choice | Start a new game process |
-| Process-wide backend | DLL, GPU, and Ultra Performance policy | Construct a new backend, normally by restarting the process |
+| Process start | Frame Generation provisioning, Game Swapchain Images compatibility, layer membership and order, Zink, audio compatibility, and the profile's FP16 precision, backend choice, and DLL path | Start a new game process |
+| Process-wide backend | GPU and Ultra Performance policy | Construct a new backend, normally by restarting the process |
 | Private FG context | Flow Scale, lighter model, and generated-output capacity | Prepare, drain framegen-vulkan-owned work, and atomically replace |
 | Live policy | Frame Generation `0x`/active execution state, Fixed policy, caps, pacing correction, and cadence controls | Next successful reload and application present |
 | Dormant value | A setting for an inactive mode or unavailable private resource | Save now; apply when its owning mode or resource becomes active |
 
-The process-wide backend is created lazily when the first active swapchain needs it. FP16 is captured at process start even when the backend is still dormant, so a later FG backend cannot disagree with it after a config reload. Once built, pending DLL, GPU, and Ultra changes are compared with the actual construction baseline, not merely the previous file.
+The process-wide backend is created lazily when the first active swapchain needs it. The profile's precision, backend choice, and DLL path are captured at process start, even when the backend is dormant. Once built, pending GPU and Ultra changes are compared with the actual construction baseline.
 
 ## Update flow
 
@@ -41,7 +41,7 @@ The transition engine keeps three facts distinct:
 | --- | --- | --- |
 | Requested profile | `Root::active_profile` | Latest matching saved profile |
 | Applied profile | `Swapchain::profile` | Values true for this live context |
-| Backend baseline | `Root::backendGlobal`, `Root::backendProfile` | Process-wide inputs used to construct the backend |
+| Backend baseline | `Root::backendAtStartup`, `Root::backendProfile` | Process-wide inputs used to construct the backend |
 
 `ProfileUpdatePlan::appliedProfile` is a merge. It starts from the requested profile, restores values that cannot cross the current boundary, then classifies the remaining effective differences. A pending restart or recreation must not block an independent live update.
 
@@ -60,7 +60,7 @@ For example, a write that changes Base FPS Cap and Flow Scale applies the cap wh
 | Flow Scale and Lighter FG Model | Private FG replacement | Coalesces for 500 ms, prepares a complete candidate, drains framegen-vulkan-owned work, switches atomically, and warms history. |
 | Generated-output capacity | Private FG replacement when the current WSI pool fits; otherwise recreation | Keeps the old active policy until enough resources and WSI headroom exist. A compatible maintenance1 context may request one. |
 | Pacing | Natural recreation | Does not change a live swapchain or its transport. |
-| DLL, FP16, GPU, and Ultra Performance | Restart | Existing contexts retain the actual backend baseline. |
+| DLL, backend choice, FP16, GPU, and Ultra Performance | Restart | Existing contexts retain the actual backend baseline. |
 | Steam overlay removal, WSI compatibility, external layer, Zink, and ALSA | Restart | These affect discovery or application initialization. |
 | Active profile match | Live for compatible fields | Losing the match disables generation immediately; static differences remain pending. |
 
@@ -134,7 +134,7 @@ Disabling Frame Generation provisioning before launch omits LSFG device interop 
 
 The `0x` execution state submits no LSFG model work, generated-image acquisition, or generated presents. The saved cap is dormant. When provisioning is on, the process retains interop, backend, private images, and synchronization so `0x` can return to an active factor live. Failed provisioning leaves real-frame presentation active and reports restart pending.
 
-Ultra Performance remains a process-start policy: the global FP16 choice, Flow Scale 0.7, lighter model, active-policy-sized capacity. Compatible live controls still work, but changing Ultra itself waits for restart and cannot partially mutate the active backend.
+Ultra Performance remains a process-start policy: the profile's FP16 choice, Flow Scale 0.7, lighter model, active-policy-sized capacity. Compatible live controls still work, but changing Ultra itself waits for restart and cannot partially mutate the active backend.
 
 ## Runtime status and diagnostics
 

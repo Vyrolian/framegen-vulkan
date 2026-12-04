@@ -13,15 +13,13 @@ framegen-vulkan reads its profiles from `~/.config/framegen-vulkan/conf.toml`. E
 ```toml
 version = 2
 
-[global]
-allow_fp16 = true
-
 [[profile]]
 name = "My game"
 active_in = ["Game.exe"]
 frame_generation_provisioned = true
 frame_generation_enabled = true
 multiplier = 2
+allow_fp16 = false
 
 ```
 
@@ -31,7 +29,7 @@ framegen-vulkan activates on the next launch of a matched process. Games without
 
 The Lossless backend (`optical_flow = false`) requires Lossless Scaling's `Lossless.dll`. If framegen-vulkan reports it missing, set `dll` to the `Lossless.dll` path (Browse or Auto-locate in the settings window), then restart the game. framegen-vulkan never searches for it on its own.
 
-The built-in optical-flow interpolator is the default. It uses the same Frame generation multiplier, runs without `Lossless.dll`, and fixes Flow Scale at 100%. Check **Use Lossless Scaling** in the **Lossless Scaling** section of the settings window to switch to Lossless Scaling at the next game launch; its Flow scale, Performance mode and Lossless.dll settings appear under it. Uncheck it to return to the built-in interpolator; the Lossless settings stay saved.
+The built-in optical-flow interpolator is the default. It uses the same Frame generation multiplier, runs without `Lossless.dll`, and fixes Flow Scale at 100%. Check **Use Lossless Scaling** to select it for the current profile at the next game launch. The profile keeps its Flow scale, Performance mode and Lossless.dll path when you switch back to the built-in interpolator.
 
 ## Settings window
 
@@ -41,20 +39,27 @@ The window has these controls:
 
 | Control | What it sets |
 | --- | --- |
-| Profile | Chooses the profile to edit. New, Rename and Delete manage profiles; each profile needs a unique name. |
+| Profile | Chooses the profile to edit. New carries over the selected profile's FP16 choice and starts with factory settings for everything else and an empty Games list. With no profile selected, New uses FP32. Rename and Delete manage profiles. |
 | Set as default | Makes the selected profile the default for games launched through `fgvk` that have no per-game match. The button is disabled on the default profile, and the default profile cannot be deleted until another profile is set as the default. |
 | Games | Lists the `active_in` entries. Type an executable name and press Add, or choose Pick running… to add a program that is running now. The × button removes an entry. |
 | Frame generation | `Off` or a fixed `2x` to `5x` multiplier. |
 | Flow scale | `flow_scale` from 25% to 100%, shown while Use Lossless Scaling is checked. Higher values track motion more precisely and cost more GPU time. |
 | FPS limit | Optional real-FPS cap, stored as `base_fps_cap`. Turn it off to remove the manual cap. |
-| Batch hold | `batch_hold` for the selected profile. On by default. When enabled, each output batch starts about 2 ms after its frames are ready. Applies live. |
 | Performance mode | `performance_mode` for the selected profile, shown while Use Lossless Scaling is checked. |
-| Use Lossless Scaling | `[global] optical_flow = false`. Selects Lossless Scaling at the next game launch and shows its Flow scale, Performance mode and Lossless.dll settings. Unchecked (the default) selects the built-in optical flow; the Lossless settings stay saved. |
-| FP16 (faster) | `[global] allow_fp16`. Restart the game to apply. |
-| Pacing correction | `[global] real_present_lead`: presents real frames earlier by their measured GPU wait. Applies while the game is running. |
-| Lossless.dll | The `dll` path for Frame Generation, shown while Use Lossless Scaling is checked. Browse opens the desktop file picker; Auto-locate searches the Steam libraries once, including those in `libraryfolders.vdf`. Leave it empty to remove the setting. |
+| Use Lossless Scaling | `optical_flow = false` for the selected profile. Selects the backend at the next game launch. |
+| FP16 (faster) | `allow_fp16` for the selected profile. Off uses FP32. When enabled, the renderer checks whether the game's GPU supports FP16. Restart the game to apply. |
+| Lossless.dll | The selected profile's `dll` path. Browse opens the desktop file picker. Auto-locate searches Steam libraries, including those in `libraryfolders.vdf`. Clear the field to unset the path. |
 
 Typed values apply when you press Enter or leave the field. Sliders apply when you release them, and buttons apply at once. Live settings change a running game; restart-only settings apply the next time the game starts. See [Applying changes](#applying-changes).
+
+### Experimental options
+
+Expand **Experimental** below **Precision** in the settings window. Both controls default to Off. Leave them off for most games. They apply live to the selected profile.
+
+| Control | What it sets |
+| --- | --- |
+| Batch hold | `batch_hold` for the selected profile. Waiting about 2 ms after a batch is ready can steady uneven frame groups and adds latency. |
+| Pacing correction | `real_present_lead` for the selected profile. Sending the real frame earlier can reduce latency or improve some gaps and make other gaps less even. |
 
 ## Themes
 
@@ -80,7 +85,7 @@ Enable `frame_generation_provisioned` before launching to allow Frame Generation
 | --- | --- |
 | `multiplier` | Fixed output multiplier, 2–5. Start at 2. |
 | `base_fps_cap` | Limits real FPS. Off adds no manual cap. |
-| `batch_hold` | On by default. Off removes the phase-locked hold. When a just-in-time batch is ready early, its generated frames share the time between the two real frames. On starts each output batch about 2 ms after its frames are ready, phase-locked to the batch cadence. Live. |
+| `batch_hold` | Off by default. Early just-in-time generated frames share the time between the two real frames. On starts each output batch about 2 ms after its frames are ready, phase-locked to the batch cadence. Live. |
 
 Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_auto_base_fps_cap`, `adaptive_fractional_real_frame_priority`, `adaptive_target_refresh_rate`, `target_fps`, `dynamic_cadence_recovery`, and `dynamic_cadence_probe_interval_seconds`. These keys are accepted and ignored: a profile with `adaptive = true` runs Fixed with its `multiplier`, and framegen-vulkan does not write them.
 
@@ -91,8 +96,8 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | `ultra_performance = true` (restart) | Uses 70% Flow Scale and the lighter model. |
 | `flow_scale` | 25–100% motion-estimation resolution; lower saves GPU work at a quality cost. Ultra Performance fixes it at 70%. |
 | `performance_mode = true` | Uses the lighter Frame Generation model, which reduces GPU work with potentially more artifacts. |
-| `allow_fp16` (restart, `[global]`) | FP16 for supported Frame Generation models; `false` uses FP32. |
-| `real_present_lead` (live, `[global]`) | On by default. A real output that follows a generated output presents earlier by the GPU wait its markers measured, at most 2.5 ms, so the GPU spacing stays even. `FGVK_REAL_PRESENT_LEAD=1` or `0` overrides it. |
+| `allow_fp16` (restart) | FP16 for supported Frame Generation models; `false` uses FP32. |
+| `real_present_lead` (live) | Off by default. When enabled, a real output that follows a generated output can be sent up to 2.5 ms earlier based on recent GPU marker spacing. `FGVK_REAL_PRESENT_LEAD=1` or `0` overrides it. |
 | `dll` (restart) | Path required by the Lossless backend, only with `optical_flow = false`. |
 | `gpu` (restart) | Optional GPU name, vendor/device ID, or PCI bus ID. Multi-GPU Frame Generation is unsupported. |
 

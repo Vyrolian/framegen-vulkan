@@ -267,9 +267,6 @@ namespace {
 }
 
 Root::Root() {
-    this->fp16AtStartup = this->config.get().global().allow_fp16;
-    this->opticalFlowAtStartup = this->config.get().global().optical_flow;
-    fgvk::layer::setRealPresentLeadConfigured(this->config.get().global().real_present_lead);
     std::cerr << fgvkBuildIdentity << '\n';
 
     // H3: read for every process, before the gamescope and profile gates. A Wine
@@ -292,6 +289,7 @@ Root::Root() {
 
     // find active profile
     const auto& profile = findProfile(this->config.get(), identification);
+    fgvk::layer::setRealPresentLeadConfigured(profile && profile->second.real_present_lead);
     if (present_diagnostics::pacingProfileEnabled()) {
         const auto overlayLibraries = present_diagnostics::steamOverlayLibraries();
         std::ostringstream identity;
@@ -325,7 +323,8 @@ Root::Root() {
     }
 
     this->active_profile = profile->second;
-    if (this->opticalFlowAtStartup)
+    this->backendAtStartup = this->active_profile->backend;
+    if (this->backendAtStartup.optical_flow)
         applyOpticalFlowProfile(*this->active_profile);
     // Frame Generation provisioning is a process-start choice because LSFG
     // needs application-device interop. The separate execution switch remains
@@ -386,17 +385,6 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
         return result;
 
     result.reloaded = true;
-    const auto& currentGlobal = this->config.get().global();
-    const auto previousLead = fgvk::layer::realPresentLeadState();
-    fgvk::layer::setRealPresentLeadConfigured(currentGlobal.real_present_lead);
-    if (previousLead != fgvk::layer::realPresentLeadState())
-        std::clog << "framegen-vulkan: real present lead reloaded: "
-                  << ((fgvk::layer::realPresentLeadState() & 1) != 0 ? "on" : "off") << '\n';
-    result.globalChangeDeferred = backendGlobalChangePending(
-        this->backendGlobal, currentGlobal
-    ) || currentGlobal.allow_fp16 != this->fp16AtStartup ||
-        currentGlobal.optical_flow != this->opticalFlowAtStartup;
-
     const auto previousProfileName = this->active_profile
         ? std::optional<std::string>{this->active_profile->name}
         : std::nullopt;
@@ -404,7 +392,7 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
     auto requestedProfile = profile
         ? std::optional<ls::GameConf>{profile->second}
         : std::nullopt;
-    if (requestedProfile && this->opticalFlowAtStartup)
+    if (requestedProfile && this->backendAtStartup.optical_flow)
         applyOpticalFlowProfile(*requestedProfile);
     const bool activeUltraPerformance = this->active_profile &&
         this->active_profile->ultra_performance;
@@ -412,7 +400,9 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
         requestedProfile->ultra_performance;
 
     auto runtimeProfile = requestedProfile;
-    bool profileProcessRestartRequired = false;
+    bool profileProcessRestartRequired = runtimeProfile && runtimeProfile->backend != this->backendAtStartup;
+    if (runtimeProfile)
+        runtimeProfile->backend = this->backendAtStartup;
     bool frameGenerationProvisioningPending = false;
     bool ultraPerformancePending =
         activeUltraPerformance != requestedUltraPerformance;
@@ -429,9 +419,7 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
         ultraPerformancePending = projection.ultraPerformancePending;
         swapchainImageCountCompatibilityPending =
             projection.swapchainImageCountCompatibilityPending;
-        profileProcessRestartRequired = projection.restartRequired() ||
-            currentGlobal.allow_fp16 != this->fp16AtStartup ||
-            currentGlobal.optical_flow != this->opticalFlowAtStartup;
+        profileProcessRestartRequired |= projection.restartRequired();
     } else if (runtimeProfile) {
         if (runtimeProfile->frame_generation_provisioned !=
                 this->frameGenerationInteropProvisionedAtStartup) {
@@ -475,6 +463,12 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
         this->active_profile = std::move(*runtimeProfile);
     else
         this->active_profile = std::nullopt;
+
+    const auto previousLead = fgvk::layer::realPresentLeadState();
+    fgvk::layer::setRealPresentLeadConfigured(this->active_profile && this->active_profile->real_present_lead);
+    if (previousLead != fgvk::layer::realPresentLeadState())
+        std::clog << "framegen-vulkan: real present lead reloaded: "
+                  << ((fgvk::layer::realPresentLeadState() & 1) != 0 ? "on" : "off") << '\n';
 
     const auto currentProfileName = this->active_profile
         ? std::optional<std::string>{this->active_profile->name}
@@ -778,7 +772,7 @@ void Root::createSwapchainContext(const vk::Vulkan& vk,
     auto profile = *this->active_profile;
     profile.frame_generation_provisioned =
         this->frameGenerationInteropProvisionedAtStartup;
-    const auto& global = this->config.get().global();
+    const auto& backend = this->backendAtStartup;
 
     const bool frameGenerationRequested =
         profile.frame_generation_provisioned &&
@@ -805,9 +799,9 @@ void Root::createSwapchainContext(const vk::Vulkan& vk,
             const ScopedEnvironmentOverride disableVkBasalt(
                 "ENABLE_VKBASALT", "0"
             );
-            if (!this->opticalFlowAtStartup && !global.dll.has_value())
+            if (!backend.optical_flow && !backend.dll)
                 throw ls::error("no Lossless.dll path is set; choose it in the fgvk settings window");
-            const auto algorithm = this->opticalFlowAtStartup
+            const auto algorithm = backend.optical_flow
                 ? backend::Algorithm::OpticalFlow : backend::Algorithm::Lossless;
 
             const auto applicationDevice = identifyApplicationDevice(vk);
@@ -838,12 +832,10 @@ void Root::createSwapchainContext(const vk::Vulkan& vk,
                         applicationDevice
                     );
                 },
-                global.dll.value_or(""), this->fp16AtStartup, algorithm
+                backend.dll.value_or(""), backend.allow_fp16, algorithm
             );
             std::clog << "framegen-vulkan: backend algorithm="
-                      << (this->opticalFlowAtStartup ? "optical-flow" : "lossless") << '\n';
-            this->backendGlobal = global;
-            this->backendGlobal->allow_fp16 = this->fp16AtStartup;
+                      << (backend.optical_flow ? "optical-flow" : "lossless") << '\n';
             this->backendProfile = profile;
         } catch (const std::exception& e) {
             if (frameGenerationRequested)
@@ -868,7 +860,7 @@ void Root::createSwapchainContext(const vk::Vulkan& vk,
         contextProfile.frame_generation_enabled = false;
     this->swapchains.emplace(swapchain,
         Swapchain(vk, frameGenerationBackend, std::move(contextProfile), info,
-            this->fp16AtStartup,
+            backend.allow_fp16,
             swapchainMaintenance1Enabled));
 }
 
@@ -879,16 +871,16 @@ backend::Instance* Root::attachedBackendFor(const vk::Vulkan& vk) {
     if (this->attachedUnavailable.contains(device))
         return nullptr;
     try {
-        const auto& global = this->config.get().global();
-        if (!this->opticalFlowAtStartup && !global.dll.has_value())
+        const auto& backend = this->backendAtStartup;
+        if (!backend.optical_flow && !backend.dll)
             throw ls::error("no Lossless.dll path is set; choose it in the fgvk settings window");
-        const auto algorithm = this->opticalFlowAtStartup
+        const auto algorithm = backend.optical_flow
             ? backend::Algorithm::OpticalFlow : backend::Algorithm::Lossless;
         auto instance = std::make_unique<backend::Instance>(
-            vk, global.dll.value_or(""), this->fp16AtStartup, algorithm);
+            vk, backend.dll.value_or(""), backend.allow_fp16, algorithm);
         std::cerr << "framegen-vulkan: inline frame generation: device attached, queue_family="
                   << vk.queueFamilyIndex() << " algorithm="
-                  << (this->opticalFlowAtStartup ? "optical-flow" : "lossless") << '\n';
+                  << (backend.optical_flow ? "optical-flow" : "lossless") << '\n';
         auto* result = instance.get();
         this->attachedBackends.emplace(device, std::move(instance));
         return result;

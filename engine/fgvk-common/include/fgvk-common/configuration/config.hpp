@@ -16,17 +16,16 @@ namespace ls {
 
     /// global configuration
     struct GlobalConf {
-        /// optional dll override
-        std::optional<std::string> dll;
-        /// request supported FP16 model arithmetic; false selects FP32
-        bool allow_fp16{true};
-        /// present each real output after a generated output earlier by its measured GPU wait;
-        /// FGVK_REAL_PRESENT_LEAD=1 or 0 overrides it; read on startup and on reload
-        bool real_present_lead{true};
         /// optional profile for unmatched games launched through fgvk
         std::optional<std::string> default_profile{};
-        /// Built-in source-guide optical flow (the default); false selects Lossless Scaling. Read at process startup.
+    };
+
+    /// Selected from the active profile at process start.
+    struct ProfileBackend {
+        std::optional<std::string> dll;
+        bool allow_fp16{false};
         bool optical_flow{true};
+        friend bool operator==(const ProfileBackend&, const ProfileBackend&) = default;
     };
 
     /// pacing methods
@@ -42,7 +41,7 @@ namespace ls {
         static constexpr bool frameGenerationEnabled = true;
         static constexpr bool swapchainImageCountCompatibility = false;
         static constexpr uint32_t baseFpsCap = 0;
-        static constexpr bool batchHold = true;
+        static constexpr bool batchHold = false;
         static constexpr bool ultraPerformance = false;
         static constexpr float ultraPerformanceFlowScale = 0.7F;
         static constexpr float flowScale = 0.8F;
@@ -93,6 +92,9 @@ namespace ls {
         bool performance_mode{GameConfDefaults::performanceMode};
         /// pacing method
         Pacing pacing{GameConfDefaults::pacing};
+        ProfileBackend backend{};
+        /// Advance real presents based on recent GPU marker spacing. Applies live.
+        bool real_present_lead{false};
     };
 
     /// Flow scale selected for backend construction after applying presets.
