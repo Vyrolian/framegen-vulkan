@@ -12,7 +12,7 @@ namespace fgvk::backend {
 
     struct OpticalFlowShaders {
         OpticalFlowShaders(const vk::Vulkan& vk, bool fp16);
-        vk::Shader luma, downLuma, search, filter, fine, scale, midpoint, fit, guide, aggregate,
+        vk::Shader luma, downLuma, search, wideSearch, filter, fine, scale, midpoint, fit, guide, aggregate,
             aggregateTrust;
         vk::Shader hudWork, hudNear, hudGate, hudDistanceRows, hudDistanceCols;
         vk::Shader synthPlainEvidence, synthPlainEvidenceHighPrecision;

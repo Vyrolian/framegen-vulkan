@@ -16,6 +16,7 @@ SHADERS = (
     ("down_luma3", "down_luma3", ()),
     ("half_search", "half_search", ()),
     ("half_search_fp16", "half_search", ("USE_FP16",)),
+    ("coarse_wide_search", "half_search", ("WIDE",)),
     ("coarse_filter", "coarse_filter", ()),
     ("fine_search", "fine_search", ()),
     ("coarse_scale", "coarse_scale", ()),

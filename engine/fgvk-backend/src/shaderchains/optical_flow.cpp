@@ -14,6 +14,7 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       downLuma(vk, optical_flow::down_luma3, 1, 3, 0, 1),
       search(vk, fp16 ? std::span<const uint32_t>(optical_flow::half_search_fp16)
                       : std::span<const uint32_t>(optical_flow::half_search), 3, 1, 1, 2),
+      wideSearch(vk, optical_flow::coarse_wide_search, 3, 1, 1, 2),
       filter(vk, optical_flow::coarse_filter, 1, 1, 0, 1),
       fine(vk, optical_flow::fine_search, 5, 1, 0, 2),
       scale(vk, optical_flow::coarse_scale, 3, 1, 0, 1),
@@ -147,7 +148,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             const auto extent = tiles[level];
             passes.push_back({twoSamplers().sampled(*newest[level]).sampled(*oldest[level])
                 .sampled(prediction).storage(*raw[level]).buffer(searchConstants.at(level - quarterLevel))
-                .build(ctx.vk, ctx.pool, shaders.search), extent,
+                .build(ctx.vk, ctx.pool, level + 1 == levelCount ? shaders.wideSearch : shaders.search), extent,
                 quarterSearch ? "of-quarter-search" : "of-coarse-search"});
             if (quarterSearch)
                 passes.push_back({filter(*raw[level], *filtered[level]),

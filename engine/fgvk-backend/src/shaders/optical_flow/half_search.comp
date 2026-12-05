@@ -10,7 +10,11 @@
 #endif
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;
+#ifdef WIDE
+layout(local_size_x=16,local_size_y=16) in;
+#else
 layout(local_size_x=8,local_size_y=8) in;
+#endif
 layout(binding=32) uniform utexture2D currentTexture;
 #define current usampler2D(currentTexture,nearestEdge)
 layout(binding=33) uniform utexture2D previousTexture;
@@ -65,6 +69,49 @@ uint searchAround(ivec2 g, ivec2 seed, uint lane){
     barrier();
     return result;
 }
+#ifdef WIDE
+// Coarsest level only: no prediction exists, and fast pans move further than one 16x16 window. Search +-WR texels
+// and score each displacement over the 3x3 tiles around this one (24x24 texels, every second texel), so a lone
+// tile cannot take a look-alike its neighbours do not share. Taps whose displaced texel leaves the image do not count;
+// the cost is the mean over the rest, and a displacement keeps at least a quarter of the taps.
+#define WR 16
+#define PW (24+2*WR)
+shared float wideCurrent[24*24];
+shared float widePrevious[PW*PW];
+void main(){
+    ivec2 g=ivec2(gl_WorkGroupID.xy);
+    uint lane=gl_LocalInvocationIndex;
+    ivec2 size=textureSize(current,0);
+    ivec2 origin=g*8-8;
+    if(lane==0) best=0xffffffffu;
+    for(uint j=lane;j<24u*24u;j+=256u){
+        ivec2 p=origin+ivec2(j%24u,j/24u);
+        bool inside=all(greaterThanEqual(p,ivec2(0)))&&all(lessThan(p,size));
+        wideCurrent[j]=inside ? float(texelFetch(current,p,0).r) : -1.;
+    }
+    for(uint j=lane;j<uint(PW*PW);j+=256u){
+        ivec2 p=origin-WR+ivec2(j%uint(PW),j/uint(PW));
+        bool inside=all(greaterThanEqual(p,ivec2(0)))&&all(lessThan(p,size));
+        widePrevious[j]=inside ? float(texelFetch(previous,p,0).r) : -1.;
+    }
+    barrier();
+    float taps=0.;
+    for(int y=0;y<24;y+=2) for(int x=0;x<24;x+=2) taps+=wideCurrent[y*24+x]>=0. ? 1. : 0.;
+    for(uint k=lane;k<uint((2*WR+1)*(2*WR+1));k+=256u){
+        ivec2 d=ivec2(k%uint(2*WR+1),k/uint(2*WR+1))-WR;
+        float sum=0., n=0.;
+        for(int y=0;y<24;y+=2) for(int x=0;x<24;x+=2){
+            float a=wideCurrent[y*24+x], b=widePrevious[(y+d.y+WR)*PW+x+d.x+WR];
+            if(a>=0.&&b>=0.){ sum+=abs(a-b); n+=1.; }
+        }
+        if(n>=max(1.,.25*taps)) atomicMin(best,(uint(sum/n*64.)<<11)|k);
+    }
+    barrier();
+    uint k=best&2047u;
+    ivec2 v=best==0xffffffffu ? ivec2(0) : ivec2(k%uint(2*WR+1),k/uint(2*WR+1))-WR;
+    if(lane==0) imageStore(result,g,ivec4(v,0,0));
+}
+#else
 void main(){
     ivec2 g=ivec2(gl_WorkGroupID.xy);
     ivec2 seed=dims.z+1u==dims.w ? ivec2(0) : texelFetch(prediction,clamp(g,ivec2(0),textureSize(prediction,0)-1),0).xy;
@@ -90,3 +137,4 @@ void main(){
     }
     if(lane==0) imageStore(result,g,ivec4(v,0,0));
 }
+#endif
