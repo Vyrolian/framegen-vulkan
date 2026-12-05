@@ -177,35 +177,69 @@ vec2 selectWarp(vec2 quarterPos, vec2 baseShift, vec2 scale, out float weight){
 #define SELECT_PIXEL_WARP
 // Mean luma disagreement per footprint sample (SDR 0-1): below the skip level the interpolated warp is kept
 // without a search; between the fallback levels the output fades from the warp to the unwarped cross-fade.
-const float selectSkip=.02, fallbackLow=.04, fallbackHigh=.12;
+const float selectSkip=.02, fallbackLow=.04, fallbackHigh=.12, slowPrior=.0003;
 float lumaOf(vec4 c){ return dot(c.rgb,vec3(.299,.587,.114)); }
 // Endpoint disagreement of one warp over a nine-sample footprint (a 2 px cross and 5 px diagonals, luma).
 // The diagonals keep a flat area from matching any vector.
-float footprintCost(vec2 uv, vec2 shift, vec2 pixel){
-    vec2 uvA,uvC;
-    warpEndpoints(uv,shift,uvA,uvC);
+float pairCost(vec2 uvA, vec2 uvC, vec2 pixel){
     float cost=0.;
     const vec2 o[9]=vec2[9](vec2(0),vec2(2,0),vec2(-2,0),vec2(0,2),vec2(0,-2),vec2(5,5),vec2(-5,5),vec2(5,-5),vec2(-5,-5));
     for(int i=0;i<9;i++)
         cost+=abs(lumaOf(textureLod(first,uvA+o[i]*pixel,0))-lumaOf(textureLod(last,uvC+o[i]*pixel,0)));
-    return cost;
+    return cost/9.;
 }
-// Bilinear motion mixes the vectors of two objects at their boundary. Pick, among the interpolated vector,
-// the 3x3 nearest quarter texels and zero motion, the one whose warp makes the endpoints agree best.
+float footprintCost(vec2 uv, vec2 shift, vec2 pixel){
+    vec2 uvA,uvC;
+    warpEndpoints(uv,shift,uvA,uvC);
+    return 9.*pairCost(uvA,uvC,pixel);
+}
+// A warp claims the surface it samples is the one visible at uv. Then whatever an endpoint shows at uv itself is
+// either that surface or something it occludes there; either way the surface must continue with the same motion:
+// first at uv reappears in last at uv-2*shift, or last at uv in first at uv+2*shift. At a character the camera
+// follows, the background vector matches its own samples but fails here, since both endpoints show the character
+// at uv. Zero motion makes this equal to its own match cost.
+// Returns at least bound once the cost cannot beat it.
+float surfaceCost(vec2 uv, vec2 shift, vec2 pixel, float bound){
+    vec2 uvA,uvC;
+    warpEndpoints(uv,shift,uvA,uvC);
+    float match=pairCost(uvA,uvC,pixel);
+    if(all(equal(shift,vec2(0))) || match>=bound) return match;
+    float continued=pairCost(uv,uv-(uvA-uvC),pixel);
+    if(continued>match) continued=min(continued,pairCost(uv+(uvA-uvC),uv,pixel));
+    return max(match,continued);
+}
+// Bilinear motion mixes the vectors of two objects at their boundary, and the field can give a whole object the
+// vector of the region around it. Pick, among the interpolated vector, zero motion and nearby quarter texels, the
+// one with the lowest surface cost.
 vec2 bestShift(vec2 uv, vec2 quarterPos, vec2 baseShift, vec2 pixel, vec2 motionPixel, out float bestOut){
+    // Score = surface cost + slowPrior per output pixel of motion; ties go to the slower warp.
     vec2 best=baseShift;
-    float bestCost=footprintCost(uv,baseShift*4.*motionPixel,pixel);
-    if(bestCost<9.*selectSkip){ bestOut=bestCost/9.; return best; }
+    float bestCost=surfaceCost(uv,baseShift*4.*motionPixel,pixel,1e9);
+    if(bestCost<selectSkip){ bestOut=bestCost; return best; }
+    float bestScore=bestCost+slowPrior*length(baseShift*4.);
+    float zeroCost=surfaceCost(uv,vec2(0),pixel,bestScore);
+    if(zeroCost<bestScore){ best=vec2(0); bestCost=zeroCost; bestScore=zeroCost; }
     ivec2 t0=ivec2(floor(quarterPos));
     ivec2 lim=textureSize(denseMotion,0)-1;
-    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
-        vec2 s=texelFetch(denseMotion,clamp(t0+ivec2(x,y),ivec2(0),lim),0).xy;
-        float c=footprintCost(uv,s*4.*motionPixel,pixel);
-        if(c<bestCost){ bestCost=c; best=s; }
+    // The 3x3 nearest texels resolve a boundary; four texels 8 out (32 px) reach the vector of an object whose
+    // interior is nearby when the field gave this pixel the vector of the larger region around it.
+    const ivec2 ring[4]=ivec2[4](ivec2(8,0),ivec2(-8,0),ivec2(0,8),ivec2(0,-8));
+    // Neighbouring texels mostly repeat a vector: score each distinct one once.
+    vec2 seen[15];
+    seen[0]=baseShift; seen[1]=vec2(0);
+    int count=2;
+    for(int i=0;i<13;i++){
+        ivec2 o=i<9 ? ivec2(i%3-1,i/3-1) : ring[i-9];
+        vec2 s=texelFetch(denseMotion,clamp(t0+o,ivec2(0),lim),0).xy;
+        bool repeat=false;
+        for(int j=0;j<count;j++) repeat=repeat || all(equal(s,seen[j]));
+        if(repeat) continue;
+        seen[count++]=s;
+        float prior=slowPrior*length(s*4.);
+        float c=surfaceCost(uv,s*4.*motionPixel,pixel,bestScore-prior);
+        if(c+prior<bestScore){ bestScore=c+prior; bestCost=c; best=s; }
     }
-    float zc=footprintCost(uv,vec2(0),pixel);
-    if(zc<bestCost){ bestCost=zc; best=vec2(0); }
-    bestOut=bestCost/9.;
+    bestOut=bestCost;
     return best;
 }
 #endif

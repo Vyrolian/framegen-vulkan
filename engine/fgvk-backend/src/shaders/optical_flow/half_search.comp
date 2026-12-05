@@ -30,18 +30,9 @@ vec4 patchCosts(int k,int start){
                 dot(abs(ref-target[idx+22]),SearchVec(1)),
                 dot(abs(ref-target[idx+23]),SearchVec(1)));
 }
-void main(){
-    ivec2 g=ivec2(gl_WorkGroupID.xy);
-    ivec2 seed=dims.z+1u==dims.w ? ivec2(0) : texelFetch(prediction,clamp(g,ivec2(0),textureSize(prediction,0)-1),0).xy;
-    uint lane=gl_LocalInvocationIndex;
-    ivec2 offset=ivec2(gl_LocalInvocationID.xy)-4;
-    if(lane==0) best=0xffffffffu;
-    barrier();
+// Score the 16x16 window around seed; return the packed best key (cost in the high bits).
+uint searchAround(ivec2 g, ivec2 seed, uint lane){
     vec2 size=vec2(textureSize(current,0));
-    if(lane<16){
-        ivec2 pos=g*8+ivec2(1+2*(lane%4),1+2*(lane/4));
-        source[lane]=SearchVec(textureGather(current,vec2(pos)/size));
-    }
     for(uint j=lane;j<22*22;j+=64u){
         ivec2 pos=g*8+seed-8+ivec2(1+j%22,1+j/22);
         target[j]=SearchVec(textureGather(previous,vec2(pos)/size));
@@ -50,6 +41,7 @@ void main(){
     // Each lane scores four adjacent integer displacements. Adjacent lanes
     // reuse the same endpoint samples across the entire 16x16 search.
     int start=2*(int(gl_LocalInvocationID.y)*22+int(gl_LocalInvocationID.x));
+    ivec2 offset=ivec2(gl_LocalInvocationID.xy)-4;
     vec4 sums=vec4(0);
     for(int j=0;j<8;j++){
         int k=2*j+(j/2)%2;
@@ -69,9 +61,32 @@ void main(){
     }
     atomicMin(best,key);
     barrier();
-    if(lane==0){
-        uint win=best&255u;
-        ivec2 v=seed+ivec2(win%16u,win/16u)-8;
-        imageStore(result,g,ivec4(v,0,0));
+    uint result=best;
+    barrier();
+    return result;
+}
+void main(){
+    ivec2 g=ivec2(gl_WorkGroupID.xy);
+    ivec2 seed=dims.z+1u==dims.w ? ivec2(0) : texelFetch(prediction,clamp(g,ivec2(0),textureSize(prediction,0)-1),0).xy;
+    uint lane=gl_LocalInvocationIndex;
+    if(lane==0) best=0xffffffffu;
+    vec2 size=vec2(textureSize(current,0));
+    if(lane<16){
+        ivec2 pos=g*8+ivec2(1+2*(lane%4),1+2*(lane/4));
+        source[lane]=SearchVec(textureGather(current,vec2(pos)/size));
     }
+    barrier();
+    uint key=searchAround(g,seed,lane);
+    ivec2 v=seed+ivec2((key&255u)%16u,(key&255u)/16u)-8;
+    // Coarse-to-fine hands the dominant (background) vector down, and the window around it cannot reach an object
+    // the camera follows. Also search around zero motion when the prediction's window does not cover it; the
+    // prediction keeps ties.
+    if(any(greaterThan(abs(seed),ivec2(7)))){
+        if(lane==0) best=0xffffffffu;
+        barrier();
+        uint zero=searchAround(g,ivec2(0),lane);
+        if((zero>>16)<(key>>16))
+            v=ivec2((zero&255u)%16u,(zero&255u)/16u)-8;
+    }
+    if(lane==0) imageStore(result,g,ivec4(v,0,0));
 }
