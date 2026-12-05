@@ -66,48 +66,18 @@ void main(){
     float stride=float(flags.y);
     vec2 p=(vec2(g)+.5)*stride;
     const float parentStride=4., parentScale=.5;
-    ivec2 base=ivec2(floor(p/parentStride-.5));
-    vec2 winner=vec2(0);
-    float best=1e9;
-    // patchError depends on a shift only through its separation round(2*shift). A shift whose separation
-    // was already scored has an error no lower than the current best, and every comparison is strict, so
-    // it can never win. Mark the new separations first and score only those, in their original order:
-    // skipping repeats inside the scoring loop would still run them, because a warp executes the union of
-    // its threads' iterations. Constant indices keep the seeds in registers.
-    const int firstSeed=-1, side=3, seedCount=side*side;
-    vec2 seeds[seedCount];
-    vec2 separations[seedCount];
-    uint fresh=0u;
-    [[unroll]] for(int i=0;i<seedCount;i++){
-        ivec2 tile=clamp(base+ivec2(i%side+firstSeed,i/side+firstSeed),ivec2(0),textureSize(coarseMotion,0)-1);
-        seeds[i]=parentScale*texelFetch(coarseMotion,tile,0).xy;
-        separations[i]=round(2.*seeds[i]);
-        bool repeat=false;
-        [[unroll]] for(int j=0;j<i;j++) repeat=repeat||all(equal(separations[j],separations[i]));
-        if(!repeat) fresh|=1u<<i;
-    }
-    for(uint left=fresh;left!=0u;left&=left-1u){
-        int i=findLSB(left);
-        ivec2 tile=clamp(base+ivec2(i%side+firstSeed,i/side+firstSeed),ivec2(0),textureSize(coarseMotion,0)-1);
-        vec2 v=parentScale*texelFetch(coarseMotion,tile,0).xy;
-        float error=patchError(p,v);
-        if(error<best){best=error;winner=v;}
-    }
+    // Start from the midpoint texel this patch lies in, never a neighbour's: on a camera turn around a followed
+    // character, the background's vector lands on background at both endpoints and matches better than her own
+    // turning head, so a choice among neighbours painted the background over her.
+    ivec2 own=clamp(ivec2(floor(p/parentStride)),ivec2(0),textureSize(coarseMotion,0)-1);
+    vec2 winner=parentScale*texelFetch(coarseMotion,own,0).xy;
+    float best=patchError(p,winner);
     // Search both axes together at whole-texel offsets, then let refinePatch handle subpixel motion.
     // A zero error cannot be beaten by a strict comparison.
     if(best!=0.){
         const float step=1.;
         vec2 center=winner;
-        uint trials=0u;
         [[unroll]] for(int i=0;i<8;i++){
-            int k=i<4 ? i : i+1;
-            vec2 separation=round(2.*(center+step*vec2(k%3-1,k/3-1)));
-            bool repeat=false;
-            [[unroll]] for(int j=0;j<seedCount;j++) repeat=repeat||all(equal(separations[j],separation));
-            if(!repeat) trials|=1u<<i;
-        }
-        for(uint left=trials;left!=0u;left&=left-1u){
-            int i=findLSB(left);
             int k=i<4 ? i : i+1;
             vec2 trial=center+step*vec2(k%3-1,k/3-1);
             float error=patchError(p,trial);
