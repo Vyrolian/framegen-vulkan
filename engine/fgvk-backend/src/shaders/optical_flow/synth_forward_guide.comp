@@ -173,6 +173,43 @@ vec2 selectWarp(vec2 quarterPos, vec2 baseShift, vec2 scale, out float weight){
     return vec2(0);
 }
 
+#if !defined(HUD) && !defined(HIGH_PRECISION)
+#define SELECT_PIXEL_WARP
+// Mean luma disagreement per footprint sample (SDR 0-1): below the skip level the interpolated warp is kept
+// without a search; between the fallback levels the output fades from the warp to the unwarped cross-fade.
+const float selectSkip=.02, fallbackLow=.04, fallbackHigh=.12;
+float lumaOf(vec4 c){ return dot(c.rgb,vec3(.299,.587,.114)); }
+// Endpoint disagreement of one warp over a nine-sample footprint (a 2 px cross and 5 px diagonals, luma).
+// The diagonals keep a flat area from matching any vector.
+float footprintCost(vec2 uv, vec2 shift, vec2 pixel){
+    vec2 uvA,uvC;
+    warpEndpoints(uv,shift,uvA,uvC);
+    float cost=0.;
+    const vec2 o[9]=vec2[9](vec2(0),vec2(2,0),vec2(-2,0),vec2(0,2),vec2(0,-2),vec2(5,5),vec2(-5,5),vec2(5,-5),vec2(-5,-5));
+    for(int i=0;i<9;i++)
+        cost+=abs(lumaOf(textureLod(first,uvA+o[i]*pixel,0))-lumaOf(textureLod(last,uvC+o[i]*pixel,0)));
+    return cost;
+}
+// Bilinear motion mixes the vectors of two objects at their boundary. Pick, among the interpolated vector,
+// the 3x3 nearest quarter texels and zero motion, the one whose warp makes the endpoints agree best.
+vec2 bestShift(vec2 uv, vec2 quarterPos, vec2 baseShift, vec2 pixel, vec2 motionPixel, out float bestOut){
+    vec2 best=baseShift;
+    float bestCost=footprintCost(uv,baseShift*4.*motionPixel,pixel);
+    if(bestCost<9.*selectSkip){ bestOut=bestCost/9.; return best; }
+    ivec2 t0=ivec2(floor(quarterPos));
+    ivec2 lim=textureSize(denseMotion,0)-1;
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+        vec2 s=texelFetch(denseMotion,clamp(t0+ivec2(x,y),ivec2(0),lim),0).xy;
+        float c=footprintCost(uv,s*4.*motionPixel,pixel);
+        if(c<bestCost){ bestCost=c; best=s; }
+    }
+    float zc=footprintCost(uv,vec2(0),pixel);
+    if(zc<bestCost){ bestCost=zc; best=vec2(0); }
+    bestOut=bestCost/9.;
+    return best;
+}
+#endif
+
 // A 64x16 output tile needs two raw halo texels and one eroded halo texel per edge.
 const int tileWidth=64, tileHeight=16;
 const int rawWidth=tileWidth+4, rawHeight=tileHeight+4, erodedWidth=rawWidth-2, erodedHeight=rawHeight-2;
@@ -392,6 +429,9 @@ bool openedStill(ivec2 local){
 
 void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
                 vec2 chosen, float weight, bool rim
+#ifndef HUD
+                , float cost
+#endif
 #ifdef HUD
                 , bvec2 baseCrossed, bvec2 candidateCrossed
 #endif
@@ -427,6 +467,15 @@ void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
             imageStore(result,p,stayColor(p));
             return;
         }
+    }
+#endif
+#ifdef SELECT_PIXEL_WARP
+    // The best warp still leaves its endpoints disagreeing: the motion is not trustworthy here.
+    // Fade toward the unwarped cross-fade, which fails softly, instead of keeping a sharp wrong warp.
+    float distrust=smoothstep(fallbackLow,fallbackHigh,cost);
+    if(distrust>0.){
+        vec4 a=texelFetch(first,p,0), c=texelFetch(last,p,0);
+        base=mix(base,mix(a,c,timestamp),distrust);
     }
 #endif
     imageStore(result,p,base);
@@ -483,6 +532,7 @@ void main(){
 #else
     uint k=texelFetch(hudDistance,min(p/16,textureSize(hudDistance,0)-1),0).r;
     vec2 shifts[4];
+    float costs[4];
     bool stillPixels[4];
     bool crosses=false;
 #endif
@@ -514,8 +564,13 @@ void main(){
 #ifdef HUD
         storePixel(q,pixel,motionPixel,baseShift,chosen,weight,near==1u,baseCrossed,candidateCrossed);
 #else
-        shifts[i]=baseShift;
         vec2 uv=(vec2(q)+.5)*pixel;
+#ifdef SELECT_PIXEL_WARP
+        baseShift=bestShift(uv,quarterPos,baseShift,pixel,motionPixel,costs[i]);
+#else
+        costs[i]=0.;
+#endif
+        shifts[i]=baseShift;
         crosses=crosses || warpNeedsCrossing(uv,baseShift*4.*motionPixel,k) ||
             (weight>0. && warpNeedsCrossing(uv,chosen*4.*motionPixel,k));
 #endif
@@ -530,7 +585,7 @@ void main(){
         if(any(greaterThanEqual(q,size))) continue;
         int i=2*y+x;
         if(stillPixels[i]) imageStore(result,q,stillColor[i]);
-        else storePixel(q,pixel,motionPixel,shifts[i],chosen,weight,false);
+        else storePixel(q,pixel,motionPixel,shifts[i],chosen,weight,false,costs[i]);
     }
 #endif
 }
