@@ -173,7 +173,7 @@ vec2 selectWarp(vec2 quarterPos, vec2 baseShift, vec2 scale, out float weight){
     return vec2(0);
 }
 
-#if !defined(HUD) && !defined(HIGH_PRECISION)
+#ifndef HIGH_PRECISION
 #define SELECT_PIXEL_WARP
 // Mean luma disagreement per footprint sample (SDR 0-1): below the skip level the interpolated warp is kept
 // without a search; between the fallback levels the output fades from the warp to the unwarped cross-fade.
@@ -194,49 +194,50 @@ float footprintCost(vec2 uv, vec2 shift, vec2 pixel){
     return 9.*pairCost(uvA,uvC,pixel);
 }
 // A warp claims the surface it samples is the one visible at uv. Then whatever an endpoint shows at uv itself is
-// either that surface or something it occludes there; either way the surface must continue with the same motion:
-// first at uv reappears in last at uv-2*shift, or last at uv in first at uv+2*shift. At a character the camera
-// follows, the background vector matches its own samples but fails here, since both endpoints show the character
-// at uv. Zero motion makes this equal to its own match cost.
-// Returns at least bound once the cost cannot beat it.
-float surfaceCost(vec2 uv, vec2 shift, vec2 pixel, float bound){
+// either that surface or something it occludes there, and it must continue along the field: first at uv sits at
+// m=uv-2t*shift at the timestamp and reaches last at m-2(1-t)*field(m); likewise last at uv. At a character the
+// camera follows, the background vector matches its own samples but fails here, since both endpoints show the
+// character at uv. Following the field instead of repeating shift keeps parallax and rotation from failing the
+// right warp over long paths. Returns at least bound once the cost cannot beat it.
+vec2 fieldShift(vec2 uv, vec2 motionPixel){ return textureLod(denseMotion,uv,0).xy*4.*motionPixel; }
+float surfaceCost(vec2 uv, vec2 shift, vec2 pixel, vec2 motionPixel, float bound){
     vec2 uvA,uvC;
     warpEndpoints(uv,shift,uvA,uvC);
     float match=pairCost(uvA,uvC,pixel);
     if(all(equal(shift,vec2(0))) || match>=bound) return match;
-    float continued=pairCost(uv,uv-(uvA-uvC),pixel);
-    if(continued>match) continued=min(continued,pairCost(uv+(uvA-uvC),uv,pixel));
+    vec2 m=uv-2.*timestamp*shift;
+    float continued=pairCost(uv,m-2.*(1.-timestamp)*fieldShift(m,motionPixel),pixel);
+    if(continued>match){
+        vec2 m2=uv+2.*(1.-timestamp)*shift;
+        continued=min(continued,pairCost(m2+2.*timestamp*fieldShift(m2,motionPixel),uv,pixel));
+    }
     return max(match,continued);
 }
 // Bilinear motion mixes the vectors of two objects at their boundary, and the field can give a whole object the
-// vector of the region around it. Pick, among the interpolated vector, zero motion and nearby quarter texels, the
-// one with the lowest surface cost.
+// vector of the region around it. Pick, among the interpolated vector and nearby quarter texels, the one with the
+// lowest surface cost. Zero motion is no free candidate: over flat ground an object just crossed, both endpoints
+// show the ground at uv, so zero motion matches and the object vanishes. The quarter search keeps zero motion in
+// the field wherever it fits.
 vec2 bestShift(vec2 uv, vec2 quarterPos, vec2 baseShift, vec2 pixel, vec2 motionPixel, out float bestOut){
     // Score = surface cost + slowPrior per output pixel of motion; ties go to the slower warp.
     vec2 best=baseShift;
-    float bestCost=surfaceCost(uv,baseShift*4.*motionPixel,pixel,1e9);
+    float bestCost=surfaceCost(uv,baseShift*4.*motionPixel,pixel,motionPixel,1e9);
     if(bestCost<selectSkip){ bestOut=bestCost; return best; }
     float bestScore=bestCost+slowPrior*length(baseShift*4.);
-    float zeroCost=surfaceCost(uv,vec2(0),pixel,bestScore);
-    if(zeroCost<bestScore){ best=vec2(0); bestCost=zeroCost; bestScore=zeroCost; }
     ivec2 t0=ivec2(floor(quarterPos));
     ivec2 lim=textureSize(denseMotion,0)-1;
     // The 3x3 nearest texels resolve a boundary; four texels 8 out (32 px) reach the vector of an object whose
     // interior is nearby when the field gave this pixel the vector of the larger region around it.
     const ivec2 ring[4]=ivec2[4](ivec2(8,0),ivec2(-8,0),ivec2(0,8),ivec2(0,-8));
     // Neighbouring texels mostly repeat a vector: score each distinct one once.
-    vec2 seen[15];
-    seen[0]=baseShift; seen[1]=vec2(0);
-    int count=2;
+    vec2 previous=baseShift;
     for(int i=0;i<13;i++){
         ivec2 o=i<9 ? ivec2(i%3-1,i/3-1) : ring[i-9];
         vec2 s=texelFetch(denseMotion,clamp(t0+o,ivec2(0),lim),0).xy;
-        bool repeat=false;
-        for(int j=0;j<count;j++) repeat=repeat || all(equal(s,seen[j]));
-        if(repeat) continue;
-        seen[count++]=s;
+        if(all(equal(s,previous)) || all(equal(s,baseShift))) continue;
+        previous=s;
         float prior=slowPrior*length(s*4.);
-        float c=surfaceCost(uv,s*4.*motionPixel,pixel,bestScore-prior);
+        float c=surfaceCost(uv,s*4.*motionPixel,pixel,motionPixel,bestScore-prior);
         if(c+prior<bestScore){ bestScore=c+prior; bestCost=c; best=s; }
     }
     bestOut=bestCost;
@@ -462,10 +463,7 @@ bool openedStill(ivec2 local){
 }
 
 void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
-                vec2 chosen, float weight, bool rim
-#ifndef HUD
-                , float cost
-#endif
+                vec2 chosen, float weight, bool rim, float cost
 #ifdef HUD
                 , bvec2 baseCrossed, bvec2 candidateCrossed
 #endif
@@ -551,6 +549,11 @@ void main(){
     vec2 centerShift=textureLod(denseMotion,center*quarterStep,0).xy;
     float weight;
     vec2 chosen=selectWarp(center,centerShift,scale,weight);
+#ifdef SELECT_PIXEL_WARP
+    // The per-pixel pick already weighs the neighbouring vectors; blending in a second warp on top of it put
+    // copies of a character beside her.
+    weight=0.;
+#endif
 #ifdef HUD
     // The four pixel warps differ by about a texel. Sharing the centre's crossing flags cuts
     // the walks by up to 4× (HUD synthesis fell from 141 to 77 µs in the prototype).
@@ -596,7 +599,14 @@ void main(){
             quarterPos += (2.*timestamp-1.)*textureLod(denseMotion,quarterPos*quarterStep,0).xy;
         vec2 baseShift=textureLod(denseMotion,quarterPos*quarterStep,0).xy;
 #ifdef HUD
-        storePixel(q,pixel,motionPixel,baseShift,chosen,weight,near==1u,baseCrossed,candidateCrossed);
+        float cost=0.;
+#ifdef SELECT_PIXEL_WARP
+        // No search here: a tile lands on this path because its vectors are long, and scoring long candidates
+        // per pixel scatters the samples (about 13 ms at 1440p on a fast pan). The warp's own disagreement still
+        // fades a wrong warp to the cross-fade instead of drawing a shifted copy.
+        cost=footprintCost(uvQ,baseShift*4.*motionPixel,pixel)/9.;
+#endif
+        storePixel(q,pixel,motionPixel,baseShift,chosen,weight,near==1u,cost,baseCrossed,candidateCrossed);
 #else
         vec2 uv=(vec2(q)+.5)*pixel;
 #ifdef SELECT_PIXEL_WARP
