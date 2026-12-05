@@ -21,6 +21,7 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       fit(vk, optical_flow::full_fit, 3, 1, 1, 2),
       guide(vk, optical_flow::source_patch, 3, 1, 1, 2),
       aggregate(vk, optical_flow::aggregate_motion, 3, 2, 1, 2),
+      aggregateTrust(vk, optical_flow::aggregate_motion_trust, 5, 2, 1, 2),
       hudWork(vk, optical_flow::hud_work, 4, 2, 0, 1),
       hudNear(vk, optical_flow::hud_near, 4, 3, 0, 1),
       hudGate(vk, optical_flow::hud_gate, 1, 1, 0, 1),
@@ -157,11 +158,11 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
                     .build(ctx.vk, ctx.pool, shaders.scale),
                     add_shift_extent(tiles[level - 1], 3, 2), "of-coarse-scale"});
         }
-        // One workgroup per 16 px block: split the 32 px search blocks where a followed character shares one with
-        // the background.
+        // One workgroup per 32 px search block: split it into 16 px blocks where a followed character shares it
+        // with the background.
         passes.push_back({twoSamplers().sampled(c).sampled(a).sampled(*filtered[quarterLevel]).sampled(last)
-            .sampled(first).storage(fineMotion).build(ctx.vk, ctx.pool, shaders.fine), halfTiles,
-            "of-fine-search"});
+            .sampled(first).storage(fineMotion).build(ctx.vk, ctx.pool, shaders.fine),
+            {(halfTiles.width + 1) / 2, (halfTiles.height + 1) / 2}, "of-fine-search"});
         passes.push_back({twoSamplers().sampled(cHalf).sampled(aHalf).sampled(fineMotion)
             .storage(midpoint).buffer(midpointSize).build(ctx.vk, ctx.pool, shaders.midpoint),
             {(halfTiles.width + 15) / 16, (halfTiles.height + 7) / 8}, "of-midpoint"});
@@ -171,9 +172,14 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
             .storage(guide).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.guide),
             {(quarterTiles.width + 15) / 16, (quarterTiles.height + 7) / 8}, "of-guide"});
-        passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(patchMotion)
-            .storage(dense).storage(competing).buffer(patchStride)
-            .build(ctx.vk, ctx.pool, shaders.aggregate),
+        // SDR also scores each texel's vector against the source images for the synthesis fade, which high
+        // precision does not have.
+        auto aggregate = twoSamplers();
+        static_cast<void>(aggregate.sampled(a).sampled(c).sampled(patchMotion));
+        if (!ctx.highPrecision)
+            static_cast<void>(aggregate.sampled(aHalf).sampled(cHalf));
+        passes.push_back({aggregate.storage(dense).storage(competing).buffer(patchStride)
+            .build(ctx.vk, ctx.pool, ctx.highPrecision ? shaders.aggregate : shaders.aggregateTrust),
             {(quarter.width + 15) / 16, (quarter.height + 7) / 8}, "of-aggregate"});
         const VkExtent2D hudTileGroups{(hudBlockExtent.width + 15) / 16, (hudBlockExtent.height + 15) / 16};
         // One lane per tile marks the tiles hud_near must run (about 10%); the rest leave on one fetch.

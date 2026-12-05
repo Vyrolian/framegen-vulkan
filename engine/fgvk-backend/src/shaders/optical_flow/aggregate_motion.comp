@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Combine overlapping quarter-resolution patch motions before the RGB warp.
+// Combine overlapping quarter-resolution patch motions before the RGB warp. With TRUST (SDR), also score how well
+// the combined vector explains its endpoints for the synthesis fade. Output: (vector, score, 0).
 #version 450
 #extension GL_EXT_control_flow_attributes : require
 layout(binding=16) uniform sampler nearestEdge;
@@ -12,6 +13,10 @@ layout(binding=33) uniform utexture2D lastTexture;
 #define last usampler2D(lastTexture,nearestEdge)
 layout(binding=34) uniform texture2D patchesTexture;
 #define patches sampler2D(patchesTexture,linearEdge)
+#ifdef TRUST
+layout(binding=35) uniform utexture2D firstHalfTexture;
+layout(binding=36) uniform utexture2D lastHalfTexture;
+#endif
 layout(binding=48,rgba16f) uniform writeonly image2D denseMotion;
 layout(binding=49,rgba16f) uniform writeonly image2D competingMotion;
 layout(binding=0) uniform Options { uvec4 dims; uvec4 flags; };
@@ -21,6 +26,24 @@ float luma(utexture2D frame, vec2 position, vec2 size){
     vec2 f=fract(position-.5);
     return mix(mix(q.w,q.z,f.x),mix(q.x,q.y,f.x),f.y);
 }
+
+#ifdef TRUST
+// Mean luma disagreement (SDR 0-1) of a midpoint vector over a nine-sample footprint, a 2 px cross and 5 px
+// diagonals; the diagonals keep a flat area from matching any vector. Content at uv came from uv+shift in first and
+// goes to uv-shift in last. Synthesis maps each output pixel to this midpoint position for any timestamp, so one
+// score serves every generated frame, and it interpolates the score with the vector it already reads.
+float trustCost(ivec2 g, vec2 shift){
+    // In half-resolution texels; the full-resolution footprint scaled by half.
+    vec2 halfSize=vec2(textureSize(usampler2D(firstHalfTexture,nearestEdge),0));
+    vec2 centre=(vec2(g)+.5)*2., offset=shift*2.;
+    const vec2 o[9]=vec2[9](vec2(0),vec2(1,0),vec2(-1,0),vec2(0,1),vec2(0,-1),vec2(2.5,2.5),vec2(-2.5,2.5),
+        vec2(2.5,-2.5),vec2(-2.5,-2.5));
+    float cost=0.;
+    [[unroll]] for(int i=0;i<9;i++)
+        cost+=abs(luma(firstHalfTexture,centre+offset+o[i],halfSize)-luma(lastHalfTexture,centre-offset+o[i],halfSize));
+    return cost/(9.*255.);
+}
+#endif
 
 
 void main(){
@@ -63,7 +86,11 @@ void main(){
         total+=weight;
     }
     vec2 shift=sum/total;
+#ifdef TRUST
+    imageStore(denseMotion,g,vec4(shift,trustCost(g,shift),0));
+#else
     imageStore(denseMotion,g,vec4(shift,0,0));
+#endif
     vec2 secondShift=firstShift;
     float secondWeight=0.;
     [[unroll]] for(int i=0;i<9;i++){

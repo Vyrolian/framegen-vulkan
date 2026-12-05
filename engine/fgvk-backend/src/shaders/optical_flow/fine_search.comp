@@ -38,57 +38,65 @@ vec3 previousAt(ivec2 p){ return textureLod(sampler2D(firstColor,linearEdge),(ve
 ivec2 offsetOf(uint i){ return ivec2(int(i)%3-1,int(i)/3-1); }
 
 void main(){
-    ivec2 b=ivec2(gl_WorkGroupID.xy);
+    // One workgroup per large block (8x8 quarter texels): its four small blocks share the nine candidates.
+    ivec2 g=ivec2(gl_WorkGroupID.xy);
     uint lane=gl_LocalInvocationIndex;
-    ivec2 origin=b*4;
-    if(lane==0u){ best=0xffffffffu; distinct=0u; }
+    if(lane==0u) distinct=0u;
     if(lane<9u){
-        // The large block holding this one (its centre b*4+2 in quarter texels, large blocks of 8) and the eight
-        // around it. A wider set lets flat ground take a passing character's vector and draw skin beside her.
-        ivec2 parent=ivec2(floor(vec2(b*4+2)/8.))+offsetOf(lane);
-        candidates[lane]=texelFetch(coarse,clamp(parent,ivec2(0),textureSize(coarse,0)-1),0).xy;
+        // The large block and the eight around it. A wider set lets flat ground take a passing character's vector
+        // and draw skin beside her.
+        candidates[lane]=texelFetch(coarse,clamp(g+offsetOf(lane),ivec2(0),textureSize(coarse,0)-1),0).xy;
     }
     barrier();
-    if(lane<9u && any(notEqual(candidates[lane],candidates[4]))) atomicAdd(distinct,1u);
-    barrier();
-    // Inside one motion the nine vectors agree: nothing to choose.
-    if(distinct==0u){
-        if(lane==0u) imageStore(result,b,ivec4(candidates[4],0,0));
-        return;
-    }
-    for(uint j=lane;j<uint(patchTexels);j+=64u){
-        ivec2 q=origin+ivec2(int(j)%patchSize,int(j)/patchSize);
-        source[j]=currentAt(q);
-        previousSource[j]=previousAt(q);
-    }
-    barrier();
+    if(lane<9u && any(greaterThan(abs(candidates[lane]-candidates[4]),ivec2(2)))) atomicAdd(distinct,1u);
     if(lane<9u){
         bool repeat=false;
         for(uint j=0u;j<lane;j++) repeat=repeat || all(equal(candidates[j],candidates[lane]));
         repeated[lane]=repeat;
     }
     barrier();
-    // Both ways: this block's content must come from x+v in previous, and previous's content at x must go to x-v.
-    // Where the camera orbits a character, the background's vector finds the building behind her head in previous,
-    // but her head is still at x in previous and nothing in current at x-v looks like it. One (vector, texel) term
-    // per lane step, so all 64 lanes sample.
-    for(uint k=lane;k<uint(9*patchTexels);k+=64u){
-        uint c=k/uint(patchTexels), j=k%uint(patchTexels);
-        if(repeated[c]) continue;
-        ivec2 v=candidates[c];
-        ivec2 q=origin+ivec2(int(j)%patchSize,int(j)/patchSize);
-        terms[k]=dot(abs(source[j]-previousAt(q+v)),vec3(1))+dot(abs(previousSource[j]-currentAt(q-v)),vec3(1));
+    ivec2 blocks=imageSize(result);
+    // Within one motion the nine vectors agree to two quarter texels (8 px), which the midpoint fit refines:
+    // nothing to choose. A followed character and the background behind it differ by far more on a turn.
+    if(distinct==0u){
+        ivec2 b=g*2+ivec2(lane&1u,lane>>1);
+        if(lane<4u && all(lessThan(b,blocks))) imageStore(result,b,ivec4(candidates[4],0,0));
+        return;
     }
-    barrier();
-    // Each distinct vector scores once; ties go to the nearer block, then the lower lane.
-    if(lane<9u && !repeated[lane]){
-        float total=0.;
-        for(int j=0;j<patchTexels;j++) total+=terms[lane*uint(patchTexels)+uint(j)];
-        uint cost=uint(min(total*64.,1048575.));
-        ivec2 o=offsetOf(lane);
-        uint ring=uint(max(abs(o.x),abs(o.y)));
-        atomicMin(best,(cost<<12)|(ring<<8)|lane);
+    for(int k=0;k<4;k++){
+        ivec2 b=g*2+ivec2(k&1,k>>1);
+        if(any(greaterThanEqual(b,blocks))) continue;
+        ivec2 origin=b*4;
+        if(lane==0u) best=0xffffffffu;
+        if(lane<uint(patchTexels)){
+            ivec2 q=origin+ivec2(int(lane)%patchSize,int(lane)/patchSize);
+            source[lane]=currentAt(q);
+            previousSource[lane]=previousAt(q);
+        }
+        barrier();
+        // Both ways: this block's content must come from x+v in previous, and previous's content at x must go to
+        // x-v. Where the camera orbits a character, the background's vector finds the building behind her head in
+        // previous, but her head is still at x in previous and nothing in current at x-v looks like it. One
+        // (vector, texel) term per lane step, so all 64 lanes sample.
+        for(uint t=lane;t<uint(9*patchTexels);t+=64u){
+            uint c=t/uint(patchTexels), j=t%uint(patchTexels);
+            if(repeated[c]) continue;
+            ivec2 v=candidates[c];
+            ivec2 q=origin+ivec2(int(j)%patchSize,int(j)/patchSize);
+            terms[t]=dot(abs(source[j]-previousAt(q+v)),vec3(1))+dot(abs(previousSource[j]-currentAt(q-v)),vec3(1));
+        }
+        barrier();
+        // Each distinct vector scores once; ties go to the nearer large block, then the lower lane.
+        if(lane<9u && !repeated[lane]){
+            float total=0.;
+            for(int j=0;j<patchTexels;j++) total+=terms[lane*uint(patchTexels)+uint(j)];
+            uint cost=uint(min(total*64.,1048575.));
+            ivec2 o=offsetOf(lane);
+            uint ring=uint(max(abs(o.x),abs(o.y)));
+            atomicMin(best,(cost<<12)|(ring<<8)|lane);
+        }
+        barrier();
+        if(lane==0u) imageStore(result,b,ivec4(candidates[best&255u],0,0));
+        barrier();
     }
-    barrier();
-    if(lane==0u) imageStore(result,b,ivec4(candidates[best&255u],0,0));
 }
