@@ -17,6 +17,7 @@ SHADERS = (
     ("half_search", "half_search", ()),
     ("half_search_fp16", "half_search", ("USE_FP16",)),
     ("coarse_filter", "coarse_filter", ()),
+    ("fine_search", "fine_search", ()),
     ("coarse_scale", "coarse_scale", ()),
     ("half_midpoint", "half_midpoint", ()),
     ("full_fit", "full_fit", ()),

@@ -15,6 +15,7 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       search(vk, fp16 ? std::span<const uint32_t>(optical_flow::half_search_fp16)
                       : std::span<const uint32_t>(optical_flow::half_search), 3, 1, 1, 2),
       filter(vk, optical_flow::coarse_filter, 1, 1, 0, 1),
+      fine(vk, optical_flow::fine_search, 5, 1, 0, 2),
       scale(vk, optical_flow::coarse_scale, 3, 1, 0, 1),
       midpoint(vk, optical_flow::half_midpoint, 3, 1, 1, 2),
       fit(vk, optical_flow::full_fit, 3, 1, 1, 2),
@@ -57,7 +58,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const VkExtent2D patches{(quarter.width + 2) / 3, (quarter.height + 2) / 3};
 
     // Keep image references stable while creating descriptor sets, including the fifteen HUD images.
-    scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 5 + 15);
+    scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 6 + 15);
     [[maybe_unused]] const size_t reserved = scratch.capacity();
     const auto image = [&](VkExtent2D extent, VkFormat format,
             VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) -> const vk::Image* {
@@ -76,6 +77,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             seed[level] = image(tiles[level], VK_FORMAT_R16G16B16A16_SINT);
         searchConstants.emplace_back(ctx.vk, std::array<uint32_t, 4>{0, 0, level, levelCount});
     }
+    const auto& fineMotion = *image(halfTiles, VK_FORMAT_R16G16B16A16_SINT);
     const auto& midpoint = *image(halfTiles, VK_FORMAT_R16G16B16A16_SFLOAT);
     const auto& patchMotion = *image(patches, VK_FORMAT_R16G16B16A16_SFLOAT);
     const auto& guide = *image(quarterTiles, VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -155,7 +157,12 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
                     .build(ctx.vk, ctx.pool, shaders.scale),
                     add_shift_extent(tiles[level - 1], 3, 2), "of-coarse-scale"});
         }
-        passes.push_back({twoSamplers().sampled(cHalf).sampled(aHalf).sampled(*filtered[quarterLevel])
+        // One workgroup per 16 px block: split the 32 px search blocks where a followed character shares one with
+        // the background.
+        passes.push_back({twoSamplers().sampled(c).sampled(a).sampled(*filtered[quarterLevel]).sampled(last)
+            .sampled(first).storage(fineMotion).build(ctx.vk, ctx.pool, shaders.fine), halfTiles,
+            "of-fine-search"});
+        passes.push_back({twoSamplers().sampled(cHalf).sampled(aHalf).sampled(fineMotion)
             .storage(midpoint).buffer(midpointSize).build(ctx.vk, ctx.pool, shaders.midpoint),
             {(halfTiles.width + 15) / 16, (halfTiles.height + 7) / 8}, "of-midpoint"});
         passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
