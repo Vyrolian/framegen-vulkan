@@ -172,6 +172,39 @@ namespace vk {
         uint8_t patch{};
     };
 
+    namespace detail {
+        /// The application queue of the vkQueuePresentKHR call this thread is inside (PresentQueueScope).
+        struct PresentQueue {
+            VkDevice device{VK_NULL_HANDLE};
+            uint32_t family{UINT32_MAX};
+            VkQueue queue{VK_NULL_HANDLE};
+        };
+        // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): per-thread call scope, set only by PresentQueueScope
+        inline thread_local PresentQueue currentPresentQueue{};
+    }
+
+    /// Q1 (engine/docs/QUEUE-HANDOFF.md): while a vkQueuePresentKHR call runs, the layer's work on the application's
+    /// device goes to the queue the application presents on. That queue is the only application queue the layer may
+    /// use without the application's lock, and only during that call (vkQueueSubmit's queue is externally
+    /// synchronized). Another application queue, such as index 0 of the family, may carry the application's own
+    /// work, including waits on values the application signals only after this present returns (Longshot's present
+    /// gate), so a CPU wait on layer work queued there can deadlock. Vulkan::queue() honours the scope only for its
+    /// own device and queue family (command pools are per family); otherwise it keeps its default queue.
+    class PresentQueueScope {
+    public:
+        PresentQueueScope(VkDevice device, uint32_t family, VkQueue queue) noexcept
+            : previous(detail::currentPresentQueue) {
+            detail::currentPresentQueue = {.device = device, .family = family, .queue = queue};
+        }
+        ~PresentQueueScope() { detail::currentPresentQueue = this->previous; }
+        PresentQueueScope(const PresentQueueScope&) = delete;
+        PresentQueueScope& operator=(const PresentQueueScope&) = delete;
+        PresentQueueScope(PresentQueueScope&&) = delete;
+        PresentQueueScope& operator=(PresentQueueScope&&) = delete;
+    private:
+        detail::PresentQueue previous;
+    };
+
     /// vulkan instance
     class Vulkan {
     public:
@@ -260,9 +293,18 @@ namespace vk {
         /// get the pipeline cache
         /// @return the pipeline cache handle
         [[nodiscard]] const auto& cache() const { return this->pipelineCache.get(); }
-        /// get the compute queue
-        /// @return the compute queue handle
-        [[nodiscard]] const auto& queue() const { return this->computeQueue; }
+        /// get the queue for the layer's work: the application's present queue while this thread is inside its
+        /// vkQueuePresentKHR call on this device and queue family (PresentQueueScope), the default queue otherwise
+        /// @return the queue handle
+        [[nodiscard]] VkQueue queue() const {
+            const auto& present = detail::currentPresentQueue;
+            if (present.queue != VK_NULL_HANDLE && present.device == *this->device &&
+                    present.family == this->queueFamilyIdx)
+                return present.queue;
+            return this->computeQueue;
+        }
+        /// the queue taken at device creation (index 0 of the family on an application device), whatever scope is open
+        [[nodiscard]] VkQueue defaultQueue() const { return this->computeQueue; }
         /// get the queue family used by layer-owned command buffers
         [[nodiscard]] uint32_t queueFamilyIndex() const {
             return this->queueFamilyIdx;

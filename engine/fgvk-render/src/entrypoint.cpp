@@ -2574,6 +2574,12 @@ namespace {
         const auto livePresentEntered = present_diagnostics::liveReadingsEnabled()
             ? present_diagnostics::Clock::now() : present_diagnostics::Clock::time_point{};
         present_diagnostics::LayerCallSpan span(present_diagnostics::LayerCall::QueuePresent);
+        // Q1 (engine/docs/QUEUE-HANDOFF.md): for this call the layer's work on this device goes to the queue the
+        // application presents on, never to another application queue (vk::PresentQueueScope).
+        std::optional<vk::PresentQueueScope> presentQueue;
+        if (const auto identity = instance_info->queueIdentities.find(queue);
+                identity != instance_info->queueIdentities.end())
+            presentQueue.emplace(identity->second.device, identity->second.familyIndex, queue);
         return span.returned(myvkQueuePresentKHRBody(queue, info, livePresentEntered));
     }
     VkResult myvkQueuePresentKHRBody(VkQueue queue, const VkPresentInfoKHR* info,

@@ -43,6 +43,18 @@ namespace fgvk::backend {
         /// Initialize the persistent HUD state. The images must be in GENERAL layout (see prepare()).
         void initialize(const vk::Vulkan& vk, VkCommandBuffer cmd) const;
 
+        /// The two motion images that synthesis reads, written by the aggregate pass of each motion phase. Both are
+        /// quarter resolution (the source size divided by 4, rounded up), rgba16f, and stay in GENERAL layout.
+        /// Channels: dense = (shift x, shift y, trust cost, 0); competing = (best candidate x, y, second candidate x, y).
+        /// Read-only, for the shader bench's --dump-flow. The layer never calls it.
+        struct MotionImages {
+            VkImage dense{VK_NULL_HANDLE};
+            VkImage competing{VK_NULL_HANDLE};
+            VkExtent2D extent{};
+            VkFormat format{VK_FORMAT_UNDEFINED};
+        };
+        [[nodiscard]] MotionImages motionImages() const { return this->motionHandles; }
+
     private:
         struct Pass {
             ManagedShader shader;
@@ -63,6 +75,7 @@ namespace fgvk::backend {
         VkExtent2D synthesisGroups;
         // Persistent HUD state (scratch images, owned by `scratch`): cleared by initialize().
         std::array<VkImage, 10> hudImagesToClear{};
+        MotionImages motionHandles; // dense and competing handles, set by the constructor
     };
 
 }

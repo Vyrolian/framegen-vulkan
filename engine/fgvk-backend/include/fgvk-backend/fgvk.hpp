@@ -88,6 +88,14 @@ namespace fgvk::backend {
         int64_t p95Ns{};      // Nearest-rank 95th percentile of the window.
     };
 
+    /// Diagnostics: the optical-flow motion images of a context (see Instance::opticalFlowMotion).
+    struct OpticalFlowMotion {
+        VkImage dense{VK_NULL_HANDLE};     // rg: shift per texel, b: trust cost (SDR; zero for high precision)
+        VkImage competing{VK_NULL_HANDLE}; // rg: best candidate shift, ba: second candidate shift
+        VkExtent2D extent{};               // quarter resolution: the source size divided by 4, rounded up
+        VkFormat format{VK_FORMAT_UNDEFINED};
+    };
+
     ///
     /// Primitive exception class that deliveres a detailed error message
     ///
@@ -291,6 +299,11 @@ namespace fgvk::backend {
         /// non-blocking fence status query. Nothing before the context's first batch.
         /// Observes no completion, so it changes no state.
         [[nodiscard]] std::optional<bool> previousBatchPending(const Context& context) const;
+
+        /// Read-only diagnostics: the optical-flow motion images of the newest scheduled batch, or nothing when the
+        /// context does not run Algorithm::OpticalFlow. The contents belong to that batch once its release has
+        /// signalled, and the next scheduled batch overwrites them. Performs no Vulkan operation.
+        [[nodiscard]] std::optional<OpticalFlowMotion> opticalFlowMotion(const Context& context) const;
 
         /// Read the split boundaries of every in-flight batch that has already completed,
         /// from one non-blocking fence status query per scheduled slot (prepareWork itself

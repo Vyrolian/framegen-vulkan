@@ -261,6 +261,14 @@ namespace fgvk::backend {
         void enableSplitProfile(bool retainCompleted);
         [[nodiscard]] std::vector<SplitFrameProfile> takeCompletedSplitProfiles();
         [[nodiscard]] bool splitProfileEnabled() const { return this->split && !this->split->failed; }
+
+        /// The motion images of the optical-flow chain, or nothing for the Lossless chain.
+        [[nodiscard]] std::optional<OpticalFlowMotion> opticalFlowMotion() const {
+            if (!this->opticalFlow)
+                return std::nullopt;
+            const auto motion = this->opticalFlow->motionImages();
+            return OpticalFlowMotion{motion.dense, motion.competing, motion.extent, motion.format};
+        }
         void enablePassStepProfile();
         [[nodiscard]] std::vector<PassStepSummary> takePassStepSummaries();
         [[nodiscard]] std::optional<CompletedBatchEnd> latestBatchEnd() const {
@@ -1331,6 +1339,10 @@ bool Instance::splitProfileEnabled(const Context& context) const { // NOLINT (st
 
 std::optional<CompletedBatchEnd> Instance::latestBatchEnd(const Context& context) const { // NOLINT (static)
     return context.latestBatchEnd();
+}
+
+std::optional<OpticalFlowMotion> Instance::opticalFlowMotion(const Context& context) const { // NOLINT (static)
+    return context.opticalFlowMotion();
 }
 
 std::optional<bool> Instance::previousBatchPending(const Context& context) const { // NOLINT (static)

@@ -494,7 +494,8 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     const bool detachedOutputTransport =
         detachedOutputModeAdmits(directUnthrottled, this->currentPresentMode) &&
         DeferredPresent::supportsChain(lowerNextChain) &&
-        this->info.deferredPresentQueue && queue == vk.queue();
+        // (the original graphics queue: index 0 of the family, as before Q1; vk.queue() is the present queue now)
+        this->info.deferredPresentQueue && queue == vk.defaultQueue();
     double baseFpsCap = effectiveBaseFpsCap(this->profile);
     // Refresh bounds the automatic cap only. Query on each of the first 64
     // presents, and every 8th after that, until a rate is known; then once per

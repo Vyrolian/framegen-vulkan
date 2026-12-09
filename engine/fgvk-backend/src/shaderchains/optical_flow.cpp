@@ -85,6 +85,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto& guide = *image(quarterTiles, VK_FORMAT_R16G16B16A16_SFLOAT);
     const auto& dense = *image(quarter, VK_FORMAT_R16G16B16A16_SFLOAT);
     const auto& competing = *image(quarter, VK_FORMAT_R16G16B16A16_SFLOAT);
+    // The images live in `scratch` for this object's whole life, so their handles stay valid for motionImages().
+    motionHandles = MotionImages{dense.handle(), competing.handle(), quarter, VK_FORMAT_R16G16B16A16_SFLOAT};
     const VkExtent2D hudBlockExtent{(ctx.sourceExtent.width + 15) / 16, (ctx.sourceExtent.height + 15) / 16};
     constexpr auto clearedUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
         | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
