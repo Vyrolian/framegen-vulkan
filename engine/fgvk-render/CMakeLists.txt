@@ -313,10 +313,12 @@ if(BUILD_TESTING)
         "tests/deferred_present_tests.cpp" "src/present_diagnostics.cpp" "src/swapchain/onscreen_watch.cpp"
         ${PRESENT_RECORD_SOURCES})
     target_include_directories(fgvk-deferred-present-tests PRIVATE "src")
-    target_link_libraries(fgvk-deferred-present-tests PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+    target_link_libraries(fgvk-deferred-present-tests PRIVATE fgvk-common ${CMAKE_DL_LIBS} Threads::Threads)
     target_include_directories(fgvk-deferred-present-tests PRIVATE "../fgvk-common/include")
     add_test(NAME deferred-present COMMAND fgvk-deferred-present-tests)
     fgvk_register_portable_policy_test(fgvk-deferred-present-tests deferred-present)
+    add_test(NAME cross-family-handoff COMMAND fgvk-deferred-present-tests --cross-family-handoff)
+    set_tests_properties(cross-family-handoff PROPERTIES LABELS portable-policy TIMEOUT 5)
     # XH2 repro: a worker batch queued behind a stalled real. It passes while the defect reproduces (reproduced=1);
     # a setup failure prints no line and fails. When the fix lands, match reproduced=0 instead.
     add_test(NAME deferred-present-xh2-repro COMMAND fgvk-deferred-present-tests --repro-xh2)

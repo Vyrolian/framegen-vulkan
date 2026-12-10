@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "swapchain/deferred_present.hpp"
 #include "swapchain/private_present_queue.hpp"
+#include <fgvk-common/vulkan/command_buffer.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -195,6 +196,116 @@ void queueRequest() {
     expect(roomyExtra[0] == 0.25F && roomyExtra[1] == 0.75F && roomyExtra[2] == 0.75F,
         "the single extra queue did not take the last requested priority");
 }
+
+void crossFamilyHandoff() {
+    constexpr uint32_t workFamily = 0;
+    constexpr uint32_t callerFamily = 1;
+    const std::array alternate{IncompatiblePresentQueue{callerFamily, 0}};
+    const std::array sharedFamilies{workFamily, callerFamily};
+    const auto surfaceSupport = [](uint32_t) -> std::optional<bool> { return true; };
+    expect(selectPresentFamilyRoute(alternate, sharedFamilies, workFamily, true, surfaceSupport) ==
+        PresentFamilyRoute::Private, "cross-family concurrent swapchain did not select the private route");
+    expect(selectPresentFamilyRoute(alternate, {}, workFamily, true, surfaceSupport) ==
+        PresentFamilyRoute::Native, "cross-family exclusive swapchain bypassed the ownership guard");
+
+    struct DummyDriver {
+        std::shared_ptr<DeferredPresentQueue> privateQueue;
+        VkSemaphore appReady;
+        VkSemaphore sourceTimeline;
+        VkSemaphore copyReady;
+        uint32_t submitted{};
+        bool presented{};
+    };
+    static DummyDriver driver;
+    driver = {std::make_shared<DeferredPresentQueue>(), handle<VkSemaphore>(11),
+        handle<VkSemaphore>(12), handle<VkSemaphore>(13)};
+    driver.privateQueue->queue = handle<VkQueue>(7);
+
+    vk::VulkanInstanceFuncs fi{};
+    fi.GetPhysicalDeviceQueueFamilyProperties = [](VkPhysicalDevice, uint32_t* count,
+            VkQueueFamilyProperties* properties) {
+        *count = 2;
+        if (properties)
+            properties[0].queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    };
+    vk::VulkanDeviceFuncs df{};
+    df.GetDeviceQueue = [](VkDevice, uint32_t family, uint32_t, VkQueue* queue) {
+        expect(family == workFamily, "Vulkan wrapper took its default queue from the caller family");
+        *queue = handle<VkQueue>(8);
+    };
+    df.CreateCommandPool = [](VkDevice, const VkCommandPoolCreateInfo* info,
+            const VkAllocationCallbacks*, VkCommandPool* pool) {
+        expect(info->queueFamilyIndex == workFamily, "command pool family changed");
+        *pool = handle<VkCommandPool>(1);
+        return VK_SUCCESS;
+    };
+    df.DestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {};
+    df.CreatePipelineCache = [](VkDevice, const VkPipelineCacheCreateInfo*,
+            const VkAllocationCallbacks*, VkPipelineCache* cache) {
+        *cache = handle<VkPipelineCache>(1);
+        return VK_SUCCESS;
+    };
+    df.DestroyPipelineCache = [](VkDevice, VkPipelineCache, const VkAllocationCallbacks*) {};
+    df.QueueSubmit = [](VkQueue queue, uint32_t count, const VkSubmitInfo* submit, VkFence) {
+        expect(queue == driver.privateQueue->queue && count == 1, "layer submitted work on an application queue");
+        bool mutexAvailable = false;
+        std::thread contender([&] {
+            mutexAvailable = driver.privateQueue->mutex.try_lock();
+            if (mutexAvailable)
+                driver.privateQueue->mutex.unlock();
+        });
+        contender.join();
+        expect(!mutexAvailable, "private submit did not hold the presentation queue mutex");
+        expect(submit->waitSemaphoreCount == 1 && submit->signalSemaphoreCount == 1 &&
+            submit->commandBufferCount == 1, "cross-family submit changed work or semaphore counts");
+        const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfo*>(submit->pNext);
+        expect(timeline && timeline->waitSemaphoreValueCount == 1 &&
+            timeline->signalSemaphoreValueCount == 1, "cross-family submit lost timeline metadata");
+        if (driver.submitted == 0) {
+            expect(submit->pWaitSemaphores[0] == driver.appReady &&
+                submit->pSignalSemaphores[0] == driver.sourceTimeline &&
+                timeline->pSignalSemaphoreValues[0] == 1, "source copy lost the application's wait");
+        } else {
+            expect(driver.submitted == 1 && submit->pWaitSemaphores[0] == driver.sourceTimeline &&
+                timeline->pWaitSemaphoreValues[0] == 1 &&
+                submit->pSignalSemaphores[0] == driver.copyReady, "output copy broke the semaphore chain");
+        }
+        ++driver.submitted;
+        return VK_SUCCESS;
+    };
+    const vk::Vulkan vk(handle<VkInstance>(1), handle<VkDevice>(1),
+        handle<VkPhysicalDevice>(1), fi, df, workFamily, true);
+    {
+        const vk::PresentQueueScope caller(vk.dev(), callerFamily, handle<VkQueue>(9));
+        const vk::PresentQueueScope work(vk.dev(), workFamily, driver.privateQueue->queue,
+            &driver.privateQueue->mutex);
+        const std::array sourceCommands{handle<VkCommandBuffer>(1)};
+        const std::array outputCommands{handle<VkCommandBuffer>(2)};
+        vk::CommandBuffer::submitCommands(vk, sourceCommands, std::span{&driver.appReady, 1},
+            VK_NULL_HANDLE, 0, {}, driver.sourceTimeline, 1);
+        vk::CommandBuffer::submitCommands(vk, outputCommands, {}, driver.sourceTimeline, 1,
+            std::span{&driver.copyReady, 1}, VK_NULL_HANDLE, 0);
+    }
+
+    DeferredPresent worker(driver.privateQueue, [](VkQueue queue, const VkPresentInfoKHR* info) {
+        expect(queue == driver.privateQueue->queue && driver.submitted == 2,
+            "lower present did not follow both private submits");
+        expect(info->waitSemaphoreCount == 1 && info->pWaitSemaphores[0] == driver.copyReady,
+            "lower present reused the already-consumed application semaphore");
+        driver.presented = true;
+        return VK_SUCCESS;
+    }, vk.dev());
+    const auto swapchain = handle<VkSwapchainKHR>(21);
+    const uint32_t index = 0;
+    const VkPresentInfoKHR presentInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &driver.copyReady,
+        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
+    expect(worker.enqueue(presentInfo, DeferredPresent::Clock::now()), "worker rejected cross-family output");
+    const auto completion = worker.finish(1'000'000'000);
+    expect(completion && completion->result == VK_SUCCESS && driver.presented,
+        "dummy cross-family present did not complete");
+}
+
 std::mutex readinessMutex;
 std::condition_variable readinessChanged;
 bool readinessEntered{}, readinessReleased{};
@@ -5487,8 +5598,13 @@ void outputCallsHoldTheForwardedRequest() {
 }
 
 int main(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i)
+    for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--repro-xh2") == 0) return internalRealStallHoldsNextBatch();
+        if (std::strcmp(argv[i], "--cross-family-handoff") == 0) {
+            crossFamilyHandoff();
+            return 0;
+        }
+    }
     generatedPreparedOrderAndBudget(); generatedPreparationFallbackAndGates();
     generatedPreparedRetirement(); generatedPreparedStop(); generatedPreparationErrors();
     queueRequest();
