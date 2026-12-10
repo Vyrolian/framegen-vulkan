@@ -6,8 +6,10 @@
 // The call-side hold check and the predecessor signal each output waits on.
 
 #include "swapchain/inline_generation.hpp"
+#include "swapchain/private_present_queue.hpp"
 #include <fgvk-common/vulkan/vulkan.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -71,6 +73,31 @@ namespace {
             require(select() == presentQueue, "a nested present must restore the outer scope");
         }
         require(select() == replayQueue, "returning from present must clear the scope");
+    }
+
+    void testPresentFamilyRoute() {
+        using namespace fgvk::layer;
+        const std::array queues{IncompatiblePresentQueue{1, 0}};
+        const std::array shared{0u, 1u};
+        const std::array rendererOnly{0u, 2u};
+        const auto bothSupport = [](uint32_t) -> std::optional<bool> { return true; };
+        const auto alternateOnly = [](uint32_t family) -> std::optional<bool> { return family == 1; };
+        const auto queryFailed = [](uint32_t) -> std::optional<bool> { return std::nullopt; };
+        require(selectPresentFamilyRoute(queues, shared, 0, true, bothSupport) == PresentFamilyRoute::Private,
+            "concurrent images and a surface-supported private queue allow cross-family presentation");
+        require(selectPresentFamilyRoute(queues, rendererOnly, 0, true, bothSupport) == PresentFamilyRoute::Caller,
+            "queues outside the concurrent family list cannot present the images");
+        require(selectPresentFamilyRoute(queues, shared, 0, true, alternateOnly) == PresentFamilyRoute::Native,
+            "the private queue must support the surface");
+        require(selectPresentFamilyRoute(queues, shared, 0, false, bothSupport) == PresentFamilyRoute::Native,
+            "work must not be sent to another application queue");
+        require(selectPresentFamilyRoute(queues, {}, 0, true, bothSupport) == PresentFamilyRoute::Native,
+            "exclusive images need an ownership transfer");
+        require(selectPresentFamilyRoute(queues, shared, 0, true, queryFailed) == PresentFamilyRoute::Native,
+            "a failed surface query cannot establish queue compatibility");
+        const std::array protectedQueue{IncompatiblePresentQueue{1, VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT}};
+        require(selectPresentFamilyRoute(protectedQueue, shared, 0, true, bothSupport) == PresentFamilyRoute::Native,
+            "the ordinary private queue cannot use protected images");
     }
 
     void testReleaseValue() {
@@ -179,6 +206,7 @@ int main() {
         testSwitchParse();
         testSubmitOrder();
         testPresentQueueScope();
+        testPresentFamilyRoute();
         testReleaseValue();
         testFailureRoutes();
         testChainSignalBefore();

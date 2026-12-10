@@ -969,23 +969,24 @@ namespace fgvk::layer {
         // R1: the private release timeline is signalled only on the private queue. The
         // application's queue is the one this present call was made on, so the empty
         // submit here is ordered after any source copy already submitted there. It
-        // signals the handoff semaphore, and the private release waits it. The
-        // ordering argument is the same as before R1, with the wait moved to the
-        // private queue.
+        // signals the handoff semaphore, and the private release waits it.
+        // A null applicationQueue means source copies already use the private queue.
         const VkSemaphore handoff = impl->handoff.at(applicationIndex).handle();
         const VkSubmitInfo handoffSignal{
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .signalSemaphoreCount = 1,
             .pSignalSemaphores = &handoff,
         };
-        const VkResult signalled = impl->funcs.QueueSubmit(applicationQueue, 1, &handoffSignal, VK_NULL_HANDLE);
+        const VkResult signalled = applicationQueue != VK_NULL_HANDLE
+            ? impl->funcs.QueueSubmit(applicationQueue, 1, &handoffSignal, VK_NULL_HANDLE)
+            : VK_SUCCESS;
         {
             const std::lock_guard lock(impl->queue->mutex);
-            if (signalled == VK_SUCCESS) {
+            if (applicationQueue != VK_NULL_HANDLE && signalled == VK_SUCCESS) {
                 const std::array waits{handoff};
                 static_cast<void>(impl->releaseLocked(impl->queue->queue, applicationIndex, waits));
             } else {
-                // Nothing was signalled, so nothing waits. The error is kept as sticky below.
+                // There is no handoff signal to consume.
                 static_cast<void>(impl->releaseLocked(impl->queue->queue, applicationIndex, {}));
             }
         }

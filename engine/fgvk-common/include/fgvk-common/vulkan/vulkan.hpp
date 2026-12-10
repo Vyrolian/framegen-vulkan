@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -178,23 +179,26 @@ namespace vk {
             VkDevice device{VK_NULL_HANDLE};
             uint32_t family{UINT32_MAX};
             VkQueue queue{VK_NULL_HANDLE};
+            std::mutex* mutex{};
         };
         // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): per-thread call scope, set only by PresentQueueScope
         inline thread_local PresentQueue currentPresentQueue{};
     }
 
-    /// Q1 (engine/docs/QUEUE-HANDOFF.md): while a vkQueuePresentKHR call runs, the layer's work on the application's
-    /// device goes to the queue the application presents on. That queue is the only application queue the layer may
+    /// During vkQueuePresentKHR, application-queue work uses the queue the application presents on.
+    /// That queue is the only application queue the layer may
     /// use without the application's lock, and only during that call (vkQueueSubmit's queue is externally
     /// synchronized). Another application queue, such as index 0 of the family, may carry the application's own
     /// work, including waits on values the application signals only after this present returns (Longshot's present
     /// gate), so a CPU wait on layer work queued there can deadlock. Vulkan::queue() honours the scope only for its
     /// own device and queue family (command pools are per family); otherwise it keeps its default queue.
+    /// A scope selecting the private queue supplies its mutex for host synchronization.
     class PresentQueueScope {
     public:
-        PresentQueueScope(VkDevice device, uint32_t family, VkQueue queue) noexcept
+        PresentQueueScope(VkDevice device, uint32_t family, VkQueue queue,
+                std::mutex* mutex = nullptr) noexcept
             : previous(detail::currentPresentQueue) {
-            detail::currentPresentQueue = {.device = device, .family = family, .queue = queue};
+            detail::currentPresentQueue = {.device = device, .family = family, .queue = queue, .mutex = mutex};
         }
         ~PresentQueueScope() { detail::currentPresentQueue = this->previous; }
         PresentQueueScope(const PresentQueueScope&) = delete;
@@ -300,14 +304,24 @@ namespace vk {
         /// get the pipeline cache
         /// @return the pipeline cache handle
         [[nodiscard]] const auto& cache() const { return this->pipelineCache.get(); }
-        /// get the queue for the layer's work: the application's present queue while this thread is inside its
-        /// vkQueuePresentKHR call on this device and queue family (PresentQueueScope), the default queue otherwise
+        /// get the scoped work queue for this device and queue family, or the default queue outside that scope
         /// @return the queue handle
         [[nodiscard]] VkQueue queue() const {
             return PresentQueueScope::queueFor(*this->device, this->queueFamilyIdx, this->computeQueue);
         }
         /// the queue taken at device creation (index 0 of the family on an application device), whatever scope is open
         [[nodiscard]] VkQueue defaultQueue() const { return this->computeQueue; }
+        /// Submit on queue(), synchronizing host access if the scope uses the layer's private queue.
+        [[nodiscard]] VkResult submit(const VkSubmitInfo& info, VkFence fence) const {
+            const auto& present = detail::currentPresentQueue;
+            const VkQueue selected = this->queue();
+            if (present.mutex && present.queue == selected &&
+                    present.device == *this->device && present.family == this->queueFamilyIdx) {
+                const std::lock_guard lock(*present.mutex);
+                return this->device_funcs.QueueSubmit(selected, 1, &info, fence);
+            }
+            return this->device_funcs.QueueSubmit(selected, 1, &info, fence);
+        }
         /// get the queue family used by layer-owned command buffers
         [[nodiscard]] uint32_t queueFamilyIndex() const {
             return this->queueFamilyIdx;

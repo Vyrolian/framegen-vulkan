@@ -322,10 +322,9 @@ void CommandBuffer::submitCommands(const vk::Vulkan& vk,
     };
     VkTimelineSemaphoreSubmitInfo timelineInfo{};
     const auto info = submitInfo(storage, timelineInfo, commands);
-    auto res = vk.df().QueueSubmit(
-        queue == VK_NULL_HANDLE ? vk.queue() : queue,
-        1, &info, fence
-    );
+    const auto res = queue == VK_NULL_HANDLE
+        ? vk.submit(info, fence)
+        : vk.df().QueueSubmit(queue, 1, &info, fence);
     if (res != VK_SUCCESS)
         throw ls::vulkan_error(res, "vkQueueSubmit() failed");
 }
@@ -338,7 +337,7 @@ void CommandBuffer::submit(const vk::Vulkan& vk) const {
         .pCommandBuffers = &*this->commandBuffer
     };
     const vk::Fence fence{vk};
-    auto res = vk.df().QueueSubmit(vk.queue(), 1, &submitInfo, fence.handle());
+    const auto res = vk.submit(submitInfo, fence.handle());
     if (res != VK_SUCCESS)
         throw ls::vulkan_error(res, "vkQueueSubmit() failed");
 

@@ -93,7 +93,7 @@ namespace {
             uint32_t familyIndex{UINT32_MAX};
         };
         std::unordered_map<VkQueue, QueueIdentity> queueIdentities;
-        std::unordered_map<VkDevice, std::vector<uint32_t>> incompatiblePresentFamilies;
+        std::unordered_map<VkDevice, std::vector<IncompatiblePresentQueue>> incompatiblePresentQueues;
         std::mutex surfaceStateMutex; // guards surfaceOrigins, surfaceX11Windows and waylandPresentation
         std::unordered_map<VkSurfaceKHR, SurfaceOrigin> surfaceOrigins;
         std::unordered_map<VkSurfaceKHR, uint64_t> surfaceX11Windows; // X5: window XID of Xlib/XCB surfaces
@@ -1015,7 +1015,7 @@ namespace {
             instance_info->applicationTimingDevices.erase(*device);
             instance_info->presentFeedbackDevices.erase(*device);
             instance_info->deferredPresentQueues.erase(*device);
-            instance_info->incompatiblePresentFamilies.erase(*device);
+            instance_info->incompatiblePresentQueues.erase(*device);
         };
         try {
             if (!layerQueueFamily) {
@@ -1117,8 +1117,8 @@ namespace {
             for (uint32_t i = 0; i < info->queueCreateInfoCount; ++i) {
                 const auto& requested = info->pQueueCreateInfos[i];
                 if (requested.flags != 0 || requested.queueFamilyIndex != *layerQueueFamily) {
-                    instance_info->incompatiblePresentFamilies[*device].push_back(
-                        requested.queueFamilyIndex);
+                    instance_info->incompatiblePresentQueues[*device].push_back(
+                        {requested.queueFamilyIndex, requested.flags});
                 }
                 if (requested.flags != 0) {
                     continue;
@@ -1461,7 +1461,7 @@ namespace {
             }
         );
         instance_info->nativeDevices.erase(device);
-        instance_info->incompatiblePresentFamilies.erase(device);
+        instance_info->incompatiblePresentQueues.erase(device);
         instance_info->presentRetirementDevices.erase(device);
         instance_info->presentTimingDevices.erase(device);
         instance_info->presentMeteringDevices.erase(device);
@@ -2283,17 +2283,24 @@ namespace {
                 return it->second.df().CreateSwapchainKHR(device, &attemptInfo, alloc, swapchain);
             };
 
-            // A swapchain can be presented by any requested queue that supports its
-            // surface. Keep it native if that includes a queue our command pool
-            // cannot use, before we expose any layer-owned images to the application.
-            if (const auto families = instance_info->incompatiblePresentFamilies.find(device);
-                    families != instance_info->incompatiblePresentFamilies.end() &&
-                    std::ranges::any_of(families->second, [&](const uint32_t family) {
-                        VkBool32 supported = VK_FALSE;
-                        const auto query = it->second.fi().GetPhysicalDeviceSurfaceSupportKHR;
-                        return !query || query(it->second.physdev(), family, info->surface,
-                            &supported) != VK_SUCCESS || supported;
-                    })) {
+            const auto sharingFamilies = info->imageSharingMode == VK_SHARING_MODE_CONCURRENT
+                ? std::span{info->pQueueFamilyIndices, info->queueFamilyIndexCount}
+                : std::span<const uint32_t>{};
+            const uint32_t workFamily = it->second.queueFamilyIndex();
+            const auto surfaceSupport = [&](uint32_t family) -> std::optional<bool> {
+                VkBool32 supported = VK_FALSE;
+                const auto query = it->second.fi().GetPhysicalDeviceSurfaceSupportKHR;
+                if (!query || query(it->second.physdev(), family, info->surface, &supported) != VK_SUCCESS)
+                    return std::nullopt;
+                return supported != VK_FALSE;
+            };
+            const auto ownedQueue = instance_info->deferredPresentQueues.find(device);
+            const auto queues = instance_info->incompatiblePresentQueues.find(device);
+            const auto familyRoute = queues == instance_info->incompatiblePresentQueues.end()
+                ? PresentFamilyRoute::Caller
+                : selectPresentFamilyRoute(queues->second, sharingFamilies, workFamily,
+                    ownedQueue != instance_info->deferredPresentQueues.end(), surfaceSupport);
+            if (familyRoute == PresentFamilyRoute::Native) {
                 const auto result = createLowerSwapchain(newInfo, true);
                 if (result == VK_SUCCESS) {
                     createdSwapchain = *swapchain;
@@ -2455,8 +2462,9 @@ namespace {
                 .x11Window = surfaceX11Window(info->surface),
                 .winePassThroughHdr = winePassThroughHdr,
                 .waylandPresentation = std::move(waylandPresentation),
-                .deferredPresentQueue = instance_info->deferredPresentQueues.contains(device)
-                    ? instance_info->deferredPresentQueues.at(device) : nullptr,
+                .deferredPresentQueue = ownedQueue != instance_info->deferredPresentQueues.end()
+                    ? ownedQueue->second : nullptr,
+                .alternatePresentFamily = familyRoute == PresentFamilyRoute::Private,
                 .ownedPresentTiming = ownedPresentTiming,
                 .presentMetering = instance_info->presentMeteringDevices.contains(device),
                 .applicationPresentTiming = instance_info->applicationTimingDevices.contains(device),
@@ -2598,7 +2606,18 @@ namespace {
         VkQueue queue, VkSwapchainKHR swapchain,
         const std::shared_ptr<InternalSwapchainImages>& internal,
         const VkPresentInfoKHR& presentInfo, uint32_t presentIndex,
-        present_diagnostics::Clock::time_point livePresentEntered);
+        present_diagnostics::Clock::time_point livePresentEntered, bool privateWork);
+
+    void signalPresentFence(const vk::Vulkan& vk, VkQueue caller, VkFence fence, bool privateWork) {
+        if (fence == VK_NULL_HANDLE)
+            return;
+        if (privateWork) {
+            const VkSubmitInfo empty{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            static_cast<void>(vk.submit(empty, fence));
+        } else {
+            static_cast<void>(signalUnforwardedPresentFence(vk.df().QueueSubmit, caller, fence));
+        }
+    }
 
     VkResult myvkQueuePresentKHRBody(VkQueue queue, const VkPresentInfoKHR* info,
             present_diagnostics::Clock::time_point livePresentEntered);
@@ -2752,6 +2771,7 @@ namespace {
             // internal path, which signals its own application fence (presentInternalSwapchainImage).
             Swapchain* presentingContext = nullptr;
             bool internalPresent = false;
+            std::optional<vk::PresentQueueScope> privateWork;
             try {
                 const auto waitSemaphores = info->waitSemaphoreCount > 0
                     ? std::span<const VkSemaphore>(
@@ -2762,13 +2782,23 @@ namespace {
                 auto& context = layer_info->root.getSwapchainContext(swapchain);
                 presentingContext = &context;
                 presentingContextId = context.diagnosticsId();
+                const auto metadata = instance_info->swapchainInfos.find(swapchain);
+                if (metadata != instance_info->swapchainInfos.end() &&
+                        metadata->second.alternatePresentFamily &&
+                        queueIdentity != instance_info->queueIdentities.end() &&
+                        queueIdentity->second.familyIndex != it->second.get().queueFamilyIndex()) {
+                    auto& owned = *metadata->second.deferredPresentQueue;
+                    privateWork.emplace(it->second.get().dev(), it->second.get().queueFamilyIndex(),
+                        owned.queue, &owned.mutex);
+                }
                 if (const auto found = instance_info->internalSwapchains.find(swapchain);
                         found != instance_info->internalSwapchains.end()) {
                     // A copy keeps the images alive for this whole present call.
                     const auto internal = found->second;
                     internalPresent = true;
                     result = presentInternalSwapchainImage(context, it->second,
-                        queue, swapchain, internal, *info, static_cast<uint32_t>(i), livePresentEntered);
+                        queue, swapchain, internal, *info, static_cast<uint32_t>(i),
+                        livePresentEntered, privateWork.has_value());
                 } else {
                     result = context.present(it->second,
                         queue, swapchain,
@@ -2813,8 +2843,8 @@ namespace {
             // worker (a throw or early return inside Swapchain::present, or no context at all) signals
             // the application's present fence here, once. A lower present that received it never does.
             if (!internalPresent && (!presentingContext || !presentingContext->applicationChainWasHandedOff()))
-                static_cast<void>(signalUnforwardedPresentFence(it->second.get().df().QueueSubmit, queue,
-                    applicationPresentFence(*info, static_cast<uint32_t>(i))));
+                signalPresentFence(it->second, queue,
+                    applicationPresentFence(*info, static_cast<uint32_t>(i)), privateWork.has_value());
 
             recordPresentResult(*info, i, result);
 
@@ -2906,7 +2936,7 @@ namespace {
             const VkQueue queue, const VkSwapchainKHR swapchain,
             const std::shared_ptr<InternalSwapchainImages>& internal,
             const VkPresentInfoKHR& presentInfo, const uint32_t presentIndex,
-            const present_diagnostics::Clock::time_point livePresentEntered) {
+            const present_diagnostics::Clock::time_point livePresentEntered, const bool privateWork) {
         InternalSwapchainImages& images = *internal;
         const uint32_t applicationIndex = presentInfo.pImageIndices[presentIndex];
         const auto applicationWaits = presentInfo.waitSemaphoreCount > 0
@@ -2918,9 +2948,9 @@ namespace {
         // return, which signals it on the private queue after the consumed waits. Only those
         // returns look the fence up, so the normal path does not walk the pNext chain.
         const auto signalUnforwardedFence = [&] {
-            static_cast<void>(signalUnforwardedPresentFence(vk.df().QueueSubmit, queue,
-                applicationPresentFence(presentInfo, presentIndex)));
+            signalPresentFence(vk, queue, applicationPresentFence(presentInfo, presentIndex), privateWork);
         };
+        const auto releaseQueue = privateWork ? VK_NULL_HANDLE : queue;
         if (!images.isAcquired(applicationIndex)) {
             signalUnforwardedFence();
             return VK_ERROR_VALIDATION_FAILED_EXT;
@@ -2961,7 +2991,7 @@ namespace {
                 applicationWaits, livePresentEntered, &descriptor);
         } catch (...) {
             if (!descriptor.handedOff) {
-                images.releaseNotHandedOff(queue, applicationIndex);
+                images.releaseNotHandedOff(releaseQueue, applicationIndex);
                 signalUnforwardedFence();
             }
             throw;
@@ -2969,7 +2999,7 @@ namespace {
         // handedOff is the complete record: the lower present with the application chain (or the
         // worker's job for it) exists exactly when it is set. See Swapchain::queuePresentWithRetirementFence.
         if (!descriptor.handedOff) {
-            images.releaseNotHandedOff(queue, applicationIndex);
+            images.releaseNotHandedOff(releaseQueue, applicationIndex);
             signalUnforwardedFence();
             return result < 0 ? result : VK_ERROR_OUT_OF_DATE_KHR;
         }

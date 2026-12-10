@@ -181,8 +181,7 @@ VkResult Swapchain::presentGeneratedFrames(
                 .pWaitDstStageMask = releaseStages.data(),
                 .signalSemaphoreCount = chainedFromWorker ? 1u : 0u, .pSignalSemaphores = chainedFromWorker ? &interCopy : nullptr,
             };
-            const auto released = invocation.vk.df().QueueSubmit(
-                invocation.vk.queue(), 1, &release, VK_NULL_HANDLE);
+            const auto released = invocation.vk.submit(release, VK_NULL_HANDLE);
             if (released != VK_SUCCESS)
                 throw ls::vulkan_error(released, "vkQueueSubmit() failed");
         }

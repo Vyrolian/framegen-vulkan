@@ -246,6 +246,17 @@ namespace {
         try { vk::CommandBuffer::submitCommands(vk, {}, {}, VK_NULL_HANDLE, 0, {}, VK_NULL_HANDLE, 0); }
         catch (const std::invalid_argument&) { rejected = true; }
         require(rejected && queueCalls == 0, "empty command sequence touched the queue");
+
+        const auto privateQueue = fakeHandle<VkQueue>(13);
+        std::mutex privateQueueMutex;
+        const vk::PresentQueueScope privateWork(vk.dev(), vk.queueFamilyIndex(), privateQueue, &privateQueueMutex);
+        expected = {.commands = commands, .waits = binary};
+        expectedQueue = privateQueue;
+        expectedFence = VK_NULL_HANDLE;
+        submitResult = VK_SUCCESS;
+        vk::CommandBuffer::submitCommands(vk, expected.commands,
+            expected.waits, VK_NULL_HANDLE, 0, {}, VK_NULL_HANDLE, 0);
+        require(queueCalls == 1, "private submission did not forward the application waits");
     }
 
 }

@@ -494,8 +494,9 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     const bool detachedOutputTransport =
         detachedOutputModeAdmits(directUnthrottled, this->currentPresentMode) &&
         DeferredPresent::supportsChain(lowerNextChain) &&
-        // Call-side copies require the presenting queue to match the command-pool family.
-        this->info.deferredPresentQueue && queue == vk.queue();
+        this->info.deferredPresentQueue &&
+        (queue == vk.queue() || (this->info.alternatePresentFamily &&
+            this->info.deferredPresentQueue->queue == vk.queue()));
     double baseFpsCap = effectiveBaseFpsCap(this->profile);
     // Refresh bounds the automatic cap only. Query on each of the first 64
     // presents, and every 8th after that, until a rate is known; then once per

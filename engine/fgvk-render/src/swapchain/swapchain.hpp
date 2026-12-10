@@ -65,6 +65,7 @@ namespace fgvk::layer {
         bool winePassThroughHdr{false};
         std::shared_ptr<WaylandPresentationFeedback> waylandPresentation;
         std::shared_ptr<DeferredPresentQueue> deferredPresentQueue;
+        bool alternatePresentFamily{false};
         bool ownedPresentTiming{false};
         bool presentMetering{false};
         // Observational device capability state, not a CPU-spacing exclusion.
