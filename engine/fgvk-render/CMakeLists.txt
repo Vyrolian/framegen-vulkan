@@ -184,6 +184,7 @@ if(BUILD_TESTING)
     add_executable(fgvk-inline-generation-tests "tests/inline_generation_tests.cpp")
     target_include_directories(fgvk-inline-generation-tests PRIVATE "src")
     target_include_directories(fgvk-inline-generation-tests PRIVATE "../fgvk-common/include")
+    target_link_libraries(fgvk-inline-generation-tests PRIVATE fgvk-common Threads::Threads)
     add_test(NAME inline-generation COMMAND fgvk-inline-generation-tests)
     fgvk_register_portable_policy_test(fgvk-inline-generation-tests inline-generation)
 

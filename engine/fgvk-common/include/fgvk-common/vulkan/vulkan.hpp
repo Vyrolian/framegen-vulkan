@@ -201,6 +201,13 @@ namespace vk {
         PresentQueueScope& operator=(const PresentQueueScope&) = delete;
         PresentQueueScope(PresentQueueScope&&) = delete;
         PresentQueueScope& operator=(PresentQueueScope&&) = delete;
+
+        [[nodiscard]] static VkQueue queueFor(VkDevice device, uint32_t family, VkQueue fallback) noexcept {
+            const auto& present = detail::currentPresentQueue;
+            if (present.queue != VK_NULL_HANDLE && present.device == device && present.family == family)
+                return present.queue;
+            return fallback;
+        }
     private:
         detail::PresentQueue previous;
     };
@@ -297,11 +304,7 @@ namespace vk {
         /// vkQueuePresentKHR call on this device and queue family (PresentQueueScope), the default queue otherwise
         /// @return the queue handle
         [[nodiscard]] VkQueue queue() const {
-            const auto& present = detail::currentPresentQueue;
-            if (present.queue != VK_NULL_HANDLE && present.device == *this->device &&
-                    present.family == this->queueFamilyIdx)
-                return present.queue;
-            return this->computeQueue;
+            return PresentQueueScope::queueFor(*this->device, this->queueFamilyIdx, this->computeQueue);
         }
         /// the queue taken at device creation (index 0 of the family on an application device), whatever scope is open
         [[nodiscard]] VkQueue defaultQueue() const { return this->computeQueue; }

@@ -6,6 +6,7 @@
 // The call-side hold check and the predecessor signal each output waits on.
 
 #include "swapchain/inline_generation.hpp"
+#include <fgvk-common/vulkan/vulkan.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace {
     using fgvk::layer::ScheduleFailureRoute;
@@ -40,6 +42,35 @@ namespace {
             "an attached source copy must be submitted before its batch");
         require(!fgvk::layer::sourceCopyPrecedesSchedule(false),
             "a detached source copy must keep its existing order after the batch");
+    }
+
+    void testPresentQueueScope() {
+        using vk::PresentQueueScope;
+        const auto device = reinterpret_cast<VkDevice>(uintptr_t{1});
+        const auto otherDevice = reinterpret_cast<VkDevice>(uintptr_t{2});
+        const auto replayQueue = reinterpret_cast<VkQueue>(uintptr_t{3});
+        const auto presentQueue = reinterpret_cast<VkQueue>(uintptr_t{4});
+        constexpr uint32_t family = 2;
+        const auto select = [&] { return PresentQueueScope::queueFor(device, family, replayQueue); };
+        require(select() == replayQueue, "work outside a present uses its default queue");
+        {
+            const PresentQueueScope scope(device, family, presentQueue);
+            require(select() == presentQueue, "present-time work must use the exact caller queue");
+            require(PresentQueueScope::queueFor(otherDevice, family, replayQueue) == replayQueue,
+                "a detached backend must keep its own queue");
+            require(PresentQueueScope::queueFor(device, family + 1, replayQueue) == replayQueue,
+                "a command pool must keep its own queue family");
+            VkQueue workerQueue = VK_NULL_HANDLE;
+            std::thread worker([&] { workerQueue = select(); });
+            worker.join();
+            require(workerQueue == replayQueue, "the present scope must stay on the calling thread");
+            {
+                const PresentQueueScope nested(device, family, replayQueue);
+                require(select() == replayQueue, "a nested present must use its own caller queue");
+            }
+            require(select() == presentQueue, "a nested present must restore the outer scope");
+        }
+        require(select() == replayQueue, "returning from present must clear the scope");
     }
 
     void testReleaseValue() {
@@ -147,6 +178,7 @@ int main() {
     try {
         testSwitchParse();
         testSubmitOrder();
+        testPresentQueueScope();
         testReleaseValue();
         testFailureRoutes();
         testChainSignalBefore();

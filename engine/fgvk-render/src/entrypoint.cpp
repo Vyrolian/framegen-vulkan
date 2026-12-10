@@ -93,6 +93,7 @@ namespace {
             uint32_t familyIndex{UINT32_MAX};
         };
         std::unordered_map<VkQueue, QueueIdentity> queueIdentities;
+        std::unordered_map<VkDevice, std::vector<uint32_t>> incompatiblePresentFamilies;
         std::mutex surfaceStateMutex; // guards surfaceOrigins, surfaceX11Windows and waylandPresentation
         std::unordered_map<VkSurfaceKHR, SurfaceOrigin> surfaceOrigins;
         std::unordered_map<VkSurfaceKHR, uint64_t> surfaceX11Windows; // X5: window XID of Xlib/XCB surfaces
@@ -1014,6 +1015,7 @@ namespace {
             instance_info->applicationTimingDevices.erase(*device);
             instance_info->presentFeedbackDevices.erase(*device);
             instance_info->deferredPresentQueues.erase(*device);
+            instance_info->incompatiblePresentFamilies.erase(*device);
         };
         try {
             if (!layerQueueFamily) {
@@ -1114,6 +1116,10 @@ namespace {
             // queue and only with a compatible command-pool family.
             for (uint32_t i = 0; i < info->queueCreateInfoCount; ++i) {
                 const auto& requested = info->pQueueCreateInfos[i];
+                if (requested.flags != 0 || requested.queueFamilyIndex != *layerQueueFamily) {
+                    instance_info->incompatiblePresentFamilies[*device].push_back(
+                        requested.queueFamilyIndex);
+                }
                 if (requested.flags != 0) {
                     continue;
                 }
@@ -1126,7 +1132,7 @@ namespace {
                     );
                     if (queue == VK_NULL_HANDLE)
                         continue;
-                    if (queue != wrapper->second.queue() &&
+                    if (queue != wrapper->second.defaultQueue() &&
                             wrapper->second.loaderdatafunc()) {
                         const auto loaderResult =
                             (*wrapper->second.loaderdatafunc())(*device, queue);
@@ -1455,6 +1461,7 @@ namespace {
             }
         );
         instance_info->nativeDevices.erase(device);
+        instance_info->incompatiblePresentFamilies.erase(device);
         instance_info->presentRetirementDevices.erase(device);
         instance_info->presentTimingDevices.erase(device);
         instance_info->presentMeteringDevices.erase(device);
@@ -2245,6 +2252,60 @@ namespace {
             if (deferPredecessor && replacementWaitNs != 0)
                 throw ls::vulkan_error(VK_ERROR_INITIALIZATION_FAILED,
                     "retained swapchain retirement failed before null-old replacement");
+
+            const auto createLowerSwapchain = [&](VkSwapchainCreateInfoKHR& attemptInfo, const bool firstAttempt) {
+                // Prevent collection while the lower driver takes the retained
+                // handle. Passing oldSwapchain retires it even if create fails.
+                std::unique_lock retirementLock(instance_info->retiredSwapchainsMutex,
+                    std::defer_lock);
+                if (deferPredecessor && firstAttempt) {
+                    retirementLock.lock();
+                    if (const auto retained = instance_info->retiredSwapchains.find(*retainedOldSwapchain);
+                            retained != instance_info->retiredSwapchains.end() && !retained->second.lowerRetired) {
+                        if (auto& context = retained->second.context) {
+                            // Join submissions only. The old WSI fences may need
+                            // replacement to make progress.
+                            static_cast<void>(context->completeDeferredPresent(surfaceRetirementTimeoutNs));
+                            if (context->deferredPresentPending())
+                                throw ls::vulkan_error(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR,
+                                    "deferred presents still using the retained swapchain");
+                        }
+                        attemptInfo.oldSwapchain = retained->first;
+                        retained->second.lowerRetired = true;
+                        std::cerr << "framegen-vulkan: passing retained Wayland swapchain to replacement create\n";
+                    }
+                }
+                if (attemptInfo.oldSwapchain != VK_NULL_HANDLE) {
+                    if (const auto old = instance_info->swapchainInfos.find(attemptInfo.oldSwapchain);
+                            old != instance_info->swapchainInfos.end())
+                        old->second.lowerRetired = true;
+                }
+                return it->second.df().CreateSwapchainKHR(device, &attemptInfo, alloc, swapchain);
+            };
+
+            // A swapchain can be presented by any requested queue that supports its
+            // surface. Keep it native if that includes a queue our command pool
+            // cannot use, before we expose any layer-owned images to the application.
+            if (const auto families = instance_info->incompatiblePresentFamilies.find(device);
+                    families != instance_info->incompatiblePresentFamilies.end() &&
+                    std::ranges::any_of(families->second, [&](const uint32_t family) {
+                        VkBool32 supported = VK_FALSE;
+                        const auto query = it->second.fi().GetPhysicalDeviceSurfaceSupportKHR;
+                        return !query || query(it->second.physdev(), family, info->surface,
+                            &supported) != VK_SUCCESS || supported;
+                    })) {
+                const auto result = createLowerSwapchain(newInfo, true);
+                if (result == VK_SUCCESS) {
+                    createdSwapchain = *swapchain;
+                    lowerSwapchainCreated = true;
+                    instance_info->swapchains.emplace(
+                        createdSwapchain, ls::R<vk::Vulkan>(it->second));
+                    instance_info->nativeSwapchains.insert(createdSwapchain);
+                    lowerSwapchainCreated = false;
+                    std::clog << "framegen-vulkan: native swapchain retained for incompatible present queue\n";
+                }
+                return result;
+            }
             // H3: Wine maps HDR10/PQ and scRGB to PASS_THROUGH on a native Wayland surface.
             const bool winePassThroughHdr = layer_info->root.wineProcess() &&
                 surfaceOrigin(info->surface) == SurfaceOrigin::Wayland;
@@ -2310,36 +2371,7 @@ namespace {
                         for (;;) {
                             const bool attemptOwnedTiming = ownedPresentTiming &&
                                 attempt != LowerCreateAttempt::ApplicationCountWithoutOwnedTiming;
-                            // Prevent collection while the lower driver takes the retained
-                            // handle. Passing oldSwapchain retires it even if create fails.
-                            std::unique_lock retirementLock(instance_info->retiredSwapchainsMutex,
-                                std::defer_lock);
-                            if (deferPredecessor && attempt == LowerCreateAttempt::AsBuilt) {
-                                retirementLock.lock();
-                                if (const auto retained = instance_info->retiredSwapchains.find(*retainedOldSwapchain);
-                                        retained != instance_info->retiredSwapchains.end() && !retained->second.lowerRetired) {
-                                    if (auto& context = retained->second.context) {
-                                        // Join submissions only. The old WSI fences may need
-                                        // replacement to make progress.
-                                        static_cast<void>(context->completeDeferredPresent(surfaceRetirementTimeoutNs));
-                                        if (context->deferredPresentPending())
-                                            throw ls::vulkan_error(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR,
-                                                "deferred presents still using the retained swapchain");
-                                    }
-                                    attemptInfo.oldSwapchain = retained->first;
-                                    retained->second.lowerRetired = true;
-                                    std::cerr << "framegen-vulkan: passing retained Wayland swapchain to replacement create\n";
-                                }
-                            }
-                            if (attemptInfo.oldSwapchain != VK_NULL_HANDLE) {
-                                if (const auto old = instance_info->swapchainInfos.find(attemptInfo.oldSwapchain);
-                                        old != instance_info->swapchainInfos.end())
-                                    old->second.lowerRetired = true;
-                            }
-                            res = it->second.df().CreateSwapchainKHR(
-                                device, &attemptInfo, alloc, swapchain);
-                            if (retirementLock.owns_lock())
-                                retirementLock.unlock();
+                            res = createLowerSwapchain(attemptInfo, attempt == LowerCreateAttempt::AsBuilt);
                             present_diagnostics::traceVulkanSetup(layerRoleName, *info, attemptInfo,
                                 res, res == VK_SUCCESS ? *swapchain : VK_NULL_HANDLE, device);
                             if (attempt == LowerCreateAttempt::AsBuilt)

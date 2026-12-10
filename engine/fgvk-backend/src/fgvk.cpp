@@ -1811,19 +1811,23 @@ void Context::schedulePrepass(const VkFence completionFence, const bool generate
     // From the first submit onward, retain the context even if a later submit
     // fails before the final fence can be signalled.
     this->cmdbufFences.at(this->fidx % inFlightDepth).reset(this->ctx.vk);
-    this->fenceScheduled.at(this->fidx % inFlightDepth) = true;
     const auto start = this->profiling ? ProfileClock::now() : ProfileClock::time_point{};
+    // History-only work must release the shared timeline too, so another
+    // application queue can safely start the next attached batch.
+    const bool releaseAttachedHistory = this->attached && !generated;
     vk::CommandBuffer::submitCommands(this->ctx.vk,
         std::span{commands}.first(completionFence != VK_NULL_HANDLE ? 2 : 1),
         {}, this->syncSemaphore.handle(), this->idx,
-        {}, this->prepassSemaphore.handle(), this->idx,
+        {}, releaseAttachedHistory ? this->syncSemaphore.handle() : this->prepassSemaphore.handle(),
+        this->idx + (releaseAttachedHistory ? 1 : 0),
         completionFence
     );
+    this->fenceScheduled.at(this->fidx % inFlightDepth) = true;
     this->batchSubmitted = true;
     if (this->profiling)
         this->profiling->timings.cpuPrepassSubmitUs = profileMicroseconds(start);
 
-    this->idx++;
+    this->idx += releaseAttachedHistory ? 2 : 1;
 }
 
 void Context::scheduleFrames() {
@@ -1993,11 +1997,11 @@ void Context::scheduleFrames(std::span<const float> timestamps, size_t outputSet
         };
         // Finish fallible recording before resetting the completion fence.
         this->cmdbufFences.at(this->fidx % inFlightDepth).reset(this->ctx.vk);
-        this->fenceScheduled.at(this->fidx % inFlightDepth) = true;
         const auto start = this->profiling ? ProfileClock::now() : ProfileClock::time_point{};
         vk::CommandBuffer::submitCommands(this->ctx.vk, commands,
             {}, this->syncSemaphore.handle(), this->idx,
             {}, this->syncSemaphore.handle(), this->idx + 1, this->currentFence());
+        this->fenceScheduled.at(this->fidx % inFlightDepth) = true;
         this->batchSubmitted = true;
         if (this->profiling) {
             this->profiling->timings.cpuPrepassSubmitUs = 0.0;

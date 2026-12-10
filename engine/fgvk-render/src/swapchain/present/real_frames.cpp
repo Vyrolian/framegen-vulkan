@@ -231,6 +231,7 @@ void Swapchain::abandonInlineSourceFrame() {
         this->instance->abandonSourceFrame(this->ctx.get());
         // The backend consumed this copy's source slot, so the next copy must write the other slot.
         this->frameState.backendFrameIndex++;
+        this->frameState.sourceReleaseTimelineValue = this->frameState.backendTimelineIndex - 1;
     } catch (const std::exception& error) {
         // A batch was partly submitted before the failure, so the context cannot consume the copy's value.
         std::cerr << "framegen-vulkan: inline backend context is broken; native presentation retained: "
@@ -327,6 +328,11 @@ VkResult Swapchain::presentHistoryOnly(
         return fallbackResult;
     }
     phases.schedule = finishPhaseTimer(historyScheduleStarted);
+
+    // History updates shared backend images. On a different presenting queue
+    // the next source copy uses this wait to order the next batch after it.
+    if (this->attachedGeneration())
+        this->frameState.sourceReleaseTimelineValue = this->frameState.backendTimelineIndex++;
 
     if (this->pacingProfile) this->pacingProfile->backendScheduled(this->frameState.backendFrameIndex);
     this->frameState.backendFrameIndex++;
