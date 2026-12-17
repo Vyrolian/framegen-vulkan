@@ -98,15 +98,10 @@ namespace {
         std::unordered_map<VkSurfaceKHR, SurfaceOrigin> surfaceOrigins;
         std::unordered_map<VkSurfaceKHR, uint64_t> surfaceX11Windows; // X5: window XID of Xlib/XCB surfaces
         std::unordered_map<VkSurfaceKHR, std::shared_ptr<WaylandPresentationFeedback>> waylandPresentation;
-        std::unordered_map<VkSwapchainKHR, ls::R<vk::Vulkan>> swapchains;
-        std::unordered_map<VkSwapchainKHR, SwapchainInfo> swapchainInfos;
         // WR2: the Wayland observer of each swapchain whose reader started, which completes its present waits from
         // the compositor's feedback. Never held across a driver call; the observer dies outside the lock.
         std::mutex presentWaitObserversMutex;
         std::unordered_map<VkSwapchainKHR, std::shared_ptr<WaylandPresentationFeedback>> presentWaitObservers;
-        std::unordered_set<VkSwapchainKHR> nativeSwapchains;
-        // F5 layer-owned application images, keyed like swapchainInfos.
-        std::unordered_map<VkSwapchainKHR, std::shared_ptr<InternalSwapchainImages>> internalSwapchains;
         struct RetiredSwapchain {
             VkDevice device{VK_NULL_HANDLE};
             VkSurfaceKHR surface{VK_NULL_HANDLE};
@@ -239,12 +234,12 @@ namespace {
                     continue;
                 for (uint32_t index = 0;
                         index < presentInfo.swapchainCount; ++index) {
-                    const auto live = instance_info->swapchainInfos.find(
+                    const auto live = layer_info->root.swapchains.find(
                         presentInfo.pSwapchains[index]
                     );
-                    if (live != instance_info->swapchainInfos.end() &&
+                    if (live &&
                             retiredSwapchainBelongsToSurface(
-                                retired.surface, live->second.surface)) {
+                                retired.surface, live->surface)) {
                         candidates.push_back(retiredHandle);
                         break;
                     }
@@ -1171,31 +1166,20 @@ namespace {
         return VK_SUCCESS;
     }
 
-    VkResult completeDeferredPresent(VkSwapchainKHR swapchain, uint64_t timeout) {
-        const auto mapping = instance_info->swapchains.find(swapchain);
-        if (mapping == instance_info->swapchains.end() ||
-                instance_info->nativeSwapchains.contains(swapchain)) return VK_SUCCESS;
-        try {
-            return layer_info->root.getSwapchainContext(swapchain)
-                .completeDeferredPresent(timeout);
-        } catch (const std::exception&) { return VK_ERROR_INITIALIZATION_FAILED; }
-    }
-
-    // An application present may keep one sealed overlapped batch spacing:
-    // resource replacement joins it before retiring anything it waits on.
+    // Retain the newest overlapped batch during gameplay. A snapshot can
+    // outlive removal, so check the context again under its own lock.
     void drainDeferredDevice(VkDevice device, bool retainOverlap = false) {
-        for (const auto& [swapchain, wrapper] : instance_info->swapchains) {
-            if (wrapper.get().dev() != device) continue;
-            if (!retainOverlap) {
-                static_cast<void>(completeDeferredPresent(swapchain, UINT64_MAX));
-                continue;
-            }
-            if (instance_info->nativeSwapchains.contains(swapchain)) continue;
+        layer_info->root.swapchains.visit([&](LiveSwapchain& live) {
+            if (live.device != device || !live.managed) return;
+            const std::lock_guard lock(live.mutex);
+            if (!live.context) return;
             try {
-                static_cast<void>(layer_info->root.getSwapchainContext(swapchain)
-                    .completeDeferredPresentRetainingOverlap());
+                if (retainOverlap)
+                    static_cast<void>(live.context->completeDeferredPresentRetainingOverlap());
+                else
+                    static_cast<void>(live.context->completeDeferredPresent(UINT64_MAX));
             } catch (const std::exception&) {}
-        }
+        });
     }
 
     VkResult myvkDeviceWaitIdleBody(VkDevice device);
@@ -1549,7 +1533,12 @@ namespace {
         return name == "vkAcquireNextImage2KHR" || isPresentWaitCommand(name) || isPresentTimingCommand(name);
     }
 
-    InternalSwapchainImages* internalImagesFor(VkSwapchainKHR swapchain);
+    std::shared_ptr<InternalSwapchainImages> internalImagesFor(VkSwapchainKHR swapchain) {
+        const auto live = layer_info->root.swapchains.find(swapchain);
+        if (!live) return {};
+        const std::lock_guard lock(live->imagesMutex);
+        return live->images;
+    }
 
     // X1: a swapchain error from a present wait also becomes sticky on the layer's
     // internal images, so an application acquire blocked on them returns it. The
@@ -1557,7 +1546,7 @@ namespace {
     VkResult noteInternalPresentWaitError(const VkSwapchainKHR swapchain, const VkResult result) {
         if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR ||
                 result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
-            if (auto* internal = internalImagesFor(swapchain))
+            if (auto internal = internalImagesFor(swapchain))
                 internal->noteLowerError(result);
         }
         return result;
@@ -2111,23 +2100,18 @@ namespace {
             SurfaceOrigin::Xlib, x11WindowOf<XlibSurfaceCreateInfoLayout>(createInfo));
     }
 
-    InternalSwapchainImages* internalImagesFor(const VkSwapchainKHR swapchain) {
-        const auto found = instance_info->internalSwapchains.find(swapchain);
-        return found == instance_info->internalSwapchains.end()
-            ? nullptr : found->second.get();
-    }
-
     // F5 gate and creation for one context-backed swapchain. A swapchain
     // without internal images presents real frames only. The decision is
     // logged once for each swapchain created with a Frame Generation context.
-    void installInternalSwapchainImages(vk::Vulkan& vk,
+    void installInternalSwapchainImages(LiveSwapchain& live, uint32_t maximum,
             const VkSwapchainCreateInfoKHR& application,
             const VkSwapchainKHR swapchain, const SwapchainInfo& swapchainInfo) {
+        auto& vk = live.vk;
         const char* reason = nullptr;
         uint32_t imageCount = 0;
         std::shared_ptr<InternalSwapchainImages> images;
         try {
-            auto& context = layer_info->root.getSwapchainContext(swapchain);
+            auto& context = *live.context;
             const auto& profile = context.appliedProfile();
             const auto viewFormats = imageFormatListOf(application.pNext);
             const auto support = queryInternalImageSupport(
@@ -2151,7 +2135,10 @@ namespace {
             reason = internalImagesIneligibleReason(gate);
             if (!reason) {
                 imageCount = internalImageCount(gate.applicationMinImageCount,
-                    gate.lowerImageCount, swapchainInfo.swapchainImageCountCompatibility);
+                    gate.lowerImageCount, swapchainInfo.swapchainImageCountCompatibility, maximum);
+                if (!imageCount) reason = "surface-image-limit";
+            }
+            if (!reason) {
                 images = InternalSwapchainImages::create(vk, swapchain, application,
                     swapchainInfo.applicationExtent, swapchainInfo.images,
                     imageCount, swapchainInfo.deferredPresentQueue);
@@ -2166,12 +2153,12 @@ namespace {
             reason = "context-not-created";
         }
         if (images) {
-            instance_info->internalSwapchains.emplace(swapchain, images);
-            if (!present_layout::registerImages(vk.dev(), images->images())) {
-                instance_info->internalSwapchains.erase(swapchain);
+            if (present_layout::registerImages(vk.dev(), images->images())) {
+                live.images = images;
+            } else {
                 images.reset();
                 reason = "layout-registration-failed";
-                layer_info->root.getSwapchainContext(swapchain).setFrameGenerationUnavailable(reason);
+                live.context->setFrameGenerationUnavailable(reason);
             }
         }
         std::cerr << "framegen-vulkan: internal swapchain images: active="
@@ -2193,26 +2180,17 @@ namespace {
 
         VkSwapchainKHR createdSwapchain{VK_NULL_HANDLE};
         bool lowerSwapchainCreated{false};
+        std::shared_ptr<LiveSwapchain> live;
         const auto rollbackCreatedSwapchain = [&]() noexcept {
             if (!lowerSwapchainCreated || createdSwapchain == VK_NULL_HANDLE)
                 return;
 
-            instance_info->swapchains.erase(createdSwapchain);
-            instance_info->swapchainInfos.erase(createdSwapchain);
-            static_cast<void>(takePresentWaitObserver(createdSwapchain)); // WR2
-            instance_info->nativeSwapchains.erase(createdSwapchain);
+            static_cast<void>(takePresentWaitObserver(createdSwapchain));
             ReflexPresentAttributionRegistry::erase(createdSwapchain);
-            if (auto internal = instance_info->internalSwapchains.extract(createdSwapchain); !internal.empty())
-                present_layout::unregisterImages(device, internal.mapped()->images());
-            try {
-                // GP1: the on-screen watcher is joined before the lower swapchain is destroyed below.
-                if (auto* context = layer_info->root.findSwapchainContext(createdSwapchain))
-                    context->stopOnScreenProfile();
-                layer_info->root.removeSwapchainContext(createdSwapchain);
-            } catch (const std::exception& e) {
-                std::cerr << "framegen-vulkan: failed to retire a partially-created "
-                             "swapchain context: " << e.what() << '\n';
-            }
+            if (live && live->images)
+                present_layout::unregisterImages(device, live->images->images());
+            if (live && live->context) live->context->stopOnScreenProfile();
+            live.reset();
             it->second.df().DestroySwapchainKHR(
                 device, createdSwapchain, alloc
             );
@@ -2231,6 +2209,7 @@ namespace {
             // role past the present-path polling interval here so both split
             // layers build the replacement from the same saved revision.
             layer_info->root.update(true);
+            live = std::make_shared<LiveSwapchain>(it->second, info->surface);
 
             // create swapchain
             VkSwapchainCreateInfoKHR newInfo = *info;
@@ -2262,23 +2241,21 @@ namespace {
                     retirementLock.lock();
                     if (const auto retained = instance_info->retiredSwapchains.find(*retainedOldSwapchain);
                             retained != instance_info->retiredSwapchains.end() && !retained->second.lowerRetired) {
-                        if (auto& context = retained->second.context) {
-                            // Join submissions only. The old WSI fences may need
-                            // replacement to make progress.
-                            static_cast<void>(context->completeDeferredPresent(surfaceRetirementTimeoutNs));
-                            if (context->deferredPresentPending())
-                                throw ls::vulkan_error(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR,
-                                    "deferred presents still using the retained swapchain");
-                        }
+                        auto& old = retained->second;
+                        if (!prepareLowerRetirement(old.context, old.internalImages, old.lowerRetired))
+                            throw ls::vulkan_error(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR,
+                                "deferred presents still using the retained swapchain");
                         attemptInfo.oldSwapchain = retained->first;
-                        retained->second.lowerRetired = true;
                         std::cerr << "framegen-vulkan: passing retained Wayland swapchain to replacement create\n";
                     }
                 }
-                if (attemptInfo.oldSwapchain != VK_NULL_HANDLE) {
-                    if (const auto old = instance_info->swapchainInfos.find(attemptInfo.oldSwapchain);
-                            old != instance_info->swapchainInfos.end())
-                        old->second.lowerRetired = true;
+                if (info->oldSwapchain != VK_NULL_HANDLE) {
+                    if (const auto old = layer_info->root.swapchains.find(info->oldSwapchain)) {
+                        const std::lock_guard lock(old->mutex);
+                        if (!prepareLowerRetirement(old->context, old->images, old->lowerRetired))
+                            throw ls::vulkan_error(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR,
+                                "deferred presents still using oldSwapchain");
+                    }
                 }
                 return it->second.df().CreateSwapchainKHR(device, &attemptInfo, alloc, swapchain);
             };
@@ -2305,9 +2282,7 @@ namespace {
                 if (result == VK_SUCCESS) {
                     createdSwapchain = *swapchain;
                     lowerSwapchainCreated = true;
-                    instance_info->swapchains.emplace(
-                        createdSwapchain, ls::R<vk::Vulkan>(it->second));
-                    instance_info->nativeSwapchains.insert(createdSwapchain);
+                    layer_info->root.swapchains.publish(createdSwapchain, live);
                     lowerSwapchainCreated = false;
                     std::clog << "framegen-vulkan: native swapchain retained for incompatible present queue\n";
                 }
@@ -2455,7 +2430,7 @@ namespace {
                 const std::lock_guard lock(instance_info->presentWaitObserversMutex);
                 instance_info->presentWaitObservers.insert_or_assign(*swapchain, waylandPresentation);
             }
-            auto& swapchainInfo = instance_info->swapchainInfos.emplace(*swapchain, SwapchainInfo {
+            const SwapchainInfo swapchainInfo{
                 .images = std::move(swapchainImages),
                 .surface = info->surface,
                 .surfaceOrigin = surfaceOrigin(info->surface),
@@ -2499,7 +2474,7 @@ namespace {
                 .replacement = swapchainCreateIsReplacement(
                     newInfo.oldSwapchain, retainedOldSwapchain.has_value()
                 ),
-            }).first->second;
+            };
 
             // An enabled implicit layer can run in a process that does not
             // match a configured game profile (launchers and helper processes
@@ -2507,10 +2482,7 @@ namespace {
             // presentation path without attempting to construct framegen-vulkan's
             // optional backend.
             if (!layer_info->root.active()) {
-                instance_info->swapchains.emplace(
-                    *swapchain, ls::R<vk::Vulkan>(it->second)
-                );
-                instance_info->nativeSwapchains.insert(*swapchain);
+                layer_info->root.swapchains.publish(*swapchain, live);
                 lowerSwapchainCreated = false;
                 return res;
             }
@@ -2522,14 +2494,11 @@ namespace {
             // turning an engine failure into a game startup failure.
             try {
                 layer_info->root.createSwapchainContext(
-                    it->second, *swapchain, swapchainInfo,
+                    *live, swapchainInfo,
                     instance_info->presentRetirementDevices.contains(device)
                 );
             } catch (const std::exception& e) {
-                instance_info->swapchains.emplace(
-                    *swapchain, ls::R<vk::Vulkan>(it->second)
-                );
-                instance_info->nativeSwapchains.insert(*swapchain);
+                layer_info->root.swapchains.publish(*swapchain, live);
                 lowerSwapchainCreated = false;
                 std::cerr << "framegen-vulkan: frame-generation context initialization "
                              "failed; native presentation retained:\n"
@@ -2558,8 +2527,7 @@ namespace {
                 if (gate.active && ownedPresentTiming) gate = {false, "owned-present-timing", kind};
                 if (gate.active) {
                     try {
-                        if (auto* context = layer_info->root.findSwapchainContext(*swapchain))
-                            context->startOnScreenProfile(device, *swapchain, nextWaitForPresent2);
+                        live->context->startOnScreenProfile(device, *swapchain, nextWaitForPresent2);
                     } catch (const std::exception& e) {
                         gate = {false, "watcher-thread", kind};
                         std::cerr << "framegen-vulkan: gamescope on-screen watcher could not start: "
@@ -2578,13 +2546,14 @@ namespace {
                 }
             }
 #endif
-            installInternalSwapchainImages(it->second, *info, *swapchain,
+            if (swapchainInfo.alternatePresentFamily)
+                live->alternateQueue = swapchainInfo.deferredPresentQueue;
+            installInternalSwapchainImages(*live, modification.applicationMaxImageCount, *info, *swapchain,
                 swapchainInfo);
 
             // RA1: the Reflex attribution entry of this managed swapchain (native paths have none).
             static_cast<void>(ReflexPresentAttributionRegistry::get(*swapchain));
-            instance_info->swapchains.emplace(*swapchain,
-                ls::R<vk::Vulkan>(it->second));
+            layer_info->root.swapchains.publish(*swapchain, live);
 
             lowerSwapchainCreated = false;
             return res;
@@ -2664,14 +2633,8 @@ namespace {
         if (info->swapchainCount > 1) {
             bool containsManagedFgvkContext = false;
             for (uint32_t i = 0; i < info->swapchainCount; ++i) {
-                const auto metadata = instance_info->swapchainInfos.find(
-                    info->pSwapchains[i]
-                );
-                containsManagedFgvkContext = containsManagedFgvkContext ||
-                    (metadata != instance_info->swapchainInfos.end() &&
-                     !instance_info->nativeSwapchains.contains(
-                        info->pSwapchains[i]
-                     ));
+                const auto entry = layer_info->root.swapchains.find(info->pSwapchains[i]);
+                containsManagedFgvkContext |= entry && entry->managed;
             }
             if (shouldRejectManagedMultiSwapchainPresent(
                     info->swapchainCount, containsManagedFgvkContext)) {
@@ -2679,10 +2642,10 @@ namespace {
                 // signalled here, through its swapchain's device. A swapchain the layer does not
                 // know has no device to submit on.
                 for (uint32_t i = 0; i < info->swapchainCount; ++i) {
-                    const auto mapping = instance_info->swapchains.find(info->pSwapchains[i]);
-                    if (mapping != instance_info->swapchains.end())
+                    const auto mapping = layer_info->root.swapchains.find(info->pSwapchains[i]);
+                    if (mapping)
                         static_cast<void>(signalUnforwardedPresentFence(
-                            mapping->second.get().df().QueueSubmit, queue,
+                            mapping->vk.df().QueueSubmit, queue,
                             applicationPresentFence(*info, i)));
                 }
                 constexpr VkResult unsupported =
@@ -2703,19 +2666,15 @@ namespace {
         // a normal application swapchain. Bypass framegen-vulkan for the whole batch so
         // the driver's wait-semaphore and per-swapchain result semantics stay
         // exactly as the application supplied them.
+        std::shared_ptr<LiveSwapchain> live;
         for (size_t i = 0; i < info->swapchainCount; ++i) {
-            const auto swapchain = info->pSwapchains[i];
-            if (!instance_info->nativeSwapchains.contains(swapchain))
-                continue;
-
-            const auto mapping = instance_info->swapchains.find(swapchain);
-            if (mapping == instance_info->swapchains.end()) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
+            live = layer_info->root.swapchains.find(info->pSwapchains[i]);
+            if (!live) return VK_ERROR_INITIALIZATION_FAILED;
+            if (live->managed) continue;
             // A native present takes no release token: drop the submit mark a later present would take.
             ReleaseGate::forgetSubmitMark(queue);
             const VkResult nativeResult =
-                mapping->second.get().df().QueuePresentKHR(queue, info);
+                live->vk.df().QueuePresentKHR(queue, info);
             // A prior managed swapchain may still be retiring on this surface.
             // Preserve native forwarding, then check its completion without waiting.
             collectRetiredSwapchainsAfterPresent(queue, *info);
@@ -2761,12 +2720,9 @@ namespace {
         for (size_t i = 0; i < info->swapchainCount; i++) {
             const auto& swapchain = info->pSwapchains[i];
 
-            const auto& it = instance_info->swapchains.find(swapchain);
-            if (it == instance_info->swapchains.end()) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-
-            std::optional<uint64_t> presentingContextId;
+            // Managed batches have exactly one entry.
+            const std::lock_guard contextLock(live->mutex);
+            if (!live->context) return VK_ERROR_INITIALIZATION_FAILED;
             // X3: the swapchain's context once it is known, and whether this swapchain took the
             // internal path, which signals its own application fence (presentInternalSwapchainImage).
             Swapchain* presentingContext = nullptr;
@@ -2779,28 +2735,20 @@ namespace {
                     )
                     : std::span<const VkSemaphore>{};
 
-                auto& context = layer_info->root.getSwapchainContext(swapchain);
+                auto& context = *live->context;
                 presentingContext = &context;
-                presentingContextId = context.diagnosticsId();
-                const auto metadata = instance_info->swapchainInfos.find(swapchain);
-                if (metadata != instance_info->swapchainInfos.end() &&
-                        metadata->second.alternatePresentFamily &&
-                        queueIdentity != instance_info->queueIdentities.end() &&
-                        queueIdentity->second.familyIndex != it->second.get().queueFamilyIndex()) {
-                    auto& owned = *metadata->second.deferredPresentQueue;
-                    privateWork.emplace(it->second.get().dev(), it->second.get().queueFamilyIndex(),
-                        owned.queue, &owned.mutex);
+                if (live->alternateQueue && queueIdentity != instance_info->queueIdentities.end() &&
+                        queueIdentity->second.familyIndex != live->vk.queueFamilyIndex()) {
+                    auto& owned = *live->alternateQueue;
+                    privateWork.emplace(live->device, live->vk.queueFamilyIndex(), owned.queue, &owned.mutex);
                 }
-                if (const auto found = instance_info->internalSwapchains.find(swapchain);
-                        found != instance_info->internalSwapchains.end()) {
-                    // A copy keeps the images alive for this whole present call.
-                    const auto internal = found->second;
+                if (const auto& internal = live->images) {
                     internalPresent = true;
-                    result = presentInternalSwapchainImage(context, it->second,
+                    result = presentInternalSwapchainImage(context, live->vk,
                         queue, swapchain, internal, *info, static_cast<uint32_t>(i),
                         livePresentEntered, privateWork.has_value());
                 } else {
-                    result = context.present(it->second,
+                    result = context.present(live->vk,
                         queue, swapchain,
                         const_cast<void*>(info->pNext),
                         info->pImageIndices[i],
@@ -2843,7 +2791,7 @@ namespace {
             // worker (a throw or early return inside Swapchain::present, or no context at all) signals
             // the application's present fence here, once. A lower present that received it never does.
             if (!internalPresent && (!presentingContext || !presentingContext->applicationChainWasHandedOff()))
-                signalPresentFence(it->second, queue,
+                signalPresentFence(live->vk, queue,
                     applicationPresentFence(*info, static_cast<uint32_t>(i)), privateWork.has_value());
 
             recordPresentResult(*info, i, result);
@@ -2866,12 +2814,8 @@ namespace {
     // acquire on the present path, so the deferred join is not counted as an
     // application acquire.
     template<typename Acquire>
-    VkResult acquireAfterDeferredPresent(VkSwapchainKHR swapchain,
+    VkResult acquireAfterDeferredPresent(Swapchain& context,
             uint64_t timeout, Acquire&& acquire, bool observeApplication = true) {
-        const auto mapping = instance_info->swapchains.find(swapchain);
-        if (mapping == instance_info->swapchains.end() ||
-                instance_info->nativeSwapchains.contains(swapchain)) return acquire(timeout);
-        auto& context = layer_info->root.getSwapchainContext(swapchain);
         present_diagnostics::bindApplicationAcquireContext(context.diagnosticsId());
         if (!context.hasDeferredPresent()) return acquire(timeout);
         if (observeApplication) context.observeDeferredApplicationAcquire();
@@ -2906,27 +2850,6 @@ namespace {
         return result == VK_SUCCESS && deferred == VK_SUBOPTIMAL_KHR ? deferred : result;
     }
 
-    // Emulated acquire for an F5 swapchain. The Frame Generation deferred
-    // join runs as it does for the lower path. The lower driver is not called,
-    // so the application's image comes only from the private ring.
-    VkResult acquireInternalSwapchainImage(VkSwapchainKHR swapchain,
-            InternalSwapchainImages& internal, uint64_t timeout,
-            VkSemaphore semaphore, VkFence fence, uint32_t* imageIndex) {
-        const auto mapping = instance_info->swapchains.find(swapchain);
-        if (mapping == instance_info->swapchains.end())
-            return VK_ERROR_INITIALIZATION_FAILED;
-        auto& context = layer_info->root.getSwapchainContext(swapchain);
-        present_diagnostics::bindApplicationAcquireContext(context.diagnosticsId());
-        context.observeDeferredApplicationAcquire();
-        const auto completed = context.completeDeferredPresent(0);
-        if (completed != VK_SUCCESS && completed != VK_SUBOPTIMAL_KHR &&
-                completed != VK_NOT_READY) {
-            return completed;
-        }
-        return internal.acquireApplicationImage(timeout, semaphore, fence,
-            completed == VK_SUBOPTIMAL_KHR, imageIndex);
-    }
-
     // The application presents a private image. The real output's lower acquire,
     // copy and present happen on the deferred worker at the output deadline, or
     // synchronously when the present is not deferred. The descriptor carries
@@ -2943,23 +2866,16 @@ namespace {
             ? std::span<const VkSemaphore>(
                 presentInfo.pWaitSemaphores, presentInfo.waitSemaphoreCount)
             : std::span<const VkSemaphore>{};
-        // X3: every return below that issues no lower present with the application chain signals the
-        // application's present fence for this image once: on the application queue, except the sticky
-        // return, which signals it on the private queue after the consumed waits. Only those
-        // returns look the fence up, so the normal path does not walk the pNext chain.
-        const auto signalUnforwardedFence = [&] {
-            signalPresentFence(vk, queue, applicationPresentFence(presentInfo, presentIndex), privateWork);
-        };
         const auto releaseQueue = privateWork ? VK_NULL_HANDLE : queue;
         if (!images.isAcquired(applicationIndex)) {
-            signalUnforwardedFence();
+            signalPresentFence(vk, queue, applicationPresentFence(presentInfo, presentIndex), privateWork);
             return VK_ERROR_VALIDATION_FAILED_EXT;
         }
         if (const VkResult sticky = images.stickyError(); sticky != VK_SUCCESS) {
             // X3: the waits are consumed on the private queue, so the fence follows them there.
-            static_cast<void>(images.consumeWithoutCopy(applicationIndex, applicationWaits,
-                applicationPresentFence(presentInfo, presentIndex)));
-            return sticky;
+            const auto drained = images.consumeWithoutCopy(applicationIndex, applicationWaits,
+                applicationPresentFence(presentInfo, presentIndex));
+            return drained == VK_SUCCESS ? sticky : drained;
         }
 
         images.markPending(applicationIndex);
@@ -2971,7 +2887,7 @@ namespace {
             .keepAlive = internal,
             .lowerAcquire = [&](const uint64_t timeout, const VkSemaphore semaphore,
                     uint32_t* const index) {
-                return acquireAfterDeferredPresent(swapchain, timeout, [&](uint64_t remaining) {
+                return acquireAfterDeferredPresent(context, timeout, [&](uint64_t remaining) {
                     // A poll (timeout 0) reports NOT_READY while the slot is busy.
                     const VkResult waited = images.waitLowerAcquireSlot(remaining);
                     if (waited != VK_SUCCESS) return waited;
@@ -2984,6 +2900,10 @@ namespace {
             },
         };
 
+        const auto recover = [&] {
+            return images.releaseNotHandedOff(releaseQueue, applicationIndex,
+                descriptor.outstandingWaits(applicationWaits), applicationPresentFence(presentInfo, presentIndex));
+        };
         VkResult result = VK_SUCCESS;
         try {
             result = context.present(vk, queue, swapchain,
@@ -2991,16 +2911,16 @@ namespace {
                 applicationWaits, livePresentEntered, &descriptor);
         } catch (...) {
             if (!descriptor.handedOff) {
-                images.releaseNotHandedOff(releaseQueue, applicationIndex);
-                signalUnforwardedFence();
+                const auto drained = recover();
+                if (drained != VK_SUCCESS) return drained;
             }
             throw;
         }
         // handedOff is the complete record: the lower present with the application chain (or the
         // worker's job for it) exists exactly when it is set. See Swapchain::queuePresentWithRetirementFence.
         if (!descriptor.handedOff) {
-            images.releaseNotHandedOff(releaseQueue, applicationIndex);
-            signalUnforwardedFence();
+            const auto drained = recover();
+            if (drained != VK_SUCCESS) return drained;
             return result < 0 ? result : VK_ERROR_OUT_OF_DATE_KHR;
         }
         return result;
@@ -3010,14 +2930,7 @@ namespace {
     // waits on no release token starts its next frame at the swapchain's last release point,
     // so its acquire waits for that point. Returns VK_TIMEOUT when the point is past the
     // caller's timeout. Otherwise the timeout is lowered by the time held.
-    std::optional<VkResult> holdAcquireForRelease(const VkSwapchainKHR swapchain, uint64_t& timeout) {
-        const auto mapping = instance_info->swapchains.find(swapchain);
-        if (mapping == instance_info->swapchains.end() ||
-                instance_info->nativeSwapchains.contains(swapchain))
-            return std::nullopt;
-        auto* found = layer_info->root.findSwapchainContext(swapchain);
-        if (!found) return std::nullopt;
-        auto& context = *found;
+    std::optional<VkResult> holdAcquireForRelease(Swapchain& context, uint64_t& timeout) {
         using Clock = ReleaseGate::Clock;
         const auto now = Clock::now();
         const auto release = context.acquireRelease(now);
@@ -3033,6 +2946,36 @@ namespace {
         return std::nullopt;
     }
 
+    template<class LowerAcquire>
+    VkResult acquireLiveImage(LiveSwapchain& live, uint64_t timeout, VkSemaphore semaphore,
+            VkFence fence, uint32_t* imageIndex, LowerAcquire&& lower) {
+        std::unique_lock lock(live.mutex);
+        if (live.lowerRetired) return VK_ERROR_OUT_OF_DATE_KHR;
+        if (!live.context) {
+            lock.unlock();
+            return lower(timeout);
+        }
+        auto& context = *live.context;
+        if (const auto held = holdAcquireForRelease(context, timeout)) return *held;
+        if (!live.images) {
+            if (context.hasDeferredPresent())
+                return acquireAfterDeferredPresent(context, timeout, lower);
+            present_diagnostics::bindApplicationAcquireContext(context.diagnosticsId());
+            lock.unlock();
+            return lower(timeout);
+        }
+        present_diagnostics::bindApplicationAcquireContext(context.diagnosticsId());
+        context.observeDeferredApplicationAcquire();
+        const auto completed = context.completeDeferredPresent(0);
+        if (completed != VK_SUCCESS && completed != VK_SUBOPTIMAL_KHR && completed != VK_NOT_READY)
+            return completed;
+        // The application owns this swapchain for the call. The ring has
+        // its own synchronization. A different surface's drain can proceed.
+        lock.unlock();
+        return live.images->acquireApplicationImage(timeout, semaphore, fence,
+            completed == VK_SUBOPTIMAL_KHR, imageIndex);
+    }
+
     VkResult myvkAcquireNextImageKHRBody(
             VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
             VkSemaphore semaphore, VkFence fence, uint32_t* imageIndex);
@@ -3045,21 +2988,16 @@ namespace {
     VkResult myvkAcquireNextImageKHRBody(
             VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
             VkSemaphore semaphore, VkFence fence, uint32_t* imageIndex) {
-        const auto mapping = instance_info->swapchains.find(swapchain);
-        if (mapping == instance_info->swapchains.end())
+        const auto mapping = layer_info->root.swapchains.find(swapchain);
+        if (!mapping)
             return VK_ERROR_INITIALIZATION_FAILED;
         return present_diagnostics::observeApplicationAcquire(
             device, swapchain, present_diagnostics::ApplicationFrameApi::AcquireKhr,
             timeout, [&] {
-                auto timeoutLeft = timeout;
-                if (const auto held = holdAcquireForRelease(swapchain, timeoutLeft)) return *held;
-                if (auto* internal = internalImagesFor(swapchain)) {
-                    return acquireInternalSwapchainImage(swapchain, *internal, timeoutLeft,
-                        semaphore, fence, imageIndex);
-                }
-                return acquireAfterDeferredPresent(swapchain, timeoutLeft, [&](uint64_t remaining) {
+                return acquireLiveImage(*mapping, timeout, semaphore, fence, imageIndex,
+                        [&](uint64_t remaining) {
                     return present_diagnostics::observeApplicationAcquireDriver(remaining, [&] {
-                        return mapping->second.get().df().AcquireNextImageKHR(
+                        return mapping->vk.df().AcquireNextImageKHR(
                             device, swapchain, remaining, semaphore, fence, imageIndex);
                     }, imageIndex);
                 });
@@ -3076,20 +3014,15 @@ namespace {
     VkResult myvkAcquireNextImage2KHRBody(VkDevice device,
             const VkAcquireNextImageInfoKHR* info, uint32_t* imageIndex) {
         if (!instance_info || !info) return VK_ERROR_INITIALIZATION_FAILED;
-        const auto mapping = instance_info->swapchains.find(info->swapchain);
-        if (mapping == instance_info->swapchains.end()) return VK_ERROR_INITIALIZATION_FAILED;
-        const auto lower = mapping->second.get().df().AcquireNextImage2KHR;
+        const auto mapping = layer_info->root.swapchains.find(info->swapchain);
+        if (!mapping) return VK_ERROR_INITIALIZATION_FAILED;
+        const auto lower = mapping->vk.df().AcquireNextImage2KHR;
         if (!lower) return VK_ERROR_EXTENSION_NOT_PRESENT;
         return present_diagnostics::observeApplicationAcquire(
             device, info->swapchain, present_diagnostics::ApplicationFrameApi::AcquireKhr2,
             info->timeout, [&] {
-                auto timeoutLeft = info->timeout;
-                if (const auto held = holdAcquireForRelease(info->swapchain, timeoutLeft)) return *held;
-                if (auto* internal = internalImagesFor(info->swapchain)) {
-                    return acquireInternalSwapchainImage(info->swapchain, *internal,
-                        timeoutLeft, info->semaphore, info->fence, imageIndex);
-                }
-                return acquireAfterDeferredPresent(info->swapchain, timeoutLeft, [&](uint64_t remaining) {
+                return acquireLiveImage(*mapping, info->timeout, info->semaphore, info->fence, imageIndex,
+                        [&](uint64_t remaining) {
                     auto adjusted = *info;
                     adjusted.timeout = remaining;
                     return present_diagnostics::observeApplicationAcquireDriver(remaining,
@@ -3123,7 +3056,7 @@ namespace {
     VkResult myvkGetSwapchainImagesKHRBody(VkDevice device, VkSwapchainKHR swapchain,
             uint32_t* count, VkImage* images) {
         if (!instance_info) return VK_ERROR_INITIALIZATION_FAILED;
-        if (const auto* internal = internalImagesFor(swapchain))
+        if (const auto internal = internalImagesFor(swapchain))
             return reportInternalSwapchainImages(internal->images(), count, images);
         const auto lower = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(
             instance_info->funcs.GetDeviceProcAddr(device, "vkGetSwapchainImagesKHR"));
@@ -3136,7 +3069,7 @@ namespace {
     VkResult releaseSwapchainImagesCommon(VkDevice device,
             const VkReleaseSwapchainImagesInfoKHR* info, const char* name) {
         if (!instance_info || !info) return VK_ERROR_INITIALIZATION_FAILED;
-        if (auto* internal = internalImagesFor(info->swapchain)) {
+        if (auto internal = internalImagesFor(info->swapchain)) {
             return internal->releaseApplicationImages(std::span<const uint32_t>(
                 info->pImageIndices, info->imageIndexCount));
         }
@@ -3193,34 +3126,28 @@ namespace {
             }
         }
 
-        const auto swapchainMetadata =
-            instance_info->swapchainInfos.find(swapchain);
-        const VkSurfaceKHR surface = swapchainMetadata ==
-                instance_info->swapchainInfos.end()
-            ? VK_NULL_HANDLE
-            : swapchainMetadata->second.surface;
-        const bool lowerRetired = swapchainMetadata != instance_info->swapchainInfos.end() &&
-            swapchainMetadata->second.lowerRetired;
-        const bool native =
-            instance_info->nativeSwapchains.contains(swapchain);
-        auto context = layer_info->root.takeSwapchainContext(swapchain);
+        const auto live = layer_info->root.swapchains.remove(swapchain);
+        if (!live) {
+            it->second.df().DestroySwapchainKHR(device, swapchain, alloc);
+            return;
+        }
+        const VkSurfaceKHR surface = live->surface;
+        std::unique_lock lock(live->mutex);
+        const bool lowerRetired = live->lowerRetired;
+        auto context = std::move(live->context);
+        live->context.reset();
+        lock.unlock();
+        std::shared_ptr<InternalSwapchainImages> internalImages;
+        {
+            const std::lock_guard imagesLock(live->imagesMutex);
+            internalImages = std::move(live->images);
+        }
         ReflexFrameLimitRegistry::erase(swapchain);
         ReflexPresentAttributionRegistry::erase(swapchain);
-        instance_info->swapchainInfos.erase(swapchain);
-        static_cast<void>(takePresentWaitObserver(swapchain)); // WR2: no wait is completed from a destroyed swapchain
-        instance_info->swapchains.erase(swapchain);
-        instance_info->nativeSwapchains.erase(swapchain);
-        // Removed before the lower destroy. A retired context keeps the object
-        // so a pending lower present can still wait its copied semaphore.
-        std::shared_ptr<InternalSwapchainImages> internalImages;
-        if (const auto found = instance_info->internalSwapchains.find(swapchain);
-                found != instance_info->internalSwapchains.end()) {
-            internalImages = std::move(found->second);
-            present_layout::unregisterImages(device, internalImages->images());
-            instance_info->internalSwapchains.erase(found);
-        }
+        static_cast<void>(takePresentWaitObserver(swapchain));
+        if (internalImages) present_layout::unregisterImages(device, internalImages->images());
 
-        if (!native && context && context->presentRetirementEnabled()) {
+        if (context && context->presentRetirementEnabled()) {
             if (!alloc) {
                 // C1: a native Wayland lower swapchain must not outlive the
                 // application's destroy (colour-management lifetime). Destroy it

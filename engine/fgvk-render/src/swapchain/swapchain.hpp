@@ -106,8 +106,6 @@ namespace fgvk::layer {
         // null-old destroy-before-create replacement. This is a known
         // owner-driven replacement rather than a cold process start.
         bool replacement{false};
-        // A lower create has already consumed this handle as oldSwapchain.
-        bool lowerRetired{false};
     };
 
     /// modify the swapchain create info based on the profile pre-swapchain creation

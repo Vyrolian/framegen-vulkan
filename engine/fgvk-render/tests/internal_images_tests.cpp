@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "swapchain/internal_images.hpp"
+#include "swapchain/live_registry.hpp"
+#include "swapchain/retirement.hpp"
 
 #include <array>
 #include <atomic>
@@ -534,6 +536,72 @@ namespace {
             "a call-timeline value was waited on the private semaphore");
     }
 
+    void testReplacementBoundary() {
+        struct Context {
+            bool pending{true};
+            bool stopped{};
+            uint32_t joins{};
+            VkResult completeDeferredPresent(uint64_t timeout) {
+                expect(timeout == surfaceRetirementTimeoutNs, "unbounded replacement join");
+                ++joins;
+                return pending ? VK_TIMEOUT : VK_SUCCESS;
+            }
+            bool deferredPresentPending() const { return pending; }
+            void stopOnScreenProfile() { stopped = true; }
+        };
+        struct Images {
+            VkResult sticky{VK_SUCCESS};
+            void noteLowerError(VkResult error) { sticky = error; }
+        };
+        auto context = std::make_unique<Context>();
+        auto images = std::make_unique<Images>();
+        bool retired = false;
+        expect(!prepareLowerRetirement(context, images, retired) && !retired &&
+            !context->stopped && images->sticky == VK_SUCCESS, "retired under an active worker");
+        context->pending = false;
+        expect(prepareLowerRetirement(context, images, retired) && retired && context->stopped &&
+            context->joins == 2 && images->sticky == VK_ERROR_OUT_OF_DATE_KHR,
+            "an acquired private image could still request a lower image after replacement");
+        expect(!prepareLowerRetirement(context, images, retired), "reused a retired predecessor");
+        context.reset();
+        images.reset();
+        retired = false;
+        expect(prepareLowerRetirement(context, images, retired), "native swapchain required a worker");
+    }
+
+    void testRecoveryWaitOwnership() {
+        const std::array waits{handleOf<VkSemaphore>(11), handleOf<VkSemaphore>(12)};
+        InternalPresentImage image{};
+        const auto pending = image.outstandingWaits(waits);
+        expect(pending.data() == waits.data() && pending.size() == waits.size(),
+            "a rejected direct present dropped application waits");
+        image.applicationWaitsSubmitted = true;
+        expect(image.outstandingWaits(waits).empty(), "a failed lower acquire repeated source copy waits");
+    }
+
+    void testLiveRegistry() {
+        LiveSwapchains<int> registry;
+        const auto key = handleOf<VkSwapchainKHR>(21);
+        const auto other = handleOf<VkSwapchainKHR>(22);
+        registry.publish(key, std::make_shared<int>(17));
+        registry.visit([&](int& pinned) {
+            // A visitor must neither exclude removal nor see a recycled handle.
+            std::thread replace([&] {
+                expect(*registry.remove(key) == 17, "removal missed the live record");
+                registry.publish(key, std::make_shared<int>(31));
+                registry.publish(other, std::make_shared<int>(42));
+            });
+            replace.join();
+            expect(pinned == 17 && *registry.find(key) == 31, "handle reuse changed a pinned snapshot");
+        });
+        int total = 0;
+        registry.visit([&](int& value) {
+            total += value;
+            static_cast<void>(registry.remove(other));
+        });
+        expect(total == 73 && !registry.find(other), "removal invalidated multi-swapchain iteration");
+    }
+
     void testImageCountRule() {
         struct Case {
             uint32_t minImages;
@@ -555,6 +623,14 @@ namespace {
             expect(internalImageCount(testCase.minImages, testCase.lowerImages, false) == testCase.expected,
                 "the internal image count rule diverged from the specification");
         }
+        expect(internalImageCount(2, 3, false, 3) == 3 &&
+            internalImageCount(3, 4, false, 4) == 4 && internalImageCount(4, 5, false, 5) == 5,
+            "private ring exceeded the surface maximum");
+        expect(internalImageCount(3, 3, false, 8) == 5 &&
+            internalImageCount(3, 3, false, 0) == 5 && internalImageCount(3, 3, true, 8) == 3,
+            "a nonbinding limit changed gameplay or compatibility counts");
+        expect(internalImageCount(1, 2, false, 1) == 0 && internalImageCount(4, 4, true, 3) == 0,
+            "an impossible ring did not fall back to native images");
         expect(internalImageCount(3, 3, false) == 5,
             "normal mode lost its extra private images");
         expect(internalImageCount(1, 3, true) == InternalImageRing::minCount &&
@@ -597,6 +673,9 @@ int main() {
     testAllowedCreateFlags();
     testMutableFormatNeedsFormatList();
     testImageCountRule();
+    testReplacementBoundary();
+    testRecoveryWaitOwnership();
+    testLiveRegistry();
     testHostAcquireEligibility();
     testReleaseSignalPlan();
     testTimelineHandleSelection();

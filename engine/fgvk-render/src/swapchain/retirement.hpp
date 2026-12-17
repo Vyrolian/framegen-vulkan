@@ -124,6 +124,22 @@ namespace fgvk::layer {
     /// destroyed.
     inline constexpr uint64_t surfaceRetirementTimeoutNs = 1'000'000'000;
 
+    // Before forwarding oldSwapchain, finish lower submissions only. Waiting
+    // for presentation fences here can block progress on the replacement.
+    // Once forwarded, even a failed create forbids further lower acquisitions.
+    template<class Context, class Images>
+    [[nodiscard]] bool prepareLowerRetirement(Context& context, const Images& images, bool& retired) {
+        if (retired) return false;
+        if (context) {
+            static_cast<void>(context->completeDeferredPresent(surfaceRetirementTimeoutNs));
+            if (context->deferredPresentPending()) return false;
+            context->stopOnScreenProfile();
+        }
+        if (images) images->noteLowerError(VK_ERROR_OUT_OF_DATE_KHR);
+        retired = true;
+        return true;
+    }
+
     /// On a native Wayland surface outside gamescope, the lower WSI (NVIDIA)
     /// and Wine's Wayland driver both attach wp_color_management_surface_v1
     /// objects to the same wl_surface. A lower swapchain kept past the

@@ -9,6 +9,7 @@
 #include "fgvk-common/vulkan/vulkan.hpp"
 #include "runtime_transition.hpp"
 #include "swapchain/swapchain.hpp"
+#include "swapchain/live_registry.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -40,8 +41,26 @@ namespace fgvk::layer {
         bool swapchainImageCountCompatibility{false};
         // Surface minimum M: the plain minimum, or the per-mode maximum over the lower present-mode group (FI4b).
         uint32_t surfaceMinImageCount{};
+        uint32_t applicationMaxImageCount{};
         VkExtent2D applicationExtent{};
         VkExtent2D presentationExtent{};
+    };
+
+    struct LiveSwapchain {
+        LiveSwapchain(vk::Vulkan& wrapper, VkSurfaceKHR owner)
+            : vk(wrapper), device(wrapper.dev()), surface(owner) {}
+
+        vk::Vulkan& vk;
+        const VkDevice device;
+        const VkSurfaceKHR surface;
+        std::shared_ptr<DeferredPresentQueue> alternateQueue;
+        std::mutex imagesMutex; // Present wait errors can wake a blocked acquire.
+        std::shared_ptr<InternalSwapchainImages> images;
+        // Set before publication. A native entry has no context.
+        bool managed{};
+        std::mutex mutex;
+        bool lowerRetired{};
+        std::optional<Swapchain> context;
     };
 
     /// Root context of the framegen-vulkan layer.
@@ -53,7 +72,7 @@ namespace fgvk::layer {
 
         /// check if the layer is active
         /// @return true if active
-        [[nodiscard]] bool active() const { return this->active_profile.has_value(); }
+        [[nodiscard]] bool active() const { return profileActive.load(std::memory_order_relaxed); }
 
         /// Whether this matched framegen-vulkan process provisioned frame-generation
         /// interop at device creation. Provisioning is independent from the
@@ -107,43 +126,24 @@ namespace fgvk::layer {
             const vk::Vulkan& vk, VkSwapchainCreateInfoKHR& createInfo,
             bool winePassThroughHdr, bool presentModeSurfaceQueries,
             const std::function<void(void)>& finish) const;
-        /// create swapchain context
-        /// @param vk vulkan instance
-        /// @param swapchain swapchain handle
-        /// @param info swapchain info
-        /// @throws ls::error on failure
         // FI1: the attached backend of an application device; nullptr when it cannot be created (reported once).
         backend::Instance* attachedBackendFor(const vk::Vulkan& vk);
-        [[nodiscard]] bool hasAttachedBackend(VkDevice device) const { return this->attachedBackends.contains(device); }
+        [[nodiscard]] bool hasAttachedBackend(VkDevice device) const {
+            const std::lock_guard lock(backendMutex);
+            return attachedBackends.contains(device);
+        }
         // Destroys the attached backend. Its contexts must already be closed and the device idle.
         void destroyAttachedBackend(VkDevice device);
-        void createSwapchainContext(const vk::Vulkan& vk, VkSwapchainKHR swapchain,
-            const SwapchainInfo& info,
+        void createSwapchainContext(LiveSwapchain& live, const SwapchainInfo& info,
             bool swapchainMaintenance1Enabled);
-        /// get swapchain context
-        /// @param swapchain swapchain handle
-        /// @return swapchain context
-        /// @throws ls::error if not found
-        [[nodiscard]] Swapchain& getSwapchainContext(VkSwapchainKHR swapchain) {
-            const auto& it = this->swapchains.find(swapchain);
-            if (it == this->swapchains.end())
-                throw ls::error("swapchain context not found");
-
-            return it->second;
-        }
-        /// swapchain context, or nullptr for a native or dormant swapchain
-        [[nodiscard]] Swapchain* findSwapchainContext(VkSwapchainKHR swapchain) {
-            const auto it = this->swapchains.find(swapchain);
-            return it == this->swapchains.end() ? nullptr : &it->second;
-        }
-        /// Remove a context from live configuration updates while preserving
-        /// its GPU resources for bounded presentation-fence retirement.
-        [[nodiscard]] std::optional<Swapchain> takeSwapchainContext(
-            VkSwapchainKHR swapchain);
-        /// remove swapchain context
-        /// @param swapchain swapchain handle
-        void removeSwapchainContext(VkSwapchainKHR swapchain);
     private:
+        mutable std::mutex profileMutex;
+        mutable std::mutex backendMutex;
+        std::atomic_bool profileActive{};
+        [[nodiscard]] std::optional<ls::GameConf> currentProfile() const {
+            const std::lock_guard lock(profileMutex);
+            return active_profile;
+        }
         ls::WatchedConfig config;
         std::optional<ls::GameConf> active_profile;
         bool frameGenerationInteropProvisionedAtStartup{false};
@@ -158,9 +158,11 @@ namespace fgvk::layer {
         std::unordered_map<VkDevice, std::unique_ptr<backend::Instance>> attachedBackends;
         std::unordered_set<VkDevice> attachedUnavailable;
         std::optional<ls::GameConf> backendProfile;
-        std::unordered_map<VkSwapchainKHR, Swapchain> swapchains;
         std::optional<std::chrono::steady_clock::time_point> lastConfigurationPoll;
         uint64_t runtimeStateRevision{1};
+    public:
+        // Destroy remaining contexts before the backends they borrow.
+        LiveSwapchains<LiveSwapchain> swapchains;
     };
 
 }

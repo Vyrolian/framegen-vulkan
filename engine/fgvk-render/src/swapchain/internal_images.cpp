@@ -964,8 +964,9 @@ namespace fgvk::layer {
         return impl->releaseLocked(impl->queue->queue, applicationIndex, applicationWaits, presentFence);
     }
 
-    void InternalSwapchainImages::releaseNotHandedOff(const VkQueue applicationQueue,
-            const uint32_t applicationIndex) {
+    VkResult InternalSwapchainImages::releaseNotHandedOff(const VkQueue applicationQueue,
+            const uint32_t applicationIndex, const std::span<const VkSemaphore> outstanding,
+            const VkFence presentFence) {
         // R1: the private release timeline is signalled only on the private queue. The
         // application's queue is the one this present call was made on, so the empty
         // submit here is ordered after any source copy already submitted there. It
@@ -977,18 +978,16 @@ namespace fgvk::layer {
             .signalSemaphoreCount = 1,
             .pSignalSemaphores = &handoff,
         };
-        const VkResult signalled = applicationQueue != VK_NULL_HANDLE
+        const bool needHandoff = applicationQueue != VK_NULL_HANDLE && outstanding.empty();
+        const VkResult signalled = needHandoff
             ? impl->funcs.QueueSubmit(applicationQueue, 1, &handoffSignal, VK_NULL_HANDLE)
             : VK_SUCCESS;
+        VkResult released;
         {
             const std::lock_guard lock(impl->queue->mutex);
-            if (applicationQueue != VK_NULL_HANDLE && signalled == VK_SUCCESS) {
-                const std::array waits{handoff};
-                static_cast<void>(impl->releaseLocked(impl->queue->queue, applicationIndex, waits));
-            } else {
-                // There is no handoff signal to consume.
-                static_cast<void>(impl->releaseLocked(impl->queue->queue, applicationIndex, {}));
-            }
+            const auto waits = needHandoff && signalled == VK_SUCCESS
+                ? std::span<const VkSemaphore>(&handoff, 1) : outstanding;
+            released = impl->releaseLocked(impl->queue->queue, applicationIndex, waits, presentFence);
         }
         if (signalled != VK_SUCCESS)
             impl->failSticky(signalled);
@@ -997,6 +996,7 @@ namespace fgvk::layer {
         VkResult expected = VK_SUCCESS;
         if (impl->sticky.compare_exchange_strong(expected, VK_ERROR_OUT_OF_DATE_KHR))
             impl->ring.abort();
+        return signalled != VK_SUCCESS ? signalled : released;
     }
 
     VkResult InternalSwapchainImages::ensureCopies(const vk::Vulkan& vk,

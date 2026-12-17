@@ -182,6 +182,7 @@ void Swapchain::submitSourceCopy(const PresentInvocation& invocation,
             reuseWait ? this->syncSemaphore->handle() : VK_NULL_HANDLE, reuseWait,
             {}, this->syncSemaphore->handle(), sourceTimelineValue
         );
+        if (this->internalPresent) this->internalPresent->applicationWaitsSubmitted = true;
     });
     if (present_diagnostics::pacingProfileEnabled()) {
         // D7c: the stall probe reads this copy's signal value on the FG timeline.

@@ -325,6 +325,7 @@ Root::Root() {
     }
 
     this->active_profile = profile->second;
+    profileActive.store(true, std::memory_order_relaxed);
     this->backendAtStartup = this->active_profile->backend;
     if (this->backendAtStartup.optical_flow)
         applyOpticalFlowProfile(*this->active_profile);
@@ -371,6 +372,7 @@ Root::Root() {
 }
 
 ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
+    const std::lock_guard lock(profileMutex);
     ConfigurationUpdateResult result;
     const auto now = std::chrono::steady_clock::now();
 
@@ -455,10 +457,7 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
                      "toggle deferred; restart the game to change its WSI "
                      "image-count contract\n";
     }
-    if (profileProcessRestartRequired) {
-        result.processRestartDeferredContexts += this->swapchains.size();
-        result.processProfileChangeDeferred = true;
-    }
+    if (profileProcessRestartRequired) result.processProfileChangeDeferred = true;
 
     this->runtimeStateRevision++;
     if (runtimeProfile)
@@ -466,6 +465,7 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
     else
         this->active_profile = std::nullopt;
 
+    profileActive.store(active_profile.has_value(), std::memory_order_relaxed);
     const auto previousLead = fgvk::layer::realPresentLeadState();
     fgvk::layer::setRealPresentLeadConfigured(this->active_profile && this->active_profile->real_present_lead);
     if (previousLead != fgvk::layer::realPresentLeadState())
@@ -502,41 +502,30 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
         std::cerr << '\n';
     }
 
-    if (this->active_profile) {
-        const auto contextProfile = *this->active_profile;
-        for (auto& [swapchain, context] : this->swapchains) {
-            static_cast<void>(swapchain);
-            const auto update = context.updateProfile(
-                contextProfile, this->runtimeStateRevision
-            );
-            if (update.action == ProfileUpdateAction::ApplyLive)
-                result.liveContextsUpdated++;
-            if (update.swapchainRecreationDeferred)
-                result.swapchainRecreationDeferredContexts++;
-            if (update.processRestartDeferred)
-                result.processRestartDeferredContexts++;
-            if (update.swapchainRecreationRequested)
-                result.recreationRequestedContexts++;
+    size_t managedCount = 0;
+    swapchains.visit([&](LiveSwapchain& live) {
+        if (!live.managed) return;
+        const std::lock_guard contextLock(live.mutex);
+        if (!live.context) return;
+        ++managedCount;
+        if (profileProcessRestartRequired) ++result.processRestartDeferredContexts;
+        if (!active_profile) {
+            live.context->disableFrameGeneration();
+            ++result.liveContextsUpdated;
+            return;
         }
-        result.processProfileChangeDeferred =
-            result.processProfileChangeDeferred ||
-            (requestedProfile && backendProfileChangePending(
-                this->backendProfile, *requestedProfile
-            ));
-        if (result.processProfileChangeDeferred) {
-            result.processRestartDeferredContexts = std::max(
-                result.processRestartDeferredContexts,
-                this->swapchains.size()
-            );
-        }
-    } else {
-        // Losing the active profile must stop generation immediately, but it
-        // does not require destroying any in-flight Vulkan resources.
-        for (auto& [swapchain, context] : this->swapchains) {
-            static_cast<void>(swapchain);
-            context.disableFrameGeneration();
-            result.liveContextsUpdated++;
-        }
+        const auto update = live.context->updateProfile(*active_profile, runtimeStateRevision);
+        if (update.action == ProfileUpdateAction::ApplyLive) ++result.liveContextsUpdated;
+        if (update.swapchainRecreationDeferred) ++result.swapchainRecreationDeferredContexts;
+        if (update.processRestartDeferred) ++result.processRestartDeferredContexts;
+        if (update.swapchainRecreationRequested) ++result.recreationRequestedContexts;
+    });
+    if (active_profile) {
+        const std::lock_guard backendLock(backendMutex);
+        result.processProfileChangeDeferred = result.processProfileChangeDeferred ||
+            (requestedProfile && backendProfileChangePending(backendProfile, *requestedProfile));
+        if (result.processProfileChangeDeferred)
+            result.processRestartDeferredContexts = std::max(result.processRestartDeferredContexts, managedCount);
     }
 
     return result;
@@ -656,7 +645,8 @@ SwapchainCreateModification Root::modifySwapchainCreateInfo(const vk::Vulkan& vk
         .applicationExtent = createInfo.imageExtent,
         .presentationExtent = createInfo.imageExtent,
     };
-    if (!this->active_profile.has_value()) {
+    const auto requested = currentProfile();
+    if (!requested) {
         finish();
         return modification;
     }
@@ -668,7 +658,7 @@ SwapchainCreateModification Root::modifySwapchainCreateInfo(const vk::Vulkan& vk
         throw ls::vulkan_error(res, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR() failed");
     modification.surfaceMinImageCount = caps.minImageCount;
 
-    const auto contextProfile = *this->active_profile;
+    const auto& contextProfile = *requested;
     // Apply the automatic exception only to game-visible images. Keep the
     // driver's provisioning policy and the user's profile independent.
     modification.swapchainImageCountCompatibility =
@@ -741,6 +731,15 @@ SwapchainCreateModification Root::modifySwapchainCreateInfo(const vk::Vulkan& vk
             createInfo.minImageCount = surfaceMaxImageCount;
     }
 
+    // A private transport can strip the application's mode list from the
+    // lower request. The exposed ring still has to respect that group.
+    modification.applicationMaxImageCount = presentModeSurfaceQueries &&
+            lowerModes.empty() && !applicationModes.empty()
+        ? presentModeGroupMaxImages(caps.maxImageCount,
+            presentModeSurfaceCounts(vk, createInfo.surface, applicationModes, &VkSurfaceCapabilitiesKHR::maxImageCount),
+            applicationMinImages)
+        : surfaceMaxImageCount;
+
     // Once per swapchain creation: what the layer asks the lower driver for.
     // present_mode_group lists the modes each present may switch between
     // (VK_EXT_swapchain_maintenance1); with a group, present_mode is only
@@ -769,12 +768,14 @@ SwapchainCreateModification Root::modifySwapchainCreateInfo(const vk::Vulkan& vk
     return modification;
 }
 
-void Root::createSwapchainContext(const vk::Vulkan& vk,
-        VkSwapchainKHR swapchain, const SwapchainInfo& info,
+void Root::createSwapchainContext(LiveSwapchain& live, const SwapchainInfo& info,
         const bool swapchainMaintenance1Enabled) {
-    if (!this->active_profile.has_value())
+    const auto requested = currentProfile();
+    if (!requested)
         throw ls::error("attempted to create swapchain context while layer is inactive");
-    auto profile = *this->active_profile;
+    auto profile = *requested;
+    const auto& vk = live.vk;
+    const std::lock_guard lock(backendMutex);
     profile.frame_generation_provisioned =
         this->frameGenerationInteropProvisionedAtStartup;
     const auto& backend = this->backendAtStartup;
@@ -863,10 +864,10 @@ void Root::createSwapchainContext(const vk::Vulkan& vk,
         : profile;
     if (!frameGenerationAvailableOnDevice)
         contextProfile.frame_generation_enabled = false;
-    this->swapchains.emplace(swapchain,
-        Swapchain(vk, frameGenerationBackend, std::move(contextProfile), info,
+    live.context.emplace(vk, frameGenerationBackend, std::move(contextProfile), info,
             backend.allow_fp16,
-            swapchainMaintenance1Enabled));
+            swapchainMaintenance1Enabled);
+    live.managed = true;
 }
 
 backend::Instance* Root::attachedBackendFor(const vk::Vulkan& vk) {
@@ -902,18 +903,7 @@ backend::Instance* Root::attachedBackendFor(const vk::Vulkan& vk) {
 }
 
 void Root::destroyAttachedBackend(const VkDevice device) {
+    const std::lock_guard lock(backendMutex);
     this->attachedBackends.erase(device);
     this->attachedUnavailable.erase(device);
-}
-
-void Root::removeSwapchainContext(VkSwapchainKHR swapchain) {
-    static_cast<void>(this->takeSwapchainContext(swapchain));
-}
-
-std::optional<Swapchain> Root::takeSwapchainContext(
-        const VkSwapchainKHR swapchain) {
-    auto context = this->swapchains.extract(swapchain);
-    if (context.empty())
-        return std::nullopt;
-    return std::optional<Swapchain>{std::move(context.mapped())};
 }

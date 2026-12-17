@@ -116,11 +116,13 @@ namespace fgvk::layer {
     /// the driver allocates more images for the lower swapchain.
     [[nodiscard]] constexpr uint32_t internalImageCount(
             const uint32_t minImageCount, const uint32_t lowerImageCount,
-            const bool swapchainImageCountCompatibility) noexcept {
+            const bool swapchainImageCountCompatibility, const uint32_t surfaceMaximum = 0) noexcept {
         if (lowerImageCount < 2 || minImageCount > maxInternalImageCount) return 0;
-        if (swapchainImageCountCompatibility)
-            return std::max(minImageCount, minInternalImageCount);
-        return std::min(maxInternalImageCount, std::max(minImageCount, 3u) + 2u);
+        const auto minimum = std::max(minImageCount, minInternalImageCount);
+        const auto limit = surfaceMaximum ? std::min(surfaceMaximum, maxInternalImageCount) : maxInternalImageCount;
+        if (limit < minimum) return 0;
+        if (swapchainImageCountCompatibility) return minimum;
+        return std::min(limit, std::max(minImageCount, 3u) + 2u);
     }
 
     /// FI2b: the release timeline a value belongs to. The private queue signals Private and the game
@@ -389,6 +391,13 @@ namespace fgvk::layer {
         // True once the copy that reads this image has been submitted or queued
         // to the worker. A present that ends without it must be recovered.
         bool handedOff{};
+        // A successful source or fallback blit already waited the application's
+        // semaphores even if the final lower acquire subsequently fails.
+        bool applicationWaitsSubmitted{};
+        [[nodiscard]] std::span<const VkSemaphore> outstandingWaits(
+                std::span<const VkSemaphore> original) const noexcept {
+            return applicationWaitsSubmitted ? std::span<const VkSemaphore>{} : original;
+        }
     };
 
     /// Layer-owned application images for one eligible swapchain. The
@@ -442,12 +451,11 @@ namespace fgvk::layer {
         /// private queue right after that release, so it follows the consumed waits.
         [[nodiscard]] VkResult consumeWithoutCopy(uint32_t applicationIndex,
             std::span<const VkSemaphore> applicationWaits, VkFence presentFence = VK_NULL_HANDLE);
-        /// Image not handed off: an empty submit on the application queue signals a
-        /// handoff semaphore after any source copy already submitted there. The private
-        /// queue then waits it and signals the release timeline, freeing the image. The
-        /// swapchain becomes sticky OUT_OF_DATE. The private release timeline is never
-        /// signalled on the application queue.
-        void releaseNotHandedOff(VkQueue applicationQueue, uint32_t applicationIndex);
+        /// A failed synchronous present either still owns the original waits
+        /// or follows a copy that consumed them. Order the release and fence
+        /// after those waits on the private queue in both cases.
+        [[nodiscard]] VkResult releaseNotHandedOff(VkQueue applicationQueue, uint32_t applicationIndex,
+            std::span<const VkSemaphore> outstanding, VkFence presentFence);
 
         /// Records the copies from one application image to every lower image.
         /// Game thread only; the worker resubmits recorded copies and never records.

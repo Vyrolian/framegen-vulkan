@@ -773,6 +773,7 @@ VkResult Swapchain::retireAcquiredImagesAndPresent(const vk::Vulkan& vk,
             VK_NULL_HANDLE, 0,
             last ? this->currentRenderSlot().fence.handle() : VK_NULL_HANDLE
         );
+        if (first && this->internalPresent) this->internalPresent->applicationWaitsSubmitted = true;
     }
     this->currentRenderSlot().inFlight = true;
 
