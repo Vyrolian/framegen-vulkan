@@ -117,7 +117,7 @@ vec4 stayColor(ivec2 p){
 
 #endif
 
-vec4 warpColor(vec2 uv, vec2 shift
+vec4 warpColor(vec2 uv, vec2 shift, float visibility
 #ifdef HUD
                , bvec2 crossed
 #endif
@@ -137,7 +137,11 @@ vec4 warpColor(vec2 uv, vec2 shift
     else if(crossed.x) return c;
     else if(crossed.y) return a;
 #endif
+#ifdef LOCAL_FLOW
+    if(timestamp==.5) return mix(a,c,visibility);
+#else
     if(timestamp==.5) return .5*(a+c);
+#endif
     return mix(a,c,timestamp);
 }
 
@@ -393,7 +397,7 @@ uint openedStill(){
 float motionRatio=4.;
 
 void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
-                vec2 chosen, float weight, bool rim, float cost
+                vec2 chosen, float weight, bool rim, float cost, float visibility
 #ifdef HUD
                 , bvec2 baseCrossed, bvec2 candidateCrossed
 #endif
@@ -401,15 +405,15 @@ void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
     vec2 uv=(vec2(p)+.5)*pixel;
     vec2 baseWarp=baseShift*motionRatio*motionPixel, candidateWarp=chosen*motionRatio*motionPixel;
 #ifdef HUD
-    vec4 base=warpColor(uv,baseWarp,baseCrossed);
+    vec4 base=warpColor(uv,baseWarp,visibility,baseCrossed);
 #else
-    vec4 base=warpColor(uv,baseWarp);
+    vec4 base=warpColor(uv,baseWarp,visibility);
 #endif
     if(weight>0.){
 #ifdef HUD
-        vec4 candidate=warpColor(uv,candidateWarp,candidateCrossed);
+        vec4 candidate=warpColor(uv,candidateWarp,visibility,candidateCrossed);
 #else
-        vec4 candidate=warpColor(uv,candidateWarp);
+        vec4 candidate=warpColor(uv,candidateWarp,visibility);
 #endif
         // Match the review, which blended the separately rounded RGB8 renders.
 #ifdef HIGH_PRECISION
@@ -501,6 +505,10 @@ void main(){
 #ifdef FADE_UNTRUSTED
     weight=0.;
     vec2 chosen=vec2(0.);
+#ifdef LOCAL_FLOW
+    // Visibility comes from the motion network. No competing field is produced.
+    const bool useLocal=false;
+#else
     vec4 local=vec4(0.);
     if(timestamp==.5){
         for(int y=-3;y<=3;y+=2) for(int x=-3;x<=3;x+=2)
@@ -511,6 +519,7 @@ void main(){
         vec4 fine=textureLod(competingMotion,center*quarterStep,0.);
         centerShift=(local.xy+12.*fine.xy)/(local.z+12.*fine.z);
     }
+#endif
 #else
     vec2 chosen=selectWarp(center,centerShift,scale,weight);
 #endif
@@ -529,7 +538,7 @@ void main(){
 #else
     uint k=texelFetch(hudDistance,min(p/16,textureSize(hudDistance,0)-1),0).r;
     vec2 shifts[4];
-    float costs[4];
+    float costs[4],visibility[4];
     bool stillPixels[4];
     bool crosses=false;
 #endif
@@ -573,7 +582,7 @@ void main(){
 #ifdef FADE_UNTRUSTED
         cost=trust;
 #endif
-        storePixel(q,pixel,motionPixel,baseShift,chosen,weight,near==1u,cost,baseCrossed,candidateCrossed);
+        storePixel(q,pixel,motionPixel,baseShift,chosen,weight,near==1u,cost,field.w,baseCrossed,candidateCrossed);
 #else
         vec2 uv=(vec2(q)+.5)*pixel;
 #ifdef FADE_UNTRUSTED
@@ -581,6 +590,7 @@ void main(){
 #else
         costs[i]=0.;
 #endif
+        visibility[i]=field.w;
         shifts[i]=baseShift;
         crosses=crosses || warpNeedsCrossing(uv,baseShift*motionRatio*motionPixel,k) ||
             (weight>0. && warpNeedsCrossing(uv,chosen*motionRatio*motionPixel,k));
@@ -596,7 +606,7 @@ void main(){
         if(any(greaterThanEqual(q,size))) continue;
         int i=2*y+x;
         if(stillPixels[i]) imageStore(result,q,stillColor[i]);
-        else storePixel(q,pixel,motionPixel,shifts[i],chosen,weight,false,costs[i]);
+        else storePixel(q,pixel,motionPixel,shifts[i],chosen,weight,false,costs[i],visibility[i]);
     }
 #endif
 }

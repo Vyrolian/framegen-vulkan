@@ -12,6 +12,7 @@ namespace fgvk::backend {
 
     struct OpticalFlowShaders {
         OpticalFlowShaders(const vk::Vulkan& vk, bool fp16);
+        bool useHalf;
         vk::Shader luma, downLuma, search, wideSearch, filter, fine, scale, midpoint, fit, fitSdr8, guide, support,
             aggregate, aggregateTrust;
         vk::Shader hudWork, hudNear, hudGate, hudDistanceRows, hudDistanceCols;
@@ -29,7 +30,7 @@ namespace fgvk::backend {
     public:
         OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             const std::pair<vk::Image, vk::Image>& sources,
-            const std::vector<vk::Image>& outputs);
+            const std::vector<vk::Image>& outputs, bool localFlow);
 
         void prepare(std::vector<VkImage>& images) const;
         /// Luma of the newest source slot, frame % 2, computed in the batch where that frame arrives.
@@ -46,6 +47,7 @@ namespace fgvk::backend {
         /// The two motion images that synthesis reads, written by the aggregate pass of each motion phase. Both are
         /// quarter resolution (the source size divided by 4, rounded up), rgba16f, and stay in GENERAL layout.
         /// Channels: dense = (shift x, shift y, trust cost, 0); competing = (best candidate x, y, second candidate x, y).
+        /// Local flow stores visibility in dense.w and leaves competing unused.
         /// Read-only, for the shader bench's --dump-flow. The layer never calls it.
         struct MotionImages {
             VkImage dense{VK_NULL_HANDLE};
@@ -61,6 +63,12 @@ namespace fgvk::backend {
             VkExtent2D groups;
             std::string_view step; // GP1 name of this motion pass
         };
+        struct LocalFlow {
+            LocalFlow(const vk::Vulkan& vk, bool fp16);
+            vk::Shader aggregate, evidence, hud;
+            vk::Buffer motion, confidence;
+        };
+        std::optional<LocalFlow> local;
         vk::Sampler nearest;
         std::vector<vk::Buffer> searchConstants;
         vk::Buffer midpointSize, patchStride;

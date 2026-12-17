@@ -1087,7 +1087,11 @@ ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& ex
     );
 
     if (const auto& shaders = instance.opticalFlowShaders()) {
-        this->opticalFlow.emplace(ctx, *shaders, modelSourceImages, modelDestImages);
+        // The two weight bindings replace the support and aggregate constants in each phase.
+        const char* setting = std::getenv("FGVK_LOCAL_FLOW");
+        const bool enabled = !setting || std::string_view(setting) != "0";
+        this->opticalFlow.emplace(ctx, *shaders, modelSourceImages, modelDestImages,
+            useLocalFlow(encoding, capacity, enabled));
     } else {
         this->lossless.emplace(ctx, modelSourceImages);
         // Generated outputs run sequentially on the same compute queue. Keep
@@ -1263,9 +1267,17 @@ void ContextImpl::initializeImages() {
 
     const vk::CommandBuffer cmdbuf = this->newCommandBuffer();
     cmdbuf.begin(ctx.vk);
-    cmdbuf.insertBarriers(ctx.vk, barriers);
-    if (this->opticalFlow)
+    if (this->opticalFlow) {
+        // Order initial layout transitions before HUD transfer clears and the first compute passes.
+        for (auto& barrier : barriers)
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        ctx.vk.get().df().CmdPipelineBarrier(cmdbuf.handle(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+            static_cast<uint32_t>(barriers.size()), barriers.data());
         this->opticalFlow->initialize(ctx.vk, cmdbuf.handle());
+    } else {
+        cmdbuf.insertBarriers(ctx.vk, barriers);
+    }
     if (this->blackImage)
         backend::initializeBlackImage(ctx.vk.get().df(), cmdbuf.handle(), this->blackImage->handle());
     // The exporter may overwrite either source before the first scheduled

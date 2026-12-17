@@ -31,6 +31,8 @@ The Lossless backend (`optical_flow = false`) requires Lossless Scaling's `Lossl
 
 The built-in optical-flow interpolator is the default. It uses the same Frame generation multiplier, runs without `Lossless.dll`, and fixes Flow Scale at 100%. Check **Use Lossless Scaling** to select it for the current profile at the next game launch. The profile keeps its Flow scale, Performance mode and Lossless.dll path when you switch back to the built-in interpolator.
 
+Starting a game at 2× with 8-bit SDR uses the built-in Local 24k neural motion model. It follows the profile's **FP16** setting and falls back to FP32 when needed. Higher multipliers, high-precision SDR and HDR keep the previous motion estimator. To compare the previous estimator at 2×, set `FGVK_LOCAL_FLOW=0` before launching the game. Restart after changing this variable or switching from a higher multiplier to 2× for comparison.
+
 ## Settings window
 
 Run `~/.local/bin/fgvk` with no arguments to open the settings window. A second settings invocation exits if the window is already open. You can still launch games with `fgvk <command>`. The window edits `~/.config/framegen-vulkan/conf.toml`, keeps its comments, and writes the file atomically. If the file is invalid, the window shows the problem and leaves the file unchanged. Changes made in a text editor appear in the window while it is open.

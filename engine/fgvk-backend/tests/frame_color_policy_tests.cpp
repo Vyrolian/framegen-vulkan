@@ -10,6 +10,12 @@ using namespace fgvk::backend;
 int main() {
     for (const auto encoding : {FrameEncoding::Sdr8, FrameEncoding::SdrHighPrecision,
             FrameEncoding::ScRgbLinear, FrameEncoding::Hdr10Pq}) {
+        if (useLocalFlow(encoding, 1, true) != (encoding == FrameEncoding::Sdr8) ||
+                useLocalFlow(encoding, 1, false) || useLocalFlow(encoding, 0, true) ||
+                useLocalFlow(encoding, 2, true) || useLocalFlow(encoding, 3, true)) {
+            std::cerr << "Local flow must only run for an enabled SDR8 midpoint\n";
+            return EXIT_FAILURE;
+        }
         const bool pq = encoding == FrameEncoding::Hdr10Pq;
         if (requiresPqConversion(encoding) != pq ||
                 usesHdrModel(encoding) != (encoding == FrameEncoding::ScRgbLinear || pq)) {

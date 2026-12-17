@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
+#include <iostream>
 #include <string_view>
 
 using namespace fgvk::backend;
@@ -29,7 +30,8 @@ VkExtent2D flow_extent(VkExtent2D source) {
 }
 
 OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
-    : luma(vk, optical_flow::half_luma, 1, 3, 0, 2),
+    : useHalf(fp16),
+      luma(vk, optical_flow::half_luma, 1, 3, 0, 2),
       downLuma(vk, optical_flow::down_luma3, 1, 3, 0, 1),
       search(vk, fp16 ? std::span<const uint32_t>(optical_flow::half_search_fp16)
                       : std::span<const uint32_t>(optical_flow::half_search), 3, 1, 1, 2),
@@ -58,14 +60,29 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       pqToScRgb(vk, embedded::hdr10PqToScRgbSpirv, 1, 1, 0, 1),
       scRgbToPq(vk, embedded::scRgbToHdr10PqSpirv, 1, 1, 0, 1) {}
 
+OpticalFlow::LocalFlow::LocalFlow(const vk::Vulkan& vk, bool fp16)
+    : aggregate(vk, fp16 ? std::span<const uint32_t>(optical_flow::local_flow_fp16)
+                         : std::span<const uint32_t>(optical_flow::local_flow), 5, 1, 2, 2),
+      evidence(vk, optical_flow::local_evidence, 7, 8, 1, 2),
+      hud(vk, optical_flow::local_hud, 8, 1, 1, 2),
+      motion(fp16 ? vk::Buffer(vk, optical_flow::motion_weights_fp16)
+                  : vk::Buffer(vk, optical_flow::motion_weights_fp32)),
+      confidence(fp16 ? vk::Buffer(vk, optical_flow::confidence_weights_fp16)
+                      : vk::Buffer(vk, optical_flow::confidence_weights_fp32)) {}
+
 OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
-        const std::pair<vk::Image, vk::Image>& sources, const std::vector<vk::Image>& outputs)
+        const std::pair<vk::Image, vk::Image>& sources, const std::vector<vk::Image>& outputs, bool localFlow)
     : nearest(ctx.vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_COMPARE_OP_NEVER,
           false, VK_FILTER_NEAREST),
       midpointSize(ctx.vk, std::array<uint32_t, 8>{
           (flow_extent(ctx.sourceExtent).width + 1) / 2, (flow_extent(ctx.sourceExtent).height + 1) / 2}),
       patchStride(ctx.vk, std::array<uint32_t, 8>{0, 0, 0, 0, 0, patch_stride(ctx.highPrecision)}),
       synthesisGroups{(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16} {
+    if (localFlow) {
+        local.emplace(ctx.vk, shaders.useHalf);
+        std::clog << "framegen-vulkan: optical flow: model=local24k precision="
+                  << (shaders.useHalf ? "fp16" : "fp32") << '\n';
+    }
     constexpr uint32_t levelCount = 7;
     constexpr uint32_t quarterLevel = 2;
     std::array<VkExtent2D, levelCount> extents{}, tiles{};
@@ -204,7 +221,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
                 .storage(guide).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.guide),
                 {(quarterTiles.width + 15) / 16, (quarterTiles.height + 7) / 8}, "of-guide"});
-        else
+        else if (!local)
             passes.push_back({ManagedShaderBuilder().sampled(patchMotion).sampled(a).sampler(nearest)
                 .storage(guide).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.support),
                 {(patches.width + 15) / 16, (patches.height + 7) / 8}, "of-support"});
@@ -212,11 +229,18 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         // precision does not have.
         auto aggregate = twoSamplers();
         static_cast<void>(aggregate.sampled(a).sampled(c).sampled(patchMotion));
-        if (!ctx.highPrecision)
-            static_cast<void>(aggregate.sampled(aHalf).sampled(cHalf).sampled(guide));
-        passes.push_back({aggregate.storage(dense).storage(competing).buffer(patchStride)
-            .build(ctx.vk, ctx.pool, ctx.highPrecision ? shaders.aggregate : shaders.aggregateTrust),
-            {(quarter.width + 15) / 16, (quarter.height + 7) / 8}, "of-aggregate"});
+        if (local) {
+            // Each lane predicts four texels. Both phases reuse the same immutable weights.
+            passes.push_back({aggregate.sampled(aHalf).sampled(cHalf).storage(dense)
+                .buffer(local->motion).buffer(local->confidence).build(ctx.vk, ctx.pool, local->aggregate),
+                {(quarter.width + 31) / 32, (quarter.height + 15) / 16}, "of-aggregate"});
+        } else {
+            if (!ctx.highPrecision)
+                static_cast<void>(aggregate.sampled(aHalf).sampled(cHalf).sampled(guide));
+            passes.push_back({aggregate.storage(dense).storage(competing).buffer(patchStride)
+                .build(ctx.vk, ctx.pool, ctx.highPrecision ? shaders.aggregate : shaders.aggregateTrust),
+                {(quarter.width + 15) / 16, (quarter.height + 7) / 8}, "of-aggregate"});
+        }
         const VkExtent2D hudTileGroups{(hudBlockExtent.width + 15) / 16, (hudBlockExtent.height + 15) / 16};
         // One lane per tile marks the tiles hud_near must run (about 10%); the rest leave on one fetch.
         passes.push_back({ManagedShaderBuilder().sampled(*hudCoreTiles[0]).sampled(*hudCoreTiles[1])
@@ -246,7 +270,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             if (i == 0) {
                 static_cast<void>(plain.sampled(hudGate).storage(hudCounters).storage(hudCore)
                     .storage(*hudCoreTiles[0]).storage(hudMoving).storage(*hudCoreTiles[1]).storage(hudCoreVersion));
-                plainShader = ctx.highPrecision ? &shaders.synthPlainEvidenceHighPrecision : &shaders.synthPlainEvidence;
+                plainShader = local ? &local->evidence :
+                    ctx.highPrecision ? &shaders.synthPlainEvidenceHighPrecision : &shaders.synthPlainEvidence;
             }
 
             auto hud = twoSamplers();
@@ -255,7 +280,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
                 hud.sampled(first).sampled(last).sampled(dense).sampled(competing).sampled(guide)
                     .sampled(hudDistance).sampled(hudNear).sampled(hudGroups).storage(outputs.at(outputIndex))
                     .buffer(ctx.constantBuffers.at(i)).build(ctx.vk, ctx.pool,
-                        ctx.highPrecision ? shaders.synthHudHighPrecision : shaders.synthHud),
+                        local ? local->hud : ctx.highPrecision ? shaders.synthHudHighPrecision : shaders.synthHud),
             });
         }
     }

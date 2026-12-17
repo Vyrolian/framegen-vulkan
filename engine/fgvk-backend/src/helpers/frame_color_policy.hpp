@@ -12,6 +12,12 @@ namespace fgvk::backend {
         return encoding == FrameEncoding::Hdr10Pq;
     }
 
+    /// The local motion model is trained for one SDR8 midpoint per source pair.
+    [[nodiscard]] constexpr bool useLocalFlow(FrameEncoding encoding, size_t outputs,
+            bool enabled) noexcept {
+        return enabled && encoding == FrameEncoding::Sdr8 && outputs == 1;
+    }
+
     /// Model constants select linear HDR/scRGB semantics for both HDR encodings.
     [[nodiscard]] constexpr bool usesHdrModel(FrameEncoding encoding) noexcept {
         return encoding == FrameEncoding::ScRgbLinear ||

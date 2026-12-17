@@ -27,6 +27,8 @@ SHADERS = (
     ("support", "support", ()),
     ("aggregate_motion", "aggregate_motion", ()),
     ("aggregate_motion_trust", "aggregate_motion", ("TRUST",)),
+    ("local_flow", "local_flow", ()),
+    ("local_flow_fp16", "local_flow", ("USE_FP16",)),
     ("hud_work", "hud_work", ()),
     ("hud_near", "hud_near", ()),
     ("hud_gate", "hud_gate", ()),
@@ -38,11 +40,31 @@ SHADERS = (
     ("synth_plain_high_precision", "synth_forward_guide", ("HIGH_PRECISION",)),
     ("synth_hud", "synth_forward_guide", ("HUD",)),
     ("synth_hud_high_precision", "synth_forward_guide", ("HUD", "HIGH_PRECISION")),
+    ("local_evidence", "synth_forward_guide", ("EVIDENCE", "LOCAL_FLOW")),
+    ("local_hud", "synth_forward_guide", ("HUD", "LOCAL_FLOW")),
 )
 
 
 def source_digest(source, defines):
     return hashlib.sha256(repr(defines).encode() + source.read_bytes()).hexdigest()
+
+
+def local_weights():
+    """Pack each 3-layer network into its own std140 block, four output rows at a time."""
+    data = (DIRECTORY / "local24k.f32").read_bytes()
+    values = struct.unpack("<6144f", data)
+    lines = [f"// Local 24k checkpoint {hashlib.sha256(data).hexdigest()}"]
+    for network, name in enumerate(("motion", "confidence")):
+        rows = range(network * 96, (network + 1) * 96, 4)
+        packed = [values[32 * (row + lane) + col] for row in rows for col in range(32) for lane in range(4)]
+        for precision, fmt in ((16, "e"), (32, "f")):
+            block = struct.pack(f"<3072{fmt}", *packed)
+            words = struct.unpack(f"<{len(block) // 4}I", block)
+            lines.append(f"inline constexpr uint32_t {name}_weights_fp{precision}[] = {{")
+            for offset in range(0, len(words), 8):
+                lines.append("    " + ", ".join(f"0x{word:08x}" for word in words[offset:offset+8]) + ",")
+            lines.append("};")
+    return "\n".join(lines)
 
 
 def generate():
@@ -68,11 +90,13 @@ def generate():
             for offset in range(0, len(words), 8):
                 lines.append("    " + ", ".join(f"0x{word:08x}" for word in words[offset:offset+8]) + ",")
             lines.append("};")
-    OUTPUT.write_text("\n".join([*lines, "}", ""]))
+    OUTPUT.write_text("\n".join([*lines, local_weights(), "}", ""]))
 
 
 def check():
     header = OUTPUT.read_text()
+    if not header.endswith(local_weights() + "\n}\n"):
+        raise SystemExit(f"Stale Local 24k weights. Run {Path(__file__).name}.")
     for name, filename, defines in SHADERS:
         match = re.search(
             rf"^// {name} (\w+) (\w+)\ninline constexpr uint32_t {name}\[\] = \{{(.*?)\n\}};",
