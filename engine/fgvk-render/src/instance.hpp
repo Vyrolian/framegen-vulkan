@@ -150,6 +150,7 @@ namespace fgvk::layer {
         ls::ProfileBackend backendAtStartup;
         bool gamescopeSessionAtStartup{false};
         bool wineProcessAtStartup{false};
+        bool threeImageCompatibility{false};
         bool swapchainImageCountCompatibilityConfiguredAtStartup{false};
 
         ls::lazy<backend::Instance> backend;

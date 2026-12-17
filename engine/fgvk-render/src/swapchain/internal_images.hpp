@@ -32,6 +32,7 @@ namespace fgvk::layer {
 
     struct DeferredPresentQueue;
     class InternalSwapchainImages;
+    inline constexpr uint32_t minInternalImageCount = 2;
     inline constexpr uint32_t maxInternalImageCount = 8;
 
     /// Facts the F5 internal-image gate reads from create-time state. Every
@@ -110,13 +111,15 @@ namespace fgvk::layer {
         return internalImagesIneligibleReason(input) == nullptr;
     }
 
-    /// Private image count: min(8, max(minImageCount, 3) + 2). The extra two
-    /// let the worker hold up to three pending real images in its depth-3 batch
-    /// ring while the application keeps acquiring. Returns zero when the ring
-    /// cannot satisfy the application's minimum or the lower count is below two.
+    /// The worker normally gets two extra images for pending copies. In
+    /// compatibility mode the game must see the requested count even when
+    /// the driver allocates more images for the lower swapchain.
     [[nodiscard]] constexpr uint32_t internalImageCount(
-            const uint32_t minImageCount, const uint32_t lowerImageCount) noexcept {
+            const uint32_t minImageCount, const uint32_t lowerImageCount,
+            const bool swapchainImageCountCompatibility) noexcept {
         if (lowerImageCount < 2 || minImageCount > maxInternalImageCount) return 0;
+        if (swapchainImageCountCompatibility)
+            return std::max(minImageCount, minInternalImageCount);
         return std::min(maxInternalImageCount, std::max(minImageCount, 3u) + 2u);
     }
 
@@ -183,7 +186,7 @@ namespace fgvk::layer {
     /// ordered by the release timeline value stored by complete, not here.
     class InternalImageRing {
     public:
-        static constexpr uint32_t minCount = 2;
+        static constexpr uint32_t minCount = minInternalImageCount;
         static constexpr uint32_t maxCount = maxInternalImageCount;
 
         /// @throws std::invalid_argument when count is outside [2, 8].

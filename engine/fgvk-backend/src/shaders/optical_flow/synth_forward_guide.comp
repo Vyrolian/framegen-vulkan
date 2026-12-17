@@ -182,9 +182,9 @@ const float fallbackLow=.04, fallbackHigh=.12;
 
 // A 64x16 output tile needs two raw halo texels and one eroded halo texel per edge.
 const int tileWidth=64, tileHeight=16;
-const int rawWidth=tileWidth+4, rawHeight=tileHeight+4, erodedWidth=rawWidth-2, erodedHeight=rawHeight-2;
-shared uint rawStill[rawWidth*rawHeight];
-shared uint erodedStill[erodedWidth*erodedHeight];
+const int rawWidth=tileWidth+4, rawHeight=tileHeight+4;
+const int pairWidth=rawWidth/2;
+shared uint stillPairs[pairWidth*(rawHeight/2)];
 
 // PQ also tests the working pair: conversion is per texel, so equal encoded texels give equal working texels.
 bool endpointStill(vec4 a, vec4 c){
@@ -207,7 +207,7 @@ uint lumaCode(vec3 rgb){
     return uint(clamp(dot(rgb,vec3(.2126,.7152,.0722)),0.,1.)*255.);
 }
 uint packLuma(vec4 a, vec4 c){
-    return lumaCode(a.rgb)|(lumaCode(c.rgb)<<8);
+    return lumaCode(a.rgb)|(lumaCode(c.rgb)<<16);
 }
 bool evidenceStill(vec4 a, vec4 c){
 #ifdef HIGH_PRECISION
@@ -246,6 +246,7 @@ void prepareStillTile(ivec2 p, ivec2 size, out vec4 stillColor[4]
 #endif
     ivec2 local=ivec2(gl_LocalInvocationID.xy)*2;
     ivec2 origin=p-local;
+    uint mask=0u;
     for(int y=0;y<2;y++) for(int x=0;x<2;x++){
         ivec2 q=p+ivec2(x,y), t=local+ivec2(x+2,y+2);
         bool still=true;
@@ -266,57 +267,42 @@ void prepareStillTile(ivec2 p, ivec2 size, out vec4 stillColor[4]
             stillColor[2*y+x]=timestamp==.5 ? .5*(a+c) : mix(a,c,timestamp);
 #endif
         }
-        rawStill[t.y*rawWidth+t.x]=uint(still);
+        mask|=uint(still)<<(x+8*y);
     }
+    stillPairs[(local.y/2+1)*pairWidth+local.x/2+1]=mask;
 
-    const int lanes=32*8, horizontalHalo=4*rawWidth;
-    for(int i=int(gl_LocalInvocationIndex);i<horizontalHalo+4*tileHeight;i+=lanes){
-        ivec2 t;
-        if(i<horizontalHalo){
-            int row=i/rawWidth;
-            t=ivec2(i%rawWidth,row<2 ? row : row+tileHeight);
-        }else{
-            int side=(i-horizontalHalo)%4;
-            t=ivec2(side<2 ? side : side+tileWidth,(i-horizontalHalo)/4+2);
-        }
-        ivec2 q=origin+t-2;
-        bool outside=any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size));
+    // One lane per 2x2 halo block, including corners on the horizontal sides.
+    if(lane<2*pairWidth+tileHeight){
+        int i=int(lane);
+        ivec2 block=i<2*pairWidth ? ivec2(i%pairWidth,(i/pairWidth)*(rawHeight/2-1))
+            : ivec2((i%2)*(pairWidth-1),(i-2*pairWidth)/2+1);
+        mask=0u;
+        for(int y=0;y<2;y++) for(int x=0;x<2;x++){
+            ivec2 t=2*block+ivec2(x,y);
+            ivec2 q=origin+t-2;
+            bool outside=any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size));
+            ivec2 edge=clamp(q,ivec2(0),size-1);
+            vec4 a=texelFetch(first,edge,0), c=texelFetch(last,edge,0);
 #ifdef EVIDENCE
-        ivec2 edge=clamp(q,ivec2(0),size-1);
-        vec4 a=texelFetch(first,edge,0), c=texelFetch(last,edge,0);
-        lumaEv[t.y*rawWidth+t.x]=packLuma(a,c);
-        rawStill[t.y*rawWidth+t.x]=uint(outside || endpointStill(a,c));
-#else
-        rawStill[t.y*rawWidth+t.x]=uint(outside ||
-            endpointStill(texelFetch(first,q,0),texelFetch(last,q,0)));
+            lumaEv[t.y*rawWidth+t.x]=packLuma(a,c);
 #endif
-    }
-    barrier();
-
-    for(int i=int(gl_LocalInvocationIndex);i<erodedWidth*erodedHeight;i+=lanes){
-        int raw=(i/erodedWidth)*rawWidth+i%erodedWidth;
-        uint still=1u;
-        for(int y=0;y<3;y++) for(int x=0;x<3;x++)
-            still &= rawStill[raw+y*rawWidth+x];
-        erodedStill[i]=still;
+            mask|=uint(outside || endpointStill(a,c))<<(x+8*y);
+        }
+        stillPairs[block.y*pairWidth+block.x]=mask;
     }
     barrier();
 }
 
 #ifdef EVIDENCE
-ivec2 lumaAt(int i){
-    uint packed=lumaEv[i];
-    return ivec2(packed&255u,packed>>8);
-}
-
 void gradients(int i, out vec2 ga, out vec2 gc){
-    ivec2 tl=lumaAt(i-rawWidth-1), tc=lumaAt(i-rawWidth), tr=lumaAt(i-rawWidth+1);
-    ivec2 ml=lumaAt(i-1), mr=lumaAt(i+1);
-    ivec2 bl=lumaAt(i+rawWidth-1), bc=lumaAt(i+rawWidth), br=lumaAt(i+rawWidth+1);
-    ivec2 gx=(tr-tl)+2*(mr-ml)+(br-bl);
-    ivec2 gy=(bl-tl)+2*(bc-tc)+(br-tr);
-    ga=vec2(gx.x,gy.x);
-    gc=vec2(gx.y,gy.y);
+    // Both Sobel results are in [-1020,1020]. Bias the low half to
+    // prevent a borrow from the other endpoint in the final difference.
+    uint tl=lumaEv[i-rawWidth-1], tc=lumaEv[i-rawWidth], tr=lumaEv[i-rawWidth+1];
+    uint ml=lumaEv[i-1], mr=lumaEv[i+1];
+    uint bl=lumaEv[i+rawWidth-1], bc=lumaEv[i+rawWidth], br=lumaEv[i+rawWidth+1];
+    uvec2 g=uvec2((tr-tl)+2u*(mr-ml)+(br-bl),(bl-tl)+2u*(bc-tc)+(br-tr))+0x04000400u;
+    ga=vec2(g&65535u)-1024.;
+    gc=vec2(g>>16)-1024.;
 }
 
 int updateCounter(int counter, bool match){
@@ -358,7 +344,6 @@ void writeEvidence(ivec2 p, ivec2 size, bool hudStill[4]){
     }
     if(moved!=0u) atomicAdd(movingCounts[tile],moved);
     barrier();
-
     int lane=int(gl_LocalInvocationIndex);
     if(lane<16){
         ivec2 block=origin/8+ivec2(lane%8,lane/8);
@@ -387,15 +372,25 @@ void writeEvidence(ivec2 p, ivec2 size, bool hudStill[4]){
 }
 #endif
 
-bool openedStill(ivec2 local){
-    int raw=(local.y+2)*rawWidth+local.x+2;
-    if(rawStill[raw]==0u) return false;
-    int eroded=local.y*erodedWidth+local.x;
-    uint still=0u;
-    for(int y=0;y<3;y++) for(int x=0;x<3;x++)
-        still |= erodedStill[eroded+y*erodedWidth+x];
-    return still!=0u;
+// Open the 6x6 neighbourhood for all four pixels at once. Each byte
+// holds one row. Only columns 0..3 survive horizontal erosion.
+uint openedStill(){
+    int start=int(gl_LocalInvocationID.y)*pairWidth+int(gl_LocalInvocationID.x);
+    uint rows[3];
+    for(int y=0;y<3;y++){
+        int i=start+y*pairWidth;
+        uint r=stillPairs[i]|(stillPairs[i+1]<<2)|(stillPairs[i+2]<<4);
+        rows[y]=r&(r>>1)&(r>>2);
+    }
+    uint top=rows[0]|(rows[1]<<16), bottom=rows[1]|(rows[2]<<16);
+    uint eroded=(top&(top>>8)&bottom)&0xffffu;
+    eroded|=(bottom&(bottom>>8)&(bottom>>16))<<16;
+    uint vertical=eroded|(eroded>>8)|(eroded>>16);
+    return vertical|(vertical>>1)|(vertical>>2);
 }
+
+// Output pixels per dense-motion texel: 4 at the native flow scale, 2 when motion runs at 2x.
+float motionRatio=4.;
 
 void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
                 vec2 chosen, float weight, bool rim, float cost
@@ -404,7 +399,7 @@ void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
 #endif
 ){
     vec2 uv=(vec2(p)+.5)*pixel;
-    vec2 baseWarp=baseShift*4.*motionPixel, candidateWarp=chosen*4.*motionPixel;
+    vec2 baseWarp=baseShift*motionRatio*motionPixel, candidateWarp=chosen*motionRatio*motionPixel;
 #ifdef HUD
     vec4 base=warpColor(uv,baseWarp,baseCrossed);
 #else
@@ -448,6 +443,22 @@ void storePixel(ivec2 p, vec2 pixel, vec2 motionPixel, vec2 baseShift,
     imageStore(result,p,base);
 }
 
+#ifdef FADE_UNTRUSTED
+vec4 supportedField(vec2 pos,vec4 mean){
+    if(timestamp!=.5) return mean;
+    ivec2 origin=ivec2(floor(pos-.5));
+    ivec2 end=textureSize(denseMotion,0)-1;
+    float closest=1e30;
+    vec4 chosen=mean;
+    for(int i=0;i<4;i++){
+        vec4 tap=texelFetch(denseMotion,clamp(origin+ivec2(i%2,i/2),ivec2(0),end),0);
+        vec2 delta=tap.xy-mean.xy;
+        float r=dot(delta,delta);
+        if(r<closest){closest=r;chosen=tap;}
+    }
+    return closest>4. ? chosen : mean;
+}
+#endif
 void main(){
     ivec2 group=ivec2(gl_WorkGroupID.xy);
 #ifdef HUD
@@ -460,6 +471,7 @@ void main(){
     vec2 motionPixel=1./motionSize;
     vec2 scale=motionSize*pixel;
     vec2 quarterStep=1./vec2(textureSize(denseMotion,0));
+    motionRatio=round(float(size.x)/float(textureSize(denseMotion,0).x));
     vec4 stillColor[4];
 #ifdef EVIDENCE
     bool hudStill[4];
@@ -478,26 +490,40 @@ void main(){
 #endif
     // A 2x2 block shares the visibility decision, but its four RGB warps
     // still sample the original images and dense motion at each pixel.
-    vec2 center=(vec2(p)+1.)/4.;
+    vec2 center=(vec2(p)+1.)/motionRatio;
     if(timestamp!=.5)
         center += (2.*timestamp-1.)*textureLod(denseMotion,center*quarterStep,0).xy;
     vec2 centerShift=textureLod(denseMotion,center*quarterStep,0).xy;
-    float weight;
-    vec2 chosen=selectWarp(center,centerShift,scale,weight);
 #ifdef FADE_UNTRUSTED
-    // Blending in a second warp put copies of a character beside her; a distrusted warp fades instead.
+    centerShift=supportedField(center,vec4(centerShift,0,0)).xy;
+#endif
+    float weight;
+#ifdef FADE_UNTRUSTED
     weight=0.;
+    vec2 chosen=vec2(0.);
+    vec4 local=vec4(0.);
+    if(timestamp==.5){
+        for(int y=-3;y<=3;y+=2) for(int x=-3;x<=3;x+=2)
+            local+=textureLod(competingMotion,(center+vec2(x,y))*quarterStep,0.);
+    }
+    bool useLocal=local.z>2.;
+    if(useLocal){
+        vec4 fine=textureLod(competingMotion,center*quarterStep,0.);
+        centerShift=(local.xy+12.*fine.xy)/(local.z+12.*fine.z);
+    }
+#else
+    vec2 chosen=selectWarp(center,centerShift,scale,weight);
 #endif
 #ifdef HUD
     // The four pixel warps differ by about a texel. Sharing the centre's crossing flags cuts
     // the walks by up to 4× (HUD synthesis fell from 141 to 77 µs in the prototype).
     vec2 uvc=(vec2(p)+1.)*pixel;
     vec2 ea,ec;
-    warpEndpoints(uvc,centerShift*4.*motionPixel,ea,ec);
+    warpEndpoints(uvc,centerShift*motionRatio*motionPixel,ea,ec);
     bvec2 baseCrossed=bvec2(overlayCrossed(uvc,ea),overlayCrossed(uvc,ec));
     bvec2 candidateCrossed=bvec2(false);
     if(weight>0.){
-        warpEndpoints(uvc,chosen*4.*motionPixel,ea,ec);
+        warpEndpoints(uvc,chosen*motionRatio*motionPixel,ea,ec);
         candidateCrossed=bvec2(overlayCrossed(uvc,ea),overlayCrossed(uvc,ec));
     }
 #else
@@ -507,11 +533,12 @@ void main(){
     bool stillPixels[4];
     bool crosses=false;
 #endif
+    uint stillMask=openedStill();
     for(int y=0;y<2;y++) for(int x=0;x<2;x++){
         ivec2 q=p+ivec2(x,y);
         if(any(greaterThanEqual(q,size))) continue;
         int i=2*y+x;
-        bool still=openedStill(ivec2(gl_LocalInvocationID.xy)*2+ivec2(x,y));
+        bool still=(stillMask&(1u<<(x+8*y)))!=0u;
 #ifdef HUD
         if(still){
             imageStore(result,q,stillColor[i]);
@@ -528,13 +555,19 @@ void main(){
         stillPixels[i]=still;
         if(still) continue;
 #endif
-        vec2 quarterPos=(vec2(q)+.5)/4.;
+        vec2 quarterPos=(vec2(q)+.5)/motionRatio;
         if(timestamp!=.5)
             quarterPos += (2.*timestamp-1.)*textureLod(denseMotion,quarterPos*quarterStep,0).xy;
         vec4 field=textureLod(denseMotion,quarterPos*quarterStep,0);
+#ifdef FADE_UNTRUSTED
+        if(!useLocal) field=supportedField(quarterPos,field);
+#endif
         vec2 baseShift=field.xy;
         // aggregate_motion's footprint disagreement of the field at this midpoint position (SDR only).
         float trust=field.z;
+#ifdef FADE_UNTRUSTED
+        if(useLocal){baseShift=centerShift;trust=0.;}
+#endif
 #ifdef HUD
         float cost=0.;
 #ifdef FADE_UNTRUSTED
@@ -549,8 +582,8 @@ void main(){
         costs[i]=0.;
 #endif
         shifts[i]=baseShift;
-        crosses=crosses || warpNeedsCrossing(uv,baseShift*4.*motionPixel,k) ||
-            (weight>0. && warpNeedsCrossing(uv,chosen*4.*motionPixel,k));
+        crosses=crosses || warpNeedsCrossing(uv,baseShift*motionRatio*motionPixel,k) ||
+            (weight>0. && warpNeedsCrossing(uv,chosen*motionRatio*motionPixel,k));
 #endif
     }
 #ifndef HUD

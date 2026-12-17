@@ -51,6 +51,15 @@ namespace {
 
     // The application's lower image count is kept unless ordered FIFO transport needs its own provisioning.
     void lateAcquireKeepsApplicationImageCount() {
+        expect(requiresThreeSwapchainImages("/games/Path of Exile 2/PathOfExileSteam.exe") &&
+                requiresThreeSwapchainImages("C:\\Games\\PathOfExile.exe") &&
+                requiresThreeSwapchainImages("PathOfExile_x64Steam.exe") &&
+                requiresThreeSwapchainImages("PathOfExile_x64.exe"),
+            "the Wine game executables need three-image compatibility");
+        expect(!requiresThreeSwapchainImages("") &&
+                !requiresThreeSwapchainImages("/PathOfExileSteam.exe/Other.exe") &&
+                !requiresThreeSwapchainImages("OtherPathOfExileSteam.exe"),
+            "three-image compatibility must match a complete Wine executable name");
         expect(keepApplicationLowerImageCount(false, false),
             "without ordered FIFO transport the layer must keep the application's lower image count");
         expect(!keepApplicationLowerImageCount(false, true),

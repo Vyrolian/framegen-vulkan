@@ -42,7 +42,13 @@ vec3 lumaGradient(uvec4 values, vec2 position){
 
 vec2 refinePatch(vec2 center, vec2 shift){
     vec2 size=vec2(textureSize(first,0));
+#ifdef SDR8
+    // Stabilize the two Lucas-Kanade steps on weak edges and limit
+    // the influence of pixels that disappear between the endpoints.
+    vec3 normal=vec3(128.,0.,128.);
+#else
     vec3 normal=vec3(0);
+#endif
     vec2 rhs=vec2(0);
     for(int y=0;y<4;y++) for(int x=0;x<4;x++){
         vec2 relative=2.*vec2(x,y)-3.;
@@ -52,7 +58,11 @@ vec2 refinePatch(vec2 center, vec2 shift){
         vec3 c=lumaGradient(textureGather(last,cPos/size),cPos);
         vec2 grad=a.yz+c.yz;
         normal+=vec3(grad.x*grad.x,grad.x*grad.y,grad.y*grad.y);
-        rhs+=grad*(a.x-c.x);
+        float residual=a.x-c.x;
+#ifdef SDR8
+        residual=clamp(residual,-24.,24.);
+#endif
+        rhs+=grad*residual;
     }
     float det=normal.x*normal.z-normal.y*normal.y;
     if(det<=0.) return shift;
@@ -85,5 +95,8 @@ void main(){
         }
     }
     winner=refinePatch(p,winner);
+#ifdef SDR8
+    winner=refinePatch(p,winner);
+#endif
     imageStore(motion,g,vec4(winner,0,0));
 }

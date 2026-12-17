@@ -58,7 +58,7 @@ See [Fixed pacing](WSI-ISOLATION.md#fixed-pacing-paths) for pacing details.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `swapchain_image_count_compatibility` | `false` | Preserves the game's requested swapchain image minimum. Use only for games that otherwise fail to start. Requires restart. |
+| `swapchain_image_count_compatibility` | `false` | Preserves the requested lower swapchain minimum and uses it for the game-visible image pool (at least two images). Use for games that fail to start with extra images. Requires restart. |
 
 ### Retired keys
 

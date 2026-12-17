@@ -2150,8 +2150,8 @@ namespace {
             };
             reason = internalImagesIneligibleReason(gate);
             if (!reason) {
-                imageCount = internalImageCount(application.minImageCount,
-                    static_cast<uint32_t>(swapchainInfo.images.size()));
+                imageCount = internalImageCount(gate.applicationMinImageCount,
+                    gate.lowerImageCount, swapchainInfo.swapchainImageCountCompatibility);
                 images = InternalSwapchainImages::create(vk, swapchain, application,
                     swapchainInfo.applicationExtent, swapchainInfo.images,
                     imageCount, swapchainInfo.deferredPresentQueue);

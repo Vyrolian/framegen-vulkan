@@ -6,8 +6,27 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <string_view>
 
 using namespace fgvk::backend;
+
+namespace {
+// SDR8 fits one patch per midpoint cell. The high-precision forward guide
+// uses the original, more densely overlapping patches.
+constexpr uint32_t patch_stride(bool highPrecision) {
+    return highPrecision ? 3u : 4u;
+}
+
+VkExtent2D flow_extent(VkExtent2D source) {
+    static const uint32_t scale = [] {
+        const char* v = std::getenv("FGVK_FLOW_SCALE");
+        const uint32_t n = v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 2u;
+        return n == 1u || n == 4u || n == 8u ? n : 2u;
+    }();
+    return {source.width * scale, source.height * scale};
+}
+}
 
 OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
     : luma(vk, optical_flow::half_luma, 1, 3, 0, 2),
@@ -20,9 +39,11 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       scale(vk, optical_flow::coarse_scale, 3, 1, 0, 1),
       midpoint(vk, optical_flow::half_midpoint, 3, 1, 1, 2),
       fit(vk, optical_flow::full_fit, 3, 1, 1, 2),
+      fitSdr8(vk, optical_flow::full_fit_sdr8, 3, 1, 1, 2),
       guide(vk, optical_flow::source_patch, 3, 1, 1, 2),
+      support(vk, optical_flow::support, 2, 1, 1, 1),
       aggregate(vk, optical_flow::aggregate_motion, 3, 2, 1, 2),
-      aggregateTrust(vk, optical_flow::aggregate_motion_trust, 5, 2, 1, 2),
+      aggregateTrust(vk, optical_flow::aggregate_motion_trust, 6, 2, 1, 2),
       hudWork(vk, optical_flow::hud_work, 4, 2, 0, 1),
       hudNear(vk, optical_flow::hud_near, 4, 3, 0, 1),
       hudGate(vk, optical_flow::hud_gate, 1, 1, 0, 1),
@@ -42,14 +63,17 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     : nearest(ctx.vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_COMPARE_OP_NEVER,
           false, VK_FILTER_NEAREST),
       midpointSize(ctx.vk, std::array<uint32_t, 8>{
-          (ctx.sourceExtent.width + 1) / 2, (ctx.sourceExtent.height + 1) / 2}),
-      patchStride(ctx.vk, std::array<uint32_t, 8>{0, 0, 0, 0, 0, 3}),
+          (flow_extent(ctx.sourceExtent).width + 1) / 2, (flow_extent(ctx.sourceExtent).height + 1) / 2}),
+      patchStride(ctx.vk, std::array<uint32_t, 8>{0, 0, 0, 0, 0, patch_stride(ctx.highPrecision)}),
       synthesisGroups{(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16} {
     constexpr uint32_t levelCount = 7;
     constexpr uint32_t quarterLevel = 2;
     std::array<VkExtent2D, levelCount> extents{}, tiles{};
+    // Motion runs on a virtual source FGVK_FLOW_SCALE times the real one (default 2): every level is one
+    // finer, the dense field lands at half resolution and synthesis scales it back (MOTION_RATIO).
+    const auto flowExtent = flow_extent(ctx.sourceExtent);
     for (uint32_t level = 1; level < levelCount; ++level) {
-        const auto extent = ctx.sourceExtent;
+        const auto extent = flowExtent;
         extents[level] = level <= 3 ? add_shift_extent(extent, (1u << level) - 1, level)
             : VkExtent2D{std::max(1u, extent.width >> level), std::max(1u, extent.height >> level)};
         tiles[level] = add_shift_extent(extent, (8u << level) - 1, level + 3);
@@ -57,7 +81,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto quarter = extents[quarterLevel];
     const auto quarterTiles = tiles[quarterLevel];
     const auto halfTiles = tiles[1];
-    const VkExtent2D patches{(quarter.width + 2) / 3, (quarter.height + 2) / 3};
+    const auto stride = patch_stride(ctx.highPrecision);
+    const VkExtent2D patches{(quarter.width + stride - 1) / stride, (quarter.height + stride - 1) / stride};
 
     // Keep image references stable while creating descriptor sets, including the fifteen HUD images.
     scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 6 + 15);
@@ -82,7 +107,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto& fineMotion = *image(halfTiles, VK_FORMAT_R16G16B16A16_SINT);
     const auto& midpoint = *image(halfTiles, VK_FORMAT_R16G16B16A16_SFLOAT);
     const auto& patchMotion = *image(patches, VK_FORMAT_R16G16B16A16_SFLOAT);
-    const auto& guide = *image(quarterTiles, VK_FORMAT_R16G16B16A16_SFLOAT);
+    const auto& guide = ctx.highPrecision ? *image(quarterTiles, VK_FORMAT_R16G16B16A16_SFLOAT)
+        : *image(patches, VK_FORMAT_R8_UNORM);
     const auto& dense = *image(quarter, VK_FORMAT_R16G16B16A16_SFLOAT);
     const auto& competing = *image(quarter, VK_FORMAT_R16G16B16A16_SFLOAT);
     // The images live in `scratch` for this object's whole life, so their handles stay valid for motionImages().
@@ -125,7 +151,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         return ManagedShaderBuilder().sampled(input).storage(output).sampler(nearest)
             .build(ctx.vk, ctx.pool, shaders.filter);
     };
-    const VkExtent2D lumaGroups{(ctx.sourceExtent.width + 31) / 32, (ctx.sourceExtent.height + 15) / 16};
+    const VkExtent2D lumaGroups{(flowExtent.width + 31) / 32, (flowExtent.height + 15) / 16};
     for (size_t phase = 0; phase < motion.size(); ++phase) {
         const auto& newest = luma[phase];
         const auto& oldest = luma[1 - phase];
@@ -170,17 +196,24 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             .storage(midpoint).buffer(midpointSize).build(ctx.vk, ctx.pool, shaders.midpoint),
             {(halfTiles.width + 15) / 16, (halfTiles.height + 7) / 8}, "of-midpoint"});
         passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
-            .storage(patchMotion).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.fit),
+            .storage(patchMotion).buffer(patchStride)
+            .build(ctx.vk, ctx.pool, ctx.highPrecision ? shaders.fit : shaders.fitSdr8),
             {(patches.width + 15) / 16, (patches.height + 7) / 8}, "of-fit"});
-        passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
-            .storage(guide).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.guide),
-            {(quarterTiles.width + 15) / 16, (quarterTiles.height + 7) / 8}, "of-guide"});
+        // Only high-precision synthesis calls selectWarp and reads the forward guide.
+        if (ctx.highPrecision)
+            passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
+                .storage(guide).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.guide),
+                {(quarterTiles.width + 15) / 16, (quarterTiles.height + 7) / 8}, "of-guide"});
+        else
+            passes.push_back({ManagedShaderBuilder().sampled(patchMotion).sampled(a).sampler(nearest)
+                .storage(guide).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.support),
+                {(patches.width + 15) / 16, (patches.height + 7) / 8}, "of-support"});
         // SDR also scores each texel's vector against the source images for the synthesis fade, which high
         // precision does not have.
         auto aggregate = twoSamplers();
         static_cast<void>(aggregate.sampled(a).sampled(c).sampled(patchMotion));
         if (!ctx.highPrecision)
-            static_cast<void>(aggregate.sampled(aHalf).sampled(cHalf));
+            static_cast<void>(aggregate.sampled(aHalf).sampled(cHalf).sampled(guide));
         passes.push_back({aggregate.storage(dense).storage(competing).buffer(patchStride)
             .build(ctx.vk, ctx.pool, ctx.highPrecision ? shaders.aggregate : shaders.aggregateTrust),
             {(quarter.width + 15) / 16, (quarter.height + 7) / 8}, "of-aggregate"});

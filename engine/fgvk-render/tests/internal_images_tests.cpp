@@ -552,8 +552,24 @@ namespace {
             {UINT32_MAX, 12, 0},
         };
         for (const auto& testCase : cases) {
-            expect(internalImageCount(testCase.minImages, testCase.lowerImages) == testCase.expected,
+            expect(internalImageCount(testCase.minImages, testCase.lowerImages, false) == testCase.expected,
                 "the internal image count rule diverged from the specification");
+        }
+        expect(internalImageCount(3, 3, false) == 5,
+            "normal mode lost its extra private images");
+        expect(internalImageCount(1, 3, true) == InternalImageRing::minCount &&
+                internalImageCount(2, 4, true) == 2 && internalImageCount(8, 8, true) == 8,
+            "compatibility mode did not respect the private ring limits");
+        expect(internalImageCount(3, 1, true) == 0 && internalImageCount(9, 12, true) == 0,
+            "compatibility mode bypassed an ineligible image count");
+        for (const uint32_t lower : {3u, 5u, 8u}) {
+            InternalImageRing ring(internalImageCount(3, lower, true));
+            for (uint32_t frame = 0; frame < 12; ++frame) {
+                const auto index = ring.acquire();
+                expect(index == frame % 3, "compatibility acquire escaped the requested three images");
+                expect(ring.present(*index) && ring.complete(*index, frame + 1, ReleaseTimeline::Private),
+                    "compatibility ring failed to recycle a presented image");
+            }
         }
     }
 }

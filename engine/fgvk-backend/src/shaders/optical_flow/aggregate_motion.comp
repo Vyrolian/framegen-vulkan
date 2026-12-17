@@ -15,6 +15,7 @@ layout(binding=34) uniform texture2D patchesTexture;
 #define patches sampler2D(patchesTexture,linearEdge)
 #ifdef TRUST
 layout(binding=35) uniform utexture2D firstHalfTexture;
+layout(binding=37) uniform texture2D supportTexture;
 layout(binding=36) uniform utexture2D lastHalfTexture;
 #endif
 layout(binding=48,rgba16f) uniform writeonly image2D denseMotion;
@@ -46,6 +47,67 @@ float trustCost(ivec2 g, vec2 shift){
 #endif
 
 
+// Quarter-res endpoint patches. Compare coverage of the same pixels in both
+// frames so a camera match on empty background cannot hide a moving subject.
+vec2 slowFit(vec2 p, vec2 size, vec2 pan){
+    if(max(abs(pan.x),abs(pan.y)) < 4.) return pan;
+    vec2 center=floor(p);
+    vec4 a[4],c[4];
+    float base=0., meanA=0., meanC=0., sqA=0., sqC=0.;
+    for(int j=0;j<4;j++){
+        vec2 q=center+vec2(2*(j%2),2*(j/2))-1.;
+        a[j]=vec4(textureGather(first,q/size));
+        c[j]=vec4(textureGather(last,q/size));
+        meanA+=dot(a[j],vec4(1)); meanC+=dot(c[j],vec4(1));
+        sqA+=dot(a[j],a[j]); sqC+=dot(c[j],c[j]);
+        vec2 d=round(2.*pan);
+        base+=dot(abs(a[j]-vec4(textureGather(last,(q-d)/size)))+
+                  abs(c[j]-vec4(textureGather(first,(q+d)/size))),vec4(1));
+    }
+    float energy=min(sqA-meanA*meanA/16.,sqC-meanC*meanC/16.);
+    if(energy<16.*100. || base<32.*12.) return pan;
+    float best=base;
+    vec2 chosen=pan;
+    for(int y=-3;y<=3;y++) for(int x=-3;x<=3;x++){
+        vec2 d=vec2(x,y);
+        float err=0.;
+        for(int j=0;j<4;j++){
+            vec2 q=center+vec2(2*(j%2),2*(j/2))-1.;
+            err+=dot(abs(a[j]-vec4(textureGather(last,(q-d)/size)))+
+                     abs(c[j]-vec4(textureGather(first,(q+d)/size))),vec4(1));
+        }
+        if(err<best){best=err;chosen=.5*d;}
+    }
+    return best<base*.65 ? chosen : pan;
+}
+#ifdef TRUST
+vec3 sampleGrad(uvec4 values, vec2 position){
+    vec4 q=vec4(values);
+    vec2 f=fract(position-.5);
+    float top=mix(q.w,q.z,f.x), bottom=mix(q.x,q.y,f.x);
+    return vec3(mix(top,bottom,f.y),mix(q.z-q.w,q.y-q.x,f.y),bottom-top);
+}
+// Two symmetric Lucas-Kanade iterations in half-resolution luma.
+vec2 fitSlow(vec2 p,vec2 v){
+    vec2 inv=1./vec2(textureSize(usampler2D(firstHalfTexture,nearestEdge),0));
+    vec2 d=v*2.;
+    for(int k=0;k<2;k++){
+        vec3 n=vec3(64.,0.,64.);
+        vec2 rhs=vec2(0.);
+        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+            vec2 q=2.*(p+vec2(x,y));
+            vec3 a=sampleGrad(textureGather(usampler2D(firstHalfTexture,nearestEdge),(q+d)*inv),q+d);
+            vec3 c=sampleGrad(textureGather(usampler2D(lastHalfTexture,nearestEdge),(q-d)*inv),q-d);
+            vec2 g=a.yz+c.yz;
+            n+=vec3(g.x*g.x,g.x*g.y,g.y*g.y);
+            rhs+=g*clamp(a.x-c.x,-32.,32.);
+        }
+        d-=clamp(vec2(n.z*rhs.x-n.y*rhs.y,n.x*rhs.y-n.y*rhs.x)/(n.x*n.z-n.y*n.y),vec2(-.75),vec2(.75));
+    }
+    return d*.5;
+}
+#endif
+
 void main(){
     ivec2 g=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(g,imageSize(denseMotion)))) return;
@@ -56,6 +118,14 @@ void main(){
     ivec2 end=textureSize(patches,0)-1;
     vec2 sum=vec2(0);
     float total=0.;
+#ifdef TRUST
+    // At stride four the 8x8 footprints overlap in exactly two patches
+    // per axis. Replicate the edge patch for missing neighbours.
+    vec2 shifts[4];
+    ivec2 origin=ivec2(floor(p/stride-.5));
+    [[unroll]] for(int i=0;i<4;i++){
+        ivec2 tile=clamp(origin+ivec2(i%2,i/2),ivec2(0),end);
+#else
     vec2 shifts[9];
     float weights[9];
     vec2 firstShift=vec2(0);
@@ -71,26 +141,58 @@ void main(){
         if(any(lessThan(tile,ivec2(0))) || any(greaterThan(tile,end))) continue;
         vec2 distance=abs(p-(vec2(tile)+.5)*stride);
         if(any(greaterThanEqual(distance,vec2(4)))) continue;
+#endif
         vec2 shift=texelFetch(patches,tile,0).xy;
         vec2 firstPos=p+shift, lastPos=p-shift;
         float a=luma(firstTexture,firstPos,size), c=luma(lastTexture,lastPos,size);
         float error=abs(a-c);
         float weight=1./max(error,1.);
         shifts[i]=shift;
+#ifndef TRUST
         weights[i]=weight;
         if(weight>firstWeight){
             firstWeight=weight;
             firstShift=shift;
         }
+#endif
         sum+=weight*shift;
         total+=weight;
     }
     vec2 shift=sum/total;
 #ifdef TRUST
+    // Keep smooth subpixel fits. At discontinuities reject motion unsupported
+    // by any patch before computing its confidence.
+    float closest=1e30;
+    vec2 supported=shift;
+    [[unroll]] for(int i=0;i<4;i++){
+        vec2 delta=shifts[i]-shift;
+        float r=dot(delta,delta);
+        if(r<closest){closest=r;supported=shifts[i];}
+    }
+    if(closest>4.) shift=supported;
     imageStore(denseMotion,g,vec4(shift,trustCost(g,shift),0));
+    // Store slow motion and its support separately so hardware interpolation
+    // never averages across the foreground / camera discontinuity.
+    // A second search is useful only at the interface of a pan and slow motion.
+    float support=texelFetch(sampler2D(supportTexture,nearestEdge),nearest,0).r;
+    if(support>0. && support<1.){
+        int fast=0;
+        vec2 margin=min(p,size-p)-4.*stride-2.;
+        for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++){
+            vec2 speed=abs(texelFetch(patches,clamp(nearest+2*ivec2(x,y),ivec2(0),end),0).xy);
+            fast+=int(max(speed.x,speed.y)>=32. && all(lessThanEqual(2.*speed,margin)));
+        }
+        support=fast>=8 ? 1. : 0.;
+    }
+    vec4 layer=vec4(0.);
+    if(support==1.){
+        vec2 v=slowFit(p,size,shift);
+        if(all(lessThanEqual(abs(v),vec2(1.5))))
+            layer=vec4(fitSlow(p,v),1.,float(all(lessThanEqual(abs(shift),vec2(1.5)))));
+    }
+    imageStore(competingMotion,g,layer);
 #else
     imageStore(denseMotion,g,vec4(shift,0,0));
-#endif
     vec2 secondShift=firstShift;
     float secondWeight=0.;
     [[unroll]] for(int i=0;i<9;i++){
@@ -103,4 +205,5 @@ void main(){
         }
     }
     imageStore(competingMotion,g,vec4(firstShift,secondShift));
+#endif
 }

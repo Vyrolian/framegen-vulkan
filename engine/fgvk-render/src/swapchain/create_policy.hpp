@@ -11,10 +11,21 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string_view>
 
 #include <vulkan/vulkan_core.h>
 
 namespace fgvk::layer {
+
+    /// Path of Exile's Vulkan renderer can submit an invalid semaphore when
+    /// given additional backbuffers. Match only a mapped Wine game executable.
+    [[nodiscard]] constexpr bool requiresThreeSwapchainImages(std::string_view wineExecutable) noexcept {
+        const auto separator = wineExecutable.find_last_of("/\\");
+        if (separator != std::string_view::npos)
+            wineExecutable.remove_prefix(separator + 1);
+        return wineExecutable == "PathOfExileSteam.exe" || wineExecutable == "PathOfExile.exe" ||
+            wineExecutable == "PathOfExile_x64Steam.exe" || wineExecutable == "PathOfExile_x64.exe";
+    }
 
     /// Modes whose present never blocks on the display: the application's mode is kept
     /// and outputs are spaced on the CPU. FIFO_LATEST_READY latches the newest ready
