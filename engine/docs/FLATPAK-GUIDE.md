@@ -44,10 +44,11 @@ Download and extract `framegen-vulkan-v<version>.zip` from the matching release 
 
 The original v1.0.0 archive has the suffix `-flatpaks.tar.xz` and uses `"./Install framegen-vulkan Flatpak Extensions"`.
 
-To install the 26.08 bundle directly, run the following from the extracted folder.
+The installer pins the selected user extension so automatic cleanup keeps it even if Flatpak considers it unused. The pin still allows updates. To install and pin the 26.08 bundle manually, run both commands from the extracted folder. For an existing installation, run only the second command.
 
 ```bash
 flatpak install --user ./org.freedesktop.Platform.VulkanLayer.fgvkrender-26.08.flatpak
+flatpak pin --user runtime/org.freedesktop.Platform.VulkanLayer.fgvkrender/x86_64/26.08
 ```
 
 ## Manual application override
@@ -59,34 +60,30 @@ flatpak override --user --filesystem="$HOME/.config/framegen-vulkan:rw" "$appid"
 flatpak override --user --env=FGVK_CONFIG="$HOME/.config/framegen-vulkan/conf.toml" "$appid"
 ```
 
-For Frame Generation, replace the example with the folder containing your configured `Lossless.dll`. Otherwise, skip this block:
+For the Lossless backend, grant access to the folder containing your configured `Lossless.dll`. Skip this step for optical flow.
 
 ```bash
 fgvk_dll_directory="/absolute/path/to/steamapps/common/Lossless Scaling"
 flatpak override --user --filesystem="$fgvk_dll_directory:ro" "$appid"
 ```
 
-Apply the activation settings:
-
-```bash
-flatpak override --user --env=ENABLE_FGVK=1 "$appid"
-flatpak override --user --env=DISABLE_LSFG=1 "$appid"
-flatpak override --user --env=DISABLE_LSFGVK=1 "$appid"
-flatpak override --user --env=DISABLE_VKBASALT=1 "$appid"
-```
-
-Do not override `VK_IMPLICIT_LAYER_PATH`: the runtime already finds the extension's layer, and replacing the path also hides the NVIDIA driver's own layers. These settings persist for this app. Repeat with another `appid` for each additional app.
-
-- **Heroic/Lutris:** prepare the launcher and match each game's executable. Avoid an app-wide `FGVK_PROFILE`; no host wrapper is needed.
-- **EmuDeck:** prepare each Flatpak emulator, select Vulkan, and keep its Steam shortcut and ROM arguments. Native/AppImage emulators use [native launch setup](../../README.md#launch-a-game).
-
 ## Launch and verify
 
-Restart the app and launch normally, or run:
+For **Heroic or Lutris**, add `ENABLE_FGVK` with the value `1` to the environment settings of each game you want to enable. Leave it absent for other games. A launcher-wide override passes the flag to every game with a matching profile. To remove an earlier launcher-wide setting, run the following with the launcher's app ID and restart the launcher.
 
 ```bash
-flatpak run "$appid"
+flatpak override --user --unset-env=ENABLE_FGVK "$appid"
 ```
+
+For a **single game or emulator**, close the app first and enable the layer for one launch.
+
+```bash
+flatpak run --env=ENABLE_FGVK=1 "$appid"
+```
+
+For EmuDeck Flatpak shortcuts, add `--env=ENABLE_FGVK=1` before the app ID in the existing `flatpak run` command. Keep the ROM arguments. Native and AppImage emulators use [native launch setup](../../README.md#launch-a-game).
+
+If another layer conflicts, set `DISABLE_LSFG=1`, `DISABLE_LSFGVK=1` or `DISABLE_VKBASALT=1` for the affected game. Leave `VK_IMPLICIT_LAYER_PATH` alone so the runtime can find the extension and the driver's own layers.
 
 Use Vulkan, including DXVK/VKD3D for compatible Windows games.
 
@@ -121,7 +118,7 @@ Keep framegen-vulkan disabled:
 flatpak override --user --env=DISABLE_FGVK=1 "$appid"
 ```
 
-Re-enable and restart:
+Remove the block and restart with the per-game enable flag.
 
 ```bash
 flatpak override --user --unset-env=DISABLE_FGVK "$appid"
@@ -131,9 +128,10 @@ Avoid `flatpak override --reset`: it also removes unrelated app settings.
 
 ## Uninstall the Flatpak extension
 
-Close the Flatpak apps and games using framegen-vulkan. For each installed runtime branch, run the uninstall command and confirm removal. This command removes branch 26.08:
+Close the Flatpak apps and games using framegen-vulkan. For each installed runtime branch, run the uninstall command and confirm removal. For branch 26.08, remove the pin if present and uninstall the extension.
 
 ```bash
+flatpak pin --user --remove runtime/org.freedesktop.Platform.VulkanLayer.fgvkrender/x86_64/26.08
 flatpak uninstall --user org.freedesktop.Platform.VulkanLayer.fgvkrender//26.08
 ```
 

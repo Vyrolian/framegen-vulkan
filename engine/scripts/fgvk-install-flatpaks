@@ -106,10 +106,23 @@ selected_bundle="$(choose_bundle)"
 [[ -n "$selected_bundle" ]] || exit 0
 selected_runtime="${selected_bundle##*-}"
 selected_runtime="${selected_runtime%.flatpak}"
-if ! confirm "Install the framegen-vulkan Flatpak extension for runtime $selected_runtime for this user?"; then
+[[ "$selected_runtime" =~ ^[0-9]+\.[0-9]+$ ]] ||
+    fail "Invalid Flatpak runtime version in the selected bundle name."
+if ! confirm "Install the framegen-vulkan Flatpak extension for runtime $selected_runtime for this user and pin it against automatic removal?"; then
     exit 0
 fi
 
-flatpak install --user --noninteractive "$selected_bundle" ||
-    fail "The framegen-vulkan Flatpak extension could not be installed. Check Flatpak's error, available disk space, and user installation permissions before retrying."
-notice "The framegen-vulkan Flatpak extension for runtime $selected_runtime is installed. Configure the target Flatpak application before launching it with framegen-vulkan."
+runtime_ref="runtime/org.freedesktop.Platform.VulkanLayer.fgvkrender/x86_64/$selected_runtime"
+# Reinstalling the same local bundle can fail even with --or-update. Allow
+# an existing installation to gain its pin without uninstalling it first.
+if ! result="$(LC_ALL=C flatpak install --user --noninteractive "$selected_bundle" 2>&1)"; then
+    if [[ "$result" != *"org.freedesktop.Platform.VulkanLayer.fgvkrender already installed" ]] ||
+            ! flatpak info --user "$runtime_ref" >/dev/null 2>&1; then
+        printf '%s\n' "$result" >&2
+        fail "The framegen-vulkan Flatpak extension could not be installed. Check Flatpak's error, available disk space, and user installation permissions before retrying."
+    fi
+fi
+# Flatpak can classify a user extension as unused when its host app is installed system-wide.
+flatpak pin --user "$runtime_ref" ||
+    fail "The extension was installed but automatic cleanup may remove it. Retry with flatpak pin --user $runtime_ref"
+notice "The framegen-vulkan Flatpak extension for runtime $selected_runtime is installed and pinned. Grant configuration access to the app and set ENABLE_FGVK=1 for each game you want to enable."
