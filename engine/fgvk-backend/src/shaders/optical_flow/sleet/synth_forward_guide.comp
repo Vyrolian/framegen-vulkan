@@ -951,8 +951,12 @@ void main(){
     vec4 environment=vec4(0.);
     if(pan)environment=sceneAt(vec2(p)+1.);
     float barrierLayer=max(environment.z,environment.w);
+    float covered=pan?foregroundAt(vec2(p)+1.):0.;
+    // A crossing background surface inside the coarse footprint can
+    // still follow the pan. Check local speed before preserving detail.
     float obstruction=0.;
     if(pan && length(environment.xy)>12.){
+        covered*=max(smoothstep(.01,.13,environment.w),1.-smoothstep(.45,.87,speed0/length(environment.xy)));
         vec2 loc=vec2(p)+1.;
         vec2 l=loc+TO_FIRST(environment.xy),r=loc-TO_LAST(environment.xy);
         obstruction=abs(foregroundAt(l)-foregroundAt(r));
@@ -1289,6 +1293,20 @@ void main(){
         // A coincidental color that disagrees between sources is weaker.
         keep*=1.-objectTrack.w*smoothstep(.008,.045,diff)*(1.-smoothstep(.01,.13,max(strokes.y,strokes.z)));
         world=mix(world,color,slowWeight);
+        // A fast pan can cross a slow silhouette even when none of
+        // the fitted vertices tracks it. Require agreement across the
+        // neighbourhood before keeping the unwarped observation.
+        if(covered>0. && speed0>4.){
+            float agree=1.-smoothstep(.04,.18,diff);
+            float conflict=smoothstep(4.,12.,speed0)*smoothstep(.02,.12,errorRGB(mid,color));
+            float support=0.;
+            for(int j=0;j<4;j++){
+                vec2 d=(j<2?vec2(1.,0.):vec2(0.,1.))*(j%2==0?1.:-1.)*pixel;
+                float residual=errorRGB(textureLod(first,uv+d,0).rgb,textureLod(last,uv+d,0).rgb);
+                support+=.25*(1.-smoothstep(.04,.18,residual));
+            }
+            keep=max(keep,covered*conflict*smoothstep(.12,.5,support)*mix(agree,support,.25));
+        }
         // The opposite projection may land on the HUD. If both
         // originals agree here, reject a conflicting background fill.
         if(obstruction>.001 && home>.001){
