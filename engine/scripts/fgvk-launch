@@ -21,6 +21,10 @@ Compare 2x IMMEDIATE copy timing with matching capture enabled:
   FGVK_BENCH_COPY_PHASE=0 fgvk COMMAND [ARG ...]  (control)
   FGVK_BENCH_COPY_PHASE=1 fgvk COMMAND [ARG ...]  (experimental)
 
+Compare NVIDIA present metering at 2x IMMEDIATE on Wayland:
+  FGVK_BENCH_METERING=0 fgvk COMMAND [ARG ...]  (CPU pacing)
+  FGVK_BENCH_METERING=1 fgvk COMMAND [ARG ...]  (CPU pacing plus metering)
+
 Enable installed host MangoHud (requires Python 3):
   MANGOHUD=1 fgvk COMMAND [ARG ...]
 
@@ -526,15 +530,19 @@ unset fgvk_launch_enable_zink fgvk_launch_force_alsa_audio
 if [[ "${DISABLE_FGVK:-0}" != 1 ]]; then
     # Both benchmark arms need identical calibrated markers and display feedback.
     # Respect explicit overrides, including a caller disabling any capture.
-    if [[ -v FGVK_BENCH_COPY_PHASE ]]; then
-        case "$FGVK_BENCH_COPY_PHASE" in
+    if [[ -v FGVK_BENCH_COPY_PHASE && -v FGVK_BENCH_METERING ]]; then
+        echo "framegen-vulkan: choose either FGVK_BENCH_COPY_PHASE or FGVK_BENCH_METERING." >&2
+        exit 2
+    fi
+    if [[ -v FGVK_BENCH_COPY_PHASE || -v FGVK_BENCH_METERING ]]; then
+        case "${FGVK_BENCH_COPY_PHASE-${FGVK_BENCH_METERING-}}" in
             0|1)
                 export FGVK_PACING_PROFILE="${FGVK_PACING_PROFILE-1}"
                 export FGVK_PACING_PROFILE_GPU_SPLIT="${FGVK_PACING_PROFILE_GPU_SPLIT-1}"
                 export FGVK_PACING_PROFILE_WAYLAND="${FGVK_PACING_PROFILE_WAYLAND-1}"
                 export FGVK_REAL_PRESENT_LEAD="${FGVK_REAL_PRESENT_LEAD-0}"
                 ;;
-            *) echo "framegen-vulkan: FGVK_BENCH_COPY_PHASE must be 0 or 1." >&2; exit 2 ;;
+            *) echo "framegen-vulkan: the benchmark switch must be 0 or 1." >&2; exit 2 ;;
         esac
     fi
     if [[ "$fgvk_launch_live_readings" == 1 && -z "${FGVK_LIVE_READINGS+x}" ]]; then

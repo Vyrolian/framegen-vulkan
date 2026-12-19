@@ -733,7 +733,7 @@ probe_logging() {
     local config="$1"
     shift
     env -u FGVK_PACING_PROFILE -u FGVK_PACING_PROFILE_TRACE -u FGVK_PACING_PROFILE_WAYLAND \
-        -u FGVK_PACING_PROFILE_GPU_SPLIT -u DISABLE_FGVK \
+        -u FGVK_PACING_PROFILE_GPU_SPLIT -u DISABLE_FGVK -u FGVK_BENCH_COPY_PHASE -u FGVK_BENCH_METERING \
         -u GAMESCOPE_WAYLAND_DISPLAY -u WAYLAND_DISPLAY \
         FGVK_LAUNCH_CONFIG="$config" XDG_DATA_HOME="$test_data_home" "$@" \
         "$launcher" bash -c "$logging_probe" 2> "$test_root/logging.stderr"
@@ -784,11 +784,22 @@ expect_logging "absent switches export nothing" 'unset|unset|unset|unset' "$logg
 
 for arm in 0 1; do
     expect_logging "copy benchmark $arm enables matched capture" '1|unset|1|1' "$logging_none" FGVK_BENCH_COPY_PHASE="$arm"
-    actual="$(env -u FGVK_REAL_PRESENT_LEAD -u DISABLE_FGVK FGVK_BENCH_COPY_PHASE="$arm" \
+    expect_logging "metering benchmark $arm enables matched capture" '1|unset|1|1' "$logging_none" FGVK_BENCH_METERING="$arm"
+    actual="$(env -u FGVK_REAL_PRESENT_LEAD -u DISABLE_FGVK -u FGVK_BENCH_METERING FGVK_BENCH_COPY_PHASE="$arm" \
         FGVK_LAUNCH_CONFIG="$logging_none" XDG_DATA_HOME="$test_data_home" "$launcher" \
         bash -c 'printf "%s|%s" "$FGVK_BENCH_COPY_PHASE" "$FGVK_REAL_PRESENT_LEAD"')"
     [[ "$actual" == "$arm|0" ]] || fail "copy benchmark $arm lost its selection or enabled pacing correction"
+    actual="$(env -u FGVK_REAL_PRESENT_LEAD -u DISABLE_FGVK -u FGVK_BENCH_COPY_PHASE FGVK_BENCH_METERING="$arm" \
+        FGVK_LAUNCH_CONFIG="$logging_none" XDG_DATA_HOME="$test_data_home" "$launcher" \
+        bash -c 'printf "%s|%s|%s" "$FGVK_BENCH_METERING" "$FGVK_REAL_PRESENT_LEAD" "${FGVK_BENCH_COPY_PHASE-unset}"')"
+    [[ "$actual" == "$arm|0|unset" ]] || fail "metering benchmark $arm changed the copy or lead policy"
 done
+if probe_logging "$logging_none" FGVK_BENCH_METERING=1 FGVK_BENCH_COPY_PHASE=0 > /dev/null; then
+    fail "simultaneous copy and metering benchmarks accepted"
+fi
+if probe_logging "$logging_none" FGVK_BENCH_METERING=2 > /dev/null; then
+    fail "invalid metering benchmark selection accepted"
+fi
 expect_logging "explicit GPU split override wins over copy benchmark" '1|unset|1|0' \
     "$logging_none" FGVK_BENCH_COPY_PHASE=1 FGVK_PACING_PROFILE_GPU_SPLIT=0
 expect_logging "disabled layer skips copy benchmark" 'unset|unset|unset|unset' \

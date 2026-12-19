@@ -3,6 +3,7 @@
 #include "swapchain/swapchain.hpp"
 #include "swapchain/inline_generation.hpp"
 #include "swapchain/internal_images.hpp"
+#include "swapchain/pacing_benchmark.hpp"
 #include "swapchain/present/internal.hpp"
 #include "swapchain/retirement.hpp"
 #include "fgvk-common/helpers/errors.hpp"
@@ -134,6 +135,10 @@ VkResult Swapchain::presentGeneratedFrames(
                 .imageCount = static_cast<uint32_t>(this->info.images.size()),
                 .giveUp = invocation.pacedOutputs->interval / 2,
                 .internalImages = this->internalPresent != nullptr,
+                .meterPair = this->info.presentMetering && i == 0 && last && this->configuredFixedGeneratedFrames == 1 &&
+                    this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
+                    this->info.surfaceOrigin == SurfaceOrigin::Wayland && meteringBenchmark() == 1 &&
+                    copyPhaseBenchmark() != 1 && DeferredPresent::canMeterPair(invocation.nextChain),
             };
             for (uint32_t k = 0; k < copy.imageCount; ++k) {
                 copy.copies.at(k) = pass.generatedCopies.at(k).handle();

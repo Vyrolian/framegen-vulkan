@@ -6,6 +6,7 @@
 #include "swapchain/retirement.hpp"
 #include "swapchain/create_policy.hpp"
 #include "swapchain/inline_generation.hpp"
+#include "swapchain/pacing_benchmark.hpp"
 #include "fgvk-common/helpers/errors.hpp"
 #include "fgvk-common/vulkan/command_buffer.hpp"
 #include "fgvk-common/vulkan/image.hpp"
@@ -135,6 +136,7 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
                     .copySubmitStarted = call.copySubmitStarted,
                     .copySubmitReturned = call.copySubmitReturned,
                     .copyPhaseNs = call.copyPhaseNs, .copyPhasePrepared = call.internalPrepared,
+                    .meteringFrames = call.meteringFrames, .meteringFeedback = call.meteringFeedback,
                     .copyAcquirePendingNs = call.copyAcquireBounds.pendingNs,
                     .copyAcquireReadyNs = call.copyAcquireBounds.readyNs,
                     .timingTarget = call.timingTarget, .timingDomainId = call.timingDomainId,
@@ -339,7 +341,8 @@ VkResult Swapchain::queuePresentWithRetirementFence(
         .sType = VK_STRUCTURE_TYPE_SET_PRESENT_CONFIG_NV, .pNext = presentInfo.pNext,
         .numFramesPerBatch = static_cast<uint32_t>(this->bridgeOutputBatchSize),
     };
-    if (this->info.presentMetering && observation.generated &&
+    // Both benchmark arms keep fallback presents free of layer-added metering.
+    if (this->info.presentMetering && observation.generated && meteringBenchmark() < 0 &&
             this->configuredFixedGeneratedFrames == 1 && this->bridgeOutputBatchSize == 2)
         presentInfo.pNext = &metering;
 #endif

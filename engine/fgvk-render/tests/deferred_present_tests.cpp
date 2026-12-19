@@ -1583,10 +1583,42 @@ DeferredPresent::GeneratedCopy generatedCopy() {
     }
     return copy;
 }
-void generatedCopyPresentsAcquiredImage() {
+VkResult VKAPI_CALL meteringPresent(VkQueue queue, const VkPresentInfoKHR* info) {
+#if defined(VK_NV_present_metering)
+    if (*info->pImageIndices == 2) {
+        auto* meter = const_cast<VkSetPresentConfigNV*>(static_cast<const VkSetPresentConfigNV*>(info->pNext));
+        expect(meter && meter->sType == VK_STRUCTURE_TYPE_SET_PRESENT_CONFIG_NV &&
+            meter->numFramesPerBatch == 2, "missing two-frame metering request");
+        const auto* mode = static_cast<const VkSwapchainPresentModeInfoEXT*>(meter->pNext);
+        expect(mode && mode->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT &&
+            *mode->pPresentModes == VK_PRESENT_MODE_IMMEDIATE_KHR && !mode->pNext,
+            "metering changed generated mode metadata");
+        meter->presentConfigFeedback = 73;
+    } else {
+        expect(!info->pNext, "real output started another metered pair");
+    }
+#endif
+    return recordingPresent(queue, info);
+}
+void meteringRespectsCaller() {
+#if defined(VK_NV_present_metering)
+    VkSetPresentConfigNV appMeter{.sType = VK_STRUCTURE_TYPE_SET_PRESENT_CONFIG_NV, .numFramesPerBatch = 2};
+    expect(DeferredPresent::canMeterPair(nullptr) && !DeferredPresent::canMeterPair(&appMeter),
+        "metering experiment would override application metering");
+#if defined(VK_EXT_present_timing)
+    VkPresentTimingInfoEXT target{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT};
+    VkPresentTimingsInfoEXT timings{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
+        .swapchainCount = 1, .pTimingInfos = &target};
+    expect(DeferredPresent::canMeterPair(&timings), "feedback-only request suppressed metering");
+    target.targetTime = 100;
+    expect(!DeferredPresent::canMeterPair(&timings), "explicit timing target did not suppress metering");
+#endif
+#endif
+}
+void generatedCopyPresentsAcquiredImage(bool metered = false) {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, recordingPresent);
+    DeferredPresent worker(queue, metered ? meteringPresent : recordingPresent);
     copySubmits.clear(); copyPresents.clear(); copyAcquireCalls = 0; copyAcquireResult = VK_SUCCESS;
     const auto swapchain = handle<VkSwapchainKHR>(11);
     const auto realWait = handle<VkSemaphore>(12);
@@ -1594,16 +1626,24 @@ void generatedCopyPresentsAcquiredImage() {
     const VkPresentInfoKHR realInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
         .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
-    const auto copy = generatedCopy();
+    auto copy = generatedCopy();
+    copy.meterPair = metered;
+    const VkPresentModeKHR immediate = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    const VkSwapchainPresentModeInfoEXT mode{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT,
+        .swapchainCount = 1, .pPresentModes = &immediate};
     const auto deadline = DeferredPresent::Clock::now();
     expect(worker.beginBatch(2), "generated copy batch rejected");
-    expect(worker.enqueueGeneratedCopy(swapchain, nullptr, deadline, copy), "generated copy rejected by an open batch");
+    expect(worker.enqueueGeneratedCopy(swapchain, metered ? &mode : nullptr, deadline, copy), "generated copy rejected by an open batch");
     expect(worker.enqueue(realInfo, deadline + 1ms), "real output rejected after generated copy");
     worker.closeBatch();
     const auto completion = worker.finish(UINT64_MAX);
     expect(completion && completion->count == 2 && completion->result == VK_SUCCESS &&
         !completion->calls[0].skipped && !completion->calls[1].skipped,
         "generated copy was skipped or changed the batch result");
+    expect(completion->calls[0].meteringFrames == (metered ? 2 : 0) &&
+        completion->calls[0].meteringFeedback == (metered ? 73u : 0u) && !completion->calls[1].meteringFrames &&
+        completion->calls[1].scheduled >= deadline + 1ms && completion->calls[1].started >= completion->calls[1].scheduled,
+        "metering moved the real deadline or lost the driver's feedback");
     expect(copyAcquireCalls == 1 && copyAcquireTimeout == 0 && copyAcquireSemaphore == handle<VkSemaphore>(61),
         "generated image acquisition blocked or used the wrong semaphore");
     expect(copySubmits.size() == 1, "generated copy was not submitted exactly once");
@@ -1621,7 +1661,7 @@ void generatedCopyPresentsAcquiredImage() {
 void generatedCopySkipsWithoutImage() {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, recordingPresent);
+    DeferredPresent worker(queue, meteringPresent);
     copySubmits.clear(); copyPresents.clear(); copyAcquireCalls = 0; copyAcquireResult = VK_NOT_READY;
     const auto swapchain = handle<VkSwapchainKHR>(11);
     const auto realWait = handle<VkSemaphore>(12);
@@ -1629,7 +1669,8 @@ void generatedCopySkipsWithoutImage() {
     const VkPresentInfoKHR realInfo{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
         .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
-    const auto copy = generatedCopy();
+    auto copy = generatedCopy();
+    copy.meterPair = true;
     const auto deadline = DeferredPresent::Clock::now();
     expect(worker.beginBatch(2), "skipped generated copy batch rejected");
     expect(worker.enqueueGeneratedCopy(swapchain, nullptr, deadline, copy), "skipped generated copy rejected");
@@ -1639,6 +1680,8 @@ void generatedCopySkipsWithoutImage() {
     expect(completion && completion->count == 2 && completion->result == VK_SUCCESS &&
         completion->calls[0].skipped && completion->calls[0].result == VK_SUCCESS && !completion->calls[1].skipped,
         "unavailable generated image was not a successful skip ahead of the real output");
+    expect(!completion->calls[0].meteringFrames && !completion->calls[1].meteringFrames,
+        "skipped generated output reported metering");
     expect(copyAcquireCalls >= 1 && copyAcquireTimeout == 0, "unavailable generated image was polled with a blocking timeout");
     expect(copySubmits.size() == 1, "skip did not signal exactly once");
     const auto& submit = copySubmits.front();
@@ -6121,6 +6164,10 @@ int main(int argc, char** argv) {
     holdOffRecoversAfterSecondGeneratedAcquireStalls();
     justInTimeBatchHoldOffStartsAtReadiness();
     chainedBatchHoldStartsAfterReadiness(); chainedBatchHoldOffStartsAtReadiness(); chainedBatchHoldKeepsItsSchedule();
+    meteringRespectsCaller();
+#if defined(VK_NV_present_metering)
+    generatedCopyPresentsAcquiredImage(true);
+#endif
     generatedCopyPresentsAcquiredImage(); generatedCopySkipsWithoutImage(); generatedCopySkipsOutOfRangeImage();
     generatedCopyNeedsOpenBatch(); generatedCopyChainWaitsPreceding(); generatedCopyChainSkipWaitsPreceding();
     generatedCopyAddsPrivateTail(); generatedSkipAddsPrivateTail();

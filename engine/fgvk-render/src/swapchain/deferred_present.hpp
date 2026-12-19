@@ -323,6 +323,8 @@ public:
         Clock::time_point copySampledAt{};
         Clock::time_point copyAcquireReturned{}, copySubmitStarted{}, copySubmitReturned{};
         uint32_t copyPhaseNs{};
+        uint32_t meteringFeedback{};
+        uint8_t meteringFrames{};
         AcquireBounds copyAcquireBounds{};
         Clock::time_point enqueued{}, queueLockStarted{}, queueLockAcquired{};
         bool readinessChecked{};
@@ -510,6 +512,7 @@ public:
         Clock::duration giveUp{};
         // S2: only Fixed FG with internal application images may prepare early.
         bool internalImages{};
+        bool meterPair{};
     };
     // The real output of an internal application image. The worker polls for a
     // lower image at its deadline unless a newer batch replaces it. The callbacks get
@@ -750,6 +753,17 @@ public:
     // synchronous. The same parser is used for policy and actual admission.
     [[nodiscard]] static bool supportsChain(const void* chain) {
         return snapshotChain(chain).has_value();
+    }
+    // The generated frame may start a metered pair only if the caller has
+    // supplied neither a metering request nor a presentation target.
+    [[nodiscard]] static bool canMeterPair(const void* chain) {
+        const auto metadata = snapshotChain(chain);
+        if (!metadata || metadata->hasMetering) return false;
+#if defined(VK_EXT_present_timing)
+        // VKD3D can request feedback with a zero target. Its real keeps that request.
+        if (metadata->hasTiming && metadata->timing.targetTime != 0) return false;
+#endif
+        return true;
     }
     // identity is diagnostics only: the backend frame and the interpolation position of a generated output.
     bool enqueue(const VkPresentInfoKHR& info, Clock::time_point deadline, bool generated = false,
@@ -2474,6 +2488,20 @@ private:
             };
             if (timing.kind != TimingKind::None) chain = &timings;
 #endif
+#if defined(VK_NV_present_metering)
+            // Only a delivered G starts a pair. Keep the CPU deadlines and
+            // suppress the experiment if a remembered timing target took over.
+            const bool meterPair = current.copy.meterPair && first && limit == 2 &&
+#if defined(VK_EXT_present_timing)
+                timing.kind == TimingKind::None &&
+#endif
+                current.copyActive && current.generated && !metadata.hasMetering;
+            if (meterPair) {
+                metering.pNext = chain;
+                metering.numFramesPerBatch = 2;
+                chain = &metering;
+            }
+#endif
             auto job = current;
             Completion result;
             result.source = ready.source;
@@ -2726,6 +2754,12 @@ private:
                         submitLowerLocked(job, ready, info, result);
                         queue->endCall();
                         result.finished = Clock::now();
+#if defined(VK_NV_present_metering)
+                        if (meterPair && !result.skipped) {
+                            result.meteringFrames = 2;
+                            result.meteringFeedback = metering.presentConfigFeedback;
+                        }
+#endif
                         if (job.copy.acquireProbe)
                             job.copy.acquireProbe->sample(job.copy.device,
                                 result.copyAcquireReturned, result.copyAcquireBounds);

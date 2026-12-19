@@ -2,21 +2,8 @@
 #pragma once
 
 #include <cstdint>
-#include <cstdlib>
-#include <string_view>
 
 namespace fgvk::layer {
-
-// An explicit 0 records the same benchmark with unchanged scheduling.
-inline int copyPhaseBenchmark() noexcept {
-    static const int setting = [] {
-        const char* text = std::getenv("FGVK_BENCH_COPY_PHASE");
-        if (text && std::string_view(text) == "1") return 1;
-        if (text && std::string_view(text) == "0") return 0;
-        return -1;
-    }();
-    return setting;
-}
 
 // Experimental 2x IMMEDIATE probe. All inputs are CLOCK_MONOTONIC nanoseconds.
 // In the Cyberpunk trace, relative to the preceding real's GPU marker, a

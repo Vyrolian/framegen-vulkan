@@ -130,6 +130,10 @@ Presentation is true FIFO. In FIFO present mode every output is shown in order, 
 
 ## Pacing profiler
 
+`FGVK_BENCH_METERING=0 fgvk COMMAND` runs the CPU-paced control. Use `1` for the same deadlines with a provisional NVIDIA present metering request on the generated frame of each eligible 2× IMMEDIATE pair on native Wayland. The deferred worker needs a device with present metering enabled. Application metering and explicit timing targets take precedence. Both runs leave the FPS cap alone, enable CPU, GPU split and Wayland capture, and disable real present lead unless explicitly overridden. Restart the game between runs and omit `FGVK_BENCH_COPY_PHASE`. The two benchmark switches are mutually exclusive.
+
+The session header records `bench_metering`. Check for `metering_frames=2` and the raw driver value `metering_feedback` on generated output records in the enabled run. An enabled run without these fields provides no evidence about metering. Verify spacing and discards with Wayland feedback. Remove the switch for normal play.
+
 `FGVK_BENCH_COPY_PHASE=0 fgvk COMMAND` runs the control for the Cyberpunk copy scheduling experiment. Change `0` to `1` and restart the game for the experimental run. Both settings enable CPU, GPU split and Wayland capture and disable real present lead unless explicitly overridden. Leave the variable unset for normal play. The launcher accepts only `0` and `1` and leaves the saved profile alone.
 
 The experiment targets 2× IMMEDIATE with private real images, batch hold and real present lead off, and no explicit present timing request. When the preceding real's GPU marker suggests a long wait, the worker tries once to acquire and submit the real copy 160–340 µs before its slot. A busy image falls back to the usual acquisition at the deadline. The present keeps its original target. The session header records `bench_copy_phase`. Real outputs with an early attempt record the requested advance in `copy_phase_ns` and whether preparation succeeded in `copy_phase_prepared`. With no calibrated marker or matching Wayland feedback ID the experiment cannot trigger.

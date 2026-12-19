@@ -11,7 +11,7 @@
 #include "swapchain/queue_start_probe.hpp"
 #include "swapchain/release_gate.hpp"
 #include "swapchain/real_present_lead.hpp"
-#include "swapchain/copy_phase.hpp"
+#include "swapchain/pacing_benchmark.hpp"
 #include "swapchain/reflex_out_of_band.hpp"
 
 #include <algorithm>
@@ -202,6 +202,7 @@ public:
                      << " wayland_requested=" << pacingWaylandProfileEnabled()
                      << " frame_trace=" << pacingFrameTraceEnabled();
             if (copyPhaseBenchmark() >= 0) identity << " bench_copy_phase=" << copyPhaseBenchmark();
+            if (meteringBenchmark() >= 0) identity << " bench_metering=" << meteringBenchmark();
             identity << '\n';
             append(identity.str());
             flush();
@@ -468,6 +469,9 @@ void appendPacingOutput(std::ostream& line, const uint64_t context, const VkSwap
              << " copy_submit_return_ns=" << ns(observed.copySubmitReturned);
     if (observed.copyPhaseNs != 0)
         line << " copy_phase_ns=" << observed.copyPhaseNs << " copy_phase_prepared=" << observed.copyPhasePrepared;
+    if (observed.meteringFrames)
+        line << " metering_frames=" << unsigned(observed.meteringFrames)
+             << " metering_feedback=" << observed.meteringFeedback;
     if (observed.copyAcquirePendingNs != 0)
         line << " acquire_fence_pending_ns="
              << ns(observed.copyAcquireReturned + std::chrono::nanoseconds{observed.copyAcquirePendingNs});
