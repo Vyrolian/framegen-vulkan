@@ -111,6 +111,11 @@ if(BUILD_TESTING AND UNIX)
         message(FATAL_ERROR "Python 3 is required for Renderer source-contract tests")
     endif()
 
+    add_test(NAME backend-flow-artifacts
+        COMMAND "${FGVK_PYTHON3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/fgvk-backend/tests/test_flow_artifacts.py")
+    set_tests_properties(backend-flow-artifacts PROPERTIES LABELS "portable-policy")
+
     add_test(NAME standalone-launcher
         COMMAND bash
             "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-fgvk-launch.sh"

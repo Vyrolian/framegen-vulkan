@@ -532,6 +532,7 @@ vec4 observe(vec2 pos){
 // One velocity and tangent plane per vertex. A robust fit excludes
 // samples that belong to a different surface.
 shared vec4 nodes[27];
+shared float slowCoverage[27];
 shared float anchorWeight[27];
 shared vec4 slope[27];
 void loadVertex(ivec2 q,int id,bool pan){
@@ -540,11 +541,21 @@ void loadVertex(ivec2 q,int id,bool pan){
     slope[id]=texelFetch(relightField,at+ivec2(321,0),0);
     anchorWeight[id]=texelFetch(relightField,at+ivec2(642,0),0).x;
     vec2 flow=nodes[id].xy;
+    // Slow surfaces keep their own fitted warp. Estimate coverage at
+    // shared vertices so adjacent pixels agree across the silhouette.
+    slowCoverage[id]=0.;
+    if(pan && length(flow)<12.){
+        float slow=1.-smoothstep(3.,12.,length(flow));
+        slowCoverage[id]=slow*foregroundAt(vec2(q));
+    }
     if(pan && length(flow)>12.){
-        // The fitted warp can also project a slow silhouette into the
-        // background. Release the anchor and prefer the uncovered source.
+        // The coverage test describes camera occlusion. Fade out its
+        // source correction for independently moving surfaces.
         vec2 l=vec2(q)+TO_FIRST(flow),r=vec2(q)-TO_LAST(flow);
-        float delta=foregroundAt(l)-foregroundAt(r);
+        vec2 camera=sceneAt(vec2(q)).xy;
+        float mismatch=length(flow-camera)/max(1.,length(camera));
+        float background=1.-smoothstep(.18,.55,mismatch);
+        float delta=(foregroundAt(l)-foregroundAt(r))*background;
         vec2 target=delta>0.?r:l;
         anchorWeight[id]*=1.-abs(delta);
         if(abs(delta)>.001 && all(lessThanEqual(abs(target*pixel-.5),.5-pixel))){
@@ -940,12 +951,8 @@ void main(){
     vec4 environment=vec4(0.);
     if(pan)environment=sceneAt(vec2(p)+1.);
     float barrierLayer=max(environment.z,environment.w);
-    float covered=pan?foregroundAt(vec2(p)+1.):0.;
-    // A crossing background surface inside the coarse footprint can
-    // still follow the pan. Check local speed before preserving detail.
     float obstruction=0.;
     if(pan && length(environment.xy)>12.){
-        covered*=max(smoothstep(.01,.13,environment.w),1.-smoothstep(.45,.87,speed0/length(environment.xy)));
         vec2 loc=vec2(p)+1.;
         vec2 l=loc+TO_FIRST(environment.xy),r=loc-TO_LAST(environment.xy);
         obstruction=abs(foregroundAt(l)-foregroundAt(r));
@@ -1054,7 +1061,7 @@ void main(){
         int idx=int(st.x)+9*int(st.y);
         vec2 h=fract(st);
         vec3 va=vec3(0.),vb=vec3(0.),color=vec3(0.);
-        float mass=0.,speedSum=0.;
+        float mass=0.,speedSum=0.,slowWeight=0.;
         [[dont_unroll]] for(int k=0;k<4;k++){
             int j=idx+k%2+9*(k/2);
             vec4 v=nodes[j],g=slope[j];
@@ -1070,7 +1077,11 @@ void main(){
 #endif
             if(any(greaterThan(abs(l-.5),vec2(.5))))t=.5+.5*t;
             if(any(greaterThan(abs(r-.5),vec2(.5))))t*=.5;
-            float w=(1.-abs(d.x))*(1.-abs(d.y))*(.05+v.w*v.w)/(.07+errorRGB(aa,bb));
+            float basis=(1.-abs(d.x))*(1.-abs(d.y));
+            float w=basis*(.05+v.w*v.w)/(.07+errorRGB(aa,bb));
+            // Colour error weights the warp, never the coverage. Pixelwise
+            // agreement can alternate between surfaces on textured edges.
+            slowWeight+=basis*slowCoverage[j];
             speedSum+=w*length(v.xy);
             float fade=anchorWeight[j];
 #ifdef TIMED
@@ -1277,17 +1288,7 @@ void main(){
         // Preserve matching stationary detail even within a moving layer.
         // A coincidental color that disagrees between sources is weaker.
         keep*=1.-objectTrack.w*smoothstep(.008,.045,diff)*(1.-smoothstep(.01,.13,max(strokes.y,strokes.z)));
-        // Inside the footprint prefer the primary warp when its inputs
-        // agree. Preserve screen detail only if both originals support it.
-        if(covered>0.){
-            float agree=1.-smoothstep(.04,.18,diff);
-            float support=1.-smoothstep(.025,.12,errorRGB(va,vb));
-            world=mix(world,color,covered*max(agree,support));
-            // Slow fitted motion already follows fine detail. Pulling it
-            // towards the originals would break up subpixel edges.
-            float conflict=smoothstep(4.,12.,speed0)*smoothstep(.02,.12,errorRGB(mid,color));
-            keep=max(keep,covered*agree*conflict);
-        }
+        world=mix(world,color,slowWeight);
         // The opposite projection may land on the HUD. If both
         // originals agree here, reject a conflicting background fill.
         if(obstruction>.001 && home>.001){
