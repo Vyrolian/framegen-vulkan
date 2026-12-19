@@ -1627,7 +1627,7 @@ void generatedCopyPresentsAcquiredImage(bool metered = false) {
         .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
         .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
     auto copy = generatedCopy();
-    copy.meterPair = metered;
+    if (metered) copy.metering = DeferredPresent::GeneratedCopy::Metering::CpuPaced;
     const VkPresentModeKHR immediate = VK_PRESENT_MODE_IMMEDIATE_KHR;
     const VkSwapchainPresentModeInfoEXT mode{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT,
         .swapchainCount = 1, .pPresentModes = &immediate};
@@ -1670,7 +1670,7 @@ void generatedCopySkipsWithoutImage() {
         .waitSemaphoreCount = 1, .pWaitSemaphores = &realWait,
         .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &realImage};
     auto copy = generatedCopy();
-    copy.meterPair = true;
+    copy.metering = DeferredPresent::GeneratedCopy::Metering::DriverPaced;
     const auto deadline = DeferredPresent::Clock::now();
     expect(worker.beginBatch(2), "skipped generated copy batch rejected");
     expect(worker.enqueueGeneratedCopy(swapchain, nullptr, deadline, copy), "skipped generated copy rejected");
@@ -1680,7 +1680,8 @@ void generatedCopySkipsWithoutImage() {
     expect(completion && completion->count == 2 && completion->result == VK_SUCCESS &&
         completion->calls[0].skipped && completion->calls[0].result == VK_SUCCESS && !completion->calls[1].skipped,
         "unavailable generated image was not a successful skip ahead of the real output");
-    expect(!completion->calls[0].meteringFrames && !completion->calls[1].meteringFrames,
+    expect(!completion->calls[0].meteringFrames && !completion->calls[1].meteringFrames &&
+        !completion->calls[1].meteringNoWait && completion->calls[1].scheduled >= deadline + 1ms,
         "skipped generated output reported metering");
     expect(copyAcquireCalls >= 1 && copyAcquireTimeout == 0, "unavailable generated image was polled with a blocking timeout");
     expect(copySubmits.size() == 1, "skip did not signal exactly once");
@@ -2864,11 +2865,12 @@ void internalRealErrorAbandonsOnce() {
         "a lower error did not abandon the application image exactly once without presenting");
 }
 
-// (d) An internal real output after a worker generated copy keeps the full copy-tail spacing.
-void internalRealAfterGeneratedKeepsCopyTail() {
+// (d) Only driver-paced pairs dispense with the wait before a private real.
+void internalRealAfterGenerated(DeferredPresent::GeneratedCopy::Metering policy) {
+    using Metering = DeferredPresent::GeneratedCopy::Metering;
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, recordingPresent);
+    DeferredPresent worker(queue, policy == Metering::Off ? recordingPresent : meteringPresent);
     copySubmits.clear(); copyPresents.clear(); copyAcquireCalls = 0;
     copyAcquireResult = VK_SUCCESS; copyAcquireImage = 2;
     const auto swapchain = handle<VkSwapchainKHR>(11);
@@ -2884,9 +2886,13 @@ void internalRealAfterGeneratedKeepsCopyTail() {
     const auto now = DeferredPresent::Clock::now();
     auto generated = generatedCopy();
     generated.giveUp = 1s;
+    generated.metering = policy;
+    const VkPresentModeKHR immediate = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    const VkSwapchainPresentModeInfoEXT mode{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT,
+        .swapchainCount = 1, .pPresentModes = &immediate};
     expect(worker.beginBatch(2, {.overlap = true, .outputInterval = interval}),
         "internal copy-tail batch rejected");
-    expect(worker.enqueueGeneratedCopy(swapchain, nullptr, now, generated) &&
+    expect(worker.enqueueGeneratedCopy(swapchain, policy == Metering::Off ? nullptr : &mode, now, generated) &&
         worker.enqueueInternalReal(info, now + 1ms, internalCopy(fake, 1)),
         "internal copy-tail outputs rejected");
     worker.closeBatch();
@@ -2894,8 +2900,18 @@ void internalRealAfterGeneratedKeepsCopyTail() {
     expect(completion && completion->count == 2 && completion->result == VK_SUCCESS &&
         !completion->calls[0].skipped && !completion->calls[1].skipped,
         "internal output after a generated copy was skipped");
-    expect(completion->calls[1].scheduled >= completion->calls[0].scheduled + interval,
-        "the real output after a worker generated copy lost its copy-tail spacing");
+    const auto& g = completion->calls[0];
+    const auto& r = completion->calls[1];
+    expect(!g.meteringNoWait && !r.meteringFrames && r.started >= g.finished,
+        "metering reordered presents or restarted the batch on the real");
+    if (policy == Metering::DriverPaced) {
+        expect(g.meteringFrames == 2 && g.meteringFeedback == 73 && r.meteringNoWait &&
+            r.scheduled == g.started && r.started < g.started + interval,
+            "driver-paced real waited for the CPU deadline or lost the request");
+    } else {
+        expect(!r.meteringNoWait && r.scheduled >= g.scheduled + interval && r.started >= r.scheduled,
+            "the CPU-paced real after a worker generated copy lost its copy-tail spacing");
+    }
     expect(copyPresents.size() == 2 && copyPresents[0] == std::pair{2u, handle<VkSemaphore>(72)} &&
         copyPresents[1] == std::pair{5u, handle<VkSemaphore>(97)},
         "the generated copy and the internal real output were presented in the wrong order");
@@ -6193,7 +6209,12 @@ int main(int argc, char** argv) {
     mailboxDropFollowsTheRule(); mailboxReplacesBacklog(false); mailboxReplacesBacklog(true);
     unboundedDrainWaitsForLatchedPresent();
     internalRealRetriesThenPresents(); internalRealSurvivesJoinTimeout();
-    internalRealErrorAbandonsOnce(); internalRealAfterGeneratedKeepsCopyTail();
+    internalRealErrorAbandonsOnce();
+    internalRealAfterGenerated(DeferredPresent::GeneratedCopy::Metering::Off);
+#if defined(VK_NV_present_metering)
+    internalRealAfterGenerated(DeferredPresent::GeneratedCopy::Metering::CpuPaced);
+    internalRealAfterGenerated(DeferredPresent::GeneratedCopy::Metering::DriverPaced);
+#endif
     internalRealTeardownPresentsOrAbandons();
     internalRealPreparedBeforeDeadline(); internalRealNotPreparedPollsAtDeadline();
     standaloneRealAcquiresAtDeadlineAndReportsFeedback();

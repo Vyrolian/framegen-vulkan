@@ -325,6 +325,7 @@ public:
         uint32_t copyPhaseNs{};
         uint32_t meteringFeedback{};
         uint8_t meteringFrames{};
+        bool meteringNoWait{};
         AcquireBounds copyAcquireBounds{};
         Clock::time_point enqueued{}, queueLockStarted{}, queueLockAcquired{};
         bool readinessChecked{};
@@ -512,7 +513,8 @@ public:
         Clock::duration giveUp{};
         // S2: only Fixed FG with internal application images may prepare early.
         bool internalImages{};
-        bool meterPair{};
+        enum class Metering : uint8_t { Off, CpuPaced, DriverPaced };
+        Metering metering{};
     };
     // The real output of an internal application image. The worker polls for a
     // lower image at its deadline unless a newer batch replaces it. The callbacks get
@@ -2265,9 +2267,21 @@ private:
             // the generated output's unmoved start plus a quarter interval. limitTail already keeps the unmoved deadline at
             // or after that floor, so the applied offset is zero or negative. It is kept with the call (see below). A real
             // without a lead is unchanged.
+            // Only a successful metered G on this swapchain can release its own real immediately.
+            // A skipped G, a fallback real or a caller's timing request keeps normal scheduling.
+            const bool meteringNoWait = copyTail && index == 1 && limit == 2 && !current.generated &&
+                current.internalActive && !realLeadOn && !ready.copyPhase && !current.metadata.hasMetering &&
+#if defined(VK_EXT_present_timing)
+                !(current.metadata.hasTiming && current.metadata.timing.targetTime) &&
+#endif
+                batch.jobs[0].copy.metering == GeneratedCopy::Metering::DriverPaced &&
+                batch.aggregate.calls[0].swapchain == current.swapchain &&
+                batch.aggregate.calls[0].meteringFrames == 2 && batch.aggregate.calls[0].result >= VK_SUCCESS;
             const bool leadOutput = realLeadOn && copyTail && !current.generated;
             Clock::duration appliedLead{};
-            if (leadOutput) {
+            if (meteringNoWait) {
+                deadline = unmovedGeneratedStart;
+            } else if (leadOutput) {
                 deadline = std::max(unmovedDeadline - realPresentLead.lead,
                     unmovedGeneratedStart + ready.outputInterval / 4);
                 appliedLead = deadline - unmovedDeadline;
@@ -2412,7 +2426,7 @@ private:
             // TF3: no clear before the deadline wait, so a queued backlog survives the head's first deadline. The
             // flag is updated when this output finishes. MB1: a mailbox-skipped output does not wait for its deadline.
             uint32_t copyPhaseNs{};
-            if (!abortOutput && !readinessMiss && !prep.settled && !mailboxSkip) {
+            if (!abortOutput && !readinessMiss && !prep.settled && !mailboxSkip && !meteringNoWait) {
                 auto waitStarted = Clock::now();
                 // Try one early acquire and copy. A busy image falls through to the
                 // original deadline path. Never move an output or a batch anchor.
@@ -2489,9 +2503,8 @@ private:
             if (timing.kind != TimingKind::None) chain = &timings;
 #endif
 #if defined(VK_NV_present_metering)
-            // Only a delivered G starts a pair. Keep the CPU deadlines and
-            // suppress the experiment if a remembered timing target took over.
-            const bool meterPair = current.copy.meterPair && first && limit == 2 &&
+            // A remembered timing target takes precedence over either benchmark mode.
+            const bool meterPair = current.copy.metering != GeneratedCopy::Metering::Off && first && limit == 2 &&
 #if defined(VK_EXT_present_timing)
                 timing.kind == TimingKind::None &&
 #endif
@@ -2512,6 +2525,7 @@ private:
             result.readinessDeadline = ready.deadline;
             result.readinessResult = readinessWait.result;
             result.scheduled = scheduledDeadline;
+            result.meteringNoWait = meteringNoWait;
             result.copyPhaseNs = copyPhaseNs;
             result.swapchain = job.swapchain;
             result.generated = job.generated;
@@ -2857,7 +2871,9 @@ private:
                 previousFinished = result.finished;
                 // Use the earlier of the scheduled slot and the actual start as the next batch anchor.
                 // Take back any real present lead to keep the next batch on the planned cadence.
-                previousScheduled = std::min(result.scheduled, result.startedUnsnapped()) - result.offset;
+                // Driver pacing removes only the intra-pair wait. Keep the next batch's nominal anchor.
+                previousScheduled = meteringNoWait ? unmovedDeadline :
+                    std::min(result.scheduled, result.startedUnsnapped()) - result.offset;
                 havePrevious = true;
             }
             previousRealSwapchain = !current.generated && !result.skipped && result.result >= VK_SUCCESS

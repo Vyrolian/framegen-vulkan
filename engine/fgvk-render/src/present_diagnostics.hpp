@@ -205,6 +205,7 @@ namespace fgvk::layer::present_diagnostics {
             uint32_t copyPhaseNs{};
             bool copyPhasePrepared{};
             uint8_t meteringFrames{};
+            bool meteringNoWait{};
             uint32_t meteringFeedback{};
             uint32_t copyAcquirePendingNs{}, copyAcquireReadyNs{};
             // PT4: the VK_EXT_present_timing request this output forwarded, zero when none. The kind is 0 none, 1 the

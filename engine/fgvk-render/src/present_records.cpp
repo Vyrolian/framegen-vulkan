@@ -472,6 +472,7 @@ void appendPacingOutput(std::ostream& line, const uint64_t context, const VkSwap
     if (observed.meteringFrames)
         line << " metering_frames=" << unsigned(observed.meteringFrames)
              << " metering_feedback=" << observed.meteringFeedback;
+    if (observed.meteringNoWait) line << " metering_no_wait=1";
     if (observed.copyAcquirePendingNs != 0)
         line << " acquire_fence_pending_ns="
              << ns(observed.copyAcquireReturned + std::chrono::nanoseconds{observed.copyAcquirePendingNs});

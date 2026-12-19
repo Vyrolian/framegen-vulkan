@@ -130,9 +130,11 @@ Presentation is true FIFO. In FIFO present mode every output is shown in order, 
 
 ## Pacing profiler
 
-`FGVK_BENCH_METERING=0 fgvk COMMAND` runs the CPU-paced control. Use `1` for the same deadlines with a provisional NVIDIA present metering request on the generated frame of each eligible 2× IMMEDIATE pair on native Wayland. The deferred worker needs a device with present metering enabled. Application metering and explicit timing targets take precedence. Both runs leave the FPS cap alone, enable CPU, GPU split and Wayland capture, and disable real present lead unless explicitly overridden. Restart the game between runs and omit `FGVK_BENCH_COPY_PHASE`. The two benchmark switches are mutually exclusive.
+`FGVK_BENCH_METERING=0 fgvk COMMAND` runs the CPU-paced control. Use `1` for the same deadlines with a provisional NVIDIA present metering request on the generated frame of each eligible 2× IMMEDIATE pair on native Wayland. Use `2` to let the driver space the two presents. After a successful metered generated present, the worker starts the private real output as soon as its dependencies allow. It keeps batch readiness, synchronization and the source cap. The driver may present the frames unevenly or the compositor may discard generated frames.
 
-The session header records `bench_metering`. Check for `metering_frames=2` and the raw driver value `metering_feedback` on generated output records in the enabled run. An enabled run without these fields provides no evidence about metering. Verify spacing and discards with Wayland feedback. Remove the switch for normal play.
+The deferred worker needs a device with present metering enabled. Application metering and explicit timing targets take precedence. All three modes enable CPU, GPU split and Wayland capture and disable real present lead unless explicitly overridden. An active real present lead keeps CPU pacing. Restart the game between runs and omit `FGVK_BENCH_COPY_PHASE`. The two benchmark switches are mutually exclusive.
+
+The session header records `bench_metering`. Check for `metering_frames=2` and the raw driver value `metering_feedback` on generated output records. In mode `2`, `metering_no_wait=1` on the following real confirms the worker skipped its CPU pacing wait. Verify spacing and discards with Wayland feedback. Remove the switch for normal play.
 
 `FGVK_BENCH_COPY_PHASE=0 fgvk COMMAND` runs the control for the Cyberpunk copy scheduling experiment. Change `0` to `1` and restart the game for the experimental run. Both settings enable CPU, GPU split and Wayland capture and disable real present lead unless explicitly overridden. Leave the variable unset for normal play. The launcher accepts only `0` and `1` and leaves the saved profile alone.
 

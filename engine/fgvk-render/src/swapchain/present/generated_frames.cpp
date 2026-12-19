@@ -119,6 +119,12 @@ VkResult Swapchain::presentGeneratedFrames(
                 present_diagnostics::noteFgStagingWait(this->diagnosticsState.contextId,
                     this->frameState.backendTimelineIndex);
             }
+            using Metering = DeferredPresent::GeneratedCopy::Metering;
+            const auto arm = meteringBenchmark();
+            const bool meterPair = arm > 0 && this->info.presentMetering && i == 0 && last &&
+                this->configuredFixedGeneratedFrames == 1 && this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
+                this->info.surfaceOrigin == SurfaceOrigin::Wayland && copyPhaseBenchmark() != 1 &&
+                DeferredPresent::canMeterPair(invocation.nextChain);
             DeferredPresent::GeneratedCopy copy{
                 .device = invocation.vk.dev(),
                 .acquire = invocation.vk.df().AcquireNextImageKHR,
@@ -135,10 +141,7 @@ VkResult Swapchain::presentGeneratedFrames(
                 .imageCount = static_cast<uint32_t>(this->info.images.size()),
                 .giveUp = invocation.pacedOutputs->interval / 2,
                 .internalImages = this->internalPresent != nullptr,
-                .meterPair = this->info.presentMetering && i == 0 && last && this->configuredFixedGeneratedFrames == 1 &&
-                    this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
-                    this->info.surfaceOrigin == SurfaceOrigin::Wayland && meteringBenchmark() == 1 &&
-                    copyPhaseBenchmark() != 1 && DeferredPresent::canMeterPair(invocation.nextChain),
+                .metering = !meterPair ? Metering::Off : arm == 2 ? Metering::DriverPaced : Metering::CpuPaced,
             };
             for (uint32_t k = 0; k < copy.imageCount; ++k) {
                 copy.copies.at(k) = pass.generatedCopies.at(k).handle();
