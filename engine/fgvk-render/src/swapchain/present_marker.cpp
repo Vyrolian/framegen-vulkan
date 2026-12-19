@@ -60,7 +60,8 @@ struct PresentMarker {
                 slot.generated, available, startNs, endNs, slot.submitStartNs, slot.submitEndNs);
     }
 
-    void collect() noexcept {
+    int64_t collect(uint64_t context, uint64_t source, bool generated) noexcept {
+        int64_t previousReal = 0;
         const auto now = present_diagnostics::Clock::now();
         if (clock && (!clock->calibrated() || now - calibratedAt >= std::chrono::seconds(1))) {
             calibratedAt = now;
@@ -83,6 +84,9 @@ struct PresentMarker {
                     startNs = clock->monotonicNanoseconds(ticks->at(0));
                     endNs = clock->monotonicNanoseconds(ticks->at(1));
                     available = startNs != 0 && endNs != 0;
+                    if (available && generated && !slot.generated && slot.context == context &&
+                            source > 1 && slot.source == source - 1 && slot.sequence + 1 == submitted)
+                        previousReal = startNs;
                 }
                 if (ticks && keep)
                     found[foundCount++] = {slot.sequence, PresentMarkerSample{
@@ -102,6 +106,7 @@ struct PresentMarker {
         std::sort(found.begin(), found.begin() + static_cast<std::ptrdiff_t>(foundCount),
             [](const auto& a, const auto& b) { return a.first < b.first; });
         for (size_t i = 0; i < foundCount; ++i) samples[sampleNext++ % sampleCount] = found[i].second;
+        return previousReal;
     }
 };
 
@@ -163,11 +168,11 @@ size_t readPresentMarkerSamples(void* const owner, uint64_t* const cursor, Prese
     return count;
 }
 
-void presentMarkerAfterPresent(void* const owner, const VkQueue queue, const uint64_t context,
+int64_t presentMarkerAfterPresent(void* const owner, const VkQueue queue, const uint64_t context,
         const uint64_t source, const uint64_t feedback, const bool generated) noexcept {
     auto& marker = *static_cast<PresentMarker*>(owner);
-    if (!(marker.keep && (realPresentLeadState() & 1) != 0) && !(marker.log && feedback != 0)) return;
-    marker.collect();
+    if (!(marker.keep && (realPresentLeadState() & 1) != 0) && !(marker.log && feedback != 0)) return 0;
+    const auto previousReal = marker.collect(context, source, generated);
     for (auto& slot : marker.slots) {
         if (slot.busy || !slot.fence) continue;
         slot.context = context;
@@ -195,7 +200,7 @@ void presentMarkerAfterPresent(void* const owner, const VkQueue queue, const uin
             slot.busy = true;
         else
             marker.emit(slot, false, 0, 0);
-        return;
+        return previousReal;
     }
     // Every slot in flight: this present goes unmarked, counted as unavailable.
     MarkerSlot unmarked{};
@@ -204,6 +209,7 @@ void presentMarkerAfterPresent(void* const owner, const VkQueue queue, const uin
     unmarked.feedback = feedback;
     unmarked.generated = generated;
     marker.emit(unmarked, false, 0, 0);
+    return 0;
 }
 
 }

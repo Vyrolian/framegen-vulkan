@@ -4238,6 +4238,76 @@ struct QueuedBatches {
     }
 };
 
+void copyPhaseKeepsThePresentSlot() {
+    constexpr int64_t slot = 10'000'000'000;
+    constexpr auto marker = slot + 500'000;
+    constexpr auto g = marker + 4 * 1'059'000 + 600'000;
+    constexpr auto edge = marker + 10 * 1'059'000;
+    static_assert(copyPhaseAdvanceNs(slot, marker, g, edge + 100'000) == 160'000);
+    static_assert(copyPhaseAdvanceNs(slot, marker, g, edge + 280'000) == 340'000);
+    static_assert(copyPhaseAdvanceNs(slot, marker, g, edge + 99'999) == 0);
+    static_assert(copyPhaseAdvanceNs(slot, marker, g, edge + 280'001) == 0);
+    static_assert(copyPhaseAdvanceNs(0, marker, g, edge + 200'000) == 0);
+    static_assert(copyPhaseAdvanceNs(slot, 0, g, edge + 200'000) == 0);
+    static_assert(copyPhaseAdvanceNs(slot - 500'000, marker, g, edge + 200'000) == 0);
+    static_assert(copyPhaseAdvanceNs(slot, marker, g - 200'000, edge + 200'000) == 0);
+    static_assert(copyPhaseAdvanceNs(slot, marker, g, edge + 20 * 1'059'000 + 200'000) == 0);
+
+    // A real marker collected at G can trigger one preparation. Busy images
+    // retry at the original deadline. Scheduling jitter can miss the probe
+    // window, so allow a few independent attempts under load.
+    for (const int mode : {0, 1, 2, 3}) {
+        const bool enabled = mode == 1 || mode == 2;
+        const bool busy = mode == 2;
+        bool tested{};
+        for (int attempt = 0; attempt < 8 && !tested; ++attempt) {
+            auto queue = std::make_shared<DeferredPresentQueue>();
+            queue->queue = handle<VkQueue>(7);
+            const auto prior = DeferredPresent::Clock::now() + 1ms;
+            const auto stamp = std::make_shared<int64_t>(mode == 3 ? 0 : steadyNanoseconds(prior + 500us));
+            queue->marker = stamp;
+            queue->readMarkerSamples = [](void*, uint64_t*, PresentMarkerSample*, size_t) noexcept -> size_t { return 0; };
+            queue->markAfterPresent = [](void* owner, VkQueue, uint64_t, uint64_t, uint64_t, bool generated) noexcept -> int64_t {
+                return generated ? *static_cast<int64_t*>(owner) : 0;
+            };
+            DeferredPresent worker(queue, recordingPresent);
+            copySubmits.clear();
+            copyPresents.clear();
+            auto copy = generatedCopy();
+            copy.internalImages = true;
+            const auto sc = handle<VkSwapchainKHR>(11);
+            const uint32_t image{};
+            const VkPresentInfoKHR real{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                .waitSemaphoreCount = 1, .pWaitSemaphores = &copy.continuation,
+                .swapchainCount = 1, .pSwapchains = &sc, .pImageIndices = &image};
+            expect(worker.enqueue(real, prior) && worker.finish(UINT64_MAX).has_value(), "copy phase prior real");
+            auto fake = std::make_shared<InternalFake>();
+            fake->notReadyPolls = busy ? 1 : 0;
+            fake->presentWait = handle<VkSemaphore>(95);
+            const auto due = prior + 11340us;
+            expect(worker.beginBatch(2, {.overlap = true, .acquireAtDeadline = true, .outputInterval = 5ms,
+                    .context = 1, .source = 2, .profile = true, .copyPhase = mode != 0}) &&
+                worker.enqueueGeneratedCopy(sc, nullptr, prior + 5336us, copy) &&
+                worker.enqueueInternalReal(real, due, internalCopy(fake, image)), "copy phase admission");
+            worker.closeBatch();
+            const auto done = worker.finish(UINT64_MAX);
+            expect(done && done->count == 2 && done->result == VK_SUCCESS &&
+                copyPresents.size() == 3 && fake->submits == 1, "copy phase duplicated or lost an output");
+            const auto& call = done->calls[1];
+            expect(call.scheduled >= due && call.started >= call.scheduled &&
+                call.offset == 0ns && !done->calls[0].copyPhaseNs, "copy phase moved a present");
+            if (enabled && !call.copyPhaseNs) continue;
+            expect(call.copyPhaseNs == (enabled ? 310'000u : 0u) &&
+                call.internalPrepared == (enabled && !busy) && fake->tryCalls == (busy ? 2 : 1),
+                "copy phase ignored the control, missing marker, or busy lower image");
+            if (!call.internalPrepared)
+                expect(fake->submittedAt >= due, "ordinary real copy ran before its slot");
+            tested = true;
+        }
+        expect(tested, "no copy phase window observed");
+    }
+}
+
 void replacementCarriesPresentMode() {
     constexpr auto omitted = VK_PRESENT_MODE_MAX_ENUM_KHR;
     constexpr auto immediate = VK_PRESENT_MODE_IMMEDIATE_KHR;
@@ -6061,6 +6131,7 @@ int main(int argc, char** argv) {
     generatedCopyTailKeepsSpacingWithoutLimit(true);
     lateGeneratedUsesOneAttempt(); readinessExtensionIsBounded();
     nonOverlapKeepsSkipBehaviour(); compressedPairsAreCounted(); copyTailFloorKeepsAbsoluteSlots();
+    copyPhaseKeepsThePresentSlot();
     replacementCarriesPresentMode();
     failedSkipNeverWaitsForMissingSignal();
     rejectedSkipDrainReportsMissingFence();

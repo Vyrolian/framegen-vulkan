@@ -202,6 +202,8 @@ namespace fgvk::layer::present_diagnostics {
             // is the lower ID the output was presented with.
             uint64_t appPresentId{};
             Clock::time_point copyAcquireReturned{}, copySubmitStarted{}, copySubmitReturned{};
+            uint32_t copyPhaseNs{};
+            bool copyPhasePrepared{};
             uint32_t copyAcquirePendingNs{}, copyAcquireReadyNs{};
             // PT4: the VK_EXT_present_timing request this output forwarded, zero when none. The kind is 0 none, 1 the
             // application's request as written, 2 PT1 relative split real, 3 PT1 relative generated share, 4 PT2 absolute

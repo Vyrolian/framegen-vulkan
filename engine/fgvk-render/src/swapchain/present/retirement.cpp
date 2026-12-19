@@ -134,6 +134,7 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
                     .copyAcquireReturned = call.copyAcquireReturned,
                     .copySubmitStarted = call.copySubmitStarted,
                     .copySubmitReturned = call.copySubmitReturned,
+                    .copyPhaseNs = call.copyPhaseNs, .copyPhasePrepared = call.internalPrepared,
                     .copyAcquirePendingNs = call.copyAcquireBounds.pendingNs,
                     .copyAcquireReadyNs = call.copyAcquireBounds.readyNs,
                     .timingTarget = call.timingTarget, .timingDomainId = call.timingDomainId,
@@ -216,6 +217,8 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
     readiness.overlap = overlap;
     readiness.justInTime = justInTime;
     readiness.batchHold = this->profile.batch_hold;
+    readiness.copyPhase = readiness.profile && limit == 2 &&
+        this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR && copyPhaseBenchmark() == 1;
     readiness.trueFifo = this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR;
     // TF2: every present mode waits for the lower image; only FIFO also holds the game (trueFifo).
     readiness.waitForImage = true;

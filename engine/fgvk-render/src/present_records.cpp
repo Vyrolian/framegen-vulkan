@@ -11,6 +11,7 @@
 #include "swapchain/queue_start_probe.hpp"
 #include "swapchain/release_gate.hpp"
 #include "swapchain/real_present_lead.hpp"
+#include "swapchain/copy_phase.hpp"
 #include "swapchain/reflex_out_of_band.hpp"
 
 #include <algorithm>
@@ -199,7 +200,9 @@ public:
                      << " renderer_build_id=" << loadedRendererBuildId()
                      << " capture_limit_bytes=" << byteLimit << " retention=" << (retainBeginning ? "stop" : "wrap")
                      << " wayland_requested=" << pacingWaylandProfileEnabled()
-                     << " frame_trace=" << pacingFrameTraceEnabled() << '\n';
+                     << " frame_trace=" << pacingFrameTraceEnabled();
+            if (copyPhaseBenchmark() >= 0) identity << " bench_copy_phase=" << copyPhaseBenchmark();
+            identity << '\n';
             append(identity.str());
             flush();
         } catch (...) {
@@ -463,6 +466,8 @@ void appendPacingOutput(std::ostream& line, const uint64_t context, const VkSwap
         line << " copy_submit_ns=" << ns(observed.copySubmitStarted)
              << " copy_acquire_return_ns=" << ns(observed.copyAcquireReturned)
              << " copy_submit_return_ns=" << ns(observed.copySubmitReturned);
+    if (observed.copyPhaseNs != 0)
+        line << " copy_phase_ns=" << observed.copyPhaseNs << " copy_phase_prepared=" << observed.copyPhasePrepared;
     if (observed.copyAcquirePendingNs != 0)
         line << " acquire_fence_pending_ns="
              << ns(observed.copyAcquireReturned + std::chrono::nanoseconds{observed.copyAcquirePendingNs});

@@ -3,6 +3,7 @@
 
 #include "generated_frame_plan.hpp"
 #include "swapchain/batch_phase.hpp"
+#include "swapchain/copy_phase.hpp"
 #include "swapchain/onscreen_ids.hpp"
 #include "swapchain/onscreen_watch.hpp"
 #include "swapchain/present_marker.hpp"
@@ -144,15 +145,16 @@ struct DeferredPresentQueue {
     // GPU markers for the real present lead and split profiling. Submits run under mutex
     // after a lower present. The device owns the marker from setup through teardown.
     std::shared_ptr<void> marker;
-    void (*markAfterPresent)(void*, VkQueue, uint64_t, uint64_t, uint64_t, bool) noexcept {};
+    int64_t (*markAfterPresent)(void*, VkQueue, uint64_t, uint64_t, uint64_t, bool) noexcept {};
     // Set only at device creation. Resetting marker under mutex ends sampling at teardown.
     size_t (*readMarkerSamples)(void*, uint64_t*, PresentMarkerSample*, size_t) noexcept {};
     // Caller holds mutex. A present without a feedback id cannot be joined in the profile and is
     // not marked, unless the real present lead needs every present.
-    void markPresentLocked(const uint64_t context, const uint64_t source, const uint64_t feedback,
+    int64_t markPresentLocked(const uint64_t context, const uint64_t source, const uint64_t feedback,
             const bool generated) noexcept {
         if (marker && markAfterPresent && (feedback != 0 || readMarkerSamples))
-            markAfterPresent(marker.get(), queue, context, source, feedback, generated);
+            return markAfterPresent(marker.get(), queue, context, source, feedback, generated);
+        return 0;
     }
     // Caller holds mutex. Finished markers newer than *cursor.
     size_t readMarkerSamplesLocked(uint64_t* const cursor, PresentMarkerSample* const out,
@@ -320,6 +322,7 @@ public:
         VkResult copyStatus{VK_NOT_READY};
         Clock::time_point copySampledAt{};
         Clock::time_point copyAcquireReturned{}, copySubmitStarted{}, copySubmitReturned{};
+        uint32_t copyPhaseNs{};
         AcquireBounds copyAcquireBounds{};
         Clock::time_point enqueued{}, queueLockStarted{}, queueLockAcquired{};
         bool readinessChecked{};
@@ -446,6 +449,7 @@ public:
         // Diagnostics only: the pacing profile is enabled, so the worker measures its
         // queue-lock holds (D6). Without it the worker reads no extra clocks.
         bool profile{};
+        bool copyPhase{};
     };
     struct CompletionWait {
         Clock::duration waited{};
@@ -2150,6 +2154,7 @@ private:
         Clock::time_point previousStarted{}, previousFinished{}, previousScheduled{};
         bool havePrevious{};
         VkSwapchainKHR previousRealSwapchain{};
+        int64_t priorRealSlot{}, priorRealMarker{};
         uint32_t heldLowerImages{};
         Clock::time_point lastBatchFinished{};
 #if defined(VK_EXT_present_timing)
@@ -2190,6 +2195,10 @@ private:
 #endif
             const auto ready = batch.readiness;
             if (first) updateRealLead();
+            if (first && ready.copyPhase) {
+                priorRealSlot = previousRealSwapchain == current.swapchain ? steadyNanoseconds(previousScheduled) : 0;
+                priorRealMarker = 0;
+            }
             const size_t limit = batch.limit;
             const bool copyTail = index > 0 &&
                 (batch.jobs[index - 1].copyActive || batch.jobs[index - 1].directGenerated) &&
@@ -2388,9 +2397,33 @@ private:
             }
             // TF3: no clear before the deadline wait, so a queued backlog survives the head's first deadline. The
             // flag is updated when this output finishes. MB1: a mailbox-skipped output does not wait for its deadline.
+            uint32_t copyPhaseNs{};
             if (!abortOutput && !readinessMiss && !prep.settled && !mailboxSkip) {
-                const auto waitStarted = Clock::now();
-                waitForOutputDeadline(lock, ready, deadline);
+                auto waitStarted = Clock::now();
+                // Try one early acquire and copy. A busy image falls through to the
+                // original deadline path. Never move an output or a batch anchor.
+                if (ready.copyPhase && copyTail && current.internalActive && !prep.prepared &&
+                        !realLeadOn && !staleBatch && !ready.batchHold && ready.acquireAtDeadline &&
+                        limit == 2 && index == 1 && batch.aggregate.calls[0].result >= 0 &&
+#if defined(VK_EXT_present_timing)
+                        !current.metadata.hasTiming &&
+#endif
+                        deadline != Clock::time_point::max() && waitStarted < deadline) {
+                    const auto advance = copyPhaseAdvanceNs(priorRealSlot, priorRealMarker,
+                        steadyNanoseconds(batch.aggregate.calls[0].started), steadyNanoseconds(deadline));
+                    if (advance) {
+                        const auto early = deadline - std::chrono::nanoseconds{advance};
+                        if (early > waitStarted) waitForOutputDeadline(lock, ready, early);
+                        const auto woke = Clock::now();
+                        if (woke < deadline) {
+                            workerWait += woke - waitStarted;
+                            copyPhaseNs = advance;
+                            prepare();
+                            waitStarted = Clock::now();
+                        }
+                    }
+                }
+                if (!prep.settled) waitForOutputDeadline(lock, ready, deadline);
                 workerWait += Clock::now() - waitStarted;
             }
             const auto& metadata = current.metadata;
@@ -2451,6 +2484,7 @@ private:
             result.readinessDeadline = ready.deadline;
             result.readinessResult = readinessWait.result;
             result.scheduled = scheduledDeadline;
+            result.copyPhaseNs = copyPhaseNs;
             result.swapchain = job.swapchain;
             result.generated = job.generated;
             result.appPresentId = job.generated ? 0 : applicationIdOf(metadata);
@@ -2695,7 +2729,7 @@ private:
                         if (job.copy.acquireProbe)
                             job.copy.acquireProbe->sample(job.copy.device,
                                 result.copyAcquireReturned, result.copyAcquireBounds);
-                        queue->markPresentLocked(ready.context, ready.source, result.feedback, job.generated);
+                        priorRealMarker = queue->markPresentLocked(ready.context, ready.source, result.feedback, job.generated);
                         noteLeadCallLocked(ready, job.generated, result.started, unmovedDeadline);
                         observeRealLeadLocked(ready.context);
                         if (onScreenIds)

@@ -35,7 +35,9 @@ namespace fgvk::layer {
 
     // Caller holds the queue's external synchronisation (DeferredPresentQueue::mutex). Collects
     // finished markers without waiting, then submits one marker for this present.
-    void presentMarkerAfterPresent(void* marker, VkQueue queue, uint64_t context, uint64_t source,
+    // At G, return the previous real's calibrated timestamp if this collection found it.
+    // Zero means unavailable. The copy experiment never waits for a marker.
+    int64_t presentMarkerAfterPresent(void* marker, VkQueue queue, uint64_t context, uint64_t source,
         uint64_t feedback, bool generated) noexcept;
 
 }

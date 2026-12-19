@@ -17,6 +17,10 @@ directory for reliable swapchain ownership.
 Set environment variables before fgvk to pass them to the game:
   FGVK_PROFILE=my-profile fgvk COMMAND [ARG ...]
 
+Compare 2x IMMEDIATE copy timing with matching capture enabled:
+  FGVK_BENCH_COPY_PHASE=0 fgvk COMMAND [ARG ...]  (control)
+  FGVK_BENCH_COPY_PHASE=1 fgvk COMMAND [ARG ...]  (experimental)
+
 Enable installed host MangoHud (requires Python 3):
   MANGOHUD=1 fgvk COMMAND [ARG ...]
 
@@ -520,6 +524,19 @@ unset fgvk_launch_enable_zink fgvk_launch_force_alsa_audio
 # and nothing is exported when framegen-vulkan is disabled. FGVK_PACING_PROFILE=1
 # is also required by GPU split timing, so either pacing or GPU cost exports it.
 if [[ "${DISABLE_FGVK:-0}" != 1 ]]; then
+    # Both benchmark arms need identical calibrated markers and display feedback.
+    # Respect explicit overrides, including a caller disabling any capture.
+    if [[ -v FGVK_BENCH_COPY_PHASE ]]; then
+        case "$FGVK_BENCH_COPY_PHASE" in
+            0|1)
+                export FGVK_PACING_PROFILE="${FGVK_PACING_PROFILE-1}"
+                export FGVK_PACING_PROFILE_GPU_SPLIT="${FGVK_PACING_PROFILE_GPU_SPLIT-1}"
+                export FGVK_PACING_PROFILE_WAYLAND="${FGVK_PACING_PROFILE_WAYLAND-1}"
+                export FGVK_REAL_PRESENT_LEAD="${FGVK_REAL_PRESENT_LEAD-0}"
+                ;;
+            *) echo "framegen-vulkan: FGVK_BENCH_COPY_PHASE must be 0 or 1." >&2; exit 2 ;;
+        esac
+    fi
     if [[ "$fgvk_launch_live_readings" == 1 && -z "${FGVK_LIVE_READINGS+x}" ]]; then
         export FGVK_LIVE_READINGS=1
     fi
