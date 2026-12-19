@@ -1,6 +1,6 @@
 import unittest
 
-from flow_artifacts import measure
+from flow_artifacts import measure, shift_errors
 
 
 class FlowArtifacts(unittest.TestCase):
@@ -40,6 +40,19 @@ class FlowArtifacts(unittest.TestCase):
                 measure([self.base] * 3, (19, 15), crop)
         with self.assertRaises(ValueError):
             self.scores(b"x")
+
+    def test_shift_compensation(self):
+        self.mid[4 * (19 * 2 + 3)] = 100
+        moved = bytearray(self.base)
+        index = 4 * (19 * 3 + 4)
+        moved[index:index + 4] = bytes([100, 30, 0, 255])
+        self.assertEqual(shift_errors(self.mid, moved, (19, 15), (3, 2, 15, 12)), 0)
+        moved[index:index + 4] = bytes([69, 31, 0, 255])
+        self.assertEqual(shift_errors(self.mid, moved, (19, 15), (3, 2, 15, 12)), 2)
+        with self.assertRaises(ValueError):
+            shift_errors(self.mid, moved, (19, 15), (3, 2, 16, 12))
+        with self.assertRaises(ValueError):
+            shift_errors(self.mid, b"", (19, 15), (3, 2, 15, 12))
 
 
 if __name__ == "__main__":

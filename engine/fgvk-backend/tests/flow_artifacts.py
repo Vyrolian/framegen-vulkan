@@ -4,6 +4,24 @@ import argparse
 from pathlib import Path
 
 
+def shift_errors(mid, shifted, size, crop):
+    """Count RGB channels changing by >30 after a (+1,+1) input translation."""
+    width, height = size
+    x, y, w, h = crop
+    if len(mid) != width * height * 4 or len(shifted) != len(mid):
+        raise ValueError("Expected two complete RGBA8 frames")
+    if min(x, y) < 0 or min(w, h) <= 0 or x + w >= width or y + h >= height:
+        raise ValueError("Both crops must fit after shifting one pixel right and down")
+    offset = 4 * (width + 1)
+    count = 0
+    for row in range(y, y + h):
+        start = 4 * (row * width + x)
+        for pos in range(start, start + w * 4, 4):
+            for i in range(pos, pos + 3):
+                count += abs(mid[i] - shifted[i + offset]) > 30
+    return count
+
+
 def measure(frames, size, crop):
     """Count RGB spikes, runs of grid-aligned edges and transient changes."""
     width, height = size
@@ -62,8 +80,13 @@ if __name__ == "__main__":
     parser.add_argument("--size", type=int, nargs=2, default=(2560, 1440))
     parser.add_argument("--crop", type=int, nargs=4, required=True, metavar=("X", "Y", "W", "H"))
     parser.add_argument("--limits", type=int, nargs=3, metavar=("SPIKES", "SEAMS", "TRANSIENTS"))
+    parser.add_argument("--shifted", type=Path, help="output with both inputs moved right and down one pixel")
     args = parser.parse_args()
-    values = measure([p.read_bytes() for p in args.frames], args.size, args.crop)
+    frames = [p.read_bytes() for p in args.frames]
+    values = measure(frames, args.size, args.crop)
     print("spikes %d, seam pixels %d, transient pixels %d" % values)
+    if args.shifted:
+        errors = shift_errors(frames[1], args.shifted.read_bytes(), args.size, args.crop)
+        print("shift errors %d of %d RGB channels" % (errors, 3 * args.crop[2] * args.crop[3]))
     if args.limits and any(v > limit for v, limit in zip(values, args.limits)):
         raise SystemExit(1)
