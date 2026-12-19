@@ -46,7 +46,8 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
         this->realFramePacer.recordAcquireWait(DiagnosticsClock::now() - started);
     if (!first) return timeoutNs == 0 ? VK_NOT_READY : VK_TIMEOUT;
     const auto report = [this](const DeferredPresent::Completion& completion) {
-        if (completion.result == VK_SUCCESS && completion.count && !completion.readinessMiss)
+        if (completion.result == VK_SUCCESS && completion.count && !completion.readinessMiss &&
+                !completion.calls[completion.count - 1].skipped)
             // A just-in-time batch's readiness shift is not carried into the planned phase.
             this->realFramePacer.completeOutputBatch(
                 completion.calls[completion.count - 1].unmovedStart(),
@@ -63,7 +64,13 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
             using Profile = present_diagnostics::PacingProfile;
             for (size_t i = 0; i < completion.count; ++i) {
                 const auto& call = completion.calls[i];
-                if (!call.skipped || !call.generated) continue;
+                if (!call.skipped) continue;
+                if (!call.generated) {
+                    if (call.skipReason == DeferredPresent::SkipReason::Mailbox)
+                        present_diagnostics::logPacingSkip(this->diagnosticsState.contextId,
+                            completion.source, "mailbox-real", call.scheduled, call.started);
+                    continue;
+                }
                 Profile::GeneratedSkip kind = Profile::SkipOther;
                 std::string_view reason = "error";
                 switch (call.skipReason) {

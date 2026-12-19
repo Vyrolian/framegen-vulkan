@@ -407,6 +407,8 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
                             }
                             return this->presentWait1(vk.dev(), swapchain, lowerId, timeout);
                         }, false);
+            } else if (this->deferredPresent && this->deferredPresent->pendingOrSkippedTag(*target)) {
+                polled = false;
             } else {
                 if (!this->presentWait2)
                     this->presentWait2 = reinterpret_cast<PFN_vkWaitForPresent2KHR>(

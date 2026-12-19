@@ -274,7 +274,7 @@ public:
     // Why a call presented no image. None for every presented output. GiveUp is reserved
     // by the F7 taxonomy: a generated output whose give-up window ends with no lower image
     // is Acquire, so no worker path produces GiveUp today.
-    // MB1: Mailbox is a generated output dropped by a ready newer batch under vsync off (see mailboxDrop).
+    // Mailbox means a newer batch was ready before this one started.
     enum class SkipReason { None, Readiness, Stopping, Expedite, GiveUp, Acquire, Mailbox, Error };
 
     // D7c: the name of a SkipReason value in the stall probe, in enum order.
@@ -314,9 +314,9 @@ public:
         VkResult readinessResult{VK_NOT_READY};
         VkQueue outputQueue{};
         VkSemaphore presentWait{};
-        // A skipped generated output presented no image and has no output record.
+        // A skipped output presented no image and has no output record.
         bool skipped{};
-        // Set wherever skipped is set. Diagnostics only.
+        // Set wherever skipped is set. Mailbox also identifies a replaced presentation.
         SkipReason skipReason{SkipReason::None};
         // Count asynchronous copies only after their presented/skipped outcome.
         bool workerCopy{};
@@ -411,8 +411,7 @@ public:
         bool trueFifo{};
         // TF2: a generated output waits for its lower image instead of giving up or expediting, in every present mode.
         bool waitForImage{};
-        // MB3: IMMEDIATE, MAILBOX or FIFO_LATEST_READY: drop worker-copy generated outputs if the next
-        // batch is ready at this batch's start. The real takes the first freed slot.
+        // IMMEDIATE, MAILBOX and FIFO_LATEST_READY can replace an unstarted batch.
         bool mailbox{};
         Clock::duration outputInterval{};
         // Diagnostics only: limiter arrival of the batch. Set only with the pacing profile.
@@ -493,7 +492,7 @@ public:
         bool internalImages{};
     };
     // The real output of an internal application image. The worker polls for a
-    // lower image at its deadline and never skips the output. The callbacks get
+    // lower image at its deadline unless a newer batch replaces it. The callbacks get
     // owner.get(); this header names no swapchain or wrapper type. Each callback
     // runs with DeferredPresentQueue::mutex held and never sleeps.
     //   tryAcquire: non-blocking lower acquire. Returns VK_SUCCESS with the index,
@@ -548,9 +547,8 @@ public:
             Clock::time_point previousStarted, Clock::duration interval) {
         return (previousStarted > previousScheduled + interval / 2 ? previousStarted : previousScheduled) + interval;
     }
-    // MB3: IMMEDIATE, MAILBOX or FIFO_LATEST_READY. A batch is stale if the next batch is already ready
-    // when the worker starts it, after its readiness wait. Drop its worker-copy generated outputs and
-    // give its real the first freed slot. Readiness later in the batch never triggers a drop.
+    // Decide once after the batch readiness wait. A newer batch finishing later cannot
+    // interrupt a batch that has started. Already acquired lower images must still present.
     // FIFO and FIFO_RELAXED never set mailbox.
     static bool mailboxDrop(bool mailbox, bool stale) {
         return mailbox && stale;
@@ -634,6 +632,9 @@ public:
             const size_t index = delivery->indexOf(id);
             if (index < delivery->recordCount && delivery->records[index].result < 0)
                 return delivery->records[index].result;
+            // A replacement is itself a terminal outcome. Never send its missing ID to
+            // the driver or count it as a successful display feedback probe.
+            if (delivery->settledLocally(id)) return completionPacing ? VK_SUCCESS : VK_TIMEOUT;
         }
         const auto deliveryWait = Clock::now() - started;
         if (timeout != UINT64_MAX) {
@@ -644,8 +645,10 @@ public:
         if (onScreen && !resolveOnScreenId(*onScreen, delivery.get(), id, started, budget, lowerId))
             return VK_TIMEOUT;
         const auto result = wait(lowerId, timeout);
-        if (completionPacing && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
+        if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
             const std::lock_guard lock(delivery->mutex);
+            delivery->confirmThrough(id);
+            if (!completionPacing) return result;
             const size_t index = delivery->indexOf(id);
             // Completion pacing follows the newest record only, the latest real.
             if (index < delivery->recordCount && index + 1 == delivery->recordCount) {
@@ -709,6 +712,11 @@ public:
     // Storage of framegen-vulkan's own present-ID value. A node that points here is
     // forwarded to the lower present but is not an application wait.
     void setOwnedPresentIdStorage(const uint64_t* storage) { this->ownedIdStorage = storage; }
+    // The layer's own feedback probe polls two tags back. Do not query the driver
+    // for a tag the worker still holds or replaced without a lower present.
+    [[nodiscard]] bool pendingOrSkippedTag(uint64_t tag) const {
+        return unforwardedTags[tag % slots].load(std::memory_order_acquire) == tag;
+    }
     // GP1: the lower ID owner and watcher of an active on-screen gate; both null otherwise. Set once,
     // before the first job is admitted (the admission lock orders it before the worker reads it).
     void setOnScreen(OnScreenIds* ids, OnScreenWatch* watch) {
@@ -994,6 +1002,23 @@ private:
     struct Delivery {
         std::mutex mutex;
         std::condition_variable changed;
+        // Replaced IDs outlive the three in-flight records. Keep them exact until a
+        // successful lower wait proves that all earlier IDs have settled. If a client
+        // supplies IDs but never waits, preserve real delivery when storage fills.
+        std::array<uint64_t, 256> replaced{};
+        size_t replacedCount{};
+        uint64_t settledThrough{};
+        [[nodiscard]] bool settledLocally(uint64_t id) const {
+            return id <= settledThrough ||
+                std::binary_search(replaced.begin(), replaced.begin() + replacedCount, id);
+        }
+        void confirmThrough(uint64_t id) {
+            if (!replacedCount || id < replaced.front()) return;
+            const auto end = replaced.begin() + replacedCount;
+            const auto keep = std::upper_bound(replaced.begin(), end, id);
+            settledThrough = *(keep - 1);
+            replacedCount = static_cast<size_t>(std::move(keep, end, replaced.begin()) - replaced.begin());
+        }
         // Registration order, oldest first.
         std::array<DeliveryRecord, slots> records{};
         size_t recordCount{};
@@ -1041,6 +1066,7 @@ private:
     VkDevice device{};
     VkSwapchainKHR registeredSwapchain{};
     const uint64_t* ownedIdStorage{};
+    std::array<std::atomic<uint64_t>, slots> unforwardedTags{};
     // GP1: the on-screen gate's owner and watcher (see setOnScreen). Null when the gate is inactive.
     OnScreenIds* onScreenIds{};
     OnScreenWatch* onScreenWatch{};
@@ -1293,6 +1319,8 @@ private:
                 }
                 if (outcome) *outcome = classifyRealAttempt(true, budgetFits, lockMissed, status);
             }
+            if (metadata->ownedId2 && metadata->id2)
+                unforwardedTags[metadata->id2 % slots].store(metadata->id2, std::memory_order_release);
             batch.jobs[batch.produced++] = std::move(job);
         }
         changed.notify_all();
@@ -1837,18 +1865,31 @@ private:
         }
     }
 
-    // MB3: poll once at batch start, after its own readiness wait. Only the second pending batch
+    bool canReplaceReal(const Metadata& metadata) const {
+#if defined(VK_EXT_present_timing)
+        if (metadata.hasTiming) return false;
+#endif
+        if (!applicationIdentified(metadata)) return true;
+        if (metadata.id && metadata.id2 && metadata.id != metadata.id2) return false;
+        // Only this worker adds replaced IDs. Concurrent waits can only free space.
+        const std::lock_guard lock(delivery->mutex);
+        return delivery->replacedCount < delivery->replaced.size();
+    }
+
+    // Poll once at batch start, after its own readiness wait. Only the second pending batch
     // counts, once it has an output. Copy the readiness fields under mutex, then poll Vulkan with a zero
     // timeout after releasing the mutex. A batch without a readiness wait is ready. Worker thread only.
-    bool newerBatchReady() {
+    bool newerBatchReady(VkSwapchainKHR swapchain) {
         VkDevice device{};
         VkSemaphore semaphore{};
         uint64_t value{};
         PFN_vkWaitSemaphoresKHR wait{};
         {
             const std::lock_guard lock(mutex);
-            if (count < 2 || batches[slotAt(1)].produced == 0) return false;
-            const Readiness& newer = batches[slotAt(1)].readiness;
+            if (count < 2) return false;
+            const auto& next = batches[slotAt(1)];
+            if (!next.produced || next.jobs[0].swapchain != swapchain) return false;
+            const Readiness& newer = next.readiness;
             device = newer.device;
             semaphore = newer.semaphore;
             value = newer.value;
@@ -2240,7 +2281,7 @@ private:
                             batchPhase.forceStart(deadline);
                     }
                 }
-                staleBatch = ready.mailbox && !readinessMiss && newerBatchReady();
+                staleBatch = ready.mailbox && !readinessMiss && newerBatchReady(current.swapchain);
                 batchShift = unmovedReady - current.deadline;
                 if (ready.wait && !readinessMiss) {
                     if (ready.justInTime && !ready.batchHold && !staleBatch && current.generated &&
@@ -2260,19 +2301,19 @@ private:
             if (prep.acquired && current.copy.acquireProbe)
                 current.copy.acquireProbe->sample(current.copy.device,
                     prep.copyAcquireReturned, prep.copyAcquireBounds);
-            // F9b: try a lower image before the present deadline. An unavailable image on
-            // the pre-readiness attempt can take this normal path.
-            if (!ready.acquireAtDeadline && (current.internalActive || earlyGenerated) &&
+            // Decide before even an early acquire. Only a private real can be released without
+            // returning a lower image. A mixed batch that already presented a frame keeps its real.
+            const bool mailboxSkip = mailboxDrop(ready.mailbox, staleBatch) && !prep.prepared && !prep.settled &&
+                (current.generated ? current.copyActive :
+                    current.internalActive && index > 0 &&
+                    std::all_of(batch.aggregate.calls.begin(), batch.aggregate.calls.begin() + index,
+                        [](const Call& call) { return call.skipReason == SkipReason::Mailbox; }) &&
+                    canReplaceReal(current.metadata));
+            if (mailboxSkip && current.generated)
+                batch.mailboxSlot = std::min(batch.mailboxSlot, unmovedReady);
+            if (!mailboxSkip && !ready.acquireAtDeadline && (current.internalActive || earlyGenerated) &&
                     !readinessMiss && !prep.prepared && !prep.settled)
                 prepare();
-            // MB3: drop eligible generated outputs only if the batch was stale at its start.
-            // A dropped output skips the wait below and frees its unmoved slot for the real.
-            bool mailboxSkip{};
-            if (ready.mailbox && current.generated && current.copyActive && !(earlyGenerated && prep.prepared) &&
-                    !prep.settled && !readinessMiss) {
-                mailboxSkip = mailboxDrop(ready.mailbox, staleBatch);
-                if (mailboxSkip) batch.mailboxSlot = std::min(batch.mailboxSlot, unmovedReady);
-            }
             const auto scheduledDeadline = deadline;
             auto giveUpAt = Clock::time_point::max();
             // TF2 (waitForImage): no give-up window; a generated output waits for its lower image.
@@ -2373,7 +2414,22 @@ private:
             // never sleeps under queue->mutex, and every path below signals the
             // continuation and the render-slot fence.
             bool rejectedPreparedPresent = false;
-            if (job.internalActive && prep.settled) {
+            if (job.internalActive && mailboxSkip) {
+                // Consume the final generated continuation and return the private image to
+                // the application ring. No lower acquire, copy, present or deadline wait.
+                result.workerCopy = true;
+                result.skipped = true;
+                result.imageIndex = UINT32_MAX;
+                const std::lock_guard queueLock(queue->mutex);
+                result.started = Clock::now();
+                result.result = profiledLockCall(ready.profile, result.lockSubmitNs, [&] {
+                    return job.internal.abandon(job.internal.owner.get(), queue->queue,
+                        job.internal.applicationIndex, job.wait);
+                });
+                result.finished = Clock::now();
+                result.skipReason = result.result == VK_SUCCESS ? SkipReason::Mailbox : SkipReason::Error;
+                batchPhase.reset();
+            } else if (job.internalActive && prep.settled) {
                 // F9b: the preparation ended the job. Nothing was waited or presented. FI2: a call-prepared
                 // real's copy was made at its present call, so it is not a worker copy.
                 result.workerCopy = !result.callPrepared;
@@ -2590,12 +2646,22 @@ private:
             if (result.skipped && !rejectedPreparedPresent && metadata.hasFence && metadata.fence) {
                 assert(queueSubmit != nullptr);
                 const std::lock_guard queueLock(queue->mutex);
-                static_cast<void>(signalUnforwardedPresentFence(queueSubmit, queue->queue, metadata.fence));
+                const auto signalled = submitPresentRelease(metadata.fence, [&] {
+                    return signalUnforwardedPresentFence(queueSubmit, queue->queue, metadata.fence);
+                });
+                if (signalled < 0 && result.result == VK_SUCCESS) {
+                    result.result = signalled;
+                    result.skipReason = SkipReason::Error;
+                }
             }
+            if (metadata.ownedId2 && metadata.id2 && !result.skipped && result.result >= VK_SUCCESS)
+                unforwardedTags[metadata.id2 % slots].store(0, std::memory_order_release);
             if (applicationIdentified(metadata)) {
                 {
                     // Batches are presented in order, so this is the oldest unsubmitted record with these IDs.
                     const std::lock_guard deliveryLock(delivery->mutex);
+                    if (result.skipReason == SkipReason::Mailbox)
+                        delivery->replaced[delivery->replacedCount++] = applicationIdOf(metadata);
                     delivery->submitLocked(metadata.hasId ? metadata.id : 0,
                         metadata.hasId2 && !metadata.ownedId2 ? metadata.id2 : 0, result.result, workerWait);
                 }

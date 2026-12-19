@@ -2597,6 +2597,7 @@ struct DeferredPresentTestAccess {
 // what the worker submitted, so the worker's contract is observable without Vulkan.
 namespace {
 struct InternalFake {
+    VkResult abandonResult{VK_SUCCESS};
     int notReadyPolls{};
     VkResult failure{VK_SUCCESS};
     uint32_t lowerIndex{7};
@@ -2671,7 +2672,7 @@ VkResult fakeAbandon(void* owner, VkQueue queue, uint32_t applicationIndex, VkSe
     ++state.abandons;
     state.abandonedApplication = applicationIndex;
     state.abandonedContinuation = continuation;
-    return VK_SUCCESS;
+    return state.abandonResult;
 }
 DeferredPresent::InternalRealCopy internalCopy(const std::shared_ptr<InternalFake>& fake, uint32_t applicationIndex) {
     return DeferredPresent::InternalRealCopy{
@@ -4109,6 +4110,135 @@ VkResult stoppingAbandon(void* owner, VkQueue queue, uint32_t, VkSemaphore) {
     ++static_cast<StoppingFake*>(owner)->abandons;
     return VK_SUCCESS;
 }
+}
+
+// Block A until B and C are queued. Neither stale batch may consume a lower image
+// or a future output slot. The generated chain still releases its private real.
+void mailboxReplacesPrivateBatches(const bool mailbox, const bool releaseError, const bool owned = false) {
+    auto queue = std::make_shared<DeferredPresentQueue>();
+    queue->queue = handle<VkQueue>(7);
+    const auto device = handle<VkDevice>(52);
+    const auto swapchain = handle<VkSwapchainKHR>(11);
+    DeferredPresent worker(queue, recordingPresent, device, fenceSubmit);
+    copySubmits.clear();
+    copyPresents.clear();
+    clearSignalledFences();
+    copyAcquireCalls = copyAcquireBusyCalls = 0;
+    copyAcquireResult = VK_SUCCESS;
+    copyAcquireImage = 2;
+    {
+        const std::lock_guard lock(mailboxLatch.mutex);
+        mailboxLatch.released = false;
+    }
+    uint64_t id{};
+    if (owned) worker.setOwnedPresentIdStorage(&id);
+    const auto future = DeferredPresent::Clock::now() + 1s;
+    std::array<std::shared_ptr<InternalFake>, 3> images;
+    const std::array<size_t, 3> limits{2, 4, 2};
+    for (size_t i = 0; i < limits.size(); ++i) {
+        const auto due = mailbox && i < 2 ? future : DeferredPresent::Clock::now();
+        expect(worker.beginBatch(limits[i], {.device = device, .semaphore = handle<VkSemaphore>(41),
+            .value = 9, .wait = i == 0 ? mailboxWait : nullptr, .deadline = future, .overlap = true,
+            .justInTime = true, .acquireAtDeadline = i != 1, .waitForImage = true, .mailbox = mailbox}),
+            "private mailbox batch rejected");
+        VkSemaphore continuation{};
+        for (size_t j = 1; j < limits[i]; ++j) {
+            auto copy = generatedCopy();
+            copy.internalImages = true;
+            copy.preceding = continuation;
+            copy.staged = handle<VkSemaphore>(100 + i * 10 + j);
+            continuation = copy.continuation = handle<VkSemaphore>(200 + i * 10 + j);
+            if (j + 1 != limits[i]) copy.fence = VK_NULL_HANDLE;
+            expect(worker.enqueueGeneratedCopy(swapchain, nullptr, due, copy),
+                "private mailbox generated output rejected");
+        }
+        const auto fence = handle<VkFence>(300 + i);
+        const VkSwapchainPresentFenceInfoEXT fences{
+            .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
+            .swapchainCount = 1, .pFences = &fence,
+        };
+        id = 501 + i;
+        const VkPresentIdKHR appId{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .pNext = &fences,
+            .swapchainCount = 1, .pPresentIds = &id};
+        const void* chain = &appId;
+#if defined(VK_KHR_present_id2)
+        const VkPresentId2KHR tag{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, .pNext = &fences,
+            .swapchainCount = 1, .pPresentIds = &id};
+        if (owned || i == 1) chain = &tag;
+#endif
+        const auto image = static_cast<uint32_t>(i);
+        const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = chain,
+            .waitSemaphoreCount = 1, .pWaitSemaphores = &continuation,
+            .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+        images[i] = std::make_shared<InternalFake>();
+        if (releaseError && i == 0) images[i]->abandonResult = VK_ERROR_DEVICE_LOST;
+        expect(worker.enqueueInternalReal(info, due, internalCopy(images[i], image)),
+            "private mailbox real rejected");
+        worker.closeBatch();
+    }
+    unsigned driverWaits{};
+    const auto wait = [&](uint64_t target, bool application = true) {
+        return DeferredPresent::waitForPresent(device, swapchain, target, 0,
+            [&](uint64_t lowerId, uint64_t) {
+                ++driverWaits;
+                expect(lowerId == target, "mailbox changed the presented ID");
+                return VK_SUCCESS;
+            }, application);
+    };
+    if (!owned)
+        expect(wait(501) == VK_TIMEOUT && driverWaits == 0, "an undecided ID reached a lower wait");
+    {
+        const std::lock_guard lock(mailboxLatch.mutex);
+        mailboxLatch.released = true;
+    }
+    mailboxLatch.changed.notify_all();
+    for (size_t i = 0; i < limits.size(); ++i) {
+        const auto batch = worker.finish(UINT64_MAX);
+        const bool replaced = mailbox && i < 2;
+        const bool failed = releaseError && i == 0;
+        expect(batch && batch->count == limits[i] &&
+            batch->result == (failed ? VK_ERROR_DEVICE_LOST : VK_SUCCESS),
+            "mailbox lost a completion or swallowed the release error");
+        for (size_t j = 0; j < limits[i]; ++j) {
+            const auto& call = batch->calls[j];
+            const auto reason = failed && !call.generated ? DeferredPresent::SkipReason::Error :
+                replaced ? DeferredPresent::SkipReason::Mailbox : DeferredPresent::SkipReason::None;
+            expect(call.skipped == replaced && call.skipReason == reason,
+                "mailbox partially replaced a private batch or dropped the newest output");
+            if (replaced) expect(call.finished < future, "a replaced output waited for its slot");
+        }
+        const auto& image = *images[i];
+        if (replaced)
+            expect(image.tryCalls == 0 && image.submits == 0 && image.abandons == 1 &&
+                image.abandonedApplication == i &&
+                image.abandonedContinuation == handle<VkSemaphore>(200 + i * 10 + limits[i] - 1),
+                "a replaced real acquired, copied or failed to release its private image once");
+        else
+            expect(image.tryCalls == 1 && image.submits == 1 && image.abandons == 0,
+                "a retained real did not present normally");
+    }
+    if (owned) {
+        expect(worker.pendingOrSkippedTag(501) && worker.pendingOrSkippedTag(502) &&
+            !worker.pendingOrSkippedTag(503), "feedback probe lost track of replaced tags");
+    } else if (mailbox) {
+        expect(wait(501) == (releaseError ? VK_ERROR_DEVICE_LOST : VK_SUCCESS) &&
+            wait(502) == VK_SUCCESS && wait(502, false) == VK_TIMEOUT && driverWaits == 0,
+            "a replaced ID hung, reached the driver, or confirmed display feedback");
+        expect(wait(503) == VK_SUCCESS && driverWaits == 1 && wait(502) == VK_SUCCESS &&
+            driverWaits == 1, "a later completion lost a replacement or bypassed the lower wait");
+    }
+    expect(copyAcquireCalls == (mailbox ? 1u : 5u) && copySubmits.size() == 5 &&
+        copyPresents.size() == (mailbox ? 2u : 8u), "mailbox acquired or presented a replaced output");
+    if (mailbox) {
+        for (size_t i = 0; i < 4; ++i)
+            expect(!copySubmits[i].count && copySubmits[i].signals == 1 &&
+                copySubmits[i].waits == (i < 2 ? 1u : 2u), "skipped copy lost its continuation");
+        expect(copySubmits[3].waitSemaphores[0] == copySubmits[2].signalSemaphores[0] &&
+            copySubmits[3].signalSemaphores[0] == images[1]->abandonedContinuation &&
+            copySubmits[3].fence == handle<VkFence>(64), "stale 4x batch broke its final dependency");
+    }
+    expect(signalledFences() == (mailbox ? std::vector{handle<VkFence>(300), handle<VkFence>(301)}
+        : std::vector<VkFence>{}), "replacement did not signal exactly the skipped application fences");
 }
 
 // (X3a) An internal output that ends skipped on an acquire error signals its application fence
@@ -5640,6 +5770,12 @@ int main(int argc, char** argv) {
     generatedCopyTailKeepsSpacingWithoutLimit(true);
     lateGeneratedUsesOneAttempt(); readinessExtensionIsBounded();
     nonOverlapKeepsSkipBehaviour(); compressedPairsAreCounted(); copyTailFloorKeepsAbsoluteSlots();
+    mailboxReplacesPrivateBatches(true, false);
+    mailboxReplacesPrivateBatches(true, true);
+    mailboxReplacesPrivateBatches(false, false);
+#if defined(VK_KHR_present_id2)
+    mailboxReplacesPrivateBatches(true, false, true);
+#endif
     mailboxDropFollowsTheRule(); mailboxReplacesBacklog(false); mailboxReplacesBacklog(true);
     unboundedDrainWaitsForLatchedPresent();
     internalRealRetriesThenPresents(); internalRealSurvivesJoinTimeout();
