@@ -109,7 +109,7 @@ shared float sourceVisibility[85];
 shared vec4 label[2];
 vec3 layerAt(vec2 pos){
     vec2 grid=clamp(pos/8.,vec2(0.),vec2(320.,180.));
-    return textureLod(sampler2D(relightTexture,linearEdge),(grid+vec2(642.5,.5))/vec2(963,181),0).yzw;
+    return textureLod(sampler2D(relightTexture,linearEdge),(grid+vec2(321.5,.5))/vec2(642,181),0).yzw;
 }
 // Test whether a projected source belongs to a different trajectory.
 // Invert each foreground candidate at the source, then verify its
@@ -136,12 +136,14 @@ float occludes(vec2 src,vec2 span,float scale){
     return smoothstep(.08,.72,best);
 }
 
-vec4 cameraProposal(vec2 loc,float area,out vec2 confidence,out float clear){
+vec4 cameraProposal(vec2 loc,out vec2 confidence,out float clear){
     clear=1.;
     confidence=vec2(0.);
     vec4 field=sceneAt(loc);
     float speed=length(field.xy);
     if(speed<=12.)return vec4(0.);
+    float area=areaAt(loc);
+    if(area<=0. && speed<=68.)return vec4(0.);
     vec2 e=outputSize*.5;
     // Limit border recovery to one projected displacement plus a
     // bounded margin. Scaling the margin indefinitely copies slow
@@ -529,17 +531,16 @@ vec4 observe(vec2 pos){
     return vec4(field,support*.2);
 }
 
-// One velocity and tangent plane per vertex. A robust fit excludes
-// samples that belong to a different surface.
-shared vec4 nodes[55];
-shared float slowCoverage[55];
-shared float anchorWeight[55];
-shared vec4 slope[55];
+// Each 64x16 workgroup shares a 9x3 grid of fitted translations.
+// Adjacent cells project through the same vertices on their common edge.
+shared vec4 nodes[27];
+shared float slowCoverage[27];
+shared float anchorWeight[27];
+shared float vertexSpeed[27];
 void loadVertex(ivec2 q,int id,bool pan){
     ivec2 at=q/8;
     nodes[id]=texelFetch(relightField,at,0);
-    slope[id]=texelFetch(relightField,at+ivec2(321,0),0);
-    anchorWeight[id]=texelFetch(relightField,at+ivec2(642,0),0).x;
+    anchorWeight[id]=texelFetch(relightField,at+ivec2(321,0),0).x;
     vec2 flow=nodes[id].xy;
     // Slow surfaces keep their own fitted warp. Estimate coverage at
     // shared vertices so adjacent pixels agree across the silhouette.
@@ -568,7 +569,7 @@ void loadVertex(ivec2 q,int id,bool pan){
 #ifdef TIMED
 // A positive value transfers weight to the last input, a negative
 // value to the first. Only move weight to an unobstructed observation.
-shared float visibilityDelta[55];
+shared float visibilityDelta[27];
 void vertexVisibility(ivec2 q,int id,bool pan){
     float delta=0.;
     vec2 flow=nodes[id].xy;
@@ -888,18 +889,17 @@ void main(){
             if(rank==best)label[tile]=vec4(v.xy,(home<0.||locked>=3)?0.:smoothstep(.95,2.4,high),0.);
         }
     }
-    // Quadratic reconstruction reaches one vertex beyond each tile.
-    if(lane<55){
-        ivec2 vertex=origin+(ivec2(lane%11,lane/11)-1)*8;
-        ivec2 site=clamp(vertex,ivec2(0),ivec2(2560,1440));
+    if(lane<27){
+        ivec2 site=origin+ivec2(lane%9,lane/9)*8;
         loadVertex(site,lane,pan);
 #ifdef TIMED
         vertexVisibility(site,lane,pan);
 #endif
-        // At the image boundary, keep the same tangent plane when its
-        // origin moves to a virtual vertex outside the image.
-        vec2 shift=vec2(vertex-site);
-        nodes[lane].xy+=shift.x*slope[lane].xy+shift.y*slope[lane].zw;
+        // Cache speed in pixels, normalized offsets and the confidence
+        // factor once all visibility tests have used pixel coordinates.
+        vertexSpeed[lane]=length(nodes[lane].xy);
+        nodes[lane].xy*=pixel;
+        nodes[lane].w=.05+nodes[lane].w*nodes[lane].w;
     }
     if(pan){
         if(lane<14*11){
@@ -926,7 +926,7 @@ void main(){
         residual[lane]=findLayer(loc);
         clearRay[lane]=visibleAt(loc);
         vec2 weights;
-        vec4 ray=cameraProposal(loc,areaAt(loc),weights,sourceVisibility[lane]);
+        vec4 ray=cameraProposal(loc,weights,sourceVisibility[lane]);
         // Estimate the missing background only where both views are covered.
         // Neighboring unobstructed rays share a smooth contribution.
         vec4 pool=vec4(0.);
@@ -1067,23 +1067,18 @@ void main(){
         ivec2 q=p+ivec2(x,y);
         vec2 uv=(vec2(q)+.5)*pixel;
         vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb,mid=TEMPORAL(a,b);
-        // Blend projected colors with a quadratic B-spline. Unlike linear
-        // hats, the weights and their slopes are continuous at cell edges.
-        // The middle weight peaks at .75, so a single poorly supported
-        // vertex cannot exclude both neighbours at a grid intersection.
+        // Each of the four adjacent models projects its own color.
+        // Normalize contributions only after sampling both endpoints.
         vec2 st=(vec2(here+ivec2(x,y))+.5)*.125;
-        ivec2 centre=ivec2(st+.5);
-        int idx=centre.x+11*centre.y;
-        vec2 h=st-vec2(centre);
-        vec2 lo=.5*(.5-h)*(.5-h),hi=.5*(.5+h)*(.5+h);
-        vec2 midWeight=.75-h*h;
+        int idx=int(st.x)+9*int(st.y);
+        vec2 h=fract(st);
         vec3 va=vec3(0.),vb=vec3(0.),color=vec3(0.);
         float mass=0.,speedSum=0.,slowWeight=0.;
-        [[dont_unroll]] for(int k=0;k<9;k++){
-            int j=idx+k%3+11*(k/3);
-            vec4 v=nodes[j],g=slope[j];
-            vec2 d=h-vec2(k%3-1,k/3-1);
-            vec2 off=(v.xy+8.*(d.x*g.xy+d.y*g.zw))*pixel;
+        [[dont_unroll]] for(int k=0;k<4;k++){
+            int j=idx+k%2+9*(k/2);
+            vec4 v=nodes[j];
+            vec2 d=h-vec2(k%2,k/2);
+            vec2 off=v.xy;
             vec2 l=uv+TO_FIRST(off),r=uv-TO_LAST(off);
             vec3 aa=textureLod(first,l,0).rgb,bb=textureLod(last,r,0).rgb;
             float t=v.z;
@@ -1094,20 +1089,18 @@ void main(){
 #endif
             if(any(greaterThan(abs(l-.5),vec2(.5))))t=.5+.5*t;
             if(any(greaterThan(abs(r-.5),vec2(.5))))t*=.5;
-            float wx=k%3==0?lo.x:(k%3==1?midWeight.x:hi.x);
-            float wy=k<3?lo.y:(k<6?midWeight.y:hi.y);
-            float basis=wx*wy;
-            float w=basis*(.05+v.w*v.w)/(.07+errorRGB(aa,bb));
+            float basis=(1.-abs(d.x))*(1.-abs(d.y));
+            float w=basis*v.w/(.07+errorRGB(aa,bb));
             // Colour error weights the warp, never the coverage. Pixelwise
             // agreement can alternate between surfaces on textured edges.
             slowWeight+=basis*slowCoverage[j];
-            speedSum+=w*length(v.xy);
+            speedSum+=w*vertexSpeed[j];
             float fade=anchorWeight[j];
 #ifdef TIMED
             // A mixed velocity between subject and pan stretches silhouettes.
             float where=abs(2.*timestamp-1.);
             float inconsistent=smoothstep(.03,.25,errorRGB(aa,bb));
-            float indirect=length(v.xy)/max(1.,length(environment.xy));
+            float indirect=vertexSpeed[j]/max(1.,length(environment.xy));
             float uncertain=smoothstep(.1,.45,indirect)*(1.-smoothstep(.53,.85,indirect));
             float holdMix=where*inconsistent*uncertain*float(pan);
             aa=mix(aa,a,holdMix);
@@ -1314,7 +1307,7 @@ void main(){
         // A fast pan can cross a slow silhouette even when none of
         // the fitted vertices tracks it. Require agreement across the
         // neighbourhood before keeping the unwarped observation.
-        if(covered>0. && speed0>4.){
+        if(covered>keep && speed0>4.){
             float agree=1.-smoothstep(.04,.18,diff);
             float conflict=smoothstep(4.,12.,speed0)*smoothstep(.02,.12,errorRGB(mid,color));
             float support=0.;

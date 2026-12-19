@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Select a separately warped midpoint color using an independent first-to-last field.
+// Estimate camera motion and foreground evidence on a shared 112x58 grid.
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
@@ -17,12 +17,7 @@ layout(binding=34) uniform texture2D denseMotionTexture;
 #define denseMotion sampler2D(denseMotionTexture,linearEdge)
 
 layout(binding=48,rgba16f) uniform image2D outputChoice;
-#define FADE_UNTRUSTED
-#ifdef FADE_UNTRUSTED
 float rgbDistance(vec3 a,vec3 b){return dot(abs(a-b),vec3(1./3.));}
-vec3 readA(vec2 p){return textureLod(first,p/vec2(textureSize(first,0)),0).rgb;}
-vec3 readC(vec2 p){return textureLod(last,p/vec2(textureSize(last,0)),0).rgb;}
-#endif
 
 // Slow matched detail over an independently moving background.
 // One subgroup samples a symmetric patch in both source images.
@@ -138,107 +133,4 @@ void main(){
     vec4 scene=imageLoad(outputChoice,size-1);
     if(scene.z>.5 || scene.x>3.5 || scene.y>.5)return;
     estimate(at,size);
-    int sub=int(gl_SubgroupInvocationID);
-    if(sub<16 && all(lessThan(at*8,size))){
-        ivec2 site=at*4+ivec2(sub%4,sub/4);
-        ivec2 p=site*4;
-        bool activePan=imageLoad(outputChoice,size-1).r>0.;
-        if(!activePan){
-            // Lanes 0..15 cover a 4x4 group of 4px sites. Include a two-site
-            // halo. Each lane loads one column in four rows of an 8x8 bit map.
-            uvec2 bits=uvec2(0);
-            for(int i=0;i<4;i++){
-                int row=2*i+(sub>>3);
-                ivec2 atVote=at*4-2+ivec2(sub&7,row);
-                bool inside=all(greaterThanEqual(atVote,ivec2(0))) && all(lessThan(atVote,size/2));
-                float score=imageLoad(outputChoice,clamp(atVote,ivec2(0),size/2-1)).w;
-                bits[row/4]|=uint(inside && score>4.)<<uint((row%4)*8+(sub&7));
-            }
-            bits=subgroupOr(bits);
-            int dx=sub%4,dy=sub/4;
-            uvec2 window=uvec2(0x1f1f1f1fu<<(8*dy),0x1f1f1f1fu>>(8*(3-dy)))<<dx;
-            ivec2 count=bitCount(bits&window);
-            float votes=float(count.x+count.y);
-            ivec2 dst=site+ivec2(0,size.y/2);
-            if(votes<=1.){
-                imageStore(outputChoice,dst,vec4(0.));
-                return;
-            }
-            // Fit the slower surface and the signed local flow divergence.
-            // Sample offsets use dense texels. Velocities use output pixels.
-            vec2 total=vec2(0.), slow=vec2(0.);
-            float stationary=0.;
-            float divergence=0., mass=0., speed2=0.;
-            const int stride=6;
-            for(int j=0;j<25;j++){
-                ivec2 delta=ivec2(j%5,j/5)-2;
-                ivec2 q=clamp(site*2+1+delta*stride,ivec2(0),size-1);
-                vec4 data=texelFetch(denseMotion,q,0);
-                vec3 diff=abs(texelFetch(first,(q+1)/2,0).rgb-texelFetch(last,(q+1)/2,0).rgb);
-                stationary+=float(max(diff.r,max(diff.g,diff.b))<.5/255.);
-                vec2 flow=2.*data.xy;
-                float squared=dot(flow,flow);
-                float weight=100./(100.+squared);
-                weight*=weight*(1.-.88*smoothstep(.03,.095,data.z));
-                slow+=flow*weight;
-                mass+=weight;
-                total+=flow;
-                speed2+=squared;
-                divergence+=dot(vec2(delta),flow);
-            }
-            vec2 mean=total/25.;
-            float variance=max(0.,speed2/25.-dot(mean,mean));
-            // Sum of squared x offsets on the 5x5 lattice is 50. Each
-            // dense texel spans two pixels, hence the factor of 100.
-            float d=divergence/(100.*float(stride));
-            float amount=smoothstep(.14,.41,abs(d))*smoothstep(22.,105.,variance);
-            amount*=smoothstep(1.,6.,votes)*(1.-smoothstep(4.,8.,stationary));
-            // The pan recovery plane is free in this branch. Premultiply
-            // so empty sites contribute no displacement during filtering.
-            imageStore(outputChoice,dst,vec4(slow*(amount/max(mass,.0001)),amount*sign(d),amount));
-            return;
-        }
-        vec4 suggestion=imageLoad(outputChoice,site);
-        bool rescue=suggestion.w<=4.;
-        if(rescue){
-            vec2 base=texelFetch(denseMotion,p/2+1,0).xy;
-            if(length(base)>20.){
-                ivec2 limit=size/2-1;
-                float top=suggestion.z*(suggestion.w+.16);
-                // Each input is a distinct 4px site, before propagation.
-                float second=0.;
-                vec2 partner=vec2(0.);
-                [[unroll]] for(int h=0;h<16;h++){
-                    int j=h%8;
-                    ivec2 dir=j<4 ? (j<2?ivec2(4,0):ivec2(0,4))*(j%2==0?1:-1)
-                        : ivec2(j%2==0?3:-3,j<6?3:-3);
-                    if(h>=8)dir=clamp(dir,ivec2(-2),ivec2(2));
-                    // Clamping would let one border site vote twice.
-                    ivec2 q=site+dir;
-                    bool valid=all(greaterThanEqual(q,ivec2(0))) && all(lessThanEqual(q,limit));
-                    vec4 v=imageLoad(outputChoice,clamp(q,ivec2(0),limit));
-                    bool accept=valid && v.z>.5 && v.w<=4. && v.w>second;
-                    bool wins=v.w>top;
-                    partner=accept ? (wins ? suggestion.xy : v.xy) : partner;
-                    second=accept ? min(top,v.w) : second;
-                    suggestion=accept && wins ? v : suggestion;
-                    top=accept ? max(top,v.w) : top;
-                }
-                // Let two nearby sites confirm one another. Isolated
-                // proposals need to follow the local camera motion.
-                float crossSpeed=abs(dot(vec2(-base.y,base.x),suggestion.xy));
-                float sinAngle=crossSpeed*inversesqrt(dot(base,base)*max(dot(suggestion.xy,suggestion.xy),64.));
-                vec2 delta=suggestion.xy-partner;
-                bool nearby=second>0. && dot(delta,delta)<9.;
-                // Fade in during fast pans, preserving slower foreground detail.
-                float reject=nearby ? smoothstep(.04,.07,sinAngle) : smoothstep(.015,.045,sinAngle);
-                suggestion.z*=1.-smoothstep(34.,48.,length(base))*reject;
-            }else suggestion.z=0.;
-        }
-        // The aligned 1440p bench reserves the lower left for recovery.
-        // Store first and second moments for filtered reads in synthesis.
-        vec2 shift=suggestion.xy;
-        imageStore(outputChoice,site+ivec2(0,size.y/2),
-            rescue ? suggestion.z*vec4(shift,1.,dot(shift,shift)) : vec4(0.));
-    }
 }

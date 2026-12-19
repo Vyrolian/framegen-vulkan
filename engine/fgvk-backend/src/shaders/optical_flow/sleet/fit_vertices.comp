@@ -180,6 +180,8 @@ void fitVertex(ivec2 site,bool pan){
     }
     mean/=mass;
     spread=max(vec2(0.),spread-center*center/mass);
+    // Use the slope to centre the fit at the vertex. Extrapolating each
+    // slope across the cell would pull adjacent projections apart.
     vec4 grad=(cov-center.xxyy*mean.xyxy)/(spread.xxyy+mass*6.);
     vec4 node=vec4(flow+mean.xy-(grad.xy*center.x+grad.zw*center.y)/mass,mean.z,mass/sum);
     vec2 delta=node.xy;
@@ -195,10 +197,9 @@ void fitVertex(ivec2 site,bool pan){
     node.z=vis;
     float fade=smoothstep(.04,.12,distrust/sum);
     imageStore(result,site,node);
-    imageStore(result,site+ivec2(321,0),grad);
-    // The last plane already carries the anchor. Its free channels store
-    // the supported displacement times confidence and the confidence.
-    imageStore(result,site+ivec2(642,0),vec4(fade,pan?residualField(vec2(q)):vec3(0.)));
+    // The second plane stores the anchor weight and the pan residual
+    // (supported displacement times confidence and the confidence).
+    imageStore(result,site+ivec2(321,0),vec4(fade,pan?residualField(vec2(q)):vec3(0.)));
 }
 
 void main(){

@@ -1,6 +1,6 @@
 import unittest
 
-from flow_artifacts import measure, shift_errors
+from flow_artifacts import false_seams, measure, shift_errors
 
 
 class FlowArtifacts(unittest.TestCase):
@@ -33,6 +33,23 @@ class FlowArtifacts(unittest.TestCase):
         for y in range(4, 7):
             self.mid[4 * (19 * y + 8) + 1] = 100
         self.assertEqual(self.scores()[1], 0)
+
+    def test_reference_separates_real_edges_from_seams(self):
+        size = (19, 15)
+        crop = (3, 2, 14, 11)
+        for axis, expected in ((0, 11), (1, 14)):
+            for y in range(15):
+                for x in range(19):
+                    self.mid[4 * (19 * y + x) + 1] = 20 if (x, y)[axis] >= 8 else 0
+            self.assertEqual(false_seams(self.mid, self.base, size, crop), expected)
+            self.assertEqual(false_seams(self.mid, self.mid, size, crop), 0)
+        for x in range(3, 17):
+            self.mid[4 * (19 * 8 + x) + 1] = 18
+        self.assertEqual(false_seams(self.mid, self.base, size, crop), 0)
+        with self.assertRaises(ValueError):
+            false_seams(self.mid, b"", size, crop)
+        with self.assertRaises(ValueError):
+            false_seams(self.mid, self.base, size, (0, 1, 20, 10))
 
     def test_invalid_inputs(self):
         for crop in ((0, 0, 20, 10), (1, -1, 10, 10), (0, 0, 3, 4)):

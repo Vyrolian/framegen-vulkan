@@ -78,10 +78,10 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
     const auto& patchMotion = *image(patches, VK_FORMAT_R16G16B16A16_SFLOAT);
     const auto& dense = *image(quarter, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     const auto& competing = *image(quarter, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    // Ordinary motion needs three 321x181 planes at each timestamp.
+    // Ordinary motion needs two 321x181 planes at each timestamp.
     // Exposure changes reuse this allocation for the 321x181 overlay
     // and 82x92 surface lattices. Keep all fits at full precision.
-    const auto& light = *image({3 * 321, 181}, VK_FORMAT_R32G32B32A32_SFLOAT);
+    const auto& light = *image({2 * 321, 181}, VK_FORMAT_R32G32B32A32_SFLOAT);
     // The images live in `scratch` for this object's whole life, so their handles stay valid for motionImages().
     motionHandles = MotionImages{dense.handle(), competing.handle(), quarter, VK_FORMAT_R16G16B16A16_SFLOAT};
     // A reallocation would leave the image pointers above dangling.
