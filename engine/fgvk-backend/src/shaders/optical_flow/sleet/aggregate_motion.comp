@@ -295,7 +295,8 @@ void main(){
     vec2 p=vec2(loc)+1.;
     vec2 size=vec2(textureSize(first,0));
     ivec2 origin=ivec2(floor(p/4.-.5)),end=textureSize(patches,0)-1;
-    vec2 seed=texelFetch(patches,loc/4,0).xy;
+    vec4 patchInfo=texelFetch(patches,loc/4,0);
+    vec2 seed=patchInfo.xy;
 
     vec2 subject;
     bool protect=protectOutline(loc/4,end,p,size,subject);
@@ -416,6 +417,11 @@ void main(){
         field.xy-=.43*g*err/(dot(g,g)+520.);
         // Preserve the displacement units consumed by the native selector.
         field.xy*=vec2(1280,720)/size;
+        // A slow background sample can still contain the moving object
+        // in one endpoint. Bias visibility towards the uncovered source.
+        float side=patchInfo.z-patchInfo.w;
+        float coverage=smoothstep(.75,2.,abs(side))*(1.-smoothstep(5.,15.,length(field.xy)));
+        field.w=mix(field.w,step(0.,side),coverage);
         imageStore(denseMotion,q,field);
     }
 }

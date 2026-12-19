@@ -137,6 +137,38 @@ vec2 track(vec2 p,bool early,vec2 v,bool filterOnly){
     if(score>min(31.,old*.92) || length(chosen-seed)<9.)return vec2(0.);
     return chosen*dir*.5;
 }
+
+// Require agreement around both endpoints before replacing a short track.
+// Each block spans four quarter texels. Adjacent anchors alternate frames,
+// so votes near the remote endpoint must come from the opposite parity.
+vec2 supportedTrack(ivec2 g,bool early,vec2 backup){
+    vec2 v=vec2(texelFetch(coarse,g,0).zw);
+    if(v==vec2(0.))return backup;
+    ivec2 other=g+ivec2(round((early?-v:v)*.25));
+    vec2 sum=v;
+    vec2 weights=vec2(1.,0.);
+    for(int k=0;k<25;k++){
+        ivec2 offset=ivec2(k%5,k/5)-2;
+        for(int i=0;i<2;i++){
+            ivec2 q=(i==0?g:other)+offset;
+            bool fromFirst=((q.x+q.y)&1)==0;
+            if(fromFirst!=(i==0?early:!early) || q==g)continue;
+            if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,textureSize(coarse,0))))continue;
+            vec2 b=vec2(texelFetch(coarse,q,0).zw);
+            float gain=1.-smoothstep(2.,6.,length(b-v));
+            sum+=gain*b;
+            weights[i]+=gain;
+        }
+    }
+    float total=weights.x+weights.y;
+    if(total<4. || min(weights.x,weights.y)<1.5)return backup;
+    // The short tracker returns half the endpoint separation (<24 texels,
+    // including refinement). Store verified long tracks at full separation
+    // (>=32) so full_fit can distinguish them without another image.
+    vec2 separation=2.*sum/total;
+    return length(separation)>=32.?separation:backup;
+}
+
 void main(){
     ivec2 g=ivec2(gl_GlobalInvocationID.xy);
     bool valid=all(lessThan(g,imageSize(motion)));
@@ -179,6 +211,5 @@ void main(){
         if(ticket<taskCount && gl_SubgroupInvocationID%8u==0u)answers[work]=answer;
     }
     barrier();
-    vec2 trackVector=answers[lane];
-    if(valid)imageStore(motion,g,vec4(shift,trackVector));
+    if(valid)imageStore(motion,g,vec4(shift,supportedTrack(g,early,answers[lane])));
 }

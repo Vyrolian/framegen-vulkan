@@ -70,19 +70,22 @@ vec2 refinePatch(vec2 center, vec2 shift){
     return shift-clamp(delta,vec2(-1),vec2(1));
 }
 
-// One bit per viable endpoint track. The patch stride is at most four,
-// so a 16x8 group and its four-site halo fit in 24 columns and 16 rows.
-shared uint rows[16];
+// One bit per viable endpoint track. A long track can travel four sites
+// to its midpoint. Allow two more sites for support across the boundary.
+shared uint rows[20];
+shared uint hasLongTrack;
 void main(){
     int lane=int(gl_LocalInvocationIndex);
-    if(lane<16)rows[lane]=0u;
-    ivec2 origin=ivec2(gl_WorkGroupID.xy)*ivec2(16,8)*int(4u)/4-4;
+    if(lane<20)rows[lane]=0u;
+    if(lane==0)hasLongTrack=0u;
+    ivec2 origin=ivec2(gl_WorkGroupID.xy)*ivec2(16,8)-6;
     barrier();
-    for(int k=lane;k<384;k+=128){
-        ivec2 pos=origin+ivec2(k%24,k/24);
+    for(int k=lane;k<560;k+=128){
+        ivec2 pos=origin+ivec2(k%28,k/28);
         if(any(lessThan(pos,ivec2(0))) || any(greaterThanEqual(pos,textureSize(coarseMotion,0))))continue;
         vec2 v=texelFetch(coarseMotion,pos,0).zw;
-        if(dot(v,v)>=36.)atomicOr(rows[k/24],1u<<(k%24));
+        if(dot(v,v)>=36.)atomicOr(rows[k/28],1u<<(k%28));
+        if(dot(v,v)>24.*24.)atomicOr(hasLongTrack,1u);
     }
     barrier();
     ivec2 g=ivec2(gl_GlobalInvocationID.xy);
@@ -109,24 +112,41 @@ void main(){
         }
     }
     // Gather endpoint tracks whose projected midpoint is near this patch.
-    // The full-resolution vectors in zw point from midpoint to first frame.
     // Favor tracks supported by nearby patches over isolated close matches.
+    vec2 blocked=vec2(0.);
     if(length(winner)<19.){
+        vec2 longSum=vec2(0.);
+        float mass=0.;
         float top=1.5;
         vec2 proposal=vec2(0.);
         ivec2 end=textureSize(coarseMotion,0)-1;
-        ivec2 corner=own-origin-4;
-        for(int y=0;y<9;y++){
-          uint activeBits=(rows[corner.y+y]>>corner.x)&511u;
+        int radius=hasLongTrack!=0u?6:4;
+        ivec2 corner=own-origin-radius;
+        for(int y=0;y<=2*radius;y++){
+          uint activeBits=(rows[corner.y+y]>>corner.x)&(radius==6?8191u:511u);
           while(activeBits!=0u){
             int x=findLSB(activeBits);
             activeBits&=activeBits-1u;
-            ivec2 delta=ivec2(x,y)-4;
+            ivec2 delta=ivec2(x,y)-radius;
             ivec2 src=own+delta;
             vec2 v=texelFetch(coarseMotion,src,0).zw;
-            vec2 gap=vec2(delta)*8.+(((src.x+src.y)&1)==0?-v:v);
+            bool early=((src.x+src.y)&1)==0;
+            vec2 anchor=vec2(delta)*8.;
+            // supportedTrack stores long tracks at full separation. Vote
+            // at their midpoint and retain the two endpoint footprints
+            // separately for visibility outside the moving surface.
+            if(dot(v,v)>24.*24.){
+                vec2 other=anchor+(early?-v:v);
+                float support=1.-smoothstep(9.,33.,length(.5*(anchor+other)));
+                longSum+=support*v;
+                mass+=support;
+                vec2 distances=vec2(length(anchor),length(other));
+                blocked+=1.-smoothstep(vec2(8.),vec2(28.),early?distances:distances.yx);
+                continue;
+            }
+            vec2 gap=anchor+(early?-v:v);
             float d=dot(gap,gap);
-            if(d>245.)continue;
+            if(any(greaterThan(abs(delta),ivec2(4))) || d>245.)continue;
             vec2 mean=v;
             float weight=1.;
             for(int i=0;i<8;i++){
@@ -146,7 +166,12 @@ void main(){
             if(score>top){top=score;proposal=.5*mean/weight;}
           }
         }
-        if(top>1.5 && length(proposal-winner)>1.5){
+        // Convert endpoint separation in half-resolution texels to a
+        // midpoint shift in quarter texels. Keep the existing fit if
+        // competing votes cancel or the solver already found faster motion.
+        if(mass>=1.5 && length(longSum)>max(32.,4.*length(winner))*mass){
+            winner=.25*longSum/mass;
+        }else if(top>1.5 && length(proposal-winner)>1.5){
             float test=patchError(p,proposal);
             if(test<best+48.+min(170.,(top-1.5)*80.))winner=proposal;
         }
@@ -155,5 +180,5 @@ void main(){
 #ifdef SDR8
     winner=refinePatch(p,winner);
 #endif
-    imageStore(motion,g,vec4(winner,0,0));
+    imageStore(motion,g,vec4(winner,blocked));
 }
