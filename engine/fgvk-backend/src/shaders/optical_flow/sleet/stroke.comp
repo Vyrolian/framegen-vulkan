@@ -535,6 +535,37 @@ void trackResidual(float consensus){
     if(lane==0)imageStore(outputChoice,at,vec4(v,w,peak));
 }
 
+// Grow the slow foreground over its boundary where the dense fit often
+// follows the background. A single isolated patch cannot supply coverage.
+// Read regional alpha and write beside the camera field on the same grid.
+void foregroundCoverage(){
+    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
+    if(any(greaterThanEqual(tile,ivec2(112,58))))return;
+    float hits=0.;
+    for(int k=int(gl_SubgroupInvocationID);k<91;k+=32){
+        ivec2 t=ivec2(k%7,k/7)-ivec2(3,6);
+        ivec2 c=tile+t;
+        if(any(lessThan(c,ivec2(0))) || any(greaterThanEqual(c,ivec2(112,58))))continue;
+        float e=imageLoad(outputChoice,ivec2(672,406)+c).w;
+        hits+=smoothstep(.32,.44,e);
+    }
+    float support=subgroupAdd(hits);
+    // Bound the expansion to tiles that contain slow motion. Each
+    // subgroup covers all 64 dense samples in its own tile.
+    if(support>1.){
+        int lane=int(gl_SubgroupInvocationID);
+        float slow=0.;
+        for(int k=lane;k<64;k+=32){
+            ivec2 q=tile*8+ivec2(k%8,k/8);
+            vec4 field=texelFetch(denseMotion,q,0);
+            slow+=float(length(field.xy)<5. && field.z<.1);
+        }
+        support*=smoothstep(0.,2.,subgroupAdd(slow));
+    }
+    if(gl_SubgroupInvocationID==0u)
+        imageStore(outputChoice,ivec2(560,0)+tile,vec4(smoothstep(1.,2.,support),0.,0.,0.));
+}
+
 void rigid(ivec2 size,vec4 scene){
     int tid=int(gl_LocalInvocationIndex);
     int tile=tid/64, lane=tid%64, base=tile*64;
@@ -553,6 +584,7 @@ void rigid(ivec2 size,vec4 scene){
     if(pan){
         float consensus=cameraSupport();
         trackResidual(consensus);
+        foregroundCoverage();
         trackSurface(consensus);
         secondLayer(consensus);
         panMarks(at,mid,lane,tile,consensus);

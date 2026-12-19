@@ -24,6 +24,41 @@ vec3 readA(vec2 p){return textureLod(first,p/vec2(textureSize(first,0)),0).rgb;}
 vec3 readC(vec2 p){return textureLod(last,p/vec2(textureSize(last,0)),0).rgb;}
 #endif
 
+// Slow matched detail over an independently moving background.
+// One subgroup samples a symmetric patch in both source images.
+float foregroundCore(ivec2 mid,vec2 camera){
+    if(length(camera)<32.)return 0.;
+    // The corner lattice has half the dense resolution. Project across
+    // both half-displacements and require two complete 5x5 footprints.
+    ivec2 offset=ivec2(round(camera*vec2(896.,464.)/vec2(2560.,1440.)));
+    ivec2 radius=abs(offset)+4;
+    if(any(lessThan(mid/2,radius)) || any(greaterThanEqual(mid/2+radius,textureSize(first,0))))return 0.;
+    int lane=int(gl_SubgroupInvocationID);
+    int i=min(lane,24);
+    ivec2 q=mid+4*(ivec2(i%5,i/5)-2);
+    vec4 flow=texelFetch(denseMotion,q,0);
+    vec3 a=texelFetch(first,q/2,0).rgb;
+    vec3 b=texelFetch(last,q/2,0).rgb;
+    vec3 l=texelFetch(first,q/2+offset,0).rgb;
+    vec3 r=texelFetch(last,q/2-offset,0).rgb;
+    float distinct=min(rgbDistance(a,r),rgbDistance(b,l));
+    float slow=1.-smoothstep(2.,6.,2.*length(flow.xy));
+    float diff=rgbDistance(a,b);
+    float match=slow*(1.-smoothstep(.03,.12,flow.z))*(1.-smoothstep(.065,.19,diff));
+    // Keep every lane in the reductions but count each sample only once.
+    float weight=lane<25?.04:0.;
+    float evidence=subgroupAdd(weight*match*smoothstep(.06,.17,distinct));
+    float fixedPixels=subgroupAdd(weight*float(diff<.005));
+    vec3 centerA=subgroupAdd(weight*a),centerB=subgroupAdd(weight*b);
+    vec3 centerL=subgroupAdd(weight*l),centerR=subgroupAdd(weight*r);
+    // Reject flat patches, fixed overlays and equally textured scenery.
+    vec4 variation=subgroupAdd(weight*vec4(rgbDistance(a,centerA),rgbDistance(b,centerB),
+                                          rgbDistance(l,centerL),rgbDistance(r,centerR)));
+    float detail=smoothstep(.07,.13,min(variation.x,variation.y));
+    float simple=1.-smoothstep(.04,.085,max(variation.z,variation.w));
+    return evidence*detail*simple*(1.-smoothstep(.12,.32,fixedPixels));
+}
+
 #define N 32
 void estimate(ivec2 at,ivec2 size){
     bool valid=all(lessThan(at*8,size));
@@ -81,6 +116,7 @@ void estimate(ivec2 at,ivec2 size){
             stationary+=float(rgbDistance(aa.rgb,bb)<.006 && aa.w>.5);
         }
     }
+    float core=foregroundCore(mid,motion);
     vec4 result=vec4(local,denom,slow);
     [[unroll]] for(uint i=16u;i>0u;i>>=1u){
         result+=subgroupShuffleDown(result,i);
@@ -90,7 +126,7 @@ void estimate(ivec2 at,ivec2 size){
     local=result.xy;
     denom=result.z;
     slow=result.w;
-    imageStore(outputChoice,at+ivec2(3*size.x/4,7*size.y/8),vec4(local/max(1.,denom),smoothstep(.5,8.,denom),0.));
+    imageStore(outputChoice,at+ivec2(3*size.x/4,7*size.y/8),vec4(local/max(1.,denom),smoothstep(.5,8.,denom),core));
     imageStore(outputChoice,at+ivec2((size.x+1)/2,0),vec4(motion,smoothstep(.2,1.3,stationary),smoothstep(.20,.64,slow/25.)));
 }
 
