@@ -571,7 +571,6 @@ namespace fgvk::layer {
 #if defined(VK_KHR_present_wait2)
         PFN_vkWaitForPresent2KHR presentWait2{};
 #endif
-        uint64_t presentFeedbackTag{};
         bool refreshQueryConfirmed{false};
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
         PFN_vkGetSwapchainTimingPropertiesEXT swapchainTimingProperties{};
@@ -682,6 +681,7 @@ namespace fgvk::layer {
         [[nodiscard]] VkImage applicationImageFor(uint32_t applicationIndex) const;
         [[nodiscard]] size_t presentationSlotFor(uint32_t applicationIndex) const;
         void ensureInternalPresentSlots(const vk::Vulkan& vk);
+        void createDeferredPresent(const vk::Vulkan& vk);
         [[nodiscard]] bool enqueueInternalRealPresent(const vk::Vulkan& vk,
             const VkPresentInfoKHR& presentInfo, DeferredPresent::Clock::time_point deadline,
             const DeferredPresent::Readiness& implicitReadiness);

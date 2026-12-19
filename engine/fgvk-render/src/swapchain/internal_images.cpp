@@ -104,8 +104,10 @@ namespace fgvk::layer {
         // worker, so it is guarded by the leaf mutex below.
         uint64_t lastReleaseValue{0};
         uint64_t lastCallReleaseValue{0};
-        // Release value of the last rejected prepared real. The retirement path waits for it.
+        // Release value of the last rejected output. The retirement path waits for it.
         uint64_t lastRejectedRealReleaseValue{0};
+        uint64_t lastRejectedCallReleaseValue{0};
+        uint64_t lastRejectedTailValue{0};
         // The leaf mutex protects the game queue's release value and copy timestamp state.
         // It is taken alone or inside queue->mutex, and never held across a submit or blocking wait.
         std::mutex leaf;
@@ -368,13 +370,23 @@ namespace fgvk::layer {
         // FI2b: the signal goes on the timeline of submitQueue, and no other wait is added.
         const ReleaseSignal signal = releaseSignalOn(submitQueue);
         const uint64_t value = signal.value;
-        const std::vector<VkPipelineStageFlags> stages(waits.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-        const std::vector<uint64_t> waitValues(waits.size(), 0);
+        // Worker recovery has at most acquire, preceding and staged waits. Only
+        // a caller's unbounded semaphore list can need dynamic storage.
+        constexpr std::array<VkPipelineStageFlags, 3> stages{
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+        constexpr std::array<uint64_t, 3> waitValues{};
+        std::vector<VkPipelineStageFlags> extraStages;
+        std::vector<uint64_t> extraValues;
+        if (waits.size() > stages.size()) {
+            extraStages.assign(waits.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            extraValues.resize(waits.size());
+        }
         const VkSemaphore releaseHandle = timelineHandle(signal.timeline);
         const VkTimelineSemaphoreSubmitInfo timeline{
             .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-            .waitSemaphoreValueCount = static_cast<uint32_t>(waitValues.size()),
-            .pWaitSemaphoreValues = waitValues.data(),
+            .waitSemaphoreValueCount = static_cast<uint32_t>(waits.size()),
+            .pWaitSemaphoreValues = extraValues.empty() ? waitValues.data() : extraValues.data(),
             .signalSemaphoreValueCount = 1,
             .pSignalSemaphoreValues = &value,
         };
@@ -383,19 +395,21 @@ namespace fgvk::layer {
             .pNext = &timeline,
             .waitSemaphoreCount = static_cast<uint32_t>(waits.size()),
             .pWaitSemaphores = waits.data(),
-            .pWaitDstStageMask = stages.data(),
+            .pWaitDstStageMask = extraStages.empty() ? stages.data() : extraStages.data(),
             .commandBufferCount = 0,
             .pCommandBuffers = nullptr,
             .signalSemaphoreCount = 1,
             .pSignalSemaphores = &releaseHandle,
         };
         // The private queue also signals the F9c tail.
-        const VkResult result = submitPresentRelease(fence, [&] {
+        const auto enqueue = [&] {
             return submitQueue == queue->queue
                 ? submitPrivate(*queue, funcs.QueueSubmit, submit, fence,
                     SubmitTag{.kind = submitKindRelease, .applicationIndex = applicationIndex})
                 : funcs.QueueSubmit(submitQueue, 1, &submit, fence);
-        });
+        };
+        const VkResult result = applicationIndex == UINT32_MAX
+            ? retryAllocationFailure(enqueue) : submitPresentRelease(fence, enqueue);
         if (result == VK_SUCCESS) {
             lastValueOf(signal.timeline) = value;
             if (applicationIndex == UINT32_MAX)
@@ -404,8 +418,17 @@ namespace fgvk::layer {
                 static_cast<void>(ring.complete(applicationIndex, value, signal.timeline));
         } else {
             failSticky(result);
-            if (applicationIndex != UINT32_MAX)
+            if (applicationIndex != UINT32_MAX) {
                 static_cast<void>(ring.complete(applicationIndex, lastValueOf(signal.timeline), signal.timeline));
+            } else {
+                // Even if no drain could be submitted, destruction must still cover the
+                // copy that wrote the lower image, including a call-side preparation.
+                lastRejectedRealReleaseValue = lastReleaseValue;
+                // Generated copies signal the private queue tail, not the real release.
+                lastRejectedTailValue = queue->tailNext;
+                const std::lock_guard leafLock(leaf);
+                lastRejectedCallReleaseValue = lastCallReleaseValue;
+            }
         }
         return result;
     }
@@ -1282,20 +1305,21 @@ namespace fgvk::layer {
     }
 
     VkResult InternalSwapchainImages::waitForRejectedRealRelease(const uint64_t timeoutNs) {
-        uint64_t drained = 0;
+        std::array<uint64_t, 3> values{};
         {
             const std::lock_guard queueLock(impl->queue->mutex);
-            drained = impl->lastRejectedRealReleaseValue;
+            values = {impl->lastRejectedRealReleaseValue, impl->lastRejectedCallReleaseValue,
+                impl->lastRejectedTailValue};
         }
-        if (drained == 0)
-            return VK_SUCCESS;
-        // Rejected real releases run in queue order. Waiting for the last covers them all.
-        const VkSemaphore handle = impl->release->handle();
+        if (!values[0] && !values[1] && !values[2]) return VK_SUCCESS;
+        // A successful private drain also covers the call-side copy it waited on.
+        // A rejected drain records the last submitted values on the two queues.
+        const std::array handles{impl->release->handle(), impl->callRelease->handle(), impl->queue->tail};
         const VkSemaphoreWaitInfo waitInfo{
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1,
-            .pSemaphores = &handle,
-            .pValues = &drained,
+            .semaphoreCount = values[2] ? 3u : values[1] ? 2u : 1u,
+            .pSemaphores = handles.data(),
+            .pValues = values.data(),
         };
         return impl->funcs.WaitSemaphoresKHR(impl->device, &waitInfo, timeoutNs);
     }
@@ -1314,10 +1338,19 @@ namespace fgvk::layer {
     VkResult InternalSwapchainImages::workerAbandon(const VkQueue queue,
             const uint32_t applicationIndex, const VkSemaphore continuation) {
         const std::array waits{continuation};
-        return impl->releaseLocked(queue, applicationIndex, waits);
+        return impl->releaseLocked(queue, applicationIndex, std::span{waits}.first(continuation ? 1 : 0));
     }
 
-    VkResult InternalSwapchainImages::rejectPreparedReal(const VkSemaphore copied, const VkFence fence) {
+    VkResult InternalSwapchainImages::drainFailedOutput(const VkResult error,
+            const std::span<const VkSemaphore> waits, const VkFence fence) {
+        // A lower image that could not be presented stays acquired until destruction.
+        // The rejected-output release signal protects the copy and the wait through retirement.
+        impl->failSticky(error);
+        return impl->releaseLocked(impl->queue->queue, UINT32_MAX, waits, fence);
+    }
+
+    VkResult InternalSwapchainImages::rejectPreparedReal(const VkSemaphore copied, const VkFence fence,
+            bool& drained) {
         const VkResult error = stickyError();
         if (error == VK_SUCCESS) return VK_SUCCESS;
         // The copy already returned the application image to its ring. Drain its lower wait
@@ -1326,7 +1359,8 @@ namespace fgvk::layer {
         const VkResult submitted = impl->releaseLocked(impl->queue->queue, UINT32_MAX, waits, fence);
         std::cerr << "framegen-vulkan: rejected prepared real on invalid swapchain: error="
                   << error << " completion_submit=" << submitted << '\n';
-        return submitted == VK_SUCCESS ? error : submitted;
+        drained = submitted == VK_SUCCESS;
+        return drained ? error : submitted;
     }
 
     VkResult internalRealTryAcquire(void* const owner, uint32_t* const lowerIndex, LowerPoll* const poll) {
@@ -1346,8 +1380,9 @@ namespace fgvk::layer {
             queue, applicationIndex, continuation);
     }
 
-    VkResult internalRealRejectPrepared(void* const owner, const VkSemaphore copied, const VkFence fence) {
-        return static_cast<InternalSwapchainImages*>(owner)->rejectPreparedReal(copied, fence);
+    VkResult internalRealRejectPrepared(void* const owner, const VkSemaphore copied, const VkFence fence,
+            bool& drained) {
+        return static_cast<InternalSwapchainImages*>(owner)->rejectPreparedReal(copied, fence, drained);
     }
 
     VkResult internalRealCallPrepare(void* const owner, const VkQueue callQueue, const uint32_t callFamily,

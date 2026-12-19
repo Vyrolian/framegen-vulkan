@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "swapchain/deferred_present.hpp"
 #include "swapchain/private_present_queue.hpp"
+#include "swapchain/present_feedback_probe.hpp"
 #include <fgvk-common/vulkan/command_buffer.hpp>
 #include <algorithm>
 #include <array>
@@ -1171,43 +1172,56 @@ void overlapAcceptsPresentId() {
     const auto newer = worker.finish(UINT64_MAX);
     expect(newer.has_value() && newer->count == 2, "overlapping second batch did not complete");
 }
-void overlapAcceptsOwnedPresentId() {
+// A caller can omit IDs, then start with 1. Only the on-screen path translates IDs.
+void lateApplicationIds(bool translate) {
 #if defined(VK_KHR_present_id2)
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
-    VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
-    VkSemaphore wait = handle<VkSemaphore>(12);
-    uint32_t image = 0;
-    VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
-        .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
-    uint64_t owned = 101;
-    uint64_t foreign = 102;
-    DeferredPresent worker(queue, present);
-    worker.setOwnedPresentIdStorage(&owned);
+    const auto device = handle<VkDevice>(41);
+    const auto swapchain = handle<VkSwapchainKHR>(11);
+    std::optional<OnScreenProfile> profile;
+    if (translate)
+        profile.emplace(handleBits(device), handleBits(swapchain), 1,
+            [](uint64_t, uint64_t) { return VK_SUCCESS; }, [](const OnScreenRecord&) {});
+    DeferredPresent worker(queue, present, device);
+    if (profile) worker.setOnScreen(&profile->lowerIds(), &profile->watch());
+    PresentFeedbackProbe probe;
+    probe.configure(true);
     lowerResult = VK_SUCCESS;
-    observedId2 = 0;
-    const auto start = DeferredPresent::Clock::now();
-    expect(worker.beginBatch(1, {.overlap = true}), "overlapping head batch rejected");
-    expect(worker.enqueue(info, start), "overlapping head image rejected");
-    worker.closeBatch();
-    expect(worker.beginBatch(2, {.overlap = true}), "overlapping second batch rejected");
-    VkPresentId2KHR foreignIds{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
-        .swapchainCount = 1, .pPresentIds = &foreign};
-    VkPresentInfoKHR foreignInfo = info;
-    foreignInfo.pNext = &foreignIds;
-    expect(worker.enqueue(foreignInfo, start + 1ms), "overlapping second batch rejected an application present ID");
-    VkPresentId2KHR ownedIds{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
-        .swapchainCount = 1, .pPresentIds = &owned};
-    VkPresentInfoKHR ownedInfo = info;
-    ownedInfo.pNext = &ownedIds;
-    expect(worker.enqueue(ownedInfo, start + 1ms), "overlapping second batch rejected the owned present ID");
-    worker.closeBatch();
-    const auto older = worker.finish(UINT64_MAX);
-    expect(older.has_value() && older->count == 1, "overlapping head batch did not complete");
-    const auto newer = worker.finish(UINT64_MAX);
-    expect(newer.has_value() && newer->count == 2, "overlapping owned-ID batch did not complete");
-    expect(observedId2 == 101, "the lower present did not receive the owned present ID");
+    clearPresentLog();
+    for (uint32_t image = 0; image < 3; ++image) {
+        const VkSemaphore wait = handle<VkSemaphore>(12 + image);
+        const uint64_t id = image;
+        const VkPresentId2KHR ids{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
+            .swapchainCount = 1, .pPresentIds = &id};
+        const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .pNext = id ? &ids : nullptr, .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
+            .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+        probe.observeApplicationId(id ? std::optional{id} : std::nullopt, true);
+        expect(!probe.pollTarget(), "probe polled an omitted ID");
+        expect(worker.beginBatch(1, {.overlap = true}) &&
+            worker.enqueue(info, DeferredPresent::Clock::now()), "late ID batch rejected");
+        worker.closeBatch();
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        const auto batch = worker.finish(UINT64_MAX);
+        expect(batch && batch->count == 1 && batch->calls[0].appPresentId == i,
+            "a real lost its application ID");
+    }
+    expect(presentedIds() == (translate ? std::vector<uint64_t>{1, 2, 3} : std::vector<uint64_t>{0, 1, 2}),
+        "lower ID collided with a late first application ID");
+    for (uint64_t id = 1; id <= 2; ++id) {
+        probe.observeApplicationId(std::nullopt);
+        expect(probe.pollTarget() == id, "feedback followed the wrong real");
+        bool called{};
+        expect(DeferredPresent::waitForPresent(device, swapchain, id, 0,
+            [&](uint64_t lowerId, uint64_t) {
+                called = true;
+                return lowerId == id + translate ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+            }) == VK_SUCCESS && called, "wait missed its real");
+    }
+#else
+    static_cast<void>(translate);
 #endif
 }
 // Two overlapping identified batches. Each wait joins its own record: an undelivered
@@ -3222,6 +3236,14 @@ void privateSubmitAppendsTail() {
         "a binary signal did not take value 0 with the tail at its next value");
     expect(queue.tailNext == 2 && queue.tailSubmitted.load() == 2,
         "the second tailed submit did not advance the tail");
+
+    const std::array many{handle<VkSemaphore>(45), handle<VkSemaphore>(46), handle<VkSemaphore>(47)};
+    const VkSubmitInfo larger{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .signalSemaphoreCount = 3, .pSignalSemaphores = many.data()};
+    expect(submitPrivate(queue, recordPrivateSubmit, larger, VK_NULL_HANDLE) == VK_SUCCESS &&
+        privateSubmits.back().signals == std::vector{many[0], many[1], many[2], queue.tail} &&
+        privateSubmits.back().signalValues == std::vector<uint64_t>{0, 0, 0, 3},
+        "a signal list larger than the fixed worker storage lost its tail");
 }
 
 void privateSubmitFailureLeavesTail() {
@@ -4112,9 +4134,275 @@ VkResult stoppingAbandon(void* owner, VkQueue queue, uint32_t, VkSemaphore) {
 }
 }
 
+
+namespace {
+struct WorkerFailures {
+    VkPresentModeKHR activeMode{VK_PRESENT_MODE_IMMEDIATE_KHR};
+    std::vector<VkPresentModeKHR> lowerModes;
+    VkResult failure{VK_SUCCESS};
+    VkSemaphore rejectStaged{};
+    unsigned rejections{}, failedSubmits{}, failedPresents{};
+    bool rejectDrain{};
+};
+WorkerFailures failures;
+
+VkResult VKAPI_CALL captureWorkerPresent(VkQueue queue, const VkPresentInfoKHR* info) {
+    for (auto node = static_cast<const VkBaseInStructure*>(info->pNext); node; node = node->pNext)
+        if (node->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT)
+            failures.activeMode = *reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(node)->pPresentModes;
+    failures.lowerModes.push_back(failures.activeMode);
+    if (!failures.rejectStaged && failures.failedPresents < failures.rejections) {
+        ++failures.failedPresents;
+        return failures.failure;
+    }
+    return recordingPresent(queue, info);
+}
+
+VkResult VKAPI_CALL failSkip(VkQueue queue, uint32_t count, const VkSubmitInfo* submit, VkFence fence) {
+    if (!submit->commandBufferCount && submit->signalSemaphoreCount &&
+            submit->pWaitSemaphores[submit->waitSemaphoreCount - 1] == failures.rejectStaged &&
+            failures.failedSubmits < failures.rejections) {
+        ++failures.failedSubmits;
+        return failures.failure;
+    }
+    return copySubmit(queue, count, submit, fence);
+}
+
+VkResult VKAPI_CALL recordDrain(VkQueue queue, uint32_t count, const VkSubmitInfo* submit, VkFence fence) {
+    if (!count) return fenceSubmit(queue, count, submit, fence);
+    expect(!submit->commandBufferCount && !submit->signalSemaphoreCount,
+        "an emergency drain produced a new binary signal or command");
+    if (failures.rejectDrain) return failures.failure;
+    return copySubmit(queue, count, submit, fence);
+}
+
+struct QueuedBatches {
+    std::shared_ptr<DeferredPresentQueue> queue = std::make_shared<DeferredPresentQueue>();
+    const VkDevice device = handle<VkDevice>(52);
+    const VkSwapchainKHR swapchain = handle<VkSwapchainKHR>(11);
+    DeferredPresent worker{queue, captureWorkerPresent, device, recordDrain};
+    std::array<std::shared_ptr<InternalFake>, 3> images{};
+
+    QueuedBatches() {
+        queue->queue = handle<VkQueue>(7);
+        failures = {};
+        copySubmits.clear();
+        copyPresents.clear();
+        clearSignalledFences();
+        copyAcquireCalls = copyAcquireBusyCalls = 0;
+        copyAcquireResult = VK_SUCCESS;
+        copyAcquireImage = 2;
+        const std::lock_guard lock(mailboxLatch.mutex);
+        mailboxLatch.released = false;
+    }
+
+    void add(uint32_t image, size_t multiplier = 2, VkPresentModeKHR mode = VK_PRESENT_MODE_MAX_ENUM_KHR,
+            bool mailbox = true) {
+        const auto due = DeferredPresent::Clock::now();
+        expect(worker.beginBatch(multiplier, {.device = device, .semaphore = handle<VkSemaphore>(41),
+            .value = 9, .wait = image ? nullptr : mailboxWait, .overlap = true,
+            .acquireAtDeadline = image != 0, .waitForImage = true, .mailbox = mailbox}),
+            "replacement test batch rejected");
+        const VkSwapchainPresentModeInfoEXT modes{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT,
+            .swapchainCount = 1, .pPresentModes = &mode};
+        const auto* chain = mode == VK_PRESENT_MODE_MAX_ENUM_KHR ? nullptr : &modes;
+        VkSemaphore continuation{};
+        for (size_t j = 1; j < multiplier; ++j) {
+            auto copy = generatedCopy();
+            copy.submit = failSkip;
+            copy.internalImages = true;
+            copy.preceding = continuation;
+            copy.staged = handle<VkSemaphore>(100 + image * 10 + j);
+            continuation = copy.continuation = handle<VkSemaphore>(200 + image * 10 + j);
+            copy.fence = j + 1 == multiplier ? handle<VkFence>(64 + image) : VK_NULL_HANDLE;
+            expect(worker.enqueueGeneratedCopy(swapchain, chain, due, copy), "test generated copy rejected");
+        }
+        const VkFence fence = handle<VkFence>(300 + image);
+        const VkSwapchainPresentFenceInfoEXT fences{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
+            .pNext = chain, .swapchainCount = 1, .pFences = &fence};
+        const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = &fences,
+            .waitSemaphoreCount = 1, .pWaitSemaphores = &continuation,
+            .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+        images[image] = std::make_shared<InternalFake>();
+        images[image]->presentWait = handle<VkSemaphore>(90 + image);
+        expect(worker.enqueueInternalReal(info, due, internalCopy(images[image], image)), "test real rejected");
+        worker.closeBatch();
+    }
+
+    void release() {
+        {
+            const std::lock_guard lock(mailboxLatch.mutex);
+            mailboxLatch.released = true;
+        }
+        mailboxLatch.changed.notify_all();
+    }
+};
+
+void replacementCarriesPresentMode() {
+    constexpr auto omitted = VK_PRESENT_MODE_MAX_ENUM_KHR;
+    constexpr auto immediate = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    constexpr auto mailbox = VK_PRESENT_MODE_MAILBOX_KHR;
+    constexpr auto fifo = VK_PRESENT_MODE_FIFO_KHR;
+    for (const auto& modes : std::vector<std::vector<VkPresentModeKHR>>{
+            {mailbox, omitted}, {mailbox, omitted, omitted}, {mailbox, immediate, omitted},
+            {mailbox, omitted, immediate}, {immediate, immediate, immediate}, {fifo, omitted}}) {
+        QueuedBatches batches;
+        const bool replace = modes.front() != fifo;
+        for (size_t i = 0; i < modes.size(); ++i)
+            batches.add(static_cast<uint32_t>(i), 2, modes[i], replace);
+        batches.release();
+        VkPresentModeKHR expected = immediate;
+        std::vector<VkPresentModeKHR> lowerModes;
+        for (size_t i = 0; i < modes.size(); ++i) {
+            if (modes[i] != omitted) expected = modes[i];
+            const bool stale = replace && i + 1 < modes.size();
+            if (!stale) lowerModes.insert(lowerModes.end(), 2, expected);
+            const auto batch = batches.worker.finish(1'000'000'000);
+            expect(batch && batch->count == 2 && batch->calls[0].skipped == stale &&
+                batch->calls[1].skipped == stale, "present mode changed whole-batch skip decisions");
+        }
+        expect(failures.lowerModes == lowerModes, "a replacement lost or replayed a persistent mode change");
+    }
+}
+
+
+void lowerFailureDrainsOnce() {
+    for (const auto error : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY}) {
+        for (const bool internal : {false, true}) {
+            for (const bool persistent : {false, true}) {
+                for (const bool rejectDrain : {false, true}) {
+                    if (!persistent && rejectDrain) continue;
+                    QueuedBatches batches;
+                    failures.failure = error;
+                    failures.rejections = persistent ? 2 : 1;
+                    failures.rejectDrain = rejectDrain;
+                    const auto wait = handle<VkSemaphore>(11);
+                    const auto copied = handle<VkSemaphore>(90);
+                    const auto fence = handle<VkFence>(internal ? 300 : 301);
+                    const uint64_t id = 16;
+                    const VkPresentIdKHR ids{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
+                        .swapchainCount = 1, .pPresentIds = &id};
+                    const VkSwapchainPresentFenceInfoEXT fences{
+                        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
+                        .pNext = &ids, .swapchainCount = 1, .pFences = &fence,
+                    };
+                    const uint32_t image = 0;
+                    const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                        .pNext = &fences, .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
+                        .swapchainCount = 1, .pSwapchains = &batches.swapchain, .pImageIndices = &image};
+                    auto fake = std::make_shared<InternalFake>();
+                    fake->presentWait = copied;
+                    expect(internal ? batches.worker.enqueueInternalReal(info, DeferredPresent::Clock::now(),
+                        internalCopy(fake, image)) : batches.worker.enqueue(info, DeferredPresent::Clock::now()),
+                        "allocation failure test job rejected");
+                    const auto done = batches.worker.finish(1'000'000'000);
+                    expect(done && done->count == 1 && done->result == (persistent ? error : VK_SUCCESS) &&
+                        done->calls[0].skipped == persistent && failures.lowerModes.size() == 2 &&
+                        done->calls[0].unsubmittedPresentFence == (rejectDrain ? fence : VK_NULL_HANDLE),
+                        "lower allocation failure lost its retry, result, or fence disposition");
+                    expect(copyPresents.size() == (persistent ? 0u : 1u) &&
+                        copySubmits.size() == (persistent && !rejectDrain ? 1u : 0u) &&
+                        signalledFences().empty(), "a wait or fence was lost or consumed twice");
+                    if (!copySubmits.empty()) {
+                        const auto& drain = copySubmits.front();
+                        expect(drain.waits == 1 && drain.waitSemaphores[0] == (internal ? copied : wait) &&
+                            drain.fence == fence, "the release fence did not follow the copy wait");
+                    }
+                    if (!persistent) continue;
+                    expect(DeferredPresent::waitForPresent(batches.device, batches.swapchain, id, 0,
+                        [](uint64_t, uint64_t) { return VK_SUCCESS; }) == error,
+                        "a rejected present ID was sent to the driver");
+                    // Even a later private real must not reacquire the stranded lower image.
+                    auto later = std::make_shared<InternalFake>();
+                    const auto nextWait = handle<VkSemaphore>(12);
+                    auto next = info;
+                    next.pNext = nullptr;
+                    next.pWaitSemaphores = &nextWait;
+                    expect(batches.worker.enqueueInternalReal(next, DeferredPresent::Clock::now(),
+                        internalCopy(later, image)), "failed-swapchain drain rejected");
+                    const auto retired = batches.worker.finish(1'000'000'000);
+                    expect(retired && retired->result == error && !later->tryCalls && !later->submits &&
+                        later->abandons == 1 && later->abandonedContinuation == nextWait,
+                        "the failed worker reacquired an image or stranded a later real");
+                }
+            }
+        }
+    }
+}
+
+void generatedLowerFailureKeepsItsContinuation() {
+    QueuedBatches batches;
+    failures.failure = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    failures.rejections = 2;
+    batches.add(0);
+    batches.release();
+    const auto done = batches.worker.finish(1'000'000'000);
+    const auto& image = *batches.images[0];
+    expect(done && done->result == failures.failure && done->count == 2 &&
+        done->calls[0].skipped && done->calls[1].skipped && copySubmits.size() == 2 &&
+        copySubmits[0].signals == 2 && copySubmits[1].waits == 1 &&
+        copySubmits[1].waitSemaphores[0] == copySubmits[0].signalSemaphores[0] &&
+        image.abandons == 1 && image.abandonedContinuation == copySubmits[0].signalSemaphores[1] &&
+        signalledFences() == std::vector{handle<VkFence>(300)},
+        "a failed lower generated present lost the copy wait or its valid continuation");
+}
+
+void rejectedSkipDrainReportsMissingFence() {
+    QueuedBatches batches;
+    failures.failure = VK_ERROR_OUT_OF_HOST_MEMORY;
+    failures.rejections = 2;
+    failures.rejectStaged = handle<VkSemaphore>(101);
+    failures.rejectDrain = true;
+    batches.add(0);
+    batches.add(1);
+    batches.release();
+    const auto done = batches.worker.finish(1'000'000'000);
+    expect(done && done->result == failures.failure && done->calls[0].unsubmittedRenderFence == handle<VkFence>(64) &&
+        !batches.images[0]->abandonedContinuation, "a permanently rejected drain retained an unsignallable slot fence");
+}
+
+void failedSkipNeverWaitsForMissingSignal() {
+    for (const auto error : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY})
+        for (const size_t multiplier : {2u, 4u})
+            for (size_t failed = 1; failed < multiplier; ++failed)
+                for (const bool persistent : {false, true}) {
+                    QueuedBatches batches;
+                    failures.failure = error;
+                    failures.rejectStaged = handle<VkSemaphore>(100 + failed);
+                    failures.rejections = persistent ? 2 : 1;
+                    batches.add(0, multiplier);
+                    batches.add(1);
+                    batches.release();
+                    const auto first = batches.worker.finish(1'000'000'000);
+                    const auto next = batches.worker.finish(1'000'000'000);
+                    expect(first && first->count == multiplier && next && next->count == 2 &&
+                        first->result == (persistent ? error : VK_SUCCESS) &&
+                        failures.failedSubmits == failures.rejections, "failed skip retry or join was incorrect");
+                    expect(copySubmits.size() == multiplier, "generated work was lost or double submitted");
+                    for (size_t i = 1; i < multiplier; ++i) {
+                        const auto& submit = copySubmits[i - 1];
+                        const bool chained = i > 1 && (!persistent || i <= failed);
+                        expect(submit.waits == (chained ? 2u : 1u) &&
+                            submit.waitSemaphores[submit.waits - 1] == handle<VkSemaphore>(100 + i) &&
+                            (!chained || submit.waitSemaphores[0] == handle<VkSemaphore>(199 + i)) &&
+                            submit.signals == (persistent && i >= failed ? 0u : 1u),
+                            "a generated drain lost a producer or waited on a missing signal");
+                        expect(submit.fence == (i + 1 == multiplier ? handle<VkFence>(64) : VK_NULL_HANDLE),
+                            "a failed skip lost the slot fence");
+                    }
+                    const auto& image = *batches.images[0];
+                    expect(image.tryCalls == 0 && image.abandons == 1 && !image.submits &&
+                        image.abandonedContinuation == (persistent ? VK_NULL_HANDLE :
+                            handle<VkSemaphore>(199 + multiplier)), "real waited for the failed generated signal");
+                    expect(signalledFences() == (persistent ? std::vector{handle<VkFence>(300), handle<VkFence>(301)}
+                        : std::vector{handle<VkFence>(300)}), "failed skip did not settle the present fences");
+                }
+}
+}
+
 // Block A until B and C are queued. Neither stale batch may consume a lower image
 // or a future output slot. The generated chain still releases its private real.
-void mailboxReplacesPrivateBatches(const bool mailbox, const bool releaseError, const bool owned = false) {
+void mailboxReplacesPrivateBatches(const bool mailbox, const bool releaseError, const bool onlyId2 = false) {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
     const auto device = handle<VkDevice>(52);
@@ -4131,7 +4419,6 @@ void mailboxReplacesPrivateBatches(const bool mailbox, const bool releaseError, 
         mailboxLatch.released = false;
     }
     uint64_t id{};
-    if (owned) worker.setOwnedPresentIdStorage(&id);
     const auto future = DeferredPresent::Clock::now() + 1s;
     std::array<std::shared_ptr<InternalFake>, 3> images;
     const std::array<size_t, 3> limits{2, 4, 2};
@@ -4164,7 +4451,7 @@ void mailboxReplacesPrivateBatches(const bool mailbox, const bool releaseError, 
 #if defined(VK_KHR_present_id2)
         const VkPresentId2KHR tag{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, .pNext = &fences,
             .swapchainCount = 1, .pPresentIds = &id};
-        if (owned || i == 1) chain = &tag;
+        if (onlyId2 || i == 1) chain = &tag;
 #endif
         const auto image = static_cast<uint32_t>(i);
         const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = chain,
@@ -4185,8 +4472,7 @@ void mailboxReplacesPrivateBatches(const bool mailbox, const bool releaseError, 
                 return VK_SUCCESS;
             }, application);
     };
-    if (!owned)
-        expect(wait(501) == VK_TIMEOUT && driverWaits == 0, "an undecided ID reached a lower wait");
+    expect(wait(501) == VK_TIMEOUT && driverWaits == 0, "an undecided ID reached a lower wait");
     {
         const std::lock_guard lock(mailboxLatch.mutex);
         mailboxLatch.released = true;
@@ -4217,10 +4503,7 @@ void mailboxReplacesPrivateBatches(const bool mailbox, const bool releaseError, 
             expect(image.tryCalls == 1 && image.submits == 1 && image.abandons == 0,
                 "a retained real did not present normally");
     }
-    if (owned) {
-        expect(worker.pendingOrSkippedTag(501) && worker.pendingOrSkippedTag(502) &&
-            !worker.pendingOrSkippedTag(503), "feedback probe lost track of replaced tags");
-    } else if (mailbox) {
+    if (mailbox) {
         expect(wait(501) == (releaseError ? VK_ERROR_DEVICE_LOST : VK_SUCCESS) &&
             wait(502) == VK_SUCCESS && wait(502, false) == VK_TIMEOUT && driverWaits == 0,
             "a replaced ID hung, reached the driver, or confirmed display feedback");
@@ -4321,7 +4604,7 @@ void stoppedInternalRealSignalsItsFenceOnce() {
         "a stopped job's application present fence was not signalled exactly once");
 }
 
-void preparedInternalRealCompletesLocallyAfterSwapchainError() {
+void preparedInternalRealCompletesLocallyAfterSwapchainError(bool failDrain) {
     auto queue = std::make_shared<DeferredPresentQueue>();
     queue->queue = handle<VkQueue>(7);
     DeferredPresent worker(queue, recordingPresent, VK_NULL_HANDLE, fenceSubmit);
@@ -4342,12 +4625,14 @@ void preparedInternalRealCompletesLocallyAfterSwapchainError() {
     auto fake = std::make_shared<InternalFake>();
     fake->callWait = copyWait;
     auto copy = internalCallCopy(fake, applicationImage, 4);
-    copy.rejectPrepared = [](void* owner, VkSemaphore copied, VkFence applicationFence) {
+    if (failDrain) fake->abandonResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    copy.rejectPrepared = [](void* owner, VkSemaphore copied, VkFence applicationFence, bool& drained) {
         auto& state = *static_cast<InternalFake*>(owner);
         expect(copied == state.callWait && applicationFence == handle<VkFence>(0x44),
             "rejected prepared output lost the copy wait or application fence");
         ++state.abandons;
-        return VK_ERROR_OUT_OF_DATE_KHR;
+        drained = state.abandonResult == VK_SUCCESS;
+        return drained ? VK_ERROR_OUT_OF_DATE_KHR : state.abandonResult;
     };
     expect(worker.beginBatch(1), "rejected prepared batch did not open");
     expect(worker.enqueueInternalReal(info, DeferredPresent::Clock::now(), copy),
@@ -4355,8 +4640,9 @@ void preparedInternalRealCompletesLocallyAfterSwapchainError() {
     worker.closeBatch();
     const auto completion = worker.finish(UINT64_MAX);
     expect(completion && completion->count == 1 && completion->calls[0].skipped &&
-        completion->result == VK_ERROR_OUT_OF_DATE_KHR,
-        "prepared output did not propagate the swapchain error");
+        completion->result == (failDrain ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_OUT_OF_DATE_KHR) &&
+        completion->calls[0].unsubmittedPresentFence == (failDrain ? fence : VK_NULL_HANDLE),
+        "prepared output did not propagate the swapchain error and its fence state");
     expect(fake->callCalls == 1 && fake->abandons == 1 && copyPresents.empty() && signalledFences().empty(),
         "prepared output was not rejected locally exactly once");
 }
@@ -4364,9 +4650,14 @@ void preparedInternalRealCompletesLocallyAfterSwapchainError() {
 // (X3c) A present whose lower present received the fence never gets a layer signal, whatever that
 // present returned: plain and internal outputs, with success, out-of-date and surface loss.
 void presentedJobsKeepTheirFenceForTheLowerPresent() {
-    for (const VkResult lower : {VK_SUCCESS, VK_ERROR_OUT_OF_DATE_KHR, VK_ERROR_SURFACE_LOST_KHR}) {
+    for (const VkResult lower : {VK_SUCCESS, VK_ERROR_OUT_OF_DATE_KHR,
+#if defined(VK_EXT_present_timing)
+            VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT,
+#endif
+            VK_ERROR_SURFACE_LOST_KHR}) {
         for (const bool internal : {false, true}) {
             lowerResult = lower;
+            const auto before = calls.load();
             auto queue = std::make_shared<DeferredPresentQueue>();
             queue->queue = handle<VkQueue>(7);
             DeferredPresent worker(queue, present, VK_NULL_HANDLE, fenceSubmit);
@@ -4396,8 +4687,8 @@ void presentedJobsKeepTheirFenceForTheLowerPresent() {
             expect(completion && completion->count == 1 && !completion->calls[0].skipped &&
                 completion->calls[0].result == lower,
                 "fenced presented output was skipped or lost its lower result");
-            expect(observedFence == fence,
-                "the lower present did not receive the application present fence");
+            expect(observedFence == fence && calls == before + 1,
+                "an enqueued lower present was retried or lost the application present fence");
             expect(signalledFences().empty(),
                 "the layer signalled a present fence that the lower present had received");
         }
@@ -5750,7 +6041,7 @@ int main(int argc, char** argv) {
     trueFifoQueuedBatchHoldsUntilHeadPresents(); trueFifoQueuedMiddleBatchHoldsGame();
     trueFifoSingleBatchDoesNotHoldGame(); ordinaryQueuedBatchDoesNotHoldGame();
     overlapAcquireDoesNotDrainFutureOutputs();
-    overlapRingOfThree(); overlapAcceptsPresentId(); overlapAcceptsOwnedPresentId(); crossBatchChaining();
+    overlapRingOfThree(); overlapAcceptsPresentId(); lateApplicationIds(false); lateApplicationIds(true); crossBatchChaining();
     twoIdentifiedBatchesJoinTheirOwnRecords(); threeIdentifiedBatchesJoinInAnyOrder();
     timingRequestIsCopiedAndRebuilt(); sixKnownNodesAreAccepted();
     overlappedChainShiftsLaterOutputs();
@@ -5770,6 +6061,11 @@ int main(int argc, char** argv) {
     generatedCopyTailKeepsSpacingWithoutLimit(true);
     lateGeneratedUsesOneAttempt(); readinessExtensionIsBounded();
     nonOverlapKeepsSkipBehaviour(); compressedPairsAreCounted(); copyTailFloorKeepsAbsoluteSlots();
+    replacementCarriesPresentMode();
+    failedSkipNeverWaitsForMissingSignal();
+    rejectedSkipDrainReportsMissingFence();
+    lowerFailureDrainsOnce();
+    generatedLowerFailureKeepsItsContinuation();
     mailboxReplacesPrivateBatches(true, false);
     mailboxReplacesPrivateBatches(true, true);
     mailboxReplacesPrivateBatches(false, false);
@@ -5793,7 +6089,8 @@ int main(int argc, char** argv) {
     // X3 last: presentedJobsKeepTheirFenceForTheLowerPresent uses the shared `present` fake, which
     // counts calls for the earlier lifecycle test.
     skippedInternalRealSignalsItsFenceOnce(); stoppedInternalRealSignalsItsFenceOnce();
-    preparedInternalRealCompletesLocallyAfterSwapchainError();
+    preparedInternalRealCompletesLocallyAfterSwapchainError(false);
+    preparedInternalRealCompletesLocallyAfterSwapchainError(true);
     presentedJobsKeepTheirFenceForTheLowerPresent(); skippedGeneratedCopySignalsItsFenceOnce();
     reflexMarkersEncloseEachWorkerPresent();
     realPresentLeadMovesRealEarlier();

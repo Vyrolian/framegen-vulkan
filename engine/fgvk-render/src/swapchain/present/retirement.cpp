@@ -141,7 +141,21 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
                 });
                 present_diagnostics::logPacingOutput(this->diagnosticsState.contextId, call.swapchain, sample);
             }
-        if (completion.result != VK_SUCCESS)
+        if (completion.result < 0) {
+            // Admission optimistically associated both kinds of fences. A failed
+            // emergency submission never queued their signals. Retire only those
+            // exact handles and keep the swapchain failed through destruction.
+            for (size_t i = 0; i < completion.count; ++i) {
+                const auto& call = completion.calls[i];
+                if (call.unsubmittedPresentFence)
+                    for (auto& slot : this->presentRetirementFences)
+                        if (slot.fence.handle() == call.unsubmittedPresentFence) slot.associated = false;
+                if (call.unsubmittedRenderFence)
+                    for (auto& slot : this->renderSlots)
+                        if (slot.fence.handle() == call.unsubmittedRenderFence) slot.inFlight = false;
+            }
+        }
+        if (completion.result != VK_SUCCESS && this->deferredPresentResult >= 0)
             this->deferredPresentResult = completion.result;
     };
     report(*first);
@@ -166,21 +180,32 @@ DeferredPresent::Readiness Swapchain::deferredPresentReadiness() const {
     };
 }
 
+void Swapchain::createDeferredPresent(const vk::Vulkan& vk) {
+    try {
+        DeferredPresent::FailureDrain drain;
+        if (this->internalPresent && this->internalPresent->keepAlive) {
+            drain = [owner = this->internalPresent->keepAlive](VkResult error,
+                    std::span<const VkSemaphore> waits, VkFence fence) {
+                return owner->drainFailedOutput(error, waits, fence);
+            };
+        }
+        this->deferredPresent = std::make_unique<DeferredPresent>(this->info.deferredPresentQueue,
+            vk.df().QueuePresentKHR, vk.dev(), vk.df().QueueSubmit, std::move(drain));
+        this->deferredPresent->setReflexMarkers(this->reflexMarkers);
+        this->attachDeferredOnScreen();
+    } catch (const std::exception&) {
+        // Thread/resource exhaustion retains synchronous delivery.
+    }
+}
+
 bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t limit,
         const uint64_t readyValue, const DiagnosticsClock::time_point readyDeadline,
         const std::optional<DiagnosticsClock::time_point> releasedOutputLimit,
         const bool overlap, const bool justInTime, const DiagnosticsClock::duration outputInterval,
         const DiagnosticsClock::time_point arrival) {
     if (!this->info.deferredPresentQueue) return false;
-    if (!this->deferredPresent) {
-        try {
-            this->deferredPresent = std::make_unique<DeferredPresent>(
-                this->info.deferredPresentQueue, vk.df().QueuePresentKHR, vk.dev(), vk.df().QueueSubmit);
-            this->deferredPresent->setOwnedPresentIdStorage(&this->presentFeedbackTag);
-            this->deferredPresent->setReflexMarkers(this->reflexMarkers);
-            this->attachDeferredOnScreen();
-        } catch (const std::exception&) { return false; }
-    }
+    if (!this->deferredPresent) this->createDeferredPresent(vk);
+    if (!this->deferredPresent) return false;
     auto readiness = this->deferredPresentReadiness();
     readiness.device = vk.dev();
     readiness.semaphore = this->syncSemaphore->handle();
@@ -364,17 +389,7 @@ VkResult Swapchain::queuePresentWithRetirementFence(
         // acquired and copied on the worker or synchronously below, never by the caller.
         const bool internalReal = this->internalPresent && observation.applicationImage;
         if (this->deferredPresentDeadline && this->info.deferredPresentQueue) {
-            if (!this->deferredPresent) {
-                try {
-                    this->deferredPresent = std::make_unique<DeferredPresent>(
-                        this->info.deferredPresentQueue, vk.df().QueuePresentKHR, vk.dev(), vk.df().QueueSubmit);
-                    this->deferredPresent->setOwnedPresentIdStorage(&this->presentFeedbackTag);
-                    this->deferredPresent->setReflexMarkers(this->reflexMarkers);
-                    this->attachDeferredOnScreen();
-                } catch (const std::exception&) {
-                    // Thread/resource exhaustion retains synchronous delivery.
-                }
-            }
+            if (!this->deferredPresent) this->createDeferredPresent(vk);
             // A standalone batch still carries the swapchain's timing and diagnostics settings.
             const auto implicitReadiness = this->deferredPresentReadiness();
             const bool admitted = this->deferredPresent && (internalReal
@@ -590,17 +605,14 @@ VkResult Swapchain::queuePresentWithRetirementFence(
 
     auto& slot = this->presentRetirementFences.at(imageIndex);
     try {
-        if (slot.associated) {
-            if (!slot.fence.wait(vk, 0)) {
-                if (!this->presentRetirementBusyLogged) {
-                    std::cerr << "framegen-vulkan: presentation retirement fence "
-                                 "remained busy after image reacquisition; "
-                                 "this present will not trigger live recreation\n";
-                    this->presentRetirementBusyLogged = true;
-                }
-                return lowerPresent(presentInfo);
+        if (!retirePresentFence(slot.associated, [&] { return slot.fence.wait(vk, 0); })) {
+            if (!this->presentRetirementBusyLogged) {
+                std::cerr << "framegen-vulkan: presentation retirement fence "
+                             "remained busy after image reacquisition; "
+                             "this present will not trigger live recreation\n";
+                this->presentRetirementBusyLogged = true;
             }
-            slot.associated = false;
+            return lowerPresent(presentInfo);
         }
         if (slot.used)
             slot.fence.reset(vk);
@@ -634,30 +646,39 @@ bool Swapchain::waitForPresentRetirement(
     const auto started = std::chrono::steady_clock::now();
     const auto deferred = this->completeDeferredPresent(timeoutNs);
     if (deferred == VK_NOT_READY || deferred == VK_TIMEOUT) return false;
+    const auto remaining = [&](const uint64_t budget) -> uint64_t {
+        if (budget == UINT64_MAX) return budget;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        return budget - std::min(budget, static_cast<uint64_t>(elapsed));
+    };
     for (auto& slot : this->presentRetirementFences) {
-        if (!slot.associated)
-            continue;
-
-        uint64_t remaining = timeoutNs;
-        if (timeoutNs != UINT64_MAX) {
-            const auto elapsed = std::chrono::duration_cast<
-                std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - started
-                ).count();
-            if (elapsed >= static_cast<int64_t>(timeoutNs))
-                remaining = 0;
-            else
-                remaining = timeoutNs - static_cast<uint64_t>(elapsed);
-        }
         try {
-            if (!slot.fence.wait(vk, remaining))
+            if (!retirePresentFence(slot.associated, [&] { return slot.fence.wait(vk, remaining(timeoutNs)); }))
                 return false;
         } catch (const std::exception& error) {
             std::cerr << "framegen-vulkan: presentation retirement fence wait "
                          "failed: " << error.what() << '\n';
             return false;
         }
-        slot.associated = false;
+    }
+    // A failed lower generated present can leave a copy in flight even though no
+    // presentation fence was submitted. A device without a private queue tail
+    // still has its submitted render-slot fences. The zero-time poll below already
+    // checks them on ordinary background retirement.
+    if (allocationFailure(deferred) && timeoutNs && this->info.deferredPresentQueue &&
+            !this->info.deferredPresentQueue->tail) {
+        const auto budget = std::min<uint64_t>(timeoutNs, 2'000'000'000);
+        try {
+            for (auto& slot : this->renderSlots) {
+                if (!slot.inFlight) continue;
+                if (!slot.fence.wait(vk, remaining(budget))) return false;
+                slot.inFlight = false;
+            }
+        } catch (const std::exception& error) {
+            std::cerr << "framegen-vulkan: failed output retirement wait failed: " << error.what() << '\n';
+            return false;
+        }
     }
     if (timeoutNs == 0) {
         // Presentation can finish while history-only backend work is still

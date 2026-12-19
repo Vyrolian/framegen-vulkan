@@ -474,7 +474,10 @@ namespace fgvk::layer {
             uint32_t lowerIndex, VkSemaphore continuation, VkSemaphore* presentWait);
         [[nodiscard]] VkResult workerAbandon(VkQueue queue, uint32_t applicationIndex,
             VkSemaphore continuation);
-        [[nodiscard]] VkResult rejectPreparedReal(VkSemaphore copied, VkFence fence);
+        [[nodiscard]] VkResult rejectPreparedReal(VkSemaphore copied, VkFence fence, bool& drained);
+        /// Stop acquisition and track the drain of known waits before lower destruction.
+        [[nodiscard]] VkResult drainFailedOutput(VkResult error, std::span<const VkSemaphore> waits,
+            VkFence fence);
 
         /// FI2: the copy of a real made at its present call on the game queue (callQueue, of family callFamily).
         /// Caller holds queue->mutex. It refuses, leaving the image for the worker, when the copy was recorded for
@@ -485,7 +488,7 @@ namespace fgvk::layer {
             uint32_t applicationIndex, VkSemaphore continuation, uint32_t* lowerIndex,
             VkSemaphore* presentWait, bool* consumed);
 
-        /// Waits for the last rejected prepared real's release before destroying the lower swapchain.
+        /// Waits for the last rejected output's release before destroying the lower swapchain.
         [[nodiscard]] VkResult waitForRejectedRealRelease(uint64_t timeoutNs);
 
         /// T3b, diagnostics only (pacing profile with GPU split): time each copy on the GPU.
@@ -535,7 +538,7 @@ namespace fgvk::layer {
         VkSemaphore* presentWait);
     [[nodiscard]] VkResult internalRealAbandon(void* owner, VkQueue queue,
         uint32_t applicationIndex, VkSemaphore continuation);
-    [[nodiscard]] VkResult internalRealRejectPrepared(void* owner, VkSemaphore copied, VkFence fence);
+    [[nodiscard]] VkResult internalRealRejectPrepared(void* owner, VkSemaphore copied, VkFence fence, bool& drained);
     [[nodiscard]] VkResult internalRealCallPrepare(void* owner, VkQueue callQueue, uint32_t callFamily,
         uint32_t applicationIndex, VkSemaphore continuation, uint32_t* lowerIndex,
         VkSemaphore* presentWait, bool* consumed);

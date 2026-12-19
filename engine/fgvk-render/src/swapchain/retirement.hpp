@@ -364,15 +364,23 @@ namespace fgvk::layer {
         return submit(queue, 0, nullptr, fence);
     }
 
+    /// vkQueueSubmit and vkQueuePresentKHR leave resources unchanged on these errors.
+    [[nodiscard]] constexpr bool allocationFailure(const VkResult result) noexcept {
+        return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+
+    /// Retry exactly once only when nothing could have been enqueued.
+    template<typename Submit>
+    [[nodiscard]] VkResult retryAllocationFailure(Submit&& submit) {
+        const VkResult result = submit();
+        return allocationFailure(result) ? submit() : result;
+    }
+
     /// An allocation failure leaves the waits and fence untouched. Retry the
     /// fenced drain together so the fence still follows any cross-queue copy.
     template<typename Submit>
     [[nodiscard]] VkResult submitPresentRelease(const VkFence fence, Submit&& submit) {
-        const VkResult result = submit();
-        if (fence != VK_NULL_HANDLE &&
-                (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY))
-            return submit();
-        return result;
+        return fence != VK_NULL_HANDLE ? retryAllocationFailure(submit) : submit();
     }
 
     /// WSI surface loss and out-of-date still enqueue the present's waits and
@@ -452,6 +460,16 @@ namespace fgvk::layer {
             info->pFences[swapchainIndex] != VK_NULL_HANDLE;
     }
 
+    /// Both reuse and destruction need completion of any enqueued fence signal.
+    /// Keep a busy or failed association intact for the next retirement attempt.
+    template<typename Wait>
+    [[nodiscard]] bool retirePresentFence(bool& associated, Wait&& wait) {
+        if (!associated) return true;
+        if (!wait()) return false;
+        associated = false;
+        return true;
+    }
+
     /// These results retain the queued present operation, including its
     /// maintenance1 fence signal. Allocation or device-loss failures do not
     /// provide that guarantee and must not leave an unsignalable fence tracked.
@@ -461,6 +479,9 @@ namespace fgvk::layer {
             result == VK_SUBOPTIMAL_KHR ||
             result == VK_ERROR_OUT_OF_DATE_KHR ||
             result == VK_ERROR_SURFACE_LOST_KHR ||
+#if defined(VK_EXT_present_timing)
+            result == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT ||
+#endif
             result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT;
     }
 

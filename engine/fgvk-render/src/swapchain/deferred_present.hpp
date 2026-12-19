@@ -24,10 +24,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -225,16 +227,27 @@ inline VkResult submitPrivate(DeferredPresentQueue& q, const PFN_vkQueueSubmit s
                 original->signalSemaphoreValueCount != info.signalSemaphoreCount))
             return submit(q.queue, 1, &info, fence);
     }
-    std::vector<VkSemaphore> signals;
-    std::vector<uint64_t> values(info.signalSemaphoreCount, 0);
-    signals.reserve(info.signalSemaphoreCount + 1u);
-    for (uint32_t i = 0; i < info.signalSemaphoreCount; ++i)
-        signals.push_back(info.pSignalSemaphores[i]);
+    // A worker copy has at most two signals plus the tail. Even an emergency
+    // drain after host allocation failure must be able to append its tail.
+    if (info.signalSemaphoreCount == UINT32_MAX) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    const uint32_t signalCount = info.signalSemaphoreCount + 1;
+    std::array<VkSemaphore, 3> localSignals{};
+    std::array<uint64_t, 3> localValues{};
+    std::vector<VkSemaphore> extraSignals;
+    std::vector<uint64_t> extraValues;
+    if (signalCount > localSignals.size()) {
+        extraSignals.resize(signalCount);
+        extraValues.resize(signalCount);
+    }
+    auto* signals = extraSignals.empty() ? localSignals.data() : extraSignals.data();
+    auto* values = extraValues.empty() ? localValues.data() : extraValues.data();
+    if (info.signalSemaphoreCount)
+        std::copy_n(info.pSignalSemaphores, info.signalSemaphoreCount, signals);
     if (original && original->signalSemaphoreValueCount != 0)
-        std::copy_n(original->pSignalSemaphoreValues, info.signalSemaphoreCount, values.begin());
+        std::copy_n(original->pSignalSemaphoreValues, info.signalSemaphoreCount, values);
     const uint64_t next = q.tailNext + 1;
-    signals.push_back(q.tail);
-    values.push_back(next);
+    signals[info.signalSemaphoreCount] = q.tail;
+    values[info.signalSemaphoreCount] = next;
     // Wait values are kept as they were. Binary waits have no value, so a chain
     // that had none uses an empty wait value list.
     const VkTimelineSemaphoreSubmitInfo timeline{
@@ -242,13 +255,13 @@ inline VkResult submitPrivate(DeferredPresentQueue& q, const PFN_vkQueueSubmit s
         .pNext = nullptr,
         .waitSemaphoreValueCount = original ? original->waitSemaphoreValueCount : 0u,
         .pWaitSemaphoreValues = original ? original->pWaitSemaphoreValues : nullptr,
-        .signalSemaphoreValueCount = static_cast<uint32_t>(values.size()),
-        .pSignalSemaphoreValues = values.data(),
+        .signalSemaphoreValueCount = signalCount,
+        .pSignalSemaphoreValues = values,
     };
     VkSubmitInfo tailed = info;
     tailed.pNext = &timeline;
-    tailed.signalSemaphoreCount = static_cast<uint32_t>(signals.size());
-    tailed.pSignalSemaphores = signals.data();
+    tailed.signalSemaphoreCount = signalCount;
+    tailed.pSignalSemaphores = signals;
     const VkResult result = submit(q.queue, 1, &tailed, fence);
     if (result == VK_SUCCESS) {
         q.tailNext = next;
@@ -316,6 +329,8 @@ public:
         VkSemaphore presentWait{};
         // A skipped output presented no image and has no output record.
         bool skipped{};
+        // Only set if even the emergency drain could not enqueue a fence signal.
+        VkFence unsubmittedRenderFence{}, unsubmittedPresentFence{};
         // Set wherever skipped is set. Mailbox also identifies a replaced presentation.
         SkipReason skipReason{SkipReason::None};
         // Count asynchronous copies only after their presented/skipped outcome.
@@ -351,6 +366,7 @@ public:
         [[nodiscard]] Clock::time_point unmovedStart() const { return started - offset; }
     };
     struct Completion : Call {
+        bool fenceHandled{};
         uint64_t source{};
         std::array<Call, capacity> calls{};
         size_t count{};
@@ -501,6 +517,7 @@ public:
     //   submit: copies the application image into the lower image, waiting
     //     continuation, and returns the semaphore the presentation waits.
     //   abandon: frees the application image without presenting, after continuation.
+    //     A null continuation means the preceding generated signal was never submitted.
     // FI2: callPrepare copies the image on the game queue (callQueue, of family callFamily) inside the present call. It is
     // tried once, while admission holds the job back, and only when callBudget leaves room for one more call-held
     // output (inlineCallHoldFits). It runs with queue->mutex held by a try-lock, so it never waits for the worker. It
@@ -516,9 +533,10 @@ public:
             uint32_t lowerIndex, VkSemaphore continuation, VkSemaphore* presentWait) = nullptr;
         VkResult (*abandon)(void* owner, VkQueue queue, uint32_t applicationIndex,
             VkSemaphore continuation) = nullptr;
-        // With an invalid swapchain, consumes the prepared copy wait and takes ownership
-        // of the application's fence. VK_SUCCESS leaves both for the lower present.
-        VkResult (*rejectPrepared)(void* owner, VkSemaphore copied, VkFence fence) = nullptr;
+        // An invalid swapchain takes the prepared wait and fence. On rejection,
+        // drained reports whether their release was queued. VK_SUCCESS leaves both
+        // for the lower present.
+        VkResult (*rejectPrepared)(void* owner, VkSemaphore copied, VkFence fence, bool& drained) = nullptr;
         uint32_t applicationIndex{};
         VkResult (*callPrepare)(void* owner, VkQueue callQueue, uint32_t callFamily, uint32_t applicationIndex,
             VkSemaphore continuation, uint32_t* lowerIndex, VkSemaphore* presentWait, bool* consumed) = nullptr;
@@ -554,12 +572,16 @@ public:
         return mailbox && stale;
     }
 
+    // On terminal allocation failure the private-image owner stops acquisition and
+    // tracks the emergency drain on its existing release timeline until destruction.
+    using FailureDrain = std::function<VkResult(VkResult, std::span<const VkSemaphore>, VkFence)>;
     // submit is the device's vkQueueSubmit. X3 uses it to signal an application present fence
     // when the job that carries the fence ends skipped. Production callers always pass it.
     DeferredPresent(std::shared_ptr<DeferredPresentQueue> queue,
             PFN_vkQueuePresentKHR present, VkDevice device = VK_NULL_HANDLE,
-            PFN_vkQueueSubmit submit = nullptr) :
+            PFN_vkQueueSubmit submit = nullptr, FailureDrain drain = {}) :
             device(device), queue(std::move(queue)), present(present), queueSubmit(submit),
+            failureDrain(std::move(drain)),
             worker() {
         worker = std::thread([this] { run(); });
     }
@@ -709,14 +731,6 @@ public:
         changed.notify_all();
     }
 
-    // Storage of framegen-vulkan's own present-ID value. A node that points here is
-    // forwarded to the lower present but is not an application wait.
-    void setOwnedPresentIdStorage(const uint64_t* storage) { this->ownedIdStorage = storage; }
-    // The layer's own feedback probe polls two tags back. Do not query the driver
-    // for a tag the worker still holds or replaced without a lower present.
-    [[nodiscard]] bool pendingOrSkippedTag(uint64_t tag) const {
-        return unforwardedTags[tag % slots].load(std::memory_order_acquire) == tag;
-    }
     // GP1: the lower ID owner and watcher of an active on-screen gate; both null otherwise. Set once,
     // before the first job is admitted (the admission lock orders it before the worker reads it).
     void setOnScreen(OnScreenIds* ids, OnScreenWatch* watch) {
@@ -818,7 +832,7 @@ public:
         if (copy.imageCount == 0 || copy.imageCount > maxCopyImages || !copy.acquire || !copy.submit ||
                 !copy.staged || !copy.continuation)
             return false;
-        const auto metadata = snapshotChain(chain, this->ownedIdStorage);
+        const auto metadata = snapshotChain(chain);
         if (!metadata || applicationIdentified(*metadata)) return false;
         {
             const std::lock_guard lock(mutex);
@@ -1065,8 +1079,6 @@ private:
     }
     VkDevice device{};
     VkSwapchainKHR registeredSwapchain{};
-    const uint64_t* ownedIdStorage{};
-    std::array<std::atomic<uint64_t>, slots> unforwardedTags{};
     // GP1: the on-screen gate's owner and watcher (see setOnScreen). Null when the gate is inactive.
     OnScreenIds* onScreenIds{};
     OnScreenWatch* onScreenWatch{};
@@ -1076,8 +1088,6 @@ private:
         uint64_t id{}, id2{};
         VkPresentModeKHR mode{};
         bool hasFence{}, hasId{}, hasId2{}, hasMode{};
-        // ID2 whose value is framegen-vulkan's own probe storage, not an application wait.
-        bool ownedId2{};
         bool hasMetering{};
         uint32_t framesPerBatch{};
 #if defined(VK_EXT_present_timing)
@@ -1087,14 +1097,11 @@ private:
         VkPresentTimingInfoEXT timing{};
 #endif
     };
-    // Only application IDs make a present identified: VkPresentIdKHR, or a
-    // VkPresentId2KHR that framegen-vulkan did not supply. An identified present
-    // registers a delivery record, which a wait for its ID joins.
+    // A nonzero application ID registers a delivery record for waits on its real.
     static bool applicationIdentified(const Metadata& metadata) {
-        return (metadata.hasId && metadata.id) || (metadata.hasId2 && metadata.id2 && !metadata.ownedId2);
+        return (metadata.hasId && metadata.id) || (metadata.hasId2 && metadata.id2);
     }
-    [[nodiscard]] static std::optional<Metadata> snapshotChain(const void* chain,
-            const uint64_t* ownedIds = nullptr) {
+    [[nodiscard]] static std::optional<Metadata> snapshotChain(const void* chain) {
         Metadata copy;
         // Six known node kinds, each at most once. Bound even malformed input.
         for (unsigned n = 0; chain; ++n) {
@@ -1131,7 +1138,6 @@ private:
                 std::memcpy(&node, chain, sizeof(node));
                 if (copy.hasId2 || node.swapchainCount != 1 || !node.pPresentIds) return std::nullopt;
                 copy.hasId2 = true; copy.id2 = node.pPresentIds[0];
-                copy.ownedId2 = ownedIds && node.pPresentIds == ownedIds;
                 break;
             }
 #endif
@@ -1259,7 +1265,7 @@ private:
         if (info.swapchainCount != 1 || info.waitSemaphoreCount != 1 || info.pResults ||
                 !info.pSwapchains || !info.pImageIndices || !info.pWaitSemaphores)
             return false;
-        const auto metadata = snapshotChain(info.pNext, this->ownedIdStorage);
+        const auto metadata = snapshotChain(info.pNext);
         if (!metadata) return false;
         const bool identified = applicationIdentified(*metadata);
         {
@@ -1319,8 +1325,6 @@ private:
                 }
                 if (outcome) *outcome = classifyRealAttempt(true, budgetFits, lockMissed, status);
             }
-            if (metadata->ownedId2 && metadata->id2)
-                unforwardedTags[metadata->id2 % slots].store(metadata->id2, std::memory_order_release);
             batch.jobs[batch.produced++] = std::move(job);
         }
         changed.notify_all();
@@ -1348,8 +1352,10 @@ private:
     PFN_vkQueuePresentKHR present;
     // RA1: the lower markers of this worker's presents, set once by setReflexMarkers.
     ReflexMarkerSink reflexMarkers;
-    // X3: the device's vkQueueSubmit, used only to signal a skipped job's application present fence.
     PFN_vkQueueSubmit queueSubmit{};
+    FailureDrain failureDrain;
+    // Worker only. No new lower acquires after an unreturned image or a broken chain.
+    VkResult terminalError{VK_SUCCESS};
     mutable std::mutex mutex;
     std::condition_variable changed;
     bool stopping{};
@@ -1492,7 +1498,7 @@ private:
     // GP1: the application's own present ID of a real output (the ID the application waits on), or 0.
     static uint64_t applicationIdOf(const Metadata& metadata) {
         if (metadata.hasId && metadata.id) return metadata.id;
-        if (metadata.hasId2 && metadata.id2 && !metadata.ownedId2) return metadata.id2;
+        if (metadata.hasId2 && metadata.id2) return metadata.id2;
         return 0;
     }
     // GP1: the lower ID of an application ID after its delivery wait (present-wait semantics, see
@@ -1550,7 +1556,7 @@ private:
         registeredSwapchain = swapchain;
         delivery->records[delivery->recordCount++] = DeliveryRecord{
             .id = metadata.hasId ? metadata.id : 0,
-            .id2 = metadata.hasId2 && !metadata.ownedId2 ? metadata.id2 : 0,
+            .id2 = metadata.hasId2 ? metadata.id2 : 0,
         };
         // The newest record starts its completion pacing from scratch.
         delivery->waitObserved = delivery->waitFinished = delivery->acquiredBeforeWait = delivery->delayTaken = false;
@@ -1740,6 +1746,60 @@ private:
         return prep;
     }
 
+    // A failed operation left these waits intact. Drain only known producers, with
+    // the fence on the same submit. No lower image is reused after this failure.
+    VkResult drainFailedLocked(const VkResult error, const std::span<const VkSemaphore> waits,
+            const VkFence fence, const PFN_vkQueueSubmit fallback = nullptr) {
+        terminalError = error;
+        if (failureDrain) return failureDrain(error, waits, fence);
+        const auto submit = queueSubmit ? queueSubmit : fallback;
+        if (!submit) return error;
+        constexpr std::array<VkPipelineStageFlags, 3> stages{
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+        assert(waits.size() <= stages.size());
+        const VkSubmitInfo drain{
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = static_cast<uint32_t>(waits.size()),
+            .pWaitSemaphores = waits.data(), .pWaitDstStageMask = stages.data(),
+        };
+        return retryAllocationFailure([&] { return submit(queue->queue, 1, &drain, fence); });
+    }
+
+    void drainGeneratedLocked(const GeneratedCopy& copy, bool acquired, VkSemaphore& missing,
+            Completion& result) {
+        std::array<VkSemaphore, 3> waits{};
+        size_t count{};
+        if (acquired) waits[count++] = copy.acquireSemaphore;
+        if (copy.preceding && copy.preceding != missing) waits[count++] = copy.preceding;
+        waits[count++] = copy.staged;
+        missing = copy.continuation;
+        const auto drained = drainFailedLocked(terminalError, std::span{waits}.first(count), copy.fence, copy.submit);
+        if (drained != VK_SUCCESS) result.unsubmittedRenderFence = copy.fence;
+    }
+
+    // Allocation failure leaves the lower image acquired, its binary wait untouched
+    // and its fence unassociated. All other results must pass through without replay.
+    void submitLowerLocked(const Job& job, const Readiness& ready, const VkPresentInfoKHR& info,
+            Completion& result) {
+        result.result = retryAllocationFailure([&] {
+            return attributedPresent(reflexMarkers, job.swapchain, job.reflexPresentId, [&] {
+                return ready.observer && ready.observe
+                    ? ready.observe(ready.observer.get(), present, queue->queue,
+                        info, ready.context, ready.source, job.generated, &result.feedback)
+                    : present(queue->queue, &info);
+            });
+        });
+        if (allocationFailure(result.result)) {
+            const auto fence = job.metadata.fence;
+            const auto drained = drainFailedLocked(result.result, {info.pWaitSemaphores, 1}, fence, job.copy.submit);
+            if (drained != VK_SUCCESS) result.unsubmittedPresentFence = fence;
+            result.fenceHandled = true;
+            result.skipped = true;
+            result.skipReason = SkipReason::Error;
+        }
+    }
+
     // The present half of an internal real, shared by the prepared and the at-deadline
     // paths, so the chain, observer and copy status are the same on both. Callers hold
     // queue->mutex. presentWait is the signal of the copy into lowerIndex.
@@ -1762,12 +1822,7 @@ private:
         if (onScreenIds) *onScreenId = onScreenIds->allocate();
         queue->beginCall(lowerOpPresentReal, lowerIndex);
         result.presentId = present_diagnostics::lowerPresentId(chain);
-        result.result = attributedPresent(reflexMarkers, job.swapchain, job.reflexPresentId, [&] {
-            return ready.observer && ready.observe
-                ? ready.observe(ready.observer.get(), present, queue->queue,
-                    info, ready.context, ready.source, job.generated, &result.feedback)
-                : present(queue->queue, &info);
-        });
+        submitLowerLocked(job, ready, info, result);
         queue->endCall();
         result.finished = Clock::now();
         queue->markPresentLocked(ready.context, ready.source, result.feedback, job.generated);
@@ -2084,6 +2139,11 @@ private:
         Clock::duration slotCompression{};
         bool readinessMiss{};
         bool staleBatch{};
+        VkSemaphore missingContinuation{};
+        // A replaced real can be the only carrier of a persistent mode switch.
+        // Keep it through further skips until this swapchain actually presents.
+        VkSwapchainKHR pendingModeSwapchain{};
+        VkPresentModeKHR pendingMode{};
         ReadinessWait readinessWait;
         Clock::duration workerWait{};
         // Last output of the previous batch on this worker, for cross-batch spacing.
@@ -2235,6 +2295,7 @@ private:
                 slotCompression = {};
                 readinessMiss = false;
                 staleBatch = false;
+                missingContinuation = VK_NULL_HANDLE;
                 readinessWait = {};
                 if (ready.wait) {
                     readinessWait = waitForBatchReadiness(ready, limit);
@@ -2311,7 +2372,8 @@ private:
                     canReplaceReal(current.metadata));
             if (mailboxSkip && current.generated)
                 batch.mailboxSlot = std::min(batch.mailboxSlot, unmovedReady);
-            if (!mailboxSkip && !ready.acquireAtDeadline && (current.internalActive || earlyGenerated) &&
+            const bool abortOutput = terminalError < 0 && !prep.prepared && !prep.settled;
+            if (!abortOutput && !mailboxSkip && !ready.acquireAtDeadline && (current.internalActive || earlyGenerated) &&
                     !readinessMiss && !prep.prepared && !prep.settled)
                 prepare();
             const auto scheduledDeadline = deadline;
@@ -2326,7 +2388,7 @@ private:
             }
             // TF3: no clear before the deadline wait, so a queued backlog survives the head's first deadline. The
             // flag is updated when this output finishes. MB1: a mailbox-skipped output does not wait for its deadline.
-            if (!readinessMiss && !prep.settled && !mailboxSkip) {
+            if (!abortOutput && !readinessMiss && !prep.settled && !mailboxSkip) {
                 const auto waitStarted = Clock::now();
                 waitForOutputDeadline(lock, ready, deadline);
                 workerWait += Clock::now() - waitStarted;
@@ -2367,9 +2429,10 @@ private:
 #endif
             VkSwapchainPresentModeInfoEXT mode{
                 .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT,
-                .pNext = chain, .swapchainCount = 1, .pPresentModes = &metadata.mode,
+                .pNext = chain, .swapchainCount = 1,
+                .pPresentModes = metadata.hasMode ? &metadata.mode : &pendingMode,
             };
-            if (metadata.hasMode) chain = &mode;
+            if (metadata.hasMode || pendingModeSwapchain == current.swapchain) chain = &mode;
 #if defined(VK_EXT_present_timing)
             const auto timing = timingForOutput(current, batch, relativeTiming, absoluteTiming);
             VkPresentTimingsInfoEXT timings{
@@ -2410,13 +2473,28 @@ private:
                 result.timingKind = static_cast<uint8_t>(timing.kind);
             }
 #endif
-            // A generated output without an early preparation takes its image at the deadline. Polling
-            // never sleeps under queue->mutex, and every path below signals the
-            // continuation and the render-slot fence.
-            bool rejectedPreparedPresent = false;
-            if (job.internalActive && mailboxSkip) {
-                // Consume the final generated continuation and return the private image to
-                // the application ring. No lower acquire, copy, present or deadline wait.
+            // An unsubmitted signal must never become the next job's binary wait.
+            // Every later staged semaphore has its own producer on the game queue.
+            if (abortOutput && !job.internalActive) {
+                result.skipped = true;
+                result.skipReason = SkipReason::Error;
+                result.result = terminalError;
+                result.imageIndex = job.image;
+                result.started = Clock::now();
+                const std::lock_guard queueLock(queue->mutex);
+                if (job.copyActive) {
+                    drainGeneratedLocked(job.copy, false, missingContinuation, result);
+                } else {
+                    const auto waits = job.wait == missingContinuation ? std::span<const VkSemaphore>{}
+                        : std::span<const VkSemaphore>{&job.wait, 1};
+                    const auto drained = drainFailedLocked(terminalError, waits, metadata.fence);
+                    if (drained != VK_SUCCESS) result.unsubmittedPresentFence = metadata.fence;
+                    result.fenceHandled = true;
+                }
+                result.finished = Clock::now();
+            } else if (job.internalActive && (mailboxSkip || abortOutput)) {
+                // Consume a submitted continuation and release the private real without
+                // a lower acquire, copy, present or deadline wait.
                 result.workerCopy = true;
                 result.skipped = true;
                 result.imageIndex = UINT32_MAX;
@@ -2424,8 +2502,9 @@ private:
                 result.started = Clock::now();
                 result.result = profiledLockCall(ready.profile, result.lockSubmitNs, [&] {
                     return job.internal.abandon(job.internal.owner.get(), queue->queue,
-                        job.internal.applicationIndex, job.wait);
+                        job.internal.applicationIndex, job.wait == missingContinuation ? VK_NULL_HANDLE : job.wait);
                 });
+                if (abortOutput && result.result == VK_SUCCESS) result.result = terminalError;
                 result.finished = Clock::now();
                 result.skipReason = result.result == VK_SUCCESS ? SkipReason::Mailbox : SkipReason::Error;
                 batchPhase.reset();
@@ -2453,14 +2532,16 @@ private:
                 if (ready.trace) result.queueLockStarted = Clock::now();
                 const std::lock_guard queueLock(queue->mutex);
                 if (ready.trace) result.queueLockAcquired = Clock::now();
+                bool drained = false;
                 const VkResult rejected = job.internal.rejectPrepared
-                    ? job.internal.rejectPrepared(job.internal.owner.get(), prep.presentWait, metadata.fence)
+                    ? job.internal.rejectPrepared(job.internal.owner.get(), prep.presentWait, metadata.fence, drained)
                     : VK_SUCCESS;
                 if (rejected == VK_SUCCESS) {
                     presentLower(job, ready, chain, prep.lowerIndex, prep.presentWait, result, &onScreenLowerId,
                         unmovedDeadline);
                 } else {
-                    rejectedPreparedPresent = true;
+                    result.fenceHandled = true;
+                    if (!drained) result.unsubmittedPresentFence = metadata.fence;
                     result.imageIndex = prep.lowerIndex;
                     result.skipped = true;
                     result.skipReason = SkipReason::Error;
@@ -2581,10 +2662,21 @@ private:
                             const auto signalReason = static_cast<uint8_t>(
                                 skipResult < 0 || skipWhy == SkipReason::None ? SkipReason::Error : skipWhy);
                             const VkResult signalled = profiledLockCall(ready.profile, result.lockSubmitNs, [&] {
-                                return submitGeneratedWork(*queue, job.copy,
-                                    acquired, VK_NULL_HANDLE, VK_NULL_HANDLE, UINT32_MAX,
-                                    signalReason, ready.source);
+                                return retryAllocationFailure([&] {
+                                    return submitGeneratedWork(*queue, job.copy,
+                                        acquired, VK_NULL_HANDLE, VK_NULL_HANDLE, UINT32_MAX,
+                                        signalReason, ready.source);
+                                });
                             });
+                            if (signalled < 0) {
+                                terminalError = signalled;
+                                if (allocationFailure(signalled)) {
+                                    drainGeneratedLocked(job.copy, acquired, missingContinuation, result);
+                                } else {
+                                    missingContinuation = job.copy.continuation;
+                                    result.unsubmittedRenderFence = job.copy.fence;
+                                }
+                            }
                             if (skipResult == VK_SUCCESS) skipResult = signalled;
                         }
                     }
@@ -2597,12 +2689,7 @@ private:
                         if (onScreenIds) onScreenLowerId = onScreenIds->allocate();
                         queue->beginCall(lowerOpPresentGenerated, job.image);
                         result.presentId = present_diagnostics::lowerPresentId(chain);
-                        result.result = attributedPresent(reflexMarkers, job.swapchain, job.reflexPresentId, [&] {
-                            return ready.observer && ready.observe
-                                ? ready.observe(ready.observer.get(), present, queue->queue,
-                                    info, ready.context, ready.source, job.generated, &result.feedback)
-                                : present(queue->queue, &info);
-                        });
+                        submitLowerLocked(job, ready, info, result);
                         queue->endCall();
                         result.finished = Clock::now();
                         if (job.copy.acquireProbe)
@@ -2634,28 +2721,32 @@ private:
                     }
                 }
             }
+            if (result.skipReason == SkipReason::Mailbox && !job.generated && metadata.hasMode) {
+                pendingModeSwapchain = job.swapchain;
+                pendingMode = metadata.mode;
+            } else if (!result.skipped && pendingModeSwapchain == job.swapchain) {
+                pendingModeSwapchain = VK_NULL_HANDLE;
+            }
             // RP1: a real that presented with its lead keeps the lead as its offset, so unmovedStart() stays the unmoved start.
             if (leadOutput && !result.skipped) result.offset = appliedLead;
             // A prepared output still presents during stop/retirement unless the lower
             // swapchain has already failed and the copy wait was drained locally.
             heldLowerImages = 0;
-            // X3: every skipped job ends here without a lower present, so an application present
-            // fence in its chain is signalled once, on the private queue after the job's own
-            // submit on that queue (copy, abandon or skip). A presented job never gets this signal.
-            // A rejected prepared copy owns its fence and its binary wait together.
-            if (result.skipped && !rejectedPreparedPresent && metadata.hasFence && metadata.fence) {
+            // A skipped job signals its fence once after its own copy, abandon or skip.
+            // A lower present that enqueued work never gets a second signal.
+            // A rejected copy or failed lower present owns its fence and binary wait together.
+            if (result.skipped && !result.fenceHandled && metadata.hasFence && metadata.fence) {
                 assert(queueSubmit != nullptr);
                 const std::lock_guard queueLock(queue->mutex);
                 const auto signalled = submitPresentRelease(metadata.fence, [&] {
                     return signalUnforwardedPresentFence(queueSubmit, queue->queue, metadata.fence);
                 });
+                if (signalled < 0) result.unsubmittedPresentFence = metadata.fence;
                 if (signalled < 0 && result.result == VK_SUCCESS) {
                     result.result = signalled;
                     result.skipReason = SkipReason::Error;
                 }
             }
-            if (metadata.ownedId2 && metadata.id2 && !result.skipped && result.result >= VK_SUCCESS)
-                unforwardedTags[metadata.id2 % slots].store(0, std::memory_order_release);
             if (applicationIdentified(metadata)) {
                 {
                     // Batches are presented in order, so this is the oldest unsubmitted record with these IDs.
@@ -2663,7 +2754,7 @@ private:
                     if (result.skipReason == SkipReason::Mailbox)
                         delivery->replaced[delivery->replacedCount++] = applicationIdOf(metadata);
                     delivery->submitLocked(metadata.hasId ? metadata.id : 0,
-                        metadata.hasId2 && !metadata.ownedId2 ? metadata.id2 : 0, result.result, workerWait);
+                        metadata.hasId2 ? metadata.id2 : 0, result.result, workerWait);
                 }
                 delivery->changed.notify_all();
             }

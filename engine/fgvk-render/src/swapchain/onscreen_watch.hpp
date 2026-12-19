@@ -86,7 +86,7 @@ public:
     void stop() noexcept;
 
     // True once a wait returned VK_SUCCESS or VK_SUBOPTIMAL_KHR: present feedback works on this
-    // swapchain. Stands in for the feedback probe, which does not tag while the gate is active.
+    // swapchain. Can confirm refresh even when the application omits present IDs.
     [[nodiscard]] bool confirmed() const noexcept { return sawSuccess.load(std::memory_order_acquire); }
 
     [[nodiscard]] uint64_t droppedCount() const noexcept {

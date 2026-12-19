@@ -43,11 +43,10 @@ using namespace fgvk::layer::present_detail;
 namespace {
 #if defined(VK_KHR_present_id2)
 // The application's present-ID nodes (VkPresentIdKHR or VkPresentId2KHR): the largest
-// non-zero ID, whether it came from VkPresentId2KHR, and whether any such node is present.
+// non-zero ID and whether it came from VkPresentId2KHR.
 struct ApplicationPresentIds {
     std::optional<uint64_t> id;
     bool id2{};
-    bool node{};
 };
 ApplicationPresentIds applicationPresentIds(const void* chain) {
     ApplicationPresentIds found;
@@ -55,7 +54,6 @@ ApplicationPresentIds applicationPresentIds(const void* chain) {
         // VkPresentIdKHR and VkPresentId2KHR share {sType, pNext, swapchainCount, pPresentIds}.
         if (node->sType != VK_STRUCTURE_TYPE_PRESENT_ID_KHR && node->sType != VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR)
             continue;
-        found.node = true;
         const auto* ids = reinterpret_cast<const VkPresentId2KHR*>(node);
         if (ids->swapchainCount >= 1 && ids->pPresentIds && ids->pPresentIds[0] &&
                 (!found.id || ids->pPresentIds[0] > *found.id)) {
@@ -359,91 +357,47 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
             ) + ")"
         );
     }
-    const void* lowerNextChain = filteredPresentChain.head();
+    const void* const lowerNextChain = filteredPresentChain.head();
 #if defined(VK_KHR_present_id2)
     // The application's own present ID, when its chain attached one.
     const auto applicationIds = applicationPresentIds(nextChain);
 #endif
 #if defined(VK_KHR_present_id2) && defined(VK_KHR_present_wait2) && defined(VK_KHR_present_wait)
-    VkPresentId2KHR feedbackId{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR};
     if (this->info.applicationPresentFeedback) {
-        const auto logProbeStop = [this](const int result) {
-            const char* reason = this->presentFeedback.stopReason() == PresentFeedbackProbe::Stop::Collision
-                ? "collision" : "error";
-            std::clog << "framegen-vulkan: present feedback probe: state=stopped reason=" << reason
-                      << " last_tagged=" << this->presentFeedback.lastTagged()
-                      << " result=" << result << '\n';
-        };
-        if (this->presentFeedback.observeApplicationId(applicationIds.id, applicationIds.id2)) {
-            if (this->presentFeedback.following())
-                std::clog << "framegen-vulkan: present feedback probe: state=following reason=application-ids\n";
-            else
-                logProbeStop(0);
-        }
-        // Poll before tagging, never blocking.
+        if (this->presentFeedback.observeApplicationId(applicationIds.id, applicationIds.id2))
+            std::clog << "framegen-vulkan: present feedback probe: state=following reason=application-ids\n";
         if (const auto target = this->presentFeedback.pollTarget()) {
-            PresentFeedbackProbe::PollResult poll = PresentFeedbackProbe::PollResult::Error;
-            VkResult waited = VK_ERROR_EXTENSION_NOT_PRESENT;
-            bool polled = true;
-            if (this->presentFeedback.following()) {
-                // The application's own ID. The worker's registry answers a timeout-0 poll for an
-                // ID it still holds (its real is not yet presented) without any driver call.
-                // Without the driver function there is no poll at all.
-                const bool id2 = this->presentFeedback.pollTargetIsId2();
-                if (id2 && !this->presentWait2)
-                    this->presentWait2 = reinterpret_cast<PFN_vkWaitForPresent2KHR>(
-                        vk.fi().GetDeviceProcAddr(vk.dev(), "vkWaitForPresent2KHR"));
-                if (!id2 && !this->presentWait1)
-                    this->presentWait1 = reinterpret_cast<PFN_vkWaitForPresentKHR>(
-                        vk.fi().GetDeviceProcAddr(vk.dev(), "vkWaitForPresentKHR"));
-                polled = id2 ? this->presentWait2 != nullptr : this->presentWait1 != nullptr;
-                if (polled)
-                    // GP1: the lower ID of the application's present (the translation under the on-screen gate).
-                    waited = DeferredPresent::waitForPresent(vk.dev(), swapchain, *target, 0,
-                        [&](const uint64_t lowerId, const uint64_t timeout) {
-                            if (id2) {
-                                const VkPresentWait2InfoKHR wait{.sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, .presentId = lowerId, .timeout = timeout};
-                                return this->presentWait2(vk.dev(), swapchain, &wait);
-                            }
-                            return this->presentWait1(vk.dev(), swapchain, lowerId, timeout);
-                        }, false);
-            } else if (this->deferredPresent && this->deferredPresent->pendingOrSkippedTag(*target)) {
-                polled = false;
-            } else {
-                if (!this->presentWait2)
-                    this->presentWait2 = reinterpret_cast<PFN_vkWaitForPresent2KHR>(
-                        vk.fi().GetDeviceProcAddr(vk.dev(), "vkWaitForPresent2KHR"));
-                if (this->presentWait2) {
-                    const VkPresentWait2InfoKHR wait{.sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, .presentId = *target, .timeout = 0};
-                    waited = this->presentWait2(vk.dev(), swapchain, &wait);
-                }
-            }
+            // The application's own ID. The worker's registry answers a timeout-0 poll for an
+            // ID it still holds (its real is not yet presented) without any driver call.
+            // Without the driver function there is no poll at all.
+            const bool id2 = this->presentFeedback.pollTargetIsId2();
+            if (id2 && !this->presentWait2)
+                this->presentWait2 = reinterpret_cast<PFN_vkWaitForPresent2KHR>(
+                    vk.fi().GetDeviceProcAddr(vk.dev(), "vkWaitForPresent2KHR"));
+            if (!id2 && !this->presentWait1)
+                this->presentWait1 = reinterpret_cast<PFN_vkWaitForPresentKHR>(
+                    vk.fi().GetDeviceProcAddr(vk.dev(), "vkWaitForPresentKHR"));
+            const bool polled = id2 ? this->presentWait2 != nullptr : this->presentWait1 != nullptr;
             if (polled) {
-                poll = waited == VK_SUCCESS || waited == VK_SUBOPTIMAL_KHR ? PresentFeedbackProbe::PollResult::Success
+                // GP1: the lower ID of the application's present (the translation under the on-screen gate).
+                const auto waited = DeferredPresent::waitForPresent(vk.dev(), swapchain, *target, 0,
+                    [&](const uint64_t lowerId, const uint64_t timeout) {
+                        if (id2) {
+                            const VkPresentWait2InfoKHR wait{.sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, .presentId = lowerId, .timeout = timeout};
+                            return this->presentWait2(vk.dev(), swapchain, &wait);
+                        }
+                        return this->presentWait1(vk.dev(), swapchain, lowerId, timeout);
+                    }, false);
+                const auto poll = waited == VK_SUCCESS || waited == VK_SUBOPTIMAL_KHR ? PresentFeedbackProbe::PollResult::Success
                     : waited == VK_TIMEOUT || waited == VK_NOT_READY ? PresentFeedbackProbe::PollResult::Timeout
                     : PresentFeedbackProbe::PollResult::Error;
                 if (this->presentFeedback.pollResult(*target, poll))
                     std::clog << "framegen-vulkan: present feedback probe: state=confirmed polls="
                               << this->presentFeedback.successes() << " id=" << *target << '\n';
                 if (poll == PresentFeedbackProbe::PollResult::Error)
-                    logProbeStop(static_cast<int>(waited));
+                    std::clog << "framegen-vulkan: present feedback probe: state=stopped reason=error result="
+                              << static_cast<int>(waited) << '\n';
             }
-        }
-        const bool firstTag = this->presentFeedbackTag == 0;
-        // An application ID node of any value keeps this present untagged:
-        // the deferred worker rejects a second ID node in one chain.
-        std::optional<uint64_t> tag;
-        // GP1: with the on-screen gate the lower IDs belong to the layer's owner, so the probe never tags.
-        if (!applicationIds.node && !this->onScreen)
-            tag = this->presentFeedback.nextTag();
-        if (tag) {
-            if (firstTag)
-                std::clog << "framegen-vulkan: present feedback probe: state=active\n";
-            this->presentFeedbackTag = *tag;
-            feedbackId.pNext = lowerNextChain;
-            feedbackId.swapchainCount = 1;
-            feedbackId.pPresentIds = &this->presentFeedbackTag;
-            lowerNextChain = &feedbackId;
         }
     }
 #endif
@@ -460,7 +414,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
         }
     }
     {
-        // -1: no per-present mode, the create-time mode applies.
+        // -1: no per-present mode, the previous mode still applies.
         const auto chainMode = [](const void* chain) -> int64_t {
             const auto found = present_diagnostics::applicationPresentMode(
                 VK_PRESENT_MODE_MAX_ENUM_KHR, chain);
@@ -577,7 +531,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
         }
         if (refreshHz <= 0)
             refreshSource = "none";
-        // GP1: under the on-screen gate the probe does not tag; the watcher's waits confirm instead.
+        // GP1: the on-screen watcher can also confirm refresh when the application omits IDs.
         const bool feedbackConfirmed = this->presentFeedback.confirmed() ||
             (this->onScreen && this->onScreen->watch().confirmed());
         if (!this->refreshQueryPrinted || timingResult != this->refreshQueryLastResult ||

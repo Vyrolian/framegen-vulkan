@@ -479,6 +479,9 @@ int main() {
             presentFenceWillSignal(VK_SUBOPTIMAL_KHR) &&
             presentFenceWillSignal(VK_ERROR_OUT_OF_DATE_KHR) &&
             presentFenceWillSignal(VK_ERROR_SURFACE_LOST_KHR) &&
+#if defined(VK_EXT_present_timing)
+            presentFenceWillSignal(VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) &&
+#endif
             presentFenceWillSignal(
                 VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
             ),
@@ -487,6 +490,21 @@ int main() {
             !presentFenceWillSignal(VK_ERROR_OUT_OF_DEVICE_MEMORY) &&
             !presentFenceWillSignal(VK_ERROR_DEVICE_LOST),
         "an unqueueable failure retained an unsignalable fence");
+
+#if defined(VK_EXT_present_timing)
+    {
+        bool associated = presentFenceWillSignal(VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT);
+        unsigned polls{};
+        const auto busy = [&] { ++polls; return false; };
+        expect(!retirePresentFence(associated, busy) && associated,
+            "image reuse would reset a pending timing-queue-full fence");
+        expect(!retirePresentFence(associated, busy) && associated && polls == 2,
+            "destruction bypassed a pending timing-queue-full fence");
+        expect(retirePresentFence(associated, [] { return true; }) && !associated &&
+            retirePresentFence(associated, busy) && polls == 2,
+            "the signalled timing-queue-full fence stayed associated");
+    }
+#endif
 
     // C1: only native Wayland outside gamescope releases its lower swapchain
     // with the application's destroy. Gamescope and X11 or unknown origins keep
