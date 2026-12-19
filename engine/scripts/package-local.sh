@@ -12,16 +12,18 @@ if [[ "$build_work_root" != /* ]]; then
     build_work_root="$repo_root/$build_work_root"
 fi
 version="$(tr -d '[:space:]' < "$repo_root/VERSION")"
-default_output="$repo_root/out/framegen-vulkan-v$version-linux.tar.xz"
 output_path=""
 build_32_bit=true
+experimental_lsfg_fp16=false
 
 usage() {
     cat <<'EOF'
-Usage: scripts/package-local.sh [--64-bit-only] [output-path]
+Usage: scripts/package-local.sh [--64-bit-only] [--experimental-lsfg-fp16] [output-path]
 
 Build and verify a local Linux engine archive. --64-bit-only omits the 32-bit
 layer and manifest for faster native 64-bit Deck/Steam Machine test builds.
+--experimental-lsfg-fp16 enables the optional converter for FP32-only LSFG
+models and gives the default output archive a distinct name.
 The archive is reproducible for a given commit: SOURCE_DATE_EPOCH (default: the
 commit time of HEAD) sets every archive timestamp. The build is native only and
 runs on Linux; any other host exits with status 2.
@@ -32,6 +34,9 @@ while (($#)); do
     case "$1" in
         --64-bit-only)
             build_32_bit=false
+            ;;
+        --experimental-lsfg-fp16)
+            experimental_lsfg_fp16=true
             ;;
         -h|--help)
             usage
@@ -52,7 +57,11 @@ while (($#)); do
     esac
     shift
 done
-output_path="${output_path:-$default_output}"
+archive_suffix=""
+if [[ "$experimental_lsfg_fp16" == true ]]; then
+    archive_suffix="-experimental-lsfg-fp16"
+fi
+output_path="${output_path:-$repo_root/out/framegen-vulkan-v$version-linux$archive_suffix.tar.xz}"
 
 if [[ "$output_path" != /* ]]; then
     output_path="$PWD/$output_path"
@@ -179,6 +188,15 @@ fi
 echo "Vulkan-Headers include directory ($header_source): $native_vulkan_headers_include_dir"
 native_header_args+=("-DFGVK_VULKAN_HEADERS_INCLUDE_DIR=$native_vulkan_headers_include_dir")
 
+lsfg_args=()
+if [[ "$experimental_lsfg_fp16" == true ]]; then
+    tools_source="$("$repo_root/scripts/prepare-lsfg-fp16-tools.sh")"
+    # The optimizer source archive has no .git of its own.
+    read -r _ FORCED_BUILD_VERSION_DESCRIPTION < "$tools_source/.fgvk-source-pin"
+    export FORCED_BUILD_VERSION_DESCRIPTION
+    lsfg_args+=(-DFGVK_EXPERIMENTAL_LSFG_FP16=ON
+        "-DFGVK_LSFG_FP16_TOOLS_SOURCE=$tools_source")
+fi
 
 mkdir -p "$build_work_root"
 build_root="$(mktemp -d "$build_work_root/fgvk-package.XXXXXX")"
@@ -198,7 +216,7 @@ if [[ "${FGVK_RELEASE_SKIP_TESTS:-0}" == "1" ]]; then
     echo "Automated tests skipped by maintainer request; package verification remains enabled."
 fi
 # The C++ compile maps the checkout root to "." so __FILE__, assertions and any debug paths in the
-# binaries name no host directory. The project is C++ only, so no C flags are needed.
+# binaries name no host directory.
 source_prefix_map_flag="-ffile-prefix-map=$monorepo_root=."
 cmake -S "$repo_root" -B "$build64_dir" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
@@ -209,6 +227,7 @@ cmake -S "$repo_root" -B "$build64_dir" -G Ninja \
     -DBUILD_TESTING="$build_testing" \
     -DFGVK_REQUIRE_NATIVE_PACKAGE_HEADERS=ON \
     "${native_header_args[@]}" \
+    "${lsfg_args[@]}" \
     -DFGVK_BUILD_VK_LAYER=ON \
     -DFGVK_BUILD_CLI=ON \
     -DFGVK_LAYER_LIBRARY_PATH="../../../lib/libfgvk-render.so"
@@ -228,6 +247,10 @@ if [[ "$build_32_bit" == true ]]; then
     # A Vulkan layer is loaded into the application's process. Release archives
     # retain the second copy for genuine 32-bit games; local 64-bit-only builds
     # skip it to shorten the edit/test cycle.
+    if [[ "$experimental_lsfg_fp16" == true ]]; then
+        # SPIRV-Tools also configures the C toolchain.
+        lsfg_args+=(-DCMAKE_C_FLAGS=-m32)
+    fi
     cmake -S "$repo_root" -B "$build32_dir" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$install_dir" \
@@ -238,6 +261,7 @@ if [[ "$build_32_bit" == true ]]; then
         -DBUILD_TESTING=OFF \
         -DFGVK_REQUIRE_NATIVE_PACKAGE_HEADERS=ON \
         "${native_header_args[@]}" \
+        "${lsfg_args[@]}" \
         -DFGVK_BUILD_VK_LAYER=ON \
         -DFGVK_BUILD_CLI=OFF \
         -DFGVK_LAYER_MANIFEST_SUFFIX=.x86 \
@@ -272,6 +296,12 @@ required_paths=(
     "share/framegen-vulkan/vulkan/implicit_layer.d/VkLayer_FGVK_render.json" \
     "share/vulkan/implicit_layer.d/VkLayer_FGVK_render.json"
 )
+if [[ "$experimental_lsfg_fp16" == true ]]; then
+    required_paths+=(
+        "share/doc/framegen-vulkan/spirv-tools/LICENSE"
+        "share/doc/framegen-vulkan/spirv-headers/LICENSE"
+    )
+fi
 if [[ "$build_32_bit" == true ]]; then
     required_paths+=(
         "lib32/libfgvk-render.so"

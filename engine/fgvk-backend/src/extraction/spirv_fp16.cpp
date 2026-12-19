@@ -12,6 +12,54 @@
 #include <unordered_map>
 
 namespace {
+    // DXBC translation reuses private registers for coordinates and features.
+    // SPIRV-Tools cannot promote them to SSA through OpCopyMemory or
+    // OpInBoundsAccessChain. Normalize just these temporary accesses so the
+    // exact-input walk can distinguish successive values in one register.
+    void normalizePrivateRegisters(std::vector<uint32_t>& words) {
+        std::set<uint32_t> registerTypes;
+        std::unordered_map<uint32_t, uint32_t> privatePointers, registers;
+        std::vector<uint32_t> result(words.begin(), words.begin() + 5);
+        result.reserve(words.size());
+        for (size_t i = 5; i < words.size();) {
+            const auto count = words[i] >> 16;
+            const auto opcode = static_cast<spv::Op>(words[i] & 0xffffU);
+            if (opcode == spv::Op::OpTypeFloat || opcode == spv::Op::OpTypeInt ||
+                    opcode == spv::Op::OpTypeVector) {
+                registerTypes.insert(words[i + 1]);
+            } else if (opcode == spv::Op::OpTypePointer &&
+                    words[i + 2] == static_cast<uint32_t>(spv::StorageClass::Private) &&
+                    registerTypes.contains(words[i + 3])) {
+                privatePointers.emplace(words[i + 1], words[i + 3]);
+            } else if (opcode == spv::Op::OpVariable || opcode == spv::Op::OpAccessChain ||
+                    opcode == spv::Op::OpInBoundsAccessChain) {
+                const auto type = privatePointers.find(words[i + 1]);
+                if (type != privatePointers.end()) {
+                    registers.emplace(words[i + 2], type->second);
+                    // Dropping the optional bounds promise preserves the address.
+                    if (opcode == spv::Op::OpInBoundsAccessChain)
+                        words[i] = (count << 16) | static_cast<uint32_t>(spv::Op::OpAccessChain);
+                }
+            } else if (opcode == spv::Op::OpCopyMemory && count == 3 &&
+                    result[3] < kDefaultMaxIdBound) {
+                // Leave copies with memory operands (e.g. Volatile) intact.
+                const auto dst = registers.find(words[i + 1]);
+                const auto src = registers.find(words[i + 2]);
+                if (src != registers.end() && dst != registers.end() && src->second == dst->second) {
+                    const auto id = result[3]++;
+                    result.insert(result.end(), {
+                        (4U << 16) | static_cast<uint32_t>(spv::Op::OpLoad), src->second, id, src->first,
+                        (3U << 16) | static_cast<uint32_t>(spv::Op::OpStore), dst->first, id});
+                    i += count;
+                    continue;
+                }
+            }
+            result.insert(result.end(), words.data() + i, words.data() + i + count);
+            i += count;
+        }
+        words.swap(result);
+    }
+
     struct ValueDependencies {
         spv::Op opcode;
         std::vector<uint32_t> inputs;
@@ -46,7 +94,8 @@ namespace {
         auto& dependencies = *static_cast<PrecisionDependencies*>(user);
         const auto opcode = static_cast<spv::Op>(inst->opcode);
         ValueDependencies value{opcode, {}};
-        if (opcode == spv::Op::OpStore)
+        if (opcode == spv::Op::OpStore || opcode == spv::Op::OpCopyMemory ||
+                opcode == spv::Op::OpCopyMemorySized)
             dependencies.stores.emplace_back(inst->words[1], inst->words[2]);
         for (uint16_t i = 0; i < inst->num_operands; ++i) {
             const auto& operand = inst->operands[i];
@@ -157,6 +206,11 @@ fgvk::backend::detail::convertLsfgShaderToFp16(
     static_cast<void>(validateSpirvComputeShader(source, contract, sourceName));
     std::vector<uint32_t> words(source.size() / sizeof(uint32_t));
     std::memcpy(words.data(), source.data(), source.size());
+    spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
+    validator.SetMessageConsumer([](auto, const char*, const spv_position_t&, const char*) {});
+    if (!validator.Validate(words))
+        throw ls::error(sourceName + ": experimental FP16 input failed validation");
+    normalizePrivateRegisters(words);
     spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_1);
     // Optimizer diagnostics can contain licensed instructions. Report only
     // the stage identifier, never a module fragment or a filesystem dump.
@@ -178,8 +232,6 @@ fgvk::backend::detail::convertLsfgShaderToFp16(
     std::vector<uint32_t> result;
     if (!converter.Run(relaxed.data(), relaxed.size(), &result, options))
         throw ls::error(sourceName + ": experimental FP16 conversion failed validation");
-    spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
-    validator.SetMessageConsumer([](auto, const char*, const spv_position_t&, const char*) {});
     if (!validator.Validate(result))
         throw ls::error(sourceName + ": converted FP16 module failed validation");
     ConvertedFp16Shader converted{.bytes = std::vector<uint8_t>(result.size() * sizeof(uint32_t)),

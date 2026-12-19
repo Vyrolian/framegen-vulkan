@@ -729,13 +729,13 @@ impl App {
 
     fn precision(&mut self, ui: &mut Ui, profile: &Profile) {
         let mut fp16 = profile.allow_fp16;
-        if ui.checkbox(&mut fp16, "FP16 (faster)").changed() {
+        if ui.checkbox(&mut fp16, "FP16").changed() {
             let result = self.config.set_allow_fp16(&profile.key, fp16);
             self.report(result);
         }
         hint(
             ui,
-            "Uses half precision on supported GPUs. Off uses FP32. Restart the game to apply.",
+            "Requests half precision on supported GPUs. Speed depends on the model and GPU. Off uses FP32. Restart the game to apply.",
         );
     }
 

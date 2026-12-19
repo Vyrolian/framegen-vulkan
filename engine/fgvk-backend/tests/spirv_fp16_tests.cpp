@@ -27,12 +27,14 @@ namespace {
         throw std::runtime_error("invalid conversion was accepted");
     }
 
+    enum class Memory { Direct, Indexed, Reused, VolatileCopy };
+
     // Original synthetic shader: no proprietary bytes or filesystem fixtures.
     // A live invocation-dependent float calculation writes every storage image;
     // unused descriptor bindings must survive optimizer cleanup as well.
     std::vector<uint8_t> shader(const detail::ShaderResourceContract& contract,
             const bool arithmetic = true, const bool exactInputs = false,
-            const bool indexedMemory = false) {
+            const Memory memory = Memory::Direct) {
         std::ostringstream text;
         text << "OpCapability Shader\nOpMemoryModel Logical GLSL450\n"
             << "OpEntryPoint GLCompute %main \"main\" %gid\n"
@@ -63,6 +65,8 @@ namespace {
 %gid = OpVariable %input Input
 %privateFloat = OpTypePointer Private %float
 %savedPixel = OpVariable %privateFloat Private
+%privateVector = OpTypePointer Private %v2f
+%temporary = OpVariable %privateVector Private
 %pair = OpTypeArray %float %two
 %privatePair = OpTypePointer Private %pair
 %savedPair = OpVariable %privatePair Private
@@ -95,7 +99,20 @@ namespace {
                 << "%value = OpFMul %float %add %half\n";
         if (exactInputs) {
             text << "%pixel = OpFMul %float %f %quarter\n";
-            if (indexedMemory)
+            if (memory == Memory::Reused) {
+                // A translated register holds a UV, then unrelated features.
+                text << "%slot = OpInBoundsAccessChain %privateFloat %temporary %zero\n"
+                    << "OpStore %savedPixel %pixel\n"
+                    << "OpCopyMemory %slot %savedPixel\n"
+                    << "%loadedPixel = OpLoad %float %slot\n"
+                    << "OpStore %slot %value\n"
+                    << "%feature = OpLoad %float %slot\n";
+            } else if (memory == Memory::VolatileCopy) {
+                text << "%slot = OpAccessChain %privateFloat %temporary %zero\n"
+                    << "OpStore %slot %pixel Volatile\n"
+                    << "OpCopyMemory %savedPixel %slot Volatile\n"
+                    << "%loadedPixel = OpLoad %float %savedPixel Volatile\n";
+            } else if (memory == Memory::Indexed)
                 text << "%index = OpBitwiseAnd %uint %x %one\n"
                     << "%write = OpAccessChain %privateFloat %savedPair %index\n"
                     << "OpStore %write %pixel Volatile\n"
@@ -112,8 +129,10 @@ namespace {
 %channel = OpCompositeExtract %float %sample 0
 %bits = OpBitcast %uint %loadedPixel
 %visibleBits = OpConvertUToF %float %bits
-%colour = OpCompositeConstruct %v4f %value %channel %visibleBits %value
 )";
+            const char* feature = memory == Memory::Reused ? "%feature" : "%value";
+            text << "%colour = OpCompositeConstruct %v4f " << feature
+                << " %channel %visibleBits " << feature << '\n';
         } else
             text << "%colour = OpCompositeConstruct %v4f "
                 << (arithmetic ? "%value %value %value %value\n" : "%half %half %half %half\n");
@@ -202,12 +221,12 @@ namespace {
         const auto info = detail::validateSpirvComputeShader(converted.bytes, contract, "synthetic");
         require(info.exactBindings && info.declaresFloat16 && converted.hasHalfArithmetic,
             "conversion changed bindings or did not produce half arithmetic");
-        for (const bool indexedMemory : {false, true}) {
+        for (const auto memory : {Memory::Direct, Memory::Indexed, Memory::Reused, Memory::VolatileCopy}) {
             const auto mixed = detail::convertLsfgShaderToFp16(
-                shader(contract, true, true, indexedMemory),
+                shader(contract, true, true, memory),
                 contract, "sampling and bit-pattern synthetic");
             require(mixed.hasHalfArithmetic, "exact inputs disabled unrelated half arithmetic");
-            requireExactInputs(mixed.bytes, indexedMemory);
+            requireExactInputs(mixed.bytes, memory == Memory::Indexed || memory == Memory::VolatileCopy);
         }
         requireFailure([&] {
             static_cast<void>(detail::convertLsfgShaderToFp16({original.data(), original.size() - 4},

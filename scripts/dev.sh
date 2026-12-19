@@ -38,7 +38,7 @@ Subcommands:
   test-engine                        Build and run the full framegen-vulkan CTest suite.
   test-engine-portable               Run the portable Renderer policy tests with Vulkan headers and no Vulkan device.
   test-engine-sanitized              Run the portable Renderer policy tests under ASan and UBSan.
-  package-engine                     Build the native framegen-vulkan release archive.
+  package-engine                     Build a native archive. Add --experimental-lsfg-fp16 for FP32-only LSFG models.
   package-flatpaks                   Build the framegen-vulkan Flatpak extension archives.
   package-renderer-local-release     Build the complete release-shaped artifact set without publishing.
   check-release-candidate <archive>  Check built complete archives against the pushed source commit (host, optional Flatpak).
@@ -150,7 +150,12 @@ main() {
     test-engine) no_arguments "$@"; test_engine ;;
     test-engine-portable) no_arguments "$@"; test_engine_portable ;;
     test-engine-sanitized) no_arguments "$@"; test_engine_sanitized ;;
-    package-engine) no_arguments "$@"; ./engine/scripts/package-local.sh ;;
+    package-engine)
+      if (($# > 0)) && [[ $# != 1 || $1 != --experimental-lsfg-fp16 ]]; then
+        die "package-engine accepts only --experimental-lsfg-fp16"
+      fi
+      ./engine/scripts/package-local.sh "$@"
+      ;;
     package-flatpaks) no_arguments "$@"; ./engine/scripts/package-flatpaks.sh ;;
     package-renderer-local-release) no_arguments "$@"; ./engine/scripts/package-local-release.sh ;;
     check-release-candidate)

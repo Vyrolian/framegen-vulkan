@@ -142,8 +142,10 @@ FGVK_TEST_PKGVER="$current_pkgver" \
     "$script_dir/verify-release-package.sh" \
         "$fake_archive" "$retained_package" >/dev/null
 [[ -f "$retained_package" ]]
-tar -tf "$retained_package" | grep -Fqx usr/bin/fgvk
-tar -tf "$retained_package" | grep -Fqx usr/libexec/framegen-vulkan/fgvk-launch
+# Read the whole listing before grep -q can close the pipe and fail tar under pipefail.
+tar -tf "$retained_package" > "$work_dir/retained-files"
+grep -Fqx usr/bin/fgvk "$work_dir/retained-files"
+grep -Fqx usr/libexec/framegen-vulkan/fgvk-launch "$work_dir/retained-files"
 if FGVK_TEST_PKGVER="$current_pkgver" \
         FGVK_TEST_PKGREL="$current_pkgrel" \
         FGVK_TEST_TOOLKIT_NEEDED=1 \
