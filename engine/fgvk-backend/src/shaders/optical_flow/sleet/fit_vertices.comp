@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// One lane fits each unique 8 px vertex of the motion field. Keeping
+// this fit separate leaves the exposure solver its original registers.
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0) uniform Constants { layout(offset=28) float timestamp; };
+layout(binding=16) uniform sampler linearEdge;
+layout(binding=32) uniform texture2D denseMotionTexture;
+layout(binding=33) uniform texture2D competingMotionTexture;
+layout(binding=48,rgba32f) uniform writeonly image2D result;
+#define denseMotion sampler2D(denseMotionTexture,linearEdge)
+#define competingMotion sampler2D(competingMotionTexture,linearEdge)
+#define TO_FIRST(v) ((v)*(2.*timestamp))
+#define TO_LAST(v) ((v)*(2.*(1.-timestamp)))
+const vec2 pixel=1./vec2(2560.,1440.);
+
+float visibilityAtTime(float visibility){
+    float a=(1.-visibility)*(1.-timestamp),b=visibility*timestamp;
+    return b/(a+b);
+}
+const vec2 outputSize=vec2(2560.,1440.);
+
+const vec2 extent=vec2(896,464);
+
+vec4 screenEvidence(vec2 loc){
+    vec2 p=clamp(loc*.125,vec2(.5),vec2(319.5,179.5));
+    return textureLod(competingMotion,(p+vec2(448.,59.))/extent,0);
+}
+
+// Fit a second motion mode at each 8 px vertex. Source patches can
+// disagree at a depth edge. Count only nearby votes for the same motion.
+vec3 residualMode(vec2 pos){
+    vec2 grid=pos/16.-.5;
+    ivec2 origin=ivec2(round(grid));
+    vec3 votes[25];
+    float sum=0.;
+    for(int k=0;k<25;k++){
+        ivec2 offset=ivec2(k%5,k/5)-2;
+        ivec2 c=origin+offset;
+        vec2 d=vec2(c)-grid;
+        c=clamp(c,ivec2(0),ivec2(159,89));
+        vec3 s=texelFetch(competingMotion,ivec2(848+c.x/4,1+4*c.y+c.x%4),0).xyz;
+        s.z*=max(0.,1.-.10*dot(d,d));
+        votes[k]=s;
+        sum+=s.z;
+    }
+    if(sum<1.7)return vec3(0.);
+    float best=0.;
+    vec2 mode=vec2(0.);
+    for(int j=0;j<9;j++){
+        vec3 seed=votes[6+j%3+5*(j/3)];
+        if(seed.z<=.01)continue;
+        float density=0.;
+        vec2 acc=vec2(0.);
+        for(int k=0;k<25;k++){
+            vec2 e=votes[k].xy-seed.xy;
+            float w=max(0.,1.-dot(e,e)/64.)*votes[k].z;
+            density+=w;
+            acc+=votes[k].xy*w;
+        }
+        if(density>best){best=density;mode=acc/density;}
+    }
+    float confidence=smoothstep(1.7,4.7,best);
+    return vec3(mode*confidence,confidence);
+}
+// A second trajectory cannot take support from a source that is
+// already covered by a slower, independently observed surface.
+float slowCoverage(vec2 loc){
+    vec2 grid=clamp(loc*extent*pixel/8.,vec2(.5),extent/8.-.5);
+    return textureLod(competingMotion,(grid+vec2(448.,0.))/extent,0).w;
+}
+// Each observation lives at the midpoint. Project it to the requested
+// instant before testing spatial support. A narrow surface can move past
+// its entire support radius between this frame and the midpoint.
+vec3 residualField(vec2 pos){
+    if(timestamp==.5)return residualMode(pos);
+    float phase=2.*timestamp-1.;
+    vec2 grid=pos/16.-.5;
+    ivec2 at=clamp(ivec2(pos*vec2(112,58)/outputSize),ivec2(0),ivec2(111,57));
+    vec2 cam=texelFetch(competingMotion,ivec2(448,0)+at,0).xy;
+    vec2 span=.7*phase*cam/16.;
+    ivec2 lo=max(ivec2(0),ivec2(floor(grid+min(vec2(0.),span)))-2);
+    ivec2 hi=min(ivec2(159,89),ivec2(ceil(grid+max(vec2(0.),span)))+2);
+    float best=0.;
+    vec2 seed=vec2(0.);
+    for(int y=lo.y;y<=hi.y;y++){
+        for(int x=lo.x;x<=hi.x;x++){
+            vec3 s=texelFetch(competingMotion,ivec2(848+x/4,1+4*y+x%4),0).xyz;
+            vec2 d=vec2(x,y)-grid-phase*s.xy/16.;
+            float weight=s.z*max(0.,1.-.1*dot(d,d));
+            if(weight>best){best=weight;seed=s.xy;}
+        }
+    }
+    if(best<=.01)return vec3(0.);
+    // Fit only the motion supported around the projected peak.
+    ivec2 anchor=ivec2(round(grid+phase*seed/16.));
+    float total=0.,nearby=0.,agreement=0.;
+    vec2 sum=vec2(0.);
+    for(int k=0;k<81;k++){
+        ivec2 c=anchor+ivec2(k%9,k/9)-4;
+        if(any(lessThan(c,ivec2(0))) || any(greaterThanEqual(c,ivec2(160,90))))continue;
+        vec3 s=texelFetch(competingMotion,ivec2(848+c.x/4,1+4*c.y+c.x%4),0).xyz;
+        vec2 d=vec2(c)-grid-phase*s.xy/16.;
+        vec2 e=s.xy-seed;
+        float vote=s.z*max(0.,1.-dot(e,e)/144.);
+        nearby+=s.z;
+        agreement+=vote;
+        float w=vote*max(0.,1.-.1*dot(d,d));
+        sum+=w*s.xy;
+        total+=w;
+    }
+    float agreementRatio=smoothstep(.45,.75,agreement/max(.001,nearby));
+    float continuation=agreementRatio*smoothstep(1.,3.,agreement)*smoothstep(.06,.60,total);
+    // Weak tracks need independent geometric support. For parallax
+    // during a pan, the point travels along the camera direction.
+    // Test the projected distance to that line in units of one cell.
+    vec2 axis=cam/max(length(cam),1.);
+    float along=dot(seed,axis);
+    float crossError=abs(phase)*length(seed-axis*along);
+    float travel=abs(phase)*max(0.,along);
+    float parallax=smoothstep(16.,32.,travel)*(1.-smoothstep(4.,12.,crossError));
+    float strength=max(continuation*parallax,smoothstep(1.7,4.7,total));
+    vec2 velocity=sum/max(.001,total);
+    if(strength>0.){
+        float cover=max(slowCoverage(pos+TO_FIRST(velocity)),slowCoverage(pos-TO_LAST(velocity)));
+        strength*=1.-smoothstep(.04,.40,cover)*smoothstep(12.,36.,length(velocity));
+    }
+    return vec3(velocity*strength,strength);
+}
+
+// Fit each vertex once, including the shared edges of neighboring tiles.
+// This mode and the exposure solver below never consume the same frame.
+void fitVertex(ivec2 site,bool pan){
+    ivec2 q=site*8;
+    vec2 at=vec2(q)*pixel;
+    if(timestamp!=.5){
+        // Refine the inverse midpoint lookup at the displaced position.
+        float phase=2.*timestamp-1.;
+        vec2 v=textureLod(denseMotion,at,0).xy*2.;
+        vec2 sampleAt=at+v*phase*pixel;
+        vec2 other=textureLod(denseMotion,sampleAt,0).xy*2.;
+        at+=phase*other*pixel;
+    }
+    // Keep the original constant-folded coordinate at the midpoint.
+    vec2 p=timestamp==.5?vec2(q)*pixel*extent-.5:at*extent-.5;
+    ivec2 c=ivec2(floor(p+.5));
+    vec4 samples[25];
+    float sum=0.,distrust=0.;
+    for(int k=0;k<25;k++){
+        ivec2 i=c+(ivec2(k%5,k/5)-2);
+        vec2 d=vec2(i)-p;
+        vec4 v=texelFetch(denseMotion,clamp(i,ivec2(0),ivec2(extent)-1),0);
+        float w=exp2(-.37*dot(d,d))/(1.+v.z*4.);
+        samples[k]=vec4(v.xy*2.,v.w,w);
+        sum+=w;distrust+=w*v.z;
+    }
+    const int seeds[5]=int[5](12,6,8,16,18);
+    float best=0.;vec2 flow=vec2(0.);
+    for(int j=0;j<5;j++){
+        vec2 guess=samples[seeds[j]].xy;
+        float count=0.;vec2 accum=vec2(0.);
+        for(int k=0;k<25;k++){
+            vec2 d=samples[k].xy-guess;
+            float w=samples[k].w/(1.+dot(d,d)*.16);
+            count+=w;accum+=samples[k].xy*w;
+        }
+        if(count>best){best=count;flow=accum/count;}
+    }
+    vec3 mean=vec3(0.);
+    vec2 center=vec2(0.),spread=vec2(0.);
+    vec4 cov=vec4(0.);
+    float mass=0.;
+    for(int k=0;k<25;k++){
+        vec2 d=(vec2(c+(ivec2(k%5,k/5)-2))-p)*outputSize/extent;
+        vec2 f=samples[k].xy-flow;
+        float w=samples[k].w/(1.+dot(f,f)*.45);
+        mass+=w;mean+=vec3(f,samples[k].z)*w;
+        center+=w*d;spread+=w*d*d;cov+=w*d.xxyy*f.xyxy;
+    }
+    mean/=mass;
+    spread=max(vec2(0.),spread-center*center/mass);
+    vec4 grad=(cov-center.xxyy*mean.xyxy)/(spread.xxyy+mass*6.);
+    vec4 node=vec4(flow+mean.xy-(grad.xy*center.x+grad.zw*center.y)/mass,mean.z,mass/sum);
+    vec2 delta=node.xy;
+    vec2 l=vec2(q)+TO_FIRST(delta),r=vec2(q)-TO_LAST(delta);
+    float vis=timestamp==.5?node.z:visibilityAtTime(node.z);
+    vec2 masks=vec2(0.);
+    if(length(delta)>12.){
+        masks=vec2(screenEvidence(l).y,screenEvidence(r).y);
+    }
+    vec2 veto=smoothstep(vec2(.025),vec2(.34),masks);
+    float prefer=veto.x-veto.y;
+    vis=mix(vis,step(0.,prefer),abs(prefer));
+    node.z=vis;
+    float fade=smoothstep(.04,.12,distrust/sum);
+    imageStore(result,site,node);
+    imageStore(result,site+ivec2(321,0),grad);
+    // The last plane already carries the anchor. Its free channels store
+    // the supported displacement times confidence and the confidence.
+    imageStore(result,site+ivec2(642,0),vec4(fade,pan?residualField(vec2(q)):vec3(0.)));
+}
+
+void main(){
+    vec4 scene=texelFetch(competingMotion,textureSize(competingMotion,0)-1,0);
+    if(scene.x>3.5 || scene.z<=.5){
+        vec4 lp=texelFetch(competingMotion,ivec2(850,0),0);
+        vec4 rp=texelFetch(competingMotion,ivec2(851,0),0);
+        float support=max(lp.w,rp.w);
+        // The surface fit owns the shared scratch during a panel transition.
+        if(support>1.+1./3. || (scene.x>3.5 && support>.5))return;
+    }
+    // Localized changes (x < 0) may fall back to ordinary interpolation.
+    if(scene.y>=.5 || scene.x>1.5 || scene.z>.5)return;
+    int i=int(gl_GlobalInvocationID.x);
+    if(i<321*181)fitVertex(ivec2(i%321,i/321),scene.x>.5);
+}

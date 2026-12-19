@@ -71,13 +71,21 @@ OpticalFlow::LocalFlow::LocalFlow(const vk::Vulkan& vk, bool fp16)
                       : vk::Buffer(vk, optical_flow::confidence_weights_fp32)) {}
 
 OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
-        const std::pair<vk::Image, vk::Image>& sources, const std::vector<vk::Image>& outputs, bool localFlow)
+        const std::pair<vk::Image, vk::Image>& sources, const std::vector<vk::Image>& outputs, bool localFlow, bool useSleet)
     : nearest(ctx.vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_COMPARE_OP_NEVER,
           false, VK_FILTER_NEAREST),
-      midpointSize(ctx.vk, std::array<uint32_t, 8>{
+      midpointSize(ctx.vk, useSleet ? std::array<uint32_t, 8>{1792u, 928u} : std::array<uint32_t, 8>{
           (flow_extent(ctx.sourceExtent).width + 1) / 2, (flow_extent(ctx.sourceExtent).height + 1) / 2}),
       patchStride(ctx.vk, std::array<uint32_t, 8>{0, 0, 0, 0, 0, patch_stride(ctx.highPrecision)}),
       synthesisGroups{(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16} {
+    if (useSleet) {
+        sleetFlow.emplace(ctx.vk, shaders.useHalf);
+        setupSleet(ctx, *sleetFlow, sources, outputs);
+        std::clog << "framegen-vulkan: optical flow: model=sleet precision="
+                  << (shaders.useHalf ? "fp16" : "fp32") << " grid=896x464 capacity="
+                  << ctx.constantBuffers.size() << '\n';
+        return;
+    }
     if (localFlow) {
         local.emplace(ctx.vk, shaders.useHalf);
         std::clog << "framegen-vulkan: optical flow: model=local24k precision="
@@ -311,7 +319,21 @@ void OpticalFlow::fit(const Ctx& ctx, const vk::CommandBuffer& cmd, const size_t
 }
 
 void OpticalFlow::synthesize(const Ctx& ctx, const vk::CommandBuffer& cmd,
-        size_t frame, size_t output, const OpticalFlowMark& mark) const {
+        size_t frame, size_t output, float timestamp, const OpticalFlowMark& mark) const {
+    if (usesSleet()) {
+        const auto& pass = sleetOutputs.at(frame % 2).at(output);
+        // These passes select mutually exclusive scene modes. Each active
+        // mode populates the same full-precision scratch before synthesis.
+        pass.vertices.dispatch(ctx.vk, cmd, {(321 * 181 + 127) / 128, 1});
+        mark("of-vertices");
+        // 21 x 23 tiles of overlay vertices, then four scene vertices per group.
+        pass.relight.dispatch(ctx.vk, cmd, {21 * 23 + 82 * 92 / 4, 1});
+        mark("of-relight");
+        const auto& shader = timestamp == 0.5F ? pass.midpoint : pass.timed;
+        shader.dispatch(ctx.vk, cmd, synthesisGroups);
+        mark("optical-flow-synthesis");
+        return;
+    }
     const auto& passes = synthesis.at(frame % 2).at(output);
     passes.plain.dispatch(ctx.vk, cmd, synthesisGroups);
     mark("optical-flow-synthesis");
@@ -321,6 +343,7 @@ void OpticalFlow::synthesize(const Ctx& ctx, const vk::CommandBuffer& cmd,
 }
 
 void OpticalFlow::initialize(const vk::Vulkan& vk, const VkCommandBuffer cmd) const {
+    if (usesSleet()) return; // Only the portable path has persistent HUD counters.
     // Start with zero counters and a closed gate for the first pair.
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     const VkClearColorValue zero{};

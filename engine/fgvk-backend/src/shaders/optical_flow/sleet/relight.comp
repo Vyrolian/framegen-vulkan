@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Motion fitting during simultaneous camera and exposure changes.
+// Only the output sampling depends on the interpolated fields, so
+// adjacent tiles can share the same fit at every common vertex.
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=16,local_size_y=8) in;
+layout(binding=0) uniform Constants { layout(offset=28) float timestamp; };
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+layout(binding=32) uniform texture2D firstTexture;
+layout(binding=33) uniform texture2D lastTexture;
+layout(binding=34) uniform texture2D denseMotionTexture;
+layout(binding=35) uniform texture2D competingMotionTexture;
+layout(binding=48,rgba32f) uniform writeonly image2D result;
+#define first sampler2D(firstTexture,linearEdge)
+#define last sampler2D(lastTexture,linearEdge)
+#define denseMotion sampler2D(denseMotionTexture,linearEdge)
+#define competingMotion sampler2D(competingMotionTexture,nearestEdge)
+#define TO_FIRST(v) ((v)*(2.*timestamp))
+#define TO_LAST(v) ((v)*(2.*(1.-timestamp)))
+const vec2 pixel=1./vec2(2560.,1440.);
+
+// Treat screen-locked content as a competing correspondence. Compare
+// residual variances over the same support after fitting the DC terms.
+float motionSupport(vec2 uv,vec2 flow){
+    vec2 sum=vec2(0.),sq=vec2(0.);
+    for(int k=int(gl_SubgroupInvocationID);k<49;k+=32){
+        vec2 p=uv+vec2(k%7-3,k/7-3)*6.*pixel;
+        vec3 a=textureLod(first,p+TO_FIRST(flow),0).rgb;
+        vec3 b=textureLod(last,p-TO_LAST(flow),0).rgb;
+        vec3 atRest=textureLod(first,p,0).rgb-textureLod(last,p,0).rgb;
+        vec2 r=vec2(dot(atRest,vec3(1./3.)),dot(a-b,vec3(1./3.)));
+        sum+=r;
+        sq+=r*r;
+    }
+    sum=subgroupAdd(sum);
+    sq=subgroupAdd(sq);
+    vec2 err=max(vec2(0.),sq-sum*sum/49.);
+    return smoothstep(-.85,-.15,(err.x-err.y)/(err.x+err.y+.001));
+}
+
+// One symmetric Lucas-Kanade step. Centering the residual and the
+// gradient eliminates a constant brightness change from the solve.
+vec2 refineLight(vec2 uv,vec2 flow,float stepSize){
+    vec3 mean=vec3(0.);
+    mat3 moment=mat3(0.);
+    // One lane per patch sample. Every active lane receives the same
+    // normal equations for the next projection.
+    int k=int(gl_SubgroupInvocationID);
+    if(k<25){
+        vec2 q=uv+vec2(k%5-2,k/5-2)*stepSize*2.*pixel;
+        vec2 a=q+TO_FIRST(flow*pixel), b=q-TO_LAST(flow*pixel);
+        vec2 dx=vec2(stepSize*pixel.x,0.),dy=vec2(0.,stepSize*pixel.y);
+        vec3 l=vec3(1./3.);
+        vec3 u=vec3(dot(textureLod(first,a,0).rgb,l),dot(textureLod(first,a+dx,0).rgb,l),dot(textureLod(first,a+dy,0).rgb,l));
+        vec3 v=vec3(dot(textureLod(last,b,0).rgb,l),dot(textureLod(last,b+dx,0).rgb,l),dot(textureLod(last,b+dy,0).rgb,l));
+        vec3 term=vec3(TO_FIRST((u.yz-u.x))+TO_LAST((v.yz-v.x)),u.x-v.x);
+        mean+=term;
+        moment+=outerProduct(term,term);
+    }
+    mean=subgroupAdd(mean);
+    moment[0]=subgroupAdd(moment[0]);
+    moment[1]=subgroupAdd(moment[1]);
+    moment[2]=subgroupAdd(moment[2]);
+    moment-=outerProduct(mean,mean)/25.;
+    mat2 lhs=mat2(moment)+mat2(.001);
+    vec2 update=inverse(lhs)*moment[2].xy;
+    return flow-stepSize*update/max(1.,length(update));
+}
+
+vec3 exposureFit(vec2 center){
+    vec2 uv=center*pixel;
+    vec2 p=uv;
+    if(timestamp!=.5)p+=(2.*timestamp-1.)*textureLod(denseMotion,uv,0).xy*2.*pixel;
+    vec2 sum=vec2(0.);
+    float mass=0.;
+    for(int k=int(gl_SubgroupInvocationID);k<49;k+=32){
+        vec2 d=vec2(k%7,k/7)-3.;
+        vec4 v=textureLod(denseMotion,p+d*7.*pixel,0);
+        float w=exp2(-.35*dot(d,d))/(1.+16.*v.z);
+        sum+=w*2.*v.xy;
+        mass+=w;
+    }
+    vec2 flow=subgroupAdd(sum)/subgroupAdd(mass);
+    flow=refineLight(uv,flow,8.);
+    flow=refineLight(uv,flow,4.);
+    flow=refineLight(uv,flow,2.);
+    return vec3(flow,motionSupport(uv,flow*pixel));
+}
+
+// A near-stationary layer can drift. Track it separately from the scene
+// with the fine scales of the same solver, starting from zero motion.
+vec3 fitOverlay(ivec2 site,float coverage){
+    vec2 uv=vec2(8*site)*pixel;
+    vec2 drift=refineLight(uv,vec2(0.),4.);
+    drift=refineLight(uv,drift,2.);
+    return vec3(drift*coverage,coverage);
+}
+vec3 fitSurface(ivec2 site){
+    return exposureFit(vec2(32.,16.)*(vec2(site)-.5));
+}
+
+// Only sites with visible near-stationary detail need a second fit.
+shared uint pending;
+shared uint indices[128];
+shared float weights[128];
+shared vec2 pooled[22*14];
+vec2 sampleCell(ivec2 site){
+    vec2 p=vec2(site*8)*pixel;
+    vec2 y=vec2(0.);
+    [[unroll]] for(int i=0;i<4;i++){
+        vec2 q=p+(vec2(i%2,i/2)-.5)*5.*pixel;
+        y+=vec2(dot(textureLod(first,q,0).rgb,vec3(1./12.)),
+                dot(textureLod(last,q,0).rgb,vec3(1./12.)));
+    }
+    return y;
+}
+// A fade can change the contrast of an overlay without displacing it.
+// Compare centered local detail, independent of both offset and gain.
+// The finer lattice can resolve text inside a larger moving surface.
+float stillDetail(ivec2 center){
+    vec2 sum=vec2(0.);
+    vec3 second=vec3(0.);
+    [[unroll]] for(int k=0;k<49;k++){
+        vec2 y=pooled[(center.y+k/7)*22+center.x+k%7];
+        sum+=y;
+        second+=y.xyx*y.xyy;
+    }
+    vec3 detail=second-sum.xyx*sum.xyy/49.;
+    vec2 var=max(detail.xy,vec2(0.))+.001;
+    float correlation=detail.z*inversesqrt(var.x*var.y);
+    return smoothstep(.30,.65,correlation)*smoothstep(.01,.05,min(var.x,var.y));
+}
+
+// Reconstruct the instantaneous displacement field on a 32 px lattice.
+// One subgroup fits a local affine model from samples at the output time.
+void surface(int index,vec4 left,vec4 right){
+    if(index>=81*46)return;
+    ivec2 site=ivec2(index%81,index/81);
+    vec2 center=vec2(site*32);
+    vec2 lo=left.w>.5?left.yz:vec2(0.);
+    vec2 hi=vec2(2560.)-(right.w>.5?right.yz:vec2(0.));
+    float edge=mix(lo.x,lo.y,timestamp);
+    float end=mix(hi.x,hi.y,timestamp);
+    center.x=clamp(center.x,edge,end);
+    int k=int(gl_SubgroupInvocationID);
+    // A golden-angle disk avoids axis-aligned sampling of repeated edges.
+    float angle=float(k)*2.39996323;
+    vec2 d=vec2(cos(angle),sin(angle))*sqrt((float(k)+.5)/32.);
+    vec2 p=center+d*120.;
+    vec2 uv=p*pixel;
+    if(timestamp!=.5)uv+=(2.*timestamp-1.)*textureLod(denseMotion,uv,0).xy*2.*pixel;
+    vec4 raw=textureLod(denseMotion,uv,0);
+    vec2 motion=2.*raw.xy;
+    vec2 a=p+TO_FIRST(motion),b=p-TO_LAST(motion);
+    vec2 reach=min(vec2(a.x,b.x)-lo,hi-vec2(a.x,b.x));
+    float ok=float(min(reach.x,reach.y)>=.5 && min(a.y,b.y)>=.5 && max(a.y,b.y)<1439.5);
+    float base=ok*exp2(-2.*dot(d,d))/(1.+max(0.,raw.z)*75.);
+    vec3 ca0=textureLod(first,a*pixel,0).rgb,cb0=textureLod(last,b*pixel,0).rgb;
+    float err=dot(abs(ca0-cb0),vec3(1./3.));
+    base/=1.+err*err*900.;
+
+    // A small residual on a flat patch says little about motion. Probe
+    // contrast around both matches along each sample's radial direction.
+    // Retain evidence shared by both views and penalize mismatch.
+    vec2 h=normalize(d)*7.;
+    vec3 va=textureLod(first,(a+h)*pixel,0).rgb-ca0;
+    vec3 vb=textureLod(last,(b+h)*pixel,0).rgb-cb0;
+    float agree=max(0.,dot(va,vb)/3.);
+    base*=.001+agree/(agree+.0025+dot(va-vb,va-vb));
+    // Fit displacement plus a local Jacobian. Reweight inconsistent
+    // tracks after each solve so unrelated depths cannot pull the fit.
+    float weight=base;
+    vec2 flow=vec2(0.);
+    float mass=0.;
+    for(int pass=0;pass<5;pass++){
+        vec4 sums=subgroupAdd(weight*vec4(d,motion));
+        mass=max(.00001,subgroupAdd(weight));
+        vec4 mean=sums/mass;
+        vec2 u=d-mean.xy, v=motion-mean.zw;
+        vec3 s=subgroupAdd(weight*vec3(u*u,u.x*u.y));
+        vec4 g=subgroupAdd(weight*u.xxyy*v.xyxy);
+        // With sparse structure prefer translation over unsupported shear.
+        mat2 slope=mat2(g.xy,g.zw)*inverse(mat2(s.x,s.z,s.z,s.y)+mat2(.14*mass));
+        flow=mean.zw-slope*mean.xy;
+        vec2 residual=motion-(flow+slope*d);
+        weight=base/(1.+dot(residual,residual)*.28);
+    }
+    if(mass<.002)flow=2.*textureLod(denseMotion,center*pixel,0).xy;
+    // Refine against the source colors, then measure local agreement.
+    // A clamped fetch outside the screen repeats the edge texel. Neither
+    // a derivative nor agreement with that value is a measurement.
+    vec2 projection=center+TO_FIRST(flow),target=center-TO_LAST(flow);
+    vec2 sides=vec2(projection.x,target.x);
+    vec2 rows=vec2(projection.y,target.y);
+    vec2 room=min(min(sides-lo,hi-sides),min(rows,1440.-rows));
+    if(mass>.1 && min(room.x,room.y)>15.5){
+        flow=refineLight(center*pixel,flow,3.);
+        flow=refineLight(center*pixel,flow,1.);
+    }
+    vec2 loc=center+d*24.;
+    vec3 ca=textureLod(first,(loc+TO_FIRST(flow))*pixel,0).rgb;
+    vec3 cb=textureLod(last,(loc-TO_LAST(flow))*pixel,0).rgb;
+    float error=subgroupAdd(min(.18,dot(abs(ca-cb),vec3(1./3.))))/32.;
+    float quality=(1.-smoothstep(.013,.072,error))*smoothstep(-24.,24.,min(room.x,room.y));
+    // Check shared structure again at the fitted knot. Removing the
+    // local mean tolerates an additive change in brightness.
+    vec3 meanA=subgroupAdd(ca)/32.;
+    vec3 meanB=subgroupAdd(cb)/32.;
+    float energy=subgroupAdd(max(0.,dot(ca-meanA,cb-meanB)))/96.;
+    quality*=energy/(energy+.0025);
+    if(gl_SubgroupInvocationID==0u)imageStore(result,site,vec4(flow,quality,0.));
+}
+
+void main(){
+    vec4 scene=texelFetch(competingMotion,textureSize(competingMotion,0)-1,0);
+    if(scene.x>3.5 || scene.z<=.5){
+        vec4 lp=texelFetch(competingMotion,ivec2(850,0),0);
+        vec4 rp=texelFetch(competingMotion,ivec2(851,0),0);
+        float support=max(lp.w,rp.w);
+        if(support>1.+1./3. || (scene.x>3.5 && support>.5)){
+            surface(int(gl_WorkGroupID.x*4u+gl_SubgroupID),lp,rp);
+            return;
+        }
+    }
+    // A translated overlay uses yz for its offset. Only ordinary
+    // motion and pan modes use y=2 for a moving exposure change.
+    if(scene.y!=2. || scene.x<0. || scene.x>1. || scene.z>.5)return;
+    // Sleet requires 32-lane subgroups, four per workgroup.
+    int group=int(gl_WorkGroupID.x);
+    int tid=int(gl_LocalInvocationIndex);
+    // 21 x 23 workgroups of 16 x 8 vertices. A three-cell halo lets
+    // all 128 fits reuse their common samples in the original order.
+    if(group<21*23){
+        ivec2 origin=ivec2(group%21,group/21)*ivec2(16,8);
+        if(tid==0)pending=0u;
+        for(int i=tid;i<22*14;i+=128)
+            pooled[i]=sampleCell(origin+ivec2(i%22,i/22)-3);
+        barrier();
+        ivec2 pos=ivec2(gl_LocalInvocationID.xy);
+        ivec2 site=origin+pos;
+        if(site.x<=320 && site.y<=180){
+            float coverage=stillDetail(pos);
+            if(coverage>0.){
+                uint slot=atomicAdd(pending,1u);
+                indices[slot]=uint(tid);
+                weights[slot]=coverage;
+            }else{
+                imageStore(result,site,vec4(0.));
+            }
+        }
+        barrier();
+        for(uint i=gl_SubgroupID;i<pending;i+=gl_NumSubgroups){
+            int id=int(indices[i]);
+            ivec2 at=origin+ivec2(id%16,id/16);
+            vec3 overlay=fitOverlay(at,weights[i]);
+            if(gl_SubgroupInvocationID==0u)imageStore(result,at,vec4(overlay,0.));
+        }
+    }else{
+        // Include the one-site spline halo on each side.
+        int index=(group-21*23)*int(gl_NumSubgroups)+int(gl_SubgroupID);
+        if(index<82*92){
+            ivec2 site=ivec2(index%82,index/82);
+            vec3 surface=fitSurface(site);
+            if(gl_SubgroupInvocationID==0u)imageStore(result,ivec2(321,0)+site,vec4(surface,0.));
+        }
+    }
+}

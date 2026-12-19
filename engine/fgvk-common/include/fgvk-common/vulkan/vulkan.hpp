@@ -336,6 +336,9 @@ namespace vk {
             return this->frameGenerationInterop;
         }
 
+        void enableSleet() { this->sleet = true; }
+        [[nodiscard]] bool sleetEnabled() const { return this->sleet; }
+
         /// check if fp16 is supported
         /// @return true if fp16 is supported
         [[nodiscard]] bool supportsFP16() const { return this->fp16; }
@@ -375,6 +378,7 @@ namespace vk {
         VkQueueFlags queueFamilyFlags{0};
         bool frameGenerationInterop{true};
         bool fp16;
+        bool sleet{false};
         OptionalDeviceFeatures optionalDeviceFeatures{};
         bool robustImageAccess2;
 

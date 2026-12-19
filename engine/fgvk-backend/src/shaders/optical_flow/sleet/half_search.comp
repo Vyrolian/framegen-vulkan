@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Search each 8x8 tile around the coarse, stationary and distant seeds.
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define SearchVec f16vec4
+#else
+#define SearchVec vec4
+#endif
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+#ifdef WIDE
+layout(local_size_x=16,local_size_y=16) in;
+#else
+layout(local_size_x=8,local_size_y=4) in;
+#endif
+layout(binding=32) uniform utexture2D currentTexture;
+#define current usampler2D(currentTexture,nearestEdge)
+layout(binding=33) uniform utexture2D previousTexture;
+#define previous usampler2D(previousTexture,nearestEdge)
+layout(binding=34) uniform itexture2D predictionTexture;
+#define prediction isampler2D(predictionTexture,nearestEdge)
+layout(binding=48,rgba16i) uniform writeonly iimage2D result;
+layout(binding=0) uniform Dimensions { uvec4 dims; };
+shared uint best;
+float attenuation;
+shared uint farKey;
+shared ivec2 neighbors[9];
+shared SearchVec source[16];
+shared SearchVec target[22*22];
+// For an exposure change, fit one additional local intensity offset.
+// With D as the sample difference after the shared correction, minimize
+// E[(D-b)^2] + b^2/exposure^2. The minimum is E[D^2] - attenuation*E[D]^2.
+// Use FP32 for the moments even if the cached luma samples are FP16.
+vec2 residualStats(SearchVec a,SearchVec b){
+    vec4 delta=vec4(a-b);
+    return vec2(dot(delta,delta),dot(delta,vec4(1.)));
+}
+uint exposureSearch(ivec2 origin,int stride,int columns,int rows){
+    uint key=0xffffffffu;
+    [[unroll]] for(int y=0;y<rows;y++){
+        [[unroll]] for(int x=0;x<columns;x++){
+            ivec2 offset=origin+4*ivec2(x,y);
+            vec2 sums=vec2(0.);
+            [[unroll]] for(int k=0;k<2;k++){
+                int j=offset.x+offset.y*stride+2*(stride+1)*k;
+                sums+=residualStats(source[5*k],target[j])
+                     +residualStats(source[5*k+2],target[j+4])
+                     +residualStats(source[5*k+8],target[j+4*stride])
+                     +residualStats(source[5*k+10],target[j+4*stride+4]);
+            }
+            float mean=sums.y/32.;
+            uint cost=uint(64.*sqrt(max(0.,sums.x/32.-attenuation*mean*mean)));
+            ivec2 b=offset+(stride==14?4:0);
+            vec2 d=vec2(b-8);
+            key=min(key,(cost<<16)|(uint(dot(d,d))<<8)|uint(b.y*16+b.x));
+        }
+    }
+    return key;
+}
+// Score the 16x16 window around seed; return the packed best key (cost in the high bits).
+uint broad(ivec2 g, ivec2 seed, uint lane, bool firstWindow){
+    vec2 size=vec2(textureSize(current,0));
+    // Read the same 22x22 window in 8x4 rectangles, trimming the two edges.
+    ivec2 q=g*8+seed-7+ivec2(lane%8u,lane/8u);
+    [[unroll]] for(int y=0;y<6;y++){
+        [[unroll]] for(int x=0;x<3;x++){
+            int i=int(lane%8u)+8*x, j=int(lane/8u)+4*y;
+            if(i<22 && j<22)
+                target[j*22+i]=SearchVec(textureGather(previous,vec2(q+ivec2(8*x,4*y))/size));
+        }
+    }
+    barrier();
+#ifndef WIDE
+    if(firstWindow && lane<9u){
+        ivec2 delta=abs(neighbors[lane]-neighbors[4]);
+        // Break ties in row-major order, as in the serial scan.
+        atomicMax(farKey,uint(max(delta.x,delta.y))*16u+8u-lane);
+    }
+#endif
+    // One 32-lane workgroup per search. A lane handles a 2x4
+    // array of shifts at stride four, sharing 30 target gathers.
+    ivec2 origin=ivec2(gl_LocalInvocationID.xy);
+    if(origin.x>=4)origin.x+=4;
+    uint key;
+    if(attenuation>0.){
+        key=exposureSearch(origin,22,2,4);
+    }else{
+        SearchVec sums[8];
+        [[unroll]] for(int i=0;i<8;i++)sums[i]=SearchVec(0);
+        [[unroll]] for(int k=0;k<2;k++){
+            int idx=origin.x+origin.y*22+46*k;
+            SearchVec r=source[5*k],s=source[5*k+2],u=source[5*k+8],v=source[5*k+10];
+            [[unroll]] for(int y=0;y<4;y++){
+                [[unroll]] for(int x=0;x<2;x++){
+                    int j=idx+88*y+4*x;
+                    sums[2*y+x]+=abs(r-target[j])+abs(s-target[j+4])+abs(u-target[j+88])+abs(v-target[j+92]);
+                }
+            }
+        }
+        key=0xffffffffu;
+        [[unroll]] for(int i=0;i<8;i++){
+            ivec2 b=origin+ivec2(i%2,i/2)*4;
+            ivec2 d=b-8;
+            uint index=uint(b.y*16+b.x);
+            uint cost=uint(dot(vec4(sums[i]),vec4(1)));
+            key=min(key,(cost<<16)|(uint(dot(vec2(d),vec2(d)))<<8)|index);
+        }
+    }
+    uint result=subgroupMin(key);
+    barrier();
+    return result;
+}
+
+// Score the 8x8 window around seed; return the packed best key (cost in the high bits).
+uint searchAround(ivec2 g, ivec2 seed, uint lane, bool firstWindow){
+    vec2 size=vec2(textureSize(current,0));
+    if(textureSize(current,0).x<=224)return broad(g,seed,lane,firstWindow);
+    // A compact 8x8 window around each independent motion seed.
+    ivec2 q=g*8+seed-3+ivec2(lane%8u,lane/8u);
+    [[unroll]] for(int y=0;y<4;y++){
+        [[unroll]] for(int x=0;x<2;x++){
+            int i=int(lane%8u)+8*x, j=int(lane/8u)+4*y;
+            if(i<14 && j<14)
+                target[j*14+i]=SearchVec(textureGather(previous,vec2(q+ivec2(8*x,4*y))/size));
+        }
+    }
+    barrier();
+#ifndef WIDE
+    if(firstWindow && lane<9u){
+        ivec2 delta=abs(neighbors[lane]-neighbors[4]);
+        // Break ties in row-major order, as in the serial scan.
+        atomicMax(farKey,uint(max(delta.x,delta.y))*16u+8u-lane);
+    }
+#endif
+    ivec2 origin=ivec2(gl_LocalInvocationID.xy);
+    uint key;
+    if(attenuation>0.){
+        key=exposureSearch(origin,14,1,2);
+    }else{
+        SearchVec sums[2]=SearchVec[2](SearchVec(0),SearchVec(0));
+        [[unroll]] for(int k=0;k<2;k++){
+            int idx=origin.x+origin.y*14+30*k;
+            SearchVec r=source[5*k],s=source[5*k+2],u=source[5*k+8],v=source[5*k+10];
+            [[unroll]] for(int y=0;y<2;y++){
+                int j=idx+56*y;
+                sums[y]+=abs(r-target[j])+abs(s-target[j+4])+abs(u-target[j+56])+abs(v-target[j+60]);
+            }
+        }
+        key=0xffffffffu;
+        [[unroll]] for(int i=0;i<2;i++){
+            ivec2 b=origin+ivec2(4,4+4*i);
+            ivec2 d=b-8;
+            uint index=uint(b.y*16+b.x);
+            uint cost=uint(dot(vec4(sums[i]),vec4(1)));
+            key=min(key,(cost<<16)|(uint(dot(vec2(d),vec2(d)))<<8)|index);
+        }
+    }
+    uint result=subgroupMin(key);
+    barrier();
+    return result;
+}
+#ifdef WIDE
+// Coarsest level only: no prediction exists, and fast pans move further than one 16x16 window. Search +-WR texels
+// and score each displacement over the 3x3 tiles around this one (24x24 texels, every second texel), so a lone
+// tile cannot take a look-alike its neighbours do not share. Taps whose displaced texel leaves the image do not count;
+// the cost is the mean over the rest, and a displacement keeps at least a quarter of the taps.
+#define WR 16
+#define PW (24+2*WR)
+// Estimate the shared change in illumination on the lowest frequency image.
+// Use a stratified sample so every workgroup fits the same exposure. The
+// interval between the two quartiles includes zero under ordinary motion.
+// Project zero onto that interval for a conservative shared offset.
+shared uint differences[256];
+shared int exposure;
+void estimateExposure(uint lane){
+    vec2 uv=(vec2(lane%16u,lane/16u)+.5)/16.;
+    ivec2 p=ivec2(uv*vec2(textureSize(current,0)));
+    int delta=int(texelFetch(current,p,0).r)-int(texelFetch(previous,p,0).r);
+    differences[lane]=0u;
+    barrier();
+    atomicAdd(differences[clamp(delta+128,0,255)],1u);
+    barrier();
+    if(gl_SubgroupID==0u){
+        uint i=gl_SubgroupInvocationID*8u;
+        uint n=0u;
+        for(uint k=0u;k<8u;k++)n+=differences[i+k];
+        uint count=subgroupExclusiveAdd(n);
+        int lo=0,hi=0;
+        for(uint k=0u;k<8u;k++){
+            uint next=count+differences[i+k];
+            if(count<64u && next>=64u)lo=int(i+k)-128;
+            if(count<193u && next>=193u)hi=int(i+k)-128;
+            count=next;
+        }
+        int offsetEstimate=subgroupAdd(max(lo,0)+min(hi,0));
+        if(gl_SubgroupInvocationID==0u)exposure=offsetEstimate;
+    }
+    barrier();
+}
+
+shared float wideCurrent[12*12];
+shared float widePrevious[PW*PW];
+void main(){
+    ivec2 g=ivec2(gl_WorkGroupID.xy);
+    uint lane=gl_LocalInvocationIndex;
+    ivec2 size=textureSize(current,0);
+    estimateExposure(lane);
+    ivec2 origin=g*8-8;
+    if(lane==0) best=0xffffffffu;
+    for(uint j=lane;j<12u*12u;j+=256u){
+        ivec2 p=origin+2*ivec2(j%12u,j/12u);
+        bool inside=all(greaterThanEqual(p,ivec2(0)))&&all(lessThan(p,size));
+        wideCurrent[j]=inside ? float(texelFetch(current,p,0).r) : -1.;
+    }
+    for(uint j=lane;j<uint(PW*PW);j+=256u){
+        ivec2 p=origin-WR+ivec2(j%uint(PW),j/uint(PW));
+        bool inside=all(greaterThanEqual(p,ivec2(0)))&&all(lessThan(p,size));
+        widePrevious[j]=inside ? float(texelFetch(previous,p,0).r) : -1.;
+    }
+    barrier();
+    float taps=0.;
+    attenuation=1.-1./(1.+float(exposure*exposure));
+    for(int y=0;y<24;y+=2) for(int x=0;x<24;x+=2) taps+=wideCurrent[(y/2)*12+x/2]>=0. ? 1. : 0.;
+    for(uint k=lane;k<uint((2*WR+1)*(2*WR+1));k+=256u){
+        ivec2 d=ivec2(k%uint(2*WR+1),k/uint(2*WR+1))-WR;
+        float sum=0., n=0., squares=0.,bias=0.;
+        for(int y=0;y<24;y+=2) for(int x=0;x<24;x+=2){
+            float a=wideCurrent[(y/2)*12+x/2], b=widePrevious[(y+d.y+WR)*PW+x+d.x+WR];
+            bool valid=min(a,b)>=0.;
+            float e=valid?a-b-float(exposure):0.;
+            sum+=abs(e);
+            squares+=e*e;
+            bias+=e;
+            n+=float(valid);
+        }
+        if(n>=max(1.,.25*taps)){
+            float mean=bias/n;
+            float cost=exposure==0 ? sum/n : sqrt(max(0.,squares/n-attenuation*mean*mean));
+            atomicMin(best,(uint(cost*64.)<<11)|k);
+        }
+    }
+    barrier();
+    uint k=best&2047u;
+    ivec2 v=best==0xffffffffu ? ivec2(0) : ivec2(k%uint(2*WR+1),k/uint(2*WR+1))-WR;
+    if(lane==0) imageStore(result,g,ivec4(v,exposure,0));
+}
+#else
+void main(){
+    ivec2 g=ivec2(gl_WorkGroupID.xy);
+    ivec4 prior=texelFetch(prediction,clamp(g,ivec2(0),textureSize(prediction,0)-1),0);
+    ivec2 seed=prior.xy;
+    int exposure=prior.z;
+    attenuation=1.-1./(1.+float(exposure*exposure));
+    uint lane=gl_LocalInvocationIndex;
+    vec2 size=vec2(textureSize(current,0));
+    if(lane<8){
+        uint k=2*lane+(lane/2)%2;
+        ivec2 pos=g*8+ivec2(1+2*(k%4),1+2*(k/4));
+        source[k]=SearchVec(textureGather(current,vec2(pos)/size))-SearchVec(exposure);
+    }
+    if(lane==0u)farKey=0u;
+    if(lane<9u)
+        neighbors[lane]=texelFetch(prediction,clamp(g+ivec2(lane%3u,lane/3u)-1,ivec2(0),textureSize(prediction,0)-1),0).xy;
+    uint key=searchAround(g,seed,lane,true);
+    ivec2 v=seed+ivec2((key&255u)%16u,(key&255u)/16u)-8;
+    // Coarse-to-fine hands the dominant (background) vector down, and the window around it cannot reach an object
+    // the camera follows. Also search around zero motion when the prediction's window does not cover it; the
+    // prediction keeps ties.
+    if((key>>16)!=0u && any(greaterThan(abs(seed),ivec2(textureSize(current,0).x<=224?7:3)))){
+        uint zero=searchAround(g,ivec2(0),lane,false);
+        if((zero>>16)<(key>>16))
+            v=ivec2((zero&255u)%16u,(zero&255u)/16u)-8;
+        key=min(key,zero);
+    }
+    // The reverse case: a tile beside a followed object can inherit the object's vector and never reach the
+    // background's. Also search around the neighbour prediction farthest from this tile's own; ties keep ours.
+    if((key>>16)!=0u){
+        int spread=int(farKey>>4);
+        ivec2 far=neighbors[8u-(farKey&15u)];
+        // A zero neighbour this far away was already searched above.
+        if(spread>(textureSize(current,0).x<=224?7:3) && far!=ivec2(0)){
+            uint other=searchAround(g,far,lane,false);
+            if((other>>16)<(key>>16))
+                v=far+ivec2((other&255u)%16u,(other&255u)/16u)-8;
+        }
+    }
+    if(lane==0) imageStore(result,g,ivec4(v,exposure,0));
+}
+#endif

@@ -16,6 +16,16 @@ int main() {
             std::cerr << "Local flow must only run for an enabled SDR8 midpoint\n";
             return EXIT_FAILURE;
         }
+        for (size_t outputs = 0; outputs <= 5; ++outputs) {
+            const bool supported = encoding == FrameEncoding::Sdr8 && outputs >= 1 && outputs <= 4;
+            if (useSleetFlow(encoding, outputs, 2560, 1440, true) != supported ||
+                    useSleetFlow(encoding, outputs, 2560, 1440, false) ||
+                    useSleetFlow(encoding, outputs, 1920, 1080, true) ||
+                    useSleetFlow(encoding, outputs, 2560, 1600, true)) {
+                std::cerr << "Unexpected Sleet selection for this device or surface\n";
+                return EXIT_FAILURE;
+            }
+        }
         const bool pq = encoding == FrameEncoding::Hdr10Pq;
         if (requiresPqConversion(encoding) != pq ||
                 usesHdrModel(encoding) != (encoding == FrameEncoding::ScRgbLinear || pq)) {

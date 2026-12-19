@@ -30,6 +30,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <span>
@@ -55,6 +56,10 @@
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_wayland.h>
 
+#if VK_HEADER_VERSION >= 365
+#include "device_create_sizes.hpp"
+#endif
+
 // X11 create-info types remain opaque. Native Wayland's borrowed handles are
 // used only by the opt-in presentation observer; client APIs resolve at runtime.
 struct VkXcbSurfaceCreateInfoKHR;
@@ -78,6 +83,23 @@ namespace {
         std::string engineName;
         SurfaceMaintenance1Support surfaceMaintenance1;
         bool surfaceCapabilities2{false};
+        // DXGI and D3D12 can negotiate different instance versions.
+        std::mutex apiLock;
+        std::unordered_map<VkInstance, uint32_t> apiVersions;
+        VkInstance sleetInstance(VkPhysicalDevice physical) {
+            void* deviceKey;
+            std::memcpy(&deviceKey, physical, sizeof(deviceKey));
+            const std::lock_guard lock(apiLock);
+            VkInstance owner = VK_NULL_HANDLE;
+            for (const auto& [handle, version] : apiVersions) {
+                void* instanceKey;
+                std::memcpy(&instanceKey, handle, sizeof(instanceKey));
+                if (instanceKey != deviceKey) continue;
+                if (owner || version < VK_API_VERSION_1_3) return VK_NULL_HANDLE;
+                owner = handle;
+            }
+            return owner;
+        }
 
         std::unordered_map<VkDevice, vk::Vulkan> devices;
         std::unordered_map<VkDevice, std::shared_ptr<DeferredPresentQueue>> deferredPresentQueues;
@@ -572,7 +594,14 @@ namespace {
                 }
             }
 
-            instance_info->handles.push_back(*instance);
+            {
+                const std::lock_guard lock(instance_info->apiLock);
+                auto& handles = instance_info->handles;
+                handles.reserve(handles.size() + 1);
+                const uint32_t api = info->pApplicationInfo ? info->pApplicationInfo->apiVersion : 0;
+                instance_info->apiVersions.emplace(*instance, api);
+                handles.push_back(*instance);
+            }
             lowerInstanceCreated = false;
 
             return VK_SUCCESS;
@@ -613,6 +642,156 @@ namespace {
         }
         throw ls::vulkan_error(VK_INCOMPLETE, "device extensions changed during enumeration");
     }
+
+#if VK_HEADER_VERSION >= 365
+    struct SleetRequest {
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrices{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+            .cooperativeMatrix = VK_TRUE,
+        };
+        VkPhysicalDeviceVulkanMemoryModelFeatures memory{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES,
+            .vulkanMemoryModel = VK_TRUE,
+        };
+        std::vector<const char*> names;
+        struct alignas(std::max_align_t) Storage {
+            std::array<std::byte, 512> bytes;
+        };
+        std::vector<Storage> prefix;
+
+        // Copy only through the last disabled bit we need to enable.
+        // Leave the application chain intact if a prefix size is unknown.
+        bool requestFeatures(VkDeviceCreateInfo& ci) {
+            bool hasMemory = false, hasMatrices = false;
+            const auto* start = static_cast<const VkBaseInStructure*>(ci.pNext);
+            size_t count = 0, depth = 0;
+            for (auto* n = start; n; n = n->pNext) {
+                ++depth;
+                if (n->sType == matrices.sType) {
+                    hasMatrices = true;
+                    if (!reinterpret_cast<const VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(n)
+                             ->cooperativeMatrix)
+                        count = depth;
+                } else if (n->sType == memory.sType) {
+                    hasMemory = true;
+                    if (!reinterpret_cast<const VkPhysicalDeviceVulkanMemoryModelFeatures*>(n)
+                             ->vulkanMemoryModel)
+                        count = depth;
+                } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+                    hasMemory = true;
+                    if (!reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(n)->vulkanMemoryModel)
+                        count = depth;
+                }
+            }
+            prefix.resize(count);
+            auto* src = start;
+            for (size_t i = 0; i < count; ++i, src = src->pNext) {
+                const auto bytes = deviceCreateStructureSize(src->sType);
+                if (!bytes || bytes > sizeof(Storage)) {
+                    std::clog << "framegen-vulkan: Sleet unsupported feature prefix " << src->sType << '\n';
+                    return false;
+                }
+                std::memcpy(prefix[i].bytes.data(), src, bytes);
+                auto* node = reinterpret_cast<VkBaseOutStructure*>(prefix[i].bytes.data());
+                if (i + 1 < count)
+                    node->pNext = reinterpret_cast<VkBaseOutStructure*>(prefix[i + 1].bytes.data());
+                if (node->sType == memory.sType)
+                    reinterpret_cast<VkPhysicalDeviceVulkanMemoryModelFeatures*>(node)->vulkanMemoryModel =
+                        VK_TRUE;
+                if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+                    reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(node)->vulkanMemoryModel = VK_TRUE;
+                if (node->sType == matrices.sType)
+                    reinterpret_cast<VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(node)->cooperativeMatrix =
+                        VK_TRUE;
+            }
+            if (count)
+                ci.pNext = prefix.front().bytes.data();
+            if (!hasMemory) {
+                memory.pNext = const_cast<void*>(ci.pNext);
+                ci.pNext = &memory;
+            }
+            if (!hasMatrices) {
+                matrices.pNext = const_cast<void*>(ci.pNext);
+                ci.pNext = &matrices;
+            }
+            return true;
+        }
+
+        bool apply(VkInstance owner, VkPhysicalDevice phys, VkDeviceCreateInfo& ci, bool half) {
+            const auto& fi = instance_info->funcs;
+            if (!fi.GetPhysicalDeviceProperties2 || !fi.GetPhysicalDeviceFeatures2)
+                return false;
+            VkPhysicalDeviceSubgroupProperties group{
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+            VkPhysicalDeviceProperties2 props{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                              .pNext = &group};
+            fi.GetPhysicalDeviceProperties2(phys, &props);
+            constexpr VkSubgroupFeatureFlags required =
+                VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+                VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+            if (props.properties.vendorID != 0x10de || group.subgroupSize != 32 ||
+                props.properties.apiVersion < VK_API_VERSION_1_3 ||
+                !(group.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
+                (group.supportedOperations & required) != required)
+                return false;
+            if (!half)
+                return true;
+            if (!vk::shaderFloat16Enabled(ci.pNext))
+                return false;
+            const auto extensions = lowerDeviceExtensions(phys);
+            if (!std::ranges::any_of(extensions, [](const auto& ext) {
+                    return std::strcmp(ext.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
+                }))
+                return false;
+            VkPhysicalDeviceCooperativeMatrixPropertiesKHR support{
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
+            props.pNext = &support;
+            fi.GetPhysicalDeviceProperties2(phys, &props);
+            if (!(support.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT))
+                return false;
+            VkPhysicalDeviceVulkanMemoryModelFeatures mm{.sType = memory.sType};
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{.sType = matrices.sType, .pNext = &mm};
+            VkPhysicalDeviceFeatures2 features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                               .pNext = &coop};
+            fi.GetPhysicalDeviceFeatures2(phys, &features);
+            if (!mm.vulkanMemoryModel || !coop.cooperativeMatrix)
+                return false;
+            const auto enumerate = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                layer_info->GetInstanceProcAddr(owner, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            uint32_t count = 0;
+            if (!enumerate || enumerate(phys, &count, nullptr) != VK_SUCCESS || !count || count > 4096)
+                return false;
+            std::vector<VkCooperativeMatrixPropertiesKHR> shapes(count);
+            for (auto& s : shapes)
+                s.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+            if (enumerate(phys, &count, shapes.data()) != VK_SUCCESS)
+                return false;
+            if (!std::ranges::any_of(shapes, [](const auto& s) {
+                    return s.MSize == 16 && s.NSize == 16 && s.KSize == 16 && !s.saturatingAccumulation &&
+                           s.scope == VK_SCOPE_SUBGROUP_KHR && s.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                           s.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                           s.CType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                           s.ResultType == VK_COMPONENT_TYPE_FLOAT16_KHR;
+                }))
+                return false;
+            if (!requestFeatures(ci)) {
+                std::clog << "framegen-vulkan: Sleet unavailable, cannot extend device features\n";
+                return false;
+            }
+            for (uint32_t i = 0; i < ci.enabledExtensionCount; ++i)
+                names.push_back(ci.ppEnabledExtensionNames[i]);
+            if (!std::ranges::any_of(names, [](const char* n) {
+                    return std::strcmp(n, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
+                }))
+                names.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+            ci.ppEnabledExtensionNames = names.data();
+            ci.enabledExtensionCount = static_cast<uint32_t>(names.size());
+            std::clog << "framegen-vulkan: Sleet cooperative matrices enabled, copied feature nodes="
+                      << prefix.size() << '\n';
+            return true;
+        }
+    };
+#endif
 
     void myvkGetPhysicalDeviceFeatures2(
             VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* features) {
@@ -803,6 +982,7 @@ namespace {
 #endif
         bool presentRetirementEnabled = false;
         bool shaderFloat16Enabled = false;
+        bool sleetEnabled = false;
         // FI1: the calibrated-timestamps extension enabled on the application device, passed to its wrapper.
         const char* appCalibratedTimestamps{};
         bool lowerDeviceCreated = false;
@@ -846,6 +1026,15 @@ namespace {
             vk::ShaderFloat16FeatureRequest inlineFp16(newInfo,
                 inlineRequested && layer_info->root.fp16RequestedAtStartup() &&
                     inlineSupported12.shaderFloat16 == VK_TRUE);
+#if VK_HEADER_VERSION >= 365
+            SleetRequest sleet;
+            const auto* localFlow = std::getenv("FGVK_LOCAL_FLOW");
+            if (inlineRequested && layer_info->root.opticalAtStartup() &&
+                    (!localFlow || std::string_view(localFlow) != "0")) {
+                const auto owner = instance_info->sleetInstance(physdev);
+                sleetEnabled = owner && sleet.apply(owner, physdev, newInfo, layer_info->root.fp16RequestedAtStartup());
+            }
+#endif
             VkPhysicalDeviceFeatures inlineFeatures{};
             if (inlineRequested && inlineSupported.features.shaderStorageImageExtendedFormats == VK_TRUE &&
                     !(newInfo.pEnabledFeatures && newInfo.pEnabledFeatures->shaderStorageImageExtendedFormats == VK_TRUE)) {
@@ -1030,6 +1219,8 @@ namespace {
             if (!inserted)
                 throw ls::error("duplicate Vulkan device handle");
             layerDeviceInserted = true;
+            if (sleetEnabled)
+                wrapper->second.enableSleet();
 
             if (privatePresentQueue.index) {
                 auto privateQueue = std::make_shared<DeferredPresentQueue>();
@@ -1471,6 +1662,10 @@ namespace {
 
     // destroy instance
     void myvkDestroyInstance(VkInstance instance, const VkAllocationCallbacks* alloc) {
+        {
+            const std::lock_guard lock(instance_info->apiLock);
+            instance_info->apiVersions.erase(instance);
+        }
         // remove instance handle
         auto it = std::ranges::find(instance_info->handles, instance);
         if (it != instance_info->handles.end())

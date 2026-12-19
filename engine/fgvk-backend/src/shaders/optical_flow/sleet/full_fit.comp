@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Fit one full-resolution displacement per 8x8 patch, starting from the half-resolution field.
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+layout(local_size_x=16,local_size_y=8) in;
+layout(binding=32) uniform utexture2D firstTexture;
+#define first usampler2D(firstTexture,nearestEdge)
+layout(binding=33) uniform utexture2D lastTexture;
+#define last usampler2D(lastTexture,nearestEdge)
+layout(binding=34) uniform texture2D coarseMotionTexture;
+#define coarseMotion sampler2D(coarseMotionTexture,nearestEdge)
+layout(binding=0) uniform Options { uvec4 dims; uvec4 flags; };
+layout(binding=48,rgba16f) uniform writeonly image2D motion;
+
+float patchError(vec2 center, vec2 shift){
+    vec2 size=vec2(textureSize(first,0));
+    const int count=8;
+    float error=0.;
+    for(int k=0;k<count;k++){
+        vec2 separation=round(2.*shift);
+        // A checkerboard of 2×2 gathers covers half the 8×8 footprint. It preserves candidate rankings
+        // on the clip and 67 development triplets at half the texture cost of the gather-bound fit.
+        int j=2*k+((k/2)&1);
+        vec2 tap=2.*vec2(j%4,j/4)-3.;
+        vec2 p=floor(center+tap-.5*separation);
+        vec4 a=vec4(textureGather(first,(p+separation)/size));
+        vec4 c=vec4(textureGather(last,p/size));
+        error+=dot(min(abs(a-c),vec4(32)),vec4(1));
+    }
+    return error;
+}
+
+vec3 lumaGradient(uvec4 values, vec2 position){
+    vec4 q=vec4(values);
+    vec2 f=fract(position-.5);
+    float top=mix(q.w,q.z,f.x), bottom=mix(q.x,q.y,f.x);
+    return vec3(mix(top,bottom,f.y),mix(q.z-q.w,q.y-q.x,f.y),bottom-top);
+}
+
+vec2 refinePatch(vec2 center, vec2 shift){
+    vec2 size=vec2(textureSize(first,0));
+#ifdef SDR8
+    // Stabilize the two Lucas-Kanade steps on weak edges and limit
+    // the influence of pixels that disappear between the endpoints.
+    vec3 normal=vec3(128.,0.,128.);
+#else
+    vec3 normal=vec3(0);
+#endif
+    vec2 rhs=vec2(0);
+    for(int y=0;y<4;y++) for(int x=0;x<4;x++){
+        vec2 relative=(vec2(x,y)-1.5)*1.4;
+        vec2 p=center+relative;
+        vec2 aPos=p+shift, cPos=p-shift;
+        vec3 a=lumaGradient(textureGather(first,aPos/size),aPos);
+        vec3 c=lumaGradient(textureGather(last,cPos/size),cPos);
+        vec2 grad=a.yz+c.yz;
+        normal+=vec3(grad.x*grad.x,grad.x*grad.y,grad.y*grad.y);
+        float residual=a.x-c.x;
+#ifdef SDR8
+        residual=clamp(residual,-24.,24.);
+#endif
+        rhs+=grad*residual;
+    }
+    float det=normal.x*normal.z-normal.y*normal.y;
+    if(det<=0.) return shift;
+    vec2 delta=vec2(normal.z*rhs.x-normal.y*rhs.y,normal.x*rhs.y-normal.y*rhs.x)/det;
+    return shift-clamp(delta,vec2(-1),vec2(1));
+}
+
+// One bit per viable endpoint track. The patch stride is at most four,
+// so a 16x8 group and its four-site halo fit in 24 columns and 16 rows.
+shared uint rows[16];
+void main(){
+    int lane=int(gl_LocalInvocationIndex);
+    if(lane<16)rows[lane]=0u;
+    ivec2 origin=ivec2(gl_WorkGroupID.xy)*ivec2(16,8)*int(4u)/4-4;
+    barrier();
+    for(int k=lane;k<384;k+=128){
+        ivec2 pos=origin+ivec2(k%24,k/24);
+        if(any(lessThan(pos,ivec2(0))) || any(greaterThanEqual(pos,textureSize(coarseMotion,0))))continue;
+        vec2 v=texelFetch(coarseMotion,pos,0).zw;
+        if(dot(v,v)>=36.)atomicOr(rows[k/24],1u<<(k%24));
+    }
+    barrier();
+    ivec2 g=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(g,imageSize(motion)))) return;
+    float stride=float(4u);
+    vec2 p=(vec2(g)+.5)*stride;
+    const float parentStride=4., parentScale=.5;
+    // Start from the midpoint texel this patch lies in, never a neighbour's: on a camera turn around a followed
+    // character, the background's vector lands on background at both endpoints and matches better than her own
+    // turning head, so a choice among neighbours painted the background over her.
+    ivec2 own=clamp(ivec2(floor(p/parentStride)),ivec2(0),textureSize(coarseMotion,0)-1);
+    vec2 winner=parentScale*texelFetch(coarseMotion,own,0).xy;
+    float best=patchError(p,winner);
+    // Search both axes together at whole-texel offsets, then let refinePatch handle subpixel motion.
+    // A zero error cannot be beaten by a strict comparison.
+    if(best!=0.){
+        const float step=.72;
+        vec2 center=winner;
+        [[unroll]] for(int i=0;i<8;i++){
+            int k=i<4 ? i : i+1;
+            vec2 trial=center+step*vec2(k%3-1,k/3-1);
+            float error=patchError(p,trial);
+            if(error<best){best=error;winner=trial;}
+        }
+    }
+    // Gather endpoint tracks whose projected midpoint is near this patch.
+    // The full-resolution vectors in zw point from midpoint to first frame.
+    // Favor tracks supported by nearby patches over isolated close matches.
+    if(length(winner)<19.){
+        float top=1.5;
+        vec2 proposal=vec2(0.);
+        ivec2 end=textureSize(coarseMotion,0)-1;
+        ivec2 corner=own-origin-4;
+        for(int y=0;y<9;y++){
+          uint activeBits=(rows[corner.y+y]>>corner.x)&511u;
+          while(activeBits!=0u){
+            int x=findLSB(activeBits);
+            activeBits&=activeBits-1u;
+            ivec2 delta=ivec2(x,y)-4;
+            ivec2 src=own+delta;
+            vec2 v=texelFetch(coarseMotion,src,0).zw;
+            vec2 gap=vec2(delta)*8.+(((src.x+src.y)&1)==0?-v:v);
+            float d=dot(gap,gap);
+            if(d>245.)continue;
+            vec2 mean=v;
+            float weight=1.;
+            for(int i=0;i<8;i++){
+                int k=i+(i>=4?1:0);
+                ivec2 dir=ivec2(k%3,k/3)-1;
+                // Adjacent anchors are on opposite frames.
+                vec2 center=vec2(src);
+                if((abs(dir.x)+abs(dir.y))==1)center+=(((src.x+src.y)&1)==0?-v:v)*.25;
+                ivec2 q=ivec2(round(center))+dir;
+                if(any(lessThan(q,ivec2(0))) || any(greaterThan(q,end)) || q==src)continue;
+                vec2 b=texelFetch(coarseMotion,q,0).zw;
+                float gain=1.-smoothstep(2.,5.,length(v-b));
+                weight+=gain;
+                mean+=b*gain;
+            }
+            float score=weight*(1.-d*.003);
+            if(score>top){top=score;proposal=.5*mean/weight;}
+          }
+        }
+        if(top>1.5 && length(proposal-winner)>1.5){
+            float test=patchError(p,proposal);
+            if(test<best+48.+min(170.,(top-1.5)*80.))winner=proposal;
+        }
+    }
+    winner=refinePatch(p,winner);
+#ifdef SDR8
+    winner=refinePatch(p,winner);
+#endif
+    imageStore(motion,g,vec4(winner,0,0));
+}

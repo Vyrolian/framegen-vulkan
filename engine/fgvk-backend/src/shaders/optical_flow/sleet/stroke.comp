@@ -1,0 +1,805 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Select a separately warped midpoint color using an independent first-to-last field.
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+layout(local_size_x=16,local_size_y=8) in;
+layout(binding=32) uniform texture2D firstTexture;
+#define first sampler2D(firstTexture,linearEdge)
+layout(binding=33) uniform texture2D lastTexture;
+#define last sampler2D(lastTexture,linearEdge)
+layout(binding=34) uniform texture2D denseMotionTexture;
+#define denseMotion sampler2D(denseMotionTexture,linearEdge)
+
+layout(binding=48,rgba16f) uniform image2D outputChoice;
+#define FADE_UNTRUSTED
+#ifdef FADE_UNTRUSTED
+float rgbDistance(vec3 a,vec3 b){return dot(abs(a-b),vec3(1./3.));}
+vec3 readA(vec2 p){return textureLod(first,p/vec2(textureSize(first,0)),0).rgb;}
+vec3 readC(vec2 p){return textureLod(last,p/vec2(textureSize(last,0)),0).rgb;}
+#endif
+
+// The 1440p bench stores label proposals in unused right-hand scratch.
+shared vec4 marks[128];
+shared vec2 whereA[128];
+shared uint counts[2], scores[2], bits[4];
+shared float stationaryScore[2];
+shared uint refined[2];
+// Eight lanes jointly observe one 8x8 area at native resolution. Keep
+// correlated contrast separate from motion and history. No scene-color
+// equality votes from large, flat surfaces enter this plane.
+float max4(vec4 x){return max(max(x.x,x.y),max(x.z,x.w));}
+float min4(vec4 x){return min(min(x.x,x.y),min(x.z,x.w));}
+shared uint blockEdge[2];
+shared float chromaSupport[4];
+void layers(bool pan){
+    if(gl_LocalInvocationIndex<2u)blockEdge[gl_LocalInvocationIndex]=0u;
+    barrier();
+    float energy=0.;
+
+    int lane=int(gl_SubgroupInvocationID%8u);
+    int id=int(gl_SubgroupID*4u+gl_SubgroupInvocationID/8u);
+    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(8,2)+ivec2(id%8,id/8);
+    ivec2 start=tile*8+ivec2(lane%2*4,lane/2*2);
+    vec2 resolution=vec2(textureSize(first,0));
+    vec4 evidence=vec4(0.);
+    vec4 tint=vec4(0.);
+    vec4 stable=vec4(0.);
+    [[unroll]] for(int i=0;i<2;i++){
+        vec2 uv=vec2(start+ivec2(i*2+1,1))/resolution;
+        vec4 a=textureGather(first,uv,1);
+        vec4 b=textureGather(last,uv,1);
+
+        if(pan){
+            // Complement green with the positive contrast it misses.
+            vec4 u=max(textureGather(first,uv,0),textureGather(first,uv,2))-a;
+            vec4 v=max(textureGather(last,uv,0),textureGather(last,uv,2))-b;
+            u=max(u,vec4(0.));v=max(v,vec4(0.));
+            float peak=max4(min(u,v));
+            u-=u.yzwx;v-=v.yzwx;
+            tint+=vec4(dot(u,u),dot(v,v),dot(u,v),smoothstep(.37,.54,peak));
+        }
+        vec4 ga=a-a.yzwx,gb=b-b.yzwx;
+        if(max4(a)>.8)energy=max(energy,max4(a)-min4(a));
+        vec4 sharedEdge=max(vec4(0.),min(abs(ga),abs(gb))*sign(ga*gb));
+        float coherence=smoothstep(.08,.30,max4(sharedEdge));
+        vec4 peak=min(a,b)-abs(a-b);
+        vec4 agree=1.-smoothstep(vec4(.006),vec4(.023),abs(a-b));
+        // Aligned strokes can change brightness as a unit. Retain the
+        // signed gradient correlation using the same two gathers.
+        stable+=vec4(dot(agree,vec4(.25)),coherence*max4(agree),dot(ga,ga),dot(gb,gb));
+        evidence+=vec4(coherence,smoothstep(.82,.94,max4(peak)),
+            float(max4(sharedEdge)>.15 && min4(abs(a-b))<.035),dot(ga,gb));
+    }
+    [[unroll]] for(uint d=4u;d>0u;d>>=1)evidence+=subgroupShuffleXor(evidence,d);
+    [[unroll]] for(uint d=4u;d>0u;d>>=1)stable+=subgroupShuffleXor(stable,d);
+
+    if(pan)for(uint d=4u;d>0u;d>>=1)tint+=subgroupShuffleXor(tint,d);
+    float corrColor=tint.z*inversesqrt(max(1.e-8,tint.x*tint.y));
+    float chromatic=smoothstep(.50,.84,corrColor)*smoothstep(.055,.34,min(tint.x,tint.y))*smoothstep(.25,1.8,tint.w);
+    // A flat color or a single edge cannot establish a stationary layer.
+    // Count adjacent patches with signed color detail that was weak in
+    // green, then pool the four 32x8 runs across the existing barrier.
+    float novel=chromatic*(1.-smoothstep(.10,.40,max(0.,evidence.w)));
+    novel+=subgroupShuffleXor(novel,8u);
+    novel*=smoothstep(.45,1.8,novel);
+    novel+=subgroupShuffleXor(novel,16u);
+    if(gl_SubgroupInvocationID==0u)chromaSupport[gl_SubgroupID]=novel;
+    float hasEdge=subgroupMax(energy);
+    if(pan && hasEdge>.24 && gl_SubgroupInvocationID==0u)atomicOr(blockEdge[(id%8)/4],1u);
+    barrier();
+    float support=chromaSupport[0]+chromaSupport[1]+chromaSupport[2]+chromaSupport[3];
+    chromatic*=smoothstep(3.2,4.5,support);
+    float text=smoothstep(.7,3.,evidence.x)*smoothstep(0.,1.,evidence.y)*smoothstep(.2,2.,evidence.z);
+    float stroke=smoothstep(.55,2.1,stable.y);
+    float solid=smoothstep(5.,13.,stable.x);
+    float anchored=smoothstep(1.2,2.8,stable.y)*smoothstep(1.3,3.5,stable.x);
+    float layer=max(chromatic,max(text,anchored));
+    stroke=max(stroke,chromatic);
+    if(!pan){
+        float corr=evidence.w*inversesqrt(max(stable.z*stable.w,1.e-8));
+        float energy=min(stable.z,stable.w);
+        float gain=abs(stable.z-stable.w)/max(stable.z+stable.w,.001);
+        // The visibility channel only carries solid occluders on a pan.
+        solid=smoothstep(.968,.996,corr)*smoothstep(.012,.065,energy)*smoothstep(.05,.17,gain);
+    }
+    if(lane==0)imageStore(outputChoice,ivec2(448,59)+tile,vec4(text,layer,stroke,solid));
+    // Native z carries all strokes for local coverage. Coarse z carries
+    // only the missing color evidence for background recovery.
+    vec4 line=vec4(text,layer,chromatic,solid);
+    line+=subgroupShuffleXor(line,8u);
+    line+=subgroupShuffleXor(line,16u);
+    if(gl_SubgroupInvocationID==0u)imageStore(outputChoice,ivec2(448+tile.x/4,240+tile.y),line);
+}
+
+// When a fast pan sweeps a bright surface under a dark silhouette,
+// pool its surrounding light independently of the motion field.
+// The 16x16 lattice sits between the motion halo and the label plane.
+void surroundingLight(){
+    int lane=int(gl_SubgroupInvocationID);
+    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
+    float k=float(lane%8)*20.-70.;
+    float edge=lane%16<8?60.:-60.;
+    vec2 p=vec2(tile*16+8)+(lane<16?vec2(k,edge):vec2(edge,k));
+    vec2 uv=p/vec2(textureSize(first,0));
+    vec2 g=vec2(textureLod(first,uv,0).g,textureLod(last,uv,0).g);
+    vec2 mean=subgroupAdd(g)/32.;
+    vec2 dev=sqrt(max(vec2(0.),subgroupAdd(g*g)/32.-mean*mean));
+    if(lane==0)imageStore(outputChoice,ivec2(592,278)+tile,vec4(mean+.55*dev,dev));
+}
+// Look for a sliding layer above a planar zoom. Each subgroup tests
+// two axes across a 16x16 site using normalized gradient correlation.
+// The integer search is against a single source so odd shifts remain exact.
+void zoomLayers(){
+    int lane=int(gl_SubgroupInvocationID);
+    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
+    vec2 center=vec2(tile*16+8);
+    vec2 inv=1./vec2(textureSize(first,0));
+    vec2 vertical=vec2(0.,lane-16),horizontal=vertical.yx;
+    vec4 verticalStats=vec4(0.),horizontalStats=vec4(0.);
+    for(int i=0;i<24;i++){
+        vec2 p=center+vec2(i%6*5-12,i/6*6-9);
+        vec4 a=textureGather(first,p*inv,1);
+        vec4 b=textureGather(last,(p+vertical)*inv,1);
+        vec4 c=textureGather(last,(p+horizontal)*inv,1);
+        a-=a.yzwx;b-=b.yzwx;c-=c.yzwx;
+        verticalStats+=vec4(dot(a,b),dot(a,a),dot(b,b),0.);
+        horizontalStats+=vec4(dot(a,c),dot(a,a),dot(c,c),0.);
+    }
+    vec4 x=verticalStats,y=horizontalStats;
+    float sv=x.x*inversesqrt(max(x.y*x.z,1.e-7))*smoothstep(.0008,.008,min(x.y,x.z));
+    float sh=y.x*inversesqrt(max(y.y*y.z,1.e-7))*smoothstep(.0008,.008,min(y.y,y.z));
+    float score=max(sh,sv);
+    float best=subgroupMax(score);
+    int id=subgroupMin(best==score ? lane : 32);
+    if(lane==id){
+        vec2 shift=sv>=sh?vertical:horizontal;
+        imageStore(outputChoice,ivec2(448,59)+tile,vec4(-.5*shift,best,0.));
+    }
+}
+
+// Compete with the zero displacement directly. An arbitrary vector
+// between two flat areas must not win merely because its error is low.
+void localLayer(){
+    int lane=int(gl_SubgroupInvocationID);
+    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
+    vec2 p=vec2(tile*16+8);
+    vec2 inv=1./vec2(textureSize(first,0));
+    vec2 delta=vec2(lane%8,lane/8)-vec2(3.5,1.5);
+    vec2 v=round(textureLod(denseMotion,(p+delta*vec2(12.,20.))*inv,0.).xy*4.);
+    if(lane==0)v=vec2(0.);
+    vec2 aStep=ceil(.5*v),bStep=aStep-v;
+    float support=0.,miss=0.;
+    for(int k=0;k<24;k++){
+        vec2 q=p+vec2(k%6*12-30,k/6*20-30);
+        vec4 a=textureGather(first,(q+aStep)*inv,1);
+        vec4 b=textureGather(last,(q+bStep)*inv,1);
+        vec4 l=a-a.yzwx,r=b-b.yzwx;
+        float hit=dot(l,r);
+        float err=dot(l-r,l-r);
+        support+=max(hit,0.)/(.02+dot(l,l)+dot(r,r)+err);
+        miss+=min(err,.12);
+    }
+    float score=support-miss;
+    if(lane==0)score+=.16;
+    float high=subgroupMax(score);
+    int id=subgroupMin(high==score?lane:32);
+    float gain=high-subgroupShuffle(score,0);
+    if(lane==id)imageStore(outputChoice,ivec2(592,278)+tile,vec4(.5*v,smoothstep(.03,.46,gain)*smoothstep(.15,.55,support),0.));
+}
+
+// Detect independently translating strokes on a pan. Each 32x16 cell
+// collects edge pairs in the first source. Search along the camera path
+// with a small transverse allowance and refine the best translation.
+void panMarks(ivec2 at,ivec2 mid,int lane,int tile,float consensus){
+    int tid=tile*64+lane;
+    int base=tile*64;
+    ivec2 cell=ivec2((vec2(mid)+.5)*vec2(112.,58.)/vec2(2560.,1440.));
+    vec2 cam=imageLoad(outputChoice,ivec2(448,0)+cell).xy;
+    if(lane==0){
+        counts[tile]=0u;scores[tile]=0u;refined[tile]=0u;
+    }
+    barrier();
+    // Look for opposite edges rather than isolated bright pixels.
+    vec2 start=vec2(mid);
+    vec2 point=vec2(0.),edge=vec2(0.);
+    float peak=0.;
+    // A one-pixel search pitch resolves narrow strokes. Confidence
+    // falls with coarser sampling as the source baseline grows.
+    float resolution=1.-smoothstep(1.,1.5,length(cam)/128.);
+    if(resolution>0. && consensus>.5 && length(cam)>20. && blockEdge[tile]>0u){
+        for(int i=0;i<8;i++){
+            int n=lane+64*i;
+            vec2 p=start+vec2(n%32,n/32)-vec2(15.5,7.5);
+            float l=readA(p).g;
+            if(l>.68 && l>peak){
+                vec2 d=vec2(2.,0.);
+                vec4 g=vec4(readA(p+d).g,readA(p-d).g,readA(p+d.yx).g,readA(p-d.yx).g);
+                float dark=min4(g);
+                if(dark<.38){point=p;peak=l;edge=g.x==dark?d:g.y==dark?-d:g.z==dark?d.yx:-d.yx;}
+            }
+        }
+    }
+    // The lower seven bits of counts count at most 64 ridge samples.
+    // The upper bits count samples already explained by the camera.
+    uint narrow=0u;
+    if(peak>0.){
+        vec2 d=vec2(3.,0.);
+        float rim=min(max(readA(point+d).g,readA(point-d).g),max(readA(point+d.yx).g,readA(point-d.yx).g));
+        narrow=uint(rim<.51 && peak>.8);
+    }
+    narrow=subgroupAdd(narrow);
+    if(lane%32==0)atomicAdd(counts[tile],narrow);
+    uint mask=subgroupOr(peak>0.?1u<<(lane%32):0u);
+    if(gl_SubgroupInvocationID==0u)bits[tid/32]=mask;
+    barrier();
+    int hits=min(24,bitCount(bits[tile*2])+bitCount(bits[tile*2+1]));
+    if(counts[tile]<8u)hits=0;
+    if(peak>0.){
+        int i=bitCount(mask&((1u<<(lane%32))-1u))+(lane>=32?bitCount(bits[tile*2]):0);
+        if(i<24){
+            whereA[base+i]=point;
+            marks[base+i]=vec4(edge,peak,readA(point+edge).g);
+        }
+    }
+    barrier();
+    // A precise camera match explains the observation without a second layer.
+    if(hits>=5 && lane<hits){
+        vec2 p=whereA[base+lane];
+        vec4 m=marks[base+lane];
+        vec2 q=p-round(2.*cam);
+        float err=abs(m.z-readC(q).g)+abs(m.w-readC(q+m.xy).g);
+        if(err<.12)atomicAdd(counts[tile],128u);
+    }
+    barrier();
+    if(int(counts[tile]>>7)*2>=hits)hits=0;
+    if(hits>=5){
+        uint best=0u;
+        // Three parallel search lines, each with 256 candidate shifts.
+        // Tie-break towards the smaller index for deterministic matches.
+        int n=hits;
+        for(int j=0;j<12;j++){
+            int k=lane+64*(j%4);
+            vec2 shift=round(cam*(k/128.)+vec2(0.,j<4?0.:j<8?3.:-3.));
+            float sum=0.;
+            for(int i=0;i<n;i++){
+                vec4 m=marks[base+i];
+                vec2 p=whereA[base+i]-shift;
+                float a=readC(p).g, b=readC(p+m.xy).g;
+                sum+=1.-smoothstep(.06,.53,abs(m.z-a)+.55*abs(m.w-b));
+            }
+            if(k==0 && j<4)stationaryScore[tile]=sum/float(n);
+            best=max(best,uint(round(sum/float(n)*4096.))*1024u+uint(1023-lane-64*j));
+        }
+        best=subgroupMax(best);
+        if(lane%32==0)atomicMax(scores[tile],best);
+    }
+    barrier();
+    int winner=1023-int(scores[tile]&1023u);
+    vec2 f=round(cam*((winner%256)/128.)+vec2(0.,winner<256?0.:winner<512?3.:-3.));
+    if(hits>=5){
+        vec2 shift=f+vec2(lane%8,lane/8)-4.;
+        float sum=0.;
+        for(int i=0;i<hits;i++){
+            vec4 m=marks[base+i];
+            vec2 p=whereA[base+i]-shift;
+            float a=readC(p).g, b=readC(p+m.xy).g;
+            sum+=1.-smoothstep(.04,.40,abs(m.z-a)+.55*abs(m.w-b));
+        }
+        uint best=subgroupMax(uint(round(sum/float(hits)*4096.))*64u+uint(63-lane));
+        if(lane%32==0)atomicMax(refined[tile],best);
+    }
+    barrier();
+    if(lane==0){
+        int k=63-int(refined[tile]&63u);
+        f+=vec2(k%8,k/8)-4.;
+        float score=float(refined[tile]>>6)/4096.;
+        float conf=hits>=5 && length(f)>16. && length(f)<1.76*length(cam) ?
+              smoothstep(.3,.72,score)*smoothstep(.02,.28,score-stationaryScore[tile]):0.;
+        imageStore(outputChoice,at+ivec2(544,372),vec4(.5*f,conf*resolution*smoothstep(.5,.625,consensus),score));
+    }
+}
+
+// Measure directional agreement across a uniform 16 by 8 grid. Limit
+// each region to one vote and downweight short or ambiguous matches.
+// Local changes on their own do not establish camera motion.
+shared vec2 directionSum[4];
+float cameraSupport(){
+    int k=int(gl_LocalInvocationIndex);
+    ivec2 at=ivec2(448,0)+ivec2(k%16,k/16)*7+3;
+    vec2 motion=imageLoad(outputChoice,at).xy;
+    vec2 sum=subgroupAdd(motion/max(length(motion),32.));
+    if(gl_SubgroupInvocationID==0u)directionSum[gl_SubgroupID]=sum;
+    barrier();
+    return length(directionSum[0]+directionSum[1]+directionSum[2]+directionSum[3])/128.;
+}
+// Compare a distinct slower translation against the camera reprojection
+// using symmetric photometric error over a patch at the midpoint.
+float compareMotion(vec2 mid,vec2 v,vec2 cam){
+    float support=0.,bad=0.;
+    for(int i=0;i<9;i++){
+        vec2 p=mid+(vec2(i%3,i/3)-1.)*6.;
+        vec3 a=readA(p+v),b=readC(p-v);
+        float err=rgbDistance(a,b);
+        float da=rgbDistance(a,readC(p+v-2.*cam));
+        float db=rgbDistance(b,readA(p-v+2.*cam));
+        float distinct=smoothstep(.03,.18,min(da,db));
+        float match=1.-smoothstep(.025,.16,err);
+        support+=distinct*match;
+        bad+=1.-match;
+    }
+    return (support-.22*bad)/9.;
+}
+void trackSurface(float consensus){
+    int lane=int(gl_SubgroupInvocationID);
+    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
+    vec2 mid=vec2(tile*16+8);
+    ivec2 grid=ivec2(mid*vec2(112.,58.)/vec2(2560.,1440.));
+    vec4 info=imageLoad(outputChoice,ivec2(448,0)+grid);
+    vec2 cam=info.xy;
+    vec2 q=mid+(vec2(lane%4,lane/4%4)-1.5)*15.;
+    ivec2 c=clamp(ivec2(q*vec2(448,232)/vec2(2560.,1440.)),ivec2(0),ivec2(447,231));
+    // Half the subgroup inspects dense matches. The other half also
+    // sees the ranker's weaker alternate matches at those positions.
+    vec4 v=lane<16?texelFetch(denseMotion,c*2+1,0):imageLoad(outputChoice,c);
+    vec2 f=2.*v.xy;
+    float speed=length(cam);
+    // Parallax gives a second speed along the camera direction. A
+    // transverse mismatch larger than a patch radius is a different
+    // motion family and must be solved by the local field instead.
+    vec2 axis=cam/max(speed,1.);
+    float along=dot(f,axis);
+    float across=length(f-axis*along);
+    // Bound layer ownership at long baselines. In wide sweeps the two
+    // endpoints can agree on a patch yet miss its true middle position
+    // by more than the patch radius. Fade back to the original estimate.
+    float within=1.-smoothstep(80.,112.,length(f));
+    bool valid=within>0. && consensus>2./3. && max(info.z,info.w)<.5 && speed>55. && along>.33*speed && along<.84*speed && across<8. && all(lessThan(abs(mid-vec2(1280,720))+abs(cam)*1.25,vec2(1280,720))) && (lane<16 || v.w!=0.);
+    float score=valid?compareMotion(mid,f,cam):-1.;
+    float best=subgroupMax(score);
+    int id=subgroupMin(score==best?lane:32);
+    vec2 flow=subgroupShuffle(f,uint(id));
+    if(best>.30){
+        vec2 refined=flow+vec2(lane%3,lane/3)-1.;
+        float m=lane<9?compareMotion(mid,refined,cam):-1.;
+        best=subgroupMax(m);
+        int k=subgroupMin(m==best?lane:32);
+        flow=subgroupShuffle(refined,uint(k));
+    }
+    // Require a resolved match. A flat color or repeated stripe can
+    // look as convincing as a correct match over many displacements.
+    if(best>.12){
+        vec2 shift=vec2(0.);
+        float d=float(lane%4)*1.57079633;
+        shift=(lane<4?5.:10.)*vec2(cos(d),sin(d));
+        float runner=lane<8?compareMotion(mid,flow+shift,cam):-1.;
+        float other=subgroupMax(runner);
+        best*=smoothstep(.015,.14,best-other);
+    }
+    // Pack the 160 by 90 midpoint field in columns 768 through 847 of
+    // the existing atlas, clear of the screen and stationary layers.
+    if(lane==0)imageStore(outputChoice,ivec2(768+tile.x/2,1+tile.y*2+tile.x%2),vec4(flow,best*(1.-smoothstep(80.,112.,length(flow)))*smoothstep(2./3.,.8,consensus),0.));
+}
+// Estimate a coherent secondary motion from overlapping source patches.
+float matchLayer(vec2 mid,vec2 flow,float stepLen,vec2 cam){
+    vec3 acc=vec3(0.); float acc2=0.;float good=0.,power=0.,sharedWeight=0.;
+    // Give the compiler all 36 independent texture addresses at once.
+    // Preserve the accumulation order and every candidate.
+    [[unroll]] for(int i=0;i<36;i++){
+        vec2 p=mid+(vec2(i%6,i/6)-2.5)*stepLen;
+        vec3 a=readA(p+flow),b=readC(p-flow);
+        float va=rgbDistance(a,readC(p+flow-2.*cam));
+        float vb=rgbDistance(b,readA(p-flow+2.*cam));
+        float ma=smoothstep(.04,.33,va),mb=smoothstep(.04,.33,vb);
+        float e=rgbDistance(a,b);
+        float w=min(ma,mb);
+        vec3 color=(a+b)*.5;
+        float sim=w/(1.+12.*e);
+        acc+=color*sim;
+        acc2+=dot(color,color)*sim;
+        good+=sim;
+        power+=max(ma,mb);
+        sharedWeight+=w;
+    }
+    float var=acc2-dot(acc,acc)/max(.0001,good);
+    float quality=good/(2.+.45*power+.55*sharedWeight);
+    return quality*smoothstep(.04,.65,var)-length(flow)*.003;
+}
+void secondLayer(float consensus){
+    int lane=int(gl_SubgroupInvocationID);
+    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
+    // The second 160 by 90 field occupies columns 768..847, rows 181..360.
+    ivec2 at=ivec2(768+tile.x/2,181+tile.y*2+tile.x%2);
+    vec2 mid=vec2(tile*16+8);
+    vec2 cam=imageLoad(outputChoice,ivec2(448,0)+ivec2(mid*vec2(112,58)/vec2(2560,1440))).xy;
+    if(length(cam)<36. || consensus<.5){
+        if(lane==0)imageStore(outputChoice,at,vec4(0.));
+        return;
+    }
+    vec2 pos=mid+vec2(lane%8-3.5,lane/8-1.5)*vec2(6.,12.);
+    ivec2 site=clamp(ivec2(pos*vec2(896,464)/vec2(2560,1440)),ivec2(0),ivec2(895,463));
+    vec2 seed=2.*texelFetch(denseMotion,site,0).xy;
+    bool ok=length(seed)<min(.52*length(cam),32.);
+    vec3 a=readA(pos),b=readC(pos);
+    float da=rgbDistance(a,readC(pos-2.*cam));
+    float db=rgbDistance(b,readA(pos+2.*cam));
+    vec2 change=subgroupAdd(smoothstep(vec2(.045),vec2(.26),vec2(da,db)));
+    vec2 detail=subgroupAdd(vec2(dot(a,a),dot(b,b)));
+    vec3 sa=subgroupAdd(a),sb=subgroupAdd(b);
+    detail-=vec2(dot(sa,sa),dot(sb,sb))/32.;
+    if(min(change.x,change.y)<3. || min(detail.x,detail.y)<.3 || subgroupAdd(int(ok))<2){
+        if(lane==0)imageStore(outputChoice,at,vec4(0.));
+        return;
+    }
+    // Include a symmetric search so thin, independently rotating pieces
+    // can keep a match even when no coarse patch voted for them.
+    // Five by five displacement hypotheses plus a seven-point ring.
+    const float ringStep=.897598;
+    vec2 trial=lane<25?vec2(lane%5,lane/5)*6.-vec2(12.,12.):vec2(cos(float(lane)*ringStep),sin(float(lane)*ringStep))*3.;
+    float best=-1.;vec2 flow=vec2(0.);
+    for(int k=0;k<2;k++){
+        vec2 f=k==1?seed:trial;
+        float score=k==1 && !ok?-1.:matchLayer(mid,f,5.,cam);
+        if(score>best){flow=f;best=score;}
+    }
+    for(int it=0;it<2;it++){
+        float peak=subgroupMax(best);
+        int id=subgroupMin(best==peak?lane:32);
+        flow=subgroupShuffle(flow,uint(id));
+        if(peak<=.08)break;
+        vec2 stepv=vec2(lane%5,lane/5)-2.;
+        vec2 f=flow+stepv*(it==0?1.35:.5);
+        best=lane<25?matchLayer(mid,f,it==0?5.:4.,cam):-1.;
+        flow=f;
+    }
+    float peak=subgroupMax(best);
+    int id=subgroupMin(best==peak?lane:32);
+    flow=subgroupShuffle(flow,uint(id));
+    float speed=length(flow);
+    float support=smoothstep(.145,.49,peak)*(1.-smoothstep(15.,25.,speed));
+    float dynamic=smoothstep(.4,1.4,speed);
+    // Strong stationary evidence subtracts support, preventing icons
+    // from claiming the moving scenery behind them.
+    float core=(1.-smoothstep(10.,17.,speed))*support*(dynamic*1.6-.6)*smoothstep(.33,.63,peak);
+    if(lane==0)imageStore(outputChoice,at,vec4(flow*support,support,core));
+}
+
+// Look beyond the immediate patch for a second translation. Compare
+// the two observations with each other and with their camera tracks.
+float residualFit(vec2 mid,vec2 v,vec2 cam){
+    float loss=0.,gap=0.;
+    vec3 sum=vec3(0.);
+    float power=0.;
+    [[dont_unroll]] for(int i=0;i<9;++i){
+        vec2 p=mid+(vec2(i%3,i/3)-1.)*7.;
+        vec3 a=readA(p+v),b=readC(p-v);
+        float da=rgbDistance(a,readC(p+v-2.*cam));
+        float db=rgbDistance(b,readA(p-v+2.*cam));
+        // Screen-fixed detail cannot establish support for either track.
+        float stable=min(rgbDistance(a,readC(p+v)),rgbDistance(b,readA(p-v)));
+        float w=smoothstep(.008,.04,stable);
+        gap+=w*min(.24,min(da,db));
+        loss+=w*min(.24,rgbDistance(a,b));
+        vec3 c=.5*(a+b);
+        sum+=c;
+        power+=dot(c,c);
+    }
+    float detail=power-dot(sum,sum)/9.;
+    return (gap-loss)/(.27+gap)*smoothstep(.004,.065,detail);
+}
+// One subgroup per 16 px tile. The packed 160 by 90 field uses
+// columns 848..887, rows 1..360. Panel metadata lives on row 0.
+void trackResidual(float consensus){
+    int lane=int(gl_SubgroupInvocationID);
+    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
+    ivec2 at=ivec2(848+tile.x/4,1+tile.y*4+tile.x%4);
+    vec2 mid=vec2(tile*16+8);
+    vec2 cam=imageLoad(outputChoice,ivec2(448,0)+ivec2(mid*vec2(112,58)/vec2(2560,1440))).xy;
+    float speed=length(cam);
+    if(speed<36. || consensus<.5){
+        if(lane==0)imageStore(outputChoice,at,vec4(0.));
+        return;
+    }
+    // Take all eight neighbors at four radii. The outer rings allow a
+    // surface to extend through a local failure of the dense estimate.
+    int j=lane%8;
+    if(j>=4)j++;
+    vec2 dir=vec2(j%3-1,j/3-1);
+    vec2 pos=mid+dir*(10.+26.*float(lane/8));
+    ivec2 site=clamp(ivec2(pos*vec2(896,464)/vec2(2560,1440)),ivec2(0),ivec2(895,463));
+    vec2 v=2.*texelFetch(denseMotion,site,0).xy;
+    bool test=length(v)>5. && length(v)<.70*speed && length(v-cam)>24. &&
+        all(lessThan(abs(mid-vec2(1280,720))+abs(v),vec2(1270,710)));
+    if(subgroupAdd(int(test))<3){
+        if(lane==0)imageStore(outputChoice,at,vec4(0.));
+        return;
+    }
+    float best=test?residualFit(mid,v,cam):-1.;
+    float peak=subgroupMax(best);
+    if(peak>=.13){
+        int id=subgroupMin(best==peak?lane:32);
+        v=subgroupShuffle(v,uint(id));
+        vec2 probe=v+vec2(lane%5,lane/5)-2.;
+        best=lane<25?residualFit(mid,probe,cam):-1.;
+        v=probe;
+    }
+    peak=subgroupMax(best);
+    int id=subgroupMin(best==peak?lane:32);
+    v=subgroupShuffle(v,uint(id));
+    float w=smoothstep(.12,.53,peak)*smoothstep(4.,9.,length(v))*smoothstep(24.,48.,length(v-cam));
+    if(lane==0)imageStore(outputChoice,at,vec4(v,w,peak));
+}
+
+void rigid(ivec2 size,vec4 scene){
+    int tid=int(gl_LocalInvocationIndex);
+    int tile=tid/64, lane=tid%64, base=tile*64;
+    ivec2 at=ivec2(gl_WorkGroupID.xy)*ivec2(2,1)+ivec2(tile,0);
+    ivec2 mid=at*ivec2(32,16)+ivec2(16,8);
+    // Share scratch with surroundingLight, which runs only during a sweep.
+    if(scene.x>2.5 || scene.x<0.)localLayer();
+    if(scene.x>2.5)return;
+    if(scene.x>1.5){
+        zoomLayers();
+        return;
+    }
+    if(scene.x==1.5)surroundingLight();
+    bool pan=scene.x>0.;
+    layers(pan);
+    if(pan){
+        float consensus=cameraSupport();
+        trackResidual(consensus);
+        trackSurface(consensus);
+        secondLayer(consensus);
+        panMarks(at,mid,lane,tile,consensus);
+        return;
+    }
+    if(tid<4)bits[tid]=0u;
+    if(lane==0){counts[tile]=0u;scores[tile]=0u;refined[tile]=0u;stationaryScore[tile]=0.;}
+    barrier();
+    // Scan the first endpoint for bright strokes bordered by deep shadows.
+    vec2 pos=vec2(mid+ivec2((lane%16-8)*4,(lane/16-2)*8))+.5;
+    float peak=0.;vec2 point=pos;vec3 color=vec3(0.);
+    [[unroll]] for(int j=0;j<4;j++){
+        vec2 p=pos+vec2((j*3+lane)%4,j*2+(lane%2));
+        vec3 a=readA(p);
+        float value=dot(a,vec3(.30,.60,.10));
+        if(value>peak){point=p;color=a;peak=value;}
+    }
+    if(peak>.72){
+        vec2 axis=vec2(2.,0.);
+        float dark=min(min(readA(point-axis).g,readA(point+axis).g),min(readA(point-axis.yx).g,readA(point+axis.yx).g));
+        if(dark<.34){
+            atomicOr(bits[tid/32],1u<<(tid%32));
+        }
+    }
+    barrier();
+    if((bits[tid/32]&(1u<<(tid%32)))!=0u){
+            int index=bitCount(bits[tid/32]&((1u<<(tid%32))-1u))+(lane>=32?bitCount(bits[2*tile]):0);
+            atomicAdd(counts[tile],1u);
+            whereA[base+index]=point;
+            marks[base+index]=vec4(color,0.);
+    }
+    barrier();
+    int hits=min(int(counts[tile]),24);
+    if(hits>=5){
+        ivec2 q=mid/2+ivec2((lane%8-4)*3,(lane/8-4)*2);
+        vec2 flow=textureLod(denseMotion,(vec2(q)+.5)/vec2(1280,720),0.).xy*4.;
+        vec2 stepA=round(flow);
+        if(lane==0)stepA=vec2(0.);
+        if(dot(stepA,stepA)<=1280.){
+            float sum=0.;
+            for(int i=0;i<hits;i++){
+                vec3 b=readC(whereA[base+i]-stepA);
+                sum+=1.-smoothstep(.04,.32,rgbDistance(b,marks[base+i].rgb));
+            }
+            if(lane==0)stationaryScore[tile]=sum/float(hits);
+            uint encoded=uint(round(sum/float(hits)*4096.))*64u+uint(63-lane);
+            atomicMax(scores[tile],encoded);
+        }
+    }
+    barrier();
+    {
+        int winner=63-int(scores[tile]&63u);
+        ivec2 q=mid/2+ivec2((winner%8-4)*3,(winner/8-4)*2);
+        vec2 shift=round(textureLod(denseMotion,(vec2(q)+.5)/vec2(1280,720),0.).xy*4.);
+        if(winner==0)shift=vec2(0.);
+        if(hits>=5 && lane<25){
+            vec2 adjust=vec2(lane%5,lane/5)-2.;
+            vec2 stepA=shift+adjust;
+            float sum=0.;
+            for(int i=0;i<hits;i++){
+                vec3 b=readC(whereA[base+i]-stepA);
+                sum+=1.-smoothstep(.04,.32,rgbDistance(b,marks[base+i].rgb));
+            }
+            uint encoded=uint(round(sum/float(hits)*4096.))*64u+uint(63-lane);
+            atomicMax(refined[tile],encoded);
+        }
+    }
+    barrier();
+    if(lane==0){
+        int winner=63-int(scores[tile]&63u);
+        ivec2 q=mid/2+ivec2((winner%8-4)*3,(winner/8-4)*2);
+        vec2 f=round(textureLod(denseMotion,(vec2(q)+.5)/vec2(1280,720),0.).xy*4.);
+        float confidence=float(scores[tile]>>6)/4096.;
+        if(winner==0)f=vec2(0.);
+        float next=float(refined[tile]>>6)/4096.;
+        if(next>confidence+.02){
+            int k=63-int(refined[tile]&63u);
+            f+=vec2(k%5,k/5)-2.;
+            confidence=next;
+        }
+        float strength=length(f)>=2. ? smoothstep(.44,.74,confidence) : 0.;
+        // Preserve stationary glyphs even when an adjacent pattern moves.
+        bool stable=stationaryScore[tile]>.68 && confidence-stationaryScore[tile]<.15;
+        if(stable)strength=0.;
+        imageStore(outputChoice,at+ivec2(size.x/2+96,size.y-92),vec4(.5*f,strength,stable ? -1. : float(hits)));
+    }
+}
+
+// Measure a side panel in distances from its screen edge. Its fixed
+// divider and independently sliding edge must span at least one vertical half.
+// Each side has one workgroup. A header may cover the upper half.
+shared uvec4 panelRanks[4];
+shared uvec2 panelEnds[4];
+shared float alignment[4];
+shared vec3 panelStill[4];
+shared float moving[4];
+// Compare the two projections with a stationary hypothesis across the
+// exposed view. A modal overlay can produce large unsupported vectors.
+float worldSupport(int side,float edge,int lane,int group){
+    vec2 origin=vec2(lane%16,lane/16);
+    vec2 residual=vec2(0.);
+    float movingTaps=0.;
+    for(int k=0;k<25;k++){
+        vec2 d=(vec2(k%5,k/5)+.5)/5.;
+        vec2 p=(origin+d)/vec2(16.,8.);
+        p=vec2(mix(edge,2560.,p.x),p.y*1440.);
+        float clearance=p.x-edge;
+        if(side!=0)p.x=2560.-p.x;
+        vec2 v=textureLod(denseMotion,p/vec2(2560.,1440.),0).xy*2.;
+        // Validate on neighboring pixels outside the matching window.
+        // Rechecking the original sample rewards false tracks in a fade.
+        vec2 delta=vec2((k%2==0)?1.:-1.,(k%4<2)?1.:-1.)*12.;
+        p+=delta;
+        if(clearance<=abs(v.x)+abs(delta.x) || p.x<=abs(v.x) ||
+           2560.-p.x<=abs(v.x) || min(p.y,1440.-p.y)<=abs(v.y))continue;
+        float still=rgbDistance(readA(p),readC(p));
+        float match=rgbDistance(readA(p+v),readC(p-v));
+        residual+=min(vec2(still,match),vec2(.15));
+        movingTaps+=smoothstep(1.,4.,length(v));
+    }
+    float gain=(residual.x-residual.y)/(.12+residual.x+residual.y);
+    float vote=smoothstep(.02,.18,gain)*movingTaps/25.;
+    float support=subgroupAdd(vote);
+    if(gl_SubgroupInvocationID==0u)moving[group]=support;
+    barrier();
+    return (moving[0]+moving[1]+moving[2]+moving[3])/128.;
+}
+vec3 panelMoments(vec2 x,float y,int side){
+    if(side!=0)x=2560.-x;
+    vec2 a=vec2(x.x,y),b=vec2(x.y,y),d=vec2(2.,0.);
+    float u=readA(a+d).g-readA(a-d).g;
+    float v=readC(b+d).g-readC(b-d).g;
+    return vec3(u*u,v*v,u*v);
+}
+float panelCorrelation(vec3 moments){
+    return moments.z*inversesqrt(max(.01,moments.x*moments.y));
+}
+void fitPanel(int side){
+    int lane=int(gl_LocalInvocationIndex);
+    uvec4 best=uvec4(0);
+    uvec2 outside=uvec2(0);
+    for(int col=lane;col<1280;col+=128){
+        int x=side==0 ? col : 2560-col;
+        vec2 sum=vec2(0.),signs=vec2(0.),top=vec2(0.),topSign=vec2(0.);
+        [[unroll]] for(int i=0;i<16;i++){
+            vec2 uv=vec2(x,i*90+45)/vec2(2560,1440);
+            vec4 a=textureGather(first,uv,1),b=textureGather(last,uv,1);
+            vec2 l=vec2(a.w,b.w),r=vec2(a.z,b.z);
+            vec2 d=r-l;
+            if(i==8){top=sum;topSign=signs;}
+            signs+=step(vec2(.016),abs(d))*sign(d);
+            sum+=d;
+        }
+        vec2 strength=max(abs(top),abs(sum-top))*(255./8.);
+        vec2 votes=max(abs(topSign),abs(signs-topSign));
+        bvec2 valid=greaterThanEqual(votes,vec2(7.));
+        // Prefer the outermost equally continuous edge. Interior grid
+        // lines can have higher contrast than the border over the scene.
+        vec2 rank=mix(vec2(0.),votes,valid);
+        if(col>=16 && col<512){
+            if(min(rank.x,rank.y)>0. && sum.x*sum.y>0. && min(strength.x,strength.y)>7.)
+                best.x=max(best.x,(uint(min(votes.x,votes.y))<<12)+uint(2048-col));
+            if(max(rank.x,rank.y)>0. && max(strength.x,strength.y)>12.)
+                best.w=max(best.w,(uint(max(votes.x,votes.y))<<12)+uint(2048-col));
+        }
+        if(col>=320){
+            // A single weak sample must not switch a panel border to an
+            // interior line. Keep the outer continuous edge as a second fit.
+            outside=max(outside,mix(uvec2(0),uvec2(col),greaterThanEqual(votes,vec2(6.))));
+            if(rank.x>0.)best.y=max(best.y,(uint(rank.x)<<11)+uint(col));
+            if(rank.y>0.)best.z=max(best.z,(uint(rank.y)<<11)+uint(col));
+        }
+    }
+    best=subgroupMax(best);
+    outside=subgroupMax(outside);
+    int group=int(gl_SubgroupID);
+    if(gl_SubgroupInvocationID==0u){
+        panelRanks[group]=best;
+        panelEnds[group]=outside;
+    }
+    barrier();
+    best=max(max(panelRanks[0],panelRanks[1]),max(panelRanks[2],panelRanks[3]));
+    outside=max(max(panelEnds[0],panelEnds[1]),max(panelEnds[2],panelEnds[3]));
+    int rail=2048-int(best.x&4095u);
+    ivec2 strong=ivec2(best.yz&2047u);
+    outside=mix(outside,uvec2(strong),equal(outside,uvec2(0)));
+    ivec2 border=strong;
+    if(min(strong.x,strong.y)>rail+128 && (strong.x!=strong.y || any(notEqual(outside,uvec2(strong))))){
+        // Compare all four pairs in panel coordinates. Common gradient
+        // direction survives a change in opacity. Repeated borders alone
+        // do not explain a translation of the interior texture.
+        ivec2 proposal=ivec2((group&1)!=0?outside.x:uint(strong.x),
+                             (group&2)!=0?outside.y:uint(strong.y));
+        // Zero translation is also a candidate when neither edge search
+        // returned a common border. Evaluate it on the shared interior.
+        vec3 still=vec3(0.);
+        vec3 moments=vec3(0.);
+        float extent=float(min(strong.x,strong.y)-rail-12);
+        for(int i=int(gl_SubgroupInvocationID);i<512;i+=32){
+            float offset=6.+extent*(float((i*197)%512)+.5)/512.;
+            float y=(float(i)+.5)*1440./512.;
+            moments+=panelMoments(vec2(proposal)-offset,y,side);
+            // Split the shared stationary fit across the four subgroups.
+            if((i/32)%4==group)
+                still+=panelMoments(vec2(min(strong.x,strong.y))-offset,y,side);
+        }
+        still=subgroupAdd(still);
+        if(gl_SubgroupInvocationID==0u)panelStill[group]=still;
+        moments=subgroupAdd(moments);
+        if(gl_SubgroupInvocationID==0u)
+            alignment[group]=abs(proposal.x-proposal.y)<=64?panelCorrelation(moments):-1.;
+        barrier();
+        // A near tie is common at the end of a subpixel slide.
+        // Require the same margin to replace the border with any fit.
+        const float minimumCorrelation=.45, improvement=.05;
+        float quality=alignment[0];
+        for(int i=1;i<4;i++){
+            if(alignment[i]>max(minimumCorrelation,quality+improvement)){
+                quality=alignment[i];
+                border=ivec2((i&1)!=0?outside.x:uint(strong.x),
+                             (i&2)!=0?outside.y:uint(strong.y));
+            }
+        }
+        still=panelStill[0]+panelStill[1]+panelStill[2]+panelStill[3];
+        float fixedScore=panelCorrelation(still);
+        // A border can disappear into a changing background. Keep the
+        // wider footprint when the texture supports staying put.
+        if(border.x!=border.y && fixedScore>max(minimumCorrelation,quality+improvement))
+            border=ivec2(max(border.x,border.y));
+    }
+    int a=border.x,b=border.y;
+    // A single visible endpoint supports a panel, but no displacement.
+    if(min(a,b)==0){
+        rail=2048-int(best.w&4095u);
+        a=b=max(a,b);
+    }
+    bool valid=min(a,b)>rail+128 && abs(a-b)<=64;
+    // w stores panel validity plus the fraction of the exposed view supporting motion.
+    float support=0.;
+    if(valid)support=worldSupport(side,float(max(a,b)),lane,group);
+    if(lane==0)imageStore(outputChoice,ivec2(850+side,0),vec4(rail,a,b,float(valid)+support));
+}
+
+void main(){
+    ivec2 size=textureSize(denseMotion,0);
+    vec4 scene=imageLoad(outputChoice,size-1);
+    if(scene.x<=3.5 && scene.z>.5)return;
+    if(gl_WorkGroupID.y==0u && gl_WorkGroupID.x<2u)fitPanel(int(gl_WorkGroupID.x));
+    if(scene.x<=3.5 && scene.y<.5)rigid(size,scene);
+}

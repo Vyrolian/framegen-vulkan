@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Produce the half, quarter and eighth luma resolutions together while each RGB footprint is resident.
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+layout(local_size_x=16,local_size_y=8) in;
+layout(binding=32) uniform texture2D sourceTexture;
+#define sourceRgb sampler2D(sourceTexture,linearEdge)
+layout(binding=48,r8ui) uniform writeonly uimage2D fine;
+layout(binding=49,r8ui) uniform writeonly uimage2D middle;
+layout(binding=50,r8ui) uniform writeonly uimage2D coarse;
+layout(binding=51,rgba8) uniform writeonly image2D corners;
+
+layout(binding=52,rgba8) uniform writeonly image2D centers;
+
+void main(){
+    ivec2 local=ivec2(int(gl_SubgroupInvocationID)%16,int(gl_SubgroupID)*2+int(gl_SubgroupInvocationID)/16);
+    ivec2 g=ivec2(gl_WorkGroupID.xy)*ivec2(16,8)+local;
+    ivec2 size=imageSize(fine);
+    imageStore(centers,g,textureLod(sourceRgb,(vec2(g)+.5)/vec2(imageSize(middle)),0.));
+    uint sum=0;
+    vec3 anchor=vec3(0.);
+    for(int j=0;j<2;j++) for(int i=0;i<2;i++){
+        ivec2 q=g*2+ivec2(i,j);
+        vec3 color=textureLod(sourceRgb,(vec2(q)+.5)/vec2(size),0.).rgb;
+        if(i==0 && j==0)anchor=color;
+        uint luma=uint(clamp(dot(color,vec3(.2126,.7152,.0722)),0.,1.)*255.);
+        if(all(lessThan(q,size))) imageStore(fine,q,uvec4(luma));
+        sum+=luma;
+    }
+    if(all(lessThan(g,imageSize(middle)))) imageStore(middle,g,uvec4(sum/4));
+    // 16 lanes per row, opposite corner of each 2x2 quad.
+    vec3 diagonal=subgroupShuffleXor(anchor,17u);
+    ivec2 end=imageSize(middle)-1;
+    if(all(lessThanEqual(g,end)) && ((g.x&1)==0 || g.x==end.x) && ((g.y&1)==0 || g.y==end.y)){
+        if(any(equal(g,end)))diagonal=textureLod(sourceRgb,(vec2(min(g*2+2,size-1))+.5)/vec2(size),0.).rgb;
+        imageStore(corners,(g+1)/2,vec4(anchor,float(dot(abs(anchor-diagonal),vec3(1./3.))>.039)));
+    }
+    sum+=subgroupShuffleXor(sum,1u);
+    sum+=subgroupShuffleXor(sum,16u);
+    if(all(equal(local%2,ivec2(0))))imageStore(coarse,g/2,uvec4(sum/16));
+}

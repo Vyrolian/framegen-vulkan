@@ -25,6 +25,7 @@ set(BACKEND_SOURCES
     "src/shaderchains/generate.cpp"
     "src/shaderchains/mipmaps.cpp"
     "src/shaderchains/optical_flow.cpp"
+    "src/shaderchains/sleet.cpp"
     "src/fgvk.cpp")
 
 add_library(fgvk-backend STATIC ${BACKEND_SOURCES})

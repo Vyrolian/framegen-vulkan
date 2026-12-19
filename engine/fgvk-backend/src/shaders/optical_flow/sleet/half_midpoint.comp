@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Fit opposite endpoint offsets directly on the midpoint grid at half resolution.
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+layout(local_size_x=16,local_size_y=8) in;
+layout(binding=32) uniform utexture2D currentTexture;
+#define current usampler2D(currentTexture,nearestEdge)
+layout(binding=33) uniform utexture2D previousTexture;
+#define previous usampler2D(previousTexture,nearestEdge)
+layout(binding=34) uniform itexture2D coarseTexture;
+#define coarse isampler2D(coarseTexture,nearestEdge)
+layout(binding=48,rgba16f) uniform writeonly image2D motion;
+layout(binding=0) uniform Dimensions { uvec2 flowSize; uvec2 levels; uvec4 flags; };
+
+float cost(vec2 p, vec2 shift){
+    const vec2 taps[]=vec2[](vec2(-2,-2),vec2(2,-1),vec2(0,2));
+    float total=0.;
+    for(int i=0;i<3;i++){
+        // Snap the patch origin once, then move by the full separation.
+        // Odd separations represent half-pixel midpoint shifts exactly.
+        vec2 q=floor(p+taps[i]-shift);
+        vec4 a=vec4(textureGather(previous,(q+2.*shift)/vec2(1792.,928.)));
+        vec4 c=vec4(textureGather(current,q/vec2(1792.,928.)));
+        total+=dot(min(abs(a-c),vec4(32)),vec4(1));
+    }
+    return total;
+}
+
+vec2 prediction(vec2 p){
+    // fine_search gives one vector per 16 px block, 8 flow pixels here.
+    ivec2 block=clamp(ivec2(floor(p/8.)),ivec2(0),textureSize(coarse,0)-1);
+    // A coarse texel of displacement spans two flow pixels end to end.
+    return vec2(texelFetch(coarse,block,0).xy);
+}
+
+// Differentiate the bilinear interpolant in texel coordinates.
+vec3 sampleGradient(uvec4 values, vec2 position){
+    vec4 q=vec4(values);
+    vec2 f=fract(position-.5);
+    float top=mix(q.w,q.z,f.x), bottom=mix(q.x,q.y,f.x);
+    return vec3(mix(top,bottom,f.y),mix(q.z-q.w,q.y-q.x,f.y),bottom-top);
+}
+
+
+vec2 subpixel(vec2 p,vec2 shift){
+    vec3 normal=vec3(16.,0.,16.);
+    vec2 rhs=vec2(0);
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+        vec2 q=floor(p+vec2(3*x,3*y)-shift)+shift;
+        vec3 a=sampleGradient(textureGather(previous,(q+shift)/vec2(1792.,928.)),q+shift);
+        vec3 c=sampleGradient(textureGather(current,(q-shift)/vec2(1792.,928.)),q-shift);
+        vec2 grad=a.yz+c.yz;
+        normal+=vec3(grad.x*grad.x, grad.x*grad.y,grad.y*grad.y);
+        rhs+=grad*(a.x-c.x);
+    }
+    float det=normal.x*normal.z-normal.y*normal.y;
+    return shift-clamp(vec2(normal.z*rhs.x-normal.y*rhs.y,normal.x*rhs.y-normal.y*rhs.x)/det,vec2(-1),vec2(1));
+}
+
+// Keep the anchor fixed in one endpoint. A symmetric search alone
+// can move both taps off a limb and accept an empty patch of ground.
+vec4 sampleTile(bool firstFrame,vec2 p){
+    vec2 uv=p/vec2(1792.,928.);
+    if(firstFrame)return vec4(textureGather(previous,uv));
+    return vec4(textureGather(current,uv));
+}
+float coarseCost(vec4 a[16],bool early,vec2 q){
+    vec4 error=vec4(0.);
+    [[unroll]] for(int i=0;i<8;i++){
+        int j=2*i+(i/2)%2;
+        vec2 delta=vec2(j%4,j/4)*4.-6.;
+        error+=min(abs(a[j]-sampleTile(!early,q+delta)),vec4(72.));
+    }
+    return dot(error,vec4(.03125));
+}
+float difference(vec4 a[16],bool early,vec2 q){
+    vec4 error=vec4(0.);
+    [[unroll]] for(int i=0;i<16;i++){
+        vec2 delta=vec2(i%4,i/4)*4.-6.;
+        vec4 b=sampleTile(!early,q+delta);
+        error+=min(abs(a[i]-b),vec4(72.));
+    }
+    return dot(error,vec4(.015625));
+}
+shared uint jobs[128];
+shared uint taskCount;
+shared vec2 answers[128],shifts[128];
+// Resolve eight parallel searches. Equal scores keep the earlier trial.
+vec2 reduceTrials(vec2 best){
+    for(uint d=4u;d>0u;d>>=1){
+        vec2 other=subgroupShuffleXor(best,d);
+        if(other.x<best.x || (other.x==best.x && other.y<best.y))best=other;
+    }
+    return best;
+}
+vec2 track(vec2 p,bool early,vec2 v,bool filterOnly){
+    if(length(v)>18.)return vec2(0.);
+    vec4 a[16],hi=vec4(0.),lo=vec4(255.);
+    [[unroll]] for(int i=0;i<16;i++){
+        a[i]=sampleTile(early,p+vec2(i%4,i/4)*4.-6.);
+        hi=max(hi,a[i]);lo=min(lo,a[i]);
+    }
+    float contrast=max(max(hi.x,hi.y),max(hi.z,hi.w))-min(min(lo.x,lo.y),min(lo.z,lo.w));
+    if(contrast<64.)return vec2(0.);
+    float dir=early?-1.:1.;
+    vec2 seed=round(v*dir*2.);
+    vec2 chosen=seed;
+    float old=difference(a,early,p+seed);
+    if(old<20.)return vec2(0.);
+    if(filterOnly)return vec2(1.);
+    int rank=int(gl_SubgroupInvocationID%8u);
+    vec2 win=vec2(old,-1.);
+    for(int i=rank;i<81;i+=8){
+        vec2 delta=vec2(i%9-4,i/9-4)*6.;
+        float s=coarseCost(a,early,p+delta)+.05*length(delta-seed);
+        if(s<win.x)win=vec2(s,i);
+    }
+    win=reduceTrials(win);
+    int id=int(win.y);
+    if(id>=0)chosen=vec2(id%9-4,id/9-4)*6.;
+    float score=min(old,difference(a,early,p+chosen)+.05*length(chosen-seed));
+    for(float step=4.;step>=1.;step*=.5){
+        int i=rank+(rank>=4?1:0);
+        vec2 delta=chosen+vec2(i%3-1,i/3-1)*step;
+        float s=difference(a,early,p+delta)+.05*length(delta-seed);
+        win=reduceTrials(vec2(s,i));
+        if(win.x<score){
+            int k=int(win.y);
+            chosen+=vec2(k%3-1,k/3-1)*step;
+            score=win.x;
+        }
+    }
+    if(score>min(31.,old*.92) || length(chosen-seed)<9.)return vec2(0.);
+    return chosen*dir*.5;
+}
+void main(){
+    ivec2 g=ivec2(gl_GlobalInvocationID.xy);
+    bool valid=all(lessThan(g,imageSize(motion)));
+    vec2 p=vec2(g*8+4);
+    vec2 shift=vec2(0);
+    {
+        // fine_search already chose between the neighbouring blocks' vectors with a colour cost both ways; trying
+        // them again here with this small luma cost put the background's vector back on a turning head.
+        shift=prediction(p-prediction(p));
+        float best=cost(p,shift);
+        for(float step=2.;step>=.5;step*=.5){
+            vec2 center=shift;
+            const vec2 axis[]=vec2[](vec2(-1,0),vec2(1,0),vec2(0,-1),vec2(0,1));
+            for(int i=0;i<4;i++){
+                if(i==2) center=shift;
+                vec2 trial=center+step*axis[i];
+                float e=cost(p,trial);
+                if(e<best){best=e;shift=trial;}
+            }
+        }
+        if(best>0.) shift=subpixel(p,shift);
+    }
+    // Compact hard patches before the wider search. Alternating the source
+    // frame across the grid gives both endpoints an opportunity to contribute.
+    // The bottom group is partial. All lanes must reach the barriers.
+    uint lane=gl_LocalInvocationIndex;
+    if(lane==0u)taskCount=0u;
+    answers[lane]=vec2(0.);shifts[lane]=shift;
+    barrier();
+    bool early=((g.x+g.y)&1)==0;
+    if(valid && track(p,early,shift,true).x>0.)jobs[atomicAdd(taskCount,1u)]=lane;
+    barrier();
+    // Eight lanes cooperate on each queued anchor. The last subgroup
+    // pads with the last valid job so every shuffle has a live partner.
+    for(uint first=gl_SubgroupID*4u;first<taskCount;first+=16u){
+        uint ticket=first+gl_SubgroupInvocationID/8u;
+        uint work=jobs[min(ticket,taskCount-1u)];
+        ivec2 dest=ivec2(gl_WorkGroupID.xy*gl_WorkGroupSize.xy)+ivec2(work%16u,work/16u);
+        vec2 answer=track(vec2(dest*8+4),((dest.x+dest.y)&1)==0,shifts[work],false);
+        if(ticket<taskCount && gl_SubgroupInvocationID%8u==0u)answers[work]=answer;
+    }
+    barrier();
+    vec2 trackVector=answers[lane];
+    if(valid)imageStore(motion,g,vec4(shift,trackVector));
+}

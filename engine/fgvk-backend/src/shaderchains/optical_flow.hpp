@@ -30,7 +30,7 @@ namespace fgvk::backend {
     public:
         OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             const std::pair<vk::Image, vk::Image>& sources,
-            const std::vector<vk::Image>& outputs, bool localFlow);
+            const std::vector<vk::Image>& outputs, bool localFlow, bool sleetFlow);
 
         void prepare(std::vector<VkImage>& images) const;
         /// Luma of the newest source slot, frame % 2, computed in the batch where that frame arrives.
@@ -40,7 +40,8 @@ namespace fgvk::backend {
         void fit(const Ctx& ctx, const vk::CommandBuffer& cmd, size_t frame,
             const OpticalFlowMark& mark) const;
         void synthesize(const Ctx& ctx, const vk::CommandBuffer& cmd,
-            size_t frame, size_t output, const OpticalFlowMark& mark) const;
+            size_t frame, size_t output, float timestamp, const OpticalFlowMark& mark) const;
+        [[nodiscard]] bool usesSleet() const { return this->sleetFlow.has_value(); }
         /// Initialize the persistent HUD state. The images must be in GENERAL layout (see prepare()).
         void initialize(const vk::Vulkan& vk, VkCommandBuffer cmd) const;
 
@@ -48,6 +49,7 @@ namespace fgvk::backend {
         /// quarter resolution (the source size divided by 4, rounded up), rgba16f, and stay in GENERAL layout.
         /// Channels: dense = (shift x, shift y, trust cost, 0); competing = (best candidate x, y, second candidate x, y).
         /// Local flow stores visibility in dense.w and leaves competing unused.
+        /// Sleet uses its own 896x464 grid and stores layer and HUD evidence in competing.
         /// Read-only, for the shader bench's --dump-flow. The layer never calls it.
         struct MotionImages {
             VkImage dense{VK_NULL_HANDLE};
@@ -68,6 +70,15 @@ namespace fgvk::backend {
             vk::Shader aggregate, evidence, hud;
             vk::Buffer motion, confidence;
         };
+        struct Sleet {
+            Sleet(const vk::Vulkan& vk, bool fp16);
+            vk::Shader luma, downLuma, search, wideSearch, filter, fine, scale, midpoint, fitSdr8,
+                aggregateTrust, chooseLayer, estimate, stroke, vertices, relight, synthPlainEvidence, synthTimed;
+            vk::Buffer motion, confidence;
+        };
+        std::optional<Sleet> sleetFlow;
+        void setupSleet(const Ctx& ctx, const Sleet& shaders,
+            const std::pair<vk::Image, vk::Image>& sources, const std::vector<vk::Image>& outputs);
         std::optional<LocalFlow> local;
         vk::Sampler nearest;
         std::vector<vk::Buffer> searchConstants;
@@ -80,6 +91,10 @@ namespace fgvk::backend {
             ManagedShader hud;
         };
         std::array<std::vector<Synthesis>, 2> synthesis;
+        struct SleetOutput {
+            ManagedShader vertices, relight, midpoint, timed;
+        };
+        std::array<std::vector<SleetOutput>, 2> sleetOutputs;
         VkExtent2D synthesisGroups;
         // Persistent HUD state (scratch images, owned by `scratch`): cleared by initialize().
         std::array<VkImage, 10> hudImagesToClear{};

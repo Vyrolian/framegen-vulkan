@@ -965,6 +965,17 @@ namespace {
             .sampled_images = static_cast<uint32_t>(116 + 29 * count + 28 * extraModelOutputs + 2 * extraEvidenceSets),
             .storage_images = static_cast<uint32_t>(74 + 7 * count + 6 * extraModelOutputs + 12 * extraEvidenceSets),
         } : backend::calculateDescriptorPoolLimits(count, perf, conversion);
+        if (optical && useSleetFlow(encoding, count, extent.width, extent.height, vk.sleetEnabled())) {
+            // Each source phase binds fit, relight, midpoint and timed passes per destination.
+            const auto destinations = static_cast<uint32_t>(count) * outputSets;
+            limits = vk::Limits{
+                .sets = 48u + 8u * destinations,
+                .uniform_buffers = 24u + 6u * destinations,
+                .samplers = 96u + 14u * destinations,
+                .sampled_images = 144u + 32u * destinations,
+                .storage_images = 64u + 8u * destinations,
+            };
+        }
         if (!optical) {
             // Each extra Lossless output needs only the two Generate descriptor sets.
             const auto extraGenerateSets = static_cast<uint32_t>(2 * extraModelOutputs);
@@ -1091,7 +1102,8 @@ ContextImpl::ContextImpl(const InstanceImpl& instance, const ContextExchange& ex
         const char* setting = std::getenv("FGVK_LOCAL_FLOW");
         const bool enabled = !setting || std::string_view(setting) != "0";
         this->opticalFlow.emplace(ctx, *shaders, modelSourceImages, modelDestImages,
-            useLocalFlow(encoding, capacity, enabled));
+            useLocalFlow(encoding, capacity, enabled),
+            useSleetFlow(encoding, capacity, extent.width, extent.height, instance.getVulkan().sleetEnabled()));
     } else {
         this->lossless.emplace(ctx, modelSourceImages);
         // Generated outputs run sequentially on the same compute queue. Keep
@@ -1889,6 +1901,14 @@ void Context::scheduleFrames(std::span<const float> timestamps, size_t outputSet
     // race with a batch that still reads the old value.
     if (explicitTimestamps) {
         for (size_t i = 0; i < timestamps.size(); ++i) {
+            // The midpoint uses the original specialized pipeline. On live multiplier changes,
+            // invalidate its cached binding in all output sets after prepareWork has drained them.
+            if (this->opticalFlow && this->opticalFlow->usesSleet() &&
+                    (timestamps[i] == 0.5F) != (this->constantBufferTimestamps.at(i) == 0.5F)) {
+                for (size_t slot = 1 + i; slot < this->cmdbufs.size(); slot += this->capacity)
+                    for (auto& command : this->cmdbufs.at(slot))
+                        command.reset();
+            }
             backend::uploadChangedTimestamp(
                 this->constantBufferTimestamps, i, timestamps[i],
                 [this, i](const float timestamp) {
@@ -1947,7 +1967,7 @@ void Context::scheduleFrames(std::span<const float> timestamps, size_t outputSet
             }
             if (this->opticalFlow) {
                 this->opticalFlow->synthesize(ctx, cmdbuf, this->fidx,
-                    this->workingDestImages ? i : outputOffset + i,
+                    this->workingDestImages ? i : outputOffset + i, this->constantBufferTimestamps.at(i),
                     [&marks](std::string_view name) { marks.mark(name); });
             } else {
                 const auto& pass = this->passes.at(i);

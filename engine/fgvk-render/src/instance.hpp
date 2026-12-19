@@ -81,6 +81,8 @@ namespace fgvk::layer {
             return this->frameGenerationInteropProvisionedAtStartup;
         }
 
+        [[nodiscard]] bool opticalAtStartup() const { return this->backendAtStartup.optical_flow; }
+
         [[nodiscard]] bool fp16RequestedAtStartup() const {
             return this->backendAtStartup.allow_fp16;
         }
