@@ -1,4 +1,8 @@
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from flow_artifacts import false_seams, measure, shift_errors
 
@@ -50,6 +54,29 @@ class FlowArtifacts(unittest.TestCase):
             false_seams(self.mid, b"", size, crop)
         with self.assertRaises(ValueError):
             false_seams(self.mid, self.base, size, (0, 1, 20, 10))
+
+    def test_letter_tile_reference_limit(self):
+        # A spurious 32x16 patch has 96 grid-aligned edge pixels.
+        background = bytes(4 * 64 * 48)
+        tile = bytearray(background)
+        for y in range(16, 32):
+            start = 4 * (64 * y + 16)
+            tile[start:start + 4 * 32] = bytes([80, 80, 80, 0]) * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            flat, generated = Path(tmp) / "flat", Path(tmp) / "tile"
+            flat.write_bytes(background)
+            generated.write_bytes(tile)
+            command = [sys.executable, Path(__file__).with_name("flow_artifacts.py"),
+                       flat, generated, flat, "--size", "64", "48", "--crop", "0", "0", "64", "48"]
+
+            def status(*args):
+                return subprocess.run(command + list(args), capture_output=True).returncode
+
+            self.assertEqual(status("--max-false-seams", "0"), 2)
+            self.assertEqual(status("--reference", flat, "--max-false-seams", "-1"), 2)
+            self.assertEqual(status("--reference", flat, "--max-false-seams", "95"), 1)
+            self.assertEqual(status("--reference", flat, "--max-false-seams", "96"), 0)
+            self.assertEqual(status("--reference", generated, "--max-false-seams", "0"), 0)
 
     def test_invalid_inputs(self):
         for crop in ((0, 0, 20, 10), (1, -1, 10, 10), (0, 0, 3, 4)):

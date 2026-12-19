@@ -113,15 +113,21 @@ if __name__ == "__main__":
     parser.add_argument("--limits", type=int, nargs=3, metavar=("SPIKES", "SEAMS", "TRANSIENTS"))
     parser.add_argument("--shifted", type=Path, help="output with both inputs moved right and down one pixel")
     parser.add_argument("--reference", type=Path, help="withheld RGBA8 target at the generated phase")
+    parser.add_argument("--max-false-seams", type=int, help="limit grid seam pixels on flat reference regions")
     args = parser.parse_args()
+    if args.max_false_seams is not None and (not args.reference or args.max_false_seams < 0):
+        parser.error("--max-false-seams requires --reference and a nonnegative limit")
     frames = [p.read_bytes() for p in args.frames]
     values = measure(frames, args.size, args.crop)
     print("spikes %d, seam pixels %d, transient pixels %d" % values)
+    failed = args.limits and any(v > limit for v, limit in zip(values, args.limits))
     if args.reference:
         count = false_seams(frames[1], args.reference.read_bytes(), args.size, args.crop)
         print("seam pixels on flat reference regions %d" % count)
+        if args.max_false_seams is not None and count > args.max_false_seams:
+            failed = True
     if args.shifted:
         errors = shift_errors(frames[1], args.shifted.read_bytes(), args.size, args.crop)
         print("shift errors %d of %d RGB channels" % (errors, 3 * args.crop[2] * args.crop[3]))
-    if args.limits and any(v > limit for v, limit in zip(values, args.limits)):
+    if failed:
         raise SystemExit(1)

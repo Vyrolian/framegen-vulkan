@@ -1004,24 +1004,53 @@ void main(){
     // Two other places could sample this stroke through the camera field.
     // If only one source is obstructed, the other reveals the background.
     vec2 backdrop=environment.xy*pixel;
-    float under=0.;
+    // Signed strengths for direct occlusion, contrast-checked occlusion
+    // and a missed thin stroke. All three expose the same endpoint.
+    vec3 under=vec3(0.);
     if(pan && rigid.z>0.){
         vec2 pos=vec2(p)+1.;
 
         vec2 start=pos*pixel+TO_FIRST(backdrop),end=pos*pixel-TO_LAST(backdrop);
         vec2 occlusion=vec2(0.);
+        vec2 floorG=vec2(1.),peakG=vec2(0.),pairedPeak=vec2(0.);
+        float mismatch=0.;
         for(int i=0;i<16;i++){
             vec2 stepUV=(vec2(i%4,i/4)-1.5)*2.*pixel;
             vec2 a=start+stepUV,b=end+stepUV;
             vec2 u=vec2(textureLod(first,a,0).g,textureLod(last,b,0).g);
             vec2 paired=vec2(textureLod(last,a-2.*rigidShift,0).g,textureLod(first,b+2.*rigidShift,0).g);
+            floorG=min(floorG,u);
+            peakG=max(peakG,u);
+            pairedPeak=max(pairedPeak,paired);
+            // The central 2x2 samples cover this quad in the camera warp.
+            if(i==5 || i==6 || i==9 || i==10)mismatch+=abs(u.x-u.y);
             float falloff=1.-.33*length(vec2(i%4,i/4)-1.5);
             occlusion=max(occlusion,falloff*smoothstep(vec2(.44),vec2(.73),u)*smoothstep(vec2(.31),vec2(.60),paired));
         }
-        float reveal=rigid.z*clamp(2.*(occlusion.x-occlusion.y),-1.,1.);
-        if(abs(reveal)>.001){
-            vec2 source=(reveal>0.?end:start)*outputSize;
-            under=reveal*(1.-foregroundAt(source));
+        float direct=rigid.z*clamp(2.*(occlusion.x-occlusion.y),-1.,1.);
+        // A bright surface can fill the whole patch. If the camera
+        // samples disagree, require local contrast on the occluded side
+        // before letting a tile-wide lettering vote replace the background.
+        vec2 spread=peakG-floorG;
+        float mark=direct>0.?spread.x:spread.y;
+        float risk=smoothstep(.18,.40,mismatch*.25);
+        float reveal=direct*(1.-risk*(1.-smoothstep(.25,.50,mark)));
+
+        // A narrow stroke can peak at different taps in the two images.
+        // Pool those peaks only over a quiet opposite patch and matching
+        // camera samples. Never reverse an existing occlusion vote.
+        vec2 ridge=smoothstep(vec2(.68),vec2(.84),min(peakG,pairedPeak))
+                  *smoothstep(vec2(.30),vec2(.55),spread);
+        ridge*=1.-smoothstep(vec2(.17),vec2(.33),spread.yx);
+        vec2 pooled=max(occlusion,.5*ridge);
+        float agreement=1.-smoothstep(.12,.30,mismatch*.25);
+        float candidate=rigid.z*clamp(2.*(pooled.x-pooled.y),-1.,1.);
+        float supplemental=abs(candidate)>abs(direct) && candidate*direct>=0. ?
+            (candidate-direct)*agreement:0.;
+        float side=direct+supplemental;
+        if(abs(side)>.001){
+            vec2 source=(side>0.?end:start)*outputSize;
+            under=vec3(direct,reveal,supplemental)*(1.-foregroundAt(source));
         }
     }
 
@@ -1176,12 +1205,18 @@ void main(){
         }
         float bg=(1.-alpha)*mix(fill,1.,visibleHome)*(1.-objectTrack.z);
         vec3 world=color*max(0.,1.-alpha-bg)+front*alpha+background*bg;
-        if(under!=0.){
+        if(under.x+under.z!=0.){
             // Share the occlusion vote but sample the exposed surface at
             // the native pixel centre, preserving detail within each quad.
-            vec3 exposed=under>0.?textureLod(last,uv-TO_LAST(backdrop),0).rgb:
-                                  textureLod(first,uv+TO_FIRST(backdrop),0).rgb;
-            world=mix(world,exposed,abs(under)*(1.-alpha));
+            vec3 exposed=under.x+under.z>0. ?
+                textureLod(last,uv-TO_LAST(backdrop),0).rgb:
+                textureLod(first,uv+TO_FIRST(backdrop),0).rgb;
+            // Only remove a missed narrow stroke where the warp left a
+            // highlight. Keep the original occlusion for aligned lettering.
+            float high=smoothstep(.31,.60,world.g);
+            float aligned=smoothstep(.15,.37,alpha);
+            float weight=mix(under.y,under.x,high*aligned)+under.z*high*(1.-aligned);
+            world=mix(world,exposed,abs(weight)*(1.-alpha));
         }
         if(surface.z>0.){
             vec2 delta=surface.xy*pixel;
