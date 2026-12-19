@@ -147,6 +147,9 @@ vec2 supportedTrack(ivec2 g,bool early,vec2 backup){
     ivec2 other=g+ivec2(round((early?-v:v)*.25));
     vec2 sum=v;
     vec2 weights=vec2(1.,0.);
+    // Let faster surfaces turn slightly across the patch. A fixed tolerance
+    // would drop their outer tracks as the displacement grows.
+    float tolerance=max(6.,.25*length(v));
     for(int k=0;k<25;k++){
         ivec2 offset=ivec2(k%5,k/5)-2;
         for(int i=0;i<2;i++){
@@ -155,13 +158,15 @@ vec2 supportedTrack(ivec2 g,bool early,vec2 backup){
             if(fromFirst!=(i==0?early:!early) || q==g)continue;
             if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,textureSize(coarse,0))))continue;
             vec2 b=vec2(texelFetch(coarse,q,0).zw);
-            float gain=1.-smoothstep(2.,6.,length(b-v));
+            float gain=1.-smoothstep(2.,tolerance,length(b-v));
             sum+=gain*b;
             weights[i]+=gain;
         }
     }
     float total=weights.x+weights.y;
-    if(total<4. || min(weights.x,weights.y)<1.5)return backup;
+    // A single repeated edge can collect several votes in both frames.
+    // Require six effective anchors before overriding the short tracker.
+    if(total<6. || min(weights.x,weights.y)<1.5)return backup;
     // The short tracker returns half the endpoint separation (<24 texels,
     // including refinement). Store verified long tracks at full separation
     // (>=32) so full_fit can distinguish them without another image.
