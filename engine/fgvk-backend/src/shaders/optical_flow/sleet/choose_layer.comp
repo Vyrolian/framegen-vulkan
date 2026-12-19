@@ -514,7 +514,10 @@ void classifyTransition(ivec2 size) {
     vec4 flags=vec4(float(activePan>=5u),float(fade),reveal?2.:float(cut),float(panel>.12));
     if(activePan>=5u && sweep>180.)flags.x=1.5;
     if(!cut && !fade && rr.w>.25 && scale!=0.)flags=vec4(2.,0.,0.,scale);
-    bool localized=change.y>720. && ss.z>.006;
+    // A localized slide assumes a stationary scene. Even a slow camera
+    // can give distant wall edges enough votes to override a fast subject.
+    // The median measures half the endpoint separation in output pixels.
+    bool localized=change.y>720. && ss.z>.006 && length(dominant)<.125;
     if(!cut && !fade && scale==0. && corr>.90 && ss.y>.90){
         // Under relighting, unmatched regions stay in screen space.
         // For localized changes, only replace motion where a shift wins.
