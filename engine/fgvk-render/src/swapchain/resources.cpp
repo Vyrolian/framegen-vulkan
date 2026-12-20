@@ -98,9 +98,9 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
         const auto& destination = this->destinationImage(slotIndex, pass);
         const auto owner = this->internalPresent ? this->internalPresent->keepAlive : nullptr;
         const auto origin = this->info.surfaceOrigin;
-        const auto transfer = owner && owner->generatedPool() && this->info.outputQueue
+        const auto transfer = owner && owner->generatedPool() && this->info.computeCopies
             ? generatedTransfer(this->colorPipeline.exchangeFormat, this->info.format,
-                origin == SurfaceOrigin::Xcb || origin == SurfaceOrigin::Xlib,
+                this->info.gamescope || origin == SurfaceOrigin::Xcb || origin == SurfaceOrigin::Xlib,
                 this->attachedGeneration(), this->configuredFixedGeneratedFrames)
             : GeneratedTransfer::Graphics;
         if (transfer == GeneratedTransfer::Convert) {
@@ -198,7 +198,7 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
         }
         renderPass.generatedCopies = std::move(copies);
         renderPass.generatedOwner = computeCopy ? owner : nullptr;
-        if (this->info.outputQueue && present_diagnostics::pacingProfileEnabled()) {
+        if (this->info.computeCopies && present_diagnostics::pacingProfileEnabled()) {
             std::ostringstream line;
             line << "framegen-vulkan: present diagnostics: operation=queue-generated-copy context="
                  << this->diagnosticsState.contextId << " slot=" << slotIndex << " compute=" << computeCopy

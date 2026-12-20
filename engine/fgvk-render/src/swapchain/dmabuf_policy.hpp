@@ -3,6 +3,7 @@
 #include "pnext_chain.hpp"
 #include "swapchain/internal_images.hpp"
 #include <cstdlib>
+#include <optional>
 #include <string_view>
 
 namespace fgvk::layer {
@@ -11,7 +12,7 @@ namespace fgvk::layer {
         return !value || std::string_view(value) != "0";
     }
 
-    enum class OutputRoute { Graphics, Compute, Dmabuf };
+    enum class OutputRoute { Graphics, Compute, ComputeCopy, Dmabuf };
 
     constexpr bool packedTenBit(VkFormat format) noexcept {
         return format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
@@ -39,11 +40,11 @@ namespace fgvk::layer {
     enum class GeneratedTransfer { Graphics, Direct, Convert };
 
     constexpr GeneratedTransfer generatedTransfer(VkFormat exchange, VkFormat output,
-            bool x11, bool attached, size_t generatedFrames) noexcept {
+            bool stageBgra, bool attached, size_t generatedFrames) noexcept {
         if (!attached || generatedFrames != 1) return GeneratedTransfer::Graphics;
         if (exchange == VK_FORMAT_R16G16B16A16_SFLOAT && packedTenBit(output))
             return GeneratedTransfer::Convert;
-        if (exchange == VK_FORMAT_R8G8B8A8_UNORM && x11 && output == VK_FORMAT_B8G8R8A8_UNORM)
+        if (exchange == VK_FORMAT_R8G8B8A8_UNORM && stageBgra && output == VK_FORMAT_B8G8R8A8_UNORM)
             return GeneratedTransfer::Convert;
         if (exchange == output && (exchange == VK_FORMAT_R8G8B8A8_UNORM || exchange == VK_FORMAT_R16G16B16A16_SFLOAT))
             return GeneratedTransfer::Direct;
@@ -62,6 +63,24 @@ namespace fgvk::layer {
     constexpr bool retryWithDmabuf(VkResult result, VkSwapchainKHR predecessor) {
         return !predecessor && (result == VK_ERROR_INITIALIZATION_FAILED ||
             result == VK_ERROR_FORMAT_NOT_SUPPORTED || result == VK_ERROR_FEATURE_NOT_PRESENT);
+    }
+
+    // Gamescope WSI can also expose a Wayland-backed surface to X11 games.
+    // The NVIDIA exception is a separate choice from using compute for copies.
+    inline bool gamescopeNvComputeEnabled() {
+        const auto* enabled = std::getenv("ENABLE_GAMESCOPE_WSI");
+        const auto* disabled = std::getenv("DISABLE_GAMESCOPE_WSI");
+        const auto* value = std::getenv("FGVK_GAMESCOPE_NV_COMPUTE");
+        return enabled && std::string_view(enabled) == "1" &&
+            (!disabled || std::string_view(disabled) != "1") &&
+            (!value || std::string_view(value) != "0");
+    }
+
+    constexpr OutputRoute gamescopeOutputRoute(std::optional<bool> computeSupport,
+            bool compatible, bool privateGraphicsPresent, bool nvOverride) noexcept {
+        if (!compatible || !computeSupport.has_value()) return OutputRoute::Graphics;
+        if (*computeSupport || nvOverride) return OutputRoute::Compute;
+        return privateGraphicsPresent ? OutputRoute::ComputeCopy : OutputRoute::Graphics;
     }
 
     constexpr OutputRoute chooseOutputRoute(bool computeAllowed, bool computeCompatible, bool dmaCompatible) {

@@ -97,9 +97,9 @@ namespace fgvk::layer {
             return this->wineProcessAtStartup;
         }
 
-        [[nodiscard]] bool dmaOutputRequested() const {
+        [[nodiscard]] bool workerOutputRequested() const {
             const auto profile = currentProfile();
-            return profile && profile->frame_generation_enabled && profile->multiplier == 2 && !gamescopeSession();
+            return profile && profile->frame_generation_enabled && profile->multiplier == 2;
         }
 
         /// ensure the layer is up-to-date

@@ -65,9 +65,11 @@ namespace fgvk::layer {
         bool winePassThroughHdr{false};
         std::shared_ptr<WaylandPresentationFeedback> waylandPresentation;
         std::shared_ptr<DeferredPresentQueue> deferredPresentQueue;
-        // A private compute queue may present through Vulkan or an external transport.
         bool externalOutput{};
-        VkQueue outputQueue{};
+        // Compute can copy both outputs even when graphics must present them.
+        bool computeCopies{};
+        bool gamescope{};
+        VkQueue outputQueue{}; // Optional override of the private graphics present queue.
         unsigned commitLeadUs{};
         bool alternatePresentFamily{false};
         bool ownedPresentTiming{false};

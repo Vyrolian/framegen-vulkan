@@ -77,7 +77,7 @@ namespace {
         Root root;
         // Freeze the advertised queue counts across live profile changes.
         const bool reserveAmdCompute = root.frameGenerationInteropProvisioned() &&
-            root.dmaOutputRequested() && computePresentEnabled();
+            root.workerOutputRequested() && computePresentEnabled();
     }* layer_info; // NOLINT (global variable)
 
     // instance-wide info initialized at instance creation(s)
@@ -912,7 +912,7 @@ namespace {
         if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
         const auto result = next(physical, info, caps);
         if (result == VK_SUCCESS && api.dxvk && info && caps && caps->pNext &&
-                dma::enabled() && layer_info->root.dmaOutputRequested() &&
+                dma::enabled() && !layer_info->root.gamescopeSession() && layer_info->root.workerOutputRequested() &&
                 dma::candidate(info->surface, api.instance) && needsDmaTiming(physical, info->surface) &&
                 negotiateDmabufTiming(*info, *caps))
             std::cerr << "framegen-vulkan: DMA-BUF negotiation: DXVK optional present timing disabled\n";
@@ -1033,8 +1033,12 @@ namespace {
         std::optional<uint32_t> family;
         bool dmaCapable = false;
         bool amdOutput = false;
-        if (frameGenerationInteropEnabled && !layer_info->root.gamescopeSession() && layerQueueFamily &&
-                *layerQueueFamily < privateFamilies.size() && (computePresentEnabled() || dma::enabled()) &&
+        const bool gamescope = layer_info->root.gamescopeSession();
+        const bool requestOutputQueue = gamescope
+            ? layer_info->root.workerOutputRequested() && computePresentEnabled()
+            : computePresentEnabled() || dma::enabled();
+        if (frameGenerationInteropEnabled && requestOutputQueue && layerQueueFamily &&
+                *layerQueueFamily < privateFamilies.size() &&
                 privateFamilies[*layerQueueFamily].timestampValidBits == 64 &&
                 instance_info->funcs.GetPhysicalDeviceProperties2) {
             VkPhysicalDeviceProperties2 properties{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
@@ -1043,7 +1047,7 @@ namespace {
             amdOutput = vendor == 0x1002 && computePresentEnabled();
             if (vendor == 0x10de || amdOutput)
                 family = outputFamily(privateFamilies, *info);
-            if (family && dma::enabled() && vendor == 0x10de && layerQueueFamily == 0 && family == 2) {
+            if (family && !gamescope && dma::enabled() && vendor == 0x10de && layerQueueFamily == 0 && family == 2) {
                 const auto available = lowerDeviceExtensions(physdev);
                 dmaCapable = std::ranges::all_of(dmaNames, [&](const char* name) {
                     return std::ranges::any_of(available, [&](const auto& extension) {
@@ -2560,7 +2564,7 @@ namespace {
             if (!reason) {
                 images = InternalSwapchainImages::create(vk, swapchain, application,
                     swapchainInfo.applicationExtent, swapchainInfo.images,
-                    imageCount, swapchainInfo.deferredPresentQueue, swapchainInfo.outputQueue != VK_NULL_HANDLE);
+                    imageCount, swapchainInfo.deferredPresentQueue, swapchainInfo.computeCopies);
                 if (!images) {
                     reason = "allocation-failed";
                 }
@@ -2700,15 +2704,17 @@ namespace {
             // H3: Wine maps HDR10/PQ and scRGB to PASS_THROUGH on a native Wayland surface.
             const bool winePassThroughHdr = layer_info->root.wineProcess() &&
                 origin == SurfaceOrigin::Wayland;
-            const bool outputRequested = worker && layer_info->root.dmaOutputRequested() &&
+            const bool gamescope = layer_info->root.gamescopeSession();
+            const bool outputRequested = worker && layer_info->root.workerOutputRequested() &&
+                (!gamescope || computePresentEnabled()) &&
                 (origin == SurfaceOrigin::Wayland || origin == SurfaceOrigin::Xcb || origin == SurfaceOrigin::Xlib);
             const auto support = outputRequested && worker->realCopyQueue
                 ? surfaceSupport(worker->realCopyFamily) : std::nullopt;
             const bool supported = support.value_or(false) && computePresentEnabled();
-            const auto binding = origin == SurfaceOrigin::Wayland && outputRequested
+            const auto binding = !gamescope && origin == SurfaceOrigin::Wayland && outputRequested
                 ? dma::binding(info->surface) : dma::Binding::Native;
-            const bool nvCompute = allowNvCompute && origin == SurfaceOrigin::Wayland &&
-                binding != dma::Binding::Dmabuf && support == false &&
+            const bool nvCompute = allowNvCompute && support == false && binding != dma::Binding::Dmabuf &&
+                (gamescope ? gamescopeNvComputeEnabled() : origin == SurfaceOrigin::Wayland) &&
                 nvidiaWaylandCompute(it->second.physdev(), workFamily, worker->realCopyFamily);
             const bool computeAllowed = binding != dma::Binding::Dmabuf && (supported || nvCompute);
             OutputSharing sharing;
@@ -2747,17 +2753,23 @@ namespace {
                 (instance_info->surfaceMaintenance1.khr || instance_info->surfaceMaintenance1.ext);
             dma::Surface transport;
             bool computePresent = false;
+            bool computeCopies = false;
             auto modification =
                 layer_info->root.modifySwapchainCreateInfo(
                     it->second, newInfo, winePassThroughHdr, presentModeSurfaceQueries,
                     [&, newInfo = &newInfo]() {
                         auto driverInfo = *newInfo;
-                        const bool wayland = dma::enabled() && origin == SurfaceOrigin::Wayland;
+                        const bool wayland = !gamescope && dma::enabled() && origin == SurfaceOrigin::Wayland;
                         const bool dmaCompatible = wayland && outputRequested && worker->dmaCapable &&
                             familyRoute == PresentFamilyRoute::Caller && dmabufEligible(*info, driverInfo,
                                 !imageFormatListOf(info->pNext).empty());
-                        const auto route = chooseOutputRoute(computeAllowed, computeEligible(*info, driverInfo, winePassThroughHdr), dmaCompatible);
+                        const bool compatible = computeEligible(*info, driverInfo, winePassThroughHdr);
+                        const auto route = gamescope
+                            ? gamescopeOutputRoute(support, compatible, support == false && !nvCompute &&
+                                !worker->computeOnly() && surfaceSupport(workFamily) == true, nvCompute)
+                            : chooseOutputRoute(computeAllowed, compatible, dmaCompatible);
                         computePresent = route == OutputRoute::Compute;
+                        computeCopies = computePresent || route == OutputRoute::ComputeCopy;
                         // Leave an unused surface unclaimed until the driver accepts
                         // the concurrent swapchain. Never switch a live surface.
                         const bool canFallback = computePresent && nvCompute && dmaCompatible &&
@@ -2768,11 +2780,11 @@ namespace {
                             if (transport) driverInfo.surface = dma::shadow(transport);
                             else triedDma = false;
                         }
-                        if (computePresent || transport) {
+                        if (computeCopies || transport) {
                             sharing.add(workFamily);
                             sharing.add(worker->realCopyFamily);
                         }
-                        if (!transport && (computePresent || familyRoute == PresentFamilyRoute::Private))
+                        if (!transport && (computeCopies || familyRoute == PresentFamilyRoute::Private))
                             sharing.apply(driverInfo);
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
                         // FI4c: the owned timing bits framegen-vulkan ORs into the request, and whether it added the timing
@@ -2916,11 +2928,13 @@ namespace {
             const auto selected = worker && worker->computeOnly() && !computePresent && !transport
                 ? nullptr : worker;
             std::cerr << "framegen-vulkan: output route=" << (transport ? "dmabuf" :
-                computePresent ? "compute-wsi" : "graphics-wsi")
+                computePresent ? "compute-wsi" : computeCopies ? "compute-copy-graphics-wsi" : "graphics-wsi")
                 << " generation_family=" << live->vk.queueFamilyIndex() << '\n';
             if (computePresent && nvCompute)
-                std::cerr << "framegen-vulkan: NVIDIA Wayland compute presentation without advertised support "
-                             "(VUID-vkQueuePresentKHR-pSwapchains-01292), set FGVK_COMPUTE_PRESENT=0 to disable\n";
+                std::cerr << "framegen-vulkan: NVIDIA " << (gamescope ? "Gamescope" : "Wayland")
+                          << " compute presentation without advertised support "
+                             "(VUID-vkQueuePresentKHR-pSwapchains-01292), set "
+                          << (gamescope ? "FGVK_GAMESCOPE_NV_COMPUTE" : "FGVK_COMPUTE_PRESENT") << "=0 to disable\n";
             const SwapchainInfo swapchainInfo{
                 .images = std::move(swapchainImages),
                 .surface = info->surface,
@@ -2930,6 +2944,8 @@ namespace {
                 .waylandPresentation = std::move(waylandPresentation),
                 .deferredPresentQueue = selected,
                 .externalOutput = bool(transport),
+                .computeCopies = computeCopies || bool(transport),
+                .gamescope = gamescope,
                 .outputQueue = transport || computePresent ? selected->realCopyQueue : VK_NULL_HANDLE,
                 .commitLeadUs = dma::commitLeadUs(transport),
                 .alternatePresentFamily = familyRoute == PresentFamilyRoute::Private,
@@ -3045,7 +3061,7 @@ namespace {
             if (swapchainInfo.alternatePresentFamily && selected && !selected->computeOnly())
                 live->alternateQueue = selected;
             auto application = *info;
-            if (swapchainInfo.outputQueue || swapchainInfo.alternatePresentFamily)
+            if (swapchainInfo.computeCopies || swapchainInfo.alternatePresentFamily)
                 sharing.apply(application);
             installInternalSwapchainImages(*live, modification.applicationMaxImageCount, application, *swapchain,
                 swapchainInfo);
