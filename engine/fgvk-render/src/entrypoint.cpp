@@ -75,6 +75,9 @@ namespace {
         PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
 
         Root root;
+        // Freeze the advertised queue counts across live profile changes.
+        const bool reserveAmdCompute = root.frameGenerationInteropProvisioned() &&
+            root.dmaOutputRequested() && computePresentEnabled();
     }* layer_info; // NOLINT (global variable)
 
     // instance-wide info initialized at instance creation(s)
@@ -836,6 +839,19 @@ namespace {
         instance_info->funcs.GetPhysicalDeviceFeatures2(physicalDevice, features);
     }
 
+    template<typename Properties>
+    void VKAPI_CALL queryQueueFamilies(VkPhysicalDevice physical, uint32_t* count, Properties* families) {
+        const auto& lower = instance_info->funcs;
+        if constexpr (std::is_same_v<Properties, VkQueueFamilyProperties>)
+            lower.GetPhysicalDeviceQueueFamilyProperties(physical, count, families);
+        else
+            lower.GetPhysicalDeviceQueueFamilyProperties2(physical, count, families);
+        if (!families || !*count || !lower.GetPhysicalDeviceProperties2) return;
+        VkPhysicalDeviceProperties2 props{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        lower.GetPhysicalDeviceProperties2(physical, &props);
+        reserveAmdOutputQueue(props.properties.vendorID, *count, families);
+    }
+
     // Surface format queries are pure pass-throughs: the list, count and VkResult are the lower
     // driver's, unchanged. A complete answer (VK_SUCCESS with an array) is logged once per distinct
     // list, at most maxLoggedSurfaceFormatLists per process. Count-only and
@@ -1002,6 +1018,7 @@ namespace {
             "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd", "VK_EXT_physical_device_drm"};
         std::optional<uint32_t> family;
         bool dmaCapable = false;
+        bool amdOutput = false;
         if (frameGenerationInteropEnabled && !layer_info->root.gamescopeSession() && layerQueueFamily &&
                 *layerQueueFamily < privateFamilies.size() && (computePresentEnabled() || dma::enabled()) &&
                 privateFamilies[*layerQueueFamily].timestampValidBits == 64 &&
@@ -1009,7 +1026,8 @@ namespace {
             VkPhysicalDeviceProperties2 properties{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             instance_info->funcs.GetPhysicalDeviceProperties2(physdev, &properties);
             const auto vendor = properties.properties.vendorID;
-            if (vendor == 0x10de || vendor == 0x1002)
+            amdOutput = vendor == 0x1002 && computePresentEnabled();
+            if (vendor == 0x10de || amdOutput)
                 family = outputFamily(privateFamilies, *info);
             if (family && dma::enabled() && vendor == 0x10de && layerQueueFamily == 0 && family == 2) {
                 const auto available = lowerDeviceExtensions(physdev);
@@ -1028,7 +1046,7 @@ namespace {
             const std::span existing{graphicsInfo.pQueueCreateInfos, graphicsInfo.queueCreateInfoCount};
             if (std::ranges::none_of(existing, [&](const auto& q) { return q.queueFamilyIndex == *family; })) {
                 extraQueues.assign(existing.begin(), existing.end());
-                const uint32_t count = std::min(2u, privateFamilies[*family].queueCount);
+                const uint32_t count = amdOutput ? 1u : std::min(2u, privateFamilies[*family].queueCount);
                 extraQueues.push_back(VkDeviceQueueCreateInfo{
                     .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                     .queueFamilyIndex = *family,
@@ -2072,6 +2090,14 @@ namespace {
 
         if (!layer_info->GetInstanceProcAddr) return nullptr;
         const auto lower = layer_info->GetInstanceProcAddr(instance, name);
+        if (lower && instance && instance_info && layer_info->reserveAmdCompute) {
+            if (std::string_view(name) == "vkGetPhysicalDeviceQueueFamilyProperties")
+                return reinterpret_cast<PFN_vkVoidFunction>(queryQueueFamilies<VkQueueFamilyProperties>);
+            if (instance_info->funcs.GetPhysicalDeviceQueueFamilyProperties2 &&
+                    (std::string_view(name) == "vkGetPhysicalDeviceQueueFamilyProperties2" ||
+                     std::string_view(name) == "vkGetPhysicalDeviceQueueFamilyProperties2KHR"))
+                return reinterpret_cast<PFN_vkVoidFunction>(queryQueueFamilies<VkQueueFamilyProperties2>);
+        }
         if (lower && instance && layer_info->root.frameGenerationInteropProvisioned()) {
             if (auto override = present_layout::command(name)) return override;
         }

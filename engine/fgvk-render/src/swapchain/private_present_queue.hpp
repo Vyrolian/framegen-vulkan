@@ -12,14 +12,42 @@ struct IncompatiblePresentQueue {
     VkDeviceQueueCreateFlags flags;
 };
 
+inline bool outputComputeFamily(const VkQueueFamilyProperties& family) {
+    return (family.queueFlags & VK_QUEUE_COMPUTE_BIT) && !(family.queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+        family.timestampValidBits == 64;
+}
+
+// RADV lists the single graphics queue before its compute queues. Only
+// inspect the returned prefix so truncated queries agree with full queries.
+// Device creation uses the unmodified lower counts to append our worker.
+template<typename Properties>
+inline void reserveAmdOutputQueue(uint32_t vendor, uint32_t count, Properties* properties) {
+    if (vendor != 0x1002 || !properties) return;
+    bool singleGraphics = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        auto& family = [&]() -> VkQueueFamilyProperties& {
+            if constexpr (requires { properties[i].queueFamilyProperties; })
+                return properties[i].queueFamilyProperties;
+            else
+                return properties[i];
+        }();
+        if (family.queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+            if (singleGraphics || family.queueCount != 1 || family.timestampValidBits != 64) return;
+            singleGraphics = true;
+        }
+        if (!outputComputeFamily(family)) continue;
+        if (singleGraphics && family.queueCount > 1) --family.queueCount;
+        return;
+    }
+}
+
 // Only reserve an ordinary compute queue. Presentation support is a
 // property of each surface and must be checked later at swapchain creation.
 inline std::optional<uint32_t> outputFamily(std::span<const VkQueueFamilyProperties> families,
         const VkDeviceCreateInfo& info) {
     for (uint32_t i = 0; i < families.size(); ++i) {
         const auto& f = families[i];
-        if (!(f.queueFlags & VK_QUEUE_COMPUTE_BIT) || (f.queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
-                f.timestampValidBits != 64) continue;
+        if (!outputComputeFamily(f)) continue;
         uint64_t used{};
         bool flagged = false;
         for (const auto& q : std::span{info.pQueueCreateInfos, info.queueCreateInfoCount}) {

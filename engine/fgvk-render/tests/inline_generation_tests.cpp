@@ -75,6 +75,55 @@ namespace {
         require(select() == replayQueue, "returning from present must clear the scope");
     }
 
+    void testAmdComputeReservation() {
+        using namespace fgvk::layer;
+        std::array<VkQueueFamilyProperties, 4> hardware{};
+        hardware[0] = {.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+            .queueCount = 1, .timestampValidBits = 64};
+        hardware[1] = {.queueFlags = VK_QUEUE_TRANSFER_BIT, .queueCount = 2};
+        hardware[2] = {.queueFlags = VK_QUEUE_COMPUTE_BIT, .queueCount = 4, .timestampValidBits = 64};
+        hardware[3] = hardware[2];
+        auto visible = hardware;
+        reserveAmdOutputQueue(0x1002, 4, static_cast<VkQueueFamilyProperties*>(nullptr));
+        reserveAmdOutputQueue(0x10de, 4, visible.data());
+        reserveAmdOutputQueue(0x1002, 2, visible.data());
+        require(visible[2].queueCount == 4, "foreign or truncated query changed AMD output capacity");
+        reserveAmdOutputQueue(0x1002, 4, visible.data());
+        require(visible[0].queueCount == 1 && visible[1].queueCount == 2 &&
+            visible[2].queueCount == 3 && visible[3].queueCount == 4, "expected exactly one reserved queue");
+        std::array<VkQueueFamilyProperties2, 4> extended{};
+        for (size_t i = 0; i < extended.size(); ++i)
+            extended[i] = {.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2,
+                .pNext = &hardware[i], .queueFamilyProperties = hardware[i]};
+        reserveAmdOutputQueue(0x1002, 3, extended.data());
+        require(extended[2].queueFamilyProperties.queueCount == 3 && extended[2].pNext == &hardware[2] &&
+            extended[2].sType == VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2, "properties2 reservation changed chain");
+
+        const float priorities[]{1.f, .75f, .5f};
+        const VkDeviceQueueCreateInfo app{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = 2, .queueCount = visible[2].queueCount, .pQueuePriorities = priorities};
+        VkDeviceCreateInfo device{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = 1, .pQueueCreateInfos = &app};
+        const PrivatePresentQueueRequest worker(device, hardware, outputFamily(hardware, device));
+        worker.apply(device);
+        require(worker.index == 3 && device.pQueueCreateInfos->queueCount == 4 && app.queueCount == 3 &&
+            device.pQueueCreateInfos->pQueuePriorities[2] == .5f, "worker took an application queue");
+
+        const auto unchanged = [&](uint32_t graphicsCount, uint32_t graphicsBits,
+                                   uint32_t computeCount, uint32_t computeBits) {
+            auto other = hardware;
+            other[0].queueCount = graphicsCount;
+            other[0].timestampValidBits = graphicsBits;
+            other[2].queueCount = computeCount;
+            other[2].timestampValidBits = other[3].timestampValidBits = computeBits;
+            reserveAmdOutputQueue(0x1002, 4, other.data());
+            return other[2].queueCount == computeCount && other[3].queueCount == 4;
+        };
+        require(unchanged(2, 64, 4, 64), "reserved compute despite spare graphics capacity");
+        require(unchanged(1, 64, 1, 64), "hid the only compute queue");
+        require(unchanged(1, 0, 4, 64) && unchanged(1, 64, 4, 0), "reserved without timestamps");
+    }
+
     void testPresentFamilyRoute() {
         using namespace fgvk::layer;
         std::array<VkQueueFamilyProperties, 3> families{};
@@ -233,6 +282,7 @@ int main() {
         testSwitchParse();
         testSubmitOrder();
         testPresentQueueScope();
+        testAmdComputeReservation();
         testPresentFamilyRoute();
         testReleaseValue();
         testFailureRoutes();
