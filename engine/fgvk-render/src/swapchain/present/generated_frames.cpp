@@ -123,7 +123,7 @@ VkResult Swapchain::presentGeneratedFrames(
             const auto arm = meteringBenchmark();
             const bool meterPair = arm > 0 && this->info.presentMetering && i == 0 && last &&
                 this->configuredFixedGeneratedFrames == 1 && this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
-                this->info.surfaceOrigin == SurfaceOrigin::Wayland && copyPhaseBenchmark() != 1 &&
+                this->info.surfaceOrigin == SurfaceOrigin::Wayland && copyPhaseBenchmark() <= 0 &&
                 DeferredPresent::canMeterPair(invocation.nextChain);
             DeferredPresent::GeneratedCopy copy{
                 .device = invocation.vk.dev(),

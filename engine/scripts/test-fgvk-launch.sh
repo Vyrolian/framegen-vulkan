@@ -782,7 +782,7 @@ logging_none="$test_root/logging-none.conf"
 printf '%s\n' 'version=1' > "$logging_none"
 expect_logging "absent switches export nothing" 'unset|unset|unset|unset' "$logging_none"
 
-for arm in 0 1; do
+for arm in 0 1 2; do
     expect_logging "copy benchmark $arm enables matched capture" '1|unset|1|1' "$logging_none" FGVK_BENCH_COPY_PHASE="$arm"
     actual="$(env -u FGVK_REAL_PRESENT_LEAD -u DISABLE_FGVK -u FGVK_BENCH_METERING FGVK_BENCH_COPY_PHASE="$arm" \
         FGVK_LAUNCH_CONFIG="$logging_none" XDG_DATA_HOME="$test_data_home" "$launcher" \
@@ -806,7 +806,7 @@ expect_logging "explicit GPU split override wins over copy benchmark" '1|unset|1
     "$logging_none" FGVK_BENCH_COPY_PHASE=1 FGVK_PACING_PROFILE_GPU_SPLIT=0
 expect_logging "disabled layer skips copy benchmark" 'unset|unset|unset|unset' \
     "$logging_none" FGVK_BENCH_COPY_PHASE=1 DISABLE_FGVK=1
-if probe_logging "$logging_none" FGVK_BENCH_COPY_PHASE=2 > /dev/null; then
+if probe_logging "$logging_none" FGVK_BENCH_COPY_PHASE=3 > /dev/null; then
     fail "invalid copy benchmark selection accepted"
 fi
 

@@ -19,7 +19,8 @@ Set environment variables before fgvk to pass them to the game:
 
 Compare 2x IMMEDIATE copy timing with matching capture enabled:
   FGVK_BENCH_COPY_PHASE=0 fgvk COMMAND [ARG ...]  (control)
-  FGVK_BENCH_COPY_PHASE=1 fgvk COMMAND [ARG ...]  (experimental)
+  FGVK_BENCH_COPY_PHASE=1 fgvk COMMAND [ARG ...]  (marker-based early copy)
+  FGVK_BENCH_COPY_PHASE=2 fgvk COMMAND [ARG ...]  (fixed 300 us early copy)
 
 Compare NVIDIA present metering at 2x IMMEDIATE on Wayland:
   FGVK_BENCH_METERING=0 fgvk COMMAND [ARG ...]  (CPU pacing)
@@ -536,8 +537,8 @@ if [[ "${DISABLE_FGVK:-0}" != 1 ]]; then
         exit 2
     fi
     if [[ -v FGVK_BENCH_COPY_PHASE || -v FGVK_BENCH_METERING ]]; then
-        if [[ -v FGVK_BENCH_COPY_PHASE && "$FGVK_BENCH_COPY_PHASE" != [01] ]]; then
-            echo "framegen-vulkan: FGVK_BENCH_COPY_PHASE must be 0 or 1." >&2
+        if [[ -v FGVK_BENCH_COPY_PHASE && "$FGVK_BENCH_COPY_PHASE" != [012] ]]; then
+            echo "framegen-vulkan: FGVK_BENCH_COPY_PHASE must be 0, 1 or 2." >&2
             exit 2
         fi
         if [[ -v FGVK_BENCH_METERING && "$FGVK_BENCH_METERING" != [012] ]]; then

@@ -1463,13 +1463,15 @@ void crossBatchChaining() {
     worker.closeBatch();
     const auto predecessor = worker.finish(UINT64_MAX);
     expect(predecessor.has_value() && predecessor->count == 1, "chaining predecessor did not complete");
-    const auto previousStarted = predecessor->calls[0].started;
+    // Overlap chains from the planned slot. A late first wake must not
+    // shift the phase or make the test depend on sub-millisecond wake jitter.
+    const auto previousScheduled = predecessor->calls[0].scheduled;
     expect(worker.beginBatch(1, {.overlap = true, .outputInterval = 8ms}), "chained successor rejected");
-    expect(worker.enqueue(info, previousStarted + 1ms), "chained successor output rejected");
+    expect(worker.enqueue(info, previousScheduled + 1ms), "chained successor output rejected");
     worker.closeBatch();
     const auto successor = worker.finish(UINT64_MAX);
     expect(successor.has_value() && successor->count == 1 &&
-            successor->calls[0].started >= previousStarted + 7ms,
+            successor->calls[0].started >= previousScheduled + 7500us,
         "successor output ignored the previous batch's planned spacing");
 }
 void overlappedChainShiftsLaterOutputs() {
@@ -4312,18 +4314,29 @@ void copyPhaseKeepsThePresentSlot() {
     static_assert(copyPhaseAdvanceNs(slot, marker, g - 200'000, edge + 200'000) == 0);
     static_assert(copyPhaseAdvanceNs(slot, marker, g, edge + 20 * 1'059'000 + 200'000) == 0);
 
-    // A real marker collected at G can trigger one preparation. Busy images
-    // retry at the original deadline. Scheduling jitter can miss the probe
-    // window, so allow a few independent attempts under load.
-    for (const int mode : {0, 1, 2, 3}) {
-        const bool enabled = mode == 1 || mode == 2;
-        const bool busy = mode == 2;
+    // Both probes get one attempt. Only the marker probe needs a prior sample.
+    // Scheduling jitter can miss the window, so allow a few attempts under load.
+    struct Probe {
+        CopyPhase phase;
+        bool haveMarker, busy, hold;
+        uint32_t advance;
+    };
+    constexpr Probe probes[]{
+        {CopyPhase::Off, true, false, false, 0},
+        {CopyPhase::Marker, true, false, false, 310'000},
+        {CopyPhase::Marker, true, true, false, 310'000},
+        {CopyPhase::Marker, false, false, false, 0},
+        {CopyPhase::Fixed, false, false, false, 300'000},
+        {CopyPhase::Fixed, true, true, false, 300'000},
+        {CopyPhase::Fixed, true, false, true, 0},
+    };
+    for (const auto& [phase, haveMarker, busy, hold, advance] : probes) {
         bool tested{};
         for (int attempt = 0; attempt < 8 && !tested; ++attempt) {
             auto queue = std::make_shared<DeferredPresentQueue>();
             queue->queue = handle<VkQueue>(7);
             const auto prior = DeferredPresent::Clock::now() + 1ms;
-            const auto stamp = std::make_shared<int64_t>(mode == 3 ? 0 : steadyNanoseconds(prior + 500us));
+            const auto stamp = std::make_shared<int64_t>(haveMarker ? steadyNanoseconds(prior + 500us) : 0);
             queue->marker = stamp;
             queue->readMarkerSamples = [](void*, uint64_t*, PresentMarkerSample*, size_t) noexcept -> size_t { return 0; };
             queue->markAfterPresent = [](void* owner, VkQueue, uint64_t, uint64_t, uint64_t, bool generated) noexcept -> int64_t {
@@ -4344,8 +4357,8 @@ void copyPhaseKeepsThePresentSlot() {
             fake->notReadyPolls = busy ? 1 : 0;
             fake->presentWait = handle<VkSemaphore>(95);
             const auto due = prior + 11340us;
-            expect(worker.beginBatch(2, {.overlap = true, .acquireAtDeadline = true, .outputInterval = 5ms,
-                    .context = 1, .source = 2, .profile = true, .copyPhase = mode != 0}) &&
+            expect(worker.beginBatch(2, {.overlap = true, .batchHold = hold, .acquireAtDeadline = true,
+                    .outputInterval = 5ms, .context = 1, .source = 2, .profile = true, .copyPhase = phase}) &&
                 worker.enqueueGeneratedCopy(sc, nullptr, prior + 5336us, copy) &&
                 worker.enqueueInternalReal(real, due, internalCopy(fake, image)), "copy phase admission");
             worker.closeBatch();
@@ -4355,12 +4368,17 @@ void copyPhaseKeepsThePresentSlot() {
             const auto& call = done->calls[1];
             expect(call.scheduled >= due && call.started >= call.scheduled &&
                 call.offset == 0ns && !done->calls[0].copyPhaseNs, "copy phase moved a present");
-            if (enabled && !call.copyPhaseNs) continue;
-            expect(call.copyPhaseNs == (enabled ? 310'000u : 0u) &&
-                call.internalPrepared == (enabled && !busy) && fake->tryCalls == (busy ? 2 : 1),
+            if (advance && !call.copyPhaseNs) continue;
+            expect(call.copyPhaseNs == advance &&
+                call.internalPrepared == (advance && !busy) && fake->tryCalls == (busy ? 2 : 1),
                 "copy phase ignored the control, missing marker, or busy lower image");
-            if (!call.internalPrepared)
-                expect(fake->submittedAt >= due, "ordinary real copy ran before its slot");
+            if (call.internalPrepared) {
+                expect(fake->submittedAt >= call.scheduled - std::chrono::nanoseconds{advance},
+                    "real copy ran too early");
+                if (fake->submittedAt >= call.scheduled) continue;
+            } else {
+                expect(fake->submittedAt >= call.scheduled, "ordinary real copy ran before its slot");
+            }
             tested = true;
         }
         expect(tested, "no copy phase window observed");

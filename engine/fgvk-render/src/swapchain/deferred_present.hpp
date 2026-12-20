@@ -452,7 +452,7 @@ public:
         // Diagnostics only: the pacing profile is enabled, so the worker measures its
         // queue-lock holds (D6). Without it the worker reads no extra clocks.
         bool profile{};
-        bool copyPhase{};
+        CopyPhase copyPhase{};
     };
     struct CompletionWait {
         Clock::duration waited{};
@@ -2211,7 +2211,7 @@ private:
 #endif
             const auto ready = batch.readiness;
             if (first) updateRealLead();
-            if (first && ready.copyPhase) {
+            if (first && ready.copyPhase == CopyPhase::Marker) {
                 priorRealSlot = previousRealSwapchain == current.swapchain ? steadyNanoseconds(previousScheduled) : 0;
                 priorRealMarker = 0;
             }
@@ -2270,7 +2270,7 @@ private:
             // Only a successful metered G on this swapchain can release its own real immediately.
             // A skipped G, a fallback real or a caller's timing request keeps normal scheduling.
             const bool meteringNoWait = copyTail && index == 1 && limit == 2 && !current.generated &&
-                current.internalActive && !realLeadOn && !ready.copyPhase && !current.metadata.hasMetering &&
+                current.internalActive && !realLeadOn && ready.copyPhase == CopyPhase::Off && !current.metadata.hasMetering &&
 #if defined(VK_EXT_present_timing)
                 !(current.metadata.hasTiming && current.metadata.timing.targetTime) &&
 #endif
@@ -2430,15 +2430,17 @@ private:
                 auto waitStarted = Clock::now();
                 // Try one early acquire and copy. A busy image falls through to the
                 // original deadline path. Never move an output or a batch anchor.
-                if (ready.copyPhase && copyTail && current.internalActive && !prep.prepared &&
+                if (ready.copyPhase != CopyPhase::Off && copyTail && current.internalActive && !prep.prepared &&
+                        !current.metadata.hasMetering &&
                         !realLeadOn && !staleBatch && !ready.batchHold && ready.acquireAtDeadline &&
                         limit == 2 && index == 1 && batch.aggregate.calls[0].result >= 0 &&
 #if defined(VK_EXT_present_timing)
                         !current.metadata.hasTiming &&
 #endif
                         deadline != Clock::time_point::max() && waitStarted < deadline) {
-                    const auto advance = copyPhaseAdvanceNs(priorRealSlot, priorRealMarker,
-                        steadyNanoseconds(batch.aggregate.calls[0].started), steadyNanoseconds(deadline));
+                    const auto advance = ready.copyPhase == CopyPhase::Fixed ? fixedCopyAdvanceNs :
+                        copyPhaseAdvanceNs(priorRealSlot, priorRealMarker,
+                            steadyNanoseconds(batch.aggregate.calls[0].started), steadyNanoseconds(deadline));
                     if (advance) {
                         const auto early = deadline - std::chrono::nanoseconds{advance};
                         if (early > waitStarted) waitForOutputDeadline(lock, ready, early);
