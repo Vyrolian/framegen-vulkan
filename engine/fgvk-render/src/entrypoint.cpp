@@ -2592,6 +2592,252 @@ namespace {
                   << '\n';
     }
 
+    std::optional<bool> surfaceSupportsPresent(const vk::Vulkan& vk, VkSurfaceKHR surface, uint32_t family) {
+        VkBool32 supported = VK_FALSE;
+        const auto query = vk.fi().GetPhysicalDeviceSurfaceSupportKHR;
+        if (!query || query(vk.physdev(), family, surface, &supported) != VK_SUCCESS)
+            return std::nullopt;
+        return supported != VK_FALSE;
+    }
+
+    struct OutputCapabilities {
+        SurfaceOrigin origin;
+        bool gamescope;
+        bool winePassThroughHdr;
+        bool requested;
+        std::optional<bool> computeSupport;
+        dma::Binding binding;
+        bool nvOverride;
+        bool computeAllowed;
+    };
+
+    OutputCapabilities queryOutputCapabilities(const vk::Vulkan& vk, VkSurfaceKHR surface,
+            const DeferredPresentQueue* worker, bool allowNvCompute) {
+        const auto origin = surfaceOrigin(surface);
+        const bool gamescope = layer_info->root.gamescopeSession();
+        const bool wayland = origin == SurfaceOrigin::Wayland;
+        const bool requested = worker && layer_info->root.workerOutputRequested() &&
+            (!gamescope || computePresentEnabled()) &&
+            (wayland || origin == SurfaceOrigin::Xcb || origin == SurfaceOrigin::Xlib);
+        const auto support = requested && worker->realCopyQueue
+            ? surfaceSupportsPresent(vk, surface, worker->realCopyFamily) : std::nullopt;
+        const bool supported = support.value_or(false) && computePresentEnabled();
+        const auto binding = !gamescope && wayland && requested ? dma::binding(surface) : dma::Binding::Native;
+
+        // Only an explicit negative answer permits the override. A failed query must stay unknown.
+        const bool nvOverride = allowNvCompute && support == false && binding != dma::Binding::Dmabuf &&
+            (gamescope ? gamescopeNvComputeEnabled() : wayland) &&
+            nvidiaWaylandCompute(vk.physdev(), vk.queueFamilyIndex(), worker->realCopyFamily);
+
+        return {
+            .origin = origin,
+            .gamescope = gamescope,
+            // Wine maps HDR10/PQ and scRGB to PASS_THROUGH on native Wayland.
+            .winePassThroughHdr = layer_info->root.wineProcess() && wayland,
+            .requested = requested,
+            .computeSupport = support,
+            .binding = binding,
+            .nvOverride = nvOverride,
+            .computeAllowed = binding != dma::Binding::Dmabuf && (supported || nvOverride),
+        };
+    }
+
+    PresentFamilyRoute choosePresentFamily(const vk::Vulkan& vk, const VkSwapchainCreateInfoKHR& app,
+            const OutputCapabilities& caps, const DeferredPresentQueue* worker, OutputSharing& sharing) {
+        const auto workFamily = vk.queueFamilyIndex();
+        const auto queues = instance_info->incompatiblePresentQueues.find(vk.dev());
+        const auto appFamilies = app.imageSharingMode == VK_SHARING_MODE_CONCURRENT
+            ? std::span{app.pQueueFamilyIndices, app.queueFamilyIndexCount}
+            : std::span<const uint32_t>{};
+
+        // A private worker can present for another family if both share the lower and internal images.
+        if (caps.requested && appFamilies.empty() && !(app.flags & ~internalImageAllowedCreateFlags())) {
+            sharing.add(workFamily);
+            if (queues != instance_info->incompatiblePresentQueues.end())
+                for (const auto& queue : queues->second)
+                    sharing.add(queue.family);
+        }
+        if (queues == instance_info->incompatiblePresentQueues.end())
+            return PresentFamilyRoute::Caller;
+
+        const auto families = sharing.families.size() > 1
+            ? std::span<const uint32_t>{sharing.families} : appFamilies;
+        return selectPresentFamilyRoute(queues->second, families, workFamily, worker != nullptr,
+            [&](uint32_t family) { return surfaceSupportsPresent(vk, app.surface, family); });
+    }
+
+    enum class OutputFallback { None, TryDmabuf, TryNative };
+
+    struct SwapchainOutput {
+        OutputFallback& fallback;
+        OutputSharing sharing;
+        PresentFamilyRoute family{PresentFamilyRoute::Caller};
+        OutputRoute route{OutputRoute::Graphics};
+        dma::Surface transport;
+        bool canFallback{};
+
+        // Run after format negotiation. The sharing indices must outlive the lower create attempts.
+        void configure(const vk::Vulkan& vk, const VkSwapchainCreateInfoKHR& app,
+                VkSwapchainCreateInfoKHR& driver, const OutputCapabilities& caps,
+                const DeferredPresentQueue* worker, bool deferPredecessor) {
+            const bool wayland = !caps.gamescope && dma::enabled() && caps.origin == SurfaceOrigin::Wayland;
+            const bool dmaCompatible = wayland && caps.requested && worker->dmaCapable &&
+                family == PresentFamilyRoute::Caller &&
+                dmabufEligible(app, driver, !imageFormatListOf(app.pNext).empty());
+            const bool compatible = computeEligible(app, driver, caps.winePassThroughHdr);
+            const auto workFamily = vk.queueFamilyIndex();
+            if (caps.gamescope) {
+                const bool graphicsPresent = caps.computeSupport == false && !caps.nvOverride &&
+                    !worker->computeOnly() && surfaceSupportsPresent(vk, app.surface, workFamily) == true;
+                route = gamescopeOutputRoute(caps.computeSupport, compatible, graphicsPresent, caps.nvOverride);
+            } else {
+                route = chooseOutputRoute(caps.computeAllowed, compatible, dmaCompatible);
+            }
+
+            // Leave an unused surface unclaimed until the driver accepts the concurrent swapchain.
+            canFallback = route == OutputRoute::Compute && caps.nvOverride && dmaCompatible &&
+                caps.binding == dma::Binding::Unbound && !app.oldSwapchain && !deferPredecessor;
+            if (wayland && !canFallback) {
+                const bool triedDma = route == OutputRoute::Dmabuf;
+                if (triedDma) fallback = OutputFallback::TryNative;
+                transport = dma::select(app.surface, triedDma, vk, driver);
+                if (transport) driver.surface = dma::shadow(transport);
+                else fallback = OutputFallback::None;
+            }
+            route = resolveOutputRoute(route, bool(transport));
+            if (usesComputeCopies(route)) {
+                sharing.add(workFamily);
+                sharing.add(worker->realCopyFamily);
+            }
+            if (!transport && (usesComputeCopies(route) || family == PresentFamilyRoute::Private))
+                sharing.apply(driver);
+        }
+    };
+
+    struct SwapchainTiming {
+        bool enabled{};
+        uint32_t targetStage{};
+        VkSwapchainCreateFlagsKHR addedFlags{};
+        bool addedTiming{};
+    };
+
+    SwapchainTiming negotiatePresentTiming(const vk::Vulkan& vk, VkSwapchainCreateInfoKHR& driver) {
+#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
+        if (!instance_info->presentTimingDevices.contains(vk.dev()) || driver.presentMode != VK_PRESENT_MODE_FIFO_KHR)
+            return {};
+
+        const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+            layer_info->GetInstanceProcAddr(vk.inst(),
+                "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+        VkSurfaceCapabilitiesPresentId2KHR ids{
+            .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR,
+        };
+        VkPresentTimingSurfaceCapabilitiesEXT timing{
+            .sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT,
+            .pNext = &ids,
+        };
+        VkSurfaceCapabilities2KHR caps{
+            .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
+            .pNext = &timing,
+        };
+        const VkPhysicalDeviceSurfaceInfo2KHR surface{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+            .surface = driver.surface,
+        };
+        if (!query || query(vk.physdev(), &surface, &caps) != VK_SUCCESS ||
+                !OwnedPresentTiming::surfaceSupported(timing, ids))
+            return {};
+
+        // Retries may remove only the flags we added, never application flags.
+        constexpr VkSwapchainCreateFlagsKHR required =
+            VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT | VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+        const auto added = required & ~driver.flags;
+        driver.flags |= required;
+        return {
+            .enabled = true,
+            .targetStage = OwnedPresentTiming::preferredTargetStage(timing.presentStageQueries),
+            .addedFlags = added,
+            .addedTiming = (added & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) != 0,
+        };
+#else
+        return {};
+#endif
+    }
+
+    // Try the negotiated request, then the application's image count, then drop layer-owned timing.
+    // The creation callback handles predecessor retirement and may modify oldSwapchain.
+    void createLowerWithRetries(VkDevice device, const VkSwapchainCreateInfoKHR& app,
+            VkSwapchainCreateInfoKHR& negotiated, const VkSwapchainCreateInfoKHR& driverInfo,
+            VkSwapchainKHR* swapchain, SwapchainOutput& output, SwapchainTiming& timing,
+            const auto& createLowerSwapchain) {
+        const uint32_t provisionedMinImages = negotiated.minImageCount;
+        LowerCreateAttempt attempt = LowerCreateAttempt::AsBuilt;
+        VkSwapchainCreateInfoKHR attemptInfo = driverInfo;
+        VkResult firstResult = VK_SUCCESS;
+        VkResult res = VK_SUCCESS;
+        for (;;) {
+            const bool attemptOwnedTiming = timing.enabled &&
+                attempt != LowerCreateAttempt::ApplicationCountWithoutOwnedTiming;
+            res = createLowerSwapchain(attemptInfo, attempt == LowerCreateAttempt::AsBuilt);
+            present_diagnostics::traceVulkanSetup(layerRoleName, app, attemptInfo,
+                res, res == VK_SUCCESS ? *swapchain : VK_NULL_HANDLE, device);
+            if (attempt == LowerCreateAttempt::AsBuilt)
+                firstResult = res;
+            // The final flags of this attempt. The request line above prints before the owned timing decision.
+            std::cerr << "framegen-vulkan: lower swapchain create: step=" << lowerCreateAttemptName(attempt)
+                      << " owned_present_timing=" << (attemptOwnedTiming ? 1 : 0)
+                      << " flags=0x" << std::hex << attemptInfo.flags << std::dec
+                      << " min_images=" << attemptInfo.minImageCount
+                      << " result=" << static_cast<int>(res) << '\n';
+            if (attempt != LowerCreateAttempt::AsBuilt)
+                std::cerr << "framegen-vulkan: swapchain creation retry: requested="
+                          << provisionedMinImages << " retried=" << app.minImageCount
+                          << " first_result=" << static_cast<int>(firstResult)
+                          << " result=" << static_cast<int>(res)
+                          << " step=" << lowerCreateAttemptName(attempt) << '\n';
+            const auto next = nextLowerCreateAttempt(attempt, res, app.minImageCount,
+                provisionedMinImages, timing.addedTiming, attemptInfo.oldSwapchain);
+            if (!next)
+                break;
+            attempt = *next;
+            attemptInfo = driverInfo;
+            attemptInfo.minImageCount = app.minImageCount;
+            if (attempt == LowerCreateAttempt::ApplicationCountWithoutOwnedTiming)
+                attemptInfo.flags &= ~timing.addedFlags;
+            *swapchain = VK_NULL_HANDLE;
+        }
+        if (res != VK_SUCCESS) {
+            if (output.canFallback && retryWithDmabuf(res, attemptInfo.oldSwapchain))
+                output.fallback = OutputFallback::TryDmabuf;
+            throw ls::vulkan_error(
+                res, "vkCreateSwapchainKHR() failed"
+            );
+        }
+        if (attempt != LowerCreateAttempt::AsBuilt) {
+            negotiated.minImageCount = attemptInfo.minImageCount;
+        }
+        if (attempt == LowerCreateAttempt::ApplicationCountWithoutOwnedTiming) {
+            // FI4c: from here on this swapchain behaves as one that never had owned present timing.
+            timing = {};
+        }
+    }
+
+    std::vector<VkImage> lowerSwapchainImages(const vk::Vulkan& vk, VkSwapchainKHR swapchain) {
+        const auto getImages = vk.df().GetSwapchainImagesKHR;
+        uint32_t count{};
+        auto result = getImages(vk.dev(), swapchain, &count, nullptr);
+        if (result != VK_SUCCESS)
+            throw ls::vulkan_error(result, "vkGetSwapchainImagesKHR() failed");
+        if (!count)
+            throw ls::vulkan_error(VK_ERROR_INITIALIZATION_FAILED, "vkGetSwapchainImagesKHR() returned no images");
+
+        std::vector<VkImage> images(count);
+        result = getImages(vk.dev(), swapchain, &count, images.data());
+        if (result != VK_SUCCESS)
+            throw ls::vulkan_error(result, "vkGetSwapchainImagesKHR() failed");
+        return images;
+    }
+
     VkResult createSwapchainWithFallback(
             VkDevice device,
             const VkSwapchainCreateInfoKHR* info,
@@ -2601,8 +2847,7 @@ namespace {
         if (it == instance_info->devices.end())
             return VK_ERROR_INITIALIZATION_FAILED;
 
-        bool triedDma = false;
-        bool retryDma = false;
+        OutputFallback fallback = OutputFallback::None;
         VkSwapchainKHR createdSwapchain{VK_NULL_HANDLE};
         bool lowerSwapchainCreated{false};
         std::shared_ptr<LiveSwapchain> live;
@@ -2623,6 +2868,21 @@ namespace {
             lowerSwapchainCreated = false;
         };
 
+        const auto handleFailure = [&](const std::exception& e, VkResult result) {
+            rollbackCreatedSwapchain();
+            if (fallback == OutputFallback::TryDmabuf) {
+                std::cerr << "framegen-vulkan: NVIDIA compute swapchain rejected, trying DMA-BUF: " << e.what() << '\n';
+                return createSwapchainWithFallback(device, info, alloc, swapchain, false);
+            }
+            if (fallback == OutputFallback::TryNative && !info->oldSwapchain && dma::fallback(info->surface)) {
+                std::cerr << "framegen-vulkan: DMA-BUF unavailable, retrying Vulkan WSI: " << e.what() << '\n';
+                return createSwapchainWithFallback(device, info, alloc, swapchain, false);
+            }
+            std::cerr << "framegen-vulkan: swapchain creation failed:\n";
+            std::cerr << "- " << e.what() << '\n';
+            return result;
+        };
+
         try {
             // `oldSwapchain` is retired for new acquisition by the lower WSI,
             // but images acquired before retirement may still be presented.
@@ -2638,8 +2898,7 @@ namespace {
 
             // create swapchain
             VkSwapchainCreateInfoKHR newInfo = *info;
-            bool ownedPresentTiming = false;
-            uint32_t ownedPresentTimingTargetStage{};
+            SwapchainTiming timing;
             // The application already destroyed this null-old predecessor. A
             // compositor WSI needs it finalized first. Native Wayland can hand
             // off the still-associated lower swapchain if its fence is stuck.
@@ -2685,57 +2944,16 @@ namespace {
                 return it->second.df().CreateSwapchainKHR(device, &attemptInfo, alloc, swapchain);
             };
 
-            const auto sharingFamilies = info->imageSharingMode == VK_SHARING_MODE_CONCURRENT
-                ? std::span{info->pQueueFamilyIndices, info->queueFamilyIndexCount}
-                : std::span<const uint32_t>{};
-            const uint32_t workFamily = it->second.queueFamilyIndex();
-            const auto surfaceSupport = [&](uint32_t family) -> std::optional<bool> {
-                VkBool32 supported = VK_FALSE;
-                const auto query = it->second.fi().GetPhysicalDeviceSurfaceSupportKHR;
-                if (!query || query(it->second.physdev(), family, info->surface, &supported) != VK_SUCCESS)
-                    return std::nullopt;
-                return supported != VK_FALSE;
-            };
+            const auto& vk = it->second;
             const auto ownedQueue = instance_info->deferredPresentQueues.find(device);
-            const auto queues = instance_info->incompatiblePresentQueues.find(device);
             const auto worker = ownedQueue == instance_info->deferredPresentQueues.end()
                 ? nullptr : ownedQueue->second;
-            const auto origin = surfaceOrigin(info->surface);
-            // H3: Wine maps HDR10/PQ and scRGB to PASS_THROUGH on a native Wayland surface.
-            const bool winePassThroughHdr = layer_info->root.wineProcess() &&
-                origin == SurfaceOrigin::Wayland;
-            const bool gamescope = layer_info->root.gamescopeSession();
-            const bool outputRequested = worker && layer_info->root.workerOutputRequested() &&
-                (!gamescope || computePresentEnabled()) &&
-                (origin == SurfaceOrigin::Wayland || origin == SurfaceOrigin::Xcb || origin == SurfaceOrigin::Xlib);
-            const auto support = outputRequested && worker->realCopyQueue
-                ? surfaceSupport(worker->realCopyFamily) : std::nullopt;
-            const bool supported = support.value_or(false) && computePresentEnabled();
-            const auto binding = !gamescope && origin == SurfaceOrigin::Wayland && outputRequested
-                ? dma::binding(info->surface) : dma::Binding::Native;
-            const bool nvCompute = allowNvCompute && support == false && binding != dma::Binding::Dmabuf &&
-                (gamescope ? gamescopeNvComputeEnabled() : origin == SurfaceOrigin::Wayland) &&
-                nvidiaWaylandCompute(it->second.physdev(), workFamily, worker->realCopyFamily);
-            const bool computeAllowed = binding != dma::Binding::Dmabuf && (supported || nvCompute);
-            OutputSharing sharing;
-            // Even when compute is full, a private graphics worker can present for
-            // another application family if both share the lower and internal images.
-            if (outputRequested && sharingFamilies.empty() &&
-                    !(info->flags & ~internalImageAllowedCreateFlags())) {
-                sharing.add(workFamily);
-                if (queues != instance_info->incompatiblePresentQueues.end())
-                    for (const auto& q : queues->second)
-                        sharing.add(q.family);
-            }
-            const auto routingFamilies = sharing.families.size() > 1
-                ? std::span<const uint32_t>{sharing.families} : sharingFamilies;
-            const auto familyRoute = queues == instance_info->incompatiblePresentQueues.end()
-                ? PresentFamilyRoute::Caller
-                : selectPresentFamilyRoute(queues->second, routingFamilies, workFamily,
-                    worker != nullptr, surfaceSupport);
-            if (familyRoute == PresentFamilyRoute::Native ||
-                    (familyRoute == PresentFamilyRoute::Private && worker->computeOnly() &&
-                     !(computeAllowed && computeEligible(*info, newInfo, winePassThroughHdr)))) {
+            const auto caps = queryOutputCapabilities(vk, info->surface, worker.get(), allowNvCompute);
+            SwapchainOutput output{.fallback = fallback};
+            output.family = choosePresentFamily(vk, *info, caps, worker.get(), output.sharing);
+            const bool needsGraphics = output.family == PresentFamilyRoute::Private && worker->computeOnly() &&
+                !(caps.computeAllowed && computeEligible(*info, newInfo, caps.winePassThroughHdr));
+            if (output.family == PresentFamilyRoute::Native || needsGraphics) {
                 if (dma::enabled()) dma::select(info->surface, false, it->second, newInfo);
                 const auto result = createLowerSwapchain(newInfo, true);
                 if (result == VK_SUCCESS) {
@@ -2751,157 +2969,24 @@ namespace {
             // extension on the instance. Both flags are ANDed over every shared instance (see InstanceInfo).
             const bool presentModeSurfaceQueries = instance_info->surfaceCapabilities2 &&
                 (instance_info->surfaceMaintenance1.khr || instance_info->surfaceMaintenance1.ext);
-            dma::Surface transport;
-            OutputRoute route = OutputRoute::Graphics;
-            auto modification =
-                layer_info->root.modifySwapchainCreateInfo(
-                    it->second, newInfo, winePassThroughHdr, presentModeSurfaceQueries,
-                    [&, newInfo = &newInfo]() {
-                        auto driverInfo = *newInfo;
-                        const bool wayland = !gamescope && dma::enabled() && origin == SurfaceOrigin::Wayland;
-                        const bool dmaCompatible = wayland && outputRequested && worker->dmaCapable &&
-                            familyRoute == PresentFamilyRoute::Caller && dmabufEligible(*info, driverInfo,
-                                !imageFormatListOf(info->pNext).empty());
-                        const bool compatible = computeEligible(*info, driverInfo, winePassThroughHdr);
-                        const auto requestedRoute = gamescope
-                            ? gamescopeOutputRoute(support, compatible, support == false && !nvCompute &&
-                                !worker->computeOnly() && surfaceSupport(workFamily) == true, nvCompute)
-                            : chooseOutputRoute(computeAllowed, compatible, dmaCompatible);
-                        // Leave an unused surface unclaimed until the driver accepts
-                        // the concurrent swapchain. Never switch a live surface.
-                        const bool canFallback = requestedRoute == OutputRoute::Compute && nvCompute && dmaCompatible &&
-                            binding == dma::Binding::Unbound && !info->oldSwapchain && !deferPredecessor;
-                        if (wayland && !canFallback) {
-                            triedDma = requestedRoute == OutputRoute::Dmabuf;
-                            transport = dma::select(info->surface, triedDma, it->second, driverInfo);
-                            if (transport) driverInfo.surface = dma::shadow(transport);
-                            else triedDma = false;
-                        }
-                        route = resolveOutputRoute(requestedRoute, bool(transport));
-                        if (usesComputeCopies(route)) {
-                            sharing.add(workFamily);
-                            sharing.add(worker->realCopyFamily);
-                        }
-                        if (!transport && (usesComputeCopies(route) || familyRoute == PresentFamilyRoute::Private))
-                            sharing.apply(driverInfo);
-#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
-                        // FI4c: the owned timing bits framegen-vulkan ORs into the request, and whether it added the timing
-                        // bit (the application did not ask for it). A create ladder step can remove exactly these bits.
-                        VkSwapchainCreateFlagsKHR ownedTimingFlagsAdded{};
-                        bool ownedTimingAdded = false;
-                        // Native surfaces negotiate their own Vulkan timing contract.
-                        if (!transport && instance_info->presentTimingDevices.contains(device) &&
-                                driverInfo.presentMode == VK_PRESENT_MODE_FIFO_KHR) {
-                            const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
-                                layer_info->GetInstanceProcAddr(it->second.inst(),
-                                    "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
-                            VkSurfaceCapabilitiesPresentId2KHR ids{
-                                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR,
-                            };
-                            VkPresentTimingSurfaceCapabilitiesEXT timing{
-                                .sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT,
-                                .pNext = &ids,
-                            };
-                            VkSurfaceCapabilities2KHR caps{
-                                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
-                                .pNext = &timing,
-                            };
-                            const VkPhysicalDeviceSurfaceInfo2KHR surface{
-                                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
-                                .surface = driverInfo.surface,
-                            };
-                            ownedPresentTiming = query &&
-                                query(it->second.physdev(), &surface, &caps) == VK_SUCCESS &&
-                                OwnedPresentTiming::surfaceSupported(timing, ids);
-                            if (ownedPresentTiming)
-                                ownedPresentTimingTargetStage =
-                                    OwnedPresentTiming::preferredTargetStage(timing.presentStageQueries);
-                            if (ownedPresentTiming) {
-                                ownedTimingFlagsAdded = (VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT |
-                                    VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR) & ~newInfo->flags;
-                                ownedTimingAdded = (newInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) == 0;
-                                driverInfo.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT |
-                                    VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
-                            }
-                        }
-#endif
-                        const uint32_t provisionedMinImages =
-                            newInfo->minImageCount;
-                        // FI4c: the create ladder. The request as built comes first. A failed create steps to the
-                        // application's count, then to the application's count without the owned timing bits framegen-vulkan
-                        // added. nextLowerCreateAttempt decides which steps run. Every attempt starts from driverInfo.
-                        LowerCreateAttempt attempt = LowerCreateAttempt::AsBuilt;
-                        VkSwapchainCreateInfoKHR attemptInfo = driverInfo;
-                        VkResult firstResult = VK_SUCCESS;
-                        VkResult res = VK_SUCCESS;
-                        for (;;) {
-                            const bool attemptOwnedTiming = ownedPresentTiming &&
-                                attempt != LowerCreateAttempt::ApplicationCountWithoutOwnedTiming;
-                            res = createLowerSwapchain(attemptInfo, attempt == LowerCreateAttempt::AsBuilt);
-                            present_diagnostics::traceVulkanSetup(layerRoleName, *info, attemptInfo,
-                                res, res == VK_SUCCESS ? *swapchain : VK_NULL_HANDLE, device);
-                            if (attempt == LowerCreateAttempt::AsBuilt)
-                                firstResult = res;
-                            // The final flags of this attempt. The request line above prints before the owned timing decision.
-                            std::cerr << "framegen-vulkan: lower swapchain create: step=" << lowerCreateAttemptName(attempt)
-                                      << " owned_present_timing=" << (attemptOwnedTiming ? 1 : 0)
-                                      << " flags=0x" << std::hex << attemptInfo.flags << std::dec
-                                      << " min_images=" << attemptInfo.minImageCount
-                                      << " result=" << static_cast<int>(res) << '\n';
-                            if (attempt != LowerCreateAttempt::AsBuilt)
-                                std::cerr << "framegen-vulkan: swapchain creation retry: requested="
-                                          << provisionedMinImages << " retried=" << info->minImageCount
-                                          << " first_result=" << static_cast<int>(firstResult)
-                                          << " result=" << static_cast<int>(res)
-                                          << " step=" << lowerCreateAttemptName(attempt) << '\n';
-                            const auto next = nextLowerCreateAttempt(attempt, res, info->minImageCount,
-                                provisionedMinImages, ownedTimingAdded, attemptInfo.oldSwapchain);
-                            if (!next)
-                                break;
-                            attempt = *next;
-                            attemptInfo = driverInfo;
-                            attemptInfo.minImageCount = info->minImageCount;
-                            if (attempt == LowerCreateAttempt::ApplicationCountWithoutOwnedTiming)
-                                attemptInfo.flags &= ~ownedTimingFlagsAdded;
-                            *swapchain = VK_NULL_HANDLE;
-                        }
-                        if (res != VK_SUCCESS) {
-                            retryDma = canFallback && retryWithDmabuf(res, attemptInfo.oldSwapchain);
-                            throw ls::vulkan_error(
-                                res, "vkCreateSwapchainKHR() failed"
-                            );
-                        }
-                        if (attempt != LowerCreateAttempt::AsBuilt) {
-                            newInfo->minImageCount = attemptInfo.minImageCount;
-                        }
-                        if (attempt == LowerCreateAttempt::ApplicationCountWithoutOwnedTiming) {
-                            // FI4c: from here on this swapchain behaves as one that never had owned present timing.
-                            ownedPresentTiming = false;
-                            ownedPresentTimingTargetStage = {};
-                        }
-                        createdSwapchain = *swapchain;
-                        lowerSwapchainCreated = true;
-                        if (canFallback) dma::select(info->surface, false, it->second, driverInfo);
-                    }
-                );
-            // get all swapchain images
-            uint32_t imageCount{};
-            auto res = it->second.df().GetSwapchainImagesKHR(device, *swapchain,
-                &imageCount, VK_NULL_HANDLE);
-            if (res != VK_SUCCESS)
-                throw ls::vulkan_error(res, "vkGetSwapchainImagesKHR() failed");
-            if (imageCount == 0)
-                throw ls::vulkan_error(
-                    VK_ERROR_INITIALIZATION_FAILED,
-                    "vkGetSwapchainImagesKHR() returned no images"
-                );
+            auto modification = layer_info->root.modifySwapchainCreateInfo(
+                vk, newInfo, caps.winePassThroughHdr, presentModeSurfaceQueries, [&]() {
+                    auto driverInfo = newInfo;
+                    output.configure(vk, *info, driverInfo, caps, worker.get(), deferPredecessor);
+                    if (!output.transport)
+                        timing = negotiatePresentTiming(vk, driverInfo);
 
-            std::vector<VkImage> swapchainImages(imageCount);
-            res = it->second.df().GetSwapchainImagesKHR(device, *swapchain,
-                &imageCount, swapchainImages.data());
-            if (res != VK_SUCCESS)
-                throw ls::vulkan_error(res, "vkGetSwapchainImagesKHR() failed");
+                    createLowerWithRetries(device, *info, newInfo, driverInfo, swapchain, output, timing,
+                        createLowerSwapchain);
+                    createdSwapchain = *swapchain;
+                    lowerSwapchainCreated = true;
+                    if (output.canFallback)
+                        dma::select(info->surface, false, vk, driverInfo);
+                });
 
+            const auto& transport = output.transport;
+            const auto route = output.route;
+            auto swapchainImages = lowerSwapchainImages(vk, *swapchain);
             std::shared_ptr<WaylandPresentationFeedback> waylandPresentation;
             {
                 const std::lock_guard lock(instance_info->surfaceStateMutex);
@@ -2919,7 +3004,7 @@ namespace {
             if (transport) {
                 if (!waylandReaderStarted) throw ls::error("DMA-BUF requires presentation feedback");
                 dma::create(transport, it->second, *swapchain, newInfo.imageFormat,
-                    newInfo.imageExtent, swapchainImages, ownedQueue->second->realCopyQueue);
+                    newInfo.imageExtent, swapchainImages, worker->realCopyQueue);
             }
             // A compute-only worker cannot service ordinary graphics WSI.
             // Keep the original synchronous route if graphics has no spare queue.
@@ -2927,32 +3012,30 @@ namespace {
                 ? nullptr : worker;
             std::cerr << "framegen-vulkan: output route=" << outputRouteName(route)
                 << " generation_family=" << live->vk.queueFamilyIndex() << '\n';
-            if (route == OutputRoute::Compute && nvCompute)
-                std::cerr << "framegen-vulkan: NVIDIA " << (gamescope ? "Gamescope" : "Wayland")
+            if (route == OutputRoute::Compute && caps.nvOverride)
+                std::cerr << "framegen-vulkan: NVIDIA " << (caps.gamescope ? "Gamescope" : "Wayland")
                           << " compute presentation without advertised support "
                              "(VUID-vkQueuePresentKHR-pSwapchains-01292), set "
-                          << (gamescope ? "FGVK_GAMESCOPE_NV_COMPUTE" : "FGVK_COMPUTE_PRESENT") << "=0 to disable\n";
+                          << (caps.gamescope ? "FGVK_GAMESCOPE_NV_COMPUTE" : "FGVK_COMPUTE_PRESENT") << "=0 to disable\n";
             const SwapchainInfo swapchainInfo{
                 .images = std::move(swapchainImages),
                 .surface = info->surface,
-                .surfaceOrigin = surfaceOrigin(info->surface),
+                .surfaceOrigin = caps.origin,
                 .x11Window = surfaceX11Window(info->surface),
-                .winePassThroughHdr = winePassThroughHdr,
+                .winePassThroughHdr = caps.winePassThroughHdr,
                 .waylandPresentation = std::move(waylandPresentation),
                 .deferredPresentQueue = selected,
                 .outputRoute = route,
-                .gamescope = gamescope,
+                .gamescope = caps.gamescope,
                 .commitLeadUs = dma::commitLeadUs(transport),
-                .alternatePresentFamily = familyRoute == PresentFamilyRoute::Private,
-                .ownedPresentTiming = ownedPresentTiming,
+                .alternatePresentFamily = output.family == PresentFamilyRoute::Private,
+                .ownedPresentTiming = timing.enabled,
                 .presentMetering = !transport && instance_info->presentMeteringDevices.contains(device),
                 .applicationPresentTiming = instance_info->applicationTimingDevices.contains(device),
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
-                // The forwarded create flags are driverInfo inside the create
-                // lambda: framegen-vulkan's owned timing bit (ownedPresentTiming) or the
-                // application's own bit in newInfo.
+                // The lower swapchain can use either layer-owned timing or the application's flag.
                 .applicationSwapchainTiming = instance_info->applicationTimingDevices.contains(device) &&
-                    (ownedPresentTiming || (newInfo.flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) != 0),
+                    (timing.enabled || (newInfo.flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) != 0),
 #if defined(VK_KHR_present_wait2)
                 // This refresh probe polls the lower driver. DMA-BUF IDs exist only
                 // on the real surface, where Wayland already supplies the refresh
@@ -2963,7 +3046,7 @@ namespace {
 #endif
 #endif
                 .copyTimestampCalibration = instance_info->copyCalibrationDevices.contains(device),
-                .ownedPresentTimingTargetStage = ownedPresentTimingTargetStage,
+                .ownedPresentTimingTargetStage = timing.targetStage,
                 .format = newInfo.imageFormat,
                 .colorSpace = newInfo.imageColorSpace,
                 .requestedMinImageCount = info->minImageCount,
@@ -2990,7 +3073,7 @@ namespace {
                 if (transport) throw ls::error("DMA-BUF requires a managed swapchain");
                 layer_info->root.swapchains.publish(*swapchain, live);
                 lowerSwapchainCreated = false;
-                return res;
+                return VK_SUCCESS;
             }
 
             // Creating interpolation resources is optional. If the game's
@@ -3010,7 +3093,7 @@ namespace {
                 std::cerr << "framegen-vulkan: frame-generation context initialization "
                              "failed; native presentation retained:\n"
                           << "- " << e.what() << '\n';
-                return res;
+                return VK_SUCCESS;
             }
 
 #if defined(VK_KHR_present_wait2) && defined(VK_KHR_present_id2)
@@ -3023,15 +3106,14 @@ namespace {
                 const bool profiling = present_diagnostics::pacingProfileEnabled();
                 // The session kind: a gamescope session first, else an X11 surface (Xwayland or plain X11).
                 // Native Wayland surfaces outside gamescope have no kind and never take the watcher.
-                const auto origin = surfaceOrigin(info->surface);
-                const OnScreenKind kind = layer_info->root.gamescopeSession() ? OnScreenKind::Gamescope
-                    : origin == SurfaceOrigin::Xlib || origin == SurfaceOrigin::Xcb ? OnScreenKind::X11
+                const OnScreenKind kind = caps.gamescope ? OnScreenKind::Gamescope
+                    : caps.origin == SurfaceOrigin::Xlib || caps.origin == SurfaceOrigin::Xcb ? OnScreenKind::X11
                     : OnScreenKind::None;
                 auto gate = onScreenGate(profiling, kind,
                     (newInfo.flags & VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR) != 0,
                     (newInfo.flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR) != 0,
                     nextWaitForPresent2 != nullptr);
-                if (gate.active && ownedPresentTiming) gate = {false, "owned-present-timing", kind};
+                if (gate.active && timing.enabled) gate = {false, "owned-present-timing", kind};
                 if (gate.active) {
                     try {
                         live->context->startOnScreenProfile(device, *swapchain, nextWaitForPresent2);
@@ -3057,12 +3139,12 @@ namespace {
                 live->alternateQueue = selected;
             auto application = *info;
             if (usesComputeCopies(swapchainInfo.outputRoute) || swapchainInfo.alternatePresentFamily)
-                sharing.apply(application);
+                output.sharing.apply(application);
             installInternalSwapchainImages(*live, modification.applicationMaxImageCount, application, *swapchain,
                 swapchainInfo);
 
             if (transport && !live->images) throw ls::error("DMA-BUF requires internal game images");
-            if (present_diagnostics::pacingProfileEnabled() && origin == SurfaceOrigin::Wayland) {
+            if (present_diagnostics::pacingProfileEnabled() && caps.origin == SurfaceOrigin::Wayland) {
                 std::ostringstream line;
                 line << "framegen-vulkan: present diagnostics: operation=dmabuf-output swapchain=" << *swapchain
                      << " active=" << bool(transport) << " compute=" << swapchainInfo.computePresentQueue()
@@ -3076,29 +3158,11 @@ namespace {
             layer_info->root.swapchains.publish(*swapchain, live);
 
             lowerSwapchainCreated = false;
-            return res;
+            return VK_SUCCESS;
         } catch (const ls::vulkan_error& e) {
-            rollbackCreatedSwapchain();
-            if (retryDma) {
-                std::cerr << "framegen-vulkan: NVIDIA compute swapchain rejected, trying DMA-BUF: " << e.what() << '\n';
-                return createSwapchainWithFallback(device, info, alloc, swapchain, false);
-            }
-            if (triedDma && !info->oldSwapchain && dma::fallback(info->surface)) {
-                std::cerr << "framegen-vulkan: DMA-BUF unavailable, retrying Vulkan WSI: " << e.what() << '\n';
-                return createSwapchainWithFallback(device, info, alloc, swapchain, false);
-            }
-            std::cerr << "framegen-vulkan: swapchain creation failed:\n";
-            std::cerr << "- " << e.what() << '\n';
-            return e.error();
+            return handleFailure(e, e.error());
         } catch (const std::exception& e) {
-            rollbackCreatedSwapchain();
-            if (triedDma && !info->oldSwapchain && dma::fallback(info->surface)) {
-                std::cerr << "framegen-vulkan: DMA-BUF unavailable, retrying Vulkan WSI: " << e.what() << '\n';
-                return createSwapchainWithFallback(device, info, alloc, swapchain, false);
-            }
-            std::cerr << "framegen-vulkan: swapchain creation failed:\n";
-            std::cerr << "- " << e.what() << '\n';
-            return VK_ERROR_INITIALIZATION_FAILED;
+            return handleFailure(e, VK_ERROR_INITIALIZATION_FAILED);
         }
     }
 
