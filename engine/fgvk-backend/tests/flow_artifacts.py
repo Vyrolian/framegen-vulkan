@@ -1,11 +1,12 @@
 """Measure local artifact indicators on native RGBA8 replays."""
 
 import argparse
+import statistics
 from pathlib import Path
 
 
-def shift_errors(mid, shifted, size, crop):
-    """Count RGB channels changing by >30 after a (+1,+1) input translation."""
+def shift_profile(mid, shifted, size, crop):
+    """Measure compensated (+1,+1) RGB errors and their variation over the 8x8 grid."""
     width, height = size
     x, y, w, h = crop
     if len(mid) != width * height * 4 or len(shifted) != len(mid):
@@ -14,12 +15,51 @@ def shift_errors(mid, shifted, size, crop):
         raise ValueError("Both crops must fit after shifting one pixel right and down")
     offset = 4 * (width + 1)
     count = 0
+    sums = [0] * 64
+    samples = [0] * 64
     for row in range(y, y + h):
-        start = 4 * (row * width + x)
-        for pos in range(start, start + w * 4, 4):
+        for col in range(x, x + w):
+            pos = 4 * (row * width + col)
+            phase = (row % 8) * 8 + col % 8
+            samples[phase] += 1
             for i in range(pos, pos + 3):
-                count += abs(mid[i] - shifted[i + offset]) > 30
-    return count
+                delta = abs(mid[i] - shifted[i + offset])
+                count += delta > 30
+                sums[phase] += delta
+    if not all(samples):
+        return count, None
+    # Give each phase equal weight even when the crop ends inside a cell.
+    means = [s / n for s, n in zip(sums, samples)]
+    mean = statistics.fmean(means)
+    return count, statistics.pstdev(means) / mean if mean else 0.0
+
+
+def shift_errors(mid, shifted, size, crop):
+    """Count RGB channels changing by >30 after a (+1,+1) input translation."""
+    return shift_profile(mid, shifted, size, crop)[0]
+
+
+def overlay_errors(mid, target, mask, size, crop):
+    """Measure RGB error on known overlay pixels and their surroundings separately."""
+    width, height = size
+    x, y, w, h = crop
+    if len(mask) != width * height or len(mid) != 4 * len(mask) or len(target) != len(mid):
+        raise ValueError("Expected complete RGBA8 images and a one-byte-per-pixel mask")
+    if min(x, y) < 0 or min(w, h) <= 0 or x + w > width or y + h > height:
+        raise ValueError("Overlay crop must fit the frame")
+    # Keep errors in vacated pixels visible when a duplicate stroke lands
+    # outside the glyph. Alpha is not a displayed colour channel.
+    totals = [[0, 0, 0], [0, 0, 0]]
+    for row in range(y, y + h):
+        start = row * width + x
+        for pos in range(start, start + w):
+            bucket = totals[mask[pos] == 0]
+            bucket[0] += 3
+            for i in range(4 * pos, 4 * pos + 3):
+                delta = abs(mid[i] - target[i])
+                bucket[1] += delta
+                bucket[2] += delta > 30
+    return [(error / n if n else None, large) for n, error, large in totals]
 
 
 def grid_lines(size, crop):
@@ -113,8 +153,11 @@ if __name__ == "__main__":
     parser.add_argument("--limits", type=int, nargs=3, metavar=("SPIKES", "SEAMS", "TRANSIENTS"))
     parser.add_argument("--shifted", type=Path, help="output with both inputs moved right and down one pixel")
     parser.add_argument("--reference", type=Path, help="withheld RGBA8 target at the generated phase")
+    parser.add_argument("--overlay-mask", type=Path, help="raw R8 mask of known overlay pixels at the target phase")
     parser.add_argument("--max-false-seams", type=int, help="limit grid seam pixels on flat reference regions")
     args = parser.parse_args()
+    if args.overlay_mask and not args.reference:
+        parser.error("--overlay-mask requires --reference")
     if args.max_false_seams is not None and (not args.reference or args.max_false_seams < 0):
         parser.error("--max-false-seams requires --reference and a nonnegative limit")
     frames = [p.read_bytes() for p in args.frames]
@@ -122,12 +165,20 @@ if __name__ == "__main__":
     print("spikes %d, seam pixels %d, transient pixels %d" % values)
     failed = args.limits and any(v > limit for v, limit in zip(values, args.limits))
     if args.reference:
-        count = false_seams(frames[1], args.reference.read_bytes(), args.size, args.crop)
+        target = args.reference.read_bytes()
+        count = false_seams(frames[1], target, args.size, args.crop)
         print("seam pixels on flat reference regions %d" % count)
         if args.max_false_seams is not None and count > args.max_false_seams:
             failed = True
+        if args.overlay_mask:
+            scores = overlay_errors(frames[1], target, args.overlay_mask.read_bytes(), args.size, args.crop)
+            for name, (mean, large) in zip(("overlay", "surroundings"), scores):
+                if mean is not None:
+                    print(f"{name} RGB MAE {mean:.4f}, channels over 30 levels {large}")
     if args.shifted:
-        errors = shift_errors(frames[1], args.shifted.read_bytes(), args.size, args.crop)
+        errors, spread = shift_profile(frames[1], args.shifted.read_bytes(), args.size, args.crop)
         print("shift errors %d of %d RGB channels" % (errors, 3 * args.crop[2] * args.crop[3]))
+        if spread is not None:
+            print(f"8x8 relative RMS of shift error {spread:.2%}")
     if failed:
         raise SystemExit(1)

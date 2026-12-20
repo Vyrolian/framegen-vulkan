@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from flow_artifacts import false_seams, measure, shift_errors
+from flow_artifacts import false_seams, measure, overlay_errors, shift_errors, shift_profile
 
 
 class FlowArtifacts(unittest.TestCase):
@@ -77,6 +77,13 @@ class FlowArtifacts(unittest.TestCase):
             self.assertEqual(status("--reference", flat, "--max-false-seams", "95"), 1)
             self.assertEqual(status("--reference", flat, "--max-false-seams", "96"), 0)
             self.assertEqual(status("--reference", generated, "--max-false-seams", "0"), 0)
+            mask = Path(tmp) / "mask"
+            mask.write_bytes(tile[::4])
+            self.assertEqual(status("--overlay-mask", mask), 2)
+            output = subprocess.check_output(
+                command + ["--reference", flat, "--overlay-mask", mask], text=True)
+            self.assertIn("overlay RGB MAE 80.0000, channels over 30 levels 1536", output)
+            self.assertIn("surroundings RGB MAE 0.0000, channels over 30 levels 0", output)
 
     def test_invalid_inputs(self):
         for crop in ((0, 0, 20, 10), (1, -1, 10, 10), (0, 0, 3, 4)):
@@ -97,6 +104,34 @@ class FlowArtifacts(unittest.TestCase):
             shift_errors(self.mid, moved, (19, 15), (3, 2, 16, 12))
         with self.assertRaises(ValueError):
             shift_errors(self.mid, b"", (19, 15), (3, 2, 15, 12))
+
+    def test_shift_profile_distinguishes_periodic_error(self):
+        size = (19, 15)
+        crop = (3, 2, 15, 12)
+        self.assertEqual(shift_profile(self.base, self.base, size, crop), (0, 0.0))
+        uniform = bytes([5, 5, 5, 255]) * (19 * 15)
+        self.assertEqual(shift_profile(self.base, uniform, size, crop), (0, 0.0))
+        # A low-amplitude stripe in one of eight columns misses the >30 gate.
+        stripe = bytearray(self.base)
+        for row in range(15):
+            for col in (1, 9, 17):
+                stripe[4 * (19 * row + col)] = 20
+        count, spread = shift_profile(self.base, stripe, size, crop)
+        self.assertEqual(count, 0)
+        self.assertAlmostEqual(spread, 7 ** 0.5)
+        self.assertEqual(shift_profile(self.base, stripe, size, (0, 0, 7, 8)), (0, None))
+
+    def test_missing_and_doubled_icon(self):
+        # A displaced icon loses its red stroke and leaves a second stroke
+        # outside the mask. Ignore the bright pixel beyond the crop.
+        mask = bytes([0, 255, 0, 0])
+        target = bytes([0] * 4 + [90, 30, 0, 255] + [0] * 8)
+        mid = bytes([0] * 8 + [90, 30, 0, 0] + [255] * 4)
+        args = ((4, 1), (1, 0, 2, 1))
+        self.assertEqual(overlay_errors(mid, target, mask, *args), [(40, 1), (40, 1)])
+        self.assertEqual(overlay_errors(mid, mid, bytes(4), *args), [(None, 0), (0, 0)])
+        with self.assertRaises(ValueError):
+            overlay_errors(mid, target, mask[:-1], *args)
 
 
 if __name__ == "__main__":

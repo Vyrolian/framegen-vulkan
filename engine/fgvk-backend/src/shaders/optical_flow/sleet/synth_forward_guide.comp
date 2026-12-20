@@ -674,6 +674,13 @@ vec2 motionAt(vec2 local){
     return v.xy/v.z;
 }
 
+// The right half stores coverage and three centred colour moments.
+// The surface and exposure paths use different layouts.
+vec4 stationaryAt(vec2 pos){
+    vec2 grid=clamp(pos*.125,vec2(0.),vec2(320.,180.));
+    return textureLod(sampler2D(relightTexture,linearEdge),(grid+vec2(321.5,.5))/vec2(642,181),0);
+}
+
 // Both endpoints of an exposed pixel must refer to the world. Near
 // a moving boundary only the unobstructed view can supply its color.
 vec3 sceneColor(ivec2 q,vec4 lp,vec4 rp){
@@ -704,7 +711,88 @@ vec3 sceneColor(ivec2 q,vec4 lp,vec4 rp){
     float visibleA=smoothstep(.5,8.,da),visibleB=smoothstep(.5,8.,db);
     float whenA=(1.-t)*visibleA,whenB=t*visibleB;
     float share=whenB/max(.0001,whenA+whenB);
-    return mix(ca,cb,mix(step(da,db),share,smoothstep(0.,.04,whenA+whenB)));
+    share=mix(step(da,db),share,smoothstep(0.,.04,whenA+whenB));
+    // Keep stationary detail in place and prevent the scene warp from
+    // duplicating it elsewhere when a projected source is occluded.
+    vec2 blocked=smoothstep(vec2(.02),vec2(.45),vec2(stationaryAt(a).x,stationaryAt(b).x));
+    vec4 screen=stationaryAt(pos);
+    float target=smoothstep(.02,.45,screen.x);
+    float fit=screen.w*inversesqrt(max(.000001,screen.y*screen.z));
+    float fade=smoothstep(.90,.96,fit);
+    if(max(max(target,fade),max(blocked.x,blocked.y))==0.)return mix(ca,cb,share);
+    vec3 u=texelFetch(first,q,0).rgb,w=texelFetch(last,q,0).rgb;
+    float gain=sqrt(min(screen.y,screen.z)/max(.001,max(screen.y,screen.z)));
+    float error=max(0.,errorRGB(u,w)-(1.-gain));
+    target=max(target,fade*(1.-smoothstep(.01,.08,error)));
+    vec3 neutral=TEMPORAL(u,w);
+    // If just one view sees the world, borrow its colour. Fall back
+    // smoothly when it too disagrees with the local observations.
+    vec2 match=vec2(errorRGB(ca,neutral),errorRGB(cb,neutral));
+    vec2 donor=(1.-smoothstep(vec2(.035),vec2(.21),match))*(1.-blocked);
+    vec3 fromA=mix(neutral,ca,donor.x);
+    vec3 fromB=mix(neutral,cb,donor.y);
+    ca=mix(ca,fromB,blocked.x*visibleB);
+    cb=mix(cb,fromA,blocked.y*visibleA);
+    return mix(mix(ca,cb,share),neutral,target);
+}
+
+// During exposure changes both halves of the relight image are in use.
+// Fit stationary detail here instead. Four lanes cover one cell, and
+// workgroups also collect a one-cell halo.
+shared vec4 screenCells[40];
+shared vec4 screenStats[27];
+void loadScreenStats(ivec2 origin,int tid){
+    int lane=int(gl_SubgroupID*32u+gl_SubgroupInvocationID);
+    if(lane<160){
+        int cell=lane/4;
+        ivec2 tile=origin/8+ivec2(cell%10,cell/10)-1;
+        tile=clamp(tile,ivec2(0),ivec2(319,179));
+        ivec2 corner=ivec2(lane%2,lane/2%2);
+        vec4 stats=vec4(0.);
+        for(int k=0;k<4;k++){
+            vec2 uv=vec2(8*tile+4*corner+2*ivec2(k%2,k/2)+1)*pixel;
+            vec3 a=textureLod(first,uv,0).rgb,b=textureLod(last,uv,0).rgb;
+            // Signed RGB gradients survive both additive lighting and
+            // positive changes in contrast. Keep both axes for the fit.
+            vec3 ax=a-subgroupShuffleXor(a,1u),bx=b-subgroupShuffleXor(b,1u);
+            vec3 ay=a-subgroupShuffleXor(a,2u),by=b-subgroupShuffleXor(b,2u);
+            float horizontal=dot(ax,ax)+dot(bx,bx);
+            stats+=vec4(dot(ax,ax)+dot(ay,ay),dot(bx,bx)+dot(by,by),
+                        dot(ax,bx)+dot(ay,by),horizontal);
+        }
+        stats+=subgroupShuffleXor(stats,1u);
+        stats+=subgroupShuffleXor(stats,2u);
+        if(lane%4==0)screenCells[cell]=.5*stats;
+    }
+    barrier();
+    // Adjacent workgroups use the same observations at shared vertices.
+    // Interpolate moments before normalizing.
+    if(tid<27){
+        int i=tid%9+10*(tid/9);
+        screenStats[tid]=.25*(screenCells[i]+screenCells[i+1]+screenCells[i+10]+screenCells[i+11]);
+    }
+    barrier();
+}
+
+float screenConfidence(ivec2 q,vec3 a,vec3 b){
+    vec2 site=(vec2(q%ivec2(64,16))+.5)*.125;
+    vec2 f=fract(site);
+    int i=int(site.x)+9*int(site.y);
+    vec4 m=mix(mix(screenStats[i],screenStats[i+1],f.x),
+               mix(screenStats[i+9],screenStats[i+10],f.x),f.y);
+    float fit=m.z*inversesqrt(max(1.e-8,m.x*m.y));
+    float detail=min(m.w,m.x+m.y-m.w);
+    float gain=sqrt(min(m.x,m.y)/max(.0001,max(m.x,m.y)));
+    // A single axis-aligned edge leaves one direction ambiguous. Also
+    // require the pixel itself to agree with the local opacity change.
+    float local=max(0.,errorRGB(a,b)-(1.-gain));
+    return smoothstep(.90,.96,fit)*smoothstep(.025,.125,detail)*(1.-smoothstep(.01,.08,local));
+}
+
+void writeRegistered(ivec2 q,vec3 moving){
+    vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb;
+    float fixedWeight=screenConfidence(q,a,b);
+    imageStore(result,q,vec4(mix(moving,TEMPORAL(a,b),fixedWeight),1.));
 }
 
 void main(){
@@ -807,6 +895,7 @@ void main(){
         return;
     }
     if(scene.y>1.5){
+        loadScreenStats(origin,tid);
         // A 64x16 tile uses a 9x3 overlay grid and a 4x3 scene grid.
         if(tid<27){
             ivec2 site=origin/8+ivec2(tid%9,tid/9);
@@ -819,7 +908,7 @@ void main(){
         barrier();
         for(int i=0;i<4;i++){
             ivec2 d=ivec2(i%2,i/2);
-            imageStore(result,p+d,vec4(exposureColor(p+d,here+d),1.));
+            writeRegistered(p+d,exposureColor(p+d,here+d));
         }
         return;
     }
