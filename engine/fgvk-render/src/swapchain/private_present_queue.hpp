@@ -12,6 +12,41 @@ struct IncompatiblePresentQueue {
     VkDeviceQueueCreateFlags flags;
 };
 
+// Only reserve an ordinary compute queue. Presentation support is a
+// property of each surface and must be checked later at swapchain creation.
+inline std::optional<uint32_t> outputFamily(std::span<const VkQueueFamilyProperties> families,
+        const VkDeviceCreateInfo& info) {
+    for (uint32_t i = 0; i < families.size(); ++i) {
+        const auto& f = families[i];
+        if (!(f.queueFlags & VK_QUEUE_COMPUTE_BIT) || (f.queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
+                f.timestampValidBits != 64) continue;
+        uint64_t used{};
+        bool flagged = false;
+        for (const auto& q : std::span{info.pQueueCreateInfos, info.queueCreateInfoCount}) {
+            if (q.queueFamilyIndex != i) continue;
+            used += q.queueCount;
+            flagged |= q.flags != 0;
+        }
+        if (!flagged && used < f.queueCount) return i;
+    }
+    return {};
+}
+
+// Include all application families, even non-presenting transfer queues.
+// Keep the application arrays intact for native fallback and retry.
+struct OutputSharing {
+    std::vector<uint32_t> families;
+    void add(uint32_t family) {
+        if (std::ranges::find(families, family) == families.end()) families.push_back(family);
+    }
+    void apply(VkSwapchainCreateInfoKHR& info) const {
+        if (families.size() < 2) return;
+        info.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+        info.queueFamilyIndexCount = static_cast<uint32_t>(families.size());
+        info.pQueueFamilyIndices = families.data();
+    }
+};
+
 enum class PresentFamilyRoute { Caller, Private, Native };
 
 // An alternate caller may share the image with our work family. In that case

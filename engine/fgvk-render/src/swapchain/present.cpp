@@ -881,6 +881,14 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
         }
     } outputWaitObservation{this->realFramePacer, invocation, this->pacingProfile.get(),
         this->deferredOutputQueuedThisFrame};
+    // A compute worker without a spare graphics queue may still receive
+    // a present from a different application family. Materialize the real
+    // image without ever submitting to the application's other queue.
+    if (this->info.deferredPresentQueue && this->info.deferredPresentQueue->computeOnly() &&
+            queue != vk.queue()) {
+        this->ensureHistoryWarmup();
+        return this->presentNativeFrame(invocation);
+    }
     if (!this->applyPendingFrameGenerationResources(vk))
         return this->presentNativeFrame(invocation);
 

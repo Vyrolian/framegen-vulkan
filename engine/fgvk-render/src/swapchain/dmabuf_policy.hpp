@@ -1,8 +1,35 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 #include "swapchain/internal_images.hpp"
+#include <cstdlib>
+#include <string_view>
 
 namespace fgvk::layer {
+    inline bool computePresentEnabled() {
+        const auto* value = std::getenv("FGVK_COMPUTE_PRESENT");
+        return !value || std::string_view(value) != "0";
+    }
+
+    enum class OutputRoute { Graphics, Compute, Dmabuf };
+
+    // The compute queue is private. Only use Vulkan presentation there if
+    // the driver confirmed support for this particular surface.
+    constexpr OutputRoute chooseOutputRoute(bool computeSupported, bool computeCompatible, bool dmaCompatible) {
+        if (computeSupported && computeCompatible) return OutputRoute::Compute;
+        return dmaCompatible ? OutputRoute::Dmabuf : OutputRoute::Graphics;
+    }
+
+    inline bool computeEligible(const VkSwapchainCreateInfoKHR& app, const VkSwapchainCreateInfoKHR& lower) {
+        return app.imageSharingMode == VK_SHARING_MODE_EXCLUSIVE &&
+            lower.imageSharingMode == VK_SHARING_MODE_EXCLUSIVE && app.imageArrayLayers == 1 &&
+            app.imageColorSpace == lower.imageColorSpace && app.imageExtent.width && app.imageExtent.height &&
+            !(app.flags & ~internalImageAllowedCreateFlags()) &&
+            (app.imageFormat == VK_FORMAT_R8G8B8A8_UNORM || app.imageFormat == VK_FORMAT_B8G8R8A8_UNORM) &&
+            app.imageFormat == lower.imageFormat && app.imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+            app.imageExtent.width == lower.imageExtent.width && app.imageExtent.height == lower.imageExtent.height &&
+            (lower.imageUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    }
+
 #if defined(VK_EXT_present_timing)
     // DXVK selects optional timing stages before picking a present mode. A
     // shadow swapchain cannot provide timing reports for Wayland commits.

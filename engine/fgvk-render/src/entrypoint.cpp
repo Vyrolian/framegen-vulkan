@@ -93,7 +93,7 @@ namespace {
         };
         std::unordered_map<VkInstance, InstanceApi> apis;
         // Surface capabilities can be queried concurrently with device setup.
-        std::unordered_map<VkDevice, VkPhysicalDevice> dmaDevices; // guarded by apiLock
+        std::unordered_map<VkDevice, std::pair<VkPhysicalDevice, uint32_t>> dmaDevices; // guarded by apiLock
         InstanceApi instanceApi(VkPhysicalDevice physical) {
             void* deviceKey;
             std::memcpy(&deviceKey, physical, sizeof(deviceKey));
@@ -112,11 +112,11 @@ namespace {
             const auto api = instanceApi(physical);
             return api.version >= VK_API_VERSION_1_3 ? api.instance : VK_NULL_HANDLE;
         }
-        bool hasDmaDevice(VkPhysicalDevice physical) {
+        std::optional<uint32_t> dmaFamily(VkPhysicalDevice physical) {
             const std::lock_guard lock(apiLock);
-            return std::ranges::any_of(dmaDevices, [physical](const auto& entry) {
-                return entry.second == physical;
-            });
+            for (const auto& [device, family] : dmaDevices)
+                if (family.first == physical) return family.second;
+            return {};
         }
 
         std::unordered_map<VkDevice, vk::Vulkan> devices;
@@ -865,6 +865,14 @@ namespace {
     }
 
 #if defined(FGVK_WAYLAND_DMABUF) && defined(VK_EXT_present_timing)
+    bool needsDmaTiming(VkPhysicalDevice physical, VkSurfaceKHR surface) {
+        const auto family = instance_info->dmaFamily(physical);
+        const auto query = instance_info->funcs.GetPhysicalDeviceSurfaceSupportKHR;
+        VkBool32 supported{};
+        return family && query && query(physical, *family, surface, &supported) == VK_SUCCESS &&
+            (!supported || !computePresentEnabled());
+    }
+
     VkResult VKAPI_CALL myvkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physical,
             const VkPhysicalDeviceSurfaceInfo2KHR* info, VkSurfaceCapabilities2KHR* caps) {
         if (!instance_info) return VK_ERROR_INITIALIZATION_FAILED;
@@ -875,7 +883,7 @@ namespace {
         const auto result = next(physical, info, caps);
         if (result == VK_SUCCESS && api.dxvk && info && caps && caps->pNext &&
                 dma::enabled() && layer_info->root.dmaOutputRequested() &&
-                instance_info->hasDmaDevice(physical) && dma::candidate(info->surface, api.instance) &&
+                dma::candidate(info->surface, api.instance) && needsDmaTiming(physical, info->surface) &&
                 negotiateDmabufTiming(*info, *caps))
             std::cerr << "framegen-vulkan: DMA-BUF negotiation: DXVK optional present timing disabled\n";
         return result;
@@ -986,8 +994,6 @@ namespace {
         instance_info->funcs.GetPhysicalDeviceQueueFamilyProperties(physdev, &privateFamilyCount, privateFamilies.data());
         const PrivatePresentQueueRequest privatePresentQueue(*info, privateFamilies,
             frameGenerationInteropEnabled ? layerQueueFamily : std::nullopt);
-        // Reserve a transfer queue independently of the graphics present queue.
-        // Never present a Vulkan swapchain on the compute-only family.
         auto graphicsInfo = *info;
         privatePresentQueue.apply(graphicsInfo);
         constexpr std::array dmaNames{
@@ -995,21 +1001,23 @@ namespace {
             "VK_EXT_queue_family_foreign", "VK_KHR_external_memory_fd",
             "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd", "VK_EXT_physical_device_drm"};
         std::optional<uint32_t> family;
-        if (dma::enabled() && privatePresentQueue.index && !layer_info->root.gamescopeSession() &&
-                layerQueueFamily == 0 && privateFamilies.size() > 2 &&
+        bool dmaCapable = false;
+        if (frameGenerationInteropEnabled && !layer_info->root.gamescopeSession() && layerQueueFamily &&
+                *layerQueueFamily < privateFamilies.size() && (computePresentEnabled() || dma::enabled()) &&
+                privateFamilies[*layerQueueFamily].timestampValidBits == 64 &&
                 instance_info->funcs.GetPhysicalDeviceProperties2) {
             VkPhysicalDeviceProperties2 properties{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             instance_info->funcs.GetPhysicalDeviceProperties2(physdev, &properties);
-            const auto& f = privateFamilies[2];
-            if (properties.properties.vendorID == 0x10de && (f.queueFlags & VK_QUEUE_COMPUTE_BIT) &&
-                    !(f.queueFlags & VK_QUEUE_GRAPHICS_BIT) && f.timestampValidBits == 64 &&
-                    privateFamilies[0].timestampValidBits == 64 && f.queueCount >= 2) {
+            const auto vendor = properties.properties.vendorID;
+            if (vendor == 0x10de || vendor == 0x1002)
+                family = outputFamily(privateFamilies, *info);
+            if (family && dma::enabled() && vendor == 0x10de && layerQueueFamily == 0 && family == 2) {
                 const auto available = lowerDeviceExtensions(physdev);
-                if (std::ranges::all_of(dmaNames, [&](const char* name) {
-                        return std::ranges::any_of(available, [&](const auto& extension) {
-                            return std::strcmp(extension.extensionName, name) == 0;
-                        });
-                    })) family = 2;
+                dmaCapable = std::ranges::all_of(dmaNames, [&](const char* name) {
+                    return std::ranges::any_of(available, [&](const auto& extension) {
+                        return std::strcmp(extension.extensionName, name) == 0;
+                    });
+                });
             }
         }
         const PrivatePresentQueueRequest workerRequest(graphicsInfo, privateFamilies, family);
@@ -1018,15 +1026,16 @@ namespace {
         std::vector<VkDeviceQueueCreateInfo> extraQueues;
         if (family && !workerIndex) {
             const std::span existing{graphicsInfo.pQueueCreateInfos, graphicsInfo.queueCreateInfoCount};
-            if (std::ranges::none_of(existing, [](const auto& q) { return q.queueFamilyIndex == 2; })) {
+            if (std::ranges::none_of(existing, [&](const auto& q) { return q.queueFamilyIndex == *family; })) {
                 extraQueues.assign(existing.begin(), existing.end());
+                const uint32_t count = std::min(2u, privateFamilies[*family].queueCount);
                 extraQueues.push_back(VkDeviceQueueCreateInfo{
                     .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                     .queueFamilyIndex = *family,
-                    .queueCount = 2,
+                    .queueCount = count,
                     .pQueuePriorities = extraPriorities.data(),
                 });
-                workerIndex = 1;
+                workerIndex = count - 1;
             }
         }
         bool ownedPresentTiming = false;
@@ -1226,7 +1235,7 @@ namespace {
                 }
             }
             std::vector<const char*> dmaExtensions;
-            if (workerIndex && family) {
+            if (workerIndex && dmaCapable) {
                 dmaExtensions.assign(newInfo.ppEnabledExtensionNames,
                     newInfo.ppEnabledExtensionNames + newInfo.enabledExtensionCount);
                 for (auto name : dmaNames)
@@ -1322,7 +1331,7 @@ namespace {
                 vk::Vulkan(
                     instance_info->handles.front(), *device, physdev,
                     instance_info->funcs, dmaDispatch(vk::initVulkanDeviceFuncs(instance_info->funcs, *device,
-                        true, frameGenerationInteropEnabled), workerIndex && family),
+                        true, frameGenerationInteropEnabled), workerIndex && dmaCapable),
                     *layerQueueFamily,
                     frameGenerationInteropEnabled,
                     true, setLoaderData, std::nullopt, shaderFloat16Enabled, appCalibratedTimestamps
@@ -1334,30 +1343,33 @@ namespace {
             if (sleetEnabled)
                 wrapper->second.enableSleet();
 
-            if (privatePresentQueue.index) {
+            if (privatePresentQueue.index || workerIndex) {
                 auto privateQueue = std::make_shared<DeferredPresentQueue>();
-                wrapper->second.df().GetDeviceQueue(*device, *layerQueueFamily,
-                    *privatePresentQueue.index, &privateQueue->queue);
+                if (privatePresentQueue.index)
+                    wrapper->second.df().GetDeviceQueue(*device, *layerQueueFamily,
+                        *privatePresentQueue.index, &privateQueue->queue);
                 if (privateQueue->queue && wrapper->second.loaderdatafunc()) {
                     const auto result = (*wrapper->second.loaderdatafunc())(*device, privateQueue->queue);
                     if (result != VK_SUCCESS) privateQueue->queue = VK_NULL_HANDLE;
                 }
-                if (privateQueue->queue && workerIndex) {
-                    wrapper->second.df().GetDeviceQueue(*device, 2, *workerIndex, &privateQueue->realCopyQueue);
+                if (family && workerIndex) {
+                    wrapper->second.df().GetDeviceQueue(*device, *family, *workerIndex, &privateQueue->realCopyQueue);
                     if (privateQueue->realCopyQueue && wrapper->second.loaderdatafunc() &&
                             (*wrapper->second.loaderdatafunc())(*device, privateQueue->realCopyQueue) != VK_SUCCESS)
                         privateQueue->realCopyQueue = VK_NULL_HANDLE;
                     if (privateQueue->realCopyQueue) {
-                        privateQueue->realCopyFamily = 2;
-                        std::cerr << "framegen-vulkan: private DMA-BUF queue family=2 index=" << *workerIndex
-                                  << " compute=" << privateQueue->realCopyQueue << " graphics=" << privateQueue->queue << '\n';
+                        privateQueue->realCopyFamily = *family;
+                        privateQueue->dmaCapable = dmaCapable;
+                        if (!privateQueue->queue) privateQueue->queue = privateQueue->realCopyQueue;
+                        std::cerr << "framegen-vulkan: private output queue family=" << *family << " index=" << *workerIndex
+                                  << " compute=" << privateQueue->realCopyQueue << " graphics=" << (privateQueue->computeOnly() ? VK_NULL_HANDLE : privateQueue->queue) << '\n';
                     }
                 }
                 if (privateQueue->realCopyQueue && present_diagnostics::pacingProfileEnabled()) {
                     std::ostringstream line;
                     line << "framegen-vulkan: present diagnostics: operation=dmabuf-queue"
-                         << " family=2 index=" << *workerIndex << " compute=" << privateQueue->realCopyQueue
-                         << " graphics=" << privateQueue->queue << '\n';
+                         << " family=" << *family << " index=" << *workerIndex << " compute=" << privateQueue->realCopyQueue
+                         << " graphics=" << (privateQueue->computeOnly() ? VK_NULL_HANDLE : privateQueue->queue) << '\n';
                     present_diagnostics::writePacingProfileRecords(line.str());
                 }
                 // F9c: the private queue's tail timeline. Every submit on that queue signals
@@ -1390,7 +1402,7 @@ namespace {
                           << " host_acquire=" << (hostAcquireAvailable ? 1 : 0)
                           << '\n';
                 // GPU timestamps for the real present lead and split profiling.
-                if (privateQueue->queue) {
+                if (privateQueue->queue && !privateQueue->computeOnly()) {
                     privateQueue->marker = createPresentMarker(wrapper->second,
                         instance_info->copyCalibrationDevices.contains(*device));
                     if (privateQueue->marker) {
@@ -1469,9 +1481,9 @@ namespace {
                 }
             }
             const auto owned = instance_info->deferredPresentQueues.find(*device);
-            if (owned != instance_info->deferredPresentQueues.end() && owned->second->realCopyQueue) {
+            if (owned != instance_info->deferredPresentQueues.end() && owned->second->dmaCapable) {
                 const std::lock_guard lock(instance_info->apiLock);
-                instance_info->dmaDevices.emplace(*device, physdev);
+                instance_info->dmaDevices.emplace(*device, std::pair{physdev, owned->second->realCopyFamily});
             }
         } catch (const std::exception& e) {
             // Destroy layer-owned command pools/cache while the valid lower
@@ -1549,7 +1561,7 @@ namespace {
                 const std::lock_guard queueLock(owned->second->mutex);
                 const auto result = lower(owned->second->queue);
                 if (result != VK_SUCCESS) return result;
-                if (owned->second->realCopyQueue) {
+                if (owned->second->realCopyQueue && !owned->second->computeOnly()) {
                     const auto computeResult = lower(owned->second->realCopyQueue);
                     if (computeResult != VK_SUCCESS) return computeResult;
                 }
@@ -2491,7 +2503,7 @@ namespace {
             if (!reason) {
                 images = InternalSwapchainImages::create(vk, swapchain, application,
                     swapchainInfo.applicationExtent, swapchainInfo.images,
-                    imageCount, swapchainInfo.deferredPresentQueue, swapchainInfo.dmabufQueue != VK_NULL_HANDLE);
+                    imageCount, swapchainInfo.deferredPresentQueue, swapchainInfo.outputQueue != VK_NULL_HANDLE);
                 if (!images) {
                     reason = "allocation-failed";
                 }
@@ -2624,11 +2636,33 @@ namespace {
             };
             const auto ownedQueue = instance_info->deferredPresentQueues.find(device);
             const auto queues = instance_info->incompatiblePresentQueues.find(device);
+            const auto worker = ownedQueue == instance_info->deferredPresentQueues.end()
+                ? nullptr : ownedQueue->second;
+            const auto origin = surfaceOrigin(info->surface);
+            const bool outputRequested = worker && layer_info->root.dmaOutputRequested() &&
+                (origin == SurfaceOrigin::Wayland || origin == SurfaceOrigin::Xcb || origin == SurfaceOrigin::Xlib);
+            const auto support = outputRequested && worker->realCopyQueue
+                ? surfaceSupport(worker->realCopyFamily) : std::nullopt;
+            const bool supported = support.value_or(false) && computePresentEnabled();
+            OutputSharing sharing;
+            // Even when compute is full, a private graphics worker can present for
+            // another application family if both share the lower and internal images.
+            if (outputRequested && sharingFamilies.empty() &&
+                    !(info->flags & ~internalImageAllowedCreateFlags())) {
+                sharing.add(workFamily);
+                if (queues != instance_info->incompatiblePresentQueues.end())
+                    for (const auto& q : queues->second)
+                        sharing.add(q.family);
+            }
+            const auto routingFamilies = sharing.families.size() > 1
+                ? std::span<const uint32_t>{sharing.families} : sharingFamilies;
             const auto familyRoute = queues == instance_info->incompatiblePresentQueues.end()
                 ? PresentFamilyRoute::Caller
-                : selectPresentFamilyRoute(queues->second, sharingFamilies, workFamily,
-                    ownedQueue != instance_info->deferredPresentQueues.end(), surfaceSupport);
-            if (familyRoute == PresentFamilyRoute::Native) {
+                : selectPresentFamilyRoute(queues->second, routingFamilies, workFamily,
+                    worker != nullptr, surfaceSupport);
+            if (familyRoute == PresentFamilyRoute::Native ||
+                    (familyRoute == PresentFamilyRoute::Private && worker->computeOnly() &&
+                     !(supported && computeEligible(*info, newInfo)))) {
                 if (dma::enabled()) dma::select(info->surface, false, it->second, newInfo);
                 const auto result = createLowerSwapchain(newInfo, true);
                 if (result == VK_SUCCESS) {
@@ -2648,21 +2682,30 @@ namespace {
             const bool presentModeSurfaceQueries = instance_info->surfaceCapabilities2 &&
                 (instance_info->surfaceMaintenance1.khr || instance_info->surfaceMaintenance1.ext);
             dma::Surface transport;
+            bool computePresent = false;
             auto modification =
                 layer_info->root.modifySwapchainCreateInfo(
                     it->second, newInfo, winePassThroughHdr, presentModeSurfaceQueries,
                     [&, newInfo = &newInfo]() {
                         auto driverInfo = *newInfo;
-                        if (dma::enabled() && surfaceOrigin(info->surface) == SurfaceOrigin::Wayland) {
-                            triedDma = true;
-                            const bool eligible = ownedQueue != instance_info->deferredPresentQueues.end() &&
-                                ownedQueue->second->realCopyQueue && familyRoute == PresentFamilyRoute::Caller &&
-                                layer_info->root.dmaOutputRequested() && dmabufEligible(*info, driverInfo,
-                                    !imageFormatListOf(info->pNext).empty());
-                            transport = dma::select(info->surface, eligible, it->second, driverInfo);
+                        const bool wayland = dma::enabled() && origin == SurfaceOrigin::Wayland;
+                        const bool dmaCompatible = wayland && outputRequested && worker->dmaCapable &&
+                            familyRoute == PresentFamilyRoute::Caller && dmabufEligible(*info, driverInfo,
+                                !imageFormatListOf(info->pNext).empty());
+                        const auto route = chooseOutputRoute(supported, computeEligible(*info, driverInfo), dmaCompatible);
+                        computePresent = route == OutputRoute::Compute;
+                        if (wayland) {
+                            triedDma = route == OutputRoute::Dmabuf;
+                            transport = dma::select(info->surface, triedDma, it->second, driverInfo);
                             if (transport) driverInfo.surface = dma::shadow(transport);
                             else triedDma = false;
                         }
+                        if (computePresent || transport) {
+                            sharing.add(workFamily);
+                            sharing.add(worker->realCopyFamily);
+                        }
+                        if (!transport && (computePresent || familyRoute == PresentFamilyRoute::Private))
+                            sharing.apply(driverInfo);
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
                         // FI4c: the owned timing bits framegen-vulkan ORs into the request, and whether it added the timing
                         // bit (the application did not ask for it). A create ladder step can remove exactly these bits.
@@ -2798,6 +2841,13 @@ namespace {
                 dma::create(transport, it->second, *swapchain, newInfo.imageFormat,
                     newInfo.imageExtent, swapchainImages, ownedQueue->second->realCopyQueue);
             }
+            // A compute-only worker cannot service ordinary graphics WSI.
+            // Keep the original synchronous route if graphics has no spare queue.
+            const auto selected = worker && worker->computeOnly() && !computePresent && !transport
+                ? nullptr : worker;
+            std::cerr << "framegen-vulkan: output route=" << (transport ? "dmabuf" :
+                computePresent ? "compute-wsi" : "graphics-wsi")
+                << " generation_family=" << live->vk.queueFamilyIndex() << '\n';
             const SwapchainInfo swapchainInfo{
                 .images = std::move(swapchainImages),
                 .surface = info->surface,
@@ -2805,10 +2855,9 @@ namespace {
                 .x11Window = surfaceX11Window(info->surface),
                 .winePassThroughHdr = winePassThroughHdr,
                 .waylandPresentation = std::move(waylandPresentation),
-                .deferredPresentQueue = ownedQueue != instance_info->deferredPresentQueues.end()
-                    ? ownedQueue->second : nullptr,
-                .dmabufQueue = transport
-                    ? ownedQueue->second->realCopyQueue : VK_NULL_HANDLE,
+                .deferredPresentQueue = selected,
+                .externalOutput = bool(transport),
+                .outputQueue = transport || computePresent ? selected->realCopyQueue : VK_NULL_HANDLE,
                 .commitLeadUs = dma::commitLeadUs(transport),
                 .alternatePresentFamily = familyRoute == PresentFamilyRoute::Private,
                 .ownedPresentTiming = ownedPresentTiming,
@@ -2922,16 +2971,19 @@ namespace {
                 }
             }
 #endif
-            if (swapchainInfo.alternatePresentFamily)
-                live->alternateQueue = swapchainInfo.deferredPresentQueue;
-            installInternalSwapchainImages(*live, modification.applicationMaxImageCount, *info, *swapchain,
+            if (swapchainInfo.alternatePresentFamily && selected && !selected->computeOnly())
+                live->alternateQueue = selected;
+            auto application = *info;
+            if (swapchainInfo.outputQueue || swapchainInfo.alternatePresentFamily)
+                sharing.apply(application);
+            installInternalSwapchainImages(*live, modification.applicationMaxImageCount, application, *swapchain,
                 swapchainInfo);
 
             if (transport && !live->images) throw ls::error("DMA-BUF requires internal game images");
-            if (present_diagnostics::pacingProfileEnabled() && surfaceOrigin(info->surface) == SurfaceOrigin::Wayland) {
+            if (present_diagnostics::pacingProfileEnabled() && origin == SurfaceOrigin::Wayland) {
                 std::ostringstream line;
                 line << "framegen-vulkan: present diagnostics: operation=dmabuf-output swapchain=" << *swapchain
-                     << " active=" << bool(transport) << " compute=" << swapchainInfo.dmabufQueue
+                     << " active=" << bool(transport) << " compute=" << swapchainInfo.outputQueue
                      << " format=" << info->imageFormat << " colorspace=" << info->imageColorSpace
                      << " width=" << info->imageExtent.width << " height=" << info->imageExtent.height
                      << " images=" << swapchainInfo.images.size() << '\n';

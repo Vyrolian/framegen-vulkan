@@ -6,9 +6,9 @@ namespace dma {
 bool exported(VkImage);
 VkResult VKAPI_CALL commit(VkQueue, const VkPresentInfoKHR*);
 #endif
-inline PFN_vkQueuePresentKHR choose([[maybe_unused]] VkQueue queue, PFN_vkQueuePresentKHR lower) {
+inline PFN_vkQueuePresentKHR choose([[maybe_unused]] bool externalOutput, PFN_vkQueuePresentKHR lower) {
 #ifdef FGVK_WAYLAND_DMABUF
-    if (queue)
+    if (externalOutput)
         return commit;
 #endif
     return lower;

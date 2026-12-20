@@ -106,14 +106,16 @@ uint64_t handleBits(const Handle handle) {
     else return static_cast<uint64_t>(handle);
 }
 
-// A device-private queue from the same family as the application's graphics
-// queue. The application never receives this queue's index. Multiple surfaces
+// Private worker. If graphics is full the worker can use compute alone.
+// The application never receives this queue's index. Multiple surfaces
 // share the lock, but never hold it while sleeping.
 struct DeferredPresentQueue {
     VkQueue queue{};
     // Both private queues share the same host mutex.
     VkQueue realCopyQueue{};
     uint32_t realCopyFamily{VK_QUEUE_FAMILY_IGNORED};
+    bool dmaCapable{};
+    bool computeOnly() const { return queue && queue == realCopyQueue; }
     std::mutex mutex;
     // F10: set by the first failed host acquire signal (ImportSemaphoreFdKHR). It is never
     // cleared, so the device uses the queued acquire from then on.
@@ -598,7 +600,7 @@ public:
     DeferredPresent(std::shared_ptr<DeferredPresentQueue> queue,
             PFN_vkQueuePresentKHR present, VkDevice device = VK_NULL_HANDLE,
             PFN_vkQueueSubmit submit = nullptr, FailureDrain drain = {}, VkQueue direct = VK_NULL_HANDLE) :
-            device(device), queue(std::move(queue)), dmabufQueue(direct), present(present), queueSubmit(submit),
+            device(device), queue(std::move(queue)), outputQueue(direct), present(present), queueSubmit(submit),
             failureDrain(std::move(drain)),
             worker() {
         worker = std::thread([this] { run(); });
@@ -1378,8 +1380,8 @@ private:
     // retiring batch finds a free entry.
     std::array<std::optional<Completion>, 4> completedQueue{};
     std::shared_ptr<DeferredPresentQueue> queue;
-    VkQueue dmabufQueue{};
-    VkQueue lowerQueue() const noexcept { return dmabufQueue ? dmabufQueue : queue->queue; }
+    VkQueue outputQueue{};
+    VkQueue lowerQueue() const noexcept { return outputQueue ? outputQueue : queue->queue; }
     PFN_vkQueuePresentKHR present;
     // RA1: the lower markers of this worker's presents, set once by setReflexMarkers.
     ReflexMarkerSink reflexMarkers;
@@ -1428,7 +1430,7 @@ private:
             realPresentLeadNs.store(0, std::memory_order_relaxed);
         }
         realLeadState = state;
-        const bool requested = !dmabufQueue && (state & 1) != 0;
+        const bool requested = !outputQueue && (state & 1) != 0;
         if (requested && !queue->readMarkerSamples) {
             static std::atomic<bool> reported{false};
             if (!reported.exchange(true, std::memory_order_relaxed))
@@ -1863,7 +1865,7 @@ private:
         submitLowerLocked(job, ready, info, result);
         queue->endCall();
         result.finished = Clock::now();
-        if (!dmabufQueue) queue->markPresentLocked(ready.context, ready.source, result.feedback, job.generated);
+        if (!outputQueue) queue->markPresentLocked(ready.context, ready.source, result.feedback, job.generated);
         noteLeadCallLocked(ready, job.generated, result.started, unmoved);
         observeRealLeadLocked(ready.context);
         if (onScreenIds) noteOnScreenLocked(job, ready, *onScreenId, result.result);
@@ -2474,7 +2476,7 @@ private:
                 }
                 if (!prep.settled) {
                     auto wake = deadline;
-                    if (dmabufQueue && ready.commitLeadUs && ready.copyPhase == CopyPhase::Off && !realLeadOn)
+                    if (outputQueue && ready.commitLeadUs && ready.copyPhase == CopyPhase::Off && !realLeadOn)
                         wake = dma::commitWake(deadline, waitStarted, ready.outputInterval, ready.commitLeadUs);
                     timedCommit = wake < deadline;
                     waitForOutputDeadline(lock, ready, wake);
@@ -2805,7 +2807,7 @@ private:
                         if (job.copy.acquireProbe)
                             job.copy.acquireProbe->sample(job.copy.device,
                                 result.copyAcquireReturned, result.copyAcquireBounds);
-                        priorRealMarker = dmabufQueue ? 0 : queue->markPresentLocked(
+                        priorRealMarker = outputQueue ? 0 : queue->markPresentLocked(
                             ready.context, ready.source, result.feedback, job.generated);
                         noteLeadCallLocked(ready, job.generated, result.started, unmovedDeadline);
                         observeRealLeadLocked(ready.context);

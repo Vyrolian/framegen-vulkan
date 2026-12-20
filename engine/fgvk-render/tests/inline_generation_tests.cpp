@@ -77,6 +77,33 @@ namespace {
 
     void testPresentFamilyRoute() {
         using namespace fgvk::layer;
+        std::array<VkQueueFamilyProperties, 3> families{};
+        families[0].queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        families[0].queueCount = 1;
+        families[0].timestampValidBits = 64;
+        families[1].queueFlags = VK_QUEUE_COMPUTE_BIT;
+        families[1].queueCount = 2;
+        families[1].timestampValidBits = 64;
+        VkDeviceQueueCreateInfo requested{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = 1, .queueCount = 1};
+        const VkDeviceCreateInfo device{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = 1, .pQueueCreateInfos = &requested};
+        require(outputFamily(families, device) == 1, "single graphics queue prevented compute output");
+        requested.flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT;
+        require(!outputFamily(families, device), "reserved a protected compute queue");
+        requested.flags = 0;
+        requested.queueCount = 2;
+        require(!outputFamily(families, device), "reserved an application compute queue");
+        OutputSharing sharing;
+        VkSwapchainCreateInfoKHR app{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        auto lower = app;
+        sharing.add(0);
+        sharing.add(1);
+        sharing.add(1);
+        sharing.apply(lower);
+        require(lower.imageSharingMode == VK_SHARING_MODE_CONCURRENT && lower.queueFamilyIndexCount == 2 &&
+            lower.pQueueFamilyIndices[0] == 0 && lower.pQueueFamilyIndices[1] == 1 &&
+            app.imageSharingMode == VK_SHARING_MODE_EXCLUSIVE, "output sharing damaged the application request");
         const std::array queues{IncompatiblePresentQueue{1, 0}};
         const std::array shared{0u, 1u};
         const std::array rendererOnly{0u, 2u};

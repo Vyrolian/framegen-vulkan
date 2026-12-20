@@ -392,7 +392,7 @@ VkResult Swapchain::presentGeneratedFrames(
                 VK_ACCESS_NONE,
                 VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_IMAGE_LAYOUT_UNDEFINED,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, invocation.vk.queueFamilyIndex()
             ),
         };
         const std::array postBarriers{
@@ -400,7 +400,7 @@ VkResult Swapchain::presentGeneratedFrames(
                 VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_ACCESS_MEMORY_READ_BIT,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, invocation.vk.queueFamilyIndex()
             ),
         };
         commandBuffer.blitImage(invocation.vk,

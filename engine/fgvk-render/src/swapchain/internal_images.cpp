@@ -299,6 +299,7 @@ namespace fgvk::layer {
             const auto result = funcs.CreateCommandPool(device, &info, nullptr, &computeCopyPool);
             if (result != VK_SUCCESS) {
                 computeCopyPool = VK_NULL_HANDLE;
+                if (queue->computeOnly()) return false;
                 std::cerr << "framegen-vulkan: compute real copy unavailable: command pool result="
                           << static_cast<int>(result) << '\n';
             } else {
@@ -307,7 +308,7 @@ namespace fgvk::layer {
                 genPool = created;
                 computeRelease.emplace(vk, 0);
                 if (!allocateScratch(vk, application.imageFormat)) {
-                    std::cerr << "framegen-vulkan: DMA-BUF transfer buffer unavailable\n";
+                    std::cerr << "framegen-vulkan: output transfer buffer unavailable\n";
                     return false;
                 }
             }
@@ -347,7 +348,7 @@ namespace fgvk::layer {
         copies.resize(static_cast<size_t>(imageCount) * lowerCount);
         if (computeCopyPool) computeCopies.resize(copies.size());
         if (computeOutput)
-            std::cerr << "framegen-vulkan: DMA-BUF real copy: mode="
+            std::cerr << "framegen-vulkan: output real copy: mode="
                       << (computeCopyPool ? "compute" : "graphics")
                       << " graphics_family=" << copyFamily
                       << " compute_family=" << queue->realCopyFamily << '\n';
@@ -369,7 +370,6 @@ namespace fgvk::layer {
         const VkImageCreateFlags flags = internalImageCreateFlags(application.flags);
         const bool chainFormatList = (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0 &&
             !viewFormats.empty();
-        const std::array sharedFamilies{copyFamily, queue->realCopyFamily};
         images.reserve(imageCount);
         memories.reserve(imageCount);
         for (uint32_t i = 0; i < imageCount; ++i) {
@@ -385,10 +385,9 @@ namespace fgvk::layer {
                 .samples = VK_SAMPLE_COUNT_1_BIT,
                 .tiling = VK_IMAGE_TILING_OPTIMAL,
                 .usage = application.imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                .sharingMode = computeOutput ? VK_SHARING_MODE_CONCURRENT : application.imageSharingMode,
-                .queueFamilyIndexCount = computeOutput ? static_cast<uint32_t>(sharedFamilies.size())
-                    : application.queueFamilyIndexCount,
-                .pQueueFamilyIndices = computeOutput ? sharedFamilies.data() : application.pQueueFamilyIndices,
+                .sharingMode = application.imageSharingMode,
+                .queueFamilyIndexCount = application.queueFamilyIndexCount,
+                .pQueueFamilyIndices = application.pQueueFamilyIndices,
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
             };
             VkImage image{VK_NULL_HANDLE};

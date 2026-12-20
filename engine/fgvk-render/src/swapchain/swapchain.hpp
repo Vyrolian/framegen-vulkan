@@ -65,8 +65,9 @@ namespace fgvk::layer {
         bool winePassThroughHdr{false};
         std::shared_ptr<WaylandPresentationFeedback> waylandPresentation;
         std::shared_ptr<DeferredPresentQueue> deferredPresentQueue;
-        // Non-null only when the present callback commits to Wayland instead of Vulkan.
-        VkQueue dmabufQueue{};
+        // A private compute queue may present through Vulkan or an external transport.
+        bool externalOutput{};
+        VkQueue outputQueue{};
         unsigned commitLeadUs{};
         bool alternatePresentFamily{false};
         bool ownedPresentTiming{false};

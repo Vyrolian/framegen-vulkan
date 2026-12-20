@@ -112,9 +112,12 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
         }
 
         const auto owner = this->internalPresent ? this->internalPresent->keepAlive : nullptr;
-        const bool computeCopy = owner && owner->generatedPool() && this->info.dmabufQueue &&
+        const bool computeCopy = owner && owner->generatedPool() && this->info.outputQueue &&
             this->attachedGeneration() && this->info.format == VK_FORMAT_R8G8B8A8_UNORM &&
             this->colorPipeline.exchangeFormat == this->info.format && this->configuredFixedGeneratedFrames == 1;
+        // A compute-only worker cannot execute a graphics blit. Leave
+        // conversion on the foreground graphics queue in that case.
+        if (!computeCopy && this->info.deferredPresentQueue && this->info.deferredPresentQueue->computeOnly()) return false;
         std::vector<vk::CommandBuffer> copies;
         copies.reserve(this->info.images.size());
         for (const VkImage swapchainImage : this->info.images) {
@@ -162,7 +165,7 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
         }
         renderPass.generatedCopies = std::move(copies);
         renderPass.generatedOwner = computeCopy ? owner : nullptr;
-        if (this->info.dmabufQueue && present_diagnostics::pacingProfileEnabled()) {
+        if (this->info.outputQueue && present_diagnostics::pacingProfileEnabled()) {
             std::ostringstream line;
             line << "framegen-vulkan: present diagnostics: operation=queue-generated-copy context="
                  << this->diagnosticsState.contextId << " slot=" << slotIndex << " compute=" << computeCopy
@@ -254,7 +257,7 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
             resources.destinationImages.emplace_back(vk,
                 extent, pipeline.exchangeFormat,
                 backend::destinationExchangeImageUsage, std::nullopt, std::nullopt, nullptr,
-                this->info.dmabufQueue && this->info.deferredPresentQueue &&
+                this->info.outputQueue && this->info.deferredPresentQueue &&
                     this->info.deferredPresentQueue->realCopyQueue &&
                     pipeline.exchangeFormat == this->info.format && this->info.format == VK_FORMAT_R8G8B8A8_UNORM
                     ? this->info.deferredPresentQueue->realCopyFamily : VK_QUEUE_FAMILY_IGNORED);

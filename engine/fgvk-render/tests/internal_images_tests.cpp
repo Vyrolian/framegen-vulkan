@@ -32,6 +32,12 @@ namespace {
     }
 
     void testDmabufEligibility() {
+        static_assert(chooseOutputRoute(true, true, true) == OutputRoute::Compute);
+        static_assert(chooseOutputRoute(true, true, false) == OutputRoute::Compute);
+        static_assert(chooseOutputRoute(false, true, true) == OutputRoute::Dmabuf);
+        static_assert(chooseOutputRoute(true, false, true) == OutputRoute::Dmabuf);
+        static_assert(chooseOutputRoute(false, true, false) == OutputRoute::Graphics);
+        static_assert(chooseOutputRoute(true, false, false) == OutputRoute::Graphics);
         VkSwapchainCreateInfoKHR app{
             .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             .minImageCount = 3,
@@ -46,6 +52,18 @@ namespace {
             .presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR,
         };
         expect(dmabufEligible(app, app, false), "ordinary SDR output should be eligible");
+        auto lower = app;
+        lower.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        expect(computeEligible(app, lower) && !dmabufEligible(app, lower, false),
+            "native compute presentation must keep FIFO available");
+        lower.imageExtent.width /= 2;
+        expect(!computeEligible(app, lower), "scaled output selected compute");
+        lower = app;
+        lower.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        expect(!computeEligible(app, lower), "compute selected a non-transfer destination");
+        lower = app;
+        lower.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+        expect(!computeEligible(app, lower), "compute replaced the lower sharing contract");
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_wait2)
         // DXVK asks about timing, present waits and IDs in one query.
         VkSurfaceCapabilitiesPresentId2KHR ids{
@@ -85,7 +103,7 @@ namespace {
         expect(!dmabufEligible(app, app, true), "explicit timing must stay on driver presentation");
         app.flags = 0;
 #endif
-        auto lower = app;
+        lower = app;
         lower.imageExtent.width /= 2;
         expect(!dmabufEligible(app, lower, false), "scaled output bypassed WSI");
         lower = app;

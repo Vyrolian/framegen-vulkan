@@ -195,8 +195,8 @@ void Swapchain::createDeferredPresent(const vk::Vulkan& vk) {
             };
         }
         this->deferredPresent = std::make_unique<DeferredPresent>(this->info.deferredPresentQueue,
-            dma::choose(this->info.dmabufQueue, vk.df().QueuePresentKHR), vk.dev(), vk.df().QueueSubmit,
-            std::move(drain), this->info.dmabufQueue);
+            dma::choose(this->info.externalOutput, vk.df().QueuePresentKHR), vk.dev(), vk.df().QueueSubmit,
+            std::move(drain), this->info.outputQueue);
         this->deferredPresent->setReflexMarkers(this->reflexMarkers);
         this->attachDeferredOnScreen();
     } catch (const std::exception&) {
@@ -488,8 +488,8 @@ VkResult Swapchain::queuePresentWithRetirementFence(
             if (this->onScreen) onScreenLowerId = this->onScreen->lowerIds().allocate();
 #endif
         };
-        const auto presentOutput = dma::choose(this->info.dmabufQueue, vk.df().QueuePresentKHR);
-        const auto privateQueue = this->info.dmabufQueue ? this->info.dmabufQueue :
+        const auto presentOutput = dma::choose(this->info.externalOutput, vk.df().QueuePresentKHR);
+        const auto privateQueue = this->info.outputQueue ? this->info.outputQueue :
             (this->info.deferredPresentQueue ? this->info.deferredPresentQueue->queue : VK_NULL_HANDLE);
         const auto submitPresent = [&]() -> VkResult {
             this->realFramePacer.synchronousOutput();
@@ -517,7 +517,7 @@ VkResult Swapchain::queuePresentWithRetirementFence(
                         });
                     });
                     // T4: the private queue marker, outside the timed present bracket.
-                    if (!this->info.dmabufQueue)
+                    if (!this->info.outputQueue)
                         this->info.deferredPresentQueue->markPresentLocked(this->diagnosticsState.contextId,
                             this->sourceSerial, feedbackId, observation.generated);
                     return presented;
@@ -765,7 +765,7 @@ VkResult Swapchain::retireAcquiredImagesAndPresent(const vk::Vulkan& vk,
             VK_ACCESS_NONE,
             VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.queueFamilyIndex()
         );
 
         std::array<vk::Barrier, 2> postBarriers{};
@@ -775,7 +775,7 @@ VkResult Swapchain::retireAcquiredImagesAndPresent(const vk::Vulkan& vk,
                 VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_ACCESS_MEMORY_READ_BIT,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, vk.queueFamilyIndex()
         );
         if (last) {
             postBarriers.at(postBarrierCount++) = barrierHelper(
