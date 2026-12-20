@@ -227,6 +227,7 @@ Projection projectMotion(vec2 st,vec2 uv,vec3 a,vec3 b,vec3 mid,vec2 camera,bool
     vec2 h=fract(st);
     vec3 va=vec3(0.),vb=vec3(0.),color=vec3(0.);
     float mass=0.,speedSum=0.,slowWeight=0.;
+    float screenError=rgbDistance(a,b);
     [[dont_unroll]] for(int k=0;k<4;k++){
         int j=idx+k%2+9*(k/2);
         vec4 v=nodes[j];
@@ -260,7 +261,7 @@ Projection projectMotion(vec2 st,vec2 uv,vec3 a,vec3 b,vec3 mid,vec2 camera,bool
         aa=mix(aa,a,holdMix);
         bb=mix(bb,b,holdMix);
 #endif
-        vec3 projected=resolveMotion(j,uv,mix(aa,bb,t),error);
+        vec3 projected=resolveMotion(j,uv,mix(aa,bb,t),error,mid,screenError);
         color+=w*mix(projected,mid,fade);
         mass+=w;
         va+=w*aa;
