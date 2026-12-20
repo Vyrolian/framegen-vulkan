@@ -309,6 +309,454 @@ namespace fgvk::layer::entry {
     };
 #endif
 
+    constexpr std::array dmaNames{
+        "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier",
+        "VK_EXT_queue_family_foreign", "VK_KHR_external_memory_fd",
+        "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd", "VK_EXT_physical_device_drm"};
+
+    // The requests own the priorities and queue arrays referenced by VkDeviceCreateInfo.
+    // Keep them at a stable address until the driver has consumed the create request.
+    struct DeviceQueues {
+        std::optional<uint32_t> graphicsFamily;
+        std::optional<uint32_t> outputFamilyIndex;
+        std::optional<uint32_t> workerIndex;
+        bool dmaCapable{};
+        std::optional<PrivatePresentQueueRequest> graphics;
+        std::optional<PrivatePresentQueueRequest> worker;
+        std::array<float, 2> extraPriorities{1.f, 1.f};
+        std::vector<VkDeviceQueueCreateInfo> extraQueues;
+
+        DeviceQueues(const DeviceQueues&) = delete;
+        DeviceQueues& operator=(const DeviceQueues&) = delete;
+
+        DeviceQueues(VkPhysicalDevice physdev, const VkDeviceCreateInfo* info,
+                bool presentationDevice, bool frameGenerationInteropEnabled) {
+            graphicsFamily = presentationDevice
+                ? selectLayerQueueFamily(physdev, *info)
+                : std::nullopt;
+            uint32_t privateFamilyCount{};
+            instance_info->funcs.GetPhysicalDeviceQueueFamilyProperties(physdev, &privateFamilyCount, nullptr);
+            std::vector<VkQueueFamilyProperties> privateFamilies(privateFamilyCount);
+            instance_info->funcs.GetPhysicalDeviceQueueFamilyProperties(physdev, &privateFamilyCount, privateFamilies.data());
+            graphics.emplace(*info, privateFamilies,
+                frameGenerationInteropEnabled ? graphicsFamily : std::nullopt);
+            auto graphicsInfo = *info;
+            graphics->apply(graphicsInfo);
+            bool amdOutput = false;
+            const bool gamescope = layer_info->root.gamescopeSession();
+            const bool requestOutputQueue = gamescope
+                ? layer_info->root.workerOutputRequested() && computePresentEnabled()
+                : computePresentEnabled() || dma::enabled();
+            if (frameGenerationInteropEnabled && requestOutputQueue && graphicsFamily &&
+                    *graphicsFamily < privateFamilies.size() &&
+                    privateFamilies[*graphicsFamily].timestampValidBits == 64 &&
+                    instance_info->funcs.GetPhysicalDeviceProperties2) {
+                VkPhysicalDeviceProperties2 properties{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                instance_info->funcs.GetPhysicalDeviceProperties2(physdev, &properties);
+                const auto vendor = properties.properties.vendorID;
+                amdOutput = vendor == 0x1002 && computePresentEnabled();
+                if (vendor == 0x10de || amdOutput)
+                    outputFamilyIndex = outputFamily(privateFamilies, *info);
+                if (outputFamilyIndex && !gamescope && dma::enabled() && vendor == 0x10de && graphicsFamily == 0 && outputFamilyIndex == 2) {
+                    const auto available = lowerDeviceExtensions(physdev);
+                    dmaCapable = std::ranges::all_of(dmaNames, [&](const char* name) {
+                        return std::ranges::any_of(available, [&](const auto& extension) {
+                            return std::strcmp(extension.extensionName, name) == 0;
+                        });
+                    });
+                }
+            }
+            worker.emplace(graphicsInfo, privateFamilies, outputFamilyIndex);
+            workerIndex = worker->index;
+            if (outputFamilyIndex && !workerIndex) {
+                const std::span existing{graphicsInfo.pQueueCreateInfos, graphicsInfo.queueCreateInfoCount};
+                if (std::ranges::none_of(existing, [&](const auto& q) { return q.queueFamilyIndex == *outputFamilyIndex; })) {
+                    extraQueues.assign(existing.begin(), existing.end());
+                    const uint32_t count = amdOutput ? 1u : std::min(2u, privateFamilies[*outputFamilyIndex].queueCount);
+                    extraQueues.push_back(VkDeviceQueueCreateInfo{
+                        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                        .queueFamilyIndex = *outputFamilyIndex,
+                        .queueCount = count,
+                        .pQueuePriorities = extraPriorities.data(),
+                    });
+                    workerIndex = count - 1;
+                }
+            }
+        }
+
+        void apply(VkDeviceCreateInfo& newInfo) const {
+            graphics->apply(newInfo);
+            worker->apply(newInfo);
+            if (!extraQueues.empty()) {
+                newInfo.pQueueCreateInfos = extraQueues.data();
+                newInfo.queueCreateInfoCount = static_cast<uint32_t>(extraQueues.size());
+            }
+        }
+    };
+
+    // Preserve the application's extension order and append each missing extension once.
+    void addDeviceExtension(VkDeviceCreateInfo& info, std::vector<const char*>& names, const char* name) {
+        if (names.empty())
+            for (uint32_t i = 0; i < info.enabledExtensionCount; ++i)
+                names.push_back(info.ppEnabledExtensionNames[i]);
+        if (std::ranges::none_of(names, [name](const char* current) { return std::strcmp(name, current) == 0; }))
+            names.push_back(name);
+        info.enabledExtensionCount = static_cast<uint32_t>(names.size());
+        info.ppEnabledExtensionNames = names.data();
+    }
+
+    struct DeviceFeatures {
+        bool ownedPresentTiming{};
+        bool presentMeteringEnabled{};
+        bool copyCalibrationEnabled{};
+        bool presentRetirementEnabled{};
+        bool shaderFloat16Enabled{};
+        bool sleetEnabled{};
+        const char* appCalibratedTimestamps{};
+
+        void queryPresentation(VkPhysicalDevice physdev, const VkDeviceCreateInfo* info,
+                bool frameGenerationInteropEnabled) {
+#if defined(VK_NV_present_metering)
+            if (frameGenerationInteropEnabled && instance_info->funcs.GetPhysicalDeviceFeatures2) {
+                const auto extensions = lowerDeviceExtensions(physdev);
+                bool supplied = false;
+                for (auto* node = info->pNext; node && !supplied;) {
+                    const auto header = pNextHeader(node);
+                    supplied = header.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_METERING_FEATURES_NV;
+                    node = header.pNext;
+                }
+                if (!supplied && std::ranges::any_of(extensions, [](const auto& extension) {
+                        return std::strcmp(extension.extensionName, VK_NV_PRESENT_METERING_EXTENSION_NAME) == 0;
+                    })) {
+                    VkPhysicalDevicePresentMeteringFeaturesNV metering{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_METERING_FEATURES_NV};
+                    VkPhysicalDeviceFeatures2 features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &metering};
+                    instance_info->funcs.GetPhysicalDeviceFeatures2(physdev, &features);
+                    presentMeteringEnabled = metering.presentMetering;
+                }
+            }
+#endif
+#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
+            if (frameGenerationInteropEnabled && instance_info->surfaceCapabilities2 &&
+                    OwnedPresentTiming::ownsNamespace(*info) &&
+                    instance_info->funcs.GetPhysicalDeviceFeatures2) {
+                const auto extensions = lowerDeviceExtensions(physdev);
+                const auto supported = [&](const char* name) {
+                    return std::ranges::any_of(extensions, [name](const auto& extension) {
+                        return std::strcmp(extension.extensionName, name) == 0;
+                    });
+                };
+                if (supported(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) &&
+                        supported(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
+                        supported(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
+                    VkPhysicalDevicePresentId2FeaturesKHR ids{
+                        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR,
+                    };
+                    VkPhysicalDevicePresentTimingFeaturesEXT timing{
+                        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
+                        .pNext = &ids,
+                    };
+                    VkPhysicalDeviceFeatures2 features{
+                        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                        .pNext = &timing,
+                    };
+                    instance_info->funcs.GetPhysicalDeviceFeatures2(physdev, &features);
+                    ownedPresentTiming = ids.presentId2 && timing.presentTiming && timing.presentAtAbsoluteTime;
+                }
+            }
+#endif
+        }
+
+        void enableCalibration(VkPhysicalDevice physdev, VkDeviceCreateInfo& newInfo,
+                std::vector<const char*>& extensions) {
+            const auto supported = lowerDeviceExtensions(physdev);
+            const char* calibrationExtension{};
+            for (const auto* name : {VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME})
+                if (!calibrationExtension && std::ranges::any_of(supported, [name](const auto& extension) {
+                        return std::strcmp(extension.extensionName, name) == 0;
+                    })) calibrationExtension = name;
+            auto domains = reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR>(
+                layer_info->GetInstanceProcAddr(instance_info->handles.front(), "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"));
+            if (!domains) domains = reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR>(
+                layer_info->GetInstanceProcAddr(instance_info->handles.front(), "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"));
+            std::array<VkTimeDomainKHR, 8> supportedDomains{};
+            uint32_t count = supportedDomains.size();
+            if (calibrationExtension && domains && domains(physdev, &count, supportedDomains.data()) == VK_SUCCESS && count <= supportedDomains.size()) {
+                const auto available = std::span{supportedDomains}.first(count);
+                copyCalibrationEnabled = std::ranges::find(available, VK_TIME_DOMAIN_DEVICE_KHR) != available.end() &&
+                    std::ranges::find(available, VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) != available.end();
+            }
+            if (copyCalibrationEnabled) {
+                appCalibratedTimestamps = calibrationExtension;
+                addDeviceExtension(newInfo, extensions, calibrationExtension);
+            }
+        }
+
+        // All pNext nodes and extension storage stay in this scope through the lower call.
+        void create(VkPhysicalDevice physdev, const VkDeviceCreateInfo* info, const VkAllocationCallbacks* alloc,
+                VkDevice* device, const DeviceQueues& queues, bool presentationDevice,
+                bool frameGenerationInteropEnabled, const char* maintenanceExtension, bool& lowerDeviceCreated) {
+            VkDeviceCreateInfo newInfo = *info;
+            queues.apply(newInfo);
+            std::vector<const char*> extensions;
+            // With inline generation enabled (the default), the attached backend runs on this device, so it needs
+            // the features its own device would enable. Each is requested only when the physical device supports it, and
+            // the application's own requests are kept.
+            const bool inlineRequested = inlineGenerationRequested() && frameGenerationInteropEnabled &&
+                instance_info->funcs.GetPhysicalDeviceFeatures2 != nullptr;
+            VkPhysicalDeviceVulkan12Features inlineSupported12{
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            };
+            VkPhysicalDeviceFeatures2 inlineSupported{
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                .pNext = &inlineSupported12,
+            };
+            if (inlineRequested)
+                instance_info->funcs.GetPhysicalDeviceFeatures2(physdev, &inlineSupported);
+            vk::ShaderFloat16FeatureRequest inlineFp16(newInfo,
+                inlineRequested && layer_info->root.fp16RequestedAtStartup() &&
+                    inlineSupported12.shaderFloat16 == VK_TRUE);
+#if VK_HEADER_VERSION >= 365
+            SleetRequest sleet;
+            const auto* localFlow = std::getenv("FGVK_LOCAL_FLOW");
+            if (inlineRequested && layer_info->root.opticalAtStartup() &&
+                    (!localFlow || std::string_view(localFlow) != "0")) {
+                const auto owner = instance_info->sleetInstance(physdev);
+                sleetEnabled = owner && sleet.apply(owner, physdev, newInfo, layer_info->root.fp16RequestedAtStartup());
+            }
+#endif
+            VkPhysicalDeviceFeatures inlineFeatures{};
+            if (inlineRequested && inlineSupported.features.shaderStorageImageExtendedFormats == VK_TRUE &&
+                    !(newInfo.pEnabledFeatures && newInfo.pEnabledFeatures->shaderStorageImageExtendedFormats == VK_TRUE)) {
+                if (newInfo.pEnabledFeatures)
+                    inlineFeatures = *newInfo.pEnabledFeatures;
+                inlineFeatures.shaderStorageImageExtendedFormats = VK_TRUE;
+                newInfo.pEnabledFeatures = &inlineFeatures;
+            }
+#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
+            VkPhysicalDevicePresentId2FeaturesKHR timingIds{
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR,
+                .pNext = const_cast<void*>(newInfo.pNext),
+                .presentId2 = VK_TRUE,
+            };
+            VkPhysicalDevicePresentTimingFeaturesEXT timingFeatures{
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
+                .pNext = &timingIds,
+                .presentTiming = VK_TRUE,
+                .presentAtAbsoluteTime = VK_TRUE,
+            };
+            if (ownedPresentTiming) {
+                for (const auto* name : {VK_EXT_PRESENT_TIMING_EXTENSION_NAME,
+                        VK_KHR_PRESENT_ID_2_EXTENSION_NAME, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME})
+                    addDeviceExtension(newInfo, extensions, name);
+                newInfo.pNext = &timingFeatures;
+            }
+#endif
+#if defined(VK_NV_present_metering)
+            VkPhysicalDevicePresentMeteringFeaturesNV meteringFeatures{
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_METERING_FEATURES_NV,
+                .pNext = const_cast<void*>(newInfo.pNext), .presentMetering = VK_TRUE,
+            };
+            if (presentMeteringEnabled) {
+                addDeviceExtension(newInfo, extensions, VK_NV_PRESENT_METERING_EXTENSION_NAME);
+                newInfo.pNext = &meteringFeatures;
+            }
+#endif
+            // The per-submit probe can also observe a presentation device with frame generation off.
+            // Negotiate the calibration extension without adding a feature node.
+            const bool captureQueueSubmits = presentationDevice && layer_info->root.active() &&
+                present_diagnostics::pacingProfileEnabled() && queue_start::perSubmitEnabled();
+            if (captureQueueSubmits || (frameGenerationInteropEnabled &&
+                    (present_diagnostics::pacingGpuSplitProfileEnabled() || inlineRequested))) {
+                enableCalibration(physdev, newInfo, extensions);
+            }
+            if (queues.workerIndex && queues.dmaCapable)
+                for (auto name : dmaNames)
+                    addDeviceExtension(newInfo, extensions, name);
+
+            layer_info->root.modifyDeviceCreateInfo(
+                newInfo,
+                maintenanceExtension,
+                [&, newInfo = &newInfo]() {
+                    presentRetirementEnabled =
+                        swapchainMaintenance1Enabled(*newInfo);
+                    shaderFloat16Enabled = vk::shaderFloat16Enabled(newInfo->pNext);
+                    auto res = instance_info->funcs.CreateDevice(physdev, newInfo, alloc, device);
+                    present_diagnostics::traceVulkanSetup(layerRoleName, *info, *newInfo,
+                        res, res == VK_SUCCESS ? *device : VK_NULL_HANDLE, physdev);
+                    if (res != VK_SUCCESS)
+                        throw ls::vulkan_error(res, "vkCreateDevice() failed");
+                    lowerDeviceCreated = true;
+                }
+            );
+        }
+
+        void registerCapabilities(VkDevice device, const VkDeviceCreateInfo* info) const {
+            if (presentRetirementEnabled)
+                instance_info->presentRetirementDevices.insert(device);
+            if (ownedPresentTiming)
+                instance_info->presentTimingDevices.insert(device);
+            if (presentMeteringEnabled)
+                instance_info->presentMeteringDevices.insert(device);
+            if (copyCalibrationEnabled)
+                instance_info->copyCalibrationDevices.insert(device);
+            if (applicationOwnsPresentationTiming(*info))
+                instance_info->applicationTimingDevices.insert(device);
+            if (enablesApplicationPresentId2Wait2(info->pNext))
+                instance_info->presentFeedbackDevices.insert(device);
+        }
+    };
+
+    void initializePrivateQueues(vk::Vulkan& vk, const VkDeviceCreateInfo* info, const DeviceQueues& queues) {
+        const auto device = vk.dev();
+        const auto family = queues.outputFamilyIndex;
+        const auto workerIndex = queues.workerIndex;
+        const auto graphicsIndex = queues.graphics->index;
+        if (!graphicsIndex && !workerIndex) return;
+        auto privateQueue = std::make_shared<DeferredPresentQueue>();
+        if (graphicsIndex)
+            vk.df().GetDeviceQueue(device, *queues.graphicsFamily,
+                *graphicsIndex, &privateQueue->queue);
+        if (privateQueue->queue && vk.loaderdatafunc()) {
+            const auto result = (*vk.loaderdatafunc())(device, privateQueue->queue);
+            if (result != VK_SUCCESS) privateQueue->queue = VK_NULL_HANDLE;
+        }
+        if (family && workerIndex) {
+            vk.df().GetDeviceQueue(device, *family, *workerIndex, &privateQueue->realCopyQueue);
+            if (privateQueue->realCopyQueue && vk.loaderdatafunc() &&
+                    (*vk.loaderdatafunc())(device, privateQueue->realCopyQueue) != VK_SUCCESS)
+                privateQueue->realCopyQueue = VK_NULL_HANDLE;
+            if (privateQueue->realCopyQueue) {
+                privateQueue->realCopyFamily = *family;
+                privateQueue->dmaCapable = queues.dmaCapable;
+                if (!privateQueue->queue) privateQueue->queue = privateQueue->realCopyQueue;
+                std::cerr << "framegen-vulkan: private output queue family=" << *family << " index=" << *workerIndex
+                          << " compute=" << privateQueue->realCopyQueue << " graphics=" << (privateQueue->computeOnly() ? VK_NULL_HANDLE : privateQueue->queue) << '\n';
+            }
+        }
+        if (privateQueue->realCopyQueue && present_diagnostics::pacingProfileEnabled()) {
+            std::ostringstream line;
+            line << "framegen-vulkan: present diagnostics: operation=dmabuf-queue"
+                 << " family=" << *family << " index=" << *workerIndex << " compute=" << privateQueue->realCopyQueue
+                 << " graphics=" << (privateQueue->computeOnly() ? VK_NULL_HANDLE : privateQueue->queue) << '\n';
+            present_diagnostics::writePacingProfileRecords(line.str());
+        }
+        // The private queue's tail timeline. Every submit on that queue signals
+        // it, and the host acquire signal reads it. On failure it stays null and the
+        // acquire is always queued.
+        if (privateQueue->queue) {
+            const VkSemaphoreTypeCreateInfo tailType{
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+                .initialValue = 0,
+            };
+            const VkSemaphoreCreateInfo tailInfo{
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                .pNext = &tailType,
+            };
+            VkSemaphore tail{VK_NULL_HANDLE};
+            if (vk.df().CreateSemaphore(device, &tailInfo, nullptr, &tail) == VK_SUCCESS)
+                privateQueue->tail = tail;
+            // The submit history exists only with the pacing profile.
+            privateQueue->history = present_diagnostics::pacingProfileEnabled();
+        }
+        // The host acquire signal needs the tail timeline and both counter functions.
+        // It is also refused for the device's lifetime after a failed import.
+        const bool hostAcquireAvailable = privateQueue->tail != VK_NULL_HANDLE &&
+            vk.df().GetSemaphoreCounterValueKHR != nullptr &&
+            vk.df().ImportSemaphoreFdKHR != nullptr;
+        std::cerr << "framegen-vulkan: internal acquire queue: internal_prepare="
+                  << 1
+                  << " acquire_tail=" << (privateQueue->tail != VK_NULL_HANDLE ? 1 : 0)
+                  << " host_acquire=" << (hostAcquireAvailable ? 1 : 0)
+                  << '\n';
+        // GPU timestamps for the real present lead and split profiling.
+        if (privateQueue->queue && !privateQueue->computeOnly()) {
+            privateQueue->marker = createPresentMarker(vk,
+                instance_info->copyCalibrationDevices.contains(device));
+            if (privateQueue->marker) {
+                privateQueue->markAfterPresent = &presentMarkerAfterPresent;
+                if (realPresentLeadEnvironment() != 0) privateQueue->readMarkerSamples = &readPresentMarkerSamples;
+            }
+        }
+        // An out-of-band queue type on the private present queue only (never the application's queues),
+        // and only when the application enabled VK_NV_low_latency2 on this device.
+        const auto requested = reflexOutOfBandRequest();
+        if (privateQueue->queue && requested != ReflexOutOfBandType::None) {
+            const auto applicationExtensions = std::span{info->ppEnabledExtensionNames, info->enabledExtensionCount};
+            const bool enabled = std::ranges::any_of(applicationExtensions, [](const char* name) {
+                return std::strcmp(name, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) == 0;
+            });
+            const auto notify = enabled ? reinterpret_cast<PFN_vkQueueNotifyOutOfBandNV>(
+                instance_info->funcs.GetDeviceProcAddr(device, "vkQueueNotifyOutOfBandNV")) : nullptr;
+            const VkOutOfBandQueueTypeInfoNV typeInfo{
+                .sType = VK_STRUCTURE_TYPE_OUT_OF_BAND_QUEUE_TYPE_INFO_NV,
+                .pNext = nullptr,
+                .queueType = requested == ReflexOutOfBandType::Present
+                    ? VK_OUT_OF_BAND_QUEUE_TYPE_PRESENT_NV : VK_OUT_OF_BAND_QUEUE_TYPE_RENDER_NV,
+            };
+            const bool applied = notify != nullptr;
+            if (applied) notify(privateQueue->queue, &typeInfo);
+            reflexOutOfBandApplied.store(applied ? static_cast<uint32_t>(requested) : 0u,
+                std::memory_order_relaxed);
+            std::cerr << "framegen-vulkan: reflex out-of-band queue: type="
+                      << (requested == ReflexOutOfBandType::Present ? "present" : "render")
+                      << " applied=" << (applied ? 1 : 0) << '\n';
+        }
+        if (privateQueue->queue)
+            instance_info->deferredPresentQueues.emplace(device, std::move(privateQueue));
+    }
+
+    void registerApplicationQueues(vk::Vulkan& vk, const VkDeviceCreateInfo* info, uint32_t graphicsFamily) {
+        const auto device = vk.dev();
+        // Queue handles are stable for the device lifetime. Register
+        // every ordinary queue the application requested so scaling can
+        // submit only on the exact externally-synchronized presentation
+        // queue and only with a compatible command-pool family.
+        for (uint32_t i = 0; i < info->queueCreateInfoCount; ++i) {
+            const auto& requested = info->pQueueCreateInfos[i];
+            if (requested.flags != 0 || requested.queueFamilyIndex != graphicsFamily) {
+                instance_info->incompatiblePresentQueues[device].push_back(
+                    {requested.queueFamilyIndex, requested.flags});
+            }
+            if (requested.flags != 0) {
+                continue;
+            }
+            for (uint32_t queueIndex = 0;
+                    queueIndex < requested.queueCount; ++queueIndex) {
+                VkQueue queue{VK_NULL_HANDLE};
+                vk.df().GetDeviceQueue(
+                    device, requested.queueFamilyIndex,
+                    queueIndex, &queue
+                );
+                if (queue == VK_NULL_HANDLE)
+                    continue;
+                if (queue != vk.defaultQueue() &&
+                        vk.loaderdatafunc()) {
+                    const auto loaderResult =
+                        (*vk.loaderdatafunc())(device, queue);
+                    if (loaderResult != VK_SUCCESS) {
+                        throw ls::vulkan_error(
+                            loaderResult,
+                            "vkSetDeviceLoaderData() failed for application queue"
+                        );
+                    }
+                }
+                instance_info->queueIdentities.insert_or_assign(
+                    queue,
+                    InstanceInfo::QueueIdentity{
+                        .device = device,
+                        .familyIndex = requested.queueFamilyIndex,
+                    }
+                );
+            }
+        }
+        const auto owned = instance_info->deferredPresentQueues.find(device);
+        if (owned != instance_info->deferredPresentQueues.end() && owned->second->dmaCapable) {
+            const std::lock_guard lock(instance_info->apiLock);
+            instance_info->dmaDevices.emplace(device, std::pair{vk.physdev(), owned->second->realCopyFamily});
+        }
+    }
+
     VkResult myvkCreateDevice(
             VkPhysicalDevice physdev,
             const VkDeviceCreateInfo* info,
@@ -373,121 +821,9 @@ namespace fgvk::layer::entry {
                 physdev, presentationDevice && presentationRetirementRequired(
                     frameGenerationInteropEnabled)
             );
-        const auto layerQueueFamily = presentationDevice
-            ? selectLayerQueueFamily(physdev, *info)
-            : std::nullopt;
-        uint32_t privateFamilyCount{};
-        instance_info->funcs.GetPhysicalDeviceQueueFamilyProperties(physdev, &privateFamilyCount, nullptr);
-        std::vector<VkQueueFamilyProperties> privateFamilies(privateFamilyCount);
-        instance_info->funcs.GetPhysicalDeviceQueueFamilyProperties(physdev, &privateFamilyCount, privateFamilies.data());
-        const PrivatePresentQueueRequest privatePresentQueue(*info, privateFamilies,
-            frameGenerationInteropEnabled ? layerQueueFamily : std::nullopt);
-        auto graphicsInfo = *info;
-        privatePresentQueue.apply(graphicsInfo);
-        constexpr std::array dmaNames{
-            "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier",
-            "VK_EXT_queue_family_foreign", "VK_KHR_external_memory_fd",
-            "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd", "VK_EXT_physical_device_drm"};
-        std::optional<uint32_t> family;
-        bool dmaCapable = false;
-        bool amdOutput = false;
-        const bool gamescope = layer_info->root.gamescopeSession();
-        const bool requestOutputQueue = gamescope
-            ? layer_info->root.workerOutputRequested() && computePresentEnabled()
-            : computePresentEnabled() || dma::enabled();
-        if (frameGenerationInteropEnabled && requestOutputQueue && layerQueueFamily &&
-                *layerQueueFamily < privateFamilies.size() &&
-                privateFamilies[*layerQueueFamily].timestampValidBits == 64 &&
-                instance_info->funcs.GetPhysicalDeviceProperties2) {
-            VkPhysicalDeviceProperties2 properties{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-            instance_info->funcs.GetPhysicalDeviceProperties2(physdev, &properties);
-            const auto vendor = properties.properties.vendorID;
-            amdOutput = vendor == 0x1002 && computePresentEnabled();
-            if (vendor == 0x10de || amdOutput)
-                family = outputFamily(privateFamilies, *info);
-            if (family && !gamescope && dma::enabled() && vendor == 0x10de && layerQueueFamily == 0 && family == 2) {
-                const auto available = lowerDeviceExtensions(physdev);
-                dmaCapable = std::ranges::all_of(dmaNames, [&](const char* name) {
-                    return std::ranges::any_of(available, [&](const auto& extension) {
-                        return std::strcmp(extension.extensionName, name) == 0;
-                    });
-                });
-            }
-        }
-        const PrivatePresentQueueRequest workerRequest(graphicsInfo, privateFamilies, family);
-        auto workerIndex = workerRequest.index;
-        std::array<float, 2> extraPriorities{1.f,1.f};
-        std::vector<VkDeviceQueueCreateInfo> extraQueues;
-        if (family && !workerIndex) {
-            const std::span existing{graphicsInfo.pQueueCreateInfos, graphicsInfo.queueCreateInfoCount};
-            if (std::ranges::none_of(existing, [&](const auto& q) { return q.queueFamilyIndex == *family; })) {
-                extraQueues.assign(existing.begin(), existing.end());
-                const uint32_t count = amdOutput ? 1u : std::min(2u, privateFamilies[*family].queueCount);
-                extraQueues.push_back(VkDeviceQueueCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-                    .queueFamilyIndex = *family,
-                    .queueCount = count,
-                    .pQueuePriorities = extraPriorities.data(),
-                });
-                workerIndex = count - 1;
-            }
-        }
-        bool ownedPresentTiming = false;
-        bool presentMeteringEnabled = false;
-#if defined(VK_NV_present_metering)
-        if (frameGenerationInteropEnabled && instance_info->funcs.GetPhysicalDeviceFeatures2) {
-            const auto extensions = lowerDeviceExtensions(physdev);
-            bool supplied = false;
-            for (auto* node = info->pNext; node && !supplied;) {
-                const auto header = pNextHeader(node);
-                supplied = header.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_METERING_FEATURES_NV;
-                node = header.pNext;
-            }
-            if (!supplied && std::ranges::any_of(extensions, [](const auto& extension) {
-                    return std::strcmp(extension.extensionName, VK_NV_PRESENT_METERING_EXTENSION_NAME) == 0;
-                })) {
-                VkPhysicalDevicePresentMeteringFeaturesNV metering{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_METERING_FEATURES_NV};
-                VkPhysicalDeviceFeatures2 features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &metering};
-                instance_info->funcs.GetPhysicalDeviceFeatures2(physdev, &features);
-                presentMeteringEnabled = metering.presentMetering;
-            }
-        }
-#endif
-        bool copyCalibrationEnabled = false;
-#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
-        if (frameGenerationInteropEnabled && instance_info->surfaceCapabilities2 &&
-                OwnedPresentTiming::ownsNamespace(*info) &&
-                instance_info->funcs.GetPhysicalDeviceFeatures2) {
-            const auto extensions = lowerDeviceExtensions(physdev);
-            const auto supported = [&](const char* name) {
-                return std::ranges::any_of(extensions, [name](const auto& extension) {
-                    return std::strcmp(extension.extensionName, name) == 0;
-                });
-            };
-            if (supported(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) &&
-                    supported(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
-                    supported(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
-                VkPhysicalDevicePresentId2FeaturesKHR ids{
-                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR,
-                };
-                VkPhysicalDevicePresentTimingFeaturesEXT timing{
-                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
-                    .pNext = &ids,
-                };
-                VkPhysicalDeviceFeatures2 features{
-                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                    .pNext = &timing,
-                };
-                instance_info->funcs.GetPhysicalDeviceFeatures2(physdev, &features);
-                ownedPresentTiming = ids.presentId2 && timing.presentTiming && timing.presentAtAbsoluteTime;
-            }
-        }
-#endif
-        bool presentRetirementEnabled = false;
-        bool shaderFloat16Enabled = false;
-        bool sleetEnabled = false;
-        // The calibrated-timestamps extension enabled on the application device, passed to its wrapper.
-        const char* appCalibratedTimestamps{};
+        const DeviceQueues queues(physdev, info, presentationDevice, frameGenerationInteropEnabled);
+        DeviceFeatures features;
+        features.queryPresentation(physdev, info, frameGenerationInteropEnabled);
         bool lowerDeviceCreated = false;
         const auto rollbackCreatedDevice = [&]() noexcept {
             if (!lowerDeviceCreated || !device || *device == VK_NULL_HANDLE)
@@ -510,152 +846,8 @@ namespace fgvk::layer::entry {
 
         // create device
         try {
-            VkDeviceCreateInfo newInfo = *info;
-            privatePresentQueue.apply(newInfo);
-            workerRequest.apply(newInfo);
-            if (!extraQueues.empty()) {
-                newInfo.pQueueCreateInfos = extraQueues.data();
-                newInfo.queueCreateInfoCount = static_cast<uint32_t>(extraQueues.size());
-            }
-            // With inline generation enabled (the default), the attached backend runs on this device, so it needs
-            // the features its own device would enable. Each is requested only when the physical device supports it, and
-            // the application's own requests are kept.
-            const bool inlineRequested = inlineGenerationRequested() && frameGenerationInteropEnabled &&
-                instance_info->funcs.GetPhysicalDeviceFeatures2 != nullptr;
-            VkPhysicalDeviceVulkan12Features inlineSupported12{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-            };
-            VkPhysicalDeviceFeatures2 inlineSupported{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                .pNext = &inlineSupported12,
-            };
-            if (inlineRequested)
-                instance_info->funcs.GetPhysicalDeviceFeatures2(physdev, &inlineSupported);
-            vk::ShaderFloat16FeatureRequest inlineFp16(newInfo,
-                inlineRequested && layer_info->root.fp16RequestedAtStartup() &&
-                    inlineSupported12.shaderFloat16 == VK_TRUE);
-#if VK_HEADER_VERSION >= 365
-            SleetRequest sleet;
-            const auto* localFlow = std::getenv("FGVK_LOCAL_FLOW");
-            if (inlineRequested && layer_info->root.opticalAtStartup() &&
-                    (!localFlow || std::string_view(localFlow) != "0")) {
-                const auto owner = instance_info->sleetInstance(physdev);
-                sleetEnabled = owner && sleet.apply(owner, physdev, newInfo, layer_info->root.fp16RequestedAtStartup());
-            }
-#endif
-            VkPhysicalDeviceFeatures inlineFeatures{};
-            if (inlineRequested && inlineSupported.features.shaderStorageImageExtendedFormats == VK_TRUE &&
-                    !(newInfo.pEnabledFeatures && newInfo.pEnabledFeatures->shaderStorageImageExtendedFormats == VK_TRUE)) {
-                if (newInfo.pEnabledFeatures)
-                    inlineFeatures = *newInfo.pEnabledFeatures;
-                inlineFeatures.shaderStorageImageExtendedFormats = VK_TRUE;
-                newInfo.pEnabledFeatures = &inlineFeatures;
-            }
-#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
-            std::vector<const char*> timingExtensions;
-            VkPhysicalDevicePresentId2FeaturesKHR timingIds{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR,
-                .pNext = const_cast<void*>(newInfo.pNext),
-                .presentId2 = VK_TRUE,
-            };
-            VkPhysicalDevicePresentTimingFeaturesEXT timingFeatures{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
-                .pNext = &timingIds,
-                .presentTiming = VK_TRUE,
-                .presentAtAbsoluteTime = VK_TRUE,
-            };
-            if (ownedPresentTiming) {
-                for (uint32_t i = 0; i < newInfo.enabledExtensionCount; ++i)
-                    timingExtensions.push_back(newInfo.ppEnabledExtensionNames[i]);
-                for (const auto* name : {VK_EXT_PRESENT_TIMING_EXTENSION_NAME,
-                        VK_KHR_PRESENT_ID_2_EXTENSION_NAME, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME}) {
-                    if (!std::ranges::any_of(timingExtensions, [name](const auto* existing) {
-                            return std::strcmp(name, existing) == 0;
-                        }))
-                        timingExtensions.push_back(name);
-                }
-                newInfo.enabledExtensionCount = static_cast<uint32_t>(timingExtensions.size());
-                newInfo.ppEnabledExtensionNames = timingExtensions.data();
-                newInfo.pNext = &timingFeatures;
-            }
-#endif
-#if defined(VK_NV_present_metering)
-            std::vector<const char*> meteringExtensions;
-            VkPhysicalDevicePresentMeteringFeaturesNV meteringFeatures{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_METERING_FEATURES_NV,
-                .pNext = const_cast<void*>(newInfo.pNext), .presentMetering = VK_TRUE,
-            };
-            if (presentMeteringEnabled) {
-                for (uint32_t i = 0; i < newInfo.enabledExtensionCount; ++i)
-                    meteringExtensions.push_back(newInfo.ppEnabledExtensionNames[i]);
-                if (std::ranges::none_of(meteringExtensions, [](const char* name) {
-                        return std::strcmp(name, VK_NV_PRESENT_METERING_EXTENSION_NAME) == 0;
-                    })) meteringExtensions.push_back(VK_NV_PRESENT_METERING_EXTENSION_NAME);
-                newInfo.enabledExtensionCount = static_cast<uint32_t>(meteringExtensions.size());
-                newInfo.ppEnabledExtensionNames = meteringExtensions.data();
-                newInfo.pNext = &meteringFeatures;
-            }
-#endif
-            // The per-submit probe can also observe a presentation device with frame generation off.
-            // Negotiate the calibration extension without adding a feature node.
-            const bool captureQueueSubmits = presentationDevice && layer_info->root.active() &&
-                present_diagnostics::pacingProfileEnabled() && queue_start::perSubmitEnabled();
-            std::vector<const char*> copyCalibrationExtensions;
-            if (captureQueueSubmits || (frameGenerationInteropEnabled &&
-                    (present_diagnostics::pacingGpuSplitProfileEnabled() || inlineRequested))) {
-                const auto supported = lowerDeviceExtensions(physdev);
-                const char* calibrationExtension{};
-                for (const auto* name : {VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME})
-                    if (!calibrationExtension && std::ranges::any_of(supported, [name](const auto& extension) {
-                            return std::strcmp(extension.extensionName, name) == 0;
-                        })) calibrationExtension = name;
-                auto domains = reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR>(
-                    layer_info->GetInstanceProcAddr(instance_info->handles.front(), "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"));
-                if (!domains) domains = reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR>(
-                    layer_info->GetInstanceProcAddr(instance_info->handles.front(), "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"));
-                std::array<VkTimeDomainKHR, 8> supportedDomains{};
-                uint32_t count = supportedDomains.size();
-                if (calibrationExtension && domains && domains(physdev, &count, supportedDomains.data()) == VK_SUCCESS && count <= supportedDomains.size()) {
-                    const auto available = std::span{supportedDomains}.first(count);
-                    copyCalibrationEnabled = std::ranges::find(available, VK_TIME_DOMAIN_DEVICE_KHR) != available.end() &&
-                        std::ranges::find(available, VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) != available.end();
-                }
-                if (copyCalibrationEnabled) {
-                    appCalibratedTimestamps = calibrationExtension;
-                    for (uint32_t i = 0; i < newInfo.enabledExtensionCount; ++i)
-                        copyCalibrationExtensions.push_back(newInfo.ppEnabledExtensionNames[i]);
-                    if (!std::ranges::any_of(copyCalibrationExtensions, [calibrationExtension](const char* name) {
-                            return std::strcmp(name, calibrationExtension) == 0;
-                        })) copyCalibrationExtensions.push_back(calibrationExtension);
-                    newInfo.enabledExtensionCount = static_cast<uint32_t>(copyCalibrationExtensions.size());
-                    newInfo.ppEnabledExtensionNames = copyCalibrationExtensions.data();
-                }
-            }
-            std::vector<const char*> dmaExtensions;
-            if (workerIndex && dmaCapable) {
-                dmaExtensions.assign(newInfo.ppEnabledExtensionNames,
-                    newInfo.ppEnabledExtensionNames + newInfo.enabledExtensionCount);
-                for (auto name : dmaNames)
-                    if (!std::ranges::any_of(dmaExtensions, [name](auto old){ return !std::strcmp(name, old); }))
-                        dmaExtensions.push_back(name);
-                newInfo.enabledExtensionCount = static_cast<uint32_t>(dmaExtensions.size());
-                newInfo.ppEnabledExtensionNames = dmaExtensions.data();
-            }
-            layer_info->root.modifyDeviceCreateInfo(
-                newInfo,
-                swapchainMaintenance1Extension.value_or(nullptr),
-                [&, newInfo = &newInfo]() {
-                    presentRetirementEnabled =
-                        swapchainMaintenance1Enabled(*newInfo);
-                    shaderFloat16Enabled = vk::shaderFloat16Enabled(newInfo->pNext);
-                    auto res = instance_info->funcs.CreateDevice(physdev, newInfo, alloc, device);
-                    present_diagnostics::traceVulkanSetup(layerRoleName, *info, *newInfo,
-                        res, res == VK_SUCCESS ? *device : VK_NULL_HANDLE, physdev);
-                    if (res != VK_SUCCESS)
-                        throw ls::vulkan_error(res, "vkCreateDevice() failed");
-                    lowerDeviceCreated = true;
-                }
-            );
+            features.create(physdev, info, alloc, device, queues, presentationDevice, frameGenerationInteropEnabled,
+                swapchainMaintenance1Extension.value_or(nullptr), lowerDeviceCreated);
         } catch (const ls::vulkan_error& e) {
             rollbackCreatedDevice();
             if (e.error() == VK_ERROR_EXTENSION_NOT_PRESENT)
@@ -675,18 +867,7 @@ namespace fgvk::layer::entry {
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
 
-        if (presentRetirementEnabled)
-            instance_info->presentRetirementDevices.insert(*device);
-        if (ownedPresentTiming)
-            instance_info->presentTimingDevices.insert(*device);
-        if (presentMeteringEnabled)
-            instance_info->presentMeteringDevices.insert(*device);
-        if (copyCalibrationEnabled)
-            instance_info->copyCalibrationDevices.insert(*device);
-        if (applicationOwnsPresentationTiming(*info))
-            instance_info->applicationTimingDevices.insert(*device);
-        if (enablesApplicationPresentId2Wait2(info->pNext))
-            instance_info->presentFeedbackDevices.insert(*device);
+        features.registerCapabilities(*device, info);
 
         // No game profile matched when this device was created. Keep only the
         // layer lifecycle hooks needed to chain and clean up correctly; all
@@ -720,7 +901,7 @@ namespace fgvk::layer::entry {
             instance_info->incompatiblePresentQueues.erase(*device);
         };
         try {
-            if (!layerQueueFamily) {
+            if (!queues.graphicsFamily) {
                 throw ls::error("the application did not create an ordinary graphics queue family");
             }
             auto [wrapper, inserted] = instance_info->devices.emplace(
@@ -728,160 +909,20 @@ namespace fgvk::layer::entry {
                 vk::Vulkan(
                     instance_info->handles.front(), *device, physdev,
                     instance_info->funcs, dmaDispatch(vk::initVulkanDeviceFuncs(instance_info->funcs, *device,
-                        true, frameGenerationInteropEnabled), workerIndex && dmaCapable),
-                    *layerQueueFamily,
+                        true, frameGenerationInteropEnabled), queues.workerIndex && queues.dmaCapable),
+                    *queues.graphicsFamily,
                     frameGenerationInteropEnabled,
-                    true, setLoaderData, std::nullopt, shaderFloat16Enabled, appCalibratedTimestamps
+                    true, setLoaderData, std::nullopt, features.shaderFloat16Enabled, features.appCalibratedTimestamps
                 )
             );
             if (!inserted)
                 throw ls::error("duplicate Vulkan device handle");
             layerDeviceInserted = true;
-            if (sleetEnabled)
+            if (features.sleetEnabled)
                 wrapper->second.enableSleet();
 
-            if (privatePresentQueue.index || workerIndex) {
-                auto privateQueue = std::make_shared<DeferredPresentQueue>();
-                if (privatePresentQueue.index)
-                    wrapper->second.df().GetDeviceQueue(*device, *layerQueueFamily,
-                        *privatePresentQueue.index, &privateQueue->queue);
-                if (privateQueue->queue && wrapper->second.loaderdatafunc()) {
-                    const auto result = (*wrapper->second.loaderdatafunc())(*device, privateQueue->queue);
-                    if (result != VK_SUCCESS) privateQueue->queue = VK_NULL_HANDLE;
-                }
-                if (family && workerIndex) {
-                    wrapper->second.df().GetDeviceQueue(*device, *family, *workerIndex, &privateQueue->realCopyQueue);
-                    if (privateQueue->realCopyQueue && wrapper->second.loaderdatafunc() &&
-                            (*wrapper->second.loaderdatafunc())(*device, privateQueue->realCopyQueue) != VK_SUCCESS)
-                        privateQueue->realCopyQueue = VK_NULL_HANDLE;
-                    if (privateQueue->realCopyQueue) {
-                        privateQueue->realCopyFamily = *family;
-                        privateQueue->dmaCapable = dmaCapable;
-                        if (!privateQueue->queue) privateQueue->queue = privateQueue->realCopyQueue;
-                        std::cerr << "framegen-vulkan: private output queue family=" << *family << " index=" << *workerIndex
-                                  << " compute=" << privateQueue->realCopyQueue << " graphics=" << (privateQueue->computeOnly() ? VK_NULL_HANDLE : privateQueue->queue) << '\n';
-                    }
-                }
-                if (privateQueue->realCopyQueue && present_diagnostics::pacingProfileEnabled()) {
-                    std::ostringstream line;
-                    line << "framegen-vulkan: present diagnostics: operation=dmabuf-queue"
-                         << " family=" << *family << " index=" << *workerIndex << " compute=" << privateQueue->realCopyQueue
-                         << " graphics=" << (privateQueue->computeOnly() ? VK_NULL_HANDLE : privateQueue->queue) << '\n';
-                    present_diagnostics::writePacingProfileRecords(line.str());
-                }
-                // The private queue's tail timeline. Every submit on that queue signals
-                // it, and the host acquire signal reads it. On failure it stays null and the
-                // acquire is always queued.
-                if (privateQueue->queue) {
-                    const VkSemaphoreTypeCreateInfo tailType{
-                        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-                        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-                        .initialValue = 0,
-                    };
-                    const VkSemaphoreCreateInfo tailInfo{
-                        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-                        .pNext = &tailType,
-                    };
-                    VkSemaphore tail{VK_NULL_HANDLE};
-                    if (wrapper->second.df().CreateSemaphore(*device, &tailInfo, nullptr, &tail) == VK_SUCCESS)
-                        privateQueue->tail = tail;
-                    // The submit history exists only with the pacing profile.
-                    privateQueue->history = present_diagnostics::pacingProfileEnabled();
-                }
-                // The host acquire signal needs the tail timeline and both counter functions.
-                // It is also refused for the device's lifetime after a failed import.
-                const bool hostAcquireAvailable = privateQueue->tail != VK_NULL_HANDLE &&
-                    wrapper->second.df().GetSemaphoreCounterValueKHR != nullptr &&
-                    wrapper->second.df().ImportSemaphoreFdKHR != nullptr;
-                std::cerr << "framegen-vulkan: internal acquire queue: internal_prepare="
-                          << 1
-                          << " acquire_tail=" << (privateQueue->tail != VK_NULL_HANDLE ? 1 : 0)
-                          << " host_acquire=" << (hostAcquireAvailable ? 1 : 0)
-                          << '\n';
-                // GPU timestamps for the real present lead and split profiling.
-                if (privateQueue->queue && !privateQueue->computeOnly()) {
-                    privateQueue->marker = createPresentMarker(wrapper->second,
-                        instance_info->copyCalibrationDevices.contains(*device));
-                    if (privateQueue->marker) {
-                        privateQueue->markAfterPresent = &presentMarkerAfterPresent;
-                        if (realPresentLeadEnvironment() != 0) privateQueue->readMarkerSamples = &readPresentMarkerSamples;
-                    }
-                }
-                // An out-of-band queue type on the private present queue only (never the application's queues),
-                // and only when the application enabled VK_NV_low_latency2 on this device.
-                const auto requested = reflexOutOfBandRequest();
-                if (privateQueue->queue && requested != ReflexOutOfBandType::None) {
-                    const auto applicationExtensions = std::span{info->ppEnabledExtensionNames, info->enabledExtensionCount};
-                    const bool enabled = std::ranges::any_of(applicationExtensions, [](const char* name) {
-                        return std::strcmp(name, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) == 0;
-                    });
-                    const auto notify = enabled ? reinterpret_cast<PFN_vkQueueNotifyOutOfBandNV>(
-                        instance_info->funcs.GetDeviceProcAddr(*device, "vkQueueNotifyOutOfBandNV")) : nullptr;
-                    const VkOutOfBandQueueTypeInfoNV typeInfo{
-                        .sType = VK_STRUCTURE_TYPE_OUT_OF_BAND_QUEUE_TYPE_INFO_NV,
-                        .pNext = nullptr,
-                        .queueType = requested == ReflexOutOfBandType::Present
-                            ? VK_OUT_OF_BAND_QUEUE_TYPE_PRESENT_NV : VK_OUT_OF_BAND_QUEUE_TYPE_RENDER_NV,
-                    };
-                    const bool applied = notify != nullptr;
-                    if (applied) notify(privateQueue->queue, &typeInfo);
-                    reflexOutOfBandApplied.store(applied ? static_cast<uint32_t>(requested) : 0u,
-                        std::memory_order_relaxed);
-                    std::cerr << "framegen-vulkan: reflex out-of-band queue: type="
-                              << (requested == ReflexOutOfBandType::Present ? "present" : "render")
-                              << " applied=" << (applied ? 1 : 0) << '\n';
-                }
-                if (privateQueue->queue)
-                    instance_info->deferredPresentQueues.emplace(*device, std::move(privateQueue));
-            }
-
-            // Queue handles are stable for the device lifetime. Register
-            // every ordinary queue the application requested so scaling can
-            // submit only on the exact externally-synchronized presentation
-            // queue and only with a compatible command-pool family.
-            for (uint32_t i = 0; i < info->queueCreateInfoCount; ++i) {
-                const auto& requested = info->pQueueCreateInfos[i];
-                if (requested.flags != 0 || requested.queueFamilyIndex != *layerQueueFamily) {
-                    instance_info->incompatiblePresentQueues[*device].push_back(
-                        {requested.queueFamilyIndex, requested.flags});
-                }
-                if (requested.flags != 0) {
-                    continue;
-                }
-                for (uint32_t queueIndex = 0;
-                        queueIndex < requested.queueCount; ++queueIndex) {
-                    VkQueue queue{VK_NULL_HANDLE};
-                    wrapper->second.df().GetDeviceQueue(
-                        *device, requested.queueFamilyIndex,
-                        queueIndex, &queue
-                    );
-                    if (queue == VK_NULL_HANDLE)
-                        continue;
-                    if (queue != wrapper->second.defaultQueue() &&
-                            wrapper->second.loaderdatafunc()) {
-                        const auto loaderResult =
-                            (*wrapper->second.loaderdatafunc())(*device, queue);
-                        if (loaderResult != VK_SUCCESS) {
-                            throw ls::vulkan_error(
-                                loaderResult,
-                                "vkSetDeviceLoaderData() failed for application queue"
-                            );
-                        }
-                    }
-                    instance_info->queueIdentities.insert_or_assign(
-                        queue,
-                        InstanceInfo::QueueIdentity{
-                            .device = *device,
-                            .familyIndex = requested.queueFamilyIndex,
-                        }
-                    );
-                }
-            }
-            const auto owned = instance_info->deferredPresentQueues.find(*device);
-            if (owned != instance_info->deferredPresentQueues.end() && owned->second->dmaCapable) {
-                const std::lock_guard lock(instance_info->apiLock);
-                instance_info->dmaDevices.emplace(*device, std::pair{physdev, owned->second->realCopyFamily});
-            }
+            initializePrivateQueues(wrapper->second, info, queues);
+            registerApplicationQueues(wrapper->second, info, *queues.graphicsFamily);
         } catch (const std::exception& e) {
             // Destroy layer-owned command pools/cache while the valid lower
             // VkDevice still exists; only then may rollback destroy the device

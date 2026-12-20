@@ -7,6 +7,7 @@
 #include "pnext_chain.hpp"
 #include "present_diagnostics.hpp"
 #include "swapchain/create_policy.hpp"
+#include "swapchain/create_retries.hpp"
 #include "swapchain/low_latency.hpp"
 #include "swapchain/present_layout.hpp"
 #include "swapchain/present_marker.hpp"
@@ -211,13 +212,6 @@ namespace fgvk::layer::entry {
         }
     };
 
-    struct SwapchainTiming {
-        bool enabled{};
-        uint32_t targetStage{};
-        VkSwapchainCreateFlagsKHR addedFlags{};
-        bool addedTiming{};
-    };
-
     SwapchainTiming negotiatePresentTiming(const vk::Vulkan& vk, VkSwapchainCreateInfoKHR& driver) {
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
         if (!instance_info->presentTimingDevices.contains(vk.dev()) || driver.presentMode != VK_PRESENT_MODE_FIFO_KHR)
@@ -267,55 +261,36 @@ namespace fgvk::layer::entry {
             VkSwapchainCreateInfoKHR& negotiated, const VkSwapchainCreateInfoKHR& driverInfo,
             VkSwapchainKHR* swapchain, SwapchainOutput& output, SwapchainTiming& timing,
             const auto& createLowerSwapchain) {
-        const uint32_t provisionedMinImages = negotiated.minImageCount;
-        LowerCreateAttempt attempt = LowerCreateAttempt::AsBuilt;
-        VkSwapchainCreateInfoKHR attemptInfo = driverInfo;
         VkResult firstResult = VK_SUCCESS;
-        VkResult res = VK_SUCCESS;
-        for (;;) {
-            const bool attemptOwnedTiming = timing.enabled &&
-                attempt != LowerCreateAttempt::ApplicationCountWithoutOwnedTiming;
-            res = createLowerSwapchain(attemptInfo, attempt == LowerCreateAttempt::AsBuilt);
-            present_diagnostics::traceVulkanSetup(layerRoleName, app, attemptInfo,
-                res, res == VK_SUCCESS ? *swapchain : VK_NULL_HANDLE, device);
-            if (attempt == LowerCreateAttempt::AsBuilt)
-                firstResult = res;
-            // The final flags of this attempt. The request line above prints before the owned timing decision.
-            std::cerr << "framegen-vulkan: lower swapchain create: step=" << lowerCreateAttemptName(attempt)
-                      << " owned_present_timing=" << (attemptOwnedTiming ? 1 : 0)
-                      << " flags=0x" << std::hex << attemptInfo.flags << std::dec
-                      << " min_images=" << attemptInfo.minImageCount
-                      << " result=" << static_cast<int>(res) << '\n';
-            if (attempt != LowerCreateAttempt::AsBuilt)
-                std::cerr << "framegen-vulkan: swapchain creation retry: requested="
-                          << provisionedMinImages << " retried=" << app.minImageCount
-                          << " first_result=" << static_cast<int>(firstResult)
-                          << " result=" << static_cast<int>(res)
-                          << " step=" << lowerCreateAttemptName(attempt) << '\n';
-            const auto next = nextLowerCreateAttempt(attempt, res, app.minImageCount,
-                provisionedMinImages, timing.addedTiming, attemptInfo.oldSwapchain);
-            if (!next)
-                break;
-            attempt = *next;
-            attemptInfo = driverInfo;
-            attemptInfo.minImageCount = app.minImageCount;
-            if (attempt == LowerCreateAttempt::ApplicationCountWithoutOwnedTiming)
-                attemptInfo.flags &= ~timing.addedFlags;
-            *swapchain = VK_NULL_HANDLE;
-        }
-        if (res != VK_SUCCESS) {
-            if (output.canFallback && retryWithDmabuf(res, attemptInfo.oldSwapchain))
+        const auto result = runLowerCreateAttempts(app.minImageCount, negotiated, driverInfo, timing,
+            [&](LowerCreateAttempt attempt, VkSwapchainCreateInfoKHR& attemptInfo) {
+                if (attempt != LowerCreateAttempt::AsBuilt)
+                    *swapchain = VK_NULL_HANDLE;
+                const bool attemptOwnedTiming = timing.enabled &&
+                    attempt != LowerCreateAttempt::ApplicationCountWithoutOwnedTiming;
+                const auto res = createLowerSwapchain(attemptInfo, attempt == LowerCreateAttempt::AsBuilt);
+                present_diagnostics::traceVulkanSetup(layerRoleName, app, attemptInfo,
+                    res, res == VK_SUCCESS ? *swapchain : VK_NULL_HANDLE, device);
+                if (attempt == LowerCreateAttempt::AsBuilt)
+                    firstResult = res;
+                // The final flags of this attempt. The request line above prints before the owned timing decision.
+                std::cerr << "framegen-vulkan: lower swapchain create: step=" << lowerCreateAttemptName(attempt)
+                          << " owned_present_timing=" << (attemptOwnedTiming ? 1 : 0)
+                          << " flags=0x" << std::hex << attemptInfo.flags << std::dec
+                          << " min_images=" << attemptInfo.minImageCount
+                          << " result=" << static_cast<int>(res) << '\n';
+                if (attempt != LowerCreateAttempt::AsBuilt)
+                    std::cerr << "framegen-vulkan: swapchain creation retry: requested="
+                              << negotiated.minImageCount << " retried=" << app.minImageCount
+                              << " first_result=" << static_cast<int>(firstResult)
+                              << " result=" << static_cast<int>(res)
+                              << " step=" << lowerCreateAttemptName(attempt) << '\n';
+                return res;
+            });
+        if (result.status != VK_SUCCESS) {
+            if (output.canFallback && retryWithDmabuf(result.status, result.predecessor))
                 output.fallback = OutputFallback::TryDmabuf;
-            throw ls::vulkan_error(
-                res, "vkCreateSwapchainKHR() failed"
-            );
-        }
-        if (attempt != LowerCreateAttempt::AsBuilt) {
-            negotiated.minImageCount = attemptInfo.minImageCount;
-        }
-        if (attempt == LowerCreateAttempt::ApplicationCountWithoutOwnedTiming) {
-            // From here on this swapchain behaves as one that never had owned present timing.
-            timing = {};
+            throw ls::vulkan_error(result.status, "vkCreateSwapchainKHR() failed");
         }
     }
 
@@ -505,7 +480,7 @@ namespace fgvk::layer::entry {
             }
             // A compute-only worker cannot service ordinary graphics WSI.
             // Keep the original synchronous route if graphics has no spare queue.
-            const auto selected = worker && worker->computeOnly() && !usesComputePresent(route)
+            const auto selected = worker && !workerSupportsRoute(route, worker->computeOnly())
                 ? nullptr : worker;
             std::cerr << "framegen-vulkan: output route=" << outputRouteName(route)
                 << " generation_family=" << live->vk.queueFamilyIndex() << '\n';

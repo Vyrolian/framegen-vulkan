@@ -29,6 +29,8 @@ set(LAYER_SOURCES
     "src/swapchain/present_marker.cpp"
     "src/swapchain/present.cpp"
     "src/swapchain/present/admission.cpp"
+    "src/swapchain/present/source_cap.cpp"
+    "src/swapchain/present/delivery.cpp"
     "src/swapchain/present/generated_frames.cpp"
     "src/swapchain/present/real_frames.cpp"
     "src/swapchain/present/retirement.cpp"

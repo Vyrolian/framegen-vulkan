@@ -169,85 +169,7 @@ Swapchain::GpuRelease Swapchain::stepGpuRelease(const bool active,
     return {GpuReleaseMode::Fence, GpuHold{std::nullopt, hold}};
 }
 
-VkResult Swapchain::present(const vk::Vulkan& vk,
-        const VkQueue queue, const VkSwapchainKHR swapchain,
-        void* nextChain, const uint32_t imageIndex,
-        const std::span<const VkSemaphore> waitSemaphores,
-        const DiagnosticsClock::time_point livePresentEntered,
-        InternalPresentImage* const internal) {
-    // The descriptor is visible to this call only. Clear it on every return and exception.
-    struct InternalPresentBinding {
-        InternalPresentImage*& slot;
-        ~InternalPresentBinding() { slot = nullptr; }
-    } internalBinding{this->internalPresent};
-    this->internalPresent = internal;
-    // X3: no application chain has reached a lower present yet in this call.
-    this->applicationChainHandedOff = false;
-    // RA1: this application present's Reflex ID, taken once. The lower marker sink is filled at the first present.
-    if (!this->reflexAttribution) {
-        this->reflexAttribution = ReflexPresentAttributionRegistry::get(swapchain);
-        this->reflexMarkers = ReflexMarkerSink{
-            .device = vk.dev(),
-            .mark = reinterpret_cast<PFN_vkSetLatencyMarkerNV>(
-                vk.fi().GetDeviceProcAddr(vk.dev(), "vkSetLatencyMarkerNV")),
-            .record = &present_diagnostics::recordLayerReflexMarker,
-            .attribution = this->reflexAttribution,
-        };
-    }
-    this->reflexPresentId = this->reflexAttribution->takeApplicationPresent();
-    // Diagnostics only: marks this swapchain's pacing window as using F5 internal images.
-    if (internal && this->pacingProfile) this->pacingProfile->internalImagesActive();
-    if (internal && internal->applicationIndex != imageIndex)
-        throw ls::vulkan_error(VK_ERROR_VALIDATION_FAILED_EXT,
-            "internal image descriptor does not match the presented index");
-    this->ensureInternalPresentSlots(vk);
-    // Applications may acquire several images before their first present.
-    // Such a caller can reach another present without an intervening acquire
-    // to observe the retained operation's error. Return its current image and
-    // consume the current waits exactly once before propagating that error.
-    // A previous present's token must not attach to an unrelated submit.
-    ReleaseGate::disarm();
-    // This thread's last timeline submit on the presenting queue, taken before any work
-    // of this present (release_gate.hpp, SubmitMark).
-    const auto lastSubmit = ReleaseGate::takeSubmitMark(queue);
-    const auto deferred = this->completeDeferredPresentRetainingOverlap();
-    this->deferredOutputQueuedThisFrame = false;
-    if (deferred < 0) {
-        const VkPresentInfoKHR original{
-            .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = nextChain,
-            .waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size()),
-            .pWaitSemaphores = waitSemaphores.data(), .swapchainCount = 1,
-            .pSwapchains = &swapchain, .pImageIndices = &imageIndex,
-        };
-        const auto drained = this->queuePresentWithRetirementFence(vk, queue, original,
-            {.applicationImage = true});
-        return drained < 0 ? drained : deferred;
-    }
-    using PacingProfile = present_diagnostics::PacingProfile;
-    struct ProfileCompletion {
-        Swapchain& owner;
-        VkSwapchainKHR swapchain;
-        ~ProfileCompletion() {
-            if (!owner.pacingProfile) return;
-            const auto now = DiagnosticsClock::now();
-            if (present_diagnostics::pacingFrameTraceEnabled())
-                present_diagnostics::logPacingSource(owner.diagnosticsState.contextId, swapchain,
-                    owner.pacingProfile->sourceSample(now));
-            // XH2a: the worker's real polls for a lower image (see DeferredPresent::takeWorkerRealPollCounts).
-            // PT1: and the relative targets the worker forwarded (see DeferredPresent::takeTimingRelativeCounts).
-            // PT2: and the absolute shares and application target kinds (see DeferredPresent::takeTimingAbsoluteCounts).
-            if (owner.deferredPresent) {
-                owner.pacingProfile->workerRealPollCounts(owner.deferredPresent->takeWorkerRealPollCounts());
-                owner.pacingProfile->timingRelativeCounts(owner.deferredPresent->takeTimingRelativeCounts());
-                owner.pacingProfile->timingAbsoluteCounts(owner.deferredPresent->takeTimingAbsoluteCounts());
-            }
-            const auto window = owner.pacingProfile->finishSource(now);
-            if (window) present_diagnostics::logPacingProfile(
-                owner.diagnosticsState.contextId, owner.currentPresentMode, now, *window, swapchain,
-                surfaceOriginName(owner.info.surfaceOrigin), static_cast<bool>(owner.info.waylandPresentation));
-            owner.pacingProfile->publicationCost(DiagnosticsClock::now() - now);
-        }
-    } profileCompletion{*this, swapchain};
+void Swapchain::beginSourceDiagnostics(VkSwapchainKHR swapchain, DiagnosticsClock::time_point livePresentEntered) {
     // Keep source IDs for GPU lead samples with or without profiling.
     ++this->sourceSerial;
     if (livePresentEntered != DiagnosticsClock::time_point{}) {
@@ -307,18 +229,16 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
                 split.fgStartNs, split.prepassEndNs, split.generatedEndNs, split.batchEndNs);
             return true;
         });
-        // GP1: one record per step per window of generated batches. Each summary carries its own step index.
+        // One record per step per window of generated batches. Each summary carries its own step index.
         if (present_diagnostics::pacingGpuPassProfileEnabled()) {
             for (const auto& pass : this->instance->takePassStepSummaries(this->ctx.get()))
                 present_diagnostics::logPacingGpuPass(this->diagnosticsState.contextId, pass.step,
                     pass.name, pass.batches, pass.p50Ns, pass.p95Ns);
         }
     }
-    const DiagnosticsContextScope diagnosticsContext(
-        this->diagnosticsState.contextId, this->pacingProfile.get()
-    );
-    this->bridgeOutputBatchSize = 1;
-    this->outputSourceDeadline.reset();
+}
+
+void Swapchain::updatePresentTiming(const vk::Vulkan& vk, VkSwapchainKHR swapchain) {
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
     if (this->info.ownedPresentTiming && !this->presentTimingInitialized &&
             this->info.presentMode == VK_PRESENT_MODE_FIFO_KHR) {
@@ -340,6 +260,215 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
         std::clog << "framegen-vulkan: presentation timing fallback; owner=renderer; "
                      "transport=VK_EXT_present_timing; reason=feedback-or-clock-unavailable\n";
 #endif
+}
+
+void Swapchain::observePresentMode(const void* nextChain, const void* lowerNextChain) {
+    for (auto* node = static_cast<const VkBaseInStructure*>(lowerNextChain); node; node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
+            const auto* modes = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(node);
+            if (modes->swapchainCount == 1 && modes->pPresentModes &&
+                    this->currentPresentMode != modes->pPresentModes[0]) {
+                // A per-present mode change (in-game VSync toggle) starts a new
+                // output clock; batches already admitted keep the mode they were sent with.
+                this->currentPresentMode = modes->pPresentModes[0];
+                this->realFramePacer.resetOutputs();
+            }
+        }
+    }
+    {
+        // -1: no per-present mode, the previous mode still applies.
+        const auto chainMode = [](const void* chain) -> int64_t {
+            const auto found = present_diagnostics::applicationPresentMode(
+                VK_PRESENT_MODE_MAX_ENUM_KHR, chain);
+            if (!found.dynamic) return -1;
+            return found.mode < 0 ? VK_PRESENT_MODE_MAX_ENUM_KHR : found.mode;
+        };
+        const int64_t applicationMode = chainMode(nextChain);
+        const int64_t realMode = chainMode(lowerNextChain);
+        if (this->pacingProfile)
+            this->pacingProfile->presentModes(applicationMode, realMode, this->info.presentMode);
+        if (applicationMode != this->loggedApplicationPresentMode ||
+                realMode != this->loggedRealPresentMode) {
+            this->loggedApplicationPresentMode = applicationMode;
+            this->loggedRealPresentMode = realMode;
+            std::cerr << "framegen-vulkan: per-present mode: context=" << this->diagnosticsState.contextId
+                      << " swapchain_present_mode=" << static_cast<int64_t>(this->info.presentMode)
+                      << " application_present_mode=" << applicationMode
+                      << " real_present_mode=" << realMode
+                      << " tracked_present_mode=" << static_cast<int64_t>(this->currentPresentMode)
+                      << " (-1 = none, create-time mode applies)\n";
+        }
+    }
+#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
+    this->presentTiming.observePresentMode(lowerNextChain);
+#endif
+}
+
+using PacingProfile = present_diagnostics::PacingProfile;
+
+struct Swapchain::ProfileCompletion {
+    Swapchain& owner;
+    VkSwapchainKHR swapchain;
+    ~ProfileCompletion() {
+        if (!owner.pacingProfile) return;
+        const auto now = DiagnosticsClock::now();
+        if (present_diagnostics::pacingFrameTraceEnabled())
+            present_diagnostics::logPacingSource(owner.diagnosticsState.contextId, swapchain,
+                owner.pacingProfile->sourceSample(now));
+        // The worker's real polls for a lower image (see DeferredPresent::takeWorkerRealPollCounts).
+        // And the relative targets the worker forwarded (see DeferredPresent::takeTimingRelativeCounts).
+        // And the absolute shares and application target kinds (see DeferredPresent::takeTimingAbsoluteCounts).
+        if (owner.deferredPresent) {
+            owner.pacingProfile->workerRealPollCounts(owner.deferredPresent->takeWorkerRealPollCounts());
+            owner.pacingProfile->timingRelativeCounts(owner.deferredPresent->takeTimingRelativeCounts());
+            owner.pacingProfile->timingAbsoluteCounts(owner.deferredPresent->takeTimingAbsoluteCounts());
+        }
+        const auto window = owner.pacingProfile->finishSource(now);
+        if (window) present_diagnostics::logPacingProfile(
+            owner.diagnosticsState.contextId, owner.currentPresentMode, now, *window, swapchain,
+            surfaceOriginName(owner.info.surfaceOrigin), static_cast<bool>(owner.info.waylandPresentation));
+        owner.pacingProfile->publicationCost(DiagnosticsClock::now() - now);
+    }
+};
+
+struct Swapchain::ReleaseArm {
+    const ReleaseGateOwner& gate;
+    VkQueue queue;
+    VkSwapchainKHR swapchain;
+    std::optional<DiagnosticsClock::time_point> deadline;
+    std::optional<uint64_t> presentId;
+    // The GPU hold of this token (L5); empty keeps the release at the deadline.
+    GpuHold gpu;
+    ~ReleaseArm() {
+        if (!deadline) return;
+        try {
+            if (presentId) {
+                noteFirstPresentIdReleaseToken();
+                gate.recordPresentId(swapchain, *presentId, *deadline, gpu);
+            } else {
+                gate.arm(queue, *deadline, gpu);
+            }
+        } catch (...) {}
+    }
+};
+
+struct Swapchain::TrueFifoCompletion {
+    const ReleaseGateOwner& gate;
+    PacingProfile* profiler;
+    // Consumed with the worker's behind flag only for a FIFO wait in this present; empty otherwise.
+    ReleaseGate::Release fifoWait;
+    ~TrueFifoCompletion() {
+        const auto waited = fifoWait.fifoBehind
+            ? ReleaseGate::waitForFifo(fifoWait, DiagnosticsClock::now() + ReleaseGate::maxDelay)
+            : DiagnosticsClock::duration{};
+        const DiagnosticsClock::duration held{static_cast<DiagnosticsClock::rep>(gate.takeFifoHoldNs())};
+        if (profiler && waited + held > DiagnosticsClock::duration::zero())
+            profiler->wait(PacingProfile::TrueFifoHold, waited + held);
+    }
+};
+
+struct Swapchain::SourceCapCompletion {
+    std::optional<DiagnosticsClock::time_point> deadline;
+    PacingProfile* profiler;
+    ~SourceCapCompletion() {
+        if (deadline) {
+            const auto waitStarted = profiler ? DiagnosticsClock::now() : DiagnosticsClock::time_point{};
+            std::this_thread::sleep_until(*deadline);
+            if (profiler) {
+                const auto finished = DiagnosticsClock::now();
+                profiler->wait(PacingProfile::SourceCapWait, finished - waitStarted);
+                profiler->wait(PacingProfile::SourceCapWakeLateness,
+                    finished - std::max(*deadline, waitStarted));
+                profiler->wait(PacingProfile::SourceDeadlineLateness,
+                    std::max(DiagnosticsClock::duration{}, finished - *deadline));
+            }
+        }
+    }
+};
+
+struct Swapchain::OutputWaitObservation {
+    RealFramePacer& pacer;
+    const PresentInvocation& invocation;
+    PacingProfile* profiler;
+    const bool& detachedOutput;
+    ~OutputWaitObservation() {
+        pacer.recordOutputWait(invocation.outputWait, detachedOutput,
+            invocation.pacedOutputs.has_value());
+        if (profiler) {
+            profiler->wait(PacingProfile::ReadinessWait, invocation.readinessWait);
+            profiler->wait(PacingProfile::OutputWait, invocation.outputWait - invocation.readinessWait);
+            profiler->pacedBatch(invocation.readyOutputPacing,
+                invocation.pacedOutputs.has_value() && !invocation.readyOutputPacing);
+            if (invocation.pacedOutputs) profiler->wait(PacingProfile::PlannedOutputInterval,
+                invocation.pacedOutputs->interval);
+        }
+    }
+};
+
+VkResult Swapchain::present(const vk::Vulkan& vk,
+        const VkQueue queue, const VkSwapchainKHR swapchain,
+        void* nextChain, const uint32_t imageIndex,
+        const std::span<const VkSemaphore> waitSemaphores,
+        const DiagnosticsClock::time_point livePresentEntered,
+        InternalPresentImage* const internal) {
+    // The descriptor is visible to this call only. Clear it on every return and exception.
+    struct InternalPresentBinding {
+        InternalPresentImage*& slot;
+        ~InternalPresentBinding() { slot = nullptr; }
+    } internalBinding{this->internalPresent};
+    this->internalPresent = internal;
+    // No application chain has reached a lower present yet in this call.
+    this->applicationChainHandedOff = false;
+    // This application present's Reflex ID, taken once. The lower marker sink is filled at the first present.
+    if (!this->reflexAttribution) {
+        this->reflexAttribution = ReflexPresentAttributionRegistry::get(swapchain);
+        this->reflexMarkers = ReflexMarkerSink{
+            .device = vk.dev(),
+            .mark = reinterpret_cast<PFN_vkSetLatencyMarkerNV>(
+                vk.fi().GetDeviceProcAddr(vk.dev(), "vkSetLatencyMarkerNV")),
+            .record = &present_diagnostics::recordLayerReflexMarker,
+            .attribution = this->reflexAttribution,
+        };
+    }
+    this->reflexPresentId = this->reflexAttribution->takeApplicationPresent();
+    // Diagnostics only: marks this swapchain's pacing window as using internal images.
+    if (internal && this->pacingProfile) this->pacingProfile->internalImagesActive();
+    if (internal && internal->applicationIndex != imageIndex)
+        throw ls::vulkan_error(VK_ERROR_VALIDATION_FAILED_EXT,
+            "internal image descriptor does not match the presented index");
+    this->ensureInternalPresentSlots(vk);
+    // Applications may acquire several images before their first present.
+    // Such a caller can reach another present without an intervening acquire
+    // to observe the retained operation's error. Return its current image and
+    // consume the current waits exactly once before propagating that error.
+    // A previous present's token must not attach to an unrelated submit.
+    ReleaseGate::disarm();
+    // This thread's last timeline submit on the presenting queue, taken before any work
+    // of this present (release_gate.hpp, SubmitMark).
+    const auto lastSubmit = ReleaseGate::takeSubmitMark(queue);
+    const auto deferred = this->completeDeferredPresentRetainingOverlap();
+    this->deferredOutputQueuedThisFrame = false;
+    if (deferred < 0) {
+        const VkPresentInfoKHR original{
+            .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = nextChain,
+            .waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size()),
+            .pWaitSemaphores = waitSemaphores.data(), .swapchainCount = 1,
+            .pSwapchains = &swapchain, .pImageIndices = &imageIndex,
+        };
+        const auto drained = this->queuePresentWithRetirementFence(vk, queue, original,
+            {.applicationImage = true});
+        return drained < 0 ? drained : deferred;
+    }
+    // Guards run in reverse declaration order, including on early returns.
+    // Finish profiling after the output wait, cap sleep, FIFO hold and release arm.
+    ProfileCompletion profileCompletion{*this, swapchain};
+    this->beginSourceDiagnostics(swapchain, livePresentEntered);
+    const DiagnosticsContextScope diagnosticsContext(
+        this->diagnosticsState.contextId, this->pacingProfile.get()
+    );
+    this->bridgeOutputBatchSize = 1;
+    this->outputSourceDeadline.reset();
+    this->updatePresentTiming(vk, swapchain);
     // Match the immutable create-time choice. Ordered SDR filters the
     // application's dynamic MAILBOX override so the private transport stays ordered.
     // Feedback cannot change the game-owned swapchain's creation contract.
@@ -381,7 +510,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
                     vk.fi().GetDeviceProcAddr(vk.dev(), "vkWaitForPresentKHR"));
             const bool polled = id2 ? this->presentWait2 != nullptr : this->presentWait1 != nullptr;
             if (polled) {
-                // GP1: the lower ID of the application's present (the translation under the on-screen gate).
+                // The lower ID of the application's present (the translation under the on-screen gate).
                 const auto waited = DeferredPresent::waitForPresent(vk.dev(), swapchain, *target, 0,
                     [&](const uint64_t lowerId, const uint64_t timeout) {
                         if (id2) {
@@ -403,47 +532,9 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
         }
     }
 #endif
-    for (auto* node = static_cast<const VkBaseInStructure*>(lowerNextChain); node; node = node->pNext) {
-        if (node->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
-            const auto* modes = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(node);
-            if (modes->swapchainCount == 1 && modes->pPresentModes &&
-                    this->currentPresentMode != modes->pPresentModes[0]) {
-                // P1: a per-present mode change (in-game VSync toggle) starts a new
-                // output clock; batches already admitted keep the mode they were sent with.
-                this->currentPresentMode = modes->pPresentModes[0];
-                this->realFramePacer.resetOutputs();
-            }
-        }
-    }
-    {
-        // -1: no per-present mode, the previous mode still applies.
-        const auto chainMode = [](const void* chain) -> int64_t {
-            const auto found = present_diagnostics::applicationPresentMode(
-                VK_PRESENT_MODE_MAX_ENUM_KHR, chain);
-            if (!found.dynamic) return -1;
-            return found.mode < 0 ? VK_PRESENT_MODE_MAX_ENUM_KHR : found.mode;
-        };
-        const int64_t applicationMode = chainMode(nextChain);
-        const int64_t realMode = chainMode(lowerNextChain);
-        if (this->pacingProfile)
-            this->pacingProfile->presentModes(applicationMode, realMode, this->info.presentMode);
-        if (applicationMode != this->loggedApplicationPresentMode ||
-                realMode != this->loggedRealPresentMode) {
-            this->loggedApplicationPresentMode = applicationMode;
-            this->loggedRealPresentMode = realMode;
-            std::cerr << "framegen-vulkan: per-present mode: context=" << this->diagnosticsState.contextId
-                      << " swapchain_present_mode=" << static_cast<int64_t>(this->info.presentMode)
-                      << " application_present_mode=" << applicationMode
-                      << " real_present_mode=" << realMode
-                      << " tracked_present_mode=" << static_cast<int64_t>(this->currentPresentMode)
-                      << " (-1 = none, create-time mode applies)\n";
-        }
-    }
+    this->observePresentMode(nextChain, lowerNextChain);
     const bool directUnthrottled = directUnthrottledPresentation(
         this->currentPresentMode);
-#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
-    this->presentTiming.observePresentMode(lowerNextChain);
-#endif
 
     // Moved to the wake time by the release-gate catch-up below; the clock
     // (realFramePacer.schedule) still sees the arrival.
@@ -455,161 +546,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
         this->info.deferredPresentQueue &&
         (queue == vk.queue() || (this->info.alternatePresentFamily &&
             this->info.deferredPresentQueue->queue == vk.queue()));
-    double baseFpsCap = effectiveBaseFpsCap(this->profile);
-    // Refresh bounds the automatic cap only. Query on each of the first 64
-    // presents, and every 8th after that, until a rate is known; then once per
-    // 240 presents, from the owner that already has it.
-    const bool query = UncappedAutoCap::refreshQueryDue(this->refreshQuerySource,
-        this->applicationRefreshHz > 0);
-    ++this->refreshQuerySource;
-    if (query) {
-        double refreshHz = 0.0;
-        const char* refreshSource = "none";
-        const char* branch = "none";
-        const bool ownedTiming = this->presentTiming.active();
-        int32_t timingResult = 0;
-        uint64_t timingDuration = 0;
-        uint64_t timingInterval = 0;
-#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
-        if (ownedTiming) {
-            refreshHz = this->presentTiming.refreshRate(0);
-            refreshSource = "owned";
-            branch = "owned";
-        } else if (this->info.applicationSwapchainTiming) {
-            branch = "application";
-            if (!this->swapchainTimingProperties)
-                this->swapchainTimingProperties = reinterpret_cast<PFN_vkGetSwapchainTimingPropertiesEXT>(
-                    vk.fi().GetDeviceProcAddr(vk.dev(), "vkGetSwapchainTimingPropertiesEXT"));
-            VkSwapchainTimingPropertiesEXT timing{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT};
-            uint64_t counter{};
-            VkResult timingQuery = VK_ERROR_EXTENSION_NOT_PRESENT;
-            if (this->swapchainTimingProperties)
-                timingQuery = this->swapchainTimingProperties(vk.dev(), swapchain, &timing, &counter);
-            timingResult = static_cast<int32_t>(timingQuery);
-            timingDuration = timing.refreshDuration;
-            timingInterval = timing.refreshInterval;
-            if (timingQuery == VK_SUCCESS) {
-                refreshHz = UncappedAutoCap::refreshHzFromTiming(timing.refreshDuration, timing.refreshInterval);
-                refreshSource = "application";
-                // The driver reports refresh only after presentation feedback
-                // was requested; keep the reported timing but distrust it until
-                // timeout-0 polls have succeeded.
-                if (!this->presentFeedback.confirmed() && !(this->onScreen && this->onScreen->watch().confirmed())) {
-                    refreshHz = 0.0;
-                    refreshSource = "application-unconfirmed";
-                }
-            }
-        }
-#endif
-        // X5: an X11 surface whose owned and application timing gave no rate takes the rate its detached
-        // creation-time query has published (x11_refresh.cpp), through the same range check. The hz load
-        // is acquire, so the source stored before it is visible; zero means not yet known.
-        const double x11RefreshHz = this->x11Refresh
-            ? this->x11Refresh->hz.load(std::memory_order_acquire) : 0.0;
-        if (refreshHz <= 0 && x11RefreshHz > 0) {
-            refreshHz = UncappedAutoCap::refreshHzInRange(x11RefreshHz);
-            if (refreshHz > 0) {
-                branch = "x11-randr";
-                refreshSource = this->x11Refresh->source.load(std::memory_order_relaxed);
-            }
-        }
-        // X6: a native Wayland surface with no Vulkan rate takes the output refresh its wp_presentation
-        // feedback reported (the observer's lock-free value; 0 until the first presented event).
-        if (refreshHz <= 0 && this->info.waylandPresentation) {
-            refreshHz = UncappedAutoCap::refreshHzFromWaylandNs(this->info.waylandPresentation->refreshNs());
-            if (refreshHz > 0) {
-                branch = "wayland-presentation";
-                refreshSource = "wp-presentation";
-            }
-        }
-        // X7: under variable refresh wp_presentation reports 0, so the current-mode rate of the output the
-        // feedback named (or the only bound output) is the ceiling; it is 0 while the refresh is known.
-        if (refreshHz <= 0 && this->info.waylandPresentation) {
-            refreshHz = UncappedAutoCap::refreshHzFromWaylandMilliHz(this->info.waylandPresentation->outputMilliHz());
-            if (refreshHz > 0) {
-                branch = "wayland-output";
-                refreshSource = "wl-output";
-            }
-        }
-        if (refreshHz <= 0)
-            refreshSource = "none";
-        // GP1: the on-screen watcher can also confirm refresh when the application omits IDs.
-        const bool feedbackConfirmed = this->presentFeedback.confirmed() ||
-            (this->onScreen && this->onScreen->watch().confirmed());
-        if (!this->refreshQueryPrinted || timingResult != this->refreshQueryLastResult ||
-                timingDuration != this->refreshQueryLastDuration ||
-                timingInterval != this->refreshQueryLastInterval ||
-                feedbackConfirmed != this->refreshQueryConfirmed) {
-            std::clog << "framegen-vulkan: uncapped auto cap refresh query: branch=" << branch
-                      << " application_timing=" << (this->info.applicationSwapchainTiming ? 1 : 0)
-                      << " owned_timing=" << (ownedTiming ? 1 : 0)
-                      << " result=" << timingResult
-                      << " refresh_duration=" << timingDuration
-                      << " refresh_interval=" << timingInterval
-                      << " hz=" << refreshHz
-                      << " feedback=" << (feedbackConfirmed ? 1 : 0)
-                      << " feedback_polls=" << this->presentFeedback.successes()
-                      << " presents=" << this->refreshQuerySource << '\n';
-            this->refreshQueryLastResult = timingResult;
-            this->refreshQueryLastDuration = timingDuration;
-            this->refreshQueryLastInterval = timingInterval;
-            this->refreshQueryConfirmed = feedbackConfirmed;
-            this->refreshQueryPrinted = true;
-        }
-        if (std::abs(refreshHz - this->applicationRefreshHz) > 0.5) {
-            std::clog << "framegen-vulkan: uncapped auto cap refresh: hz=" << refreshHz
-                      << " source=" << refreshSource << '\n';
-        }
-        this->applicationRefreshHz = refreshHz;
-    }
-    // Uncapped Fixed frame generation gets an automatic cap so the proven
-    // capped path (release gate, worker spacing) runs. A binding user cap wins.
-    const double autoCapCeiling = this->applicationRefreshHz > 0 && this->profile.multiplier > 0
-        ? this->applicationRefreshHz / static_cast<double>(this->profile.multiplier) : 0.0;
-    const bool uncappedAutoCapEligible =
-        effectiveFrameGenerationEnabled(this->profile) &&
-        !this->recoveryState.orderedAcquireRecovery.active() &&
-        detachedOutputTransport && this->profile.multiplier >= 2;
-    const bool userCapBinding = baseFpsCap > 0 &&
-        (autoCapCeiling <= 0 || baseFpsCap <= autoCapCeiling);
-    bool autoCapApplied = false;
-    if (uncappedAutoCapEligible && !userCapBinding) {
-        const double autoCap = autoCapCeiling;
-        if (autoCap > 0) {
-            baseFpsCap = autoCap;
-            autoCapApplied = true;
-        }
-        if (std::abs(autoCap - this->uncappedAutoCapLogged) > 0.01) {
-            std::clog << "framegen-vulkan: uncapped auto cap: fps=" << autoCap
-                      << " ceiling=" << autoCapCeiling
-                      << " configured=" << this->profile.base_fps_cap
-                      << " reason=refresh" << '\n';
-            this->uncappedAutoCapLogged = autoCap;
-        }
-    } else {
-        this->uncappedAutoCapLogged = 0.0;
-    }
-    const bool autoCapRetune = autoCapApplied && this->uncappedAutoCapApplied;
-    this->uncappedAutoCapApplied = autoCapApplied;
-    if (this->pacingProfile) this->pacingProfile->policy(
-        baseFpsCap,
-        this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR &&
-            this->info.applicationPresentTiming);
-    if (this->pacingProfile) this->pacingProfile->settings(
-        this->profile.frame_generation_enabled, false,
-        this->profile.multiplier, this->profile.base_fps_cap);
-    // Frame generation at a cap puts the cap's interval under the application's Reflex limiter, so
-    // the game itself holds the cap. Only a changed interval reaches the driver (reflex_frame_limit.hpp).
-    this->reflexFrameLimit(swapchain).observe(swapchain, effectiveFrameGenerationEnabled(this->profile), baseFpsCap,
-        [&](const ReflexFrameLimit::Forward& forward) {
-            const auto setSleepMode = reinterpret_cast<PFN_vkSetLatencySleepModeNV>(
-                vk.fi().GetDeviceProcAddr(vk.dev(), "vkSetLatencySleepModeNV"));
-            return setSleepMode ? setSleepMode(vk.dev(), swapchain, &forward.info)
-                                : VK_ERROR_EXTENSION_NOT_PRESENT;
-        });
-    // AL1: the same cap is the limit of the application's AMD anti-lag request, rounded up (anti_lag_frame_limit.hpp).
-    // The device's state is stored here and sent only when the application calls vkAntiLagUpdateAMD.
-    this->antiLagFrameLimit(vk.dev()).observe(effectiveFrameGenerationEnabled(this->profile), baseFpsCap);
+    const auto [baseFpsCap, autoCapRetune] = this->prepareSourceCap(vk, swapchain, detachedOutputTransport);
     // An automatic cap change between two automatic values must move the next
     // source boundary, not grant a free frame; a free frame deepens the GPU
     // queue by one frame and costs about 0.3 s of render-fence holds near the
@@ -681,7 +618,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     const auto releaseDelay = this->lowLatencyRelease.update(latency.releaseDelay,
         (limiterDeadline - limiterArrival) - this->realFramePacer.lastLateness(), capInterval);
     const auto releasePoint = limiterDeadline + releaseDelay;
-    // TF1: true FIFO. While the worker is behind schedule for a free lower image, the release of this present and,
+    // True FIFO. While the worker is behind schedule for a free lower image, the release of this present and,
     // when it is not release-gated, its return wait (release_gate.hpp, TrueFifoCompletion below).
     const bool trueFifo = this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR &&
         effectiveFrameGenerationEnabled(this->profile);
@@ -765,26 +702,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     // the release wait, and arming lets the gate see the producer's token wait.
     // A present with an application ID records that ID as its token instead: the
     // application's wait for the ID is then the release wait, and no submit is armed.
-    struct ReleaseArm {
-        const ReleaseGateOwner& gate;
-        VkQueue queue;
-        VkSwapchainKHR swapchain;
-        std::optional<DiagnosticsClock::time_point> deadline;
-        std::optional<uint64_t> presentId;
-        // The GPU hold of this token (L5); empty keeps the release at the deadline.
-        GpuHold gpu;
-        ~ReleaseArm() {
-            if (!deadline) return;
-            try {
-                if (presentId) {
-                    noteFirstPresentIdReleaseToken();
-                    gate.recordPresentId(swapchain, *presentId, *deadline, gpu);
-                } else {
-                    gate.arm(queue, *deadline, gpu);
-                }
-            } catch (...) {}
-        }
-    } releaseArm{this->releaseGate, queue, swapchain,
+    ReleaseArm releaseArm{this->releaseGate, queue, swapchain,
         baseFpsCap > 0 ? std::optional{releasePoint}
             : detachedOutputTransport ? std::optional{limiterArrival}
             : std::nullopt,
@@ -801,23 +719,10 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
                 std::max(DiagnosticsClock::duration{}, finished - limiterDeadline));
         }
     }
-    // TF1: declared before SourceCapCompletion, so it runs after the source-cap sleep. A present that is not
+    // Declared before SourceCapCompletion, so it runs after the source-cap sleep. A present that is not
     // release-gated waits here while the worker is behind schedule (bounded by maxDelay). Every present also reports
     // the FIFO hold that the application's waits spent since the previous present.
-    struct TrueFifoCompletion {
-        const ReleaseGateOwner& gate;
-        PacingProfile* profiler;
-        // Consumed with the worker's behind flag only for a FIFO wait in this present; empty otherwise.
-        ReleaseGate::Release fifoWait;
-        ~TrueFifoCompletion() {
-            const auto waited = fifoWait.fifoBehind
-                ? ReleaseGate::waitForFifo(fifoWait, DiagnosticsClock::now() + ReleaseGate::maxDelay)
-                : DiagnosticsClock::duration{};
-            const DiagnosticsClock::duration held{static_cast<DiagnosticsClock::rep>(gate.takeFifoHoldNs())};
-            if (profiler && waited + held > DiagnosticsClock::duration::zero())
-                profiler->wait(PacingProfile::TrueFifoHold, waited + held);
-        }
-    } trueFifoCompletion{this->releaseGate, this->pacingProfile.get(),
+    TrueFifoCompletion trueFifoCompletion{this->releaseGate, this->pacingProfile.get(),
         trueFifo && this->deferredPresent && !releaseGated
             ? ReleaseGate::Release{.consumed = true, .fifoBehind = this->deferredPresent->behindFlag()}
             : ReleaseGate::Release{}};
@@ -825,24 +730,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     // Output deadlines may put the last image before the cap boundary. Keep
     // the existing application-return deadline on every exit, including
     // fallback and exception paths, without adding another frame of latency.
-    struct SourceCapCompletion {
-        std::optional<DiagnosticsClock::time_point> deadline;
-        PacingProfile* profiler;
-        ~SourceCapCompletion() {
-            if (deadline) {
-                const auto waitStarted = profiler ? DiagnosticsClock::now() : DiagnosticsClock::time_point{};
-                std::this_thread::sleep_until(*deadline);
-                if (profiler) {
-                    const auto finished = DiagnosticsClock::now();
-                    profiler->wait(PacingProfile::SourceCapWait, finished - waitStarted);
-                    profiler->wait(PacingProfile::SourceCapWakeLateness,
-                        finished - std::max(*deadline, waitStarted));
-                    profiler->wait(PacingProfile::SourceDeadlineLateness,
-                        std::max(DiagnosticsClock::duration{}, finished - *deadline));
-                }
-            }
-        }
-    } sourceCapCompletion{sourceDeadlinePreparation
+    SourceCapCompletion sourceCapCompletion{sourceDeadlinePreparation
         ? std::optional{limiterDeadline} : std::nullopt, this->pacingProfile.get()};
 
     const auto presentNow = DiagnosticsClock::now();
@@ -867,345 +755,17 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
             sourceDeadlinePacing) && detachedOutputTransport,
         .profiler = this->pacingProfile.get(),
     };
-    struct OutputWaitObservation {
-        RealFramePacer& pacer;
-        const PresentInvocation& invocation;
-        PacingProfile* profiler;
-        const bool& detachedOutput;
-        ~OutputWaitObservation() {
-            pacer.recordOutputWait(invocation.outputWait, detachedOutput,
-                invocation.pacedOutputs.has_value());
-            if (profiler) {
-                profiler->wait(PacingProfile::ReadinessWait, invocation.readinessWait);
-                profiler->wait(PacingProfile::OutputWait, invocation.outputWait - invocation.readinessWait);
-                profiler->pacedBatch(invocation.readyOutputPacing,
-                    invocation.pacedOutputs.has_value() && !invocation.readyOutputPacing);
-                if (invocation.pacedOutputs) profiler->wait(PacingProfile::PlannedOutputInterval,
-                    invocation.pacedOutputs->interval);
-            }
-        }
-    } outputWaitObservation{this->realFramePacer, invocation, this->pacingProfile.get(),
+    OutputWaitObservation outputWaitObservation{this->realFramePacer, invocation, this->pacingProfile.get(),
         this->deferredOutputQueuedThisFrame};
-    // A compute worker without a spare graphics queue may still receive
-    // a present from a different application family. Materialize the real
-    // image without ever submitting to the application's other queue.
-    if (this->info.deferredPresentQueue && this->info.deferredPresentQueue->computeOnly() &&
-            queue != vk.queue()) {
-        this->ensureHistoryWarmup();
-        return this->presentNativeFrame(invocation);
-    }
-    if (!this->applyPendingFrameGenerationResources(vk))
-        return this->presentNativeFrame(invocation);
 
-    // Frame generation is live-disabled; hand the game's own image directly
-    // to the driver without copies, model scheduling or generated images. A
-    // scaling-engine process may still attach its preallocated WSI-retirement
-    // fence so natural resolution changes remain safe.
-    if (!effectiveFrameGenerationEnabled(this->profile) ||
-            !this->colorPipeline.generationSupported || !internal) {
-        return this->presentNativeFrame(invocation);
-    }
-    const auto replacementStabilization =
-        this->recoveryState.replacementBackendStabilization.beforeFrame(
-            presentNow
-        );
-    if (replacementStabilization.bypassBackend)
-        return this->presentNativeFrame(invocation);
-    if (replacementStabilization.resumed)
-        this->ensureHistoryWarmup();
-    if (!this->recoverBackendIfReady(vk))
-        return this->presentNativeFrame(invocation);
-
-    bool orderedAcquireRecoveryProbe = false;
-    bool boundedOrderedAcquireProbe = false;
-    if (this->privateOrderedTransport) {
-        const auto recovery =
-            this->recoveryState.orderedAcquireRecovery.beforePresent(
-                presentNow
-            );
-        if (recovery.bypassGeneration) {
-            // No backend work or synthetic swapchain acquire is attempted
-            // until the direct-failure retry deadline.
-            return this->presentNativeFrame(invocation);
-        }
-        orderedAcquireRecoveryProbe = recovery.limitGeneratedFrames;
-        boundedOrderedAcquireProbe = recovery.boundedAcquireProbe;
-        if (recovery.beginHistoryWarmup) {
-            this->ensureHistoryWarmup();
-            this->fixedRefreshBudget.reset();
-        }
-    }
-
-    const auto swapchainImage = this->applicationImageFor(imageIndex);
-    // Presentation counters continue across live-off intervals, while the
-    // backend's temporal history does not. Index sources by frames actually
-    // submitted to the backend so native-only frames cannot invert history.
-    const auto& sourceImage = this->sourceImages.at(
-        this->frameState.backendFrameIndex % 2
-    );
-    auto plan = this->prepareFramePlan(
-        cadenceNow, orderedAcquireRecoveryProbe
-    );
-    plan.boundedOrderedAcquireProbe = boundedOrderedAcquireProbe;
-
-    this->frameState.nextSourceReleaseTimelineValue = 0;
-    // Resolve prior work before acquiring any generated images or reusing
-    // their acquire semaphores. A fence-budget miss must leave no new image
-    // held by this plan when it falls back to native presentation.
-    const auto renderFenceStarted = startPhaseTimer();
-    const bool renderFenceReady = this->prepareRenderFence(vk);
-    plan.renderFenceWaitDuration = finishPhaseTimer(
-        renderFenceStarted
-    );
-    if (!renderFenceReady) {
-        this->handleRenderFenceBudgetMiss();
-        return this->presentNativeFrame(invocation);
-    }
-
-    if (this->privateOrderedTransport) {
-        plan.configuredAcquireTimeout = orderedGeneratedBatchAcquireBudget(
-            this->info.requestedMinImageCount, this->info.images.size(),
-            plan.requestedGeneratedFrames.size(), plan.configuredAcquireTimeout
-        );
-    }
-    const bool headroomTightOrderedBatch =
-        this->privateOrderedTransport && !orderedAcquireRecoveryProbe &&
-        orderedGeneratedBatchNeedsNonblockingAdmission(
-            this->info.requestedMinImageCount,
-            this->info.images.size(),
-            plan.requestedGeneratedFrames.size()
-        );
-    const bool nativeFirstOrderedBatch = headroomTightOrderedBatch;
-    if (nativeFirstOrderedBatch) {
-        this->preacquireGeneratedImages(
-            invocation, plan, true, 0, true
-        );
-    }
-    size_t scheduledGeneratedFrameCount = plan.generatedImagesPreacquired
-        ? plan.admittedGeneratedFrameCount
-        : plan.requestedGeneratedFrames.size();
-    plan.scheduledGeneratedFrames = scheduleAdmittedGeneratedFrames(
-        plan.requestedGeneratedFrames, scheduledGeneratedFrameCount
-    );
-    bool bypassGeneratedFrames = plan.historyWarmupActive ||
-        plan.scheduledGeneratedFrames.empty();
-
-    if (orderedAcquireProbeEligible(orderedAcquireRecoveryProbe,
-            plan.historyWarmupActive, plan.requestedGeneratedFrames.size())) {
-        // After a genuine native drain, one single-image probe uses the
-        // configured acquire contract or one confirmed display period. Failure
-        // is terminal for this attempt and returns to backoff instead of
-        // leaving recovery permanently probe-pending.
-        const uint64_t recoveryAcquireTimeout = boundedOrderedAcquireProbe
-            ? orderedRecoveryAcquireTimeout(
-                std::nullopt, plan.configuredAcquireTimeout
-            )
-            : 0;
-        this->preacquireGeneratedImages(
-            invocation, plan, false, recoveryAcquireTimeout
-        );
-        if (plan.admittedGeneratedFrameCount == 0) {
-            const auto probeFinishedAt = DiagnosticsClock::now();
-            const auto miss = this->recoveryState.orderedAcquireRecovery
-                .reportNonblockingProbeUnavailable(probeFinishedAt);
-            if (miss.quarantined)
-                this->fixedRefreshBudget.reset();
-            return this->presentNativeFrame(invocation);
-        }
-        scheduledGeneratedFrameCount = plan.admittedGeneratedFrameCount;
-        plan.scheduledGeneratedFrames = scheduleAdmittedGeneratedFrames(
-            plan.requestedGeneratedFrames, scheduledGeneratedFrameCount
-        );
-        bypassGeneratedFrames = false;
-    }
-
-    // FI1: an attached backend records on the application's queue, so its source copy is submitted first. The copy
-    // consumes the application's wait semaphores; a scheduling failure after it presents through the copy's
-    // post-copy semaphore and never waits on them again.
-    const bool inlineAttached = this->attachedGeneration();
-    const bool copyFirst = sourceCopyPrecedesSchedule(inlineAttached);
-    if (copyFirst) {
-        const auto sourceCopyStarted = startPhaseTimer();
-        this->submitSourceCopy(invocation, swapchainImage, sourceImage);
-        plan.submitSourceCopyDuration = finishPhaseTimer(
-            sourceCopyStarted
-        );
-    }
-    if (!bypassGeneratedFrames) {
-        const auto scheduleStarted = startPhaseTimer();
-        try {
-            this->instance->scheduleFrames(
-                this->ctx.get(), plan.scheduledGeneratedFrames.timestamps(), this->renderSlotIndex
-            );
-            // A detached copy has not advanced the timeline yet, so S is the value it
-            // will signal. An attached copy has advanced it past S, so the same release
-            // value is computed from the index after the copy.
-            this->frameState.nextSourceReleaseTimelineValue = inlineAttached
-                ? attachedSourceReleaseValue(this->frameState.backendTimelineIndex,
-                      plan.scheduledGeneratedFrames.size())
-                : this->frameState.backendTimelineIndex +
-                    plan.scheduledGeneratedFrames.size();
-        } catch (const std::exception& error) {
-            std::cerr << "framegen-vulkan: temporarily bypassing frame generation after "
-                         "backend scheduling failure; native presentation retained: "
-                      << error.what() << '\n';
-            this->recoveryState.backendPending = true;
-            this->recoveryState.historyWarmupRemaining = 0;
-            const bool preacquiredRetirement = preacquiredImagesRequireRetirement(
-                plan.generatedImagesPreacquired,
-                plan.admittedGeneratedFrameCount);
-            if (inlineAttached) {
-                // The copy's value is consumed without a batch; a broken context is marked and then stays native.
-                this->abandonInlineSourceFrame();
-                const VkSemaphore fallbackSemaphore = this->submitPostCopyFallback(
-                    invocation, this->frameState.backendTimelineIndex - 1);
-                if (scheduleFailureRoute(true, preacquiredRetirement) ==
-                        ScheduleFailureRoute::PostCopyOriginal) {
-                    const auto result = this->presentOriginalImage(
-                        invocation, fallbackSemaphore, invocation.nextChain);
-                    this->frameState.realFrameIndex++;
-                    return result;
-                }
-                if (invocation.originalPresentDeadline)
-                    invocation.waitForOutput(*invocation.originalPresentDeadline);
-                const std::array postCopyWaits{fallbackSemaphore};
-                return this->retireAcquiredImagesAndPresent(
-                    vk, queue, swapchain, lowerNextChain,
-                    imageIndex, postCopyWaits,
-                    std::span<const uint32_t>(
-                        plan.preacquiredGeneratedImages.data(),
-                        plan.admittedGeneratedFrameCount
-                    ),
-                    swapchainImage
-                );
-            }
-            if (!preacquiredRetirement) {
-                return this->presentNativeFrame(invocation);
-            }
-            if (invocation.originalPresentDeadline)
-                invocation.waitForOutput(*invocation.originalPresentDeadline);
-            return this->retireAcquiredImagesAndPresent(
-                vk, queue, swapchain, lowerNextChain,
-                imageIndex, waitSemaphores,
-                std::span<const uint32_t>(
-                    plan.preacquiredGeneratedImages.data(),
-                    plan.admittedGeneratedFrameCount
-                ),
-                swapchainImage
-            );
-        }
-        if (this->pacingProfile) this->pacingProfile->backendScheduled(this->frameState.backendFrameIndex);
-        if (inlineAttached && this->pacingProfile) this->pacingProfile->inlineAttachedActive();
-        this->frameState.backendFrameIndex++;
-        plan.scheduleFramesDuration = finishPhaseTimer(
-            scheduleStarted
-        );
-    }
-    if (!copyFirst) {
-        const auto sourceCopyStarted = startPhaseTimer();
-        this->submitSourceCopy(invocation, swapchainImage, sourceImage);
-        plan.submitSourceCopyDuration = finishPhaseTimer(
-            sourceCopyStarted
-        );
-    } else {
-        // The copy has run before this point; the release value of this present's batch becomes current now.
-        this->commitInlineSourceRelease();
-    }
-    if (sourceDeadlinePacing && !plan.historyWarmupActive &&
-            plan.scheduledGeneratedFrames.size() ==
-                this->configuredFixedGeneratedFrames &&
-            plan.scheduledGeneratedFrames.size() ==
-                plan.requestedGeneratedFrames.size()) {
-        // Prepare inside the cap interval in native FIFO too. Sleeping before
-        // preparation leaves no cap slack and sends generated/real images as
-        // one burst.
-        invocation.pacedOutputs = this->realFramePacer.scheduleOutputs(
-            DiagnosticsClock::now(), limiterDeadline,
-            baseFpsCap * this->profile.multiplier,
-            plan.scheduledGeneratedFrames.size() + 1,
-            false,
-            invocation.deferredOutputEligible);
-        if (invocation.pacedOutputs) {
-            invocation.capReadyOutputPacing = invocation.deferredOutputEligible;
-            // The worker can overlap a full source period with next-frame
-            // production. The shorter remaining return-cap slack is not its
-            // readiness budget: using it discards spacing after CPU jitter.
-            invocation.readinessDeadline = limiterArrival +
-                std::chrono::duration_cast<DiagnosticsClock::duration>(
-                    std::chrono::duration<double>(1.0 / baseFpsCap));
-            invocation.originalPresentDeadline = invocation.pacedOutputs->at(
-                invocation.pacedOutputs->count - 1);
-        }
-    } else if (!readyOutputPacing && !releaseGated) {
-        this->realFramePacer.resetOutputs();
-    }
-    if (releaseGated && invocation.deferredOutputEligible && !invocation.pacedOutputs &&
-            !bypassGeneratedFrames && !plan.historyWarmupActive &&
-            plan.scheduledGeneratedFrames.size() == this->configuredFixedGeneratedFrames &&
-            plan.scheduledGeneratedFrames.size() == plan.requestedGeneratedFrames.size()) {
-        // The worker spaces the batch from readiness on the cap's output
-        // interval, or on the measured source period when a GPU-bound source
-        // is slower, while the game continues; the release wait owns the cap.
-        const auto count = plan.scheduledGeneratedFrames.size() + 1;
-        // BH3: a held batch (batch_hold) is just in time whether or not the cap's release asks for it.
-        const bool justInTime = latency.justInTime || this->profile.batch_hold;
-        invocation.pacedOutputs = this->realFramePacer.scheduleReleasedOutputs(
-            DiagnosticsClock::now(), capInterval, count, justInTime);
-        if (invocation.pacedOutputs) {
-            const auto batchPeriod = invocation.pacedOutputs->interval * static_cast<int64_t>(count);
-            invocation.readyOutputPacing = true;
-            // Allow two newer sources to overlap this batch. Bound its planned
-            // slots so the next Present that has to join it has less spacing to wait through.
-            invocation.readinessDeadline = limiterArrival + 3 * batchPeriod;
-            invocation.releasedOverlap = true;
-            // With just-in-time release or batch_hold the worker starts this batch at its own readiness (see
-            // RealFramePacer::scheduleReleasedOutputs and the worker's justInTime rule).
-            // Reflex does not change this.
-            invocation.justInTime = justInTime;
-            invocation.releasedOutputLimit = limiterArrival + 3 * batchPeriod +
-                invocation.pacedOutputs->interval / 8;
-            invocation.originalPresentDeadline = invocation.pacedOutputs->at(count - 1);
-        }
-    }
-    if (readyOutputPacing && !invocation.pacedOutputs && !bypassGeneratedFrames &&
-            !plan.historyWarmupActive &&
-            plan.scheduledGeneratedFrames.size() == this->configuredFixedGeneratedFrames &&
-            plan.scheduledGeneratedFrames.size() == plan.requestedGeneratedFrames.size()) {
-        const auto waiting = DiagnosticsClock::now();
-        const auto budget = this->realFramePacer.sourceReadinessBudget(
-            waiting, plan.scheduledGeneratedFrames.size() + 1, invocation.deferredOutputEligible);
-        if (budget > DiagnosticsClock::duration::zero()) {
-            // A retained batch waits on the worker. Waiting here would add
-            // GPU time after the game's limiter, then teach our estimator
-            // that the combined delay was the game's new source cadence.
-            const bool ready = invocation.deferredOutputEligible || this->syncSemaphore->wait(vk, this->frameState.backendTimelineIndex,
-                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(budget).count()));
-            const auto waited = DiagnosticsClock::now() - waiting;
-            invocation.readinessWait += waited;
-            invocation.outputWait += waited;
-            if (ready) {
-                // BH3: a detached batch is just in time with low_latency or batch_hold, as a released batch is
-                // above. A synchronous batch is never just in time.
-                const bool justInTime = detachedReadyBatchJustInTime(
-                    invocation.deferredOutputEligible, latency.justInTime, this->profile.batch_hold);
-                invocation.pacedOutputs = this->realFramePacer.scheduleReadyOutputs(
-                    DiagnosticsClock::now(), plan.scheduledGeneratedFrames.size() + 1,
-                    invocation.deferredOutputEligible, justInTime);
-                if (invocation.pacedOutputs) {
-                    invocation.readyOutputPacing = true;
-                    invocation.justInTime = justInTime;
-                    invocation.readinessDeadline = waiting + budget;
-                    invocation.originalPresentDeadline = invocation.pacedOutputs->at(
-                        invocation.pacedOutputs->count - 1);
-                }
-            }
-        }
-    }
-    if (bypassGeneratedFrames) {
-        return this->presentHistoryOnly(invocation, plan);
-    }
-    this->bridgeOutputBatchSize = plan.scheduledGeneratedFrames.size() + 1;
-    return this->presentGeneratedFrames(
-        invocation, plan
-    );
+    const OutputPacing pacing{
+        .limiterDeadline = limiterDeadline,
+        .capInterval = capInterval,
+        .baseFpsCap = baseFpsCap,
+        .sourceDeadlinePacing = sourceDeadlinePacing,
+        .readyOutputPacing = readyOutputPacing,
+        .releaseGated = releaseGated,
+        .justInTime = latency.justInTime,
+    };
+    return this->deliverFrame(invocation, presentNow, pacing);
 }

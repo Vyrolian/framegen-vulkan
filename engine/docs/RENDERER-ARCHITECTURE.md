@@ -23,7 +23,10 @@ Full trace additionally observes instance/device/surface/swapchain setup in `pre
 
 | File | Responsibility |
 | --- | --- |
-| `fgvk-render/src/swapchain/present.cpp` | Orchestrates one application present, including live feedback, pacing selection, and routing to real or generated delivery. |
+| `fgvk-render/src/swapchain/present.cpp` | Coordinates application presents and keeps the release, FIFO, source-cap and profiling guards alive through delivery. |
+| `fgvk-render/src/swapchain/present/source_cap.cpp` | Queries refresh, applies the source cap and updates the Reflex and Anti-Lag limits. |
+| `fgvk-render/src/swapchain/present/delivery.cpp` | Checks backend readiness, schedules source copies and generation, and sets output deadlines before delivery. |
+| `fgvk-render/src/swapchain/create_retries.hpp` | Retries lower swapchain creation while preserving application flags and respecting predecessor retirement. |
 | `fgvk-render/src/swapchain/present/admission.cpp` | Prepares the Fixed frame plan, checks pipeline readiness, and handles generated-image admission and recovery. |
 | `fgvk-render/src/swapchain/present/generated_frames.cpp` | Submits and presents generated frames while preserving the requested, admitted, scheduled, and delivered counts. |
 | `fgvk-render/src/swapchain/inline_generation.hpp` | Selects the attached backend and describes submission order, predecessor signals, and failure routing. |

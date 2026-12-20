@@ -32,6 +32,10 @@ namespace fgvk::layer {
         return route == OutputRoute::Compute || route == OutputRoute::Dmabuf;
     }
 
+    constexpr bool workerSupportsRoute(OutputRoute route, bool computeOnly) noexcept {
+        return !computeOnly || usesComputePresent(route);
+    }
+
     constexpr const char* outputRouteName(OutputRoute route) noexcept {
         switch (route) {
             case OutputRoute::Graphics: return "graphics-wsi";

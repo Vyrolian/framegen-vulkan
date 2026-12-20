@@ -628,6 +628,41 @@ namespace fgvk::layer {
             FrameGenerationResources resources,
             const ls::GameConf& resourceProfile);
 
+        // Present completion guards are constructed in present() and unwind in reverse order.
+        struct ProfileCompletion;
+        struct ReleaseArm;
+        struct TrueFifoCompletion;
+        struct SourceCapCompletion;
+        struct OutputWaitObservation;
+
+        // Source admission and output pacing.
+        struct SourceCap {
+            double fps;
+            bool retune;
+        };
+        struct OutputPacing {
+            std::chrono::steady_clock::time_point limiterDeadline;
+            std::chrono::steady_clock::duration capInterval;
+            double baseFpsCap;
+            bool sourceDeadlinePacing;
+            bool readyOutputPacing;
+            bool releaseGated;
+            bool justInTime;
+        };
+
+        void beginSourceDiagnostics(VkSwapchainKHR swapchain, std::chrono::steady_clock::time_point livePresentEntered);
+        void updatePresentTiming(const vk::Vulkan& vk, VkSwapchainKHR swapchain);
+        void observePresentMode(const void* nextChain, const void* lowerNextChain);
+        void updateApplicationRefresh(const vk::Vulkan& vk, VkSwapchainKHR swapchain);
+        [[nodiscard]] SourceCap prepareSourceCap(const vk::Vulkan& vk, VkSwapchainKHR swapchain,
+            bool detachedOutputTransport);
+        [[nodiscard]] bool generationReady(const PresentInvocation& invocation,
+            std::chrono::steady_clock::time_point presentNow);
+        [[nodiscard]] VkResult deliverFrame(PresentInvocation& invocation,
+            std::chrono::steady_clock::time_point presentNow, const OutputPacing& pacing);
+        void paceOutputs(PresentInvocation& invocation, const PresentationFramePlan& plan,
+            const OutputPacing& pacing, bool bypassGeneratedFrames);
+
         // Real-frame presentation and source history.
         [[nodiscard]] VkResult presentNativeFrame(
             const PresentInvocation& invocation);

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "swapchain/internal_images.hpp"
+#include "swapchain/create_retries.hpp"
 #include "swapchain/dmabuf_policy.hpp"
 #include "swapchain/live_registry.hpp"
 #include "swapchain/retirement.hpp"
@@ -53,6 +54,91 @@ namespace {
         static_assert(generatedTransfer(rgba, bgra, true, false, 1) == GeneratedTransfer::Graphics);
         static_assert(generatedTransfer(rgba, bgra, true, true, 2) == GeneratedTransfer::Graphics);
         static_assert(generatedTransfer(rgba, VK_FORMAT_B8G8R8A8_SRGB, true, true, 1) == GeneratedTransfer::Graphics);
+    }
+
+    void testOutputRoutes() {
+        // Three support-query results and eight independent choices, including
+        // a transport retained or refused during surface binding.
+        constexpr std::array<std::optional<bool>, 3> supportResults{std::nullopt, false, true};
+        for (auto support : supportResults) {
+            for (unsigned flags = 0; flags < 256; ++flags) {
+                const bool gamescope = flags & 1;
+                const bool compatible = flags & 2;
+                const bool privateGraphics = flags & 4;
+                const bool nvOverride = flags & 8;
+                const bool computeAllowed = flags & 16;
+                const bool dmaCompatible = flags & 32;
+                const bool bound = flags & 64;
+                const bool computeOnly = flags & 128;
+
+                const auto requested = gamescope
+                    ? gamescopeOutputRoute(support, compatible, privateGraphics, nvOverride)
+                    : chooseOutputRoute(computeAllowed, compatible, dmaCompatible);
+                const auto route = resolveOutputRoute(requested, bound);
+
+                // Check the expected queue responsibilities independently of the route enum.
+                const bool direct = compatible && (gamescope
+                    ? support == true || (support == false && nvOverride)
+                    : computeAllowed);
+                const bool split = gamescope && compatible && support == false && privateGraphics && !nvOverride;
+                const bool requestDma = !gamescope && !direct && dmaCompatible;
+                expect((requested == OutputRoute::Dmabuf) == requestDma, "DMA-BUF request priority");
+                expect((route == OutputRoute::Dmabuf) == bound, "actual surface binding wins");
+                expect(usesComputeCopies(route) == (bound || direct || split), "copy queue");
+                expect(usesComputePresent(route) == (bound || direct), "presentation queue");
+                expect(workerSupportsRoute(route, computeOnly) == (!computeOnly || bound || direct),
+                    "compute-only worker cannot present on graphics");
+            }
+        }
+    }
+
+    void testLowerCreateRetries() {
+        // Stand-in bits keep the retry test independent of the installed Vulkan header version.
+        constexpr VkSwapchainCreateFlagsKHR id = 1u << 10;
+        constexpr VkSwapchainCreateFlagsKHR timingBit = 1u << 11;
+        for (unsigned flags = 0; flags < 16; ++flags) {
+            const bool raised = flags & 1;
+            const bool owned = flags & 2;
+            const bool hasPredecessor = flags & 4;
+            const bool suppliedId = flags & 8;
+            const unsigned limit = hasPredecessor ? 1u : 1u + raised + owned;
+            const auto appFlags = (suppliedId ? id : 0u) | (owned ? 0u : timingBit);
+            const auto predecessor = hasPredecessor ? handleOf<VkSwapchainKHR>(1) : VK_NULL_HANDLE;
+
+            // Zero means the driver rejects every attempt.
+            for (unsigned succeedAt = 0; succeedAt <= 3; ++succeedAt) {
+                VkSwapchainCreateInfoKHR negotiated{
+                    .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+                    .flags = appFlags,
+                    .minImageCount = raised ? 4u : 2u,
+                };
+                auto driver = negotiated;
+                driver.flags |= id | timingBit;
+                SwapchainTiming timing{true, 123, driver.flags & ~appFlags, owned};
+                unsigned calls = 0;
+                const auto result = runLowerCreateAttempts(2, negotiated, driver, timing,
+                    [&](LowerCreateAttempt step, VkSwapchainCreateInfoKHR& attempt) {
+                        ++calls;
+                        const bool dropTiming = owned && calls == 2u + raised;
+                        expect((step == LowerCreateAttempt::AsBuilt) == (calls == 1), "first create attempt");
+                        expect(attempt.minImageCount == (calls == 1 && raised ? 4u : 2u), "retry image count");
+                        expect(attempt.flags == (dropTiming ? appFlags : driver.flags), "preserve application flags");
+                        attempt.oldSwapchain = predecessor;
+                        return calls == succeedAt ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+                    });
+                const bool success = succeedAt && succeedAt <= limit;
+                expect(calls == (success ? succeedAt : limit), "retry count including predecessor retirement");
+                expect(result.status == (success ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED), "driver result");
+                expect(result.predecessor == predecessor, "retained predecessor reaches fallback policy");
+                expect(retryWithDmabuf(result.status, result.predecessor) == (!success && !hasPredecessor),
+                    "DMA-BUF fallback requires an unretired surface");
+                expect(negotiated.minImageCount == (success && calls > 1 ? 2u : driver.minImageCount),
+                    "publish image count only after successful creation");
+                const bool dropped = success && owned && calls == 2u + raised;
+                expect(timing.enabled == !dropped && timing.targetStage == (dropped ? 0u : 123u),
+                    "publish timing ownership only after successful creation");
+            }
+        }
     }
 
     void testDmabufEligibility() {
@@ -812,6 +898,8 @@ namespace {
 
 int main() {
     testGeneratedTransfer();
+    testOutputRoutes();
+    testLowerCreateRetries();
     testDmabufEligibility();
     testRingFifoOrder();
     testReleaseJoinsTailWithComplete();
