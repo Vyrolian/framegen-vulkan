@@ -1683,6 +1683,8 @@ namespace {
     constexpr char queueSubmit2Name[] = "vkQueueSubmit2";
     constexpr char queueSubmit2KhrName[] = "vkQueueSubmit2KHR";
 
+    thread_local ReflexSleepWait pendingReflexSleep;
+
     // Delay a successful application wait on a recorded release token until
     // its cap deadline. A deadline after the caller's timeout keeps the token
     // and reports VK_TIMEOUT, as if the value had not yet been reached.
@@ -1694,7 +1696,15 @@ namespace {
             const VkSemaphoreWaitInfo* info, uint64_t timeout) {
         present_diagnostics::LayerCallSpan span(present_diagnostics::LayerCall::WaitSemaphores);
         if (info) span.semaphoreWait(info->semaphoreCount, timeout);
-        return span.returned(myvkWaitSemaphoresCommonBody<Name>(device, info, timeout));
+        const auto result = myvkWaitSemaphoresCommonBody<Name>(device, info, timeout);
+        if (pendingReflexSleep.swapchain) {
+            const auto key = pendingReflexSleep.take(device, info, timeout, result);
+            if (key) {
+                if (const auto attribution = ReflexPresentAttributionRegistry::find(key))
+                    span.reflexBacklog(attribution->backlog.recover(pendingReflexSleep.started));
+            }
+        }
+        return span.returned(result);
     }
     template<const char* Name>
     VkResult VKAPI_CALL myvkWaitSemaphoresCommonBody(VkDevice device,
@@ -2134,6 +2144,10 @@ namespace {
                 return next(device, swapchain, &forward.info);
             })
             : limit->clearRequest([&] { return next(device, swapchain, nullptr); });
+        if (result == VK_SUCCESS && (!info || !info->lowLatencyMode)) {
+            if (const auto attribution = ReflexPresentAttributionRegistry::find(swapchain))
+                attribution->backlog.enable(false);
+        }
         present_diagnostics::recordReflexMode(info ? info->lowLatencyMode : VK_FALSE,
             info ? info->lowLatencyBoost : VK_FALSE, info ? info->minimumIntervalUs : 0, result);
         return result;
@@ -2180,6 +2194,9 @@ namespace {
         if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
         const auto entered = present_diagnostics::Clock::now();
         const auto result = next(device, swapchain, info);
+        pendingReflexSleep = result == VK_SUCCESS && info
+            ? ReflexSleepWait{device, swapchain, info->signalSemaphore, info->value, entered}
+            : ReflexSleepWait{};
         present_diagnostics::recordReflexSleep(entered, present_diagnostics::Clock::now(), result);
         recordReflexTimings(device, swapchain);
         return result;

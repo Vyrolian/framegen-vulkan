@@ -677,6 +677,9 @@ namespace fgvk::layer::present_diagnostics {
         void presentWait(uint64_t presentId, uint64_t timeoutNs) noexcept {
             if (active) { this->presentId = presentId; this->timeoutNs = timeoutNs; }
         }
+        void reflexBacklog(Clock::duration delay) noexcept {
+            if (active) backlogNs = std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count();
+        }
         void semaphoreWait(uint64_t count, uint64_t timeoutNs) noexcept {
             if (active) { waitCount = count; this->timeoutNs = timeoutNs; }
         }
@@ -686,6 +689,7 @@ namespace fgvk::layer::present_diagnostics {
         Clock::time_point enter{};
         VkResult result{VK_SUCCESS};
         uint64_t presentId{}, timeoutNs{}, waitCount{};
+        int64_t backlogNs{};
         bool outermost{};
         // Present spans: the inside-layer sums since the previous present exit, read at entry.
         std::array<int64_t, 4> inside{};

@@ -2362,6 +2362,8 @@ private:
                         batchPhase.reset();
                     } else {
                         readyAt = Clock::now();
+                        if (current.reflexPresentId && reflexMarkers.attribution)
+                            reflexMarkers.attribution->backlog.ready(current.reflexPresentId);
                         slack = unmovedReady - readyAt;
                         // L3: a just-in-time batch starts at its phase-locked time after its readiness
                         // (batch_phase.hpp). Only the quarter-interval guard after the previous real

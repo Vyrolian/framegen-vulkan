@@ -1010,7 +1010,7 @@ LayerCallSpan::~LayerCallSpan() {
         if (duration >= layerCallRecordNs) {
             present_records::PacingCallPayload record{.thread = state.thread, .call = call,
                 .enter = enter, .exit = exit, .result = result, .presentId = presentId,
-                .timeoutNs = timeoutNs, .waitCount = waitCount};
+                .timeoutNs = timeoutNs, .waitCount = waitCount, .backlogNs = backlogNs};
             present_records::enqueue(trace_recorder::RecordKind::PacingCall, record);
         }
         if (!state.windowStart.time_since_epoch().count()) {

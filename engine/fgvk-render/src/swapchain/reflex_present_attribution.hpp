@@ -3,6 +3,7 @@
 #pragma once
 
 #include "swapchain/reflex_frame_limit.hpp"
+#include "swapchain/reflex_backlog.hpp"
 
 #include <cstdint>
 #include <mutex>
@@ -44,6 +45,7 @@ public:
     // on a managed swapchain, so its markers are kept here instead.
     [[nodiscard]] bool applicationMarker(const VkLatencyMarkerNV marker, const uint64_t presentId) {
         const std::lock_guard lock(this->mutex);
+        if (marker == VK_LATENCY_MARKER_SIMULATION_START_NV) backlog.simulation(presentId);
         if (marker == VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV) {
             this->outOfBandId = presentId;
             return false;
@@ -70,6 +72,8 @@ public:
         return 0;
     }
 
+    ReflexBacklog backlog;
+
     // The driver timing query schedule and the frames it has reported (pacing profile only).
     ReflexTimingCursor& timing() { return this->timingCursor; }
 
@@ -91,6 +95,7 @@ struct ReflexMarkerSink {
     VkDevice device{};
     PFN_vkSetLatencyMarkerNV mark{};
     void (*record)(uint64_t presentId, VkLatencyMarkerNV marker) noexcept {};
+    std::shared_ptr<ReflexPresentAttribution> attribution{};
 };
 
 // Runs one lower present made for the application present `presentId` inside fgvk's own out-of-band pair. Nothing

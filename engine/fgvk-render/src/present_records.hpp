@@ -230,6 +230,7 @@ struct PacingCallPayload {
     uint64_t presentId{};
     uint64_t timeoutNs{};
     uint64_t waitCount{};
+    int64_t backlogNs{};
 };
 
 struct PacingCallWindowPayload {

@@ -698,6 +698,7 @@ void formatCall(const PacingCallPayload& payload, std::ostream& line) {
         line << " present_id=" << payload.presentId << " timeout_ns=" << payload.timeoutNs;
     else if (payload.call == LayerCall::WaitSemaphores)
         line << " wait_count=" << payload.waitCount << " timeout_ns=" << payload.timeoutNs;
+    if (payload.backlogNs) line << " reflex_backlog_ns=" << payload.backlogNs;
     line << '\n';
 }
 

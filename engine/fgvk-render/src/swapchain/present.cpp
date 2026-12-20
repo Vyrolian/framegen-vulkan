@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <locale>
@@ -190,6 +191,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
             .mark = reinterpret_cast<PFN_vkSetLatencyMarkerNV>(
                 vk.fi().GetDeviceProcAddr(vk.dev(), "vkSetLatencyMarkerNV")),
             .record = &present_diagnostics::recordLayerReflexMarker,
+            .attribution = this->reflexAttribution,
         };
     }
     this->reflexPresentId = this->reflexAttribution->takeApplicationPresent();
@@ -668,9 +670,15 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     // cap or frame generation and while the application's Reflex limiter or AMD anti-lag holds the
     // game. The just-in-time batch start stays on with either (latency.justInTime).
     const bool antiLagHoldsGame = this->antiLagFrameLimit(vk.dev()).holdsGame(AntiLagFrameLimit::Clock::now());
+    const bool reflex = this->reflexFrameLimit(swapchain).reflexLowLatency();
     const auto latency = lowLatencyPlan(baseFpsCap > 0,
-        effectiveFrameGenerationEnabled(this->profile),
-        this->reflexFrameLimit(swapchain).reflexLowLatency() || antiLagHoldsGame);
+        effectiveFrameGenerationEnabled(this->profile), reflex || antiLagHoldsGame);
+    static const bool recoverReflex = [] {
+        const auto* value = std::getenv("FGVK_REFLEX_BACKLOG");
+        return !value || std::string_view{value} != "0";
+    }();
+    this->reflexAttribution->backlog.enable(recoverReflex && reflex && this->reflexPresentId &&
+        effectiveFrameGenerationEnabled(this->profile) && this->deferredPresent);
     // A late present's lead is negative by its lateness (lastLateness), so the controller sees how
     // late it is. The release gate and the logs below keep the plain deadline minus arrival.
     const auto releaseDelay = this->lowLatencyRelease.update(latency.releaseDelay,

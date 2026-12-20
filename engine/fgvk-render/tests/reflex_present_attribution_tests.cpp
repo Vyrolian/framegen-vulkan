@@ -192,6 +192,80 @@ void timingQueryIsDueEverySixteenthCall() {
 }
 
 // A report is fresh once; an equal or older present ID is not fresh, and a newer one is.
+void sleepWaitIsExactAndSingleUse() {
+    const auto sem = handle<VkSemaphore>(0x5300);
+    const uint64_t value = 8;
+    VkSemaphoreWaitInfo info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .pNext = nullptr,
+        .flags = 0, .semaphoreCount = 1, .pSemaphores = &sem, .pValues = &value};
+    auto arm = [&] { return ReflexSleepWait{device, swapchain, sem, value, {}}; };
+    auto token = arm();
+    expect(token.take(device, &info, UINT64_MAX, VK_SUCCESS) == swapchain, "sleep wait missed");
+    expect(!token.take(device, &info, UINT64_MAX, VK_SUCCESS), "wait token reused");
+    expect(!arm().take(device, &info, 1000, VK_SUCCESS), "finite wait held");
+    expect(!arm().take(device, &info, UINT64_MAX, VK_ERROR_DEVICE_LOST), "failed wait held");
+    expect(!arm().take(handle<VkDevice>(3), &info, UINT64_MAX, VK_SUCCESS), "foreign device held");
+    const uint64_t other = 9;
+    info.pValues = &other;
+    token = arm();
+    expect(!token.take(device, &info, UINT64_MAX, VK_SUCCESS), "wrong timeline value held");
+    info.pValues = &value;
+    expect(!token.take(device, &info, UINT64_MAX, VK_SUCCESS), "stale wait held");
+    info.semaphoreCount = 2;
+    expect(!arm().take(device, &info, UINT64_MAX, VK_SUCCESS), "multi-wait held");
+}
+
+void onlyDrainPersistentLead() {
+    using namespace std::chrono_literals;
+    ReflexDepth depth;
+    const auto now = ReflexDepth::Clock::now();
+    for (uint64_t id : {10, 20, 30, 40}) depth.simulation(id);
+    depth.ready(11, now);
+    expect(!depth.target(now, 0ms), "unmatched readiness armed hold");
+    depth.ready(10, now);
+    expect(!depth.target(now, 0ms), "one late frame triggered recovery");
+    expect(!depth.target(now, 0ms), "duplicate sleep triggered recovery");
+    depth.simulation(50);
+    expect(depth.target(now, 200us) == 40, "missed deep queue or used ID arithmetic");
+    depth.ready(30, now);
+    expect(!depth.reached(40), "released too early");
+    depth.ready(40, now);
+    expect(depth.reached(40), "readiness did not release wait");
+    depth.simulation(60);
+    expect(depth.target(now, 200us) == 50, "lost recovery before natural catch-up");
+    expect(!depth.target(now, 5ms), "fought driver sleep");
+    depth.simulation(70);
+    expect(!depth.target(now, 100us), "driver sleep did not reset history");
+    depth.simulation(80);
+    expect(!depth.target(now + 100ms, 100us), "stale worker armed hold");
+    depth.simulation(1);
+    expect(!depth.target(now, 0ms), "restarted IDs retained old queue");
+    for (uint64_t id = 2; id < 100; ++id) {
+        depth.simulation(id);
+        depth.ready(id - 2, now);
+        expect(!depth.target(now, 200us), "healthy overlap throttled");
+    }
+}
+
+void backlogTimeoutAndDisable() {
+    using namespace std::chrono_literals;
+    ReflexBacklog backlog;
+    backlog.enable(true);
+    auto step = [&] { return backlog.recover(ReflexBacklog::Clock::now()); };
+    for (uint64_t id = 1; id <= 4; ++id) backlog.simulation(id);
+    backlog.ready(1);
+    expect(step() == 0ms, "premature recovery");
+    backlog.simulation(5);
+    expect(step() >= 25ms, "stalled worker did not reach bounded timeout");
+    backlog.simulation(6);
+    expect(step() == 0ms, "repeated timeout without new readiness");
+    backlog.enable(false);
+    for (uint64_t id = 7; id <= 14; ++id) {
+        backlog.simulation(id);
+        backlog.ready(id - 3);
+        expect(step() == 0ms, "disabled recovery held a wait");
+    }
+}
+
 void timingReportsAreFreshOnlyWhenNewer() {
     ReflexTimingCursor cursor;
     expect(cursor.fresh(5), "the first report was not fresh");
@@ -202,6 +276,9 @@ void timingReportsAreFreshOnlyWhenNewer() {
 }
 
 int main() {
+    sleepWaitIsExactAndSingleUse();
+    onlyDrainPersistentLead();
+    backlogTimeoutAndDisable();
     markerForwarding();
     openOutOfBandWinsUntilEnd();
     openOutOfBandWinsOverPresentStart();
