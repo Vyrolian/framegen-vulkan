@@ -8,7 +8,6 @@
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
 layout(binding=16) uniform sampler nearestEdge;
-layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=32) uniform utexture2D firstTexture;
 #define first usampler2D(firstTexture,nearestEdge)
@@ -16,7 +15,6 @@ layout(binding=33) uniform utexture2D lastTexture;
 #define last usampler2D(lastTexture,nearestEdge)
 layout(binding=34) uniform texture2D coarseMotionTexture;
 #define coarseMotion sampler2D(coarseMotionTexture,nearestEdge)
-layout(binding=0) uniform Options { uvec4 dims; uvec4 flags; };
 layout(binding=35) uniform texture2D sourceA;
 layout(binding=36) uniform texture2D sourceB;
 layout(binding=48,rgba16f) uniform writeonly image2D motion;

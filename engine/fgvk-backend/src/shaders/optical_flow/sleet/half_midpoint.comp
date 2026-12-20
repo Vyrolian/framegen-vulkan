@@ -5,7 +5,6 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 layout(binding=16) uniform sampler nearestEdge;
-layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=32) uniform utexture2D currentTexture;
 #define current usampler2D(currentTexture,nearestEdge)
@@ -14,7 +13,6 @@ layout(binding=33) uniform utexture2D previousTexture;
 layout(binding=34) uniform itexture2D coarseTexture;
 #define coarse isampler2D(coarseTexture,nearestEdge)
 layout(binding=48,rgba16f) uniform writeonly image2D motion;
-layout(binding=0) uniform Dimensions { uvec2 flowSize; uvec2 levels; uvec4 flags; };
 
 float cost(vec2 p, vec2 shift){
     const vec2 taps[]=vec2[](vec2(-2,-2),vec2(2,-1),vec2(0,2));

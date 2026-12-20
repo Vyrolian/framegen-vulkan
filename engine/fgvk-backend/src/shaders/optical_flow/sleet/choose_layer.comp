@@ -8,8 +8,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
 #include "motion_models.glsl"
-layout(binding=16) uniform sampler nearestEdge;
-layout(binding=17) uniform sampler linearEdge;
+layout(binding=16) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=32) uniform texture2D firstTexture;
 #define first sampler2D(firstTexture,linearEdge)

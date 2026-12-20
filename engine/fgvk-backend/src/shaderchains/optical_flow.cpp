@@ -74,9 +74,6 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         const std::pair<vk::Image, vk::Image>& sources, const std::vector<vk::Image>& outputs, bool localFlow, bool useSleet)
     : nearest(ctx.vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_COMPARE_OP_NEVER,
           false, VK_FILTER_NEAREST),
-      midpointSize(ctx.vk, useSleet ? std::array<uint32_t, 8>{1792u, 928u} : std::array<uint32_t, 8>{
-          (flow_extent(ctx.sourceExtent).width + 1) / 2, (flow_extent(ctx.sourceExtent).height + 1) / 2}),
-      patchStride(ctx.vk, std::array<uint32_t, 8>{0, 0, 0, 0, 0, patch_stride(ctx.highPrecision)}),
       synthesisGroups{(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16} {
     if (useSleet) {
         sleetFlow.emplace(ctx.vk, shaders.useHalf);
@@ -107,6 +104,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto quarterTiles = tiles[quarterLevel];
     const auto halfTiles = tiles[1];
     const auto stride = patch_stride(ctx.highPrecision);
+    midpointSize.emplace(ctx.vk, std::array<uint32_t, 8>{extents[1].width, extents[1].height});
+    patchStride.emplace(ctx.vk, std::array<uint32_t, 8>{0, 0, 0, 0, 0, stride});
     const VkExtent2D patches{(quarter.width + stride - 1) / stride, (quarter.height + stride - 1) / stride};
 
     // Keep image references stable while creating descriptor sets, including the fifteen HUD images.
@@ -218,20 +217,20 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             .sampled(first).storage(fineMotion).build(ctx.vk, ctx.pool, shaders.fine),
             {(halfTiles.width + 1) / 2, (halfTiles.height + 1) / 2}, "of-fine-search"});
         passes.push_back({twoSamplers().sampled(cHalf).sampled(aHalf).sampled(fineMotion)
-            .storage(midpoint).buffer(midpointSize).build(ctx.vk, ctx.pool, shaders.midpoint),
+            .storage(midpoint).buffer(*midpointSize).build(ctx.vk, ctx.pool, shaders.midpoint),
             {(halfTiles.width + 15) / 16, (halfTiles.height + 7) / 8}, "of-midpoint"});
         passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
-            .storage(patchMotion).buffer(patchStride)
+            .storage(patchMotion).buffer(*patchStride)
             .build(ctx.vk, ctx.pool, ctx.highPrecision ? shaders.fit : shaders.fitSdr8),
             {(patches.width + 15) / 16, (patches.height + 7) / 8}, "of-fit"});
         // Only high-precision synthesis calls selectWarp and reads the forward guide.
         if (ctx.highPrecision)
             passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
-                .storage(guide).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.guide),
+                .storage(guide).buffer(*patchStride).build(ctx.vk, ctx.pool, shaders.guide),
                 {(quarterTiles.width + 15) / 16, (quarterTiles.height + 7) / 8}, "of-guide"});
         else if (!local)
             passes.push_back({ManagedShaderBuilder().sampled(patchMotion).sampled(a).sampler(nearest)
-                .storage(guide).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.support),
+                .storage(guide).buffer(*patchStride).build(ctx.vk, ctx.pool, shaders.support),
                 {(patches.width + 15) / 16, (patches.height + 7) / 8}, "of-support"});
         // SDR also scores each texel's vector against the source images for the synthesis fade, which high
         // precision does not have.
@@ -245,7 +244,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         } else {
             if (!ctx.highPrecision)
                 static_cast<void>(aggregate.sampled(aHalf).sampled(cHalf).sampled(guide));
-            passes.push_back({aggregate.storage(dense).storage(competing).buffer(patchStride)
+            passes.push_back({aggregate.storage(dense).storage(competing).buffer(*patchStride)
                 .build(ctx.vk, ctx.pool, ctx.highPrecision ? shaders.aggregate : shaders.aggregateTrust),
                 {(quarter.width + 15) / 16, (quarter.height + 7) / 8}, "of-aggregate"});
         }

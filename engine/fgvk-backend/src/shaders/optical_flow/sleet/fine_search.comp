@@ -10,16 +10,13 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 layout(binding=16) uniform sampler nearestEdge;
-layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=8,local_size_y=4) in;
 layout(binding=32) uniform utexture2D currentTexture;
 #define current usampler2D(currentTexture,nearestEdge)
-layout(binding=33) uniform utexture2D previousTexture;
-#define previous usampler2D(previousTexture,nearestEdge)
-layout(binding=34) uniform itexture2D coarseTexture;
+layout(binding=33) uniform itexture2D coarseTexture;
 #define coarse isampler2D(coarseTexture,nearestEdge)
-layout(binding=35) uniform texture2D lastColor;
-layout(binding=36) uniform texture2D firstColor;
+layout(binding=34) uniform texture2D lastColor;
+layout(binding=35) uniform texture2D firstColor;
 layout(binding=48,rgba16i) uniform writeonly iimage2D result;
 
 // The patch is the block itself, 4x4 quarter texels: a ring around it cost twice the samples for no visible gain.

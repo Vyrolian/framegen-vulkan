@@ -82,7 +82,7 @@ namespace fgvk::backend {
         std::optional<LocalFlow> local;
         vk::Sampler nearest;
         std::vector<vk::Buffer> searchConstants;
-        vk::Buffer midpointSize, patchStride;
+        std::optional<vk::Buffer> midpointSize, patchStride;
         std::vector<vk::Image> scratch;
         std::array<std::vector<Pass>, 2> lumaPasses;
         std::array<std::vector<Pass>, 2> motion;

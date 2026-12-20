@@ -17,15 +17,15 @@
 #define S float16_t
 #define Q f16vec4
 #define D f16vec2
-layout(binding=1,std140) uniform MotionWeights { uvec4 motion[160]; };
-layout(binding=2,std140) uniform ConfidenceWeights { uvec4 confidence[88]; };
+layout(binding=0,std140) uniform MotionWeights { uvec4 motion[160]; };
+layout(binding=1,std140) uniform ConfidenceWeights { uvec4 confidence[88]; };
 Q weights4(uvec2 w){return Q(unpackFloat2x16(w.x),unpackFloat2x16(w.y));}
 #else
 #define S float
 #define Q vec4
 #define D vec2
-layout(binding=1,std140) uniform MotionWeights { vec4 motion[320]; };
-layout(binding=2,std140) uniform ConfidenceWeights { vec4 confidence[176]; };
+layout(binding=0,std140) uniform MotionWeights { vec4 motion[320]; };
+layout(binding=1,std140) uniform ConfidenceWeights { vec4 confidence[176]; };
 #endif
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;

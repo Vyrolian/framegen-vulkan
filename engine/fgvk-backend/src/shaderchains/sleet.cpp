@@ -3,27 +3,26 @@
 #include "optical_flow.hpp"
 #include "../shaders/optical_flow/sleet/spirv.hpp"
 
-#include <algorithm>
 #include <cassert>
 
 using namespace fgvk::backend;
 
 OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16)
-    : luma(vk, sleet::half_luma, 1, 5, 0, 2),
+    : luma(vk, sleet::half_luma, 1, 5, 0, 1),
       downLuma(vk, sleet::down_luma3, 1, 3, 0, 1),
       search(vk, fp16 ? std::span<const uint32_t>(sleet::half_search_fp16)
-                      : std::span<const uint32_t>(sleet::half_search), 3, 1, 1, 2),
-      wideSearch(vk, sleet::coarse_wide_search, 3, 1, 1, 2),
+                      : std::span<const uint32_t>(sleet::half_search), 3, 1, 0, 1),
+      wideSearch(vk, sleet::coarse_wide_search, 2, 1, 0, 1),
       filter(vk, sleet::coarse_filter, 1, 1, 0, 1),
-      fine(vk, sleet::fine_search, 5, 1, 0, 2),
+      fine(vk, sleet::fine_search, 4, 1, 0, 1),
       scale(vk, sleet::coarse_scale, 3, 1, 0, 1),
-      midpoint(vk, sleet::half_midpoint, 3, 1, 1, 2),
-      fitSdr8(vk, sleet::full_fit_sdr8, 5, 2, 1, 2),
+      midpoint(vk, sleet::half_midpoint, 3, 1, 0, 1),
+      fitSdr8(vk, sleet::full_fit_sdr8, 5, 2, 0, 1),
       aggregateTrust(vk, fp16 ? std::span<const uint32_t>(sleet::aggregate_motion_trust_fp16)
-                        : std::span<const uint32_t>(sleet::aggregate_motion_trust), 5, 1, 3, 2),
-      chooseLayer(vk, sleet::choose_layer, 3, 1, 0, 2),
-      estimate(vk, sleet::estimate, 5, 1, 0, 2),
-      stroke(vk, sleet::stroke, 3, 1, 0, 2),
+                        : std::span<const uint32_t>(sleet::aggregate_motion_trust), 5, 1, 2, 2),
+      chooseLayer(vk, sleet::choose_layer, 3, 1, 0, 1),
+      estimate(vk, sleet::estimate, 5, 1, 0, 1),
+      stroke(vk, sleet::stroke, 3, 1, 0, 1),
       vertices(vk, sleet::fit_vertices, 2, 1, 1, 1),
       relight(vk, sleet::relight, 4, 1, 1, 2),
       synthPlainEvidence(vk, sleet::synth_plain_evidence, 5, 1, 0, 2),
@@ -39,11 +38,12 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
     constexpr uint32_t quarterLevel = 2;
     std::array<VkExtent2D, levelCount> extents{}, tiles{};
     constexpr VkExtent2D flowExtent{3584, 1856};
+    // Every level in this fixed pyramid has integral dimensions.
+    constexpr auto coarseScale = 1u << (levelCount - 1);
+    static_assert(flowExtent.width % coarseScale == 0 && flowExtent.height % coarseScale == 0);
     for (uint32_t level = 1; level < levelCount; ++level) {
-        const auto extent = flowExtent;
-        extents[level] = level <= 3 ? add_shift_extent(extent, (1u << level) - 1, level)
-            : VkExtent2D{std::max(1u, extent.width >> level), std::max(1u, extent.height >> level)};
-        tiles[level] = add_shift_extent(extent, (8u << level) - 1, level + 3);
+        extents[level] = {flowExtent.width >> level, flowExtent.height >> level};
+        tiles[level] = add_shift_extent(extents[level], 7, 3);
     }
     const auto quarter = extents[quarterLevel];
     const auto halfTiles = tiles[1];
@@ -51,25 +51,26 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
     const VkExtent2D patches{(quarter.width + stride - 1) / stride, (quarter.height + stride - 1) / stride};
 
     // Keep the referenced images stable while building the two phases.
-    scratch.reserve(2 * (levelCount - 1) + 3 * (levelCount - quarterLevel) - 1 + 10);
+    // Two luma pyramids, one raw and one refined image per search
+    // level (four seeds and the filtered field), and ten fixed images.
+    scratch.reserve(2 * (levelCount - 1) + 2 * (levelCount - quarterLevel) + 10);
     [[maybe_unused]] const size_t reserved = scratch.capacity();
     const auto image = [&](VkExtent2D extent, VkFormat format,
             VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) -> const vk::Image* {
         return &scratch.emplace_back(ctx.vk, extent, ctx.imageMemoryPool, format, usage);
     };
     std::array<std::array<const vk::Image*, levelCount>, 2> luma{};
-    std::array<const vk::Image*, levelCount> raw{}, filtered{}, seed{};
+    std::array<const vk::Image*, levelCount> raw{}, seed{};
     for (uint32_t level = 1; level < levelCount; ++level) {
         for (auto& slot : luma)
             slot[level] = image(extents[level], VK_FORMAT_R8_UINT);
         if (level < quarterLevel)
             continue;
         raw[level] = image(tiles[level], VK_FORMAT_R16G16B16A16_SINT);
-        filtered[level] = image(tiles[level], VK_FORMAT_R16G16B16A16_SINT);
         if (level + 1 < levelCount)
             seed[level] = image(tiles[level], VK_FORMAT_R16G16B16A16_SINT);
-        searchConstants.emplace_back(ctx.vk, std::array<uint32_t, 4>{0, 0, level, levelCount});
     }
+    const auto& filtered = *image(tiles[quarterLevel], VK_FORMAT_R16G16B16A16_SINT);
     const VkExtent2D samples{quarter.width/2+1,quarter.height/2+1};
     const std::array corners{image(samples, VK_FORMAT_R8G8B8A8_UNORM), image(samples, VK_FORMAT_R8G8B8A8_UNORM)};
     const std::array centers{image(quarter, VK_FORMAT_R8G8B8A8_UNORM), image(quarter, VK_FORMAT_R8G8B8A8_UNORM)};
@@ -92,10 +93,6 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
         static_cast<void>(builder.sampler(nearest).sampler(ctx.eabSampler));
         return builder;
     };
-    const auto filter = [&](const vk::Image& input, const vk::Image& output) {
-        return ManagedShaderBuilder().sampled(input).storage(output).sampler(nearest)
-            .build(ctx.vk, ctx.pool, shaders.filter);
-    };
     // Each 16x8 group writes one middle-luma texel per invocation.
     const VkExtent2D lumaGroups{(quarter.width + 15) / 16, (quarter.height + 7) / 8};
     for (size_t phase = 0; phase < motion.size(); ++phase) {
@@ -103,8 +100,10 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
         const auto& oldest = luma[1 - phase];
         const auto& source = phase == 0 ? sources.first : sources.second;
         auto& pyramid = lumaPasses[phase];
-        pyramid.push_back({twoSamplers().sampled(source).storage(*newest[1]).storage(*newest[2])
-            .storage(*newest[3]).storage(*corners[phase]).storage(*centers[phase]).build(ctx.vk, ctx.pool, shaders.luma), lumaGroups, "of-luma"});
+        pyramid.push_back({ManagedShaderBuilder().sampler(ctx.eabSampler).sampled(source)
+            .storage(*newest[1]).storage(*newest[2]).storage(*newest[3])
+            .storage(*corners[phase]).storage(*centers[phase]).build(ctx.vk, ctx.pool, shaders.luma),
+            lumaGroups, "of-luma"});
         pyramid.push_back({ManagedShaderBuilder().sampled(*newest[3])
             .storage(*newest[4]).storage(*newest[5]).storage(*newest[6])
             .sampler(nearest).build(ctx.vk, ctx.pool, shaders.downLuma),
@@ -117,15 +116,18 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
         const auto& last = phase == 0 ? sources.first : sources.second;
         auto& passes = motion.at(phase);
         for (uint32_t level = levelCount - 1; level >= quarterLevel; --level) {
-            const auto& prediction = seed[level] ? *seed[level] : *filtered[level];
-            const bool quarterSearch = level == quarterLevel;
             const auto extent = tiles[level];
-            passes.push_back({twoSamplers().sampled(*newest[level]).sampled(*oldest[level])
-                .sampled(prediction).storage(*raw[level]).buffer(searchConstants.at(level - quarterLevel))
-                .build(ctx.vk, ctx.pool, level + 1 == levelCount ? shaders.wideSearch : shaders.search), extent,
+            ManagedShaderBuilder search;
+            static_cast<void>(search.sampler(nearest).sampled(*newest[level]).sampled(*oldest[level]));
+            if (seed[level])
+                static_cast<void>(search.sampled(*seed[level]));
+            const auto& shader = seed[level] ? shaders.search : shaders.wideSearch;
+            const bool quarterSearch = level == quarterLevel;
+            passes.push_back({search.storage(*raw[level]).build(ctx.vk, ctx.pool, shader), extent,
                 quarterSearch ? "of-quarter-search" : "of-coarse-search"});
             if (quarterSearch)
-                passes.push_back({filter(*raw[level], *filtered[level]),
+                passes.push_back({ManagedShaderBuilder().sampler(nearest).sampled(*raw[level])
+                    .storage(filtered).build(ctx.vk, ctx.pool, shaders.filter),
                     {(extent.width + 15) / 16, (extent.height + 3) / 4}, "of-quarter-filter"});
             else
                 passes.push_back({ManagedShaderBuilder().sampled(*newest[level]).sampled(*oldest[level])
@@ -135,28 +137,31 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
         }
         // One workgroup per 32 px search block: split it into 16 px blocks where a followed character shares it
         // with the background.
-        passes.push_back({twoSamplers().sampled(c).sampled(a).sampled(*filtered[quarterLevel]).sampled(*centers[phase])
-            .sampled(*centers[1-phase]).storage(fineMotion).build(ctx.vk, ctx.pool, shaders.fine),
+        passes.push_back({ManagedShaderBuilder().sampler(nearest).sampled(c).sampled(filtered)
+            .sampled(*centers[phase]).sampled(*centers[1-phase])
+            .storage(fineMotion).build(ctx.vk, ctx.pool, shaders.fine),
             {(halfTiles.width + 1) / 2, (halfTiles.height + 1) / 2}, "of-fine-search"});
-        passes.push_back({twoSamplers().sampled(cHalf).sampled(aHalf).sampled(fineMotion)
-            .storage(midpoint).buffer(midpointSize).build(ctx.vk, ctx.pool, shaders.midpoint),
+        passes.push_back({ManagedShaderBuilder().sampler(nearest).sampled(cHalf).sampled(aHalf).sampled(fineMotion)
+            .storage(midpoint).build(ctx.vk, ctx.pool, shaders.midpoint),
             {(halfTiles.width + 15) / 16, (halfTiles.height + 7) / 8}, "of-midpoint"});
-        passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
-            .sampled(first).sampled(last).storage(patchMotion).storage(competing).buffer(patchStride)
+        passes.push_back({ManagedShaderBuilder().sampler(nearest).sampled(a).sampled(c).sampled(midpoint)
+            .sampled(first).sampled(last).storage(patchMotion).storage(competing)
             .build(ctx.vk, ctx.pool, shaders.fitSdr8),
             {(patches.width + 15) / 16, (patches.height + 7) / 8}, "of-fit"});
         passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(patchMotion)
-            .sampled(aHalf).sampled(cHalf).storage(dense).buffer(patchStride)
+            .sampled(aHalf).sampled(cHalf).storage(dense)
             .buffer(shaders.motion).buffer(shaders.confidence).build(ctx.vk, ctx.pool, shaders.aggregateTrust),
             {(quarter.width + 63) / 64, (quarter.height + 7) / 8}, "of-aggregate"});
-        passes.push_back({twoSamplers().sampled(*centers[1-phase]).sampled(*centers[phase]).sampled(dense)
+        passes.push_back({ManagedShaderBuilder().sampler(ctx.eabSampler)
+            .sampled(*centers[1-phase]).sampled(*centers[phase]).sampled(dense)
             .storage(competing).build(ctx.vk, ctx.pool, shaders.chooseLayer),
             {1, 1}, "of-choose-layer"});
-        passes.push_back({twoSamplers().sampled(*corners[1-phase]).sampled(*corners[phase]).sampled(dense)
+        passes.push_back({ManagedShaderBuilder().sampler(ctx.eabSampler)
+            .sampled(*corners[1-phase]).sampled(*corners[phase]).sampled(dense)
             .sampled(*centers[1-phase]).sampled(*centers[phase])
             .storage(competing).build(ctx.vk, ctx.pool, shaders.estimate),
             {(quarter.width + 31) / 32, (quarter.height + 7) / 8}, "of-wide"});
-        passes.push_back({twoSamplers().sampled(first).sampled(last).sampled(dense)
+        passes.push_back({ManagedShaderBuilder().sampler(ctx.eabSampler).sampled(first).sampled(last).sampled(dense)
             .storage(competing).build(ctx.vk, ctx.pool, shaders.stroke),
             {(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16}, "of-stroke"});
         // The output sets rotate while each phase shares one fitted field.

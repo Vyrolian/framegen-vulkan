@@ -3,8 +3,7 @@
 // Produce the half, quarter and eighth luma resolutions together while each RGB footprint is resident.
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : require
-layout(binding=16) uniform sampler nearestEdge;
-layout(binding=17) uniform sampler linearEdge;
+layout(binding=16) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=32) uniform texture2D sourceTexture;
 #define sourceRgb sampler2D(sourceTexture,linearEdge)
