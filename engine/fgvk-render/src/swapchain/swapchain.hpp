@@ -421,7 +421,7 @@ namespace fgvk::layer {
             // created with generatedCopies and released with them when the
             // destination images are replaced.
             std::optional<vk::Semaphore> staged;
-            std::optional<vk::Image> stagedBgra;
+            std::optional<vk::Image> convertedOutput;
             std::optional<vk::CommandBuffer> stagingCopy;
             // One pre-recorded copy per swapchain image, from the slot destination to that
             // image, recorded lazily and cleared whenever the destination images
@@ -647,6 +647,7 @@ namespace fgvk::layer {
         [[nodiscard]] VkSemaphore submitPostCopyFallback(const PresentInvocation& invocation, uint64_t copyTimelineValue);
         void abandonInlineSourceFrame();
         void commitInlineSourceRelease();
+        [[nodiscard]] uint32_t destinationCopyFamily(VkFormat exchange) const noexcept;
         void openInlineFrameGenerationContext(const vk::Vulkan& vk, backend::Instance& backend, VkExtent2D extent);
         void ensureHistoryWarmup(bool restart = false);
         [[nodiscard]] PresentationFramePlan prepareFramePlan(

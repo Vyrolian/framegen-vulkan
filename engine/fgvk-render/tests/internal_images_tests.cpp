@@ -39,7 +39,14 @@ namespace {
     void testGeneratedTransfer() {
         constexpr auto rgba = VK_FORMAT_R8G8B8A8_UNORM;
         constexpr auto bgra = VK_FORMAT_B8G8R8A8_UNORM;
-        static_assert(generatedTransfer(rgba, bgra, true, true, 1) == GeneratedTransfer::StageBgra);
+        constexpr auto linear = VK_FORMAT_R16G16B16A16_SFLOAT;
+        static_assert(outputTexelBytes(linear) == 8 && outputTexelBytes(rgba) == 4 &&
+            outputTexelBytes(bgra) == 4 && outputTexelBytes(VK_FORMAT_UNDEFINED) == 0);
+        static_assert(generatedTransfer(linear, linear, false, true, 1) == GeneratedTransfer::Direct);
+        static_assert(generatedTransfer(linear, linear, true, true, 1) == GeneratedTransfer::Direct);
+        static_assert(generatedTransfer(linear, linear, true, false, 1) == GeneratedTransfer::Graphics);
+        static_assert(generatedTransfer(linear, rgba, false, true, 1) == GeneratedTransfer::Graphics);
+        static_assert(generatedTransfer(rgba, bgra, true, true, 1) == GeneratedTransfer::Convert);
         static_assert(generatedTransfer(rgba, rgba, false, true, 1) == GeneratedTransfer::Direct);
         static_assert(generatedTransfer(rgba, rgba, true, true, 1) == GeneratedTransfer::Direct);
         static_assert(generatedTransfer(rgba, bgra, false, true, 1) == GeneratedTransfer::Graphics);
@@ -82,6 +89,29 @@ namespace {
             .presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR,
         };
         expect(dmabufEligible(app, app, false), "ordinary SDR output should be eligible");
+        for (auto format : {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+                            VK_FORMAT_R16G16B16A16_SFLOAT}) {
+            auto hdr = app;
+            hdr.imageFormat = format;
+            const bool linear = format == VK_FORMAT_R16G16B16A16_SFLOAT;
+            expect(!computeEligible(hdr, hdr), "high precision SDR selected HDR compute");
+            hdr.imageColorSpace = linear ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT : VK_COLOR_SPACE_HDR10_ST2084_EXT;
+            expect(computeEligible(hdr, hdr) && !dmabufEligible(hdr, hdr, false), "HDR compute route unavailable");
+            expect(outputTexelBytes(format) == (linear ? 8u : 4u), "wrong HDR scratch stride");
+            for (const bool x11 : {false, true}) {
+                const auto exchange = VK_FORMAT_R16G16B16A16_SFLOAT;
+                expect(generatedTransfer(exchange, format, x11, true, 1) ==
+                    (linear ? GeneratedTransfer::Direct : GeneratedTransfer::Convert), "wrong HDR copy path");
+                expect(generatedTransfer(exchange, format, x11, false, 1) == GeneratedTransfer::Graphics &&
+                    generatedTransfer(exchange, format, x11, true, 2) == GeneratedTransfer::Graphics,
+                    "external or multi-output HDR used compute");
+            }
+            auto other = hdr;
+            other.imageColorSpace = linear ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+            expect(!computeEligible(other, other) && !computeEligible(hdr, other), "mismatched HDR pair accepted");
+            hdr.imageColorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+            expect(!computeEligible(hdr, hdr) && computeEligible(hdr, hdr, true), "Wine HDR gate ignored");
+        }
         auto lower = app;
         lower.presentMode = VK_PRESENT_MODE_FIFO_KHR;
         expect(computeEligible(app, lower) && !dmabufEligible(app, lower, false),

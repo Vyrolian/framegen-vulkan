@@ -13,16 +13,40 @@ namespace fgvk::layer {
 
     enum class OutputRoute { Graphics, Compute, Dmabuf };
 
-    // A transfer through a buffer preserves bytes. Convert RGBA to BGRA
-    // on graphics before handing the generated image to the compute worker.
-    enum class GeneratedTransfer { Graphics, Direct, StageBgra };
+    constexpr bool packedTenBit(VkFormat format) noexcept {
+        return format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+    }
+
+    // Scratch stores the final output bytes, including already packed PQ.
+    constexpr VkDeviceSize outputTexelBytes(VkFormat format) noexcept {
+        if (format == VK_FORMAT_R16G16B16A16_SFLOAT) return 8;
+        if (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM || packedTenBit(format))
+            return 4;
+        return 0;
+    }
+
+    constexpr bool computeSurfaceFormat(VkFormat format, VkColorSpaceKHR space, bool winePassThroughHdr) noexcept {
+        if (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM)
+            return space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        const bool wine = winePassThroughHdr && space == VK_COLOR_SPACE_PASS_THROUGH_EXT;
+        if (packedTenBit(format)) return wine || space == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+        return format == VK_FORMAT_R16G16B16A16_SFLOAT &&
+            (wine || space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
+    }
+
+    // Byte copies cannot convert formats. Stage conversions on graphics
+    // before the deadline, keeping the worker transfer format-identical.
+    enum class GeneratedTransfer { Graphics, Direct, Convert };
 
     constexpr GeneratedTransfer generatedTransfer(VkFormat exchange, VkFormat output,
             bool x11, bool attached, size_t generatedFrames) noexcept {
-        if (!attached || generatedFrames != 1 || exchange != VK_FORMAT_R8G8B8A8_UNORM)
-            return GeneratedTransfer::Graphics;
-        if (output == exchange) return GeneratedTransfer::Direct;
-        if (x11 && output == VK_FORMAT_B8G8R8A8_UNORM) return GeneratedTransfer::StageBgra;
+        if (!attached || generatedFrames != 1) return GeneratedTransfer::Graphics;
+        if (exchange == VK_FORMAT_R16G16B16A16_SFLOAT && packedTenBit(output))
+            return GeneratedTransfer::Convert;
+        if (exchange == VK_FORMAT_R8G8B8A8_UNORM && x11 && output == VK_FORMAT_B8G8R8A8_UNORM)
+            return GeneratedTransfer::Convert;
+        if (exchange == output && (exchange == VK_FORMAT_R8G8B8A8_UNORM || exchange == VK_FORMAT_R16G16B16A16_SFLOAT))
+            return GeneratedTransfer::Direct;
         return GeneratedTransfer::Graphics;
     }
 
@@ -45,13 +69,14 @@ namespace fgvk::layer {
         return dmaCompatible ? OutputRoute::Dmabuf : OutputRoute::Graphics;
     }
 
-    inline bool computeEligible(const VkSwapchainCreateInfoKHR& app, const VkSwapchainCreateInfoKHR& lower) {
+    inline bool computeEligible(const VkSwapchainCreateInfoKHR& app, const VkSwapchainCreateInfoKHR& lower,
+            bool winePassThroughHdr = false) {
         return app.imageSharingMode == VK_SHARING_MODE_EXCLUSIVE &&
             lower.imageSharingMode == VK_SHARING_MODE_EXCLUSIVE && app.imageArrayLayers == 1 &&
             app.imageColorSpace == lower.imageColorSpace && app.imageExtent.width && app.imageExtent.height &&
             !(app.flags & ~internalImageAllowedCreateFlags()) &&
-            (app.imageFormat == VK_FORMAT_R8G8B8A8_UNORM || app.imageFormat == VK_FORMAT_B8G8R8A8_UNORM) &&
-            app.imageFormat == lower.imageFormat && app.imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+            computeSurfaceFormat(app.imageFormat, app.imageColorSpace, winePassThroughHdr) &&
+            app.imageFormat == lower.imageFormat &&
             app.imageExtent.width == lower.imageExtent.width && app.imageExtent.height == lower.imageExtent.height &&
             (lower.imageUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     }

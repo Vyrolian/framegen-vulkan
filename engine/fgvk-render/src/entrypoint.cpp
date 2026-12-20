@@ -2697,6 +2697,9 @@ namespace {
             const auto worker = ownedQueue == instance_info->deferredPresentQueues.end()
                 ? nullptr : ownedQueue->second;
             const auto origin = surfaceOrigin(info->surface);
+            // H3: Wine maps HDR10/PQ and scRGB to PASS_THROUGH on a native Wayland surface.
+            const bool winePassThroughHdr = layer_info->root.wineProcess() &&
+                origin == SurfaceOrigin::Wayland;
             const bool outputRequested = worker && layer_info->root.dmaOutputRequested() &&
                 (origin == SurfaceOrigin::Wayland || origin == SurfaceOrigin::Xcb || origin == SurfaceOrigin::Xlib);
             const auto support = outputRequested && worker->realCopyQueue
@@ -2726,7 +2729,7 @@ namespace {
                     worker != nullptr, surfaceSupport);
             if (familyRoute == PresentFamilyRoute::Native ||
                     (familyRoute == PresentFamilyRoute::Private && worker->computeOnly() &&
-                     !(computeAllowed && computeEligible(*info, newInfo)))) {
+                     !(computeAllowed && computeEligible(*info, newInfo, winePassThroughHdr)))) {
                 if (dma::enabled()) dma::select(info->surface, false, it->second, newInfo);
                 const auto result = createLowerSwapchain(newInfo, true);
                 if (result == VK_SUCCESS) {
@@ -2738,9 +2741,6 @@ namespace {
                 }
                 return result;
             }
-            // H3: Wine maps HDR10/PQ and scRGB to PASS_THROUGH on a native Wayland surface.
-            const bool winePassThroughHdr = layer_info->root.wineProcess() &&
-                surfaceOrigin(info->surface) == SurfaceOrigin::Wayland;
             // FI4b: the per-mode surface minimum needs VK_KHR_get_surface_capabilities2 and a surface maintenance1
             // extension on the instance. Both flags are ANDed over every shared instance (see InstanceInfo).
             const bool presentModeSurfaceQueries = instance_info->surfaceCapabilities2 &&
@@ -2756,7 +2756,7 @@ namespace {
                         const bool dmaCompatible = wayland && outputRequested && worker->dmaCapable &&
                             familyRoute == PresentFamilyRoute::Caller && dmabufEligible(*info, driverInfo,
                                 !imageFormatListOf(info->pNext).empty());
-                        const auto route = chooseOutputRoute(computeAllowed, computeEligible(*info, driverInfo), dmaCompatible);
+                        const auto route = chooseOutputRoute(computeAllowed, computeEligible(*info, driverInfo, winePassThroughHdr), dmaCompatible);
                         computePresent = route == OutputRoute::Compute;
                         // Leave an unused surface unclaimed until the driver accepts
                         // the concurrent swapchain. Never switch a live surface.

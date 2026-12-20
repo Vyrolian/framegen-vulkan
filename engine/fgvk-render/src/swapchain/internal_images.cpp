@@ -4,6 +4,7 @@
 #include "swapchain/present_layout.hpp"
 #include <sstream>
 #include "swapchain/internal_images.hpp"
+#include "swapchain/dmabuf_policy.hpp"
 
 #include "swapchain/deferred_present.hpp"
 #include "swapchain/inline_generation.hpp"
@@ -139,8 +140,8 @@ namespace fgvk::layer {
             funcs.CmdCopyBufferToImage(cmd, scratch, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         }
         bool allocateScratch(const vk::Vulkan& vk, VkFormat format) {
-            if (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_B8G8R8A8_UNORM) return false;
-            constexpr VkDeviceSize bytes = 4;
+            const auto bytes = outputTexelBytes(format);
+            if (!bytes) return false;
             const VkBufferCreateInfo info{
                 .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                 .size = VkDeviceSize{extent.width} * extent.height * bytes,
