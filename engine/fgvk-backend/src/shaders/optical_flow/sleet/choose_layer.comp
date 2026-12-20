@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Select a separately warped midpoint color using an independent first-to-last field.
+// Classify the frame pair and stage the sparse lattice for camera estimation.
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
+#include "motion_models.glsl"
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
@@ -14,206 +18,14 @@ layout(binding=33) uniform texture2D lastTexture;
 layout(binding=34) uniform texture2D denseMotionTexture;
 #define denseMotion sampler2D(denseMotionTexture,linearEdge)
 
-layout(binding=48,rgba16f) uniform writeonly image2D outputChoice;
-#define FADE_UNTRUSTED
-#ifdef FADE_UNTRUSTED
-float rgbDistance(vec3 a,vec3 b){return dot(abs(a-b),vec3(1./3.));}
-vec3 readA(vec2 p){return textureLod(first,p/vec2(2560.,1440.),0).rgb;}
-vec3 readC(vec2 p){return textureLod(last,p/vec2(2560.,1440.),0).rgb;}
-// Center disagreement, ring disagreement, shared and total detail.
-vec4 evidenceAt(vec2 p, vec2 u,out vec3 l,out vec3 r){
-    l=readA(p+u); r=readC(p-u);
-    vec3 terms=vec3(0);
-    for(int k=0;k<4;k++){
-        vec2 delta=(k<2 ? vec2(5,0) : vec2(0,5))*(k%2==0 ? 1. : -1.);
-        vec3 a=readA(p+delta+u), c=readC(p+delta-u);
-        float x=rgbDistance(a,l), y=rgbDistance(c,r);
-        terms+=vec3(rgbDistance(a,c),min(x,y),max(x,y));
-    }
-    return vec4(4.*rgbDistance(l,r),terms);
-}
-float rankLayer(vec4 x0,vec4 x1,vec4 x2,vec4 x3,vec4 x4,vec4 x5){
-    vec4 h0_0=max(vec4(0.),vec4(2.771252990e-01,3.934854865e-01,3.572829068e-01,2.981526554e-01)
-        +x0[0]*vec4(-2.054923177e-01,3.576546162e-02,-1.565758139e-01,7.624620199e-02)
-        +x0[1]*vec4(-1.269240528e-01,6.169559201e-04,-8.586160094e-02,2.113445401e-01)
-        +x0[2]*vec4(-3.206665814e-01,1.197385937e-01,1.637552306e-02,1.388290375e-01)
-        +x0[3]*vec4(8.915761858e-02,7.835140824e-02,4.657385051e-01,3.442462087e-01)
-        +x1[0]*vec4(-2.887042463e-01,-3.778539002e-01,1.826316565e-01,-5.020358786e-02)
-        +x1[1]*vec4(6.367998719e-01,-5.562428385e-02,-3.342691958e-01,-4.762715995e-01)
-        +x1[2]*vec4(1.955043375e-01,-4.798940197e-02,1.657063365e-01,1.436601859e-02)
-        +x1[3]*vec4(2.789072990e-01,1.117994338e-01,-4.548278451e-01,-3.652609885e-01)
-        +x2[0]*vec4(8.415269852e-02,-8.243342042e-01,-1.568636894e-01,-4.456472099e-01)
-        +x2[1]*vec4(3.429009318e-01,-8.232923746e-01,-4.995771050e-01,-2.195605487e-01)
-        +x2[2]*vec4(-8.839739561e-01,-1.397605389e-01,-9.038213640e-02,-2.106817812e-02)
-        +x2[3]*vec4(-3.352876008e-01,-4.272115529e-01,-2.278854400e-01,-5.450177193e-01)
-        +x3[0]*vec4(-1.641207486e-01,-1.852553487e-01,5.560477450e-02,4.204524308e-02)
-        +x3[1]*vec4(-8.959851414e-02,7.920051366e-02,4.183606058e-02,-5.573866144e-02)
-        +x3[2]*vec4(4.083580971e-01,1.052788943e-01,-2.926943898e-01,-2.828439772e-01)
-        +x3[3]*vec4(-3.182927892e-02,7.348288596e-02,2.536505759e-01,-2.907725051e-02)
-        +x4[0]*vec4(2.134274989e-01,7.928294688e-02,1.075401902e-01,3.252119943e-02)
-        +x4[1]*vec4(1.355836838e-01,-8.073583990e-02,5.927880481e-02,-8.876894414e-02)
-        +x4[2]*vec4(-1.136934981e-01,7.233238220e-02,6.601642072e-02,8.136665821e-02)
-        +x4[3]*vec4(1.299697068e-02,-1.518238485e-01,3.663802519e-03,2.792788669e-02)
-        +x5[0]*vec4(1.127276272e-01,6.456242502e-02,1.517660078e-02,1.246584058e-01)
-        +x5[1]*vec4(1.908958256e-01,-5.549563766e-01,6.992665678e-02,-3.239471465e-02)
-        +x5[2]*vec4(-7.084496617e-01,1.211397815e-02,-2.005066425e-01,-2.179985046e-01)
-        +x5[3]*vec4(1.755191535e-01,1.538094878e-01,-1.835090518e-01,-2.368184626e-01));
-    vec4 h0_1=max(vec4(0.),vec4(-7.323753089e-02,1.314471811e-01,2.574428320e-01,1.949928552e-01)
-        +x0[0]*vec4(-1.433693524e-02,-9.060031921e-02,-1.133377850e-01,-3.084945083e-01)
-        +x0[1]*vec4(-2.239224501e-02,-4.782112539e-01,7.164942566e-03,-2.458313107e-01)
-        +x0[2]*vec4(-2.675803304e-01,-9.586930275e-02,1.247909889e-01,1.092984602e-01)
-        +x0[3]*vec4(-1.551805437e-01,1.112930551e-01,1.960968077e-01,1.944058836e-01)
-        +x1[0]*vec4(-1.904626638e-01,-3.540079594e-01,-4.409534335e-01,-2.104842961e-01)
-        +x1[1]*vec4(1.128058955e-01,2.241684198e-01,-4.102617502e-01,-2.464348972e-01)
-        +x1[2]*vec4(-1.212042198e-01,-1.494195163e-01,-1.845667660e-01,-1.548454165e-01)
-        +x1[3]*vec4(-1.141318455e-01,-4.780715331e-02,-3.321706057e-01,-1.214050576e-01)
-        +x2[0]*vec4(-3.336068690e-01,8.264887333e-02,-8.252305984e-01,-3.479443491e-01)
-        +x2[1]*vec4(-9.182602912e-02,1.569730788e-01,-6.908634305e-01,-6.083826423e-01)
-        +x2[2]*vec4(-2.130335867e-01,-8.658156991e-01,-2.313812636e-02,1.252783239e-01)
-        +x2[3]*vec4(-2.192896008e-01,-3.904595375e-01,-5.014607310e-01,-3.598572910e-01)
-        +x3[0]*vec4(-1.739040017e-02,-1.555419117e-01,3.750230744e-02,-4.278713837e-02)
-        +x3[1]*vec4(-8.126685023e-02,-1.044386253e-01,-1.524116248e-01,-1.327080466e-02)
-        +x3[2]*vec4(4.523630440e-02,7.327299714e-01,-3.563122749e-01,4.770513624e-02)
-        +x3[3]*vec4(3.700529933e-01,1.784030646e-01,-1.196813434e-01,1.669108570e-01)
-        +x4[0]*vec4(-2.953560054e-01,-1.349970698e-01,5.088728666e-02,9.803131223e-02)
-        +x4[1]*vec4(1.340507567e-01,6.402729452e-02,1.028886512e-01,1.310471296e-01)
-        +x4[2]*vec4(9.700558335e-02,7.295593619e-02,-5.937508121e-02,-8.937567472e-03)
-        +x4[3]*vec4(-3.512636721e-01,2.510620840e-02,-9.224222600e-02,-7.073130459e-02)
-        +x5[0]*vec4(-8.994384669e-03,2.098051757e-01,-9.578673542e-02,-5.113793015e-01)
-        +x5[1]*vec4(-2.861393057e-02,1.199248806e-01,2.575301826e-01,-2.158381976e-02)
-        +x5[2]*vec4(-3.857131675e-02,1.469861716e-01,-5.685952678e-02,1.625184268e-01)
-        +x5[3]*vec4(3.571241796e-01,-4.712931216e-01,8.227198571e-02,1.792601198e-01));
-    vec4 h0_2=max(vec4(0.),vec4(1.932263672e-01,-1.574431062e-01,2.607854083e-02,-1.214390472e-01)
-        +x0[0]*vec4(-6.674823910e-02,-1.960354745e-01,1.140757725e-01,-1.320557552e-03)
-        +x0[1]*vec4(5.063584819e-02,-1.393597275e-01,2.646023035e-01,-1.508556604e-01)
-        +x0[2]*vec4(-7.868590206e-02,1.292594969e-01,-1.679094583e-01,-8.097562939e-02)
-        +x0[3]*vec4(2.100025415e-01,-2.086310834e-01,1.844271570e-01,-1.793715507e-01)
-        +x1[0]*vec4(4.588445276e-02,-3.176406026e-02,8.002770543e-01,-2.492717654e-01)
-        +x1[1]*vec4(-2.233853340e-01,1.574799120e-01,-1.858767122e-01,4.531163573e-01)
-        +x1[2]*vec4(1.503408886e-02,3.473999351e-02,2.759047449e-01,-1.502427906e-01)
-        +x1[3]*vec4(-2.672309875e-01,-3.305477649e-02,-3.191258311e-01,2.596404552e-01)
-        +x2[0]*vec4(-1.981564015e-01,-2.141328156e-01,8.950279653e-02,4.121370986e-02)
-        +x2[1]*vec4(-2.274229527e-01,6.348303705e-02,-2.435938120e-01,3.885192275e-01)
-        +x2[2]*vec4(-4.170079902e-02,-1.766504049e-01,-1.434075832e-01,-4.144631624e-01)
-        +x2[3]*vec4(-2.308626622e-01,-9.373579919e-02,-1.245257929e-01,-2.084858418e-01)
-        +x3[0]*vec4(-9.018015116e-02,-1.230437234e-01,2.424469292e-01,2.657698989e-01)
-        +x3[1]*vec4(1.869094670e-01,-7.535220683e-02,2.760797925e-02,9.121741168e-03)
-        +x3[2]*vec4(-2.437383831e-01,-4.674532264e-02,-1.822939962e-01,1.092682034e-01)
-        +x3[3]*vec4(4.299314916e-01,1.135379374e-01,2.757393718e-01,-1.501349509e-01)
-        +x4[0]*vec4(1.062013060e-01,-9.476836771e-03,-2.236127555e-01,-2.632128447e-02)
-        +x4[1]*vec4(1.034682468e-01,1.366700679e-01,9.642055631e-02,-1.813289523e-01)
-        +x4[2]*vec4(4.825714603e-02,7.813911885e-02,-4.903987516e-03,-1.739417315e-01)
-        +x4[3]*vec4(-4.602409899e-02,-1.630977839e-01,-1.947901398e-01,1.571431458e-01)
-        +x5[0]*vec4(-5.764804780e-02,4.410774633e-02,-3.646074235e-01,1.328281462e-01)
-        +x5[1]*vec4(-1.981883943e-01,-1.788555086e-01,1.870316416e-01,2.373936176e-01)
-        +x5[2]*vec4(-5.134845525e-02,-1.100021005e-01,-5.234985426e-02,1.416319907e-01)
-        +x5[3]*vec4(-7.384616137e-02,1.815333590e-02,-4.681205377e-02,2.254182398e-01));
-    vec4 h0_3=max(vec4(0.),vec4(3.550531566e-01,1.739896983e-01,-2.914252877e-01,3.205043972e-01)
-        +x0[0]*vec4(2.753720433e-02,-1.782944612e-02,2.202430218e-01,-2.058408558e-01)
-        +x0[1]*vec4(1.034111083e-01,-2.009013593e-01,2.790671885e-01,-5.797330141e-01)
-        +x0[2]*vec4(-1.585285664e-01,-2.397540212e-02,2.682795525e-01,-9.680047631e-02)
-        +x0[3]*vec4(3.314580619e-01,3.318339586e-01,-3.313997388e-02,3.569748104e-01)
-        +x1[0]*vec4(-8.217823505e-02,6.306651235e-02,-3.162020072e-02,5.010394752e-02)
-        +x1[1]*vec4(-3.008500338e-01,-2.922441363e-01,3.438493013e-01,-2.194327712e-01)
-        +x1[2]*vec4(1.132330149e-01,1.030074731e-01,2.264121324e-01,1.927021742e-01)
-        +x1[3]*vec4(-2.952810526e-01,-1.922628433e-01,4.640294313e-01,-4.611628652e-01)
-        +x2[0]*vec4(2.586934268e-01,-1.668926030e-01,1.438023448e-01,-4.273319840e-01)
-        +x2[1]*vec4(3.731611371e-01,-2.602773905e-01,6.593290567e-01,-4.173734188e-01)
-        +x2[2]*vec4(5.899124965e-02,-2.114799246e-02,5.579478666e-02,-3.287449852e-02)
-        +x2[3]*vec4(1.222679093e-01,-2.412150614e-02,2.841090858e-01,4.659868032e-02)
-        +x3[0]*vec4(-2.331197411e-01,1.500388533e-01,-7.959852368e-02,-1.212368011e-01)
-        +x3[1]*vec4(-8.187343925e-02,2.205906361e-01,9.054673463e-02,-3.351858631e-02)
-        +x3[2]*vec4(-2.039858252e-01,1.081374101e-02,1.303838491e-01,-3.444226682e-01)
-        +x3[3]*vec4(-6.414320469e-01,2.222947329e-01,2.092396840e-02,4.092053697e-02)
-        +x4[0]*vec4(-1.527682692e-01,1.572194695e-01,-5.879731104e-02,1.776481569e-01)
-        +x4[1]*vec4(-2.015793473e-01,-8.436583914e-03,1.262434721e-01,2.235545218e-01)
-        +x4[2]*vec4(-2.658948004e-01,-8.770010620e-02,9.733950347e-02,1.750071496e-01)
-        +x4[3]*vec4(-8.493816108e-02,-1.450519562e-01,7.988174260e-02,1.246173158e-01)
-        +x5[0]*vec4(-9.165925533e-02,2.013431340e-01,-9.352943301e-02,1.262405366e-01)
-        +x5[1]*vec4(3.200251982e-02,6.892392877e-03,3.008012176e-01,-1.655644327e-01)
-        +x5[2]*vec4(1.709365658e-02,-1.131146401e-01,-5.295599997e-02,2.423303761e-02)
-        +x5[3]*vec4(1.201715320e-01,-1.285232138e-02,1.053913310e-01,8.133711666e-02));
-    vec4 h1_0=max(vec4(0.),vec4(2.125878632e-01,4.716152325e-02,3.233408928e-01,3.718263507e-01)
-        +h0_0[0]*vec4(-5.062645078e-01,-5.791998506e-01,-3.606122434e-01,8.637947440e-01)
-        +h0_0[1]*vec4(3.473251164e-01,1.860025227e-01,1.171025708e-01,-4.607003927e-01)
-        +h0_0[2]*vec4(1.417642087e-01,2.238101512e-01,-5.713889375e-03,1.524996310e-01)
-        +h0_0[3]*vec4(4.133094251e-01,3.764234185e-01,-2.260293253e-02,1.980473697e-01)
-        +h0_1[0]*vec4(-2.524216473e-01,-2.125472724e-01,-9.960234165e-02,2.076826245e-01)
-        +h0_1[1]*vec4(-5.931142569e-01,-5.339069963e-01,-5.155237317e-01,3.154327571e-01)
-        +h0_1[2]*vec4(5.897250772e-01,3.209328353e-01,3.947207630e-01,-3.915883899e-01)
-        +h0_1[3]*vec4(6.277043223e-01,5.008748174e-01,9.042132646e-02,-4.764398094e-03)
-        +h0_2[0]*vec4(3.325815126e-02,2.259122729e-01,-1.605451107e-01,-1.274971962e-01)
-        +h0_2[1]*vec4(1.667247564e-01,-1.828143597e-01,-2.111133635e-01,9.518484026e-02)
-        +h0_2[2]*vec4(-1.267101169e-01,-5.019209534e-02,6.400665734e-03,-5.452934504e-01)
-        +h0_2[3]*vec4(-1.778837591e-01,-3.072068691e-01,-4.950440675e-02,-2.787738442e-01)
-        +h0_3[0]*vec4(-6.770398617e-01,-8.248974681e-01,-7.123931646e-01,3.115366697e-01)
-        +h0_3[1]*vec4(5.813467875e-02,1.163723841e-01,1.854810566e-01,-2.523115575e-01)
-        +h0_3[2]*vec4(-3.935146630e-01,-3.189434111e-01,-2.570273876e-01,7.054658234e-02)
-        +h0_3[3]*vec4(3.260633349e-02,2.135049105e-01,1.632917076e-01,-1.681113988e-01));
-    vec4 h1_1=max(vec4(0.),vec4(1.481918693e-01,2.801324008e-03,-4.989440739e-02,1.190991178e-01)
-        +h0_0[0]*vec4(-4.489703476e-01,3.789705038e-01,-7.181562781e-01,-5.002700090e-01)
-        +h0_0[1]*vec4(2.754872441e-01,-6.843924522e-02,-2.768427134e-02,-2.778103389e-02)
-        +h0_0[2]*vec4(3.112394810e-01,2.440034226e-02,3.958072662e-01,2.759772241e-01)
-        +h0_0[3]*vec4(5.434669182e-02,3.691408634e-01,3.201184273e-01,1.568597257e-01)
-        +h0_1[0]*vec4(-4.213974476e-01,1.965387464e-01,-4.012649953e-01,-2.637223899e-01)
-        +h0_1[1]*vec4(-6.303462982e-01,5.565734506e-01,-2.036368996e-01,-2.870946825e-01)
-        +h0_1[2]*vec4(3.955244124e-01,5.971075967e-02,3.331115842e-01,3.632251918e-01)
-        +h0_1[3]*vec4(6.313957572e-01,2.424104325e-02,4.998417199e-01,3.379323781e-01)
-        +h0_2[0]*vec4(2.830789983e-01,8.454933017e-02,3.080584407e-01,2.002654374e-01)
-        +h0_2[1]*vec4(3.517179191e-02,-9.259263426e-02,-1.073419154e-01,-3.315651044e-02)
-        +h0_2[2]*vec4(2.439647913e-01,-3.638345599e-01,1.637728065e-01,3.621930778e-01)
-        +h0_2[3]*vec4(-3.120113909e-01,-1.509351190e-02,-3.677399084e-02,-3.106189668e-01)
-        +h0_3[0]*vec4(-1.034968495e+00,3.938515782e-01,-7.359725833e-01,-4.936083555e-01)
-        +h0_3[1]*vec4(2.325225174e-01,3.094193898e-02,8.333832771e-02,-8.633153141e-02)
-        +h0_3[2]*vec4(-1.467777938e-01,1.863727570e-01,-1.604681760e-01,1.756429225e-01)
-        +h0_3[3]*vec4(2.650286257e-01,4.010863230e-02,2.611645460e-01,4.991131276e-02));
-    return 1.779063232e-02+dot(h1_0,vec4(-5.980321765e-01,-5.573771596e-01,-2.500631511e-01,4.415145516e-01))+dot(h1_1,vec4(-5.237391591e-01,1.932177395e-01,-2.500389814e-01,-4.269063473e-01));
-}
-
-    // Approximate the original 16 px and 32 px offset tests.
-    const ivec2 offsets[8]=ivec2[8](ivec2(6,0),ivec2(-6,0),ivec2(0,6),ivec2(0,-6),
-        ivec2(11,0),ivec2(-11,0),ivec2(0,11),ivec2(0,-11));
-
-// Each site queues at most eight tests. Schedule those tests densely across
-// the group so sparse outlines do not serialize eight divergent rank calls.
-shared uint workCount;
-shared uint tasks[1024];
-shared uint best[128];
-
-float evaluate(ivec2 cell,int i,ivec2 end){
-        vec2 p=(vec2(cell)+.5)*vec2(2560.,1440.)/vec2(end+1);
-        vec4 u=texelFetch(denseMotion,cell,0);
-        vec4 v=texelFetch(denseMotion,clamp(cell+offsets[i],ivec2(0),end),0);
-        vec2 a=2.*u.xy,b=2.*v.xy;
-        float gap=length(a-b);
-        vec3 l,r;
-        vec4 context=evidenceAt(p,a,l,r);
-        vec3 f,g;
-        vec4 other=evidenceAt(p,b,f,g);
-        vec4 speeds=vec4(length(a)/80.,length(b)/80.,gap/80.,(length(a)-length(b))/(gap+1.));
-        vec4 confidence=vec4(u.z*5.,abs(u.w-.5)*2.,v.z*5.,abs(v.w-.5)*2.);
-        vec4 crossD=3.*vec4(rgbDistance(l,f),rgbDistance(r,g),rgbDistance(l,g),rgbDistance(r,f));
-        vec4 transport=3.*vec4(rgbDistance(f,readC(p+b-2.*a)),rgbDistance(g,readA(p-b+2.*a)),
-            rgbDistance(l,readC(p+a-2.*b)),rgbDistance(r,readA(p-a+2.*b)));
-        float predicted=rankLayer(speeds,confidence,context,other,crossD,transport);
-        // Both displaced colors should disappear under the competing motion.
-        float distinct=min(transport.x,transport.y);
-        float evidence=distinct*smoothstep(6.,24.,length(b))-.65*other.x-.45*other.y+.25*other.z;
-        // Preserve the best weak hypothesis when no candidate passes the
-        // old center test. Reserve the interval (0,.25) for these offers.
-        float fit=1./(1.+other.x+other.y+6.*v.z);
-        float slow=1.-smoothstep(.2,.8,speeds.y/max(.01,speeds.x));
-        float weak=.01+.22*fit*(.4+.6*slow);
-        return predicted>.25 ? 4.+min(predicted,8.) : evidence>.25 ? min(3.,evidence) : weak;
-}
-#endif
-
+layout(binding=48,rgba16f) uniform image2D outputChoice;
 
 // Componentwise median on a uniform 16x16 sample of the motion field.
 // Each of the 128 lanes compares one disjoint pair per sorting stage.
 shared vec2 orderedFlow[256];
 shared float gainSquares[8];
-shared vec4 descA[8],descB[8],descC[8],descD[8];
+shared vec2 warpMoments[8];
+shared vec4 cameraMoments[8],cameraTails[8],cameraSupport[8];
 vec2 medianFlow(uint tid){
     for(uint k=tid;k<256u;k+=128u){
         vec2 uv=(vec2(k%16u,k/16u)+.5)/16.;
@@ -283,7 +95,7 @@ shared int distribution[64];
 shared uint ratios[129];
 shared uint luminance[1024];
 shared vec2 lighting[4];
-shared vec2 gain;
+shared vec2 exposureScale;
 shared vec3 changes[8];
 shared vec3 edges[8];
 shared vec4 moments[8], residuals[8], support[8];
@@ -391,8 +203,53 @@ int selectFit(vec2 screen,vec2 warp){
     return gain < -margin ? STATIONARY : WARP;
 }
 
-void classifyTransition(ivec2 size) {
+// Accept the common shift only if it improves on stationary samples.
+// Estimate the paired error reduction across the lattice and across its
+// eight bands. The latter limits the influence of a single moving object.
+bool supportsTranslation(vec2 shift,float transport,float direct,float gainSquare){
+    vec4 camera=vec4(0.);
+    for(int i=0;i<8;i++)camera+=cameraMoments[i];
+    float gain=direct-camera.x;
+    float variance=0.;
+    for(int i=0;i<8;i++){
+        float local=residuals[i].y-8.*cameraMoments[i].x;
+        variance+=(local-gain)*(local-gain);
+    }
+    float uncertainty=max(sqrt(max(0.,gainSquare-gain*gain)/1023.),sqrt(variance/(8.*7.)));
+    if(gain<=2.*uncertainty)return false;
 
+    vec2 warp=vec2(0.);
+    vec4 tails=vec4(0.),alignment=vec4(0.);
+    for(int i=0;i<8;i++){
+        warp+=warpMoments[i];
+        tails+=cameraTails[i];
+        alignment+=cameraSupport[i];
+    }
+    return translationScore(
+        vec4(direct,warp.x,camera.x,abs(camera.w)/max(camera.z,.0001)),
+        tails,
+        vec4(alignment.x,abs(alignment.y)/max(alignment.x,.0001),alignment.zw),
+        vec4(length(shift),transport,camera.x/(direct+.004),warp.x/(camera.x+.004)),
+        vec4(transport/(camera.z+.004),transport/(direct+.004),camera.y/(camera.x+.004),warp.y/(camera.y+.0001)))>0.;
+}
+
+// The patch pass temporarily stores one bound per subgroup in the
+// alternate-motion plane. The next pass may reuse it after classification.
+shared vec2 contrastBounds[4];
+bool screenLighting(uint tid){
+    vec2 peak=vec2(0.);
+    for(uint i=tid;i<boundGrid.x*boundGrid.y;i+=128u){
+        peak=max(peak,imageLoad(outputChoice,ivec2(i%boundGrid.x,i/boundGrid.x)).xy);
+    }
+    peak=subgroupMax(peak);
+    if(gl_SubgroupInvocationID==0u)contrastBounds[gl_SubgroupID]=peak;
+    barrier();
+    vec2 bounds=max(max(contrastBounds[0],contrastBounds[1]),max(contrastBounds[2],contrastBounds[3]));
+    // Both samples can carry uncertainty up to the change floor.
+    return bounds.x>2.*changeFloor && bounds.y<=2.*changeFloor;
+}
+
+void classifyTransition(ivec2 size){
     uint tid=gl_LocalInvocationIndex;
     ratios[tid]=0u;
     if(tid==0u)ratios[128]=0u;
@@ -408,7 +265,8 @@ void classifyTransition(ivec2 size) {
         vec4 g=vec4(0.);
         vec3 change=vec3(0.);
         float gainSquare=0.;
-        vec4 da=vec4(0.),db=vec4(0.),dc=vec4(0.),dd=vec4(0.);
+        vec2 warp=vec2(0.);
+        vec4 camera=vec4(0.),tails=vec4(0.),alignment=vec4(0.);
         for(int row=0;row<4;row++){
             ivec2 cell=ivec2(int(tile)*4+int(lane%4u),row*8+int(lane/4u));
             vec2 uv=(vec2(cell)+.5)/32.;
@@ -434,10 +292,10 @@ void classifyTransition(ivec2 size) {
             float lum=dot(ca-cb,vec3(1./3.));
             float warpedRatio=lum/max(dot(ca+cb,vec3(1./3.)),.004);
             float gap=length(v*vec2(2560.,1440.)-dominant);
-            da+=vec4(direct,direct*direct,warped,warped*warped);
-            db+=vec4(diff,diff*diff,abs(lum),lum);
-            dc+=vec4(float(diff>.04),float(diff>.12),float(diff>.30),float(diff>.50));
-            dd+=vec4(abs(warpedRatio),warpedRatio,float(gap<1.),float(gap<4.));
+            warp+=vec2(warped,warped*warped);
+            camera+=vec4(diff,diff*diff,abs(lum),lum);
+            tails+=vec4(float(diff>.04),float(diff>.12),float(diff>.30),float(diff>.50));
+            alignment+=vec4(abs(warpedRatio),warpedRatio,float(gap<1.),float(gap<4.));
             float vote=clamp(delta*127.5,-1.,1.);
             // Ignore small relative changes from compression or shading.
             float light=y.x+y.y;
@@ -446,11 +304,11 @@ void classifyTransition(ivec2 size) {
             m+=vec4(y,y*y);
             // Either staying put or following the field can explain a sample.
             float residual=min(direct,warped);
-            r+=vec4(y.x*y.y,direct,residual,float(direct>.032));
+            r+=vec4(y.x*y.y,direct,residual,float(direct>changeFloor));
             // Compare like with like. A small exposure shift is not
             // evidence that a high-contrast feature found its match.
             float large=float(direct>.19);
-            s+=vec4(large*float(residual>.102),float(warped<.032),large,abs(y.x-y.y));
+            s+=vec4(large*float(residual>.102),float(warped<changeFloor),large,abs(y.x-y.y));
             g+=vec4(grad*grad,grad.x*grad.y,float(length(v*vec2(2560.,1440.))>160.));
         }
         m=subgroupAdd(m)/128.;
@@ -459,11 +317,16 @@ void classifyTransition(ivec2 size) {
         g=subgroupAdd(g);
         change=subgroupAdd(change);
         gainSquare=subgroupAdd(gainSquare)/1024.;
-        if(lane==0u)gainSquares[tile]=gainSquare;
-        da=subgroupAdd(da)/1024.;db=subgroupAdd(db)/1024.;
-        dc=subgroupAdd(dc)/1024.;dd=subgroupAdd(dd)/1024.;
-        if(lane==0u){descA[tile]=da;descB[tile]=db;descC[tile]=dc;descD[tile]=dd;}
+        warp=subgroupAdd(warp)/1024.;
+        camera=subgroupAdd(camera)/1024.;
+        tails=subgroupAdd(tails)/1024.;
+        alignment=subgroupAdd(alignment)/1024.;
         if(lane==0u){
+            gainSquares[tile]=gainSquare;
+            warpMoments[tile]=warp;
+            cameraMoments[tile]=camera;
+            cameraTails[tile]=tails;
+            cameraSupport[tile]=alignment;
             edges[tile]=g.xyz;changes[tile]=change;fast[tile]=g.w;moments[tile]=m;residuals[tile]=r;support[tile]=s;
             float agreement=g.z*inversesqrt(max(g.x*g.y,1.e-7));
             float unexplained=r.z/max(r.y,.001);
@@ -473,6 +336,15 @@ void classifyTransition(ivec2 size) {
         }
     }
     barrier();
+    float changedArea=0.;
+    for(int i=0;i<8;i++)changedArea+=residuals[i].w*.125;
+    bool broadChange=changedArea>.25;
+    // Uniform across the workgroup. Resolve before interpreting the
+    // lighting change as motion, a replacement, or a panel opening.
+    if(broadChange && screenLighting(tid)){
+        if(tid==0u)imageStore(outputChoice,size-1,vec4(0.,0.,-1.,0.));
+        return;
+    }
     if(tid==0u){
         uint sum=0u;
         int i=0;
@@ -481,15 +353,15 @@ void classifyTransition(ivec2 size) {
             if(sum>=512u)break;
         }
         float d=float(i-64)/64.;
-        gain=vec2(1.-d,1.+d)/(1.+abs(d));
+        exposureScale=vec2(1.-d,1.+d)/(1.+abs(d));
     }
     barrier();
     // Normalize to the dimmer image before comparing distributions.
     vec2 stats=vec2(0.);
     for(uint i=tid;i<1024u;i+=128u){
-        vec2 y=unpackUnorm2x16(luminance[i])*gain;
+        vec2 y=unpackUnorm2x16(luminance[i])*exposureScale;
         float delta=abs(y.x-y.y);
-        stats+=vec2(delta,float(delta<.032));
+        stats+=vec2(delta,float(delta<changeFloor));
         ivec2 bin=min(ivec2(y*64.),ivec2(63));
         if(bin.x!=bin.y){
             atomicAdd(distribution[bin.x],1);
@@ -504,7 +376,7 @@ void classifyTransition(ivec2 size) {
     // few stationary samples avoid the high-resolution comparison.
     // A non-unit exposure estimate can lower the stationary fraction
     // during a partial dissolve. Check the surviving structure too.
-    if(adjusted.x>.004 && (adjusted.y>.60 || (adjusted.y>.25 && gain.x!=gain.y))){
+    if(adjusted.x>.004 && (adjusted.y>.60 || (adjusted.y>.25 && exposureScale.x!=exposureScale.y))){
         compareStructure(tid);
     }else if(tid<4u){
         correspondence[tid]=vec4(0.);
@@ -517,7 +389,8 @@ void classifyTransition(ivec2 size) {
     // before comparing the motion hypotheses. Uniform across the group.
     vec4 evidence=contrastStats[0]+contrastStats[1]+contrastStats[2]+contrastStats[3];
     float changeStrength=abs(evidence.x);
-    bool oneSided=2.*changeStrength>evidence.y && changeStrength*changeStrength>9.*evidence.z;
+    bool significant=changeStrength*changeStrength>9.*evidence.z;
+    bool oneSided=significant && 2.*changeStrength>evidence.y;
     if(oneSided){
         compareGradients(tid,dominant);
         barrier();
@@ -534,8 +407,10 @@ void classifyTransition(ivec2 size) {
     vec3 change=vec3(0.);
     vec3 edge=vec3(0.);
     float panel=0.,sweep=0.;
+    float gainSquare=0.;
     for(int i=0;i<8;i++){
         change+=changes[i];edge+=edges[i];
+        gainSquare+=gainSquares[i];
         sweep+=fast[i];mm+=moments[i]*.125;rr+=residuals[i]*.125;ss+=support[i]*.125;
         // A single match is not enough. Require agreement in a neighbor.
         float neighbor=max(panelWeight[i==0?1:i-1],panelWeight[i==7?6:i+1]);
@@ -551,28 +426,30 @@ void classifyTransition(ivec2 size) {
     // the mean change cancels. Count midtones and shadows separately
     // so a bright loading screen with sliding text keeps its motion.
     // Require aligned gradients as well as a broad change in exposure.
+    float edgeThreshold=.70*sqrt(max(edge.x*edge.y,1.e-7));
     bool relight=abs(change.x)>300.;
     bool layeredFade=relight && sign(change.x)*change.z>128. && corr>.74 && ss.z<.18 &&
-        edge.z>.70*sqrt(max(edge.x*edge.y,1.e-7));
+        edge.z>edgeThreshold;
     bool fade=layeredFade || (stable>.51 && bias>.80 && ((corr>.72 && rr.w>.45) || (corr>.985 && stable>.60)));
     // Where most of the image is stationary, an abrupt change can
     // be confined to a small area. Check whether even rearranging
     // brightness values explains half the change, above the same
     // noise floor used for sample agreement. During broad motion,
     // new content can enter across the image boundary.
-    bool unsupported=rr.w>.25 && 2.*ss.x>=ss.z && 2.*rr.z>rr.y;
-    vec2 normalized=lighting[0]+lighting[1]+lighting[2]+lighting[3];
-    bool appearance=normalized.y>.5 && normalized.x>.032 && 2.*transport>normalized.x;
+    bool unsupported=broadChange && 2.*ss.x>=ss.z && 2.*rr.z>rr.y;
+    bool missingLight=2.*transport>adjusted.x;
+    bool appearance=adjusted.y>.5 && adjusted.x>changeFloor && missingLight;
     bool cut=!fade && ss.z>.018 && (unsupported || appearance);
     // Flat regions can produce long, arbitrary matches during a logo fade.
     // If even one code value of mean change is missing, stay in screen space.
-    if(activePan>=5u && rr.y<1./255.)fade=true;
+    bool pan=activePan>=5u;
+    if(pan && rr.y<1./255.)fade=true;
     float scale=zoomFit();
     // Avoid prolonging an almost blank intermediate when detail arrives.
     bool reveal=cut && var.x<.002 && var.y>.01;
-    vec4 flags=vec4(float(activePan>=5u),float(fade),reveal?2.:float(cut),float(panel>.12));
-    if(activePan>=5u && sweep>180.)flags.x=1.5;
-    if(!cut && !fade && rr.w>.25 && scale!=0.)flags=vec4(2.,0.,0.,scale);
+    float motion=pan && sweep>180. ? 1.5 : float(pan);
+    vec4 flags=vec4(motion,float(fade),reveal?2.:float(cut),float(panel>.12));
+    if(!cut && !fade && broadChange && scale!=0.)flags=vec4(2.,0.,0.,scale);
     // A localized slide assumes a stationary scene. Even a slow camera
     // can give distant wall edges enough votes to override a fast subject.
     // The median measures half the endpoint separation in output pixels.
@@ -583,293 +460,6 @@ void classifyTransition(ivec2 size) {
         if(relight)flags=vec4(3.,0.,0.,0.);
         else if(localized && flags.x==0.)flags.x=-1.;
     }
-    vec4 f0=vec4(0.),f1=vec4(0.),f2=vec4(0.),f3=vec4(0.);
-    for(int i=0;i<8;i++){f0+=descA[i];f1+=descB[i];f2+=descC[i];f3+=descD[i];}
-    vec4 f4=vec4(length(dominant),abs(f3.y),abs(f1.w),transport);
-    f3.y=abs(f3.y)/max(f3.x,.0001);
-    f1.w=abs(f1.w)/max(f1.z,.0001);
-    // Select the translation proposal using the calibrated ensemble.
-    vec4 raw0=f0,raw1=f1,raw3=f3,raw4=f4;
-    f0=vec4(raw0.x,raw0.z,raw1.x,raw1.w);
-    f1=f2;
-    f2=raw3;
-    f3=vec4(raw4.x,raw4.w,raw1.x/(raw0.x+.004),raw0.z/(raw1.x+.004));
-    f4=vec4(raw4.w/(raw1.z+.004),raw4.w/(raw0.x+.004),raw1.y/(raw1.x+.004),raw0.w/(raw1.y+.0001));
-    f0=clamp((f0-vec4(9.184379876e-02,3.963628784e-02,6.494110078e-02,3.467614353e-01))*vec4(1.687271118e+01,2.421524048e+01,1.628376961e+01,3.548344612e+00),-5.,5.);
-    f1=clamp((f1-vec4(3.525848389e-01,1.574920714e-01,4.972534254e-02,1.833496056e-02))*vec4(3.612392664e+00,5.305719852e+00,1.166841412e+01,2.323322487e+01),-5.,5.);
-    f2=clamp((f2-vec4(1.142456681e-01,3.233154714e-01,3.487823606e-01,5.068511963e-01))*vec4(1.000226784e+01,3.830607891e+00,2.871656179e+00,2.805605888e+00),-5.,5.);
-    f3=clamp((f3-vec4(2.813555336e+01,2.326302603e-02,6.770468950e-01,5.734381080e-01))*vec4(2.001359314e-02,3.343832397e+01,3.042074203e+00,5.808579922e+00),-5.,5.);
-    f4=clamp((f4-vec4(3.576200604e-01,2.357012779e-01,1.776641160e-01,5.238097906e-01))*vec4(4.043779850e+00,4.799468994e+00,7.427899361e+00,3.406562805e+00),-5.,5.);
-    float visibility=-1.193257928e+00;
-    visibility+=dot(vec4(-4.565950632e-01,1.938461810e-01,3.941963613e-01,2.792050242e-01),max(vec4(0.),vec4(-1.181787133e+00,4.301082194e-01,7.774747014e-01,4.980425835e-01)
-        +vec4(3.065502048e-01,-3.860606253e-02,-1.584483534e-01,5.300937220e-02)*f0[0]
-        +vec4(-1.962296963e-01,-2.528032362e-01,3.857319057e-01,-4.149908721e-01)*f0[1]
-        +vec4(-3.149826080e-02,-1.386522651e-01,-6.746130586e-01,-1.796653569e-01)*f0[2]
-        +vec4(-1.425325036e+00,2.245101780e-01,-7.712930441e-01,3.479627371e-01)*f0[3]
-        +vec4(-7.231259346e-01,3.194755912e-01,-5.350001454e-01,2.663256526e-01)*f1[0]
-        +vec4(1.494921148e-01,4.626618326e-01,3.435927927e-01,3.438456059e-01)*f1[1]
-        +vec4(6.893720031e-01,9.641739726e-02,-1.127427101e+00,4.650754929e-01)*f1[2]
-        +vec4(6.141757965e-01,-5.376784801e-01,-9.061603546e-01,-5.428014398e-01)*f1[3]
-        +vec4(-4.750719965e-01,2.830753922e-01,1.691828966e+00,3.968676627e-01)*f2[0]
-        +vec4(-4.789766371e-01,1.701046526e-01,-2.536421716e-01,3.253999949e-01)*f2[1]
-        +vec4(1.045031548e+00,-2.431480736e-01,-1.714588851e-01,1.602260768e-01)*f2[2]
-        +vec4(8.871614337e-01,-2.786780894e-01,3.660182357e-01,-6.372210383e-02)*f2[3]
-        +vec4(8.453329802e-01,-3.991273940e-01,-3.997498751e-01,-1.049688697e+00)*f3[0]
-        +vec4(2.055846304e-01,1.614246815e-01,5.472832322e-01,2.561401427e-01)*f3[1]
-        +vec4(-2.768694460e-01,-7.571814060e-01,-4.271983504e-01,-5.397013426e-01)*f3[2]
-        +vec4(-5.789279565e-02,3.489127457e-01,9.237867594e-01,5.128585547e-02)*f3[3]
-        +vec4(8.830088377e-01,-3.017177582e-01,1.189731002e+00,-2.631593645e-01)*f4[0]
-        +vec4(-9.519238025e-02,-3.423753381e-01,1.054867029e+00,-7.418475747e-01)*f4[1]
-        +vec4(2.103414297e+00,-7.930870652e-01,-1.326116204e+00,-8.621647358e-01)*f4[2]
-        +vec4(8.001616001e-01,9.255034849e-03,5.523976088e-01,-5.446417928e-01)*f4[3]));
-    visibility+=dot(vec4(-2.341276556e-01,-3.594908714e-01,2.188332677e-01,-3.782747090e-01),max(vec4(0.),vec4(4.821251333e-02,9.011448920e-02,2.596617043e-01,1.872849613e-01)
-        +vec4(1.840041876e-01,-3.943398222e-02,-3.216604590e-01,-8.077845722e-02)*f0[0]
-        +vec4(-4.001742899e-01,1.160251856e+00,-7.299640179e-01,7.563120127e-01)*f0[1]
-        +vec4(-1.851196587e-01,6.237136722e-01,-2.586441338e-01,1.739507318e-01)*f0[2]
-        +vec4(-4.601962268e-01,-2.944417000e-01,9.012675285e-01,-2.064701319e-01)*f0[3]
-        +vec4(-3.676184416e-01,-1.233245611e+00,1.807117909e-01,-9.859202802e-02)*f1[0]
-        +vec4(-3.078534305e-01,-2.117858529e-01,-1.193476468e-01,-8.513271213e-01)*f1[1]
-        +vec4(6.539604068e-01,-7.092528045e-02,-2.873069234e-02,6.801126599e-01)*f1[2]
-        +vec4(4.581677020e-01,9.117035270e-01,-4.278478324e-01,9.836705327e-01)*f1[3]
-        +vec4(3.630039096e-01,-7.486220598e-01,-5.665025115e-01,1.368251085e+00)*f2[0]
-        +vec4(-1.222093582e+00,1.172093391e+00,1.024064779e+00,-4.097204804e-01)*f2[1]
-        +vec4(4.537031353e-01,-2.359771729e-02,-1.603104025e-01,-4.033602178e-01)*f2[2]
-        +vec4(2.741337419e-01,-7.872747630e-02,-1.175963357e-01,1.825530529e-01)*f2[3]
-        +vec4(5.126013756e-01,1.010733843e+00,-6.281299591e-01,-1.029741466e-01)*f3[0]
-        +vec4(-1.168978140e-01,3.705981076e-01,-2.310988158e-01,4.240977168e-01)*f3[1]
-        +vec4(1.116150618e-01,4.961992800e-01,-3.446337879e-01,6.383967400e-01)*f3[2]
-        +vec4(-5.651644468e-01,6.575137973e-01,3.808018565e-02,5.959488451e-03)*f3[3]
-        +vec4(-4.820584357e-01,-5.912303329e-01,2.215575241e-02,-7.704281211e-01)*f4[0]
-        +vec4(-1.626151800e-01,8.332172036e-01,1.988621056e-02,3.344681859e-02)*f4[1]
-        +vec4(9.009608030e-01,5.721874833e-01,-5.478760004e-01,1.019334793e+00)*f4[2]
-        +vec4(-1.794995666e-01,8.550126851e-02,-4.930697680e-01,-6.984067559e-01)*f4[3]));
-    visibility+=dot(vec4(-3.310809135e-01,-3.407713175e-01,-2.760274112e-01,-3.010877669e-01),max(vec4(0.),vec4(-5.992506146e-01,-1.806521565e-01,1.307969809e+00,-3.793879151e-01)
-        +vec4(-3.751253188e-01,-7.390348315e-01,-1.960335821e-01,-4.672600031e-01)*f0[0]
-        +vec4(-6.149806976e-01,-4.302261472e-01,8.481083512e-01,-7.781603932e-01)*f0[1]
-        +vec4(-5.513687730e-01,-3.759665787e-01,3.705822527e-01,-5.151381493e-01)*f0[2]
-        +vec4(1.112581138e-02,1.951275170e-01,1.233974397e-01,3.688624799e-01)*f0[3]
-        +vec4(-5.958096981e-01,-1.641501188e-01,2.049435377e-01,-1.319317579e+00)*f1[0]
-        +vec4(-4.497893453e-01,-2.465740293e-01,-3.920892477e-01,-3.854223490e-01)*f1[1]
-        +vec4(1.044185519e+00,1.498689353e-01,-2.503789961e-01,-1.899539351e+00)*f1[2]
-        +vec4(7.878409624e-01,7.837420106e-01,5.410627127e-01,4.506392777e-01)*f1[3]
-        +vec4(4.933576584e-01,2.268611908e+00,-3.944618106e-01,-1.192117810e+00)*f2[0]
-        +vec4(-5.510496497e-01,-1.281094432e+00,1.233050346e+00,2.321167588e-01)*f2[1]
-        +vec4(1.318872213e+00,-1.891461313e-01,-1.309834123e-01,-4.173848405e-02)*f2[2]
-        +vec4(3.781368434e-01,8.830865473e-02,-1.978454739e-01,-2.485548705e-01)*f2[3]
-        +vec4(6.883752346e-01,3.080462515e-01,-8.406149149e-01,1.001546144e+00)*f3[0]
-        +vec4(-5.420792699e-01,-1.173687696e+00,3.221708834e-01,-7.139627934e-01)*f3[1]
-        +vec4(2.556438148e-01,5.823384225e-02,4.722851217e-01,9.944332838e-01)*f3[2]
-        +vec4(-8.836598396e-01,-5.709892511e-01,-2.141689695e-02,-1.061670899e+00)*f3[3]
-        +vec4(3.502015471e-01,-9.561865330e-01,-4.662448466e-01,2.956973575e-02)*f4[0]
-        +vec4(-5.853731185e-02,-1.435600758e+00,3.130932450e-01,-3.213993013e-01)*f4[1]
-        +vec4(8.853501081e-01,3.937271833e-01,2.889444828e-01,8.227961063e-01)*f4[2]
-        +vec4(9.255574942e-01,-3.631724417e-01,-2.945706621e-02,5.224838853e-01)*f4[3]));
-    visibility+=dot(vec4(-2.803781629e-01,1.444571614e-01,-2.096765339e-01,3.739125133e-01),max(vec4(0.),vec4(1.066950560e+00,1.169539914e-01,8.164669275e-01,7.680490613e-01)
-        +vec4(-1.133090258e+00,3.594930051e-03,3.020885885e-01,-4.641611278e-01)*f0[0]
-        +vec4(-3.773044050e-02,-2.140510529e-01,1.113160849e+00,1.119008437e-01)*f0[1]
-        +vec4(-1.430214345e-01,-2.215306461e-01,6.395641565e-01,-5.397709608e-01)*f0[2]
-        +vec4(-3.365151584e-01,8.759746701e-02,-2.703399360e-01,-7.851691246e-01)*f0[3]
-        +vec4(-1.085255384e+00,2.258549929e-01,1.545733809e+00,-2.912407815e-01)*f1[0]
-        +vec4(-7.562224269e-01,3.788555562e-01,2.139794379e-01,1.201317906e-01)*f1[1]
-        +vec4(-3.614527285e-01,-1.076746881e-01,-3.112831414e-01,-7.999618053e-01)*f1[2]
-        +vec4(6.475341916e-01,-5.743041039e-01,3.900943995e-01,-1.064561367e+00)*f1[3]
-        +vec4(1.512050986e+00,5.444670469e-02,4.482958019e-01,1.675036073e+00)*f2[0]
-        +vec4(-5.442348775e-03,1.707860380e-01,3.673165739e-01,-3.440404236e-01)*f2[1]
-        +vec4(-1.021086574e+00,-3.699260354e-01,-3.773717582e-01,-1.044567004e-01)*f2[2]
-        +vec4(-1.662352532e-01,-7.524523139e-02,-1.648655683e-01,2.514880598e-01)*f2[3]
-        +vec4(-7.602626681e-01,-3.981525004e-01,-7.598763704e-01,-3.682982326e-01)*f3[0]
-        +vec4(4.361007214e-01,7.308830321e-02,7.368072867e-01,4.308492839e-01)*f3[1]
-        +vec4(3.856456280e-01,-6.042527556e-01,5.151425004e-01,-4.177092314e-01)*f3[2]
-        +vec4(-1.905453391e-02,1.713553965e-01,-5.588762462e-02,9.940996170e-01)*f3[3]
-        +vec4(-8.948814869e-01,-1.512486767e-02,-5.240056515e-01,1.022954464e+00)*f4[0]
-        +vec4(-3.200682998e-01,-6.717459112e-02,9.731298089e-01,1.265187860e+00)*f4[1]
-        +vec4(6.869652271e-01,-4.860624075e-01,2.675051987e-01,-1.479563475e+00)*f4[2]
-        +vec4(-1.228042841e+00,-1.175755709e-01,-3.413427472e-01,8.411806822e-01)*f4[3]));
-    visibility+=dot(vec4(3.096078038e-01,3.003549874e-01,-2.431143522e-01,2.934412658e-01),max(vec4(0.),vec4(-1.805513352e-01,6.849396825e-01,3.790605664e-01,-1.652263850e-02)
-        +vec4(2.421202837e-03,3.935739696e-01,-8.695802689e-01,-4.267097712e-01)*f0[0]
-        +vec4(-6.453250647e-01,-6.057675481e-01,-1.043166637e+00,-1.446515769e-01)*f0[1]
-        +vec4(-2.012219429e-01,8.205352724e-02,-9.545001984e-01,-6.191893816e-01)*f0[2]
-        +vec4(-1.566941887e-01,3.488360941e-01,1.512757540e-01,-1.073120952e+00)*f0[3]
-        +vec4(2.729950249e-01,-2.424931712e-02,-1.043948770e+00,4.571142197e-01)*f1[0]
-        +vec4(4.306173325e-02,9.610562325e-01,-1.254274726e+00,-2.990877628e-01)*f1[1]
-        +vec4(2.851951718e-01,1.539001316e-01,-2.459416628e+00,-3.748414814e-01)*f1[2]
-        +vec4(-4.802936912e-01,-1.222966909e+00,-4.961170852e-01,-1.742686778e-01)*f1[3]
-        +vec4(-3.121078014e-01,1.344904676e-02,-1.403683424e+00,6.628248692e-01)*f2[0]
-        +vec4(1.126181126e+00,-1.047833934e-01,8.747752011e-02,1.144233197e-01)*f2[1]
-        +vec4(2.795478106e-01,-1.398860812e-01,1.111370996e-01,1.930621117e-01)*f2[2]
-        +vec4(-2.590856850e-01,2.058667392e-01,9.144982696e-02,-2.600704730e-01)*f2[3]
-        +vec4(-7.823854089e-01,-8.496968150e-01,5.069304705e-01,-3.368965909e-02)*f3[0]
-        +vec4(-2.637619078e-01,1.525489390e-01,-4.827189744e-01,1.007321291e-03)*f3[1]
-        +vec4(-5.967010260e-01,-6.984565258e-01,6.009199619e-01,-1.719719470e-01)*f3[2]
-        +vec4(-1.190180182e-01,-6.139367223e-01,-8.253967166e-01,8.619894385e-01)*f3[3]
-        +vec4(-3.873177767e-01,-1.214156225e-01,-3.288418949e-01,3.091067970e-01)*f4[0]
-        +vec4(-8.611899614e-01,2.281279266e-01,-2.693810165e-01,4.019272327e-01)*f4[1]
-        +vec4(-4.944634736e-01,-1.424289823e+00,-1.326609552e-01,-1.384912729e+00)*f4[2]
-        +vec4(-4.270102680e-01,-1.002393365e+00,4.120589495e-01,1.886267588e-02)*f4[3]));
-    visibility+=dot(vec4(1.398973465e-01,-3.382148147e-01,-3.463778496e-01,1.132167950e-01),max(vec4(0.),vec4(7.656448334e-02,3.266149461e-01,-1.025889277e+00,1.851148307e-01)
-        +vec4(8.047835901e-03,4.241228104e-01,4.354330003e-01,5.997964367e-02)*f0[0]
-        +vec4(-5.004758835e-01,-9.541924596e-01,-2.729053497e-01,-4.153093100e-01)*f0[1]
-        +vec4(-1.352453232e-01,-3.367627263e-01,1.559260041e-01,-3.882679343e-02)*f0[2]
-        +vec4(2.842846215e-01,-6.354688406e-01,-2.039089918e+00,2.787309289e-01)*f0[3]
-        +vec4(2.471103519e-01,-7.688312978e-02,-8.174459338e-01,1.375887990e-01)*f1[0]
-        +vec4(2.907121480e-01,3.294102382e-03,-1.035623789e+00,2.752978802e-01)*f1[1]
-        +vec4(2.691712677e-01,9.455888271e-01,1.142888665e+00,9.061644226e-02)*f1[2]
-        +vec4(-8.158959150e-01,-1.647574455e-01,9.010339975e-01,-5.627885461e-01)*f1[3]
-        +vec4(1.800825596e-01,8.293260336e-01,-2.274129353e-02,1.118783578e-01)*f2[0]
-        +vec4(-1.872536168e-02,-1.549997449e+00,1.756383628e-01,1.825480256e-03)*f2[1]
-        +vec4(-5.928419232e-01,1.746838927e+00,1.371877193e+00,-3.974360228e-01)*f2[2]
-        +vec4(8.126608282e-02,2.939749062e-01,4.494291246e-01,-1.137010828e-01)*f2[3]
-        +vec4(-3.254807591e-01,8.407859206e-01,7.821543813e-01,-4.953096509e-01)*f3[0]
-        +vec4(1.759262383e-01,-1.973869801e-01,4.687818587e-01,7.396502793e-02)*f3[1]
-        +vec4(-7.752467394e-01,-4.808805883e-02,2.471193522e-01,-6.235148311e-01)*f3[2]
-        +vec4(1.383394599e-01,-1.220673084e+00,-2.939816713e-01,3.076475561e-01)*f3[3]
-        +vec4(1.179539710e-01,5.677672625e-01,1.180281639e+00,5.664130673e-02)*f4[0]
-        +vec4(-2.697021328e-02,-1.023386955e+00,1.148263097e+00,-1.162647679e-01)*f4[1]
-        +vec4(-9.339905977e-01,1.143485427e+00,1.053363562e+00,-7.397104502e-01)*f4[2]
-        +vec4(-2.482289076e-01,-1.790767610e-01,1.878539920e+00,-2.761639357e-01)*f4[3]));
-    visibility+=dot(vec4(3.117670715e-01,1.707966775e-01,4.046929479e-01,-4.110078216e-01),max(vec4(0.),vec4(-4.107732326e-02,2.266986668e-01,6.942898631e-01,4.751077890e-01)
-        +vec4(2.421041876e-01,1.131366938e-01,-4.334078133e-01,-4.323816895e-01)*f0[0]
-        +vec4(3.078441918e-01,-9.016274810e-01,7.243636250e-01,1.347696304e+00)*f0[1]
-        +vec4(-3.926587701e-01,-2.566668987e-01,-3.150888681e-01,8.790034652e-01)*f0[2]
-        +vec4(5.726462603e-01,5.077780485e-01,-8.366630077e-01,4.402613267e-02)*f0[3]
-        +vec4(-3.957219720e-01,7.251085341e-02,-3.416168690e-01,-8.747283220e-01)*f1[0]
-        +vec4(-6.237668991e-01,3.435932398e-01,2.285871208e-01,4.301577061e-02)*f1[1]
-        +vec4(-1.802460998e-01,3.815548718e-01,-7.027119398e-01,3.014534414e-01)*f1[2]
-        +vec4(-6.847178936e-01,-6.931076050e-01,-6.675322056e-01,6.344127655e-01)*f1[3]
-        +vec4(1.775744796e+00,6.135849655e-02,1.060727239e+00,-2.152315855e+00)*f2[0]
-        +vec4(-9.382587671e-01,4.865217209e-01,-1.420349777e-01,1.303134322e+00)*f2[1]
-        +vec4(-1.066049814e+00,-1.426367164e-01,9.872619063e-02,3.955402970e-01)*f2[2]
-        +vec4(-2.498115897e-01,3.485741019e-01,2.464644313e-01,-2.061688751e-01)*f2[3]
-        +vec4(9.192613363e-01,-1.035746813e+00,-4.946182072e-01,-3.681328893e-02)*f3[0]
-        +vec4(9.504024982e-01,2.596020103e-01,5.518469810e-01,1.009959877e-01)*f3[1]
-        +vec4(6.758629680e-01,-7.396985292e-01,-5.571880341e-01,2.931875587e-01)*f3[2]
-        +vec4(8.264250308e-02,2.145356089e-01,9.887787104e-01,4.431807101e-01)*f3[3]
-        +vec4(8.635581136e-01,4.054177999e-01,9.457275271e-01,6.261914372e-01)*f4[0]
-        +vec4(1.399681568e+00,-6.991153955e-02,8.282771707e-01,9.775895476e-01)*f4[1]
-        +vec4(-4.838436544e-01,-1.234202743e+00,-1.394180179e+00,1.269260287e+00)*f4[2]
-        +vec4(6.996579766e-01,-3.361453414e-01,4.461881518e-01,9.349061251e-01)*f4[3]));
-    visibility+=dot(vec4(1.590767354e-01,-3.932082951e-01,-2.886991203e-01,3.788413107e-01),max(vec4(0.),vec4(3.561922610e-01,-7.380029559e-01,1.059047818e+00,-1.306505084e+00)
-        +vec4(-1.371955574e-01,4.726516604e-01,-7.714481354e-01,7.258315682e-01)*f0[0]
-        +vec4(5.545977131e-02,-5.141349435e-01,-3.787858188e-01,-1.542558819e-01)*f0[1]
-        +vec4(-4.740280807e-01,-7.453715056e-02,-2.730148733e-01,5.511710793e-02)*f0[2]
-        +vec4(-1.715520322e-01,-9.603355527e-01,-5.367014408e-01,3.195224702e-01)*f0[3]
-        +vec4(6.440546364e-02,-5.237455368e-01,-3.757216632e-01,1.106831193e+00)*f1[0]
-        +vec4(1.107482538e-01,-4.650117457e-01,-6.288084984e-01,7.790736556e-01)*f1[1]
-        +vec4(-5.304383039e-01,5.425929427e-01,-3.714733720e-01,1.609579682e+00)*f1[2]
-        +vec4(-4.021261334e-01,4.113230705e-01,4.425695539e-01,-3.447307348e-01)*f1[3]
-        +vec4(7.406094670e-01,5.875835419e-01,9.878896475e-01,2.757615037e-02)*f2[0]
-        +vec4(-7.071941346e-02,-1.508262038e+00,-6.251234412e-01,1.408102512e-01)*f2[1]
-        +vec4(-4.083924741e-02,8.316426873e-01,-1.083553553e+00,-1.293857455e+00)*f2[2]
-        +vec4(3.697714806e-01,5.335461497e-01,-2.012352496e-01,-1.241359830e+00)*f2[3]
-        +vec4(-3.638420403e-01,7.833570242e-01,-6.866713166e-01,-3.374043703e-01)*f3[0]
-        +vec4(3.854582608e-01,1.888028830e-01,-6.376371533e-02,1.384485811e-01)*f3[1]
-        +vec4(-7.485663295e-01,-3.758129179e-01,5.295816064e-01,-1.221694469e+00)*f3[2]
-        +vec4(4.957054555e-01,-5.731398463e-01,-2.406347245e-01,-8.814781904e-02)*f3[3]
-        +vec4(6.612808704e-01,9.392758608e-01,-6.718654037e-01,2.326109260e-01)*f4[0]
-        +vec4(4.815241098e-01,-5.138711929e-01,-5.030246973e-01,-9.012427926e-01)*f4[1]
-        +vec4(-6.246336102e-01,1.000703812e+00,4.673478603e-01,-1.119790554e+00)*f4[2]
-        +vec4(1.366865188e-01,4.079866409e-01,-6.615195274e-01,2.420648374e-02)*f4[3]));
-    visibility+=dot(vec4(-5.037018657e-01,-4.352473319e-01,-1.894848794e-01,1.451934278e-01),max(vec4(0.),vec4(-2.159327716e-01,-5.817722082e-01,-1.034185104e-02,2.331621349e-01)
-        +vec4(5.793175101e-01,-2.847077511e-02,-5.892859697e-01,7.016078383e-02)*f0[0]
-        +vec4(1.089164615e+00,-5.281112194e-01,-7.890593410e-01,-3.066926599e-01)*f0[1]
-        +vec4(7.887225151e-01,-1.328854561e-01,-5.990502834e-01,-3.104758561e-01)*f0[2]
-        +vec4(-8.843354881e-02,-6.046244502e-01,1.093638092e-01,2.240313292e-01)*f0[3]
-        +vec4(7.451115847e-01,-4.890093207e-01,-5.890117288e-01,2.009454966e-01)*f1[0]
-        +vec4(-2.206826359e-01,-1.916485429e-01,-4.327234030e-01,4.291308820e-01)*f1[1]
-        +vec4(7.784799337e-01,5.766139030e-01,-1.720537096e-01,-4.567601532e-02)*f1[2]
-        +vec4(8.974929452e-01,4.273678064e-01,7.112354636e-01,-5.418769717e-01)*f1[3]
-        +vec4(1.667933106e+00,4.278242290e-01,3.894683719e-01,-1.784746349e-02)*f2[0]
-        +vec4(-1.513465941e-01,-1.266497493e+00,-2.004263550e-01,1.887847483e-01)*f2[1]
-        +vec4(-1.966314018e-01,1.136790872e+00,6.470463872e-01,-2.757235765e-01)*f2[2]
-        +vec4(-5.589041114e-01,6.501395106e-01,3.530251682e-01,1.002480090e-01)*f2[3]
-        +vec4(1.421043396e+00,9.175466895e-01,7.638252378e-01,-6.797984242e-01)*f3[0]
-        +vec4(7.794205546e-01,-1.977158934e-01,-5.530200005e-01,3.810675442e-01)*f3[1]
-        +vec4(1.028546691e+00,2.003041804e-01,7.341350317e-01,-7.082165480e-01)*f3[2]
-        +vec4(6.025357842e-01,-1.135169029e+00,-5.133157372e-01,2.675605416e-01)*f3[3]
-        +vec4(-2.811331153e-01,6.734205484e-01,-4.923397601e-01,2.706218660e-01)*f4[0]
-        +vec4(7.214046121e-01,3.021824658e-01,-2.957884967e-01,-2.905726433e-02)*f4[1]
-        +vec4(9.835392237e-01,5.002557635e-01,8.755646944e-01,-8.325164914e-01)*f4[2]
-        +vec4(-4.242531657e-01,1.262697577e+00,3.104208736e-03,-1.016872674e-01)*f4[3]));
-    visibility+=dot(vec4(-4.089728594e-01,3.615116477e-01,1.794890016e-01,1.842205524e-01),max(vec4(0.),vec4(-4.389404356e-01,-1.160358116e-01,3.507636189e-01,1.878713816e-01)
-        +vec4(4.441744387e-01,6.387256384e-01,3.000666201e-01,8.973218501e-02)*f0[0]
-        +vec4(-7.550802827e-01,-1.352891684e+00,-6.429037452e-01,-3.147442341e-01)*f0[1]
-        +vec4(-2.828656435e-01,-2.603376508e-01,-3.123291954e-02,-8.767610043e-02)*f0[2]
-        +vec4(-9.487623572e-01,3.664348423e-01,1.823113561e-01,2.140660733e-01)*f0[3]
-        +vec4(-3.669899404e-01,1.059697419e-01,8.023573756e-01,6.975896955e-01)*f1[0]
-        +vec4(-1.881815344e-01,7.065754533e-01,5.177705288e-01,5.074443817e-01)*f1[1]
-        +vec4(7.902505994e-01,8.909042478e-01,-2.167922854e-01,-6.808332354e-02)*f1[2]
-        +vec4(5.599044561e-01,-1.181931496e+00,-6.684380770e-01,-4.765454233e-01)*f1[3]
-        +vec4(3.099336326e-01,4.010842144e-01,1.343176365e-01,-8.999346197e-02)*f2[0]
-        +vec4(-1.657866240e+00,1.001915216e+00,-1.867925227e-01,-2.605286241e-01)*f2[1]
-        +vec4(1.373692632e+00,-2.062618732e-01,-1.413858235e-01,-2.595973611e-01)*f2[2]
-        +vec4(8.750892878e-01,2.798214927e-02,1.691235155e-01,1.965131313e-01)*f2[3]
-        +vec4(8.080566525e-01,-7.619147897e-01,-7.437196374e-01,-4.212681055e-01)*f3[0]
-        +vec4(-3.169111609e-01,-4.507392049e-01,2.403979450e-01,1.037943438e-01)*f3[1]
-        +vec4(-4.179241061e-01,-9.712831378e-01,-4.719407558e-01,-4.923511147e-01)*f3[2]
-        +vec4(-1.026203990e+00,-1.049900293e+00,2.564406693e-01,2.737515867e-01)*f3[3]
-        +vec4(8.469688296e-01,6.697438359e-01,-1.538905352e-01,-1.619535685e-01)*f4[0]
-        +vec4(-2.217121869e-01,1.126388237e-01,4.158584774e-01,4.323610961e-01)*f4[1]
-        +vec4(7.756396532e-01,-4.248023033e-01,-8.966231346e-01,-5.470750332e-01)*f4[2]
-        +vec4(1.016052961e+00,-3.270878792e-01,-5.833104253e-01,-3.671430051e-01)*f4[3]));
-    visibility+=dot(vec4(-2.761056721e-01,2.623242140e-01,1.679088473e-01,3.377600610e-01),max(vec4(0.),vec4(9.085356593e-01,4.071439207e-01,3.189300299e-01,4.349920452e-01)
-        +vec4(4.985231459e-01,-6.158577651e-02,1.691865027e-01,-6.077463552e-02)*f0[0]
-        +vec4(1.158972144e+00,1.824784577e-01,-4.511600435e-01,3.017339706e-01)*f0[1]
-        +vec4(8.744851351e-01,-3.736088872e-01,1.393837184e-01,-5.601466894e-01)*f0[2]
-        +vec4(-4.448864460e-01,-3.924958110e-01,3.566710055e-01,-4.391116798e-01)*f0[3]
-        +vec4(1.082133174e+00,-2.247424573e-01,8.644915819e-01,-1.832834482e-01)*f1[0]
-        +vec4(6.073640287e-02,2.104143947e-01,6.972910762e-01,5.089858174e-02)*f1[1]
-        +vec4(-3.147583604e-01,-7.998540998e-01,-1.267834902e-01,-6.145450473e-01)*f1[2]
-        +vec4(4.525565505e-01,-7.666147351e-01,-8.498345017e-01,-5.810121298e-01)*f1[3]
-        +vec4(8.429164439e-02,1.499584317e+00,6.399338692e-02,1.419878364e+00)*f2[0]
-        +vec4(3.041156828e-01,-3.017887771e-01,-2.494342923e-01,-1.586418599e-01)*f2[1]
-        +vec4(-4.277557433e-01,-2.723757327e-01,-2.239459157e-01,-1.634750515e-01)*f2[2]
-        +vec4(-8.855586499e-02,5.356373191e-01,2.421347648e-01,3.199000359e-01)*f2[3]
-        +vec4(-6.201164722e-01,-6.943406463e-01,-6.332511306e-01,-6.285869479e-01)*f3[0]
-        +vec4(1.050477624e+00,7.751802206e-01,3.394328952e-01,5.939794779e-01)*f3[1]
-        +vec4(4.215672910e-01,-7.591288686e-01,-4.788812995e-01,-6.511651874e-01)*f3[2]
-        +vec4(1.703043133e-01,9.954386950e-01,3.067477942e-01,7.323234081e-01)*f3[3]
-        +vec4(-2.357276976e-01,4.723370075e-01,-1.555428058e-01,4.732859433e-01)*f4[0]
-        +vec4(5.067747235e-01,1.449409366e+00,3.670299053e-01,1.365179420e+00)*f4[1]
-        +vec4(1.773746610e-01,-1.461251736e+00,-1.072955966e+00,-1.023518920e+00)*f4[2]
-        +vec4(-3.019629717e-01,2.899658680e-01,-4.426296651e-01,3.778909445e-01)*f4[3]));
-    visibility+=dot(vec4(-2.670983374e-01,2.068091035e-01,-4.383734167e-01,-4.039121568e-01),max(vec4(0.),vec4(7.589218616e-01,1.143949628e-01,5.250703096e-01,5.379130840e-01)
-        +vec4(-6.151099801e-01,1.414499432e-01,-5.301375389e-01,1.367338002e-01)*f0[0]
-        +vec4(3.272405639e-02,-2.711856365e-01,-3.132893741e-01,5.275693536e-01)*f0[1]
-        +vec4(-6.391761452e-02,7.935483754e-02,-1.769809276e-01,5.206778646e-01)*f0[2]
-        +vec4(-3.889157772e-01,2.137152851e-01,3.169558709e-03,3.368561566e-01)*f0[3]
-        +vec4(-1.176787615e+00,6.337822080e-01,3.856385127e-02,-1.493524611e-01)*f1[0]
-        +vec4(-3.619776070e-01,3.505885601e-01,-1.547392458e-01,-8.875818551e-02)*f1[1]
-        +vec4(-3.260535002e-01,-7.805199176e-02,7.629090548e-02,2.547683418e-01)*f1[2]
-        +vec4(7.921863198e-01,-3.647378981e-01,4.715924859e-01,3.756630719e-01)*f1[3]
-        +vec4(6.679300070e-01,1.780830175e-01,1.991583705e+00,-8.379819989e-01)*f2[0]
-        +vec4(5.110456795e-02,5.445146561e-02,-9.248778820e-01,1.070429683e+00)*f2[1]
-        +vec4(-1.050046921e+00,1.843394488e-01,2.993976474e-01,1.076408505e+00)*f2[2]
-        +vec4(-5.147913098e-02,1.016705781e-01,3.427492082e-01,4.432989061e-01)*f2[3]
-        +vec4(-1.184300780e+00,-4.851563573e-01,7.284895331e-02,1.794421375e-01)*f3[0]
-        +vec4(7.840061188e-01,4.972312972e-02,-2.887663990e-02,2.563353181e-01)*f3[1]
-        +vec4(3.924819827e-01,-5.905775428e-01,4.382272661e-01,8.701872826e-01)*f3[2]
-        +vec4(1.085342467e-02,4.987228513e-01,-6.705283523e-01,-6.834282279e-01)*f3[3]
-        +vec4(-7.652522326e-01,-4.188825488e-01,-6.619156599e-01,8.292101026e-01)*f4[0]
-        +vec4(-4.081611037e-01,-5.249065757e-01,-4.713940322e-01,1.001308084e+00)*f4[1]
-        +vec4(3.858583868e-01,-3.960686922e-01,2.018377781e-01,5.143780708e-01)*f4[2]
-        +vec4(-6.360319853e-01,-3.317940980e-03,-6.106715798e-01,1.117239833e+00)*f4[3]));
-    // A high score alone does not establish a shared translation.
-    // Test the paired reduction in source mismatch against its sampling
-    // variation. Leave screen fades and independent motion alone when
-    // a shared displacement cannot improve alignment.
-    float gain=raw0.x-raw1.x;
-    float second=0.;
-    for(int i=0;i<8;i++)second+=gainSquares[i];
-    float uncertainty=sqrt(max(0.,second-gain*gain)/1023.);
-    // Nearby samples are correlated. Estimate uncertainty across
-    // the eight regions too, so one moving object cannot supply
-    // the evidence for translating the entire image.
-    float variance=0.;
-    for(int i=0;i<8;i++){
-        float local=8.*(descA[i].x-descB[i].x);
-        variance+=(local-gain)*(local-gain);
-    }
-    uncertainty=max(uncertainty,sqrt(variance/(8.*7.)));
     int localFit=WARP,cameraFit=WARP;
     if(oneSided){
         vec4 fits=gradientFits[0]+gradientFits[1]+gradientFits[2]+gradientFits[3];
@@ -877,13 +467,13 @@ void classifyTransition(ivec2 size) {
         localFit=selectFit(fits.xy,fits.zw);
         cameraFit=selectFit(fits.xy,rigid);
     }
-    if(!fade && visibility>0. && gain>2.*uncertainty && cameraFit==WARP)
+    if(!fade && cameraFit==WARP && supportsTranslation(dominant,transport,rr.y,gainSquare))
         flags=vec4(4.,dominant,0.);
     // Require a directional change in both detail and brightness for a
     // localized switch. Keep a single endpoint through the discontinuity.
     float changed=contrastChange[0]+contrastChange[1]+contrastChange[2]+contrastChange[3];
-    bool replacement=adjusted.y>.60 && 2.*changed>evidence.y && evidence.w>.72*36864. && bias>.20 && changeStrength>.20*evidence.y
-                     && changeStrength*changeStrength>9.*evidence.z;
+    bool replacement=significant && adjusted.y>.60 && 2.*changed>evidence.y &&
+                     evidence.w>.72*36864. && bias>.20 && changeStrength>.20*evidence.y;
     // A broad exposure change on aligned images can mimic a fast pan.
     // Preserve the actual time of the fade even when flow is unreliable.
     vec4 pairStats=correspondence[0]+correspondence[1]+correspondence[2]+correspondence[3];
@@ -902,7 +492,7 @@ void classifyTransition(ivec2 size) {
     // Alignment alone also describes small motions. Require a majority
     // of the brightness difference to survive spatial rearrangement,
     // either through the mean shift or the exposure-normalized histogram.
-    bool appearanceChange=bias>.5 || 2.*transport>normalized.x;
+    bool appearanceChange=bias>.5 || missingLight;
     bool alignedFade=broadWarp && aligned && appearanceChange && !replacement;
     bool exposure=corr>.96 && bias>.8 && rr.w>.12;
     if(!cut && (alignedFade || exposure))flags=vec4(0.,1.,0.,0.);
@@ -912,8 +502,8 @@ void classifyTransition(ivec2 size) {
     // the same brightness-invariant model used for the search.
     // A majority signed shift and displaced edges distinguish a
     // relit moving scene from a stationary dissolve or a local overlay.
-    bool displaced=!alignedFade && edge.z<.70*sqrt(max(edge.x*edge.y,1.e-7));
-    if(flags.x<1.5 && flags.x>=0. && flags.z==0. && displaced && abs(change.x)>512.)
+    bool displaced=!alignedFade && edge.z<edgeThreshold;
+    if(flags.x<1.5 && flags.x>=0. && flags.z==0. && displaced && broadLight)
         flags.y=2.;
     imageStore(outputChoice,size-1,flags);
 }
@@ -925,62 +515,20 @@ void main(){
     // into the unused right side of the aligned choice plane.
     if(all(lessThan(at,ivec2(66,42)))){
         ivec2 q=clamp((at-6)*24+12,ivec2(0),size-1);
-        imageStore(outputChoice,ivec2(3*size.x/4,size.y/2)+at,texelFetch(denseMotion,q,0));
+        imageStore(outputChoice,latticeOrigin+at,texelFetch(denseMotion,q,0));
     }
     if(gl_WorkGroupID.xy==uvec2(0)){
-    if(gl_LocalInvocationIndex==0u)activePan=0u;
-    barrier();
-    ivec2 extent=(size+3)/24+3;
-    bool seen=false;
-    for(int i=int(gl_LocalInvocationIndex);i<extent.x*extent.y;i+=128){
-        ivec2 q=clamp((ivec2(i%extent.x,i/extent.x)-1)*24+12,ivec2(0),size-1);
-        vec2 v=texelFetch(denseMotion,q,0).xy;
-        seen=seen || dot(v,v)>33.9*33.9;
-    }
-    if(seen)atomicAdd(activePan,1u);
-    barrier();
-    classifyTransition(size);
-    }
-    uint lane=gl_LocalInvocationIndex;
-    if(lane==0u)workCount=0u;
-    best[lane]=0u;
-    ivec2 end=size-1;
-    ivec2 cell=min(at*2+1,end);
-    vec2 a=2.*texelFetch(denseMotion,cell,0).xy;
-    uint mask=0u;
-    if(dot(a,a)>=256. && all(lessThan(at*2,size))){
-        [[unroll]] for(int i=0;i<8;i++){
-            vec2 b=2.*texelFetch(denseMotion,clamp(cell+offsets[i],ivec2(0),end),0).xy;
-            if(length(b)+16.<=length(a))mask|=1u<<i;
+        if(gl_LocalInvocationIndex==0u)activePan=0u;
+        barrier();
+        ivec2 extent=(size+3)/24+3;
+        bool seen=false;
+        for(int i=int(gl_LocalInvocationIndex);i<extent.x*extent.y;i+=128){
+            ivec2 q=clamp((ivec2(i%extent.x,i/extent.x)-1)*24+12,ivec2(0),size-1);
+            vec2 v=texelFetch(denseMotion,q,0).xy;
+            seen=seen || dot(v,v)>33.9*33.9;
         }
+        if(seen)atomicAdd(activePan,1u);
+        barrier();
+        classifyTransition(size);
     }
-    barrier();
-    if(mask!=0u){
-        uint ptr=atomicAdd(workCount,bitCount(mask));
-        while(mask!=0u){
-            tasks[ptr++]=(lane<<3)|uint(findLSB(mask));
-            mask&=mask-1u;
-        }
-    }
-    barrier();
-    for(uint j=lane;j<workCount;j+=128u){
-        uint task=tasks[j];
-        uint id=task>>3;
-        ivec2 site=ivec2(gl_WorkGroupID.xy)*ivec2(16,8)+ivec2(id%16u,id/16u);
-        int i=int(task&7u);
-        float score=evaluate(min(site*2+1,end),i,end);
-        // Preserve the full positive score above the threshold, then prefer
-        // earlier candidates on ties. The three index bits leave room for
-        // scores through 12, far above this ranker's range on half-float inputs.
-        atomicMax(best[id],(floatBitsToUint(score)-floatBitsToUint(.005))*8u+uint(7-i));
-    }
-    barrier();
-    if(any(greaterThanEqual(at*2,size)))return;
-    uint winner=best[lane];
-    vec2 shift=vec2(0.);
-    if(winner!=0u) shift=texelFetch(denseMotion,clamp(cell+offsets[7u-(winner&7u)],ivec2(0),end),0).xy;
-    float score=winner!=0u ? uintBitsToFloat((winner>>3)+floatBitsToUint(.005)) : 0.;
-    // Weak offers retain XY and a negative quality. Z excludes them
-    // from legacy propagation and from rigid label votes.
-    imageStore(outputChoice,at,vec4(shift,float(score>.25),score>.25 ? score : -score));
 }

@@ -14,12 +14,12 @@ def held_source(frames):
     return None
 
 
-def is_midpoint_dissolve(frames):
+def is_dissolve(frames, step, count):
     """Allow one level of RGB8 rounding, but no displacement of the fading detail."""
     first, mid, last = frames
     for channel in range(3):
         samples = zip(first[channel::4], mid[channel::4], last[channel::4])
-        if any(abs(2 * m - a - b) > 2 for a, m, b in samples):
+        if any(abs(count * m - (count - step) * a - step * b) > count for a, m, b in samples):
             return False
     return True
 
@@ -171,12 +171,16 @@ if __name__ == "__main__":
     parser.add_argument("--crop", type=int, nargs=4, required=True, metavar=("X", "Y", "W", "H"))
     parser.add_argument("--limits", type=int, nargs=3, metavar=("SPIKES", "SEAMS", "TRANSIENTS"))
     parser.add_argument("--expect-transition", choices=("cut", "motion", "dissolve"),
-                        help="check for a held input, a non-held frame, or a full-frame midpoint dissolve")
+                        help="check for a held input, a non-held frame, or a full-frame dissolve")
+    parser.add_argument("--phase", type=int, nargs=2, metavar=("STEP", "MULTIPLIER"),
+                        help="generated phase for a dissolve, default 1 2")
     parser.add_argument("--shifted", type=Path, help="output with both inputs moved right and down one pixel")
     parser.add_argument("--reference", type=Path, help="withheld RGBA8 target at the generated phase")
     parser.add_argument("--overlay-mask", type=Path, help="raw R8 mask of known overlay pixels at the target phase")
     parser.add_argument("--max-false-seams", type=int, help="limit grid seam pixels on flat reference regions")
     args = parser.parse_args()
+    if args.phase and (args.expect_transition != "dissolve" or not 0 < args.phase[0] < args.phase[1]):
+        parser.error("--phase requires a dissolve and 0 < STEP < MULTIPLIER")
     if args.overlay_mask and not args.reference:
         parser.error("--overlay-mask requires --reference")
     if args.max_false_seams is not None and (not args.reference or args.max_false_seams < 0):
@@ -186,8 +190,9 @@ if __name__ == "__main__":
     print("spikes %d, seam pixels %d, transient pixels %d" % values)
     failed = args.limits and any(v > limit for v, limit in zip(values, args.limits))
     if args.expect_transition == "dissolve":
-        matched = is_midpoint_dissolve(frames)
-        print("midpoint dissolve", "yes" if matched else "no")
+        step, count = args.phase or (1, 2)
+        matched = is_dissolve(frames, step, count)
+        print(f"dissolve at {step}/{count}", "yes" if matched else "no")
         if not matched:
             failed = True
     elif args.expect_transition:

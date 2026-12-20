@@ -18,11 +18,11 @@ OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16)
       fine(vk, sleet::fine_search, 5, 1, 0, 2),
       scale(vk, sleet::coarse_scale, 3, 1, 0, 1),
       midpoint(vk, sleet::half_midpoint, 3, 1, 1, 2),
-      fitSdr8(vk, sleet::full_fit_sdr8, 3, 1, 1, 2),
+      fitSdr8(vk, sleet::full_fit_sdr8, 5, 2, 1, 2),
       aggregateTrust(vk, fp16 ? std::span<const uint32_t>(sleet::aggregate_motion_trust_fp16)
                         : std::span<const uint32_t>(sleet::aggregate_motion_trust), 5, 1, 3, 2),
       chooseLayer(vk, sleet::choose_layer, 3, 1, 0, 2),
-      estimate(vk, sleet::estimate, 3, 1, 0, 2),
+      estimate(vk, sleet::estimate, 5, 1, 0, 2),
       stroke(vk, sleet::stroke, 3, 1, 0, 2),
       vertices(vk, sleet::fit_vertices, 2, 1, 1, 1),
       relight(vk, sleet::relight, 4, 1, 1, 2),
@@ -142,7 +142,7 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
             .storage(midpoint).buffer(midpointSize).build(ctx.vk, ctx.pool, shaders.midpoint),
             {(halfTiles.width + 15) / 16, (halfTiles.height + 7) / 8}, "of-midpoint"});
         passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
-            .storage(patchMotion).buffer(patchStride)
+            .sampled(first).sampled(last).storage(patchMotion).storage(competing).buffer(patchStride)
             .build(ctx.vk, ctx.pool, shaders.fitSdr8),
             {(patches.width + 15) / 16, (patches.height + 7) / 8}, "of-fit"});
         passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(patchMotion)
@@ -151,8 +151,10 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
             {(quarter.width + 63) / 64, (quarter.height + 7) / 8}, "of-aggregate"});
         passes.push_back({twoSamplers().sampled(*centers[1-phase]).sampled(*centers[phase]).sampled(dense)
             .storage(competing).build(ctx.vk, ctx.pool, shaders.chooseLayer),
-            {(quarter.width + 2 * 16 - 1) / (2 * 16), (quarter.height + 2 * 8 - 1) / (2 * 8)}, "of-choose-layer"});
+            // The scene reduction shares its dispatch with a 66 by 42 sampling lattice.
+            {(66 + 15) / 16, (42 + 7) / 8}, "of-choose-layer"});
         passes.push_back({twoSamplers().sampled(*corners[1-phase]).sampled(*corners[phase]).sampled(dense)
+            .sampled(*centers[1-phase]).sampled(*centers[phase])
             .storage(competing).build(ctx.vk, ctx.pool, shaders.estimate),
             {(quarter.width + 31) / 32, (quarter.height + 7) / 8}, "of-wide"});
         passes.push_back({twoSamplers().sampled(first).sampled(last).sampled(dense)

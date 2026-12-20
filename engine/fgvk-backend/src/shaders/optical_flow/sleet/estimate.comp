@@ -8,6 +8,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
+#include "motion_models.glsl"
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
@@ -18,8 +19,82 @@ layout(binding=33) uniform texture2D lastTexture;
 layout(binding=34) uniform texture2D denseMotionTexture;
 #define denseMotion sampler2D(denseMotionTexture,linearEdge)
 
+layout(binding=35) uniform texture2D firstCenter;
+layout(binding=36) uniform texture2D lastCenter;
 layout(binding=48,rgba16f) uniform image2D outputChoice;
-float rgbDistance(vec3 a,vec3 b){return dot(abs(a-b),vec3(1./3.));}
+
+vec3 sampleFirst(vec2 p){return textureLod(sampler2D(firstCenter,linearEdge),p/vec2(2560.,1440.),0).rgb;}
+vec3 sampleLast(vec2 p){return textureLod(sampler2D(lastCenter,linearEdge),p/vec2(2560.,1440.),0).rgb;}
+
+// Center disagreement, ring disagreement, shared and total detail.
+vec4 evidenceAt(vec2 p, vec2 u,out vec3 l,out vec3 r){
+    l=sampleFirst(p+u); r=sampleLast(p-u);
+    vec3 terms=vec3(0);
+    for(int k=0;k<4;k++){
+        vec2 delta=(k<2 ? vec2(5,0) : vec2(0,5))*(k%2==0 ? 1. : -1.);
+        vec3 a=sampleFirst(p+delta+u), c=sampleLast(p+delta-u);
+        float x=rgbDistance(a,l), y=rgbDistance(c,r);
+        terms+=vec3(rgbDistance(a,c),min(x,y),max(x,y));
+    }
+    return vec4(4.*rgbDistance(l,r),terms);
+}
+
+// Approximate the original 16 px and 32 px offset tests.
+const ivec2 offsets[8]=ivec2[8](ivec2(6,0),ivec2(-6,0),ivec2(0,6),ivec2(0,-6),
+    ivec2(11,0),ivec2(-11,0),ivec2(0,11),ivec2(0,-11));
+
+float alternateScore(vec2 p,vec4 u,vec4 v,vec4 context,vec3 l,vec3 r){
+    vec2 a=2.*u.xy,b=2.*v.xy;
+    float gap=length(a-b);
+    vec3 f,g;
+    vec4 other=evidenceAt(p,b,f,g);
+    vec4 speeds=vec4(length(a)/80.,length(b)/80.,gap/80.,(length(a)-length(b))/(gap+1.));
+    vec4 confidence=vec4(u.z*5.,abs(u.w-.5)*2.,v.z*5.,abs(v.w-.5)*2.);
+    vec4 crossD=3.*vec4(rgbDistance(l,f),rgbDistance(r,g),rgbDistance(l,g),rgbDistance(r,f));
+    vec4 transport=3.*vec4(rgbDistance(f,sampleLast(p+b-2.*a)),rgbDistance(g,sampleFirst(p-b+2.*a)),
+        rgbDistance(l,sampleLast(p+a-2.*b)),rgbDistance(r,sampleFirst(p-a+2.*b)));
+    float predicted=rankLayer(speeds,confidence,context,other,crossD,transport);
+    // Both displaced colors should disappear under the competing motion.
+    float distinct=min(transport.x,transport.y);
+    float evidence=distinct*smoothstep(6.,24.,length(b))-.65*other.x-.45*other.y+.25*other.z;
+    // Rank accepted predictions above matches supported by occlusion.
+    // Otherwise prefer a slow, well-aligned alternative.
+    float fit=1./(1.+other.x+other.y+6.*v.z);
+    float slow=1.-smoothstep(.2,.8,speeds.y/max(.01,speeds.x));
+    float weak=.01+.22*fit*(.4+.6*slow);
+    return predicted>.25 ? 4.+min(predicted,8.) : evidence>.25 ? min(3.,evidence) : weak;
+}
+
+vec2 alternateMotion(ivec2 cell,ivec2 size){
+    ivec2 end=size-1;
+    vec4 u=texelFetch(denseMotion,cell,0);
+    float speed=length(2.*u.xy);
+    if(speed<16.)return vec2(0.);
+    uint mask=0u;
+    [[unroll]] for(int i=0;i<8;i++){
+        vec2 shift=texelFetch(denseMotion,clamp(cell+offsets[i],ivec2(0),end),0).xy;
+        if(length(2.*shift)+16.<=speed)mask|=1u<<i;
+    }
+    if(mask==0u)return vec2(0.);
+    // The ranker only orders alternatives. A single offer wins outright.
+    if(bitCount(mask)==1)
+        return texelFetch(denseMotion,clamp(cell+offsets[findLSB(mask)],ivec2(0),end),0).xy;
+
+    vec2 p=(vec2(cell)+.5)*vec2(2560.,1440.)/vec2(size);
+    vec3 left,right;
+    vec4 context=evidenceAt(p,2.*u.xy,left,right);
+    float best=0.;
+    vec2 winner=vec2(0.);
+    // Visit offsets in order so ties keep the earliest candidate.
+    while(mask!=0u){
+        int i=findLSB(mask);
+        vec4 v=texelFetch(denseMotion,clamp(cell+offsets[i],ivec2(0),end),0);
+        float score=alternateScore(p,u,v,context,left,right);
+        if(score>best){best=score;winner=v.xy;}
+        mask&=mask-1u;
+    }
+    return winner;
+}
 
 // Slow matched detail over an independently moving background.
 // One subgroup samples a symmetric patch in both source images.
@@ -57,12 +132,12 @@ float foregroundCore(ivec2 mid,vec2 camera){
 }
 
 #define N 32
-void estimate(ivec2 at,ivec2 size){
+void estimate(ivec2 at,ivec2 size,float motionMode){
     bool valid=all(lessThan(at*8,size));
-    if(imageLoad(outputChoice,size-1).r==0.){
+    if(motionMode==0.){
         if(!valid || int(gl_SubgroupInvocationID)!=0)return;
-        imageStore(outputChoice,at+ivec2((size.x+1)/2,0),vec4(0.));
-        imageStore(outputChoice,at+ivec2(3*size.x/4,7*size.y/8),vec4(0.));
+        imageStore(outputChoice,at+cameraOrigin,vec4(0.));
+        imageStore(outputChoice,at+regionalOrigin,vec4(0.));
         return;
     }
     int lane=int(gl_SubgroupInvocationID);
@@ -74,7 +149,7 @@ void estimate(ivec2 at,ivec2 size){
         int x=(i%5-2)*2,y=(i/5-2)*2;
         ivec2 q=start+ivec2(x,y)*24;
         // Shared across the 3x3 motion sites with this lattice origin.
-        vec4 field=imageLoad(outputChoice,ivec2(3*size.x/4,size.y/2)+mid/24+ivec2(x,y)+6);
+        vec4 field=imageLoad(outputChoice,latticeOrigin+mid/24+ivec2(x,y)+6);
         float speed=min(length(field.xy),120.);
         vec2 delta=vec2(q-mid)/16.;
         float coeff=speed*speed*speed*exp2(-dot(delta,delta)*.052);
@@ -123,8 +198,8 @@ void estimate(ivec2 at,ivec2 size){
     local=result.xy;
     denom=result.z;
     slow=result.w;
-    imageStore(outputChoice,at+ivec2(3*size.x/4,7*size.y/8),vec4(local/max(1.,denom),smoothstep(.5,8.,denom),core));
-    imageStore(outputChoice,at+ivec2((size.x+1)/2,0),vec4(motion,smoothstep(.2,1.3,stationary),smoothstep(.20,.64,slow/25.)));
+    imageStore(outputChoice,at+regionalOrigin,vec4(local/max(1.,denom),smoothstep(.5,8.,denom),core));
+    imageStore(outputChoice,at+cameraOrigin,vec4(motion,smoothstep(.2,1.3,stationary),smoothstep(.20,.64,slow/25.)));
 }
 
 void main(){
@@ -133,5 +208,14 @@ void main(){
 
     vec4 scene=imageLoad(outputChoice,size-1);
     if(!needsMotionField(scene))return;
-    estimate(at,size);
+    estimate(at,size,scene.x);
+
+    // Parallax fitting in stroke only consumes alternates during a pan.
+    // The alternate lattice is half the height of this dispatch and
+    // occupies the separate top-left quadrant of the motion image.
+    ivec2 site=ivec2(gl_GlobalInvocationID.xy);
+    if(scene.x>.5 && site.y<size.y/2){
+        vec2 shift=alternateMotion(site*2+1,size);
+        imageStore(outputChoice,site,vec4(shift,0.,0.));
+    }
 }

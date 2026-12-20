@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Select a separately warped midpoint color using an independent first-to-last field.
+// Reconstruct each output pixel at the requested time from the two input images.
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
@@ -21,39 +21,14 @@ layout(binding=35) uniform texture2D competingMotionTexture;
 layout(binding=36) uniform texture2D relightTexture;
 #define relightField sampler2D(relightTexture,nearestEdge)
 layout(binding=48,rgba8) uniform writeonly image2D result;
-// Sleet fits a displacement from the midpoint to the first source.
-// The midpoint variant keeps its original arithmetic and has no timing buffer.
-#ifdef TIMED
-layout(binding=0) uniform Constants { layout(offset=28) float timestamp; };
-#define TO_FIRST(v) ((v)*(2.*timestamp))
-#define TO_LAST(v) ((v)*(2.*(1.-timestamp)))
-#define TEMPORAL(a,b) mix(a,b,timestamp)
-float visibilityAtTime(float visibility){
-    float a=(1.-visibility)*(1.-timestamp),b=visibility*timestamp;
-    return b/(a+b);
-}
-#else
-#define TO_FIRST(v) v
-#define TO_LAST(v) v
-#define TEMPORAL(a,b) (.5*((a)+(b)))
-#define visibilityAtTime(v) v
-#endif
-const vec2 outputSize=vec2(2560.,1440.);
-const vec2 pixel=1./outputSize;
-const vec2 extent=vec2(896,464);
-const vec2 region=extent*vec2(.75,.875);
-const int tileWidth=64,tileHeight=16;
+#include "reconstruction.glsl"
 
-vec4 screenEvidence(vec2 loc){
-    vec2 p=clamp(loc*.125,vec2(.5),vec2(319.5,179.5));
-    return textureLod(competingMotion,(p+vec2(448.,59.))/extent,0);
-}
 // The coarse map pools four adjacent 8x8 cells per horizontal run.
 // Use it for the area affected by occlusion, including gaps between
 // strokes. Use the original map for the visible detail.
 vec4 contextAt(vec2 loc){
     vec2 p=clamp(loc/vec2(32.,8.),vec2(.5),vec2(79.5,179.5));
-    return textureLod(competingMotion,(p+vec2(448.,240.))/extent,0);
+    return textureLod(competingMotion,(p+vec2(contextOrigin))/extent,0);
 }
 float areaAt(vec2 loc){
     vec4 sum=contextAt(loc);
@@ -82,14 +57,14 @@ float stationaryCoverage(vec3 a,vec3 b,float diff,vec4 evidence){
     return max(text,max(chroma,stable));
 }
 vec4 sceneAt(vec2 loc){
-    vec2 sz=vec2(textureSize(competingMotion,0));
-    vec2 at=clamp(loc*extent*pixel/8.,vec2(.5),ceil(sz/8.)-.5);
-    return textureLod(competingMotion,(at+vec2(ceil(sz.x/2.),0))/sz,0);
+    vec2 size=vec2(textureSize(competingMotion,0));
+    vec2 at=clamp(loc*extent*pixel/8.,vec2(.5),ceil(size/8.)-.5);
+    return textureLod(competingMotion,(at+vec2(cameraOrigin))/size,0);
 }
 // Pan only. The 112x58 coverage plane starts just after sceneAt.
 float foregroundAt(vec2 loc){
     vec2 grid=clamp(loc*extent*pixel/8.,vec2(.5),extent/8.-.5);
-    float value=textureLod(competingMotion,(grid+vec2(560.,0.))/extent,0).x;
+    float value=textureLod(competingMotion,(grid+vec2(coverageOrigin))/extent,0).x;
     if(value>0.){
         vec2 flow=2.*textureLod(denseMotion,loc*pixel,0).xy;
         vec4 field=sceneAt(loc);
@@ -98,7 +73,6 @@ float foregroundAt(vec2 loc){
     }
     return smoothstep(.45,.88,value);
 }
-float errorRGB(vec3 a,vec3 b){return dot(abs(a-b),vec3(1./3.));}
 float sourceTrust(vec2 uv,vec4 mark){
     vec4 line=contextAt(uv*outputSize);
     float risk=max(max(mark.y,mark.z),max(mark.w,smoothstep(.15,3.,line.y+line.w)));
@@ -111,7 +85,7 @@ shared float sourceVisibility[85];
 shared vec4 label[2];
 vec3 layerAt(vec2 pos){
     vec2 grid=clamp(pos/8.,vec2(0.),vec2(320.,180.));
-    return textureLod(sampler2D(relightTexture,linearEdge),(grid+vec2(321.5,.5))/vec2(642,181),0).yzw;
+    return textureLod(sampler2D(relightTexture,linearEdge),(grid+(vec2(secondGrid)+.5))/vec2(642,181),0).yzw;
 }
 // Test whether a projected source belongs to a different trajectory.
 // Invert each foreground candidate at the source, then verify its
@@ -153,7 +127,7 @@ vec4 cameraProposal(vec2 loc,out vec2 confidence,out float clear){
     float reach=min(2.83,1.+320./speed);
     vec2 l=e-abs(loc+TO_FIRST(field.xy)*reach-e),r=e-abs(loc-TO_LAST(field.xy)*reach-e);
     float edge=smoothstep(0.,84.,min(r.x,r.y))-smoothstep(0.,84.,min(l.x,l.y));
-    vec4 regional=textureLod(competingMotion,(clamp(loc*extent*pixel/8.,vec2(.5),extent/8.-.5)+region)/extent,0);
+    vec4 regional=textureLod(competingMotion,(clamp(loc*extent*pixel/8.,vec2(.5),extent/8.-.5)+vec2(regionalOrigin))/extent,0);
     float sweep=dot(sceneAt(loc+vec2(128.,0.)).xy+sceneAt(loc-vec2(128.,0.)).xy,field.xy)*.5/speed;
     float home=smoothstep(12.,38.,min(speed,sweep))*area;
     vec2 m=mix(field.xy,regional.xy,regional.z*mix(1.-abs(edge),smoothstep(55.,88.,speed),home));
@@ -200,7 +174,7 @@ vec3 panelSlide(ivec2 p){
     vec3 offers[9];
     for(int i=0;i<9;i++){
         ivec2 site=tile+ivec2(i%3-1,i/3-1);
-        vec3 offer=texelFetch(competingMotion,ivec2(448,59)+clamp(site,ivec2(0),ivec2(159,89)),0).xyz;
+        vec3 offer=texelFetch(competingMotion,strokeOrigin+clamp(site,ivec2(0),ivec2(159,89)),0).xyz;
         vec2 d=vec2(site)-pos;
         float w=smoothstep(.43,.88,offer.z)/(1.+dot(d,d));
         offers[i]=vec3(offer.xy,w);
@@ -223,7 +197,7 @@ vec3 resolveZoom(ivec2 q,float scale,vec3 slide){
     if(slide.z<=0.)return TEMPORAL(l,r);
     vec3 a=textureLod(first,uv+TO_FIRST(slide.xy),0).rgb;
     vec3 b=textureLod(last,uv-TO_LAST(slide.xy),0).rgb;
-    float moving=smoothstep(.04,.18,errorRGB(a,b)-errorRGB(l,r));
+    float moving=smoothstep(.04,.18,rgbDistance(a,b)-rgbDistance(l,r));
     return mix(TEMPORAL(l,r),TEMPORAL(a,b),slide.z*(1.-moving*(1.-slide.z)));
 }
 
@@ -242,7 +216,7 @@ vec3 fitLayer(ivec2 origin){
         ivec2 ij=ivec2((i%32-16)*2,i/32-8+(k/2)*8);
         ivec2 tile=origin/16+ivec2(2,0)+(k%2==0 ? ij : ij.yx);
         if(all(greaterThanEqual(tile,ivec2(0))) && all(lessThan(tile,ivec2(160,90)))){
-            vec3 offer=texelFetch(competingMotion,ivec2(592,278)+tile,0).xyz;
+            vec3 offer=texelFetch(competingMotion,localOrigin+tile,0).xyz;
             ivec2 v=ivec2(offer.xy*2.);
             int d=v.x+v.y;
             if(offer.z>.5 && (v.x==0 || v.y==0) && abs(d)>=5 && abs(d)<128){
@@ -282,7 +256,7 @@ float movingSupport(ivec2 p,vec3 slide){
     for(int i=0;i<9;i++){
         ivec2 offset=ivec2(i%3-1,i/3-1);
         ivec2 site=tile+offset;
-        vec3 s=texelFetch(competingMotion,ivec2(592,278)+clamp(site,ivec2(0),ivec2(159,89)),0).xyz;
+        vec3 s=texelFetch(competingMotion,localOrigin+clamp(site,ivec2(0),ivec2(159,89)),0).xyz;
         vec2 e=abs(s.xy-slide.xy*outputSize);
         vec2 d=vec2(site)-at;
         sum+=float(max(e.x,e.y)<.8)*s.z*max(0.,1.-.33*dot(d,d));
@@ -292,7 +266,7 @@ float movingSupport(ivec2 p,vec3 slide){
 vec3 resolveLayer(ivec2 q,vec3 slide,float support){
     vec2 uv=(vec2(q)+.5)*pixel;
     vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb;
-    float diff=errorRGB(a,b);
+    float diff=rgbDistance(a,b);
     // Without a correspondence, keep discontinuous content on one side.
     vec3 aligned=mix(TEMPORAL(a,b),a,smoothstep(.015,.05,diff));
     if(slide.z<10.)return aligned;
@@ -301,25 +275,25 @@ vec3 resolveLayer(ivec2 q,vec3 slide,float support){
     vec3 l=textureLod(first,u,0).rgb,r=textureLod(last,v,0).rgb;
     // Shifted strokes must be leaving their source positions.
     // Agreement between two unrelated samples cannot move static detail.
-    float left=errorRGB(l,textureLod(last,u,0).rgb);
-    float right=errorRGB(r,textureLod(first,v,0).rgb);
+    float left=rgbDistance(l,textureLod(last,u,0).rgb);
+    float right=rgbDistance(r,textureLod(first,v,0).rgb);
     if(any(greaterThan(abs(u-.5),vec2(.5)))){l=r;left=0.;}
     if(any(greaterThan(abs(v-.5),vec2(.5)))){r=l;right=0.;}
     float moving=max(support,smoothstep(.025,.08,max(diff,min(left,right))));
     if(moving<=0.)return aligned;
     // Recover the visible background from the endpoint where the
     // moving layer does not explain the sample at the destination.
-    float coveredA=errorRGB(a,textureLod(last,uv-2.*slide.xy,0).rgb);
-    float coveredB=errorRGB(b,textureLod(first,uv+2.*slide.xy,0).rgb);
+    float coveredA=rgbDistance(a,textureLod(last,uv-2.*slide.xy,0).rgb);
+    float coveredB=rgbDistance(b,textureLod(first,uv+2.*slide.xy,0).rgb);
     // A rasterized boundary can differ by one pixel from the interior.
     // Probe just inside the trailing contour before exposing background.
     if(min(coveredA,coveredB)>.01){
         vec2 stepIn=sign(slide.xy)*pixel;
-        coveredA=min(coveredA,errorRGB(a,textureLod(last,uv-2.*slide.xy-stepIn,0).rgb));
-        coveredB=min(coveredB,errorRGB(b,textureLod(first,uv+2.*slide.xy+stepIn,0).rgb));
+        coveredA=min(coveredA,rgbDistance(a,textureLod(last,uv-2.*slide.xy-stepIn,0).rgb));
+        coveredB=min(coveredB,rgbDistance(b,textureLod(first,uv+2.*slide.xy+stepIn,0).rgb));
     }
     vec3 under=coveredA<coveredB?b:a;
-    float mismatch=errorRGB(l,r);
+    float mismatch=rgbDistance(l,r);
     vec3 bg=mix(aligned,under,smoothstep(.02,.08,diff));
     // An exposed background can also yield a plausible shifted pair.
     // Prefer its original location unless both source sites moved or
@@ -383,12 +357,7 @@ float movingMass(vec2 loc){
     for(int k=0;k<4;k++){
         ivec2 corner=ivec2(k%2,k/2);
         ivec2 c=clamp(origin+corner,ivec2(0),ivec2(159,89));
-#ifdef TIMED
-        vec4 item=texelFetch(competingMotion,ivec2(768+c.x/2,181+2*c.y+c.x%2),0);
-        float core=item.w;
-#else
-        float core=texelFetch(competingMotion,ivec2(768+c.x/2,181+2*c.y+c.x%2),0).w;
-#endif
+        vec4 item=texelFetch(competingMotion,secondarySite(c),0);
         vec2 w=mix(1.-t,t,vec2(corner));
 #ifdef TIMED
         // The slow footprint includes stationary screen content. Check
@@ -397,7 +366,7 @@ float movingMass(vec2 loc){
         float dynamic=smoothstep(.4*item.z,1.4*item.z+.00001,length(item.xy));
         support+=item.z*dynamic*w.x*w.y;
 #endif
-        sum+=max(0.,core)*w.x*w.y;
+        sum+=max(0.,item.w)*w.x*w.y;
     }
     return smoothstep(.02,.10,sum);
 }
@@ -407,7 +376,7 @@ shared vec4 clearRay[85];
 shared float rayMass[85];
 vec4 visibleAt(vec2 loc){
     vec2 grid=clamp(loc*extent*pixel/8.,vec2(.5),extent/8.-.5);
-    vec4 fit=textureLod(competingMotion,(grid+region)/extent,0);
+    vec4 fit=textureLod(competingMotion,(grid+vec2(regionalOrigin))/extent,0);
     vec2 cam=fit.xy;
     float valid=smoothstep(.35,.8,fit.z)*smoothstep(20.,48.,length(cam));
     if(valid<=0.)return vec4(0.);
@@ -456,7 +425,7 @@ vec4 visibleAt(vec2 loc){
             vec2 p=uv+(vec2(j%2,j/2)-.5)*2.*pixel;
             vec3 l=textureLod(first,p+TO_FIRST(primary),0).rgb;
             vec3 r=textureLod(last,p-TO_LAST(primary),0).rgb;
-            error+=min(.14,errorRGB(l,r));
+            error+=min(.14,rgbDistance(l,r));
         }
         w*=smoothstep(.02,.09,error*.25);
     }
@@ -480,10 +449,10 @@ vec4 findLayer(vec2 pos){
         vec2 p=pos+(j==0?vec2(0.):j<=2?vec2(3.,0.):vec2(0.,3.))*(j%2==0?1.:-1.);
         vec2 l=p+TO_FIRST(v),r=p-TO_LAST(v);
         vec3 a=textureLod(first,l*pixel,0).rgb,b=textureLod(last,r*pixel,0).rgb;
-        float da=errorRGB(a,textureLod(last,(l-2.*cam)*pixel,0).rgb);
-        float db=errorRGB(b,textureLod(first,(r+2.*cam)*pixel,0).rgb);
+        float da=rgbDistance(a,textureLod(last,(l-2.*cam)*pixel,0).rgb);
+        float db=rgbDistance(b,textureLod(first,(r+2.*cam)*pixel,0).rgb);
         gap+=min(da,db);
-        loss+=errorRGB(a,b);
+        loss+=rgbDistance(a,b);
     }
     float match=smoothstep(-.27,.13,gap-loss);
     float hud=max(screenEvidence(pos+TO_FIRST(v)).y,screenEvidence(pos-TO_LAST(v)).y);
@@ -500,7 +469,7 @@ vec3 slowField(vec2 loc){
     float mass=0.;
     for(int j=-2;j<=2;j++)for(int i=-2;i<=2;i++){
         ivec2 c=clamp(center+ivec2(i,j),ivec2(0),ivec2(159,89));
-        vec3 item=texelFetch(competingMotion,ivec2(768+c.x/2,181+2*c.y+c.x%2),0).xyz;
+        vec3 item=texelFetch(competingMotion,secondarySite(c),0).xyz;
         vec2 d=vec2(i,j)-t;
         float falloff=max(0.,1.-dot(d,d)*.16);
         float w=falloff*falloff*falloff;
@@ -524,10 +493,10 @@ vec4 observe(vec2 pos){
         vec2 d=i==0?vec2(0.):(i<=2?vec2(2.,0.):vec2(0.,2.))*(i%2==0?1.:-1.);
         vec2 p=pos+d+TO_FIRST(velocity),q=pos+d-TO_LAST(velocity);
         vec3 a=textureLod(first,p*pixel,0).rgb,b=textureLod(last,q*pixel,0).rgb;
-        float left=errorRGB(a,textureLod(last,(p-2.*motion)*pixel,0).rgb);
-        float right=errorRGB(b,textureLod(first,(q+2.*motion)*pixel,0).rgb);
+        float left=rgbDistance(a,textureLod(last,(p-2.*motion)*pixel,0).rgb);
+        float right=rgbDistance(b,textureLod(first,(q+2.*motion)*pixel,0).rgb);
         float gap=min(left,right);
-        float odds=(gap+.025)/(.025+errorRGB(a,b));
+        float odds=(gap+.025)/(.025+rgbDistance(a,b));
         support+=max(smoothstep(.35,1.42,odds),smoothstep(.085,.20,gap));
     }
     return vec4(field,support*.2);
@@ -542,7 +511,7 @@ shared float vertexSpeed[27];
 void loadVertex(ivec2 q,int id,bool pan){
     ivec2 at=q/8;
     nodes[id]=texelFetch(relightField,at,0);
-    anchorWeight[id]=texelFetch(relightField,at+ivec2(321,0),0).x;
+    anchorWeight[id]=texelFetch(relightField,at+secondGrid,0).x;
     vec2 flow=nodes[id].xy;
     // Slow surfaces keep their own fitted warp. Estimate coverage at
     // shared vertices so adjacent pixels agree across the silhouette.
@@ -598,7 +567,7 @@ float persistence(vec2 loc){
         vec2 uv=(loc+(vec2(i%3,i/3)-1.)*4.)*pixel;
         vec3 a=textureLod(first,uv,0).rgb,b=textureLod(last,uv,0).rgb;
         mean+=a; sq+=a*a;
-        residual+=min(.12,errorRGB(a,b));
+        residual+=min(.12,rgbDistance(a,b));
     }
     float energy=dot(max(vec3(0.),sq-mean*mean/9.),vec3(1./27.));
     float textureScore=smoothstep(.00008,.0015,energy);
@@ -680,7 +649,7 @@ vec2 motionAt(vec2 local){
 // The surface and exposure paths use different layouts.
 vec4 stationaryAt(vec2 pos){
     vec2 grid=clamp(pos*.125,vec2(0.),vec2(320.,180.));
-    return textureLod(sampler2D(relightTexture,linearEdge),(grid+vec2(321.5,.5))/vec2(642,181),0);
+    return textureLod(sampler2D(relightTexture,linearEdge),(grid+(vec2(secondGrid)+.5))/vec2(642,181),0);
 }
 
 // Both endpoints of an exposed pixel must refer to the world. Near
@@ -706,7 +675,7 @@ vec3 sceneColor(ivec2 q,vec4 lp,vec4 rp){
     float phase=TEMPORAL(0.,1.);
     // Fuse the two motion-compensated observations continuously in
     // time. Use the first view as a reference where correspondence fails.
-    float residual=errorRGB(ca,cb);
+    float residual=rgbDistance(ca,cb);
     float r2=residual*residual*144.;
     float trust=1./(1.+r2*r2);
     float t=phase*trust/(1.-phase+phase*trust);
@@ -724,12 +693,12 @@ vec3 sceneColor(ivec2 q,vec4 lp,vec4 rp){
     if(max(max(target,fade),max(blocked.x,blocked.y))==0.)return mix(ca,cb,share);
     vec3 u=texelFetch(first,q,0).rgb,w=texelFetch(last,q,0).rgb;
     float gain=sqrt(min(screen.y,screen.z)/max(.001,max(screen.y,screen.z)));
-    float error=max(0.,errorRGB(u,w)-(1.-gain));
+    float error=max(0.,rgbDistance(u,w)-(1.-gain));
     target=max(target,fade*(1.-smoothstep(.01,.08,error)));
     vec3 neutral=TEMPORAL(u,w);
     // If just one view sees the world, borrow its colour. Fall back
     // smoothly when it too disagrees with the local observations.
-    vec2 match=vec2(errorRGB(ca,neutral),errorRGB(cb,neutral));
+    vec2 match=vec2(rgbDistance(ca,neutral),rgbDistance(cb,neutral));
     vec2 donor=(1.-smoothstep(vec2(.035),vec2(.21),match))*(1.-blocked);
     vec3 fromA=mix(neutral,ca,donor.x);
     vec3 fromB=mix(neutral,cb,donor.y);
@@ -787,7 +756,7 @@ float screenConfidence(ivec2 q,vec3 a,vec3 b){
     float gain=sqrt(min(m.x,m.y)/max(.0001,max(m.x,m.y)));
     // A single axis-aligned edge leaves one direction ambiguous. Also
     // require the pixel itself to agree with the local opacity change.
-    float local=max(0.,errorRGB(a,b)-(1.-gain));
+    float local=max(0.,rgbDistance(a,b)-(1.-gain));
     return smoothstep(.90,.96,fit)*smoothstep(.025,.125,detail)*(1.-smoothstep(.01,.08,local));
 }
 
@@ -795,6 +764,349 @@ void writeRegistered(ivec2 q,vec3 moving){
     vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb;
     float fixedWeight=screenConfidence(q,a,b);
     imageStore(result,q,vec4(mix(moving,TEMPORAL(a,b),fixedWeight),1.));
+}
+
+vec3 dissolveAt(ivec2 q){
+    vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb;
+    return TEMPORAL(a,b);
+}
+
+// Agreement of the two screen-space observations at the four direct
+// neighbours. Preserve both axes so thin strokes can use either pair.
+vec4 neighborAgreement(vec2 uv,float low,float high){
+    vec4 agreement;
+    for(int j=0;j<4;j++){
+        vec2 d=(j<2?vec2(1.,0.):vec2(0.,1.))*(j%2==0?1.:-1.)*pixel;
+        float residual=rgbDistance(textureLod(first,uv+d,0).rgb,textureLod(last,uv+d,0).rgb);
+        agreement[j]=1.-smoothstep(low,high,residual);
+    }
+    return agreement;
+}
+
+// One subgroup fits the label motion for each 32x16 half of the tile.
+// A pan moves the search origin and permits a small scale change.
+// The stationary search uses tighter votes and honors screen locks.
+vec4 fitLabel(ivec2 at,bool pan){
+    int rank=int(gl_SubgroupInvocationID);
+    vec2 mid=vec2(at*ivec2(32,16))+vec2(16,8);
+    ivec2 q=at+ivec2(rank%7,rank/7)-ivec2(3,1);
+    if(pan){
+        vec2 cam=sceneAt(mid).xy;
+        q=ivec2(floor((mid+TO_FIRST(.5*cam))/vec2(32,16)+vec2(.5,0.)))+ivec2(rank%10-5,rank/10-1);
+    }
+    vec4 v=vec4(0.);
+    if(rank<(pan?30:21) && all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,ivec2(80,90))))
+        v=texelFetch(competingMotion,labelOrigin(ivec2(extent))+q,0);
+    if(pan){
+        vec2 d=(vec2(q)+.5)*vec2(32,16)-TO_FIRST(v.xy)-mid;
+        v.z*=(1.-smoothstep(100.,180.,abs(d.x)))*(1.-smoothstep(26.,39.,abs(d.y)));
+        if(subgroupMax(v.z)<.25)return vec4(0.);
+        float votes=0.;
+        for(int i=0;i<32;i++){
+            vec4 r=subgroupShuffle(v,uint(i));
+            vec2 e=v.xy-r.xy;
+            votes+=r.z*(1.-smoothstep(.2,17.,dot(e,e)));
+        }
+        float support=v.z*(votes-.4*v.z);
+        float best=subgroupMax(support);
+        int k=subgroupMin(best==support?rank:32);
+        vec2 mode=subgroupShuffle(v.xy,uint(k));
+        float w=v.z*(1.-smoothstep(1.5,4.,length(v.xy-mode)));
+        float mass=max(.01,subgroupAdd(w));
+        vec2 avg=subgroupAdd(w*v.xy)/mass;
+        float dx=subgroupAdd(w*d.x)/mass;
+        float xx=d.x-dx;
+        float slope=clamp(subgroupAdd(w*xx*(v.x-avg.x))/(subgroupAdd(w*xx*xx)+180.),-.035,.035);
+        return vec4(avg-vec2(dx*slope,0.),smoothstep(1.25,2.05,best),slope);
+    }
+    if(subgroupMax(v.z)<.4)return vec4(0.);
+    float count=0.;
+    int locked=subgroupAdd(int(v.w<0.));
+    for(int i=0;i<21;i++){
+        vec4 r=subgroupShuffle(v,uint(i));
+        vec2 e=v.xy-r.xy;
+        float d=dot(e,e);
+        count+=r.z*(d<.04 ? 1. : d<=.5 ? .58 : 0.);
+    }
+    if(v.z<.4)count=0.;
+    float high=subgroupMax(count);
+    int best=subgroupMin(count==high?rank:32);
+    float home=subgroupShuffle(v.w,10u);
+    return vec4(subgroupShuffle(v.xy,uint(best)),(home<0.||locked>=3)?0.:smoothstep(.95,2.4,high),0.);
+}
+
+// Stage the motion on the shared grids once for all pixels in the tile.
+// Every invocation reaches the final barrier, including stationary tiles.
+void loadMotion(ivec2 origin,bool pan,bool sweep){
+    int lane=int(gl_LocalInvocationIndex);
+    if(gl_SubgroupID<2u){
+        int tile=int(gl_SubgroupID);
+        vec4 motion=fitLabel(origin/ivec2(32,16)+ivec2(tile,0),pan);
+        if(gl_SubgroupInvocationID==0u)label[tile]=motion;
+    }
+    if(lane<27){
+        ivec2 site=origin+ivec2(lane%9,lane/9)*8;
+        loadVertex(site,lane,pan);
+#ifdef TIMED
+        vertexVisibility(site,lane,pan);
+#endif
+        // Cache speed in pixels, normalized offsets and the confidence
+        // factor once all visibility tests have used pixel coordinates.
+        vertexSpeed[lane]=length(nodes[lane].xy);
+        nodes[lane].xy*=pixel;
+        nodes[lane].w=.05+nodes[lane].w*nodes[lane].w;
+    }
+    if(pan){
+        if(lane<14*11){
+            ivec2 c=origin/16+ivec2(lane%14,lane/14)-5;
+            bool valid=all(greaterThanEqual(c,ivec2(0))) && all(lessThan(c,ivec2(160,90)));
+            clusterVotes[lane]=valid?texelFetch(competingMotion,secondarySite(c),0).w:0.;
+        }
+        barrier();
+        if(lane<10)cluster[lane]=clusterAt(ivec2(lane%5,lane/5));
+        // The bilinear island test cannot exceed its four corner votes.
+        // Skip the entire reconstruction where no cell can contribute.
+        barrier();
+        if(lane<85){
+            float possible=0.;
+            for(int i=0;i<10;i++)possible=max(possible,cluster[i]);
+            vec2 site=vec2(origin+4*ivec2(lane%17,lane/17));
+            independentMotion[lane]=possible>1.25?observe(site):vec4(0.);
+        }
+    }
+    if(sweep && lane<85){
+        vec2 loc=vec2(origin+4*ivec2(lane%17,lane/17));
+        stationary[lane]=persistence(loc);
+        residual[lane]=findLayer(loc);
+        clearRay[lane]=visibleAt(loc);
+        vec2 weights;
+        vec4 ray=cameraProposal(loc,weights,sourceVisibility[lane]);
+        // Estimate the missing background only where both views are covered.
+        // Neighboring unobstructed rays share a smooth contribution.
+        vec4 pool=vec4(0.);
+        if(weights.x>0. && weights.y<1.){
+            vec2 uv=loc*pixel;
+            for(int j=0;j<12;j++){
+                vec2 d=(j%4<2?vec2(1.,0.):vec2(0.,1.))*(j%2==0?1.:-1.)*(8.+10.*float(j/4))*pixel;
+                vec2 a=uv+TO_FIRST(ray.xy)+d,b=uv-TO_LAST(ray.xy)+d;
+                float l=sourceTrust(a,screenEvidence(a*outputSize));
+                float r=sourceTrust(b,screenEvidence(b*outputSize));
+                float gain=1./(1.+float(j/4));
+                pool+=vec4(textureLod(first,a,0).rgb*l+textureLod(last,b,0).rgb*r,l+r)*gain;
+            }
+        }
+        pools[lane]=pool*(1.-weights.y);
+        rays[lane]=ray;
+        supports[lane]=weights;
+        rayMass[lane]=residual[lane].z+weights.x+ray.w+clearRay[lane].z+clearRay[lane].w;
+    }
+    barrier();
+}
+
+// Choose a nearby parallax fit only where adjacent cells agree.
+vec3 localSurface(ivec2 p,vec2 camera,float barrierLayer){
+    vec3 surface=vec3(0.);
+    vec2 probeCenter=vec2(p)+1.;
+#ifdef TIMED
+    probeCenter+=(2.*timestamp-1.)*.5*camera;
+#endif
+    vec2 cellP=probeCenter/16.-.5;
+    ivec2 t=ivec2(floor(cellP));
+    vec2 h=fract(cellP);
+    float best=0.;
+    vec3 local[4];
+    for(int i=0;i<4;i++){
+        ivec2 c=clamp(t+ivec2(i%2,i/2),ivec2(0),ivec2(159,89));
+        vec3 trial=texelFetch(competingMotion,surfaceSite(c),0).xyz;
+        local[i]=trial;
+        vec2 d=h-vec2(i%2,i/2);
+#ifdef TIMED
+        d+=(2.*timestamp-1.)*(trial.xy-.5*camera)/16.;
+#endif
+        float strength=trial.z*(1.-smoothstep(.2,1.3,length(d)));
+        if(strength>best){surface=trial;best=strength;}
+    }
+    float agreement=0.;
+    for(int i=0;i<4;i++){
+        float nearby=1.-smoothstep(2.,7.,length(surface.xy-local[i].xy));
+        agreement+=nearby*smoothstep(.07,.38,local[i].z);
+    }
+    surface.z=smoothstep(.14,.37,best)*smoothstep(.85,1.8,agreement)*(1.-smoothstep(.02,.25,barrierLayer));
+    return surface;
+}
+
+// Signed strengths for direct occlusion, contrast-checked occlusion
+// and a missed thin stroke. All three expose the same endpoint.
+vec3 labelOcclusion(ivec2 p,vec2 backdrop,vec2 rigidShift,float confidence){
+    vec2 pos=vec2(p)+1.;
+
+    vec2 start=pos*pixel+TO_FIRST(backdrop),end=pos*pixel-TO_LAST(backdrop);
+    vec2 occlusion=vec2(0.);
+    vec2 floorG=vec2(1.),peakG=vec2(0.),pairedPeak=vec2(0.);
+    float mismatch=0.;
+    for(int i=0;i<16;i++){
+        vec2 stepUV=(vec2(i%4,i/4)-1.5)*2.*pixel;
+        vec2 a=start+stepUV,b=end+stepUV;
+        vec2 u=vec2(textureLod(first,a,0).g,textureLod(last,b,0).g);
+        vec2 paired=vec2(textureLod(last,a-2.*rigidShift,0).g,textureLod(first,b+2.*rigidShift,0).g);
+        floorG=min(floorG,u);
+        peakG=max(peakG,u);
+        pairedPeak=max(pairedPeak,paired);
+        // The central 2x2 samples cover this quad in the camera warp.
+        if(i==5 || i==6 || i==9 || i==10)mismatch+=abs(u.x-u.y);
+        float falloff=1.-.33*length(vec2(i%4,i/4)-1.5);
+        occlusion=max(occlusion,falloff*smoothstep(vec2(.44),vec2(.73),u)*smoothstep(vec2(.31),vec2(.60),paired));
+    }
+    float direct=confidence*clamp(2.*(occlusion.x-occlusion.y),-1.,1.);
+    // A bright surface can fill the whole patch. If the camera
+    // samples disagree, require local contrast on the occluded side
+    // before letting a tile-wide lettering vote replace the background.
+    vec2 spread=peakG-floorG;
+    float mark=direct>0.?spread.x:spread.y;
+    float risk=smoothstep(.18,.40,mismatch*.25);
+    float reveal=direct*(1.-risk*(1.-smoothstep(.25,.50,mark)));
+
+    // A narrow stroke can peak at different taps in the two images.
+    // Pool those peaks only over a quiet opposite patch and matching
+    // camera samples. Never reverse an existing occlusion vote.
+    vec2 ridge=smoothstep(vec2(.68),vec2(.84),min(peakG,pairedPeak))
+              *smoothstep(vec2(.30),vec2(.55),spread);
+    ridge*=1.-smoothstep(vec2(.17),vec2(.33),spread.yx);
+    vec2 pooled=max(occlusion,.5*ridge);
+    float agreement=1.-smoothstep(.12,.30,mismatch*.25);
+    float candidate=confidence*clamp(2.*(pooled.x-pooled.y),-1.,1.);
+    float supplemental=abs(candidate)>abs(direct) && candidate*direct>=0. ?
+        (candidate-direct)*agreement:0.;
+    float side=direct+supplemental;
+    if(abs(side)>.001){
+        vec2 source=(side>0.?end:start)*outputSize;
+        return vec3(direct,reveal,supplemental)*(1.-foregroundAt(source));
+    }
+    return vec3(0.);
+}
+
+float labelCoverage(vec2 centerUV,vec2 rigidShift,bool pan){
+    if(any(greaterThan(abs(centerUV-.5)+abs(rigidShift),.5-pixel)))return 0.;
+    float high=0., low=1., diff=0., cover=0.;
+    // Require nearby bright-on-dark detail at both warped endpoints.
+    for(int i=0;i<25;i++){
+        vec2 offset=(vec2(i%5,i/5)-2.)*2.*pixel;
+        vec3 a=textureLod(first,centerUV+offset+TO_FIRST(rigidShift),0).rgb;
+        vec3 b=textureLod(last,centerUV+offset-TO_LAST(rigidShift),0).rgb;
+        float l=dot(a,vec3(.3,.6,.1)),r=dot(b,vec3(.3,.6,.1));
+        high=max(high,pan?min(l,r):.5*(l+r));
+        low=min(low,pan?max(l,r):.5*(l+r));
+        diff+=abs(l-r);
+        if(pan)cover=max(cover,smoothstep(.35,.68,min(l,r))*(1.-smoothstep(2.,5.6,length(vec2(i%5,i/5)-2.)*2.)));
+    }
+    if(pan)return cover*smoothstep(.15,.37,high-low)*smoothstep(.42,.64,high);
+    return smoothstep(.21,.41,high-low)*(1.-smoothstep(.24,.39,low))*smoothstep(.35,.52,high)*(1.-smoothstep(3.5,6.5,diff));
+}
+
+// Project the four enclosing vertices independently. Use color error
+// to weight the reconstructed image, but geometric weights for coverage.
+struct Projection {
+    vec3 color;
+    float speed;
+    float slow;
+    float disagreement;
+};
+Projection projectMotion(vec2 st,vec2 uv,vec3 a,vec3 b,vec3 mid,vec2 camera,bool pan){
+    int idx=int(st.x)+9*int(st.y);
+    vec2 h=fract(st);
+    vec3 va=vec3(0.),vb=vec3(0.),color=vec3(0.);
+    float mass=0.,speedSum=0.,slowWeight=0.;
+    [[dont_unroll]] for(int k=0;k<4;k++){
+        int j=idx+k%2+9*(k/2);
+        vec4 v=nodes[j];
+        vec2 d=h-vec2(k%2,k/2);
+        vec2 off=v.xy;
+        vec2 l=uv+TO_FIRST(off),r=uv-TO_LAST(off);
+        vec3 aa=textureLod(first,l,0).rgb,bb=textureLod(last,r,0).rgb;
+        float error=rgbDistance(aa,bb);
+        float t=v.z;
+#ifdef TIMED
+        t=mix(t,step(.5,timestamp),abs(2.*timestamp-1.)*smoothstep(.02,.18,error));
+        float delta=visibilityDelta[j];
+        t=mix(t,step(0.,delta),abs(delta));
+#endif
+        if(any(greaterThan(abs(l-.5),vec2(.5))))t=.5+.5*t;
+        if(any(greaterThan(abs(r-.5),vec2(.5))))t*=.5;
+        float basis=(1.-abs(d.x))*(1.-abs(d.y));
+        float w=basis*v.w/(.07+error);
+        // Colour error weights the warp, never the coverage. Pixelwise
+        // agreement can alternate between surfaces on textured edges.
+        slowWeight+=basis*slowCoverage[j];
+        speedSum+=w*vertexSpeed[j];
+        float fade=anchorWeight[j];
+#ifdef TIMED
+        // A mixed velocity between subject and pan stretches silhouettes.
+        float where=abs(2.*timestamp-1.);
+        float inconsistent=smoothstep(.03,.25,error);
+        float indirect=vertexSpeed[j]/max(1.,length(camera));
+        float uncertain=smoothstep(.1,.45,indirect)*(1.-smoothstep(.53,.85,indirect));
+        float holdMix=where*inconsistent*uncertain*float(pan);
+        aa=mix(aa,a,holdMix);
+        bb=mix(bb,b,holdMix);
+#endif
+        vec3 projected=mix(aa,bb,t);
+        color+=w*mix(projected,mid,fade);
+        mass+=w;
+        va+=w*aa;
+        vb+=w*bb;
+    }
+    color/=mass;
+    va/=mass;
+    vb/=mass;
+    return Projection(color,speedSum/mass,slowWeight,rgbDistance(va,vb));
+}
+
+void resolvePanelSurface(ivec2 p,ivec2 origin,int tid,vec4 lp,vec4 rp){
+    // A 5 x 4 control patch needs a two-knot halo on all sides.
+    if(tid<72){
+        ivec2 at=origin/32+ivec2(tid%9,tid/9)-3;
+        neighbors[tid]=texelFetch(relightField,clamp(at,ivec2(0),ivec2(80,45)),0);
+    }
+    barrier();
+    if(tid<20)control[tid]=regularize(tid);
+    barrier();
+    for(int i=0;i<4;i++){
+        ivec2 q=p+ivec2(i%2,i/2);
+        float x=float(q.x)+.5;
+        vec3 rgb;
+        if(lp.w>.5 && x<TEMPORAL(lp.y,lp.z))rgb=panelColor(q,lp,x,1.);
+        else if(rp.w>.5 && 2560.-x<TEMPORAL(rp.y,rp.z))rgb=panelColor(q,rp,2560.-x,-1.);
+        else rgb=sceneColor(q,lp,rp);
+        imageStore(result,q,vec4(rgb,1.));
+    }
+}
+
+void resolveExposure(ivec2 p,ivec2 here,ivec2 origin,int tid){
+    loadScreenStats(origin,tid);
+    // A 64x16 tile uses a 9x3 overlay grid and a 4x3 scene grid.
+    if(tid<27){
+        ivec2 site=origin/8+ivec2(tid%9,tid/9);
+        overlayMotion[tid]=texelFetch(relightField,site,0).xyz;
+    }
+    if(tid<12){
+        ivec2 site=origin/ivec2(32,16)+ivec2(tid%4,tid/4);
+        surfaceFlow[tid]=texelFetch(relightField,secondGrid+site,0).xyz;
+    }
+    barrier();
+    for(int i=0;i<4;i++){
+        ivec2 d=ivec2(i%2,i/2);
+        writeRegistered(p+d,exposureColor(p+d,here+d));
+    }
+}
+
+void resolveScreen(ivec2 p,float transition){
+    for(int i=0;i<4;i++){
+        ivec2 q=p+ivec2(i%2,i/2);
+        vec3 c;
+        if(transition<0.)c=dissolveAt(q);
+        else c=transition>1.5?texelFetch(last,q,0).rgb:texelFetch(first,q,0).rgb;
+        imageStore(result,q,vec4(c,1.));
+    }
 }
 
 void main(){
@@ -805,36 +1117,15 @@ void main(){
     ivec2 here=ivec2((tid&1)+2*((tid/4)%4)+8*(tid/32%4),(tid/2)%2+(tid/16%2)*2+tid/128*4)*2;
     ivec2 p=origin+here;
     vec4 scene=texelFetch(competingMotion,ivec2(extent)-1,0);
-    // A discontinuity has no trajectory. Resolve it before considering
-    // local layers so no region can project across unrelated images.
-    if(isCut(scene)){
-        for(int i=0;i<4;i++){
-            ivec2 q=p+ivec2(i%2,i/2);
-            vec3 c=scene.z>1.5?texelFetch(last,q,0).rgb:texelFetch(first,q,0).rgb;
-            imageStore(result,q,vec4(c,1.));
-        }
+    // Resolve the whole frame before any panel or motion projection.
+    if(isScreenTransition(scene)){
+        resolveScreen(p,scene.z);
         return;
     }
     vec4 lp=texelFetch(competingMotion,leftPanel,0);
     vec4 rp=texelFetch(competingMotion,rightPanel,0);
     if(usesPanelSurface(scene,lp,rp)){
-        // A 5 x 4 control patch needs a two-knot halo on all sides.
-        if(tid<72){
-            ivec2 at=origin/32+ivec2(tid%9,tid/9)-3;
-            neighbors[tid]=texelFetch(relightField,clamp(at,ivec2(0),ivec2(80,45)),0);
-        }
-        barrier();
-        if(tid<20)control[tid]=regularize(tid);
-        barrier();
-        for(int i=0;i<4;i++){
-            ivec2 q=p+ivec2(i%2,i/2);
-            float x=float(q.x)+.5;
-            vec3 rgb;
-            if(lp.w>.5 && x<TEMPORAL(lp.y,lp.z))rgb=panelColor(q,lp,x,1.);
-            else if(rp.w>.5 && 2560.-x<TEMPORAL(rp.y,rp.z))rgb=panelColor(q,rp,2560.-x,-1.);
-            else rgb=sceneColor(q,lp,rp);
-            imageStore(result,q,vec4(rgb,1.));
-        }
+        resolvePanelSurface(p,origin,tid,lp,rp);
         return;
     }
     // A coherent translation remains visible through an appearance
@@ -884,155 +1175,16 @@ void main(){
         return;
     }
     if(scene.y==1.){
-        for(int i=0;i<4;i++){
-            ivec2 q=p+ivec2(i%2,i/2);
-            vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb;
-            imageStore(result,q,vec4(TEMPORAL(a,b),1.));
-        }
+        resolveScreen(p,-1.);
         return;
     }
     if(scene.y>1.5){
-        loadScreenStats(origin,tid);
-        // A 64x16 tile uses a 9x3 overlay grid and a 4x3 scene grid.
-        if(tid<27){
-            ivec2 site=origin/8+ivec2(tid%9,tid/9);
-            overlayMotion[tid]=texelFetch(relightField,site,0).xyz;
-        }
-        if(tid<12){
-            ivec2 site=origin/ivec2(32,16)+ivec2(tid%4,tid/4);
-            surfaceFlow[tid]=texelFetch(relightField,ivec2(321,0)+site,0).xyz;
-        }
-        barrier();
-        for(int i=0;i<4;i++){
-            ivec2 d=ivec2(i%2,i/2);
-            writeRegistered(p+d,exposureColor(p+d,here+d));
-        }
+        resolveExposure(p,here,origin,tid);
         return;
     }
     bool pan=scene.x>.5;
-    int lane=int(gl_LocalInvocationIndex);
-    // Estimate a horizontal scale and translation from matching edges.
-    if(pan && gl_SubgroupID<2u){
-        int tile=int(gl_SubgroupID);
-        int rank=int(gl_SubgroupInvocationID);
-        ivec2 at=origin/ivec2(32,16)+ivec2(tile,0);
-        vec2 mid=vec2(at*ivec2(32,16))+vec2(16,8);
-        vec2 cam=sceneAt(mid).xy;
-        ivec2 q=ivec2(floor((mid+TO_FIRST(.5*cam))/vec2(32,16)+vec2(.5,0.)))+ivec2(rank%10-5,rank/10-1);
-        vec4 v=vec4(0.);
-        if(rank<30 && all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,ivec2(80,90))))
-            v=texelFetch(competingMotion,ivec2(544,372)+q,0);
-        vec2 d=(vec2(q)+.5)*vec2(32,16)-TO_FIRST(v.xy)-mid;
-        v.z*=(1.-smoothstep(100.,180.,abs(d.x)))*(1.-smoothstep(26.,39.,abs(d.y)));
-        if(subgroupMax(v.z)<.25){
-            if(rank==0)label[tile]=vec4(0.);
-        }else{
-            float votes=0.;
-            for(int i=0;i<32;i++){
-                vec4 r=subgroupShuffle(v,uint(i));
-                vec2 e=v.xy-r.xy;
-                votes+=r.z*(1.-smoothstep(.2,17.,dot(e,e)));
-            }
-            float support=v.z*(votes-.4*v.z);
-            float best=subgroupMax(support);
-            int k=subgroupMin(best==support?rank:32);
-            vec2 mode=subgroupShuffle(v.xy,uint(k));
-            float w=v.z*(1.-smoothstep(1.5,4.,length(v.xy-mode)));
-            float mass=max(.01,subgroupAdd(w));
-            vec2 avg=subgroupAdd(w*v.xy)/mass;
-            float dx=subgroupAdd(w*d.x)/mass;
-            float xx=d.x-dx;
-            float slope=clamp(subgroupAdd(w*xx*(v.x-avg.x))/(subgroupAdd(w*xx*xx)+180.),-.035,.035);
-            if(rank==0)label[tile]=vec4(avg-vec2(dx*slope,0.),smoothstep(1.25,2.05,best),slope);
-        }
-    }
-    if(!pan && gl_SubgroupID<2u){
-        int tile=int(gl_SubgroupID);
-        int rank=int(gl_SubgroupInvocationID);
-        ivec2 at=origin/ivec2(32,16)+ivec2(tile,0);
-        ivec2 base=ivec2(extent.x*.5+96.,extent.y-92.);
-        ivec2 q=at+ivec2(rank%7,rank/7)-ivec2(3,1);
-        vec4 v=vec4(0.);
-        if(rank<21 && all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,ivec2(80,90))))
-            v=texelFetch(competingMotion,base+q,0);
-        // A winning label needs at least one eligible vote. Entire
-        // subgroups lacking one can skip all 21 candidate broadcasts.
-        if(subgroupMax(v.z)<.4){
-            if(rank==0)label[tile]=vec4(0.);
-        }else{
-            float count=0.;
-            int locked=subgroupAdd(int(v.w<0.));
-            for(int i=0;i<21;i++){
-                vec4 r=subgroupShuffle(v,uint(i));
-                vec2 e=v.xy-r.xy;
-                float d=dot(e,e);
-                count+=r.z*(d<.04 ? 1. : d<=.5 ? .58 : 0.);
-            }
-            if(v.z<.4)count=0.;
-            float high=subgroupMax(count);
-            int best=subgroupMin(count==high?rank:32);
-            float home=subgroupShuffle(v.w,10u);
-            if(rank==best)label[tile]=vec4(v.xy,(home<0.||locked>=3)?0.:smoothstep(.95,2.4,high),0.);
-        }
-    }
-    if(lane<27){
-        ivec2 site=origin+ivec2(lane%9,lane/9)*8;
-        loadVertex(site,lane,pan);
-#ifdef TIMED
-        vertexVisibility(site,lane,pan);
-#endif
-        // Cache speed in pixels, normalized offsets and the confidence
-        // factor once all visibility tests have used pixel coordinates.
-        vertexSpeed[lane]=length(nodes[lane].xy);
-        nodes[lane].xy*=pixel;
-        nodes[lane].w=.05+nodes[lane].w*nodes[lane].w;
-    }
-    if(pan){
-        if(lane<14*11){
-            ivec2 c=origin/16+ivec2(lane%14,lane/14)-5;
-            bool valid=all(greaterThanEqual(c,ivec2(0))) && all(lessThan(c,ivec2(160,90)));
-            clusterVotes[lane]=valid?texelFetch(competingMotion,ivec2(768+c.x/2,181+2*c.y+c.x%2),0).w:0.;
-        }
-        barrier();
-        if(lane<10)cluster[lane]=clusterAt(ivec2(lane%5,lane/5));
-        // The bilinear island test cannot exceed its four corner votes.
-        // Skip the entire reconstruction where no cell can contribute.
-        barrier();
-        if(lane<85){
-            float possible=0.;
-            for(int i=0;i<10;i++)possible=max(possible,cluster[i]);
-            vec2 site=vec2(origin+4*ivec2(lane%17,lane/17));
-            independentMotion[lane]=possible>1.25?observe(site):vec4(0.);
-        }
-    }
     bool sweep=pan && panel.w<.5;
-    if(sweep && lane<85){
-        vec2 loc=vec2(origin+4*ivec2(lane%17,lane/17));
-        stationary[lane]=persistence(loc);
-        residual[lane]=findLayer(loc);
-        clearRay[lane]=visibleAt(loc);
-        vec2 weights;
-        vec4 ray=cameraProposal(loc,weights,sourceVisibility[lane]);
-        // Estimate the missing background only where both views are covered.
-        // Neighboring unobstructed rays share a smooth contribution.
-        vec4 pool=vec4(0.);
-        if(weights.x>0. && weights.y<1.){
-            vec2 uv=loc*pixel;
-            for(int j=0;j<12;j++){
-                vec2 d=(j%4<2?vec2(1.,0.):vec2(0.,1.))*(j%2==0?1.:-1.)*(8.+10.*float(j/4))*pixel;
-                vec2 a=uv+TO_FIRST(ray.xy)+d,b=uv-TO_LAST(ray.xy)+d;
-                float l=sourceTrust(a,screenEvidence(a*outputSize));
-                float r=sourceTrust(b,screenEvidence(b*outputSize));
-                float gain=1./(1.+float(j/4));
-                pool+=vec4(textureLod(first,a,0).rgb*l+textureLod(last,b,0).rgb*r,l+r)*gain;
-            }
-        }
-        pools[lane]=pool*(1.-weights.y);
-        rays[lane]=ray;
-        supports[lane]=weights;
-        rayMass[lane]=residual[lane].z+weights.x+ray.w+clearRay[lane].z+clearRay[lane].w;
-    }
-    barrier();
+    loadMotion(origin,pan,sweep);
     vec2 point=(vec2(p)+1.)*pixel;
     vec2 fieldPoint=point;
 #ifdef TIMED
@@ -1057,111 +1209,21 @@ void main(){
         obstruction=abs(foregroundAt(l)-foregroundAt(r));
     }
     if(pan && barrierLayer<.25 && length(environment.xy)>56. && speed0>30.){
-        vec2 probeCenter=vec2(p)+1.;
-#ifdef TIMED
-        probeCenter+=(2.*timestamp-1.)*.5*environment.xy;
-#endif
-        vec2 cellP=probeCenter/16.-.5;
-        ivec2 t=ivec2(floor(cellP));
-        vec2 h=fract(cellP);
-        float best=0.;vec3 local[4];
-        for(int i=0;i<4;i++){
-            ivec2 c=clamp(t+ivec2(i%2,i/2),ivec2(0),ivec2(159,89));
-            vec3 trial=texelFetch(competingMotion,ivec2(768+c.x/2,1+c.y*2+c.x%2),0).xyz;
-            local[i]=trial;
-            vec2 d=h-vec2(i%2,i/2);
-#ifdef TIMED
-            d+=(2.*timestamp-1.)*(trial.xy-.5*environment.xy)/16.;
-#endif
-            float strength=trial.z*(1.-smoothstep(.2,1.3,length(d)));
-            if(strength>best){surface=trial;best=strength;}
-        }
-        float agreement=0.;
-        for(int i=0;i<4;i++){
-            float nearby=1.-smoothstep(2.,7.,length(surface.xy-local[i].xy));
-            agreement+=nearby*smoothstep(.07,.38,local[i].z);
-        }
-        surface.z=smoothstep(.14,.37,best)*smoothstep(.85,1.8,agreement)*(1.-smoothstep(.02,.25,barrierLayer));
+        surface=localSurface(p,environment.xy,barrierLayer);
     }
-    vec4 rigid=vec4(0.);
-    rigid=label[here.x/32];
+    vec4 rigid=label[here.x/32];
     if(pan)rigid.x+=rigid.w*(float(here.x%32)-15.);
     vec2 rigidShift=rigid.xy*pixel;
     // Two other places could sample this stroke through the camera field.
     // If only one source is obstructed, the other reveals the background.
     vec2 backdrop=environment.xy*pixel;
-    // Signed strengths for direct occlusion, contrast-checked occlusion
-    // and a missed thin stroke. All three expose the same endpoint.
     vec3 under=vec3(0.);
-    if(pan && rigid.z>0.){
-        vec2 pos=vec2(p)+1.;
-
-        vec2 start=pos*pixel+TO_FIRST(backdrop),end=pos*pixel-TO_LAST(backdrop);
-        vec2 occlusion=vec2(0.);
-        vec2 floorG=vec2(1.),peakG=vec2(0.),pairedPeak=vec2(0.);
-        float mismatch=0.;
-        for(int i=0;i<16;i++){
-            vec2 stepUV=(vec2(i%4,i/4)-1.5)*2.*pixel;
-            vec2 a=start+stepUV,b=end+stepUV;
-            vec2 u=vec2(textureLod(first,a,0).g,textureLod(last,b,0).g);
-            vec2 paired=vec2(textureLod(last,a-2.*rigidShift,0).g,textureLod(first,b+2.*rigidShift,0).g);
-            floorG=min(floorG,u);
-            peakG=max(peakG,u);
-            pairedPeak=max(pairedPeak,paired);
-            // The central 2x2 samples cover this quad in the camera warp.
-            if(i==5 || i==6 || i==9 || i==10)mismatch+=abs(u.x-u.y);
-            float falloff=1.-.33*length(vec2(i%4,i/4)-1.5);
-            occlusion=max(occlusion,falloff*smoothstep(vec2(.44),vec2(.73),u)*smoothstep(vec2(.31),vec2(.60),paired));
-        }
-        float direct=rigid.z*clamp(2.*(occlusion.x-occlusion.y),-1.,1.);
-        // A bright surface can fill the whole patch. If the camera
-        // samples disagree, require local contrast on the occluded side
-        // before letting a tile-wide lettering vote replace the background.
-        vec2 spread=peakG-floorG;
-        float mark=direct>0.?spread.x:spread.y;
-        float risk=smoothstep(.18,.40,mismatch*.25);
-        float reveal=direct*(1.-risk*(1.-smoothstep(.25,.50,mark)));
-
-        // A narrow stroke can peak at different taps in the two images.
-        // Pool those peaks only over a quiet opposite patch and matching
-        // camera samples. Never reverse an existing occlusion vote.
-        vec2 ridge=smoothstep(vec2(.68),vec2(.84),min(peakG,pairedPeak))
-                  *smoothstep(vec2(.30),vec2(.55),spread);
-        ridge*=1.-smoothstep(vec2(.17),vec2(.33),spread.yx);
-        vec2 pooled=max(occlusion,.5*ridge);
-        float agreement=1.-smoothstep(.12,.30,mismatch*.25);
-        float candidate=rigid.z*clamp(2.*(pooled.x-pooled.y),-1.,1.);
-        float supplemental=abs(candidate)>abs(direct) && candidate*direct>=0. ?
-            (candidate-direct)*agreement:0.;
-        float side=direct+supplemental;
-        if(abs(side)>.001){
-            vec2 source=(side>0.?end:start)*outputSize;
-            under=vec3(direct,reveal,supplemental)*(1.-foregroundAt(source));
-        }
-    }
-
-    bool useMark=rigid.z>0. && all(lessThanEqual(abs((vec2(p)+1.)*pixel-.5)+abs(rigidShift),.5-pixel));
-    if(useMark){
-        vec2 centerUV=(vec2(p)+1.)*pixel;
-        float high=0., low=1., diff=0., cover=0.;
-        // Require nearby bright-on-dark detail at both warped endpoints.
-        for(int i=0;i<25;i++){
-            vec2 offset=(vec2(i%5,i/5)-2.)*2.*pixel;
-            vec3 a=textureLod(first,centerUV+offset+TO_FIRST(rigidShift),0).rgb;
-            vec3 b=textureLod(last,centerUV+offset-TO_LAST(rigidShift),0).rgb;
-            float l=dot(a,vec3(.3,.6,.1)),r=dot(b,vec3(.3,.6,.1));
-            high=max(high,pan?min(l,r):.5*(l+r));
-            low=min(low,pan?max(l,r):.5*(l+r));
-            diff+=abs(l-r);
-            if(pan)cover=max(cover,smoothstep(.35,.68,min(l,r))*(1.-smoothstep(2.,5.6,length(vec2(i%5,i/5)-2.)*2.)));
-        }
-        rigid.z*=pan?cover*smoothstep(.15,.37,high-low)*smoothstep(.42,.64,high):smoothstep(.21,.41,high-low)*(1.-smoothstep(.24,.39,low))*smoothstep(.35,.52,high)*(1.-smoothstep(3.5,6.5,diff));
-    }
-    if(!useMark)rigid.z=0.;
+    if(pan && rigid.z>0.)under=labelOcclusion(p,backdrop,rigidShift,rigid.z);
+    if(rigid.z>0.)rigid.z*=labelCoverage((vec2(p)+1.)*pixel,rigidShift,pan);
     vec2 light=vec2(0.);
     if(scene.x==1.5){
         vec2 tile=clamp((vec2(p)+1.)/16.,vec2(.5),vec2(159.5,89.5));
-        light=textureLod(competingMotion,(vec2(592,278)+tile)/extent,0).xy;
+        light=textureLod(competingMotion,(vec2(localOrigin)+tile)/extent,0).xy;
     }
     float island=0.;
     if(pan){
@@ -1172,85 +1234,42 @@ void main(){
     // The four pixels share the same four lattice points. All source
     // weights are nonnegative. At zero mass there is no camera fill,
     // uncovered color, or home support for the stationary lock.
-    if(sweep){
-        int k=here.x/4+17*(here.y/4);
-        sweep=rayMass[k]+rayMass[k+1]+rayMass[k+17]+rayMass[k+18]>0.;
-    }
+    int cell=here.x/4+17*(here.y/4);
+    if(sweep)
+        sweep=rayMass[cell]+rayMass[cell+1]+rayMass[cell+17]+rayMass[cell+18]>0.;
     // Keep a single loop body live and reuse its registers across the four pixels.
     [[dont_unroll]] for(int i4=0;i4<4;i4++){
         int x=i4&1,y=i4>>1;
         ivec2 q=p+ivec2(x,y);
         vec2 uv=(vec2(q)+.5)*pixel;
         vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb,mid=TEMPORAL(a,b);
-        // Each of the four adjacent models projects its own color.
-        // Normalize contributions only after sampling both endpoints.
         vec2 st=(vec2(here+ivec2(x,y))+.5)*.125;
-        int idx=int(st.x)+9*int(st.y);
-        vec2 h=fract(st);
-        vec3 va=vec3(0.),vb=vec3(0.),color=vec3(0.);
-        float mass=0.,speedSum=0.,slowWeight=0.;
-        [[dont_unroll]] for(int k=0;k<4;k++){
-            int j=idx+k%2+9*(k/2);
-            vec4 v=nodes[j];
-            vec2 d=h-vec2(k%2,k/2);
-            vec2 off=v.xy;
-            vec2 l=uv+TO_FIRST(off),r=uv-TO_LAST(off);
-            vec3 aa=textureLod(first,l,0).rgb,bb=textureLod(last,r,0).rgb;
-            float t=v.z;
-#ifdef TIMED
-            t=mix(t,step(.5,timestamp),abs(2.*timestamp-1.)*smoothstep(.02,.18,errorRGB(aa,bb)));
-            float delta=visibilityDelta[j];
-            t=mix(t,step(0.,delta),abs(delta));
-#endif
-            if(any(greaterThan(abs(l-.5),vec2(.5))))t=.5+.5*t;
-            if(any(greaterThan(abs(r-.5),vec2(.5))))t*=.5;
-            float basis=(1.-abs(d.x))*(1.-abs(d.y));
-            float w=basis*v.w/(.07+errorRGB(aa,bb));
-            // Colour error weights the warp, never the coverage. Pixelwise
-            // agreement can alternate between surfaces on textured edges.
-            slowWeight+=basis*slowCoverage[j];
-            speedSum+=w*vertexSpeed[j];
-            float fade=anchorWeight[j];
-#ifdef TIMED
-            // A mixed velocity between subject and pan stretches silhouettes.
-            float where=abs(2.*timestamp-1.);
-            float inconsistent=smoothstep(.03,.25,errorRGB(aa,bb));
-            float indirect=vertexSpeed[j]/max(1.,length(environment.xy));
-            float uncertain=smoothstep(.1,.45,indirect)*(1.-smoothstep(.53,.85,indirect));
-            float holdMix=where*inconsistent*uncertain*float(pan);
-            aa=mix(aa,a,holdMix);
-            bb=mix(bb,b,holdMix);
-#endif
-            vec3 projected=mix(aa,bb,t);
-            color+=w*mix(projected,mid,fade);mass+=w;
-            va+=w*aa;vb+=w*bb;
-        }
-        color/=mass;va/=mass;vb/=mass;
+        vec2 phase=fract(st*2.);
+        Projection projection=projectMotion(st,uv,a,b,mid,environment.xy,pan);
+        vec3 color=projection.color;
         vec3 front=vec3(0.);
         float alpha=0.;
         if(rigid.z>0.){
             vec2 offset=rigid.xy*pixel;
             vec3 aa=textureLod(first,uv+TO_FIRST(offset),0).rgb,bb=textureLod(last,uv-TO_LAST(offset),0).rgb;
-            alpha=rigid.z*(1.-smoothstep(.32,.68,errorRGB(aa,bb)));
+            // The pan fit already measured foreground coverage.
+            alpha=pan?rigid.z:rigid.z*(1.-smoothstep(.32,.68,rgbDistance(aa,bb)));
             front=TEMPORAL(aa,bb);
         }
-        float diff=errorRGB(a,b);
+        float diff=rgbDistance(a,b);
         vec3 background=vec3(0.);
         vec3 visible=vec3(0.);
         float revealed=0.;
         float lockWeight=0.;
         float home=0.,fill=0.,opacity=0.,visibleHome=0.;
         if(sweep){
-            vec2 xy=(vec2(here+ivec2(x,y))+.5)*.25;
-            int k=int(xy.x)+17*int(xy.y);
-            vec2 t=fract(xy);
             vec4 pool=vec4(0.);
             float total=0.;
             for(int j=0;j<4;j++){
-                int m=k+j%2+17*(j/2);
+                int m=cell+j%2+17*(j/2);
                 vec4 ray=rays[m];
                 vec2 confidence=supports[m];
-                vec2 basis=mix(1.-t,t,vec2(j%2,j/2));
+                vec2 basis=mix(1.-phase,phase,vec2(j%2,j/2));
                 float area=basis.x*basis.y;
                 vec4 vote=clearRay[m];
                 float weightClear=area*(vote.z+vote.w);
@@ -1277,17 +1296,10 @@ void main(){
             background=mix(behind,background/max(.00001,total),smoothstep(.0,max(.0001,home+fill),total));
             opacity=home*(1.-smoothstep(.012,.08,diff));
         }
-        // Independent foreground and camera votes. A qualified foreground
-        // owns its share at the silhouette, regardless of the pan fill.
-        alpha*=(1.-home)*(1.-fill);
-        if(pan && rigid.z>0.)alpha=rigid.z;
         vec4 objectTrack=vec4(0.);
         if(sweep){
-            vec2 grid=(vec2(here+ivec2(x,y))+.5)*.25;
-            int k=int(grid.x)+17*int(grid.y);
-            vec2 t=fract(grid);
-            objectTrack=mix(mix(residual[k],residual[k+1],t.x),
-                            mix(residual[k+17],residual[k+18],t.x),t.y);
+            objectTrack=mix(mix(residual[cell],residual[cell+1],phase.x),
+                            mix(residual[cell+17],residual[cell+18],phase.x),phase.y);
         }
         float bg=(1.-alpha)*mix(fill,1.,visibleHome)*(1.-objectTrack.z);
         vec3 world=color*max(0.,1.-alpha-bg)+front*alpha+background*bg;
@@ -1309,21 +1321,18 @@ void main(){
             vec3 l=textureLod(first,uv+TO_FIRST(delta),0).rgb;
             vec3 r=textureLod(last,uv-TO_LAST(delta),0).rgb;
             vec2 cam=backdrop;
-            float left=errorRGB(l,textureLod(last,uv+TO_FIRST(delta)-2.*cam,0).rgb);
-            float right=errorRGB(r,textureLod(first,uv-TO_LAST(delta)+2.*cam,0).rgb);
-            float match=(1.-smoothstep(.04,.18,errorRGB(l,r)))*smoothstep(.025,.125,min(left,right));
+            float left=rgbDistance(l,textureLod(last,uv+TO_FIRST(delta)-2.*cam,0).rgb);
+            float right=rgbDistance(r,textureLod(first,uv-TO_LAST(delta)+2.*cam,0).rgb);
+            float match=(1.-smoothstep(.04,.18,rgbDistance(l,r)))*smoothstep(.025,.125,min(left,right));
             world=mix(world,TEMPORAL(l,r),surface.z*match*(1.-rigid.z));
         }
         vec4 localFlow=vec4(0.);
         if(island>0.){
-            vec2 grid=(vec2(here+ivec2(x,y))+.5)*.25;
-            int k=int(grid.x)+17*int(grid.y);
-            vec2 t=fract(grid);
-            localFlow=mix(mix(independentMotion[k],independentMotion[k+1],t.x),
-                          mix(independentMotion[k+17],independentMotion[k+18],t.x),t.y);
+            localFlow=mix(mix(independentMotion[cell],independentMotion[cell+1],phase.x),
+                          mix(independentMotion[cell+17],independentMotion[cell+18],phase.x),phase.y);
         }
         if(revealed>0.){
-            float slow=1.-smoothstep(.35,.91,(speedSum/mass)/max(1.,length(environment.xy)));
+            float slow=1.-smoothstep(.35,.91,projection.speed/max(1.,length(environment.xy)));
             float object=smoothstep(.05,.4,localFlow.w)*smoothstep(.0,.08,localFlow.z);
 #ifdef TIMED
             float amount=clamp(2.*abs(2.*timestamp-1.),0.,1.);
@@ -1338,26 +1347,25 @@ void main(){
             vec3 cb=textureLod(last,uv-TO_LAST(off),0).rgb;
             float coverage=island*smoothstep(.012,.115,localFlow.z)*(1.-rigid.z);
             coverage*=smoothstep(.16,.86,localFlow.w);
-            vec3 foreground=mix(TEMPORAL(ca,cb),ca,.68*smoothstep(.04,.24,errorRGB(ca,cb)));
 #ifdef TIMED
             // Favor the nearer observation when the views disagree.
-            foreground=mix(TEMPORAL(ca,cb),timestamp<.5?ca:cb,
-                smoothstep(.04,.24,errorRGB(ca,cb))*min(1.,abs(2.*timestamp-1.)*1.35));
+            vec3 foreground=mix(TEMPORAL(ca,cb),timestamp<.5?ca:cb,
+                smoothstep(.04,.24,rgbDistance(ca,cb))*min(1.,abs(2.*timestamp-1.)*1.35));
+#else
+            vec3 foreground=mix(TEMPORAL(ca,cb),ca,.68*smoothstep(.04,.24,rgbDistance(ca,cb)));
 #endif
             world=mix(world,foreground,coverage);
         }
-        if(sweep){
-            if(objectTrack.w>.001){
-                vec2 off=(objectTrack.xy/objectTrack.z)*pixel;
-                vec2 u=uv+TO_FIRST(off),v=uv-TO_LAST(off);
-                vec3 ca=textureLod(first,u,0).rgb;
-                vec3 cb=textureLod(last,v,0).rgb;
-                float rejectA=1.-sourceTrust(u,screenEvidence(u*outputSize));
-                float rejectB=1.-sourceTrust(v,screenEvidence(v*outputSize));
-                float side=smoothstep(.02,.24,abs(rejectA-rejectB));
-                vec3 projected=mix(TEMPORAL(ca,cb),rejectA>rejectB?cb:ca,side);
-                world=mix(world,projected,objectTrack.w*(1.-rigid.z)*(1.-min(rejectA,rejectB)));
-            }
+        if(objectTrack.w>.001){
+            vec2 off=(objectTrack.xy/objectTrack.z)*pixel;
+            vec2 u=uv+TO_FIRST(off),v=uv-TO_LAST(off);
+            vec3 ca=textureLod(first,u,0).rgb;
+            vec3 cb=textureLod(last,v,0).rgb;
+            float rejectA=1.-sourceTrust(u,screenEvidence(u*outputSize));
+            float rejectB=1.-sourceTrust(v,screenEvidence(v*outputSize));
+            float side=smoothstep(.02,.24,abs(rejectA-rejectB));
+            vec3 projected=mix(TEMPORAL(ca,cb),rejectA>rejectB?cb:ca,side);
+            world=mix(world,projected,objectTrack.w*(1.-rigid.z)*(1.-min(rejectA,rejectB)));
         }
         // Screen retention needs support across a neighborhood. Two
         // unrelated moving surfaces can have the same color at one pixel.
@@ -1370,9 +1378,7 @@ void main(){
         else keep=max(keep,(1.-smoothstep(.001,.008,diff))*(1.-smoothstep(3.,16.,speed0)));
         // The neighborhood has already verified that this small, high
         // contrast pattern moves as a unit. Treat it as one layer.
-        if(rigid.z>0.){
-            keep*=1.-rigid.z;
-        }
+        keep*=1.-rigid.z;
         keep=max(keep,fadeLock);
         // A shared dark core is foreground evidence even if it has no
         // texture to track. Reject bright fill only on the common support.
@@ -1387,7 +1393,7 @@ void main(){
             float band=clamp(uv.x*8.,.5,7.5);
             float amount=textureLod(competingMotion,(extent-vec2(16.-band,.5))/extent,0).x;
             // Trust a moving contour if the two warped sources agree.
-            float warped=errorRGB(va,vb);
+            float warped=projection.disagreement;
             float match=(1.-smoothstep(.01,.05,warped))*smoothstep(.008,.04,diff-warped);
             keep=max(keep,amount*(1.-match));
         }
@@ -1396,12 +1402,7 @@ void main(){
         // Overlapping neighborhoods keep narrow strokes with support in
         // either direction without locking isolated color coincidences.
         if(keep>.0 && pan){
-            vec4 row=vec4(0.);
-            for(int j=0;j<4;j++){
-                vec2 d=(j<2?vec2(1.,0.):vec2(0.,1.))*(j%2==0?1.:-1.)*pixel;
-                vec3 u=textureLod(first,uv+d,0).rgb,v=textureLod(last,uv+d,0).rgb;
-                row[j]=1.-smoothstep(.018,.085,errorRGB(u,v));
-            }
+            vec4 row=neighborAgreement(uv,.018,.085);
             float support=max(dot(row,vec4(.25)),max(min(row.x,row.y),min(row.z,row.w)));
             keep*=smoothstep(.05,.58,max(support,strokes.x));
             // Low motion alone cannot distinguish a blank moving surface
@@ -1424,34 +1425,29 @@ void main(){
         // Preserve matching stationary detail even within a moving layer.
         // A coincidental color that disagrees between sources is weaker.
         keep*=1.-objectTrack.w*smoothstep(.008,.045,diff)*(1.-smoothstep(.01,.13,max(strokes.y,strokes.z)));
-        world=mix(world,color,slowWeight);
+        world=mix(world,color,projection.slow);
         // A fast pan can cross a slow silhouette even when none of
         // the fitted vertices tracks it. Require agreement across the
         // neighbourhood before keeping the unwarped observation.
         if(covered>keep && speed0>4.){
             float agree=1.-smoothstep(.04,.18,diff);
-            float conflict=smoothstep(4.,12.,speed0)*smoothstep(.02,.12,errorRGB(mid,color));
-            float support=0.;
-            for(int j=0;j<4;j++){
-                vec2 d=(j<2?vec2(1.,0.):vec2(0.,1.))*(j%2==0?1.:-1.)*pixel;
-                float residual=errorRGB(textureLod(first,uv+d,0).rgb,textureLod(last,uv+d,0).rgb);
-                support+=.25*(1.-smoothstep(.04,.18,residual));
-            }
+            float conflict=smoothstep(4.,12.,speed0)*smoothstep(.02,.12,rgbDistance(mid,color));
+            vec4 neighbors=neighborAgreement(uv,.04,.18);
+            float support=.25*(neighbors.x+neighbors.y+neighbors.z+neighbors.w);
             keep=max(keep,covered*conflict*smoothstep(.12,.5,support)*mix(agree,support,.25));
         }
         // The opposite projection may land on the HUD. If both
         // originals agree here, reject a conflicting background fill.
         if(obstruction>.001 && home>.001){
-            float dissimilar=min(errorRGB(a,world),errorRGB(b,world));
+            float dissimilar=min(rgbDistance(a,world),rgbDistance(b,world));
             float fallback=(1.-smoothstep(.05,.14,diff))*smoothstep(.009,.045,dissimilar);
             keep=max(keep,smoothstep(.01,.20,home*obstruction)*fallback);
         }
         vec3 c=mix(world,mid,keep);
-        ivec2 dest=q;
         if(partial){
-            float across=leftSide?float(dest.x)+.5:2559.5-float(dest.x);
-            if(across<farEdge)c=panelColor(dest,panel,across,leftSide?1.:-1.);
+            float across=leftSide?float(q.x)+.5:2559.5-float(q.x);
+            if(across<farEdge)c=panelColor(q,panel,across,leftSide?1.:-1.);
         }
-        imageStore(result,dest,vec4(c,1.));
+        imageStore(result,q,vec4(c,1.));
     }
 }

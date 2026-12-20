@@ -112,6 +112,32 @@ class FlowArtifacts(unittest.TestCase):
             check(line + self.base[19 * 4:], False, True)
             check(self.base[:19 * 4] + line + self.base[38 * 4:], False)
 
+    def test_partial_flash(self):
+        # A bright flash covers four fifths of each row. The last four
+        # columns form a stationary cyan stripe outside the metric crop.
+        def image(level, line=220):
+            return (bytes([level, level, level, 255]) * 16 + bytes([0, line, line, 255]) * 4) * 16
+
+        with tempfile.TemporaryDirectory() as tmp:
+            first, mid, last = (Path(tmp) / s for s in ("first", "mid", "last"))
+            first.write_bytes(image(15))
+            last.write_bytes(image(255))
+            cmd = [sys.executable, Path(__file__).with_name("flow_artifacts.py"),
+                   first, mid, last, "--size", "20", "16", "--crop", "2", "2", "12", "12",
+                   "--expect-transition", "dissolve", "--phase"]
+
+            def result(step, count):
+                return subprocess.run(cmd + [str(step), str(count)], capture_output=True).returncode
+
+            for step in (1, 2, 3):
+                mid.write_bytes(image(15 + step * 60))
+                self.assertEqual(result(step, 4), 0)
+            self.assertEqual(result(1, 4), 1)
+            mid.write_bytes(image(195, line=218))
+            self.assertEqual(result(3, 4), 1)
+            for step in (0, 4, 5):
+                self.assertEqual(result(step, 4), 2)
+
     def test_invalid_inputs(self):
         for crop in ((0, 0, 20, 10), (1, -1, 10, 10), (0, 0, 3, 4)):
             with self.assertRaises(ValueError):

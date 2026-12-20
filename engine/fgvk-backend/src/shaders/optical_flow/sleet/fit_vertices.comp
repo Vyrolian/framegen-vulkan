@@ -6,29 +6,14 @@
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
 layout(local_size_x=128) in;
-layout(binding=0) uniform Constants { layout(offset=28) float timestamp; };
 layout(binding=16) uniform sampler linearEdge;
 layout(binding=32) uniform texture2D denseMotionTexture;
 layout(binding=33) uniform texture2D competingMotionTexture;
 layout(binding=48,rgba32f) uniform writeonly image2D result;
 #define denseMotion sampler2D(denseMotionTexture,linearEdge)
 #define competingMotion sampler2D(competingMotionTexture,linearEdge)
-#define TO_FIRST(v) ((v)*(2.*timestamp))
-#define TO_LAST(v) ((v)*(2.*(1.-timestamp)))
-const vec2 pixel=1./vec2(2560.,1440.);
-
-float visibilityAtTime(float visibility){
-    float a=(1.-visibility)*(1.-timestamp),b=visibility*timestamp;
-    return b/(a+b);
-}
-const vec2 outputSize=vec2(2560.,1440.);
-
-const vec2 extent=vec2(896,464);
-
-vec4 screenEvidence(vec2 loc){
-    vec2 p=clamp(loc*.125,vec2(.5),vec2(319.5,179.5));
-    return textureLod(competingMotion,(p+vec2(448.,59.))/extent,0);
-}
+#define TIMED
+#include "reconstruction.glsl"
 
 // Fit a second motion mode at each 8 px vertex. Source patches can
 // disagree at a depth edge. Count only nearby votes for the same motion.
@@ -42,7 +27,7 @@ vec3 residualMode(vec2 pos){
         ivec2 c=origin+offset;
         vec2 d=vec2(c)-grid;
         c=clamp(c,ivec2(0),ivec2(159,89));
-        vec3 s=texelFetch(competingMotion,ivec2(848+c.x/4,1+4*c.y+c.x%4),0).xyz;
+        vec3 s=texelFetch(competingMotion,residualSite(c),0).xyz;
         s.z*=max(0.,1.-.10*dot(d,d));
         votes[k]=s;
         sum+=s.z;
@@ -70,7 +55,7 @@ vec3 residualMode(vec2 pos){
 // already covered by a slower, independently observed surface.
 float slowCoverage(vec2 loc){
     vec2 grid=clamp(loc*extent*pixel/8.,vec2(.5),extent/8.-.5);
-    return textureLod(competingMotion,(grid+vec2(448.,0.))/extent,0).w;
+    return textureLod(competingMotion,(grid+vec2(cameraOrigin))/extent,0).w;
 }
 // Each observation lives at the midpoint. Project it to the requested
 // instant before testing spatial support. A narrow surface can move past
@@ -80,7 +65,7 @@ vec3 residualField(vec2 pos){
     float phase=2.*timestamp-1.;
     vec2 grid=pos/16.-.5;
     ivec2 at=clamp(ivec2(pos*vec2(112,58)/outputSize),ivec2(0),ivec2(111,57));
-    vec2 cam=texelFetch(competingMotion,ivec2(448,0)+at,0).xy;
+    vec2 cam=texelFetch(competingMotion,cameraOrigin+at,0).xy;
     vec2 span=.7*phase*cam/16.;
     ivec2 lo=max(ivec2(0),ivec2(floor(grid+min(vec2(0.),span)))-2);
     ivec2 hi=min(ivec2(159,89),ivec2(ceil(grid+max(vec2(0.),span)))+2);
@@ -88,7 +73,7 @@ vec3 residualField(vec2 pos){
     vec2 seed=vec2(0.);
     for(int y=lo.y;y<=hi.y;y++){
         for(int x=lo.x;x<=hi.x;x++){
-            vec3 s=texelFetch(competingMotion,ivec2(848+x/4,1+4*y+x%4),0).xyz;
+            vec3 s=texelFetch(competingMotion,residualSite(ivec2(x,y)),0).xyz;
             vec2 d=vec2(x,y)-grid-phase*s.xy/16.;
             float weight=s.z*max(0.,1.-.1*dot(d,d));
             if(weight>best){best=weight;seed=s.xy;}
@@ -102,7 +87,7 @@ vec3 residualField(vec2 pos){
     for(int k=0;k<81;k++){
         ivec2 c=anchor+ivec2(k%9,k/9)-4;
         if(any(lessThan(c,ivec2(0))) || any(greaterThanEqual(c,ivec2(160,90))))continue;
-        vec3 s=texelFetch(competingMotion,ivec2(848+c.x/4,1+4*c.y+c.x%4),0).xyz;
+        vec3 s=texelFetch(competingMotion,residualSite(c),0).xyz;
         vec2 d=vec2(c)-grid-phase*s.xy/16.;
         vec2 e=s.xy-seed;
         float vote=s.z*max(0.,1.-dot(e,e)/144.);
@@ -201,7 +186,7 @@ void fitVertex(ivec2 site,bool pan){
     imageStore(result,site,node);
     // The second plane stores the anchor weight and the pan residual
     // (supported displacement times confidence and the confidence).
-    imageStore(result,site+ivec2(321,0),vec4(fade,pan?residualField(vec2(q)):vec3(0.)));
+    imageStore(result,site+secondGrid,vec4(fade,pan?residualField(vec2(q)):vec3(0.)));
 }
 
 void main(){

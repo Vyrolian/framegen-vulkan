@@ -2,7 +2,11 @@
 
 // Fit one full-resolution displacement per 8x8 patch, starting from the half-resolution field.
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
@@ -13,7 +17,72 @@ layout(binding=33) uniform utexture2D lastTexture;
 layout(binding=34) uniform texture2D coarseMotionTexture;
 #define coarseMotion sampler2D(coarseMotionTexture,nearestEdge)
 layout(binding=0) uniform Options { uvec4 dims; uvec4 flags; };
+layout(binding=35) uniform texture2D sourceA;
+layout(binding=36) uniform texture2D sourceB;
 layout(binding=48,rgba16f) uniform writeonly image2D motion;
+layout(binding=49,rgba16f) uniform writeonly image2D contrastBounds;
+
+// An affine change of brightness may flatten an edge but cannot reverse
+// it. Check the affected region separately from the stationary surround.
+vec2 orderBound(vec3 u,vec3 v){
+    vec3 sharedDetail=sign(u*v)*min(abs(u),abs(v));
+    return vec2(max(sharedDetail.r,max(sharedDetail.g,sharedDetail.b)),
+               -min(sharedDetail.r,min(sharedDetail.g,sharedDetail.b)));
+}
+
+// For a gain and offset, the three pairs of colour values lie on a
+// line. Divide twice the triangle area by the longer intensity range
+// to recover the middle sample's error. At clipping only order survives.
+vec2 responseBounds(vec3 a,vec3 b,uint x,uint y){
+    vec3 ax=subgroupShuffleXor(a,x),ay=subgroupShuffleXor(a,y);
+    vec3 bx=subgroupShuffleXor(b,x),by=subgroupShuffleXor(b,y);
+    bool changed=rgbDistance(a,b)>changeFloor;
+    bool sameX=changed==(rgbDistance(ax,bx)>changeFloor);
+    bool sameY=changed==(rgbDistance(ay,by)>changeFloor);
+    vec3 u=a-ax,v=b-bx,r=a-ay,s=b-by;
+    vec2 bounds=vec2(0.);
+    if(sameX)bounds=max(bounds,orderBound(u,v));
+    if(sameY)bounds=max(bounds,orderBound(r,s));
+    if(changed && sameX && sameY){
+        vec3 loA=min(a,min(ax,ay)),hiA=max(a,max(ax,ay));
+        vec3 loB=min(b,min(bx,by)),hiB=max(b,max(bx,by));
+        vec3 span=max(hiA-loA,hiB-loB);
+        vec3 error=abs(u*s-v*r)/max(span,vec3(1./255.));
+        vec3 room=min(min(loA,loB),1.-max(hiA,hiB));
+        error=mix(vec3(0.),error,greaterThan(room,vec3(0.)));
+        bounds.y=max(bounds.y,max(error.r,max(error.g,error.b)));
+    }
+    return bounds;
+}
+
+// Stratify the samples inside the patch grid. A fixed offset can miss
+// every line of a repeating pattern. Keep the offsets stable over time.
+void collectBounds(){
+    uint lane=gl_SubgroupInvocationID;
+    // The XOR masks compare columns within a 16x2 subgroup and
+    // corresponding samples in the two rows.
+    uvec2 index=gl_WorkGroupID.xy*uvec2(16,8)+uvec2(lane%16u,2u*gl_SubgroupID+lane/16u);
+    uvec2 grid=gl_NumWorkGroups.xy*uvec2(16,8);
+    vec2 peak=vec2(0.);
+    for(uint i=0u;i<4u;i++){
+        uint site=index.x+grid.x*index.y+i*grid.x*grid.y;
+        uint hash=site*2654435769u;
+        vec2 jitter=vec2(hash>>16u,hash&65535u)/65536.;
+        vec2 sampleAt=(vec2(i%2u,i/2u)+jitter)/vec2(2.,2.);
+        vec2 uv=(vec2(index)+sampleAt)/vec2(grid);
+        ivec2 texel=min(ivec2(uv*vec2(2560.,1440.)),ivec2(2559,1439));
+        vec3 a=texelFetch(sampler2D(sourceA,nearestEdge),texel,0).rgb;
+        vec3 b=texelFetch(sampler2D(sourceB,nearestEdge),texel,0).rgb;
+        peak=max(peak,responseBounds(a,b,15u,16u));
+        peak=max(peak,responseBounds(a,b,1u,3u));
+        if(subgroupMax(peak.y)>2.*changeFloor)break;
+    }
+    peak=subgroupMax(peak);
+    if(lane==0u){
+        ivec2 site=ivec2(gl_WorkGroupID.x*4u+gl_SubgroupID,gl_WorkGroupID.y);
+        imageStore(contrastBounds,site,vec4(peak,0.,0.));
+    }
+}
 
 float patchError(vec2 center, vec2 shift){
     vec2 size=vec2(textureSize(first,0));
@@ -75,6 +144,7 @@ vec2 refinePatch(vec2 center, vec2 shift){
 shared uint rows[20];
 shared uint hasLongTrack;
 void main(){
+    collectBounds();
     int lane=int(gl_LocalInvocationIndex);
     if(lane<20)rows[lane]=0u;
     if(lane==0)hasLongTrack=0u;
