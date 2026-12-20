@@ -36,6 +36,18 @@ namespace {
         else return static_cast<T>(value);
     }
 
+    void testGeneratedTransfer() {
+        constexpr auto rgba = VK_FORMAT_R8G8B8A8_UNORM;
+        constexpr auto bgra = VK_FORMAT_B8G8R8A8_UNORM;
+        static_assert(generatedTransfer(rgba, bgra, true, true, 1) == GeneratedTransfer::StageBgra);
+        static_assert(generatedTransfer(rgba, rgba, false, true, 1) == GeneratedTransfer::Direct);
+        static_assert(generatedTransfer(rgba, rgba, true, true, 1) == GeneratedTransfer::Direct);
+        static_assert(generatedTransfer(rgba, bgra, false, true, 1) == GeneratedTransfer::Graphics);
+        static_assert(generatedTransfer(rgba, bgra, true, false, 1) == GeneratedTransfer::Graphics);
+        static_assert(generatedTransfer(rgba, bgra, true, true, 2) == GeneratedTransfer::Graphics);
+        static_assert(generatedTransfer(rgba, VK_FORMAT_B8G8R8A8_SRGB, true, true, 1) == GeneratedTransfer::Graphics);
+    }
+
     void testDmabufEligibility() {
         static_assert(nvidiaWaylandDriver(0x10de, VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0, 2) ==
             (sizeof(void*) == 8));
@@ -114,6 +126,15 @@ namespace {
             waits.presentWait2Supported, "negotiating timing changed unrelated surface capabilities");
         waits.pNext = &ids;
         expect(!negotiateDmabufTiming(query, caps), "query without timing was changed");
+#if defined(VK_EXT_surface_maintenance1)
+        mode.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        query.pNext = &mode;
+        waits.pNext = &timing;
+        timing.presentTimingSupported = VK_TRUE;
+        expect(negotiateDmabufTiming(query, caps) && !timing.presentTimingSupported &&
+            waits.pNext == &timing && timing.pNext == &ids && ids.presentId2Supported,
+            "immediate query missed timing after relinking the capability chain");
+#endif
         app.flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR |
             VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
         expect(dmabufEligible(app, app, true), "DXVK present IDs and waits blocked DMA-BUF");
@@ -741,6 +762,7 @@ namespace {
 }
 
 int main() {
+    testGeneratedTransfer();
     testDmabufEligibility();
     testRingFifoOrder();
     testReleaseJoinsTailWithComplete();

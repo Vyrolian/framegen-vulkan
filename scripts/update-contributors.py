@@ -11,11 +11,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CONTRIBUTORS = ROOT / "CONTRIBUTORS.md"
 CONFIG = ROOT / "scripts/contributors.json"
-COAUTHOR = re.compile(r"^Co-authored-by:\s*([^\n<>]+?)\s*<[^\n<>]+>\s*$", re.IGNORECASE | re.MULTILINE)
+COAUTHOR = re.compile(r"^Co-authored-by:[ \t]*([^\n<>]+?)[ \t]*<([^\n<>]+)>[ \t]*$", re.IGNORECASE | re.MULTILINE)
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 
 
-def git_names(mako_base):
+def git_names(mako_base, ai_coauthors):
     result = subprocess.run(
         ["git", "log", "--no-merges", "--format=%an%x1f%B%x1e", f"{mako_base}..HEAD"],
         cwd=ROOT,
@@ -24,13 +24,19 @@ def git_names(mako_base):
         text=True,
     )
     names = set()
+    tools = set()
     for record in result.stdout.split("\x1e"):
         if "\x1f" not in record:
             continue
         author_name, body = record.split("\x1f", 1)
         names.add(author_name.strip().casefold())
-        names.update(match.group(1).strip().casefold() for match in COAUTHOR.finditer(body))
-    return names
+        for name, email in COAUTHOR.findall(body):
+            tool = ai_coauthors.get(email.strip().casefold())
+            if tool:
+                tools.add(tool)
+            else:
+                names.add(name.strip().casefold())
+    return names, tools
 
 
 def render():
@@ -42,9 +48,8 @@ def render():
             if name in name_to_login and name_to_login[name] != login:
                 raise ValueError(f"Commit name {alias!r} maps to multiple GitHub logins")
             name_to_login[name] = login
-    # Exclude AI co-author trailers from contributor credits.
-    ignored = tuple(prefix.casefold() for prefix in config.get("ignored_name_prefixes", []))
-    names = {name for name in git_names(config["mako_base"]) if not (ignored and name.startswith(ignored))}
+    ai_coauthors = {email.casefold(): tool for email, tool in config["ai_coauthors"].items()}
+    names, tools = git_names(config["mako_base"], ai_coauthors)
     missing = names - name_to_login.keys()
     if missing:
         raise ValueError(
@@ -65,6 +70,9 @@ def render():
         f"- [@{login}](https://github.com/{login})"
         for login in sorted(logins - {maintainer}, key=str.casefold)
     )
+    if tools:
+        lines.extend(["", "## AI co-authors", ""])
+        lines.extend(f"- {tool}" for tool in sorted(tools, key=str.casefold))
     lines.extend(["", "## Upstream credits", ""])
     lines.extend(
         f"- {credit} [@{login}](https://github.com/{login})"

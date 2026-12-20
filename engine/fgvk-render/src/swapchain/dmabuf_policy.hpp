@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
+#include "pnext_chain.hpp"
 #include "swapchain/internal_images.hpp"
 #include <cstdlib>
 #include <string_view>
@@ -11,6 +12,19 @@ namespace fgvk::layer {
     }
 
     enum class OutputRoute { Graphics, Compute, Dmabuf };
+
+    // A transfer through a buffer preserves bytes. Convert RGBA to BGRA
+    // on graphics before handing the generated image to the compute worker.
+    enum class GeneratedTransfer { Graphics, Direct, StageBgra };
+
+    constexpr GeneratedTransfer generatedTransfer(VkFormat exchange, VkFormat output,
+            bool x11, bool attached, size_t generatedFrames) noexcept {
+        if (!attached || generatedFrames != 1 || exchange != VK_FORMAT_R8G8B8A8_UNORM)
+            return GeneratedTransfer::Graphics;
+        if (output == exchange) return GeneratedTransfer::Direct;
+        if (x11 && output == VK_FORMAT_B8G8R8A8_UNORM) return GeneratedTransfer::StageBgra;
+        return GeneratedTransfer::Graphics;
+    }
 
     // The 64-bit NVIDIA driver completed direct Wayland presents on
     // family 2 despite reporting VK_FALSE. This exception violates VUID
@@ -50,17 +64,25 @@ namespace fgvk::layer {
     inline bool negotiateDmabufTiming(const VkPhysicalDeviceSurfaceInfo2KHR& info,
             VkSurfaceCapabilities2KHR& caps) noexcept {
 #if defined(VK_EXT_surface_maintenance1)
-        for (auto* in = static_cast<const VkBaseInStructure*>(info.pNext); in; in = in->pNext) {
-            if (in->sType == VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT &&
-                    reinterpret_cast<const VkSurfacePresentModeEXT*>(in)->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR)
+        for (const void* in = info.pNext; in;) {
+            const auto header = pNextHeader(in);
+            if (header.sType == VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT &&
+                    static_cast<const VkSurfacePresentModeEXT*>(in)->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR)
                 return false;
+            in = header.pNext;
         }
 #else
         (void)info;
 #endif
-        for (auto* out = static_cast<VkBaseOutStructure*>(caps.pNext); out; out = out->pNext) {
-            if (out->sType != VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT) continue;
-            auto& timing = *reinterpret_cast<VkPresentTimingSurfaceCapabilitiesEXT*>(out);
+        for (void* out = caps.pNext; out;) {
+            const auto header = pNextHeader(out);
+            if (header.sType != VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT) {
+                // The shared header reader preserves constness for input chains.
+                // This chain belongs to the mutable capabilities result.
+                out = const_cast<void*>(header.pNext);
+                continue;
+            }
+            auto& timing = *static_cast<VkPresentTimingSurfaceCapabilitiesEXT*>(out);
             timing.presentTimingSupported = VK_FALSE;
             timing.presentAtAbsoluteTimeSupported = VK_FALSE;
             timing.presentAtRelativeTimeSupported = VK_FALSE;
