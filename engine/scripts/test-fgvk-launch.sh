@@ -843,6 +843,13 @@ expect_logging "non-boolean retired logging key exports nothing" \
 [[ "$(cat "$test_root/logging.stderr")" == *"ignoring invalid launcher configuration"* ]] ||
     fail "non-boolean retired logging key was not reported"
 
+# Discard every earlier switch on a malformed or duplicate key, even a retired one.
+for invalid in 'log_trace=1=0' 'log_trace[0]=1' 'version=1' 'log_present=0'; do
+    printf '%s\n' ' version = 1 ' 'log_pacing=1' 'log_present=1' "$invalid" > "$logging_duplicate"
+    expect_logging "invalid record $invalid clears earlier settings" \
+        'unset|unset|unset|unset' "$logging_duplicate"
+done
+
 # The retired keys stay accepted and ignored beside the logging switches.
 logging_retired="$test_root/logging-retired.conf"
 printf '%s\n' 'version=1' 'disable_hdr_exposure=1' 'log_present=1' 'log_wayland=1' > "$logging_retired"
