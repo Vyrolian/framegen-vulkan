@@ -3,6 +3,7 @@
 #include "swapchain/swapchain.hpp"
 #include "present_diagnostics.hpp"
 #include "swapchain/present/internal.hpp"
+#include "swapchain/dmabuf_policy.hpp"
 #include "fgvk-common/helpers/errors.hpp"
 #include "fgvk-common/helpers/file_descriptors.hpp"
 
@@ -95,6 +96,24 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
     vk::TimestampQueryPool* const outputTimer = pass == 0 ? slot.outputQueries.get() : nullptr;
     try {
         const auto& destination = this->destinationImage(slotIndex, pass);
+        const auto owner = this->internalPresent ? this->internalPresent->keepAlive : nullptr;
+        const auto origin = this->info.surfaceOrigin;
+        const auto transfer = owner && owner->generatedPool() && this->info.outputQueue
+            ? generatedTransfer(this->colorPipeline.exchangeFormat, this->info.format,
+                origin == SurfaceOrigin::Xcb || origin == SurfaceOrigin::Xlib,
+                this->attachedGeneration(), this->configuredFixedGeneratedFrames)
+            : GeneratedTransfer::Graphics;
+        if (transfer == GeneratedTransfer::StageBgra) {
+            try {
+                renderPass.stagedBgra.emplace(vk, destination.getExtent(), this->info.format,
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                    std::nullopt, std::nullopt, nullptr, this->info.deferredPresentQueue->realCopyFamily);
+            } catch (const std::exception& error) {
+                std::cerr << "framegen-vulkan: BGRA staging unavailable: " << error.what() << '\n';
+            }
+        }
+        const bool computeCopy = transfer == GeneratedTransfer::Direct || renderPass.stagedBgra.has_value();
+        if (!computeCopy && this->info.deferredPresentQueue && this->info.deferredPresentQueue->computeOnly()) return false;
         renderPass.staged.emplace(vk);
         renderPass.copied.emplace(vk);
         renderPass.stagingCopy.emplace(vk);
@@ -107,17 +126,30 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
                 outputTimer->reset(command.handle());
                 outputTimer->write(command.handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, 2);
             }
+            if (renderPass.stagedBgra) {
+                // The slot fence covers the worker read. The staged semaphore
+                // orders the conversion before the worker's transfer.
+                const auto source = destination.handle();
+                const auto target = renderPass.stagedBgra->handle();
+                using present_detail::barrierHelper;
+                const std::array before{
+                    barrierHelper(source, 0, VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                    barrierHelper(target, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                };
+                const std::array after{
+                    barrierHelper(source, VK_ACCESS_TRANSFER_READ_BIT, 0,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+                    barrierHelper(target, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+                };
+                command.blitImage(vk, before, {source, target}, destination.getExtent(), after);
+            }
             if (outputTimer) outputTimer->write(command.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 3);
             command.end(vk);
         }
 
-        const auto owner = this->internalPresent ? this->internalPresent->keepAlive : nullptr;
-        const bool computeCopy = owner && owner->generatedPool() && this->info.outputQueue &&
-            this->attachedGeneration() && this->info.format == VK_FORMAT_R8G8B8A8_UNORM &&
-            this->colorPipeline.exchangeFormat == this->info.format && this->configuredFixedGeneratedFrames == 1;
-        // A compute-only worker cannot execute a graphics blit. Leave
-        // conversion on the foreground graphics queue in that case.
-        if (!computeCopy && this->info.deferredPresentQueue && this->info.deferredPresentQueue->computeOnly()) return false;
         std::vector<vk::CommandBuffer> copies;
         copies.reserve(this->info.images.size());
         for (const VkImage swapchainImage : this->info.images) {
@@ -126,7 +158,8 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
             command.begin(vk, 0);
             if (outputTimer) outputTimer->write(command.handle(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0);
             if (computeCopy) {
-                owner->recordGeneratedTransfer(command.handle(), destination.handle(), swapchainImage);
+                const auto source = renderPass.stagedBgra ? renderPass.stagedBgra->handle() : destination.handle();
+                owner->recordGeneratedTransfer(command.handle(), source, swapchainImage);
                 if (outputTimer) outputTimer->write(command.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1);
                 command.end(vk);
                 continue;
@@ -191,6 +224,7 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
         renderPass.generatedCopies.clear();
         renderPass.generatedOwner.reset();
         renderPass.stagingCopy.reset();
+        renderPass.stagedBgra.reset();
         renderPass.staged.reset();
         renderPass.copied.reset();
         return false;
@@ -358,6 +392,7 @@ void Swapchain::commitFrameGenerationResources(
             pass.generatedCopies.clear();
             pass.generatedOwner.reset();
             pass.stagingCopy.reset();
+            pass.stagedBgra.reset();
             pass.staged.reset();
             pass.copied.reset();
         }

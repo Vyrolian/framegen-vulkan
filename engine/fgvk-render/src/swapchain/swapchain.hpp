@@ -421,6 +421,7 @@ namespace fgvk::layer {
             // created with generatedCopies and released with them when the
             // destination images are replaced.
             std::optional<vk::Semaphore> staged;
+            std::optional<vk::Image> stagedBgra;
             std::optional<vk::CommandBuffer> stagingCopy;
             // One pre-recorded copy per swapchain image, from the slot destination to that
             // image, recorded lazily and cleared whenever the destination images

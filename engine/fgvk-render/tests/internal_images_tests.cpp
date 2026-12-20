@@ -36,6 +36,18 @@ namespace {
         else return static_cast<T>(value);
     }
 
+    void testGeneratedTransfer() {
+        constexpr auto rgba = VK_FORMAT_R8G8B8A8_UNORM;
+        constexpr auto bgra = VK_FORMAT_B8G8R8A8_UNORM;
+        static_assert(generatedTransfer(rgba, bgra, true, true, 1) == GeneratedTransfer::StageBgra);
+        static_assert(generatedTransfer(rgba, rgba, false, true, 1) == GeneratedTransfer::Direct);
+        static_assert(generatedTransfer(rgba, rgba, true, true, 1) == GeneratedTransfer::Direct);
+        static_assert(generatedTransfer(rgba, bgra, false, true, 1) == GeneratedTransfer::Graphics);
+        static_assert(generatedTransfer(rgba, bgra, true, false, 1) == GeneratedTransfer::Graphics);
+        static_assert(generatedTransfer(rgba, bgra, true, true, 2) == GeneratedTransfer::Graphics);
+        static_assert(generatedTransfer(rgba, VK_FORMAT_B8G8R8A8_SRGB, true, true, 1) == GeneratedTransfer::Graphics);
+    }
+
     void testDmabufEligibility() {
         static_assert(nvidiaWaylandDriver(0x10de, VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0, 2) ==
             (sizeof(void*) == 8));
@@ -741,6 +753,7 @@ namespace {
 }
 
 int main() {
+    testGeneratedTransfer();
     testDmabufEligibility();
     testRingFifoOrder();
     testReleaseJoinsTailWithComplete();

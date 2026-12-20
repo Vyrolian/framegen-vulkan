@@ -12,6 +12,19 @@ namespace fgvk::layer {
 
     enum class OutputRoute { Graphics, Compute, Dmabuf };
 
+    // A transfer through a buffer preserves bytes. Convert RGBA to BGRA
+    // on graphics before handing the generated image to the compute worker.
+    enum class GeneratedTransfer { Graphics, Direct, StageBgra };
+
+    constexpr GeneratedTransfer generatedTransfer(VkFormat exchange, VkFormat output,
+            bool x11, bool attached, size_t generatedFrames) noexcept {
+        if (!attached || generatedFrames != 1 || exchange != VK_FORMAT_R8G8B8A8_UNORM)
+            return GeneratedTransfer::Graphics;
+        if (output == exchange) return GeneratedTransfer::Direct;
+        if (x11 && output == VK_FORMAT_B8G8R8A8_UNORM) return GeneratedTransfer::StageBgra;
+        return GeneratedTransfer::Graphics;
+    }
+
     // The 64-bit NVIDIA driver completed direct Wayland presents on
     // family 2 despite reporting VK_FALSE. This exception violates VUID
     // vkQueuePresentKHR-pSwapchains-01292. Never change the public query.
