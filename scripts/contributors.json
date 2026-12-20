@@ -4,7 +4,10 @@
     "Vyrolian": ["Vyrolian"]
   },
   "additional_logins": [],
-  "ignored_name_prefixes": ["claude"],
+  "ai_coauthors": {
+    "noreply@anthropic.com": "Claude",
+    "codex@openai.com": "Codex"
+  },
   "maintainer_login": "Vyrolian",
   "upstream_credits": {
     "eugeniosegala": "Created MAKO, the project framegen-vulkan forked.",
