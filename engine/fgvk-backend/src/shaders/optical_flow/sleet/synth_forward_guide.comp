@@ -79,6 +79,7 @@ float sourceTrust(vec2 uv,vec4 mark){
     return float(all(lessThanEqual(abs(uv-.5),.5-pixel)))*exp2(-10.*risk);
 }
 
+#include "visibility.glsl"
 #include "motion_grid.glsl"
 #include "screen_transitions.glsl"
 
@@ -248,7 +249,7 @@ Projection projectMotion(vec2 st,vec2 uv,vec3 a,vec3 b,vec3 mid,vec2 camera,bool
         aa=mix(aa,a,holdMix);
         bb=mix(bb,b,holdMix);
 #endif
-        vec3 projected=mix(aa,bb,t);
+        vec3 projected=resolveMotion(j,uv,mix(aa,bb,t),error);
         color+=w*mix(projected,mid,fade);
         mass+=w;
         va+=w*aa;

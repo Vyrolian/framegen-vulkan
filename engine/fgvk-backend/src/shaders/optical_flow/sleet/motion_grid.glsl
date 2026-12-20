@@ -327,6 +327,7 @@ void loadVertex(ivec2 q,int id,bool pan){
     vertexSpeed[id]=speed;
     slowCoverage[id]=slow;
     anchorWeight[id]=anchor;
+    fitVisibility(at,id,node,anchor);
 #ifdef TIMED
     visibilityDelta[id]=visibility;
 #endif
@@ -411,9 +412,11 @@ void loadMotion(ivec2 origin,bool pan,bool sweep){
         vec4 motion=fitLabel(origin/ivec2(32,16)+ivec2(tile,0),pan);
         if(gl_SubgroupInvocationID==0u)label[tile]=motion;
     }
-    if(lane<27){
-        ivec2 site=origin+ivec2(lane%9,lane/9)*8;
-        loadVertex(site,lane,pan);
+    // Leave the first two subgroups free for the label fits.
+    int vertex=lane-224;
+    if(vertex>=0 && vertex<27){
+        ivec2 site=origin+ivec2(vertex%9,vertex/9)*8;
+        loadVertex(site,vertex,pan);
     }
     if(pan){
         if(lane<14*11){
