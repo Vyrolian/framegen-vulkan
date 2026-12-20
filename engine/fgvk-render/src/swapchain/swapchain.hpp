@@ -67,6 +67,7 @@ namespace fgvk::layer {
         std::shared_ptr<DeferredPresentQueue> deferredPresentQueue;
         // Non-null only when the present callback commits to Wayland instead of Vulkan.
         VkQueue dmabufQueue{};
+        unsigned commitLeadUs{};
         bool alternatePresentFamily{false};
         bool ownedPresentTiming{false};
         bool presentMetering{false};

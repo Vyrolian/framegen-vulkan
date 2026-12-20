@@ -15,6 +15,7 @@ struct Window;
 using Surface = std::shared_ptr<Window>;
 #ifdef FGVK_WAYLAND_DMABUF
 bool enabled() noexcept;
+unsigned commitLeadUs(const Surface&);
 bool candidate(VkSurfaceKHR, VkInstance);
 void remember(VkSurfaceKHR, VkInstance, const VkWaylandSurfaceCreateInfoKHR&, PFN_vkGetInstanceProcAddr);
 void forget(VkSurfaceKHR);
@@ -28,6 +29,7 @@ bool active(VkSwapchainKHR);
 std::optional<VkResult> acquire(VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*);
 #else
 inline bool enabled() noexcept { return false; }
+inline unsigned commitLeadUs(const Surface&) { return 0; }
 inline void remember(VkSurfaceKHR, VkInstance, const VkWaylandSurfaceCreateInfoKHR&,
                      PFN_vkGetInstanceProcAddr) {}
 inline void forget(VkSurfaceKHR) {}

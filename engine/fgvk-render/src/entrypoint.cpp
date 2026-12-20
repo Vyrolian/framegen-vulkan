@@ -2809,6 +2809,7 @@ namespace {
                     ? ownedQueue->second : nullptr,
                 .dmabufQueue = transport
                     ? ownedQueue->second->realCopyQueue : VK_NULL_HANDLE,
+                .commitLeadUs = dma::commitLeadUs(transport),
                 .alternatePresentFamily = familyRoute == PresentFamilyRoute::Private,
                 .ownedPresentTiming = ownedPresentTiming,
                 .presentMetering = !transport && instance_info->presentMeteringDevices.contains(device),

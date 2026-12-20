@@ -4,6 +4,7 @@
 #include "generated_frame_plan.hpp"
 #include "swapchain/batch_phase.hpp"
 #include "swapchain/copy_phase.hpp"
+#include "swapchain/commit_timing.hpp"
 #include "swapchain/onscreen_ids.hpp"
 #include "swapchain/onscreen_watch.hpp"
 #include "swapchain/present_marker.hpp"
@@ -369,10 +370,13 @@ public:
         uint32_t timingFlags{}, timingStage{};
         uint8_t timingKind{};
         double phase{};
-        // The start the bookkeeping (BatchPhaseLock, W2, the chain) reads: the actual start.
-        [[nodiscard]] Clock::time_point startedUnsnapped() const { return started; }
+        // Early transport submission must never pull the next slot forward.
+        bool timedCommit{};
+        [[nodiscard]] Clock::time_point startedUnsnapped() const {
+            return timedCommit ? std::max(started, scheduled) : started;
+        }
         // The start with any real present lead taken back.
-        [[nodiscard]] Clock::time_point unmovedStart() const { return started - offset; }
+        [[nodiscard]] Clock::time_point unmovedStart() const { return startedUnsnapped() - offset; }
     };
     struct Completion : Call {
         bool fenceHandled{};
@@ -438,6 +442,7 @@ public:
         bool waitForImage{};
         // IMMEDIATE, MAILBOX and FIFO_LATEST_READY can replace an unstarted batch.
         bool mailbox{};
+        unsigned commitLeadUs{};
         Clock::duration outputInterval{};
         // Diagnostics only: limiter arrival of the batch. Set only with the pacing profile.
         Clock::time_point arrival{};
@@ -1813,6 +1818,8 @@ private:
     // and its fence unassociated. All other results must pass through without replay.
     void submitLowerLocked(const Job& job, const Readiness& ready, const VkPresentInfoKHR& info,
             Completion& result) {
+        std::optional<dma::CommitTarget> target;
+        if (result.timedCommit) target.emplace(result.scheduled);
         result.result = retryAllocationFailure([&] {
             return attributedPresent(reflexMarkers, job.swapchain, job.reflexPresentId, [&] {
                 return ready.observer && ready.observe
@@ -2437,6 +2444,7 @@ private:
             // TF3: no clear before the deadline wait, so a queued backlog survives the head's first deadline. The
             // flag is updated when this output finishes. MB1: a mailbox-skipped output does not wait for its deadline.
             uint32_t copyPhaseNs{};
+            bool timedCommit = false;
             if (!abortOutput && !readinessMiss && !prep.settled && !mailboxSkip && !meteringNoWait) {
                 auto waitStarted = Clock::now();
                 // Try one early acquire and copy. A busy image falls through to the
@@ -2464,7 +2472,13 @@ private:
                         }
                     }
                 }
-                if (!prep.settled) waitForOutputDeadline(lock, ready, deadline);
+                if (!prep.settled) {
+                    auto wake = deadline;
+                    if (dmabufQueue && ready.commitLeadUs && ready.copyPhase == CopyPhase::Off && !realLeadOn)
+                        wake = dma::commitWake(deadline, waitStarted, ready.outputInterval, ready.commitLeadUs);
+                    timedCommit = wake < deadline;
+                    waitForOutputDeadline(lock, ready, wake);
+                }
                 workerWait += Clock::now() - waitStarted;
             }
             const auto& metadata = current.metadata;
@@ -2538,6 +2552,7 @@ private:
             result.readinessDeadline = ready.deadline;
             result.readinessResult = readinessWait.result;
             result.scheduled = scheduledDeadline;
+            result.timedCommit = timedCommit;
             result.meteringNoWait = meteringNoWait;
             result.copyPhaseNs = copyPhaseNs;
             result.swapchain = job.swapchain;

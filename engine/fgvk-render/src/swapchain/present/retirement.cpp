@@ -236,6 +236,8 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
             this->currentPresentMode == VK_PRESENT_MODE_MAILBOX_KHR ||
             this->currentPresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
     readiness.outputInterval = outputInterval;
+    if (this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR && limit == 2)
+        readiness.commitLeadUs = this->info.commitLeadUs;
     readiness.arrival = this->pacingProfile ? arrival : DiagnosticsClock::time_point{};
     if (this->pacingProfile && present_diagnostics::pacingGpuProfileEnabled()) {
         readiness.copyFence = this->renderSlots.empty() ? VK_NULL_HANDLE : this->currentRenderSlot().fence.handle();

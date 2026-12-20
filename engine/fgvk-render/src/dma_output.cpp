@@ -26,6 +26,9 @@
 #include "linux-dmabuf-v1.h"
 #include "linux-drm-syncobj-v1.h"
 #include "tearing-control-v1.h"
+#ifdef FGVK_WAYLAND_COMMIT_TIMING
+#include "dma_timer.hpp"
+#endif
 
 namespace dma {
 bool enabled() noexcept {
@@ -65,6 +68,9 @@ struct Window {
     wp_linux_drm_syncobj_surface_v1* sync{};
     wp_tearing_control_manager_v1* tearingManager{};
     wp_tearing_control_v1* tearing{};
+#ifdef FGVK_WAYLAND_COMMIT_TIMING
+    SurfaceTimer timing;
+#endif
     bool rgba{}, bgra{}, native{};
     dev_t renderNode{};
     int drm = -1;
@@ -75,6 +81,9 @@ struct Window {
 #define DMA_BIND(member, iface, ver)                                                                         \
     if (!self.member && version >= ver && std::strcmp(name, #iface) == 0)                                    \
     self.member = static_cast<iface*>(wl_registry_bind(r, id, &iface##_interface, ver))
+#ifdef FGVK_WAYLAND_COMMIT_TIMING
+        self.timing.global(r, id, name);
+#endif
         DMA_BIND(compositor, wl_compositor, 4);
         DMA_BIND(manager, wp_linux_drm_syncobj_manager_v1, 1);
         DMA_BIND(tearingManager, wp_tearing_control_manager_v1, 1);
@@ -131,10 +140,16 @@ struct Window {
         sync = wp_linux_drm_syncobj_manager_v1_get_surface(manager, target);
         tearing = wp_tearing_control_manager_v1_get_tearing_control(tearingManager, target);
         check(sync && tearing, "DMA-BUF explicit sync / async hint");
+#ifdef FGVK_WAYLAND_COMMIT_TIMING
+        timing.activate(target);
+#endif
         wp_tearing_control_v1_set_presentation_hint(tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
         roundtrip();
     }
     ~Window() {
+#ifdef FGVK_WAYLAND_COMMIT_TIMING
+        timing.destroy();
+#endif
         if (shadow)
             reinterpret_cast<PFN_vkDestroySurfaceKHR>(gpa(instance, "vkDestroySurfaceKHR"))(instance, shadow,
                                                                                             nullptr);
@@ -241,6 +256,14 @@ static dev_t renderDevice(const vk::Vulkan& vk, const VkSwapchainCreateInfoKHR& 
     return makedev(static_cast<unsigned>(drm.renderMajor), static_cast<unsigned>(drm.renderMinor));
 }
 
+unsigned commitLeadUs(const Surface& win) {
+#ifdef FGVK_WAYLAND_COMMIT_TIMING
+    return win ? win->timing.leadUs() : 0;
+#else
+    (void)win;
+    return 0;
+#endif
+}
 VkSurfaceKHR shadow(const Surface& win) { return win->shadow; }
 
 Surface select(VkSurfaceKHR key, bool eligible, const vk::Vulkan& vk, const VkSwapchainCreateInfoKHR& info) {
@@ -576,6 +599,9 @@ struct Output {
                                                               uint32_t(b.point >> 32), uint32_t(b.point));
             wl_surface_attach(w->target, b.buffer, 0, 0);
             wl_surface_damage_buffer(w->target, 0, 0, INT32_MAX, INT32_MAX);
+#ifdef FGVK_WAYLAND_COMMIT_TIMING
+            if (w->timing.timer) w->timing.stamp();
+#endif
             wl_surface_commit(w->target);
             if (wl_display_flush(w->display) < 0 && errno != EAGAIN)
                 return VK_ERROR_SURFACE_LOST_KHR;

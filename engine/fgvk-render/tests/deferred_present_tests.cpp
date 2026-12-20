@@ -6165,7 +6165,38 @@ void outputCallsHoldTheForwardedRequest() {
 #endif
 }
 
+static void commitTimingChecks() {
+    using C = dma::CommitClock;
+    const auto now = C::time_point{} + 1s;
+    const auto target = now + 5ms;
+    expect(dma::parseCommitLead("1000") == 1000 && dma::parseCommitLead("2000") == 2000 &&
+        !dma::parseCommitLead("") && !dma::parseCommitLead("0") && !dma::parseCommitLead("2001") &&
+        !dma::parseCommitLead("-120") && !dma::parseCommitLead("1ms"), "invalid DMA-BUF commit lead accepted");
+    expect(dma::commitWake(target, now, 6ms, 0) == target &&
+        dma::commitWake(target, now, 0ms, 1000) == target &&
+        dma::commitWake(now - 1ms, now, 5ms, 1000) == now - 1ms &&
+        dma::commitWake(C::time_point::max(), now, 5ms, 1000) == C::time_point::max(),
+        "inactive, late or unbounded output moved");
+    expect(dma::commitWake(target, now, 6ms, 1000) == target - 1ms &&
+        dma::commitWake(target, now, 4ms, 2000) == target - 1ms &&
+        dma::commitWake(now + 50us, now, 4ms, 2000) == now, "commit advance exceeded its budget");
+    DeferredPresent::Call call{};
+    call.scheduled = target;
+    call.started = target - 1ms;
+    expect(call.unmovedStart() == call.started, "ordinary output rewrote actual start");
+    call.timedCommit = true;
+    expect(call.unmovedStart() == target, "early commit pulled the next anchor forward");
+    call.started = target + 1ms;
+    expect(call.unmovedStart() == call.started, "late commit lost actual start");
+    {
+        dma::CommitTarget scope(target);
+        expect(dma::CommitTarget::current == target, "missing scoped timestamp");
+    }
+    expect(dma::CommitTarget::current == C::time_point{}, "timestamp leaked to another commit");
+}
+
 int main(int argc, char** argv) {
+    commitTimingChecks();
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--repro-xh2") == 0) return internalRealStallHoldsNextBatch();
         if (std::strcmp(argv[i], "--cross-family-handoff") == 0) {
