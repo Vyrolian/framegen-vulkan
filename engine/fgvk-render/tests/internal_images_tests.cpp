@@ -126,6 +126,15 @@ namespace {
             waits.presentWait2Supported, "negotiating timing changed unrelated surface capabilities");
         waits.pNext = &ids;
         expect(!negotiateDmabufTiming(query, caps), "query without timing was changed");
+#if defined(VK_EXT_surface_maintenance1)
+        mode.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        query.pNext = &mode;
+        waits.pNext = &timing;
+        timing.presentTimingSupported = VK_TRUE;
+        expect(negotiateDmabufTiming(query, caps) && !timing.presentTimingSupported &&
+            waits.pNext == &timing && timing.pNext == &ids && ids.presentId2Supported,
+            "immediate query missed timing after relinking the capability chain");
+#endif
         app.flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR |
             VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
         expect(dmabufEligible(app, app, true), "DXVK present IDs and waits blocked DMA-BUF");
