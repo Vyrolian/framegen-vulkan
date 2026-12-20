@@ -11,6 +11,7 @@
 #include "fgvk-common/vulkan/semaphore.hpp"
 #include "fgvk-common/vulkan/vulkan.hpp"
 #include "present_diagnostics.hpp"
+#include "presentation_policy.hpp"
 #include "pnext_chain.hpp"
 #include "wayland_presentation_feedback.hpp"
 #include "x11_refresh.hpp"
@@ -29,7 +30,6 @@
 #include <optional>
 #include <sstream>
 #include <span>
-#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -673,10 +673,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
     const bool reflex = this->reflexFrameLimit(swapchain).reflexLowLatency();
     const auto latency = lowLatencyPlan(baseFpsCap > 0,
         effectiveFrameGenerationEnabled(this->profile), reflex || antiLagHoldsGame);
-    static const bool recoverReflex = [] {
-        const auto* value = std::getenv("FGVK_REFLEX_BACKLOG");
-        return !value || std::string_view{value} != "0";
-    }();
+    static const bool recoverReflex = environmentFlagEnabled(std::getenv("FGVK_REFLEX_BACKLOG"));
     this->reflexAttribution->backlog.enable(recoverReflex && reflex && this->reflexPresentId &&
         effectiveFrameGenerationEnabled(this->profile) && this->deferredPresent);
     // A late present's lead is negative by its lateness (lastLateness), so the controller sees how

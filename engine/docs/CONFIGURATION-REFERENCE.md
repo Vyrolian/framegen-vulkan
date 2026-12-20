@@ -164,7 +164,7 @@ The session header records `bench_copy_phase`. Real outputs with an early attemp
 
 `FGVK_REAL_PRESENT_LEAD=1` turns the real present lead on (see `real_present_lead`), and `FGVK_REAL_PRESENT_LEAD=0` turns it off. Any other value, or unset, uses the active profile's `real_present_lead` setting. The variable is read once.
 
-`FGVK_REFLEX_BACKLOG=0` disables the extra wait for persistent GPU backlog with Reflex and frame generation enabled. Restart the game to change this diagnostic switch. With the default enabled, a recorded `wait-semaphores` call can include `reflex_backlog_ns`, the time fgvk added after the driver wait succeeded.
+`FGVK_REFLEX_BACKLOG=1` enables an extra wait when the game repeatedly runs ahead of the GPU with Reflex and frame generation active. Recovery is off by default. Leave the variable unset or set it to `0` for normal Reflex behavior. Restart the game after changing this switch. A recorded `wait-semaphores` call can include `reflex_backlog_ns`, the time fgvk added after the driver wait succeeded.
 
 `FGVK_REFLEX_CAP=0` is a process-start diagnostic switch that forwards the application's Reflex minimum interval unchanged. The configured fgvk cap continues to apply through the layer's existing limiter. Reflex sleep mode, Boost and frame attribution retain their usual behavior. Leave the variable unset for the baseline, where fgvk can raise the forwarded interval to match its effective base cap.
 
