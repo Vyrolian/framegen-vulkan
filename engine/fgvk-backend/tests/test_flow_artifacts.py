@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from flow_artifacts import false_seams, measure, overlay_errors, shift_errors, shift_profile
+from flow_artifacts import false_seams, measure, overlay_errors, shift_errors, shift_profile, worst_tile_change
 
 
 class FlowArtifacts(unittest.TestCase):
@@ -173,6 +173,38 @@ class FlowArtifacts(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertAlmostEqual(spread, 7 ** 0.5)
         self.assertEqual(shift_profile(self.base, stripe, size, (0, 0, 7, 8)), (0, None))
+
+    def test_tile_regression_despite_lower_mean_error(self):
+        # A large improvement hides a damaged two-column strip in the frame average.
+        target = bytes([20, 20, 20, 255]) * (35 * 4)
+        baseline = bytes([30, 30, 30, 255]) * (35 * 4)
+        mid = (bytes([255] * 4) + bytes([20, 20, 20, 0]) * 32 + bytes([5, 5, 5, 0]) * 2) * 4
+        args = ((35, 4), (1, 0, 34, 4))
+        self.assertEqual(worst_tile_change(mid, baseline, target, *args), (5, (33, 0, 2, 4)))
+        self.assertEqual(worst_tile_change(target, baseline, target, *args)[0], -10)
+        with self.assertRaises(ValueError):
+            worst_tile_change(mid, baseline[:-1], target, *args)
+        with self.assertRaises(ValueError):
+            worst_tile_change(mid, baseline, target, (35, 4), (1, 0, 35, 4))
+
+    def test_tile_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref, mid = (Path(tmp) / s for s in ("ref", "mid"))
+            ref.write_bytes(self.base)
+            mid.write_bytes(bytes([6, 0, 0, 255]) * (19 * 15))
+            cmd = [sys.executable, Path(__file__).with_name("flow_artifacts.py"),
+                   ref, mid, ref, "--size", "19", "15", "--crop", "0", "0", "19", "15"]
+
+            def result(*args):
+                return subprocess.run(cmd + list(args), capture_output=True).returncode
+
+            self.assertEqual(result("--baseline", ref), 2)
+            self.assertEqual(result("--reference", ref, "--max-tile-regression", "1"), 2)
+            cmd.extend(["--baseline", ref, "--reference", ref, "--max-tile-regression"])
+            self.assertEqual(result("2"), 0)
+            self.assertEqual(result("1.99"), 1)
+            for limit in ("nan", "inf", "-1"):
+                self.assertEqual(result(limit), 2)
 
     def test_missing_and_doubled_icon(self):
         # A displaced icon loses its red stroke and leaves a second stroke

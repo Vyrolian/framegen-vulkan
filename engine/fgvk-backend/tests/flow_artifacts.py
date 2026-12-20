@@ -1,6 +1,7 @@
 """Measure local artifact indicators on native RGBA8 replays."""
 
 import argparse
+import math
 import statistics
 from pathlib import Path
 
@@ -79,6 +80,31 @@ def overlay_errors(mid, target, mask, size, crop):
                 bucket[1] += delta
                 bucket[2] += delta > 30
     return [(error / n if n else None, large) for n, error, large in totals]
+
+
+def worst_tile_change(mid, baseline, target, size, crop):
+    """Return the largest signed change in RGB MAE and its crop-relative tile in frame coordinates."""
+    width, height = size
+    x, y, w, h = crop
+    if any(len(frame) != width * height * 4 for frame in (mid, baseline, target)):
+        raise ValueError("Expected three complete RGBA8 frames")
+    if min(x, y) < 0 or min(w, h) <= 0 or x + w > width or y + h > height:
+        raise ValueError("Comparison crop must fit the frame")
+    worst = -math.inf
+    for top in range(y, y + h, 32):
+        th = min(32, y + h - top)
+        for left in range(x, x + w, 32):
+            tw = min(32, x + w - left)
+            delta = 0
+            for row in range(top, top + th):
+                start = 4 * (row * width + left)
+                for pos in range(start, start + 4 * tw, 4):
+                    for i in (pos, pos + 1, pos + 2):
+                        delta += abs(mid[i] - target[i]) - abs(baseline[i] - target[i])
+            change = delta / (3 * tw * th)
+            if change > worst:
+                worst, tile = change, (left, top, tw, th)
+    return worst, tile
 
 
 def grid_lines(size, crop):
@@ -176,6 +202,9 @@ if __name__ == "__main__":
                         help="generated phase for a dissolve, default 1 2")
     parser.add_argument("--shifted", type=Path, help="output with both inputs moved right and down one pixel")
     parser.add_argument("--reference", type=Path, help="withheld RGBA8 target at the generated phase")
+    parser.add_argument("--baseline", type=Path, help="previous RGBA8 output for the same pair and phase")
+    parser.add_argument("--max-tile-regression", type=float, metavar="LEVELS",
+                        help="maximum increase in RGB MAE on any 32x32 tile against the baseline")
     parser.add_argument("--overlay-mask", type=Path, help="raw R8 mask of known overlay pixels at the target phase")
     parser.add_argument("--max-false-seams", type=int, help="limit grid seam pixels on flat reference regions")
     args = parser.parse_args()
@@ -183,6 +212,11 @@ if __name__ == "__main__":
         parser.error("--phase requires a dissolve and 0 < STEP < MULTIPLIER")
     if args.overlay_mask and not args.reference:
         parser.error("--overlay-mask requires --reference")
+    if args.baseline and not args.reference:
+        parser.error("--baseline requires --reference")
+    limit = args.max_tile_regression
+    if limit is not None and (not args.baseline or not math.isfinite(limit) or limit < 0):
+        parser.error("--max-tile-regression requires --baseline and a finite nonnegative limit")
     if args.max_false_seams is not None and (not args.reference or args.max_false_seams < 0):
         parser.error("--max-false-seams requires --reference and a nonnegative limit")
     frames = [p.read_bytes() for p in args.frames]
@@ -206,6 +240,11 @@ if __name__ == "__main__":
         print("seam pixels on flat reference regions %d" % count)
         if args.max_false_seams is not None and count > args.max_false_seams:
             failed = True
+        if args.baseline:
+            change, tile = worst_tile_change(frames[1], args.baseline.read_bytes(), target, args.size, args.crop)
+            print(f"Worst tile RGB MAE change {change:+.5f} at {tile}")
+            if limit is not None and change > limit:
+                failed = True
         if args.overlay_mask:
             scores = overlay_errors(frames[1], target, args.overlay_mask.read_bytes(), args.size, args.crop)
             for name, (mean, large) in zip(("overlay", "surroundings"), scores):
