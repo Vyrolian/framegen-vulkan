@@ -6,6 +6,8 @@
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
@@ -129,8 +131,7 @@ void main(){
     ivec2 at=ivec2(gl_WorkGroupID.x*(128/N)+gl_SubgroupID,gl_WorkGroupID.y);
     ivec2 size=textureSize(denseMotion,0);
 
-    // Only the ordinary motion path consumes the wide-field evidence.
     vec4 scene=imageLoad(outputChoice,size-1);
-    if(scene.z>.5 || scene.x>3.5 || scene.y>.5)return;
+    if(!needsMotionField(scene))return;
     estimate(at,size);
 }

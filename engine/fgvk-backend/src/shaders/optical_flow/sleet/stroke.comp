@@ -6,6 +6,8 @@
 
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
@@ -825,13 +827,13 @@ void fitPanel(int side){
     // w stores panel validity plus the fraction of the exposed view supporting motion.
     float support=0.;
     if(valid)support=worldSupport(side,float(max(a,b)),lane,group);
-    if(lane==0)imageStore(outputChoice,ivec2(850+side,0),vec4(rail,a,b,float(valid)+support));
+    if(lane==0)imageStore(outputChoice,side==0?leftPanel:rightPanel,vec4(rail,a,b,float(valid)+support));
 }
 
 void main(){
     ivec2 size=textureSize(denseMotion,0);
     vec4 scene=imageLoad(outputChoice,size-1);
-    if(scene.x<=3.5 && scene.z>.5)return;
+    if(isCut(scene))return;
     if(gl_WorkGroupID.y==0u && gl_WorkGroupID.x<2u)fitPanel(int(gl_WorkGroupID.x));
-    if(scene.x<=3.5 && scene.y<.5)rigid(size,scene);
+    if(!isTranslation(scene) && scene.y==0.)rigid(size,scene);
 }

@@ -6,6 +6,8 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=0) uniform Constants { layout(offset=28) float timestamp; };
 layout(binding=16) uniform sampler nearestEdge;
@@ -274,21 +276,19 @@ void registerScreen(int group){
 
 void main(){
     vec4 scene=texelFetch(competingMotion,textureSize(competingMotion,0)-1,0);
-    if(scene.x>3.5 || scene.z<=.5){
-        vec4 lp=texelFetch(competingMotion,ivec2(850,0),0);
-        vec4 rp=texelFetch(competingMotion,ivec2(851,0),0);
-        float support=max(lp.w,rp.w);
-        if(support>1.+1./3. || (scene.x>3.5 && support>.5)){
-            const int sceneGroups=(81*46+3)/4;
-            int group=int(gl_WorkGroupID.x);
-            if(group<sceneGroups)surface(group*4+int(gl_SubgroupID),lp,rp);
-            else if(group<sceneGroups+21*23)registerScreen(group-sceneGroups);
-            return;
-        }
+    if(isCut(scene))return;
+    vec4 lp=texelFetch(competingMotion,leftPanel,0);
+    vec4 rp=texelFetch(competingMotion,rightPanel,0);
+    if(usesPanelSurface(scene,lp,rp)){
+        const int sceneGroups=(81*46+3)/4;
+        int group=int(gl_WorkGroupID.x);
+        if(group<sceneGroups)surface(group*4+int(gl_SubgroupID),lp,rp);
+        else if(group<sceneGroups+21*23)registerScreen(group-sceneGroups);
+        return;
     }
     // A translated overlay uses yz for its offset. Only ordinary
     // motion and pan modes use y=2 for a moving exposure change.
-    if(scene.y!=2. || scene.x<0. || scene.x>1. || scene.z>.5)return;
+    if(scene.y!=2. || scene.x<0. || scene.x>1.)return;
     // Sleet requires 32-lane subgroups, four per workgroup.
     int group=int(gl_WorkGroupID.x);
     int tid=int(gl_LocalInvocationIndex);

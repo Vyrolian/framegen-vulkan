@@ -3,6 +3,8 @@
 // One lane fits each unique 8 px vertex of the motion field. Keeping
 // this fit separate leaves the exposure solver its original registers.
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
 layout(local_size_x=128) in;
 layout(binding=0) uniform Constants { layout(offset=28) float timestamp; };
 layout(binding=16) uniform sampler linearEdge;
@@ -204,15 +206,10 @@ void fitVertex(ivec2 site,bool pan){
 
 void main(){
     vec4 scene=texelFetch(competingMotion,textureSize(competingMotion,0)-1,0);
-    if(scene.x>3.5 || scene.z<=.5){
-        vec4 lp=texelFetch(competingMotion,ivec2(850,0),0);
-        vec4 rp=texelFetch(competingMotion,ivec2(851,0),0);
-        float support=max(lp.w,rp.w);
-        // The surface fit owns the shared scratch during a panel transition.
-        if(support>1.+1./3. || (scene.x>3.5 && support>.5))return;
-    }
-    // Localized changes (x < 0) may fall back to ordinary interpolation.
-    if(scene.y>=.5 || scene.x>1.5 || scene.z>.5)return;
+    if(!needsMotionField(scene))return;
+    vec4 lp=texelFetch(competingMotion,leftPanel,0);
+    vec4 rp=texelFetch(competingMotion,rightPanel,0);
+    if(usesPanelSurface(scene,lp,rp))return;
     int i=int(gl_GlobalInvocationID.x);
     if(i<321*181)fitVertex(ivec2(i%321,i/321),scene.x>.5);
 }

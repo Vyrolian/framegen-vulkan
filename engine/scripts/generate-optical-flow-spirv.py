@@ -68,7 +68,12 @@ SLEET_SHADERS = (
 
 
 def source_digest(source, defines):
-    return hashlib.sha256(repr(defines).encode() + source.read_bytes()).hexdigest()
+    data = source.read_bytes()
+    digest = hashlib.sha256(repr(defines).encode() + data)
+    # Keep --check independent of glslang, including shared shader code.
+    for name in re.findall(rb'^\s*#\s*include\s+"([^"]+)"', data, re.MULTILINE):
+        digest.update(bytes.fromhex(source_digest(source.parent / name.decode(), ())))
+    return digest.hexdigest()
 
 
 def local_weights(source, sleet=False):

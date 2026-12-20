@@ -5,6 +5,8 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=32,local_size_y=8) in;
@@ -803,36 +805,41 @@ void main(){
     ivec2 here=ivec2((tid&1)+2*((tid/4)%4)+8*(tid/32%4),(tid/2)%2+(tid/16%2)*2+tid/128*4)*2;
     ivec2 p=origin+here;
     vec4 scene=texelFetch(competingMotion,ivec2(extent)-1,0);
-    if(scene.x>3.5 || scene.z<=.5){
-        vec4 lp=texelFetch(competingMotion,ivec2(850,0),0);
-        vec4 rp=texelFetch(competingMotion,ivec2(851,0),0);
-        float support=max(lp.w,rp.w);
-        // Require broad support for a separate camera field. A modal overlay
-        // covering a stationary scene must retain its independent compositing.
-        if(support>1.+1./3. || (scene.x>3.5 && support>.5)){
-            // A 5 x 4 control patch needs a two-knot halo on all sides.
-            if(tid<72){
-                ivec2 at=origin/32+ivec2(tid%9,tid/9)-3;
-                neighbors[tid]=texelFetch(relightField,clamp(at,ivec2(0),ivec2(80,45)),0);
-            }
-            barrier();
-            if(tid<20)control[tid]=regularize(tid);
-            barrier();
-            for(int i=0;i<4;i++){
-                ivec2 q=p+ivec2(i%2,i/2);
-                float x=float(q.x)+.5;
-                vec3 rgb;
-                if(lp.w>.5 && x<TEMPORAL(lp.y,lp.z))rgb=panelColor(q,lp,x,1.);
-                else if(rp.w>.5 && 2560.-x<TEMPORAL(rp.y,rp.z))rgb=panelColor(q,rp,2560.-x,-1.);
-                else rgb=sceneColor(q,lp,rp);
-                imageStore(result,q,vec4(rgb,1.));
-            }
-            return;
+    // A discontinuity has no trajectory. Resolve it before considering
+    // local layers so no region can project across unrelated images.
+    if(isCut(scene)){
+        for(int i=0;i<4;i++){
+            ivec2 q=p+ivec2(i%2,i/2);
+            vec3 c=scene.z>1.5?texelFetch(last,q,0).rgb:texelFetch(first,q,0).rgb;
+            imageStore(result,q,vec4(c,1.));
         }
+        return;
+    }
+    vec4 lp=texelFetch(competingMotion,leftPanel,0);
+    vec4 rp=texelFetch(competingMotion,rightPanel,0);
+    if(usesPanelSurface(scene,lp,rp)){
+        // A 5 x 4 control patch needs a two-knot halo on all sides.
+        if(tid<72){
+            ivec2 at=origin/32+ivec2(tid%9,tid/9)-3;
+            neighbors[tid]=texelFetch(relightField,clamp(at,ivec2(0),ivec2(80,45)),0);
+        }
+        barrier();
+        if(tid<20)control[tid]=regularize(tid);
+        barrier();
+        for(int i=0;i<4;i++){
+            ivec2 q=p+ivec2(i%2,i/2);
+            float x=float(q.x)+.5;
+            vec3 rgb;
+            if(lp.w>.5 && x<TEMPORAL(lp.y,lp.z))rgb=panelColor(q,lp,x,1.);
+            else if(rp.w>.5 && 2560.-x<TEMPORAL(rp.y,rp.z))rgb=panelColor(q,rp,2560.-x,-1.);
+            else rgb=sceneColor(q,lp,rp);
+            imageStore(result,q,vec4(rgb,1.));
+        }
+        return;
     }
     // A coherent translation remains visible through an appearance
     // change. Use its shared displacement for both sources.
-    if(scene.x>3.5){
+    if(isTranslation(scene)){
         vec2 shift=scene.yz*pixel;
         for(int i=0;i<4;i++){
             ivec2 q=p+ivec2(i%2,i/2);
@@ -843,18 +850,8 @@ void main(){
         }
         return;
     }
-    // A discontinuity has no trajectory. Resolve it before considering
-    // local layers so no region can project across unrelated images.
-    if(scene.z>.5){
-        for(int i=0;i<4;i++){
-            ivec2 q=p+ivec2(i%2,i/2);
-            vec3 c=scene.z>1.5?texelFetch(last,q,0).rgb:texelFetch(first,q,0).rgb;
-            imageStore(result,q,vec4(c,1.));
-        }
-        return;
-    }
     bool leftSide=origin.x<1280;
-    vec4 panel=texelFetch(competingMotion,ivec2(leftSide?850:851,0),0);
+    vec4 panel=leftSide?lp:rp;
     int nearSide=leftSide?origin.x:2496-origin.x;
     float farEdge=max(panel.y,panel.z);
     bool partial=panel.w>.5 && nearSide<farEdge;
