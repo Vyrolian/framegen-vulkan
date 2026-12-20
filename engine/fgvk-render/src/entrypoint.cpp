@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "instance.hpp"
+#include <sstream>
 #include "color_pipeline.hpp"
 #include "layer_role.hpp"
 #include "fgvk-common/helpers/errors.hpp"
@@ -30,7 +31,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <span>
@@ -55,13 +55,14 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_wayland.h>
+#include "dma_output.hpp"
+#include "swapchain/dmabuf_policy.hpp"
 
 #if VK_HEADER_VERSION >= 365
 #include "device_create_sizes.hpp"
 #endif
 
-// X11 create-info types remain opaque. Native Wayland's borrowed handles are
-// used only by the opt-in presentation observer; client APIs resolve at runtime.
+// X11 create-info types remain opaque. Native Wayland handles are borrowed.
 struct VkXcbSurfaceCreateInfoKHR;
 struct VkXlibSurfaceCreateInfoKHR;
 
@@ -141,6 +142,22 @@ namespace {
     }* instance_info; // NOLINT (global variable)
 
     bool initializeLayerInfo();
+
+    vk::VulkanDeviceFuncs dmaDispatch(vk::VulkanDeviceFuncs table, bool enabled) {
+        if (!enabled) return table;
+        table.AcquireNextImageKHR = [](VkDevice dev, VkSwapchainKHR sc, uint64_t timeout,
+                VkSemaphore sem, VkFence fence, uint32_t* index) {
+            if (auto result = dma::acquire(sc, timeout, sem, fence, index)) return *result;
+            return reinterpret_cast<PFN_vkAcquireNextImageKHR>(instance_info->funcs.GetDeviceProcAddr(
+                dev,"vkAcquireNextImageKHR"))(dev,sc,timeout,sem,fence,index);
+        };
+        table.DestroySwapchainKHR = [](VkDevice dev, VkSwapchainKHR sc, const VkAllocationCallbacks* alloc) {
+            dma::retire(sc);
+            reinterpret_cast<PFN_vkDestroySwapchainKHR>(instance_info->funcs.GetDeviceProcAddr(
+                dev,"vkDestroySwapchainKHR"))(dev,sc,alloc);
+        };
+        return table;
+    }
 
     bool finalizeRetiredSwapchain(
             const VkSwapchainKHR swapchain, const uint64_t timeoutNs) {
@@ -652,6 +669,7 @@ namespace {
         VkPhysicalDeviceVulkanMemoryModelFeatures memory{
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES,
             .vulkanMemoryModel = VK_TRUE,
+            .vulkanMemoryModelDeviceScope = VK_TRUE,
         };
         std::vector<const char*> names;
         struct alignas(std::max_align_t) Storage {
@@ -674,12 +692,13 @@ namespace {
                         count = depth;
                 } else if (n->sType == memory.sType) {
                     hasMemory = true;
-                    if (!reinterpret_cast<const VkPhysicalDeviceVulkanMemoryModelFeatures*>(n)
-                             ->vulkanMemoryModel)
+                    const auto* features = reinterpret_cast<const VkPhysicalDeviceVulkanMemoryModelFeatures*>(n);
+                    if (!features->vulkanMemoryModel || !features->vulkanMemoryModelDeviceScope)
                         count = depth;
                 } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
                     hasMemory = true;
-                    if (!reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(n)->vulkanMemoryModel)
+                    const auto* features = reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(n);
+                    if (!features->vulkanMemoryModel || !features->vulkanMemoryModelDeviceScope)
                         count = depth;
                 }
             }
@@ -695,11 +714,16 @@ namespace {
                 auto* node = reinterpret_cast<VkBaseOutStructure*>(prefix[i].bytes.data());
                 if (i + 1 < count)
                     node->pNext = reinterpret_cast<VkBaseOutStructure*>(prefix[i + 1].bytes.data());
-                if (node->sType == memory.sType)
-                    reinterpret_cast<VkPhysicalDeviceVulkanMemoryModelFeatures*>(node)->vulkanMemoryModel =
-                        VK_TRUE;
-                if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
-                    reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(node)->vulkanMemoryModel = VK_TRUE;
+                if (node->sType == memory.sType) {
+                    auto* features = reinterpret_cast<VkPhysicalDeviceVulkanMemoryModelFeatures*>(node);
+                    features->vulkanMemoryModel = VK_TRUE;
+                    features->vulkanMemoryModelDeviceScope = VK_TRUE;
+                }
+                if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+                    auto* features = reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(node);
+                    features->vulkanMemoryModel = VK_TRUE;
+                    features->vulkanMemoryModelDeviceScope = VK_TRUE;
+                }
                 if (node->sType == matrices.sType)
                     reinterpret_cast<VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(node)->cooperativeMatrix =
                         VK_TRUE;
@@ -754,7 +778,7 @@ namespace {
             VkPhysicalDeviceFeatures2 features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
                                                .pNext = &coop};
             fi.GetPhysicalDeviceFeatures2(phys, &features);
-            if (!mm.vulkanMemoryModel || !coop.cooperativeMatrix)
+            if (!mm.vulkanMemoryModel || !mm.vulkanMemoryModelDeviceScope || !coop.cooperativeMatrix)
                 return false;
             const auto enumerate = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
                 layer_info->GetInstanceProcAddr(owner, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
@@ -932,6 +956,49 @@ namespace {
         instance_info->funcs.GetPhysicalDeviceQueueFamilyProperties(physdev, &privateFamilyCount, privateFamilies.data());
         const PrivatePresentQueueRequest privatePresentQueue(*info, privateFamilies,
             frameGenerationInteropEnabled ? layerQueueFamily : std::nullopt);
+        // Reserve a transfer queue independently of the graphics present queue.
+        // Never present a Vulkan swapchain on the compute-only family.
+        auto graphicsInfo = *info;
+        privatePresentQueue.apply(graphicsInfo);
+        constexpr std::array dmaNames{
+            "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier",
+            "VK_EXT_queue_family_foreign", "VK_KHR_external_memory_fd",
+            "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd", "VK_EXT_physical_device_drm"};
+        std::optional<uint32_t> family;
+        if (dma::enabled() && privatePresentQueue.index && !layer_info->root.gamescopeSession() &&
+                layerQueueFamily == 0 && privateFamilies.size() > 2 &&
+                instance_info->funcs.GetPhysicalDeviceProperties2) {
+            VkPhysicalDeviceProperties2 properties{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            instance_info->funcs.GetPhysicalDeviceProperties2(physdev, &properties);
+            const auto& f = privateFamilies[2];
+            if (properties.properties.vendorID == 0x10de && (f.queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+                    !(f.queueFlags & VK_QUEUE_GRAPHICS_BIT) && f.timestampValidBits == 64 &&
+                    privateFamilies[0].timestampValidBits == 64 && f.queueCount >= 2) {
+                const auto available = lowerDeviceExtensions(physdev);
+                if (std::ranges::all_of(dmaNames, [&](const char* name) {
+                        return std::ranges::any_of(available, [&](const auto& extension) {
+                            return std::strcmp(extension.extensionName, name) == 0;
+                        });
+                    })) family = 2;
+            }
+        }
+        const PrivatePresentQueueRequest workerRequest(graphicsInfo, privateFamilies, family);
+        auto workerIndex = workerRequest.index;
+        std::array<float, 2> extraPriorities{1.f,1.f};
+        std::vector<VkDeviceQueueCreateInfo> extraQueues;
+        if (family && !workerIndex) {
+            const std::span existing{graphicsInfo.pQueueCreateInfos, graphicsInfo.queueCreateInfoCount};
+            if (std::ranges::none_of(existing, [](const auto& q) { return q.queueFamilyIndex == 2; })) {
+                extraQueues.assign(existing.begin(), existing.end());
+                extraQueues.push_back(VkDeviceQueueCreateInfo{
+                    .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                    .queueFamilyIndex = *family,
+                    .queueCount = 2,
+                    .pQueuePriorities = extraPriorities.data(),
+                });
+                workerIndex = 1;
+            }
+        }
         bool ownedPresentTiming = false;
         bool presentMeteringEnabled = false;
 #if defined(VK_NV_present_metering)
@@ -1009,6 +1076,11 @@ namespace {
         try {
             VkDeviceCreateInfo newInfo = *info;
             privatePresentQueue.apply(newInfo);
+            workerRequest.apply(newInfo);
+            if (!extraQueues.empty()) {
+                newInfo.pQueueCreateInfos = extraQueues.data();
+                newInfo.queueCreateInfoCount = static_cast<uint32_t>(extraQueues.size());
+            }
             // FI1 (on by default, FGVK_FG_INLINE=0 turns it off): the attached backend runs on this device, so it needs
             // the features its own device would enable. Each is requested only when the physical device supports it, and
             // the application's own requests are kept.
@@ -1123,6 +1195,16 @@ namespace {
                     newInfo.ppEnabledExtensionNames = copyCalibrationExtensions.data();
                 }
             }
+            std::vector<const char*> dmaExtensions;
+            if (workerIndex && family) {
+                dmaExtensions.assign(newInfo.ppEnabledExtensionNames,
+                    newInfo.ppEnabledExtensionNames + newInfo.enabledExtensionCount);
+                for (auto name : dmaNames)
+                    if (!std::ranges::any_of(dmaExtensions, [name](auto old){ return !std::strcmp(name, old); }))
+                        dmaExtensions.push_back(name);
+                newInfo.enabledExtensionCount = static_cast<uint32_t>(dmaExtensions.size());
+                newInfo.ppEnabledExtensionNames = dmaExtensions.data();
+            }
             layer_info->root.modifyDeviceCreateInfo(
                 newInfo,
                 swapchainMaintenance1Extension.value_or(nullptr),
@@ -1209,8 +1291,8 @@ namespace {
                 *device,
                 vk::Vulkan(
                     instance_info->handles.front(), *device, physdev,
-                    instance_info->funcs, vk::initVulkanDeviceFuncs(instance_info->funcs, *device,
-                        true, frameGenerationInteropEnabled),
+                    instance_info->funcs, dmaDispatch(vk::initVulkanDeviceFuncs(instance_info->funcs, *device,
+                        true, frameGenerationInteropEnabled), workerIndex && family),
                     *layerQueueFamily,
                     frameGenerationInteropEnabled,
                     true, setLoaderData, std::nullopt, shaderFloat16Enabled, appCalibratedTimestamps
@@ -1229,6 +1311,24 @@ namespace {
                 if (privateQueue->queue && wrapper->second.loaderdatafunc()) {
                     const auto result = (*wrapper->second.loaderdatafunc())(*device, privateQueue->queue);
                     if (result != VK_SUCCESS) privateQueue->queue = VK_NULL_HANDLE;
+                }
+                if (privateQueue->queue && workerIndex) {
+                    wrapper->second.df().GetDeviceQueue(*device, 2, *workerIndex, &privateQueue->realCopyQueue);
+                    if (privateQueue->realCopyQueue && wrapper->second.loaderdatafunc() &&
+                            (*wrapper->second.loaderdatafunc())(*device, privateQueue->realCopyQueue) != VK_SUCCESS)
+                        privateQueue->realCopyQueue = VK_NULL_HANDLE;
+                    if (privateQueue->realCopyQueue) {
+                        privateQueue->realCopyFamily = 2;
+                        std::cerr << "framegen-vulkan: private DMA-BUF queue family=2 index=" << *workerIndex
+                                  << " compute=" << privateQueue->realCopyQueue << " graphics=" << privateQueue->queue << '\n';
+                    }
+                }
+                if (privateQueue->realCopyQueue && present_diagnostics::pacingProfileEnabled()) {
+                    std::ostringstream line;
+                    line << "framegen-vulkan: present diagnostics: operation=dmabuf-queue"
+                         << " family=2 index=" << *workerIndex << " compute=" << privateQueue->realCopyQueue
+                         << " graphics=" << privateQueue->queue << '\n';
+                    present_diagnostics::writePacingProfileRecords(line.str());
                 }
                 // F9c: the private queue's tail timeline. Every submit on that queue signals
                 // it, and the host acquire signal reads it. On failure it stays null and the
@@ -1414,6 +1514,10 @@ namespace {
                 const std::lock_guard queueLock(owned->second->mutex);
                 const auto result = lower(owned->second->queue);
                 if (result != VK_SUCCESS) return result;
+                if (owned->second->realCopyQueue) {
+                    const auto computeResult = lower(owned->second->realCopyQueue);
+                    if (computeResult != VK_SUCCESS) return computeResult;
+                }
             }
         }
         return lower(queue);
@@ -1771,6 +1875,12 @@ namespace {
             if (const auto found = instance_info->presentWaitObservers.find(swapchain);
                     found != instance_info->presentWaitObservers.end())
                 observer = found->second;
+        }
+        if (dma::active(swapchain)) {
+            if (!observer || !observer->readerRunning() || !lowerId) return VK_ERROR_OUT_OF_DATE_KHR;
+            const auto duration = std::chrono::nanoseconds(std::min<uint64_t>(remaining, 2000000000ULL));
+            if (observer->waitSettled(swapchain, lowerId, duration)) return VK_SUCCESS;
+            return remaining > 2000000000ULL ? VK_ERROR_OUT_OF_DATE_KHR : VK_TIMEOUT;
         }
         // A zero lower ID names no present, so the driver answers for it.
         if (!observer || lowerId == 0 || !observer->readerRunning()) return next(lowerId, remaining);
@@ -2195,6 +2305,7 @@ namespace {
             // Drain the maintenance1 lifetime proof and release every deferred
             // lower swapchain before forwarding the surface destruction.
             collectRetiredSwapchainsForSurface(surface);
+            dma::forget(surface);
             {
                 const std::lock_guard lock(instance_info->surfaceStateMutex);
                 instance_info->surfaceOrigins.erase(surface);
@@ -2263,12 +2374,14 @@ namespace {
             present_diagnostics::pacingDisplayProbeEnabled() || present_diagnostics::liveReadingsEnabled();
         if (result == VK_SUCCESS && createInfo && surface && instance_info) {
             try {
+                if (dma::enabled() && !layer_info->root.gamescopeSession())
+                    dma::remember(*surface, instance, *createInfo, layer_info->GetInstanceProcAddr);
                 auto observer = WaylandPresentationFeedback::create(createInfo->display, createInfo->surface, diagnostics);
                 if (observer) {
                     const std::lock_guard lock(instance_info->surfaceStateMutex);
                     instance_info->waylandPresentation.insert_or_assign(*surface, std::move(observer));
                 }
-            } catch (...) {} // Diagnostics cannot change surface creation.
+            } catch (...) {} // Optional observers cannot change surface creation.
         }
         return result;
     }
@@ -2336,7 +2449,7 @@ namespace {
             if (!reason) {
                 images = InternalSwapchainImages::create(vk, swapchain, application,
                     swapchainInfo.applicationExtent, swapchainInfo.images,
-                    imageCount, swapchainInfo.deferredPresentQueue);
+                    imageCount, swapchainInfo.deferredPresentQueue, swapchainInfo.dmabufQueue != VK_NULL_HANDLE);
                 if (!images) {
                     reason = "allocation-failed";
                 }
@@ -2373,6 +2486,7 @@ namespace {
         if (it == instance_info->devices.end())
             return VK_ERROR_INITIALIZATION_FAILED;
 
+        bool triedDma = false;
         VkSwapchainKHR createdSwapchain{VK_NULL_HANDLE};
         bool lowerSwapchainCreated{false};
         std::shared_ptr<LiveSwapchain> live;
@@ -2473,6 +2587,7 @@ namespace {
                 : selectPresentFamilyRoute(queues->second, sharingFamilies, workFamily,
                     ownedQueue != instance_info->deferredPresentQueues.end(), surfaceSupport);
             if (familyRoute == PresentFamilyRoute::Native) {
+                if (dma::enabled()) dma::select(info->surface, false, it->second, newInfo);
                 const auto result = createLowerSwapchain(newInfo, true);
                 if (result == VK_SUCCESS) {
                     createdSwapchain = *swapchain;
@@ -2490,18 +2605,29 @@ namespace {
             // extension on the instance. Both flags are ANDed over every shared instance (see InstanceInfo).
             const bool presentModeSurfaceQueries = instance_info->surfaceCapabilities2 &&
                 (instance_info->surfaceMaintenance1.khr || instance_info->surfaceMaintenance1.ext);
+            dma::Surface transport;
             auto modification =
                 layer_info->root.modifySwapchainCreateInfo(
                     it->second, newInfo, winePassThroughHdr, presentModeSurfaceQueries,
                     [&, newInfo = &newInfo]() {
                         auto driverInfo = *newInfo;
+                        if (dma::enabled() && surfaceOrigin(info->surface) == SurfaceOrigin::Wayland) {
+                            triedDma = true;
+                            const bool eligible = ownedQueue != instance_info->deferredPresentQueues.end() &&
+                                ownedQueue->second->realCopyQueue && familyRoute == PresentFamilyRoute::Caller &&
+                                layer_info->root.dmaOutputRequested() && dmabufEligible(*info, driverInfo,
+                                    !imageFormatListOf(info->pNext).empty());
+                            transport = dma::select(info->surface, eligible, it->second, driverInfo);
+                            if (transport) driverInfo.surface = dma::shadow(transport);
+                            else triedDma = false;
+                        }
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
                         // FI4c: the owned timing bits framegen-vulkan ORs into the request, and whether it added the timing
                         // bit (the application did not ask for it). A create ladder step can remove exactly these bits.
                         VkSwapchainCreateFlagsKHR ownedTimingFlagsAdded{};
                         bool ownedTimingAdded = false;
                         // Native surfaces negotiate their own Vulkan timing contract.
-                        if (instance_info->presentTimingDevices.contains(device) &&
+                        if (!transport && instance_info->presentTimingDevices.contains(device) &&
                                 driverInfo.presentMode == VK_PRESENT_MODE_FIFO_KHR) {
                             const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
                                 layer_info->GetInstanceProcAddr(it->second.inst(),
@@ -2625,6 +2751,11 @@ namespace {
                 const std::lock_guard lock(instance_info->presentWaitObserversMutex);
                 instance_info->presentWaitObservers.insert_or_assign(*swapchain, waylandPresentation);
             }
+            if (transport) {
+                if (!waylandReaderStarted) throw ls::error("DMA-BUF requires presentation feedback");
+                dma::create(transport, it->second, *swapchain, newInfo.imageFormat,
+                    newInfo.imageExtent, swapchainImages, ownedQueue->second->realCopyQueue);
+            }
             const SwapchainInfo swapchainInfo{
                 .images = std::move(swapchainImages),
                 .surface = info->surface,
@@ -2634,9 +2765,11 @@ namespace {
                 .waylandPresentation = std::move(waylandPresentation),
                 .deferredPresentQueue = ownedQueue != instance_info->deferredPresentQueues.end()
                     ? ownedQueue->second : nullptr,
+                .dmabufQueue = transport
+                    ? ownedQueue->second->realCopyQueue : VK_NULL_HANDLE,
                 .alternatePresentFamily = familyRoute == PresentFamilyRoute::Private,
                 .ownedPresentTiming = ownedPresentTiming,
-                .presentMetering = instance_info->presentMeteringDevices.contains(device),
+                .presentMetering = !transport && instance_info->presentMeteringDevices.contains(device),
                 .applicationPresentTiming = instance_info->applicationTimingDevices.contains(device),
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
                 // The forwarded create flags are driverInfo inside the create
@@ -2677,6 +2810,7 @@ namespace {
             // presentation path without attempting to construct framegen-vulkan's
             // optional backend.
             if (!layer_info->root.active()) {
+                if (transport) throw ls::error("DMA-BUF requires a managed swapchain");
                 layer_info->root.swapchains.publish(*swapchain, live);
                 lowerSwapchainCreated = false;
                 return res;
@@ -2693,6 +2827,7 @@ namespace {
                     instance_info->presentRetirementDevices.contains(device)
                 );
             } catch (const std::exception& e) {
+                if (transport) throw;
                 layer_info->root.swapchains.publish(*swapchain, live);
                 lowerSwapchainCreated = false;
                 std::cerr << "framegen-vulkan: frame-generation context initialization "
@@ -2746,6 +2881,16 @@ namespace {
             installInternalSwapchainImages(*live, modification.applicationMaxImageCount, *info, *swapchain,
                 swapchainInfo);
 
+            if (transport && !live->images) throw ls::error("DMA-BUF requires internal game images");
+            if (present_diagnostics::pacingProfileEnabled() && surfaceOrigin(info->surface) == SurfaceOrigin::Wayland) {
+                std::ostringstream line;
+                line << "framegen-vulkan: present diagnostics: operation=dmabuf-output swapchain=" << *swapchain
+                     << " active=" << bool(transport) << " compute=" << swapchainInfo.dmabufQueue
+                     << " format=" << info->imageFormat << " colorspace=" << info->imageColorSpace
+                     << " width=" << info->imageExtent.width << " height=" << info->imageExtent.height
+                     << " images=" << swapchainInfo.images.size() << '\n';
+                present_diagnostics::writePacingProfileRecords(line.str());
+            }
             // RA1: the Reflex attribution entry of this managed swapchain (native paths have none).
             static_cast<void>(ReflexPresentAttributionRegistry::get(*swapchain));
             layer_info->root.swapchains.publish(*swapchain, live);
@@ -2754,11 +2899,19 @@ namespace {
             return res;
         } catch (const ls::vulkan_error& e) {
             rollbackCreatedSwapchain();
+            if (triedDma && !info->oldSwapchain && dma::fallback(info->surface)) {
+                std::cerr << "framegen-vulkan: DMA-BUF unavailable, retrying Vulkan WSI: " << e.what() << '\n';
+                return myvkCreateSwapchainKHR(device, info, alloc, swapchain);
+            }
             std::cerr << "framegen-vulkan: swapchain creation failed:\n";
             std::cerr << "- " << e.what() << '\n';
             return e.error();
         } catch (const std::exception& e) {
             rollbackCreatedSwapchain();
+            if (triedDma && !info->oldSwapchain && dma::fallback(info->surface)) {
+                std::cerr << "framegen-vulkan: DMA-BUF unavailable, retrying Vulkan WSI: " << e.what() << '\n';
+                return myvkCreateSwapchainKHR(device, info, alloc, swapchain);
+            }
             std::cerr << "framegen-vulkan: swapchain creation failed:\n";
             std::cerr << "- " << e.what() << '\n';
             return VK_ERROR_INITIALIZATION_FAILED;

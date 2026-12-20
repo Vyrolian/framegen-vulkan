@@ -20,7 +20,9 @@ namespace {
     /// create a image
     ls::owned_ptr<VkImage> createImage(const vk::Vulkan& vk,
             VkExtent2D extent, VkFormat format, VkImageUsageFlags usage,
-            bool external) {
+            bool external, uint32_t additionalFamily) {
+        const uint32_t families[] = {vk.queueFamilyIndex(), additionalFamily};
+        const bool shared = additionalFamily != VK_QUEUE_FAMILY_IGNORED && additionalFamily != families[0];
         VkImage handle{};
 
         const VkExternalMemoryImageCreateInfo externalInfo{
@@ -41,7 +43,9 @@ namespace {
             .arrayLayers = 1,
             .samples = VK_SAMPLE_COUNT_1_BIT,
             .usage = usage,
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .sharingMode = shared ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = shared ? 2u : 0u,
+            .pQueueFamilyIndices = shared ? families : nullptr,
         };
         auto res = vk.df().CreateImage(vk.dev(), &imageInfo, VK_NULL_HANDLE, &handle);
         if (res != VK_SUCCESS)
@@ -169,7 +173,7 @@ Image::Image(const vk::Vulkan& vk,
             VkImageUsageFlags usage,
             std::optional<int> importFd,
             std::optional<int*> exportFd,
-            std::shared_ptr<ImageMemoryPool> internalPool) :
+            std::shared_ptr<ImageMemoryPool> internalPool, uint32_t additionalFamily) :
         extent(extent), externalMemory(importFd.has_value() || exportFd.has_value()) {
     const int incomingFd = importFd.value_or(-1);
     ls::FileDescriptorScope imported{{&incomingFd, 1}};
@@ -178,7 +182,7 @@ Image::Image(const vk::Vulkan& vk,
             "external Vulkan images cannot use the internal image pool"
         );
     const bool sharedMemory = importFd.has_value() || exportFd.has_value();
-    this->image = createImage(vk, extent, format, usage, sharedMemory);
+    this->image = createImage(vk, extent, format, usage, sharedMemory, additionalFamily);
     if (internalPool) {
         this->pooledMemory = internalPool->bind(*this->image);
     } else {

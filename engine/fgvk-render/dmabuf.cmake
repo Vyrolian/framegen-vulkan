@@ -1,0 +1,35 @@
+# Optional 64-bit Wayland transport. Generate protocol bindings in the build tree.
+if(NOT FGVK_WAYLAND_DMABUF OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    return()
+endif()
+find_package(PkgConfig QUIET)
+find_program(WAYLAND_SCANNER wayland-scanner)
+if(NOT PkgConfig_FOUND OR NOT WAYLAND_SCANNER)
+    return()
+endif()
+pkg_check_modules(DMABUF QUIET IMPORTED_TARGET wayland-client>=1.20 libdrm>=2.4.110)
+pkg_get_variable(protocols wayland-protocols pkgdatadir)
+set(names stable/linux-dmabuf/linux-dmabuf-v1
+          staging/linux-drm-syncobj/linux-drm-syncobj-v1
+          staging/tearing-control/tearing-control-v1)
+foreach(path IN LISTS names)
+    if(NOT DMABUF_FOUND OR NOT EXISTS "${protocols}/${path}.xml")
+        message(STATUS "Using Vulkan WSI only (optional Wayland DMA-BUF dependencies unavailable)")
+        return()
+    endif()
+endforeach()
+enable_language(C)
+foreach(path IN LISTS names)
+    get_filename_component(name "${path}" NAME)
+    set(base "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+    set(xml "${protocols}/${path}.xml")
+    add_custom_command(OUTPUT "${base}.h" "${base}.c"
+        COMMAND "${WAYLAND_SCANNER}" client-header "${xml}" "${base}.h"
+        COMMAND "${WAYLAND_SCANNER}" private-code "${xml}" "${base}.c"
+        DEPENDS "${xml}" VERBATIM)
+    target_sources(fgvk-render PRIVATE "${base}.c" "${base}.h")
+endforeach()
+target_compile_definitions(fgvk-render PRIVATE FGVK_WAYLAND_DMABUF)
+target_include_directories(fgvk-render SYSTEM PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(fgvk-render PRIVATE PkgConfig::DMABUF)
+message(STATUS "Wayland DMA-BUF output enabled")

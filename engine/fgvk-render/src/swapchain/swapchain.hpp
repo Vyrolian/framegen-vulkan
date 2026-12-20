@@ -65,6 +65,8 @@ namespace fgvk::layer {
         bool winePassThroughHdr{false};
         std::shared_ptr<WaylandPresentationFeedback> waylandPresentation;
         std::shared_ptr<DeferredPresentQueue> deferredPresentQueue;
+        // Non-null only when the present callback commits to Wayland instead of Vulkan.
+        VkQueue dmabufQueue{};
         bool alternatePresentFamily{false};
         bool ownedPresentTiming{false};
         bool presentMetering{false};
@@ -422,6 +424,8 @@ namespace fgvk::layer {
             // One pre-recorded copy per swapchain image, from the slot destination to that
             // image, recorded lazily and cleared whenever the destination images
             // are replaced.
+            // Pool and transfer buffer must outlive the recorded copies.
+            std::shared_ptr<InternalSwapchainImages> generatedOwner;
             std::vector<vk::CommandBuffer> generatedCopies;
             // Binary signal of this pass's worker copy or skip, waited once by the next
             // generated pass of the same batch. Created and released with the staged resources.

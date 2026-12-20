@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "dma_barrier.hpp"
 
 #pragma once
 
@@ -62,8 +63,8 @@ namespace fgvk::layer::present_detail {
             const VkAccessFlags srcAccessMask,
             const VkAccessFlags dstAccessMask,
             const VkImageLayout oldLayout,
-            const VkImageLayout newLayout) {
-        return VkImageMemoryBarrier{
+            const VkImageLayout newLayout, uint32_t family = 0) {
+        auto output = VkImageMemoryBarrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = srcAccessMask,
             .dstAccessMask = dstAccessMask,
@@ -80,5 +81,6 @@ namespace fgvk::layer::present_detail {
                 .layerCount = 1
             }
         };
+        return dma::external(output, family);
     }
 }

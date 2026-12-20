@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "dma_barrier.hpp"
 
 #include "swapchain/present_layout.hpp"
 #include "swapchain/swapchain.hpp"
@@ -194,7 +195,8 @@ void Swapchain::createDeferredPresent(const vk::Vulkan& vk) {
             };
         }
         this->deferredPresent = std::make_unique<DeferredPresent>(this->info.deferredPresentQueue,
-            vk.df().QueuePresentKHR, vk.dev(), vk.df().QueueSubmit, std::move(drain));
+            dma::choose(this->info.dmabufQueue, vk.df().QueuePresentKHR), vk.dev(), vk.df().QueueSubmit,
+            std::move(drain), this->info.dmabufQueue);
         this->deferredPresent->setReflexMarkers(this->reflexMarkers);
         this->attachDeferredOnScreen();
     } catch (const std::exception&) {
@@ -484,15 +486,18 @@ VkResult Swapchain::queuePresentWithRetirementFence(
             if (this->onScreen) onScreenLowerId = this->onScreen->lowerIds().allocate();
 #endif
         };
+        const auto presentOutput = dma::choose(this->info.dmabufQueue, vk.df().QueuePresentKHR);
+        const auto privateQueue = this->info.dmabufQueue ? this->info.dmabufQueue :
+            (this->info.deferredPresentQueue ? this->info.deferredPresentQueue->queue : VK_NULL_HANDLE);
         const auto submitPresent = [&]() -> VkResult {
             this->realFramePacer.synchronousOutput();
             const auto observedPresent = [&](VkQueue selectedQueue, const VkPresentInfoKHR& selectedInfo) {
                 if (this->info.waylandPresentation)
                     return WaylandPresentationFeedback::observe(this->info.waylandPresentation.get(),
-                        vk.df().QueuePresentKHR, selectedQueue, selectedInfo, this->diagnosticsState.contextId,
+                        presentOutput, selectedQueue, selectedInfo, this->diagnosticsState.contextId,
                         this->sourceSerial, observation.generated,
                         &feedbackId);
-                return vk.df().QueuePresentKHR(selectedQueue, &selectedInfo);
+                return presentOutput(selectedQueue, &selectedInfo);
             };
             if (nativePrivatePresentQueueEligible(
                     static_cast<bool>(this->info.deferredPresentQueue))) {
@@ -506,12 +511,13 @@ VkResult Swapchain::queuePresentWithRetirementFence(
                     const VkResult presented = this->info.deferredPresentQueue->presentSyncLocked(info, [&] {
                         allocateOnScreen();
                         return attributedPresent(this->reflexMarkers, info.pSwapchains[0], this->reflexPresentId, [&] {
-                            return observedPresent(this->info.deferredPresentQueue->queue, info);
+                            return observedPresent(privateQueue, info);
                         });
                     });
                     // T4: the private queue marker, outside the timed present bracket.
-                    this->info.deferredPresentQueue->markPresentLocked(this->diagnosticsState.contextId,
-                        this->sourceSerial, feedbackId, observation.generated);
+                    if (!this->info.dmabufQueue)
+                        this->info.deferredPresentQueue->markPresentLocked(this->diagnosticsState.contextId,
+                            this->sourceSerial, feedbackId, observation.generated);
                     return presented;
                 }
                 if (this->onScreen) {
@@ -519,14 +525,14 @@ VkResult Swapchain::queuePresentWithRetirementFence(
                     return this->info.deferredPresentQueue->presentSyncLocked(info, [&] {
                         allocateOnScreen();
                         return attributedPresent(this->reflexMarkers, info.pSwapchains[0], this->reflexPresentId, [&] {
-                            return vk.df().QueuePresentKHR(this->info.deferredPresentQueue->queue, &info);
+                            return presentOutput(privateQueue, &info);
                         });
                     });
                 }
                 const std::lock_guard lock(this->info.deferredPresentQueue->mutex);
                 return this->info.deferredPresentQueue->presentSyncLocked(info, [&] {
                     return attributedPresent(this->reflexMarkers, info.pSwapchains[0], this->reflexPresentId, [&] {
-                        return vk.df().QueuePresentKHR(this->info.deferredPresentQueue->queue, &info);
+                        return presentOutput(privateQueue, &info);
                     });
                 });
             }
@@ -550,7 +556,7 @@ VkResult Swapchain::queuePresentWithRetirementFence(
         auto observed = observation;
         observed.queue = nativePrivatePresentQueueEligible(
             static_cast<bool>(this->info.deferredPresentQueue))
-            ? this->info.deferredPresentQueue->queue : queue;
+            ? privateQueue : queue;
         if (info.waitSemaphoreCount == 1 && info.pWaitSemaphores)
             observed.presentWait = info.pWaitSemaphores[0];
         if (info.swapchainCount == 1 && info.pImageIndices)

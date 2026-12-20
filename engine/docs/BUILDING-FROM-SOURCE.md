@@ -32,6 +32,8 @@ Install:
 - A multilib C++ toolchain when building the 32-bit Vulkan layer
 - A current stable Rust toolchain with `cargo` for the `engine/fgvk-ui` settings window and `fgvk <command>` entry point (`scripts/dev.sh fgvk-ui` builds it, `scripts/dev.sh test-fgvk-ui` tests it); the packagers need it too
 
+For optional [Wayland DMA-BUF output](WSI-ISOLATION.md#wayland-dma-buf-output) on 64-bit builds, install a C compiler, pkg-config, wayland-scanner, wayland-client 1.20 or newer, libdrm 2.4.110 or newer and wayland-protocols with stable linux-dmabuf-v1, staging linux-drm-syncobj-v1 and staging tearing-control-v1. CMake generates private protocol bindings in the build tree. Check for `Wayland DMA-BUF output enabled` at configure time. Missing protocol dependencies, a 32-bit target or `-DFGVK_WAYLAND_DMABUF=OFF` retain the Vulkan WSI path.
+
 Package names vary by distribution. These commands cover common Debian/Ubuntu and Arch installations:
 
 ```bash

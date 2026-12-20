@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "dma_barrier.hpp"
 
 #include "swapchain/present_layout.hpp"
+#include <sstream>
 #include "swapchain/internal_images.hpp"
 
 #include "swapchain/deferred_present.hpp"
@@ -45,8 +47,8 @@ namespace fgvk::layer {
 
         VkImageMemoryBarrier barrier(const VkImage image,
                 const VkAccessFlags srcAccess, const VkAccessFlags dstAccess,
-                const VkImageLayout oldLayout, const VkImageLayout newLayout) {
-            return VkImageMemoryBarrier{
+                const VkImageLayout oldLayout, const VkImageLayout newLayout, uint32_t family = 0) {
+            auto output = VkImageMemoryBarrier{
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .srcAccessMask = srcAccess,
                 .dstAccessMask = dstAccess,
@@ -63,6 +65,7 @@ namespace fgvk::layer {
                     .layerCount = 1,
                 },
             };
+        return dma::external(output, family);
         }
 
         // F10: a timeline counter read for the host acquire path. It never waits, and a failed
@@ -104,6 +107,78 @@ namespace fgvk::layer {
         // worker, so it is guarded by the leaf mutex below.
         uint64_t lastReleaseValue{0};
         uint64_t lastCallReleaseValue{0};
+        bool computeOutput{};
+        VkCommandPool computeCopyPool{};
+        // Only used on the extra compute queue. Reuse is ordered across submits
+        // by the transfer barrier before the next write.
+        VkBuffer scratch{};
+        VkDeviceMemory scratchMemory{};
+        VkCommandPool genPool{};
+        // Only the private compute queue uses scratch. The first transfer
+        // barrier orders reuse after either kind of output.
+        void viaBuffer(VkCommandBuffer cmd, VkImage source, VkImage target) const {
+            constexpr VkImageSubresourceLayers subresource{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+            const VkBufferImageCopy copy{
+                .imageSubresource = subresource, .imageExtent = {extent.width, extent.height, 1},
+            };
+            VkBufferMemoryBarrier barrier{
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = scratch, .offset = 0, .size = VK_WHOLE_SIZE,
+            };
+            funcs.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, nullptr, 1, &barrier, 0, nullptr);
+            funcs.CmdCopyImageToBuffer(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch, 1, &copy);
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            funcs.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, nullptr, 1, &barrier, 0, nullptr);
+            funcs.CmdCopyBufferToImage(cmd, scratch, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        }
+        bool allocateScratch(const vk::Vulkan& vk, VkFormat format) {
+            if (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_B8G8R8A8_UNORM) return false;
+            constexpr VkDeviceSize bytes = 4;
+            const VkBufferCreateInfo info{
+                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .size = VkDeviceSize{extent.width} * extent.height * bytes,
+                .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            };
+            VkBuffer handle{};
+            if (funcs.CreateBuffer(device, &info, nullptr, &handle) != VK_SUCCESS) return false;
+            scratch = handle;
+            VkMemoryRequirements bounds{};
+            funcs.GetBufferMemoryRequirements(device, scratch, &bounds);
+            const auto type = vk.findMemoryTypeIndex(bounds.memoryTypeBits, false);
+            if (!type) return false;
+            const VkMemoryDedicatedAllocateInfo dedicated{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                .buffer = scratch,
+            };
+            const VkMemoryAllocateInfo alloc{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .pNext = &dedicated, .allocationSize = bounds.size, .memoryTypeIndex = *type,
+            };
+            VkDeviceMemory memory{};
+            if (funcs.AllocateMemory(device, &alloc, nullptr, &memory) != VK_SUCCESS) return false;
+            scratchMemory = memory;
+            if (funcs.BindBufferMemory(device, scratch, scratchMemory, 0) != VK_SUCCESS) return false;
+            std::ostringstream line;
+            line << "framegen-vulkan: present diagnostics: operation=queue-buffer swapchain=" << lowerSwapchain
+                 << " format=" << static_cast<int>(format) << " width=" << extent.width
+                 << " height=" << extent.height << " bytes=" << info.size << '\n';
+            std::cerr << line.str();
+            if (present_diagnostics::pacingProfileEnabled())
+                present_diagnostics::writePacingProfileRecords(line.str());
+            return true;
+        }
+        std::optional<vk::TimelineSemaphore> computeRelease;
+        uint64_t lastComputeReleaseValue{};
+        std::vector<std::optional<vk::CommandBuffer>> computeCopies;
+        uint64_t lastRejectedComputeReleaseValue{};
         // Release value of the last rejected output. The retirement path waits for it.
         uint64_t lastRejectedRealReleaseValue{0};
         uint64_t lastRejectedCallReleaseValue{0};
@@ -137,9 +212,8 @@ namespace fgvk::layer {
         present_diagnostics::Clock::time_point copyClockAt{};
         uint64_t copyContext{};
         std::vector<char> copyTimed, copyPending;
-        // FI2: 1 for a pending copy submitted on the game queue, 0 for the private queue (the copy's `queue=` field).
-        std::vector<char> copyPendingGame;
-        // FI2b rule 6: the release value a pending copy signals on its timeline (copyPendingGame picks it). Its
+        std::vector<ReleaseTimeline> copyPendingTimeline;
+        // FI2b rule 6: the release value a pending copy signals on its timeline (copyPendingTimeline picks it). Its
         // timestamps are read only once that value is reached.
         std::vector<uint64_t> copyPendingValue;
         std::vector<uint64_t> copyPendingSource;
@@ -173,7 +247,7 @@ namespace fgvk::layer {
         bool createImages(const vk::Vulkan& vk, const VkSwapchainCreateInfoKHR& application,
                 uint32_t imageCount);
         VkCommandBuffer copyCommandFor(const vk::Vulkan& vk, uint32_t applicationIndex,
-                uint32_t lowerIndex);
+                uint32_t lowerIndex, bool compute = false);
         // Caller holds queue->mutex. Submits one release-timeline signal on
         // submitQueue, after waits, and frees applicationIndex at that value. Callers
         // pass the private queue, which also signals the F9c tail. On failure the image
@@ -182,10 +256,12 @@ namespace fgvk::layer {
             std::span<const VkSemaphore> waits, VkFence fence = VK_NULL_HANDLE);
         // FI2b: the timeline semaphore of a value on the given timeline.
         [[nodiscard]] VkSemaphore timelineHandle(const ReleaseTimeline timeline) const {
-            return timelineHandleOf(std::array{release->handle(), callRelease->handle()}, timeline);
+            return timelineHandleOf(std::array{release->handle(), callRelease->handle(),
+                computeRelease ? computeRelease->handle() : VK_NULL_HANDLE}, timeline);
         }
         // FI2b, caller holds queue->mutex: the last value submitted on a timeline.
         [[nodiscard]] uint64_t& lastValueOf(const ReleaseTimeline timeline) noexcept {
+            if (timeline == ReleaseTimeline::Compute) return lastComputeReleaseValue;
             return timeline == ReleaseTimeline::Private ? lastReleaseValue : lastCallReleaseValue;
         }
         // FI2b, caller holds queue->mutex: the release signal of a submit on submitQueue. The private queue
@@ -215,6 +291,27 @@ namespace fgvk::layer {
             const uint32_t imageCount) {
         extent = applicationExtent;
         copyFamily = vk.queueFamilyIndex();
+        if (computeOutput && queue->realCopyQueue) {
+            const VkCommandPoolCreateInfo info{
+                .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                .queueFamilyIndex = queue->realCopyFamily,
+            };
+            const auto result = funcs.CreateCommandPool(device, &info, nullptr, &computeCopyPool);
+            if (result != VK_SUCCESS) {
+                computeCopyPool = VK_NULL_HANDLE;
+                std::cerr << "framegen-vulkan: compute real copy unavailable: command pool result="
+                          << static_cast<int>(result) << '\n';
+            } else {
+                VkCommandPool created{};
+                if (funcs.CreateCommandPool(device, &info, nullptr, &created) != VK_SUCCESS) return false;
+                genPool = created;
+                computeRelease.emplace(vk, 0);
+                if (!allocateScratch(vk, application.imageFormat)) {
+                    std::cerr << "framegen-vulkan: DMA-BUF transfer buffer unavailable\n";
+                    return false;
+                }
+            }
+        }
         lowerImages.assign(lowerHandles.begin(), lowerHandles.end());
         const size_t lowerCount = lowerImages.size();
 
@@ -248,6 +345,12 @@ namespace fgvk::layer {
             lowerFences.push_back(fence);
         }
         copies.resize(static_cast<size_t>(imageCount) * lowerCount);
+        if (computeCopyPool) computeCopies.resize(copies.size());
+        if (computeOutput)
+            std::cerr << "framegen-vulkan: DMA-BUF real copy: mode="
+                      << (computeCopyPool ? "compute" : "graphics")
+                      << " graphics_family=" << copyFamily
+                      << " compute_family=" << queue->realCopyFamily << '\n';
         return true;
     }
 
@@ -266,6 +369,7 @@ namespace fgvk::layer {
         const VkImageCreateFlags flags = internalImageCreateFlags(application.flags);
         const bool chainFormatList = (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0 &&
             !viewFormats.empty();
+        const std::array sharedFamilies{copyFamily, queue->realCopyFamily};
         images.reserve(imageCount);
         memories.reserve(imageCount);
         for (uint32_t i = 0; i < imageCount; ++i) {
@@ -281,9 +385,10 @@ namespace fgvk::layer {
                 .samples = VK_SAMPLE_COUNT_1_BIT,
                 .tiling = VK_IMAGE_TILING_OPTIMAL,
                 .usage = application.imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                .sharingMode = application.imageSharingMode,
-                .queueFamilyIndexCount = application.queueFamilyIndexCount,
-                .pQueueFamilyIndices = application.pQueueFamilyIndices,
+                .sharingMode = computeOutput ? VK_SHARING_MODE_CONCURRENT : application.imageSharingMode,
+                .queueFamilyIndexCount = computeOutput ? static_cast<uint32_t>(sharedFamilies.size())
+                    : application.queueFamilyIndexCount,
+                .pQueueFamilyIndices = computeOutput ? sharedFamilies.data() : application.pQueueFamilyIndices,
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
             };
             VkImage image{VK_NULL_HANDLE};
@@ -322,13 +427,14 @@ namespace fgvk::layer {
     // earlier execution is still pending, because the copy does not depend on
     // the state of any earlier execution.
     VkCommandBuffer InternalSwapchainImages::Impl::copyCommandFor(const vk::Vulkan& vk,
-            const uint32_t applicationIndex, const uint32_t lowerIndex) {
-        auto& slot = copies.at(static_cast<size_t>(applicationIndex) * lowerImages.size() + lowerIndex);
+            const uint32_t applicationIndex, const uint32_t lowerIndex, const bool compute) {
+        const size_t pair = static_cast<size_t>(applicationIndex) * lowerImages.size() + lowerIndex;
+        auto& slot = (compute ? computeCopies : copies).at(pair);
         if (!slot) {
             const VkImage source = images.at(applicationIndex);
             const VkImage target = lowerImages.at(lowerIndex);
             try {
-                slot.emplace(vk);
+                slot.emplace(vk, compute ? computeCopyPool : vk.cmdpool());
                 slot->begin(vk, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
                 // The app's present layout maps to GENERAL on its private image.
                 // The lower image is discarded because the whole extent is written.
@@ -336,22 +442,50 @@ namespace fgvk::layer {
                     barrier(source, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                         present_layout::backingLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
                     barrier(target, VK_ACCESS_NONE, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, compute ? queue->realCopyFamily : copyFamily),
                 };
                 const std::array postBarriers{
                     barrier(source, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, present_layout::backingLayout),
                     barrier(target, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, compute ? queue->realCopyFamily : copyFamily),
                 };
-                const size_t pair = static_cast<size_t>(applicationIndex) * lowerImages.size() + lowerIndex;
                 const auto first = static_cast<uint32_t>(pair * 2);
                 if (copyTimes) {
                     // The submit's waits block the transfer stage, so the start stamp follows them.
                     copyTimes->reset(slot->handle(), first, 2);
                     copyTimes->write(slot->handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, first);
                 }
-                slot->blitImage(vk, preBarriers, {source, target}, extent, postBarriers);
+                if (computeOutput) {
+                    auto acquireBarriers = preBarriers;
+                    acquireBarriers.front().srcAccessMask = VK_ACCESS_NONE;
+                    auto releaseBarriers = postBarriers;
+                    for (auto& releaseBarrier : releaseBarriers)
+                        releaseBarrier.dstAccessMask = VK_ACCESS_NONE;
+                    const auto cmd = slot->handle();
+                    // Both image transitions must wait at the same stage as the submit's semaphores.
+                    funcs.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(acquireBarriers.size()),
+                        acquireBarriers.data());
+                    constexpr VkImageSubresourceLayers subresource{
+                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1,
+                    };
+                    const VkImageCopy region{
+                        .srcSubresource = subresource, .dstSubresource = subresource,
+                        .extent = {extent.width, extent.height, 1},
+                    };
+                    if (compute) {
+                        viaBuffer(cmd, source, target);
+                    } else {
+                        funcs.CmdCopyImage(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                    }
+                    funcs.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                        0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(releaseBarriers.size()),
+                        releaseBarriers.data());
+                } else {
+                    slot->blitImage(vk, preBarriers, {source, target}, extent, postBarriers);
+                }
                 if (copyTimes) {
                     copyTimes->write(slot->handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, first + 1);
                     copyTimed.at(pair) = 1;
@@ -424,6 +558,7 @@ namespace fgvk::layer {
                 // Even if no drain could be submitted, destruction must still cover the
                 // copy that wrote the lower image, including a call-side preparation.
                 lastRejectedRealReleaseValue = lastReleaseValue;
+                lastRejectedComputeReleaseValue = lastComputeReleaseValue;
                 // Generated copies signal the private queue tail, not the real release.
                 lastRejectedTailValue = queue->tailNext;
                 const std::lock_guard leafLock(leaf);
@@ -450,13 +585,14 @@ namespace fgvk::layer {
     InternalSwapchainImages::Impl::~Impl() {
         // Wait for the last copy so no pending GPU work reads the images or
         // signals the semaphores that are destroyed below. FI2b: a copy may have
-        // signalled either timeline, so both are waited, all of them at once.
-        if (release && callRelease && (lastReleaseValue != 0 || lastCallReleaseValue != 0)) {
-            const std::array handles{release->handle(), callRelease->handle()};
-            const std::array values{lastReleaseValue, lastCallReleaseValue};
+        // signalled a release timeline on the graphics, game or compute queue.
+        if (release && callRelease && (lastReleaseValue || lastCallReleaseValue || lastComputeReleaseValue)) {
+            const std::array handles{release->handle(), callRelease->handle(),
+                computeRelease ? computeRelease->handle() : VK_NULL_HANDLE};
+            const std::array values{lastReleaseValue, lastCallReleaseValue, lastComputeReleaseValue};
             const VkSemaphoreWaitInfo waitInfo{
                 .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                .semaphoreCount = static_cast<uint32_t>(handles.size()),
+                .semaphoreCount = computeRelease ? 3u : 2u,
                 .pSemaphores = handles.data(),
                 .pValues = values.data(),
             };
@@ -466,6 +602,11 @@ namespace fgvk::layer {
             }
         }
         copies.clear();
+        computeCopies.clear();
+        if (genPool) funcs.DestroyCommandPool(device, genPool, nullptr);
+        if (scratch) funcs.DestroyBuffer(device, scratch, nullptr);
+        if (scratchMemory) funcs.FreeMemory(device, scratchMemory, nullptr);
+        if (computeCopyPool) funcs.DestroyCommandPool(device, computeCopyPool, nullptr);
         lowerAcquire.clear();
         copied.clear();
         handoff.clear();
@@ -493,13 +634,15 @@ namespace fgvk::layer {
             const vk::Vulkan& vk, const VkSwapchainKHR lowerSwapchain,
             const VkSwapchainCreateInfoKHR& application,
             const VkExtent2D extent, const std::span<const VkImage> lowerImages,
-            const uint32_t imageCount, std::shared_ptr<DeferredPresentQueue> queue) {
+            const uint32_t imageCount, std::shared_ptr<DeferredPresentQueue> queue,
+            const bool computeOutput) {
         if (imageCount < InternalImageRing::minCount || imageCount > InternalImageRing::maxCount ||
                 lowerImages.size() < 2 || !queue || queue->queue == VK_NULL_HANDLE ||
                 lowerSwapchain == VK_NULL_HANDLE) {
             return nullptr;
         }
         auto state = std::make_unique<Impl>(vk, lowerSwapchain, imageCount, std::move(queue));
+        state->computeOutput = computeOutput;
         try {
             if (!state->initialize(vk, application, extent, lowerImages, imageCount))
                 return nullptr;
@@ -799,6 +942,23 @@ namespace fgvk::layer {
         return static_cast<uint32_t>(impl->lowerImages.size());
     }
 
+    VkCommandPool InternalSwapchainImages::generatedPool() const noexcept { return impl->genPool; }
+
+    void InternalSwapchainImages::recordGeneratedTransfer(VkCommandBuffer cmd, VkImage source, VkImage target) const {
+        constexpr auto stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        const std::array before{
+            barrier(source, 0, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            barrier(target, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, impl->queue->realCopyFamily),
+        };
+        impl->funcs.CmdPipelineBarrier(cmd, stage, stage, 0, 0, nullptr, 0, nullptr, 2, before.data());
+        impl->viaBuffer(cmd, source, target);
+        const std::array after{
+            barrier(source, VK_ACCESS_TRANSFER_READ_BIT, 0, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+            barrier(target, VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, impl->queue->realCopyFamily),
+        };
+        impl->funcs.CmdPipelineBarrier(cmd, stage, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 2, after.data());
+    }
+
     uint32_t InternalSwapchainImages::applicationImageCount() const noexcept {
         return static_cast<uint32_t>(impl->images.size());
     }
@@ -1025,8 +1185,11 @@ namespace fgvk::layer {
     VkResult InternalSwapchainImages::ensureCopies(const vk::Vulkan& vk,
             const uint32_t applicationIndex) {
         try {
-            for (uint32_t lowerIndex = 0; lowerIndex < impl->lowerImages.size(); ++lowerIndex)
+            for (uint32_t lowerIndex = 0; lowerIndex < impl->lowerImages.size(); ++lowerIndex) {
                 static_cast<void>(impl->copyCommandFor(vk, applicationIndex, lowerIndex));
+                if (impl->computeCopyPool)
+                    static_cast<void>(impl->copyCommandFor(vk, applicationIndex, lowerIndex, true));
+            }
             return VK_SUCCESS;
         } catch (const ls::vulkan_error& error) {
             return error.error();
@@ -1040,16 +1203,21 @@ namespace fgvk::layer {
             const std::span<const VkSemaphore> waits) {
         VkResult result = VK_ERROR_UNKNOWN;
         // FI2b: the copy signals the release timeline of its submit queue.
-        const ReleaseSignal signal = impl->releaseSignalOn(queue);
+        const bool compute = impl->computeCopyPool && queue == impl->queue->queue;
+        const ReleaseSignal signal = compute
+            ? ReleaseSignal{ReleaseTimeline::Compute, impl->lastComputeReleaseValue + 1}
+            : impl->releaseSignalOn(queue);
         try {
-            const auto& recorded = impl->copies.at(
+            const auto& recorded = (compute ? impl->computeCopies : impl->copies).at(
                 static_cast<size_t>(applicationIndex) * impl->lowerImages.size() + lowerIndex);
             if (recorded) {
                 const VkCommandBuffer command = recorded->handle();
                 std::vector<VkSemaphore> allWaits(waits.begin(), waits.end());
                 allWaits.push_back(impl->lowerAcquire.at(slot).handle());
                 const std::vector<uint64_t> waitValues(allWaits.size(), 0);
-                const std::vector<VkPipelineStageFlags> stages(allWaits.size(), VK_PIPELINE_STAGE_TRANSFER_BIT);
+                // The graphics blit begins with a TOP_OF_PIPE layout transition.
+                // Order it after both the acquire and the source writer too.
+                const std::vector<VkPipelineStageFlags> stages(allWaits.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
                 const std::array<VkSemaphore, 2> signals{
                     impl->copied.at(lowerIndex).handle(), impl->timelineHandle(signal.timeline),
                 };
@@ -1077,10 +1245,15 @@ namespace fgvk::layer {
                     const std::lock_guard leafLock(impl->leaf);
                     collectCopyTimestampsLocked(pair);
                 }
-                result = queue == impl->queue->queue
-                    ? submitPrivate(*impl->queue, impl->funcs.QueueSubmit, submit, impl->lowerFences.at(slot),
-                        SubmitTag{.kind = submitKindCopy, .applicationIndex = applicationIndex, .lowerIndex = lowerIndex})
-                    : impl->funcs.QueueSubmit(queue, 1, &submit, impl->lowerFences.at(slot));
+                if (compute) {
+                    result = impl->funcs.QueueSubmit(impl->queue->realCopyQueue, 1, &submit,
+                        impl->lowerFences.at(slot));
+                } else {
+                    result = queue == impl->queue->queue
+                        ? submitPrivate(*impl->queue, impl->funcs.QueueSubmit, submit, impl->lowerFences.at(slot),
+                            SubmitTag{.kind = submitKindCopy, .applicationIndex = applicationIndex, .lowerIndex = lowerIndex})
+                        : impl->funcs.QueueSubmit(queue, 1, &submit, impl->lowerFences.at(slot));
+                }
                 if (result == VK_SUCCESS) {
                     {
                         const std::lock_guard leafLock(impl->leaf);
@@ -1089,7 +1262,7 @@ namespace fgvk::layer {
                             impl->copyPendingValue.at(pair) = signal.value;
                             impl->copyPendingSource.at(pair) = applicationIndex < impl->images.size()
                                 ? impl->copySource[applicationIndex].load(std::memory_order_relaxed) : 0;
-                            impl->copyPendingGame.at(pair) = queue != impl->queue->queue ? 1 : 0;
+                            impl->copyPendingTimeline.at(pair) = signal.timeline;
                         }
                         impl->lastValueOf(signal.timeline) = signal.value;
                     }
@@ -1125,7 +1298,7 @@ namespace fgvk::layer {
             impl->copyContext = context;
             impl->copyTimed.assign(pairs, 0);
             impl->copyPending.assign(pairs, 0);
-            impl->copyPendingGame.assign(pairs, 0);
+            impl->copyPendingTimeline.assign(pairs, ReleaseTimeline::Private);
             impl->copyPendingValue.assign(pairs, 0);
             impl->copyPendingSource.assign(pairs, 0);
             impl->copySource = std::move(sources);
@@ -1157,8 +1330,7 @@ namespace fgvk::layer {
             // (the copy's reset runs inside it), and those read back as available. Reading them early gave
             // game-queue records 100+ ms before their call. So a pending copy is read only once its timeline
             // has reached its value. A zero-timeout wait only polls, and VK_SUCCESS means the value was reached.
-            const VkSemaphore timelineSemaphore = impl->timelineHandle(impl->copyPendingGame[pair]
-                ? ReleaseTimeline::Call : ReleaseTimeline::Private);
+            const VkSemaphore timelineSemaphore = impl->timelineHandle(impl->copyPendingTimeline[pair]);
             const VkSemaphoreWaitInfo ranInfo{
                 .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
                 .semaphoreCount = 1,
@@ -1187,7 +1359,8 @@ namespace fgvk::layer {
             }
             impl->copyPending[pair] = 0;
             present_diagnostics::logPacingRealCopyGpu(impl->copyContext, impl->copyPendingSource[pair],
-                available, startNs, endNs, impl->copyPendingGame[pair] != 0);
+                available, startNs, endNs, impl->copyPendingTimeline[pair] == ReleaseTimeline::Call,
+                impl->copyPendingTimeline[pair] == ReleaseTimeline::Compute);
         }
     }
 
@@ -1305,19 +1478,26 @@ namespace fgvk::layer {
     }
 
     VkResult InternalSwapchainImages::waitForRejectedRealRelease(const uint64_t timeoutNs) {
-        std::array<uint64_t, 3> values{};
+        std::array<uint64_t, 4> values{};
         {
             const std::lock_guard queueLock(impl->queue->mutex);
             values = {impl->lastRejectedRealReleaseValue, impl->lastRejectedCallReleaseValue,
-                impl->lastRejectedTailValue};
+                impl->lastRejectedTailValue, impl->lastRejectedComputeReleaseValue};
         }
-        if (!values[0] && !values[1] && !values[2]) return VK_SUCCESS;
+        if (!values[0] && !values[1] && !values[2] && !values[3]) return VK_SUCCESS;
         // A successful private drain also covers the call-side copy it waited on.
         // A rejected drain records the last submitted values on the two queues.
-        const std::array handles{impl->release->handle(), impl->callRelease->handle(), impl->queue->tail};
+        std::array handles{impl->release->handle(), impl->callRelease->handle(), impl->queue->tail,
+            impl->computeRelease ? impl->computeRelease->handle() : VK_NULL_HANDLE};
+        uint32_t count{};
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (!values[i]) continue;
+            handles[count] = handles[i];
+            values[count++] = values[i];
+        }
         const VkSemaphoreWaitInfo waitInfo{
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = values[2] ? 3u : values[1] ? 2u : 1u,
+            .semaphoreCount = count,
             .pSemaphores = handles.data(),
             .pValues = values.data(),
         };

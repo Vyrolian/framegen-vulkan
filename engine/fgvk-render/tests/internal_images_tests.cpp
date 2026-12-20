@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "swapchain/internal_images.hpp"
+#include "swapchain/dmabuf_policy.hpp"
 #include "swapchain/live_registry.hpp"
 #include "swapchain/retirement.hpp"
 
@@ -28,6 +29,46 @@ namespace {
             return;
         std::cerr << "FAIL: " << message << '\n';
         std::exit(1);
+    }
+
+    void testDmabufEligibility() {
+        VkSwapchainCreateInfoKHR app{
+            .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+            .minImageCount = 3,
+            .imageFormat = VK_FORMAT_R8G8B8A8_UNORM,
+            .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+            .imageExtent = {1920, 1080},
+            .imageArrayLayers = 1,
+            .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+            .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            .presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR,
+        };
+        expect(dmabufEligible(app, app, false), "ordinary SDR output should be eligible");
+        auto lower = app;
+        lower.imageExtent.width /= 2;
+        expect(!dmabufEligible(app, lower, false), "scaled output bypassed WSI");
+        lower = app;
+        lower.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        expect(!dmabufEligible(app, lower, false), "FIFO output bypassed WSI");
+        lower = app;
+        lower.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        expect(!dmabufEligible(app, lower, false), "missing transfer usage accepted");
+        app.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+        expect(dmabufEligible(app, app, false), "BGRA output should be eligible");
+        app.flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+        expect(!dmabufEligible(app, app, false) && dmabufEligible(app, app, true),
+            "mutable output must include view formats");
+        app.flags = 0;
+        app.imageColorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+        expect(!dmabufEligible(app, app, false), "HDR output bypassed WSI");
+        app.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        app.compositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+        expect(!dmabufEligible(app, app, false), "alpha output bypassed WSI");
+        app.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        app.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+        expect(!dmabufEligible(app, app, false), "concurrent output bypassed WSI");
     }
 
     void testRingFifoOrder() {
@@ -529,11 +570,14 @@ namespace {
     void testTimelineHandleSelection() {
         const auto privateHandle = handleOf<VkSemaphore>(0x30);
         const auto callHandle = handleOf<VkSemaphore>(0x40);
-        const std::array timelines{privateHandle, callHandle};
+        const auto computeHandle = handleOf<VkSemaphore>(0x50);
+        const std::array timelines{privateHandle, callHandle, computeHandle};
         expect(timelineHandleOf(timelines, ReleaseTimeline::Private) == privateHandle,
             "a private-timeline value was not waited or signalled on the private semaphore");
         expect(timelineHandleOf(timelines, ReleaseTimeline::Call) == callHandle,
             "a call-timeline value was waited on the private semaphore");
+        expect(timelineHandleOf(timelines, ReleaseTimeline::Compute) == computeHandle,
+            "a compute-timeline value was waited on another semaphore");
     }
 
     void testReplacementBoundary() {
@@ -651,6 +695,7 @@ namespace {
 }
 
 int main() {
+    testDmabufEligibility();
     testRingFifoOrder();
     testReleaseJoinsTailWithComplete();
     testInvalidOperationsChangeNothing();

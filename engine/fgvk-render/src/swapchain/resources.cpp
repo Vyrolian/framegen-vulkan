@@ -111,14 +111,24 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
             command.end(vk);
         }
 
+        const auto owner = this->internalPresent ? this->internalPresent->keepAlive : nullptr;
+        const bool computeCopy = owner && owner->generatedPool() && this->info.dmabufQueue &&
+            this->attachedGeneration() && this->info.format == VK_FORMAT_R8G8B8A8_UNORM &&
+            this->colorPipeline.exchangeFormat == this->info.format && this->configuredFixedGeneratedFrames == 1;
         std::vector<vk::CommandBuffer> copies;
         copies.reserve(this->info.images.size());
         for (const VkImage swapchainImage : this->info.images) {
-            copies.emplace_back(vk);
+            copies.emplace_back(vk, computeCopy ? owner->generatedPool() : vk.cmdpool());
             const auto& command = copies.back();
             command.begin(vk, 0);
             if (outputTimer) outputTimer->write(command.handle(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0);
-            // The worker's private queue belongs to the layer Vulkan queue family.
+            if (computeCopy) {
+                owner->recordGeneratedTransfer(command.handle(), destination.handle(), swapchainImage);
+                if (outputTimer) outputTimer->write(command.handle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1);
+                command.end(vk);
+                continue;
+            }
+            // The graphics path handles format conversion and external ownership.
             vk::acquireExternalImage(vk, command.handle(), destination.handle(),
                 VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 vk::sharedImageOwnership(this->attachedGeneration(), vk.queueFamilyIndex()));
@@ -151,6 +161,16 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
             command.end(vk);
         }
         renderPass.generatedCopies = std::move(copies);
+        renderPass.generatedOwner = computeCopy ? owner : nullptr;
+        if (this->info.dmabufQueue && present_diagnostics::pacingProfileEnabled()) {
+            std::ostringstream line;
+            line << "framegen-vulkan: present diagnostics: operation=queue-generated-copy context="
+                 << this->diagnosticsState.contextId << " slot=" << slotIndex << " compute=" << computeCopy
+                 << " format=" << this->info.format << " exchange=" << this->colorPipeline.exchangeFormat
+                 << " attached=" << this->attachedGeneration() << " queue="
+                 << (computeCopy ? this->info.deferredPresentQueue->realCopyQueue : this->info.deferredPresentQueue->queue) << '\n';
+            present_diagnostics::writePacingProfileRecords(line.str());
+        }
         static const bool acquireProbe = [] {
             const auto* value = std::getenv("FGVK_PACING_PROFILE_ACQUIRE_FENCE");
             return value && std::string_view(value) == "1";
@@ -166,6 +186,7 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
         return true;
     } catch (...) {
         renderPass.generatedCopies.clear();
+        renderPass.generatedOwner.reset();
         renderPass.stagingCopy.reset();
         renderPass.staged.reset();
         renderPass.copied.reset();
@@ -232,7 +253,11 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
         for (size_t i = 0; i < destinationCount; ++i) {
             resources.destinationImages.emplace_back(vk,
                 extent, pipeline.exchangeFormat,
-                backend::destinationExchangeImageUsage);
+                backend::destinationExchangeImageUsage, std::nullopt, std::nullopt, nullptr,
+                this->info.dmabufQueue && this->info.deferredPresentQueue &&
+                    this->info.deferredPresentQueue->realCopyQueue &&
+                    pipeline.exchangeFormat == this->info.format && this->info.format == VK_FORMAT_R8G8B8A8_UNORM
+                    ? this->info.deferredPresentQueue->realCopyFamily : VK_QUEUE_FAMILY_IGNORED);
         }
         resources.syncSemaphore.emplace(vk, 0);
         std::vector<VkImage> destinations;
@@ -328,6 +353,7 @@ void Swapchain::commitFrameGenerationResources(
         // Release them before the destination images they reference.
         for (auto& pass : slot.passes) {
             pass.generatedCopies.clear();
+            pass.generatedOwner.reset();
             pass.stagingCopy.reset();
             pass.staged.reset();
             pass.copied.reset();

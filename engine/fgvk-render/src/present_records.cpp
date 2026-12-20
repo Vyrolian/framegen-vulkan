@@ -564,7 +564,7 @@ void formatPacingOutputGpu(const PacingOutputGpuPayload& payload, std::ostream& 
 void formatPacingRealCopyGpu(const PacingOutputGpuPayload& payload, std::ostream& line) {
     formatTimedCopy("pacing-profile-real-copy-gpu", payload, line);
     // FI2: game when the copy was submitted on the application's queue at the present call, private on the worker.
-    line << " queue=" << (payload.gameQueue ? "game" : "private") << '\n';
+    line << " queue=" << (payload.computeQueue ? "compute" : (payload.gameQueue ? "game" : "private")) << '\n';
 }
 
 void formatPacingPresentMarkerGpu(const PacingPresentMarkerPayload& payload, std::ostream& line) {

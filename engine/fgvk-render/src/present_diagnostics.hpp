@@ -636,7 +636,7 @@ namespace fgvk::layer::present_diagnostics {
     /// T3b: the same split for the private -> lower copy of a real output (internal images),
     /// FG on or off. With FG off its start follows the game's present waits.
     void logPacingRealCopyGpu(uint64_t context, uint64_t source, bool available,
-        int64_t copyStartNs, int64_t copyEndNs, bool gameQueue) noexcept;
+        int64_t copyStartNs, int64_t copyEndNs, bool gameQueue, bool computeQueue = false) noexcept;
     /// T4: the private queue's GPU marker submitted right after a lower present, joined by its
     /// feedback id. Unavailable GPU timestamps are zero. The CPU submit bounds describe the
     /// attempted call, and are zero if no marker slot was available.

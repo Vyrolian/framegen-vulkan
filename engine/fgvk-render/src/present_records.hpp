@@ -114,6 +114,7 @@ struct PacingOutputGpuPayload {
     int64_t stagingEndNs{};
     // FI2: the real-copy record's queue: true when the copy was submitted on the game queue at the call.
     bool gameQueue{};
+    bool computeQueue{};
 };
 
 struct PacingPresentMarkerPayload {

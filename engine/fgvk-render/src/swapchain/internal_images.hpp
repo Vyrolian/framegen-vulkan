@@ -126,10 +126,10 @@ namespace fgvk::layer {
     }
 
     /// FI2b: the release timeline a value belongs to. The private queue signals Private and the game
-    /// queue (at the present call) signals Call. Each timeline has one signalling queue, so its values
+    /// queue (at the present call) signals Call. The DMA-BUF queue signals Compute. Each timeline has one signalling queue, so its values
     /// are signalled in submit order and no submit needs a cross-queue release wait.
-    enum class ReleaseTimeline : uint8_t { Private, Call };
-    inline constexpr size_t releaseTimelineCount = 2;
+    enum class ReleaseTimeline : uint8_t { Private, Call, Compute };
+    inline constexpr size_t releaseTimelineCount = 3;
 
     /// FI2b: a timeline value and the timeline it was signalled on.
     struct ReleaseStamp {
@@ -412,7 +412,7 @@ namespace fgvk::layer {
             const vk::Vulkan& vk, VkSwapchainKHR lowerSwapchain,
             const VkSwapchainCreateInfoKHR& application,
             VkExtent2D extent, std::span<const VkImage> lowerImages,
-            uint32_t imageCount, std::shared_ptr<DeferredPresentQueue> queue);
+            uint32_t imageCount, std::shared_ptr<DeferredPresentQueue> queue, bool computeOutput = false);
 
         /// Waits the release timeline (2 s, then vkDeviceWaitIdle) and destroys
         /// command buffers, semaphores, fences, images and memory.
@@ -422,6 +422,8 @@ namespace fgvk::layer {
 
         [[nodiscard]] std::span<const VkImage> images() const noexcept;
         [[nodiscard]] uint32_t lowerImageCount() const noexcept;
+        [[nodiscard]] VkCommandPool generatedPool() const noexcept;
+        void recordGeneratedTransfer(VkCommandBuffer cmd, VkImage source, VkImage target) const;
         [[nodiscard]] uint32_t applicationImageCount() const noexcept;
         [[nodiscard]] bool isAcquired(uint32_t index) const;
 

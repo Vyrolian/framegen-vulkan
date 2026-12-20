@@ -35,7 +35,8 @@ namespace vk {
             VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             std::optional<int> importFd = std::nullopt,
             std::optional<int*> exportFd = std::nullopt,
-            std::shared_ptr<ImageMemoryPool> internalPool = nullptr);
+            std::shared_ptr<ImageMemoryPool> internalPool = nullptr,
+            uint32_t additionalFamily = VK_QUEUE_FAMILY_IGNORED);
 
         /// create an internal image backed by a context-local non-aliasing pool
         Image(const vk::Vulkan& vk,

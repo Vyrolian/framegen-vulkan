@@ -143,6 +143,7 @@ VkResult Swapchain::presentGeneratedFrames(
                 .internalImages = this->internalPresent != nullptr,
                 .metering = !meterPair ? Metering::Off : arm == 2 ? Metering::DriverPaced : Metering::CpuPaced,
             };
+            copy.computeTransfer = static_cast<bool>(pass.generatedOwner);
             for (uint32_t k = 0; k < copy.imageCount; ++k) {
                 copy.copies.at(k) = pass.generatedCopies.at(k).handle();
                 copy.presentWaits.at(k) = this->postCopySemaphores.at(k).first.handle();

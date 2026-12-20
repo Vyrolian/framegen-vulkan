@@ -128,6 +128,10 @@ The worker acquires the lower swapchain image at delivery time for paced output 
 
 Presentation is true FIFO. In FIFO present mode every output is shown in order, and only FIFO holds the game's release, while the worker is behind schedule for lack of a free lower image. The game is also held while the worker holds a whole earlier batch with no output presented yet. A readiness miss can still skip an unacquired generated output.
 
+## Wayland output selection
+
+Eligible 64-bit native Wayland games try [DMA-BUF output](WSI-ISOLATION.md#wayland-dma-buf-output) by default. Launch with `FGVK_DMABUF=0 fgvk COMMAND` to use Vulkan presentation for that process. For Proton, `PROTON_USE_WAYLAND=1` requests native Wayland on compatible versions. Keep the 2× profile active, select SDR and disable in-game VSync for this experiment. With pacing capture enabled, look for `operation=dmabuf-output` and `active=1` on the measured swapchain. A reserved compute queue alone does not establish that DMA-BUF was used.
+
 ## Pacing profiler
 
 `FGVK_BENCH_METERING=0 fgvk COMMAND` runs the CPU-paced control. Use `1` for the same deadlines with a provisional NVIDIA present metering request on the generated frame of each eligible 2× IMMEDIATE pair on native Wayland. Use `2` to let the driver space the two presents. After a successful metered generated present, the worker starts the private real output as soon as its dependencies allow. It keeps batch readiness, synchronization and the source cap. The driver may present the frames unevenly or the compositor may discard generated frames.

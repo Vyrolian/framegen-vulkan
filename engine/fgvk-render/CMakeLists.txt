@@ -7,6 +7,7 @@ set(PRESENT_RECORD_SOURCES
 
 set(LAYER_SOURCES
     "src/entrypoint.cpp"
+    "src/dma_output.cpp"
     "src/instance.cpp"
     "src/present_diagnostics.cpp"
     ${PRESENT_RECORD_SOURCES}
@@ -134,6 +135,8 @@ if(FGVK_BUILD_VK_LAYER)
     add_library(fgvk-render SHARED ${LAYER_SOURCES})
     add_dependencies(fgvk-render fgvk-renderer-source-inventory)
     fgvk_configure_renderer_layer(fgvk-render)
+    option(FGVK_WAYLAND_DMABUF "Build Wayland DMA-BUF output when available" ON)
+    include(dmabuf.cmake)
 
 endif()
 
