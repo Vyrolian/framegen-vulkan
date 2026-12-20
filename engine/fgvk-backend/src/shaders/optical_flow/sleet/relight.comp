@@ -288,7 +288,7 @@ void main(){
     }
     // A translated overlay uses yz for its offset. Only ordinary
     // motion and pan modes use y=2 for a moving exposure change.
-    if(scene.y!=2. || scene.x<0. || scene.x>1.)return;
+    if(scene.y!=EXPOSURE || !supportsExposure(scene))return;
     // Sleet requires 32-lane subgroups, four per workgroup.
     int group=int(gl_WorkGroupID.x);
     int tid=int(gl_LocalInvocationIndex);

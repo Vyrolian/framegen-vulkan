@@ -196,5 +196,5 @@ void main(){
     vec4 rp=texelFetch(competingMotion,rightPanel,0);
     if(usesPanelSurface(scene,lp,rp))return;
     int i=int(gl_GlobalInvocationID.x);
-    if(i<321*181)fitVertex(ivec2(i%321,i/321),scene.x>.5);
+    if(i<321*181)fitVertex(ivec2(i%321,i/321),isPan(scene));
 }

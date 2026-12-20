@@ -404,8 +404,8 @@ void resolveScreen(ivec2 p,float transition){
     for(int i=0;i<4;i++){
         ivec2 q=p+ivec2(i%2,i/2);
         vec3 c;
-        if(transition<0.)c=dissolveAt(q);
-        else c=transition>1.5?texelFetch(last,q,0).rgb:texelFetch(first,q,0).rgb;
+        if(transition==DISSOLVE)c=dissolveAt(q);
+        else c=transition==REVEAL_LAST?texelFetch(last,q,0).rgb:texelFetch(first,q,0).rgb;
         imageStore(result,q,vec4(c,1.));
     }
 }

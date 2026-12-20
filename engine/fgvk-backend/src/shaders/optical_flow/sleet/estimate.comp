@@ -188,7 +188,7 @@ void main(){
 
     vec4 scene=imageLoad(outputChoice,size-1);
     // Only a pan or sweep reads the camera and parallax fields.
-    if(!needsMotionField(scene) || scene.x<=.5)return;
+    if(!needsMotionField(scene) || !isPan(scene))return;
     estimate(at,size);
 
     // Parallax fitting in stroke only consumes alternates during a pan.

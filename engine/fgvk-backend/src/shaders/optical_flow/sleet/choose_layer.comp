@@ -341,7 +341,7 @@ void classifyTransition(ivec2 size){
     // Uniform across the workgroup. Resolve before interpreting the
     // lighting change as motion, a replacement, or a panel opening.
     if(broadChange && screenLighting(tid)){
-        if(tid==0u)imageStore(outputChoice,size-1,vec4(0.,0.,-1.,0.));
+        if(tid==0u)imageStore(outputChoice,size-1,vec4(MOTION,0.,DISSOLVE,0.));
         return;
     }
     if(tid==0u){
@@ -402,7 +402,11 @@ void classifyTransition(ivec2 size){
     int distance=subgroupAdd(abs(prefix-b)+abs(prefix));
     float transport=float(distance)/(1024.*64.);
     if(lane!=0u)return;
-    vec4 mm=vec4(0.),rr=vec4(0.),ss=vec4(0.);
+    // Average the eight strip summaries. Each component keeps its
+    // original meaning from the 32x32 sampling loop above.
+    vec4 intensity=vec4(0.); // endpoint means and second moments
+    vec4 errors=vec4(0.);    // cross moment, direct, residual, changed fraction
+    vec4 matches=vec4(0.);   // unexplained, aligned, large change, mean absolute change
     vec3 change=vec3(0.);
     vec3 edge=vec3(0.);
     float panel=0.,sweep=0.;
@@ -410,54 +414,58 @@ void classifyTransition(ivec2 size){
     for(int i=0;i<8;i++){
         change+=changes[i];edge+=edges[i];
         gainSquare+=gainSquares[i];
-        sweep+=fast[i];mm+=moments[i]*.125;rr+=residuals[i]*.125;ss+=support[i]*.125;
+        sweep+=fast[i];
+        intensity+=moments[i]*.125;
+        errors+=residuals[i]*.125;
+        matches+=support[i]*.125;
         // A single match is not enough. Require agreement in a neighbor.
         float neighbor=max(panelWeight[i==0?1:i-1],panelWeight[i==7?6:i+1]);
         float amount=panelWeight[i]*smoothstep(.08,.38,neighbor);
         panel=max(panel,amount);
         imageStore(outputChoice,size-ivec2(16-i,1),vec4(amount));
     }
-    vec2 var=max(mm.zw-mm.xy*mm.xy,vec2(.0001));
-    float corr=(rr.x-mm.x*mm.y)*inversesqrt(var.x*var.y);
-    float stable=rr.z/max(rr.y,.001);
-    float bias=abs(mm.x-mm.y)/max(ss.w,.001);
+    vec2 var=max(intensity.zw-intensity.xy*intensity.xy,vec2(.0001));
+    float corr=(errors.x-intensity.x*intensity.y)*inversesqrt(var.x*var.y);
+    float stable=errors.z/max(errors.y,.001);
+    float bias=abs(intensity.x-intensity.y)/max(matches.w,.001);
     // A fading overlay can brighten while its surroundings darken, so
     // the mean change cancels. Count midtones and shadows separately
     // so a bright loading screen with sliding text keeps its motion.
     // Require aligned gradients as well as a broad change in exposure.
     float edgeThreshold=.70*sqrt(max(edge.x*edge.y,1.e-7));
     bool relight=abs(change.x)>300.;
-    bool layeredFade=relight && sign(change.x)*change.z>128. && corr>.74 && ss.z<.18 &&
+    bool layeredFade=relight && sign(change.x)*change.z>128. && corr>.74 && matches.z<.18 &&
         edge.z>edgeThreshold;
-    bool fade=layeredFade || (stable>.51 && bias>.80 && ((corr>.72 && rr.w>.45) || (corr>.985 && stable>.60)));
+    bool fade=layeredFade || (stable>.51 && bias>.80 && ((corr>.72 && errors.w>.45) || (corr>.985 && stable>.60)));
     // Where most of the image is stationary, an abrupt change can
     // be confined to a small area. Check whether even rearranging
     // brightness values explains half the change, above the same
     // noise floor used for sample agreement. During broad motion,
     // new content can enter across the image boundary.
-    bool unsupported=broadChange && 2.*ss.x>=ss.z && 2.*rr.z>rr.y;
+    bool unsupported=broadChange && 2.*matches.x>=matches.z && 2.*errors.z>errors.y;
     bool missingLight=2.*transport>adjusted.x;
     bool appearance=adjusted.y>.5 && adjusted.x>changeFloor && missingLight;
-    bool cut=!fade && ss.z>.018 && (unsupported || appearance);
+    bool cut=!fade && matches.z>.018 && (unsupported || appearance);
     // Flat regions can produce long, arbitrary matches during a logo fade.
     // If even one code value of mean change is missing, stay in screen space.
     bool pan=activePan[0]+activePan[1]+activePan[2]+activePan[3]>=5u;
-    if(pan && rr.y<1./255.)fade=true;
+    if(pan && errors.y<1./255.)fade=true;
     float scale=zoomFit();
     // Avoid prolonging an almost blank intermediate when detail arrives.
     bool reveal=cut && var.x<.002 && var.y>.01;
-    float motion=pan && sweep>180. ? 1.5 : float(pan);
-    vec4 flags=vec4(motion,float(fade),reveal?2.:float(cut),float(panel>.12));
-    if(!cut && !fade && broadChange && scale!=0.)flags=vec4(2.,0.,0.,scale);
+    float motion=pan ? (sweep>180. ? SWEEP : PAN) : MOTION;
+    float transition=reveal ? REVEAL_LAST : (cut ? HOLD_FIRST : 0.);
+    vec4 flags=vec4(motion,fade ? FADE : 0.,transition,float(panel>.12));
+    if(!cut && !fade && broadChange && scale!=0.)flags=vec4(ZOOM,0.,0.,scale);
     // A localized slide assumes a stationary scene. Even a slow camera
     // can give distant wall edges enough votes to override a fast subject.
     // The median measures half the endpoint separation in output pixels.
-    bool localized=change.y>720. && ss.z>.006 && length(dominant)<.125;
-    if(!cut && !fade && scale==0. && corr>.90 && ss.y>.90){
+    bool localized=change.y>720. && matches.z>.006 && length(dominant)<.125;
+    if(!cut && !fade && scale==0. && corr>.90 && matches.y>.90){
         // Under relighting, unmatched regions stay in screen space.
         // For localized changes, only replace motion where a shift wins.
-        if(relight)flags=vec4(3.,0.,0.,0.);
-        else if(localized && flags.x==0.)flags.x=-1.;
+        if(relight)flags=vec4(SLIDE,0.,0.,0.);
+        else if(localized && flags.x==MOTION)flags.x=LOCAL_SLIDE;
     }
     int localFit=WARP,cameraFit=WARP;
     if(oneSided){
@@ -466,8 +474,8 @@ void classifyTransition(ivec2 size){
         localFit=selectFit(fits.xy,fits.zw);
         cameraFit=selectFit(fits.xy,rigid);
     }
-    if(!fade && cameraFit==WARP && supportsTranslation(dominant,transport,rr.y,gainSquare))
-        flags=vec4(4.,dominant,0.);
+    if(!fade && cameraFit==WARP && supportsTranslation(dominant,transport,errors.y,gainSquare))
+        flags=vec4(TRANSLATION,dominant,0.);
     // Require a directional change in both detail and brightness for a
     // localized switch. Keep a single endpoint through the discontinuity.
     float changed=contrastChange[0]+contrastChange[1]+contrastChange[2]+contrastChange[3];
@@ -487,23 +495,23 @@ void classifyTransition(ivec2 size){
     // This is a decision between a broad warp and a screen-space
     // dissolve. A localized motion fit can already account for separate
     // layers. Retain those fits, zoom, coherent translation and cuts.
-    bool broadWarp=flags.x>=0. && flags.x<2. && flags.z==0.;
+    bool broadWarp=flags.x>=MOTION && flags.x<=SWEEP && flags.z==0.;
     // Alignment alone also describes small motions. Require a majority
     // of the brightness difference to survive spatial rearrangement,
     // either through the mean shift or the exposure-normalized histogram.
     bool appearanceChange=bias>.5 || missingLight;
     bool alignedFade=broadWarp && aligned && appearanceChange && !replacement;
-    bool exposure=corr>.96 && bias>.8 && rr.w>.12;
-    if(!cut && (alignedFade || exposure))flags=vec4(0.,1.,0.,0.);
+    bool exposure=corr>.96 && bias>.8 && errors.w>.12;
+    if(!cut && (alignedFade || exposure))flags=vec4(MOTION,FADE,0.,0.);
     else if(!cut && !fade && (replacement || (broadWarp && localFit==UNMATCHED)))
-        flags=vec4(0.,0.,1.,0.);
+        flags=vec4(MOTION,0.,HOLD_FIRST,0.);
     // When lighting shifts across the frame, reconstruct motion in
     // the same brightness-invariant model used for the search.
     // A majority signed shift and displaced edges distinguish a
     // relit moving scene from a stationary dissolve or a local overlay.
     bool displaced=!alignedFade && edge.z<edgeThreshold;
-    if(flags.x<1.5 && flags.x>=0. && flags.z==0. && displaced && broadLight)
-        flags.y=2.;
+    if(supportsExposure(flags) && flags.z==0. && displaced && broadLight)
+        flags.y=EXPOSURE;
     imageStore(outputChoice,size-1,flags);
 }
 

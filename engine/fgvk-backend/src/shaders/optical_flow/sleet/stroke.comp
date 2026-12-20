@@ -396,14 +396,14 @@ void rigid(ivec2 size,vec4 scene){
     ivec2 at=ivec2(gl_WorkGroupID.xy)*ivec2(2,1)+ivec2(tile,0);
     ivec2 mid=at*ivec2(32,16)+ivec2(16,8);
     // Share scratch with surroundingLight, which runs only during a sweep.
-    if(scene.x>2.5 || scene.x<0.)localLayer();
-    if(scene.x>2.5)return;
-    if(scene.x>1.5){
+    if(usesSlide(scene))localLayer();
+    if(scene.x==SLIDE)return;
+    if(scene.x==ZOOM){
         zoomLayers();
         return;
     }
-    if(scene.x==1.5)surroundingLight();
-    bool pan=scene.x>0.;
+    if(scene.x==SWEEP)surroundingLight();
+    bool pan=isPan(scene);
     layers(pan);
     if(pan){
         float consensus=cameraSupport();

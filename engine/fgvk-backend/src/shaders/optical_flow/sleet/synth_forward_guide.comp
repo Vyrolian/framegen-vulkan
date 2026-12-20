@@ -424,7 +424,7 @@ struct ScreenSupport {
 
 vec3 resolveStationary(vec2 at,vec3 a,vec3 b,vec3 world,Projection projection,
                        Background back,ScreenSupport view,float track){
-    bool pan=view.scene.x>.5;
+    bool pan=isPan(view.scene);
     vec2 uv=at*pixel;
     vec3 mid=TEMPORAL(a,b);
     // Screen retention needs support across a neighborhood. Two
@@ -443,7 +443,7 @@ vec3 resolveStationary(vec2 at,vec3 a,vec3 b,vec3 world,Projection projection,
     if(!pan)keep=max(keep,smoothstep(.025,.36,strokes.w));
     // A shared dark core is foreground evidence even if it has no
     // texture to track. Reject bright fill only on the common support.
-    if(view.scene.x==1.5)
+    if(view.scene.x==SWEEP)
         keep=max(keep,darkOverlap(view.light,vec2(a.g,b.g),world.g,diff));
     if(view.scene.w>.5)
         keep=max(keep,panelCoverage(uv.x,diff,projection.disagreement));
@@ -511,7 +511,7 @@ float panelDistance(int x,bool left){
 
 void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
     ivec2 p=origin+here;
-    bool pan=scene.x>.5;
+    bool pan=isPan(scene);
     bool sweep=pan && edge.fit.w<.5;
     loadMotion(origin,pan,sweep);
     vec2 point=(vec2(p)+1.)*pixel;
@@ -550,7 +550,7 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
     if(pan && rigid.z>0.)under=labelOcclusion(p,backdrop,rigidShift,rigid.z);
     if(rigid.z>0.)rigid.z*=labelCoverage((vec2(p)+1.)*pixel,rigidShift,pan);
     vec2 light=vec2(0.);
-    if(scene.x==1.5){
+    if(scene.x==SWEEP){
         vec2 tile=clamp((vec2(p)+1.)/16.,vec2(.5),vec2(159.5,89.5));
         light=textureLod(competingMotion,(vec2(localOrigin)+tile)/extent,0).xy;
     }
@@ -643,7 +643,7 @@ void main(){
     int nearSide=leftSide?origin.x:2496-origin.x;
     float farEdge=max(panel.y,panel.z);
     bool partial=panel.w>.5 && nearSide<farEdge;
-    if(partial && (nearSide+64<=farEdge || scene.x>1.5 || scene.x<0. || scene.y>.5)){
+    if(partial && (nearSide+64<=farEdge || usesSlide(scene) || scene.x==ZOOM || scene.y!=0.)){
         for(int i=0;i<4;i++){
             ivec2 q=p+ivec2(i%2,i/2);
             float across=panelDistance(q.x,leftSide);
@@ -651,10 +651,10 @@ void main(){
         }
         return;
     }
-    if(scene.x>2.5 || scene.x<0.){
+    if(usesSlide(scene)){
         vec3 move=fitLayer(origin);
         // Both the scene flag and the shared vote are workgroup uniform.
-        if(scene.x>2.5 || move.z>=10.){
+        if(scene.x==SLIDE || move.z>=10.){
             float support=movingSupport(p,move);
             for(int i=0;i<4;i++){
                 ivec2 q=p+ivec2(i%2,i/2);
@@ -663,7 +663,7 @@ void main(){
             return;
         }
     }
-    if(scene.x>1.5){
+    if(scene.x==ZOOM){
         vec3 slide=panelSlide(p);
         for(int i=0;i<4;i++){
             ivec2 q=p+ivec2(i%2,i/2);
@@ -671,11 +671,11 @@ void main(){
         }
         return;
     }
-    if(scene.y==1.){
-        resolveScreen(p,-1.);
+    if(scene.y==FADE){
+        resolveScreen(p,DISSOLVE);
         return;
     }
-    if(scene.y>1.5){
+    if(scene.y==EXPOSURE){
         resolveExposure(p,here,origin,tid);
         return;
     }

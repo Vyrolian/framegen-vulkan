@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// A translation uses yz for displacement. Otherwise z resolves the
-// whole frame in screen coordinates. Negative means a timed dissolve,
-// 1 holds the first input and 2 reveals the last. Zero permits layers.
-bool isTranslation(vec4 scene){return scene.x==4.;}
-bool isScreenTransition(vec4 scene){return !isTranslation(scene) && scene.z!=0.;}
+// choose_layer writes one RGBA16F texel per pair. x selects the motion
+// model. w is the zoom scale for ZOOM and the panel hint for ordinary motion.
+const float LOCAL_SLIDE=-1., MOTION=0., PAN=1., SWEEP=1.5;
+const float ZOOM=2., SLIDE=3., TRANSLATION=4.;
 
-// Ordinary motion, pan and sweep need the field. A local slide (-1)
-// also needs it for tiles where the slide lacks support.
+// TRANSLATION owns yz for displacement. Other modes use y for lighting
+// and z for a full-screen decision that takes precedence over panels.
+const float FADE=1., EXPOSURE=2.;
+const float DISSOLVE=-1., HOLD_FIRST=1., REVEAL_LAST=2.;
+bool isTranslation(vec4 scene){return scene.x==TRANSLATION;}
+bool isScreenTransition(vec4 scene){return !isTranslation(scene) && scene.z!=0.;}
+bool supportsExposure(vec4 scene){return scene.x==MOTION || scene.x==PAN;}
+bool isPan(vec4 scene){return scene.x==PAN || scene.x==SWEEP;}
+bool usesSlide(vec4 scene){return scene.x==SLIDE || scene.x==LOCAL_SLIDE;}
+
+// Local slides need the field where the tile has too little support.
 bool needsMotionField(vec4 scene){
-    return scene.x<=1.5 && scene.y==0. && scene.z==0.;
+    return scene.x<=SWEEP && scene.y==0. && scene.z==0.;
 }
 
 // The fit pass compares the order of source colours. It covers the
