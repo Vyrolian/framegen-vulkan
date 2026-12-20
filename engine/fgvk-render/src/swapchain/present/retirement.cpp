@@ -228,9 +228,9 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
         if (arm == 2) readiness.copyPhase = CopyPhase::Fixed;
     }
     readiness.trueFifo = this->currentPresentMode == VK_PRESENT_MODE_FIFO_KHR;
-    // TF2: every present mode waits for the lower image; only FIFO also holds the game (trueFifo).
+    // Every present mode waits for the lower image; only FIFO also holds the game (trueFifo).
     readiness.waitForImage = true;
-    // MB3: unthrottled modes only (IMMEDIATE, MAILBOX, FIFO_LATEST_READY). The worker checks for a ready next batch at
+    // Unthrottled modes only (IMMEDIATE, MAILBOX, FIFO_LATEST_READY). The worker checks for a ready next batch at
     // batch start (see DeferredPresent::mailboxDrop).
     readiness.mailbox = this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
             this->currentPresentMode == VK_PRESENT_MODE_MAILBOX_KHR ||
@@ -339,257 +339,11 @@ VkResult Swapchain::materializeInternalPresent(const vk::Vulkan& vk,
     return result;
 }
 
-VkResult Swapchain::queuePresentWithRetirementFence(
-        const vk::Vulkan& vk, const VkQueue queue,
-        const VkPresentInfoKHR& incomingPresentInfo,
-        const present_diagnostics::PacingProfile::OutputObservation& observation) {
-    VkPresentInfoKHR presentInfo = incomingPresentInfo;
-#if defined(VK_NV_present_metering)
-    VkSetPresentConfigNV metering{
-        .sType = VK_STRUCTURE_TYPE_SET_PRESENT_CONFIG_NV, .pNext = presentInfo.pNext,
-        .numFramesPerBatch = static_cast<uint32_t>(this->bridgeOutputBatchSize),
-    };
-    // Both benchmark arms keep fallback presents free of layer-added metering.
-    if (this->info.presentMetering && observation.generated && meteringBenchmark() < 0 &&
-            this->configuredFixedGeneratedFrames == 1 && this->bridgeOutputBatchSize == 2)
-        presentInfo.pNext = &metering;
-#endif
-    using PacingProfile = present_diagnostics::PacingProfile;
-    auto timingOwner = hasPresentTiming(incomingPresentInfo.pNext)
-        ? PacingProfile::ApplicationTiming : PacingProfile::DriverTiming;
-    std::optional<DiagnosticsClock::time_point> timingTarget;
-#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
-    VkPresentTimingInfoEXT timing{};
-    uint64_t timingId{};
-    VkPresentId2KHR presentId{
-        .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
-        .pNext = presentInfo.pNext,
-        .swapchainCount = 1,
-        .pPresentIds = &timingId,
-    };
-    VkPresentTimingsInfoEXT timings{
-        .sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
-        .pNext = &presentId,
-        .swapchainCount = 1,
-        .pTimingInfos = &timing,
-    };
-    if (this->presentTiming.controlsOutput(0) &&
-            this->info.presentMode == VK_PRESENT_MODE_FIFO_KHR &&
-            presentInfo.swapchainCount == 1 && !hasPresentTiming(presentInfo.pNext)) {
-        const double refresh = this->presentTiming.refreshRate(0);
-        const auto ceiling = OrderedPresentTimeline::validRate(refresh)
-            ? std::optional{static_cast<uint32_t>(std::round(refresh))} : std::nullopt;
-        const auto policy = gamescopeBridgeOutputPolicy(this->profile, ceiling);
-        this->wsiPresentTimeline.observeSourceBatch(DiagnosticsClock::now(), this->frameState.realFrameIndex);
-        const auto slot = this->wsiPresentTimeline.schedule(DiagnosticsClock::now(),
-            this->presentTiming.outputRate(policy.outputFps), refresh,
-            this->bridgeOutputBatchSize, policy.generatedTimeline, this->outputSourceDeadline);
-        if (slot) {
-            std::this_thread::sleep_until(slot->submitAt);
-            if (this->presentTiming.prepare(slot->presentAt, this->wsiPresentTimeline, timing, timingId)) {
-                this->orderedPresentationDeadline = slot->presentAt;
-                presentInfo.pNext = &timings;
-                timingOwner = PacingProfile::ExtTiming;
-                timingTarget = slot->presentAt;
-            }
-        }
-    }
-#endif
+// Keep the fence node and handle alive until the lower call has consumed the chain.
+template<typename Submit>
+VkResult Swapchain::withPresentFence(const vk::Vulkan& vk, const VkPresentInfoKHR& presentInfo,
+        const present_diagnostics::PacingProfile::OutputObservation& observation, Submit&& lowerPresent) {
     this->lastLowerPresentRetirementProtected = false;
-    const auto lowerPresent = [&](VkPresentInfoKHR info) {
-        if (this->pacingProfile)
-            this->pacingProfile->outputTiming(timingOwner, timingTarget);
-        // The real output of an internal application image: its lower image is
-        // acquired and copied on the worker or synchronously below, never by the caller.
-        const bool internalReal = this->internalPresent && observation.applicationImage;
-        if (this->deferredPresentDeadline && this->info.deferredPresentQueue) {
-            if (!this->deferredPresent) this->createDeferredPresent(vk);
-            // A standalone batch still carries the swapchain's timing and diagnostics settings.
-            const auto implicitReadiness = this->deferredPresentReadiness();
-            const bool admitted = this->deferredPresent && (internalReal
-                ? this->enqueueInternalRealPresent(vk, info, *this->deferredPresentDeadline, implicitReadiness)
-                : this->deferredPresent->enqueue(info, *this->deferredPresentDeadline, observation.generated,
-                    DeferredPresent::OutputIdentity{observation.backendFrame, observation.phase},
-                    observation.directGenerated, this->reflexPresentId, &implicitReadiness));
-            if (admitted) {
-                // X3: the worker now owns the application chain, and signals its fence if the job skips.
-                if (observation.applicationImage)
-                    this->applicationChainHandedOff = true;
-                this->deferredOutputQueuedThisFrame = true;
-                this->deferredPresentDeadline.reset();
-                return VK_SUCCESS;
-            }
-            // A failed tail admission must not let this synchronous output
-            // overtake earlier retained images or overlap swapchain host use.
-            if (this->deferredPresent) {
-                this->deferredPresent->closeBatch();
-                static_cast<void>(this->completeDeferredPresent(UINT64_MAX));
-            }
-            std::this_thread::sleep_until(*this->deferredPresentDeadline);
-            this->deferredPresentDeadline.reset();
-        }
-        // A synchronous output must not overtake older retained images. An open
-        // newest batch never completes, so wait for every older batch then.
-        if (this->deferredPresent && this->deferredPresent->olderBatchPending())
-            static_cast<void>(this->completeDeferredPresent(UINT64_MAX, false,
-                this->deferredPresent->newestOpen()));
-        // The synchronous real output: copy the application image into a lower image
-        // first, then present that lower image after the copy. The copy takes over the
-        // present's waits, so the lower image is never presented with a wait it did not consume.
-        uint32_t materializedIndex{};
-        VkSemaphore materializedWait{};
-        if (internalReal) {
-            const VkResult materialized = this->materializeInternalPresent(
-                vk, info, &materializedIndex, &materializedWait);
-            if (materialized < 0)
-                return materialized;
-            info.waitSemaphoreCount = 1;
-            info.pWaitSemaphores = &materializedWait;
-            info.pImageIndices = &materializedIndex;
-        }
-        // X3: from here the lower present below receives the application chain and its fence.
-        if (observation.applicationImage)
-            this->applicationChainHandedOff = true;
-        // GP1, on-screen gate only: the synchronous lower present carries the lower ID in place of the
-        // application's ID nodes. The application's own ID is kept for the translation record.
-        uint64_t applicationId{};
-        uint64_t onScreenLowerId{};
-#if defined(VK_KHR_present_id2)
-        std::optional<FilteredPresentPNextChain> onScreenChain;
-        VkPresentId2KHR onScreenNode{
-            .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
-            .swapchainCount = 1, .pPresentIds = &onScreenLowerId,
-        };
-        if (this->onScreen) {
-            applicationId = observation.generated ? 0 : present_diagnostics::lowerPresentId(incomingPresentInfo.pNext);
-            // A chain without a present-ID node (a generated output, say) is forwarded as it is, below the lower ID.
-            onScreenNode.pNext = info.pNext;
-            bool hasPresentIds = false;
-            for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node && !hasPresentIds;
-                    node = node->pNext)
-                hasPresentIds = node->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR ||
-                    node->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
-            if (hasPresentIds) {
-                onScreenChain.emplace(info.pNext, false, true);
-                if (!onScreenChain->valid())
-                    throw ls::vulkan_error(VK_ERROR_UNKNOWN,
-                        "cannot safely filter the present ID nodes for the on-screen lower ID");
-                onScreenNode.pNext = onScreenChain->head();
-            }
-            info.pNext = &onScreenNode;
-        }
-#endif
-        // The feedback this lower present requested, for the output record's join to presented_ns.
-        uint64_t feedbackId{};
-        // GP1: the lower ID is handed out right before the lower present, inside the private queue's
-        // lock when there is one, so it orders against the worker's IDs (which it takes under the same lock).
-        const auto allocateOnScreen = [&] {
-#if defined(VK_KHR_present_id2)
-            if (this->onScreen) onScreenLowerId = this->onScreen->lowerIds().allocate();
-#endif
-        };
-        const auto presentOutput = dma::choose(this->info.outputRoute == OutputRoute::Dmabuf, vk.df().QueuePresentKHR);
-        const auto computeQueue = this->info.computePresentQueue();
-        const auto privateQueue = computeQueue ? computeQueue :
-            (this->info.deferredPresentQueue ? this->info.deferredPresentQueue->queue : VK_NULL_HANDLE);
-        const auto submitPresent = [&]() -> VkResult {
-            this->realFramePacer.synchronousOutput();
-            const auto observedPresent = [&](VkQueue selectedQueue, const VkPresentInfoKHR& selectedInfo) {
-                if (this->info.waylandPresentation)
-                    return WaylandPresentationFeedback::observe(this->info.waylandPresentation.get(),
-                        presentOutput, selectedQueue, selectedInfo, this->diagnosticsState.contextId,
-                        this->sourceSerial, observation.generated,
-                        &feedbackId);
-                return presentOutput(selectedQueue, &selectedInfo);
-            };
-            if (nativePrivatePresentQueueEligible(
-                    static_cast<bool>(this->info.deferredPresentQueue))) {
-                // Pin every native output from the first managed present,
-                // including synchronous first/generated/native/fallback and
-                // policy-off frames. Joining the worker proves host delivery,
-                // not cross-queue presentation order at the driver.
-                if (this->info.waylandPresentation) {
-                    const std::lock_guard lock(this->info.deferredPresentQueue->mutex);
-                    // D7d: noted as a synchronous lower present only when the pacing profile keeps history.
-                    const VkResult presented = this->info.deferredPresentQueue->presentSyncLocked(info, [&] {
-                        allocateOnScreen();
-                        return attributedPresent(this->reflexMarkers, info.pSwapchains[0], this->reflexPresentId, [&] {
-                            return observedPresent(privateQueue, info);
-                        });
-                    });
-                    // T4: the private queue marker, outside the timed present bracket.
-                    if (!computeQueue)
-                        this->info.deferredPresentQueue->markPresentLocked(this->diagnosticsState.contextId,
-                            this->sourceSerial, feedbackId, observation.generated);
-                    return presented;
-                }
-                if (this->onScreen) {
-                    const std::lock_guard lock(this->info.deferredPresentQueue->mutex);
-                    return this->info.deferredPresentQueue->presentSyncLocked(info, [&] {
-                        allocateOnScreen();
-                        return attributedPresent(this->reflexMarkers, info.pSwapchains[0], this->reflexPresentId, [&] {
-                            return presentOutput(privateQueue, &info);
-                        });
-                    });
-                }
-                const std::lock_guard lock(this->info.deferredPresentQueue->mutex);
-                return this->info.deferredPresentQueue->presentSyncLocked(info, [&] {
-                    return attributedPresent(this->reflexMarkers, info.pSwapchains[0], this->reflexPresentId, [&] {
-                        return presentOutput(privateQueue, &info);
-                    });
-                });
-            }
-            // No private queue: no worker presents to this swapchain, so nothing can interleave.
-            allocateOnScreen();
-            return attributedPresent(this->reflexMarkers, info.pSwapchains[0], this->reflexPresentId, [&] {
-                return observedPresent(queue, info);
-            });
-        };
-        const auto submit = [&]() -> VkResult {
-            const VkResult presented = submitPresent();
-#if defined(VK_KHR_present_id2)
-            if (presented >= 0 && this->onScreen && onScreenLowerId) {
-                this->onScreen->lowerIds().record(applicationId, onScreenLowerId);
-                this->onScreen->watch().push(onScreenLowerId, this->diagnosticsState.contextId);
-            }
-#endif
-            return presented;
-        };
-        if (!this->pacingProfile) return submit();
-        auto observed = observation;
-        observed.queue = nativePrivatePresentQueueEligible(
-            static_cast<bool>(this->info.deferredPresentQueue))
-            ? privateQueue : queue;
-        if (info.waitSemaphoreCount == 1 && info.pWaitSemaphores)
-            observed.presentWait = info.pWaitSemaphores[0];
-        if (info.swapchainCount == 1 && info.pImageIndices)
-            observed.imageIndex = info.pImageIndices[0];
-        const auto started = DiagnosticsClock::now();
-        const auto result = submit();
-        const auto finished = DiagnosticsClock::now();
-        observed.feedback = feedbackId;
-        observed.presentId = present_diagnostics::lowerPresentId(info.pNext);
-        observed.appPresentId = applicationId;
-#if defined(VK_EXT_present_timing)
-        // PT4: the timing this lower present forwarded, as it was in its chain. The bridge output's own target (ExtTiming) is
-        // kind 5; the application's request, forwarded as written, is kind 1.
-        if (VkPresentTimingInfoEXT forwarded{}; present_diagnostics::forwardedPresentTiming(info.pNext, forwarded)) {
-            observed.timingTarget = forwarded.targetTime;
-            observed.timingFlags = forwarded.flags;
-            observed.timingStage = forwarded.targetTimeDomainPresentStage;
-            observed.timingDomainId = forwarded.timeDomainId;
-            observed.timingKind = static_cast<uint8_t>(timingOwner == PacingProfile::ExtTiming ? 5 : 1);
-        }
-#endif
-        if (observed.copyExpected && present_diagnostics::pacingGpuProfileEnabled() && !this->renderSlots.empty()) {
-            observed.copyChecked = true;
-            observed.copyStatus = vk.df().GetFenceStatus(vk.dev(), this->currentRenderSlot().fence.handle());
-            observed.copySampledAt = DiagnosticsClock::now();
-        }
-        const auto sample = this->pacingProfile->output(started, finished, result, observed);
-        present_diagnostics::logPacingOutput(this->diagnosticsState.contextId, info.swapchainCount == 1 ? info.pSwapchains[0] : VK_NULL_HANDLE, sample);
-        return result;
-    };
     if (this->presentRetirementFences.empty() ||
             presentInfo.swapchainCount != 1 ||
             !presentInfo.pImageIndices) {
@@ -658,6 +412,246 @@ VkResult Swapchain::queuePresentWithRetirementFence(
     if (slot.associated)
         this->presentRetirementBusyLogged = false;
     return result;
+}
+
+bool Swapchain::tryDeferPresent(const vk::Vulkan& vk, const VkPresentInfoKHR& info,
+        const present_diagnostics::PacingProfile::OutputObservation& observation, bool internalReal) {
+    if (this->deferredPresentDeadline && this->info.deferredPresentQueue) {
+        if (!this->deferredPresent) this->createDeferredPresent(vk);
+        // A standalone batch still carries the swapchain's timing and diagnostics settings.
+        const auto implicitReadiness = this->deferredPresentReadiness();
+        const bool admitted = this->deferredPresent && (internalReal
+            ? this->enqueueInternalRealPresent(vk, info, *this->deferredPresentDeadline, implicitReadiness)
+            : this->deferredPresent->enqueue(info, *this->deferredPresentDeadline, observation.generated,
+                DeferredPresent::OutputIdentity{observation.backendFrame, observation.phase},
+                observation.directGenerated, this->reflexPresentId, &implicitReadiness));
+        if (admitted) {
+            // The worker now owns the application chain, and signals its fence if the job skips.
+            if (observation.applicationImage)
+                this->applicationChainHandedOff = true;
+            this->deferredOutputQueuedThisFrame = true;
+            this->deferredPresentDeadline.reset();
+            return true;
+        }
+        // A failed tail admission must not let this synchronous output
+        // overtake earlier retained images or overlap swapchain host use.
+        if (this->deferredPresent) {
+            this->deferredPresent->closeBatch();
+            static_cast<void>(this->completeDeferredPresent(UINT64_MAX));
+        }
+        std::this_thread::sleep_until(*this->deferredPresentDeadline);
+        this->deferredPresentDeadline.reset();
+    }
+    // A synchronous output must not overtake older retained images. An open
+    // newest batch never completes, so wait for every older batch then.
+    if (this->deferredPresent && this->deferredPresent->olderBatchPending())
+        static_cast<void>(this->completeDeferredPresent(UINT64_MAX, false,
+            this->deferredPresent->newestOpen()));
+    return false;
+}
+
+VkResult Swapchain::submitSynchronousPresent(const vk::Vulkan& vk, VkQueue queue, VkPresentInfoKHR info,
+        const present_diagnostics::PacingProfile::OutputObservation& observation,
+        present_diagnostics::PacingProfile::OutputTiming timingOwner, const void* applicationChain) {
+    using PacingProfile = present_diagnostics::PacingProfile;
+    // From here the lower present below receives the application chain and its fence.
+    if (observation.applicationImage)
+        this->applicationChainHandedOff = true;
+    // On-screen gate only: the synchronous lower present carries the lower ID in place of the
+    // application's ID nodes. The application's own ID is kept for the translation record.
+    uint64_t applicationId{};
+    uint64_t onScreenLowerId{};
+#if defined(VK_KHR_present_id2)
+    std::optional<FilteredPresentPNextChain> onScreenChain;
+    VkPresentId2KHR onScreenNode{
+        .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
+        .swapchainCount = 1, .pPresentIds = &onScreenLowerId,
+    };
+    if (this->onScreen) {
+        applicationId = observation.generated ? 0 : present_diagnostics::lowerPresentId(applicationChain);
+        // A chain without a present-ID node (a generated output, say) is forwarded as it is, below the lower ID.
+        onScreenNode.pNext = info.pNext;
+        bool hasPresentIds = false;
+        for (auto* node = info.pNext; node && !hasPresentIds;) {
+            const auto header = pNextHeader(node);
+            hasPresentIds = header.sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR ||
+                header.sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
+            node = header.pNext;
+        }
+        if (hasPresentIds) {
+            onScreenChain.emplace(info.pNext, false, true);
+            if (!onScreenChain->valid())
+                throw ls::vulkan_error(VK_ERROR_UNKNOWN,
+                    "cannot safely filter the present ID nodes for the on-screen lower ID");
+            onScreenNode.pNext = onScreenChain->head();
+        }
+        info.pNext = &onScreenNode;
+    }
+#endif
+    // The feedback this lower present requested, for the output record's join to presented_ns.
+    uint64_t feedbackId{};
+    const auto allocateOnScreen = [&] {
+#if defined(VK_KHR_present_id2)
+        if (this->onScreen) onScreenLowerId = this->onScreen->lowerIds().allocate();
+#endif
+    };
+    const auto presentOutput = dma::choose(this->info.outputRoute == OutputRoute::Dmabuf, vk.df().QueuePresentKHR);
+    const auto computeQueue = this->info.computePresentQueue();
+    const auto privateQueue = computeQueue ? computeQueue :
+        (this->info.deferredPresentQueue ? this->info.deferredPresentQueue->queue : VK_NULL_HANDLE);
+    const auto presentOn = [&](VkQueue selected) {
+        // Allocate under the private queue lock so IDs stay ordered with the worker's IDs.
+        allocateOnScreen();
+        return attributedPresent(this->reflexMarkers, info.pSwapchains[0], this->reflexPresentId, [&] {
+            if (this->info.waylandPresentation)
+                return WaylandPresentationFeedback::observe(this->info.waylandPresentation.get(),
+                    presentOutput, selected, info, this->diagnosticsState.contextId,
+                    this->sourceSerial, observation.generated, &feedbackId);
+            return presentOutput(selected, &info);
+        });
+    };
+    const auto submitPresent = [&]() -> VkResult {
+        this->realFramePacer.synchronousOutput();
+        if (!nativePrivatePresentQueueEligible(static_cast<bool>(this->info.deferredPresentQueue)))
+            return presentOn(queue);
+
+        // Submit on the worker's queue even during synchronous fallback to preserve driver ordering.
+        auto& worker = *this->info.deferredPresentQueue;
+        const std::lock_guard lock(worker.mutex);
+        const auto presented = worker.presentSyncLocked(info, [&] { return presentOn(privateQueue); });
+        // Keep the graphics queue marker outside the timed present bracket.
+        if (this->info.waylandPresentation && !computeQueue)
+            worker.markPresentLocked(this->diagnosticsState.contextId,
+                this->sourceSerial, feedbackId, observation.generated);
+        return presented;
+    };
+    const auto submit = [&]() -> VkResult {
+        const VkResult presented = submitPresent();
+#if defined(VK_KHR_present_id2)
+        if (presented >= 0 && this->onScreen && onScreenLowerId) {
+            this->onScreen->lowerIds().record(applicationId, onScreenLowerId);
+            this->onScreen->watch().push(onScreenLowerId, this->diagnosticsState.contextId);
+        }
+#endif
+        return presented;
+    };
+    if (!this->pacingProfile) return submit();
+    auto observed = observation;
+    observed.queue = nativePrivatePresentQueueEligible(
+        static_cast<bool>(this->info.deferredPresentQueue))
+        ? privateQueue : queue;
+    if (info.waitSemaphoreCount == 1 && info.pWaitSemaphores)
+        observed.presentWait = info.pWaitSemaphores[0];
+    if (info.swapchainCount == 1 && info.pImageIndices)
+        observed.imageIndex = info.pImageIndices[0];
+    const auto started = DiagnosticsClock::now();
+    const auto result = submit();
+    const auto finished = DiagnosticsClock::now();
+    observed.feedback = feedbackId;
+    observed.presentId = present_diagnostics::lowerPresentId(info.pNext);
+    observed.appPresentId = applicationId;
+#if defined(VK_EXT_present_timing)
+    // The timing this lower present forwarded, as it was in its chain. The bridge output's own target (ExtTiming) is
+    // kind 5; the application's request, forwarded as written, is kind 1.
+    if (VkPresentTimingInfoEXT forwarded{}; present_diagnostics::forwardedPresentTiming(info.pNext, forwarded)) {
+        observed.timingTarget = forwarded.targetTime;
+        observed.timingFlags = forwarded.flags;
+        observed.timingStage = forwarded.targetTimeDomainPresentStage;
+        observed.timingDomainId = forwarded.timeDomainId;
+        observed.timingKind = static_cast<uint8_t>(timingOwner == PacingProfile::ExtTiming ? 5 : 1);
+    }
+#endif
+    if (observed.copyExpected && present_diagnostics::pacingGpuProfileEnabled() && !this->renderSlots.empty()) {
+        observed.copyChecked = true;
+        observed.copyStatus = vk.df().GetFenceStatus(vk.dev(), this->currentRenderSlot().fence.handle());
+        observed.copySampledAt = DiagnosticsClock::now();
+    }
+    const auto sample = this->pacingProfile->output(started, finished, result, observed);
+    present_diagnostics::logPacingOutput(this->diagnosticsState.contextId, info.swapchainCount == 1 ? info.pSwapchains[0] : VK_NULL_HANDLE, sample);
+    return result;
+}
+
+VkResult Swapchain::queuePresentWithRetirementFence(
+        const vk::Vulkan& vk, const VkQueue queue,
+        const VkPresentInfoKHR& incomingPresentInfo,
+        const present_diagnostics::PacingProfile::OutputObservation& observation) {
+    VkPresentInfoKHR presentInfo = incomingPresentInfo;
+#if defined(VK_NV_present_metering)
+    VkSetPresentConfigNV metering{
+        .sType = VK_STRUCTURE_TYPE_SET_PRESENT_CONFIG_NV, .pNext = presentInfo.pNext,
+        .numFramesPerBatch = static_cast<uint32_t>(this->bridgeOutputBatchSize),
+    };
+    // Both benchmark arms keep fallback presents free of layer-added metering.
+    if (this->info.presentMetering && observation.generated && meteringBenchmark() < 0 &&
+            this->configuredFixedGeneratedFrames == 1 && this->bridgeOutputBatchSize == 2)
+        presentInfo.pNext = &metering;
+#endif
+    using PacingProfile = present_diagnostics::PacingProfile;
+    auto timingOwner = hasPresentTiming(incomingPresentInfo.pNext)
+        ? PacingProfile::ApplicationTiming : PacingProfile::DriverTiming;
+    std::optional<DiagnosticsClock::time_point> timingTarget;
+#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
+    VkPresentTimingInfoEXT timing{};
+    uint64_t timingId{};
+    VkPresentId2KHR presentId{
+        .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
+        .pNext = presentInfo.pNext,
+        .swapchainCount = 1,
+        .pPresentIds = &timingId,
+    };
+    VkPresentTimingsInfoEXT timings{
+        .sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
+        .pNext = &presentId,
+        .swapchainCount = 1,
+        .pTimingInfos = &timing,
+    };
+    if (this->presentTiming.controlsOutput(0) &&
+            this->info.presentMode == VK_PRESENT_MODE_FIFO_KHR &&
+            presentInfo.swapchainCount == 1 && !hasPresentTiming(presentInfo.pNext)) {
+        const double refresh = this->presentTiming.refreshRate(0);
+        const auto ceiling = OrderedPresentTimeline::validRate(refresh)
+            ? std::optional{static_cast<uint32_t>(std::round(refresh))} : std::nullopt;
+        const auto policy = gamescopeBridgeOutputPolicy(this->profile, ceiling);
+        this->wsiPresentTimeline.observeSourceBatch(DiagnosticsClock::now(), this->frameState.realFrameIndex);
+        const auto slot = this->wsiPresentTimeline.schedule(DiagnosticsClock::now(),
+            this->presentTiming.outputRate(policy.outputFps), refresh,
+            this->bridgeOutputBatchSize, policy.generatedTimeline, this->outputSourceDeadline);
+        if (slot) {
+            std::this_thread::sleep_until(slot->submitAt);
+            if (this->presentTiming.prepare(slot->presentAt, this->wsiPresentTimeline, timing, timingId)) {
+                this->orderedPresentationDeadline = slot->presentAt;
+                presentInfo.pNext = &timings;
+                timingOwner = PacingProfile::ExtTiming;
+                timingTarget = slot->presentAt;
+            }
+        }
+    }
+#endif
+    return withPresentFence(vk, presentInfo, observation, [&](VkPresentInfoKHR info) {
+        if (this->pacingProfile)
+            this->pacingProfile->outputTiming(timingOwner, timingTarget);
+        // The real output of an internal application image: its lower image is
+        // acquired and copied on the worker or synchronously below, never by the caller.
+        const bool internalReal = this->internalPresent && observation.applicationImage;
+        if (this->tryDeferPresent(vk, info, observation, internalReal))
+            return VK_SUCCESS;
+
+        // The synchronous real output: copy the application image into a lower image
+        // first, then present that lower image after the copy. The copy takes over the
+        // present's waits, so the lower image is never presented with a wait it did not consume.
+        uint32_t materializedIndex{};
+        VkSemaphore materializedWait{};
+        if (internalReal) {
+            const VkResult materialized = this->materializeInternalPresent(
+                vk, info, &materializedIndex, &materializedWait);
+            if (materialized < 0)
+                return materialized;
+            info.waitSemaphoreCount = 1;
+            info.pWaitSemaphores = &materializedWait;
+            info.pImageIndices = &materializedIndex;
+        }
+        return this->submitSynchronousPresent(vk, queue, info, observation, timingOwner, incomingPresentInfo.pNext);
+    });
 }
 
 bool Swapchain::waitForPresentRetirement(

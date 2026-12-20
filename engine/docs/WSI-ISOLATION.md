@@ -264,8 +264,8 @@ Present-chain filtering also preserves `VkPresentTimingsInfoEXT` (`VK_EXT_presen
 | Process-start policy, transport, and admission helpers | `fgvk-render/src/presentation_policy.hpp` |
 | Generated-frame plan | `fgvk-render/src/generated_frame_plan.hpp` |
 | Delivery windows | `fgvk-render/src/generated_frame_delivery.hpp` |
-| Surface and capability interception | `fgvk-render/src/entrypoint.cpp` |
-| Swapchain creation and pNext filtering | `fgvk-render/src/instance.cpp`, `fgvk-render/src/swapchain/create.cpp` |
+| Surface and capability interception | `fgvk-render/src/entry/surface.cpp` |
+| Swapchain creation and pNext filtering | `fgvk-render/src/entry/swapchain.cpp`, `fgvk-render/src/instance.cpp`, `fgvk-render/src/swapchain/create.cpp` |
 | Generated/real delivery | `fgvk-render/src/swapchain/present.cpp`, `fgvk-render/src/swapchain/present/` |
 | Launcher and portable Renderer tests | `scripts/test-fgvk-launch.sh`, `fgvk-render/tests/` |
 

@@ -7,6 +7,11 @@ set(PRESENT_RECORD_SOURCES
 
 set(LAYER_SOURCES
     "src/entrypoint.cpp"
+    "src/entry/device.cpp"
+    "src/entry/surface.cpp"
+    "src/entry/retirement.cpp"
+    "src/entry/swapchain.cpp"
+    "src/entry/present.cpp"
     "src/dma_output.cpp"
     "src/instance.cpp"
     "src/present_diagnostics.cpp"
@@ -17,6 +22,9 @@ set(LAYER_SOURCES
     "src/swapchain/create.cpp"
     "src/swapchain/onscreen_watch.cpp"
     "src/swapchain/internal_images.cpp"
+    "src/swapchain/image_allocation.cpp"
+    "src/swapchain/image_copy.cpp"
+    "src/swapchain/image_stall_probe.cpp"
     "src/swapchain/present_layout.cpp"
     "src/swapchain/present_marker.cpp"
     "src/swapchain/present.cpp"

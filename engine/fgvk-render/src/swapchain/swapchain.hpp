@@ -684,6 +684,14 @@ namespace fgvk::layer {
         [[nodiscard]] VkResult presentGeneratedFrames(
             const PresentInvocation& invocation,
             const PresentationFramePlan& plan);
+        template<typename Submit>
+        [[nodiscard]] VkResult withPresentFence(const vk::Vulkan& vk, const VkPresentInfoKHR& presentInfo,
+            const present_diagnostics::PacingProfile::OutputObservation& observation, Submit&& lowerPresent);
+        [[nodiscard]] bool tryDeferPresent(const vk::Vulkan& vk, const VkPresentInfoKHR& info,
+            const present_diagnostics::PacingProfile::OutputObservation& observation, bool internalReal);
+        [[nodiscard]] VkResult submitSynchronousPresent(const vk::Vulkan& vk, VkQueue queue, VkPresentInfoKHR info,
+            const present_diagnostics::PacingProfile::OutputObservation& observation,
+            present_diagnostics::PacingProfile::OutputTiming timingOwner, const void* applicationChain);
         [[nodiscard]] VkResult queuePresentWithRetirementFence(
             const vk::Vulkan& vk, VkQueue queue,
             const VkPresentInfoKHR& presentInfo,
