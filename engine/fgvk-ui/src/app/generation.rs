@@ -1,0 +1,260 @@
+use super::{hint, parse_in_range, section, slider_commit, text_commit, App, Status};
+use crate::config::{self, Mode, Profile, ProfileKey};
+use crate::dll_locate;
+use crate::theme;
+use egui::{Button, Stroke, StrokeKind, Ui};
+use std::ops::RangeInclusive;
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
+
+const FPS_SLIDER_RANGE: RangeInclusive<i64> = 10..=360;
+const MODES: [Mode; 5] = [
+    Mode::Off,
+    Mode::Fixed(2),
+    Mode::Fixed(3),
+    Mode::Fixed(4),
+    Mode::Fixed(5),
+];
+
+impl App {
+    pub(super) fn frame_generation(&mut self, ui: &mut Ui, profile: &Profile) {
+        let mut mode = profile.mode;
+        ui.horizontal(|ui| {
+            for option in MODES {
+                if option_button(ui, mode_label(option), profile.mode == option) {
+                    mode = option;
+                }
+            }
+        });
+        if mode != profile.mode {
+            let result = self.config.set_mode(&profile.key, mode);
+            self.report(result);
+        }
+    }
+
+    fn quality(&mut self, ui: &mut Ui, profile: &Profile) {
+        let committed = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().slider_width = 260.0;
+                let mut value = self.quality.unwrap_or(profile.flow_scale);
+                let response = ui.add(
+                    egui::Slider::new(&mut value, config::FLOW_SCALE_RANGE)
+                        .step_by(0.05)
+                        .custom_formatter(|fraction, _| format!("{:.0}%", fraction * 100.0)),
+                );
+                slider_commit(&mut self.quality, value, &response)
+            })
+            .inner;
+        if let Some(value) = committed {
+            let rounded = (value * 100.0).round() / 100.0;
+            if (rounded - profile.flow_scale).abs() > 1e-9 {
+                let result = self.config.set_flow_scale(&profile.key, rounded);
+                self.report(result);
+            }
+        }
+    }
+
+    fn performance_mode(&mut self, ui: &mut Ui, profile: &Profile) {
+        let mut on = profile.performance_mode;
+        if ui.checkbox(&mut on, "Performance mode").changed() {
+            let result = self.config.set_performance_mode(&profile.key, on);
+            self.report(result);
+        }
+    }
+
+    pub(super) fn fps_limit(&mut self, ui: &mut Ui, profile: &Profile) {
+        let shown_on = profile.base_fps_cap > 0;
+        let mut on = shown_on;
+        if ui.checkbox(&mut on, "FPS limit").changed() {
+            let value = if on {
+                self.fps_memory.enable_value(&profile.key.name)
+            } else {
+                0
+            };
+            let result = self.config.set_base_fps_cap(&profile.key, value);
+            self.report(result);
+        }
+        if !shown_on {
+            self.fps_text = None;
+            self.fps_slider = None;
+            return;
+        }
+
+        let (typed, dragged) = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().slider_width = 180.0;
+                let current = self.fps_slider.unwrap_or(profile.base_fps_cap);
+                let typed = text_commit(ui, &mut self.fps_text, &current.to_string(), 56.0, "");
+
+                let mut value = current.clamp(*FPS_SLIDER_RANGE.start(), *FPS_SLIDER_RANGE.end());
+                let response =
+                    ui.add(egui::Slider::new(&mut value, FPS_SLIDER_RANGE).show_value(false));
+                let dragged = slider_commit(&mut self.fps_slider, value, &response);
+                (typed, dragged)
+            })
+            .inner;
+
+        let current = profile.base_fps_cap.to_string();
+        if let Some(text) = typed.filter(|text| text.trim() != current) {
+            let result = parse_in_range(&text, "FPS limit", &config::FPS_LIMIT_RANGE)
+                .and_then(|value| self.config.set_base_fps_cap(&profile.key, value));
+            self.report(result);
+        }
+        if let Some(value) = dragged.filter(|value| *value != profile.base_fps_cap) {
+            let result = self.config.set_base_fps_cap(&profile.key, value);
+            self.report(result);
+        }
+    }
+
+    pub(super) fn lossless(&mut self, ui: &mut Ui, profile: &Profile) {
+        section(ui, "Lossless Scaling");
+        let lossless = !profile.optical_flow;
+        let mut on = lossless;
+        if ui.checkbox(&mut on, "Use Lossless Scaling").changed() {
+            let result = self.config.set_optical_flow(&profile.key, !on);
+            self.report(result);
+        }
+        hint(
+            ui,
+            "Uses Lossless Scaling for this profile at the next game launch.",
+        );
+        if let Some((key, receiver)) = self.dll_pick.take() {
+            match receiver.try_recv() {
+                Ok(Some(path)) => self.use_dll(&key, &path),
+                Ok(None) | Err(TryRecvError::Disconnected) => {}
+                Err(TryRecvError::Empty) => self.dll_pick = Some((key, receiver)),
+            }
+        }
+        if !lossless {
+            self.quality = None;
+            self.dll_text = None;
+            return;
+        }
+        ui.label("Flow scale");
+        self.quality(ui, profile);
+        hint(ui, "Higher = better motion quality, more GPU");
+        self.performance_mode(ui, profile);
+        hint(ui, "Lighter model: more FPS, lower quality. Applies live.");
+
+        ui.label("Lossless.dll");
+        let dll = profile.dll.as_deref().unwrap_or_default();
+        let typed = text_commit(ui, &mut self.dll_text, dll, 360.0, "Path to Lossless.dll");
+        if let Some(text) = typed.filter(|text| text.trim() != dll.trim()) {
+            let result = self.config.set_dll(&profile.key, &text);
+            self.report(result);
+        }
+        let (browse, locate) = ui
+            .horizontal(|ui| {
+                let browse = ui
+                    .add_enabled(self.dll_pick.is_none(), Button::new("Browse…"))
+                    .on_hover_text("Choose Lossless.dll with the desktop file picker.")
+                    .clicked();
+                let locate = ui
+                    .button("Auto-locate")
+                    .on_hover_text("Search the Steam libraries for Lossless.dll once.")
+                    .clicked();
+                (browse, locate)
+            })
+            .inner;
+        if browse {
+            let (sender, receiver) = mpsc::channel();
+            thread::spawn(move || {
+                let file = rfd::FileDialog::new()
+                    .set_title("Choose Lossless.dll")
+                    .add_filter("Lossless.dll", &["dll", "DLL"])
+                    .pick_file();
+                let _ = sender.send(file);
+            });
+            self.dll_pick = Some((profile.key.clone(), receiver));
+        }
+        if locate {
+            match dll_locate::locate_from_env() {
+                Some(path) => self.use_dll(&profile.key, &path),
+                None => {
+                    self.status = Status::Error(
+                        "Lossless.dll was not found in any Steam library. Use Browse to choose it."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        hint(
+            ui,
+            "Needed for frame generation. Nothing is searched automatically. Restart the game to apply.",
+        );
+    }
+
+    pub(super) fn precision(&mut self, ui: &mut Ui, profile: &Profile) {
+        let mut fp16 = profile.allow_fp16;
+        if ui.checkbox(&mut fp16, "FP16").changed() {
+            let result = self.config.set_allow_fp16(&profile.key, fp16);
+            self.report(result);
+        }
+        hint(
+            ui,
+            "Requests half precision on supported GPUs. Speed depends on the model and GPU. Off uses FP32. Restart the game to apply.",
+        );
+    }
+
+    pub(super) fn experimental_options(&mut self, ui: &mut Ui, profile: &Profile) {
+        hint(
+            ui,
+            "Leave both Off for most games. Changes apply while the game is running.",
+        );
+
+        let mut hold = profile.batch_hold;
+        if ui.checkbox(&mut hold, "Batch hold").changed() {
+            let result = self.config.set_batch_hold(&profile.key, hold);
+            self.report(result);
+        }
+        hint(
+            ui,
+            "Can steady uneven frame groups by waiting about 2 ms after they are ready, adding latency.",
+        );
+
+        let mut lead = profile.real_present_lead;
+        if ui.checkbox(&mut lead, "Pacing correction").changed() {
+            let result = self.config.set_real_present_lead(&profile.key, lead);
+            self.report(result);
+        }
+        hint(
+            ui,
+            "Sends real frames earlier to compensate for GPU queue delay. It can reduce latency or improve some gaps, and can make other gaps less even.",
+        );
+    }
+
+    fn use_dll(&mut self, key: &ProfileKey, path: &std::path::Path) {
+        match path.to_str() {
+            Some(text) => {
+                let result = self.config.set_dll(key, text);
+                self.report(result);
+            }
+            None => {
+                self.status = Status::Error("The Lossless.dll path is not valid UTF-8.".to_owned())
+            }
+        }
+    }
+}
+
+fn mode_label(mode: Mode) -> String {
+    match mode {
+        Mode::Off => "Off".to_owned(),
+        Mode::Fixed(multiplier) => format!("{multiplier}x"),
+    }
+}
+
+/// Framed option button that returns true when clicked. The selected option gets a 1.5 px accent
+/// border painted over its frame. A stroke override on the button would change its layout size.
+fn option_button(ui: &mut Ui, label: String, selected: bool) -> bool {
+    let palette = theme::current(ui.ctx());
+    let response = ui.add(Button::new(label).selected(selected));
+    if selected {
+        ui.painter().rect_stroke(
+            response.rect,
+            ui.visuals().widgets.inactive.corner_radius,
+            Stroke::new(1.5, palette.accent),
+            StrokeKind::Inside,
+        );
+    }
+    response.clicked()
+}
