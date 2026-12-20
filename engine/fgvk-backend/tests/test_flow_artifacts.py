@@ -91,9 +91,9 @@ class FlowArtifacts(unittest.TestCase):
             first.write_bytes(self.base)
             last.write_bytes(bytes([60, 90, 30, 0]) * (19 * 15))
 
-            def check(rgb, cut):
+            def check(rgb, cut, dissolve=False):
                 mid.write_bytes(rgb)
-                for kind, expected in (("cut", cut), ("motion", not cut)):
+                for kind, expected in (("cut", cut), ("motion", not cut), ("dissolve", dissolve)):
                     cmd = [sys.executable, Path(__file__).with_name("flow_artifacts.py"),
                            first, mid, last, "--size", "19", "15", "--crop", "3", "2", "14", "11",
                            "--expect-transition", kind]
@@ -103,7 +103,14 @@ class FlowArtifacts(unittest.TestCase):
             check(last.read_bytes(), True)
             # A patch copied from the other endpoint outside the crop still fails.
             check(last.read_bytes()[:4] + self.base[4:], False)
-            check(bytes([30, 45, 15, 255]) * (19 * 15), False)
+            check(bytes([30, 45, 15, 255]) * (19 * 15), False, True)
+
+            # A newly visible line should fade at its original coordinates.
+            # Moving it by one row still passes the more general motion check.
+            last.write_bytes(bytes([0, 100, 200, 0]) * 19 + self.base[19 * 4:])
+            line = bytes([0, 50, 99, 255]) * 19
+            check(line + self.base[19 * 4:], False, True)
+            check(self.base[:19 * 4] + line + self.base[38 * 4:], False)
 
     def test_invalid_inputs(self):
         for crop in ((0, 0, 20, 10), (1, -1, 10, 10), (0, 0, 3, 4)):
