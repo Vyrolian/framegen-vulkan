@@ -2564,7 +2564,7 @@ namespace {
             if (!reason) {
                 images = InternalSwapchainImages::create(vk, swapchain, application,
                     swapchainInfo.applicationExtent, swapchainInfo.images,
-                    imageCount, swapchainInfo.deferredPresentQueue, swapchainInfo.computeCopies);
+                    imageCount, swapchainInfo.deferredPresentQueue, usesComputeCopies(swapchainInfo.outputRoute));
                 if (!images) {
                     reason = "allocation-failed";
                 }
@@ -2752,8 +2752,7 @@ namespace {
             const bool presentModeSurfaceQueries = instance_info->surfaceCapabilities2 &&
                 (instance_info->surfaceMaintenance1.khr || instance_info->surfaceMaintenance1.ext);
             dma::Surface transport;
-            bool computePresent = false;
-            bool computeCopies = false;
+            OutputRoute route = OutputRoute::Graphics;
             auto modification =
                 layer_info->root.modifySwapchainCreateInfo(
                     it->second, newInfo, winePassThroughHdr, presentModeSurfaceQueries,
@@ -2764,27 +2763,26 @@ namespace {
                             familyRoute == PresentFamilyRoute::Caller && dmabufEligible(*info, driverInfo,
                                 !imageFormatListOf(info->pNext).empty());
                         const bool compatible = computeEligible(*info, driverInfo, winePassThroughHdr);
-                        const auto route = gamescope
+                        const auto requestedRoute = gamescope
                             ? gamescopeOutputRoute(support, compatible, support == false && !nvCompute &&
                                 !worker->computeOnly() && surfaceSupport(workFamily) == true, nvCompute)
                             : chooseOutputRoute(computeAllowed, compatible, dmaCompatible);
-                        computePresent = route == OutputRoute::Compute;
-                        computeCopies = computePresent || route == OutputRoute::ComputeCopy;
                         // Leave an unused surface unclaimed until the driver accepts
                         // the concurrent swapchain. Never switch a live surface.
-                        const bool canFallback = computePresent && nvCompute && dmaCompatible &&
+                        const bool canFallback = requestedRoute == OutputRoute::Compute && nvCompute && dmaCompatible &&
                             binding == dma::Binding::Unbound && !info->oldSwapchain && !deferPredecessor;
                         if (wayland && !canFallback) {
-                            triedDma = route == OutputRoute::Dmabuf;
+                            triedDma = requestedRoute == OutputRoute::Dmabuf;
                             transport = dma::select(info->surface, triedDma, it->second, driverInfo);
                             if (transport) driverInfo.surface = dma::shadow(transport);
                             else triedDma = false;
                         }
-                        if (computeCopies || transport) {
+                        route = resolveOutputRoute(requestedRoute, bool(transport));
+                        if (usesComputeCopies(route)) {
                             sharing.add(workFamily);
                             sharing.add(worker->realCopyFamily);
                         }
-                        if (!transport && (computeCopies || familyRoute == PresentFamilyRoute::Private))
+                        if (!transport && (usesComputeCopies(route) || familyRoute == PresentFamilyRoute::Private))
                             sharing.apply(driverInfo);
 #if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2)
                         // FI4c: the owned timing bits framegen-vulkan ORs into the request, and whether it added the timing
@@ -2925,12 +2923,11 @@ namespace {
             }
             // A compute-only worker cannot service ordinary graphics WSI.
             // Keep the original synchronous route if graphics has no spare queue.
-            const auto selected = worker && worker->computeOnly() && !computePresent && !transport
+            const auto selected = worker && worker->computeOnly() && !usesComputePresent(route)
                 ? nullptr : worker;
-            std::cerr << "framegen-vulkan: output route=" << (transport ? "dmabuf" :
-                computePresent ? "compute-wsi" : computeCopies ? "compute-copy-graphics-wsi" : "graphics-wsi")
+            std::cerr << "framegen-vulkan: output route=" << outputRouteName(route)
                 << " generation_family=" << live->vk.queueFamilyIndex() << '\n';
-            if (computePresent && nvCompute)
+            if (route == OutputRoute::Compute && nvCompute)
                 std::cerr << "framegen-vulkan: NVIDIA " << (gamescope ? "Gamescope" : "Wayland")
                           << " compute presentation without advertised support "
                              "(VUID-vkQueuePresentKHR-pSwapchains-01292), set "
@@ -2943,10 +2940,8 @@ namespace {
                 .winePassThroughHdr = winePassThroughHdr,
                 .waylandPresentation = std::move(waylandPresentation),
                 .deferredPresentQueue = selected,
-                .externalOutput = bool(transport),
-                .computeCopies = computeCopies || bool(transport),
+                .outputRoute = route,
                 .gamescope = gamescope,
-                .outputQueue = transport || computePresent ? selected->realCopyQueue : VK_NULL_HANDLE,
                 .commitLeadUs = dma::commitLeadUs(transport),
                 .alternatePresentFamily = familyRoute == PresentFamilyRoute::Private,
                 .ownedPresentTiming = ownedPresentTiming,
@@ -3061,7 +3056,7 @@ namespace {
             if (swapchainInfo.alternatePresentFamily && selected && !selected->computeOnly())
                 live->alternateQueue = selected;
             auto application = *info;
-            if (swapchainInfo.computeCopies || swapchainInfo.alternatePresentFamily)
+            if (usesComputeCopies(swapchainInfo.outputRoute) || swapchainInfo.alternatePresentFamily)
                 sharing.apply(application);
             installInternalSwapchainImages(*live, modification.applicationMaxImageCount, application, *swapchain,
                 swapchainInfo);
@@ -3070,7 +3065,7 @@ namespace {
             if (present_diagnostics::pacingProfileEnabled() && origin == SurfaceOrigin::Wayland) {
                 std::ostringstream line;
                 line << "framegen-vulkan: present diagnostics: operation=dmabuf-output swapchain=" << *swapchain
-                     << " active=" << bool(transport) << " compute=" << swapchainInfo.outputQueue
+                     << " active=" << bool(transport) << " compute=" << swapchainInfo.computePresentQueue()
                      << " format=" << info->imageFormat << " colorspace=" << info->imageColorSpace
                      << " width=" << info->imageExtent.width << " height=" << info->imageExtent.height
                      << " images=" << swapchainInfo.images.size() << '\n';

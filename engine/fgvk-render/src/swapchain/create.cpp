@@ -90,7 +90,7 @@ bool layer::context_ModifySwapchainCreateInfo(const ls::GameConf& profile,
 
 uint32_t Swapchain::destinationCopyFamily(VkFormat exchange) const noexcept {
     const auto& worker = this->info.deferredPresentQueue;
-    return this->info.computeCopies && worker && worker->realCopyQueue && exchange == this->info.format
+    return usesComputeCopies(this->info.outputRoute) && worker && worker->realCopyQueue && exchange == this->info.format
         ? worker->realCopyFamily : VK_QUEUE_FAMILY_IGNORED;
 }
 

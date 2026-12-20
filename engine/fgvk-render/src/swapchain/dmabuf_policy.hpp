@@ -2,8 +2,8 @@
 #pragma once
 #include "pnext_chain.hpp"
 #include "swapchain/internal_images.hpp"
+#include "swapchain/output_route.hpp"
 #include <cstdlib>
-#include <optional>
 #include <string_view>
 
 namespace fgvk::layer {
@@ -11,8 +11,6 @@ namespace fgvk::layer {
         const auto* value = std::getenv("FGVK_COMPUTE_PRESENT");
         return !value || std::string_view(value) != "0";
     }
-
-    enum class OutputRoute { Graphics, Compute, ComputeCopy, Dmabuf };
 
     constexpr bool packedTenBit(VkFormat format) noexcept {
         return format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
@@ -74,18 +72,6 @@ namespace fgvk::layer {
         return enabled && std::string_view(enabled) == "1" &&
             (!disabled || std::string_view(disabled) != "1") &&
             (!value || std::string_view(value) != "0");
-    }
-
-    constexpr OutputRoute gamescopeOutputRoute(std::optional<bool> computeSupport,
-            bool compatible, bool privateGraphicsPresent, bool nvOverride) noexcept {
-        if (!compatible || !computeSupport.has_value()) return OutputRoute::Graphics;
-        if (*computeSupport || nvOverride) return OutputRoute::Compute;
-        return privateGraphicsPresent ? OutputRoute::ComputeCopy : OutputRoute::Graphics;
-    }
-
-    constexpr OutputRoute chooseOutputRoute(bool computeAllowed, bool computeCompatible, bool dmaCompatible) {
-        if (computeAllowed && computeCompatible) return OutputRoute::Compute;
-        return dmaCompatible ? OutputRoute::Dmabuf : OutputRoute::Graphics;
     }
 
     inline bool computeEligible(const VkSwapchainCreateInfoKHR& app, const VkSwapchainCreateInfoKHR& lower,

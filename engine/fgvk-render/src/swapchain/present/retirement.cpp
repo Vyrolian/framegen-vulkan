@@ -195,8 +195,8 @@ void Swapchain::createDeferredPresent(const vk::Vulkan& vk) {
             };
         }
         this->deferredPresent = std::make_unique<DeferredPresent>(this->info.deferredPresentQueue,
-            dma::choose(this->info.externalOutput, vk.df().QueuePresentKHR), vk.dev(), vk.df().QueueSubmit,
-            std::move(drain), this->info.outputQueue);
+            dma::choose(this->info.outputRoute == OutputRoute::Dmabuf, vk.df().QueuePresentKHR), vk.dev(), vk.df().QueueSubmit,
+            std::move(drain), this->info.computePresentQueue());
         this->deferredPresent->setReflexMarkers(this->reflexMarkers);
         this->attachDeferredOnScreen();
     } catch (const std::exception&) {
@@ -488,8 +488,9 @@ VkResult Swapchain::queuePresentWithRetirementFence(
             if (this->onScreen) onScreenLowerId = this->onScreen->lowerIds().allocate();
 #endif
         };
-        const auto presentOutput = dma::choose(this->info.externalOutput, vk.df().QueuePresentKHR);
-        const auto privateQueue = this->info.outputQueue ? this->info.outputQueue :
+        const auto presentOutput = dma::choose(this->info.outputRoute == OutputRoute::Dmabuf, vk.df().QueuePresentKHR);
+        const auto computeQueue = this->info.computePresentQueue();
+        const auto privateQueue = computeQueue ? computeQueue :
             (this->info.deferredPresentQueue ? this->info.deferredPresentQueue->queue : VK_NULL_HANDLE);
         const auto submitPresent = [&]() -> VkResult {
             this->realFramePacer.synchronousOutput();
@@ -517,7 +518,7 @@ VkResult Swapchain::queuePresentWithRetirementFence(
                         });
                     });
                     // T4: the private queue marker, outside the timed present bracket.
-                    if (!this->info.outputQueue)
+                    if (!computeQueue)
                         this->info.deferredPresentQueue->markPresentLocked(this->diagnosticsState.contextId,
                             this->sourceSerial, feedbackId, observation.generated);
                     return presented;

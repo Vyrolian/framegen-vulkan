@@ -23,6 +23,7 @@
 #include "present_timing.hpp"
 #include "swapchain/anti_lag_frame_limit.hpp"
 #include "swapchain/deferred_present.hpp"
+#include "swapchain/output_route.hpp"
 #include "swapchain/inline_generation.hpp"
 #include "swapchain/internal_images.hpp"
 #include "swapchain/low_latency.hpp"
@@ -65,11 +66,8 @@ namespace fgvk::layer {
         bool winePassThroughHdr{false};
         std::shared_ptr<WaylandPresentationFeedback> waylandPresentation;
         std::shared_ptr<DeferredPresentQueue> deferredPresentQueue;
-        bool externalOutput{};
-        // Compute can copy both outputs even when graphics must present them.
-        bool computeCopies{};
+        OutputRoute outputRoute{OutputRoute::Graphics};
         bool gamescope{};
-        VkQueue outputQueue{}; // Optional override of the private graphics present queue.
         unsigned commitLeadUs{};
         bool alternatePresentFamily{false};
         bool ownedPresentTiming{false};
@@ -111,6 +109,11 @@ namespace fgvk::layer {
         // null-old destroy-before-create replacement. This is a known
         // owner-driven replacement rather than a cold process start.
         bool replacement{false};
+
+        VkQueue computePresentQueue() const noexcept {
+            return usesComputePresent(outputRoute) && deferredPresentQueue
+                ? deferredPresentQueue->realCopyQueue : VK_NULL_HANDLE;
+        }
     };
 
     /// modify the swapchain create info based on the profile pre-swapchain creation

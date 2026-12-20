@@ -69,6 +69,15 @@ namespace {
         static_assert(!retryWithDmabuf(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_NULL_HANDLE));
         expect(!retryWithDmabuf(VK_ERROR_INITIALIZATION_FAILED, handleOf<VkSwapchainKHR>(1)),
             "cannot retry a retired predecessor");
+        static_assert(!usesComputeCopies(OutputRoute::Graphics) && !usesComputePresent(OutputRoute::Graphics));
+        static_assert(usesComputeCopies(OutputRoute::Compute) && usesComputePresent(OutputRoute::Compute));
+        static_assert(usesComputeCopies(OutputRoute::ComputeCopy) && !usesComputePresent(OutputRoute::ComputeCopy));
+        static_assert(usesComputeCopies(OutputRoute::Dmabuf) && usesComputePresent(OutputRoute::Dmabuf));
+        static_assert(resolveOutputRoute(OutputRoute::Dmabuf, false) == OutputRoute::Graphics);
+        static_assert(resolveOutputRoute(OutputRoute::Graphics, true) == OutputRoute::Dmabuf);
+        static_assert(resolveOutputRoute(OutputRoute::Dmabuf, true) == OutputRoute::Dmabuf);
+        static_assert(resolveOutputRoute(OutputRoute::Compute, false) == OutputRoute::Compute);
+        static_assert(resolveOutputRoute(OutputRoute::ComputeCopy, false) == OutputRoute::ComputeCopy);
         static_assert(gamescopeOutputRoute(false, true, true, true) == OutputRoute::Compute);
         static_assert(gamescopeOutputRoute(false, false, true, true) == OutputRoute::Graphics);
         static_assert(gamescopeOutputRoute(std::nullopt, true, true, true) == OutputRoute::Graphics);
