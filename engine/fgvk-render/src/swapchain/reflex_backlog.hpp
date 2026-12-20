@@ -74,6 +74,14 @@ public:
         return recent[1];
     }
 
+    [[nodiscard]] uint64_t progress() const { return completed; }
+
+    // At 70 FPS the first two completions can take more than one 25 ms
+    // slice. Keep draining on the next sleep if this slice made progress.
+    void timedOut(uint64_t before) {
+        if (completed == before) *this = {};
+    }
+
     [[nodiscard]] bool reached(uint64_t id) const { return !completed || completed >= id; }
 
 private:
@@ -114,10 +122,11 @@ public:
         const auto now = Clock::now();
         const auto id = depth.target(now, now - started);
         if (!id) return {};
+        const auto before = depth.progress();
         waiting = true;
         if (!changed.wait_until(lock, now + std::chrono::milliseconds{25},
                 [&] { return depth.reached(id); }))
-            resetLocked();
+            depth.timedOut(before);
         waiting = false;
         return Clock::now() - now;
     }

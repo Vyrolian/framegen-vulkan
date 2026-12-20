@@ -226,8 +226,11 @@ void onlyDrainPersistentLead() {
     expect(!depth.target(now, 0ms), "duplicate sleep triggered recovery");
     depth.simulation(50);
     expect(depth.target(now, 200us) == 40, "missed deep queue or used ID arithmetic");
+    const auto before = depth.progress();
     depth.ready(30, now);
+    depth.timedOut(before);
     expect(!depth.reached(40), "released too early");
+    expect(depth.target(now, 200us) == 40, "partial progress lost recovery state");
     depth.ready(40, now);
     expect(depth.reached(40), "readiness did not release wait");
     depth.simulation(60);
