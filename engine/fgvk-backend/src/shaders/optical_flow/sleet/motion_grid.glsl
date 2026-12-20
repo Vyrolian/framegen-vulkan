@@ -24,17 +24,23 @@ float occludes(vec2 src,vec2 span,float scale){
         vec2 v=field.xy/field.z;
         vec3 target=layerAt(src-scale*v);
         float err=length(target.xy-v*target.z);
-#ifdef TIMED
         float support=target.z*(1.-smoothstep(4.,14.,err));
+#ifdef TIMED
         // The primary warp can follow the tracked surface itself.
         // Only a competing trajectory can invalidate its observation.
         float separation=length(scale*v-span)/max(abs(scale),.001);
-        best=max(best,support*smoothstep(8.,24.,separation));
-#else
-        best=max(best,target.z*(1.-smoothstep(4.,14.,err)));
+        support*=smoothstep(8.,24.,separation);
 #endif
+        best=max(best,support);
     }
     return smoothstep(.08,.72,best);
+}
+
+// Keep the signed time and displacement together for each source.
+// A positive first-minus-last difference favours the last input.
+vec2 sourceOcclusion(vec2 start,vec2 end,vec2 flow){
+    return vec2(occludes(start,TO_FIRST(flow),TO_FIRST(1.)),
+                occludes(end,-TO_LAST(flow),-TO_LAST(1.)));
 }
 
 vec4 cameraProposal(vec2 loc,out vec2 confidence,out float clear){
@@ -80,7 +86,7 @@ vec4 cameraProposal(vec2 loc,out vec2 confidence,out float clear){
     float reliable=smoothstep(.001,.28,wa+wb);
     float available=mix(wa,wb,side);
     float w=mix(side,wb/max(wa+wb,.00001),max(smoothstep(0.,.05,home),1.-smoothstep(.001,.16,available)));
-    vec2 blocked=vec2(occludes(start,TO_FIRST(m),TO_FIRST(1.)),occludes(end,-TO_LAST(m),-TO_LAST(1.)));
+    vec2 blocked=sourceOcclusion(start,end,m);
     // Invalid background observations lose authority over the warp.
     // The independent screen coverage test below still owns the HUD.
     float choose=foregroundAt(start)-foregroundAt(end);
@@ -195,6 +201,22 @@ vec4 visibleAt(vec2 loc){
     return vec4(cam*pixel,max(w,0.),max(-w,0.));
 }
 
+// Compare a foreground track with the camera at the same two source
+// positions. Both fits use the centre and the four axial neighbours.
+vec2 layerErrors(vec2 pos,vec2 velocity,vec2 camera){
+    vec2 l=pos+TO_FIRST(velocity),r=pos-TO_LAST(velocity);
+    vec3 a=textureLod(first,l*pixel,0).rgb,b=textureLod(last,r*pixel,0).rgb;
+    float da=rgbDistance(a,textureLod(last,(l-2.*camera)*pixel,0).rgb);
+    float db=rgbDistance(b,textureLod(first,(r+2.*camera)*pixel,0).rgb);
+    return vec2(min(da,db),rgbDistance(a,b));
+}
+
+vec2 crossOffset(int i,float radius){
+    if(i==0)return vec2(0.);
+    vec2 axis=i<=2?vec2(radius,0.):vec2(0.,radius);
+    return axis*(i%2==0?1.:-1.);
+}
+
 // Reconstruct one motion sample for each 4-pixel lattice vertex. The
 // three channels stay premultiplied through spatial interpolation.
 // Resolve the foreground footprint on the same continuous lattice as
@@ -207,17 +229,10 @@ vec4 findLayer(vec2 pos){
     float strength=field.z;
     if(strength<.001)return vec4(0.);
     vec2 v=field.xy/strength;
-    float gap=0.,loss=0.;
-    for(int j=0;j<5;j++){
-        vec2 p=pos+(j==0?vec2(0.):j<=2?vec2(3.,0.):vec2(0.,3.))*(j%2==0?1.:-1.);
-        vec2 l=p+TO_FIRST(v),r=p-TO_LAST(v);
-        vec3 a=textureLod(first,l*pixel,0).rgb,b=textureLod(last,r*pixel,0).rgb;
-        float da=rgbDistance(a,textureLod(last,(l-2.*cam)*pixel,0).rgb);
-        float db=rgbDistance(b,textureLod(first,(r+2.*cam)*pixel,0).rgb);
-        gap+=min(da,db);
-        loss+=rgbDistance(a,b);
-    }
-    float match=smoothstep(-.27,.13,gap-loss);
+    vec2 errors=vec2(0.);
+    for(int j=0;j<5;j++)
+        errors+=layerErrors(pos+crossOffset(j,3.),v,cam);
+    float match=smoothstep(-.27,.13,errors.x-errors.y);
     float hud=max(screenEvidence(pos+TO_FIRST(v)).y,screenEvidence(pos-TO_LAST(v)).y);
     match=max(match,smoothstep(.02,.2,hud)*strength);
     return vec4(v*strength,strength,strength*match);
@@ -253,14 +268,9 @@ vec4 observe(vec2 pos){
     vec2 motion=sceneAt(pos).xy;
     float support=0.;
     for(int i=0;i<5;i++){
-        vec2 d=i==0?vec2(0.):(i<=2?vec2(2.,0.):vec2(0.,2.))*(i%2==0?1.:-1.);
-        vec2 p=pos+d+TO_FIRST(velocity),q=pos+d-TO_LAST(velocity);
-        vec3 a=textureLod(first,p*pixel,0).rgb,b=textureLod(last,q*pixel,0).rgb;
-        float left=rgbDistance(a,textureLod(last,(p-2.*motion)*pixel,0).rgb);
-        float right=rgbDistance(b,textureLod(first,(q+2.*motion)*pixel,0).rgb);
-        float gap=min(left,right);
-        float odds=(gap+.025)/(.025+rgbDistance(a,b));
-        support+=max(smoothstep(.35,1.42,odds),smoothstep(.085,.20,gap));
+        vec2 errors=layerErrors(pos+crossOffset(i,2.),velocity,motion);
+        float odds=(errors.x+.025)/(.025+errors.y);
+        support+=max(smoothstep(.35,1.42,odds),smoothstep(.085,.20,errors.x));
     }
     return vec4(field,support*.2);
 }
@@ -271,54 +281,56 @@ shared vec4 nodes[27];
 shared float slowCoverage[27];
 shared float anchorWeight[27];
 shared float vertexSpeed[27];
+#ifdef TIMED
+shared float visibilityDelta[27];
+#endif
+
+// Resolve both kinds of occlusion at the same projected positions.
+// The slow footprint weakens the anchor at the silhouette. A competing
+// trajectory can then redirect the timed blend towards the clearer image.
 void loadVertex(ivec2 q,int id,bool pan){
     ivec2 at=q/8;
-    nodes[id]=texelFetch(relightField,at,0);
-    anchorWeight[id]=texelFetch(relightField,at+secondGrid,0).x;
-    vec2 flow=nodes[id].xy;
-    // Slow surfaces keep their own fitted warp. Estimate coverage at
-    // shared vertices so adjacent pixels agree across the silhouette.
-    slowCoverage[id]=0.;
-    if(pan && length(flow)<12.){
-        float slow=1.-smoothstep(3.,12.,length(flow));
-        slowCoverage[id]=slow*foregroundAt(vec2(q));
-    }
-    if(pan && length(flow)>12.){
-        // The coverage test describes camera occlusion. Fade out its
-        // source correction for independently moving surfaces.
+    vec4 node=texelFetch(relightField,at,0);
+    float anchor=texelFetch(relightField,at+secondGrid,0).x;
+    vec2 flow=node.xy;
+    float speed=length(flow);
+    float slow=0.;
+#ifdef TIMED
+    float visibility=0.;
+#endif
+    if(pan && speed<12.)
+        slow=(1.-smoothstep(3.,12.,speed))*foregroundAt(vec2(q));
+    if(pan && speed>12.){
         vec2 l=vec2(q)+TO_FIRST(flow),r=vec2(q)-TO_LAST(flow);
         vec2 camera=sceneAt(vec2(q)).xy;
         float mismatch=length(flow-camera)/max(1.,length(camera));
         float background=1.-smoothstep(.18,.55,mismatch);
         float delta=(foregroundAt(l)-foregroundAt(r))*background;
+        anchor*=1.-abs(delta);
         vec2 target=delta>0.?r:l;
-        anchorWeight[id]*=1.-abs(delta);
         if(abs(delta)>.001 && all(lessThanEqual(abs(target*pixel-.5),.5-pixel))){
             float clear=1.-smoothstep(.15,.55,screenEvidence(target).y);
-            nodes[id].z=mix(nodes[id].z,step(0.,delta),abs(delta)*clear);
+            node.z=mix(node.z,step(0.,delta),abs(delta)*clear);
         }
-    }
-}
-
 #ifdef TIMED
-// A positive value transfers weight to the last input, a negative
-// value to the first. Only move weight to an unobstructed observation.
-shared float visibilityDelta[27];
-void vertexVisibility(ivec2 q,int id,bool pan){
-    float delta=0.;
-    vec2 flow=nodes[id].xy;
-    if(pan && length(flow)>12.){
-        float a=occludes(vec2(q)+TO_FIRST(flow),TO_FIRST(flow),TO_FIRST(1.));
-        float b=occludes(vec2(q)-TO_LAST(flow),-TO_LAST(flow),-TO_LAST(1.));
-        delta=a-b;
-        if(abs(delta)>.001){
-            vec2 target=vec2(q)+(delta>0.?-TO_LAST(flow):TO_FIRST(flow));
-            delta*=sourceTrust(target*pixel,screenEvidence(target));
+        vec2 blocked=sourceOcclusion(l,r,flow);
+        visibility=blocked.x-blocked.y;
+        if(abs(visibility)>.001){
+            vec2 source=visibility>0.?r:l;
+            visibility*=sourceTrust(source*pixel,screenEvidence(source));
         }
-    }
-    visibilityDelta[id]=delta;
-}
 #endif
+    }
+    // Publish only the final values. Projection uses normalized offsets
+    // and a confidence weight, while the tests above use pixel units.
+    nodes[id]=vec4(flow*pixel,node.z,.05+node.w*node.w);
+    vertexSpeed[id]=speed;
+    slowCoverage[id]=slow;
+    anchorWeight[id]=anchor;
+#ifdef TIMED
+    visibilityDelta[id]=visibility;
+#endif
+}
 
 // Measure temporal agreement on an overlapping footprint. Regions of
 // stationary detail stay in screen space through their flat interiors.
@@ -402,14 +414,6 @@ void loadMotion(ivec2 origin,bool pan,bool sweep){
     if(lane<27){
         ivec2 site=origin+ivec2(lane%9,lane/9)*8;
         loadVertex(site,lane,pan);
-#ifdef TIMED
-        vertexVisibility(site,lane,pan);
-#endif
-        // Cache speed in pixels, normalized offsets and the confidence
-        // factor once all visibility tests have used pixel coordinates.
-        vertexSpeed[lane]=length(nodes[lane].xy);
-        nodes[lane].xy*=pixel;
-        nodes[lane].w=.05+nodes[lane].w*nodes[lane].w;
     }
     if(pan){
         if(lane<14*11){

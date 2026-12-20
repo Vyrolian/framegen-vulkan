@@ -407,10 +407,8 @@ void rigid(ivec2 size,vec4 scene){
     layers(pan);
     if(pan){
         float consensus=cameraSupport();
-        trackResidual(consensus);
         foregroundCoverage();
-        trackSurface(consensus);
-        secondLayer(consensus);
+        trackForeground(consensus);
         panMarks(at+labelOrigin(size),mid,lane,tile,consensus);
         return;
     }

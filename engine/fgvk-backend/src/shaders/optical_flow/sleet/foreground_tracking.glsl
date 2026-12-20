@@ -42,13 +42,22 @@ float compareMotion(vec2 mid,vec2 v,vec2 cam){
     }
     return (support-.22*bad)/9.;
 }
-void trackSurface(float consensus){
+// A subgroup evaluates one 16x16 tile. Keep the lowest lane on tied
+// scores, including the case where every candidate is rejected.
+vec2 bestMotion(vec2 flow,float score,out float peak){
+    peak=subgroupMax(score);
+    int id=subgroupMin(score==peak?int(gl_SubgroupInvocationID):32);
+    return subgroupShuffle(flow,uint(id));
+}
+
+vec2 denseSeed(vec2 pos){
+    ivec2 site=clamp(ivec2(pos*vec2(896,464)/vec2(2560,1440)),ivec2(0),ivec2(895,463));
+    return 2.*texelFetch(denseMotion,site,0).xy;
+}
+
+vec4 surfaceMotion(vec2 mid,vec4 camera,float consensus){
     int lane=int(gl_SubgroupInvocationID);
-    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
-    vec2 mid=vec2(tile*16+8);
-    ivec2 grid=ivec2(mid*vec2(112.,58.)/vec2(2560.,1440.));
-    vec4 info=imageLoad(outputChoice,cameraOrigin+grid);
-    vec2 cam=info.xy;
+    vec2 cam=camera.xy;
     vec2 q=mid+(vec2(lane%4,lane/4%4)-1.5)*15.;
     ivec2 c=clamp(ivec2(q*vec2(448,232)/vec2(2560.,1440.)),ivec2(0),ivec2(447,231));
     // Pair each dense match with the alternate from the same site.
@@ -66,17 +75,16 @@ void trackSurface(float consensus){
     // endpoints can agree on a patch yet miss its true middle position
     // by more than the patch radius. Fade back to the original estimate.
     float within=1.-smoothstep(80.,112.,length(f));
-    bool valid=within>0. && consensus>2./3. && max(info.z,info.w)<.5 && speed>55. && along>.33*speed && along<.84*speed && across<8. && all(lessThan(abs(mid-vec2(1280,720))+abs(cam)*1.25,vec2(1280,720)));
+    bool valid=within>0. && consensus>2./3. && max(camera.z,camera.w)<.5 && speed>55. &&
+        along>.33*speed && along<.84*speed && across<8. &&
+        all(lessThan(abs(mid-vec2(1280,720))+abs(cam)*1.25,vec2(1280,720)));
     float score=valid?compareMotion(mid,f,cam):-1.;
-    float best=subgroupMax(score);
-    int id=subgroupMin(score==best?lane:32);
-    vec2 flow=subgroupShuffle(f,uint(id));
+    float best;
+    vec2 flow=bestMotion(f,score,best);
     if(best>.30){
         vec2 refined=flow+vec2(lane%3,lane/3)-1.;
         float m=lane<9?compareMotion(mid,refined,cam):-1.;
-        best=subgroupMax(m);
-        int k=subgroupMin(m==best?lane:32);
-        flow=subgroupShuffle(refined,uint(k));
+        flow=bestMotion(refined,m,best);
     }
     // Require a resolved match. A flat color or repeated stripe can
     // look as convincing as a correct match over many displacements.
@@ -88,8 +96,10 @@ void trackSurface(float consensus){
         float other=subgroupMax(runner);
         best*=smoothstep(.015,.14,best-other);
     }
-    if(lane==0)imageStore(outputChoice,surfaceSite(tile),vec4(flow,best*(1.-smoothstep(80.,112.,length(flow)))*smoothstep(2./3.,.8,consensus),0.));
+    float weight=best*(1.-smoothstep(80.,112.,length(flow)))*smoothstep(2./3.,.8,consensus);
+    return vec4(flow,weight,0.);
 }
+
 // Estimate a coherent secondary motion from overlapping source patches.
 float matchLayer(vec2 mid,vec2 flow,float stepLen,vec2 cam){
     vec3 acc=vec3(0.); float acc2=0.;float good=0.,power=0.,sharedWeight=0.;
@@ -113,62 +123,51 @@ float matchLayer(vec2 mid,vec2 flow,float stepLen,vec2 cam){
     float quality=good/(2.+.45*power+.55*sharedWeight);
     return quality*smoothstep(.04,.65,var)-length(flow)*.003;
 }
-void secondLayer(float consensus){
+
+vec4 secondaryMotion(vec2 mid,vec2 cam){
     int lane=int(gl_SubgroupInvocationID);
-    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
-    ivec2 at=secondarySite(tile);
-    vec2 mid=vec2(tile*16+8);
-    vec2 cam=imageLoad(outputChoice,cameraOrigin+ivec2(mid*vec2(112,58)/vec2(2560,1440))).xy;
-    if(length(cam)<36. || consensus<.5){
-        if(lane==0)imageStore(outputChoice,at,vec4(0.));
-        return;
-    }
     vec2 pos=mid+vec2(lane%8-3.5,lane/8-1.5)*vec2(6.,12.);
-    ivec2 site=clamp(ivec2(pos*vec2(896,464)/vec2(2560,1440)),ivec2(0),ivec2(895,463));
-    vec2 seed=2.*texelFetch(denseMotion,site,0).xy;
+    vec2 seed=denseSeed(pos);
     bool ok=length(seed)<min(.52*length(cam),32.);
-    vec3 a=readA(pos),b=readC(pos);
-    float da=rgbDistance(a,readC(pos-2.*cam));
-    float db=rgbDistance(b,readA(pos+2.*cam));
-    vec2 change=subgroupAdd(smoothstep(vec2(.045),vec2(.26),vec2(da,db)));
-    vec2 detail=subgroupAdd(vec2(dot(a,a),dot(b,b)));
-    vec3 sa=subgroupAdd(a),sb=subgroupAdd(b);
+    LayerSample pair=sampleLayer(pos,vec2(0.),cam);
+    vec2 change=subgroupAdd(smoothstep(vec2(.045),vec2(.26),vec2(pair.da,pair.db)));
+    vec2 detail=subgroupAdd(vec2(dot(pair.a,pair.a),dot(pair.b,pair.b)));
+    vec3 sa=subgroupAdd(pair.a),sb=subgroupAdd(pair.b);
     detail-=vec2(dot(sa,sa),dot(sb,sb))/32.;
-    if(min(change.x,change.y)<3. || min(detail.x,detail.y)<.3 || subgroupAdd(int(ok))<2){
-        if(lane==0)imageStore(outputChoice,at,vec4(0.));
-        return;
-    }
+    if(min(change.x,change.y)<3. || min(detail.x,detail.y)<.3 || subgroupAdd(int(ok))<2)
+        return vec4(0.);
+
     // Include a symmetric search so thin, independently rotating pieces
     // can keep a match even when no coarse patch voted for them.
     // Five by five displacement hypotheses plus a seven-point ring.
     const float ringStep=.897598;
     vec2 trial=lane<25?vec2(lane%5,lane/5)*6.-vec2(12.,12.):vec2(cos(float(lane)*ringStep),sin(float(lane)*ringStep))*3.;
-    float best=-1.;vec2 flow=vec2(0.);
+    // Keep a single copy of the unrolled patch comparison in this loop.
+    float best=-1.;
+    vec2 flow=vec2(0.);
     for(int k=0;k<2;k++){
         vec2 f=k==1?seed:trial;
         float score=k==1 && !ok?-1.:matchLayer(mid,f,5.,cam);
         if(score>best){flow=f;best=score;}
     }
+    float peak;
+    // Keep the stop test inside the fixed two-step loop. The subgroup
+    // must agree on each winner before refining it at the next scale.
     for(int it=0;it<2;it++){
-        float peak=subgroupMax(best);
-        int id=subgroupMin(best==peak?lane:32);
-        flow=subgroupShuffle(flow,uint(id));
+        flow=bestMotion(flow,best,peak);
         if(peak<=.08)break;
         vec2 stepv=vec2(lane%5,lane/5)-2.;
-        vec2 f=flow+stepv*(it==0?1.35:.5);
-        best=lane<25?matchLayer(mid,f,it==0?5.:4.,cam):-1.;
-        flow=f;
+        flow+=stepv*(it==0?1.35:.5);
+        best=lane<25?matchLayer(mid,flow,it==0?5.:4.,cam):-1.;
     }
-    float peak=subgroupMax(best);
-    int id=subgroupMin(best==peak?lane:32);
-    flow=subgroupShuffle(flow,uint(id));
+    flow=bestMotion(flow,best,peak);
     float speed=length(flow);
     float support=smoothstep(.145,.49,peak)*(1.-smoothstep(15.,25.,speed));
     float dynamic=smoothstep(.4,1.4,speed);
     // Strong stationary evidence subtracts support, preventing icons
     // from claiming the moving scenery behind them.
     float core=(1.-smoothstep(10.,17.,speed))*support*(dynamic*1.6-.6)*smoothstep(.33,.63,peak);
-    if(lane==0)imageStore(outputChoice,at,vec4(flow*support,support,core));
+    return vec4(flow*support,support,core);
 }
 
 // Look beyond the immediate patch for a second translation. Compare
@@ -193,46 +192,48 @@ float residualFit(vec2 mid,vec2 v,vec2 cam){
     float detail=power-dot(sum,sum)/9.;
     return (gap-loss)/(.27+gap)*smoothstep(.004,.065,detail);
 }
-// One subgroup per 16 px tile.
-void trackResidual(float consensus){
+
+vec4 residualMotion(vec2 mid,vec2 cam){
     int lane=int(gl_SubgroupInvocationID);
-    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
-    ivec2 at=residualSite(tile);
-    vec2 mid=vec2(tile*16+8);
-    vec2 cam=imageLoad(outputChoice,cameraOrigin+ivec2(mid*vec2(112,58)/vec2(2560,1440))).xy;
     float speed=length(cam);
-    if(speed<36. || consensus<.5){
-        if(lane==0)imageStore(outputChoice,at,vec4(0.));
-        return;
-    }
     // Take all eight neighbors at four radii. The outer rings allow a
     // surface to extend through a local failure of the dense estimate.
     int j=lane%8;
     if(j>=4)j++;
     vec2 dir=vec2(j%3-1,j/3-1);
     vec2 pos=mid+dir*(10.+26.*float(lane/8));
-    ivec2 site=clamp(ivec2(pos*vec2(896,464)/vec2(2560,1440)),ivec2(0),ivec2(895,463));
-    vec2 v=2.*texelFetch(denseMotion,site,0).xy;
+    vec2 v=denseSeed(pos);
     bool test=length(v)>5. && length(v)<.70*speed && length(v-cam)>24. &&
         all(lessThan(abs(mid-vec2(1280,720))+abs(v),vec2(1270,710)));
-    if(subgroupAdd(int(test))<3){
-        if(lane==0)imageStore(outputChoice,at,vec4(0.));
-        return;
-    }
-    float best=test?residualFit(mid,v,cam):-1.;
-    float peak=subgroupMax(best);
+    if(subgroupAdd(int(test))<3)return vec4(0.);
+    float peak;
+    float score=test?residualFit(mid,v,cam):-1.;
+    v=bestMotion(v,score,peak);
     if(peak>=.13){
-        int id=subgroupMin(best==peak?lane:32);
-        v=subgroupShuffle(v,uint(id));
         vec2 probe=v+vec2(lane%5,lane/5)-2.;
-        best=lane<25?residualFit(mid,probe,cam):-1.;
-        v=probe;
+        score=lane<25?residualFit(mid,probe,cam):-1.;
+        v=bestMotion(probe,score,peak);
     }
-    peak=subgroupMax(best);
-    int id=subgroupMin(best==peak?lane:32);
-    v=subgroupShuffle(v,uint(id));
     float w=smoothstep(.12,.53,peak)*smoothstep(4.,9.,length(v))*smoothstep(24.,48.,length(v-cam));
-    if(lane==0)imageStore(outputChoice,at,vec4(v,w,peak));
+    return vec4(v,w,peak);
+}
+
+// The three fits share a camera sample. Only the secondary field stores
+// a premultiplied velocity. Publish each fit before starting the next
+// search so earlier results need not stay live through the patch loops.
+void trackForeground(float consensus){
+    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
+    vec2 mid=vec2(tile*16+8);
+    ivec2 grid=ivec2(mid*vec2(112,58)/vec2(2560,1440));
+    vec4 camera=imageLoad(outputChoice,cameraOrigin+grid);
+    bool firstLane=gl_SubgroupInvocationID==0u;
+    bool trackSlow=length(camera.xy)>=36. && consensus>=.5;
+    vec4 residual=trackSlow?residualMotion(mid,camera.xy):vec4(0.);
+    if(firstLane)imageStore(outputChoice,residualSite(tile),residual);
+    vec4 surface=surfaceMotion(mid,camera,consensus);
+    if(firstLane)imageStore(outputChoice,surfaceSite(tile),surface);
+    vec4 secondary=trackSlow?secondaryMotion(mid,camera.xy):vec4(0.);
+    if(firstLane)imageStore(outputChoice,secondarySite(tile),secondary);
 }
 
 // Grow the slow foreground over its boundary where the dense fit often
