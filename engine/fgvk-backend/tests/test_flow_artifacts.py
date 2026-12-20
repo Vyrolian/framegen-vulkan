@@ -85,6 +85,26 @@ class FlowArtifacts(unittest.TestCase):
             self.assertIn("overlay RGB MAE 80.0000, channels over 30 levels 1536", output)
             self.assertIn("surroundings RGB MAE 0.0000, channels over 30 levels 0", output)
 
+    def test_whole_frame_transition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, mid, last = (Path(tmp) / s for s in ("first", "mid", "last"))
+            first.write_bytes(self.base)
+            last.write_bytes(bytes([60, 90, 30, 0]) * (19 * 15))
+
+            def check(rgb, cut):
+                mid.write_bytes(rgb)
+                for kind, expected in (("cut", cut), ("motion", not cut)):
+                    cmd = [sys.executable, Path(__file__).with_name("flow_artifacts.py"),
+                           first, mid, last, "--size", "19", "15", "--crop", "3", "2", "14", "11",
+                           "--expect-transition", kind]
+                    self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, int(not expected))
+
+            check(bytes([0, 0, 0, 255]) * (19 * 15), True)
+            check(last.read_bytes(), True)
+            # A patch copied from the other endpoint outside the crop still fails.
+            check(last.read_bytes()[:4] + self.base[4:], False)
+            check(bytes([30, 45, 15, 255]) * (19 * 15), False)
+
     def test_invalid_inputs(self):
         for crop in ((0, 0, 20, 10), (1, -1, 10, 10), (0, 0, 3, 4)):
             with self.assertRaises(ValueError):

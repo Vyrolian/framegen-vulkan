@@ -5,6 +5,15 @@ import statistics
 from pathlib import Path
 
 
+def held_source(frames):
+    """Identify a complete endpoint copy. Ignore the synthesized alpha channel."""
+    first, mid, last = frames
+    for label, src in (("first", first), ("last", last)):
+        if all(mid[c::4] == src[c::4] for c in range(3)):
+            return label
+    return None
+
+
 def shift_profile(mid, shifted, size, crop):
     """Measure compensated (+1,+1) RGB errors and their variation over the 8x8 grid."""
     width, height = size
@@ -151,6 +160,8 @@ if __name__ == "__main__":
     parser.add_argument("--size", type=int, nargs=2, default=(2560, 1440))
     parser.add_argument("--crop", type=int, nargs=4, required=True, metavar=("X", "Y", "W", "H"))
     parser.add_argument("--limits", type=int, nargs=3, metavar=("SPIKES", "SEAMS", "TRANSIENTS"))
+    parser.add_argument("--expect-transition", choices=("cut", "motion"),
+                        help="require or reject a full-frame copy of either RGB input")
     parser.add_argument("--shifted", type=Path, help="output with both inputs moved right and down one pixel")
     parser.add_argument("--reference", type=Path, help="withheld RGBA8 target at the generated phase")
     parser.add_argument("--overlay-mask", type=Path, help="raw R8 mask of known overlay pixels at the target phase")
@@ -164,6 +175,11 @@ if __name__ == "__main__":
     values = measure(frames, args.size, args.crop)
     print("spikes %d, seam pixels %d, transient pixels %d" % values)
     failed = args.limits and any(v > limit for v, limit in zip(values, args.limits))
+    if args.expect_transition:
+        held = held_source(frames)
+        print("whole-frame RGB copy", held or "none")
+        if (held is not None) != (args.expect_transition == "cut"):
+            failed = True
     if args.reference:
         target = args.reference.read_bytes()
         count = false_seams(frames[1], target, args.size, args.crop)

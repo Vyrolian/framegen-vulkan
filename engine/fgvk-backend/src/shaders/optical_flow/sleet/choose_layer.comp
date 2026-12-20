@@ -342,6 +342,49 @@ void compareStructure(uint tid){
     if(gl_SubgroupInvocationID==0u)contrastStats[gl_SubgroupID]=sum;
 }
 
+// Compare a stationary screen, the local motion field and a single
+// camera translation on the same lattice as the colour comparison.
+// Only a one-sided change in fine contrast needs this extra test.
+shared vec4 gradientFits[4];
+shared vec2 translationFits[4];
+vec2 gradientMatch(vec2 uv,vec2 v){
+    // Carry the same displacement to a nearby point. Matching the
+    // colour at the centre by chance need not preserve the edge.
+    vec2 q=uv+vec2(8./2560.,4./1440.);
+    vec3 a=textureLod(first,q+v,0).rgb-textureLod(first,uv+v,0).rgb;
+    vec3 b=textureLod(last,q-v,0).rgb-textureLod(last,uv-v,0).rgb;
+    // Bound each sample's influence using the patch contrast floor
+    // across the six colour components. Return agreement and weight.
+    float energy=dot(a,a)+dot(b,b);
+    return vec2(2.*dot(a,b),energy)/(energy+6.*.035*.035);
+}
+void compareGradients(uint tid,vec2 dominant){
+    vec4 local=vec4(0.);
+    vec2 rigid=vec2(0.);
+    for(uint i=tid;i<1024u;i+=128u){
+        vec2 uv=(vec2(i%32u,i/32u)+.5)/32.;
+        vec2 v=textureLod(denseMotion,uv,0).xy*vec2(2./2560.,2./1440.);
+        vec2 screen=gradientMatch(uv,vec2(0.));
+        float motion=gradientMatch(uv,v).x;
+        float camera=gradientMatch(uv,dominant/vec2(2560.,1440.)).x;
+        vec2 delta=vec2(motion,camera)-screen.x;
+        local+=vec4(screen,motion,delta.x*delta.x);
+        rigid+=vec2(camera,delta.y*delta.y);
+    }
+    local=subgroupAdd(local);
+    rigid=subgroupAdd(rigid);
+    if(gl_SubgroupInvocationID==0u){
+        gradientFits[gl_SubgroupID]=local;
+        translationFits[gl_SubgroupID]=rigid;
+    }
+}
+// Retain a fit that explains most of the structure or improves on
+// screen space beyond sampling noise. A stationary overlay retained
+// by both fits contributes no improvement.
+bool supportsMotion(vec2 screen,vec2 fit){
+    return 2.*max(screen.x,fit.x)>=screen.y || fit.x-screen.x>2.*sqrt(fit.y);
+}
+
 void classifyTransition(ivec2 size) {
 
     uint tid=gl_LocalInvocationIndex;
@@ -463,6 +506,16 @@ void classifyTransition(ivec2 size) {
         contrastChange[tid]=0.;
     }
     barrier();
+    // A whip can lose correspondence but usually redistributes
+    // detail. Test for a significant contrast imbalance above 3:1
+    // before comparing the motion hypotheses. Uniform across the group.
+    vec4 evidence=contrastStats[0]+contrastStats[1]+contrastStats[2]+contrastStats[3];
+    float changeStrength=abs(evidence.x);
+    bool oneSided=2.*changeStrength>evidence.y && changeStrength*changeStrength>9.*evidence.z;
+    if(oneSided){
+        compareGradients(tid,dominant);
+        barrier();
+    }
     if(gl_SubgroupID!=0u)return;
     // The integral of the absolute CDF difference is the minimum
     // brightness error over any permutation of these samples.
@@ -811,12 +864,17 @@ void classifyTransition(ivec2 size) {
         variance+=(local-gain)*(local-gain);
     }
     uncertainty=max(uncertainty,sqrt(variance/(8.*7.)));
-    if(!fade && visibility>0. && gain>2.*uncertainty)
+    bool localMatch=true,cameraMatch=true;
+    if(oneSided){
+        vec4 fits=gradientFits[0]+gradientFits[1]+gradientFits[2]+gradientFits[3];
+        vec2 rigid=translationFits[0]+translationFits[1]+translationFits[2]+translationFits[3];
+        localMatch=supportsMotion(fits.xy,fits.zw);
+        cameraMatch=supportsMotion(fits.xy,rigid);
+    }
+    if(!fade && visibility>0. && gain>2.*uncertainty && cameraMatch)
         flags=vec4(4.,dominant,0.);
-    vec4 evidence=contrastStats[0]+contrastStats[1]+contrastStats[2]+contrastStats[3];
     // Require a directional change in both detail and brightness for a
     // localized switch. Keep a single endpoint through the discontinuity.
-    float changeStrength=abs(evidence.x);
     float changed=contrastChange[0]+contrastChange[1]+contrastChange[2]+contrastChange[3];
     bool replacement=adjusted.y>.60 && 2.*changed>evidence.y && evidence.w>.72*36864. && bias>.20 && changeStrength>.20*evidence.y
                      && changeStrength*changeStrength>9.*evidence.z;
@@ -841,7 +899,8 @@ void classifyTransition(ivec2 size) {
     bool alignedFade=broadWarp && aligned && appearanceChange && !replacement;
     bool exposure=corr>.96 && bias>.8 && rr.w>.12;
     if(!cut && (alignedFade || exposure))flags=vec4(0.,1.,0.,0.);
-    else if(!cut && !fade && replacement)flags=vec4(0.,0.,1.,0.);
+    else if(!cut && !fade && (replacement || (broadWarp && !localMatch)))
+        flags=vec4(0.,0.,1.,0.);
     // When lighting shifts across the frame, reconstruct motion in
     // the same brightness-invariant model used for the search.
     // A majority signed shift and displaced edges distinguish a
