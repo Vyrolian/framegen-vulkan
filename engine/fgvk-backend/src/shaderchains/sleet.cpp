@@ -151,8 +151,7 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
             {(quarter.width + 63) / 64, (quarter.height + 7) / 8}, "of-aggregate"});
         passes.push_back({twoSamplers().sampled(*centers[1-phase]).sampled(*centers[phase]).sampled(dense)
             .storage(competing).build(ctx.vk, ctx.pool, shaders.chooseLayer),
-            // The scene reduction shares its dispatch with a 66 by 42 sampling lattice.
-            {(66 + 15) / 16, (42 + 7) / 8}, "of-choose-layer"});
+            {1, 1}, "of-choose-layer"});
         passes.push_back({twoSamplers().sampled(*corners[1-phase]).sampled(*corners[phase]).sampled(dense)
             .sampled(*centers[1-phase]).sampled(*centers[phase])
             .storage(competing).build(ctx.vk, ctx.pool, shaders.estimate),

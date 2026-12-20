@@ -26,7 +26,6 @@ float rgbDistance(vec3 a,vec3 b){return dot(abs(a-b),vec3(1./3.));}
 const ivec2 cameraOrigin=ivec2(448,0);         // 112x58
 const ivec2 coverageOrigin=ivec2(560,0);       // 112x58
 const ivec2 regionalOrigin=ivec2(672,406);     // 112x58
-const ivec2 latticeOrigin=ivec2(672,232);      // 66x42, before stroke
 const ivec2 strokeOrigin=ivec2(448,59);        // 320x180, or zoom offsets
 const ivec2 contextOrigin=ivec2(448,240);      // 80x180
 // Pan and stationary labels share 80x90 texels at the bottom of the

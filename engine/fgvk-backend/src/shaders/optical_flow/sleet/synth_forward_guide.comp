@@ -1109,6 +1109,121 @@ void resolveScreen(ivec2 p,float transition){
     }
 }
 
+// Each pixel gathers four camera projections, weighted by the
+// visibility of their sources. A single clear source also contributes
+// to the newly exposed background at the silhouette.
+struct Background {
+    vec3 color;
+    float coverage;
+    vec3 visible;
+    float revealed;
+    float home;
+    float lockWeight;
+};
+
+Background gatherBackground(int cell,vec2 phase,vec2 uv,vec3 mid){
+    vec3 background=vec3(0.),visible=vec3(0.);
+    float revealed=0.,home=0.,lockWeight=0.;
+    vec4 pool=vec4(0.);
+    float total=0.;
+    float fill=0.,visibleHome=0.;
+    for(int j=0;j<4;j++){
+        int m=cell+j%2+17*(j/2);
+        vec4 ray=rays[m];
+        vec2 confidence=supports[m];
+        vec2 basis=mix(1.-phase,phase,vec2(j%2,j/2));
+        float area=basis.x*basis.y;
+        vec4 vote=clearRay[m];
+        float weightClear=area*(vote.z+vote.w);
+        if(weightClear>0.){
+            vec3 exposed=vote.z>0.?textureLod(last,uv-TO_LAST(vote.xy),0).rgb:textureLod(first,uv+TO_FIRST(vote.xy),0).rgb;
+            visible+=weightClear*exposed;
+            revealed+=weightClear;
+        }
+        float w=area*(ray.w+confidence.x);
+        home+=area*confidence.x;
+        fill+=area*ray.w*confidence.y*sourceVisibility[m];
+        visibleHome+=area*confidence.x*sourceVisibility[m];
+        lockWeight+=area*stationary[m];
+        pool+=area*pools[m];
+        float weight=w*confidence.y;
+        if(weight>0.){
+            vec3 ca=textureLod(first,uv+TO_FIRST(ray.xy),0).rgb;
+            vec3 cb=textureLod(last,uv-TO_LAST(ray.xy),0).rgb;
+            background+=mix(ca,cb,ray.z)*weight;
+        }
+        total+=weight;
+    }
+    vec3 behind=mix(mid,pool.rgb/max(.0001,pool.a),smoothstep(.0,.45,pool.a));
+    background=mix(behind,background/max(.00001,total),smoothstep(.0,max(.0001,home+fill),total));
+    return Background(background,mix(fill,1.,visibleHome),visible,revealed,home,lockWeight);
+}
+
+vec3 revealLabelBackground(vec3 world,vec2 uv,vec2 backdrop,vec3 under,float alpha){
+    if(under.x+under.z!=0.){
+        // Share the occlusion vote but sample the exposed surface at
+        // the native pixel centre, preserving detail within each quad.
+        vec3 exposed=under.x+under.z>0. ?
+            textureLod(last,uv-TO_LAST(backdrop),0).rgb:
+            textureLod(first,uv+TO_FIRST(backdrop),0).rgb;
+        // Only remove a missed narrow stroke where the warp left a
+        // highlight. Keep the original occlusion for aligned lettering.
+        float high=smoothstep(.31,.60,world.g);
+        float aligned=smoothstep(.15,.37,alpha);
+        float weight=mix(under.y,under.x,high*aligned)+under.z*high*(1.-aligned);
+        world=mix(world,exposed,abs(weight)*(1.-alpha));
+    }
+    return world;
+}
+
+vec3 projectSurface(vec3 world,vec2 uv,vec2 backdrop,vec3 surface,float labelWeight){
+    if(surface.z>0.){
+        vec2 delta=surface.xy*pixel;
+        vec3 l=textureLod(first,uv+TO_FIRST(delta),0).rgb;
+        vec3 r=textureLod(last,uv-TO_LAST(delta),0).rgb;
+        vec2 cam=backdrop;
+        float left=rgbDistance(l,textureLod(last,uv+TO_FIRST(delta)-2.*cam,0).rgb);
+        float right=rgbDistance(r,textureLod(first,uv-TO_LAST(delta)+2.*cam,0).rgb);
+        float match=(1.-smoothstep(.04,.18,rgbDistance(l,r)))*smoothstep(.025,.125,min(left,right));
+        world=mix(world,TEMPORAL(l,r),surface.z*match*(1.-labelWeight));
+    }
+    return world;
+}
+
+vec3 projectIsland(vec3 world,vec2 uv,vec4 localFlow,float island,float labelWeight){
+    if(localFlow.z>.001){
+        vec2 off=(localFlow.xy/localFlow.z)*pixel;
+        vec3 ca=textureLod(first,uv+TO_FIRST(off),0).rgb;
+        vec3 cb=textureLod(last,uv-TO_LAST(off),0).rgb;
+        float coverage=island*smoothstep(.012,.115,localFlow.z)*(1.-labelWeight);
+        coverage*=smoothstep(.16,.86,localFlow.w);
+#ifdef TIMED
+        // Favor the nearer observation when the views disagree.
+        vec3 foreground=mix(TEMPORAL(ca,cb),timestamp<.5?ca:cb,
+            smoothstep(.04,.24,rgbDistance(ca,cb))*min(1.,abs(2.*timestamp-1.)*1.35));
+#else
+        vec3 foreground=mix(TEMPORAL(ca,cb),ca,.68*smoothstep(.04,.24,rgbDistance(ca,cb)));
+#endif
+        world=mix(world,foreground,coverage);
+    }
+    return world;
+}
+
+vec3 projectResidual(vec3 world,vec2 uv,vec4 objectTrack,float labelWeight){
+    if(objectTrack.w>.001){
+        vec2 off=(objectTrack.xy/objectTrack.z)*pixel;
+        vec2 u=uv+TO_FIRST(off),v=uv-TO_LAST(off);
+        vec3 ca=textureLod(first,u,0).rgb;
+        vec3 cb=textureLod(last,v,0).rgb;
+        float rejectA=1.-sourceTrust(u,screenEvidence(u*outputSize));
+        float rejectB=1.-sourceTrust(v,screenEvidence(v*outputSize));
+        float side=smoothstep(.02,.24,abs(rejectA-rejectB));
+        vec3 projected=mix(TEMPORAL(ca,cb),rejectA>rejectB?cb:ca,side);
+        world=mix(world,projected,objectTrack.w*(1.-labelWeight)*(1.-min(rejectA,rejectB)));
+    }
+    return world;
+}
+
 void main(){
     ivec2 origin=ivec2(gl_WorkGroupID.xy)*ivec2(64,16);
     int tid=int(gl_LocalInvocationIndex);
@@ -1257,120 +1372,39 @@ void main(){
             front=TEMPORAL(aa,bb);
         }
         float diff=rgbDistance(a,b);
-        vec3 background=vec3(0.);
-        vec3 visible=vec3(0.);
-        float revealed=0.;
-        float lockWeight=0.;
-        float home=0.,fill=0.,opacity=0.,visibleHome=0.;
-        if(sweep){
-            vec4 pool=vec4(0.);
-            float total=0.;
-            for(int j=0;j<4;j++){
-                int m=cell+j%2+17*(j/2);
-                vec4 ray=rays[m];
-                vec2 confidence=supports[m];
-                vec2 basis=mix(1.-phase,phase,vec2(j%2,j/2));
-                float area=basis.x*basis.y;
-                vec4 vote=clearRay[m];
-                float weightClear=area*(vote.z+vote.w);
-                if(weightClear>0.){
-                    vec3 sceneColor=vote.z>0.?textureLod(last,uv-TO_LAST(vote.xy),0).rgb:textureLod(first,uv+TO_FIRST(vote.xy),0).rgb;
-                    visible+=weightClear*sceneColor;
-                    revealed+=weightClear;
-                }
-                float w=area*(ray.w+confidence.x);
-                home+=area*confidence.x;
-                fill+=area*ray.w*confidence.y*sourceVisibility[m];
-                visibleHome+=area*confidence.x*sourceVisibility[m];
-                lockWeight+=area*stationary[m];
-                pool+=area*pools[m];
-                float weight=w*confidence.y;
-                if(weight>0.){
-                    vec3 ca=textureLod(first,uv+TO_FIRST(ray.xy),0).rgb;
-                    vec3 cb=textureLod(last,uv-TO_LAST(ray.xy),0).rgb;
-                    background+=mix(ca,cb,ray.z)*weight;
-                }
-                total+=weight;
-            }
-            vec3 behind=mix(mid,pool.rgb/max(.0001,pool.a),smoothstep(.0,.45,pool.a));
-            background=mix(behind,background/max(.00001,total),smoothstep(.0,max(.0001,home+fill),total));
-            opacity=home*(1.-smoothstep(.012,.08,diff));
-        }
+        Background back=Background(vec3(0.),0.,vec3(0.),0.,0.,0.);
         vec4 objectTrack=vec4(0.);
         if(sweep){
+            back=gatherBackground(cell,phase,uv,mid);
             objectTrack=mix(mix(residual[cell],residual[cell+1],phase.x),
                             mix(residual[cell+17],residual[cell+18],phase.x),phase.y);
         }
-        float bg=(1.-alpha)*mix(fill,1.,visibleHome)*(1.-objectTrack.z);
-        vec3 world=color*max(0.,1.-alpha-bg)+front*alpha+background*bg;
-        if(under.x+under.z!=0.){
-            // Share the occlusion vote but sample the exposed surface at
-            // the native pixel centre, preserving detail within each quad.
-            vec3 exposed=under.x+under.z>0. ?
-                textureLod(last,uv-TO_LAST(backdrop),0).rgb:
-                textureLod(first,uv+TO_FIRST(backdrop),0).rgb;
-            // Only remove a missed narrow stroke where the warp left a
-            // highlight. Keep the original occlusion for aligned lettering.
-            float high=smoothstep(.31,.60,world.g);
-            float aligned=smoothstep(.15,.37,alpha);
-            float weight=mix(under.y,under.x,high*aligned)+under.z*high*(1.-aligned);
-            world=mix(world,exposed,abs(weight)*(1.-alpha));
-        }
-        if(surface.z>0.){
-            vec2 delta=surface.xy*pixel;
-            vec3 l=textureLod(first,uv+TO_FIRST(delta),0).rgb;
-            vec3 r=textureLod(last,uv-TO_LAST(delta),0).rgb;
-            vec2 cam=backdrop;
-            float left=rgbDistance(l,textureLod(last,uv+TO_FIRST(delta)-2.*cam,0).rgb);
-            float right=rgbDistance(r,textureLod(first,uv-TO_LAST(delta)+2.*cam,0).rgb);
-            float match=(1.-smoothstep(.04,.18,rgbDistance(l,r)))*smoothstep(.025,.125,min(left,right));
-            world=mix(world,TEMPORAL(l,r),surface.z*match*(1.-rigid.z));
-        }
+        float bg=(1.-alpha)*back.coverage*(1.-objectTrack.z);
+        vec3 world=color*max(0.,1.-alpha-bg)+front*alpha+back.color*bg;
+        world=revealLabelBackground(world,uv,backdrop,under,alpha);
+        world=projectSurface(world,uv,backdrop,surface,rigid.z);
         vec4 localFlow=vec4(0.);
         if(island>0.){
             localFlow=mix(mix(independentMotion[cell],independentMotion[cell+1],phase.x),
                           mix(independentMotion[cell+17],independentMotion[cell+18],phase.x),phase.y);
         }
-        if(revealed>0.){
+        if(back.revealed>0.){
             float slow=1.-smoothstep(.35,.91,projection.speed/max(1.,length(environment.xy)));
             float object=smoothstep(.05,.4,localFlow.w)*smoothstep(.0,.08,localFlow.z);
 #ifdef TIMED
             float amount=clamp(2.*abs(2.*timestamp-1.),0.,1.);
             slow=mix(slow,1.-smoothstep(.03,.38,environment.w),amount);
 #endif
-            float strength=slow*(1.-object)*(1.-home)*(1.-rigid.z);
-            world+=strength*(visible-world*revealed);
+            float strength=slow*(1.-object)*(1.-back.home)*(1.-rigid.z);
+            world+=strength*(back.visible-world*back.revealed);
         }
-        if(localFlow.z>.001){
-            vec2 off=(localFlow.xy/localFlow.z)*pixel;
-            vec3 ca=textureLod(first,uv+TO_FIRST(off),0).rgb;
-            vec3 cb=textureLod(last,uv-TO_LAST(off),0).rgb;
-            float coverage=island*smoothstep(.012,.115,localFlow.z)*(1.-rigid.z);
-            coverage*=smoothstep(.16,.86,localFlow.w);
-#ifdef TIMED
-            // Favor the nearer observation when the views disagree.
-            vec3 foreground=mix(TEMPORAL(ca,cb),timestamp<.5?ca:cb,
-                smoothstep(.04,.24,rgbDistance(ca,cb))*min(1.,abs(2.*timestamp-1.)*1.35));
-#else
-            vec3 foreground=mix(TEMPORAL(ca,cb),ca,.68*smoothstep(.04,.24,rgbDistance(ca,cb)));
-#endif
-            world=mix(world,foreground,coverage);
-        }
-        if(objectTrack.w>.001){
-            vec2 off=(objectTrack.xy/objectTrack.z)*pixel;
-            vec2 u=uv+TO_FIRST(off),v=uv-TO_LAST(off);
-            vec3 ca=textureLod(first,u,0).rgb;
-            vec3 cb=textureLod(last,v,0).rgb;
-            float rejectA=1.-sourceTrust(u,screenEvidence(u*outputSize));
-            float rejectB=1.-sourceTrust(v,screenEvidence(v*outputSize));
-            float side=smoothstep(.02,.24,abs(rejectA-rejectB));
-            vec3 projected=mix(TEMPORAL(ca,cb),rejectA>rejectB?cb:ca,side);
-            world=mix(world,projected,objectTrack.w*(1.-rigid.z)*(1.-min(rejectA,rejectB)));
-        }
+        world=projectIsland(world,uv,localFlow,island,rigid.z);
+        world=projectResidual(world,uv,objectTrack,rigid.z);
         // Screen retention needs support across a neighborhood. Two
         // unrelated moving surfaces can have the same color at one pixel.
         vec4 strokes=screenEvidence(vec2(q)+.5);
         float freeze=stationaryCoverage(a,b,diff,strokes);
+        float opacity=back.home*(1.-smoothstep(.012,.08,diff));
         float staticHint=smoothstep(.04,.40,max(strokes.y,strokes.w));
         float fadeLock=pan?0.:smoothstep(.025,.36,strokes.w);
         float keep=max(freeze,opacity*staticHint);
@@ -1407,19 +1441,19 @@ void main(){
             keep*=smoothstep(.05,.58,max(support,strokes.x));
             // Low motion alone cannot distinguish a blank moving surface
             // from a stationary graphic. Require regional support.
-            keep*=smoothstep(.003,.12,max(max(strokes.y,strokes.z),max(home,strokes.w)));
+            keep*=smoothstep(.003,.12,max(max(strokes.y,strokes.z),max(back.home,strokes.w)));
         }
         if(sweep){
             vec3 sharedTone=min(a,b);
             float contrast=max(sharedTone.r,max(sharedTone.g,sharedTone.b))-min(sharedTone.r,min(sharedTone.g,sharedTone.b));
-            float anchor=home*max(lockWeight,smoothstep(.28,.58,contrast));
+            float anchor=back.home*max(back.lockWeight,smoothstep(.28,.58,contrast));
             keep=max(keep,smoothstep(.05,.46,anchor)*(1.-smoothstep(.06,.21,diff)));
         }
-        if(sweep && home>0. && strokes.y>0.){
+        if(sweep && back.home>0. && strokes.y>0.){
             // Preserve fractional coverage along the stationary contour.
             float support=contextAt(vec2(q)+.5).z;
             float sat=min(max(a.r,a.b)-a.g,max(b.r,b.b)-b.g);
-            float strength=smoothstep(.04,.5,support)*smoothstep(.0,.32,strokes.y)*home;
+            float strength=smoothstep(.04,.5,support)*smoothstep(.0,.32,strokes.y)*back.home;
             keep=max(keep,strength*smoothstep(.035,.18,sat)*(1.-smoothstep(.14,.28,diff)));
         }
         // Preserve matching stationary detail even within a moving layer.
@@ -1438,10 +1472,10 @@ void main(){
         }
         // The opposite projection may land on the HUD. If both
         // originals agree here, reject a conflicting background fill.
-        if(obstruction>.001 && home>.001){
+        if(obstruction>.001 && back.home>.001){
             float dissimilar=min(rgbDistance(a,world),rgbDistance(b,world));
             float fallback=(1.-smoothstep(.05,.14,diff))*smoothstep(.009,.045,dissimilar);
-            keep=max(keep,smoothstep(.01,.20,home*obstruction)*fallback);
+            keep=max(keep,smoothstep(.01,.20,back.home*obstruction)*fallback);
         }
         vec3 c=mix(world,mid,keep);
         if(partial){

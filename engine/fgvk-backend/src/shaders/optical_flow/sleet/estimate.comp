@@ -131,90 +131,72 @@ float foregroundCore(ivec2 mid,vec2 camera){
     return evidence*detail*simple*(1.-smoothstep(.12,.32,fixedPixels));
 }
 
-#define N 32
-void estimate(ivec2 at,ivec2 size,float motionMode){
-    bool valid=all(lessThan(at*8,size));
-    if(motionMode==0.){
-        if(!valid || int(gl_SubgroupInvocationID)!=0)return;
-        imageStore(outputChoice,at+cameraOrigin,vec4(0.));
-        imageStore(outputChoice,at+regionalOrigin,vec4(0.));
-        return;
-    }
+// One subgroup per 8x8 cell. Lanes 0 through 24 sample the same
+// 5x5 pattern at three scales. All lanes participate in the reductions.
+void estimate(ivec2 at,ivec2 size){
     int lane=int(gl_SubgroupInvocationID);
     ivec2 mid=at*8+4;
-    vec2 motion=vec2(0.);
-    float total=0.;
+    ivec2 offset=2*(ivec2(lane%5,lane/5)-2);
+    vec3 sum=vec3(0.);
     ivec2 start=(mid/24)*24+12;
-    [[unroll]] for(int i=lane;i<25;i+=N){
-        int x=(i%5-2)*2,y=(i/5-2)*2;
-        ivec2 q=start+ivec2(x,y)*24;
-        // Shared across the 3x3 motion sites with this lattice origin.
-        vec4 field=imageLoad(outputChoice,latticeOrigin+mid/24+ivec2(x,y)+6);
+    if(lane<25){
+        ivec2 q=start+offset*24;
+        vec4 field=texelFetch(denseMotion,clamp(q,ivec2(0),size-1),0);
         float speed=min(length(field.xy),120.);
         vec2 delta=vec2(q-mid)/16.;
         float coeff=speed*speed*speed*exp2(-dot(delta,delta)*.052);
         coeff*=1.-.95*smoothstep(.03,.095,field.z);
-        total+=coeff;
-        motion+=coeff*field.xy;
+        sum=vec3(coeff*field.xy,coeff);
     }
     // Reproduce the original 16, 8, 4, 2, 1 addition order in lane zero.
-    vec3 sum=vec3(motion,total);
     [[unroll]] for(uint i=16u;i>0u;i>>=1u)sum+=subgroupShuffleDown(sum,i);
     sum=subgroupShuffle(sum,0u);
-    motion=2.*sum.xy/max(sum.z,1.);
-    vec2 local=vec2(0.);
-    float denom=0.;
-    if(length(motion)>32.){
-        [[unroll]] for(int i=lane;i<25;i+=N){
-            int x=(i%5-2)*2,y=(i/5-2)*2;
-            ivec2 q=mid+ivec2(x,y)*4;
-            vec4 r=texelFetch(denseMotion,clamp(q,ivec2(0),size-1),0);
-            float gain=1.-smoothstep(.20,.70,length(2.*r.xy-motion)/length(motion));
-            float w=4.*gain*exp2(-float(x*x+y*y)*.08)*(1.-smoothstep(.025,.08,r.z));
-            denom+=w;
-            local+=2.*w*r.xy;
-        }
+    vec2 motion=2.*sum.xy/max(sum.z,1.);
+    float speed=length(motion);
+    vec4 result=vec4(0.);
+    if(lane<25 && speed>32.){
+        ivec2 q=mid+offset*4;
+        vec4 r=texelFetch(denseMotion,clamp(q,ivec2(0),size-1),0);
+        float gain=1.-smoothstep(.20,.70,length(2.*r.xy-motion)/speed);
+        float w=4.*gain*exp2(-dot(vec2(offset),vec2(offset))*.08)*(1.-smoothstep(.025,.08,r.z));
+        result.xyz=vec3(2.*w*r.xy,w);
     }
-    float stationary=0.,slow=0.;
-    if(length(motion)>12.){
-        [[unroll]] for(int i=lane;i<25;i+=N){
-            int x=(i%5-2)*2,y=(i/5-2)*2;
-            ivec2 q=clamp(mid+ivec2(x,y)*2,ivec2(0),size-1);
-            vec4 field=texelFetch(denseMotion,q,0);
-            float w=1.-smoothstep(4.,.14*length(motion)+6.,2.*length(field.xy));
-            slow+=w*(1.-smoothstep(.028,.075,field.z));
-            vec4 aa=texelFetch(first,(q+1)/2,0);
-            vec3 bb=texelFetch(last,(q+1)/2,0).rgb;
-            stationary+=float(rgbDistance(aa.rgb,bb)<.006 && aa.w>.5);
-        }
+    float stationary=0.;
+    if(lane<25 && speed>12.){
+        ivec2 q=clamp(mid+offset*2,ivec2(0),size-1);
+        vec4 field=texelFetch(denseMotion,q,0);
+        float w=1.-smoothstep(4.,.14*speed+6.,2.*length(field.xy));
+        result.w=w*(1.-smoothstep(.028,.075,field.z));
+        vec4 aa=texelFetch(first,(q+1)/2,0);
+        vec3 bb=texelFetch(last,(q+1)/2,0).rgb;
+        stationary=float(rgbDistance(aa.rgb,bb)<.006 && aa.w>.5);
     }
     float core=foregroundCore(mid,motion);
-    vec4 result=vec4(local,denom,slow);
     [[unroll]] for(uint i=16u;i>0u;i>>=1u){
         result+=subgroupShuffleDown(result,i);
         stationary+=subgroupShuffleDown(stationary,i);
     }
-    if(!valid || lane!=0)return;
-    local=result.xy;
-    denom=result.z;
-    slow=result.w;
+    if(lane!=0)return;
+    vec2 local=result.xy;
+    float denom=result.z,slow=result.w;
     imageStore(outputChoice,at+regionalOrigin,vec4(local/max(1.,denom),smoothstep(.5,8.,denom),core));
     imageStore(outputChoice,at+cameraOrigin,vec4(motion,smoothstep(.2,1.3,stationary),smoothstep(.20,.64,slow/25.)));
 }
 
 void main(){
-    ivec2 at=ivec2(gl_WorkGroupID.x*(128/N)+gl_SubgroupID,gl_WorkGroupID.y);
+    ivec2 at=ivec2(gl_WorkGroupID.x*gl_NumSubgroups+gl_SubgroupID,gl_WorkGroupID.y);
     ivec2 size=textureSize(denseMotion,0);
 
     vec4 scene=imageLoad(outputChoice,size-1);
-    if(!needsMotionField(scene))return;
-    estimate(at,size,scene.x);
+    // Only a pan or sweep reads the camera and parallax fields.
+    if(!needsMotionField(scene) || scene.x<=.5)return;
+    estimate(at,size);
 
     // Parallax fitting in stroke only consumes alternates during a pan.
     // The alternate lattice is half the height of this dispatch and
     // occupies the separate top-left quadrant of the motion image.
     ivec2 site=ivec2(gl_GlobalInvocationID.xy);
-    if(scene.x>.5 && site.y<size.y/2){
+    if(site.y<size.y/2){
         vec2 shift=alternateMotion(site*2+1,size);
         imageStore(outputChoice,site,vec4(shift,0.,0.));
     }

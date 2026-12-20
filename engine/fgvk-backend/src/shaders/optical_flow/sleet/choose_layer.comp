@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Classify the frame pair and stage the sparse lattice for camera estimation.
+// Classify one frame pair in a single workgroup.
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -46,7 +46,7 @@ vec2 medianFlow(uint tid){
     return .5*(orderedFlow[127]+orderedFlow[128]);
 }
 
-shared uint activePan;
+shared uint activePan[4];
 // The first group owns the scene flags. Compare the direct and warped
 // residuals on a sparse lattice, plus gradient agreement at fixed positions.
 // A gain change preserves aligned gradients even when color changes sharply.
@@ -442,7 +442,7 @@ void classifyTransition(ivec2 size){
     bool cut=!fade && ss.z>.018 && (unsupported || appearance);
     // Flat regions can produce long, arbitrary matches during a logo fade.
     // If even one code value of mean change is missing, stay in screen space.
-    bool pan=activePan>=5u;
+    bool pan=activePan[0]+activePan[1]+activePan[2]+activePan[3]>=5u;
     if(pan && rr.y<1./255.)fade=true;
     float scale=zoomFit();
     // Avoid prolonging an almost blank intermediate when detail arrives.
@@ -509,26 +509,18 @@ void classifyTransition(ivec2 size){
 }
 
 void main(){
-    ivec2 at=ivec2(gl_GlobalInvocationID.xy);
     ivec2 size=textureSize(denseMotion,0);
-    // Compact the 24-texel sampling lattice, including its clamped halo,
-    // into the unused right side of the aligned choice plane.
-    if(all(lessThan(at,ivec2(66,42)))){
-        ivec2 q=clamp((at-6)*24+12,ivec2(0),size-1);
-        imageStore(outputChoice,latticeOrigin+at,texelFetch(denseMotion,q,0));
+    // A lane votes at most once across its column of the flattened grid.
+    // Count the votes before the workgroup reduction in classifyTransition.
+    ivec2 extent=(size+3)/24+3;
+    bool seen=false;
+    for(int i=int(gl_LocalInvocationIndex);i<extent.x*extent.y;i+=128){
+        ivec2 q=clamp((ivec2(i%extent.x,i/extent.x)-1)*24+12,ivec2(0),size-1);
+        vec2 v=texelFetch(denseMotion,q,0).xy;
+        seen=seen || dot(v,v)>33.9*33.9;
     }
-    if(gl_WorkGroupID.xy==uvec2(0)){
-        if(gl_LocalInvocationIndex==0u)activePan=0u;
-        barrier();
-        ivec2 extent=(size+3)/24+3;
-        bool seen=false;
-        for(int i=int(gl_LocalInvocationIndex);i<extent.x*extent.y;i+=128){
-            ivec2 q=clamp((ivec2(i%extent.x,i/extent.x)-1)*24+12,ivec2(0),size-1);
-            vec2 v=texelFetch(denseMotion,q,0).xy;
-            seen=seen || dot(v,v)>33.9*33.9;
-        }
-        if(seen)atomicAdd(activePan,1u);
-        barrier();
-        classifyTransition(size);
-    }
+    uint count=subgroupAdd(uint(seen));
+    if(gl_SubgroupInvocationID==0u)activePan[gl_SubgroupID]=count;
+    barrier();
+    classifyTransition(size);
 }

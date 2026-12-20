@@ -76,22 +76,38 @@ def source_digest(source, defines):
     return digest.hexdigest()
 
 
+def network_weights(values, sleet, network, precision):
+    """Read the three padded 32x32 matrices of one checkpoint network."""
+    if sleet and network == "motion" and precision == 16:
+        # Five transposed 16x16 tiles for subgroup cooperative matrices.
+        return [values[32 * (row + j) + col + i]
+                for row, col in ((0, 0), (0, 16), (32, 0), (64, 0), (80, 0))
+                for i in range(16) for j in range(16)]
+
+    # Each std140 vector computes four output rows. Sleet uses two
+    # 16-wide hidden layers. Drop padding, including the eight unused
+    # candidate offsets inside the confidence input.
+    if not sleet:
+        layers = [(32, range(32))] * 3
+    elif network == "motion":
+        layers = [(16, range(32)), (16, range(16)), (32, range(16))]
+    else:
+        layers = [(16, (*range(20), *range(28, 32))), (16, range(16)), (4, range(16))]
+    return [values[1024 * layer + 32 * (row + lane) + col]
+            for layer, (outputs, inputs) in enumerate(layers)
+            for row in range(0, outputs, 4) for col in inputs for lane in range(4)]
+
+
 def local_weights(source, sleet=False):
-    """Pack each 3-layer network into its own std140 block, four output rows at a time."""
+    """Pack each 3-layer network into its own std140 block."""
     data = source.read_bytes()
     values = struct.unpack("<6144f", data)
     lines = [f"// {'Sleet' if sleet else 'Local 24k'} checkpoint {hashlib.sha256(data).hexdigest()}"]
     for network, name in enumerate(("motion", "confidence")):
-        rows = range(network * 96, (network + 1) * 96, 4)
-        packed = [values[32 * (row + lane) + col] for row in rows for col in range(32) for lane in range(4)]
+        weights = values[3072 * network:3072 * (network + 1)]
         for precision, fmt in ((16, "e"), (32, "f")):
-            block_values = packed
-            if sleet and network == 0 and precision == 16:
-                # The cooperative matrix path reads five column-major 16x16 tiles.
-                block_values = [values[32 * (row + j) + col + i]
-                                for row, col in ((0, 0), (0, 16), (32, 0), (64, 0), (80, 0))
-                                for i in range(16) for j in range(16)] + [0.0] * (3072 - 5 * 256)
-            block = struct.pack(f"<3072{fmt}", *block_values)
+            packed = network_weights(weights, sleet, name, precision)
+            block = struct.pack(f"<{len(packed)}{fmt}", *packed)
             words = struct.unpack(f"<{len(block) // 4}I", block)
             lines.append(f"inline constexpr uint32_t {name}_weights_fp{precision}[] = {{")
             for offset in range(0, len(words), 8):
