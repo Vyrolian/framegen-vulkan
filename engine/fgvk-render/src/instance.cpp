@@ -274,8 +274,6 @@ Root::Root() {
     const auto identification = ls::identify();
     this->wineProcessAtStartup = identification.wine_executable.has_value() &&
         !identification.wine_executable->empty();
-    this->threeImageCompatibility = this->wineProcessAtStartup &&
-        requiresThreeSwapchainImages(*identification.wine_executable);
 
     const bool gamescopeSession = gamescopeSessionDetected();
     this->gamescopeSessionAtStartup = gamescopeSession;
@@ -659,11 +657,6 @@ SwapchainCreateModification Root::modifySwapchainCreateInfo(const vk::Vulkan& vk
     modification.surfaceMinImageCount = caps.minImageCount;
 
     const auto& contextProfile = *requested;
-    // Apply the automatic exception only to game-visible images. Keep the
-    // driver's provisioning policy and the user's profile independent.
-    modification.swapchainImageCountCompatibility =
-        contextProfile.swapchain_image_count_compatibility ||
-        (this->threeImageCompatibility && createInfo.minImageCount == 3);
     auto prospectiveCreateInfo = createInfo;
     static_cast<void>(context_ModifySwapchainCreateInfo(
         contextProfile,

@@ -49,32 +49,30 @@ namespace {
             "an unknown surface minimum must preserve the count");
     }
 
-    // The application's lower image count is kept unless ordered FIFO transport needs its own provisioning.
-    void lateAcquireKeepsApplicationImageCount() {
-        expect(requiresThreeSwapchainImages("/games/Path of Exile 2/PathOfExileSteam.exe") &&
-                requiresThreeSwapchainImages("C:\\Games\\PathOfExile.exe") &&
-                requiresThreeSwapchainImages("PathOfExile_x64Steam.exe") &&
-                requiresThreeSwapchainImages("PathOfExile_x64.exe"),
-            "the Wine game executables need three-image compatibility");
-        expect(!requiresThreeSwapchainImages("") &&
-                !requiresThreeSwapchainImages("/PathOfExileSteam.exe/Other.exe") &&
-                !requiresThreeSwapchainImages("OtherPathOfExileSteam.exe"),
-            "three-image compatibility must match a complete Wine executable name");
-        expect(keepApplicationLowerImageCount(false, false),
-            "without ordered FIFO transport the layer must keep the application's lower image count");
-        expect(!keepApplicationLowerImageCount(false, true),
-            "ordered FIFO transport must keep its own lower provisioning");
-        expect(keepApplicationLowerImageCount(true, true),
-            "the compatibility setting must always keep the application's lower image count");
-
+    void lowerImageProvisioning() {
         auto fixed = fixedProfile();
         fixed.frame_generation_provisioned = true;
-
-        VkSwapchainCreateInfoKHR kept{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .minImageCount = 3};
-        const bool keptOrdered = applySwapchainCreateProvisioning(fixed, 8, kept, true, false,
-            keepApplicationLowerImageCount(false, false), 3);
-        expect(!keptOrdered && kept.minImageCount == 3,
-            "the layer must leave the lower swapchain at the application's minimum image count");
+        const auto count = [&](uint32_t requested, uint32_t maximum, bool ordered = false) {
+            VkSwapchainCreateInfoKHR info{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+                .minImageCount = requested, .presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR};
+            expect(applySwapchainCreateProvisioning(fixed, maximum, info, true, ordered, 2) == ordered,
+                "lower image sizing changed transport selection");
+            expect(info.presentMode == (ordered ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR),
+                "lower image sizing changed the selected mode");
+            return info.minImageCount;
+        };
+        expect(count(2, 0) == 3 && count(2, 3) == 3 && count(2, 2) == 2,
+            "a third lower image requires room on the surface");
+        expect(count(3, 8) == 3 && count(5, 8) == 5,
+            "native fallback must still cover the requested minimum");
+        expect(count(3, 8, true) == 5 && count(3, 4, true) == 4,
+            "ordered FIFO needs bounded batch headroom");
+        fixed.frame_generation_enabled = false;
+        expect(count(2, 8) == 2, "inactive direct transport added an image");
+        fixed.frame_generation_enabled = true;
+        fixed.swapchain_image_count_compatibility = true;
+        expect(count(2, 8) == 2 && count(3, 8, true) == 3,
+            "compatibility must keep the original lower minimum in both transports");
     }
 
     // FI4b: the surface minimum of a present-mode group is the largest per-mode minimum; a failed query keeps the plain value.
@@ -178,7 +176,7 @@ namespace {
 
 int main() {
     lowerImageCountFloor();
-    lateAcquireKeepsApplicationImageCount();
+    lowerImageProvisioning();
     presentModeGroupSurfaceMinimum();
     presentModeGroupMaximum();
     applicationMinimumRetry();

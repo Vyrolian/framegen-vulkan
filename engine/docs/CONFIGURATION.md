@@ -107,7 +107,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 
 | Setting | What it does |
 | --- | --- |
-| `swapchain_image_count_compatibility` (restart) | May help games that fail to start, with less generated-frame headroom. |
+| `swapchain_image_count_compatibility` (restart) | Keeps the game's requested minimum on the driver swapchain. This can leave less room for generated frames. |
 
 Keep the defaults unless a game needs a change.
 

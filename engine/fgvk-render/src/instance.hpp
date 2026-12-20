@@ -38,7 +38,6 @@ namespace fgvk::layer {
 
     struct SwapchainCreateModification {
         bool privateOrderedTransport{false};
-        bool swapchainImageCountCompatibility{false};
         // Surface minimum M: the plain minimum, or the per-mode maximum over the lower present-mode group (FI4b).
         uint32_t surfaceMinImageCount{};
         uint32_t applicationMaxImageCount{};
@@ -157,7 +156,6 @@ namespace fgvk::layer {
         ls::ProfileBackend backendAtStartup;
         bool gamescopeSessionAtStartup{false};
         bool wineProcessAtStartup{false};
-        bool threeImageCompatibility{false};
         bool swapchainImageCountCompatibilityConfiguredAtStartup{false};
 
         ls::lazy<backend::Instance> backend;

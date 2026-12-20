@@ -111,18 +111,15 @@ namespace fgvk::layer {
         return internalImagesIneligibleReason(input) == nullptr;
     }
 
-    /// The worker normally gets two extra images for pending copies. In
-    /// compatibility mode the game must see the requested count even when
-    /// the driver allocates more images for the lower swapchain.
+    /// Enumeration and acquisition share the application's requested count.
+    /// Additional lower images belong to the presentation worker.
     [[nodiscard]] constexpr uint32_t internalImageCount(
             const uint32_t minImageCount, const uint32_t lowerImageCount,
-            const bool swapchainImageCountCompatibility, const uint32_t surfaceMaximum = 0) noexcept {
-        if (lowerImageCount < 2 || minImageCount > maxInternalImageCount) return 0;
-        const auto minimum = std::max(minImageCount, minInternalImageCount);
-        const auto limit = surfaceMaximum ? std::min(surfaceMaximum, maxInternalImageCount) : maxInternalImageCount;
-        if (limit < minimum) return 0;
-        if (swapchainImageCountCompatibility) return minimum;
-        return std::min(limit, std::max(minImageCount, 3u) + 2u);
+            const uint32_t surfaceMaximum = 0) noexcept {
+        const auto count = std::max(minImageCount, minInternalImageCount);
+        if (lowerImageCount < 2 || count > maxInternalImageCount ||
+                (surfaceMaximum && count > surfaceMaximum)) return 0;
+        return count;
     }
 
     /// FI2b: the release timeline a value belongs to. The private queue signals Private and the game

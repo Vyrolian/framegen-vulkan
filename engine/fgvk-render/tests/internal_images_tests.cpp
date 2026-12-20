@@ -717,50 +717,26 @@ namespace {
     }
 
     void testImageCountRule() {
-        struct Case {
-            uint32_t minImages;
-            uint32_t lowerImages;
-            uint32_t expected;
-        };
-        const std::vector<Case> cases{
-            {0, 3, 5},   // max(min, 3) + 2 gives five
-            {2, 4, 5},   // three is the floor before the two extra images
-            {5, 8, 7},   // the application minimum is honoured, plus two
-            {8, 8, 8},   // the ring can still meet an eight-image minimum
-            {3, 2, 5},   // two lower images do not limit the private count
-            {3, 1, 0},   // one lower image cannot host the ring
-            {0, 12, 5},  // the ceiling does not raise a small minimum
-            {9, 12, 0},  // the ring cannot promise more than eight images
-            {UINT32_MAX, 12, 0},
-        };
-        for (const auto& testCase : cases) {
-            expect(internalImageCount(testCase.minImages, testCase.lowerImages, false) == testCase.expected,
-                "the internal image count rule diverged from the specification");
-        }
-        expect(internalImageCount(2, 3, false, 3) == 3 &&
-            internalImageCount(3, 4, false, 4) == 4 && internalImageCount(4, 5, false, 5) == 5,
-            "private ring exceeded the surface maximum");
-        expect(internalImageCount(3, 3, false, 8) == 5 &&
-            internalImageCount(3, 3, false, 0) == 5 && internalImageCount(3, 3, true, 8) == 3,
-            "a nonbinding limit changed gameplay or compatibility counts");
-        expect(internalImageCount(1, 2, false, 1) == 0 && internalImageCount(4, 4, true, 3) == 0,
-            "an impossible ring did not fall back to native images");
-        expect(internalImageCount(3, 3, false) == 5,
-            "normal mode lost its extra private images");
-        expect(internalImageCount(1, 3, true) == InternalImageRing::minCount &&
-                internalImageCount(2, 4, true) == 2 && internalImageCount(8, 8, true) == 8,
-            "compatibility mode did not respect the private ring limits");
-        expect(internalImageCount(3, 1, true) == 0 && internalImageCount(9, 12, true) == 0,
-            "compatibility mode bypassed an ineligible image count");
-        for (const uint32_t lower : {3u, 5u, 8u}) {
-            InternalImageRing ring(internalImageCount(3, lower, true));
-            for (uint32_t frame = 0; frame < 12; ++frame) {
-                const auto index = ring.acquire();
-                expect(index == frame % 3, "compatibility acquire escaped the requested three images");
-                expect(ring.present(*index) && ring.complete(*index, frame + 1, ReleaseTimeline::Private),
-                    "compatibility ring failed to recycle a presented image");
+        for (uint32_t requested = 2; requested <= 8; ++requested) {
+            for (uint32_t lower = 2; lower <= 8; ++lower) {
+                const auto count = internalImageCount(requested, lower);
+                expect(count == requested && internalImageCount(requested, lower, requested) == requested,
+                    "lower allocation changed the game-visible count");
+                InternalImageRing ring(count);
+                for (uint32_t frame = 0; frame < 3 * requested; ++frame) {
+                    const auto index = ring.acquire();
+                    expect(index == frame % requested, "acquire escaped the enumerated images");
+                    expect(ring.present(*index) && ring.complete(*index, frame + 1, ReleaseTimeline::Private),
+                        "private image failed to recycle");
+                }
             }
         }
+        expect(internalImageCount(1, 3) == InternalImageRing::minCount &&
+                internalImageCount(1, 2, 1) == 0 && internalImageCount(4, 4, 3) == 0,
+            "private ring violated its minimum or the surface maximum");
+        expect(internalImageCount(3, 1) == 0 && internalImageCount(9, 12) == 0 &&
+                internalImageCount(UINT32_MAX, 12) == 0,
+            "an unsupported count did not fall back to native images");
     }
 }
 

@@ -90,7 +90,6 @@ namespace fgvk::layer {
         // generated-capacity admission without changing presentation behavior.
         uint32_t requestedMinImageCount{0};
         uint32_t provisionedMinImageCount{0};
-        bool swapchainImageCountCompatibility{false};
         // Preserve whether the application supplied the Vulkan replacement
         // lineage explicitly so retirement and replacement stabilization keep
         // the game's ownership boundary.

@@ -58,7 +58,7 @@ See [Fixed pacing](WSI-ISOLATION.md#fixed-pacing-paths) for pacing details.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `swapchain_image_count_compatibility` | `false` | Preserves the requested lower swapchain minimum and uses it for the game-visible image pool (at least two images). Use for games that fail to start with extra images. Requires restart. |
+| `swapchain_image_count_compatibility` | `false` | Preserves the application's requested minimum for the driver swapchain. The private game image count is independent of this setting. Requires restart. |
 
 ### Retired keys
 
@@ -124,7 +124,7 @@ Set `FGVK_ENV=1` to build one profile from environment variables instead of TOML
 - resources: `FGVK_ULTRA_PERFORMANCE`, `FGVK_FLOW_SCALE`, `FGVK_PERFORMANCE_MODE`, `FGVK_PACING`.
 
 
-The worker acquires the lower swapchain image at delivery time for paced output across present modes and window systems: it acquires, queues the final copy and presents each generated or real output at its scheduled slot. Frame generation can still run on the game queue into internal images. The Vulkan driver chooses the image index. A swapchain without ordered FIFO transport keeps the application's lower image count. With IMMEDIATE, MAILBOX or FIFO_LATEST_READY, the worker checks once at the start of each batch whether the next batch on that swapchain is already ready. If so, it skips the stale batch’s generated frames and releases its private real image without waiting for any output slots. A batch that has started presenting runs to completion. If the real already owns a lower image or requires driver delivery, it takes the first freed slot.
+The worker acquires the lower swapchain image at delivery time for paced output across present modes and window systems: it acquires, queues the final copy and presents each generated or real output at its scheduled slot. Frame generation can still run on the game queue into internal images. The Vulkan driver chooses the image index. Direct frame generation can request a third lower image for a two-image game swapchain. With IMMEDIATE, MAILBOX or FIFO_LATEST_READY, the worker checks once at the start of each batch whether the next batch on that swapchain is already ready. If so, it skips the stale batch’s generated frames and releases its private real image without waiting for any output slots. A batch that has started presenting runs to completion. If the real already owns a lower image or requires driver delivery, it takes the first freed slot.
 
 Presentation is true FIFO. In FIFO present mode every output is shown in order, and only FIFO holds the game's release, while the worker is behind schedule for lack of a free lower image. The game is also held while the worker holds a whole earlier batch with no output presented yet. A readiness miss can still skip an unacquired generated output.
 

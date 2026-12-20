@@ -11,21 +11,10 @@
 #include <limits>
 #include <optional>
 #include <span>
-#include <string_view>
 
 #include <vulkan/vulkan_core.h>
 
 namespace fgvk::layer {
-
-    /// Path of Exile's Vulkan renderer can submit an invalid semaphore when
-    /// given additional backbuffers. Match only a mapped Wine game executable.
-    [[nodiscard]] constexpr bool requiresThreeSwapchainImages(std::string_view wineExecutable) noexcept {
-        const auto separator = wineExecutable.find_last_of("/\\");
-        if (separator != std::string_view::npos)
-            wineExecutable.remove_prefix(separator + 1);
-        return wineExecutable == "PathOfExileSteam.exe" || wineExecutable == "PathOfExile.exe" ||
-            wineExecutable == "PathOfExile_x64Steam.exe" || wineExecutable == "PathOfExile_x64.exe";
-    }
 
     /// Modes whose present never blocks on the display: the application's mode is kept
     /// and outputs are spaced on the CPU. FIFO_LATEST_READY latches the newest ready
@@ -38,24 +27,17 @@ namespace fgvk::layer {
 
     /// The application's VK_EXT_swapchain_maintenance1 present-mode group (the modes
     /// each present may switch between), read from a swapchain create chain.
-    struct PresentModeGroup {
-        bool unthrottled{false};
-        bool fifo{false};
-    };
-
-    [[nodiscard]] inline PresentModeGroup presentModeGroup(const void* createChain) noexcept {
-        PresentModeGroup group{};
+    [[nodiscard]] inline bool hasUnthrottledPresentMode(const void* createChain) noexcept {
         for (const auto* node = static_cast<const VkBaseInStructure*>(createChain); node; node = node->pNext) {
             if (node->sType != VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT)
                 continue;
             const auto* modes = reinterpret_cast<const VkSwapchainPresentModesCreateInfoEXT*>(node);
             for (uint32_t i = 0; modes->pPresentModes && i < modes->presentModeCount; ++i) {
-                const auto mode = modes->pPresentModes[i];
-                group.unthrottled |= directUnthrottledPresentation(mode);
-                group.fifo |= mode == VK_PRESENT_MODE_FIFO_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+                if (directUnthrottledPresentation(modes->pPresentModes[i]))
+                    return true;
             }
         }
-        return group;
+        return false;
     }
 
     /// Worker admission by the mode actually sent on this present: FIFO and the
@@ -205,14 +187,6 @@ namespace fgvk::layer {
         return count;
     }
 
-    /// Frame generation renders into internal images and the worker acquires lower images at delivery time, so the lower
-    /// swapchain keeps the application's count unless ordered FIFO transport needs its own provisioning. The
-    /// compatibility setting always keeps the application's count.
-    [[nodiscard]] constexpr bool keepApplicationLowerImageCount(const bool compatibility,
-            const bool orderedFrameGenerationTransport) noexcept {
-        return compatibility || !orderedFrameGenerationTransport;
-    }
-
     /// Apply only the WSI mutations justified by resources provisioned on the
     /// application device. Frame generation needs transfer usage.
     /// surfaceMinImages (0 = unknown) adds the layer-needs floor for Fixed FG.
@@ -221,9 +195,7 @@ namespace fgvk::layer {
             VkSwapchainCreateInfoKHR& createInfo,
             const bool frameGenerationProvisioned,
             const bool orderedFrameGenerationTransport,
-            const bool swapchainImageCountCompatibility = false,
-            const uint32_t surfaceMinImages = 0,
-            const bool fifoGroupRelief = false) {
+            const uint32_t surfaceMinImages = 0) {
         if (!frameGenerationProvisioned)
             return false;
 
@@ -233,35 +205,32 @@ namespace fgvk::layer {
 
         switch (profile.pacing) {
             case ls::Pacing::None:
-                // Preserve the application's requested WSI ownership and add
-                // one image per generated output. Ordered FG-only restores
-                // the release-3.0 relief image which keeps multi-output FIFO
-                // batches off the headroom-tight admission path.
-                // fifoGroupRelief: a direct-transport swapchain whose present-mode
-                // group includes FIFO (in-game VSync can switch to it per present)
-                // keeps the same relief image.
-                if (!swapchainImageCountCompatibility) {
-                    const uint64_t orderedFrameGenerationReliefImages =
-                        orderedFrameGenerationTransport || fifoGroupRelief
-                        ? 1 : 0;
+                if (!orderedFrameGenerationTransport) {
+                    // Keep a third output slot when possible. Never shrink a
+                    // larger request, since native fallback can expose this
+                    // swapchain if private image setup fails.
+                    if (effectiveFrameGenerationEnabled(profile) &&
+                            !profile.swapchain_image_count_compatibility &&
+                            createInfo.minImageCount == 2 && (!maxImages || maxImages >= 3))
+                        createInfo.minImageCount = 3;
+                    return false;
+                }
+                // Ordered FIFO reserves the generated batch plus one relief image.
+                if (!profile.swapchain_image_count_compatibility) {
                     createInfo.minImageCount = static_cast<uint32_t>(std::min(
                         static_cast<uint64_t>(
                             std::numeric_limits<uint32_t>::max()
                         ),
                         static_cast<uint64_t>(createInfo.minImageCount) +
-                            generatedFrameCapacityForProfile(profile) +
-                            orderedFrameGenerationReliefImages
+                            generatedFrameCapacityForProfile(profile) + 1
                     ));
                     if (maxImages && createInfo.minImageCount > maxImages)
                         createInfo.minImageCount = maxImages;
                     createInfo.minImageCount = lowerImageCountWithLayerFloor(
                         createInfo.minImageCount, surfaceMinImages, maxImages);
                 }
-                if (orderedFrameGenerationTransport) {
-                    createInfo.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-                    return true;
-                }
-                return false;
+                createInfo.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+                return true;
         }
         return false;
     }

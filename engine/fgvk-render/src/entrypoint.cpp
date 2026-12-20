@@ -2554,7 +2554,7 @@ namespace {
             reason = internalImagesIneligibleReason(gate);
             if (!reason) {
                 imageCount = internalImageCount(gate.applicationMinImageCount,
-                    gate.lowerImageCount, swapchainInfo.swapchainImageCountCompatibility, maximum);
+                    gate.lowerImageCount, maximum);
                 if (!imageCount) reason = "surface-image-limit";
             }
             if (!reason) {
@@ -2957,8 +2957,6 @@ namespace {
                 .colorSpace = newInfo.imageColorSpace,
                 .requestedMinImageCount = info->minImageCount,
                 .provisionedMinImageCount = newInfo.minImageCount,
-                .swapchainImageCountCompatibility =
-                    modification.swapchainImageCountCompatibility,
                 .applicationOldSwapchainProvided =
                     info->oldSwapchain != VK_NULL_HANDLE,
                 .applicationExtent = modification.applicationExtent,

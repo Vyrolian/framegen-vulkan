@@ -79,18 +79,12 @@ bool layer::context_ModifySwapchainCreateInfo(const ls::GameConf& profile,
     // chain whose present-mode group can switch to an unthrottled mode (VKD3D-Proton
     // creates FIFO with {FIFO, IMMEDIATE} and sends IMMEDIATE per present with VSync
     // off) keeps its group and per-present nodes instead of the ordered FIFO transport.
-    const auto group = presentModeGroup(createInfo.pNext);
-    const bool orderedSdrCandidate =
-        frameGenerationProvisioned &&
-        !directUnthrottledPresentation(createInfo.presentMode);
-    const bool orderedFrameGenerationTransport = orderedSdrCandidate && !group.unthrottled;
+    const bool orderedFrameGenerationTransport = frameGenerationProvisioned &&
+        !directUnthrottledPresentation(createInfo.presentMode) &&
+        !hasUnthrottledPresentMode(createInfo.pNext);
     return applySwapchainCreateProvisioning(
         profile, maxImages, createInfo,
-        frameGenerationProvisioned,
-        orderedFrameGenerationTransport,
-        keepApplicationLowerImageCount(profile.swapchain_image_count_compatibility, orderedFrameGenerationTransport),
-        surfaceMinImages,
-        orderedSdrCandidate && group.unthrottled && group.fifo
+        frameGenerationProvisioned, orderedFrameGenerationTransport, surfaceMinImages
     );
 }
 
