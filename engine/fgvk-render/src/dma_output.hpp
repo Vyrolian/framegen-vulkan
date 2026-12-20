@@ -15,6 +15,7 @@ struct Window;
 using Surface = std::shared_ptr<Window>;
 #ifdef FGVK_WAYLAND_DMABUF
 bool enabled() noexcept;
+bool candidate(VkSurfaceKHR, VkInstance);
 void remember(VkSurfaceKHR, VkInstance, const VkWaylandSurfaceCreateInfoKHR&, PFN_vkGetInstanceProcAddr);
 void forget(VkSurfaceKHR);
 Surface select(VkSurfaceKHR, bool eligible, const vk::Vulkan&, const VkSwapchainCreateInfoKHR&);

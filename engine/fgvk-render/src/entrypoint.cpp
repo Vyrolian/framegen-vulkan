@@ -81,25 +81,42 @@ namespace {
     struct InstanceInfo {
         std::vector<VkInstance> handles; // there may be several instances
         vk::VulkanInstanceFuncs funcs;
-        std::string engineName;
         SurfaceMaintenance1Support surfaceMaintenance1;
         bool surfaceCapabilities2{false};
         // DXGI and D3D12 can negotiate different instance versions.
         std::mutex apiLock;
-        std::unordered_map<VkInstance, uint32_t> apiVersions;
-        VkInstance sleetInstance(VkPhysicalDevice physical) {
+        struct InstanceApi {
+            VkInstance instance{};
+            uint32_t version{};
+            bool dxvk{};
+            PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR capabilities{};
+        };
+        std::unordered_map<VkInstance, InstanceApi> apis;
+        // Surface capabilities can be queried concurrently with device setup.
+        std::unordered_map<VkDevice, VkPhysicalDevice> dmaDevices; // guarded by apiLock
+        InstanceApi instanceApi(VkPhysicalDevice physical) {
             void* deviceKey;
             std::memcpy(&deviceKey, physical, sizeof(deviceKey));
             const std::lock_guard lock(apiLock);
-            VkInstance owner = VK_NULL_HANDLE;
-            for (const auto& [handle, version] : apiVersions) {
+            InstanceApi owner{};
+            for (const auto& [handle, api] : apis) {
                 void* instanceKey;
                 std::memcpy(&instanceKey, handle, sizeof(instanceKey));
                 if (instanceKey != deviceKey) continue;
-                if (owner || version < VK_API_VERSION_1_3) return VK_NULL_HANDLE;
-                owner = handle;
+                if (owner.instance) return {};
+                owner = api;
             }
             return owner;
+        }
+        VkInstance sleetInstance(VkPhysicalDevice physical) {
+            const auto api = instanceApi(physical);
+            return api.version >= VK_API_VERSION_1_3 ? api.instance : VK_NULL_HANDLE;
+        }
+        bool hasDmaDevice(VkPhysicalDevice physical) {
+            const std::lock_guard lock(apiLock);
+            return std::ranges::any_of(dmaDevices, [physical](const auto& entry) {
+                return entry.second == physical;
+            });
         }
 
         std::unordered_map<VkDevice, vk::Vulkan> devices;
@@ -591,9 +608,6 @@ namespace {
                 instance_info = new InstanceInfo{ // NOLINT (memory management)
                     .funcs = vk::initVulkanInstanceFuncs(*instance,
                         layer_info->GetInstanceProcAddr, true),
-                    .engineName = info->pApplicationInfo &&
-                            info->pApplicationInfo->pEngineName
-                        ? info->pApplicationInfo->pEngineName : "",
                     .surfaceMaintenance1 = maintenance1,
                     .surfaceCapabilities2 = timingCapabilities,
                 };
@@ -603,20 +617,18 @@ namespace {
                 instance_info->surfaceMaintenance1.khr &= maintenance1.khr;
                 instance_info->surfaceMaintenance1.ext &= maintenance1.ext;
                 instance_info->surfaceCapabilities2 &= timingCapabilities;
-                if (instance_info->engineName.empty() &&
-                        info->pApplicationInfo &&
-                        info->pApplicationInfo->pEngineName) {
-                    instance_info->engineName =
-                        info->pApplicationInfo->pEngineName;
-                }
             }
 
             {
+                const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+                    layer_info->GetInstanceProcAddr(*instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
                 const std::lock_guard lock(instance_info->apiLock);
                 auto& handles = instance_info->handles;
                 handles.reserve(handles.size() + 1);
                 const uint32_t api = info->pApplicationInfo ? info->pApplicationInfo->apiVersion : 0;
-                instance_info->apiVersions.emplace(*instance, api);
+                const auto* engine = info->pApplicationInfo ? info->pApplicationInfo->pEngineName : nullptr;
+                instance_info->apis.emplace(*instance, InstanceInfo::InstanceApi{
+                    *instance, api, engine && std::string_view(engine) == "DXVK", query});
                 handles.push_back(*instance);
             }
             lowerInstanceCreated = false;
@@ -851,6 +863,24 @@ namespace {
                       << surfaceFormatListLine(pairs) << '\n';
         } catch (...) {} // Diagnostics cannot change the query's answer.
     }
+
+#if defined(FGVK_WAYLAND_DMABUF) && defined(VK_EXT_present_timing)
+    VkResult VKAPI_CALL myvkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physical,
+            const VkPhysicalDeviceSurfaceInfo2KHR* info, VkSurfaceCapabilities2KHR* caps) {
+        if (!instance_info) return VK_ERROR_INITIALIZATION_FAILED;
+        const auto api = instance_info->instanceApi(physical);
+        const auto next = api.capabilities ? api.capabilities
+            : instance_info->funcs.GetPhysicalDeviceSurfaceCapabilities2KHR;
+        if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        const auto result = next(physical, info, caps);
+        if (result == VK_SUCCESS && api.dxvk && info && caps && caps->pNext &&
+                dma::enabled() && layer_info->root.dmaOutputRequested() &&
+                instance_info->hasDmaDevice(physical) && dma::candidate(info->surface, api.instance) &&
+                negotiateDmabufTiming(*info, *caps))
+            std::cerr << "framegen-vulkan: DMA-BUF negotiation: DXVK optional present timing disabled\n";
+        return result;
+    }
+#endif
 
     VkResult VKAPI_CALL myvkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDevice,
             VkSurfaceKHR surface, uint32_t* pSurfaceFormatCount, VkSurfaceFormatKHR* pSurfaceFormats) {
@@ -1438,6 +1468,11 @@ namespace {
                     );
                 }
             }
+            const auto owned = instance_info->deferredPresentQueues.find(*device);
+            if (owned != instance_info->deferredPresentQueues.end() && owned->second->realCopyQueue) {
+                const std::lock_guard lock(instance_info->apiLock);
+                instance_info->dmaDevices.emplace(*device, physdev);
+            }
         } catch (const std::exception& e) {
             // Destroy layer-owned command pools/cache while the valid lower
             // VkDevice still exists; only then may rollback destroy the device
@@ -1702,6 +1737,10 @@ namespace {
             return;
         deviceDispatchEpoch.fetch_add(1, std::memory_order_acq_rel);
 
+        {
+            const std::lock_guard lock(instance_info->apiLock);
+            instance_info->dmaDevices.erase(device);
+        }
         collectRetiredSwapchains(device, 250'000'000);
         forceFinalizeRetiredSwapchains(device);
         drainDeferredDevice(device);
@@ -1768,7 +1807,7 @@ namespace {
     void myvkDestroyInstance(VkInstance instance, const VkAllocationCallbacks* alloc) {
         {
             const std::lock_guard lock(instance_info->apiLock);
-            instance_info->apiVersions.erase(instance);
+            instance_info->apis.erase(instance);
         }
         // remove instance handle
         auto it = std::ranges::find(instance_info->handles, instance);
@@ -2004,6 +2043,9 @@ namespace {
 
         if (std::string_view(name) == "vkGetPhysicalDeviceFeatures2" ||
                 std::string_view(name) == "vkGetPhysicalDeviceFeatures2KHR" ||
+#if defined(FGVK_WAYLAND_DMABUF) && defined(VK_EXT_present_timing)
+                std::string_view(name) == "vkGetPhysicalDeviceSurfaceCapabilities2KHR" ||
+#endif
                 isOptionalSurfaceFormatCommand(name) ||
                 isOptionalPresentationCommand(name) || isOptionalReleaseCommand(name) ||
                 isOptionalSwapchainReleaseCommand(name)) {
@@ -2778,7 +2820,10 @@ namespace {
                 .applicationSwapchainTiming = instance_info->applicationTimingDevices.contains(device) &&
                     (ownedPresentTiming || (newInfo.flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) != 0),
 #if defined(VK_KHR_present_wait2)
-                .applicationPresentFeedback = instance_info->presentFeedbackDevices.contains(device) &&
+                // This refresh probe polls the lower driver. DMA-BUF IDs exist only
+                // on the real surface, where Wayland already supplies the refresh
+                // and completes application waits via waitWithCompositorFeedback.
+                .applicationPresentFeedback = !transport && instance_info->presentFeedbackDevices.contains(device) &&
                     (newInfo.flags & VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR) != 0 &&
                     (newInfo.flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR) != 0,
 #endif
@@ -3604,6 +3649,9 @@ namespace {
                     { "vkCreateXlibSurfaceKHR",
                         VKPTR(myvkCreateXlibSurfaceKHR) },
                     { "vkDestroySurfaceKHR", VKPTR(myvkDestroySurfaceKHR) },
+#if defined(FGVK_WAYLAND_DMABUF) && defined(VK_EXT_present_timing)
+                    { "vkGetPhysicalDeviceSurfaceCapabilities2KHR", VKPTR(myvkGetPhysicalDeviceSurfaceCapabilities2KHR) },
+#endif
                     { "vkGetPhysicalDeviceSurfaceFormatsKHR", VKPTR(myvkGetPhysicalDeviceSurfaceFormatsKHR) },
                     { "vkGetPhysicalDeviceSurfaceFormats2KHR", VKPTR(myvkGetPhysicalDeviceSurfaceFormats2KHR) },
                     { "vkCreateSwapchainKHR", VKPTR(myvkCreateSwapchainKHR) },

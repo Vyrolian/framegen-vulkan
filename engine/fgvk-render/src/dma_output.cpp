@@ -189,6 +189,18 @@ void remember(VkSurfaceKHR key, VkInstance instance, const VkWaylandSurfaceCreat
     w->display = ci.display;
     state().windows.emplace(key, w);
 }
+bool candidate(VkSurfaceKHR key, VkInstance instance) {
+    Surface w;
+    {
+        std::lock_guard lock(state().lock);
+        const auto it = state().windows.find(key);
+        if (it == state().windows.end() || it->second->instance != instance)
+            return false;
+        w = it->second;
+    }
+    std::lock_guard guard(w->mutex);
+    return !w->native && wl_proxy_get_version(reinterpret_cast<wl_proxy*>(w->target)) >= 4;
+}
 void forget(VkSurfaceKHR key) {
     std::shared_ptr<Window> old;
     std::lock_guard lock(state().lock);

@@ -3,6 +3,35 @@
 #include "swapchain/internal_images.hpp"
 
 namespace fgvk::layer {
+#if defined(VK_EXT_present_timing)
+    // DXVK selects optional timing stages before picking a present mode. A
+    // shadow swapchain cannot provide timing reports for Wayland commits.
+    // Negotiate before creation, leaving present IDs, waits and the rest of
+    // the driver's chain intact. Explicit timing swapchains still use WSI.
+    inline bool negotiateDmabufTiming(const VkPhysicalDeviceSurfaceInfo2KHR& info,
+            VkSurfaceCapabilities2KHR& caps) noexcept {
+#if defined(VK_EXT_surface_maintenance1)
+        for (auto* in = static_cast<const VkBaseInStructure*>(info.pNext); in; in = in->pNext) {
+            if (in->sType == VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT &&
+                    reinterpret_cast<const VkSurfacePresentModeEXT*>(in)->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR)
+                return false;
+        }
+#else
+        (void)info;
+#endif
+        for (auto* out = static_cast<VkBaseOutStructure*>(caps.pNext); out; out = out->pNext) {
+            if (out->sType != VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT) continue;
+            auto& timing = *reinterpret_cast<VkPresentTimingSurfaceCapabilitiesEXT*>(out);
+            timing.presentTimingSupported = VK_FALSE;
+            timing.presentAtAbsoluteTimeSupported = VK_FALSE;
+            timing.presentAtRelativeTimeSupported = VK_FALSE;
+            timing.presentStageQueries = 0;
+            return true;
+        }
+        return false;
+    }
+#endif
+
     // A direct Wayland commit cannot implement Vulkan FIFO, HDR metadata,
     // composited alpha, presentation timing or transforms on the game's behalf.
     inline bool dmabufEligible(const VkSwapchainCreateInfoKHR& app,

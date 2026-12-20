@@ -46,6 +46,45 @@ namespace {
             .presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR,
         };
         expect(dmabufEligible(app, app, false), "ordinary SDR output should be eligible");
+#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_wait2)
+        // DXVK asks about timing, present waits and IDs in one query.
+        VkSurfaceCapabilitiesPresentId2KHR ids{
+            .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR, .presentId2Supported = VK_TRUE};
+        VkPresentTimingSurfaceCapabilitiesEXT timing{
+            .sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT, .pNext = &ids,
+            .presentTimingSupported = VK_TRUE, .presentAtAbsoluteTimeSupported = VK_TRUE,
+            .presentAtRelativeTimeSupported = VK_TRUE,
+            .presentStageQueries = VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT |
+                VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT};
+        VkSurfaceCapabilitiesPresentWait2KHR waits{
+            .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR,
+            .pNext = &timing, .presentWait2Supported = VK_TRUE};
+        VkSurfaceCapabilities2KHR caps{.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
+            .pNext = &waits, .surfaceCapabilities = {.minImageCount = 2}};
+        VkPhysicalDeviceSurfaceInfo2KHR query{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR};
+#if defined(VK_EXT_surface_maintenance1)
+        VkSurfacePresentModeEXT mode{.sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT,
+            .presentMode = VK_PRESENT_MODE_FIFO_KHR};
+        query.pNext = &mode;
+        expect(!negotiateDmabufTiming(query, caps) && timing.presentTimingSupported &&
+            timing.presentStageQueries, "explicit FIFO query lost its driver timing");
+        query.pNext = nullptr;
+#endif
+        expect(negotiateDmabufTiming(query, caps) && !timing.presentTimingSupported &&
+            !timing.presentAtAbsoluteTimeSupported && !timing.presentAtRelativeTimeSupported &&
+            !timing.presentStageQueries, "optional DXVK timing survived DMA-BUF negotiation");
+        expect(caps.surfaceCapabilities.minImageCount == 2 && caps.pNext == &waits &&
+            waits.pNext == &timing && timing.pNext == &ids && ids.presentId2Supported &&
+            waits.presentWait2Supported, "negotiating timing changed unrelated surface capabilities");
+        waits.pNext = &ids;
+        expect(!negotiateDmabufTiming(query, caps), "query without timing was changed");
+        app.flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR |
+            VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+        expect(dmabufEligible(app, app, true), "DXVK present IDs and waits blocked DMA-BUF");
+        app.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+        expect(!dmabufEligible(app, app, true), "explicit timing must stay on driver presentation");
+        app.flags = 0;
+#endif
         auto lower = app;
         lower.imageExtent.width /= 2;
         expect(!dmabufEligible(app, lower, false), "scaled output bypassed WSI");
