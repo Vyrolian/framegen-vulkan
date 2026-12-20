@@ -280,11 +280,17 @@ struct Slot {
     VkImage image{};
     VkDeviceMemory memory{};
     VkSemaphore done{};
-    VkFence fence{};
+    VkSemaphore completed{};
     wl_buffer* buffer{};
     Timeline ready, release;
     uint64_t point{};
-    bool acquired{}, pending{};
+    bool acquired{};
+
+    VkResult waitWriter(VkDevice device, const vk::VulkanDeviceFuncs& df, uint64_t timeout) const {
+        const VkSemaphoreWaitInfo wait{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1, .pSemaphores = &completed, .pValues = &point};
+        return df.WaitSemaphoresKHR(device, &wait, timeout);
+    }
 };
 struct Output {
     std::shared_ptr<Window> w;
@@ -386,24 +392,26 @@ struct Output {
                                            .handleTypes = syncType};
             VkSemaphoreCreateInfo si{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &es};
             require(df.CreateSemaphore(dev, &si, nullptr, &b.done), "DMA-BUF semaphore");
-            VkFenceCreateInfo fence{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            require(df.CreateFence(dev, &fence, nullptr, &b.fence), "DMA-BUF fence");
+            const VkSemaphoreTypeCreateInfo timeline{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+            si.pNext = &timeline;
+            require(df.CreateSemaphore(dev, &si, nullptr, &b.completed), "DMA-BUF completion timeline");
         }
         w->roundtrip();
         w->activate();
     }
     ~Output() {
         for (auto& b : slots) {
-            if (b.pending)
-                df.WaitForFences(dev, 1, &b.fence, VK_TRUE, UINT64_MAX);
+            if (b.point)
+                b.waitWriter(dev, df, UINT64_MAX);
             if (b.buffer)
                 wl_buffer_destroy(b.buffer);
             b.ready.destroy(*w);
             b.release.destroy(*w);
             if (b.done)
                 df.DestroySemaphore(dev, b.done, nullptr);
-            if (b.fence)
-                df.DestroyFence(dev, b.fence, nullptr);
+            if (b.completed)
+                df.DestroySemaphore(dev, b.completed, nullptr);
             if (b.image)
                 df.DestroyImage(dev, b.image, nullptr);
             if (b.memory)
@@ -439,16 +447,13 @@ struct Output {
                             return VK_ERROR_SURFACE_LOST_KHR;
                         }
                     }
-                    if (b.pending) {
-                        auto r = df.GetFenceStatus(dev, b.fence);
-                        if (r == VK_NOT_READY)
-                            continue;
-                        if (r != VK_SUCCESS)
-                            return r;
-                        r = df.ResetFences(dev, 1, &b.fence);
-                        if (r != VK_SUCCESS)
-                            return r;
-                        b.pending = false;
+                    // The DRM waits alone do not order the next Vulkan layout
+                    // transition on another queue. Poll the writer even when
+                    // the caller supplied its own retirement fence.
+                    if (b.point) {
+                        const auto result = b.waitWriter(dev, df, 0);
+                        if (result == VK_TIMEOUT) continue;
+                        if (result != VK_SUCCESS) return result;
                     }
                     if (sem) {
                         VkImportSemaphoreFdInfoKHR si{.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
@@ -508,18 +513,28 @@ struct Output {
         }
         std::array<VkPipelineStageFlags, 16> stages;
         stages.fill(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        const std::array<VkSemaphore, 2> signals{b.done, b.completed};
+        const std::array<uint64_t, 2> values{0, b.point + 1};
+        const std::array<uint64_t, 16> binaryWaits{};
+        const VkTimelineSemaphoreSubmitInfo timeline{
+            .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            .waitSemaphoreValueCount = info.waitSemaphoreCount,
+            .pWaitSemaphoreValues = binaryWaits.data(),
+            .signalSemaphoreValueCount = 2,
+            .pSignalSemaphoreValues = values.data()};
         VkSubmitInfo submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                            .pNext = &timeline,
                             .waitSemaphoreCount = info.waitSemaphoreCount,
                             .pWaitSemaphores = info.pWaitSemaphores,
                             .pWaitDstStageMask = stages.data(),
-                            .signalSemaphoreCount = 1,
-                            .pSignalSemaphores = &b.done};
+                            .signalSemaphoreCount = 2,
+                            .pSignalSemaphores = signals.data()};
         // Same private queue lock as both output copies. The fence protects
         // Vulkan waits. Compositor access is tracked separately per slot.
-        auto r = df.QueueSubmit(compute, 1, &submit, appFence ? appFence : b.fence);
+        auto r = df.QueueSubmit(compute, 1, &submit, appFence);
         if (r != VK_SUCCESS)
             return r;
-        b.pending = !appFence;
+        ++b.point;
         failed = true;
         VkSemaphoreGetFdInfoKHR get{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
                                     .semaphore = b.done,
@@ -530,7 +545,6 @@ struct Output {
         r = df.GetSemaphoreFdKHR(dev, &get, &fd);
         if (r != VK_SUCCESS)
             return r == VK_ERROR_DEVICE_LOST ? r : VK_ERROR_SURFACE_LOST_KHR;
-        ++b.point;
         if (fd == -1) {
             if (drmSyncobjTimelineSignal(w->drm, &b.ready.handle, &b.point, 1))
                 return VK_ERROR_SURFACE_LOST_KHR;
