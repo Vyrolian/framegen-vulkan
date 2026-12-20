@@ -248,17 +248,9 @@ bool screenLighting(uint tid){
     return bounds.x>2.*changeFloor && bounds.y<=2.*changeFloor;
 }
 
-void classifyTransition(ivec2 size){
-    uint tid=gl_LocalInvocationIndex;
-    ratios[tid]=0u;
-    if(tid==0u)ratios[128]=0u;
-    if(tid<64u){
-        distribution[tid]=0;
-        radialVotes[tid]=0u;radialMass[tid]=0u;radialError[tid]=0;
-    }
-    barrier();
-    vec2 dominant=medianFlow(tid);
-    uint lane=gl_SubgroupInvocationID;
+// Each subgroup measures two vertical strips of the 32x32 sample grid.
+// Publish the eight summaries before any lane estimates the changed area.
+void measureStrips(uint lane,vec2 dominant){
     for(uint tile=gl_SubgroupID;tile<8u;tile+=4u){
         vec4 m=vec4(0.),r=vec4(0.),s=vec4(0.);
         vec4 g=vec4(0.);
@@ -335,15 +327,11 @@ void classifyTransition(ivec2 size){
         }
     }
     barrier();
-    float changedArea=0.;
-    for(int i=0;i<8;i++)changedArea+=residuals[i].w*.125;
-    bool broadChange=changedArea>.25;
-    // Uniform across the workgroup. Resolve before interpreting the
-    // lighting change as motion, a replacement, or a panel opening.
-    if(broadChange && screenLighting(tid)){
-        if(tid==0u)imageStore(outputChoice,size-1,vec4(MOTION,0.,DISSOLVE,0.));
-        return;
-    }
+}
+
+// Estimate a common gain, then compare the normalized samples and
+// accumulate the difference between their brightness histograms.
+vec2 compareExposure(uint tid,uint lane){
     if(tid==0u){
         uint sum=0u;
         int i=0;
@@ -370,7 +358,17 @@ void classifyTransition(ivec2 size){
     stats=subgroupAdd(stats)/1024.;
     if(lane==0u)lighting[gl_SubgroupID]=stats;
     barrier();
-    vec2 adjusted=lighting[0]+lighting[1]+lighting[2]+lighting[3];
+    return lighting[0]+lighting[1]+lighting[2]+lighting[3];
+}
+
+struct Contrast {
+    vec4 stats;
+    float strength;
+    bool significant;
+    bool oneSided;
+};
+
+Contrast measureContrast(uint tid,vec2 adjusted,vec2 dominant){
     // This condition is uniform across the workgroup. Moving views with
     // few stationary samples avoid the high-resolution comparison.
     // A non-unit exposure estimate can lower the stationary fraction
@@ -394,14 +392,13 @@ void classifyTransition(ivec2 size){
         compareGradients(tid,dominant);
         barrier();
     }
-    if(gl_SubgroupID!=0u)return;
-    // The integral of the absolute CDF difference is the minimum
-    // brightness error over any permutation of these samples.
-    int a=distribution[2u*lane],b=distribution[2u*lane+1u];
-    int prefix=subgroupInclusiveAdd(a+b);
-    int distance=subgroupAdd(abs(prefix-b)+abs(prefix));
-    float transport=float(distance)/(1024.*64.);
-    if(lane!=0u)return;
+    return Contrast(evidence,changeStrength,significant,oneSided);
+}
+
+// A single invocation chooses the pair's motion, lighting and transition
+// once the workgroup has finished writing the shared measurements.
+vec4 chooseScene(ivec2 size,vec2 dominant,vec2 adjusted,Contrast contrast,
+                 bool broadChange,float transport){
     // Average the eight strip summaries. Each component keeps its
     // original meaning from the 32x32 sampling loop above.
     vec4 intensity=vec4(0.); // endpoint means and second moments
@@ -468,7 +465,7 @@ void classifyTransition(ivec2 size){
         else if(localized && flags.x==MOTION)flags.x=LOCAL_SLIDE;
     }
     int localFit=WARP,cameraFit=WARP;
-    if(oneSided){
+    if(contrast.oneSided){
         vec4 fits=gradientFits[0]+gradientFits[1]+gradientFits[2]+gradientFits[3];
         vec2 rigid=translationFits[0]+translationFits[1]+translationFits[2]+translationFits[3];
         localFit=selectFit(fits.xy,fits.zw);
@@ -479,8 +476,8 @@ void classifyTransition(ivec2 size){
     // Require a directional change in both detail and brightness for a
     // localized switch. Keep a single endpoint through the discontinuity.
     float changed=contrastChange[0]+contrastChange[1]+contrastChange[2]+contrastChange[3];
-    bool replacement=significant && adjusted.y>.60 && 2.*changed>evidence.y &&
-                     evidence.w>.72*36864. && bias>.20 && changeStrength>.20*evidence.y;
+    bool replacement=contrast.significant && adjusted.y>.60 && 2.*changed>contrast.stats.y &&
+                     contrast.stats.w>.72*36864. && bias>.20 && contrast.strength>.20*contrast.stats.y;
     // A broad exposure change on aligned images can mimic a fast pan.
     // Preserve the actual time of the fade even when flow is unreliable.
     vec4 pairStats=correspondence[0]+correspondence[1]+correspondence[2]+correspondence[3];
@@ -512,6 +509,41 @@ void classifyTransition(ivec2 size){
     bool displaced=!alignedFade && edge.z<edgeThreshold;
     if(supportsExposure(flags) && flags.z==0. && displaced && broadLight)
         flags.y=EXPOSURE;
+    return flags;
+}
+
+void classifyTransition(ivec2 size){
+    uint tid=gl_LocalInvocationIndex;
+    ratios[tid]=0u;
+    if(tid==0u)ratios[128]=0u;
+    if(tid<64u){
+        distribution[tid]=0;
+        radialVotes[tid]=0u;radialMass[tid]=0u;radialError[tid]=0;
+    }
+    barrier();
+    vec2 dominant=medianFlow(tid);
+    uint lane=gl_SubgroupInvocationID;
+    measureStrips(lane,dominant);
+    float changedArea=0.;
+    for(int i=0;i<8;i++)changedArea+=residuals[i].w*.125;
+    bool broadChange=changedArea>.25;
+    // Uniform across the workgroup. Resolve before interpreting the
+    // lighting change as motion, a replacement, or a panel opening.
+    if(broadChange && screenLighting(tid)){
+        if(tid==0u)imageStore(outputChoice,size-1,vec4(MOTION,0.,DISSOLVE,0.));
+        return;
+    }
+    vec2 adjusted=compareExposure(tid,lane);
+    Contrast contrast=measureContrast(tid,adjusted,dominant);
+    if(gl_SubgroupID!=0u)return;
+    // The integral of the absolute CDF difference is the minimum
+    // brightness error over any permutation of these samples.
+    int a=distribution[2u*lane],b=distribution[2u*lane+1u];
+    int prefix=subgroupInclusiveAdd(a+b);
+    int distance=subgroupAdd(abs(prefix-b)+abs(prefix));
+    float transport=float(distance)/(1024.*64.);
+    if(lane!=0u)return;
+    vec4 flags=chooseScene(size,dominant,adjusted,contrast,broadChange,transport);
     imageStore(outputChoice,size-1,flags);
 }
 
