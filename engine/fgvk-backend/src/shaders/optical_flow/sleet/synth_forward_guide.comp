@@ -26,9 +26,20 @@ layout(binding=48,rgba8) uniform writeonly image2D result;
 // The coarse map pools four adjacent 8x8 cells per horizontal run.
 // Use it for the area affected by occlusion, including gaps between
 // strokes. Use the original map for the visible detail.
-vec4 contextAt(vec2 loc){
+vec2 lineUV(ivec2 origin,vec2 loc){
     vec2 p=clamp(loc/vec2(32.,8.),vec2(.5),vec2(79.5,179.5));
-    return textureLod(competingMotion,(p+vec2(contextOrigin))/extent,0);
+    return (p+vec2(origin))/extent;
+}
+vec4 contextAt(vec2 loc){
+    return textureLod(competingMotion,lineUV(contextOrigin,loc),0);
+}
+float hudAt(vec2 loc){
+    return textureLod(competingMotion,lineUV(HUD_ORIGIN,loc),0).x;
+}
+// Scale both interventions by the displacement to the nearer source.
+// The midpoint variant has unit displacement in both directions.
+float hudWeight(){
+    return min(TO_FIRST(1.),TO_LAST(1.));
 }
 float areaAt(vec2 loc){
     vec4 sum=contextAt(loc);
@@ -421,8 +432,46 @@ float panelCoverage(float x,float diff,float warped){
     return amount*(1.-match);
 }
 
+// A translucent glyph can stay fixed while the scene changes underneath.
+// Fit one source blend for all channels. Independent RGB bounds can
+// admit colours that neither observation supports.
+vec3 retainInk(vec2 uv,vec3 a,vec3 b,vec3 world,float coverage,vec4 background){
+    if(max(coverage,background.w)<=0.)return world;
+    vec3 mid=.5*(a+b),span=b-a;
+    float energy=dot(span,span);
+    vec3 offset=world-mid;
+    vec3 delta=span*clamp(dot(offset,span)/(energy+.00001),-.5,.5)-offset;
+    vec2 axis=delta.rb-delta.gg;
+    float power=0.,match=0.;
+    for(int i=0;i<4;i++){
+        vec2 d=(i<2?vec2(2.,0.):vec2(0.,2.))*(i%2==0?1.:-1.)*pixel;
+        vec3 ga=a-textureLod(first,uv+d,0).rgb;
+        vec3 gb=b-textureLod(last,uv+d,0).rgb;
+        ga.rb-=ga.gg;gb.rb-=gb.gg;
+        ga.g*=.5;gb.g*=.5;
+        power+=dot(ga,ga)+dot(gb,gb);
+        match+=2.*dot(ga.rb,axis)*dot(gb.rb,axis);
+    }
+    float agreement=max(0.,match)/((power+.01)*(dot(axis,axis)+delta.g*delta.g+.00001));
+    float retention=coverage*smoothstep(.01,.55,agreement);
+    vec3 detail=world+delta*retention;
+    if(background.w<=0.)return detail;
+
+    // In dense text even the projected colour can contain a displaced
+    // glyph. Use the smooth background to choose the blend at this pixel.
+    // Let a passing light exceed the observed range away from strokes.
+    vec3 scene=background.rgb/background.w;
+    float t=clamp(dot(scene-mid,span)/(energy+.01),-.5,.5);
+    vec3 target=mix(mid+t*span,TEMPORAL(a,b),.25);
+    float light=dot(scene-target,vec3(1./3.));
+    target+=light*(1.-retention)*smoothstep(.06,.28,abs(light));
+    return mix(detail,clamp(target,0.,1.),background.w);
+}
+
 // Geometric support is shared across the four pixels in a quad.
 struct ScreenSupport {
+    vec4 hudBackgroundColor;
+    float hud;
     vec4 scene;
     float speed;
     float label;
@@ -502,7 +551,8 @@ vec3 resolveStationary(vec2 at,vec3 a,vec3 b,vec3 world,Projection projection,
         float fallback=(1.-smoothstep(.05,.14,diff))*smoothstep(.009,.045,dissimilar);
         keep=max(keep,smoothstep(.01,.20,back.home*view.obstruction)*fallback);
     }
-    return mix(world,mid,keep);
+    vec3 corrected=retainInk(uv,a,b,world,view.hud,view.hudBackgroundColor);
+    return mix(mix(world,corrected,hudWeight()),mid,keep);
 }
 
 // A workgroup can straddle the moving edge of one side panel.
@@ -575,7 +625,10 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
     int cell=here.x/4+17*(here.y/4);
     if(sweep)
         sweep=rayMass[cell]+rayMass[cell+1]+rayMass[cell+17]+rayMass[cell+18]>0.;
-    ScreenSupport view=ScreenSupport(scene,speed0,rigid.z,covered,obstruction,light);
+    vec2 center=vec2(p)+1.;
+    float hud=min(1.,hudAt(center)+hudAt(center-vec2(0.,8.))+hudAt(center+vec2(0.,8.)));
+    vec4 background=hudBackgroundAt((vec2(here)+1.)*.125);
+    ScreenSupport view=ScreenSupport(background,hud,scene,speed0,rigid.z,covered,obstruction,light);
     // Keep a single loop body live and reuse its registers across the four pixels.
     [[dont_unroll]] for(int i4=0;i4<4;i4++){
         int x=i4&1,y=i4>>1;

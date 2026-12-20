@@ -277,13 +277,57 @@ vec4 observe(vec2 pos){
 
 // Each 64x16 workgroup shares a 9x3 grid of fitted translations.
 // Adjacent cells project through the same vertices on their common edge.
-shared vec4 nodes[27];
+shared vec4 nodes[27],hudBackground[27];
 shared float slowCoverage[27];
 shared float anchorWeight[27];
 shared float vertexSpeed[27];
 #ifdef TIMED
 shared float visibilityDelta[27];
 #endif
+
+// Where repeated coloured strokes cover a moving scene, the pixel at
+// either projected position may carry a different letter. Estimate the
+// background from nearby pairs, favouring those that agree after motion.
+// Premultiply so that vertices without support never darken the result.
+vec4 estimateHudBackground(vec2 pos,vec2 l,vec2 r,float speed,vec2 marks){
+    if(speed<=4.)return vec4(0.);
+    float local=smoothstep(0.,.6,hudAt(pos)+marks.x+marks.y);
+    if(local==0.)return vec4(0.);
+
+    // Cap each row so an isolated health bar cannot hold nearby scenery.
+    // Exclude off-screen taps instead of counting the edge repeatedly.
+    float total=0.;
+    for(int j=-5;j<=5;j++){
+        float row=0.;
+        for(int i=-2;i<=2;i++){
+            vec2 pt=pos+vec2(64.*i,24.*j);
+            if(all(lessThanEqual(abs(pt*pixel-.5),.5-pixel)))
+                row+=textureLod(competingMotion,lineUV(HUD_ORIGIN,pt),0).y;
+        }
+        total+=min(row,1.8);
+    }
+    float area=local*smoothstep(4.,13.,speed)*smoothstep(8.,12.,total);
+    if(area==0.)return vec4(0.);
+    vec3 sum=vec3(0.);
+    float mass=0.;
+    for(int i=0;i<9;i++){
+        vec2 off=vec2(i%3-1,i/3-1)*3.;
+        vec3 a=textureLod(first,(l+off)*pixel,0).rgb;
+        vec3 b=textureLod(last,(r+off)*pixel,0).rgb;
+        float err=rgbDistance(a,b);
+        float weight=1./(.0036+err*err);
+        sum+=weight*TEMPORAL(a,b);
+        mass+=weight;
+    }
+    return vec4(sum*(area/mass),area);
+}
+
+vec4 hudBackgroundAt(vec2 grid){
+    int n=int(grid.x)+9*int(grid.y);
+    vec2 h=fract(grid);
+    return mix(mix(hudBackground[n],hudBackground[n+1],h.x),
+               mix(hudBackground[n+9],hudBackground[n+10],h.x),h.y);
+}
 
 // Resolve both kinds of occlusion at the same projected positions.
 // The slow footprint weakens the anchor at the silhouette. A competing
@@ -300,8 +344,8 @@ void loadVertex(ivec2 q,int id,bool pan){
 #endif
     if(pan && speed<12.)
         slow=(1.-smoothstep(3.,12.,speed))*foregroundAt(vec2(q));
+    vec2 l=vec2(q)+TO_FIRST(flow),r=vec2(q)-TO_LAST(flow);
     if(pan && speed>12.){
-        vec2 l=vec2(q)+TO_FIRST(flow),r=vec2(q)-TO_LAST(flow);
         vec2 camera=sceneAt(vec2(q)).xy;
         float mismatch=length(flow-camera)/max(1.,length(camera));
         float background=1.-smoothstep(.18,.55,mismatch);
@@ -321,6 +365,13 @@ void loadVertex(ivec2 q,int id,bool pan){
         }
 #endif
     }
+    // A moving sample can carry a second copy of stationary lettering.
+    // Favour the clearer source. Equal coverage leaves visibility alone.
+    vec2 marks=vec2(hudAt(l),hudAt(r));
+    hudBackground[id]=estimateHudBackground(vec2(q),l,r,speed,marks);
+    vec2 ink=smoothstep(vec2(.5),vec2(2.5),marks);
+    float bias=(ink.x-ink.y)*hudWeight();
+    node.z=mix(node.z,step(0.,bias),abs(bias));
     // Publish only the final values. Projection uses normalized offsets
     // and a confidence weight, while the tests above use pixel units.
     nodes[id]=vec4(flow*pixel,node.z,.05+node.w*node.w);

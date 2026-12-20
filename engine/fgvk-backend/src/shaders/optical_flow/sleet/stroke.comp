@@ -59,7 +59,31 @@ uint bestMark(int tile,int passIndex,uint score){
 // equality votes from large, flat surfaces enter this plane.
 float max4(vec4 x){return max(max(x.x,x.y),max(x.z,x.w));}
 float min4(vec4 x){return min(min(x.x,x.y),min(x.z,x.w));}
-shared vec2 lineSupport[4];
+// Both passes use the same four sides of a 2x2 gather. Callers only
+// need the persistent tint in cells with two-axis gradient agreement.
+void colourEdges(vec2 uv,out vec4 a,out vec4 b,out vec4 ca,out vec4 cb,
+                 out vec4 crossTerm,out vec4 squares,out vec4 tintFloor){
+    a=textureGather(first,uv,1);
+    b=textureGather(last,uv,1);
+    vec4 redA=textureGather(first,uv,0),redB=textureGather(last,uv,0);
+    vec4 blueA=textureGather(first,uv,2),blueB=textureGather(last,uv,2);
+    vec4 ga=a-a.yzwx,gb=b-b.yzwx;
+    // Opposite sides of a gather measure the same spatial axis.
+    // Subtract green so achromatic motion cannot vote for coloured ink.
+    vec4 ra=redA-redA.yzwx-ga,rb=redB-redB.yzwx-gb;
+    vec4 ba=blueA-blueA.yzwx-ga,bb=blueB-blueB.yzwx-gb;
+    crossTerm=ra*rb+ba*bb;
+    squares=ra*ra+rb*rb+ba*ba+bb*bb;
+    // Count high-contrast colour edges with a persistent tint at one
+    // end. A background change can still be visible at the other end.
+    vec4 chromaA=max(max(redA,blueA),a)-min(min(redA,blueA),a);
+    vec4 chromaB=max(max(redB,blueB),b)-min(min(redB,blueB),b);
+    vec4 change=max(abs(redA-redB),max(abs(a-b),abs(blueA-blueB)));
+    tintFloor=min(chromaA,chromaB)-change;
+    ca=max(redA,blueA)-a;
+    cb=max(redB,blueB)-b;
+}
+shared vec3 lineSupport[4];
 void layers(bool pan){
     float energy=0.;
 
@@ -69,23 +93,23 @@ void layers(bool pan){
     ivec2 start=tile*8+ivec2(lane%2*4,lane/2*2);
     vec2 resolution=vec2(textureSize(first,0));
     vec4 evidence=vec4(0.);
+    vec2 match=vec2(0.),power=vec2(0.);
     vec4 tint=vec4(0.);
     vec4 stable=vec4(0.);
     [[unroll]] for(int i=0;i<2;i++){
         vec2 uv=vec2(start+ivec2(i*2+1,1))/resolution;
-        vec4 a=textureGather(first,uv,1);
-        vec4 b=textureGather(last,uv,1);
-
+        vec4 a,b,u,v,crossTerm,squares,tintFloor;
+        colourEdges(uv,a,b,u,v,crossTerm,squares,tintFloor);
         if(pan){
             // Complement green with the positive contrast it misses.
-            vec4 u=max(textureGather(first,uv,0),textureGather(first,uv,2))-a;
-            vec4 v=max(textureGather(last,uv,0),textureGather(last,uv,2))-b;
             u=max(u,vec4(0.));v=max(v,vec4(0.));
             float peak=max4(min(u,v));
             u-=u.yzwx;v-=v.yzwx;
             tint+=vec4(dot(u,u),dot(v,v),dot(u,v),smoothstep(.37,.54,peak));
         }
         vec4 ga=a-a.yzwx,gb=b-b.yzwx;
+        match+=crossTerm.xy+crossTerm.zw;
+        power+=squares.xy+squares.zw;
         if(max4(a)>.8)energy=max(energy,max4(a)-min4(a));
         vec4 sharedEdge=max(vec4(0.),min(abs(ga),abs(gb))*sign(ga*gb));
         float coherence=smoothstep(.08,.30,max4(sharedEdge));
@@ -110,11 +134,38 @@ void layers(bool pan){
     novel+=subgroupShuffleXor(novel,8u);
     novel*=smoothstep(.45,1.8,novel);
     novel+=subgroupShuffleXor(novel,16u);
+
+    // Require matching gradients on both axes. Pool nearby cells before
+    // granting support to a run so one isolated edge cannot hold a glyph.
+    for(uint d=4u;d>0u;d>>=1){
+        match+=subgroupShuffleXor(match,d);
+        power+=subgroupShuffleXor(power,d);
+    }
+    vec2 agreement=smoothstep(vec2(.45),vec2(.8),2.*match/(power+.03));
+    float ink=sqrt(agreement.x*agreement.y);
+    // Re-read only matching cells. Keeping all source colours live
+    // through the first pass slows down foreground tracking on pans.
+    float strength=0.;
+    if(ink>0.){
+        [[unroll]] for(int i=0;i<2;i++){
+            vec2 uv=vec2(start+ivec2(i*2+1,1))/resolution;
+            vec4 a,b,u,v,crossTerm,squares,tintFloor;
+            colourEdges(uv,a,b,u,v,crossTerm,squares,tintFloor);
+            vec4 vivid=smoothstep(vec4(.20),vec4(.42),max(tintFloor,tintFloor.yzwx));
+            vec4 aligned=smoothstep(vec4(.45),vec4(.9),2.*crossTerm/(squares+.0001));
+            strength+=dot(vivid,aligned*smoothstep(vec4(.0025),vec4(.04),crossTerm));
+        }
+    }
+    for(uint d=4u;d>0u;d>>=1)strength+=subgroupShuffleXor(strength,d);
+    vec2 run=vec2(ink,ink*min(1.,strength/8.));
+    run+=subgroupShuffleXor(run,8u);
+    run+=subgroupShuffleXor(run,16u);
     float hasEdge=subgroupMax(energy);
-    if(gl_SubgroupInvocationID==0u)lineSupport[gl_SubgroupID]=vec2(novel,hasEdge);
+    if(gl_SubgroupInvocationID==0u)lineSupport[gl_SubgroupID]=vec3(novel,hasEdge,run.x);
     barrier();
     float support=lineSupport[0].x+lineSupport[1].x+lineSupport[2].x+lineSupport[3].x;
     chromatic*=smoothstep(3.2,4.5,support);
+    float nearby=lineSupport[0].z+lineSupport[1].z+lineSupport[2].z+lineSupport[3].z;
     float text=smoothstep(.7,3.,evidence.x)*smoothstep(0.,1.,evidence.y)*smoothstep(.2,2.,evidence.z);
     float stroke=smoothstep(.55,2.1,stable.y);
     float solid=smoothstep(5.,13.,stable.x);
@@ -134,7 +185,11 @@ void layers(bool pan){
     vec4 line=vec4(text,layer,chromatic,solid);
     line+=subgroupShuffleXor(line,8u);
     line+=subgroupShuffleXor(line,16u);
-    if(gl_SubgroupInvocationID==0u)imageStore(outputChoice,contextOrigin+ivec2(tile.x/4,tile.y),line);
+    if(gl_SubgroupInvocationID==0u){
+        ivec2 cell=ivec2(tile.x/4,tile.y);
+        imageStore(outputChoice,contextOrigin+cell,line);
+        imageStore(outputChoice,HUD_ORIGIN+cell,vec4(run.x*smoothstep(2.,4.,nearby),run.y,0.,0.));
+    }
 }
 
 // When a fast pan sweeps a bright surface under a dark silhouette,
