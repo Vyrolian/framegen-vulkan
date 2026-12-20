@@ -204,6 +204,19 @@ void remember(VkSurfaceKHR key, VkInstance instance, const VkWaylandSurfaceCreat
     w->display = ci.display;
     state().windows.emplace(key, w);
 }
+Binding binding(VkSurfaceKHR key) {
+    Surface w;
+    {
+        std::lock_guard lock(state().lock);
+        const auto it = state().windows.find(key);
+        if (it == state().windows.end())
+            return Binding::Native;
+        w = it->second;
+    }
+    std::lock_guard guard(w->mutex);
+    if (w->shadow) return Binding::Dmabuf;
+    return w->native ? Binding::Native : Binding::Unbound;
+}
 bool candidate(VkSurfaceKHR key, VkInstance instance) {
     Surface w;
     {

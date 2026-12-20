@@ -31,7 +31,25 @@ namespace {
         std::exit(1);
     }
 
+    template<class T> T handleOf(uintptr_t value) {
+        if constexpr (std::is_pointer_v<T>) return reinterpret_cast<T>(value);
+        else return static_cast<T>(value);
+    }
+
     void testDmabufEligibility() {
+        static_assert(nvidiaWaylandDriver(0x10de, VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0, 2) ==
+            (sizeof(void*) == 8));
+        static_assert(!nvidiaWaylandDriver(0x10de, VK_DRIVER_ID_MESA_NVK, 0, 2));
+        static_assert(!nvidiaWaylandDriver(0x1002, VK_DRIVER_ID_MESA_RADV, 0, 2));
+        static_assert(!nvidiaWaylandDriver(0x10de, VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0, 1));
+        static_assert(!nvidiaWaylandDriver(0x10de, VK_DRIVER_ID_NVIDIA_PROPRIETARY, 1, 2));
+        static_assert(retryWithDmabuf(VK_ERROR_INITIALIZATION_FAILED, VK_NULL_HANDLE));
+        static_assert(!retryWithDmabuf(VK_SUCCESS, VK_NULL_HANDLE));
+        static_assert(!retryWithDmabuf(VK_ERROR_DEVICE_LOST, VK_NULL_HANDLE));
+        static_assert(!retryWithDmabuf(VK_ERROR_SURFACE_LOST_KHR, VK_NULL_HANDLE));
+        static_assert(!retryWithDmabuf(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_NULL_HANDLE));
+        expect(!retryWithDmabuf(VK_ERROR_INITIALIZATION_FAILED, handleOf<VkSwapchainKHR>(1)),
+            "cannot retry a retired predecessor");
         static_assert(chooseOutputRoute(true, true, true) == OutputRoute::Compute);
         static_assert(chooseOutputRoute(true, true, false) == OutputRoute::Compute);
         static_assert(chooseOutputRoute(false, true, true) == OutputRoute::Dmabuf);
@@ -548,11 +566,6 @@ namespace {
         expect(internalImageCreateFlags(VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) == 0 &&
                 internalImageCreateFlags(0) == 0,
             "a swapchain flag without an image counterpart leaked into the image flags");
-    }
-
-    template<class T> T handleOf(uintptr_t value) {
-        if constexpr (std::is_pointer_v<T>) return reinterpret_cast<T>(value);
-        else return static_cast<T>(value);
     }
 
     // F10: the host acquire decision. Every condition is checked alone, and counters only refuse

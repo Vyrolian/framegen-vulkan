@@ -13,8 +13,10 @@ class Vulkan;
 namespace dma {
 struct Window;
 using Surface = std::shared_ptr<Window>;
+enum class Binding { Unbound, Native, Dmabuf };
 #ifdef FGVK_WAYLAND_DMABUF
 bool enabled() noexcept;
+Binding binding(VkSurfaceKHR);
 unsigned commitLeadUs(const Surface&);
 bool candidate(VkSurfaceKHR, VkInstance);
 void remember(VkSurfaceKHR, VkInstance, const VkWaylandSurfaceCreateInfoKHR&, PFN_vkGetInstanceProcAddr);
@@ -29,6 +31,7 @@ bool active(VkSwapchainKHR);
 std::optional<VkResult> acquire(VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*);
 #else
 inline bool enabled() noexcept { return false; }
+inline Binding binding(VkSurfaceKHR) { return Binding::Native; }
 inline unsigned commitLeadUs(const Surface&) { return 0; }
 inline void remember(VkSurfaceKHR, VkInstance, const VkWaylandSurfaceCreateInfoKHR&,
                      PFN_vkGetInstanceProcAddr) {}

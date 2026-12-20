@@ -880,13 +880,27 @@ namespace {
         } catch (...) {} // Diagnostics cannot change the query's answer.
     }
 
+    bool nvidiaWaylandCompute(VkPhysicalDevice physical, uint32_t graphics, uint32_t compute) {
+        const auto query = instance_info->funcs.GetPhysicalDeviceProperties2;
+        if (!query || !computePresentEnabled()) return false;
+        VkPhysicalDeviceDriverProperties driver{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &driver};
+        query(physical, &properties);
+        return nvidiaWaylandDriver(properties.properties.vendorID, driver.driverID, graphics, compute);
+    }
+
 #if defined(FGVK_WAYLAND_DMABUF) && defined(VK_EXT_present_timing)
     bool needsDmaTiming(VkPhysicalDevice physical, VkSurfaceKHR surface) {
         const auto family = instance_info->dmaFamily(physical);
         const auto query = instance_info->funcs.GetPhysicalDeviceSurfaceSupportKHR;
         VkBool32 supported{};
-        return family && query && query(physical, *family, surface, &supported) == VK_SUCCESS &&
-            (!supported || !computePresentEnabled());
+        if (!family || !query || query(physical, *family, surface, &supported) != VK_SUCCESS)
+            return false;
+        if (dma::binding(surface) == dma::Binding::Dmabuf || !computePresentEnabled()) return true;
+        // dmaFamily is registered only for graphics family 0. Keep native
+        // timing visible to DXVK when the Wayland compute path is preferred.
+        return !supported && !nvidiaWaylandCompute(physical, 0, *family);
     }
 
     VkResult VKAPI_CALL myvkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physical,
@@ -2557,16 +2571,17 @@ namespace {
                   << '\n';
     }
 
-    VkResult myvkCreateSwapchainKHR(
+    VkResult createSwapchainWithFallback(
             VkDevice device,
             const VkSwapchainCreateInfoKHR* info,
             const VkAllocationCallbacks* alloc,
-            VkSwapchainKHR* swapchain) {
+            VkSwapchainKHR* swapchain, bool allowNvCompute) {
         const auto& it = instance_info->devices.find(device);
         if (it == instance_info->devices.end())
             return VK_ERROR_INITIALIZATION_FAILED;
 
         bool triedDma = false;
+        bool retryDma = false;
         VkSwapchainKHR createdSwapchain{VK_NULL_HANDLE};
         bool lowerSwapchainCreated{false};
         std::shared_ptr<LiveSwapchain> live;
@@ -2670,6 +2685,12 @@ namespace {
             const auto support = outputRequested && worker->realCopyQueue
                 ? surfaceSupport(worker->realCopyFamily) : std::nullopt;
             const bool supported = support.value_or(false) && computePresentEnabled();
+            const auto binding = origin == SurfaceOrigin::Wayland && outputRequested
+                ? dma::binding(info->surface) : dma::Binding::Native;
+            const bool nvCompute = allowNvCompute && origin == SurfaceOrigin::Wayland &&
+                binding != dma::Binding::Dmabuf && support == false &&
+                nvidiaWaylandCompute(it->second.physdev(), workFamily, worker->realCopyFamily);
+            const bool computeAllowed = binding != dma::Binding::Dmabuf && (supported || nvCompute);
             OutputSharing sharing;
             // Even when compute is full, a private graphics worker can present for
             // another application family if both share the lower and internal images.
@@ -2688,7 +2709,7 @@ namespace {
                     worker != nullptr, surfaceSupport);
             if (familyRoute == PresentFamilyRoute::Native ||
                     (familyRoute == PresentFamilyRoute::Private && worker->computeOnly() &&
-                     !(supported && computeEligible(*info, newInfo)))) {
+                     !(computeAllowed && computeEligible(*info, newInfo)))) {
                 if (dma::enabled()) dma::select(info->surface, false, it->second, newInfo);
                 const auto result = createLowerSwapchain(newInfo, true);
                 if (result == VK_SUCCESS) {
@@ -2718,9 +2739,13 @@ namespace {
                         const bool dmaCompatible = wayland && outputRequested && worker->dmaCapable &&
                             familyRoute == PresentFamilyRoute::Caller && dmabufEligible(*info, driverInfo,
                                 !imageFormatListOf(info->pNext).empty());
-                        const auto route = chooseOutputRoute(supported, computeEligible(*info, driverInfo), dmaCompatible);
+                        const auto route = chooseOutputRoute(computeAllowed, computeEligible(*info, driverInfo), dmaCompatible);
                         computePresent = route == OutputRoute::Compute;
-                        if (wayland) {
+                        // Leave an unused surface unclaimed until the driver accepts
+                        // the concurrent swapchain. Never switch a live surface.
+                        const bool canFallback = computePresent && nvCompute && dmaCompatible &&
+                            binding == dma::Binding::Unbound && !info->oldSwapchain && !deferPredecessor;
+                        if (wayland && !canFallback) {
                             triedDma = route == OutputRoute::Dmabuf;
                             transport = dma::select(info->surface, triedDma, it->second, driverInfo);
                             if (transport) driverInfo.surface = dma::shadow(transport);
@@ -2814,6 +2839,7 @@ namespace {
                             *swapchain = VK_NULL_HANDLE;
                         }
                         if (res != VK_SUCCESS) {
+                            retryDma = canFallback && retryWithDmabuf(res, attemptInfo.oldSwapchain);
                             throw ls::vulkan_error(
                                 res, "vkCreateSwapchainKHR() failed"
                             );
@@ -2828,6 +2854,7 @@ namespace {
                         }
                         createdSwapchain = *swapchain;
                         lowerSwapchainCreated = true;
+                        if (canFallback) dma::select(info->surface, false, it->second, driverInfo);
                     }
                 );
             // get all swapchain images
@@ -2874,6 +2901,9 @@ namespace {
             std::cerr << "framegen-vulkan: output route=" << (transport ? "dmabuf" :
                 computePresent ? "compute-wsi" : "graphics-wsi")
                 << " generation_family=" << live->vk.queueFamilyIndex() << '\n';
+            if (computePresent && nvCompute)
+                std::cerr << "framegen-vulkan: NVIDIA Wayland compute presentation without advertised support "
+                             "(VUID-vkQueuePresentKHR-pSwapchains-01292), set FGVK_COMPUTE_PRESENT=0 to disable\n";
             const SwapchainInfo swapchainInfo{
                 .images = std::move(swapchainImages),
                 .surface = info->surface,
@@ -3023,9 +3053,13 @@ namespace {
             return res;
         } catch (const ls::vulkan_error& e) {
             rollbackCreatedSwapchain();
+            if (retryDma) {
+                std::cerr << "framegen-vulkan: NVIDIA compute swapchain rejected, trying DMA-BUF: " << e.what() << '\n';
+                return createSwapchainWithFallback(device, info, alloc, swapchain, false);
+            }
             if (triedDma && !info->oldSwapchain && dma::fallback(info->surface)) {
                 std::cerr << "framegen-vulkan: DMA-BUF unavailable, retrying Vulkan WSI: " << e.what() << '\n';
-                return myvkCreateSwapchainKHR(device, info, alloc, swapchain);
+                return createSwapchainWithFallback(device, info, alloc, swapchain, false);
             }
             std::cerr << "framegen-vulkan: swapchain creation failed:\n";
             std::cerr << "- " << e.what() << '\n';
@@ -3034,12 +3068,17 @@ namespace {
             rollbackCreatedSwapchain();
             if (triedDma && !info->oldSwapchain && dma::fallback(info->surface)) {
                 std::cerr << "framegen-vulkan: DMA-BUF unavailable, retrying Vulkan WSI: " << e.what() << '\n';
-                return myvkCreateSwapchainKHR(device, info, alloc, swapchain);
+                return createSwapchainWithFallback(device, info, alloc, swapchain, false);
             }
             std::cerr << "framegen-vulkan: swapchain creation failed:\n";
             std::cerr << "- " << e.what() << '\n';
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+    }
+
+    VkResult myvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* info,
+            const VkAllocationCallbacks* alloc, VkSwapchainKHR* swapchain) {
+        return createSwapchainWithFallback(device, info, alloc, swapchain, true);
     }
 
     // Defined after the acquire helpers, which it shares with the lower path.

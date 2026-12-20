@@ -12,10 +12,22 @@ namespace fgvk::layer {
 
     enum class OutputRoute { Graphics, Compute, Dmabuf };
 
-    // The compute queue is private. Only use Vulkan presentation there if
-    // the driver confirmed support for this particular surface.
-    constexpr OutputRoute chooseOutputRoute(bool computeSupported, bool computeCompatible, bool dmaCompatible) {
-        if (computeSupported && computeCompatible) return OutputRoute::Compute;
+    // The 64-bit NVIDIA driver completed direct Wayland presents on
+    // family 2 despite reporting VK_FALSE. This exception violates VUID
+    // vkQueuePresentKHR-pSwapchains-01292. Never change the public query.
+    constexpr bool nvidiaWaylandDriver(uint32_t vendor, VkDriverId driver, uint32_t graphics,
+                                       uint32_t compute) {
+        return sizeof(void*) == 8 && vendor == 0x10de && driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+            graphics == 0 && compute == 2;
+    }
+
+    constexpr bool retryWithDmabuf(VkResult result, VkSwapchainKHR predecessor) {
+        return !predecessor && (result == VK_ERROR_INITIALIZATION_FAILED ||
+            result == VK_ERROR_FORMAT_NOT_SUPPORTED || result == VK_ERROR_FEATURE_NOT_PRESENT);
+    }
+
+    constexpr OutputRoute chooseOutputRoute(bool computeAllowed, bool computeCompatible, bool dmaCompatible) {
+        if (computeAllowed && computeCompatible) return OutputRoute::Compute;
         return dmaCompatible ? OutputRoute::Dmabuf : OutputRoute::Graphics;
     }
 
