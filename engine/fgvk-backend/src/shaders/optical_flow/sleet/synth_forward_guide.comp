@@ -194,6 +194,14 @@ float labelCoverage(vec2 centerUV,vec2 rigidShift,bool pan){
     return smoothstep(.21,.41,high-low)*(1.-smoothstep(.24,.39,low))*smoothstep(.35,.52,high)*(1.-smoothstep(3.5,6.5,diff));
 }
 
+// A missing projection shifts half the weight to the other source.
+// At a corner both can miss. Average the two possible update orders
+// (.25*t + .25 and .25*t + .5) so neither frame wins by going last.
+float borderVisibility(float t,bool leftOutside,bool rightOutside){
+    return leftOutside ? (rightOutside ? .25*t+.375 : .5*t+.5)
+                       : (rightOutside ? .5*t : t);
+}
+
 // Project the four enclosing vertices independently. Use color error
 // to weight the reconstructed image, but geometric weights for coverage.
 struct Projection {
@@ -221,8 +229,8 @@ Projection projectMotion(vec2 st,vec2 uv,vec3 a,vec3 b,vec3 mid,vec2 camera,bool
         float delta=visibilityDelta[j];
         t=mix(t,step(0.,delta),abs(delta));
 #endif
-        if(any(greaterThan(abs(l-.5),vec2(.5))))t=.5+.5*t;
-        if(any(greaterThan(abs(r-.5),vec2(.5))))t*=.5;
+        t=borderVisibility(t,any(greaterThan(abs(l-.5),vec2(.5))),
+                             any(greaterThan(abs(r-.5),vec2(.5))));
         float basis=(1.-abs(d.x))*(1.-abs(d.y));
         float w=basis*v.w/(.07+error);
         // Colour error weights the warp, never the coverage. Pixelwise
