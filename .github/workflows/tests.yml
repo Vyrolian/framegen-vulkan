@@ -34,6 +34,12 @@ jobs:
       - name: Check local release-candidate verification
         if: runner.os == 'Linux'
         run: ./scripts/test-release-candidate.sh
+      - name: Check the optical-flow proofs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          ./scripts/dev.sh check-flow-proofs
   fgvk-ui:
     name: fgvk settings launcher
     runs-on: ubuntu-latest

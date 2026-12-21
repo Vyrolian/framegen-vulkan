@@ -32,4 +32,5 @@
 ; that also passes the minimum displacement test.
 (assert (and (not found) (= vx 25) (= vy 0) (= x 57) (= y 7)))
 (assert collision)
+(set-info :status sat)
 (check-sat)

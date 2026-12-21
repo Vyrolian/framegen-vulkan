@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from flow_artifacts import false_seams, measure, overlay_errors, shift_errors, shift_profile, worst_tile_change
+from flow_artifacts import (false_seams, flicker, measure, noise_response, overlay_errors, shift_errors,
+                            shift_profile, worst_tile_change)
 
 
 class FlowArtifacts(unittest.TestCase):
@@ -217,6 +218,43 @@ class FlowArtifacts(unittest.TestCase):
         self.assertEqual(overlay_errors(mid, mid, bytes(4), *args), [(None, 0), (0, 0)])
         with self.assertRaises(ValueError):
             overlay_errors(mid, target, mask[:-1], *args)
+
+    def test_noise_response_ignores_small_changes_and_alpha(self):
+        mid = bytes(16)
+        noisy = bytes([24, 24, 24, 255, 25, 24, 24, 0, 0, 73, 0, 0, 255, 255, 255, 0])
+        self.assertEqual(noise_response(mid, noisy, (4, 1), (0, 0, 3, 1)), 200 / 3)
+        self.assertEqual(noise_response(mid, noisy, (4, 1), (0, 0, 1, 1)), 0)
+        with self.assertRaises(ValueError):
+            noise_response(mid, noisy[:-1], (4, 1), (0, 0, 3, 1))
+
+    def test_flicker_scores_changing_errors_only(self):
+        dark, light = bytes([10, 10, 10, 0] * 4), bytes([50, 50, 50, 255] * 4)
+        high = bytes([56, 56, 56, 0] * 4)
+        args = ((4, 1), (1, 0, 2, 1))
+        self.assertEqual(flicker(bytes([16, 16, 16, 0] * 4), dark, high, light, *args), 0)
+        self.assertEqual(flicker(bytes([4, 4, 4, 0] * 4), dark, high, light, *args), 12)
+        with self.assertRaises(ValueError):
+            flicker(dark, dark, high, light, (4, 1), (3, 0, 2, 1))
+
+    def test_stability_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref, mid = (Path(tmp) / s for s in ("ref", "mid"))
+            ref.write_bytes(self.base)
+            mid.write_bytes(bytes([90, 0, 0, 255]) * (19 * 15))
+            cmd = [sys.executable, Path(__file__).with_name("flow_artifacts.py"),
+                   ref, mid, ref, "--size", "19", "15", "--crop", "0", "0", "19", "15"]
+
+            def result(*args):
+                return subprocess.run(cmd + list(args), capture_output=True).returncode
+
+            self.assertEqual(result("--noisy", ref, "--max-noisy-pixels", "100"), 0)
+            self.assertEqual(result("--noisy", ref, "--max-noisy-pixels", "99"), 1)
+            self.assertEqual(result("--max-noisy-pixels", "1"), 2)
+            self.assertEqual(result("--earlier", ref, ref), 2)
+            earlier = ("--reference", ref, "--earlier", ref, ref, "--max-flicker")
+            self.assertEqual(result(*earlier, "30"), 0)
+            self.assertEqual(result(*earlier, "29.9"), 1)
+            self.assertEqual(result(*earlier, "nan"), 2)
 
 
 if __name__ == "__main__":

@@ -276,6 +276,7 @@ void main(){
             v=ivec2((zero&255u)%16u,(zero&255u)/16u)-8;
         key=min(key,zero);
     }
+    uint bestKey=key;
     // The reverse case: a tile beside a followed object can inherit the object's vector and never reach the
     // background's. Also search around the neighbour prediction farthest from this tile's own; ties keep ours.
     if((key>>16)!=0u){
@@ -284,8 +285,26 @@ void main(){
         // A zero neighbour this far away was already searched above.
         if(spread>(textureSize(current,0).x<=224?7:3) && far!=ivec2(0)){
             uint other=searchAround(g,far,lane,false);
-            if((other>>16)<(key>>16))
+            if((other>>16)<(key>>16)){
                 v=far+ivec2((other&255u)%16u,(other&255u)/16u)-8;
+                bestKey=other;
+            }
+        }
+    }
+    // A tile whose whole neighbourhood missed a fast pan has no way back to it. At the finest search level, offer
+    // poor matches the predictions from farther away, and take one only when it is clearly better. Coarser levels
+    // would hand a wrong choice down and erase objects that move against the pan.
+    if(textureSize(current,0).x>=896){
+        const ivec2 remote[4]=ivec2[4](ivec2(-3,0),ivec2(3,0),ivec2(0,-2),ivec2(0,2));
+        ivec2 last=textureSize(prediction,0)-1;
+        for(int i=0;i<4 && (bestKey>>16)>48u;i++){
+            ivec2 offer=texelFetch(prediction,clamp(g+remote[i],ivec2(0),last),0).xy;
+            if(all(lessThanEqual(abs(offer-v),ivec2(1))))continue;
+            uint other=searchAround(g,offer,lane,false);
+            if((other>>16)*8u<(bestKey>>16)*7u){
+                bestKey=other;
+                v=offer+ivec2((other&255u)%16u,(other&255u)/16u)-8;
+            }
         }
     }
     if(lane==0) imageStore(result,g,ivec4(v,exposure,0));
