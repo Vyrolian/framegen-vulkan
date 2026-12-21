@@ -36,29 +36,6 @@ vec3 currentAt(ivec2 p){ return texelFetch(sampler2D(lastColor,nearestEdge),clam
 vec3 previousAt(ivec2 p){ return texelFetch(sampler2D(firstColor,nearestEdge),clamp(p,ivec2(0),textureSize(current,0)-1),0).rgb; }
 ivec2 offsetOf(uint i){ return ivec2(int(i)%3-1,int(i)/3-1); }
 
-// Only look beyond the short tracker at a motion boundary where the pyramid
-// has lost the fast layer. One sample per lane tests the wider background.
-// Check colour too, since a fade can have a stationary motion field.
-bool checkBackground(ivec2 g){
-    bool slow=false;
-    float fastest=0.;
-    for(int i=0;i<9;i++){
-        slow=slow || all(lessThanEqual(abs(candidates[i]),ivec2(2)));
-        fastest=max(fastest,length(vec2(candidates[i])));
-    }
-    if(!slow || fastest<2. || fastest>16.)return false;
-    int i=int(gl_SubgroupInvocationID);
-    ivec2 at=g+(ivec2(i%8,i/8)*2-ivec2(7,3))*ivec2(1,2);
-    uint count=0u;
-    if(all(greaterThanEqual(at,ivec2(0))) && all(lessThan(at,textureSize(coarse,0)))){
-        ivec2 v=texelFetch(coarse,at,0).xy;
-        ivec2 q=at*8+4;
-        if(all(lessThanEqual(abs(v),ivec2(2))) && dot(abs(previousAt(q)-currentAt(q)),vec3(255./3.))<4.)count=1u;
-    }
-    for(uint s=16u;s>0u;s>>=1)count+=subgroupShuffleXor(count,s);
-    return count>=14u;
-}
-
 // Keep a fixed patch in one endpoint. The red-blue difference separates
 // similarly bright surfaces. Cap each error so a crossing edge cannot
 // dominate the rest of the patch.
@@ -67,6 +44,17 @@ vec4 feature(bool early,ivec2 p){
     return vec4(rgb,3.*(rgb.r-rgb.b));
 }
 ivec2 tap(int i){return ivec2(i%4,i/4)*4-6;}
+// Use a checkerboard in the broad search. Re-evaluate its winner
+// on the complete patch before comparing it with finer steps.
+float coarseTrack(vec4 anchor[16],bool early,ivec2 p){
+    float error=0.;
+    [[unroll]] for(int j=0;j<8;j++){
+        int i=2*j+((j/2)&1);
+        vec4 d=abs(anchor[i]-feature(!early,p+tap(i)));
+        error+=min(dot(d,vec4(1./3.)),20.);
+    }
+    return error/8.;
+}
 float trackError(vec4 anchor[16],bool early,ivec2 p,out float change){
     float error=0.;
     change=0.;
@@ -84,32 +72,35 @@ vec2 bestTrial(vec2 best){
     }
     return best;
 }
-ivec2 wideOffset(int i){return ivec2(i%15-7,i/15-7)*4;}
+ivec2 wideOffset(int i){return ivec2(i%15-7,i/15-7)*5;}
 
 // Eight lanes per anchor, alternating endpoints as in half_midpoint.
-// The 4, 2, 1 search reaches 31 quarter texels per axis. The result in
+// The 5, 2, 1 search reaches 38 quarter texels per axis. The result in
 // zw always points from the later image to the earlier one.
 ivec2 wideTrack(ivec2 block,int rank){
     bool early=((block.x+block.y)&1)==0;
     ivec2 p=4*block+2;
     // Every trial needs the full patch. Clamping at the edge would
     // manufacture repeated samples for large displacements.
-    const int margin=31+6;
+    const int margin=38+6;
     if(any(lessThan(p,ivec2(margin))) || any(greaterThanEqual(p+margin,textureSize(current,0))))return ivec2(0);
     vec4 anchor[16];
     [[unroll]] for(int i=0;i<16;i++)anchor[i]=feature(early,p+tap(i));
     float change,unused;
     float base=trackError(anchor,early,p,change);
     if(base<14. || change<48.)return ivec2(0);
+    ivec2 prior=early?-candidates[4]:candidates[4];
+    if(trackError(anchor,early,p+prior,unused)<8.)return ivec2(0);
     vec2 win=vec2(base,-1.);
     for(int i=rank;i<225;i+=8){
         ivec2 d=wideOffset(i);
-        float e=trackError(anchor,early,p+d,unused)+.01*length(vec2(d));
+        float e=coarseTrack(anchor,early,p+d)+.01*length(vec2(d));
         if(e<win.x)win=vec2(e,i);
     }
     win=bestTrial(win);
     if(win.y<0.)return ivec2(0);
     ivec2 move=wideOffset(int(win.y));
+    win.x=trackError(anchor,early,p+move,unused)+.01*length(vec2(move));
     for(int step=2;step>=1;step/=2){
         int i=rank+(rank<4?0:1);
         ivec2 d=move+offsetOf(uint(i))*step;
@@ -122,7 +113,6 @@ ivec2 wideTrack(ivec2 block,int rank){
     }
     ivec2 shift=early?-move:move;
     if(win.x>base*.9 || length(vec2(shift))<17.)return ivec2(0);
-    for(int i=0;i<9;i++)if(length(vec2(candidates[i]-shift))<7.)return ivec2(0);
 
     // Repeated details can beat the sparse grid. Check the short
     // displacements at unit spacing before accepting a distant match.
@@ -155,17 +145,20 @@ void main(){
     }
     barrier();
     ivec2 blocks=imageSize(result);
-    // Within one motion the nine vectors agree to two quarter texels (8 px), which the midpoint fit refines:
-    // nothing to choose. A followed character and the background behind it differ by far more on a turn.
-    if(distinct==0u){
-        ivec2 b=g*2+ivec2(lane&1u,lane>>1);
-        if(lane<4u && all(lessThan(b,blocks))) imageStore(result,b,ivec4(candidates[4],0,0));
-        return;
-    }
+    // Eight lanes search one endpoint. Even a uniform field can hide
+    // fast foreground motion when the pyramid followed a slow backdrop.
     uint index=gl_SubgroupInvocationID/8u;
     ivec2 block=g*2+ivec2(index%2u,index/2u);
     ivec2 track=ivec2(0);
-    if(checkBackground(g))track=wideTrack(block,int(gl_SubgroupInvocationID%8u));
+    if(distinct!=0u || length(vec2(candidates[4]))<=12.)
+        track=wideTrack(block,int(gl_SubgroupInvocationID%8u));
+    if(distinct==0u){
+        // The nine primary vectors agree within the midpoint refinement
+        // radius. The lane that owns this block already has both results.
+        if(gl_SubgroupInvocationID%8u==0u && all(lessThan(block,blocks)))
+            imageStore(result,block,ivec4(candidates[4],track));
+        return;
+    }
     if(gl_SubgroupInvocationID%8u==0u)tracks[index]=track;
 
     // All four blocks score in parallel. Keep the two centre samples

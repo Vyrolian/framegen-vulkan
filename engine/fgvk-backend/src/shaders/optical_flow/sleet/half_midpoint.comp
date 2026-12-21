@@ -95,15 +95,28 @@ vec2 reduceTrials(vec2 best){
     }
     return best;
 }
+// Limit the contribution of a distant seed when testing a slow track.
+float trackPenalty(vec2 delta,bool rapid){
+    float d=length(delta);
+    return rapid?min(d,32.):d;
+}
 vec2 track(vec2 p,bool early,vec2 v,bool filterOnly){
-    if(length(v)>18.)return vec2(0.);
+    // A fast background can hide a closer subject. Only reopen that
+    // search for patches with structure in both gradient directions.
+    bool rapid=length(v)>18.;
+    vec3 tensor=vec3(0.);
     vec4 a[16],hi=vec4(0.),lo=vec4(255.);
     [[unroll]] for(int i=0;i<16;i++){
         a[i]=sampleTile(early,p+vec2(i%4,i/4)*4.-6.);
+        vec4 h=a[i];
+        float dx=h.z+h.y-h.w-h.x,dy=h.x+h.y-h.z-h.w;
+        tensor+=vec3(dx*dx,dx*dy,dy*dy);
         hi=max(hi,a[i]);lo=min(lo,a[i]);
     }
     float contrast=max(max(hi.x,hi.y),max(hi.z,hi.w))-min(min(lo.x,lo.y),min(lo.z,lo.w));
     if(contrast<64.)return vec2(0.);
+    float corner=(tensor.x*tensor.z-tensor.y*tensor.y)/max(1.,tensor.x+tensor.z);
+    if(rapid && corner<1800.)return vec2(0.);
     float dir=early?-1.:1.;
     vec2 seed=round(v*dir*2.);
     vec2 chosen=seed;
@@ -114,17 +127,21 @@ vec2 track(vec2 p,bool early,vec2 v,bool filterOnly){
     vec2 win=vec2(old,-1.);
     for(int i=rank;i<81;i+=8){
         vec2 delta=vec2(i%9-4,i/9-4)*6.;
-        float s=coarseCost(a,early,p+delta)+.05*length(delta-seed);
+        float s=coarseCost(a,early,p+delta)+.05*trackPenalty(delta-seed,rapid);
         if(s<win.x)win=vec2(s,i);
     }
     win=reduceTrials(win);
     int id=int(win.y);
+    // The fine steps can move a failed seed by (7,7), enough to pass
+    // the nine-texel displacement test. A fast seed is outside the
+    // short track's encoding range, so require a new coarse match.
+    if(rapid && id<0)return vec2(0.);
     if(id>=0)chosen=vec2(id%9-4,id/9-4)*6.;
-    float score=min(old,difference(a,early,p+chosen)+.05*length(chosen-seed));
+    float score=min(old,difference(a,early,p+chosen)+.05*trackPenalty(chosen-seed,rapid));
     for(float step=4.;step>=1.;step*=.5){
         int i=rank+(rank>=4?1:0);
         vec2 delta=chosen+vec2(i%3-1,i/3-1)*step;
-        float s=difference(a,early,p+delta)+.05*length(delta-seed);
+        float s=difference(a,early,p+delta)+.05*trackPenalty(delta-seed,rapid);
         win=reduceTrials(vec2(s,i));
         if(win.x<score){
             int k=int(win.y);

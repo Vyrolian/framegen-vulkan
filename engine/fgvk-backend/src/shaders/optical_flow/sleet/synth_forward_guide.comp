@@ -226,15 +226,19 @@ float staticMark(vec3 a,vec3 b){
 // to weight the reconstructed image, but geometric weights for coverage.
 struct Projection {
     vec3 color;
+    vec3 firstWarp;
+    vec3 lastWarp;
     float speed;
     float slow;
     float disagreement;
+    bool clipped;
 };
 Projection projectMotion(vec2 st,vec2 uv,vec3 a,vec3 b,vec3 mid,vec2 camera,bool pan){
     int idx=int(st.x)+9*int(st.y);
     vec2 h=fract(st);
     vec3 va=vec3(0.),vb=vec3(0.),color=vec3(0.);
     float mass=0.,speedSum=0.,slowWeight=0.;
+    bool clipped=false;
     float screenError=rgbDistance(a,b);
     [[dont_unroll]] for(int k=0;k<4;k++){
         int j=idx+k%2+9*(k/2);
@@ -250,8 +254,10 @@ Projection projectMotion(vec2 st,vec2 uv,vec3 a,vec3 b,vec3 mid,vec2 camera,bool
         float delta=visibilityDelta[j];
         t=mix(t,step(0.,delta),abs(delta));
 #endif
-        t=borderVisibility(t,any(greaterThan(abs(l-.5),vec2(.5))),
-                             any(greaterThan(abs(r-.5),vec2(.5))));
+        bool leftOutside=any(greaterThan(abs(l-.5),vec2(.5)));
+        bool rightOutside=any(greaterThan(abs(r-.5),vec2(.5)));
+        t=borderVisibility(t,leftOutside,rightOutside);
+        clipped=clipped || leftOutside || rightOutside;
         // Suppress a displaced copy only if one projected sample
         // carries more stationary colour than the other.
         if(smallMark[j]>.001 && error>.04 && vertexSpeed[j]>2.){
@@ -286,8 +292,10 @@ Projection projectMotion(vec2 st,vec2 uv,vec3 a,vec3 b,vec3 mid,vec2 camera,bool
     color/=mass;
     va/=mass;
     vb/=mass;
-    return Projection(color,speedSum/mass,slowWeight,rgbDistance(va,vb));
+    return Projection(color,va,vb,speedSum/mass,slowWeight,rgbDistance(va,vb),clipped);
 }
+
+#include "boundary_blend.glsl"
 
 // Each pixel gathers four camera projections, weighted by the
 // visibility of their sources. A single clear source also contributes
@@ -733,6 +741,7 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
     float hud=min(1.,marks.x);
     vec4 background=hudBackgroundAt((vec2(here)+1.)*.125);
     ScreenSupport view=ScreenSupport(background,hud,scene,speed0,rigid.z,covered,obstruction,light);
+    BlendContext blend=blendContext(here,hud,rigid.z,covered,pan);
     // Keep a single loop body live and reuse its registers across the four pixels.
     [[dont_unroll]] for(int i4=0;i4<4;i4++){
         int x=i4&1,y=i4>>1;
@@ -783,6 +792,7 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
                                mix(backdropGrid[2],backdropGrid[3],z.x),z.y);
             if(farMotion.w>.001)c=recoverBackdrop(uv,c,a,b,farMotion);
         }
+        c=blendBoundary(blend,projection,uv,a,b,mid,c);
         if(edge.overlaps){
             float across=panelDistance(q.x,edge.left);
             if(across<edge.width)c=panelColor(q,edge.fit,across,edge.left?1.:-1.);

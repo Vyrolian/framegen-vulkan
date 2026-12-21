@@ -137,10 +137,116 @@ vec2 refinePatch(vec2 center, vec2 shift){
     return shift-clamp(delta,vec2(-1),vec2(1));
 }
 
+#include "track_score.glsl"
+
+// A repeated feature can agree at both ends of a spurious track.
+// Look for a match in the wider midpoint field or a separate cluster
+// of long tracks whose midpoints fall outside the local vote.
+bool corroborate(ivec2 own,vec2 motion){
+    float tolerance=max(2.5,.23*length(motion));
+    for(int j=0;j<49;j++){
+        ivec2 delta=(ivec2(j%7,j/7)-3)*3;
+        ivec2 q=own+delta;
+        if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,textureSize(coarseMotion,0))))continue;
+        vec4 b=texelFetch(coarseMotion,q,0);
+        if(length(.5*b.xy-motion)<tolerance)return true;
+        if(dot(b.zw,b.zw)<=24.*24.)continue;
+        vec2 other=.25*b.zw;
+        bool early=((q.x+q.y)&1)==0;
+        vec2 midpoint=vec2(delta)*4.+(early?-other:other);
+        if(length(midpoint)>24. && length(other-motion)<tolerance)return true;
+    }
+    return false;
+}
+
 // One bit per viable endpoint track. A long track can travel four sites
 // to its midpoint. Allow two more sites for support across the boundary.
 shared uint rows[20];
 shared uint hasLongTrack;
+
+vec2 selectTrack(ivec2 own,ivec2 origin,vec2 p,vec2 winner,float best,out vec2 blocked){
+    // Gather endpoint tracks whose projected midpoint is near this patch.
+    // Favor tracks supported by nearby patches over isolated close matches.
+    blocked=vec2(0.);
+    float speed=length(winner);
+    bool rapid=speed>=19.;
+    vec2 longSum=vec2(0.);
+    float mass=0.;
+    float moment=0.;
+    float top=1.5;
+    vec2 proposal=vec2(0.);
+    ivec2 end=textureSize(coarseMotion,0)-1;
+    int radius=!rapid && hasLongTrack!=0u?6:4;
+    ivec2 corner=own-origin-radius;
+    for(int y=0;y<=2*radius;y++){
+      uint activeBits=(rows[corner.y+y]>>corner.x)&(radius==6?8191u:511u);
+      while(activeBits!=0u){
+        int x=findLSB(activeBits);
+        activeBits&=activeBits-1u;
+        ivec2 delta=ivec2(x,y)-radius;
+        ivec2 src=own+delta;
+        vec2 v=texelFetch(coarseMotion,src,0).zw;
+        bool early=((src.x+src.y)&1)==0;
+        vec2 anchor=vec2(delta)*8.;
+        // supportedTrack stores long tracks at full separation. Vote
+        // at their midpoint and retain the two endpoint footprints
+        // separately for visibility outside the moving surface.
+        if(dot(v,v)>24.*24.){
+            if(rapid)continue;
+            vec2 other=anchor+(early?-v:v);
+            float support=1.-smoothstep(9.,33.,length(.5*(anchor+other)));
+            longSum+=support*v;
+            mass+=support;
+            moment+=support*dot(v,v);
+            vec2 distances=vec2(length(anchor),length(other));
+            blocked+=1.-smoothstep(vec2(8.),vec2(28.),early?distances:distances.yx);
+            continue;
+        }
+        // The short tracker can recover a slow object during a turn.
+        // Allow a larger projection error in this case, while keeping
+        // the same falloff at the edge of the enlarged search radius.
+        if(!rapid && dot(v,v)<36.)continue;
+        vec2 gap=anchor+(early?-v:v);
+        float d=dot(gap,gap);
+        if(any(greaterThan(abs(delta),ivec2(4))) || d>(rapid?551.25:245.))continue;
+        vec2 mean=v;
+        float weight=1.;
+        for(int i=0;i<8;i++){
+            int k=i+(i>=4?1:0);
+            ivec2 dir=ivec2(k%3,k/3)-1;
+            // Adjacent anchors are on opposite frames.
+            vec2 center=vec2(src);
+            if((abs(dir.x)+abs(dir.y))==1)center+=(early?-v:v)*.25;
+            ivec2 q=ivec2(round(center))+dir;
+            if(any(lessThan(q,ivec2(0))) || any(greaterThan(q,end)) || q==src)continue;
+            vec2 b=texelFetch(coarseMotion,q,0).zw;
+            float gain=(b==vec2(0.))?0.:1.-smoothstep(2.,5.,length(v-b));
+            weight+=gain;
+            mean+=b*gain;
+        }
+        float score=weight*(1.-d*(rapid?1./750.:.003));
+        if(score>top){top=score;proposal=.5*mean/weight;}
+      }
+    }
+
+    // A long track can rescue a slow fit. Conversely, the short
+    // tracker can rescue a subject when the fit followed a fast pan.
+    bool longer=speed<9. && mass>=1.5 && length(longSum)>max(32.,4.*speed)*mass;
+    if(longer)longer=corroborate(own,.25*longSum/mass);
+    bool shorter=rapid && top>1.8 && length(proposal-winner)>1.5;
+    if(longer || shorter){
+        vec2 candidate=longer?.25*longSum/mass:proposal;
+        float spread=longer?max(0.,moment/mass-16.*dot(candidate,candidate)):0.;
+        float test=patchError(p,candidate);
+        float votes=longer?mass:top;
+        if(trackScore(p,winner,candidate,vec2(best,test),votes,spread,longer)>0.)return candidate;
+    }else if(!rapid && top>1.5 && length(proposal-winner)>1.5){
+        float test=patchError(p,proposal);
+        if(test<best+48.+min(170.,(top-1.5)*80.))return proposal;
+    }
+    return winner;
+}
+
 void main(){
     collectBounds();
     int lane=int(gl_LocalInvocationIndex);
@@ -152,7 +258,7 @@ void main(){
         ivec2 pos=origin+ivec2(k%28,k/28);
         if(any(lessThan(pos,ivec2(0))) || any(greaterThanEqual(pos,textureSize(coarseMotion,0))))continue;
         vec2 v=texelFetch(coarseMotion,pos,0).zw;
-        if(dot(v,v)>=36.)atomicOr(rows[k/28],1u<<(k%28));
+        if(dot(v,v)>=9.)atomicOr(rows[k/28],1u<<(k%28));
         if(dot(v,v)>24.*24.)atomicOr(hasLongTrack,1u);
     }
     barrier();
@@ -179,71 +285,8 @@ void main(){
             if(error<best){best=error;winner=trial;}
         }
     }
-    // Gather endpoint tracks whose projected midpoint is near this patch.
-    // Favor tracks supported by nearby patches over isolated close matches.
-    vec2 blocked=vec2(0.);
-    if(length(winner)<19.){
-        vec2 longSum=vec2(0.);
-        float mass=0.;
-        float top=1.5;
-        vec2 proposal=vec2(0.);
-        ivec2 end=textureSize(coarseMotion,0)-1;
-        int radius=hasLongTrack!=0u?6:4;
-        ivec2 corner=own-origin-radius;
-        for(int y=0;y<=2*radius;y++){
-          uint activeBits=(rows[corner.y+y]>>corner.x)&(radius==6?8191u:511u);
-          while(activeBits!=0u){
-            int x=findLSB(activeBits);
-            activeBits&=activeBits-1u;
-            ivec2 delta=ivec2(x,y)-radius;
-            ivec2 src=own+delta;
-            vec2 v=texelFetch(coarseMotion,src,0).zw;
-            bool early=((src.x+src.y)&1)==0;
-            vec2 anchor=vec2(delta)*8.;
-            // supportedTrack stores long tracks at full separation. Vote
-            // at their midpoint and retain the two endpoint footprints
-            // separately for visibility outside the moving surface.
-            if(dot(v,v)>24.*24.){
-                vec2 other=anchor+(early?-v:v);
-                float support=1.-smoothstep(9.,33.,length(.5*(anchor+other)));
-                longSum+=support*v;
-                mass+=support;
-                vec2 distances=vec2(length(anchor),length(other));
-                blocked+=1.-smoothstep(vec2(8.),vec2(28.),early?distances:distances.yx);
-                continue;
-            }
-            vec2 gap=anchor+(early?-v:v);
-            float d=dot(gap,gap);
-            if(any(greaterThan(abs(delta),ivec2(4))) || d>245.)continue;
-            vec2 mean=v;
-            float weight=1.;
-            for(int i=0;i<8;i++){
-                int k=i+(i>=4?1:0);
-                ivec2 dir=ivec2(k%3,k/3)-1;
-                // Adjacent anchors are on opposite frames.
-                vec2 center=vec2(src);
-                if((abs(dir.x)+abs(dir.y))==1)center+=(((src.x+src.y)&1)==0?-v:v)*.25;
-                ivec2 q=ivec2(round(center))+dir;
-                if(any(lessThan(q,ivec2(0))) || any(greaterThan(q,end)) || q==src)continue;
-                vec2 b=texelFetch(coarseMotion,q,0).zw;
-                float gain=1.-smoothstep(2.,5.,length(v-b));
-                weight+=gain;
-                mean+=b*gain;
-            }
-            float score=weight*(1.-d*.003);
-            if(score>top){top=score;proposal=.5*mean/weight;}
-          }
-        }
-        // Convert endpoint separation in half-resolution texels to a
-        // midpoint shift in quarter texels. Keep the existing fit if
-        // competing votes cancel or the solver already found faster motion.
-        if(mass>=1.5 && length(longSum)>max(32.,4.*length(winner))*mass){
-            winner=.25*longSum/mass;
-        }else if(top>1.5 && length(proposal-winner)>1.5){
-            float test=patchError(p,proposal);
-            if(test<best+48.+min(170.,(top-1.5)*80.))winner=proposal;
-        }
-    }
+    vec2 blocked;
+    winner=selectTrack(own,origin,p,winner,best,blocked);
     winner=refinePatch(p,winner);
 #ifdef SDR8
     winner=refinePatch(p,winner);
