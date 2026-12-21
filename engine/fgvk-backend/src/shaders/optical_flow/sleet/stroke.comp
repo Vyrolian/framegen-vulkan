@@ -594,12 +594,19 @@ void fitSubject(){
 }
 #endif
 
+#ifdef SLEET_PAN_LAYERS
+#include "pan_layers.glsl"
+#endif
+
 void rigid(ivec2 size,vec4 scene){
     int tile=int(gl_SubgroupID/2u);
     int lane=int(gl_SubgroupID%2u)*32+int(gl_SubgroupInvocationID);
     ivec2 at=ivec2(gl_WorkGroupID.xy)*ivec2(2,1)+ivec2(tile,0);
     ivec2 mid=at*ivec2(32,16)+ivec2(16,8);
     // Share scratch with surroundingLight, which runs only during a sweep.
+#ifdef SLEET_PAN_LAYERS
+    if(isPan(scene))fitPanLayers();
+#endif
     if(usesSlide(scene))localLayer();
     if(scene.x==SLIDE)return;
     if(scene.x==ZOOM){

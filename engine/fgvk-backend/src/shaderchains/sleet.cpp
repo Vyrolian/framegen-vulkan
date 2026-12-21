@@ -13,8 +13,8 @@ namespace {
     // uncorrected timed outputs introduces a jump at higher multipliers.
     std::span<const uint32_t> selectStage(bool fast, size_t capacity,
             std::span<const uint32_t> full, std::span<const uint32_t> reduced,
-            std::span<const uint32_t> pan) {
-        if (!fast) return full;
+            std::span<const uint32_t> pan, std::span<const uint32_t> fullPan = {}) {
+        if (!fast) return capacity == 1 && !fullPan.empty() ? fullPan : full;
         return capacity == 1 ? pan : reduced;
     }
 }
@@ -39,12 +39,13 @@ OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode, size_t
       chooseLayer(vk, sleet::choose_layer, 3, 1, 0, 1),
       estimate(vk, sleet::estimate, 5, 1, 0, 1),
       stroke(vk, selectStage(fast, capacity, sleet::stroke,
-          sleet::stroke_fast, sleet::stroke_fast_pan), 3, 1, 0, 1),
+          sleet::stroke_fast, sleet::stroke_fast_pan, sleet::stroke_pan), 3, 1, 0, 1),
       vertices(vk, selectStage(fast, capacity, sleet::fit_vertices,
           sleet::fit_vertices_fast, sleet::fit_vertices_fast_pan), 2, 1, 1, 1),
       relight(vk, sleet::relight, 4, 1, 1, 2),
       synthPlainEvidence(vk, selectStage(fast, capacity, sleet::synth_plain_evidence,
-          sleet::synth_plain_evidence_fast, sleet::synth_plain_evidence_fast_pan), 5, 1, 0, 2),
+          sleet::synth_plain_evidence_fast, sleet::synth_plain_evidence_fast_pan,
+          sleet::synth_plain_evidence_pan), 5, 1, 0, 2),
       synthTimed(vk, fast ? std::span<const uint32_t>(sleet::synth_timed_fast)
                          : std::span<const uint32_t>(sleet::synth_timed), 5, 1, 1, 2),
       hudDetect(vk, sleet::hud_detect, 2, 4, 0, 1),

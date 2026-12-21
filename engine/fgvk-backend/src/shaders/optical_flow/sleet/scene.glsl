@@ -37,6 +37,10 @@ const ivec2 regionalOrigin=ivec2(672,406);     // 112x58
 // Below the 448x232 alternate grid. Both HUD and context cover 80x180 runs.
 #define HUD_ORIGIN ivec2(0,240)
 const ivec2 subjectOrigin=ivec2(128,240);      // 160x90 on a Fast pan
+// Confidence-weighted subject displacement and local background motion.
+// These two 160x90 grids fit below the existing Fast subject field.
+const ivec2 nearOrigin=ivec2(128,330);
+const ivec2 farOrigin=ivec2(288,330);
 const ivec2 strokeOrigin=ivec2(448,59);        // 320x180, or zoom offsets
 const ivec2 contextOrigin=ivec2(448,240);      // 80x180
 // Pan and stationary labels share 80x90 texels at the bottom of the

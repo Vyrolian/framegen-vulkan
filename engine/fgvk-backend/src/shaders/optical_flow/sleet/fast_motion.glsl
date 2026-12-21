@@ -2,12 +2,12 @@
 
 // Project the four fitted motions separately. Interpolating displacements
 // first can sample a third surface between a moving subject and the camera.
-void resolveFast(ivec2 p,PanelEdge edge,ivec2 origin,ivec2 here,bool pan){
+void resolveFast(ivec2 p,PanelEdge edge,ivec2 origin,ivec2 here,vec4 scene){
 #ifdef SLEET_PAN_EDGE
     vec2 backdrop=vec2(0.),rigidShift=vec2(0.);
     vec3 under=vec3(0.);
     float coverage=0.;
-    if(pan){
+    if(scene.x==PAN){
         loadLabels(origin,true);
         barrier();
         vec4 rigid=label[here.x/32];
@@ -24,6 +24,10 @@ void resolveFast(ivec2 p,PanelEdge edge,ivec2 origin,ivec2 here,bool pan){
             coverage=rigid.z*labelCoverage((vec2(p)+1.)*pixel,rigidShift,true);
         }
     }
+#endif
+#ifdef SLEET_PAN_LAYERS
+    PanLayers layers;
+    if(isPan(scene))layers=selectPanLayers(vec2(p)+1.);
 #endif
     vec4 nodes[4];
     vec4 fade;
@@ -85,6 +89,9 @@ void resolveFast(ivec2 p,PanelEdge edge,ivec2 origin,ivec2 here,bool pan){
             vec3 ink=projectLabel(uv,rigidShift,coverage,true,alpha);
             color=revealLabelBackground(mix(color,ink,alpha),uv,backdrop,under,alpha);
         }
+#endif
+#ifdef SLEET_PAN_LAYERS
+        if(isPan(scene))color=blendPanLayers(uv,layers,color,a,b,coverage);
 #endif
         if(edge.overlaps){
             float across=panelDistance(q.x,edge.left);
