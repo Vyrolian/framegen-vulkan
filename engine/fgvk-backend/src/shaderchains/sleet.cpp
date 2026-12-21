@@ -27,6 +27,11 @@ OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16)
       relight(vk, sleet::relight, 4, 1, 1, 2),
       synthPlainEvidence(vk, sleet::synth_plain_evidence, 5, 1, 0, 2),
       synthTimed(vk, sleet::synth_timed, 5, 1, 1, 2),
+      hudDetect(vk, sleet::hud_detect, 2, 1, 0, 1),
+      hudInfer(vk, fp16 ? std::span<const uint32_t>(sleet::hud_infer_fp16)
+                        : std::span<const uint32_t>(sleet::hud_infer), 3, 3, 0, 1),
+      hudFill(vk, sleet::hud_fill, 4, 2, 0, 1),
+      hudRestore(vk, sleet::hud_restore, 5, 1, 1, 1),
       motion(fp16 ? vk::Buffer(vk, sleet::motion_weights_fp16)
                   : vk::Buffer(vk, sleet::motion_weights_fp32)),
       confidence(fp16 ? vk::Buffer(vk, sleet::confidence_weights_fp16)
@@ -52,8 +57,8 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
 
     // Keep the referenced images stable while building the two phases.
     // Two luma pyramids, one raw and one refined image per search
-    // level (four seeds and the filtered field), and ten fixed images.
-    scratch.reserve(2 * (levelCount - 1) + 2 * (levelCount - quarterLevel) + 10);
+    // level (four seeds and the filtered field), and fourteen fixed images.
+    scratch.reserve(2 * (levelCount - 1) + 2 * (levelCount - quarterLevel) + 14);
     [[maybe_unused]] const size_t reserved = scratch.capacity();
     const auto image = [&](VkExtent2D extent, VkFormat format,
             VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) -> const vk::Image* {
@@ -83,6 +88,10 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
     // Exposure changes reuse this allocation for the 321x181 overlay
     // and 82x92 surface lattices. Keep all fits at full precision.
     const auto& light = *image({2 * 321, 181}, VK_FORMAT_R32G32B32A32_SFLOAT);
+    const auto& flags = *image(hudGroups, VK_FORMAT_R32_UINT);
+    const auto& matte = *image({1280, 720}, VK_FORMAT_R8G8B8A8_UNORM);
+    const auto& cleanA = *image(ctx.sourceExtent, VK_FORMAT_R8G8B8A8_UNORM);
+    const auto& cleanB = *image(ctx.sourceExtent, VK_FORMAT_R8G8B8A8_UNORM);
     // The images live in `scratch` for this object's whole life, so their handles stay valid for motionImages().
     motionHandles = MotionImages{dense.handle(), competing.handle(), quarter, VK_FORMAT_R16G16B16A16_SFLOAT};
     // A reallocation would leave the image pointers above dangling.
@@ -164,13 +173,26 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
         passes.push_back({ManagedShaderBuilder().sampler(ctx.eabSampler).sampled(first).sampled(last).sampled(dense)
             .storage(competing).build(ctx.vk, ctx.pool, shaders.stroke),
             {(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16}, "of-stroke"});
+        // Keep the original pair for motion and lighting. Only synthesis projects
+        // the cleaned pair, shared by every timestamp in this phase.
+        const auto hud = [&]() {
+            ManagedShaderBuilder pass;
+            static_cast<void>(pass.sampler(nearest).sampled(first).sampled(last));
+            return pass;
+        };
+        passes.push_back({hud().storage(flags).build(ctx.vk, ctx.pool, shaders.hudDetect),
+            hudGroups, "of-hud-detect"});
+        passes.push_back({hud().sampled(flags).storage(cleanA).storage(cleanB).storage(matte)
+            .build(ctx.vk, ctx.pool, shaders.hudInfer), hudGroups, "of-hud-infer"});
+        passes.push_back({hud().sampled(flags).sampled(matte).storage(cleanA).storage(cleanB)
+            .readWriteStorage().build(ctx.vk, ctx.pool, shaders.hudFill), hudGroups, "of-hud-fill"});
         // The output sets rotate while each phase shares one fitted field.
         static_assert(offsetof(ConstantBuffer, timestamp) == 28);
         for (size_t i = 0; i < outputs.size(); ++i) {
             const auto& time = ctx.constantBuffers.at(i % ctx.constantBuffers.size());
             const auto bind = [&]() {
                 auto pass = twoSamplers();
-                static_cast<void>(pass.sampled(first).sampled(last).sampled(dense).sampled(competing)
+                static_cast<void>(pass.sampled(cleanA).sampled(cleanB).sampled(dense).sampled(competing)
                     .sampled(light).storage(outputs.at(i)));
                 return pass;
             };
@@ -181,6 +203,8 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
                     .storage(light).buffer(time).build(ctx.vk, ctx.pool, shaders.relight),
                 bind().build(ctx.vk, ctx.pool, shaders.synthPlainEvidence),
                 bind().buffer(time).build(ctx.vk, ctx.pool, shaders.synthTimed),
+                hud().sampled(flags).sampled(cleanA).sampled(cleanB).storage(outputs.at(i))
+                    .readWriteStorage().buffer(time).build(ctx.vk, ctx.pool, shaders.hudRestore),
             });
         }
     }

@@ -79,7 +79,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         sleetFlow.emplace(ctx.vk, shaders.useHalf);
         setupSleet(ctx, *sleetFlow, sources, outputs);
         std::clog << "framegen-vulkan: optical flow: model=sleet precision="
-                  << (shaders.useHalf ? "fp16" : "fp32") << " grid=896x464 capacity="
+                  << (shaders.useHalf ? "fp16" : "fp32") << " grid=896x464 hud=neural capacity="
                   << ctx.constantBuffers.size() << '\n';
         return;
     }
@@ -331,6 +331,8 @@ void OpticalFlow::synthesize(const Ctx& ctx, const vk::CommandBuffer& cmd,
         const auto& shader = timestamp == 0.5F ? pass.midpoint : pass.timed;
         shader.dispatch(ctx.vk, cmd, synthesisGroups);
         mark("optical-flow-synthesis");
+        pass.restore.dispatch(ctx.vk, cmd, hudGroups);
+        mark("of-hud-restore");
         return;
     }
     const auto& passes = synthesis.at(frame % 2).at(output);

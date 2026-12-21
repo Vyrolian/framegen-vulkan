@@ -9,6 +9,8 @@ import struct
 import subprocess
 import tempfile
 
+from sleet_hud import hud_layers
+
 DIRECTORY = Path(__file__).resolve().parents[1] / "fgvk-backend/src/shaders/optical_flow"
 SHADERS = (
     ("half_luma", "half_luma", ()),
@@ -45,6 +47,11 @@ SHADERS = (
 
 
 SLEET_SHADERS = (
+    ("hud_detect", "hud_detect", ()),
+    ("hud_infer", "hud_infer", ()),
+    ("hud_infer_fp16", "hud_infer", ("USE_FP16",)),
+    ("hud_fill", "hud_fill", ()),
+    ("hud_restore", "hud_restore", ()),
     ("estimate", "estimate", ()),
     ("stroke", "stroke", ()),
     ("fit_vertices", "fit_vertices", ()),
@@ -168,4 +175,10 @@ if __name__ == "__main__":
     action = check if parser.parse_args().check else generate
     action(DIRECTORY, SHADERS, "optical_flow", local_weights(DIRECTORY / "local24k.f32"))
     sleet = DIRECTORY / "sleet"
+    layers = sleet / "hud_layers.glsl"
+    network = hud_layers(sleet / "hud.f32")
+    if action is generate:
+        layers.write_text(network)
+    elif not layers.exists() or layers.read_text() != network:
+        raise SystemExit(f"Stale HUD layers. Run {Path(__file__).name}.")
     action(sleet, SLEET_SHADERS, "sleet", local_weights(sleet / "sleet.f32", True))

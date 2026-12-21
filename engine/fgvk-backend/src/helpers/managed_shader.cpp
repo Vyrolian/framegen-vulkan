@@ -45,6 +45,11 @@ ManagedShaderBuilder& ManagedShaderBuilder::sampleds(
 }
 
 
+ManagedShaderBuilder& ManagedShaderBuilder::readWriteStorage() {
+    this->readWrite = true;
+    return *this;
+}
+
 ManagedShaderBuilder& ManagedShaderBuilder::storage(const vk::Image& image) {
     this->storageImages.push_back(std::ref(image));
     return *this;
@@ -104,11 +109,12 @@ ManagedShader ManagedShaderBuilder::build(const vk::Vulkan& vk,
                 .layerCount = 1
             }
         });
+    constexpr VkAccessFlags both = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     for (const auto& img : this->storageImages)
         barriers.push_back({
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
-            .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .srcAccessMask = readWrite ? both : VkAccessFlags{VK_ACCESS_SHADER_READ_BIT},
+            .dstAccessMask = readWrite ? both : VkAccessFlags{VK_ACCESS_SHADER_WRITE_BIT},
             .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
             .newLayout = VK_IMAGE_LAYOUT_GENERAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,

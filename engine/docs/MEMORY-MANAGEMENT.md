@@ -36,6 +36,8 @@ Allocation or binding failure propagates to the owning construction path. A succ
 
 Transfer-only images, including Native Resolution scratch images, omit image views because Vulkan does not permit them for transfer-only usage. Sampled, storage and attachment images retain their views; import/export ownership is unchanged.
 
+Sleet's neural HUD passes use four pooled scratch images per context. Two 2560×1440 RGBA8 backgrounds, a 1280×720 RGBA8 mask and an 80×45 R32_UINT tile map total 33,192,000 bytes before device alignment. All output timestamps share them. Detection and inference overwrite every tile on each source pair. Fill updates the backgrounds in place, and restoration updates each synthesized output in place. Both passes use compute read/write dependencies and read only their own pixels from the images they modify.
+
 ### Internal image pooling
 
 `ImageMemoryPool` reduces separate Vulkan allocation calls for the many LSFG model intermediates. Each block has one memory type and a linear cursor. Binding searches existing blocks of the selected type, aligns the cursor to the image requirement, and reserves a non-overlapping range. The cursor rejects invalid alignment, arithmetic overflow, and requests that do not fit without changing its position.

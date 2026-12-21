@@ -70,10 +70,12 @@ namespace fgvk::backend {
             vk::Shader aggregate, evidence, hud;
             vk::Buffer motion, confidence;
         };
+        static constexpr VkExtent2D hudGroups{2560 / 32, 1440 / 32};
         struct Sleet {
             Sleet(const vk::Vulkan& vk, bool fp16);
             vk::Shader luma, downLuma, search, wideSearch, filter, fine, scale, midpoint, fitSdr8,
                 aggregateTrust, chooseLayer, estimate, stroke, vertices, relight, synthPlainEvidence, synthTimed;
+            vk::Shader hudDetect, hudInfer, hudFill, hudRestore;
             vk::Buffer motion, confidence;
         };
         std::optional<Sleet> sleetFlow;
@@ -92,7 +94,7 @@ namespace fgvk::backend {
         };
         std::array<std::vector<Synthesis>, 2> synthesis;
         struct SleetOutput {
-            ManagedShader vertices, relight, midpoint, timed;
+            ManagedShader vertices, relight, midpoint, timed, restore;
         };
         std::array<std::vector<SleetOutput>, 2> sleetOutputs;
         VkExtent2D synthesisGroups;

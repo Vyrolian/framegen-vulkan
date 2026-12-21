@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#define DETECT
+#include "hud_inputs.glsl"
+layout(binding=48,r32ui) uniform writeonly uimage2D tiles;
+
+float lum(vec3 c){return dot(c,vec3(1./3.));}
+float maximum(vec3 c){return max(c.r,max(c.g,c.b));}
+shared vec4 totals[8],moments[8];
+
+vec4 pairEnergy(vec3 a,vec3 b){
+    vec3 x=a-lum(a),y=b-lum(b);
+    return vec4(2.*dot(a,b),dot(a,a)+dot(b,b),2.*dot(x,y),dot(x,x)+dot(y,y));
+}
+float edge(vec3 a,vec3 b){
+    float alignment=dot(a,b)-.68*.5*(dot(a,a)+dot(b,b));
+    vec2 ca=a.rb-a.g,cb=b.rb-b.g;
+    float ink=dot(ca,cb)-.38*(dot(ca,ca)+dot(cb,cb));
+    return smoothstep(.0025,.014,alignment)+1.35*smoothstep(.0015,.009,ink);
+}
+void main(){
+    vec3 a[4],b[4];
+    float motion=0.,still=0.;
+    for(int k=0;k<4;k++){
+        ivec2 p=quadOrigin()+corner(k);
+        a[k]=readSource(0,p);
+        b[k]=readSource(1,p);
+        float d=maximum(abs(a[k]-b[k]));
+        motion+=smoothstep(.02,.15,d);
+        still+=float(d<.045 && min(min(a[k].r,a[k].g),a[k].b)>.79);
+    }
+    float x=edge(a[0]-a[1],b[0]-b[1])+edge(a[2]-a[3],b[2]-b[3]);
+    float y=edge(a[0]-a[2],b[0]-b[2])+edge(a[1]-a[3],b[1]-b[3]);
+    vec4 s=subgroupAdd(vec4(x,y,motion,still));
+    vec4 power=subgroupAdd(pairEnergy(a[0]-a[1],b[0]-b[1])+pairEnergy(a[2]-a[3],b[2]-b[3])
+                          +pairEnergy(a[0]-a[2],b[0]-b[2])+pairEnergy(a[1]-a[3],b[1]-b[3]));
+    if(subgroupElect()){totals[gl_SubgroupID]=s;moments[gl_SubgroupID]=power;}
+    barrier();
+    if(gl_LocalInvocationIndex!=0u)return;
+    vec4 sum=vec4(0.),e=vec4(0.);
+    for(int i=0;i<8;i++){sum+=totals[i];e+=moments[i];}
+    float detail=min(sum.x,sum.y),peak=max(sum.x,sum.y);
+    bool sharedColour=e.z>.54*e.w && e.z>1.5 && e.z>.095*e.y;
+    bool sharedDetail=e.x>.81*e.y && e.x>4.;
+    // Publish regional evidence even when this tile barely moves.
+    bool strong=detail>=9. && (sharedColour || sharedDetail);
+    bool colour=detail>=6. && e.z>.47*e.w && e.z>1.2 && e.z>.11*e.y;
+    bool found=detail+.20*peak>=5. &&
+        (sharedColour || sharedDetail || (detail>=3. && (e.z>.12*e.w || e.x>.28*e.y)));
+    // A tile boundary may leave only the parallel stems of a letter.
+    bool stems=detail<3. && peak>22. && e.z>.50*e.w && e.z>1.5;
+    found=(found || stems) && sum.z>22. && sum.w<24.;
+    uint bits=(strong?1u:0u)|(colour?2u:0u)|(found?4u:0u);
+    imageStore(tiles,ivec2(gl_WorkGroupID.xy),uvec4(bits));
+}

@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "hud_inputs.glsl"
+layout(binding=0) uniform Constants {layout(offset=28) float timestamp;};
+layout(binding=35) uniform texture2D cleanA;
+layout(binding=36) uniform texture2D cleanB;
+layout(binding=48,rgba8) uniform image2D result;
+
+void main(){
+    if(!selected())return;
+    for(int k=0;k<4;k++){
+        ivec2 p=quadOrigin()+corner(k);
+        vec4 a=texelFetch(sampler2D(cleanA,pointSampler),p,0);
+        vec3 b=texelFetch(sampler2D(cleanB,pointSampler),p,0).rgb;
+        vec3 original=mix(readSource(0,p),readSource(1,p),timestamp);
+        vec3 motion=imageLoad(result,p).rgb-mix(a.rgb,b,timestamp);
+        imageStore(result,p,vec4(original+(1.-a.a)*motion,1.));
+    }
+}

@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "hud_inputs.glsl"
+layout(binding=35) uniform texture2D matte;
+layout(binding=48,rgba8) uniform image2D cleanA;
+layout(binding=49,rgba8) uniform image2D cleanB;
+
+// Two extra rows and columns on each side cover the background ring.
+shared vec4 left[400],right[400];
+void main(){
+    if(!selected())return;
+    ivec2 origin=ivec2(gl_WorkGroupID.xy)*16;
+    for(int j=int(gl_LocalInvocationIndex);j<400;j+=256){
+        ivec2 q=clamp(origin+ivec2(j%20,j/20)-2,ivec2(0),ivec2(1279,719));
+        vec4 a=texelFetch(sampler2D(matte,pointSampler),q,0);
+        vec4 good=1.-smoothstep(vec4(.03),vec4(.16),a);
+        vec3 x=vec3(0),y=x;
+        for(int k=0;k<4;k++){
+            ivec2 p=2*q+corner(k);
+            x+=readSource(0,p)*good[k];
+            y+=readSource(1,p)*good[k];
+        }
+        left[j]=vec4(x,dot(good,vec4(1)));
+        right[j]=vec4(y,max(max(a.x,a.y),max(a.z,a.w)));
+    }
+    barrier();
+    ivec2 local=ivec2(gl_LocalInvocationID.xy);
+    int j=42+local.x+20*local.y;
+    float peak=0.,votes=0.;
+    vec4 av=vec4(0);
+    vec3 bv=vec3(0);
+    for(int i=-2;i<=2;i++)for(int k=-2;k<=2;k++){
+        int index=j+i*20+k;
+        if(abs(i)<=1&&abs(k)<=1)peak=max(peak,right[index].w);
+        votes+=smoothstep(.15,.55,right[index].w);
+        av+=left[index];
+        bv+=right[index].rgb;
+    }
+    ivec2 q=quadOrigin();
+    vec4 mask=texelFetch(sampler2D(matte,pointSampler),q/2,0);
+    float support=smoothstep(2.,6.,votes);
+    float inv=1./max(1.,av.w);
+    for(int k=0;k<4;k++){
+        ivec2 p=q+corner(k);
+        float a=mask[k];
+        float fill=max(clamp((a-.19)/.5,0.,1.),.74*clamp((peak-.20)/.5,0.,1.))*min(1.,av.w*.06);
+        vec3 x=readSource(0,p),y=readSource(1,p);
+        vec3 first=mix(x,mix(imageLoad(cleanA,p).rgb,av.rgb*inv,fill),support);
+        vec3 last=mix(y,mix(imageLoad(cleanB,p).rgb,bv*inv,fill),support);
+        // Fit transmission from the observed and inferred background changes.
+        vec3 delta=last-first,obs=y-x;
+        float agree=1.-min(1.,dot(abs(obs),vec3(1./3.))*16.);
+        float e=dot(delta,delta);
+        float coverage=clamp(1.-dot(obs,delta)/max(1e-5,e),0.,1.);
+        vec3 residual=obs-(1.-coverage)*delta;
+        float fit=1.-smoothstep(.01,.045,dot(residual,residual));
+        a=mix(a,coverage,.68*fit*smoothstep(.012,.09,e)*smoothstep(.18,.62,a));
+        a+=(1.-a)*agree*clamp((a-.36)/.3,0.,1.);
+        imageStore(cleanA,p,vec4(first,a*support));
+        imageStore(cleanB,p,vec4(last,1.));
+    }
+}
