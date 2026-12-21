@@ -465,8 +465,69 @@ vec4 fitLabel(ivec2 at,bool pan){
     return vec4(subgroupShuffle(v.xy,uint(best)),(home<0.||locked>=3)?0.:smoothstep(.95,2.4,high),0.);
 }
 
-// Stage the motion on the shared grids once for all pixels in the tile.
-// Every invocation reaches the final barrier, including stationary tiles.
+// Cover the 64x16 tile and the reach of recoverCrossing with 12x26
+// HUD runs. Out-of-bounds runs cannot vote, even at the screen edge.
+shared vec4 crossing[8];
+shared vec4 trajectory;
+shared vec2 crossingCenter;
+void findCrossing(ivec2 origin){
+    int lane=int(gl_LocalInvocationIndex);
+    ivec2 at=ivec2(0);
+    float v=0.;
+    for(int i=lane;i<12*26;i+=256){
+        ivec2 cell=origin/ivec2(32,8)+ivec2(i%12-5,i/12-12);
+        if(any(lessThan(cell,ivec2(0))) || any(greaterThanEqual(cell,ivec2(80,180))))continue;
+        float value=texelFetch(competingMotion,HUD_ORIGIN+cell,0).w;
+        if(abs(value)>abs(v)){at=cell;v=value;}
+    }
+    float top=subgroupMax(abs(v));
+    if(lane==subgroupMin(top==abs(v)?lane:256))
+        crossing[gl_SubgroupID]=vec4(at*ivec2(32,8)+ivec2(16,4),v,top);
+}
+
+// Sample the fitted motions surrounding the strongest crossing.
+// A thin line behind text can lose its motion over several grid cells.
+vec4 crossingMotion(out vec2 center){
+    int k=int(gl_SubgroupInvocationID);
+    vec4 item=crossing[k%8];
+    float score=subgroupMax(item.w);
+    vec4 seed=subgroupShuffle(item,uint(subgroupMin(score==item.w?k:32)));
+    center=seed.xy;
+    if(score<=.06)return vec4(0.);
+    vec2 d=vec2(k%8,k/8)-vec2(3.5,1.5);
+    vec2 p=seed.xy+d*vec2(34.,24.);
+    vec2 v=texelFetch(relightField,clamp(ivec2(round(p/8.)),ivec2(0),ivec2(320,180)),0).xy;
+    bool inside=all(lessThan(abs(p*pixel-.5),vec2(.5)));
+    // Text alone cannot justify replacing the warp. Require several
+    // large light changes across the surrounding scene as well.
+    float a=textureLod(first,p*pixel,0).g;
+    float b=textureLod(last,p*pixel,0).g;
+    float contrast=subgroupAdd(inside?smoothstep(.35,.55,abs(a-b)):0.);
+    if(contrast<=2.)return vec4(0.);
+    float w=inside?smoothstep(10.,21.,length(v)):0.;
+    if(subgroupAdd(w)<3.)return vec4(0.);
+    // Choose a mode before averaging. Opposite motions must not cancel.
+    float votes=0.;
+    for(int i=0;i<32;i++){
+        vec3 other=subgroupShuffle(vec3(v,w),uint(i));
+        votes+=other.z*(1.-smoothstep(1.,7.,length(v-other.xy)));
+    }
+    float best=subgroupMax(w*votes);
+    int leader=subgroupMin(w*votes==best?k:32);
+    vec2 mode=subgroupShuffle(v,uint(leader));
+    w*=1.-smoothstep(2.,7.,length(mode-v));
+    // Prefer the ray on the side where motion is still coherent. If
+    // both sides support it, infer the exposed side from the change in
+    // brightness. Swapping the images reverses both votes.
+    float mass=max(.01,subgroupAdd(w));
+    vec2 flow=subgroupAdd(v*w)/mass;
+    float side=subgroupAdd(sign(dot(v,p-seed.xy))*w)/mass;
+    float source=abs(side)>.28?step(side,0.):step(seed.z,0.);
+    float support=smoothstep(3.,7.,best)*smoothstep(2.,4.,contrast);
+    return vec4(flow,source,support*smoothstep(.06,.105,score));
+}
+
+// The scene decision is uniform across the workgroup.
 void loadMotion(ivec2 origin,bool pan,bool sweep){
     int lane=int(gl_LocalInvocationIndex);
     if(gl_SubgroupID<2u){
@@ -474,6 +535,8 @@ void loadMotion(ivec2 origin,bool pan,bool sweep){
         vec4 motion=fitLabel(origin/ivec2(32,16)+ivec2(tile,0),pan);
         if(gl_SubgroupInvocationID==0u)label[tile]=motion;
     }
+    // A pan already has a dedicated camera field and visibility tests.
+    if(!pan)findCrossing(origin);
     // Leave the first two subgroups free for the label fits.
     int vertex=lane-224;
     if(vertex>=0 && vertex<27){
@@ -523,6 +586,16 @@ void loadMotion(ivec2 origin,bool pan,bool sweep){
         rays[lane]=ray;
         supports[lane]=weights;
         rayMass[lane]=residual[lane].z+weights.x+ray.w+clearRay[lane].z+clearRay[lane].w;
+    }
+    barrier();
+    if(pan)return;
+    if(gl_SubgroupID==0u){
+        vec2 center;
+        vec4 guide=crossingMotion(center);
+        if(gl_SubgroupInvocationID==0u){
+            trajectory=guide;
+            crossingCenter=center;
+        }
     }
     barrier();
 }

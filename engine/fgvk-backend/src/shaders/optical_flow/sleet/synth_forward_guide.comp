@@ -572,6 +572,47 @@ vec3 resolveStationary(vec2 at,vec3 a,vec3 b,vec3 world,Projection projection,
     return mix(mix(world,corrected,hudWeight()),mid,keep);
 }
 
+// Extend one visible ray across broken high-contrast edges. Fade before
+// the search boundary and behind the crossing. Keep the endpoint exact.
+vec3 recoverCrossing(vec2 uv,vec3 a,vec3 b,vec3 mid,vec3 c){
+    vec4 guide=trajectory;
+    if(guide.w<=0.)return c;
+    vec2 offset=uv*outputSize-crossingCenter;
+    float reach=1.-smoothstep(142.,174.,max(abs(offset.x),1.8*abs(offset.y)));
+    float side=dot(offset,normalize(guide.xy))*(1.-2.*guide.z);
+    float gain=reach*smoothstep(-33.,-10.,side)*guide.w*hudWeight();
+    if(gain<=0.)return c;
+    vec2 off=guide.xy*pixel;
+    vec3 l=textureLod(first,uv+TO_FIRST(off),0).rgb;
+    vec3 r=textureLod(last,uv-TO_LAST(off),0).rgb;
+    vec3 moved=mix(l,r,guide.z);
+    // The exposed ray can itself cross a stationary coloured edge.
+    vec3 other=mix(r,l,guide.z);
+    vec3 paired=guide.z==0.?textureLod(last,uv+TO_FIRST(off),0).rgb:
+                            textureLod(first,uv-TO_LAST(off),0).rgb;
+    float echo=smoothstep(.01,.08,dot(moved-moved.g,paired-paired.g));
+    moved=mix(moved,other,echo);
+    // Use the unwarped pair to restore stationary colour. A dark panel
+    // can hide the moving surface in both images, even beside bright sky.
+    vec3 ah=a-a.g,bh=b-b.g;
+    vec3 sharedColor=min(a,b);
+    float ink=smoothstep(.005,.035,dot(ah,bh))*smoothstep(.25,.42,max(sharedColor.r,max(sharedColor.g,sharedColor.b)));
+    float light=max(a.g,b.g);
+    float sky=0.;
+    for(int k=0;k<4;k++){
+        vec2 p=uv+vec2((k&1)*2-1,(k>>1)*2-1)*4.*pixel;
+        sky+=.25*max(textureLod(first,p,0).g,textureLod(last,p,0).g);
+    }
+    float dark=1.-smoothstep(.27,.38,light);
+    float panel=dark*max(1.-smoothstep(.095,.145,min(a.g,b.g)),1.-smoothstep(.54,.70,sky));
+    float spill=smoothstep(.025,.13,c.g-light);
+    vec3 color=mix(moved,mix(c,mid,spill),panel);
+    vec3 span=b-a;
+    float u=clamp(dot(color-mid,span)/(.001+dot(span,span))+TO_FIRST(.5),0.,1.);
+    color=mix(color,mix(a,b,mix(u,TO_FIRST(.5),.65)),ink);
+    return mix(c,color,gain);
+}
+
 // A workgroup can straddle the moving edge of one side panel.
 // Resolve the covered pixels in panel coordinates after reconstruction.
 struct PanelEdge {
@@ -690,6 +731,7 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
             }
             c=mix(c,mid,mark);
         }
+        if(!pan)c=recoverCrossing(uv,a,b,mid,c);
         if(edge.overlaps){
             float across=panelDistance(q.x,edge.left);
             if(across<edge.width)c=panelColor(q,edge.fit,across,edge.left?1.:-1.);

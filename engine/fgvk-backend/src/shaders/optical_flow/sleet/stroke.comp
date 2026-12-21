@@ -96,6 +96,7 @@ void layers(bool pan){
     vec2 match=vec2(0.),power=vec2(0.);
     vec4 tint=vec4(0.);
     vec4 stable=vec4(0.);
+    vec2 tone=vec2(0.);
     float dots=0.;
     [[unroll]] for(int i=0;i<2;i++){
         vec2 uv=vec2(start+ivec2(i*2+1,1))/resolution;
@@ -125,6 +126,7 @@ void layers(bool pan){
             u-=u.yzwx;v-=v.yzwx;
             tint+=vec4(dot(u,u),dot(v,v),dot(u,v),smoothstep(.37,.54,peak));
         }
+        tone+=vec2(dot(a,vec4(1./256.)),dot(b,vec4(1./256.)));
         vec4 ga=a-a.yzwx,gb=b-b.yzwx;
         match+=crossTerm.xy+crossTerm.zw;
         power+=squares.xy+squares.zw;
@@ -181,6 +183,10 @@ void layers(bool pan){
     // Count the 2x2 cores across the 32x8 run. A large filled
     // surface should not qualify as a small overlay.
     dots=subgroupAdd(dots);
+    // The two gathers per lane cover this entire 32x8 run. Keep the
+    // sign of the light change so reversing the inputs swaps the ray.
+    tone=subgroupAdd(tone);
+    float crossing=(tone.y-tone.x)*smoothstep(1.5,3.,run.y)*smoothstep(.50,.74,max(tone.x,tone.y));
     float isolated=step(.5,dots)*(1.-smoothstep(10.,20.,dots));
     float hasEdge=subgroupMax(energy);
     if(gl_SubgroupInvocationID==0u)lineSupport[gl_SubgroupID]=vec3(novel,hasEdge,run.x);
@@ -210,7 +216,7 @@ void layers(bool pan){
     if(gl_SubgroupInvocationID==0u){
         ivec2 cell=ivec2(tile.x/4,tile.y);
         imageStore(outputChoice,contextOrigin+cell,line);
-        imageStore(outputChoice,HUD_ORIGIN+cell,vec4(run.x*smoothstep(2.,4.,nearby),run.y,isolated,0.));
+        imageStore(outputChoice,HUD_ORIGIN+cell,vec4(run.x*smoothstep(2.,4.,nearby),run.y,isolated,crossing));
     }
 }
 

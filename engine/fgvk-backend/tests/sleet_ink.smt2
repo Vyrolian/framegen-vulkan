@@ -76,12 +76,31 @@
                   (= 1 (+ (prefer share bias) (prefer (- 1 share) (- bias)))))))
 (check-sat)
 (pop)
-; Timed synthesis scales both interventions with the nearer endpoint.
+; Timed synthesis scales interventions with the nearer endpoint.
 (define-fun scale ((t Real)) Real (ite (< t 0.5) (* 2 t) (* 2 (- 1 t))))
 (assert (unit time))
+(push)
 (assert (not (and (unit (scale time))
                   (= (scale time) (scale (- 1 time)))
                   (= (scale 0) (scale 1) 0)
                   (= (scale 0.5) 1)
                   (<= -1 (* bias (scale time)) 1))))
+(check-sat)
+(pop)
+; A crossing uses the signed change only when neither side dominates.
+; Zero change never enables recovery.
+(declare-const votes Real)
+(declare-const change Real)
+(define-fun ray ((v Real) (d Real)) Real
+  (ite (or (< v (- 0.28)) (> v 0.28)) (ite (< v 0) 1.0 0.0) (ite (< d 0) 1.0 0.0)))
+(push)
+(assert (not (= change 0)))
+(assert (not (= 1 (+ (ray votes change) (ray (- votes) (- change))))))
+(check-sat)
+(pop)
+; The displacement from the temporal blend changes sign with the span.
+(define-fun inkFit ((r Real) (t Real)) Real
+  (+ (* 0.35 (clip (+ r t))) (* 0.65 t)))
+(assert (not (and (unit (inkFit ratio time))
+                  (= 1 (+ (inkFit ratio time) (inkFit (- ratio) (- 1 time)))))))
 (check-sat)
