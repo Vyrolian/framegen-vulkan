@@ -409,8 +409,9 @@ vec4 fitLabel(ivec2 at,bool pan){
     int rank=int(gl_SubgroupInvocationID);
     vec2 mid=vec2(at*ivec2(32,16))+vec2(16,8);
     ivec2 q=at+ivec2(rank%7,rank/7)-ivec2(3,1);
+    vec2 cam=vec2(0.);
     if(pan){
-        vec2 cam=sceneAt(mid).xy;
+        cam=sceneAt(mid).xy;
         q=ivec2(floor((mid+TO_FIRST(.5*cam))/vec2(32,16)+vec2(.5,0.)))+ivec2(rank%10-5,rank/10-1);
     }
     vec4 v=vec4(0.);
@@ -418,7 +419,12 @@ vec4 fitLabel(ivec2 at,bool pan){
         v=texelFetch(competingMotion,labelOrigin(ivec2(extent))+q,0);
     if(pan){
         vec2 d=(vec2(q)+.5)*vec2(32,16)-TO_FIRST(v.xy)-mid;
-        v.z*=(1.-smoothstep(100.,180.,abs(d.x)))*(1.-smoothstep(26.,39.,abs(d.y)));
+        // A fast camera warp can carry lettering beyond the label fit.
+        // Extend strong stroke matches by at most two tiles, limited
+        // by the excess camera travel and the gap between the tracks.
+        float extra=clamp(min(abs(cam.x)-100.,abs(cam.x-v.x)),0.,64.);
+        float distanceX=abs(d.x)-extra*smoothstep(.65,.84,v.w);
+        v.z*=(1.-smoothstep(100.,180.,distanceX))*(1.-smoothstep(26.,39.,abs(d.y)));
         if(subgroupMax(v.z)<.25)return vec4(0.);
         float votes=0.;
         for(int i=0;i<32;i++){
