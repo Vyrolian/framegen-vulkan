@@ -117,6 +117,8 @@ namespace fgvk::layer {
         std::unique_ptr<std::atomic<uint64_t>[]> copySource;
         bool copyTimesTried{};
 
+        // The semaphore of each image's latest acquire when it was signalled on the host, else null.
+        std::array<std::atomic<VkSemaphore>, InternalImageRing::maxCount> hostAcquires{};
         std::atomic<VkResult> sticky{VK_SUCCESS};
         std::atomic<bool> lowerSuboptimal{false};
         // D7, pacing profile only: the release wait value, application index and tail wait

@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "swapchain/gpu_stall.hpp"
 #include "swapchain/inline_generation.hpp"
 
 #include <vulkan/vulkan_core.h>
@@ -498,6 +499,10 @@ namespace fgvk::layer {
         /// before the copy of that image is enqueued or materialized; lock-free.
         void noteCopySource(uint32_t applicationIndex, uint64_t source) noexcept;
 
+        /// The application's semaphore of this image's latest acquire when the layer signalled it on the host. Null
+        /// when that signal went through the private queue.
+        [[nodiscard]] VkSemaphore hostSignalledAcquire(uint32_t applicationIndex) const noexcept;
+
         /// Sticky failure. OUT_OF_DATE, SURFACE_LOST and full-screen-exclusive
         /// loss from the lower path are kept. Submit failures are also kept.
         [[nodiscard]] VkResult stickyError() const noexcept;
@@ -518,14 +523,18 @@ namespace fgvk::layer {
         // T3b: caller holds the leaf mutex. Emits every timed copy whose timestamps are
         // available; a pending copy of pair `resubmitted` is emitted unavailable.
         void collectCopyTimestampsLocked(size_t resubmitted) noexcept;
-        // D7 stall probe, pacing profile only. create registers each owner and the
-        // destructor removes it, under one registry mutex. A single detached watchdog
-        // dumps the registered owners after an application stall.
+        // Stall watchdog. create registers each owner and the destructor removes it, under one registry mutex. A
+        // single detached thread recovers a stuck GPU copy (gpu_stall.hpp), and with the pacing profile also dumps the
+        // registered owners after an application stall (D7).
         static void registerStallProbe(const InternalSwapchainImages* owner);
         static void unregisterStallProbe(const InternalSwapchainImages* owner);
         static void stallWatchdogLoop();
         // D7b: stalledNanoseconds is the time since the last application present.
         void writeStallProbe(int64_t stalledNanoseconds) const;
+        // Signals the stuck frame's acquire semaphore again on the spare queue. Returns what happened, for the log. The
+        // caller holds the registry mutex, so the owner and its device are alive.
+        [[nodiscard]] const char* resendHostAcquire(const GpuStall& stall) const;
+        static void handleGpuStall(const GpuStallEvent& event);
         std::unique_ptr<Impl> impl;
     };
 

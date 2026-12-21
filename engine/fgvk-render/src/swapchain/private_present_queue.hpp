@@ -108,19 +108,20 @@ PresentFamilyRoute selectPresentFamilyRoute(std::span<const IncompatiblePresentQ
 // Own the changed arrays through lower vkCreateDevice. Preserve application
 // indices, priorities, flags and per-family pNext chains byte-for-byte. Append
 // one ordinary queue for the private present queue when the selected family has
-// room; the application never sees it.
+// room; the application never sees it. With wantSpare, a second one follows it when
+// the family still has room.
 class PrivatePresentQueueRequest {
 public:
     PrivatePresentQueueRequest(const VkDeviceCreateInfo& info,
             std::span<const VkQueueFamilyProperties> families,
-            std::optional<uint32_t> family) {
+            std::optional<uint32_t> family, const bool wantSpare = false) {
         if (!family || *family >= families.size()) return;
         uint64_t requestedTotal{};
         for (uint32_t i = 0; i < info.queueCreateInfoCount; ++i)
             if (info.pQueueCreateInfos[i].queueFamilyIndex == *family)
                 requestedTotal += info.pQueueCreateInfos[i].queueCount;
         if (requestedTotal >= families[*family].queueCount) return;
-        constexpr uint32_t extra = 1;
+        const uint32_t extra = wantSpare && families[*family].queueCount - requestedTotal >= 2 ? 2 : 1;
         for (uint32_t i = 0; i < info.queueCreateInfoCount; ++i) {
             const auto& requested = info.pQueueCreateInfos[i];
             if (requested.queueFamilyIndex != *family || requested.flags ||
@@ -135,6 +136,7 @@ public:
             queues[i].pQueuePriorities = priorities.data();
             queues[i].queueCount += extra;
             index = requested.queueCount;
+            if (extra == 2) spare = requested.queueCount + 1;
             break;
         }
     }
@@ -142,6 +144,7 @@ public:
         if (index) info.pQueueCreateInfos = queues.data();
     }
     std::optional<uint32_t> index;
+    std::optional<uint32_t> spare;
 private:
     std::vector<VkDeviceQueueCreateInfo> queues;
     std::vector<float> priorities;

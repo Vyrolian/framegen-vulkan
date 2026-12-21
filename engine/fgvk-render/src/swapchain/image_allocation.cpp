@@ -252,8 +252,7 @@ namespace fgvk::layer {
         }
         auto images = std::shared_ptr<InternalSwapchainImages>(
             new InternalSwapchainImages(std::move(state)));
-        if (present_diagnostics::pacingProfileEnabled())
-            registerStallProbe(images.get());
+        registerStallProbe(images.get());
         return images;
     }
 
@@ -262,8 +261,7 @@ namespace fgvk::layer {
 
     InternalSwapchainImages::~InternalSwapchainImages() {
         // Removed before impl is destroyed, so the stall watchdog never dumps a destroyed owner.
-        if (present_diagnostics::pacingProfileEnabled())
-            unregisterStallProbe(this);
+        unregisterStallProbe(this);
     }
 
     InternalImageDeviceSupport queryInternalImageSupport(const vk::Vulkan& vk,

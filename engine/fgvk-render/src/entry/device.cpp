@@ -320,6 +320,7 @@ namespace fgvk::layer::entry {
         std::optional<uint32_t> graphicsFamily;
         std::optional<uint32_t> outputFamilyIndex;
         std::optional<uint32_t> workerIndex;
+        std::optional<uint32_t> spareIndex;
         bool dmaCapable{};
         std::optional<PrivatePresentQueueRequest> graphics;
         std::optional<PrivatePresentQueueRequest> worker;
@@ -366,8 +367,9 @@ namespace fgvk::layer::entry {
                     });
                 }
             }
-            worker.emplace(graphicsInfo, privateFamilies, outputFamilyIndex);
+            worker.emplace(graphicsInfo, privateFamilies, outputFamilyIndex, true);
             workerIndex = worker->index;
+            spareIndex = worker->spare;
             if (outputFamilyIndex && !workerIndex) {
                 const std::span existing{graphicsInfo.pQueueCreateInfos, graphicsInfo.queueCreateInfoCount};
                 if (std::ranges::none_of(existing, [&](const auto& q) { return q.queueFamilyIndex == *outputFamilyIndex; })) {
@@ -380,6 +382,7 @@ namespace fgvk::layer::entry {
                         .pQueuePriorities = extraPriorities.data(),
                     });
                     workerIndex = count - 1;
+                    if (count == 2) spareIndex = 0;
                 }
             }
         }
@@ -629,6 +632,12 @@ namespace fgvk::layer::entry {
                 privateQueue->realCopyFamily = *family;
                 privateQueue->dmaCapable = queues.dmaCapable;
                 if (!privateQueue->queue) privateQueue->queue = privateQueue->realCopyQueue;
+                if (queues.spareIndex) {
+                    vk.df().GetDeviceQueue(device, *family, *queues.spareIndex, &privateQueue->spare);
+                    if (privateQueue->spare && vk.loaderdatafunc() &&
+                            (*vk.loaderdatafunc())(device, privateQueue->spare) != VK_SUCCESS)
+                        privateQueue->spare = VK_NULL_HANDLE;
+                }
                 std::cerr << "framegen-vulkan: private output queue family=" << *family << " index=" << *workerIndex
                           << " compute=" << privateQueue->realCopyQueue << " graphics=" << (privateQueue->computeOnly() ? VK_NULL_HANDLE : privateQueue->queue) << '\n';
             }
@@ -661,13 +670,15 @@ namespace fgvk::layer::entry {
         }
         // The host acquire signal needs the tail timeline and both counter functions.
         // It is also refused for the device's lifetime after a failed import.
-        const bool hostAcquireAvailable = privateQueue->tail != VK_NULL_HANDLE &&
+        if (!hostAcquireRequested()) privateQueue->hostAcquireDisabled.store(true);
+        const bool hostAcquireAvailable = hostAcquireRequested() && privateQueue->tail != VK_NULL_HANDLE &&
             vk.df().GetSemaphoreCounterValueKHR != nullptr &&
             vk.df().ImportSemaphoreFdKHR != nullptr;
         std::cerr << "framegen-vulkan: internal acquire queue: internal_prepare="
                   << 1
                   << " acquire_tail=" << (privateQueue->tail != VK_NULL_HANDLE ? 1 : 0)
                   << " host_acquire=" << (hostAcquireAvailable ? 1 : 0)
+                  << " stall_recovery=" << (hostAcquireAvailable && privateQueue->spare ? 1 : 0)
                   << '\n';
         // GPU timestamps for the real present lead and split profiling.
         if (privateQueue->queue && !privateQueue->computeOnly()) {

@@ -178,6 +178,7 @@ namespace fgvk::layer {
             const VkResult imported = impl->funcs.ImportSemaphoreFdKHR(impl->device, &importInfo);
             if (imported == VK_SUCCESS) {
                 signalledOnHost = true;
+                impl->hostAcquires.at(*index).store(semaphore, std::memory_order_relaxed);
                 if (measured) {
                     present_diagnostics::recordPacingAcquire(true, ringStarted,
                         present_diagnostics::Clock::now(), {}, tailValue, tailSeen);
@@ -190,6 +191,7 @@ namespace fgvk::layer {
         }
 
         if (!signalledOnHost) {
+            impl->hostAcquires.at(*index).store(VK_NULL_HANDLE, std::memory_order_relaxed);
             // F10, queued path: the acquire runs on the private queue under queue->mutex, as F8
             // ran it. It waits only the release value, on its timeline. No tail wait is needed for a
             // private value: this submit is on the queue that holds every earlier private batch, so
@@ -523,6 +525,11 @@ namespace fgvk::layer {
             VkSemaphore* const presentWait, bool* const consumed) {
         return static_cast<InternalSwapchainImages*>(owner)->callPrepare(callQueue, callFamily,
             applicationIndex, continuation, lowerIndex, presentWait, consumed);
+    }
+
+    VkSemaphore InternalSwapchainImages::hostSignalledAcquire(const uint32_t applicationIndex) const noexcept {
+        return applicationIndex < impl->hostAcquires.size()
+            ? impl->hostAcquires[applicationIndex].load(std::memory_order_relaxed) : VK_NULL_HANDLE;
     }
 
     VkResult InternalSwapchainImages::stickyError() const noexcept {

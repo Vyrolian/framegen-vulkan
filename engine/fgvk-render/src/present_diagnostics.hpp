@@ -3,6 +3,7 @@
 #pragma once
 
 #include "bridge_present_timing.hpp"
+#include "swapchain/gpu_stall.hpp"
 #include "swapchain/inline_generation.hpp"
 #include "swapchain/low_latency.hpp"
 #include "swapchain/submit_tag_tracker.hpp"
@@ -20,6 +21,7 @@
 #include <string>
 #include <utility>
 #include <string_view>
+#include <vector>
 
 #include <vulkan/vulkan_core.h>
 
@@ -82,10 +84,13 @@ namespace fgvk::layer::present_diagnostics {
         uint64_t source{};
         uint64_t sourceValue{};
         uint64_t stagingWait{};
+        /// The application's acquire semaphore of this frame when the layer signalled it on the host.
+        VkSemaphore hostAcquire{};
+        int64_t submittedNs{};
     };
-    /// D7c: the registry behind the FG stall probe, keyed by swapchain diagnostics context. It is
-    /// a plain object so tests can drive it directly; the free functions below wrap one instance
-    /// and return at once when the pacing profile is off.
+    /// D7c: the registry behind the FG stall probe and the GPU stall recovery, keyed by swapchain
+    /// diagnostics context. It is a plain object so tests can drive it directly; the free functions
+    /// below wrap one instance. Only the staging waits and the printed probe need the pacing profile.
     class FgTimelineLedger {
     public:
         static constexpr uint32_t recentCount = 8;
@@ -97,7 +102,12 @@ namespace fgvk::layer::present_diagnostics {
             uint32_t next{};
         };
         void noteSourceCopy(uint64_t context, VkDevice device, VkSemaphore sync,
-            PFN_vkGetSemaphoreCounterValueKHR counter, uint64_t source, uint64_t sourceValue);
+            PFN_vkGetSemaphoreCounterValueKHR counter, uint64_t source, uint64_t sourceValue,
+            VkSemaphore hostAcquire = VK_NULL_HANDLE, int64_t submittedNs = 0);
+        /// The oldest unfinished copy of each context that was submitted at least minimumAgeNs ago.
+        [[nodiscard]] std::vector<GpuStall> stalls(int64_t nowNs, int64_t minimumAgeNs) const;
+        /// Whether the context's current timeline has reached value. False for a forgotten context.
+        [[nodiscard]] bool finished(uint64_t context, uint64_t value) const;
         void noteStagingWait(uint64_t context, uint64_t value);
         void forget(uint64_t context);
         /// The probe lines, one per entry in context order, oldest record first. The counter is
@@ -108,9 +118,13 @@ namespace fgvk::layer::present_diagnostics {
         mutable std::mutex mutex;
         std::map<uint64_t, Entry> entries;
     };
-    /// D7c: records a swapchain's source copy on its FG timeline. Only with the pacing profile.
+    /// D7c: records a swapchain's source copy on its FG timeline.
     void noteFgSourceCopy(uint64_t context, VkDevice device, VkSemaphore sync,
-        PFN_vkGetSemaphoreCounterValueKHR counter, uint64_t source, uint64_t sourceValue);
+        PFN_vkGetSemaphoreCounterValueKHR counter, uint64_t source, uint64_t sourceValue,
+        VkSemaphore hostAcquire = VK_NULL_HANDLE);
+    /// The registry's stuck copies now. Reads timeline counters only and never waits for the GPU.
+    [[nodiscard]] std::vector<GpuStall> fgTimelineStalls(int64_t minimumAgeNs);
+    [[nodiscard]] bool fgTimelineFinished(uint64_t context, uint64_t value);
     /// D7c: records the generated value that the newest source record's staging copy waited.
     void noteFgStagingWait(uint64_t context, uint64_t value);
     /// D7c: drops a context's entry before its timeline semaphore is destroyed or moved away.

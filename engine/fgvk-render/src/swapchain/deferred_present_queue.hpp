@@ -89,6 +89,9 @@ struct DeferredPresentQueue {
     // Both private queues share the same host mutex.
     VkQueue realCopyQueue{};
     uint32_t realCopyFamily{VK_QUEUE_FAMILY_IGNORED};
+    // A queue that never carries ordinary work, so a stuck frame cannot block it. Only the stall recovery submits on
+    // it, under mutex. Null when the family had no room for it.
+    VkQueue spare{};
     bool dmaCapable{};
     bool computeOnly() const { return queue && queue == realCopyQueue; }
     std::mutex mutex;
