@@ -101,7 +101,7 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
         const auto transfer = owner && owner->generatedPool() && usesComputeCopies(this->info.outputRoute)
             ? generatedTransfer(this->colorPipeline.exchangeFormat, this->info.format,
                 this->info.gamescope || origin == SurfaceOrigin::Xcb || origin == SurfaceOrigin::Xlib,
-                this->attachedGeneration(), this->configuredFixedGeneratedFrames)
+                this->attachedGeneration())
             : GeneratedTransfer::Graphics;
         if (transfer == GeneratedTransfer::Convert) {
             try {
@@ -201,7 +201,8 @@ bool Swapchain::recordGeneratedCopies(const vk::Vulkan& vk, size_t slotIndex, si
         if (usesComputeCopies(this->info.outputRoute) && present_diagnostics::pacingProfileEnabled()) {
             std::ostringstream line;
             line << "framegen-vulkan: present diagnostics: operation=queue-generated-copy context="
-                 << this->diagnosticsState.contextId << " slot=" << slotIndex << " compute=" << computeCopy
+                 << this->diagnosticsState.contextId << " slot=" << slotIndex << " pass=" << pass
+                 << " compute=" << computeCopy
                  << " format=" << this->info.format << " exchange=" << this->colorPipeline.exchangeFormat
                  << " attached=" << this->attachedGeneration() << " queue="
                  << (computeCopy ? this->info.deferredPresentQueue->realCopyQueue : this->info.deferredPresentQueue->queue) << '\n';

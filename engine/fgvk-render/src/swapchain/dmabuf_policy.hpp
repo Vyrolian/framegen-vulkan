@@ -38,8 +38,8 @@ namespace fgvk::layer {
     enum class GeneratedTransfer { Graphics, Direct, Convert };
 
     constexpr GeneratedTransfer generatedTransfer(VkFormat exchange, VkFormat output,
-            bool stageBgra, bool attached, size_t generatedFrames) noexcept {
-        if (!attached || generatedFrames != 1) return GeneratedTransfer::Graphics;
+            bool stageBgra, bool attached) noexcept {
+        if (!attached) return GeneratedTransfer::Graphics;
         if (exchange == VK_FORMAT_R16G16B16A16_SFLOAT && packedTenBit(output))
             return GeneratedTransfer::Convert;
         if (exchange == VK_FORMAT_R8G8B8A8_UNORM && stageBgra && output == VK_FORMAT_B8G8R8A8_UNORM)

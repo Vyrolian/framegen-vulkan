@@ -7,6 +7,7 @@
 #include "fgvk-common/helpers/errors.hpp"
 #include "fgvk-common/helpers/pointers.hpp"
 #include "fgvk-common/vulkan/vulkan.hpp"
+#include "profile_update.hpp"
 #include "runtime_transition.hpp"
 #include "swapchain/swapchain.hpp"
 #include "swapchain/live_registry.hpp"
@@ -99,7 +100,7 @@ namespace fgvk::layer {
 
         [[nodiscard]] bool workerOutputRequested() const {
             const auto profile = currentProfile();
-            return profile && profile->frame_generation_enabled && profile->multiplier == 2;
+            return profile && generatedFrameCapacityForActivePolicy(*profile) > 0;
         }
 
         /// ensure the layer is up-to-date

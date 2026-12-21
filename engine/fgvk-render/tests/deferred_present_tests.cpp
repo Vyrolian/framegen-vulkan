@@ -1749,13 +1749,21 @@ void generatedCopyNeedsOpenBatch() {
     worker.closeBatch();
     expect(worker.finish(UINT64_MAX).has_value(), "refused generated copy left its batch open");
 }
+VkResult VKAPI_CALL checkChainPresent(VkQueue queue, const VkPresentInfoKHR* info) {
+    expect(queue == handle<VkQueue>(7), "chained output used the wrong presentation queue");
+    return recordingPresent(queue, info);
+}
+
 // W1: a second generated copy of a batch with `preceding` waits the first copy's signal once,
 // between its acquire and its staged signal, and both copies keep their order. The first copy
 // has no fence, as every copy but the last of a batch.
-void generatedCopyChainWaitsPreceding() {
+void generatedCopyChainWaitsPreceding(bool compute) {
     auto queue = std::make_shared<DeferredPresentQueue>();
-    queue->queue = handle<VkQueue>(7);
-    DeferredPresent worker(queue, recordingPresent);
+    // copySubmit and checkChainPresent both require queue 7. Make the graphics
+    // queue distinct on the compute route to catch a fallback on either pass.
+    queue->queue = handle<VkQueue>(compute ? 8 : 7);
+    if (compute) queue->realCopyQueue = handle<VkQueue>(7);
+    DeferredPresent worker(queue, checkChainPresent, VK_NULL_HANDLE, nullptr, {}, queue->realCopyQueue);
     copySubmits.clear(); copyPresents.clear(); copyAcquireCalls = 0; copyAcquireResult = VK_SUCCESS;
     copyAcquireImage = 2;
     const auto swapchain = handle<VkSwapchainKHR>(11);
@@ -1768,6 +1776,8 @@ void generatedCopyChainWaitsPreceding() {
     head.continuation = handle<VkSemaphore>(65);
     head.fence = VK_NULL_HANDLE;
     auto tail = generatedCopy();
+    head.computeTransfer = compute;
+    tail.computeTransfer = compute;
     tail.acquireSemaphore = handle<VkSemaphore>(66);
     tail.staged = handle<VkSemaphore>(67);
     tail.preceding = handle<VkSemaphore>(65);
@@ -6234,7 +6244,10 @@ int main(int argc, char** argv) {
     generatedCopyPresentsAcquiredImage(true);
 #endif
     generatedCopyPresentsAcquiredImage(); generatedCopySkipsWithoutImage(); generatedCopySkipsOutOfRangeImage();
-    generatedCopyNeedsOpenBatch(); generatedCopyChainWaitsPreceding(); generatedCopyChainSkipWaitsPreceding();
+    generatedCopyNeedsOpenBatch();
+    generatedCopyChainWaitsPreceding(false);
+    generatedCopyChainWaitsPreceding(true);
+    generatedCopyChainSkipWaitsPreceding();
     generatedCopyAddsPrivateTail(); generatedSkipAddsPrivateTail();
     generatedCopyUnsafeSpacingModes(); generatedCopyTailSurvivesAJoin();
     lateGeneratedCopyPresentsBeforeLimit(); lateGeneratedCopyPastQuarterSkips();
