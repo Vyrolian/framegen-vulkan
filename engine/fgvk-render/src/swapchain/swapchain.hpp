@@ -23,6 +23,7 @@
 #include "present_timing.hpp"
 #include "swapchain/anti_lag_frame_limit.hpp"
 #include "swapchain/deferred_present.hpp"
+#include "swapchain/output_route.hpp"
 #include "swapchain/inline_generation.hpp"
 #include "swapchain/internal_images.hpp"
 #include "swapchain/low_latency.hpp"
@@ -65,9 +66,8 @@ namespace fgvk::layer {
         bool winePassThroughHdr{false};
         std::shared_ptr<WaylandPresentationFeedback> waylandPresentation;
         std::shared_ptr<DeferredPresentQueue> deferredPresentQueue;
-        // A private compute queue may present through Vulkan or an external transport.
-        bool externalOutput{};
-        VkQueue outputQueue{};
+        OutputRoute outputRoute{OutputRoute::Graphics};
+        bool gamescope{};
         unsigned commitLeadUs{};
         bool alternatePresentFamily{false};
         bool ownedPresentTiming{false};
@@ -109,6 +109,11 @@ namespace fgvk::layer {
         // null-old destroy-before-create replacement. This is a known
         // owner-driven replacement rather than a cold process start.
         bool replacement{false};
+
+        VkQueue computePresentQueue() const noexcept {
+            return usesComputePresent(outputRoute) && deferredPresentQueue
+                ? deferredPresentQueue->realCopyQueue : VK_NULL_HANDLE;
+        }
     };
 
     /// modify the swapchain create info based on the profile pre-swapchain creation
@@ -421,7 +426,7 @@ namespace fgvk::layer {
             // created with generatedCopies and released with them when the
             // destination images are replaced.
             std::optional<vk::Semaphore> staged;
-            std::optional<vk::Image> stagedBgra;
+            std::optional<vk::Image> convertedOutput;
             std::optional<vk::CommandBuffer> stagingCopy;
             // One pre-recorded copy per swapchain image, from the slot destination to that
             // image, recorded lazily and cleared whenever the destination images
@@ -623,6 +628,41 @@ namespace fgvk::layer {
             FrameGenerationResources resources,
             const ls::GameConf& resourceProfile);
 
+        // Present completion guards are constructed in present() and unwind in reverse order.
+        struct ProfileCompletion;
+        struct ReleaseArm;
+        struct TrueFifoCompletion;
+        struct SourceCapCompletion;
+        struct OutputWaitObservation;
+
+        // Source admission and output pacing.
+        struct SourceCap {
+            double fps;
+            bool retune;
+        };
+        struct OutputPacing {
+            std::chrono::steady_clock::time_point limiterDeadline;
+            std::chrono::steady_clock::duration capInterval;
+            double baseFpsCap;
+            bool sourceDeadlinePacing;
+            bool readyOutputPacing;
+            bool releaseGated;
+            bool justInTime;
+        };
+
+        void beginSourceDiagnostics(VkSwapchainKHR swapchain, std::chrono::steady_clock::time_point livePresentEntered);
+        void updatePresentTiming(const vk::Vulkan& vk, VkSwapchainKHR swapchain);
+        void observePresentMode(const void* nextChain, const void* lowerNextChain);
+        void updateApplicationRefresh(const vk::Vulkan& vk, VkSwapchainKHR swapchain);
+        [[nodiscard]] SourceCap prepareSourceCap(const vk::Vulkan& vk, VkSwapchainKHR swapchain,
+            bool detachedOutputTransport);
+        [[nodiscard]] bool generationReady(const PresentInvocation& invocation,
+            std::chrono::steady_clock::time_point presentNow);
+        [[nodiscard]] VkResult deliverFrame(PresentInvocation& invocation,
+            std::chrono::steady_clock::time_point presentNow, const OutputPacing& pacing);
+        void paceOutputs(PresentInvocation& invocation, const PresentationFramePlan& plan,
+            const OutputPacing& pacing, bool bypassGeneratedFrames);
+
         // Real-frame presentation and source history.
         [[nodiscard]] VkResult presentNativeFrame(
             const PresentInvocation& invocation);
@@ -647,6 +687,7 @@ namespace fgvk::layer {
         [[nodiscard]] VkSemaphore submitPostCopyFallback(const PresentInvocation& invocation, uint64_t copyTimelineValue);
         void abandonInlineSourceFrame();
         void commitInlineSourceRelease();
+        [[nodiscard]] uint32_t destinationCopyFamily(VkFormat exchange) const noexcept;
         void openInlineFrameGenerationContext(const vk::Vulkan& vk, backend::Instance& backend, VkExtent2D extent);
         void ensureHistoryWarmup(bool restart = false);
         [[nodiscard]] PresentationFramePlan prepareFramePlan(
@@ -678,6 +719,14 @@ namespace fgvk::layer {
         [[nodiscard]] VkResult presentGeneratedFrames(
             const PresentInvocation& invocation,
             const PresentationFramePlan& plan);
+        template<typename Submit>
+        [[nodiscard]] VkResult withPresentFence(const vk::Vulkan& vk, const VkPresentInfoKHR& presentInfo,
+            const present_diagnostics::PacingProfile::OutputObservation& observation, Submit&& lowerPresent);
+        [[nodiscard]] bool tryDeferPresent(const vk::Vulkan& vk, const VkPresentInfoKHR& info,
+            const present_diagnostics::PacingProfile::OutputObservation& observation, bool internalReal);
+        [[nodiscard]] VkResult submitSynchronousPresent(const vk::Vulkan& vk, VkQueue queue, VkPresentInfoKHR info,
+            const present_diagnostics::PacingProfile::OutputObservation& observation,
+            present_diagnostics::PacingProfile::OutputTiming timingOwner, const void* applicationChain);
         [[nodiscard]] VkResult queuePresentWithRetirementFence(
             const vk::Vulkan& vk, VkQueue queue,
             const VkPresentInfoKHR& presentInfo,

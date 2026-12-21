@@ -289,6 +289,328 @@ fgvk_gamescope_wsi_stage() {
     return 0
 }
 
+# Validate the key before using it as an array index. Retired switches are
+# accepted for compatibility and still participate in duplicate detection.
+fgvk_parse_settings() {
+    local line key value
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line#"${line%%[!$' \t\r\n']*}"}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *=* ]] || return 1
+        key="${line%%=*}"
+        key="${key%"${key##*[!$' \t\r\n']}"}"
+        value="${line#*=}"
+        value="${value#"${value%%[!$' \t\r\n']*}"}"
+        value="${value%"${value##*[!$' \t\r\n']}"}"
+        case "$key" in
+            version) [[ "$value" == 1 ]] || return 1 ;;
+            disable_hdr_exposure|log_present|disable_steam_overlay|enable_zink|force_alsa_audio|\
+            live_readings|log_pacing|log_trace|log_wayland|log_gpu_cost)
+                [[ "$value" == 0 || "$value" == 1 ]] || return 1 ;;
+            *) return 1 ;;
+        esac
+        [[ -z "${fgvk_settings[$key]+set}" ]] || return 1
+        fgvk_settings[$key]="$value"
+    done
+    [[ "${fgvk_settings[version]:-}" == 1 ]]
+}
+
+# Launcher-only compatibility settings must be established before the child
+# starts, but they are not Renderer profile values and must never be placed in
+# conf.toml. Parse the fixed key/value format without sourcing or
+# evaluating user-controlled text. An invalid file fails closed to defaults.
+fgvk_load_settings() {
+    local path="${FGVK_LAUNCH_CONFIG:-}"
+    if [[ -z "$path" ]]; then
+        if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+            path="$XDG_CONFIG_HOME/framegen-vulkan/launcher.conf"
+        elif [[ -n "${HOME:-}" ]]; then
+            path="$HOME/.config/framegen-vulkan/launcher.conf"
+        else
+            path="/etc/framegen-vulkan/launcher.conf"
+        fi
+    fi
+    unset FGVK_LAUNCH_CONFIG
+    if [[ -f "$path" ]] && ! fgvk_parse_settings < "$path"; then
+        echo "fgvk-launch: ignoring invalid launcher configuration: $path" >&2
+        fgvk_settings=()
+    fi
+}
+
+fgvk_configure_compatibility() {
+    if [[ "${fgvk_settings[enable_zink]:-0}" == 1 ]]; then
+        export __GLX_VENDOR_LIBRARY_NAME=mesa
+        export MESA_LOADER_DRIVER_OVERRIDE=zink
+        export GALLIUM_DRIVER=zink
+    fi
+    if [[ "${fgvk_settings[force_alsa_audio]:-0}" == 1 ]]; then
+        export SDL_AUDIODRIVER=alsa
+        case ";${WINEDLLOVERRIDES:-};" in
+            *";winepulse.drv=d;"*) ;;
+            *) export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}winepulse.drv=d" ;;
+        esac
+        case ";${WINEDLLOVERRIDES:-};" in
+            *";winealsa.drv=b;"*) ;;
+            *) export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}winealsa.drv=b" ;;
+        esac
+    fi
+}
+
+# Logging switches from launcher.conf export the renderer's diagnostic variables
+# as 1. A variable the caller already set, including an explicit 0, always wins,
+# and nothing is exported when framegen-vulkan is disabled. FGVK_PACING_PROFILE=1
+# is also required by GPU split timing, so either pacing or GPU cost exports it.
+fgvk_configure_logging() {
+    [[ "${DISABLE_FGVK:-0}" != 1 ]] || return 0
+    # All benchmark modes need identical calibrated markers and display feedback.
+    # Respect explicit overrides, including a caller disabling any capture.
+    if [[ -v FGVK_BENCH_COPY_PHASE && -v FGVK_BENCH_METERING ]]; then
+        echo "framegen-vulkan: choose either FGVK_BENCH_COPY_PHASE or FGVK_BENCH_METERING." >&2
+        exit 2
+    fi
+    if [[ -v FGVK_BENCH_COPY_PHASE || -v FGVK_BENCH_METERING ]]; then
+        if [[ -v FGVK_BENCH_COPY_PHASE && "$FGVK_BENCH_COPY_PHASE" != [012] ]]; then
+            echo "framegen-vulkan: FGVK_BENCH_COPY_PHASE must be 0, 1 or 2." >&2
+            exit 2
+        fi
+        if [[ -v FGVK_BENCH_METERING && "$FGVK_BENCH_METERING" != [012] ]]; then
+            echo "framegen-vulkan: FGVK_BENCH_METERING must be 0, 1 or 2." >&2
+            exit 2
+        fi
+        export FGVK_PACING_PROFILE="${FGVK_PACING_PROFILE-1}"
+        export FGVK_PACING_PROFILE_GPU_SPLIT="${FGVK_PACING_PROFILE_GPU_SPLIT-1}"
+        export FGVK_PACING_PROFILE_WAYLAND="${FGVK_PACING_PROFILE_WAYLAND-1}"
+        export FGVK_REAL_PRESENT_LEAD="${FGVK_REAL_PRESENT_LEAD-0}"
+    fi
+    if [[ "${fgvk_settings[live_readings]:-0}" == 1 && -z "${FGVK_LIVE_READINGS+x}" ]]; then
+        export FGVK_LIVE_READINGS=1
+    fi
+    if [[ "${fgvk_settings[log_pacing]:-0}" == 1 || "${fgvk_settings[log_gpu_cost]:-0}" == 1 ]] &&
+            [[ -z "${FGVK_PACING_PROFILE+x}" ]]; then
+        export FGVK_PACING_PROFILE=1
+    fi
+    if [[ "${fgvk_settings[log_trace]:-0}" == 1 && -z "${FGVK_PACING_PROFILE_TRACE+x}" ]]; then
+        export FGVK_PACING_PROFILE_TRACE=1
+    fi
+    if [[ "${fgvk_settings[log_wayland]:-0}" == 1 && -z "${FGVK_PACING_PROFILE_WAYLAND+x}" ]]; then
+        export FGVK_PACING_PROFILE_WAYLAND=1
+    fi
+    if [[ "${fgvk_settings[log_gpu_cost]:-0}" == 1 && -z "${FGVK_PACING_PROFILE_GPU_SPLIT+x}" ]]; then
+        export FGVK_PACING_PROFILE_GPU_SPLIT=1
+    fi
+}
+
+fgvk_configure_layer_policy() {
+    # vkBasalt is no longer bundled. An ENABLE_VKBASALT request is ignored with one
+    # notice. The variables are removed here, and DISABLE_VKBASALT=1 keeps any
+    # foreign or system vkBasalt layer inactive in every launch.
+    if [[ "${ENABLE_VKBASALT:-0}" != 0 ]]; then
+        echo "fgvk-launch: vkBasalt is no longer bundled; ENABLE_VKBASALT ignored." >&2
+    fi
+    fgvk_mangohud_requested="${MANGOHUD:-0}"
+    case "$fgvk_mangohud_requested" in
+        0|1) ;;
+        *) echo "framegen-vulkan: MANGOHUD must be 0 or 1." >&2; exit 2 ;;
+    esac
+    unset MANGOHUD
+    export DISABLE_MANGOHUD=1
+    unset ENABLE_VKBASALT VKBASALT_CONFIG_FILE VKBASALT_CONFIG_RELOAD
+    export DISABLE_VKBASALT=1
+    local allow_competing_layers="${FGVK_ALLOW_COMPETING_LAYERS:-0}"
+    case "$allow_competing_layers" in
+        0)
+            # These are the disable_environment gates declared by the two public
+            # LSFG-VK manifest generations. The Vulkan loader must see them before
+            # it discovers and assembles the process's layer chain.
+            export DISABLE_LSFG=1
+            export DISABLE_LSFGVK=1
+            ;;
+        1)
+            # Explicitly remove inherited guards for an advanced comparison run.
+            # This is intentionally opt-in and unsupported for ordinary gameplay.
+            unset DISABLE_LSFG DISABLE_LSFGVK
+            ;;
+        *)
+            echo "FGVK_ALLOW_COMPETING_LAYERS must be 0 or 1." >&2
+            exit 2
+            ;;
+    esac
+
+    # Do not expose the launcher's private policy switch to the renderer or game.
+    unset FGVK_ALLOW_COMPETING_LAYERS
+}
+
+# Resolve the installed private manifest directory from this launcher. This is
+# the deterministic SDR boundary proven by framegen-vulkan v2: Steam's Vulkan Fossilize,
+# overlay, and system-wide presentation layers cannot bypass framegen-vulkan's device or
+# swapchain hooks. Steam's Game Mode UI remains outside this application layer
+# chain. Older packages fall back to their public manifest.
+# This helper lives at <prefix>/libexec/framegen-vulkan/fgvk-launch, so the
+# prefix is two directories above it.
+fgvk_resolve_manifest_paths() {
+    local fgvk_launcher_dir fgvk_install_prefix
+    fgvk_launcher_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    fgvk_install_prefix="$(cd -- "$fgvk_launcher_dir/../.." && pwd -P)"
+    fgvk_data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+    fgvk_implicit_layer_path="$fgvk_install_prefix/share/framegen-vulkan/vulkan/implicit_layer.d"
+    if [[ ! -d "$fgvk_implicit_layer_path" && -d "$fgvk_data_home/framegen-vulkan/vulkan/implicit_layer.d" ]]; then
+        fgvk_implicit_layer_path="$fgvk_data_home/framegen-vulkan/vulkan/implicit_layer.d"
+    elif [[ ! -d "$fgvk_implicit_layer_path" ]]; then
+        fgvk_implicit_layer_path="$fgvk_install_prefix/share/vulkan/implicit_layer.d"
+    fi
+}
+
+# All callers supply known layer names. Match whole names, including repeats.
+fgvk_remove_layers() {
+    local chain=":${VK_INSTANCE_LAYERS:-}:" layer
+    for layer in "$@"; do
+        while [[ "$chain" == *":$layer:"* ]]; do
+            chain="${chain/:$layer:/:}"
+        done
+    done
+    chain="${chain#:}"
+    chain="${chain%:}"
+    if [[ -n "$chain" ]]; then
+        export VK_INSTANCE_LAYERS="$chain"
+    else
+        unset VK_INSTANCE_LAYERS
+    fi
+}
+
+# When overlay removal is off, preserve Steam's named Desktop Mode FPS overlay
+# when Steam requested it and its per-user manifests are available.
+# The directory is exposed solely for explicit-layer discovery, so
+# Steam Fossilize and unrelated implicit layers remain outside framegen-vulkan's boundary.
+# Gaming Mode keeps its compositor-owned performance display unchanged.
+fgvk_configure_steam_layers() {
+    local steam_overlay_layers=""
+    local steam_overlay_layer_dir="$fgvk_data_home/vulkan/implicit_layer.d"
+    [[ "${fgvk_settings[disable_steam_overlay]:-1}" != 1 &&
+            "${ENABLE_VK_LAYER_VALVE_steam_overlay_1:-0}" == 1 &&
+            "$fgvk_flatpak_launch" != 1 ]] || return 0
+    if [[ -r "$steam_overlay_layer_dir/steamoverlay_x86_64.json" ]]; then
+        steam_overlay_layers=VK_LAYER_VALVE_steam_overlay_64
+    fi
+    if [[ -r "$steam_overlay_layer_dir/steamoverlay_i386.json" ]]; then
+        steam_overlay_layers="${steam_overlay_layers:+$steam_overlay_layers:}VK_LAYER_VALVE_steam_overlay_32"
+    fi
+    [[ -n "$steam_overlay_layers" ]] || return 0
+    export VK_LAYER_PATH="$steam_overlay_layer_dir${VK_LAYER_PATH:+:$VK_LAYER_PATH}"
+    fgvk_remove_layers VK_LAYER_VALVE_steam_overlay_64 VK_LAYER_VALVE_steam_overlay_32
+    if [[ "${DISABLE_FGVK:-0}" != 1 ]]; then
+        steam_overlay_layers="VK_LAYER_FGVK_render:$steam_overlay_layers"
+    fi
+    export VK_INSTANCE_LAYERS="$steam_overlay_layers${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
+}
+
+fgvk_configure_mangohud() {
+    local mangohud_directory
+    [[ "$fgvk_mangohud_requested" == 1 && "${DISABLE_FGVK:-0}" != 1 ]] || return 0
+    if [[ -n "${FLATPAK_ID:-}" || "$fgvk_flatpak_launch" == 1 ]]; then
+        echo "framegen-vulkan: host MangoHud is unavailable for Flatpak; continuing without MangoHud." >&2
+    elif mangohud_directory="$(fgvk_mangohud_manifests)"; then
+        fgvk_implicit_layer_path="$fgvk_implicit_layer_path:$mangohud_directory"
+        export MANGOHUD=1
+        unset DISABLE_MANGOHUD
+        # Keep the 64-bit manifest explicit. The guarded 32-bit manifest
+        # stays implicit and is admitted only to a matching 32-bit process.
+        # MangoHud goes above framegen-vulkan (first in the list, nearest the
+        # application): below it, MangoHud draws on every lower present
+        # inside the private queue lock, which lengthened the game's queued
+        # acquires and delayed each output by ~1.3 ms on a busy GPU.
+        if [[ -r "$mangohud_directory/MangoHud.x86_64.json" ]]; then
+            fgvk_remove_layers VK_LAYER_FGVK_render
+            export VK_INSTANCE_LAYERS="VK_LAYER_MANGOHUD_overlay_x86_64:VK_LAYER_FGVK_render${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
+        fi
+    else
+        echo "framegen-vulkan: continuing without MangoHud." >&2
+    fi
+}
+
+# Gamescope sessions set ENABLE_GAMESCOPE_WSI=1 for their children. Its WSI layer
+# gives the game the Xwayland bypass and HDR colour spaces, and it must sit below
+# framegen-vulkan, which sees the game's real swapchain request. It is therefore named
+# in VK_INSTANCE_LAYERS right after VK_LAYER_FGVK_render, so it loads as an explicit
+# layer. The loader places implicit layers above every explicit one, so an implicit WSI
+# layer would sit above an explicit framegen-vulkan; the Steam overlay and MangoHud
+# branches name framegen-vulkan explicitly. When framegen-vulkan stays implicit, the WSI
+# names go first and framegen-vulkan stays above them. The manifest links form one
+# directory, prepended to VK_LAYER_PATH. DISABLE_GAMESCOPE_WSI=1 skips the layer, and
+# FGVK_GAMESCOPE=0 has already exec'd the game unchanged above.
+fgvk_configure_gamescope() {
+    [[ "${ENABLE_GAMESCOPE_WSI:-}" == 1 && "${DISABLE_GAMESCOPE_WSI:-}" != 1 ]] || return 0
+    local directory="$fgvk_data_home/framegen-vulkan/gamescope-wsi/explicit_layer.d"
+    local manifest name joined="" chain
+    local -a names=() found
+    fgvk_gamescope_wsi_retire "$fgvk_data_home/framegen-vulkan/gamescope-wsi/implicit_layer.d"
+    mapfile -t found < <(fgvk_gamescope_wsi_manifests)
+    fgvk_gamescope_wsi_stage "$directory" "${found[@]}" || return 0
+
+    for manifest in "${found[@]}"; do
+        name="$(fgvk_gamescope_wsi_layer_name "$manifest")"
+        [[ -n "$name" ]] || continue
+        names+=("$name")
+        joined="${joined:+$joined:}$name"
+    done
+    if [[ -z "$joined" ]]; then
+        echo "framegen-vulkan: gamescope WSI layer not found; gamescope HDR and Xwayland bypass unavailable" >&2
+        return 0
+    fi
+
+    fgvk_remove_layers "${names[@]}"
+    chain="${VK_INSTANCE_LAYERS:-}"
+    if [[ ":$chain:" == *":VK_LAYER_FGVK_render:"* ]]; then
+        chain=":$chain:"
+        chain="${chain/:VK_LAYER_FGVK_render:/:VK_LAYER_FGVK_render:$joined:}"
+        chain="${chain#:}"
+        chain="${chain%:}"
+    else
+        chain="$joined${chain:+:$chain}"
+    fi
+    export VK_INSTANCE_LAYERS="$chain"
+    export VK_LAYER_PATH="$directory${VK_LAYER_PATH:+:$VK_LAYER_PATH}"
+    echo "framegen-vulkan: gamescope WSI layer kept: $directory -> ${found[*]}" >&2
+}
+
+fgvk_filter_steam_overlay() {
+    local preload_list retained_preloads preload_entry removed=0
+    local -a preload_entries
+    export DISABLE_VK_LAYER_VALVE_steam_overlay_1=1
+    unset ENABLE_VK_LAYER_VALVE_steam_overlay_1
+    fgvk_remove_layers VK_LAYER_VALVE_steam_overlay_64 VK_LAYER_VALVE_steam_overlay_32
+    preload_list="${LD_PRELOAD:-}"
+    preload_list="${preload_list//[$' \t\n\r\v\f:']/ }"
+    IFS=' ' read -r -a preload_entries <<< "$preload_list"
+    retained_preloads=""
+    for preload_entry in "${preload_entries[@]}"; do
+        if [[ "${preload_entry##*/}" == gameoverlayrenderer.so ]]; then
+            removed=$((removed + 1))
+        else
+            retained_preloads="${retained_preloads:+$retained_preloads:}$preload_entry"
+        fi
+    done
+    if ((removed > 0)); then
+        if [[ -n "$retained_preloads" ]]; then
+            export LD_PRELOAD="$retained_preloads"
+        else
+            unset LD_PRELOAD
+        fi
+    fi
+}
+
+fgvk_enable_renderer() {
+    # The game's own DXVK_HDR passes through: HDR swapchains get frame generation (H1).
+    if [[ -n "${VK_INSTANCE_LAYERS:-}" &&
+            ":${VK_INSTANCE_LAYERS}:" == *":VK_LAYER_FGVK_render:"* ]]; then
+        unset ENABLE_FGVK
+    else
+        export ENABLE_FGVK=1
+    fi
+    if [[ "${DISABLE_FGVK:-0}" != 1 ]]; then
+        export FGVK_USE_DEFAULT_PROFILE=1
+    fi
+}
+
 if (($# == 0)); then
     echo "fgvk-launch requires a command to run." >&2
     usage >&2
@@ -322,524 +644,28 @@ if [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" &&
     exec "$@"
 fi
 
-# Launcher-only compatibility settings must be established before the child
-# starts, but they are not Renderer profile values and must never be placed in
-# conf.toml. Parse the fixed key/value format without sourcing or
-# evaluating user-controlled text. An invalid file fails closed to defaults.
-fgvk_launch_config_path="${FGVK_LAUNCH_CONFIG:-}"
-if [[ -z "$fgvk_launch_config_path" ]]; then
-    if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
-        fgvk_launch_config_path="$XDG_CONFIG_HOME/framegen-vulkan/launcher.conf"
-    elif [[ -n "${HOME:-}" ]]; then
-        fgvk_launch_config_path="$HOME/.config/framegen-vulkan/launcher.conf"
-    else
-        fgvk_launch_config_path="/etc/framegen-vulkan/launcher.conf"
-    fi
-fi
-unset FGVK_LAUNCH_CONFIG
-
-fgvk_launch_version_seen=0
-fgvk_disable_hdr_exposure_seen=0
-fgvk_disable_steam_overlay=1
-fgvk_disable_steam_overlay_seen=0
-fgvk_launch_enable_zink=0
-fgvk_launch_force_alsa_audio=0
-fgvk_launch_enable_zink_seen=0
-fgvk_launch_force_alsa_audio_seen=0
-fgvk_launch_live_readings=0
-fgvk_launch_live_readings_seen=0
-fgvk_launch_log_pacing=0
-fgvk_launch_log_trace=0
-fgvk_launch_log_wayland=0
-fgvk_launch_log_gpu_cost=0
-fgvk_launch_log_pacing_seen=0
-fgvk_launch_log_trace_seen=0
-fgvk_launch_log_wayland_seen=0
-fgvk_launch_log_gpu_cost_seen=0
-fgvk_launch_log_present_seen=0
-fgvk_launch_config_valid=1
-if [[ -f "$fgvk_launch_config_path" ]]; then
-    while IFS= read -r fgvk_launch_line || [[ -n "$fgvk_launch_line" ]]; do
-        fgvk_launch_line="${fgvk_launch_line#"${fgvk_launch_line%%[!$' \t\r\n']*}"}"
-        fgvk_launch_line="${fgvk_launch_line%"${fgvk_launch_line##*[!$' \t\r\n']}"}"
-        if [[ -z "$fgvk_launch_line" || "$fgvk_launch_line" == \#* ]]; then
-            continue
-        fi
-        if [[ "$fgvk_launch_line" != *=* ]]; then
-            fgvk_launch_config_valid=0
-            break
-        fi
-        fgvk_launch_key="${fgvk_launch_line%%=*}"
-        fgvk_launch_value="${fgvk_launch_line#*=}"
-        if [[ "$fgvk_launch_value" == *=* ]]; then
-            fgvk_launch_config_valid=0
-            break
-        fi
-        fgvk_launch_key="${fgvk_launch_key#"${fgvk_launch_key%%[!$' \t\r\n']*}"}"
-        fgvk_launch_key="${fgvk_launch_key%"${fgvk_launch_key##*[!$' \t\r\n']}"}"
-        fgvk_launch_value="${fgvk_launch_value#"${fgvk_launch_value%%[!$' \t\r\n']*}"}"
-        fgvk_launch_value="${fgvk_launch_value%"${fgvk_launch_value##*[!$' \t\r\n']}"}"
-        case "$fgvk_launch_key" in
-            version)
-                if [[ "$fgvk_launch_version_seen" != 0 || "$fgvk_launch_value" != 1 ]]; then
-                    fgvk_launch_config_valid=0
-                    break
-                fi
-                fgvk_launch_version_seen=1
-                ;;
-            disable_hdr_exposure)
-                if [[ "$fgvk_disable_hdr_exposure_seen" != 0 ||
-                        "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
-                    fgvk_launch_config_valid=0
-                    break
-                fi
-                fgvk_disable_hdr_exposure_seen=1
-                ;;
-            disable_steam_overlay)
-                if [[ "$fgvk_disable_steam_overlay_seen" != 0 ||
-                        "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
-                    fgvk_launch_config_valid=0
-                    break
-                fi
-                fgvk_disable_steam_overlay="$fgvk_launch_value"
-                fgvk_disable_steam_overlay_seen=1
-                ;;
-            enable_zink)
-                if [[ "$fgvk_launch_enable_zink_seen" != 0 ||
-                        "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
-                    fgvk_launch_config_valid=0
-                    break
-                fi
-                fgvk_launch_enable_zink="$fgvk_launch_value"
-                fgvk_launch_enable_zink_seen=1
-                ;;
-            force_alsa_audio)
-                if [[ "$fgvk_launch_force_alsa_audio_seen" != 0 ||
-                        "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
-                    fgvk_launch_config_valid=0
-                    break
-                fi
-                fgvk_launch_force_alsa_audio="$fgvk_launch_value"
-                fgvk_launch_force_alsa_audio_seen=1
-                ;;
-            live_readings)
-                if [[ "$fgvk_launch_live_readings_seen" != 0 ||
-                        "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
-                    fgvk_launch_config_valid=0
-                    break
-                fi
-                fgvk_launch_live_readings="$fgvk_launch_value"
-                fgvk_launch_live_readings_seen=1
-                ;;
-            log_pacing)
-                if [[ "$fgvk_launch_log_pacing_seen" != 0 ||
-                        "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
-                    fgvk_launch_config_valid=0
-                    break
-                fi
-                fgvk_launch_log_pacing="$fgvk_launch_value"
-                fgvk_launch_log_pacing_seen=1
-                ;;
-            log_trace)
-                if [[ "$fgvk_launch_log_trace_seen" != 0 ||
-                        "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
-                    fgvk_launch_config_valid=0
-                    break
-                fi
-                fgvk_launch_log_trace="$fgvk_launch_value"
-                fgvk_launch_log_trace_seen=1
-                ;;
-            log_wayland)
-                if [[ "$fgvk_launch_log_wayland_seen" != 0 ||
-                        "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
-                    fgvk_launch_config_valid=0
-                    break
-                fi
-                fgvk_launch_log_wayland="$fgvk_launch_value"
-                fgvk_launch_log_wayland_seen=1
-                ;;
-            log_gpu_cost)
-                if [[ "$fgvk_launch_log_gpu_cost_seen" != 0 ||
-                        "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
-                    fgvk_launch_config_valid=0
-                    break
-                fi
-                fgvk_launch_log_gpu_cost="$fgvk_launch_value"
-                fgvk_launch_log_gpu_cost_seen=1
-                ;;
-            log_present)
-                # Retired: the renderer has no present diagnostics switch. Old files stay valid and the value is ignored.
-                if [[ "$fgvk_launch_log_present_seen" != 0 ||
-                        "$fgvk_launch_value" != 0 && "$fgvk_launch_value" != 1 ]]; then
-                    fgvk_launch_config_valid=0
-                    break
-                fi
-                fgvk_launch_log_present_seen=1
-                ;;
-            *)
-                fgvk_launch_config_valid=0
-                break
-                ;;
-        esac
-    done < "$fgvk_launch_config_path"
-
-    if [[ "$fgvk_launch_version_seen" != 1 ]]; then
-        fgvk_launch_config_valid=0
-    fi
-    if [[ "$fgvk_launch_config_valid" != 1 ]]; then
-        echo "fgvk-launch: ignoring invalid launcher configuration: $fgvk_launch_config_path" >&2
-        fgvk_launch_enable_zink=0
-        fgvk_launch_force_alsa_audio=0
-        fgvk_disable_steam_overlay=1
-        fgvk_launch_live_readings=0
-        fgvk_launch_log_pacing=0
-        fgvk_launch_log_trace=0
-        fgvk_launch_log_wayland=0
-        fgvk_launch_log_gpu_cost=0
-    fi
-fi
-unset fgvk_launch_config_path fgvk_launch_line fgvk_launch_key fgvk_launch_value
-unset fgvk_launch_version_seen fgvk_launch_config_valid
-unset fgvk_launch_enable_zink_seen fgvk_launch_force_alsa_audio_seen
-unset fgvk_launch_live_readings_seen
-unset fgvk_launch_log_pacing_seen fgvk_launch_log_trace_seen fgvk_launch_log_wayland_seen
-unset fgvk_launch_log_gpu_cost_seen fgvk_launch_log_present_seen
-unset fgvk_disable_steam_overlay_seen
-unset fgvk_disable_hdr_exposure_seen
-
-if [[ "$fgvk_launch_enable_zink" == 1 ]]; then
-    export __GLX_VENDOR_LIBRARY_NAME=mesa
-    export MESA_LOADER_DRIVER_OVERRIDE=zink
-    export GALLIUM_DRIVER=zink
-fi
-if [[ "$fgvk_launch_force_alsa_audio" == 1 ]]; then
-    export SDL_AUDIODRIVER=alsa
-    case ";${WINEDLLOVERRIDES:-};" in
-        *";winepulse.drv=d;"*) ;;
-        *) export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}winepulse.drv=d" ;;
-    esac
-    case ";${WINEDLLOVERRIDES:-};" in
-        *";winealsa.drv=b;"*) ;;
-        *) export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}winealsa.drv=b" ;;
-    esac
-fi
-unset fgvk_launch_enable_zink fgvk_launch_force_alsa_audio
-
-# Logging switches from launcher.conf export the renderer's diagnostic variables
-# as 1. A variable the caller already set, including an explicit 0, always wins,
-# and nothing is exported when framegen-vulkan is disabled. FGVK_PACING_PROFILE=1
-# is also required by GPU split timing, so either pacing or GPU cost exports it.
-if [[ "${DISABLE_FGVK:-0}" != 1 ]]; then
-    # All benchmark modes need identical calibrated markers and display feedback.
-    # Respect explicit overrides, including a caller disabling any capture.
-    if [[ -v FGVK_BENCH_COPY_PHASE && -v FGVK_BENCH_METERING ]]; then
-        echo "framegen-vulkan: choose either FGVK_BENCH_COPY_PHASE or FGVK_BENCH_METERING." >&2
-        exit 2
-    fi
-    if [[ -v FGVK_BENCH_COPY_PHASE || -v FGVK_BENCH_METERING ]]; then
-        if [[ -v FGVK_BENCH_COPY_PHASE && "$FGVK_BENCH_COPY_PHASE" != [012] ]]; then
-            echo "framegen-vulkan: FGVK_BENCH_COPY_PHASE must be 0, 1 or 2." >&2
-            exit 2
-        fi
-        if [[ -v FGVK_BENCH_METERING && "$FGVK_BENCH_METERING" != [012] ]]; then
-            echo "framegen-vulkan: FGVK_BENCH_METERING must be 0, 1 or 2." >&2
-            exit 2
-        fi
-        export FGVK_PACING_PROFILE="${FGVK_PACING_PROFILE-1}"
-        export FGVK_PACING_PROFILE_GPU_SPLIT="${FGVK_PACING_PROFILE_GPU_SPLIT-1}"
-        export FGVK_PACING_PROFILE_WAYLAND="${FGVK_PACING_PROFILE_WAYLAND-1}"
-        export FGVK_REAL_PRESENT_LEAD="${FGVK_REAL_PRESENT_LEAD-0}"
-    fi
-    if [[ "$fgvk_launch_live_readings" == 1 && -z "${FGVK_LIVE_READINGS+x}" ]]; then
-        export FGVK_LIVE_READINGS=1
-    fi
-    if [[ "$fgvk_launch_log_pacing" == 1 || "$fgvk_launch_log_gpu_cost" == 1 ]] &&
-            [[ -z "${FGVK_PACING_PROFILE+x}" ]]; then
-        export FGVK_PACING_PROFILE=1
-    fi
-    if [[ "$fgvk_launch_log_trace" == 1 && -z "${FGVK_PACING_PROFILE_TRACE+x}" ]]; then
-        export FGVK_PACING_PROFILE_TRACE=1
-    fi
-    if [[ "$fgvk_launch_log_wayland" == 1 && -z "${FGVK_PACING_PROFILE_WAYLAND+x}" ]]; then
-        export FGVK_PACING_PROFILE_WAYLAND=1
-    fi
-    if [[ "$fgvk_launch_log_gpu_cost" == 1 && -z "${FGVK_PACING_PROFILE_GPU_SPLIT+x}" ]]; then
-        export FGVK_PACING_PROFILE_GPU_SPLIT=1
-    fi
-fi
-unset fgvk_launch_live_readings
-unset fgvk_launch_log_pacing fgvk_launch_log_trace fgvk_launch_log_wayland
-unset fgvk_launch_log_gpu_cost
-
-# vkBasalt is no longer bundled. An ENABLE_VKBASALT request is ignored with one
-# notice. The variables are removed here, and DISABLE_VKBASALT=1 keeps any
-# foreign or system vkBasalt layer inactive in every launch.
-if [[ "${ENABLE_VKBASALT:-0}" != 0 ]]; then
-    echo "fgvk-launch: vkBasalt is no longer bundled; ENABLE_VKBASALT ignored." >&2
-fi
-fgvk_mangohud_requested="${MANGOHUD:-0}"
-case "$fgvk_mangohud_requested" in
-    0|1) ;;
-    *) echo "framegen-vulkan: MANGOHUD must be 0 or 1." >&2; exit 2 ;;
-esac
-unset MANGOHUD
-export DISABLE_MANGOHUD=1
-unset ENABLE_VKBASALT VKBASALT_CONFIG_FILE VKBASALT_CONFIG_RELOAD
-export DISABLE_VKBASALT=1
-
-allow_competing_layers="${FGVK_ALLOW_COMPETING_LAYERS:-0}"
-case "$allow_competing_layers" in
-    0)
-        # These are the disable_environment gates declared by the two public
-        # LSFG-VK manifest generations. The Vulkan loader must see them before
-        # it discovers and assembles the process's layer chain.
-        export DISABLE_LSFG=1
-        export DISABLE_LSFGVK=1
-        ;;
-    1)
-        # Explicitly remove inherited guards for an advanced comparison run.
-        # This is intentionally opt-in and unsupported for ordinary gameplay.
-        unset DISABLE_LSFG DISABLE_LSFGVK
-        ;;
-    *)
-        echo "FGVK_ALLOW_COMPETING_LAYERS must be 0 or 1." >&2
-        exit 2
-        ;;
-esac
-
-# Do not expose the launcher's private policy switch to the renderer or game.
-unset FGVK_ALLOW_COMPETING_LAYERS
-
-# Resolve the installed private manifest directory from this launcher. This is
-# the deterministic SDR boundary proven by framegen-vulkan v2: Steam's Vulkan Fossilize,
-# overlay, and system-wide presentation layers cannot bypass framegen-vulkan's device or
-# swapchain hooks. Steam's Game Mode UI remains outside this application layer
-# chain. Older packages fall back to their public manifest.
-# This helper lives at <prefix>/libexec/framegen-vulkan/fgvk-launch, so the
-# prefix is two directories above it.
-fgvk_launcher_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-fgvk_install_prefix="$(cd -- "$fgvk_launcher_dir/../.." && pwd -P)"
-fgvk_data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
-fgvk_implicit_layer_path="$fgvk_install_prefix/share/framegen-vulkan/vulkan/implicit_layer.d"
-if [[ ! -d "$fgvk_implicit_layer_path" && -d "$fgvk_data_home/framegen-vulkan/vulkan/implicit_layer.d" ]]; then
-    fgvk_implicit_layer_path="$fgvk_data_home/framegen-vulkan/vulkan/implicit_layer.d"
-elif [[ ! -d "$fgvk_implicit_layer_path" ]]; then
-    fgvk_implicit_layer_path="$fgvk_install_prefix/share/vulkan/implicit_layer.d"
-fi
-
-# When overlay removal is off, preserve Steam's named Desktop Mode FPS overlay
-# when Steam requested it and its per-user manifests are available.
-# The directory is exposed solely for explicit-layer discovery, so
-# Steam Fossilize and unrelated implicit layers remain outside framegen-vulkan's boundary.
-# Gaming Mode keeps its compositor-owned performance display unchanged.
-fgvk_steam_overlay_layers=""
-fgvk_steam_overlay_layer_dir="$fgvk_data_home/vulkan/implicit_layer.d"
+declare -A fgvk_settings=()
+fgvk_load_settings
+fgvk_configure_compatibility
+fgvk_configure_logging
+fgvk_configure_layer_policy
+fgvk_resolve_manifest_paths
 fgvk_flatpak_launch=0
 if [[ "${1##*/}" == flatpak && "${2:-}" == run ]]; then
     fgvk_flatpak_launch=1
 fi
-if [[ "$fgvk_disable_steam_overlay" != 1 &&
-        "${ENABLE_VK_LAYER_VALVE_steam_overlay_1:-0}" == 1 &&
-        "$fgvk_flatpak_launch" != 1 ]]; then
-    if [[ -r "$fgvk_steam_overlay_layer_dir/steamoverlay_x86_64.json" ]]; then
-        fgvk_steam_overlay_layers=VK_LAYER_VALVE_steam_overlay_64
-    fi
-    if [[ -r "$fgvk_steam_overlay_layer_dir/steamoverlay_i386.json" ]]; then
-        fgvk_steam_overlay_layers="${fgvk_steam_overlay_layers:+$fgvk_steam_overlay_layers:}VK_LAYER_VALVE_steam_overlay_32"
-    fi
-    if [[ -n "$fgvk_steam_overlay_layers" ]]; then
-        export VK_LAYER_PATH="$fgvk_steam_overlay_layer_dir${VK_LAYER_PATH:+:$VK_LAYER_PATH}"
-    fi
-fi
 
-# Remove any inherited vkBasalt layer so a system-wide manifest or duplicate
-# caller entry cannot put it in the chain. The exported DISABLE_VKBASALT=1 keeps
-# any implicit vkBasalt manifest inactive.
-fgvk_existing_instance_layers=":${VK_INSTANCE_LAYERS:-}:"
-while [[ "$fgvk_existing_instance_layers" == *":VK_LAYER_VKBASALT_post_processing:"* ]]; do
-    fgvk_existing_instance_layers="${fgvk_existing_instance_layers/:VK_LAYER_VKBASALT_post_processing:/:}"
-done
-for fgvk_mangohud_layer in VK_LAYER_MANGOHUD_overlay_x86_64 VK_LAYER_MANGOHUD_overlay_x86; do
-    while [[ "$fgvk_existing_instance_layers" == *":$fgvk_mangohud_layer:"* ]]; do
-        fgvk_existing_instance_layers="${fgvk_existing_instance_layers/:$fgvk_mangohud_layer:/:}"
-    done
-done
-if [[ -n "$fgvk_steam_overlay_layers" ]]; then
-    for fgvk_steam_overlay_layer in VK_LAYER_VALVE_steam_overlay_64 VK_LAYER_VALVE_steam_overlay_32; do
-        while [[ "$fgvk_existing_instance_layers" == *":$fgvk_steam_overlay_layer:"* ]]; do
-            fgvk_existing_instance_layers="${fgvk_existing_instance_layers/:$fgvk_steam_overlay_layer:/:}"
-        done
-    done
-fi
-fgvk_existing_instance_layers="${fgvk_existing_instance_layers#:}"
-fgvk_existing_instance_layers="${fgvk_existing_instance_layers%:}"
-
-if [[ -n "$fgvk_steam_overlay_layers" && "${DISABLE_FGVK:-0}" != 1 ]]; then
-    if [[ -n "$fgvk_existing_instance_layers" ]]; then
-        export VK_INSTANCE_LAYERS="VK_LAYER_FGVK_render:$fgvk_steam_overlay_layers:$fgvk_existing_instance_layers"
-    else
-        export VK_INSTANCE_LAYERS="VK_LAYER_FGVK_render:$fgvk_steam_overlay_layers"
-    fi
-elif [[ -n "$fgvk_steam_overlay_layers" ]]; then
-    if [[ -n "$fgvk_existing_instance_layers" ]]; then
-        export VK_INSTANCE_LAYERS="$fgvk_steam_overlay_layers:$fgvk_existing_instance_layers"
-    else
-        export VK_INSTANCE_LAYERS="$fgvk_steam_overlay_layers"
-    fi
-else
-    unset VKBASALT_CONFIG_RELOAD
-    if [[ -n "$fgvk_existing_instance_layers" ]]; then
-        export VK_INSTANCE_LAYERS="$fgvk_existing_instance_layers"
-    else
-        unset VK_INSTANCE_LAYERS
-    fi
-fi
-if [[ "$fgvk_mangohud_requested" == 1 && "${DISABLE_FGVK:-0}" != 1 ]]; then
-    if [[ -n "${FLATPAK_ID:-}" || "$fgvk_flatpak_launch" == 1 ]]; then
-        echo "framegen-vulkan: host MangoHud is unavailable for Flatpak; continuing without MangoHud." >&2
-    elif fgvk_mangohud_directory="$(fgvk_mangohud_manifests)"; then
-        fgvk_implicit_layer_path="$fgvk_implicit_layer_path:$fgvk_mangohud_directory"
-        export MANGOHUD=1
-        unset DISABLE_MANGOHUD
-        # Keep the 64-bit manifest explicit. The guarded 32-bit manifest
-        # stays implicit and is admitted only to a matching 32-bit process.
-        # MangoHud goes above framegen-vulkan (first in the list, nearest the
-        # application): below it, MangoHud draws on every lower present
-        # inside the private queue lock, which lengthened the game's queued
-        # acquires and delayed each output by ~1.3 ms on a busy GPU.
-        if [[ -r "$fgvk_mangohud_directory/MangoHud.x86_64.json" ]]; then
-            fgvk_mangohud_chain=":${VK_INSTANCE_LAYERS:-}:"
-            while [[ "$fgvk_mangohud_chain" == *":VK_LAYER_FGVK_render:"* ]]; do
-                fgvk_mangohud_chain="${fgvk_mangohud_chain/:VK_LAYER_FGVK_render:/:}"
-            done
-            fgvk_mangohud_chain="${fgvk_mangohud_chain#:}"
-            fgvk_mangohud_chain="${fgvk_mangohud_chain%:}"
-            export VK_INSTANCE_LAYERS="VK_LAYER_MANGOHUD_overlay_x86_64:VK_LAYER_FGVK_render${fgvk_mangohud_chain:+:$fgvk_mangohud_chain}"
-        fi
-    else
-        echo "framegen-vulkan: continuing without MangoHud." >&2
-    fi
-fi
-unset fgvk_mangohud_requested fgvk_mangohud_directory
-unset fgvk_mangohud_chain fgvk_mangohud_layer
-# Gamescope sessions set ENABLE_GAMESCOPE_WSI=1 for their children. Its WSI layer
-# gives the game the Xwayland bypass and HDR colour spaces, and it must sit below
-# framegen-vulkan, which sees the game's real swapchain request. It is therefore named
-# in VK_INSTANCE_LAYERS right after VK_LAYER_FGVK_render, so it loads as an explicit
-# layer. The loader places implicit layers above every explicit one, so an implicit WSI
-# layer would sit above an explicit framegen-vulkan; the Steam overlay and MangoHud
-# branches name framegen-vulkan explicitly. When framegen-vulkan stays implicit, the WSI
-# names go first and framegen-vulkan stays above them. The manifest links form one
-# directory, prepended to VK_LAYER_PATH. DISABLE_GAMESCOPE_WSI=1 skips the layer, and
-# FGVK_GAMESCOPE=0 has already exec'd the game unchanged above.
-if [[ "${ENABLE_GAMESCOPE_WSI:-}" == 1 && "${DISABLE_GAMESCOPE_WSI:-}" != 1 ]]; then
-    fgvk_gamescope_wsi_directory="$fgvk_data_home/framegen-vulkan/gamescope-wsi/explicit_layer.d"
-    fgvk_gamescope_wsi_retire "$fgvk_data_home/framegen-vulkan/gamescope-wsi/implicit_layer.d"
-    mapfile -t fgvk_gamescope_wsi_found < <(fgvk_gamescope_wsi_manifests)
-    if fgvk_gamescope_wsi_stage "$fgvk_gamescope_wsi_directory" "${fgvk_gamescope_wsi_found[@]}"; then
-        fgvk_gamescope_wsi_names=()
-        for fgvk_gamescope_wsi_manifest in "${fgvk_gamescope_wsi_found[@]}"; do
-            fgvk_gamescope_wsi_name="$(fgvk_gamescope_wsi_layer_name "$fgvk_gamescope_wsi_manifest")"
-            if [[ -n "$fgvk_gamescope_wsi_name" ]]; then
-                fgvk_gamescope_wsi_names+=("$fgvk_gamescope_wsi_name")
-            fi
-        done
-        if ((${#fgvk_gamescope_wsi_names[@]} > 0)); then
-            fgvk_gamescope_wsi_joined=""
-            for fgvk_gamescope_wsi_layer in "${fgvk_gamescope_wsi_names[@]}"; do
-                fgvk_gamescope_wsi_joined="${fgvk_gamescope_wsi_joined:+$fgvk_gamescope_wsi_joined:}$fgvk_gamescope_wsi_layer"
-            done
-            # Remove any inherited copy of these names so each appears once.
-            fgvk_gamescope_wsi_chain=":${VK_INSTANCE_LAYERS:-}:"
-            for fgvk_gamescope_wsi_layer in "${fgvk_gamescope_wsi_names[@]}"; do
-                while [[ "$fgvk_gamescope_wsi_chain" == *":$fgvk_gamescope_wsi_layer:"* ]]; do
-                    fgvk_gamescope_wsi_chain="${fgvk_gamescope_wsi_chain/:$fgvk_gamescope_wsi_layer:/:}"
-                done
-            done
-            fgvk_gamescope_wsi_chain="${fgvk_gamescope_wsi_chain#:}"
-            fgvk_gamescope_wsi_chain="${fgvk_gamescope_wsi_chain%:}"
-            if [[ ":$fgvk_gamescope_wsi_chain:" == *":VK_LAYER_FGVK_render:"* ]]; then
-                fgvk_gamescope_wsi_chain=":$fgvk_gamescope_wsi_chain:"
-                fgvk_gamescope_wsi_chain="${fgvk_gamescope_wsi_chain/:VK_LAYER_FGVK_render:/:VK_LAYER_FGVK_render:$fgvk_gamescope_wsi_joined:}"
-                fgvk_gamescope_wsi_chain="${fgvk_gamescope_wsi_chain#:}"
-                fgvk_gamescope_wsi_chain="${fgvk_gamescope_wsi_chain%:}"
-            else
-                fgvk_gamescope_wsi_chain="$fgvk_gamescope_wsi_joined${fgvk_gamescope_wsi_chain:+:$fgvk_gamescope_wsi_chain}"
-            fi
-            export VK_INSTANCE_LAYERS="$fgvk_gamescope_wsi_chain"
-            export VK_LAYER_PATH="$fgvk_gamescope_wsi_directory${VK_LAYER_PATH:+:$VK_LAYER_PATH}"
-            echo "framegen-vulkan: gamescope WSI layer kept: $fgvk_gamescope_wsi_directory -> ${fgvk_gamescope_wsi_found[*]}" >&2
-        else
-            echo "framegen-vulkan: gamescope WSI layer not found; gamescope HDR and Xwayland bypass unavailable" >&2
-        fi
-    fi
-fi
-unset fgvk_gamescope_wsi_found fgvk_gamescope_wsi_directory
-unset fgvk_gamescope_wsi_manifest fgvk_gamescope_wsi_name fgvk_gamescope_wsi_names
-unset fgvk_gamescope_wsi_joined fgvk_gamescope_wsi_layer fgvk_gamescope_wsi_chain
+fgvk_remove_layers VK_LAYER_VKBASALT_post_processing VK_LAYER_MANGOHUD_overlay_x86_64 VK_LAYER_MANGOHUD_overlay_x86
+fgvk_configure_steam_layers
+fgvk_configure_mangohud
+fgvk_configure_gamescope
 export VK_IMPLICIT_LAYER_PATH="$fgvk_implicit_layer_path"
 unset VK_ADD_IMPLICIT_LAYER_PATH
-# Apply the saved process-start Performance setting before application exec.
-# BEGIN FGVK_STEAM_OVERLAY_PRELOAD_POLICY
-fgvk_steam_overlay_preload_removed=0
-fgvk_steam_overlay_preload_filter_requested="${fgvk_disable_steam_overlay:-1}"
-if [[ "$fgvk_steam_overlay_preload_filter_requested" == 1 ]]; then
-    export DISABLE_VK_LAYER_VALVE_steam_overlay_1=1
-    unset ENABLE_VK_LAYER_VALVE_steam_overlay_1
-    fgvk_overlay_instance_layers=":${VK_INSTANCE_LAYERS:-}:"
-    for fgvk_overlay_layer in VK_LAYER_VALVE_steam_overlay_64 VK_LAYER_VALVE_steam_overlay_32; do
-        while [[ "$fgvk_overlay_instance_layers" == *":$fgvk_overlay_layer:"* ]]; do
-            fgvk_overlay_instance_layers="${fgvk_overlay_instance_layers/:$fgvk_overlay_layer:/:}"
-        done
-    done
-    fgvk_overlay_instance_layers="${fgvk_overlay_instance_layers#:}"
-    fgvk_overlay_instance_layers="${fgvk_overlay_instance_layers%:}"
-    if [[ -n "$fgvk_overlay_instance_layers" ]]; then
-        export VK_INSTANCE_LAYERS="$fgvk_overlay_instance_layers"
-    else
-        unset VK_INSTANCE_LAYERS
-    fi
-    fgvk_preload_list="${LD_PRELOAD:-}"
-    fgvk_preload_list="${fgvk_preload_list//[$' \t\n\r\v\f:']/ }"
-    IFS=' ' read -r -a fgvk_preload_entries <<< "$fgvk_preload_list"
-    fgvk_retained_preloads=""
-    for fgvk_preload_entry in "${fgvk_preload_entries[@]}"; do
-        if [[ "${fgvk_preload_entry##*/}" == gameoverlayrenderer.so ]]; then
-            fgvk_steam_overlay_preload_removed=$((fgvk_steam_overlay_preload_removed + 1))
-        else
-            fgvk_retained_preloads="${fgvk_retained_preloads:+$fgvk_retained_preloads:}$fgvk_preload_entry"
-        fi
-    done
-    if ((fgvk_steam_overlay_preload_removed > 0)); then
-        if [[ -n "$fgvk_retained_preloads" ]]; then
-            export LD_PRELOAD="$fgvk_retained_preloads"
-        else
-            unset LD_PRELOAD
-        fi
-    fi
-    unset fgvk_overlay_instance_layers fgvk_overlay_layer
-    unset fgvk_preload_list fgvk_preload_entries fgvk_preload_entry fgvk_retained_preloads
+if [[ "${fgvk_settings[disable_steam_overlay]:-1}" == 1 ]]; then
+    fgvk_filter_steam_overlay
 fi
-# END FGVK_STEAM_OVERLAY_PRELOAD_POLICY
-unset fgvk_steam_overlay_preload_removed
-unset fgvk_steam_overlay_preload_filter_requested fgvk_disable_steam_overlay
-unset fgvk_launcher_dir fgvk_data_home fgvk_implicit_layer_path
-unset fgvk_existing_instance_layers
-unset fgvk_steam_overlay_layer_dir fgvk_steam_overlay_layer
-unset fgvk_steam_overlay_layers fgvk_flatpak_launch
-
-# The game's own DXVK_HDR passes through: HDR swapchains get frame generation (H1).
-if [[ -n "${VK_INSTANCE_LAYERS:-}" &&
-        ":${VK_INSTANCE_LAYERS}:" == *":VK_LAYER_FGVK_render:"* ]]; then
-    unset ENABLE_FGVK
-else
-    export ENABLE_FGVK=1
-fi
-
-unset fgvk_install_prefix
-
-if [[ "${DISABLE_FGVK:-0}" != 1 ]]; then
-    export FGVK_USE_DEFAULT_PROFILE=1
-fi
+fgvk_enable_renderer
+unset fgvk_settings fgvk_mangohud_requested
+unset fgvk_implicit_layer_path fgvk_data_home fgvk_flatpak_launch
 
 exec "$@"

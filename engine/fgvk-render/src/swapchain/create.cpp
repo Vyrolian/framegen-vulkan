@@ -88,6 +88,12 @@ bool layer::context_ModifySwapchainCreateInfo(const ls::GameConf& profile,
     );
 }
 
+uint32_t Swapchain::destinationCopyFamily(VkFormat exchange) const noexcept {
+    const auto& worker = this->info.deferredPresentQueue;
+    return usesComputeCopies(this->info.outputRoute) && worker && worker->realCopyQueue && exchange == this->info.format
+        ? worker->realCopyFamily : VK_QUEUE_FAMILY_IGNORED;
+}
+
 void Swapchain::openInlineFrameGenerationContext(const vk::Vulkan& vk,
         backend::Instance& backend, const VkExtent2D extent) {
     // FI1: images and timeline on the application's device, without export. The attached context is opened in place
@@ -103,7 +109,8 @@ void Swapchain::openInlineFrameGenerationContext(const vk::Vulkan& vk,
     for (size_t i = 0; i < destinationCount; ++i) {
         this->destinationImages.emplace_back(vk,
             extent, this->colorPipeline.exchangeFormat,
-            backend::destinationExchangeImageUsage);
+            backend::destinationExchangeImageUsage, std::nullopt, std::nullopt, nullptr,
+            this->destinationCopyFamily(this->colorPipeline.exchangeFormat));
     }
     this->syncSemaphore.emplace(vk, 0);
     std::vector<VkImage> destinations;

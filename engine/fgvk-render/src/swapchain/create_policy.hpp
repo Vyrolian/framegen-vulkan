@@ -4,6 +4,7 @@
 
 #include "fgvk-common/configuration/config.hpp"
 #include "profile_update.hpp"
+#include "swapchain/create_retries.hpp"
 #include "swapchain/inline_generation.hpp"
 
 #include <algorithm>
@@ -62,53 +63,6 @@ namespace fgvk::layer {
     [[nodiscard]] constexpr bool nativePrivatePresentQueueEligible(
             const bool privateQueueAvailable) noexcept {
         return privateQueueAvailable;
-    }
-
-    /// FI4c: retry the lower create once with the application's own count when the layer raised the count above it and
-    /// the create failed, whatever the error. requestedMinImages is the application's count, provisionedMinImages the
-    /// layer's. An application count at or above the layer's is never retried: there is no layer floor to drop.
-    [[nodiscard]] inline bool shouldRetrySwapchainWithApplicationMinimum(
-            const VkResult result, const uint32_t requestedMinImages,
-            const uint32_t provisionedMinImages) noexcept {
-        return result != VK_SUCCESS && requestedMinImages < provisionedMinImages;
-    }
-
-    /// FI4c: the lower create attempts of one swapchain create, in ladder order. AsBuilt is the request with the layer's
-    /// count and flags. ApplicationCount drops the layer's count. ApplicationCountWithoutOwnedTiming also drops the
-    /// owned present-timing bits that framegen-vulkan added to the request (never the application's own bits).
-    enum class LowerCreateAttempt : uint8_t { AsBuilt, ApplicationCount, ApplicationCountWithoutOwnedTiming };
-
-    /// FI4c: the step name of the create log lines.
-    [[nodiscard]] constexpr const char* lowerCreateAttemptName(const LowerCreateAttempt attempt) noexcept {
-        switch (attempt) {
-        case LowerCreateAttempt::AsBuilt: return "as-built";
-        case LowerCreateAttempt::ApplicationCount: return "app-count";
-        case LowerCreateAttempt::ApplicationCountWithoutOwnedTiming: return "no-owned-timing";
-        }
-        return "as-built";
-    }
-
-    /// FI4c: the attempt that follows `previous` after it failed with `result`, or nullopt when the ladder stops (the
-    /// create succeeded, or no step is left and the last error is returned).
-    /// - The application-count step runs only when the layer raised the count above the application's
-    ///   (shouldRetrySwapchainWithApplicationMinimum). With an equal count it would repeat the request as built, so it is skipped.
-    /// - The no-owned-timing step runs after any failed step when framegen-vulkan added the owned timing bit (the
-    ///   application did not ask for it itself). It is the only attempt that differs from the request in that case.
-    [[nodiscard]] inline std::optional<LowerCreateAttempt> nextLowerCreateAttempt(
-            const LowerCreateAttempt previous, const VkResult result,
-            const uint32_t requestedMinImages, const uint32_t provisionedMinImages,
-            const bool ownedTimingAddedByFgvk,
-            const VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE) noexcept {
-        // The first call retires oldSwapchain even on failure. The native
-        // window can also remain associated with it, so a null retry is unsafe.
-        if (result == VK_SUCCESS || oldSwapchain != VK_NULL_HANDLE)
-            return std::nullopt;
-        if (previous == LowerCreateAttempt::AsBuilt &&
-                shouldRetrySwapchainWithApplicationMinimum(result, requestedMinImages, provisionedMinImages))
-            return LowerCreateAttempt::ApplicationCount;
-        if (previous != LowerCreateAttempt::ApplicationCountWithoutOwnedTiming && ownedTimingAddedByFgvk)
-            return LowerCreateAttempt::ApplicationCountWithoutOwnedTiming;
-        return std::nullopt;
     }
 
     /// Return the largest generated batch that fits beyond the application's

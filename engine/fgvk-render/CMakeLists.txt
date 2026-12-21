@@ -5,8 +5,18 @@ set(PRESENT_RECORD_SOURCES
     "src/present_records.cpp"
     "src/library_pin.cpp")
 
+set(DEFERRED_PRESENT_SOURCES
+    "src/swapchain/deferred_batches.cpp"
+    "src/swapchain/deferred_copy.cpp"
+    "src/swapchain/deferred_present.cpp")
+
 set(LAYER_SOURCES
     "src/entrypoint.cpp"
+    "src/entry/device.cpp"
+    "src/entry/surface.cpp"
+    "src/entry/retirement.cpp"
+    "src/entry/swapchain.cpp"
+    "src/entry/present.cpp"
     "src/dma_output.cpp"
     "src/instance.cpp"
     "src/present_diagnostics.cpp"
@@ -15,12 +25,18 @@ set(LAYER_SOURCES
     "src/wayland_output_refresh.cpp"
     "src/x11_refresh.cpp"
     "src/swapchain/create.cpp"
+    ${DEFERRED_PRESENT_SOURCES}
     "src/swapchain/onscreen_watch.cpp"
     "src/swapchain/internal_images.cpp"
+    "src/swapchain/image_allocation.cpp"
+    "src/swapchain/image_copy.cpp"
+    "src/swapchain/image_stall_probe.cpp"
     "src/swapchain/present_layout.cpp"
     "src/swapchain/present_marker.cpp"
     "src/swapchain/present.cpp"
     "src/swapchain/present/admission.cpp"
+    "src/swapchain/present/source_cap.cpp"
+    "src/swapchain/present/delivery.cpp"
     "src/swapchain/present/generated_frames.cpp"
     "src/swapchain/present/real_frames.cpp"
     "src/swapchain/present/retirement.cpp"
@@ -313,6 +329,7 @@ if(BUILD_TESTING)
         fgvk-presentation-policy-tests presentation-policy)
 
     add_executable(fgvk-deferred-present-tests
+        ${DEFERRED_PRESENT_SOURCES}
         "tests/deferred_present_tests.cpp" "src/present_diagnostics.cpp" "src/swapchain/onscreen_watch.cpp"
         ${PRESENT_RECORD_SOURCES})
     target_include_directories(fgvk-deferred-present-tests PRIVATE "src")

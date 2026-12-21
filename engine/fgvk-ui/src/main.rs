@@ -10,6 +10,7 @@ mod launcher_conf;
 mod live;
 mod picker;
 mod processes;
+mod records;
 mod state;
 mod theme;
 mod themes;

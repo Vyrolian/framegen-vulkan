@@ -793,6 +793,16 @@ int main() {
 
     expect(generatedFrameCapacityForProfile(fixed) == 1,
         "Fixed 2x should reserve exactly one generated output");
+    for (size_t multiplier = ls::GameConfLimits::minimumMultiplier;
+            multiplier <= ls::GameConfLimits::maximumMultiplier; ++multiplier) {
+        auto profile = fixed;
+        profile.multiplier = multiplier;
+        expect(generatedFrameCapacityForActivePolicy(profile) == multiplier - 1,
+            "every active Fixed multiplier requests worker output");
+        profile.frame_generation_enabled = false;
+        expect(generatedFrameCapacityForActivePolicy(profile) == 0,
+            "disabled generation must not request worker output");
+    }
     auto unprovisioned = fixed;
     unprovisioned.frame_generation_provisioned = false;
     expect(generatedFrameCapacityForProfile(unprovisioned) == 0 &&
