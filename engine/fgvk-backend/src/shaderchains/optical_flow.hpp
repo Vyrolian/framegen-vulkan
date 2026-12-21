@@ -42,7 +42,7 @@ namespace fgvk::backend {
         void synthesize(const Ctx& ctx, const vk::CommandBuffer& cmd,
             size_t frame, size_t output, float timestamp, const OpticalFlowMark& mark) const;
         [[nodiscard]] bool usesSleet() const { return this->sleetFlow.has_value(); }
-        /// Initialize the persistent HUD state. The images must be in GENERAL layout (see prepare()).
+        /// Initialize the state kept between source pairs. The images must be in GENERAL layout (see prepare()).
         void initialize(const vk::Vulkan& vk, VkCommandBuffer cmd) const;
 
         /// The two motion images that synthesis reads, written by the aggregate pass of each motion phase. Both are
@@ -100,8 +100,9 @@ namespace fgvk::backend {
         };
         std::array<std::vector<SleetOutput>, 2> sleetOutputs;
         VkExtent2D synthesisGroups;
-        // Persistent HUD state (scratch images, owned by `scratch`): cleared by initialize().
-        std::array<VkImage, 10> hudImagesToClear{};
+        // State kept between source pairs (images owned by `scratch`), cleared by initialize(): the previous motion
+        // field for Sleet, the HUD counters otherwise.
+        std::vector<VkImage> persistentImages;
         MotionImages motionHandles; // dense and competing handles, set by the constructor
     };
 

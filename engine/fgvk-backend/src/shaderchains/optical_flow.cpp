@@ -76,8 +76,9 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
           false, VK_FILTER_NEAREST),
       synthesisGroups{(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16} {
     if (useSleet) {
+        // Fast is the default. Only FGVK_SLEET_FAST=0 selects the full path.
         const char* fast = std::getenv("FGVK_SLEET_FAST");
-        sleetFlow.emplace(ctx.vk, shaders.useHalf, fast && std::string_view(fast) == "1",
+        sleetFlow.emplace(ctx.vk, shaders.useHalf, !(fast && std::string_view(fast) == "0"),
             ctx.constantBuffers.size());
         setupSleet(ctx, *sleetFlow, sources, outputs);
         std::clog << "framegen-vulkan: optical flow: model=sleet precision="
@@ -164,7 +165,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto& hudDistance = *image(hudBlockExtent, VK_FORMAT_R8_UINT);
     // A reallocation would leave the image pointers above dangling.
     assert(scratch.capacity() == reserved);
-    hudImagesToClear = {hudCounters.handle(), hudCoreTiles[0]->handle(), hudCoreTiles[1]->handle(),
+    persistentImages = {hudCounters.handle(), hudCoreTiles[0]->handle(), hudCoreTiles[1]->handle(),
         hudMoving.handle(), hudGate.handle(), hudNearDirty.handle(), hudCore.handle(),
         hudCoreVersion.handle(), hudNearStamp.handle(), hudNear.handle()};
 
@@ -357,15 +358,14 @@ void OpticalFlow::synthesize(const Ctx& ctx, const vk::CommandBuffer& cmd,
 }
 
 void OpticalFlow::initialize(const vk::Vulkan& vk, const VkCommandBuffer cmd) const {
-    if (usesSleet()) return; // Only the portable path has persistent HUD counters.
-    // Start with zero counters and a closed gate for the first pair.
+    // Start with no motion history, or with zero HUD counters and a closed gate, for the first pair.
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     const VkClearColorValue zero{};
     const VkClearColorValue far{.uint32 = {16}};
-    std::array<VkImageMemoryBarrier, std::tuple_size_v<decltype(hudImagesToClear)>> barriers{};
+    std::vector<VkImageMemoryBarrier> barriers(persistentImages.size());
     for (size_t i = 0; i < barriers.size(); ++i) {
-        const auto& value = i + 1 == barriers.size() ? far : zero;
-        vk.df().CmdClearColorImage(cmd, hudImagesToClear[i], VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+        const auto& value = !usesSleet() && i + 1 == barriers.size() ? far : zero;
+        vk.df().CmdClearColorImage(cmd, persistentImages[i], VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
         barriers[i] = VkImageMemoryBarrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -374,7 +374,7 @@ void OpticalFlow::initialize(const vk::Vulkan& vk, const VkCommandBuffer cmd) co
             .newLayout = VK_IMAGE_LAYOUT_GENERAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = hudImagesToClear[i],
+            .image = persistentImages[i],
             .subresourceRange = range,
         };
     }

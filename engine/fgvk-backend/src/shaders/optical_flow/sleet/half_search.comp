@@ -23,6 +23,10 @@ layout(binding=33) uniform utexture2D previousTexture;
 #ifndef WIDE
 layout(binding=34) uniform itexture2D predictionTexture;
 #define prediction isampler2D(predictionTexture,nearestEdge)
+// The previous source pair's filtered motion: one vector per 8x8 tile of the 896-wide level, from newest to oldest.
+// Cleared to zero before the first pair.
+layout(binding=35) uniform itexture2D historyTexture;
+#define history isampler2D(historyTexture,nearestEdge)
 #endif
 layout(binding=48,rgba16i) uniform writeonly iimage2D result;
 shared uint best;
@@ -288,6 +292,24 @@ void main(){
             if((other>>16)<(key>>16)){
                 v=far+ivec2((other&255u)%16u,(other&255u)/16u)-8;
                 bestKey=other;
+            }
+        }
+    }
+    // Motion usually continues from one source pair to the next. Offer poor matches the vector that ended the
+    // previous pair at the place this tile came from, then the one at the same screen position. The match cost
+    // still decides, so history from another scene cannot replace a better match.
+    if((bestKey>>16)>48u){
+        int up=896/textureSize(current,0).x;
+        ivec2 edge=textureSize(history,0)-1, at=g*up+up/2;
+        ivec2 still=texelFetch(history,clamp(at,ivec2(0),edge),0).xy;
+        ivec2 moved=texelFetch(history,clamp(at+ivec2(round(vec2(still)/8.)),ivec2(0),edge),0).xy;
+        for(int i=0;i<2 && (bestKey>>16)>48u;i++){
+            ivec2 offer=ivec2(round(vec2(i==0?moved:still)/float(up)));
+            if(all(lessThanEqual(abs(offer-v),ivec2(1))) || (i==1 && still==moved))continue;
+            uint other=searchAround(g,offer,lane,false);
+            if((other>>16)*8u<(bestKey>>16)*7u){
+                bestKey=other;
+                v=offer+ivec2((other&255u)%16u,(other&255u)/16u)-8;
             }
         }
     }

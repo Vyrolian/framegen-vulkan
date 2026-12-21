@@ -24,7 +24,7 @@ OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode, size_t
       luma(vk, sleet::half_luma, 1, 5, 0, 1),
       downLuma(vk, sleet::down_luma3, 1, 3, 0, 1),
       search(vk, fp16 ? std::span<const uint32_t>(sleet::half_search_fp16)
-                      : std::span<const uint32_t>(sleet::half_search), 3, 1, 0, 1),
+                      : std::span<const uint32_t>(sleet::half_search), 4, 1, 0, 1),
       wideSearch(vk, sleet::coarse_wide_search, 2, 1, 0, 1),
       filter(vk, sleet::coarse_filter, 1, 1, 0, 1),
       fine(vk, fast ? std::span<const uint32_t>(sleet::fine_search_fast)
@@ -96,7 +96,10 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
         if (level + 1 < levelCount)
             seed[level] = image(tiles[level], VK_FORMAT_R16G16B16A16_SINT);
     }
-    const auto& filtered = *image(tiles[quarterLevel], VK_FORMAT_R16G16B16A16_SINT);
+    // The next pair's search reads this field before the filter replaces it.
+    const auto& filtered = *image(tiles[quarterLevel], VK_FORMAT_R16G16B16A16_SINT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    persistentImages = {filtered.handle()};
     const VkExtent2D samples{quarter.width/2+1,quarter.height/2+1};
     const std::array corners{image(samples, VK_FORMAT_R8G8B8A8_UNORM), image(samples, VK_FORMAT_R8G8B8A8_UNORM)};
     const std::array centers{image(quarter, VK_FORMAT_R8G8B8A8_UNORM), image(quarter, VK_FORMAT_R8G8B8A8_UNORM)};
@@ -150,7 +153,7 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
             ManagedShaderBuilder search;
             static_cast<void>(search.sampler(nearest).sampled(*newest[level]).sampled(*oldest[level]));
             if (seed[level])
-                static_cast<void>(search.sampled(*seed[level]));
+                static_cast<void>(search.sampled(*seed[level]).sampled(filtered));
             const auto& shader = seed[level] ? shaders.search : shaders.wideSearch;
             const bool quarterSearch = level == quarterLevel;
             passes.push_back({search.storage(*raw[level]).build(ctx.vk, ctx.pool, shader), extent,

@@ -541,7 +541,7 @@ void ContextImpl::initializeImages() {
     const vk::CommandBuffer cmdbuf = this->newCommandBuffer();
     cmdbuf.begin(ctx.vk);
     if (this->opticalFlow) {
-        // Order initial layout transitions before HUD transfer clears and the first compute passes.
+        // Order initial layout transitions before the transfer clears and the first compute passes.
         for (auto& barrier : barriers)
             barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         ctx.vk.get().df().CmdPipelineBarrier(cmdbuf.handle(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
