@@ -465,6 +465,80 @@ vec4 fitLabel(ivec2 at,bool pan){
     return vec4(subgroupShuffle(v.xy,uint(best)),(home<0.||locked>=3)?0.:smoothstep(.95,2.4,high),0.);
 }
 
+float coherentWeight(vec2 v,float w,out float best){
+    int k=int(gl_SubgroupInvocationID);
+    // Choose a mode before averaging. Opposite motions must not cancel.
+    float votes=0.;
+    for(int i=0;i<32;i++){
+        vec3 other=subgroupShuffle(vec3(v,w),uint(i));
+        votes+=other.z*(1.-smoothstep(1.,7.,length(v-other.xy)));
+    }
+    best=subgroupMax(w*votes);
+    int leader=subgroupMin(w*votes==best?k:32);
+    vec2 mode=subgroupShuffle(v,uint(leader));
+    w*=1.-smoothstep(2.,7.,length(mode-v));
+    return w;
+}
+
+// A long block of stationary text can hide the same background edge
+// from several consecutive motion cells. Interpolate the surrounding
+// motion and edge direction on a coarser grid, weighted by confidence.
+shared vec4 backdropGrid[4];
+vec4 estimateBackdrop(vec2 loc){
+    int k=int(gl_SubgroupInvocationID);
+    vec2 d=vec2(k%8,k/8)-vec2(3.5,1.5);
+    // Count adjacent coloured runs. Isolated icons and short prompts
+    // should never establish a separate motion for the entire region.
+    float line=0.;
+    for(int i=0;i<6;i++){
+        vec2 pt=loc+d*vec2(32.,48.)+vec2(0.,float(i)*8.-20.);
+        float vote=textureLod(competingMotion,lineUV(HUD_ORIGIN,pt),0).y;
+        if(any(greaterThan(abs(pt*pixel-.5),vec2(.5))))vote=0.;
+        float adjacent=subgroupShuffle(vote,uint(min(k+1,31)));
+        if((k&7)!=7)line+=smoothstep(.95,1.75,min(vote,adjacent));
+    }
+    float count=subgroupAdd(line);
+    if(count<=12.)return vec4(0.);
+    vec2 p=loc+d*vec2(44.,96.);
+    vec2 v=texelFetch(relightField,clamp(ivec2(p/8.),ivec2(0),ivec2(320,180)),0).xy;
+    float w=smoothstep(14.,26.,abs(v.x))*(1.-smoothstep(8.,24.,abs(v.y)));
+    if(any(greaterThan(abs(p*pixel-.5),vec2(.5))))w=0.;
+    if(subgroupAdd(w)<3.)return vec4(0.);
+    float best;
+    w=coherentWeight(v,w,best);
+    vec2 flow=subgroupAdd(v*w)/max(.01,subgroupAdd(w));
+    float gain=smoothstep(2.,6.,best)*smoothstep(12.,20.,count);
+    if(gain<=0.)return vec4(0.);
+    // Look through the text only if the two displaced dark surfaces
+    // agree at multiple sites. This protects unrelated moving objects.
+    float evidence=0.;
+    vec2 slope=vec2(0.);
+    for(int i=0;i<3;i++){
+        vec2 mid=loc+d*vec2(20.,32.)+vec2(0,float(i-1)*8.);
+        vec2 a=(mid+flow)*pixel;
+        vec2 b=(mid-flow)*pixel;
+        vec3 m=textureLod(first,a,0).rgb;
+        vec3 n=textureLod(last,b,0).rgb;
+        float agree=1.-smoothstep(.02,.08,rgbDistance(m,n));
+        float clear=1.-smoothstep(.22,.44,max(m.g,n.g));
+        float valid=agree*clear;
+        // Estimate the horizontal drift of vertical edges per row.
+        // Weight the two inputs equally so reversing time keeps the fit.
+        vec2 dx=vec2(4.,0.)*pixel;
+        float x=textureLod(first,a+dx,0).g-textureLod(first,a-dx,0).g
+               +textureLod(last,b+dx,0).g-textureLod(last,b-dx,0).g;
+        float y=textureLod(first,a+dx.yx,0).g-textureLod(first,a-dx.yx,0).g
+               +textureLod(last,b+dx.yx,0).g-textureLod(last,b-dx.yx,0).g;
+        slope+=valid*x*vec2(-y,x);
+        evidence+=valid;
+    }
+    float locked=subgroupAdd(evidence);
+    slope=subgroupAdd(slope);
+    float drift=clamp(slope.x/(.01+slope.y),-.5,.5);
+    gain*=smoothstep(16.,35.,locked);
+    return vec4(flow,drift,1.)*gain;
+}
+
 // Cover the 64x16 tile and the reach of recoverCrossing with 12x26
 // HUD runs. Out-of-bounds runs cannot vote, even at the screen edge.
 shared vec4 crossing[8];
@@ -506,16 +580,8 @@ vec4 crossingMotion(out vec2 center){
     if(contrast<=2.)return vec4(0.);
     float w=inside?smoothstep(10.,21.,length(v)):0.;
     if(subgroupAdd(w)<3.)return vec4(0.);
-    // Choose a mode before averaging. Opposite motions must not cancel.
-    float votes=0.;
-    for(int i=0;i<32;i++){
-        vec3 other=subgroupShuffle(vec3(v,w),uint(i));
-        votes+=other.z*(1.-smoothstep(1.,7.,length(v-other.xy)));
-    }
-    float best=subgroupMax(w*votes);
-    int leader=subgroupMin(w*votes==best?k:32);
-    vec2 mode=subgroupShuffle(v,uint(leader));
-    w*=1.-smoothstep(2.,7.,length(mode-v));
+    float best;
+    w=coherentWeight(v,w,best);
     // Prefer the ray on the side where motion is still coherent. If
     // both sides support it, infer the exposed side from the change in
     // brightness. Swapping the images reverses both votes.
@@ -534,6 +600,11 @@ void loadMotion(ivec2 origin,bool pan,bool sweep){
         int tile=int(gl_SubgroupID);
         vec4 motion=fitLabel(origin/ivec2(32,16)+ivec2(tile,0),pan);
         if(gl_SubgroupInvocationID==0u)label[tile]=motion;
+    }
+    if(!pan && gl_SubgroupID<4u){
+        int idx=int(gl_SubgroupID);
+        vec4 guide=estimateBackdrop(vec2(origin/64+ivec2(idx%2,idx/2))*64.);
+        if(gl_SubgroupInvocationID==0u)backdropGrid[idx]=guide;
     }
     // A pan already has a dedicated camera field and visibility tests.
     if(!pan)findCrossing(origin);

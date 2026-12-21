@@ -613,6 +613,51 @@ vec3 recoverCrossing(vec2 uv,vec3 a,vec3 b,vec3 mid,vec3 c){
     return mix(c,color,gain);
 }
 
+float stationaryTint(vec3 a,vec3 b){
+    float peak=min(max(max(a.r,a.g),a.b),max(max(b.r,b.g),b.b));
+    return smoothstep(.002,.015,dot(a.rb-a.g,b.rb-b.g))*smoothstep(.21,.40,peak);
+}
+float backgroundWeight(vec3 a){
+    vec3 v=a-a.g;
+    return (1.-smoothstep(.13,.21,length(v)))*(1.-smoothstep(.34,.52,a.g));
+}
+vec3 recoverBackdrop(vec2 uv,vec3 c,vec3 a,vec3 b,vec4 farMotion){
+    vec3 field=farMotion.xyz/farMotion.w;
+    vec2 f=field.xy*pixel;
+    vec2 l=uv+TO_FIRST(f),r=uv-TO_LAST(f);
+    vec3 L=textureLod(first,l,0).rgb,R=textureLod(last,r,0).rgb;
+    vec3 world=TEMPORAL(L,R);
+    float ink=stationaryTint(a,b);
+    for(int i=0;i<4;i++){
+        vec2 p=uv+vec2((i&1)*2-1,(i>>1)*2-1)*1.2*pixel;
+        ink=max(ink,stationaryTint(textureLod(first,p,0).rgb,textureLod(last,p,0).rgb)*(1.-smoothstep(.01,.05,rgbDistance(a,b))));
+    }
+    vec3 sum=vec3(0.);
+    float mass=0.;
+    // Gather up to 18 pixels along a fitted edge. Reject coloured
+    // strokes at either projected position before filtering the scene.
+    [[dont_unroll]] for(int i=-6;i<=6;i++){
+        vec2 off=vec2(field.z,1.)*(float(i)*3.)*pixel;
+        vec3 m=textureLod(first,l+off,0).rgb,n=textureLod(last,r+off,0).rgb;
+        float ca=backgroundWeight(m)*(1.-stationaryTint(m,textureLod(last,l+off,0).rgb));
+        float cb=backgroundWeight(n)*(1.-stationaryTint(n,textureLod(first,r+off,0).rgb));
+        float weight=1./(1.+float(i*i)*.19);
+        float error=rgbDistance(m,n);
+        weight*=.15+.85*(1.-smoothstep(.025,.065,error));
+        sum+=weight*(ca*m+cb*n);
+        mass+=weight*(ca+cb);
+    }
+    world=mix(world,sum/max(.01,mass),smoothstep(.01,.4,mass));
+    float same=smoothstep(.015,.055,rgbDistance(L,R));
+    float clear=backgroundWeight(L)*backgroundWeight(R);
+    world=mix(world,TEMPORAL(L,R),clear*(1.-same));
+    float fixedColor=1.-smoothstep(.008,.034,rgbDistance(a,b));
+    float panel=1.-smoothstep(.065,.14,max(a.r,b.r));
+    vec3 target=mix(world,TEMPORAL(a,b),max(ink,panel*fixedColor));
+    float trusted=smoothstep(.35,1.25,mass)*(1.-smoothstep(.38,.58,max(world.g,world.r)));
+    return mix(c,target,farMotion.w*trusted*hudWeight());
+}
+
 // A workgroup can straddle the moving edge of one side panel.
 // Resolve the covered pixels in panel coordinates after reconstruction.
 struct PanelEdge {
@@ -731,7 +776,13 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
             }
             c=mix(c,mid,mark);
         }
-        if(!pan)c=recoverCrossing(uv,a,b,mid,c);
+        if(!pan){
+            c=recoverCrossing(uv,a,b,mid,c);
+            vec2 z=fract((vec2(q)+.5)/64.);
+            vec4 farMotion=mix(mix(backdropGrid[0],backdropGrid[1],z.x),
+                               mix(backdropGrid[2],backdropGrid[3],z.x),z.y);
+            if(farMotion.w>.001)c=recoverBackdrop(uv,c,a,b,farMotion);
+        }
         if(edge.overlaps){
             float across=panelDistance(q.x,edge.left);
             if(across<edge.width)c=panelColor(q,edge.fit,across,edge.left?1.:-1.);
