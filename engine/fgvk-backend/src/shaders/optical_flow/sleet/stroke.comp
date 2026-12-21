@@ -96,10 +96,28 @@ void layers(bool pan){
     vec2 match=vec2(0.),power=vec2(0.);
     vec4 tint=vec4(0.);
     vec4 stable=vec4(0.);
+    float dots=0.;
     [[unroll]] for(int i=0;i<2;i++){
         vec2 uv=vec2(start+ivec2(i*2+1,1))/resolution;
         vec4 a,b,u,v,crossTerm,squares,tintFloor;
         colourEdges(uv,a,b,u,v,crossTerm,squares,tintFloor);
+        // Verify a bright, stationary core at native resolution. Test
+        // its neighbourhood across cell boundaries, even when the
+        // entire 2x2 gather lies in a flat part of the mark.
+        float corePeak=min4(min(a+max(u,vec4(0.)),b+max(v,vec4(0.))));
+        if(corePeak>.83 && min4(tintFloor)>.48 && max4(abs(a-b))<.022){
+            vec3 x=textureLod(first,uv,0).rgb,y=textureLod(last,uv,0).rgb;
+            if(rgbDistance(x,y)<.014){
+                float edges=0.;
+                for(int j=0;j<4;j++){
+                    vec2 off=vec2((j&1)*2-1,(j>>1)*2-1)*3./resolution;
+                    vec3 l=textureLod(first,uv+off,0).rgb;
+                    vec3 r=textureLod(last,uv+off,0).rgb;
+                    edges+=step(.27,min(rgbDistance(x,l),rgbDistance(y,r)));
+                }
+                if(edges>=3.)dots+=1.;
+            }
+        }
         if(pan){
             // Complement green with the positive contrast it misses.
             u=max(u,vec4(0.));v=max(v,vec4(0.));
@@ -160,6 +178,10 @@ void layers(bool pan){
     vec2 run=vec2(ink,ink*min(1.,strength/8.));
     run+=subgroupShuffleXor(run,8u);
     run+=subgroupShuffleXor(run,16u);
+    // Count the 2x2 cores across the 32x8 run. A large filled
+    // surface should not qualify as a small overlay.
+    dots=subgroupAdd(dots);
+    float isolated=step(.5,dots)*(1.-smoothstep(10.,20.,dots));
     float hasEdge=subgroupMax(energy);
     if(gl_SubgroupInvocationID==0u)lineSupport[gl_SubgroupID]=vec3(novel,hasEdge,run.x);
     barrier();
@@ -188,7 +210,7 @@ void layers(bool pan){
     if(gl_SubgroupInvocationID==0u){
         ivec2 cell=ivec2(tile.x/4,tile.y);
         imageStore(outputChoice,contextOrigin+cell,line);
-        imageStore(outputChoice,HUD_ORIGIN+cell,vec4(run.x*smoothstep(2.,4.,nearby),run.y,0.,0.));
+        imageStore(outputChoice,HUD_ORIGIN+cell,vec4(run.x*smoothstep(2.,4.,nearby),run.y,isolated,0.));
     }
 }
 

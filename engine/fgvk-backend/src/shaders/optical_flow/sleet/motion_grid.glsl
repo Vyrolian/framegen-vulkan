@@ -277,6 +277,7 @@ vec4 observe(vec2 pos){
 
 // Each 64x16 workgroup shares a 9x3 grid of fitted translations.
 // Adjacent cells project through the same vertices on their common edge.
+shared float smallMark[27];
 shared vec4 nodes[27],hudBackground[27];
 shared float slowCoverage[27];
 shared float anchorWeight[27];
@@ -291,7 +292,7 @@ shared float visibilityDelta[27];
 // Premultiply so that vertices without support never darken the result.
 vec4 estimateHudBackground(vec2 pos,vec2 l,vec2 r,float speed,vec2 marks){
     if(speed<=4.)return vec4(0.);
-    float local=smoothstep(0.,.6,hudAt(pos)+marks.x+marks.y);
+    float local=smoothstep(0.,.6,hudAt(pos).x+marks.x+marks.y);
     if(local==0.)return vec4(0.);
 
     // Cap each row so an isolated health bar cannot hold nearby scenery.
@@ -367,7 +368,11 @@ void loadVertex(ivec2 q,int id,bool pan){
     }
     // A moving sample can carry a second copy of stationary lettering.
     // Favour the clearer source. Equal coverage leaves visibility alone.
-    vec2 marks=vec2(hudAt(l),hudAt(r));
+    // Both channels use the same two samples. The second only
+    // enables a pixel check and cannot change visibility on its own.
+    vec2 start=hudAt(l),end=hudAt(r);
+    vec2 marks=vec2(start.x,end.x);
+    smallMark[id]=max(start.y,end.y);
     hudBackground[id]=estimateHudBackground(vec2(q),l,r,speed,marks);
     vec2 ink=smoothstep(vec2(.5),vec2(2.5),marks);
     float bias=(ink.x-ink.y)*hudWeight();
