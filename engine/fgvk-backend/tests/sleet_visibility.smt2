@@ -1,6 +1,7 @@
 ; SPDX-License-Identifier: GPL-3.0-or-later
 ; Real-arithmetic model of resolveMotion and the following anchor blend.
-; Both network outputs are arbitrary. First prove the local limits.
+; The local scores are arbitrary. The wider fit can only move the
+; weight toward the same cap. First prove the local limits.
 (set-logic QF_NRA)
 (define-fun unit ((x Real)) Bool (and (<= 0 x) (<= x 1)))
 (define-fun clamp ((x Real)) Real (ite (< x 0) 0 (ite (> x 1) 1 x)))
@@ -21,8 +22,12 @@
 (declare-const inside Bool)
 (define-fun motionLimit () Real (positive (- error (* 0.5 otherError))))
 (define-fun screenLimit () Real (positive (- error screenError)))
+(declare-const strength Real)
+(assert (unit strength))
+(define-fun base () Real (bounded alternateScore motionLimit otherDistance))
+(define-fun cap () Real (bounded 1 motionLimit otherDistance))
 (define-fun move () Real
-    (ite (and supported inside) (bounded alternateScore motionLimit otherDistance) 0))
+    (ite (and supported inside) (+ (* (- 1 strength) base) (* strength cap)) 0))
 (define-fun hold () Real (bounded screenScore screenLimit screenDistance))
 (assert (and (unit error) (unit otherError) (unit screenError)
              (unit otherDistance) (unit screenDistance)))
@@ -31,7 +36,9 @@
     (unit move) (unit hold)
     (<= (* move otherDistance) motionLimit) (<= motionLimit error)
     (<= (* hold screenDistance) screenLimit) (<= screenLimit error)
-    (=> (or (not inside) (not supported) (<= alternateScore 0)) (= move 0))
+    (<= base cap)
+    (=> (or (not inside) (not supported) (and (= strength 0) (<= alternateScore 0))) (= move 0))
+    (=> (and inside supported (= strength 0)) (= move base))
     (=> (or (<= error screenError) (<= screenScore 0)) (= hold 0))
     (=> (= error 0) (= move hold 0)))))
 (check-sat)

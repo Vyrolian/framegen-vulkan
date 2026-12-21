@@ -90,6 +90,9 @@ float sourceTrust(vec2 uv,vec4 mark){
     return float(all(lessThanEqual(abs(uv-.5),.5-pixel)))*exp2(-10.*risk);
 }
 
+#ifndef TIMED
+#include "span_choice.glsl"
+#endif
 #include "visibility.glsl"
 #include "motion_grid.glsl"
 #include "screen_transitions.glsl"
@@ -442,11 +445,25 @@ vec3 projectResidual(vec3 world,vec2 uv,vec4 objectTrack,float labelWeight){
     return world;
 }
 
-float darkOverlap(vec2 light,vec2 pair,float level,float diff){
+// Darkness at the same screen position can also be the intersection
+// of two moving contours. Look for opposite changes in their surround
+// before overriding a consistent projection with the unwarped pair.
+float darkOverlap(vec2 uv,vec2 light,vec2 pair,float level,float diff,Projection projection){
     vec2 shade=light-pair;
     float overlap=smoothstep(.095,.21,min(shade.x,shade.y));
     float repeated=1.-smoothstep(.15,.28,diff);
-    return overlap*repeated*smoothstep(.016,.09,level-max(pair.x,pair.y));
+    float keep=overlap*repeated*smoothstep(.016,.09,level-max(pair.x,pair.y));
+    float moving=smoothstep(6.,18.,projection.speed)*(1.-smoothstep(.035,.12,projection.disagreement));
+    if(keep>0. && moving>0. && !projection.clipped){
+        vec2 change=vec2(0.);
+        for(int i=0;i<4;i++){
+            vec2 p=uv+vec2((i&1)*2-1,(i>>1)*2-1)*18.*pixel;
+            float delta=textureLod(first,p,0).g-textureLod(last,p,0).g;
+            change=max(change,vec2(delta,-delta));
+        }
+        keep*=1.-moving*smoothstep(.04,.18,min(change.x,change.y));
+    }
+    return keep;
 }
 
 // Trust a moving contour if the two warped sources agree.
@@ -527,7 +544,7 @@ vec3 resolveStationary(vec2 at,vec3 a,vec3 b,vec3 world,Projection projection,
     // A shared dark core is foreground evidence even if it has no
     // texture to track. Reject bright fill only on the common support.
     if(view.scene.x==SWEEP)
-        keep=max(keep,darkOverlap(view.light,vec2(a.g,b.g),world.g,diff));
+        keep=max(keep,darkOverlap(uv,view.light,vec2(a.g,b.g),world.g,diff,projection));
     if(view.scene.w>.5)
         keep=max(keep,panelCoverage(uv.x,diff,projection.disagreement));
 

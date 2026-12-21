@@ -2,6 +2,9 @@
 
 // A vertex on a silhouette can see two objects. Keep a second motion
 // from the surrounding fits so the pixels can resolve the boundary.
+#ifndef TIMED
+shared float spanWeight[27];
+#endif
 shared vec2 alternateOffset[27];
 shared float alternateSupport[27];
 shared vec4 hiddenLo[27],hiddenHi[27];
@@ -10,7 +13,7 @@ float motionSimilarity(vec2 delta){
     return 1./(1.+.16*dot(delta,delta));
 }
 
-void fitVisibility(ivec2 at,int id,vec4 node,float anchor){
+void fitVisibility(ivec2 at,int id,vec4 node,float anchor,bool pan,vec2 marks){
     vec4 neighbors[8];
     float support[8];
     float primary=0.;
@@ -41,6 +44,22 @@ void fitVisibility(ivec2 at,int id,vec4 node,float anchor){
             other=v.xy;
         }
     }
+#ifndef TIMED
+    // Use the wide fit only as a competing trajectory. Keep the
+    // primary projection and the existing per-pixel visibility test.
+    vec2 p=vec2(at*8);
+    vec3 choice=selectSpan(at*8,id,node,anchor,pan);
+    if(choice.z>0.){
+        vec2 ink=hudAt(p);
+        float lock=max(max(marks.x,marks.y),max(ink.x,ink.y));
+        choice.z*=1.-smoothstep(.001,.06,lock);
+    }
+    spanWeight[id]=choice.z;
+    if(choice.z>0.){
+        other=choice.xy;
+        best=spanVotes[id].y;
+    }
+#endif
     vec4 motion=vec4(length(node.xy),length(other),length(node.xy-other),node.w);
     vec4 context=vec4(anchor,2.*abs(node.z-.5),primary,best);
     alternateOffset[id]=other*pixel;
@@ -113,8 +132,14 @@ vec3 resolveMotion(int id,vec2 uv,vec3 projected,float error,vec3 mid,float scre
     // the screen pair only the improvement it makes over the primary.
     // Both corrections vanish on a perfect primary match.
     bool inside=all(lessThanEqual(max(abs(l-.5),abs(r-.5)),vec2(.5)));
-    float move=inside && alternateSupport[id]>0. && errors.z>0.
-        ? min(clamp(alternate,0.,1.),max(error-.5*errors.y,0.)/errors.z) : 0.;
+    float cap=inside && alternateSupport[id]>0. && errors.z>0.
+        ? clamp((error-.5*errors.y)/errors.z,0.,1.) : 0.;
+    float move=min(clamp(alternate,0.,1.),cap);
+#ifndef TIMED
+    // Both limits are zero on an exact primary match. Increasing the
+    // alternate weight can never exceed the original colour budget.
+    move=mix(move,cap,spanWeight[id]);
+#endif
     float hold=errors.w>0. ? min(clamp(stationary,0.,1.),max(error-screenError,0.)/errors.w) : 0.;
     vec3 target=mix(mix(projected,other,move),mid,hold);
     return mix(projected,target,TO_FIRST(TO_LAST(1.)));

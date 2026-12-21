@@ -337,6 +337,15 @@ void loadVertex(ivec2 q,int id,bool pan){
     ivec2 at=q/8;
     vec4 node=texelFetch(relightField,at,0);
     float anchor=texelFetch(relightField,at+secondGrid,0).x;
+#ifndef TIMED
+    // During a pan, two unrelated edges can match in the reverse
+    // direction. Only use the surround if it agrees internally and
+    // no neighbouring fit supports this trajectory.
+    if(pan && reversal[id].z>0. && spanError[id].x>.04 && anchor<.1 && hudAt(vec2(q)).x<.01){
+        node.xy=reversal[id].xy;
+        node.w*=.65;
+    }
+#endif
     vec2 flow=node.xy;
     float speed=length(flow);
     float slow=0.;
@@ -383,7 +392,7 @@ void loadVertex(ivec2 q,int id,bool pan){
     vertexSpeed[id]=speed;
     slowCoverage[id]=slow;
     anchorWeight[id]=anchor;
-    fitVisibility(at,id,node,anchor);
+    fitVisibility(at,id,node,anchor,pan,marks);
 #ifdef TIMED
     visibilityDelta[id]=visibility;
 #endif
@@ -608,6 +617,10 @@ void loadMotion(ivec2 origin,bool pan,bool sweep){
     }
     // A pan already has a dedicated camera field and visibility tests.
     if(!pan)findCrossing(origin);
+#ifndef TIMED
+    testSpan(origin,int(gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID));
+    barrier();
+#endif
     // Leave the first two subgroups free for the label fits.
     int vertex=lane-224;
     if(vertex>=0 && vertex<27){
