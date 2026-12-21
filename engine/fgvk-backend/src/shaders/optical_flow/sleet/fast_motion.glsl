@@ -25,12 +25,20 @@ void resolveFast(ivec2 p,PanelEdge edge){
             vec4 v=nodes[j];
             vec2 l=uv+TO_FIRST(v.xy),r=uv-TO_LAST(v.xy);
             vec3 u=textureLod(first,l,0).rgb,w=textureLod(last,r,0).rgb;
+#ifdef SLEET_PAN_EDGE
+            // A single-source camera projection has no second sample
+            // to score. Exclude that comparison from the hold test.
+            float error=fade[j]<0. ? 0. : rgbDistance(u,w);
+            float anchor=max(0.,fade[j]);
+#else
             float error=rgbDistance(u,w);
+            float anchor=fade[j];
+#endif
             vec2 d=abs(h-vec2(j%2,j/2));
             float weight=(1.-d.x)*(1.-d.y)*v.w/(.07+error);
             float t=borderVisibility(v.z,any(greaterThan(abs(l-.5),vec2(.5))),
                                          any(greaterThan(abs(r-.5),vec2(.5))));
-            color+=mix(mix(u,w,t),mid,fade[j])*weight;
+            color+=mix(mix(u,w,t),mid,anchor)*weight;
             mass+=weight;
             disagreement+=error*weight;
         }

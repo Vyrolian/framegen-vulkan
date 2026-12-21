@@ -116,6 +116,49 @@ vec3 residualField(vec2 pos){
     return vec3(velocity*strength,strength);
 }
 
+#ifdef SLEET_PAN_EDGE
+vec4 panAt(vec2 loc){
+    vec2 at=clamp(loc*extent*pixel/8.,vec2(.5),extent/8.-.5);
+    return textureLod(competingMotion,(at+vec2(cameraOrigin))/extent,0);
+}
+
+// A newly revealed strip lacks a match in one image. Extend the
+// camera fit by at most 320 pixels to cover the unreliable patches.
+void recoverPanEdge(vec2 loc,inout vec4 node,inout float fade){
+    vec4 field=panAt(loc);
+    vec2 cam=field.xy;
+    float speed=length(cam);
+    vec2 halfSize=outputSize*.5;
+    float reach=min(2.83,1.+320./max(speed,1.));
+    vec2 l0=halfSize-abs(loc+TO_FIRST(cam)*reach-halfSize);
+    vec2 r0=halfSize-abs(loc-TO_LAST(cam)*reach-halfSize);
+    float border=smoothstep(0.,84.,min(r0.x,r0.y))-smoothstep(0.,84.,min(l0.x,l0.y));
+    // The sign selects the source facing into the frame. Reject
+    // stationary detail both here and at that source.
+    float side=step(0.,border);
+    vec2 offset=side==0. ? TO_FIRST(cam) : -TO_LAST(cam);
+    float fixedSource=panAt(loc+offset).z;
+    float support=abs(border)*smoothstep(68.,115.,speed);
+    support*=1.-smoothstep(.01,.25,fixedSource);
+    support*=1.-smoothstep(.04,.5,field.z);
+    // Keep a local fit that already follows the scene. A moving
+    // object alone cannot establish a pan across the frame.
+    float squared=max(1.,speed*speed);
+    float along=dot(node.xy,cam)/squared;
+    support*=1.-smoothstep(.43,.80,along);
+    vec2 across=panAt(mix(loc,halfSize,.4)).xy;
+    support*=smoothstep(.20,.65,dot(across,cam)/squared);
+    vec2 opposite=panAt(mix(loc,halfSize,1.45)).xy;
+    support*=smoothstep(.10,.46,dot(opposite,cam)/squared);
+    support*=smoothstep(96.,154.,max(length(across),speed));
+    if(support>.5){
+        node=vec4(cam,side,1.);
+        // Negative fade marks a single visible source.
+        fade=-1.;
+    }
+}
+#endif
+
 // Fit each vertex once, including the shared edges of neighboring tiles.
 // This mode and the exposure solver below never consume the same frame.
 void fitVertex(ivec2 site,bool pan){
@@ -185,6 +228,9 @@ void fitVertex(ivec2 site,bool pan){
 #endif
     node.z=vis;
     float fade=smoothstep(.04,.12,distrust/sum);
+#ifdef SLEET_PAN_EDGE
+    if(pan && timestamp==.5)recoverPanEdge(vec2(q),node,fade);
+#endif
     imageStore(result,site,node);
 #ifndef SLEET_FAST
     // The second plane stores the anchor weight and the pan residual

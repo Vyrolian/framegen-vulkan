@@ -73,7 +73,7 @@ namespace fgvk::backend {
         };
         static constexpr VkExtent2D hudGroups{2560 / 32, 1440 / 32};
         struct Sleet {
-            Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode);
+            Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode, size_t capacity);
             bool fast;
             vk::Shader luma, downLuma, search, wideSearch, filter, fine, scale, midpoint, fitSdr8,
                 aggregateTrust, chooseLayer, estimate, stroke, vertices, relight, synthPlainEvidence, synthTimed;

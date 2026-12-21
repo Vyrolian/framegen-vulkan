@@ -55,8 +55,10 @@ SLEET_SHADERS = (
     ("estimate", "estimate", ()),
     ("stroke", "stroke", ()),
     ("stroke_fast", "stroke", ("SLEET_FAST",)),
+    ("stroke_fast_pan", "stroke", ("SLEET_FAST", "SLEET_PAN_EDGE")),
     ("fit_vertices", "fit_vertices", ()),
     ("fit_vertices_fast", "fit_vertices", ("SLEET_FAST",)),
+    ("fit_vertices_fast_pan", "fit_vertices", ("SLEET_FAST", "SLEET_PAN_EDGE")),
     ("relight", "relight", ()),
     ("choose_layer", "choose_layer", ()),
     ("half_luma", "half_luma", ()),
@@ -78,6 +80,7 @@ SLEET_SHADERS = (
     ("synth_timed_fast", "synth_forward_guide", ("TIMED", "SLEET_FAST")),
     ("synth_plain_evidence", "synth_forward_guide", ("EVIDENCE",)),
     ("synth_plain_evidence_fast", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST")),
+    ("synth_plain_evidence_fast_pan", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "SLEET_PAN_EDGE")),
 )
 
 

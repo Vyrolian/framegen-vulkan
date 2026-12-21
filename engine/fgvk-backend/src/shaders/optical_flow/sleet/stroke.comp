@@ -473,6 +473,41 @@ void stationaryMarks(ivec2 at,ivec2 mid,int lane,int tile){
     }
 }
 
+#ifdef SLEET_PAN_EDGE
+// Use the spare camera grid during a pan. Each subgroup votes over a
+// wide area like estimate.comp, then checks for fixed detail locally.
+// Four subgroups per stroke workgroup cover the 112x58 grid once.
+void cameraField(ivec2 size){
+    ivec2 at=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
+    if(any(greaterThanEqual(at,size/8)))return;
+    int lane=int(gl_SubgroupInvocationID);
+    ivec2 mid=at*8+4;
+    ivec2 offset=2*(ivec2(lane%5,lane/5)-2);
+    vec3 sum=vec3(0.);
+    ivec2 start=(mid/24)*24+12;
+    if(lane<25){
+        ivec2 q=start+offset*24;
+        vec4 field=texelFetch(denseMotion,clamp(q,ivec2(0),size-1),0);
+        float speed=min(length(field.xy),120.);
+        vec2 delta=vec2(q-mid)/16.;
+        float coeff=speed*speed*speed*exp2(-dot(delta,delta)*.052);
+        coeff*=1.-.95*smoothstep(.03,.095,field.z);
+        sum=vec3(coeff*field.xy,coeff);
+    }
+    sum=subgroupAdd(sum);
+    vec2 motion=2.*sum.xy/max(sum.z,1.);
+
+    float still=0.;
+    if(lane<25 && length(motion)>12.){
+        ivec2 q=clamp(mid+offset*2,ivec2(0),size-1);
+        vec2 uv=(vec2(q)+.5)/vec2(size);
+        still=float(rgbDistance(textureLod(first,uv,0).rgb,textureLod(last,uv,0).rgb)<.006);
+    }
+    float fixedArea=subgroupAdd(still);
+    if(lane==0)imageStore(outputChoice,at+cameraOrigin,vec4(motion,smoothstep(.2,3.,fixedArea),0.));
+}
+#endif
+
 void rigid(ivec2 size,vec4 scene){
     int tile=int(gl_SubgroupID/2u);
     int lane=int(gl_SubgroupID%2u)*32+int(gl_SubgroupInvocationID);
@@ -485,7 +520,9 @@ void rigid(ivec2 size,vec4 scene){
         zoomLayers();
         return;
     }
-#ifndef SLEET_FAST
+#ifdef SLEET_PAN_EDGE
+    if(isPan(scene))cameraField(size);
+#elif !defined(SLEET_FAST)
     if(scene.x==SWEEP)surroundingLight();
     bool pan=isPan(scene);
     layers(pan);

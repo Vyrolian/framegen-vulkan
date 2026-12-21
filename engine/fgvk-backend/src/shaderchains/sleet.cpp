@@ -8,7 +8,18 @@
 
 using namespace fgvk::backend;
 
-OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode)
+namespace {
+    // Keep the three pan stages together. Mixing corrected midpoints with
+    // uncorrected timed outputs introduces a jump at higher multipliers.
+    std::span<const uint32_t> selectStage(bool fast, size_t capacity,
+            std::span<const uint32_t> full, std::span<const uint32_t> reduced,
+            std::span<const uint32_t> pan) {
+        if (!fast) return full;
+        return capacity == 1 ? pan : reduced;
+    }
+}
+
+OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode, size_t capacity)
     : fast(fastMode),
       luma(vk, sleet::half_luma, 1, 5, 0, 1),
       downLuma(vk, sleet::down_luma3, 1, 3, 0, 1),
@@ -27,13 +38,13 @@ OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode)
                         : std::span<const uint32_t>(sleet::aggregate_motion_trust), 5, 1, 2, 2),
       chooseLayer(vk, sleet::choose_layer, 3, 1, 0, 1),
       estimate(vk, sleet::estimate, 5, 1, 0, 1),
-      stroke(vk, fast ? std::span<const uint32_t>(sleet::stroke_fast)
-                     : std::span<const uint32_t>(sleet::stroke), 3, 1, 0, 1),
-      vertices(vk, fast ? std::span<const uint32_t>(sleet::fit_vertices_fast)
-                       : std::span<const uint32_t>(sleet::fit_vertices), 2, 1, 1, 1),
+      stroke(vk, selectStage(fast, capacity, sleet::stroke,
+          sleet::stroke_fast, sleet::stroke_fast_pan), 3, 1, 0, 1),
+      vertices(vk, selectStage(fast, capacity, sleet::fit_vertices,
+          sleet::fit_vertices_fast, sleet::fit_vertices_fast_pan), 2, 1, 1, 1),
       relight(vk, sleet::relight, 4, 1, 1, 2),
-      synthPlainEvidence(vk, fast ? std::span<const uint32_t>(sleet::synth_plain_evidence_fast)
-                                 : std::span<const uint32_t>(sleet::synth_plain_evidence), 5, 1, 0, 2),
+      synthPlainEvidence(vk, selectStage(fast, capacity, sleet::synth_plain_evidence,
+          sleet::synth_plain_evidence_fast, sleet::synth_plain_evidence_fast_pan), 5, 1, 0, 2),
       synthTimed(vk, fast ? std::span<const uint32_t>(sleet::synth_timed_fast)
                          : std::span<const uint32_t>(sleet::synth_timed), 5, 1, 1, 2),
       hudDetect(vk, sleet::hud_detect, 2, 4, 0, 1),

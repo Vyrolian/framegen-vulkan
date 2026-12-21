@@ -77,7 +77,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
       synthesisGroups{(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16} {
     if (useSleet) {
         const char* fast = std::getenv("FGVK_SLEET_FAST");
-        sleetFlow.emplace(ctx.vk, shaders.useHalf, fast && std::string_view(fast) == "1");
+        sleetFlow.emplace(ctx.vk, shaders.useHalf, fast && std::string_view(fast) == "1",
+            ctx.constantBuffers.size());
         setupSleet(ctx, *sleetFlow, sources, outputs);
         std::clog << "framegen-vulkan: optical flow: model=sleet precision="
                   << (shaders.useHalf ? "fp16" : "fp32") << " grid=896x464 hud=neural capacity="
