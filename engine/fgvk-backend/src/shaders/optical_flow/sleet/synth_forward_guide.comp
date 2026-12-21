@@ -185,8 +185,12 @@ vec3 labelOcclusion(ivec2 p,vec2 backdrop,vec2 rigidShift,float confidence){
         (candidate-direct)*agreement:0.;
     float side=direct+supplemental;
     if(abs(side)>.001){
+        vec3 votes=vec3(direct,reveal,supplemental);
+#ifndef SLEET_FAST
         vec2 source=(side>0.?end:start)*outputSize;
-        return vec3(direct,reveal,supplemental)*(1.-foregroundAt(source));
+        votes*=1.-foregroundAt(source);
+#endif
+        return votes;
     }
     return vec3(0.);
 }
@@ -925,7 +929,7 @@ void main(){
         return;
     }
 #ifdef SLEET_FAST
-    resolveFast(p,PanelEdge(panel,leftSide,farEdge,partial));
+    resolveFast(p,PanelEdge(panel,leftSide,farEdge,partial),origin,here,scene.x==PAN);
 #else
     resolveMotion(origin,here,scene,PanelEdge(panel,leftSide,farEdge,partial));
 #endif

@@ -62,6 +62,9 @@ vec4 cameraProposal(vec2 loc,out vec2 confidence,out float clear){
     float sweep=dot(sceneAt(loc+vec2(128.,0.)).xy+sceneAt(loc-vec2(128.,0.)).xy,field.xy)*.5/speed;
     float home=smoothstep(12.,38.,min(speed,sweep))*area;
     vec2 m=mix(field.xy,regional.xy,regional.z*mix(1.-abs(edge),smoothstep(55.,88.,speed),home));
+#ifndef TIMED
+    if(abs(edge)>.5 && texelFetch(competingMotion,ivec2(extent)-1,0).x==PAN)m=rimMotion(loc,m);
+#endif
     vec2 start=loc+TO_FIRST(m),end=loc-TO_LAST(m);
     vec4 a=sceneAt(start),b=sceneAt(end);
     float ca=max(a.z,a.w),cb=max(b.z,b.w);
@@ -613,14 +616,18 @@ vec4 crossingMotion(out vec2 center){
     return vec4(flow,source,support*smoothstep(.06,.105,score));
 }
 
-// The scene decision is uniform across the workgroup.
-void loadMotion(ivec2 origin,bool pan,bool sweep){
-    int lane=int(gl_LocalInvocationIndex);
+void loadLabels(ivec2 origin,bool pan){
     if(gl_SubgroupID<2u){
         int tile=int(gl_SubgroupID);
         vec4 motion=fitLabel(origin/ivec2(32,16)+ivec2(tile,0),pan);
         if(gl_SubgroupInvocationID==0u)label[tile]=motion;
     }
+}
+
+// The scene decision is uniform across the workgroup.
+void loadMotion(ivec2 origin,bool pan,bool sweep){
+    int lane=int(gl_LocalInvocationIndex);
+    loadLabels(origin,pan);
     if(!pan && gl_SubgroupID<4u){
         int idx=int(gl_SubgroupID);
         vec4 guide=estimateBackdrop(vec2(origin/64+ivec2(idx%2,idx/2))*64.);

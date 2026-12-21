@@ -2,7 +2,29 @@
 
 // Project the four fitted motions separately. Interpolating displacements
 // first can sample a third surface between a moving subject and the camera.
-void resolveFast(ivec2 p,PanelEdge edge){
+void resolveFast(ivec2 p,PanelEdge edge,ivec2 origin,ivec2 here,bool pan){
+#ifdef SLEET_PAN_EDGE
+    vec2 backdrop=vec2(0.),rigidShift=vec2(0.);
+    vec3 under=vec3(0.);
+    float coverage=0.;
+    if(pan){
+        loadLabels(origin,true);
+        barrier();
+        vec4 rigid=label[here.x/32];
+        // Without the full foreground mask, repeated glyphs in a
+        // translated image can impersonate a second motion. Require
+        // a wide baseline and a clearly separated, moving label.
+        vec2 camera=sceneAt(vec2(p)+1.).xy;
+        float travel=length(camera),speed=length(rigid.xy);
+        if(rigid.z>0. && travel>84. && speed>25. && speed<.77*travel){
+            rigid.x+=rigid.w*(float(here.x%32)-15.);
+            rigidShift=rigid.xy*pixel;
+            backdrop=camera*pixel;
+            under=labelOcclusion(p,backdrop,rigidShift,rigid.z);
+            coverage=rigid.z*labelCoverage((vec2(p)+1.)*pixel,rigidShift,true);
+        }
+    }
+#endif
     vec4 nodes[4];
     vec4 fade;
     [[unroll]] for(int j=0;j<4;j++){
@@ -57,6 +79,13 @@ void resolveFast(ivec2 p,PanelEdge edge){
                          smoothstep(.24,.45,peak-floorRGB)*smoothstep(.43,.75,peak));
         hold=max(hold,stroke*(1.-smoothstep(.002,.013,rgbDistance(a,b))));
         color=mix(color,mid,TO_FIRST(TO_LAST(hold)));
+#ifdef SLEET_PAN_EDGE
+        if(coverage>0. || under.x+under.z!=0.){
+            float alpha;
+            vec3 ink=projectLabel(uv,rigidShift,coverage,true,alpha);
+            color=revealLabelBackground(mix(color,ink,alpha),uv,backdrop,under,alpha);
+        }
+#endif
         if(edge.overlaps){
             float across=panelDistance(q.x,edge.left);
             if(across<edge.width)color=panelColor(q,edge.fit,across,edge.left?1.:-1.);

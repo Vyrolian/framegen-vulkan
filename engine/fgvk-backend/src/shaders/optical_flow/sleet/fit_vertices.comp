@@ -124,7 +124,7 @@ vec4 panAt(vec2 loc){
 
 // A newly revealed strip lacks a match in one image. Extend the
 // camera fit by at most 320 pixels to cover the unreliable patches.
-void recoverPanEdge(vec2 loc,inout vec4 node,inout float fade){
+void recoverPanEdge(vec2 loc,bool turn,inout vec4 node,inout float fade){
     vec4 field=panAt(loc);
     vec2 cam=field.xy;
     float speed=length(cam);
@@ -152,16 +152,80 @@ void recoverPanEdge(vec2 loc,inout vec4 node,inout float fade){
     support*=smoothstep(.10,.46,dot(opposite,cam)/squared);
     support*=smoothstep(96.,154.,max(length(across),speed));
     if(support>.5){
+        if(turn){
+            vec2 corrected=rimMotion(loc,cam);
+            vec2 src=loc+(side==0.?corrected:-corrected);
+            if(all(lessThan(abs(src-halfSize),halfSize)) && panAt(src).z<.1)cam=corrected;
+        }
         node=vec4(cam,side,1.);
         // Negative fade marks a single visible source.
         fade=-1.;
+    }
+}
+
+vec4 subjectAt(vec2 pos){
+    ivec2 cell=clamp(ivec2(pos/16.),ivec2(0),ivec2(159,89));
+    return texelFetch(competingMotion,subjectOrigin+cell,0);
+}
+
+// Require agreement across nearby cells before replacing a faster
+// background fit. Preserve an existing single-source border decision.
+void recoverSubject(ivec2 q,inout vec4 node,inout float fade){
+    vec2 cam=panAt(vec2(q)).xy;
+    // Outside this interior, an off-screen subject can look like
+    // a confident occluder because the motion grid clamps to its rim.
+    vec2 margin=min(vec2(q),outputSize-vec2(q));
+    if(length(cam)<=84. || any(lessThan(margin,abs(cam)+16.)))return;
+    ivec2 at=clamp(q/16,ivec2(0),ivec2(159,89));
+    vec4 other=vec4(0.);
+    vec3 mean=vec3(0.);
+    for(int i=0;i<9;i++){
+        ivec2 c=clamp(at+ivec2(i%3,i/3)-1,ivec2(0),ivec2(159,89));
+        vec4 r=texelFetch(competingMotion,subjectOrigin+c,0);
+        vec2 g=vec2(c)+.5-vec2(q)/16.;
+        float w=r.z*max(0.,1.-.23*dot(g,g));
+        mean+=vec3(r.xy,1.)*w;
+        if(w>other.z)other=vec4(r.xy,w,r.w);
+    }
+    vec2 est=mean.xy/max(.01,mean.z);
+    if(mean.z<1.6 || length(other.xy-est)>5.0)other.z=0.;
+    other.xy=mix(other.xy,est,.55);
+
+    // Invert the subject motion at each projected endpoint. Only
+    // reject a source if the second lookup confirms that trajectory.
+    if(length(node.xy)>30.){
+        vec2 hidden=vec2(0.);
+        vec2 pos=vec2(q);
+        for(int k=0;k<8;k++){
+            float side=k<4 ? 1. : -1.;
+            vec2 tap=pos+side*node.xy*(.18+.19*float(k%4));
+            vec4 vote=subjectAt(tap);
+            vec2 pre=pos+side*(node.xy-vote.xy);
+            vec4 meet=subjectAt(pre);
+            float strength=min(meet.z,vote.z)*(1.-smoothstep(3.,10.,length(vote.xy-meet.xy)));
+            strength*=smoothstep(12.,30.,length(pre-pos));
+            strength*=1.-smoothstep(.72,.92,length(vote.xy)/length(node.xy));
+            hidden[k/4]=max(hidden[k/4],strength);
+        }
+        float choose=hidden.x-hidden.y;
+        if(abs(choose)>.36){
+            node.z=step(0.,choose);
+            fade=-1.;
+        }
+    }
+    float speed=length(other.xy);
+    if(fade>=0. && other.z>.35 && speed>38. && speed<.78*length(cam) &&
+       dot(other.xy,cam)>.75*speed*length(cam) && length(node.xy)>speed*1.2){
+        node=vec4(other.xy,.5,1.);
+        fade=0.;
     }
 }
 #endif
 
 // Fit each vertex once, including the shared edges of neighboring tiles.
 // This mode and the exposure solver below never consume the same frame.
-void fitVertex(ivec2 site,bool pan){
+void fitVertex(ivec2 site,vec4 scene){
+    bool pan=isPan(scene);
     ivec2 q=site*8;
     vec2 at=vec2(q)*pixel;
     if(timestamp!=.5){
@@ -229,7 +293,10 @@ void fitVertex(ivec2 site,bool pan){
     node.z=vis;
     float fade=smoothstep(.04,.12,distrust/sum);
 #ifdef SLEET_PAN_EDGE
-    if(pan && timestamp==.5)recoverPanEdge(vec2(q),node,fade);
+    if(pan && timestamp==.5){
+        recoverPanEdge(vec2(q),scene.x==PAN,node,fade);
+        if(scene.x==PAN && fade>=0.)recoverSubject(q,node,fade);
+    }
 #endif
     imageStore(result,site,node);
 #ifndef SLEET_FAST
@@ -248,5 +315,5 @@ void main(){
     vec4 rp=texelFetch(competingMotion,rightPanel,0);
     if(usesPanelSurface(scene,lp,rp))return;
     int i=int(gl_GlobalInvocationID.x);
-    if(i<321*181)fitVertex(ivec2(i%321,i/321),isPan(scene));
+    if(i<321*181)fitVertex(ivec2(i%321,i/321),scene);
 }

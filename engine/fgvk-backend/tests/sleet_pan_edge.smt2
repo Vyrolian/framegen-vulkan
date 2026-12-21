@@ -34,3 +34,25 @@
 (assert (= (useRight left right) (useRight right left)))
 (check-sat)
 (pop)
+; Corrected rim motion must be tested against the actual image bounds
+; before it replaces the original single-source projection.
+(declare-const fit Real)
+(define-fun half () Real (/ size 2))
+(define-fun distance () Real (- (+ p fit) half))
+(define-fun inside () Bool (< (ite (< distance 0) (- distance) distance) half))
+(push)
+(assert (and (< 0 extended) (< extended size)))
+(define-fun chosen () Real (+ p (ite inside fit displacement)))
+(assert (or (<= chosen 0) (>= chosen size)))
+(check-sat)
+(pop)
+; Swapping source occlusions preserves the activation threshold and
+; reverses the visible source. Equal votes must keep the original fit.
+(declare-const a Real)
+(declare-const b Real)
+(define-fun resolve ((d Real)) Real (ite (> d 0.36) 1 (ite (< d (- 0.36)) 0 0.5)))
+(push)
+(assert (or (not (= (+ (resolve (- a b)) (resolve (- b a))) 1))
+            (and (= a b) (not (= (resolve (- a b)) 0.5)))))
+(check-sat)
+(pop)

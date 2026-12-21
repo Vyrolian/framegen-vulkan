@@ -36,6 +36,7 @@ const ivec2 coverageOrigin=ivec2(560,0);       // 112x58
 const ivec2 regionalOrigin=ivec2(672,406);     // 112x58
 // Below the 448x232 alternate grid. Both HUD and context cover 80x180 runs.
 #define HUD_ORIGIN ivec2(0,240)
+const ivec2 subjectOrigin=ivec2(128,240);      // 160x90 on a Fast pan
 const ivec2 strokeOrigin=ivec2(448,59);        // 320x180, or zoom offsets
 const ivec2 contextOrigin=ivec2(448,240);      // 80x180
 // Pan and stationary labels share 80x90 texels at the bottom of the

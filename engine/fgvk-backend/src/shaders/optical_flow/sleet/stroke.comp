@@ -326,10 +326,26 @@ vec2 panShift(vec2 camera,int index){
 // with a small transverse allowance and refine the best translation.
 void panMarks(ivec2 at,ivec2 mid,int lane,int tile,float consensus){
     int base=tile*markLimit;
+#ifdef SLEET_PAN_EDGE
+    // cameraField writes in this same dispatch. Estimate a direction
+    // from dense motion here to avoid a cross-workgroup dependency.
+    vec2 offset=vec2(lane%8-4,(lane%32)/8-2)*48.;
+    vec2 hint=textureLod(denseMotion,(vec2(mid)+offset)/vec2(2560.,1440.),0).xy*2.;
+    float w=dot(hint,hint);
+    vec3 total=subgroupAdd(vec3(hint*w,w));
+    vec2 cam=total.xy/max(1.,total.z);
+    vec2 cellUV=vec2(mid+ivec2((lane%16)*2-15,(lane/16)*4-7))/vec2(2560.,1440.);
+    vec4 quad=textureGather(first,cellUV,1);
+    float energy=subgroupMax(max4(quad)>.78 ? max4(quad)-min4(quad) : 0.);
+    if(gl_SubgroupInvocationID==0u)lineSupport[gl_SubgroupID]=vec3(0.,energy,0.);
+    barrier();
+    float edgeStrength=max(lineSupport[2*tile].y,lineSupport[2*tile+1].y);
+#else
     ivec2 cell=ivec2((vec2(mid)+.5)*vec2(112.,58.)/vec2(2560.,1440.));
     vec2 cam=imageLoad(outputChoice,cameraOrigin+cell).xy;
     // Subgroups 0 and 1 cover the top row, 2 and 3 the bottom row.
     float edgeStrength=max(lineSupport[tile].y,lineSupport[tile+2].y);
+#endif
     // Look for opposite edges rather than isolated bright pixels.
     vec2 start=vec2(mid);
     vec2 point=vec2(0.),edge=vec2(0.);
@@ -506,6 +522,76 @@ void cameraField(ivec2 size){
     float fixedArea=subgroupAdd(still);
     if(lane==0)imageStore(outputChoice,at+cameraOrigin,vec4(motion,smoothstep(.2,3.,fixedArea),0.));
 }
+
+// Score a 3x3 patch in both sources. Contrast must be present on
+// both sides so that a flat patch cannot win on colour alone.
+float patchFit(vec2 p,vec2 motion,out float contrast){
+    vec3 a,b;
+    float match=0.;
+    contrast=0.;
+    for(int k=0;k<9;k++){
+        vec2 d=vec2((k+4)%3-1,((k+4)%9)/3-1)*4.;
+        vec3 u=readA(p+d+motion),w=readC(p+d-motion);
+        if(k==0){a=u;b=w;}
+        float v=rgbDistance(u,w);
+        float r=rgbDistance(u,a),s=rgbDistance(w,b);
+        contrast+=min(r,s);
+        match+=min(.24,v);
+    }
+    return match;
+}
+
+// Find a second velocity where a 16 px cell straddles a slower
+// subject and the background. Start with the most supported slow
+// cluster, then search around it at coarse and single-pixel spacing.
+void fitSubject(){
+    int lane=int(gl_SubgroupInvocationID);
+    ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
+    vec2 p=vec2(tile*16+8);
+    vec2 inv=1./vec2(2560.,1440.);
+    vec2 offset=vec2(lane%5,lane/5)-2.;
+    if(lane>=25)offset=vec2((lane-25)%3-1,(lane-25)/3-1)*.38;
+    vec2 v=textureLod(denseMotion,(p+offset*26.)*inv,0.).xy*2.;
+    float speed=length(v);
+    float far=subgroupMax(speed);
+    vec4 outputFit=vec4(0.);
+    float t=1.-smoothstep(.70,.90,speed/max(1.,far));
+    t*=smoothstep(2.,9.,speed);
+    float count=0.;
+    for(int i=0;i<32;i++){
+        vec2 e=v-subgroupShuffle(v,uint(i));
+        count+=1./(1.+.045*dot(e,e));
+    }
+    float high;
+    vec2 seed=bestMotion(v,t*count,high);
+    vec2 delta=v-seed;
+    float good=1./(1.+.08*dot(delta,delta));
+    vec3 acc=subgroupAdd(vec3(v*good,good));
+    vec2 center=acc.xy/acc.z;
+    if(far>40. && high>1.25){
+        vec2 d0=vec2(lane%8,lane/8)-vec2(3.5,1.5);
+        vec2 search=round(center)+d0*vec2(2.,3.);
+        v=search;
+        float contrast;
+        float err=patchFit(p,v,contrast);
+        float score=err-.22*min(1.,contrast);
+        score+=.013*length(d0);
+        float peak;
+        vec2 shift=bestMotion(v,-score,peak);
+        vec2 trial=shift+vec2(lane%5-2,lane/5-2);
+        float detail;
+        float cost=patchFit(p,trial,detail);
+        float fine=lane>=25?100.:cost-.22*min(1.,detail);
+        int winner=subgroupMin(fine==subgroupMin(fine)?lane:32);
+        shift=subgroupShuffle(trial,uint(winner));
+        cost=subgroupShuffle(cost,uint(winner));
+        detail=subgroupShuffle(detail,uint(winner));
+        float weight=smoothstep(.12,.42,detail)*(1.-smoothstep(.22,.88,cost-.18*detail))*smoothstep(1.25,3.,high);
+        weight*=smoothstep(.12,.30,1.-length(shift)/far);
+        outputFit=vec4(shift,weight,detail);
+    }
+    if(lane==0)imageStore(outputChoice,subjectOrigin+tile,outputFit);
+}
 #endif
 
 void rigid(ivec2 size,vec4 scene){
@@ -521,7 +607,13 @@ void rigid(ivec2 size,vec4 scene){
         return;
     }
 #ifdef SLEET_PAN_EDGE
-    if(isPan(scene))cameraField(size);
+    if(isPan(scene)){
+        cameraField(size);
+        if(scene.x==PAN){
+            fitSubject();
+            panMarks(at+labelOrigin(size),mid,lane,tile,1.);
+        }
+    }
 #elif !defined(SLEET_FAST)
     if(scene.x==SWEEP)surroundingLight();
     bool pan=isPan(scene);
