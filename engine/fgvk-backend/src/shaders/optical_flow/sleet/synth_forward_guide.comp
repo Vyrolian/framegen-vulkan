@@ -718,11 +718,20 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
     // A crossing background surface inside the coarse footprint can
     // still follow the pan. Check local speed before preserving detail.
     float obstruction=0.;
+#ifndef TIMED
+    float crossing=0.;
+#endif
     if(pan && length(environment.xy)>12.){
         covered*=max(smoothstep(.01,.13,environment.w),1.-smoothstep(.45,.87,speed0/length(environment.xy)));
         vec2 loc=vec2(p)+1.;
         vec2 l=loc+TO_FIRST(environment.xy),r=loc-TO_LAST(environment.xy);
         obstruction=abs(foregroundAt(l)-foregroundAt(r));
+#ifndef TIMED
+        // A camera projection may land on an independently moving surface
+        // even when the slow foreground mask misses its thin contour.
+        vec2 source=max(sceneAt(l).zw,sceneAt(r).zw);
+        crossing=smoothstep(.005,.065,max(source.x,source.y));
+#endif
     }
     if(pan && barrierLayer<.25 && length(environment.xy)>56. && speed0>30.){
         surface=localSurface(p,environment.xy,barrierLayer);
@@ -789,6 +798,26 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
         world=fillRevealed(world,back,environment,projection.speed,localFlow,rigid.z);
         world=projectIsland(world,uv,localFlow,island,rigid.z);
         world=projectResidual(world,uv,objectTrack,rigid.z);
+#ifndef TIMED
+        // Fast camera rays can land on a moving silhouette and copy a
+        // fragment far outside its footprint. Keep the local projection
+        // only where neither input supports the displaced colour.
+        if(crossing>0. && max(back.coverage,max(back.revealed,objectTrack.w))>.001){
+            // Leave border recovery and the screen overlay fit intact.
+            vec2 margin=min(uv,1.-uv)*outputSize-abs(environment.xy)*2.75;
+            float interior=smoothstep(64.,160.,min(margin.x,margin.y));
+            float speed=smoothstep(56.,90.,length(environment.xy));
+            float remote=min(rgbDistance(a,world),rgbDistance(b,world));
+            float local=min(rgbDistance(a,projection.color),rgbDistance(b,projection.color));
+            float detached=1.-smoothstep(.12,.4,max(barrierLayer,island));
+            vec3 delta=world-projection.color;
+            float chroma=max(max(delta.r,delta.g),delta.b)-min(min(delta.r,delta.g),delta.b);
+            float stable=1.-smoothstep(.075,.26,rgbDistance(a,b));
+            float trust=1.-smoothstep(.035,.145,local);
+            float reject=crossing*detached*trust*stable*smoothstep(.016,.075,remote-local)*smoothstep(.045,.16,chroma);
+            world=mix(world,projection.color,reject*interior*speed*(1.-smoothstep(.0,.2,back.home)));
+        }
+#endif
         vec3 c=resolveStationary(vec2(q)+.5,a,b,world,projection,back,view,objectTrack.w);
         // Restore the mark at its screen position. A dark shadow
         // needs a nearby matching stroke as well as local agreement.
