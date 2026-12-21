@@ -352,8 +352,19 @@ void loadVertex(ivec2 q,int id,bool pan){
 #ifdef TIMED
     float visibility=0.;
 #endif
-    if(pan && speed<12.)
-        slow=(1.-smoothstep(3.,12.,speed))*foregroundAt(vec2(q));
+    if(pan && speed<12.){
+        // A scrolling panel can lack the texture needed by foregroundAt.
+        // Count broad screen agreement, discounting persistent strokes
+        // so a row of icons leaves the scenery between them in motion.
+        float support=0.;
+        for(int j=0;j<25;j++){
+            vec2 offset=vec2(j%5-2,j/5-2)*32.;
+            vec4 evidence=screenEvidence(vec2(q)+offset);
+            support+=evidence.w-1.5*evidence.y;
+        }
+        float panel=smoothstep(2.,4.,support);
+        slow=(1.-smoothstep(3.,12.,speed))*max(panel,foregroundAt(vec2(q)));
+    }
     vec2 l=vec2(q)+TO_FIRST(flow),r=vec2(q)-TO_LAST(flow);
     if(pan && speed>12.){
         vec2 camera=sceneAt(vec2(q)).xy;
