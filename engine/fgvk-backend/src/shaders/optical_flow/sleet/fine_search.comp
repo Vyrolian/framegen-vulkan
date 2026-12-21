@@ -150,8 +150,10 @@ void main(){
     uint index=gl_SubgroupInvocationID/8u;
     ivec2 block=g*2+ivec2(index%2u,index/2u);
     ivec2 track=ivec2(0);
+#ifndef SLEET_FAST
     if(distinct!=0u || length(vec2(candidates[4]))<=12.)
         track=wideTrack(block,int(gl_SubgroupInvocationID%8u));
+#endif
     if(distinct==0u){
         // The nine primary vectors agree within the midpoint refinement
         // radius. The lane that owns this block already has both results.

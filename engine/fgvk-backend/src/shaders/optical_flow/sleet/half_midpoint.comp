@@ -211,6 +211,7 @@ void main(){
         }
         if(best>0.) shift=subpixel(p,shift);
     }
+#ifndef SLEET_FAST
     // Compact hard patches before the wider search. Alternating the source
     // frame across the grid gives both endpoints an opportunity to contribute.
     // The bottom group is partial. All lanes must reach the barriers.
@@ -232,4 +233,7 @@ void main(){
     }
     barrier();
     if(valid)imageStore(motion,g,vec4(shift,supportedTrack(g,early,answers[lane])));
+#else
+    if(valid)imageStore(motion,g,vec4(shift,0.,0.));
+#endif
 }

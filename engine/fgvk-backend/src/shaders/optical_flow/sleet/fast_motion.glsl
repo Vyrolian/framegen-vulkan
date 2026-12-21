@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Project the four fitted motions separately. Interpolating displacements
+// first can sample a third surface between a moving subject and the camera.
+void resolveFast(ivec2 p,PanelEdge edge){
+    vec4 nodes[4];
+    vec4 fade;
+    [[unroll]] for(int j=0;j<4;j++){
+        ivec2 site=p/8+ivec2(j%2,j/2);
+        vec4 v=texelFetch(relightField,site,0);
+        nodes[j]=vec4(v.xy*pixel,v.z,.05+v.w*v.w);
+        fade[j]=texelFetch(relightField,site+secondGrid,0).x;
+    }
+    // Each 2x2 block shares its vertices. Reuse the registers across
+    // pixels while keeping the four pairs of texture reads independent.
+    [[dont_unroll]] for(int k=0;k<4;k++){
+        ivec2 q=p+ivec2(k%2,k/2);
+        vec2 uv=(vec2(q)+.5)*pixel;
+        vec2 h=fract((vec2(q)+.5)*.125);
+        vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb;
+        vec3 mid=TEMPORAL(a,b);
+        vec3 color=vec3(0.);
+        float mass=0.,disagreement=0.;
+        [[unroll]] for(int j=0;j<4;j++){
+            vec4 v=nodes[j];
+            vec2 l=uv+TO_FIRST(v.xy),r=uv-TO_LAST(v.xy);
+            vec3 u=textureLod(first,l,0).rgb,w=textureLod(last,r,0).rgb;
+            float error=rgbDistance(u,w);
+            vec2 d=abs(h-vec2(j%2,j/2));
+            float weight=(1.-d.x)*(1.-d.y)*v.w/(.07+error);
+            float t=borderVisibility(v.z,any(greaterThan(abs(l-.5),vec2(.5))),
+                                         any(greaterThan(abs(r-.5),vec2(.5))));
+            color+=mix(mix(u,w,t),mid,fade[j])*weight;
+            mass+=weight;
+            disagreement+=error*weight;
+        }
+        color/=mass;
+        // Move towards screen space only by the improvement it offers
+        // over the weighted projection error. Keep at least 35% of the
+        // moving image on ambiguous edges. Fade at timed endpoints.
+        float gain=max(0.,disagreement/mass-rgbDistance(a,b));
+        float hold=min(.65,gain/max(.0001,rgbDistance(color,mid)));
+        // Keep bright strokes that agree at the same screen position
+        // even if the neural matte missed a thin piece of the glyph.
+        vec3 sharedTone=min(a,b);
+        float peak=max(max(sharedTone.r,sharedTone.g),sharedTone.b);
+        float floorRGB=min(min(sharedTone.r,sharedTone.g),sharedTone.b);
+        float stroke=max(smoothstep(.74,.92,floorRGB),
+                         smoothstep(.24,.45,peak-floorRGB)*smoothstep(.43,.75,peak));
+        hold=max(hold,stroke*(1.-smoothstep(.002,.013,rgbDistance(a,b))));
+        color=mix(color,mid,TO_FIRST(TO_LAST(hold)));
+        if(edge.overlaps){
+            float across=panelDistance(q.x,edge.left);
+            if(across<edge.width)color=panelColor(q,edge.fit,across,edge.left?1.:-1.);
+        }
+        imageStore(result,q,vec4(color,1.));
+    }
+}

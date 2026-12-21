@@ -485,6 +485,7 @@ void rigid(ivec2 size,vec4 scene){
         zoomLayers();
         return;
     }
+#ifndef SLEET_FAST
     if(scene.x==SWEEP)surroundingLight();
     bool pan=isPan(scene);
     layers(pan);
@@ -496,6 +497,7 @@ void rigid(ivec2 size,vec4 scene){
         return;
     }
     stationaryMarks(at+labelOrigin(size),mid,lane,tile);
+#endif
 }
 
 #include "panel_fit.glsl"

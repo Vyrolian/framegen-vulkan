@@ -249,6 +249,7 @@ vec2 selectTrack(ivec2 own,ivec2 origin,vec2 p,vec2 winner,float best,out vec2 b
 
 void main(){
     collectBounds();
+#ifndef SLEET_FAST
     int lane=int(gl_LocalInvocationIndex);
     if(lane<20)rows[lane]=0u;
     if(lane==0)hasLongTrack=0u;
@@ -262,6 +263,7 @@ void main(){
         if(dot(v,v)>24.*24.)atomicOr(hasLongTrack,1u);
     }
     barrier();
+#endif
     ivec2 g=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(g,imageSize(motion)))) return;
     float stride=float(4u);
@@ -285,8 +287,12 @@ void main(){
             if(error<best){best=error;winner=trial;}
         }
     }
+#ifndef SLEET_FAST
     vec2 blocked;
     winner=selectTrack(own,origin,p,winner,best,blocked);
+#else
+    vec2 blocked=vec2(0.);
+#endif
     winner=refinePatch(p,winner);
 #ifdef SDR8
     winner=refinePatch(p,winner);

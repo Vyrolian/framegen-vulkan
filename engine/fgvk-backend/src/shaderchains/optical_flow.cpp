@@ -76,11 +76,12 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
           false, VK_FILTER_NEAREST),
       synthesisGroups{(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16} {
     if (useSleet) {
-        sleetFlow.emplace(ctx.vk, shaders.useHalf);
+        const char* fast = std::getenv("FGVK_SLEET_FAST");
+        sleetFlow.emplace(ctx.vk, shaders.useHalf, fast && std::string_view(fast) == "1");
         setupSleet(ctx, *sleetFlow, sources, outputs);
         std::clog << "framegen-vulkan: optical flow: model=sleet precision="
                   << (shaders.useHalf ? "fp16" : "fp32") << " grid=896x464 hud=neural capacity="
-                  << ctx.constantBuffers.size() << '\n';
+                  << ctx.constantBuffers.size() << " fast=" << (sleetFlow->fast ? 1 : 0) << '\n';
         return;
     }
     if (localFlow) {
@@ -311,8 +312,19 @@ void OpticalFlow::luma(const Ctx& ctx, const vk::CommandBuffer& cmd, const size_
 
 void OpticalFlow::fit(const Ctx& ctx, const vk::CommandBuffer& cmd, const size_t frame,
         const OpticalFlowMark& mark) const {
-    for (const auto& pass : motion.at(frame % 2)) {
-        pass.shader.dispatch(ctx.vk, cmd, pass.groups);
+    const auto& passes = motion.at(frame % 2);
+    for (size_t i = 0; i < passes.size(); ++i) {
+        const auto& pass = passes[i];
+        if (pass.pairWithNext) {
+            const auto& next = passes.at(++i);
+            const std::array pair{
+                ManagedDispatch{std::cref(pass.shader), pass.groups},
+                ManagedDispatch{std::cref(next.shader), next.groups},
+            };
+            ManagedShader::dispatchIndependent(ctx.vk, cmd, pair);
+        } else {
+            pass.shader.dispatch(ctx.vk, cmd, pass.groups);
+        }
         mark(pass.step);
     }
 }

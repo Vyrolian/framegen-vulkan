@@ -63,7 +63,8 @@ namespace fgvk::backend {
         struct Pass {
             ManagedShader shader;
             VkExtent2D groups;
-            std::string_view step; // GP1 name of this motion pass
+            std::string_view step; // GP1 name of this pass or independent pair
+            bool pairWithNext{false};
         };
         struct LocalFlow {
             LocalFlow(const vk::Vulkan& vk, bool fp16);
@@ -72,7 +73,8 @@ namespace fgvk::backend {
         };
         static constexpr VkExtent2D hudGroups{2560 / 32, 1440 / 32};
         struct Sleet {
-            Sleet(const vk::Vulkan& vk, bool fp16);
+            Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode);
+            bool fast;
             vk::Shader luma, downLuma, search, wideSearch, filter, fine, scale, midpoint, fitSdr8,
                 aggregateTrust, chooseLayer, estimate, stroke, vertices, relight, synthPlainEvidence, synthTimed;
             vk::Shader hudDetect, hudInfer, hudFill, hudRestore;

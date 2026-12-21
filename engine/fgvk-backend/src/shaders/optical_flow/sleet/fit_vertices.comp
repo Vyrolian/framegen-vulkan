@@ -174,6 +174,7 @@ void fitVertex(ivec2 site,bool pan){
     vec2 delta=node.xy;
     vec2 l=vec2(q)+TO_FIRST(delta),r=vec2(q)-TO_LAST(delta);
     float vis=timestamp==.5?node.z:visibilityAtTime(node.z);
+#ifndef SLEET_FAST
     vec2 masks=vec2(0.);
     if(length(delta)>12.){
         masks=vec2(screenEvidence(l).y,screenEvidence(r).y);
@@ -181,12 +182,17 @@ void fitVertex(ivec2 site,bool pan){
     vec2 veto=smoothstep(vec2(.025),vec2(.34),masks);
     float prefer=veto.x-veto.y;
     vis=mix(vis,step(0.,prefer),abs(prefer));
+#endif
     node.z=vis;
     float fade=smoothstep(.04,.12,distrust/sum);
     imageStore(result,site,node);
+#ifndef SLEET_FAST
     // The second plane stores the anchor weight and the pan residual
     // (supported displacement times confidence and the confidence).
     imageStore(result,site+secondGrid,vec4(fade,pan?residualField(vec2(q)):vec3(0.)));
+#else
+    imageStore(result,site+secondGrid,vec4(fade,0.,0.,0.));
+#endif
 }
 
 void main(){

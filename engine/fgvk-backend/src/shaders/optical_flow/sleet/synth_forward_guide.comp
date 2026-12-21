@@ -696,6 +696,7 @@ float panelDistance(int x,bool left){
     return left?float(x)+.5:2559.5-float(x);
 }
 
+#ifndef SLEET_FAST
 void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
     ivec2 p=origin+here;
     bool pan=isPan(scene);
@@ -846,6 +847,9 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
         imageStore(result,q,vec4(c,1.));
     }
 }
+#else
+#include "fast_motion.glsl"
+#endif
 
 void main(){
     ivec2 origin=ivec2(gl_WorkGroupID.xy)*ivec2(64,16);
@@ -920,5 +924,9 @@ void main(){
         resolveExposure(p,here,origin,tid);
         return;
     }
+#ifdef SLEET_FAST
+    resolveFast(p,PanelEdge(panel,leftSide,farEdge,partial));
+#else
     resolveMotion(origin,here,scene,PanelEdge(panel,leftSide,farEdge,partial));
+#endif
 }

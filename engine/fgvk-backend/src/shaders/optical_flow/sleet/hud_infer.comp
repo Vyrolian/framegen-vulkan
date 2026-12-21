@@ -56,17 +56,7 @@ bool supported(ivec2 tile){
 
 void main(){
     ivec2 tile=ivec2(gl_WorkGroupID.xy);
-    if(!selected() || !supported(tile)){
-        // Synthesis can project into any tile. Fill also reads adjacent masks.
-        ivec2 q=quadOrigin();
-        imageStore(matte,q/2,vec4(0.));
-        for(int k=0;k<4;k++){
-            ivec2 p=q+corner(k);
-            imageStore(cleanA,p,vec4(readSource(0,p),0.));
-            imageStore(cleanB,p,vec4(readSource(1,p),1.));
-        }
-        return;
-    }
+    if(!selected() || !supported(tile))return;
     int lane=int(gl_LocalInvocationIndex);
     ivec2 origin=tile*32;
     for(int j=lane;j<400;j+=256)stage0(j,origin);

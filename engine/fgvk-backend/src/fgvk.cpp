@@ -973,7 +973,8 @@ namespace {
                 .uniform_buffers = 24u + 8u * destinations,
                 .samplers = 102u + 16u * destinations,
                 .sampled_images = 162u + 42u * destinations,
-                .storage_images = 76u + 10u * destinations,
+                // HUD detection also initializes both cleaned sources and the matte in each phase.
+                .storage_images = 82u + 10u * destinations,
             };
         }
         if (!optical) {

@@ -4,30 +4,39 @@
 #include "../shaders/optical_flow/sleet/spirv.hpp"
 
 #include <cassert>
+#include <span>
 
 using namespace fgvk::backend;
 
-OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16)
-    : luma(vk, sleet::half_luma, 1, 5, 0, 1),
+OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode)
+    : fast(fastMode),
+      luma(vk, sleet::half_luma, 1, 5, 0, 1),
       downLuma(vk, sleet::down_luma3, 1, 3, 0, 1),
       search(vk, fp16 ? std::span<const uint32_t>(sleet::half_search_fp16)
                       : std::span<const uint32_t>(sleet::half_search), 3, 1, 0, 1),
       wideSearch(vk, sleet::coarse_wide_search, 2, 1, 0, 1),
       filter(vk, sleet::coarse_filter, 1, 1, 0, 1),
-      fine(vk, sleet::fine_search, 4, 1, 0, 1),
+      fine(vk, fast ? std::span<const uint32_t>(sleet::fine_search_fast)
+                   : std::span<const uint32_t>(sleet::fine_search), 4, 1, 0, 1),
       scale(vk, sleet::coarse_scale, 3, 1, 0, 1),
-      midpoint(vk, sleet::half_midpoint, 3, 1, 0, 1),
-      fitSdr8(vk, sleet::full_fit_sdr8, 5, 2, 0, 1),
+      midpoint(vk, fast ? std::span<const uint32_t>(sleet::half_midpoint_fast)
+                       : std::span<const uint32_t>(sleet::half_midpoint), 3, 1, 0, 1),
+      fitSdr8(vk, fast ? std::span<const uint32_t>(sleet::full_fit_sdr8_fast)
+                      : std::span<const uint32_t>(sleet::full_fit_sdr8), 5, 2, 0, 1),
       aggregateTrust(vk, fp16 ? std::span<const uint32_t>(sleet::aggregate_motion_trust_fp16)
                         : std::span<const uint32_t>(sleet::aggregate_motion_trust), 5, 1, 2, 2),
       chooseLayer(vk, sleet::choose_layer, 3, 1, 0, 1),
       estimate(vk, sleet::estimate, 5, 1, 0, 1),
-      stroke(vk, sleet::stroke, 3, 1, 0, 1),
-      vertices(vk, sleet::fit_vertices, 2, 1, 1, 1),
+      stroke(vk, fast ? std::span<const uint32_t>(sleet::stroke_fast)
+                     : std::span<const uint32_t>(sleet::stroke), 3, 1, 0, 1),
+      vertices(vk, fast ? std::span<const uint32_t>(sleet::fit_vertices_fast)
+                       : std::span<const uint32_t>(sleet::fit_vertices), 2, 1, 1, 1),
       relight(vk, sleet::relight, 4, 1, 1, 2),
-      synthPlainEvidence(vk, sleet::synth_plain_evidence, 5, 1, 0, 2),
-      synthTimed(vk, sleet::synth_timed, 5, 1, 1, 2),
-      hudDetect(vk, sleet::hud_detect, 2, 1, 0, 1),
+      synthPlainEvidence(vk, fast ? std::span<const uint32_t>(sleet::synth_plain_evidence_fast)
+                                 : std::span<const uint32_t>(sleet::synth_plain_evidence), 5, 1, 0, 2),
+      synthTimed(vk, fast ? std::span<const uint32_t>(sleet::synth_timed_fast)
+                         : std::span<const uint32_t>(sleet::synth_timed), 5, 1, 1, 2),
+      hudDetect(vk, sleet::hud_detect, 2, 4, 0, 1),
       hudInfer(vk, fp16 ? std::span<const uint32_t>(sleet::hud_infer_fp16)
                         : std::span<const uint32_t>(sleet::hud_infer), 3, 3, 0, 1),
       hudFill(vk, sleet::hud_fill, 4, 2, 0, 1),
@@ -161,18 +170,12 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
             .sampled(aHalf).sampled(cHalf).storage(dense)
             .buffer(shaders.motion).buffer(shaders.confidence).build(ctx.vk, ctx.pool, shaders.aggregateTrust),
             {(quarter.width + 63) / 64, (quarter.height + 7) / 8}, "of-aggregate"});
+        // The single scene workgroup and full-screen HUD detection
+        // operate on disjoint images. Let the GPU run them together.
         passes.push_back({ManagedShaderBuilder().sampler(ctx.eabSampler)
             .sampled(*centers[1-phase]).sampled(*centers[phase]).sampled(dense)
-            .storage(competing).build(ctx.vk, ctx.pool, shaders.chooseLayer),
-            {1, 1}, "of-choose-layer"});
-        passes.push_back({ManagedShaderBuilder().sampler(ctx.eabSampler)
-            .sampled(*corners[1-phase]).sampled(*corners[phase]).sampled(dense)
-            .sampled(*centers[1-phase]).sampled(*centers[phase])
-            .storage(competing).build(ctx.vk, ctx.pool, shaders.estimate),
-            {(quarter.width + 31) / 32, (quarter.height + 7) / 8}, "of-wide"});
-        passes.push_back({ManagedShaderBuilder().sampler(ctx.eabSampler).sampled(first).sampled(last).sampled(dense)
-            .storage(competing).build(ctx.vk, ctx.pool, shaders.stroke),
-            {(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16}, "of-stroke"});
+            .storage(competing).readWriteStorage().build(ctx.vk, ctx.pool, shaders.chooseLayer),
+            {1, 1}, "of-choose-layer+hud-detect", true});
         // Keep the original pair for motion and lighting. Only synthesis projects
         // the cleaned pair, shared by every timestamp in this phase.
         const auto hud = [&]() {
@@ -180,10 +183,22 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
             static_cast<void>(pass.sampler(nearest).sampled(first).sampled(last));
             return pass;
         };
-        passes.push_back({hud().storage(flags).build(ctx.vk, ctx.pool, shaders.hudDetect),
-            hudGroups, "of-hud-detect"});
+        passes.push_back({hud().storage(flags).storage(cleanA).storage(cleanB).storage(matte)
+            .build(ctx.vk, ctx.pool, shaders.hudDetect),
+            hudGroups, {}});
+        // Only the full foreground search consumes the regional camera field.
+        if (!shaders.fast) {
+            passes.push_back({ManagedShaderBuilder().sampler(ctx.eabSampler)
+                .sampled(*corners[1-phase]).sampled(*corners[phase]).sampled(dense)
+                .sampled(*centers[1-phase]).sampled(*centers[phase])
+                .storage(competing).readWriteStorage().build(ctx.vk, ctx.pool, shaders.estimate),
+                {(quarter.width + 31) / 32, (quarter.height + 7) / 8}, "of-wide"});
+        }
+        passes.push_back({ManagedShaderBuilder().sampler(ctx.eabSampler).sampled(first).sampled(last).sampled(dense)
+            .storage(competing).readWriteStorage().build(ctx.vk, ctx.pool, shaders.stroke),
+            {(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16}, "of-stroke+hud-infer", true});
         passes.push_back({hud().sampled(flags).storage(cleanA).storage(cleanB).storage(matte)
-            .build(ctx.vk, ctx.pool, shaders.hudInfer), hudGroups, "of-hud-infer"});
+            .readWriteStorage().build(ctx.vk, ctx.pool, shaders.hudInfer), hudGroups, {}});
         passes.push_back({hud().sampled(flags).sampled(matte).storage(cleanA).storage(cleanB)
             .readWriteStorage().build(ctx.vk, ctx.pool, shaders.hudFill), hudGroups, "of-hud-fill"});
         // The output sets rotate while each phase shares one fitted field.

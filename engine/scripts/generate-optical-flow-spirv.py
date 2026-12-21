@@ -54,7 +54,9 @@ SLEET_SHADERS = (
     ("hud_restore", "hud_restore", ()),
     ("estimate", "estimate", ()),
     ("stroke", "stroke", ()),
+    ("stroke_fast", "stroke", ("SLEET_FAST",)),
     ("fit_vertices", "fit_vertices", ()),
+    ("fit_vertices_fast", "fit_vertices", ("SLEET_FAST",)),
     ("relight", "relight", ()),
     ("choose_layer", "choose_layer", ()),
     ("half_luma", "half_luma", ()),
@@ -64,13 +66,18 @@ SLEET_SHADERS = (
     ("coarse_wide_search", "half_search", ("WIDE",)),
     ("coarse_filter", "../coarse_filter", ()),
     ("fine_search", "fine_search", ()),
+    ("fine_search_fast", "fine_search", ("SLEET_FAST",)),
     ("coarse_scale", "coarse_scale", ()),
     ("half_midpoint", "half_midpoint", ()),
+    ("half_midpoint_fast", "half_midpoint", ("SLEET_FAST",)),
     ("full_fit_sdr8", "full_fit", ("SDR8",)),
+    ("full_fit_sdr8_fast", "full_fit", ("SDR8", "SLEET_FAST")),
     ("aggregate_motion_trust", "aggregate_motion", ("TRUST",)),
     ("aggregate_motion_trust_fp16", "aggregate_motion", ("TRUST", "USE_FP16")),
     ("synth_timed", "synth_forward_guide", ("TIMED",)),
+    ("synth_timed_fast", "synth_forward_guide", ("TIMED", "SLEET_FAST")),
     ("synth_plain_evidence", "synth_forward_guide", ("EVIDENCE",)),
+    ("synth_plain_evidence_fast", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST")),
 )
 
 
