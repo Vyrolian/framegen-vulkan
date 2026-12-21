@@ -8,7 +8,6 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
-#include "motion_models.glsl"
 layout(binding=16) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=32) uniform texture2D firstTexture;
@@ -25,49 +24,44 @@ layout(binding=48,rgba16f) uniform image2D outputChoice;
 vec3 sampleFirst(vec2 p){return textureLod(sampler2D(firstCenter,linearEdge),p/vec2(2560.,1440.),0).rgb;}
 vec3 sampleLast(vec2 p){return textureLod(sampler2D(lastCenter,linearEdge),p/vec2(2560.,1440.),0).rgb;}
 
-// Center disagreement, ring disagreement, shared and total detail.
-vec4 evidenceAt(vec2 p, vec2 u,out vec3 l,out vec3 r){
+// Center disagreement, ring disagreement and shared detail.
+vec3 evidenceAt(vec2 p, vec2 u,out vec3 l,out vec3 r){
     l=sampleFirst(p+u); r=sampleLast(p-u);
-    vec3 terms=vec3(0);
+    vec2 terms=vec2(0);
     for(int k=0;k<4;k++){
         vec2 delta=(k<2 ? vec2(5,0) : vec2(0,5))*(k%2==0 ? 1. : -1.);
         vec3 a=sampleFirst(p+delta+u), c=sampleLast(p+delta-u);
         float x=rgbDistance(a,l), y=rgbDistance(c,r);
-        terms+=vec3(rgbDistance(a,c),min(x,y),max(x,y));
+        terms+=vec2(rgbDistance(a,c),min(x,y));
     }
-    return vec4(4.*rgbDistance(l,r),terms);
+    return vec3(4.*rgbDistance(l,r),terms);
 }
 
 // Approximate the original 16 px and 32 px offset tests.
 const ivec2 offsets[8]=ivec2[8](ivec2(6,0),ivec2(-6,0),ivec2(0,6),ivec2(0,-6),
     ivec2(11,0),ivec2(-11,0),ivec2(0,11),ivec2(0,-11));
 
-float alternateScore(vec2 p,vec4 u,vec4 v,vec4 context,vec3 l,vec3 r){
-    vec2 a=2.*u.xy,b=2.*v.xy;
-    float gap=length(a-b);
+float alternateScore(vec2 p,vec2 a,vec4 v){
+    vec2 b=2.*v.xy;
     vec3 f,g;
-    vec4 other=evidenceAt(p,b,f,g);
-    vec4 speeds=vec4(length(a)/80.,length(b)/80.,gap/80.,(length(a)-length(b))/(gap+1.));
-    vec4 confidence=vec4(u.z*5.,abs(u.w-.5)*2.,v.z*5.,abs(v.w-.5)*2.);
-    vec4 crossD=3.*vec4(rgbDistance(l,f),rgbDistance(r,g),rgbDistance(l,g),rgbDistance(r,f));
-    vec4 transport=3.*vec4(rgbDistance(f,sampleLast(p+b-2.*a)),rgbDistance(g,sampleFirst(p-b+2.*a)),
-        rgbDistance(l,sampleLast(p+a-2.*b)),rgbDistance(r,sampleFirst(p-a+2.*b)));
-    float predicted=rankLayer(speeds,confidence,context,other,crossD,transport);
-    // Both displaced colors should disappear under the competing motion.
-    float distinct=min(transport.x,transport.y);
+    vec3 other=evidenceAt(p,b,f,g);
+    // Prefer a match whose colours disappear under the competing motion.
+    float distinct=3.*min(rgbDistance(f,sampleLast(p+b-2.*a)),
+                          rgbDistance(g,sampleFirst(p-b+2.*a)));
     float evidence=distinct*smoothstep(6.,24.,length(b))-.65*other.x-.45*other.y+.25*other.z;
-    // Rank accepted predictions above matches supported by occlusion.
-    // Otherwise prefer a slow, well-aligned alternative.
+    if(evidence>.25)return min(3.,evidence);
+
+    // Otherwise prefer a slow, well-aligned alternative. The primary
+    // motion has already passed the 16 pixel minimum speed test.
     float fit=1./(1.+other.x+other.y+6.*v.z);
-    float slow=1.-smoothstep(.2,.8,speeds.y/max(.01,speeds.x));
-    float weak=.01+.22*fit*(.4+.6*slow);
-    return predicted>.25 ? 4.+min(predicted,8.) : evidence>.25 ? min(3.,evidence) : weak;
+    float slow=1.-smoothstep(.2,.8,length(b)/length(a));
+    return .01+.22*fit*(.4+.6*slow);
 }
 
 vec2 alternateMotion(ivec2 cell,ivec2 size){
     ivec2 end=size-1;
-    vec4 u=texelFetch(denseMotion,cell,0);
-    float speed=length(2.*u.xy);
+    vec2 primary=2.*texelFetch(denseMotion,cell,0).xy;
+    float speed=length(primary);
     if(speed<16.)return vec2(0.);
     uint mask=0u;
     [[unroll]] for(int i=0;i<8;i++){
@@ -75,20 +69,18 @@ vec2 alternateMotion(ivec2 cell,ivec2 size){
         if(length(2.*shift)+16.<=speed)mask|=1u<<i;
     }
     if(mask==0u)return vec2(0.);
-    // The ranker only orders alternatives. A single offer wins outright.
+    // A single offer wins outright.
     if(bitCount(mask)==1)
         return texelFetch(denseMotion,clamp(cell+offsets[findLSB(mask)],ivec2(0),end),0).xy;
 
     vec2 p=(vec2(cell)+.5)*vec2(2560.,1440.)/vec2(size);
-    vec3 left,right;
-    vec4 context=evidenceAt(p,2.*u.xy,left,right);
     float best=0.;
     vec2 winner=vec2(0.);
     // Visit offsets in order so ties keep the earliest candidate.
     while(mask!=0u){
         int i=findLSB(mask);
         vec4 v=texelFetch(denseMotion,clamp(cell+offsets[i],ivec2(0),end),0);
-        float score=alternateScore(p,u,v,context,left,right);
+        float score=alternateScore(p,primary,v);
         if(score>best){best=score;winner=v.xy;}
         mask&=mask-1u;
     }
