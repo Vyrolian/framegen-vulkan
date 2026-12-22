@@ -369,6 +369,7 @@ impl Factory {
             queue_drains: 0,
             device_drains: 0,
             outstanding: None,
+            unconsumed: false,
             drain_fence: None,
             interrupt: self.interrupt.lock().unwrap().take(),
             modes,
@@ -412,12 +413,24 @@ fn publish(
     Ok(())
 }
 
+/// What proves that the last presentation of a lower image has completed.
+/// Only one fence fits in a presentation, so the caller's replaces ours.
+/// Never wait on or retain that handle. Reacquiring the image retires the
+/// presentation, and a queue idle does so at destruction.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+enum Proof {
+    #[default]
+    None,
+    Fence,
+    Caller,
+}
+
 #[derive(Default)]
 struct Destination {
     image: vk::Image,
     copied: vk::Semaphore,
     presented: vk::Fence,
-    pending: bool,
+    pending: Proof,
 }
 
 #[derive(Default)]
@@ -683,6 +696,8 @@ pub(super) struct Direct {
     device_drains: u64,
     extent: vk::Extent2D,
     outstanding: Option<(usize, u32)>,
+    // No accepted copy waits on the outstanding acquisition yet.
+    unconsumed: bool,
     drain_fence: Option<vk::Fence>,
     interrupt: Option<Interrupt>,
     modes: Vec<vk::PresentModeKHR>,
@@ -719,10 +734,17 @@ impl Direct {
     fn drain_oldest(&mut self) -> Result<()> {
         let d = &self.owner.device;
         let slot = &self.resources.slots[slot_for(self.drained)];
-        // SAFETY: only successful submissions advance copies. The two fences
-        // prove the acquire signal completed and the copy consumed it.
+        // SAFETY: only successful submissions advance copies. The copy fence
+        // proves that the acquire signal was consumed. The graphics fallback
+        // also attached a fence to its acquisition, which must be reset.
         unsafe {
-            d.wait_for_fences(&[slot.copy, slot.ready], true, TIMEOUT)?;
+            let fences = [slot.copy, slot.ready];
+            let count = if self.resources.transfer.is_some() {
+                1
+            } else {
+                2
+            };
+            d.wait_for_fences(&fences[..count], true, TIMEOUT)?;
             if let (Some(gpu), Some(trace)) = (&mut self.resources.gpu, &self.trace) {
                 gpu.collect(d, self.drained, trace);
             }
@@ -776,7 +798,9 @@ impl Direct {
                                     handle,
                                     0,
                                     r.acquired,
-                                    r.ready,
+                                    // As in tryAcquireLowerLocked. Rollback
+                                    // drains the semaphore at retirement.
+                                    vk::Fence::null(),
                                     &mut index,
                                 ))
                             })
@@ -792,6 +816,7 @@ impl Direct {
                 return Err(status);
             }
             self.outstanding = Some((slot, index));
+            self.unconsumed = true;
             if self.interrupt == Some(Interrupt::Acquired) && self.copies == 3 {
                 return Err(Status::ERROR_OUT_OF_DATE_KHR);
             }
@@ -800,11 +825,13 @@ impl Direct {
                 .targets
                 .get_mut(index as usize)
                 .ok_or(FAILED)?;
-            if target.pending {
-                d.wait_for_fences(&[target.presented], true, TIMEOUT)?;
-                target.pending = false;
+            if target.pending != Proof::None {
+                if target.pending == Proof::Fence {
+                    d.wait_for_fences(&[target.presented], true, TIMEOUT)?;
+                    d.reset_fences(&[target.presented])?;
+                }
+                target.pending = Proof::None;
                 self.completed += 1;
-                d.reset_fences(&[target.presented])?;
             }
             let record = |cmd, readback: Option<&readback::Readback>| -> Result<()> {
                 d.begin_command_buffer(
@@ -863,6 +890,25 @@ impl Direct {
                 status == Status::SUBOPTIMAL_KHR,
             ))
         }
+    }
+
+    // Mixed output acquires without a fence. Consume the signal of an image
+    // that never reached a copy, so that retirement can observe it.
+    unsafe fn drain_acquired(&self, slot: &CopySlot) -> Result<()> {
+        let info = vk::SubmitInfo::default()
+            .wait_semaphores(slice::from_ref(&slot.acquired))
+            .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS]);
+        // SAFETY: the acquisition succeeded and nothing else waits on it. Both
+        // handles stay live until the caller observes the unsignaled fence.
+        crate::transport::retry_allocation(|| unsafe {
+            self.owner.private.submit(
+                self.owner.device.fp_v1_0().queue_submit,
+                &info,
+                slot.ready,
+                crate::private::Tag::default(),
+            )
+        })
+        .result()
     }
 
     fn metadata(&self, call: &present::Managed<'_>) -> Result<output::id::Metadata> {
@@ -994,7 +1040,10 @@ impl Direct {
             Status::SUCCESS
         } else {
             // SAFETY: the caller still owns its queue and all handles.
-            self.record(request.run(|info| unsafe { (state.lower.present)(queue, info) }))
+            self.record(
+                request.run(|info| unsafe { (state.lower.present)(queue, info) }),
+                Proof::Fence,
+            )
         };
         if status == Status::SUCCESS && (suboptimal || previous == Status::SUBOPTIMAL_KHR) {
             Status::SUBOPTIMAL_KHR
@@ -1044,6 +1093,7 @@ impl Direct {
         suboptimal: bool,
     ) -> Result<(Request, bool)> {
         self.copies += 1;
+        self.unconsumed = false;
         if self.interrupt == Some(Interrupt::Copied) && self.copies == 4 {
             return Err(self.stop(Status::ERROR_OUT_OF_DATE_KHR));
         }
@@ -1062,14 +1112,17 @@ impl Direct {
         Ok((request, suboptimal))
     }
 
-    fn record(&mut self, reply: Reply) -> Status {
+    fn record(&mut self, reply: Reply, proof: Proof) -> Status {
         if reply.enqueued() {
             let (_, index) = self.outstanding.take().expect("one acquired lower image");
-            self.resources.targets[index as usize].pending = true;
+            self.resources.targets[index as usize].pending = proof;
         } else if let Reply::Rejected { drain, .. } = &reply {
             if *drain == Status::SUCCESS {
                 let (_, index) = self.outstanding.expect("rejected lower image");
-                self.drain_fence = Some(self.resources.targets[index as usize].presented);
+                // The drain signaled the caller's fence instead of ours. The
+                // private queue idle at retirement covers that submission.
+                self.drain_fence = (proof == Proof::Fence)
+                    .then_some(self.resources.targets[index as usize].presented);
             } else {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -1091,7 +1144,7 @@ impl Direct {
             return Status::SUCCESS;
         };
         match worker.receive(block) {
-            Ok(Some(reply)) => self.record(reply),
+            Ok(Some(reply)) => self.record(reply, Proof::Fence),
             Ok(None) if worker.pending() => Status::NOT_READY,
             Ok(None) => Status::SUCCESS,
             Err(error) => self.stop(error),
@@ -1167,10 +1220,11 @@ impl Direct {
                     }
                 }
                 for target in &self.resources.targets {
-                    if target.pending {
+                    if target.pending == Proof::Fence {
                         d.wait_for_fences(&[target.presented], true, TIMEOUT)?;
-                        self.completed += 1;
                     }
+                    // The idle above covers a forwarded caller fence.
+                    self.completed += u64::from(target.pending != Proof::None);
                 }
                 if let Some(fence) = self.drain_fence {
                     d.wait_for_fences(&[fence], true, TIMEOUT)?;
@@ -1179,7 +1233,14 @@ impl Direct {
                 if let Some((slot, index)) = self.outstanding {
                     // The acquire signal may have no queue consumer. Device
                     // idle alone does not prove its WSI operation completed.
-                    d.wait_for_fences(&[self.resources.slots[slot].ready], true, TIMEOUT)?;
+                    let r = &self.resources.slots[slot];
+                    let fenced = self.resources.transfer.is_none();
+                    if !fenced && self.unconsumed {
+                        self.drain_acquired(r)?;
+                    }
+                    if fenced || self.unconsumed {
+                        d.wait_for_fences(&[r.ready], true, TIMEOUT)?;
+                    }
                     let release = state.release_khr.or(state.release_ext).ok_or(UNSUPPORTED)?;
                     let info = vk::ReleaseSwapchainImagesInfoEXT::default()
                         .swapchain(handle)

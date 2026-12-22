@@ -260,7 +260,7 @@ impl Producer {
             return UNSUPPORTED;
         }
         // SAFETY: read the original singleton chain only during this call.
-        let mut metadata = match unsafe { Metadata::read(call.chain, &self.modes, self.id2) } {
+        let metadata = match unsafe { Metadata::read(call.chain, &self.modes, self.id2) } {
             Ok(value) if !value.timed() || self.timing => value,
             Ok(_) => return UNSUPPORTED,
             Err(error) => return error,
@@ -279,7 +279,6 @@ impl Producer {
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
         let deadline = self.live.reserve(&self.owner.device);
         let set = self.next;
-        let fence = metadata.take_fence();
         let stage = with_stages(call.waits.len(), |masks| {
             let (mut job, bridge) =
                 Direct::reserve_source(&self.owner, &self.pool, &mut self.bridges, &call)?;
@@ -310,9 +309,13 @@ impl Producer {
             if let Some(point) = caller.accepted {
                 job.after_source(point);
             }
-            if caller.accepted.is_none() || fence != vk::Fence::null() {
-                // SAFETY: consume either the source timeline point or the binaries once.
-                unsafe { job.stage_for_compute(waits, masks, fence) }.result()?;
+            if caller.accepted.is_none() {
+                // The worker forwards the caller's fence with the real, as
+                // the reference does. An extra submission here for the fence
+                // would hold the graphics tail open until the source ends
+                // and force the next virtual acquire onto the queued path.
+                // SAFETY: no source submission consumed these binaries.
+                unsafe { job.stage_for_compute(waits, masks) }.result()?;
             }
             Ok((job, count))
         });
@@ -349,6 +352,15 @@ impl Producer {
             group: group.take(),
             packet: Some(packet),
         }) {
+            // The packet never reached the worker, so nobody else owns the fence.
+            if let Some(fence) = metadata.fence() {
+                // SAFETY: the unforwarded fence has no pending operation.
+                let _ = unsafe {
+                    self.owner
+                        .private
+                        .signal(self.owner.device.fp_v1_0().queue_submit, fence)
+                };
+            }
             return self.fail(error);
         }
         self.retainable = overlap;

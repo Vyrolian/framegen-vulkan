@@ -316,6 +316,18 @@ impl Private {
         status
     }
 
+    /// Complete a fence that no presentation or release consumed.
+    ///
+    /// # Safety
+    /// The fence must be unsignaled, without any pending operation.
+    #[cfg(feature = "layer-probe")]
+    pub(crate) unsafe fn signal(&self, lower: vk::PFN_vkQueueSubmit, fence: vk::Fence) -> Status {
+        crate::transport::retry_allocation(|| {
+            // SAFETY: an empty submission on private graphics owns the fence.
+            unsafe { self.submit(lower, &vk::SubmitInfo::default(), fence, Tag::default()) }
+        })
+    }
+
     /// # Safety
     /// The caller must synchronize all application queues and provide the
     /// matching lower wait function. Drain workers before taking this lock.

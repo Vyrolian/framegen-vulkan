@@ -8,7 +8,7 @@ use super::{
     output::{id::Metadata, Mailbox},
     slots::{Slots, MAX},
     timing::{wait_until, Clock, INTERVAL},
-    Direct, Interrupt, Job, Result, State, FAILED, UNSUPPORTED,
+    Direct, Interrupt, Job, Proof, Result, State, FAILED, UNSUPPORTED,
 };
 use crate::present;
 use ash::vk::{self, Result as Status};
@@ -131,9 +131,13 @@ impl Group {
                 }
                 pipeline::Delivery::Replace => {
                     let job = self.jobs[0].take().ok_or(FAILED)?;
+                    let fence = self.metadata.fence().unwrap_or_default();
                     // SAFETY: no lower acquire or copy has started. The job
                     // owns the source dependency and any graphics handoff.
-                    return unsafe { job.release(&[], vk::Fence::null()) }.result();
+                    // The skipped real completes the caller's fence here.
+                    unsafe { job.release(&[], fence) }.result()?;
+                    self.metadata.take_fence();
+                    return Ok(());
                 }
             }
         } else if let Some(Exchange::Live(live)) = &mut d.resources.generator {
@@ -183,6 +187,13 @@ impl Group {
             }
             let metadata = self.metadata.output(index, generated);
             request.metadata = metadata;
+            // As in DeferredPresent::submitOutput, the caller's fence belongs
+            // to the real present. Its lower call or rejected drain owns it.
+            let mut proof = Proof::Fence;
+            if let Some(fence) = self.metadata.forward_fence(index, generated) {
+                request.fence = fence;
+                proof = Proof::Caller;
+            }
             if let Some(targets) = &mut targets {
                 self.clock.dispatch(targets.next().ok_or(FAILED)?);
             } else {
@@ -201,7 +212,7 @@ impl Group {
                     self.submitted_ids += u64::from(metadata.identified());
                     self.submitted_modes += u64::from(metadata.has_mode());
                 }
-                d.record(reply)
+                d.record(reply, proof)
             };
             let status = match &trace {
                 Some(t) => t.present(
@@ -254,6 +265,26 @@ impl Group {
             }
         }
         self.len = 0;
+        // No present or release consumed the caller's fence. Complete it
+        // once, after the releases above, so its owner cannot wait forever.
+        if let Some(fence) = self.metadata.fence() {
+            self.metadata.take_fence();
+            if error != Status::ERROR_DEVICE_LOST {
+                let owner = &self.direct.owner;
+                // SAFETY: an unforwarded fence has no pending operation.
+                let status = unsafe {
+                    owner
+                        .private
+                        .signal(owner.device.fp_v1_0().queue_submit, fence)
+                };
+                if status != Status::SUCCESS {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "framegen-vulkan: caller fence release failed {status:?}"
+                    );
+                }
+            }
+        }
         error
     }
 }
