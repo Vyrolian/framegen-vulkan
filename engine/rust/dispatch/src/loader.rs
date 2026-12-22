@@ -39,11 +39,12 @@ pub unsafe fn negotiate(
     ensure_initialized: impl FnOnce() -> bool,
 ) -> Status {
     contain(FAILED, || {
+        if interface.is_null() {
+            return FAILED;
+        }
         // SAFETY: inspect the header only. Output slots may be uninitialized.
-        if interface.is_null()
-            || unsafe { (*interface).kind != INTERFACE || (*interface).version < 2 }
-            || !ensure_initialized()
-        {
+        let supported = unsafe { (*interface).kind == INTERFACE && (*interface).version >= 2 };
+        if !supported || !ensure_initialized() {
             return FAILED;
         }
         // SAFETY: the loader owns and exclusively lends the output fields.

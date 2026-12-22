@@ -3,7 +3,6 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Frame generation models on a borrowed Vulkan device. No Vulkan loader, no
 //! window system and no knowledge of presentation.
-#![deny(unsafe_op_in_unsafe_fn)]
 mod cache;
 mod context;
 pub mod flow;

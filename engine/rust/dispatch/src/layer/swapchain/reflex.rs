@@ -175,6 +175,7 @@ impl Reflex {
         // SAFETY: the caller supplies a live info or null.
         let Some(app) = (unsafe { info.as_ref() }) else {
             // A null request turns the driver's low latency mode off.
+            // SAFETY: the driver accepts null, and the swapchain is live.
             let status = unsafe { self.send(info) };
             if status == Status::SUCCESS {
                 state.request = None;

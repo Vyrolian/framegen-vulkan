@@ -93,15 +93,13 @@ fn graphics_and_compute_grow_without_changing_caller_storage() {
         }
     );
     // SAFETY: unchanged inputs, synchronous comparison only.
-    assert_eq!(
-        unsafe {
-            plan.with_requests(&requests, |lower| {
-                assert!(ptr::eq(lower.as_ptr(), requests.as_ptr()));
-                vk::Result::SUCCESS
-            })
-        },
-        vk::Result::SUCCESS
-    );
+    let status = unsafe {
+        plan.with_requests(&requests, |lower| {
+            assert!(ptr::eq(lower.as_ptr(), requests.as_ptr()));
+            vk::Result::SUCCESS
+        })
+    };
+    assert_eq!(status, vk::Result::SUCCESS);
 }
 
 #[test]

@@ -46,3 +46,6 @@ required-features = ["driver-probe", "backend-probe"]
 [[example]]
 name = "flow-probe"
 required-features = ["flow-probe"]
+
+[lints]
+workspace = true

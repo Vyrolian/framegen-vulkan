@@ -497,8 +497,8 @@ fn publish_device(
         {
             return FAILED;
         }
-        // SAFETY: the provisioned device enabled the timeline feature and extension.
         if ADAPTER.get().is_none() {
+            // SAFETY: the provisioned device enabled the timeline feature and extension.
             if let Err(error) = unsafe { check_timeline(lower) } {
                 return error;
             }

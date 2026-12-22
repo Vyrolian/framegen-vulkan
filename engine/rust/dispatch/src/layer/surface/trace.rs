@@ -228,11 +228,9 @@ fn destination() -> io::Result<(Box<dyn Write + Send>, PathBuf)> {
                 }
             }
             let meta = fs::symlink_metadata(&dir)?;
-            // SAFETY: geteuid takes no arguments.
-            if !meta.is_dir()
-                || meta.uid() != unsafe { libc::geteuid() }
-                || meta.mode() & 0o077 != 0
-            {
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            let user = unsafe { libc::geteuid() };
+            if !meta.is_dir() || meta.uid() != user || meta.mode() & 0o077 != 0 {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             dir.join(format!(

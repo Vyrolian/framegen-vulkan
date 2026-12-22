@@ -309,10 +309,8 @@ mod tests {
     #[test]
     fn missing_chain_and_null_arrays_remain_distinct() {
         // SAFETY: null denotes absent metadata.
-        assert_eq!(
-            unsafe { Metadata::read(ptr::null(), &[], true) },
-            Ok(Metadata::default())
-        );
+        let read = unsafe { Metadata::read(ptr::null(), &[], true) };
+        assert_eq!(read, Ok(Metadata::default()));
         for tag in [Tag::PRESENT_ID_KHR, ID2] {
             let node = vk::PresentIdKHR {
                 s_type: tag,
@@ -337,10 +335,8 @@ mod tests {
         let tail = ptr::from_ref(&region).cast();
         let rejected = Err(Status::ERROR_FEATURE_NOT_PRESENT);
         // SAFETY: only the common header of the unknown node is read.
-        assert_eq!(
-            unsafe { Metadata::read(tail, &[], true) },
-            Ok(Metadata::default())
-        );
+        let read = unsafe { Metadata::read(tail, &[], true) };
+        assert_eq!(read, Ok(Metadata::default()));
         for tag in [Tag::PRESENT_ID_KHR, ID2] {
             let node = vk::PresentIdKHR {
                 s_type: tag,
@@ -369,10 +365,8 @@ mod tests {
                     ..Default::default()
                 };
                 // SAFETY: all nodes are live and no array is supplied.
-                assert_eq!(
-                    unsafe { Metadata::read(ptr::from_ref(&node).cast(), &[], true) },
-                    rejected
-                );
+                let read = unsafe { Metadata::read(ptr::from_ref(&node).cast(), &[], true) };
+                assert_eq!(read, rejected);
             }
         }
     }
@@ -505,10 +499,8 @@ mod tests {
                 ..Default::default()
             };
             // SAFETY: null arrays are rejected without reading any element.
-            assert_eq!(
-                unsafe { Metadata::read(ptr::from_ref(&null).cast(), &modes, true) },
-                Err(UNSUPPORTED)
-            );
+            let read = unsafe { Metadata::read(ptr::from_ref(&null).cast(), &modes, true) };
+            assert_eq!(read, Err(UNSUPPORTED));
         }
     }
 }

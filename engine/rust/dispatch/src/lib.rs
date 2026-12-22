@@ -2,7 +2,6 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Layer ABI helpers. No linked Vulkan loader or global layer state.
-#![deny(unsafe_op_in_unsafe_fn)]
 pub mod acquire;
 #[cfg(feature = "backend-probe")]
 pub mod backend;

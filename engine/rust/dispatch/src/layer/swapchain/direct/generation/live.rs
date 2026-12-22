@@ -617,20 +617,23 @@ impl Live {
             self.now(),
             |resources| Generator::create(owner, setup, color, extent, resources),
             |old| {
-                // SAFETY: the slot fence remains live until the next copy.
-                // The mixed release timeline belongs to the swapchain pool.
+                let signaled = |fence| {
+                    // SAFETY: the slot fence remains live until the next copy.
+                    let status = unsafe { owner.device.get_fence_status(fence) };
+                    status == Ok(true)
+                };
+                let reached = |timeline, value| {
+                    // SAFETY: the mixed release timeline belongs to the
+                    // swapchain pool.
+                    let done = unsafe { owner.device.get_semaphore_counter_value(timeline) };
+                    done.is_ok_and(|done| done >= value)
+                };
                 let transferred = match previous {
-                    super::Previous::Fence(fence) => fence
-                        .is_none_or(|f| unsafe { owner.device.get_fence_status(f) } == Ok(true)),
+                    super::Previous::Fence(fence) => fence.is_none_or(signaled),
                     super::Previous::Ring {
                         pending,
                         release: (handle, value),
-                    } => {
-                        !pending
-                            && (value == 0
-                                || unsafe { owner.device.get_semaphore_counter_value(handle) }
-                                    .is_ok_and(|done| done >= value))
-                    }
+                    } => !pending && (value == 0 || reached(handle, value)),
                 };
                 if transferred && old.context.as_ref().is_some_and(|c| c.ready() == Ok(true)) {
                     Drain::Idle

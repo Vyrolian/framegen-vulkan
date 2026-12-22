@@ -456,12 +456,12 @@ impl Generator {
         let set = caller.as_ref().map_or(0, |c| c.set);
         let slot = &mut self.sources[caller.as_ref().map_or(index, |c| c.set)];
         let command = slot.command;
-        // SAFETY: the command pool matches the selected source family.
-        // Both paths order the copy after application waits, provider release
-        // and previous output reads, including across alternating callers.
         if owner.sharing.is_some() != caller.is_some() {
             return Err(FAILED);
         }
+        // SAFETY: the command pool matches the selected source family.
+        // Both paths order the copy after application waits, provider release
+        // and previous output reads, including across alternating callers.
         unsafe {
             if slot.pending {
                 d.wait_for_fences(&[slot.fence], true, TIMEOUT)?;
