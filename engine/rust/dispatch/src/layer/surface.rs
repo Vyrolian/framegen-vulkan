@@ -12,7 +12,7 @@ mod x11;
 use super::dmabuf::{Binding, Surfaces as Private};
 use super::{contain, dispatch_key, Alloc, Proc, FAILED, INSTANCES};
 use ash::vk::{self, Handle, Result as Status};
-pub(super) use live::{Frame, Live, Skip};
+pub(super) use live::{Frame, Skip};
 use negotiation::capabilities;
 pub(super) use negotiation::{choose_output, compute_output, direct_output};
 pub(super) use refresh::{Refresh, Sampler};
@@ -129,8 +129,12 @@ impl Origins {
     }
 
     /// The Live panel's writer, if the user turned the panel on.
-    pub(super) fn live(&self) -> Option<&Arc<Live>> {
-        self.capture.live()
+    pub(super) fn follows_markers(&self) -> bool {
+        self.capture.follows_markers()
+    }
+
+    pub(super) fn simulation(&self, swapchain: vk::SwapchainKHR, id: u64) {
+        self.capture.simulation(swapchain, id);
     }
 
     pub(super) fn trace(&self, surface: vk::SurfaceKHR) -> Option<Trace> {

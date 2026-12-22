@@ -78,6 +78,20 @@ impl Capture {
             .as_ref()
     }
 
+    /// The game's own frame markers are wanted by either reader.
+    pub(super) fn follows_markers(&self) -> bool {
+        self.live().is_some() || matches!(self.sink.get(), Some(Some(_)))
+    }
+
+    pub(super) fn simulation(&self, swapchain: vk::SwapchainKHR, id: u64) {
+        if let Some(live) = self.live() {
+            live.simulation(swapchain, id);
+        }
+        if let Some(Some(sink)) = self.sink.get().filter(|_| id != 0) {
+            sink.send(Record::Simulation { id, at: now() });
+        }
+    }
+
     pub(super) unsafe fn observe(
         &self,
         info: &vk::WaylandSurfaceCreateInfoKHR<'_>,
@@ -144,6 +158,12 @@ enum Record {
         host: u64,
         deviation: u64,
     },
+    /// The Reflex frame that a source belongs to.
+    Source(Tag, u64),
+    Simulation {
+        id: u64,
+        at: u64,
+    },
     Presented(Tag, u64, u32, u32, u32, u64),
     Discarded(Tag),
     End(u32, u64),
@@ -155,6 +175,10 @@ impl Record {
             Self::Output(t, ..) | Self::Presented(t, ..) | Self::Discarded(t) => t,
             Self::Gpu { context, ordinal, ticks: [begin, end], period } => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} ordinal={ordinal} event=copy-gpu begin_ticks={begin} end_ticks={end} period_ns={period}"),
+            Self::Source(Tag { context, source, .. }, id) => return writeln!(file,
+                "framegen-vulkan: Rust pacing context={context} source={source} event=source reflex_id={id}"),
+            Self::Simulation { id, at } => return writeln!(file,
+                "framegen-vulkan: Rust pacing event=simulation reflex_id={id} monotonic_ns={at}"),
             Self::Calibration { context, ticks, host, deviation } => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} event=calibration gpu_ticks={ticks} monotonic_ns={host} max_deviation_ns={deviation}"),
             Self::End(pending, missed) => {
@@ -177,7 +201,7 @@ impl Record {
             Self::Presented(_, time, clock, refresh, flags, sequence) =>
                 writeln!(file,"event=presented presented_ns={time} clock_id={clock} refresh_ns={refresh} flags={flags} sequence={sequence}"),
             Self::Discarded(_) => writeln!(file,"event=discarded"),
-            Self::End(..) | Self::Gpu {..} | Self::Calibration {..} => unreachable!(),
+            _ => unreachable!(),
         }
     }
 }
@@ -247,7 +271,8 @@ impl Sink {
                 for record in rx {
                     record.write(&mut file)?;
                     count += 1;
-                    if count % 256 == 0 {
+                    // A crash at the start should not leave an empty file.
+                    if count < 256 || count % 256 == 0 {
                         file.flush()?;
                     }
                     if count == 2_000_000 {
@@ -379,6 +404,9 @@ impl Trace {
         self.mode = frame.mode;
         if let Some(live) = &self.live {
             live.send(Event::Source(self.tag(0, 0), frame));
+        }
+        if frame.reflex != 0 {
+            self.record(Record::Source(self.tag(0, 0), frame.reflex));
         }
     }
 

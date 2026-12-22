@@ -150,10 +150,10 @@ unsafe extern "system" fn marker(
             let Some(lower) = state.guarded.marker else {
                 return;
             };
-            if let Some(live) = state.origins.live() {
+            if state.origins.follows_markers() {
                 let (marker, id) = ((*info).marker, (*info).present_id);
                 if marker == vk::LatencyMarkerNV::SIMULATION_START {
-                    live.simulation(swapchain, id);
+                    state.origins.simulation(swapchain, id);
                 } else {
                     state.reflex.marker(swapchain, marker, id);
                 }
