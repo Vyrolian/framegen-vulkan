@@ -28,7 +28,7 @@ struct Item {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Timing {
+pub(in crate::layer::swapchain::direct) struct Timing {
     flags: u32,
     target: u64,
     domain: u64,
@@ -37,6 +37,21 @@ pub(super) struct Timing {
 }
 
 impl Timing {
+    /// Show an output at this time, without a report.
+    pub(in crate::layer::swapchain::direct) fn absolute(
+        target: u64,
+        domain: u64,
+        target_stage: u32,
+    ) -> Self {
+        Self {
+            flags: 0,
+            target,
+            domain,
+            stages: 0,
+            target_stage,
+        }
+    }
+
     // SAFETY: the caller has identified a live VkPresentTimingsInfoEXT.
     pub(super) unsafe fn capture(node: *const c_void) -> Result<Option<Self>, Status> {
         // SAFETY: the array is readable for its declared count when non-null.

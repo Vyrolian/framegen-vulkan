@@ -15,7 +15,7 @@ use super::{contain, dispatch_key, Alloc, Proc, FAILED, INSTANCES};
 use ash::vk::{self, Handle, Result as Status};
 pub(super) use live::{Frame, Skip};
 use negotiation::capabilities;
-pub(super) use negotiation::{choose_output, compute_output, direct_output};
+pub(super) use negotiation::{choose_output, compute_output, direct_output, Timing};
 pub(super) use refresh::{Refresh, Sampler};
 use std::{
     collections::HashMap,
@@ -23,7 +23,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-pub(super) use trace::Trace;
+pub(super) use trace::{now as monotonic, Trace};
 
 type Observer = Arc<Mutex<trace::Observer>>;
 type Surfaces = HashMap<vk::SurfaceKHR, Origin>;
