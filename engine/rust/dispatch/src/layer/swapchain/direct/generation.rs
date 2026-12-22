@@ -12,6 +12,8 @@ use fgvk_policy::{
     profile::{Multiplier, Resources},
     Plan,
 };
+mod caller;
+pub(super) use caller::Caller;
 mod fault;
 mod live;
 use live::Live;
@@ -179,6 +181,7 @@ pub(super) struct Generator {
     outputs: Outputs,
     timeline: vk::Semaphore,
     inputs: u64,
+    caller_sources: u64,
     generated: u64,
     continuous: bool,
     quarantined: bool,
@@ -285,7 +288,11 @@ impl Generator {
             }
             self.commands = d.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(factory.family)
+                    .queue_family_index(
+                        factory
+                            .sharing
+                            .map_or(factory.family, |[graphics, _]| graphics),
+                    )
                     .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
             )?;
@@ -369,7 +376,7 @@ impl Generator {
         source: vk::Image,
         plan: Plan,
         fault: Option<Interrupt>,
-        caller: Option<&vk::Queue>,
+        caller: Option<&mut Caller<'_>>,
     ) -> Result<Option<usize>> {
         let d = &owner.device;
         let mut count = plan.samples().len();
@@ -382,9 +389,12 @@ impl Generator {
         };
         let slot = &mut self.sources[index];
         let command = slot.command;
-        // SAFETY: this source copy follows the application waits and every
-        // previous output read on the presentation queue. Its signal gates
-        // the next provider batch, including writes to the same output set.
+        // SAFETY: the command pool matches the selected source family.
+        // Both paths order the copy after application waits, provider release
+        // and previous output reads, including across alternating callers.
+        if owner.sharing.is_some() != caller.is_some() {
+            return Err(FAILED);
+        }
         unsafe {
             if slot.pending {
                 d.wait_for_fences(&[slot.fence], true, TIMEOUT)?;
@@ -408,28 +418,45 @@ impl Generator {
                 );
             }
             d.end_command_buffer(command)?;
-            let semaphores = [self.timeline];
-            let waits = [self.release];
-            let signals = [signal];
-            let commands = [command];
-            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
-                .wait_semaphore_values(&waits)
-                .signal_semaphore_values(&signals);
-            let submit = vk::SubmitInfo::default()
-                .push_next(&mut timeline)
-                .wait_semaphores(&semaphores)
-                .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
-                .command_buffers(&commands)
-                .signal_semaphores(&semaphores);
-            let status = crate::transport::retry_allocation(|| {
-                if fault == Some(Interrupt::SourceAllocation) {
-                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
-                } else {
-                    owner
-                        .private
-                        .untailed(false, d.fp_v1_0().queue_submit, &submit, slot.fence)
+            let queue = caller.as_ref().map(|c| c.queue);
+            let status = if fault == Some(Interrupt::SourceAllocation) {
+                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+            } else if let Some(caller) = caller {
+                let status = caller.source(
+                    d.fp_v1_0().queue_submit,
+                    command,
+                    slot.fence,
+                    self.timeline,
+                    self.release,
+                    signal,
+                );
+                if status == vk::Result::SUCCESS {
+                    self.caller_sources += 1;
                 }
-            });
+                status
+            } else {
+                let semaphores = [self.timeline];
+                let waits = [self.release];
+                let signals = [signal];
+                let commands = [command];
+                let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                    .wait_semaphore_values(&waits)
+                    .signal_semaphore_values(&signals);
+                let submit = vk::SubmitInfo::default()
+                    .push_next(&mut timeline)
+                    .wait_semaphores(&semaphores)
+                    .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+                    .command_buffers(&commands)
+                    .signal_semaphores(&semaphores);
+                crate::transport::retry_allocation(|| {
+                    owner.private.submit(
+                        d.fp_v1_0().queue_submit,
+                        &submit,
+                        slot.fence,
+                        crate::private::Tag::default(),
+                    )
+                })
+            };
             if crate::transport::allocation_error(status) {
                 // Neither submit was accepted. Keep the old source cursor.
                 let _ = writeln!(std::io::stderr(), "framegen-vulkan: source allocation failed before submission, presenting real frames");
@@ -446,10 +473,9 @@ impl Generator {
                 }
                 _ => context.schedule(queue, plan, set),
             };
-            // The source timeline joins the output queue to this exact
-            // caller, even if the application alternates graphics queues.
-            let scheduled = match caller {
-                Some(&queue) => submit(queue),
+            // Never cache this caller across present calls.
+            let scheduled = match queue {
+                Some(queue) => submit(queue),
                 None => owner.private.schedule(submit),
             };
             self.release = match scheduled {
@@ -486,7 +512,7 @@ impl Generator {
                             // A partial batch has no reliable completion
                             // fence. Drain it while the caller still owns
                             // this queue. Private queues drain on retirement.
-                            if let Some(&queue) = caller {
+                            if let Some(queue) = queue {
                                 d.queue_wait_idle(queue)?;
                             }
                             let _ = writeln!(
@@ -529,6 +555,13 @@ impl Generator {
                     self.inputs,
                     self.generated,
                     self.release
+                );
+            }
+            if self.caller_sources != 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "framegen-vulkan: caller source copies={}",
+                    self.caller_sources
                 );
             }
             for source in self.sources {
@@ -584,6 +617,17 @@ impl Exchange {
         .map(Self::Scripted)
     }
 
+    pub(super) unsafe fn drain_sources(&self, device: &ash::Device) -> Result<()> {
+        for slot in &self.active().sources {
+            if slot.pending {
+                // SAFETY: the worker is joined. The source may have been
+                // accepted even when no real copy could be submitted.
+                unsafe { device.wait_for_fences(&[slot.fence], true, TIMEOUT)? };
+            }
+        }
+        Ok(())
+    }
+
     fn active(&self) -> &Generator {
         match self {
             Self::Scripted(g) => g,
@@ -603,7 +647,11 @@ impl Exchange {
 }
 
 impl Direct {
-    pub(super) fn generate(&mut self, index: u32, caller: Option<&vk::Queue>) -> Result<usize> {
+    pub(super) fn generate(
+        &mut self,
+        index: u32,
+        caller: Option<&mut Caller<'_>>,
+    ) -> Result<usize> {
         let generator = self.resources.generator.as_mut().ok_or(FAILED)?;
         let previous = self
             .copies
@@ -663,11 +711,15 @@ impl Direct {
         // Only the subsequent real copy can consume the pending source job.
         unsafe {
             crate::transport::retry_allocation(|| {
-                self.owner.private.untailed(
-                    false,
+                self.owner.private.submit(
                     self.owner.device.fp_v1_0().queue_submit,
                     &submit,
                     copy.fence,
+                    crate::private::Tag {
+                        kind: 3,
+                        lower: Some(copy.index),
+                        ..Default::default()
+                    },
                 )
             })
             .result()?;

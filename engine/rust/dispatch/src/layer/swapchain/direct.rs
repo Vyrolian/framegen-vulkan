@@ -104,6 +104,7 @@ pub(super) struct Factory {
     pub(super) sharing: Option<[u32; 2]>,
     interrupt: Arc<Mutex<Option<Interrupt>>>,
     device: ash::Device,
+    host: Option<support::Host>,
     clock: Option<gpu::Clock>,
     support: support::Queries,
     memory: vk::PhysicalDeviceMemoryProperties,
@@ -161,7 +162,7 @@ impl Factory {
             let shared = !independent
                 && std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-shared");
             let worker = queues.worker.filter(|_| !shared);
-            // Queued acquisition only. No optional device tail to retire.
+            // Allocate a tail lazily on each actual output queue.
             let private = Arc::new(Private::create(
                 lower.handle,
                 graphics.handle,
@@ -219,6 +220,7 @@ impl Factory {
                 group_size,
                 health: Health::default(),
                 sharing: None,
+                host: support::Host::load(instance, physical, lower),
                 clock: gpu::Clock::load(instance, physical, lower),
                 interrupt: Arc::new(Mutex::new(interrupt)),
                 device,
@@ -308,9 +310,13 @@ impl Factory {
                 destroy: f.destroy_semaphore,
             },
             submit: f.queue_submit,
-            counter: None,
-            import: None,
+            counter: self.host.map(|h| h.counter),
+            import: self.host.map(|h| h.import),
         };
+        if self.host.is_some() {
+            // SAFETY: the queue belongs to this timeline-enabled device.
+            unsafe { self.private.enable_tail(&commands.timeline) };
+        }
         // SAFETY: feature enablement and same-family private queue checked at setup.
         let pool =
             unsafe { Pool::create(app.min_image_count, self.private.clone(), None, commands)? };
@@ -807,8 +813,8 @@ impl Direct {
         let signal = vk::SubmitInfo::default().signal_semaphores(slice::from_ref(&bridge.ready));
         let device = &self.owner.device;
         // SAFETY: the caller holds queue access. Reacquiring the image
-        // orders reuse after the private wait. The fence also covers a
-        // signal whose matching private submission failed.
+        // orders reuse after the consuming wait. The fence also covers a
+        // signal whose matching submission failed.
         let result = (|| unsafe {
             if bridge.pending {
                 device.wait_for_fences(&[bridge.submitted], true, TIMEOUT)?;
@@ -1051,6 +1057,9 @@ impl Direct {
             owner.health.observe(idle);
             if idle != Status::ERROR_DEVICE_LOST {
                 idle.result()?;
+                if let Some(generator) = &self.resources.generator {
+                    generator.drain_sources(d)?;
+                }
                 for bridge in &self.resources.bridges {
                     if bridge.pending {
                         d.wait_for_fences(&[bridge.submitted], true, TIMEOUT)?;
@@ -1106,6 +1115,12 @@ impl Direct {
                         self.drained * pixels
                     );
                 }
+                let (host, queued) = self.pool.acquire_counts();
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "framegen-vulkan: virtual acquire host={host} queued={queued} tail={}",
+                    self.owner.private.submitted().is_some()
+                );
                 let (timeline, submitted) = self.pool.submitted(Lane::Private).ok_or(FAILED)?;
                 let value = d.get_semaphore_counter_value(timeline)?;
                 if value != submitted {

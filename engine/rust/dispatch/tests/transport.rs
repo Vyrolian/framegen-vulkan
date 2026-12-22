@@ -310,6 +310,7 @@ fn host_acquire_needs_both_completed_counters_and_no_fence() {
                 0
             );
         }
+        assert_eq!(images.acquire_counts(), if host { (2, 1) } else { (1, 2) });
         retire(images, owner);
         let d = DRIVER.take();
         assert_eq!(d.reads, [102, 101][..reads]);

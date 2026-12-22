@@ -154,6 +154,11 @@ impl State {
                 let _ = direct.join();
             });
         });
+        if let Some(factory) = &self.factory {
+            // SAFETY: invoked once by device destruction after all swapchains
+            // and their submissions have retired, before the lower destroy.
+            unsafe { factory.private.retire_tails() };
+        }
     }
 
     pub(super) fn summary(&self) {

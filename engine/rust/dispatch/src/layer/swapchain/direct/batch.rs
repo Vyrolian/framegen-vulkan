@@ -4,7 +4,7 @@
 //! Fixed diagnostic groups of supplied or generated outputs. The same boxed state
 //! moves between the producer and the sole lower image owner.
 use super::{
-    generation::Exchange,
+    generation::{Caller, Exchange},
     output::{id::Metadata, Mailbox},
     slots::{Slots, MAX},
     timing::{wait_until, Clock, INTERVAL},
@@ -73,23 +73,61 @@ impl Group {
         // may destroy its waits once this submission has consumed them.
         let fence = self.metadata.take_fence();
         let job = with_stages(call.waits.len(), |masks| {
-            let (job, bridge) = d.take_source(&call)?;
+            let (mut job, bridge) = d.take_source(&call)?;
             let waits = if bridge.is_some() {
                 bridge.as_slice()
             } else {
                 call.waits
             };
-            let submit = vk::SubmitInfo::default()
-                .wait_semaphores(waits)
-                .wait_dst_stage_mask(masks);
-            // SAFETY: ALL_COMMANDS covers later source and real copies
-            // on this same queue. No host wait or staging fence is needed.
+            let mut accepted = None;
+            if d.owner.sharing.is_some() {
+                // Only the producer can borrow the caller queue and waits.
+                // A new source cannot overwrite the shared exchange until
+                // the preceding private real has released its image.
+                let Some(Exchange::Live(live)) = &mut d.resources.generator else {
+                    return Err(d.stop(FAILED));
+                };
+                self.deadline = live.reserve(&d.owner.device);
+                self.operation = "caller-generation";
+                let mut caller = Caller {
+                    queue: call.queue,
+                    waits,
+                    reuse: d.pool.submitted(super::Lane::Private).ok_or(FAILED)?,
+                    accepted: None,
+                };
+                let count = d
+                    .generate(job.index(), Some(&mut caller))
+                    .map_err(|e| d.stop(e))?;
+                self.scheduled = Some(count);
+                accepted = caller.accepted;
+                if let Some(point) = accepted {
+                    job.after_source(point);
+                    if fence == vk::Fence::null() {
+                        return Ok(job);
+                    }
+                }
+            }
+            // A source submission consumed the binary waits. Signal an
+            // application fence only after that submission. Bypass without
+            // a source instead consumes the original waits exactly once.
+            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default();
+            let mut submit = vk::SubmitInfo::default();
+            if let Some((semaphore, value)) = &accepted {
+                timeline = timeline.wait_semaphore_values(std::slice::from_ref(value));
+                submit = submit
+                    .push_next(&mut timeline)
+                    .wait_semaphores(std::slice::from_ref(semaphore))
+                    .wait_dst_stage_mask(&masks[..1]);
+            } else {
+                submit = submit.wait_semaphores(waits).wait_dst_stage_mask(masks);
+            }
+            // SAFETY: both paths use live handles through this synchronous call.
             let status = crate::transport::retry_allocation(|| unsafe {
-                d.owner.private.untailed(
-                    false,
+                d.owner.private.submit(
                     d.owner.device.fp_v1_0().queue_submit,
                     &submit,
                     fence,
+                    crate::private::Tag::default(),
                 )
             });
             if status != Status::SUCCESS {
@@ -217,8 +255,8 @@ impl Group {
                     // the image unavailable without submitting to a lost GPU.
                     continue;
                 }
-                // SAFETY: staging already consumed its waits. The release
-                // follows that submission on the same private queue.
+                // SAFETY: staging consumed the binary waits. The job carries
+                // a source timeline dependency if staging ran on the caller.
                 let status = unsafe { job.release(&[], vk::Fence::null()) };
                 if status == Status::ERROR_DEVICE_LOST {
                     error = self.direct.stop(status);
@@ -302,10 +340,11 @@ impl Scheduled {
             .unwrap_or(Status::SUCCESS)
     }
 
-    fn send(&mut self, caller: Option<&vk::Queue>) -> Result<()> {
+    fn send(&mut self) -> Result<()> {
         let worker = self.worker.as_mut().ok_or(FAILED)?;
         let mut group = self.group.take().ok_or(FAILED)?;
         group.deadline = match &mut group.direct.resources.generator {
+            Some(Exchange::Live(_)) if group.scheduled.is_some() => group.deadline,
             Some(Exchange::Live(live)) => live.reserve(&group.direct.owner.device),
             Some(Exchange::Scripted(g)) if group.len + g.count() == self.size => {
                 Some(group.clock.reserve(self.size))
@@ -313,25 +352,6 @@ impl Scheduled {
             None if group.len == self.size => Some(group.clock.reserve(self.size)),
             _ => None,
         };
-        // Only the producer can borrow the application's queue. Stage has
-        // already checked membership in the application's graphics family.
-        // Keep the group in our possession on failure so retirement can drain it.
-        if let Some(caller) = caller.filter(|_| group.direct.owner.sharing.is_some()) {
-            group.operation = "caller-generation";
-            let result = group.jobs[0]
-                .as_ref()
-                .map(Job::index)
-                .ok_or(FAILED)
-                .and_then(|source| group.direct.generate(source, Some(caller)));
-            match result {
-                Ok(count) => group.scheduled = Some(count),
-                Err(error) => {
-                    let status = group.abort(error);
-                    self.group = Some(group);
-                    return Err(status);
-                }
-            }
-        }
         let deadline = group.deadline;
         worker.submit(group)?;
         if let Some(deadline) = deadline {
@@ -348,7 +368,6 @@ impl Scheduled {
         if previous != Status::SUCCESS {
             return group.direct.reject(call, previous);
         }
-        let caller = call.queue;
         if let Err(error) = group.stage(call) {
             // Independent calls stage exactly one source per group. A
             // preflight rejection leaves that source and its waits intact.
@@ -359,7 +378,7 @@ impl Scheduled {
         }
         let synchronous = group.metadata.identified() || group.metadata.timed();
         if group.direct.resources.generator.is_some() || group.len == self.size {
-            if let Err(error) = self.send(Some(&caller)) {
+            if let Err(error) = self.send() {
                 return error;
             }
             // Wait commands bypass this worker. Publish the real ID to
@@ -373,7 +392,7 @@ impl Scheduled {
 
     pub fn flush(&mut self) {
         if self.group.as_ref().is_some_and(|group| group.len > 0) {
-            let _ = self.send(None);
+            let _ = self.send();
         }
         let _ = self.resolve(true);
     }

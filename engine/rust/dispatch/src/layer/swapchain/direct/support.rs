@@ -245,3 +245,64 @@ mod tests {
         assert_eq!(check(10, 11), Err(Status::ERROR_FORMAT_NOT_SUPPORTED));
     }
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct Host {
+    pub counter: vk::PFN_vkGetSemaphoreCounterValue,
+    pub import: vk::PFN_vkImportSemaphoreFdKHR,
+}
+
+impl Host {
+    pub(super) unsafe fn load(
+        instance: &loader::Instance,
+        physical: vk::PhysicalDevice,
+        device: &loader::Device,
+    ) -> Option<Self> {
+        if crate::layer::ADAPTER.get().is_none()
+            || std::env::var("FGVK_HOST_ACQUIRE").as_deref() == Ok("0")
+        {
+            return None;
+        }
+        // SAFETY: resolve only against the parent and provisioned device.
+        // A binary SYNC_FD import must be supported by this physical device.
+        unsafe {
+            let query: vk::PFN_vkGetPhysicalDeviceExternalSemaphoreProperties = mem::transmute(
+                (instance.get_proc)(
+                    instance.handle,
+                    c"vkGetPhysicalDeviceExternalSemaphoreProperties".as_ptr(),
+                )
+                .or_else(|| {
+                    (instance.get_proc)(
+                        instance.handle,
+                        c"vkGetPhysicalDeviceExternalSemaphorePropertiesKHR".as_ptr(),
+                    )
+                })?,
+            );
+            let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+            let mut properties = vk::ExternalSemaphoreProperties::default();
+            query(physical, &info, &mut properties);
+            if !properties
+                .external_semaphore_features
+                .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE)
+            {
+                return None;
+            }
+            let counter =
+                (device.get_proc)(device.handle, c"vkGetSemaphoreCounterValueKHR".as_ptr())
+                    .or_else(|| {
+                        (device.get_proc)(device.handle, c"vkGetSemaphoreCounterValue".as_ptr())
+                    })?;
+            let import = (device.get_proc)(device.handle, c"vkImportSemaphoreFdKHR".as_ptr())?;
+            Some(Self {
+                counter: mem::transmute::<
+                    unsafe extern "system" fn(),
+                    vk::PFN_vkGetSemaphoreCounterValue,
+                >(counter),
+                import: mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkImportSemaphoreFdKHR>(
+                    import,
+                ),
+            })
+        }
+    }
+}

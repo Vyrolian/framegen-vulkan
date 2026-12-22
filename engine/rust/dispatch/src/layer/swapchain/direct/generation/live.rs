@@ -268,7 +268,7 @@ impl Live {
         source: vk::Image,
         previous: Option<vk::Fence>,
         fault: Option<super::Interrupt>,
-        caller: Option<&vk::Queue>,
+        caller: Option<&mut super::Caller<'_>>,
     ) -> Result<usize> {
         if self.runtime.active().quarantined {
             self.counts.bypassed += 1;

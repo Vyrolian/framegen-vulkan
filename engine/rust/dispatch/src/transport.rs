@@ -7,7 +7,13 @@ use crate::{
     private::{Private, Tag, Timeline},
 };
 use ash::vk::{self, Result as Status};
-use std::{ptr, slice, sync::Arc};
+use std::{
+    ptr, slice,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
+};
 
 const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
 const OOM: Status = Status::ERROR_OUT_OF_HOST_MEMORY;
@@ -42,9 +48,15 @@ pub struct Pool {
     caller: Option<vk::Queue>,
     commands: Commands,
     release: [vk::Semaphore; 3],
+    host: AtomicU64,
+    queued: AtomicU64,
 }
 
 impl Pool {
+    pub fn acquire_counts(&self) -> (u64, u64) {
+        (self.host.load(Relaxed), self.queued.load(Relaxed))
+    }
+
     pub fn count(&self) -> u32 {
         self.ring.count()
     }
@@ -66,6 +78,8 @@ impl Pool {
             caller,
             commands,
             release: [vk::Semaphore::null(); 3],
+            host: AtomicU64::new(0),
+            queued: AtomicU64::new(0),
         };
         for (lane, enabled) in [
             (Lane::Private, true),
@@ -98,6 +112,7 @@ impl Pool {
     pub fn present(self: &Arc<Self>, index: u32) -> Result<Job, Status> {
         Ok(Job {
             pending: self.ring.present(index)?,
+            source: None,
             pool: Arc::clone(self),
         })
     }
@@ -167,6 +182,7 @@ impl Pool {
             let release = stamp.map(|s| (self.release[s.lane as usize], s.value));
             // SAFETY: this reservation exclusively owns the signal targets.
             if fence == vk::Fence::null() && unsafe { self.host_signal(semaphore, release) } {
+                self.host.fetch_add(1, Relaxed);
                 return Status::SUCCESS;
             }
             let wait = release.map(|s| s.0);
@@ -184,10 +200,14 @@ impl Pool {
                 .push_next(&mut timeline);
             // SAFETY: the release stamp was submitted before the ring handed
             // this index back. Queue order covers preceding private work.
-            unsafe {
+            let result = unsafe {
                 self.private
                     .untailed(false, self.commands.submit, &info, fence)
+            };
+            if result == Status::SUCCESS {
+                self.queued.fetch_add(1, Relaxed);
             }
+            result
         })
     }
 
@@ -257,9 +277,17 @@ pub struct CopyTarget {
 pub struct Job {
     pool: Arc<Pool>,
     pending: Pending,
+    source: Option<(vk::Semaphore, u64)>,
 }
 
 impl Job {
+    // Keep caller reads ahead of the private real copy, including history,
+    // bypass after provider failure and cancellation without a lower image.
+    #[cfg(feature = "layer-probe")]
+    pub(crate) fn after_source(&mut self, point: (vk::Semaphore, u64)) {
+        self.source = Some(point);
+    }
+
     pub fn index(&self) -> u32 {
         self.pending.index()
     }
@@ -298,7 +326,8 @@ impl Job {
             if release == vk::Semaphore::null() {
                 return FAILED;
             }
-            let n = waits.len() + usize::from(target.is_some());
+            let n =
+                waits.len() + usize::from(target.is_some()) + usize::from(self.source.is_some());
             if n > u32::MAX as usize {
                 return OOM;
             }
@@ -307,9 +336,9 @@ impl Job {
             let mut extra_stages = Vec::new();
             let mut extra_values = Vec::new();
             let stages = [vk::PipelineStageFlags::ALL_COMMANDS; 3];
-            let zeros = [0u64; 3];
-            let (all_waits, stages, zeros) = if n <= 3 {
-                (&mut local[..n], &stages[..n], &zeros[..n])
+            let mut local_values = [0u64; 3];
+            let (all_waits, stages, wait_values) = if n <= 3 {
+                (&mut local[..n], &stages[..n], &mut local_values[..n])
             } else {
                 if extra.try_reserve_exact(n).is_err()
                     || extra_stages.try_reserve_exact(n).is_err()
@@ -323,10 +352,14 @@ impl Job {
                 (
                     extra.as_mut_slice(),
                     extra_stages.as_slice(),
-                    extra_values.as_slice(),
+                    extra_values.as_mut_slice(),
                 )
             };
             all_waits[..waits.len()].copy_from_slice(waits);
+            if let Some((semaphore, value)) = self.source {
+                all_waits[n - 1] = semaphore;
+                wait_values[n - 1] = value;
+            }
             let mut signals = [vk::Semaphore::null(), release];
             let values = [0, value];
             let command = target.as_ref().map(|t| t.command);
@@ -338,7 +371,7 @@ impl Job {
                 1
             };
             let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
-                .wait_semaphore_values(zeros)
+                .wait_semaphore_values(wait_values)
                 .signal_semaphore_values(&values[start..]);
             let request = vk::SubmitInfo::default()
                 .wait_semaphores(all_waits)

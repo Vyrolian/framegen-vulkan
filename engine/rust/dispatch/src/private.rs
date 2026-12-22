@@ -7,7 +7,7 @@ use std::{
     ptr, slice,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
 
@@ -54,15 +54,37 @@ impl Timeline {
 
 type History = [Option<Submission>; 16];
 
+#[derive(Default)]
+struct Tail {
+    handle: OnceLock<Option<(vk::Semaphore, vk::PFN_vkDestroySemaphore)>>,
+    submitted: AtomicU64,
+}
+
+impl Tail {
+    unsafe fn enable(&self, device: vk::Device, functions: &Timeline) {
+        self.handle.get_or_init(|| {
+            // SAFETY: enabled device timeline. A failure keeps acquisition queued.
+            unsafe { functions.allocate(device) }
+                .ok()
+                .map(|handle| (handle, functions.destroy))
+        });
+    }
+
+    fn handle(&self) -> Option<vk::Semaphore> {
+        Some(self.handle.get()?.as_ref()?.0)
+    }
+}
+
 #[must_use = "retire the private timeline after the device has finished using it"]
 pub struct Private {
     device: vk::Device,
     wsi: vk::Queue,
     output: vk::Queue,
     provider: Option<vk::Queue>,
-    tail: Option<(vk::Semaphore, vk::PFN_vkDestroySemaphore)>,
-    submitted: AtomicU64,
-    host_disabled: AtomicBool,
+    // Views of one queue share the counter, regardless of where they present.
+    tails: Arc<[Tail; 2]>,
+    output_index: usize,
+    host_disabled: Arc<AtomicBool>,
     lock: Arc<Mutex<Option<Box<History>>>>,
 }
 
@@ -78,23 +100,21 @@ impl Private {
         timeline: Option<Timeline>,
         profile: bool,
     ) -> Self {
-        let tail = timeline.and_then(|functions| {
-            // SAFETY: timeline creation is optional on this device.
-            unsafe { functions.allocate(device) }
-                .ok()
-                .map(|handle| (handle, functions.destroy))
-        });
+        let tails = Arc::new([Tail::default(), Tail::default()]);
+        if let Some(functions) = timeline {
+            // SAFETY: the device and timeline support are provided by the caller.
+            unsafe { tails[0].enable(device, &functions) };
+        }
+        let history = profile && tails[0].handle().is_some();
         Self {
             device,
             wsi: present,
             output: present,
             provider: compute,
-            tail,
-            submitted: AtomicU64::new(0),
-            host_disabled: AtomicBool::new(false),
-            lock: Arc::new(Mutex::new(
-                (profile && tail.is_some()).then(|| Box::new([None; 16])),
-            )),
+            tails,
+            output_index: 0,
+            host_disabled: Arc::new(AtomicBool::new(false)),
+            lock: Arc::new(Mutex::new(history.then(|| Box::new([None; 16])))),
         }
     }
 
@@ -103,19 +123,22 @@ impl Private {
     #[cfg(feature = "layer-probe")]
     pub(crate) fn compute_output(&self, compute_wsi: bool) -> Option<Self> {
         let output = self.provider?;
-        if self.tail.is_some() {
-            return None;
-        }
         Some(Self {
             device: self.device,
             wsi: if compute_wsi { output } else { self.output },
             output,
             provider: Some(self.output),
-            tail: None,
-            submitted: AtomicU64::new(0),
-            host_disabled: AtomicBool::new(false),
+            tails: self.tails.clone(),
+            output_index: 1 - self.output_index,
+            host_disabled: self.host_disabled.clone(),
             lock: self.lock.clone(),
         })
+    }
+
+    #[cfg(feature = "layer-probe")]
+    pub(crate) unsafe fn enable_tail(&self, functions: &Timeline) {
+        // SAFETY: called before publishing any pool on this queue.
+        unsafe { self.tails[self.output_index].enable(self.device, functions) }
     }
 
     pub(crate) fn device(&self) -> vk::Device {
@@ -184,8 +207,8 @@ impl Private {
 
     /// Latest successful signal submission. Completion needs a driver query.
     pub fn submitted(&self) -> Option<(vk::Semaphore, u64)> {
-        self.tail
-            .map(|(handle, _)| (handle, self.submitted.load(Ordering::Acquire)))
+        let tail = &self.tails[self.output_index];
+        Some((tail.handle()?, tail.submitted.load(Ordering::Acquire)))
     }
 
     pub fn recent(&self, value: u64) -> Option<Submission> {
@@ -210,7 +233,8 @@ impl Private {
         };
         // SAFETY: the queue is locked and the input is valid unchanged.
         let forward = || unsafe { lower(self.output, 1, info, fence) };
-        let Some((tail, _)) = self.tail else {
+        let cursor = &self.tails[self.output_index];
+        let Some(tail) = cursor.handle() else {
             return forward();
         };
         let mut timeline = vk::TimelineSemaphoreSubmitInfo::default();
@@ -236,7 +260,7 @@ impl Private {
         let Some(count) = info.signal_semaphore_count.checked_add(1) else {
             return Status::ERROR_OUT_OF_HOST_MEMORY;
         };
-        let Some(next) = self.submitted.load(Ordering::Relaxed).checked_add(1) else {
+        let Some(next) = cursor.submitted.load(Ordering::Relaxed).checked_add(1) else {
             return Status::ERROR_UNKNOWN;
         };
         let mut stack_signals = [vk::Semaphore::null(); 3];
@@ -277,7 +301,7 @@ impl Private {
         // SAFETY: both arrays and the timeline node stay live through the call.
         let status = unsafe { lower(self.output, 1, &request, fence) };
         if status == Status::SUCCESS {
-            self.submitted.store(next, Ordering::Release);
+            cursor.submitted.store(next, Ordering::Release);
             if let Some(records) = history.as_mut() {
                 records[next as usize % 16] = Some(Submission {
                     value: next,
@@ -347,9 +371,17 @@ impl Private {
     /// All operations using the private tail must have completed. No
     /// destructor can establish this condition by itself.
     pub unsafe fn retire(self) {
-        if let Some((handle, destroy)) = self.tail {
-            // SAFETY: consumed once, with the original device and allocator.
-            unsafe { destroy(self.device, handle, ptr::null()) };
+        // SAFETY: standalone owner with no outstanding views.
+        unsafe { self.retire_tails() };
+    }
+
+    // Only the device owner retires tails. Dropping a surface view never does.
+    pub(crate) unsafe fn retire_tails(&self) {
+        for tail in self.tails.iter() {
+            if let Some(Some((handle, destroy))) = tail.handle.get() {
+                // SAFETY: once per device after the last use of both queues.
+                unsafe { destroy(self.device, *handle, ptr::null()) };
+            }
         }
     }
 }
@@ -438,6 +470,68 @@ mod tests {
         } else {
             Status::SUBOPTIMAL_KHR
         }
+    }
+
+    #[test]
+    fn compute_views_share_only_the_compute_completion_counter() {
+        use std::sync::atomic::Ordering::Relaxed;
+        static CREATED: AtomicU64 = AtomicU64::new(0);
+        static DESTROYED: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "system" fn create(
+            _: vk::Device,
+            _: *const vk::SemaphoreCreateInfo<'_>,
+            _: *const vk::AllocationCallbacks<'_>,
+            out: *mut vk::Semaphore,
+        ) -> Status {
+            // SAFETY: the timeline allocator supplied a valid output pointer.
+            unsafe { out.write(vk::Semaphore::from_raw(CREATED.fetch_add(1, Relaxed) + 1)) };
+            Status::SUCCESS
+        }
+        unsafe extern "system" fn destroy(
+            _: vk::Device,
+            semaphore: vk::Semaphore,
+            _: *const vk::AllocationCallbacks<'_>,
+        ) {
+            DESTROYED.fetch_add(semaphore.as_raw(), Relaxed);
+        }
+
+        // SAFETY: only fake handles and synchronous commands are used.
+        unsafe {
+            let timeline = Timeline { create, destroy };
+            let device = Private::create(
+                vk::Device::null(),
+                vk::Queue::from_raw(1),
+                Some(vk::Queue::from_raw(2)),
+                None,
+                false,
+            );
+            let first = device.compute_output(true).unwrap();
+            let next = device.compute_output(false).unwrap();
+            device.enable_tail(&timeline);
+            first.enable_tail(&timeline);
+            next.enable_tail(&timeline);
+            assert_eq!(CREATED.load(Relaxed), 2);
+            for view in [&first, &next] {
+                assert_eq!(
+                    view.submit(
+                        copy,
+                        &vk::SubmitInfo::default(),
+                        vk::Fence::null(),
+                        Tag::default()
+                    ),
+                    Status::SUCCESS
+                );
+            }
+            assert_eq!(device.submitted(), Some((vk::Semaphore::from_raw(1), 0)));
+            assert_eq!(first.submitted(), Some((vk::Semaphore::from_raw(2), 2)));
+            assert_eq!(first.submitted(), next.submitted());
+            next.disable_host();
+            assert!(!first.host_available());
+            assert!(!device.host_available());
+            drop((first, next));
+            device.retire();
+        }
+        assert_eq!(DESTROYED.load(Relaxed), 3);
     }
 
     #[test]
