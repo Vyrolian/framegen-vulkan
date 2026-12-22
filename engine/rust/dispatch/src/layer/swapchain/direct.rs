@@ -37,6 +37,7 @@ const UNSUPPORTED: Status = Status::ERROR_FEATURE_NOT_PRESENT;
 // VK_KHR_present_id2 and VK_KHR_present_wait2 postdate ash 0.38.
 const PRESENT_ID2: u32 = 0x40;
 const PRESENT_WAIT2: u32 = 0x80;
+const PRESENT_TIMING: u32 = 0x200;
 const SLOTS: usize = 3;
 const TIMEOUT: u64 = 2_000_000_000;
 
@@ -60,7 +61,7 @@ pub(super) struct Factory {
     device: ash::Device,
     support: support::Queries,
     memory: vk::PhysicalDeviceMemoryProperties,
-    queue: vk::Queue,
+    queues: Vec<vk::Queue>,
     family: u32,
     provider_family: u32,
     set_data: loader::SetDeviceData,
@@ -174,7 +175,12 @@ impl Factory {
                 device,
                 support: support::Queries::load(instance, physical)?,
                 memory,
-                queue: queues.work.handle,
+                queues: queues
+                    .application
+                    .iter()
+                    .filter(|q| q.location.family == graphics.location.family)
+                    .map(|q| q.handle)
+                    .collect(),
                 family: graphics.location.family,
                 provider_family: worker.unwrap_or(graphics).location.family,
                 set_data: lower.set_data,
@@ -199,7 +205,7 @@ impl Factory {
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::COLOR_ATTACHMENT;
         let flags = if self.independent {
-            PRESENT_ID2 | PRESENT_WAIT2
+            PRESENT_ID2 | PRESENT_WAIT2 | PRESENT_TIMING
         } else {
             0
         };
@@ -299,6 +305,7 @@ impl Factory {
             drain_fence: None,
             interrupt: self.interrupt.lock().unwrap().take(),
             modes,
+            timing: app.flags.as_raw() & PRESENT_TIMING != 0,
             id2: app.flags.as_raw() & PRESENT_ID2 != 0,
             extent: app.image_extent,
             copies: 0,
@@ -572,6 +579,7 @@ pub(super) struct Direct {
     interrupt: Option<Interrupt>,
     modes: Vec<vk::PresentModeKHR>,
     id2: bool,
+    timing: bool,
     copies: u64,
     drained: u64,
     completed: u64,
@@ -703,7 +711,11 @@ impl Direct {
         }
         // SAFETY: the present dispatcher validated the single-swapchain
         // envelope. The original pNext chain is live only in this call.
-        unsafe { output::id::Metadata::read(call.chain, &self.modes, self.id2) }
+        let metadata = unsafe { output::id::Metadata::read(call.chain, &self.modes, self.id2) }?;
+        if metadata.timed() && !self.timing {
+            return Err(UNSUPPORTED);
+        }
+        Ok(metadata)
     }
 
     // Only the presenting thread owns the application queue. With no
@@ -747,13 +759,14 @@ impl Direct {
             Status::ERROR_OUT_OF_DATE_KHR
                 | Status::ERROR_SURFACE_LOST_KHR
                 | Status::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-        ) || call.queue != self.owner.queue
+        ) || !self.owner.queues.contains(&call.queue)
         {
             return error;
         }
-        if let Err(invalid) = self.metadata(&call) {
-            return invalid;
-        }
+        let fence = match self.metadata(&call) {
+            Ok(mut metadata) => metadata.take_fence(),
+            Err(invalid) => return invalid,
+        };
         let (job, bridge) = match self.take_source(&call) {
             Ok(source) => source,
             Err(invalid) => return invalid,
@@ -764,13 +777,19 @@ impl Direct {
             call.waits
         };
         call.hand_off();
-        self.release_failed(job, waits, error)
+        self.release_failed(job, waits, error, fence)
     }
 
-    fn release_failed(&mut self, job: Job, waits: &[vk::Semaphore], error: Status) -> Status {
+    fn release_failed(
+        &mut self,
+        job: Job,
+        waits: &[vk::Semaphore],
+        error: Status,
+        fence: vk::Fence,
+    ) -> Status {
         // SAFETY: no copy has consumed this job. Only outstanding waits
         // (application binaries or the zero-wait bridge) are supplied.
-        let release = unsafe { job.release(waits, vk::Fence::null()) };
+        let release = unsafe { job.release(waits, fence) };
         self.stop(if release == Status::SUCCESS {
             error
         } else {
@@ -783,7 +802,7 @@ impl Direct {
         if !matches!(previous, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
             return self.reject(call, previous);
         }
-        if !call.chain.is_null() || call.queue != self.owner.queue {
+        if !call.chain.is_null() || !self.owner.queues.contains(&call.queue) {
             return UNSUPPORTED;
         }
         let job = match self.pool.present(call.image) {
@@ -827,7 +846,7 @@ impl Direct {
             false,
         ) {
             Ok(ready) => ready,
-            Err(error) => return Err(self.release_failed(job, waits, error)),
+            Err(error) => return Err(self.release_failed(job, waits, error, vk::Fence::null())),
         };
         let (index, copied) = (copy.index, copy.copied);
         // SAFETY: prepare proved completion and recorded the copy.

@@ -20,13 +20,40 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone)]
 pub(in crate::layer) struct Profiles {
     pub(super) startup: Profile<'static>,
     settings: Arc<Settings>,
     dll: Option<Arc<str>>,
+    gpu: Option<Arc<str>>,
+    launcher: bool,
+}
+
+fn apply_quality(profile: &mut Profile<'_>, builtin: bool) {
+    if builtin {
+        profile.resources.scale = 1.0;
+        profile.resources.lighter = false;
+    }
 }
 
 impl Profiles {
+    pub(in crate::layer) fn system() -> Result<Self> {
+        let identity =
+            Identity::read(Path::new("/proc/self")).with_overrides(|key| std::env::var(key).ok());
+        if identity.excluded() {
+            return Err(UNSUPPORTED);
+        }
+        Self::select(Settings::system(identity).map_err(|_| FAILED)?, true)
+    }
+
+    pub(in crate::layer) fn matches(&self, name: Option<&str>) -> bool {
+        self.gpu.is_none() || self.gpu.as_deref() == name
+    }
+
+    fn builtin(&self) -> bool {
+        self.launcher && self.startup.startup.backend.optical_flow
+    }
+
     pub(in crate::layer) fn requested(independent: bool) -> Result<Option<Self>> {
         let path = std::env::var_os(if independent {
             "FGVK_CONFIG"
@@ -55,15 +82,25 @@ impl Profiles {
     fn open(path: PathBuf) -> Result<Self> {
         let identity =
             Identity::read(Path::new("/proc/self")).with_overrides(|key| std::env::var(key).ok());
-        let settings = Arc::new(Settings::open(path, identity).map_err(|_| FAILED)?);
+        Self::select(Settings::open(path, identity).map_err(|_| FAILED)?, false)
+    }
+
+    fn select(settings: Settings, launcher: bool) -> Result<Self> {
+        let settings = Arc::new(settings);
         let selected = settings.snapshot(false).ok_or(UNSUPPORTED)?;
-        let p = selected.profile();
+        let mut p = selected.profile();
         if !p.startup.provisioned
             || p.startup.image_compatibility
             || (!p.startup.backend.optical_flow && p.startup.backend.dll.is_none())
-            || p.device.gpu.is_some()
+            || (!launcher && p.device.gpu.is_some())
         {
             return Err(UNSUPPORTED);
+        }
+        if launcher {
+            let builtin = p.startup.backend.optical_flow;
+            apply_quality(&mut p, builtin);
+            let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust profile={:?} active={} multiplier={} builtin={} fp16={} scale={} lighter={}",
+                selected.name, p.active(), p.resources.multiplier as usize, builtin, p.startup.backend.allow_fp16, p.resources.scale, p.resources.lighter);
         }
         // Own the actual path outside the scalar policy. The policy compares
         // path changes on reload without borrowing the old configuration.
@@ -81,6 +118,8 @@ impl Profiles {
         };
         Ok(Self {
             startup,
+            gpu: p.device.gpu.map(Arc::from),
+            launcher,
             settings,
             dll,
         })
@@ -94,12 +133,12 @@ struct Counts {
     batches: u64,
     generated: u64,
     replacements: u64,
+    delivered: u64,
 }
 
 pub(in crate::layer::swapchain::direct) struct Live {
     pub(super) runtime: Runtime<'static, Generator>,
-    settings: Arc<Settings>,
-    dll: Option<Arc<str>>,
+    profiles: Profiles,
     selected: Option<Arc<Entry>>,
     color: Color,
     origin: Instant,
@@ -130,6 +169,7 @@ impl Live {
         } else {
             profile.enabled = false;
         }
+        apply_quality(&mut profile, profiles.builtin());
         let context = Context {
             capacity: profile.reserved(),
             pool: Pool {
@@ -143,10 +183,9 @@ impl Live {
             Generator::create(factory, setup, color, app.image_extent, profile.resources)?;
         Ok(Self {
             runtime: Runtime::new(profile, context, false, generator),
-            settings: profiles.settings.clone(),
+            profiles: profiles.clone(),
             selected,
             color,
-            dll: profiles.dll.clone(),
             origin: Instant::now(),
             revision: 0,
             counts: Counts::default(),
@@ -162,7 +201,7 @@ impl Live {
         &mut self,
         device: &ash::Device,
     ) -> Option<Instant> {
-        let selected = self.settings.snapshot(false);
+        let selected = self.profiles.settings.snapshot(false);
         let changed = match (&self.selected, &selected) {
             (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
             (None, None) => false,
@@ -181,7 +220,10 @@ impl Live {
                 // None in the static baseline represents the original path,
                 // even when that path was configured explicitly.
                 next.startup.backend.dll =
-                    (next.startup.backend.dll != self.dll.as_deref()).then_some("changed");
+                    (next.startup.backend.dll != self.profiles.dll.as_deref()).then_some("changed");
+                next.device.gpu =
+                    (next.device.gpu != self.profiles.gpu.as_deref()).then_some("changed");
+                apply_quality(&mut next, self.profiles.builtin());
             }
             self.revision += 1;
             let edit = self.runtime.edit(now, next, self.revision);
@@ -336,6 +378,14 @@ impl Live {
 
     pub(in crate::layer::swapchain::direct) fn delivered(&mut self, generated: usize) {
         if generated > 0 {
+            self.counts.delivered += 1;
+            if self.profiles.launcher && matches!(self.counts.delivered, 1 | 60 | 300) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "framegen-vulkan: Rust delivered generated batches={}",
+                    self.counts.delivered
+                );
+            }
             self.runtime.admission.transport_succeeded();
             self.runtime.pacing.complete(self.now(), 0);
         }

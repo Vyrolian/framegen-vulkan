@@ -29,6 +29,8 @@ pub(super) enum Reply {
     Rejected { error: Status, drain: Status },
 }
 
+const TIMING_QUEUE_FULL: Status = Status::from_raw(-1_000_208_000);
+
 impl Reply {
     pub fn enqueued(&self) -> bool {
         matches!(
@@ -38,6 +40,7 @@ impl Reply {
                     | Status::SUBOPTIMAL_KHR
                     | Status::ERROR_OUT_OF_DATE_KHR
                     | Status::ERROR_SURFACE_LOST_KHR
+                    | TIMING_QUEUE_FULL
                     | Status::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
             )
         )

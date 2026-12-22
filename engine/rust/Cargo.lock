@@ -40,6 +40,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fgvk-layer"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "fgvk-dispatch",
+]
+
+[[package]]
 name = "fgvk-policy"
 version = "0.1.0"
 

@@ -167,7 +167,21 @@ impl Client {
                         (true, 2, _) => present.push_next(&mut mode).push_next(&mut id),
                         _ => present.push_next(&mut id).push_next(&mut mode),
                     };
+                    let fences = [if modes.is_some() {
+                        d.create_fence(&vk::FenceCreateInfo::default(), None)?
+                    } else {
+                        vk::Fence::null()
+                    }];
+                    let mut fence_info =
+                        vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+                    if modes.is_some() {
+                        present = present.push_next(&mut fence_info);
+                    }
                     let outcome = self.swaps.queue_present(self.queue, &present);
+                    if modes.is_some() {
+                        d.wait_for_fences(&fences, true, TIMEOUT)?;
+                        d.destroy_fence(fences[0], None);
+                    }
                     if stale {
                         if outcome != Err(Status::ERROR_OUT_OF_DATE_KHR)
                             || result != [Status::ERROR_OUT_OF_DATE_KHR]

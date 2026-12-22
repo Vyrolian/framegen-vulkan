@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Vyrolian
+# Run after stage-renderer.sh. Keep the compositor outside the layer chain.
+set -euo pipefail
+ulimit -c 0
+cd "$(dirname "$0")"
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --offline --locked --release -p fgvk-dispatch --features driver-probe --example private-probe
+work=$(mktemp -d "$CARGO_TARGET_DIR/launcher.XXXXXXXX")
+mkdir "$work/framegen-vulkan"
+cat > "$work/framegen-vulkan/conf.toml" <<'PROFILE'
+version=2
+[[profile]]
+name="attached"
+active_in="private-probe"
+multiplier=3
+flow_scale=0.8
+performance_mode=true
+base_fps_cap=40
+PROFILE
+echo "framegen-vulkan: launcher test logs in $work"
+unset VK_INSTANCE_LAYERS VK_LOADER_DEBUG VK_LAYER_PATH VK_ADD_LAYER_PATH VK_LOADER_LAYERS_DISABLE
+unset FGVK_CONFIG FGVK_ENV FGVK_PROFILE FGVK_PROFILE_FALLBACK FGVK_RUST_CLIENT DISABLE_FGVK
+unset FGVK_RUST_PROBE_PRIVATE FGVK_RUST_PROBE_MODES FGVK_RUST_PROBE_FAULT FGVK_RUST_PROBE_BATCH
+timeout -k 4s 45s gamescope --backend headless -W 1280 -H 720 -r 120 --expose-wayland -- \
+    bash -eu -c '
+        [[ -n $DISPLAY && $DISPLAY != "$1" && -n $WAYLAND_DISPLAY && $WAYLAND_DISPLAY != "$2" ]]
+        sleep 0.5
+        export XDG_CONFIG_HOME="$3" DISABLE_GAMESCOPE_WSI=1
+        export VK_LOADER_DEBUG=layer VK_LAYER_VALIDATE_SYNC=1 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+        ./run vkcube --wsi xlib --c 30 --width 320 --height 180 --suppress_popups >"$3/native" 2>&1
+        # Select replacement mode in the test executable only.
+        client="$PWD/target/release/examples/private-probe"
+        FGVK_RUST_CLIENT="$client" ./run "$client" "$1" >"$3/attached" 2>&1
+        touch "$3/complete"
+    ' client "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "$work" >"$work/compositor" 2>&1
+test -f "$work/complete"
+for log in "$work/native" "$work/attached"; do
+    grep -Fq 'Inserted device layer "VK_LAYER_FGVK_rust"' "$log"
+    grep -Fq 'Inserted device layer "VK_LAYER_KHRONOS_validation"' "$log"
+    if grep -E 'VUID-|SYNC-HAZARD|Validation (Error|Warning)|retirement failed|Inserted device layer "VK_LAYER_FGVK_(render|rust_probe)"' "$log"; then
+        exit 1
+    fi
+done
+if grep -E 'Rust queues|attached encoding|Rust delivered' "$work/native"; then exit 1; fi
+grep -F 'Rust profile="attached" active=true multiplier=3 builtin=true fp16=false scale=1 lighter=false' "$work/attached"
+grep -F 'replacement waits=9 stale=1' "$work/attached"
+test "$(grep -c 'copies=9 .* retired=9$' "$work/attached")" -eq 2
+test "$(grep -c 'batches=2 generated=4 replacements=0$' "$work/attached")" -eq 2
+echo "framegen-vulkan: launcher passed, 8 generated and 18 retired"

@@ -34,6 +34,23 @@ pub struct Setup<'a> {
     pub surface: SurfaceSupport,
 }
 
+impl Created {
+    pub(crate) fn native(device: Device) -> Self {
+        Self {
+            device,
+            timeline: false,
+            maintenance: false,
+            queues: None,
+        }
+    }
+}
+
+pub(crate) struct Attached {
+    #[cfg(feature = "layer-probe")]
+    pub fp16: bool,
+    pub native_fallback: bool,
+}
+
 pub struct Created {
     pub device: Device,
     pub timeline: bool,
@@ -167,7 +184,7 @@ impl Setup<'_> {
         output: *mut vk::Device,
         maintenance_supported: impl FnOnce() -> bool,
         publish: impl FnOnce(Created) -> Status,
-        attached: Option<bool>,
+        attached: Option<Attached>,
     ) -> Status {
         contain(FAILED, || {
             // SAFETY: take the original link before copying any prefix.
@@ -216,6 +233,21 @@ impl Setup<'_> {
                 self.extensions,
                 maintenance_supported,
             );
+            if attached.as_ref().is_some_and(|route| route.native_fallback)
+                && (plan.graphics.is_none()
+                    || maintenance.is_none()
+                    || REQUIRED
+                        .iter()
+                        .any(|name| !crate::extensions::has(self.extensions, name)))
+            {
+                // SAFETY: the link has been consumed exactly once. No change
+                // to the caller's queues, feature chain or extension names.
+                return unsafe {
+                    link.create(self.physical, info, allocator, output, |device| {
+                        publish(Created::native(device))
+                    })
+                };
+            }
             let additions = DMA
                 .into_iter()
                 .filter(|_| plan.dma_buf)
@@ -258,9 +290,9 @@ impl Setup<'_> {
                                 })
                             })
                         };
-                        if let Some(_fp16) = attached.filter(|_| presentation) {
+                        if let Some(_route) = attached.filter(|_| presentation) {
                             #[cfg(feature = "layer-probe")]
-                            return features::with_extended_storage(&prepared, _fp16, create);
+                            return features::with_extended_storage(&prepared, _route.fp16, create);
                             #[cfg(not(feature = "layer-probe"))]
                             return FAILED;
                         }

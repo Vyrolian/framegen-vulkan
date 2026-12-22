@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Explicit loader probe. Each live object retains its own downstream dispatch.
+//! Attached launcher and explicit loader probe. Each live object retains its own downstream dispatch.
 use crate::{
     contain, device::Created, loader, physical::Commands, private::Timeline, queues::Settings,
 };
@@ -21,6 +21,7 @@ struct Instance {
     origins: surface::Origins,
     private_probe: bool,
     independent: bool,
+    profiles: Option<swapchain::Profiles>,
     surface: crate::extensions::SurfaceSupport,
     commands: Commands,
     destroy: vk::PFN_vkDestroyInstance,
@@ -71,6 +72,22 @@ impl<T> Table<T> {
         }
         Some(object)
     }
+}
+
+// Only the launcher cdylib sets this binding. Its lifetime is the loaded library.
+static ADAPTER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// # Safety
+/// Same contract as negotiate. The adapter must be the staged v2 bridge.
+pub unsafe fn negotiate_launcher(
+    interface: *mut loader::Interface,
+    adapter: &'static str,
+) -> Status {
+    if *ADAPTER.get_or_init(|| adapter) != adapter {
+        return FAILED;
+    }
+    // SAFETY: forwarded unchanged from the layer entry point.
+    unsafe { negotiate(interface) }
 }
 
 static INSTANCES: Table<Instance> = Table::new();
@@ -126,6 +143,9 @@ unsafe extern "system" fn instance_proc(instance: vk::Instance, name: *const c_c
                 unsafe {
                     let state = INSTANCES.get(dispatch_key(instance.as_raw()))?;
                     let lower = (state.lower.get_proc)(instance, name);
+                    if ADAPTER.get().is_some() && !state.independent {
+                        return lower;
+                    }
                     state.origins.wrap(
                         command,
                         swapchain::wrap(command, barrier::wrap(command, lower)),
@@ -150,6 +170,9 @@ unsafe extern "system" fn device_proc(device: vk::Device, name: *const c_char) -
                 unsafe {
                     let state = DEVICES.get(dispatch_key(device.as_raw()))?;
                     let lower = (state.created.device.get_proc)(device, name);
+                    if ADAPTER.get().is_some() && state.created.queues.is_none() {
+                        return lower;
+                    }
                     let lower = barrier::wrap(command, lower);
                     if state.swapchains.is_some() {
                         swapchain::wrap(command, lower)
@@ -178,7 +201,9 @@ unsafe extern "system" fn create_instance(
                 .p_application_info
                 .as_ref()
                 .map_or(0, |app| app.api_version);
-            let private_probe = version >= vk::API_VERSION_1_3
+            let launcher = ADAPTER.get().is_some();
+            let private_probe = !launcher
+                && version >= vk::API_VERSION_1_3
                 && std::env::var_os("FGVK_RUST_PROBE_PRIVATE").as_deref()
                     == Some(std::ffi::OsStr::new("1"))
                 && (*info).p_application_info.as_ref().is_some_and(|app| {
@@ -187,9 +212,10 @@ unsafe extern "system" fn create_instance(
                 });
             let independent = version >= vk::API_VERSION_1_2
                 && !private_probe
-                && std::env::var_os("FGVK_RUST_CLIENT").is_some_and(|path| {
-                    std::env::current_exe().is_ok_and(|exe| exe.as_os_str() == path)
-                });
+                && (launcher
+                    || std::env::var_os("FGVK_RUST_CLIENT").is_some_and(|path| {
+                        std::env::current_exe().is_ok_and(|exe| exe.as_os_str() == path)
+                    }));
             let requested = if independent {
                 let names = match crate::extensions::Names::copy(
                     (*info).pp_enabled_extension_names,
@@ -202,6 +228,22 @@ unsafe extern "system" fn create_instance(
             } else {
                 None
             };
+            let profiles = if launcher && requested.is_some() {
+                match swapchain::Profiles::system() {
+                    Ok(p) => Some(p),
+                    Err(error) => {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "framegen-vulkan: Rust native, no usable profile ({error:?})"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let independent = independent && (!launcher || profiles.is_some());
+            let requested = requested.filter(|_| independent);
             // Global enumeration is not a command on the next layer's
             // partially initialized instance. Borrow the loader directly and
             // keep its handle alive throughout synchronous creation.
@@ -222,7 +264,7 @@ unsafe extern "system" fn create_instance(
                 info,
                 alloc,
                 output,
-                true,
+                !launcher || independent,
                 enumerate,
                 |lower, negotiated| {
                     let surface = requested.filter(|s| s.khr || s.ext).unwrap_or(negotiated);
@@ -239,7 +281,10 @@ unsafe extern "system" fn create_instance(
                         Err(error) => return error,
                     };
                     let key = dispatch_key(lower.handle.as_raw());
-                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance create");
+                    if ADAPTER.get().is_none() {
+                        let _ =
+                            writeln!(std::io::stderr(), "framegen-vulkan: probe instance create");
+                    }
                     INSTANCES.publish(
                         key,
                         Instance {
@@ -247,6 +292,7 @@ unsafe extern "system" fn create_instance(
                             origins: surface::Origins::new(independent),
                             private_probe,
                             independent,
+                            profiles,
                             surface,
                             commands,
                             destroy,
@@ -264,7 +310,9 @@ unsafe extern "system" fn destroy_instance(instance: vk::Instance, alloc: Alloc<
         unsafe {
             if let Some(state) = INSTANCES.remove(dispatch_key(instance.as_raw())) {
                 (state.destroy)(instance, alloc);
-                let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance destroy");
+                if ADAPTER.get().is_none() {
+                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance destroy");
+                }
             }
         }
     });
@@ -283,12 +331,54 @@ unsafe extern "system" fn create_device(
             let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) else {
                 return FAILED;
             };
+            let launcher = ADAPTER.get().is_some();
+            let native = |wsi| {
+                loader::create_device(
+                    Some(state.commands.create),
+                    physical,
+                    info,
+                    alloc,
+                    output,
+                    |device| publish_device(&state, physical, Created::native(device), None, wsi),
+                )
+            };
+            if launcher {
+                if !state.independent {
+                    return native(false);
+                }
+                let Some(request) = info.as_ref() else {
+                    return FAILED;
+                };
+                let names = match crate::extensions::Names::copy(
+                    request.pp_enabled_extension_names,
+                    request.enabled_extension_count,
+                ) {
+                    Ok(names) => names,
+                    Err(error) => return error,
+                };
+                if !names.has(c"VK_KHR_swapchain") {
+                    return native(false);
+                }
+            }
             let caps = match state.commands.inspect(physical) {
                 Ok(caps) => caps,
                 Err(error) => return error,
             };
             let managed = state.independent || state.private_probe;
-            let profiles = if managed {
+            let profiles = if launcher {
+                if !state
+                    .profiles
+                    .as_ref()
+                    .is_some_and(|p| p.matches(caps.name.as_deref()))
+                {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "framegen-vulkan: Rust native, GPU mismatch"
+                    );
+                    return native(true);
+                }
+                state.profiles.clone()
+            } else if managed {
                 match swapchain::Profiles::requested(state.independent) {
                     Ok(p) => p,
                     Err(error) => return error,
@@ -298,6 +388,9 @@ unsafe extern "system" fn create_device(
             };
             let fp16 = profiles.as_ref().is_some_and(swapchain::Profiles::fp16);
             if managed && !state.commands.attached_supported(&caps, fp16) {
+                if launcher {
+                    return native(true);
+                }
                 return Status::ERROR_FEATURE_NOT_PRESENT;
             }
             let settings = Settings {
@@ -312,8 +405,14 @@ unsafe extern "system" fn create_device(
                 alloc,
                 output,
                 || state.independent && state.commands.maintenance_supported(&caps),
-                |created| publish_device(&state, physical, created, profiles),
-                managed.then_some(fp16),
+                |created| {
+                    let native_wsi = launcher && created.queues.is_none();
+                    if native_wsi {
+                        let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust native, required queues or extensions unavailable");
+                    }
+                    publish_device(&state, physical, created, profiles, native_wsi)
+                },
+                managed.then_some(crate::device::Attached { fp16, native_fallback: launcher }),
             )
         }
     })
@@ -355,6 +454,7 @@ fn publish_device(
     physical: vk::PhysicalDevice,
     created: Created,
     profiles: Option<swapchain::Profiles>,
+    native_wsi: bool,
 ) -> Status {
     let lower = &created.device;
     // SAFETY: called synchronously with a successful lower device creation.
@@ -378,21 +478,27 @@ fn publish_device(
             return FAILED;
         }
         // SAFETY: the provisioned device enabled the timeline feature and extension.
-        if let Err(error) = unsafe { check_timeline(lower) } {
-            return error;
+        if ADAPTER.get().is_none() {
+            if let Err(error) = unsafe { check_timeline(lower) } {
+                return error;
+            }
         }
-        let _ = writeln!(std::io::stderr(),
-            "framegen-vulkan: probe queues application={} graphics={}/{} worker={}/{} timeline=true",
+        let _ =
+            writeln!(std::io::stderr(),
+            "framegen-vulkan: {} queues application={} graphics={}/{} worker={}/{} timeline=true",
+            if ADAPTER.get().is_some() { "Rust" } else { "probe" },
             q.application.len(), graphics.location.family, graphics.location.index,
             worker.location.family, worker.location.index);
     }
-    let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device create");
+    if ADAPTER.get().is_none() {
+        let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device create");
+    }
     // SAFETY: all live handles are from this newly created device.
     let key = unsafe { dispatch_key(lower.handle.as_raw()) };
     // SAFETY: all recording hooks use this device's lower resolver.
     let barriers =
         unsafe { barrier::Commands::load(lower, instance.private_probe || instance.independent) };
-    let swapchains = if created.queues.is_some() {
+    let swapchains = if created.queues.is_some() || native_wsi {
         // SAFETY: the swapchain extension is enabled for this device.
         match unsafe { swapchain::State::load(instance, physical, &created, &barriers, profiles) } {
             Ok(state) => Some(state),
@@ -438,7 +544,9 @@ unsafe extern "system" fn destroy_device(device: vk::Device, alloc: Alloc<'_>) {
             }
             // SAFETY: only the caller owning the device can retire it.
             unsafe { (state.destroy)(device, alloc) };
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device destroy");
+            if ADAPTER.get().is_none() {
+                let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device destroy");
+            }
         }
     });
 }

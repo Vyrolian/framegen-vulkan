@@ -88,7 +88,7 @@ pub struct SurfaceSupport {
     pub ext: bool,
 }
 
-fn has(properties: &[vk::ExtensionProperties], name: &CStr) -> bool {
+pub(crate) fn has(properties: &[vk::ExtensionProperties], name: &CStr) -> bool {
     properties
         .iter()
         .any(|entry| entry.extension_name_as_c_str() == Ok(name))

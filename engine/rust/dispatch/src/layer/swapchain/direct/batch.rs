@@ -57,10 +57,14 @@ struct Group {
 impl Group {
     fn stage(&mut self, call: present::Managed<'_>) -> Result<()> {
         let d = &mut self.direct;
-        if call.queue != d.owner.queue || (!d.owner.independent && call.waits.len() != 1) {
+        if !d.owner.queues.contains(&call.queue) || (!d.owner.independent && call.waits.len() != 1)
+        {
             return Err(UNSUPPORTED);
         }
         self.metadata = d.metadata(&call)?;
+        // The virtual presentation owns the source until release. The caller
+        // may destroy its waits once this submission has consumed them.
+        let fence = self.metadata.take_fence();
         let job = with_stages(call.waits.len(), |masks| {
             let (job, bridge) = d.take_source(&call)?;
             let waits = if bridge.is_some() {
@@ -78,7 +82,7 @@ impl Group {
                     false,
                     d.owner.device.fp_v1_0().queue_submit,
                     &submit,
-                    vk::Fence::null(),
+                    fence,
                 )
             });
             if status != Status::SUCCESS {
@@ -266,14 +270,14 @@ impl Scheduled {
             }
             return group.abort(error);
         }
-        let wait_for_id = group.metadata.identified();
+        let synchronous = group.metadata.identified() || group.metadata.timed();
         if group.direct.resources.generator.is_some() || group.len == self.size {
             if let Err(error) = self.send() {
                 return error;
             }
             // Wait commands bypass this worker. Publish the real ID to
             // the driver before a caller can wait for it.
-            if wait_for_id {
+            if synchronous {
                 return self.resolve(true);
             }
         }

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Vyrolian
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd -P)
+export FGVK_LAUNCH_HELPER="$here/target/attached/libexec/framegen-vulkan/fgvk-launch"
+export FGVK_RENDERER=rust
+# Steam's PATH may omit the per-user install.
+if [[ -x "$HOME/.local/bin/fgvk" ]]; then
+    exec "$HOME/.local/bin/fgvk" "$@"
+fi
+exec fgvk "$@"

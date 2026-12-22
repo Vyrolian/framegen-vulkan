@@ -77,6 +77,32 @@ steam_overlay_dir="$test_data_home/vulkan/implicit_layer.d"
 mkdir -p "$steam_overlay_dir"
 touch "$steam_overlay_dir/steamoverlay_x86_64.json"
 touch "$steam_overlay_dir/steamoverlay_i386.json"
+
+# Rust is available only in the staged prefix. Neither caller-supplied
+# renderer names nor a missing stage may silently select the installed layer.
+rust_prefix="$test_root/attached"
+rust_launcher="$rust_prefix/libexec/framegen-vulkan/fgvk-launch"
+rust_layers="$rust_prefix/share/framegen-vulkan/rust/implicit_layer.d"
+install -Dm755 "$launcher" "$rust_launcher"
+if FGVK_RENDERER=rust "$rust_launcher" true 2>/dev/null; then
+    fail "missing Rust installation accepted"
+fi
+mkdir -p "$rust_layers" "$rust_prefix/lib"
+touch "$rust_layers/VkLayer_FGVK_rust.json" "$rust_prefix/lib/"{libfgvk_attached,libfgvk_rust}.so
+rust_run() {
+    env -u DISABLE_FGVK -u DISABLE_FGVK_RUST -u FLATPAK_ID -u FGVK_USE_DEFAULT_PROFILE \
+        ENABLE_FGVK=1 ENABLE_FGVK_RUST=1 FGVK_RENDERER=rust XDG_DATA_HOME="$test_data_home" \
+        VK_INSTANCE_LAYERS=VK_LAYER_FGVK_render:VK_LAYER_existing:VK_LAYER_FGVK_rust \
+        "$@" "$rust_launcher" bash -c '
+            printf "%s|%s|%s|%s|%s|%s" "${ENABLE_FGVK:-}" "${DISABLE_FGVK:-}" \
+                "${ENABLE_FGVK_RUST:-}" "${VK_IMPLICIT_LAYER_PATH:-}" \
+                "${VK_INSTANCE_LAYERS:-}" "${FGVK_USE_DEFAULT_PROFILE:-}"'
+}
+[[ $(rust_run) == "|1|1|$rust_layers|VK_LAYER_existing|1" ]] || fail "Rust activation"
+[[ $(rust_run DISABLE_FGVK=1) == "|1||$rust_layers|VK_LAYER_existing|" ]] || fail "Rust opt-out"
+rust_overlay=$(rust_run FGVK_LAUNCH_CONFIG="$overlay_enabled_config" ENABLE_VK_LAYER_VALVE_steam_overlay_1=1)
+[[ $rust_overlay == "|1||$rust_layers|VK_LAYER_FGVK_rust:VK_LAYER_VALVE_steam_overlay_64:VK_LAYER_VALVE_steam_overlay_32:VK_LAYER_existing|1" ]] || fail "Rust Steam overlay order: $rust_overlay"
+
 desktop_overlay_output="$({
     FGVK_LAUNCH_CONFIG="$overlay_enabled_config" \
     ENABLE_VK_LAYER_VALVE_steam_overlay_1=1 \

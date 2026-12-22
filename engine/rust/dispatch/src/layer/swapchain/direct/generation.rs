@@ -57,7 +57,11 @@ impl Setup {
             (None, Some(n)) => n - 1,
             _ => return Err(UNSUPPORTED),
         };
-        let path = option_env!("FGVK_RUST_TEST_ADAPTER").ok_or(UNSUPPORTED)?;
+        let path = crate::layer::ADAPTER
+            .get()
+            .copied()
+            .or(option_env!("FGVK_RUST_TEST_ADAPTER"))
+            .ok_or(UNSUPPORTED)?;
         // SAFETY: the probe build pins its own v2 library and the parent
         // remains live until all descendants retire.
         unsafe {

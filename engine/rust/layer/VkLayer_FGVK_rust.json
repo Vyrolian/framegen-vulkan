@@ -1,0 +1,14 @@
+{
+    "file_format_version": "1.2.1",
+    "layer": {
+        "name": "VK_LAYER_FGVK_rust",
+        "type": "GLOBAL",
+        "library_path": "../../../../lib/libfgvk_rust.so",
+        "library_arch": "64",
+        "api_version": "1.3.0",
+        "implementation_version": "1",
+        "description": "framegen-vulkan Rust attached development renderer",
+        "enable_environment": { "ENABLE_FGVK_RUST": "1" },
+        "disable_environment": { "DISABLE_FGVK_RUST": "1" }
+    }
+}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! One watched diagnostic profile per device. Swapchains can retain an older
+//! A watched profile shared by attached devices. Swapchains can retain an older
 //! selection while a new one is being applied.
 use fgvk_config::{Entry, Error, Identity, Watch};
 use std::{
@@ -39,6 +39,14 @@ impl Settings {
             .filter(|s| !s.is_empty())
             .ok_or(Error::Invalid("FGVK_CONFIG"))?;
         let watch = Watch::open(|key| (key == "FGVK_CONFIG").then(|| path.clone()))?;
+        Self::from_watch(watch, identity)
+    }
+
+    pub(super) fn system(identity: Identity) -> Result<Self, Error> {
+        Self::from_watch(Watch::open(|key| std::env::var(key).ok())?, identity)
+    }
+
+    fn from_watch(watch: Watch, identity: Identity) -> Result<Self, Error> {
         let selected = select(&watch, &identity);
         Ok(Self {
             origin: Instant::now(),

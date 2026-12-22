@@ -14,11 +14,12 @@ pub struct Commands {
     extensions: vk::PFN_vkEnumerateDeviceExtensionProperties,
     properties: Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
     features: Option<vk::PFN_vkGetPhysicalDeviceFeatures2>,
-    create: vk::PFN_vkCreateDevice,
+    pub(crate) create: vk::PFN_vkCreateDevice,
 }
 
 pub struct Physical {
     pub handle: vk::PhysicalDevice,
+    pub name: Option<String>,
     pub vendor: u32,
     pub api_version: u32,
     pub families: Vec<vk::QueueFamilyProperties>,
@@ -99,18 +100,29 @@ impl Commands {
             return Err(FAILED);
         }
         families.truncate(count as usize);
-        let (vendor, api_version) = if let Some(query) = self.properties {
+        let (vendor, api_version, name) = if let Some(query) = self.properties {
             let mut props = vk::PhysicalDeviceProperties2::default();
             // SAFETY: a live physical device and an initialized output header.
             unsafe { query(handle, &mut props) };
-            (props.properties.vendor_id, props.properties.api_version)
+            let name = props
+                .properties
+                .device_name_as_c_str()
+                .ok()
+                .and_then(|s| s.to_str().ok())
+                .map(str::to_owned);
+            (
+                props.properties.vendor_id,
+                props.properties.api_version,
+                name,
+            )
         } else {
-            (0, 0)
+            (0, 0, None)
         };
         // SAFETY: device and extension query share the same parent.
         let extensions = unsafe { enumerate(handle, self.extensions)? };
         Ok(Physical {
             handle,
+            name,
             vendor,
             api_version,
             families,

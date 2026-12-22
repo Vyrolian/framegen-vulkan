@@ -79,7 +79,9 @@ impl State {
             Ok(Self {
                 live: Registry::default(),
                 origins: instance.origins.clone(),
-                factory: if instance.private_probe || instance.independent {
+                factory: if created.queues.is_some()
+                    && (instance.private_probe || instance.independent)
+                {
                     Some(Factory::new(
                         &instance.lower,
                         physical,
@@ -252,6 +254,15 @@ unsafe extern "system" fn create(
                 .as_ref()
                 .map(|factory| factory.prepare(state, app).map(|modes| (factory, modes)))
                 .transpose();
+            let prepared = match prepared {
+                Err(error @ Status::ERROR_FEATURE_NOT_PRESENT)
+                    if super::ADAPTER.get().is_some() =>
+                {
+                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust native swapchain ({error:?}) format={:?} usage={:?} flags={:?} images={}", app.image_format, app.image_usage, app.flags, app.min_image_count);
+                    Ok(None)
+                }
+                other => other,
+            };
             let mut adjusted;
             let lower = match &prepared {
                 Ok(Some(_)) if !app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST) => {
@@ -288,7 +299,9 @@ unsafe extern "system" fn create(
                 output.write(vk::SwapchainKHR::null());
                 return creation_error(error);
             }
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe swapchain create");
+            if super::ADAPTER.get().is_none() {
+                let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe swapchain create");
+            }
             result
         })
     }
@@ -312,10 +325,12 @@ unsafe extern "system" fn destroy(
                         return error;
                     }
                 }
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "framegen-vulkan: probe swapchain destroy"
-                );
+                if super::ADAPTER.get().is_none() {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "framegen-vulkan: probe swapchain destroy"
+                    );
+                }
             }
             (state.destroy)(device, swapchain, alloc);
             Status::SUCCESS

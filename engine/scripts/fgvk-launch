@@ -452,6 +452,16 @@ fgvk_resolve_manifest_paths() {
     fgvk_launcher_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
     fgvk_install_prefix="$(cd -- "$fgvk_launcher_dir/../.." && pwd -P)"
     fgvk_data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+    if [[ ${FGVK_RENDERER:-} == rust ]]; then
+        fgvk_implicit_layer_path="$fgvk_install_prefix/share/framegen-vulkan/rust/implicit_layer.d"
+        if [[ ! -r "$fgvk_implicit_layer_path/VkLayer_FGVK_rust.json" ||
+              ! -r "$fgvk_install_prefix/lib/libfgvk_rust.so" ||
+              ! -r "$fgvk_install_prefix/lib/libfgvk_attached.so" ]]; then
+            echo "framegen-vulkan: missing staged Rust renderer" >&2
+            exit 1
+        fi
+        return
+    fi
     fgvk_implicit_layer_path="$fgvk_install_prefix/share/framegen-vulkan/vulkan/implicit_layer.d"
     if [[ ! -d "$fgvk_implicit_layer_path" && -d "$fgvk_data_home/framegen-vulkan/vulkan/implicit_layer.d" ]]; then
         fgvk_implicit_layer_path="$fgvk_data_home/framegen-vulkan/vulkan/implicit_layer.d"
@@ -498,7 +508,7 @@ fgvk_configure_steam_layers() {
     export VK_LAYER_PATH="$steam_overlay_layer_dir${VK_LAYER_PATH:+:$VK_LAYER_PATH}"
     fgvk_remove_layers VK_LAYER_VALVE_steam_overlay_64 VK_LAYER_VALVE_steam_overlay_32
     if [[ "${DISABLE_FGVK:-0}" != 1 ]]; then
-        steam_overlay_layers="VK_LAYER_FGVK_render:$steam_overlay_layers"
+        steam_overlay_layers="${fgvk_renderer_layer}:$steam_overlay_layers"
     fi
     export VK_INSTANCE_LAYERS="$steam_overlay_layers${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
 }
@@ -519,8 +529,8 @@ fgvk_configure_mangohud() {
         # inside the private queue lock, which lengthened the game's queued
         # acquires and delayed each output by ~1.3 ms on a busy GPU.
         if [[ -r "$mangohud_directory/MangoHud.x86_64.json" ]]; then
-            fgvk_remove_layers VK_LAYER_FGVK_render
-            export VK_INSTANCE_LAYERS="VK_LAYER_MANGOHUD_overlay_x86_64:VK_LAYER_FGVK_render${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
+            fgvk_remove_layers "$fgvk_renderer_layer"
+            export VK_INSTANCE_LAYERS="VK_LAYER_MANGOHUD_overlay_x86_64:${fgvk_renderer_layer}${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
         fi
     else
         echo "framegen-vulkan: continuing without MangoHud." >&2
@@ -530,7 +540,7 @@ fgvk_configure_mangohud() {
 # Gamescope sessions set ENABLE_GAMESCOPE_WSI=1 for their children. Its WSI layer
 # gives the game the Xwayland bypass and HDR colour spaces, and it must sit below
 # framegen-vulkan, which sees the game's real swapchain request. It is therefore named
-# in VK_INSTANCE_LAYERS right after VK_LAYER_FGVK_render, so it loads as an explicit
+# in VK_INSTANCE_LAYERS right after the selected renderer, so it loads as an explicit
 # layer. The loader places implicit layers above every explicit one, so an implicit WSI
 # layer would sit above an explicit framegen-vulkan; the Steam overlay and MangoHud
 # branches name framegen-vulkan explicitly. When framegen-vulkan stays implicit, the WSI
@@ -559,9 +569,9 @@ fgvk_configure_gamescope() {
 
     fgvk_remove_layers "${names[@]}"
     chain="${VK_INSTANCE_LAYERS:-}"
-    if [[ ":$chain:" == *":VK_LAYER_FGVK_render:"* ]]; then
+    if [[ ":$chain:" == *":${fgvk_renderer_layer}:"* ]]; then
         chain=":$chain:"
-        chain="${chain/:VK_LAYER_FGVK_render:/:VK_LAYER_FGVK_render:$joined:}"
+        chain="${chain/:${fgvk_renderer_layer}:/:${fgvk_renderer_layer}:$joined:}"
         chain="${chain#:}"
         chain="${chain%:}"
     else
@@ -600,14 +610,23 @@ fgvk_filter_steam_overlay() {
 
 fgvk_enable_renderer() {
     # The game's own DXVK_HDR passes through: HDR swapchains get frame generation (H1).
-    if [[ -n "${VK_INSTANCE_LAYERS:-}" &&
-            ":${VK_INSTANCE_LAYERS}:" == *":VK_LAYER_FGVK_render:"* ]]; then
+    if [[ "${FGVK_RENDERER:-}" == rust ]]; then
+        unset ENABLE_FGVK ENABLE_FGVK_RUST
+        if [[ "${DISABLE_FGVK:-0}" != 1 &&
+              ":${VK_INSTANCE_LAYERS:-}:" != *":$fgvk_renderer_layer:"* ]]; then
+            export ENABLE_FGVK_RUST=1
+        fi
+    elif [[ ":${VK_INSTANCE_LAYERS:-}:" == *":$fgvk_renderer_layer:"* ]]; then
         unset ENABLE_FGVK
     else
         export ENABLE_FGVK=1
     fi
     if [[ "${DISABLE_FGVK:-0}" != 1 ]]; then
         export FGVK_USE_DEFAULT_PROFILE=1
+    fi
+    if [[ "${FGVK_RENDERER:-}" == rust ]]; then
+        export DISABLE_FGVK=1
+        unset FGVK_RENDERER FGVK_LAUNCH_HELPER
     fi
 }
 
@@ -655,6 +674,15 @@ if [[ "${1##*/}" == flatpak && "${2:-}" == run ]]; then
     fgvk_flatpak_launch=1
 fi
 
+fgvk_renderer_layer=VK_LAYER_FGVK_render
+if [[ ${FGVK_RENDERER:-} == rust ]]; then
+    fgvk_renderer_layer=VK_LAYER_FGVK_rust
+    if ((fgvk_flatpak_launch)) || [[ -n ${FLATPAK_ID:-} ]]; then
+        echo "framegen-vulkan: the staged Rust renderer requires a native launch" >&2
+        exit 2
+    fi
+    fgvk_remove_layers VK_LAYER_FGVK_render VK_LAYER_FGVK_rust
+fi
 fgvk_remove_layers VK_LAYER_VKBASALT_post_processing VK_LAYER_MANGOHUD_overlay_x86_64 VK_LAYER_MANGOHUD_overlay_x86
 fgvk_configure_steam_layers
 fgvk_configure_mangohud
@@ -665,6 +693,7 @@ if [[ "${fgvk_settings[disable_steam_overlay]:-1}" == 1 ]]; then
     fgvk_filter_steam_overlay
 fi
 fgvk_enable_renderer
+unset fgvk_renderer_layer
 unset fgvk_settings fgvk_mangohud_requested
 unset fgvk_implicit_layer_path fgvk_data_home fgvk_flatpak_launch
 

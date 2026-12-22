@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Owned single-swapchain metadata. Modes take effect on the first output
 //! and persist. The caller's ID belongs only to the real output.
+mod timings;
 use ash::vk::{self, PresentModeKHR as Mode, Result as Status, StructureType as Tag};
 use std::{ffi::c_void, ptr, slice};
 
@@ -21,31 +22,35 @@ pub(in crate::layer::swapchain::direct) unsafe fn declared_modes(
     app: &vk::SwapchainCreateInfoKHR<'_>,
 ) -> Result<Vec<Mode>, Status> {
     let mut modes = Vec::new();
-    if app.p_next.is_null() {
-        return Ok(modes);
-    }
-    // SAFETY: a live creation chain and the declared array are supplied.
+    let mut next = app.p_next.cast::<vk::BaseInStructure<'_>>();
+    let mut latency = false;
+    // SAFETY: the original chain remains live through lower creation.
     unsafe {
-        let header = &*app.p_next.cast::<vk::BaseInStructure<'_>>();
-        if header.s_type != Tag::SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT || !header.p_next.is_null()
-        {
-            return Err(UNSUPPORTED);
+        while let Some(header) = next.as_ref() {
+            let node = next;
+            next = header.p_next;
+            match header.s_type {
+                Tag::SWAPCHAIN_LATENCY_CREATE_INFO_NV if !latency => {
+                    latency = true;
+                    continue;
+                }
+                Tag::SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT if modes.is_empty() => {}
+                _ => return Err(UNSUPPORTED),
+            }
+            let list = &*node.cast::<vk::SwapchainPresentModesCreateInfoEXT<'_>>();
+            if list.present_mode_count == 0 || list.p_present_modes.is_null() {
+                return Err(UNSUPPORTED);
+            }
+            let declared =
+                slice::from_raw_parts(list.p_present_modes, list.present_mode_count as usize);
+            if !declared.contains(&app.present_mode) {
+                return Err(UNSUPPORTED);
+            }
+            modes
+                .try_reserve_exact(declared.len())
+                .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY)?;
+            modes.extend_from_slice(declared);
         }
-        let list = &*app
-            .p_next
-            .cast::<vk::SwapchainPresentModesCreateInfoEXT<'_>>();
-        if list.present_mode_count == 0 || list.p_present_modes.is_null() {
-            return Err(UNSUPPORTED);
-        }
-        let declared =
-            slice::from_raw_parts(list.p_present_modes, list.present_mode_count as usize);
-        if !declared.contains(&app.present_mode) {
-            return Err(UNSUPPORTED);
-        }
-        modes
-            .try_reserve_exact(declared.len())
-            .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY)?;
-        modes.extend_from_slice(declared);
     }
     Ok(modes)
 }
@@ -60,6 +65,9 @@ struct Id {
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::layer::swapchain::direct) struct Metadata {
     id: Option<Id>,
+    // Outer option tracks the node, inner option tracks a null array.
+    timing: Option<Option<timings::Timing>>,
+    fence: Option<vk::Fence>,
     mode: Option<Mode>,
     id_first: bool,
 }
@@ -67,7 +75,7 @@ pub(in crate::layer::swapchain::direct) struct Metadata {
 impl Metadata {
     /// # Safety
     /// Supply a null pointer or a readable Vulkan presentation chain. A
-    /// non-null ID or mode array with count one must contain a readable entry.
+    /// non-null extension array with count one must contain a readable entry.
     pub(in crate::layer::swapchain::direct) unsafe fn read(
         chain: *const c_void,
         modes: &[Mode],
@@ -76,10 +84,20 @@ impl Metadata {
         let mut result = Self::default();
         let mut next = chain.cast::<vk::BaseInStructure<'_>>();
         // SAFETY: validate each tag and count before accessing its array.
-        // At most two distinct nodes are admitted.
+        // At most four distinct nodes are admitted.
         unsafe {
             while let Some(header) = next.as_ref() {
                 match header.s_type {
+                    timings::ARRAY if result.timing.is_none() => {
+                        result.timing = Some(timings::Timing::capture(next.cast())?);
+                    }
+                    Tag::SWAPCHAIN_PRESENT_FENCE_INFO_EXT if result.fence.is_none() => {
+                        let node = &*next.cast::<vk::SwapchainPresentFenceInfoEXT<'_>>();
+                        if node.swapchain_count != 1 || node.p_fences.is_null() {
+                            return Err(UNSUPPORTED);
+                        }
+                        result.fence = Some(node.p_fences.read());
+                    }
                     Tag::PRESENT_ID_KHR | ID2 if result.id.is_none() => {
                         let node = &*next.cast::<vk::PresentIdKHR<'_>>();
                         if node.swapchain_count != 1 || (node.s_type == ID2 && !id2) {
@@ -110,6 +128,14 @@ impl Metadata {
         Ok(result)
     }
 
+    pub(in crate::layer::swapchain::direct) fn take_fence(&mut self) -> vk::Fence {
+        self.fence.take().unwrap_or_default()
+    }
+
+    pub(in crate::layer::swapchain::direct) fn timed(self) -> bool {
+        self.timing.is_some()
+    }
+
     pub(in crate::layer::swapchain::direct) fn identified(self) -> bool {
         self.id.is_some()
     }
@@ -124,6 +150,8 @@ impl Metadata {
         generated: usize,
     ) -> Self {
         Self {
+            timing: self.timing.filter(|_| index == generated),
+            fence: None,
             id: self.id.filter(|_| index == generated),
             mode: self.mode.filter(|_| index == 0),
             id_first: self.id_first,
@@ -154,13 +182,60 @@ impl Metadata {
                 chain = ptr::from_ref(&id).cast();
             }
         }
-        f(chain)
+        match self.timing {
+            Some(request) => timings::Timing::forward(request, chain, f),
+            None => f(chain),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_and_modes_accept_either_order_once() {
+        let modes = [Mode::FIFO];
+        for first in [true, false] {
+            let mut latency = vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
+            let mut list = vk::SwapchainPresentModesCreateInfoEXT::default().present_modes(&modes);
+            let app = vk::SwapchainCreateInfoKHR::default().present_mode(Mode::FIFO);
+            let app = if first {
+                app.push_next(&mut list).push_next(&mut latency)
+            } else {
+                app.push_next(&mut latency).push_next(&mut list)
+            };
+            // SAFETY: all nodes live through capture.
+            assert_eq!(unsafe { declared_modes(&app) }.unwrap(), modes);
+            let mut duplicate = vk::SwapchainLatencyCreateInfoNV::default();
+            let app = app.push_next(&mut duplicate);
+            // SAFETY: both latency nodes remain readable.
+            assert_eq!(unsafe { declared_modes(&app) }, Err(UNSUPPORTED));
+        }
+    }
+
+    #[test]
+    fn application_fence_is_taken_once_and_never_forwarded() {
+        use vk::Handle;
+        let fences = [vk::Fence::from_raw(17)];
+        let mut node = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+        let read = |n: &vk::SwapchainPresentFenceInfoEXT<'_>| {
+            // SAFETY: extension and array are live through capture.
+            unsafe { Metadata::read(ptr::from_ref(n).cast(), &[], false) }
+        };
+        let mut metadata = read(&node).unwrap();
+        metadata
+            .output(1, 1)
+            .with_chain(|chain| assert!(chain.is_null()));
+        assert_eq!(metadata.take_fence(), fences[0]);
+        assert_eq!(metadata.take_fence(), vk::Fence::null());
+        let duplicate = node;
+        node.p_next = ptr::from_ref(&duplicate).cast();
+        assert_eq!(read(&node), Err(UNSUPPORTED));
+        node.p_next = ptr::null();
+        node.p_fences = ptr::null();
+        assert_eq!(read(&node), Err(UNSUPPORTED));
+    }
 
     #[test]
     fn capture_keeps_both_tags_and_the_full_scalar_after_caller_reuse() {

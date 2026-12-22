@@ -34,15 +34,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 out="$here/../target/release/examples"
 mkdir -p "$out"
 bridge="$out/libfgvk_backend_probe.so"
-"${CXX:-c++}" -std=c++23 -m64 -O2 -fPIC -shared -fvisibility=hidden \
-    -Wl,-z,defs -Wl,--exclude-libs,ALL -I"$source_dir/fgvk-backend/include" \
-    -I"$source_dir/fgvk-common/include" -I"$headers" "$here/bridge/attached.cpp" \
-    "$build_dir/fgvk-backend/libfgvk-backend.a" "$build_dir/fgvk-common/libfgvk-common.a" \
-    -ldl -pthread -o "$bridge"
-if readelf -d "$bridge" | grep -F 'libvulkan'; then
-    echo 'framegen-vulkan: unexpected loader dependency in attached bridge' >&2
-    exit 1
-fi
+"$here/build-adapter.sh" "$source_dir" "$build_dir" "$headers" "$bridge"
 CARGO_TARGET_DIR="$here/../target" cargo build --manifest-path "$here/Cargo.toml" \
     --release --offline --locked --features driver-probe,backend-probe --example backend-probe
 unset VK_LAYER_PATH VK_ADD_LAYER_PATH VK_LOADER_LAYERS_ENABLE

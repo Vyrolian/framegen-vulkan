@@ -516,3 +516,34 @@ The 64-bit opt-in layer ran with Khronos synchronization validation above and be
 Accept independent clients requesting Vulkan 1.2 when the physical device also reports at least 1.2 and supports the required features. Use the existing timeline and legacy submit path. Preserve the existing 1.3 application tests and leave Sleet's additional requirements alone. Use the same replacement, acquisition and presentation ID control in both validation orders with a 1.2 application that requests neither synchronization2 nor explicit maintenance and timeline features. Require actual generation and retirement.
 
 On the RTX 4060 Laptop GPU, `test-layer-probe.sh --vulkan12` and the original Vulkan 1.3 `--replace` control each completed both layer orders. Each order generated eight images, retired 18 presentations, completed nine application waits and released one stale image. This checks a Vulkan 1.2 application on a newer driver. A device limited to Vulkan 1.2 was unavailable.
+
+### Local launcher contract
+
+Stage a separate 64-bit development layer and attached adapter below `engine/rust/target/attached`. A single command opts into this prefix through the existing `fgvk` frontend and private launch helper. An ordinary `fgvk` invocation keeps the installed renderer. Do not register a public manifest, replace installed binaries, change the profile file or load both renderers. Keep the explicit diagnostic layer and its fault controls separate.
+
+Select a profile from the normal environment or configuration watch once per eligible Vulkan instance. Honor process exclusions, profile overrides, executable and Wine matching, launcher defaults and provisioning. Use the current physical device only when its name matches any explicit GPU choice. Keep the startup backend and device fixed across reloads, applying the existing full-scale, standard-quality rule for built-in flow. Pass through unmatched instances, non-presentation devices, unsupported GPU choices and unsupported swapchain descriptions before changing their corresponding requests. Retain strict errors in diagnostic runs.
+
+Verify the launcher with a native control and a generating client under validation. For a game, require evidence of delivered generated frames with the existing profile, keep saves isolated and distinguish any startup or validation failure from success. This milestone excludes detached rendering, DMA-BUF, Flatpak and changes to the provider.
+
+### Application presentation metadata on the launcher path
+
+Accept a single NVIDIA latency creation node alongside the compatible mode list in either order. Pass the original chain through to the lower swapchain. Accept the EXT timing flag and copy the scalar timing request while the caller owns its array. Attach it only to the real presentation, and finish submitting it before returning to a timing query. Keep generated outputs outside the caller's timing records. Count a full timing queue as an enqueued wait for retirement.
+
+For one managed swapchain, accept a single application maintenance fence alongside IDs, timing and mode changes. Submit it exactly once on the private queue with the operation that consumes the application's waits, including stale image release. The layer retains the virtual image and drains its own lower presentation fences before destruction. Never reuse the caller's fence for a lower image or keep it on the worker after submission. Test fence completion and immediate destruction, rejected stale images, both creation node orders, malformed nodes and scalar ownership.
+
+Allow the launcher to consume waits from any application queue belonging to the selected graphics family. Keep queue-family ownership unchanged. If no private graphics queue or maintenance support is available, create the original device without requesting extra features or queues. Keep probe errors strict.
+
+### Running the staged build
+
+From the checkout, run `engine/rust/stage-renderer.sh ENGINE_SOURCE ENGINE_BUILD VULKAN_INCLUDE` with the existing local provider source tree, its matching 64-bit static archives and the pinned Vulkan header directory. Use the directory containing `fgvk-backend` for each of the first two paths. The staging build embeds the adapter's absolute path. Restage after moving the checkout or changing the provider. Run `engine/rust/test-launcher.sh` for a headless Gamescope check using the installed frontend, vkcube, the replacement client and synchronization validation.
+
+Use `engine/rust/run COMMAND [ARGS...]` or the absolute path of that script followed by `%command%` in Steam. The script uses the local user installation of `fgvk` when available and otherwise searches PATH. To switch back, replace the script with the ordinary installed `fgvk`. The helper rejects a missing stage and Flatpak launches. This is a development path for native 64-bit Linux and Proton clients. The renderer requires Vulkan 1.2, a spare graphics queue, swapchain maintenance and supported attached images. Detached rendering and DMA-BUF remain deferred.
+
+Check stderr for `Rust profile=`, then `Rust delivered generated batches=` at 1, 60 and 300 groups per swapchain. A profile match alone cannot establish that generation ran. A native fallback reports the reason when a profile or GPU does not match. The application and the lower presentation stream have different frame counts.
+
+### Launcher verification on the RTX 4060 Laptop GPU
+
+- The checked-in launcher test kept vkcube native and delivered eight generated outputs across two 3× swapchains. Nine ID waits and one stale image completed. The mode control passed both validation orders with application fences on every present, including the stale one.
+- An independent X11 client matched a temporary 3× profile by executable and retired 990 presentations. Unmatched and wrong-GPU controls stayed native. With the existing GPU-specific 2× profile selected by name, both the native client and Steam Linux Runtime 4 retired 663 presentations from 336 inputs and 327 generated outputs. The runtime container check used loader traces. The native checks used synchronization validation.
+- A local control on the second application graphics queue combined latency creation, compatible modes, application fences, ID2 waits and EXT timing queries for the queue completion stage. An initial client request supplied an unqueried time domain and triggered validation. After querying the swapchain's time domains, three chains retired all 63 presentations with no validation errors or synchronization hazards. The client requested 36 real frames. This test covered metadata delivery and fence completion. It did not measure latency or check physical display timing.
+- No game was launched. Actual Cyberpunk 2077 performance and Proton compatibility, AMD and Flatpak remain unverified. The installed renderer, configuration, optical flow implementation and 32-bit installation are unchanged.
