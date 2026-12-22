@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Fixed diagnostic groups of supplied or generated outputs. The same boxed state
-//! moves between the producer and the sole lower image owner.
+//! One worker owns lower output. The mixed producer can keep three submitted
+//! batches in flight. The serial probes hand over the whole group.
 use super::{
-    generation::{Caller, Exchange},
+    generation::Exchange,
     output::{id::Metadata, Mailbox},
     slots::{Slots, MAX},
     timing::{wait_until, Clock, INTERVAL},
@@ -50,8 +50,7 @@ struct Group {
     deadline: Option<Instant>,
     delayed: bool,
     operation: &'static str,
-    // Some(0) means the producer already scheduled history or bypass.
-    scheduled: Option<usize>,
+
     metadata: Metadata,
     submitted_modes: u64,
     submitted_ids: u64,
@@ -73,45 +72,12 @@ impl Group {
         // may destroy its waits once this submission has consumed them.
         let fence = self.metadata.take_fence();
         let job = with_stages(call.waits.len(), |masks| {
-            let (mut job, bridge) = d.take_source(&call)?;
+            let (job, bridge) = d.take_source(&call)?;
             let waits = if bridge.is_some() {
                 bridge.as_slice()
             } else {
                 call.waits
             };
-            if d.owner.sharing.is_some() {
-                // Only the producer can borrow the caller queue and waits.
-                // A new source cannot overwrite the shared exchange until
-                // the preceding private real has released its image.
-                let Some(Exchange::Live(live)) = &mut d.resources.generator else {
-                    return Err(d.stop(FAILED));
-                };
-                self.deadline = live.reserve(&d.owner.device);
-                self.operation = "caller-generation";
-                let mut caller = Caller {
-                    queue: call.queue,
-                    waits,
-                    reuse: d.pool.submitted(super::Lane::Compute).ok_or(FAILED)?,
-                    accepted: None,
-                };
-                let count = d
-                    .generate(job.index(), Some(&mut caller))
-                    .map_err(|e| d.stop(e))?;
-                self.scheduled = Some(count);
-                if let Some(point) = caller.accepted {
-                    job.after_source(point);
-                    if fence == vk::Fence::null() {
-                        return Ok(job);
-                    }
-                }
-                // SAFETY: the job tracks whether the caller consumed the
-                // waits. Publish a graphics dependency to the copy queue.
-                let status = unsafe { job.stage_for_compute(waits, masks, fence) };
-                if status != Status::SUCCESS {
-                    return Err(d.stop(status));
-                }
-                return Ok(job);
-            }
             let submit = vk::SubmitInfo::default()
                 .wait_semaphores(waits)
                 .wait_dst_stage_mask(masks);
@@ -135,7 +101,7 @@ impl Group {
         Ok(())
     }
 
-    fn deliver(&mut self) -> Result<()> {
+    fn deliver(&mut self, frame: Option<&pipeline::Plan>) -> Result<()> {
         let d = &mut self.direct;
         if !self.delayed && d.interrupt == Some(Interrupt::Late) && d.copies > 0 {
             if let Some(deadline) = self.deadline {
@@ -144,17 +110,33 @@ impl Group {
             }
         }
         self.operation = "generation";
-        let generated = if let Some(count) = self.scheduled.take() {
-            count
+        let mut generated = if let Some(plan) = frame {
+            plan.count
         } else if d.resources.generator.is_some() {
             let source = self.jobs[0].as_ref().ok_or(FAILED)?.index();
             d.generate(source, None)?
         } else {
             0
         };
-        let outputs = self.len + generated;
+        let mut outputs = self.len + generated;
         let deadline = if outputs == 1 { None } else { self.deadline };
-        let mut slots = if let Some(Exchange::Live(live)) = &mut d.resources.generator {
+        let mut slots = if let Some(plan) = frame {
+            self.operation = "readiness";
+            match plan.prepare(&d.owner.device, self.previous_start)? {
+                pipeline::Delivery::Show(slots) => Some(slots),
+                pipeline::Delivery::RealOnly => {
+                    generated = 0;
+                    outputs = 1;
+                    Some(Slots::new([Instant::now(); MAX], 1, false, None))
+                }
+                pipeline::Delivery::Replace => {
+                    let job = self.jobs[0].take().ok_or(FAILED)?;
+                    // SAFETY: no lower acquire or copy has started. The job
+                    // owns the source dependency and any graphics handoff.
+                    return unsafe { job.release(&[], vk::Fence::null()) }.result();
+                }
+            }
+        } else if let Some(Exchange::Live(live)) = &mut d.resources.generator {
             if generated > 0 {
                 self.operation = "readiness";
                 live.observe_ready(&d.owner.device)?;
@@ -175,14 +157,22 @@ impl Group {
             // A live deadline starts acquisition. Keep the semaphore-backed
             // copy adjacent to its present, including the final real image.
             if let Some(slots) = slots.as_mut() {
-                wait_until(slots.target(index, self.previous_start));
+                let target = slots.target(index, self.previous_start);
+                wait_until(frame.map_or(target, |p| {
+                    p.clamp(target, if index > 0 { self.previous_start } else { None })
+                }));
             }
             if let Some(trace) = &mut d.trace {
                 trace.copy_begin();
             }
             let (mut request, suboptimal) = if index < generated {
                 self.operation = "generated-copy";
-                d.copy_generated(self.acquire, self.handle, index)?
+                d.copy_generated(
+                    self.acquire,
+                    self.handle,
+                    index,
+                    frame.map(|p| &p.generated),
+                )?
             } else {
                 self.operation = "real-copy";
                 let job = self.jobs[index - generated].take().ok_or(FAILED)?;
@@ -268,29 +258,36 @@ impl Group {
     }
 }
 
+mod pipeline;
+use pipeline::{Producer, Reply, Task};
+
 pub(in crate::layer::swapchain) struct Scheduled {
     size: usize,
-    worker: Option<Mailbox<Box<Group>, Box<Group>>>,
+    worker: Option<Mailbox<Task, Reply>>,
     group: Option<Box<Group>>,
+    producer: Option<Box<Producer>>,
 }
 
 impl Scheduled {
-    pub fn new(size: usize) -> Result<Self> {
-        let worker = Mailbox::start(|mut group: Box<Group>| {
-            if let Err(error) = group.deliver() {
-                let _ = group.abort(error);
-            }
-            group.len = 0;
-            group
-        })?;
+    pub fn new(size: usize, mixed: bool) -> Result<Self> {
         Ok(Self {
             size,
-            worker: Some(worker),
+            worker: Some(pipeline::start(mixed)?),
             group: None,
+            producer: None,
         })
     }
 
-    pub fn attach(mut self, direct: Direct, state: &State, handle: vk::SwapchainKHR) -> Self {
+    pub fn attach(
+        mut self,
+        mut direct: Direct,
+        state: &State,
+        handle: vk::SwapchainKHR,
+        mode: vk::PresentModeKHR,
+    ) -> Self {
+        if direct.owner.sharing.is_some() {
+            self.producer = Some(Box::new(Producer::take(&mut direct, mode)));
+        }
         self.group = Some(Box::new(Group {
             direct,
             acquire: state.acquire,
@@ -303,7 +300,7 @@ impl Scheduled {
             deadline: None,
             delayed: false,
             operation: "stage",
-            scheduled: None,
+
             metadata: Metadata::default(),
             submitted_modes: 0,
             submitted_ids: 0,
@@ -316,12 +313,18 @@ impl Scheduled {
     }
 
     pub fn resolve(&mut self, block: bool) -> Status {
+        if let Some(p) = &mut self.producer {
+            let Some(worker) = self.worker.as_mut() else {
+                return FAILED;
+            };
+            return p.collect(worker, block, 0);
+        }
         if self.group.is_none() {
             let Some(worker) = self.worker.as_mut() else {
                 return FAILED;
             };
             match worker.receive(block) {
-                Ok(Some(group)) => self.group = Some(group),
+                Ok(Some(Reply::Group(group))) => self.group = Some(group),
                 Ok(None) if worker.pending() => return Status::NOT_READY,
                 _ => return FAILED,
             }
@@ -338,7 +341,6 @@ impl Scheduled {
         let worker = self.worker.as_mut().ok_or(FAILED)?;
         let mut group = self.group.take().ok_or(FAILED)?;
         group.deadline = match &mut group.direct.resources.generator {
-            Some(Exchange::Live(_)) if group.scheduled.is_some() => group.deadline,
             Some(Exchange::Live(live)) => live.reserve(&group.direct.owner.device),
             Some(Exchange::Scripted(g)) if group.len + g.count() == self.size => {
                 Some(group.clock.reserve(self.size))
@@ -347,7 +349,7 @@ impl Scheduled {
             _ => None,
         };
         let deadline = group.deadline;
-        worker.submit(group)?;
+        worker.submit(Task::serial(group))?;
         if let Some(deadline) = deadline {
             wait_until(deadline);
         }
@@ -355,6 +357,19 @@ impl Scheduled {
     }
 
     pub fn present(&mut self, call: present::Managed<'_>) -> Status {
+        if let Some(producer) = &mut self.producer {
+            let Some(worker) = self.worker.as_mut() else {
+                return FAILED;
+            };
+            let status = producer.admit(worker);
+            if status != Status::SUCCESS {
+                if self.join().is_err() {
+                    return FAILED;
+                }
+                return self.group.as_mut().unwrap().direct.reject(call, status);
+            }
+            return producer.present(worker, &mut self.group, call);
+        }
         let previous = self.resolve(true);
         let Some(group) = self.group.as_mut() else {
             return FAILED;
@@ -392,7 +407,23 @@ impl Scheduled {
     }
 
     pub fn join(&mut self) -> Result<()> {
+        if let Some(producer) = &self.producer {
+            producer
+                .stopping
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.flush();
+        if let Some(producer) = self.producer.take() {
+            let worker = self.worker.as_mut().ok_or(FAILED)?;
+            if self.group.is_none() {
+                worker.submit(Task::retrieve())?;
+                let Some(Reply::Group(group)) = worker.receive(true)? else {
+                    return Err(FAILED);
+                };
+                self.group = Some(group);
+            }
+            producer.restore(&mut self.group.as_mut().ok_or(FAILED)?.direct);
+        }
         drop(self.worker.take());
         self.group.as_ref().map(|_| ()).ok_or(FAILED)
     }

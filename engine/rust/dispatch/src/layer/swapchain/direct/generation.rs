@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Single-set attached exchange for the controlled headless client.
+//! Provider history is shared. Each mixed render slot owns its own destinations.
 use super::{
     allocate_image, copy, loader, slot_for, Direct, Factory, Interrupt, Request, Result, FAILED,
     TIMEOUT, UNSUPPORTED,
@@ -16,7 +16,7 @@ mod caller;
 pub(super) use caller::Caller;
 mod fault;
 mod live;
-use live::Live;
+pub(super) use live::Live;
 pub(in crate::layer) use live::Profiles;
 pub(super) mod color;
 use color::Color;
@@ -177,7 +177,8 @@ pub(super) struct Generator {
     images: Vec<vk::Image>,
     allocations: Vec<vk::DeviceMemory>,
     commands: vk::CommandPool,
-    sources: [Source; 2],
+    sources: [Source; super::SLOTS],
+    capacity: usize,
     outputs: Outputs,
     timeline: vk::Semaphore,
     inputs: u64,
@@ -188,7 +189,38 @@ pub(super) struct Generator {
     release: u64,
 }
 
+pub(super) struct Generated {
+    pub timeline: vk::Semaphore,
+    outputs: Outputs,
+    images: [vk::Image; 4],
+}
+
+impl Generated {
+    pub fn ready(&self) -> Result<u64> {
+        self.outputs.ready()
+    }
+}
+
+pub(super) enum Previous {
+    Fence(Option<vk::Fence>),
+    Ring {
+        pending: bool,
+        release: (vk::Semaphore, u64),
+    },
+}
+
 impl Generator {
+    pub(super) fn snapshot(&self, set: usize) -> Generated {
+        let mut images = [vk::Image::null(); 4];
+        let start = 2 + set * self.capacity;
+        images[..self.capacity].copy_from_slice(&self.images[start..start + self.capacity]);
+        Generated {
+            timeline: self.timeline,
+            outputs: self.outputs,
+            images,
+        }
+    }
+
     fn create(
         factory: &Factory,
         setup: &Setup,
@@ -273,7 +305,13 @@ impl Generator {
                     .sharing_mode(vk::SharingMode::CONCURRENT)
                     .queue_family_indices(&families);
             }
-            for i in 0..2 + capacity {
+            let sets = if factory.sharing.is_some() {
+                super::SLOTS
+            } else {
+                1
+            };
+            self.capacity = capacity;
+            for i in 0..2 + capacity * sets {
                 let transfer = if i < 2 {
                     Usage::TRANSFER_DST
                 } else {
@@ -299,7 +337,7 @@ impl Generator {
             let commands = d.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(self.commands)
-                    .command_buffer_count(2),
+                    .command_buffer_count(if sets == 1 { 2 } else { sets as u32 }),
             )?;
             for (source, command) in self.sources.iter_mut().zip(commands) {
                 source.command = command;
@@ -313,7 +351,7 @@ impl Generator {
                 None,
             )?;
             let mut destinations = [vk::Image::null(); 12];
-            destinations[..capacity].copy_from_slice(&self.images[2..]);
+            destinations[..capacity * sets].copy_from_slice(&self.images[2..]);
             let fp16 = setup.profiles.as_ref().is_some_and(Profiles::fp16);
             let options = Options {
                 encoding: color.encoding,
@@ -341,7 +379,7 @@ impl Generator {
                         timeline: self.timeline,
                         extent,
                         capacity: capacity as u32,
-                        sets: 1,
+                        sets: sets as u32,
                         flow: 1.0 / resources.scale,
                         performance: u32::from(resources.lighter),
                     },
@@ -365,7 +403,7 @@ impl Generator {
         if self.inputs == 0 || (!self.continuous && self.inputs.is_multiple_of(2)) {
             0
         } else {
-            self.images.len() - 2
+            self.capacity
         }
     }
 
@@ -387,7 +425,8 @@ impl Generator {
         } else {
             &self.images[index..=index]
         };
-        let slot = &mut self.sources[index];
+        let set = caller.as_ref().map_or(0, |c| c.set);
+        let slot = &mut self.sources[caller.as_ref().map_or(index, |c| c.set)];
         let command = slot.command;
         // SAFETY: the command pool matches the selected source family.
         // Both paths order the copy after application waits, provider release
@@ -454,9 +493,9 @@ impl Generator {
             }
             status.result()?;
             slot.pending = true;
-            // Set 1 is outside this single-set context. Only this specific
-            // pre-submit rejection proves no provider work was accepted.
-            let set = u32::from(fault == Some(Interrupt::RejectedBatch) && self.inputs == 1);
+            // The rejection probe has a single set. Set 1 is valid in a live ring.
+            let inject = fault == Some(Interrupt::RejectedBatch) && self.inputs == 1;
+            let set = if inject { 1 } else { set as u32 };
             let mut submit = |queue| match fault {
                 Some(Interrupt::ProviderSubmit(ordinal)) => {
                     fault::reject(ordinal, || context.schedule(queue, plan, set))
@@ -469,7 +508,7 @@ impl Generator {
                 None => owner.private.schedule(submit),
             };
             self.release = match scheduled {
-                Err(vk::Result::ERROR_INITIALIZATION_FAILED) if set == 1 => {
+                Err(vk::Result::ERROR_INITIALIZATION_FAILED) if inject => {
                     let released = context.abandon()?;
                     if released != signal {
                         return Err(FAILED);
@@ -513,7 +552,7 @@ impl Generator {
                     }
                     return Ok(None);
                 }
-                Ok(_) if set != 0 => return Err(FAILED),
+                Ok(_) if inject => return Err(FAILED),
                 other => other?,
             };
             self.inputs += 1;
@@ -570,7 +609,7 @@ impl Generator {
 }
 
 pub(super) enum Exchange {
-    Scripted(Generator),
+    Scripted(Box<Generator>),
     Live(Box<Live>),
 }
 
@@ -604,6 +643,7 @@ impl Exchange {
                 lighter: false,
             },
         )
+        .map(Box::new)
         .map(Self::Scripted)
     }
 
@@ -669,7 +709,14 @@ impl Direct {
                 } else {
                     None
                 };
-                live.run(&self.owner, self.extent, source, previous, fault, caller)
+                live.run(
+                    &self.owner,
+                    self.extent,
+                    source,
+                    Previous::Fence(previous),
+                    fault,
+                    caller,
+                )
             }
         }
     }
@@ -679,12 +726,26 @@ impl Direct {
         acquire: vk::PFN_vkAcquireNextImageKHR,
         handle: vk::SwapchainKHR,
         slot: usize,
+        batch: Option<&Generated>,
     ) -> Result<(Request, bool)> {
-        let generator = self.resources.generator.as_ref().ok_or(FAILED)?.active();
-        let waits = [generator.outputs.value(slot)?, 0];
-        let end = generator.release;
-        let released = generator.timeline;
-        let (copy, suboptimal) = self.prepare(acquire, handle, generator.images[slot + 2], true)?;
+        let local;
+        let batch = match batch {
+            Some(batch) => batch,
+            None => {
+                local = self
+                    .resources
+                    .generator
+                    .as_ref()
+                    .ok_or(FAILED)?
+                    .active()
+                    .snapshot(0);
+                &local
+            }
+        };
+        let waits = [batch.outputs.value(slot)?, 0];
+        let end = batch.outputs.ready()?;
+        let released = batch.timeline;
+        let (copy, suboptimal) = self.prepare(acquire, handle, batch.images[slot], true)?;
         let semaphores = [released, copy.acquired];
         let commands = [copy.command];
         let signals = [copy.copied];
@@ -748,6 +809,37 @@ impl Direct {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn submitted_sets_keep_their_images_and_exact_signal_after_the_next_schedule() {
+        for capacity in 1..=4 {
+            let mut generator = Generator {
+                capacity,
+                images: (1..=2 + 3 * capacity)
+                    .map(|i| vk::Image::from_raw(i as u64))
+                    .collect(),
+                ..Default::default()
+            };
+            let mut packets = Vec::new();
+            for set in 0..3 {
+                generator.outputs = Outputs {
+                    source: 10 * set as u64 + 1,
+                    count: capacity,
+                };
+                packets.push(generator.snapshot(set));
+            }
+            for (set, packet) in packets.iter().enumerate() {
+                for pass in 0..capacity {
+                    assert_eq!(
+                        packet.images[pass].as_raw(),
+                        (3 + capacity * set + pass) as u64
+                    );
+                    assert_eq!(packet.outputs.value(pass), Ok((10 * set + 2 + pass) as u64));
+                }
+                assert_eq!(packet.ready(), Ok((10 * set + 1 + capacity) as u64));
+            }
+        }
+    }
+
     #[test]
     fn host_observes_the_batch_and_gpu_waits_for_each_output() {
         for count in 0..=4 {

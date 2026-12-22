@@ -13,6 +13,7 @@ mod route;
 mod slots;
 mod support;
 mod timing;
+mod transfers;
 use super::{State, FAILED};
 use crate::{
     acquire::Deferred,
@@ -326,7 +327,10 @@ impl Factory {
                 .layouts
                 .track_with_usage(&resources.sources, app.image_usage)?;
             let images = wsi::Images::new(&pool, resources.sources.clone().into_boxed_slice())?;
-            let schedule = self.group_size.map(Scheduled::new).transpose()?;
+            let schedule = self
+                .group_size
+                .map(|size| Scheduled::new(size, self.sharing.is_some()))
+                .transpose()?;
             let worker = if self.deferred && schedule.is_none() {
                 let queue = self.private.clone();
                 let releases = pool.clone();
@@ -377,7 +381,9 @@ impl Factory {
             failure: None,
         };
         let route = match schedule {
-            Some(schedule) => Route::Scheduled(schedule.attach(direct, state, handle)),
+            Some(schedule) => {
+                Route::Scheduled(schedule.attach(direct, state, handle, app.present_mode))
+            }
             None => Route::Single(Box::new(direct)),
         };
         publish(&state.live, handle, route, images)
@@ -429,6 +435,8 @@ struct Storage {
     slots: [CopySlot; SLOTS],
     gpu: Option<gpu::Queries>,
     transfer: Option<copy::TransferBuffer>,
+    epoch: u64,
+    stopping: Arc<AtomicBool>,
     overlap: Option<generation::Overlap>,
     bridges: Vec<Bridge>,
     generator: Option<generation::Exchange>,
@@ -437,6 +445,7 @@ struct Storage {
 #[derive(Default)]
 struct CopySlot {
     commands: vk::CommandPool,
+    cache: transfers::Cache,
     command: vk::CommandBuffer,
     acquired: vk::Semaphore,
     copy: vk::Fence,
@@ -750,10 +759,35 @@ impl Direct {
         unsafe {
             if reuse {
                 d.reset_fences(&[r.ready, r.copy])?;
-                d.reset_command_pool(r.commands, vk::CommandPoolResetFlags::empty())?;
+                if self.resources.transfer.is_none() {
+                    d.reset_command_pool(r.commands, vk::CommandPoolResetFlags::empty())?;
+                }
             }
             let mut index = 0;
-            let status = acquire(d.handle(), handle, TIMEOUT, r.acquired, r.ready, &mut index);
+            let mixed = self.resources.transfer.is_some();
+            let status = if mixed {
+                transfers::poll(
+                    || {
+                        self.owner
+                            .private
+                            .schedule(|_| {
+                                Ok(acquire(
+                                    d.handle(),
+                                    handle,
+                                    0,
+                                    r.acquired,
+                                    r.ready,
+                                    &mut index,
+                                ))
+                            })
+                            .unwrap_or_else(|error| error)
+                    },
+                    || self.resources.stopping.load(Ordering::Acquire),
+                    std::thread::sleep,
+                )
+            } else {
+                acquire(d.handle(), handle, TIMEOUT, r.acquired, r.ready, &mut index)
+            };
             if !matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
                 return Err(status);
             }
@@ -772,38 +806,56 @@ impl Direct {
                 self.completed += 1;
                 d.reset_fences(&[target.presented])?;
             }
-            d.begin_command_buffer(
-                r.command,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            if let Some(gpu) = &self.resources.gpu {
-                gpu.begin(d, r.command, slot, generated);
-            }
-            copy::transfer(
-                d,
-                r.command,
-                source,
-                target.image,
-                self.extent,
-                if r.readback.is_some() {
-                    copy::Destination::Readback
-                } else {
-                    copy::Destination::Present
-                },
-                copy::Method::output(self.resources.transfer.as_ref(), generated),
-            );
-            if let Some(gpu) = &self.resources.gpu {
-                gpu.end(d, r.command, slot);
-            }
-            if let Some(readback) = &r.readback {
-                readback.record(d, r.command, target.image);
-            }
-            d.end_command_buffer(r.command)?;
+            let record = |cmd, readback: Option<&readback::Readback>| -> Result<()> {
+                d.begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default().flags(if mixed {
+                        vk::CommandBufferUsageFlags::empty()
+                    } else {
+                        vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
+                    }),
+                )?;
+                if let Some(gpu) = &self.resources.gpu {
+                    gpu.begin(d, cmd, slot, generated);
+                }
+                copy::transfer(
+                    d,
+                    cmd,
+                    source,
+                    target.image,
+                    self.extent,
+                    if readback.is_some() {
+                        copy::Destination::Readback
+                    } else {
+                        copy::Destination::Present
+                    },
+                    copy::Method::output(self.resources.transfer.as_ref(), generated),
+                );
+                if let Some(gpu) = &self.resources.gpu {
+                    gpu.end(d, cmd, slot);
+                }
+                if let Some(readback) = readback {
+                    readback.record(d, cmd, target.image);
+                }
+                d.end_command_buffer(cmd)?;
+                Ok(())
+            };
+            let command = if mixed {
+                r.transfer_command(
+                    &self.owner,
+                    self.resources.epoch,
+                    source,
+                    target.image,
+                    |cmd| record(cmd, None),
+                )?
+            } else {
+                record(r.command, r.readback.as_ref())?;
+                r.command
+            };
             Ok((
                 CopyTarget {
                     index,
-                    command: r.command,
+                    command,
                     fence: r.copy,
                     acquired: r.acquired,
                     copied: target.copied,
@@ -830,13 +882,23 @@ impl Direct {
     // application waits, signal a binary after its preceding work. A bridge
     // per source permits consecutive stale presents after the worker joins.
     fn take_source(&mut self, call: &present::Managed<'_>) -> Result<(Job, Option<vk::Semaphore>)> {
-        let job = self.pool.present(call.image)?;
-        if !self.owner.independent || !call.waits.is_empty() {
+        Self::reserve_source(&self.owner, &self.pool, &mut self.resources.bridges, call)
+            .map_err(|error| self.stop(error))
+    }
+
+    fn reserve_source(
+        owner: &Factory,
+        pool: &Arc<Pool>,
+        bridges: &mut [Bridge],
+        call: &present::Managed<'_>,
+    ) -> Result<(Job, Option<vk::Semaphore>)> {
+        let job = pool.present(call.image)?;
+        if !owner.independent || !call.waits.is_empty() {
             return Ok((job, None));
         }
-        let bridge = &mut self.resources.bridges[call.image as usize];
+        let bridge = &mut bridges[call.image as usize];
         let signal = vk::SubmitInfo::default().signal_semaphores(slice::from_ref(&bridge.ready));
-        let device = &self.owner.device;
+        let device = &owner.device;
         // SAFETY: the caller holds queue access. Reacquiring the image
         // orders reuse after the consuming wait. The fence also covers a
         // signal whose matching submission failed.
@@ -851,9 +913,7 @@ impl Direct {
             })
             .result()
         })();
-        if let Err(error) = result {
-            return Err(self.stop(error));
-        }
+        result?;
         bridge.pending = true;
         Ok((job, Some(bridge.ready)))
     }
@@ -1079,6 +1139,14 @@ impl Direct {
                 self.handoffs,
                 self.queue_drains,
                 self.device_drains
+            );
+        }
+        if self.resources.transfer.is_some() {
+            let hits: u64 = self.resources.slots.iter().map(|s| s.cache.hits).sum();
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: cached compute transfers={hits} total={}",
+                self.copies
             );
         }
         let owner = self.owner.clone();

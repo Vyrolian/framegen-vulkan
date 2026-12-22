@@ -10,12 +10,13 @@ pub(in crate::layer::swapchain::direct) struct Caller<'a> {
     pub queue: vk::Queue,
     pub waits: &'a [vk::Semaphore],
     pub reuse: (vk::Semaphore, u64),
+    pub set: usize,
     pub accepted: Option<(vk::Semaphore, u64)>,
 }
 
 impl Caller<'_> {
-    // Include the previous provider release and the previous private real
-    // release. The latter covers all reads of our single destination set.
+    // Include the previous provider release and the release covering the
+    // previous use of this set, even if the presenting caller changed.
     pub(super) unsafe fn source(
         &mut self,
         lower: vk::PFN_vkQueueSubmit,
@@ -141,6 +142,7 @@ mod tests {
                 queue: vk::Queue::from_raw(queue),
                 waits: &waits,
                 reuse: (sem(9), reuse),
+                set: 0,
                 accepted: None,
             };
             // SAFETY: simulated dispatch with opaque handles.

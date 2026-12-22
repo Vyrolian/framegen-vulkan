@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Project a watched profile onto the attached device. The worker owns the
-//! active exchange and any unpublished replacement as one movable object.
+//! The scheduling thread owns the active exchange and unpublished replacement.
+//! On mixed output only snapshots of submitted work cross to the worker.
 use super::{Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
 use crate::layer::settings::Settings;
 use ash::vk;
@@ -143,7 +143,7 @@ struct Counts {
 }
 
 pub(in crate::layer::swapchain::direct) struct Live {
-    pub(super) runtime: Runtime<'static, Generator>,
+    pub(in crate::layer::swapchain::direct) runtime: Runtime<'static, Generator>,
     profiles: Profiles,
     selected: Option<Arc<Entry>>,
     color: Color,
@@ -202,7 +202,11 @@ impl Live {
         self.origin.elapsed().as_nanos() as u64
     }
 
-    // Called by the producer with the previous group back in its possession.
+    pub(in crate::layer::swapchain::direct) fn epoch(&self) -> u64 {
+        self.counts.replacements
+    }
+
+    // Reserve on the producer before publishing this source.
     pub(in crate::layer::swapchain::direct) fn reserve(
         &mut self,
         device: &ash::Device,
@@ -260,13 +264,14 @@ impl Live {
     }
 
     // Only replacement needs a host observation of the previous transfer.
-    // Its real copy fence covers all earlier reads on the presentation queue.
-    pub(super) fn run(
+    // The single-group path uses its real fence. The mixed ring also
+    // requires every outstanding worker completion and the last GPU release.
+    pub(in crate::layer::swapchain::direct) fn run(
         &mut self,
         owner: &Factory,
         extent: vk::Extent2D,
         source: vk::Image,
-        previous: Option<vk::Fence>,
+        previous: super::Previous,
         fault: Option<super::Interrupt>,
         caller: Option<&mut super::Caller<'_>>,
     ) -> Result<usize> {
@@ -280,10 +285,21 @@ impl Live {
             self.now(),
             |resources| Generator::create(owner, setup, color, extent, resources),
             |old| {
-                // SAFETY: the previous copy fence remains owned by this
-                // worker until a later output reuses its slot.
-                let transferred = previous
-                    .is_none_or(|f| unsafe { owner.device.get_fence_status(f) } == Ok(true));
+                // SAFETY: the slot fence remains live until the next copy.
+                // The mixed release timeline belongs to the swapchain pool.
+                let transferred = match previous {
+                    super::Previous::Fence(fence) => fence
+                        .is_none_or(|f| unsafe { owner.device.get_fence_status(f) } == Ok(true)),
+                    super::Previous::Ring {
+                        pending,
+                        release: (handle, value),
+                    } => {
+                        !pending
+                            && (value == 0
+                                || unsafe { owner.device.get_semaphore_counter_value(handle) }
+                                    .is_ok_and(|done| done >= value))
+                    }
+                };
                 if transferred && old.context.as_ref().is_some_and(|c| c.ready() == Ok(true)) {
                     Drain::Idle
                 } else {
@@ -293,7 +309,7 @@ impl Live {
         );
         match handoff {
             Handoff::Committed { retired, revision } => {
-                // SAFETY: the copy fence and provider both established idle.
+                // SAFETY: the worker and provider have both established idle.
                 unsafe { retired.free(&owner.device) };
                 self.counts.replacements += 1;
                 let _ = writeln!(

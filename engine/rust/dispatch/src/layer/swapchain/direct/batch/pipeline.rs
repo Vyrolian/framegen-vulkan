@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! The presenting thread owns the exchange and borrows the caller queue.
+//! Only the worker touches lower images. One completion reserves one set
+//! until the worker has submitted the last read and returned its release.
+use super::super::{
+    generation::{Caller, Exchange, Generated, Live, Previous},
+    Bridge, Direct, Factory, Job, Lane, Pool, SLOTS,
+};
+use super::{
+    present, wait_until, with_stages, Group, Mailbox, Metadata, Result, Slots, Status, FAILED, MAX,
+    UNSUPPORTED,
+};
+use crate::layer::surface::Trace;
+use ash::vk;
+use std::{
+    io::Write,
+    mem,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+mod readiness;
+pub(super) use readiness::Delivery;
+
+type Worker = Mailbox<Task, Reply>;
+type Published = Arc<[AtomicU64; SLOTS]>;
+
+pub(super) struct Plan {
+    pub count: usize,
+    pub generated: Generated,
+    epoch: u64,
+    times: [Instant; MAX],
+    arrival: Instant,
+    capped: bool,
+    set: usize,
+    replaceable: bool,
+    published: Published,
+}
+
+struct Packet {
+    job: Job,
+    plan: Plan,
+    metadata: Metadata,
+    arrival_ns: u64,
+}
+
+pub(super) struct Task {
+    // On mixed output this moves to the worker once, then stays there.
+    group: Option<Box<Group>>,
+    packet: Option<Packet>,
+}
+
+impl Task {
+    pub fn serial(group: Box<Group>) -> Self {
+        Self {
+            group: Some(group),
+            packet: None,
+        }
+    }
+    pub fn retrieve() -> Self {
+        Self {
+            group: None,
+            packet: None,
+        }
+    }
+}
+
+pub(super) enum Reply {
+    Group(Box<Group>),
+    Done {
+        set: usize,
+        generated: usize,
+        release: u64,
+        status: Status,
+    },
+}
+
+pub(super) fn start(mixed: bool) -> Result<Worker> {
+    let mut retained = None;
+    Mailbox::bounded(if mixed { SLOTS } else { 1 }, move |task: Task| {
+        let Some(packet) = task.packet else {
+            if let Some(mut group) = task.group {
+                if let Err(error) = group.deliver(None) {
+                    let _ = group.abort(error);
+                }
+                group.len = 0;
+                return Reply::Group(group);
+            }
+            return Reply::Group(retained.take().expect("worker owns the lower swapchain"));
+        };
+        if let Some(group) = task.group {
+            retained = Some(group);
+        }
+        let group = retained
+            .as_mut()
+            .expect("first packet supplies the lower swapchain");
+        let Plan { set, count, .. } = packet.plan;
+        packet.plan.published[set].store(0, Ordering::Release);
+        group.direct.resources.epoch = packet.plan.epoch;
+        group.len = 1;
+        group.metadata = packet.metadata;
+        group.jobs[0] = Some(packet.job);
+        if let Some(trace) = &mut group.direct.trace {
+            trace.source_at(packet.arrival_ns);
+        }
+        let before = group.direct.copies;
+        let result = match group.direct.failure {
+            Some(error) => Err(error),
+            None if group.direct.owner.health.lost() => Err(Status::ERROR_DEVICE_LOST),
+            None => group.deliver(Some(&packet.plan)),
+        };
+        let status = match result {
+            Ok(()) => Status::SUCCESS,
+            Err(error) => group.abort(error),
+        };
+        group.len = 0;
+        // Only this worker submits on this pool's compute lane. The real
+        // release covers all preceding generated reads on that queue.
+        let release = group
+            .direct
+            .pool
+            .submitted(Lane::Compute)
+            .map_or(0, |p| p.1);
+        Reply::Done {
+            set,
+            generated: if group.direct.copies - before > 1 {
+                count
+            } else {
+                0
+            },
+            release,
+            status,
+        }
+    })
+}
+
+pub(super) struct Producer {
+    owner: Arc<Factory>,
+    pool: Arc<Pool>,
+    sources: Vec<vk::Image>,
+    bridges: Vec<Bridge>,
+    live: Box<Live>,
+    extent: vk::Extent2D,
+    modes: Vec<vk::PresentModeKHR>,
+    mode: vk::PresentModeKHR,
+    id2: bool,
+    timing: bool,
+    trace: bool,
+    published: Published,
+    next: usize,
+    releases: [u64; SLOTS],
+    failure: Option<Status>,
+    depth: usize,
+    joins: u64,
+    retainable: bool,
+    pub stopping: Arc<AtomicBool>,
+}
+
+impl Producer {
+    pub fn take(d: &mut Direct, mode: vk::PresentModeKHR) -> Self {
+        let Some(Exchange::Live(live)) = d.resources.generator.take() else {
+            unreachable!("mixed output requires the live attached provider")
+        };
+        Self {
+            owner: d.owner.clone(),
+            pool: d.pool.clone(),
+            sources: d.resources.sources.clone(),
+            bridges: mem::take(&mut d.resources.bridges),
+            live,
+            extent: d.extent,
+            modes: d.modes.clone(),
+            mode,
+            id2: d.id2,
+            timing: d.timing,
+            trace: d.trace.is_some(),
+            published: Arc::default(),
+            next: 0,
+            releases: [0; SLOTS],
+            failure: None,
+            depth: 0,
+            joins: 0,
+            retainable: false,
+            stopping: d.resources.stopping.clone(),
+        }
+    }
+
+    pub fn restore(self, d: &mut Direct) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "framegen-vulkan: mixed render sets={SLOTS} peak_pending={} oldest_joins={}",
+            self.depth,
+            self.joins
+        );
+        d.resources.generator = Some(Exchange::Live(self.live));
+        d.resources.bridges = self.bridges;
+        if let Some(error) = self.failure {
+            let _ = d.stop(error);
+        }
+    }
+
+    fn fail(&mut self, error: Status) -> Status {
+        self.owner.health.observe(error);
+        self.pool.report(error);
+        if error == Status::ERROR_DEVICE_LOST {
+            self.failure = Some(error);
+        }
+        *self.failure.get_or_insert(error)
+    }
+
+    pub fn collect(&mut self, worker: &mut Worker, block: bool, retain: usize) -> Status {
+        while worker.depth() > retain {
+            match worker.receive(block) {
+                Ok(Some(Reply::Done {
+                    set,
+                    generated,
+                    release,
+                    status,
+                })) => {
+                    self.releases[set] = release;
+                    if status == Status::SUCCESS {
+                        self.live.delivered(generated);
+                    } else {
+                        let _ = self.fail(status);
+                    }
+                }
+                Ok(None) => return self.failure.unwrap_or(Status::NOT_READY),
+                _ => return self.fail(FAILED),
+            }
+        }
+        self.failure.unwrap_or(Status::SUCCESS)
+    }
+
+    pub fn admit(&mut self, worker: &mut Worker) -> Status {
+        let result = self.collect(worker, false, 0);
+        if result != Status::NOT_READY {
+            return result;
+        }
+        if !self.retainable {
+            return self.collect(worker, true, 0);
+        }
+        if worker.depth() == SLOTS {
+            self.joins += 1;
+            return self.collect(worker, true, SLOTS - 1);
+        }
+        Status::SUCCESS
+    }
+
+    pub fn present(
+        &mut self,
+        worker: &mut Worker,
+        group: &mut Option<Box<Group>>,
+        call: present::Managed<'_>,
+    ) -> Status {
+        if !self.owner.queues.contains(&call.queue) {
+            return UNSUPPORTED;
+        }
+        // SAFETY: read the original singleton chain only during this call.
+        let mut metadata = match unsafe { Metadata::read(call.chain, &self.modes, self.id2) } {
+            Ok(value) if !value.timed() || self.timing => value,
+            Ok(_) => return UNSUPPORTED,
+            Err(error) => return error,
+        };
+        let synchronous = metadata.identified() || metadata.timed();
+        let mode = metadata.mode().unwrap_or(self.mode);
+        const FIFO_LATEST_READY: vk::PresentModeKHR = vk::PresentModeKHR::from_raw(1_000_361_000);
+        let replaceable = !synchronous
+            && mode == self.mode
+            && matches!(
+                mode,
+                vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX | FIFO_LATEST_READY
+            );
+        self.mode = mode;
+        let arrival = Instant::now();
+        let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
+        let deadline = self.live.reserve(&self.owner.device);
+        let set = self.next;
+        let fence = metadata.take_fence();
+        let stage = with_stages(call.waits.len(), |masks| {
+            let (mut job, bridge) =
+                Direct::reserve_source(&self.owner, &self.pool, &mut self.bridges, &call)?;
+            let waits = if bridge.is_some() {
+                bridge.as_slice()
+            } else {
+                call.waits
+            };
+            let release = self.pool.submitted(Lane::Compute).ok_or(FAILED)?;
+            let mut caller = Caller {
+                queue: call.queue,
+                waits,
+                reuse: (release.0, self.releases[set]),
+                set,
+                accepted: None,
+            };
+            let count = self.live.run(
+                &self.owner,
+                self.extent,
+                self.sources[job.index() as usize],
+                Previous::Ring {
+                    pending: worker.pending(),
+                    release,
+                },
+                None,
+                Some(&mut caller),
+            )?;
+            if let Some(point) = caller.accepted {
+                job.after_source(point);
+            }
+            if caller.accepted.is_none() || fence != vk::Fence::null() {
+                // SAFETY: consume either the source timeline point or the binaries once.
+                unsafe { job.stage_for_compute(waits, masks, fence) }.result()?;
+            }
+            Ok((job, count))
+        });
+        let (job, count) = match stage {
+            Ok(staged) => staged,
+            Err(error) => return self.fail(error),
+        };
+        call.hand_off();
+        let generated = self.live.runtime.active().snapshot(set);
+        let times = self.live.targets(deadline, count + 1);
+        let plan = Plan {
+            epoch: self.live.epoch(),
+            count,
+            generated,
+            times,
+            arrival,
+            capped: deadline.is_some(),
+            set,
+            replaceable,
+            published: self.published.clone(),
+        };
+        let overlap = plan.released() && !synchronous;
+        if overlap {
+            // Only accepted provider submissions can become replacement candidates.
+            self.published[set].store(plan.generated.ready().unwrap_or(0), Ordering::Release);
+        }
+        let packet = Packet {
+            job,
+            plan,
+            metadata,
+            arrival_ns,
+        };
+        if let Err(error) = worker.submit(Task {
+            group: group.take(),
+            packet: Some(packet),
+        }) {
+            return self.fail(error);
+        }
+        self.retainable = overlap;
+        self.next = (set + 1) % SLOTS;
+        self.depth = self.depth.max(worker.depth());
+        if let Some(deadline) = deadline {
+            wait_until(deadline);
+        }
+        if synchronous {
+            return self.collect(worker, true, 0);
+        }
+        Status::SUCCESS
+    }
+}

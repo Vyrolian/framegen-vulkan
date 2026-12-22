@@ -128,13 +128,18 @@ pub(super) struct Mailbox<T, R> {
     requests: Option<SyncSender<T>>,
     replies: Receiver<R>,
     thread: Option<JoinHandle<()>>,
-    pending: bool,
+    pending: usize,
+    limit: usize,
 }
 
 impl<T: Send + 'static, R: Send + 'static> Mailbox<T, R> {
-    pub fn start(mut present: impl FnMut(T) -> R + Send + 'static) -> Result<Self> {
-        let (requests, jobs) = sync_channel(1);
-        let (done, replies) = sync_channel(1);
+    pub fn start(present: impl FnMut(T) -> R + Send + 'static) -> Result<Self> {
+        Self::bounded(1, present)
+    }
+
+    pub fn bounded(limit: usize, mut present: impl FnMut(T) -> R + Send + 'static) -> Result<Self> {
+        let (requests, jobs) = sync_channel(limit);
+        let (done, replies) = sync_channel(limit);
         let thread = Builder::new()
             .name("fgvk-present".into())
             .spawn(move || {
@@ -149,16 +154,21 @@ impl<T: Send + 'static, R: Send + 'static> Mailbox<T, R> {
             requests: Some(requests),
             replies,
             thread: Some(thread),
-            pending: false,
+            pending: 0,
+            limit,
         })
     }
 
     pub fn pending(&self) -> bool {
+        self.pending != 0
+    }
+
+    pub fn depth(&self) -> usize {
         self.pending
     }
 
     pub fn submit(&mut self, request: T) -> Result<()> {
-        if self.pending {
+        if self.pending == self.limit {
             return Err(FAILED);
         }
         self.requests
@@ -166,14 +176,14 @@ impl<T: Send + 'static, R: Send + 'static> Mailbox<T, R> {
             .ok_or(FAILED)?
             .send(request)
             .map_err(|_| FAILED)?;
-        self.pending = true;
+        self.pending += 1;
         Ok(())
     }
 
     // A disconnected worker leaves the request outstanding. Its lower call
     // may have consumed the image, so retirement must fail closed.
     pub fn receive(&mut self, block: bool) -> Result<Option<R>> {
-        if !self.pending {
+        if !self.pending() {
             return Ok(None);
         }
         let reply = if block {
@@ -185,14 +195,14 @@ impl<T: Send + 'static, R: Send + 'static> Mailbox<T, R> {
                 Err(TryRecvError::Disconnected) => return Err(FAILED),
             }
         };
-        self.pending = false;
+        self.pending -= 1;
         Ok(Some(reply))
     }
 }
 
 impl<T, R> Drop for Mailbox<T, R> {
     fn drop(&mut self) {
-        // Only one reply can be outstanding, so the worker never needs the
+        // Each submitted task reserves a reply, so the worker never needs the
         // receiver to run in order to exit after this disconnect.
         drop(self.requests.take());
         if let Some(thread) = self.thread.take() {
@@ -206,6 +216,31 @@ mod tests {
     use super::*;
     use ash::vk::Handle;
     use std::{sync::mpsc::channel, thread};
+
+    #[test]
+    fn full_render_ring_joins_only_the_oldest_and_preserves_two_newer_batches() {
+        let (permit, wait) = channel();
+        let mut worker = Mailbox::bounded(3, move |input| {
+            wait.recv().unwrap();
+            input
+        })
+        .unwrap();
+        for input in 1..=3 {
+            worker.submit(input).unwrap();
+        }
+        assert_eq!(worker.depth(), 3);
+        assert_eq!(worker.submit(4), Err(FAILED));
+        assert_eq!(worker.receive(false), Ok(None));
+        permit.send(()).unwrap();
+        assert_eq!(worker.receive(true), Ok(Some(1)));
+        assert_eq!(worker.depth(), 2);
+        worker.submit(4).unwrap();
+        for expected in 2..=4 {
+            permit.send(()).unwrap();
+            assert_eq!(worker.receive(true), Ok(Some(expected)));
+        }
+        assert!(!worker.pending());
+    }
 
     fn request(index: u32) -> Request {
         Request {

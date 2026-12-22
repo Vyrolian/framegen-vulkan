@@ -140,6 +140,10 @@ impl Metadata {
         self.id.is_some()
     }
 
+    pub(in crate::layer::swapchain::direct) fn mode(self) -> Option<Mode> {
+        self.mode
+    }
+
     pub(in crate::layer::swapchain::direct) fn has_mode(self) -> bool {
         self.mode.is_some()
     }

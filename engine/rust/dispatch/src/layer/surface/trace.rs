@@ -292,8 +292,16 @@ impl Trace {
     }
 
     pub(in crate::layer) fn source(&mut self) {
+        self.source_at(now());
+    }
+
+    pub(in crate::layer) fn arrival_time() -> u64 {
+        now()
+    }
+
+    pub(in crate::layer) fn source_at(&mut self, arrival: u64) {
         self.source += 1;
-        self.arrival = now();
+        self.arrival = arrival;
     }
 
     pub(in crate::layer) fn present(
