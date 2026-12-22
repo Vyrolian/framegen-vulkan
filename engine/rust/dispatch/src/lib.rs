@@ -4,6 +4,8 @@
 //! Layer ABI helpers. No linked Vulkan loader or global layer state.
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod acquire;
+#[cfg(feature = "backend-probe")]
+pub mod backend;
 pub mod copy;
 pub mod device;
 mod device_sizes;

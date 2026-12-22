@@ -8,10 +8,12 @@ license = "GPL-3.0-only"
 [dependencies]
 fgvk-policy = { path = "../policy", optional = true }
 ash = { version = "0.38", default-features = false, features = ["debug"] }
+libloading = { version = "0.8.9", optional = true }
 
 [features]
 driver-probe = ["ash/linked"]
 layer-probe = ["dep:fgvk-policy"]
+backend-probe = ["dep:libloading", "dep:fgvk-policy"]
 
 [[example]]
 name = "queue-probe"
@@ -25,3 +27,7 @@ required-features = ["layer-probe"]
 [[example]]
 name = "private-probe"
 required-features = ["driver-probe"]
+
+[[example]]
+name = "backend-probe"
+required-features = ["driver-probe", "backend-probe"]
