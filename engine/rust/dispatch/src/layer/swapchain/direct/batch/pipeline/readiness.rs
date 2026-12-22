@@ -5,7 +5,7 @@ use crate::release;
 
 use super::{vk, Duration, Instant, Ordering, Plan, Result, Slots, Status, SLOTS};
 
-pub(in super::super) enum Delivery {
+pub(in super::super) enum Outcome {
     Show(Slots),
     RealOnly,
     Replace,
@@ -59,7 +59,7 @@ impl Plan {
         &self,
         device: &ash::Device,
         previous: Option<Instant>,
-    ) -> Result<Delivery> {
+    ) -> Result<Outcome> {
         let mut times = self.times;
         let outputs = self.count + 1;
         let released = self.released();
@@ -80,7 +80,7 @@ impl Plan {
                 unsafe { device.wait_semaphores(&wait, budget.as_nanos() as u64) }
             })?;
             if !complete {
-                return Ok(Delivery::RealOnly);
+                return Ok(Outcome::RealOnly);
             }
             if running {
                 self.finished.set(self.source, release::now());
@@ -95,7 +95,7 @@ impl Plan {
                     && unsafe { device.get_semaphore_counter_value(self.generated.timeline)? }
                         >= next
                 {
-                    return Ok(Delivery::Replace);
+                    return Ok(Outcome::Replace);
                 }
             }
 
@@ -104,7 +104,7 @@ impl Plan {
                 *target += shift;
             }
         }
-        Ok(Delivery::Show(Slots::new(
+        Ok(Outcome::Show(Slots::new(
             times, outputs, released, previous,
         )))
     }

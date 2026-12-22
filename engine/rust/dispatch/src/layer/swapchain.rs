@@ -4,6 +4,7 @@
 //! Per-device WSI forwarding and opt-in private copy probe.
 mod direct;
 mod guarded;
+mod ids;
 mod reflex;
 use super::{dispatch_key, Alloc, Proc, DEVICES, FAILED};
 use crate::{
@@ -18,6 +19,7 @@ use crate::{
 use ash::vk::{self, Handle, Result as Status};
 pub(super) use direct::{gamescope, Profiles};
 use direct::{Allow, Factory, Route};
+use ids::Answer;
 use std::{
     ffi::CStr,
     io::Write,
@@ -59,6 +61,7 @@ pub(super) fn wrap(name: &[u8], lower: Proc) -> Proc {
 }
 
 /// VkPresentWait2InfoKHR, newer than the bindings.
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct PresentWait2 {
     s_type: vk::StructureType,
@@ -73,6 +76,7 @@ pub(super) struct State {
     live: Registry<Route>,
     origins: super::surface::Origins,
     outputs: super::dmabuf::Outputs,
+    ids: ids::Deliveries,
     factory: Option<Arc<Factory>>,
     release_ext: Option<vk::PFN_vkReleaseSwapchainImagesEXT>,
     release_khr: Option<vk::PFN_vkReleaseSwapchainImagesEXT>,
@@ -124,6 +128,7 @@ impl State {
                 live: Registry::default(),
                 origins: instance.origins.clone(),
                 outputs: Default::default(),
+                ids: Default::default(),
                 factory: if created.queues.is_some()
                     && (instance.private_probe || instance.independent)
                 {
@@ -520,6 +525,7 @@ unsafe extern "system" fn destroy(
     unsafe {
         let _ = with_state(device.as_raw(), |state| {
             state.reflex.forget(swapchain);
+            state.ids.forget(swapchain);
             let _transport = state.outputs.remove(swapchain);
             if let Some(removed) = state.live.remove(swapchain) {
                 if let Removed::Managed { context, .. } = removed {
@@ -735,9 +741,12 @@ unsafe extern "system" fn wait_present(
                 return FAILED;
             };
             let started = release::now();
-            let status = match state.outputs.wait(swapchain, id, timeout) {
-                Some(status) => status,
-                None => lower(device, swapchain, id, timeout),
+            let status = match state.ids.wait(swapchain, id, timeout) {
+                Answer::Layer(status) => status,
+                Answer::Driver(left) => state
+                    .outputs
+                    .wait(swapchain, id, left)
+                    .unwrap_or_else(|| lower(device, swapchain, id, left)),
             };
             hold_present(swapchain, id, timeout, started, status)
         })
@@ -757,12 +766,18 @@ unsafe extern "system" fn wait_present2(
             };
             let started = release::now();
             let request = &*info;
-            let status = match state
-                .outputs
-                .wait(swapchain, request.present_id, request.timeout)
-            {
-                Some(status) => status,
-                None => lower(device, swapchain, info),
+            let id = request.present_id;
+            let status = match state.ids.wait(swapchain, id, request.timeout) {
+                Answer::Layer(status) => status,
+                Answer::Driver(left) => {
+                    state.outputs.wait(swapchain, id, left).unwrap_or_else(|| {
+                        let remaining = PresentWait2 {
+                            timeout: left,
+                            ..*request
+                        };
+                        lower(device, swapchain, &remaining)
+                    })
+                }
             };
             let info = request;
             hold_present(swapchain, info.present_id, info.timeout, started, status)

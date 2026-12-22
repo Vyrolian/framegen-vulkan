@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! One worker owns lower output. The mixed producer can keep three submitted
 //! batches in flight. The serial probes hand over the whole group.
+use super::super::ids::Delivery;
 use super::{
     generation::Exchange,
     output::{id::Metadata, Mailbox},
@@ -61,6 +62,8 @@ struct Group {
     metadata: Metadata,
     submitted_modes: u64,
     submitted_ids: u64,
+    /// Only the shared worker returns presents before their IDs settle.
+    ids: Option<Arc<Delivery>>,
 }
 
 impl Group {
@@ -137,8 +140,8 @@ impl Group {
         let mut slots = if let Some(plan) = frame {
             self.operation = "readiness";
             match plan.prepare(&d.owner.device, self.previous_start)? {
-                pipeline::Delivery::Show(slots) => Some(slots),
-                pipeline::Delivery::RealOnly => {
+                pipeline::Outcome::Show(slots) => Some(slots),
+                pipeline::Outcome::RealOnly => {
                     if let Some(trace) = &d.trace {
                         trace.skipped(generated, Skip::Readiness);
                     }
@@ -146,7 +149,7 @@ impl Group {
                     outputs = 1;
                     Some(Slots::new([Instant::now(); MAX], 1, false, None))
                 }
-                pipeline::Delivery::Replace => {
+                pipeline::Outcome::Replace => {
                     if let Some(trace) = &d.trace {
                         trace.skipped(generated, Skip::Replaced);
                     }
@@ -154,6 +157,7 @@ impl Group {
                     // SAFETY: no lower acquire or copy has started. The job
                     // owns the source dependency and any graphics handoff.
                     unsafe { job.release(&[], vk::Fence::null()) }.result()?;
+                    self.settle(self.metadata.id(), false);
                     return Ok(());
                 }
             }
@@ -250,6 +254,11 @@ impl Group {
                 None => submit(),
             };
             d.trace = trace;
+            if let (Some(ids), Some(id)) = (&self.ids, metadata.id()) {
+                if matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
+                    ids.settle(id, true);
+                }
+            }
             if status == Status::SUBOPTIMAL_KHR || (status == Status::SUCCESS && suboptimal) {
                 d.pool.report(Status::SUBOPTIMAL_KHR);
             } else {
@@ -260,6 +269,12 @@ impl Group {
             live.delivered(generated);
         }
         Ok(())
+    }
+
+    fn settle(&self, id: Option<u64>, presented: bool) {
+        if let (Some(ids), Some(id)) = (&self.ids, id) {
+            ids.settle(id, presented);
+        }
     }
 
     fn abort(&mut self, error: Status) -> Status {
@@ -292,6 +307,9 @@ impl Group {
             }
         }
         self.len = 0;
+        if let Some(ids) = &self.ids {
+            ids.fail(error);
+        }
         error
     }
 }
@@ -334,8 +352,11 @@ impl Scheduled {
             .direct
             .clone()
             .map(|output| (output, direct.modes.clone()));
-        if direct.owner.sharing.is_some() {
-            self.producer = Some(Box::new(Producer::take(&mut direct, mode)));
+        let shared = direct.owner.sharing.is_some();
+        let ids = shared.then(|| state.ids.track(handle));
+        if let Some(ids) = &ids {
+            let producer = Producer::take(&mut direct, mode, ids.clone());
+            self.producer = Some(Box::new(producer));
         }
         self.group = Some(Box::new(Group {
             direct,
@@ -353,6 +374,7 @@ impl Scheduled {
             metadata: Metadata::default(),
             submitted_modes: 0,
             submitted_ids: 0,
+            ids,
         }));
         self
     }

@@ -397,6 +397,7 @@ impl Factory {
                 // SAFETY: no submission can reference unpublished resources.
                 unsafe { resources.free(&self.device, pool) };
                 state.outputs.remove(handle);
+                state.ids.forget(handle);
                 return Err(error);
             }
         };
@@ -448,6 +449,7 @@ impl Factory {
         };
         publish(&state.live, handle, route, images).inspect_err(|_| {
             state.outputs.remove(handle);
+            state.ids.forget(handle);
         })
     }
 }

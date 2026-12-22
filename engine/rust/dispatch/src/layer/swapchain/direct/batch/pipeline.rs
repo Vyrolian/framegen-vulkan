@@ -9,8 +9,8 @@ use super::super::{
     Bridge, Direct, Factory, Job, Lane, Pool, SLOTS,
 };
 use super::{
-    present, wait_until, with_stages, Group, Mailbox, Metadata, Result, Slots, Status, FAILED, MAX,
-    UNSUPPORTED,
+    present, wait_until, with_stages, Delivery, Group, Mailbox, Metadata, Result, Slots, Status,
+    FAILED, MAX, UNSUPPORTED,
 };
 use crate::{
     layer::surface::{Frame, Trace},
@@ -28,7 +28,7 @@ use std::{
 };
 
 mod readiness;
-pub(super) use readiness::Delivery;
+pub(super) use readiness::Outcome;
 
 type Worker = Mailbox<Task, Reply>;
 type Published = Arc<[AtomicU64; SLOTS]>;
@@ -164,11 +164,12 @@ pub(super) struct Producer {
     depth: usize,
     joins: u64,
     retainable: bool,
+    ids: Arc<Delivery>,
     pub stopping: Arc<AtomicBool>,
 }
 
 impl Producer {
-    pub fn take(d: &mut Direct, mode: vk::PresentModeKHR) -> Self {
+    pub fn take(d: &mut Direct, mode: vk::PresentModeKHR, ids: Arc<Delivery>) -> Self {
         let Some(Exchange::Live(live)) = d.resources.generator.take() else {
             unreachable!("mixed output requires the live attached provider")
         };
@@ -191,6 +192,7 @@ impl Producer {
             depth: 0,
             joins: 0,
             retainable: false,
+            ids,
             stopping: d.resources.stopping.clone(),
         }
     }
@@ -220,6 +222,7 @@ impl Producer {
     fn fail(&mut self, error: Status) -> Status {
         self.owner.health.observe(error);
         self.pool.report(error);
+        self.ids.fail(error);
         if error == Status::ERROR_DEVICE_LOST {
             self.failure = Some(error);
         }
@@ -283,7 +286,9 @@ impl Producer {
             Err(error) => return error,
         };
         let fence = metadata.take_fence();
-        let synchronous = metadata.identified() || metadata.timed();
+        // The driver has to know an explicit target time before the caller
+        // reads its timing back. IDs have their own registry.
+        let synchronous = metadata.timed();
         let mode = metadata.mode().unwrap_or(self.mode);
         const FIFO_LATEST_READY: vk::PresentModeKHR = vk::PresentModeKHR::from_raw(1_000_361_000);
         let replaceable = !synchronous
@@ -406,6 +411,9 @@ impl Producer {
         } else {
             Frame::default()
         };
+        if let Some(id) = metadata.id() {
+            self.ids.accept(id);
+        }
         let packet = Packet {
             job,
             plan,
