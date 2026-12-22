@@ -1,53 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Native WSI forwarding. This probe publishes no managed swapchains.
+//! Per-device WSI forwarding and opt-in synchronous copy probe.
+mod direct;
 use super::{dispatch_key, Alloc, Proc, DEVICES, FAILED};
-use crate::{acquire::Deferred, contain, loader, present, registry::Registry, wsi};
+use crate::{
+    contain,
+    device::Created,
+    present,
+    registry::{Registry, Removed},
+    wsi,
+};
 use ash::vk::{self, Handle, Result as Status};
+use direct::{Direct, Factory};
 use std::{
-    convert::Infallible,
     ffi::CStr,
     io::Write,
     mem,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::Arc,
 };
-
-// A native-only registry cannot construct a managed entry.
-impl Deferred for Infallible {
-    fn retained(&self) -> bool {
-        match *self {}
-    }
-    fn pending(&self) -> bool {
-        match *self {}
-    }
-    fn overlap(&self) -> bool {
-        match *self {}
-    }
-    fn complete(&mut self, _: u64, _: bool) -> Status {
-        match *self {}
-    }
-    fn poll_spare(&mut self, _: impl FnOnce() -> Status) -> Status {
-        match *self {}
-    }
-    fn wait_overlap(&mut self, _: u64, _: impl FnMut() -> Status) -> Status {
-        match *self {}
-    }
-}
-impl wsi::Application for Infallible {
-    fn retired(&self) -> bool {
-        match *self {}
-    }
-    fn release_in_ns(&mut self) -> Option<u64> {
-        match *self {}
-    }
-    fn released(&mut self, _: u64, _: bool) {
-        match *self {}
-    }
-    fn observe_internal_acquire(&mut self) {
-        match *self {}
-    }
-}
 
 pub(super) fn wrap(name: &[u8], lower: Proc) -> Proc {
     lower?;
@@ -57,13 +29,22 @@ pub(super) fn wrap(name: &[u8], lower: Proc) -> Proc {
         b"vkGetSwapchainImagesKHR" => proc_address!(enumerate, vk::PFN_vkGetSwapchainImagesKHR),
         b"vkAcquireNextImageKHR" => proc_address!(acquire, vk::PFN_vkAcquireNextImageKHR),
         b"vkAcquireNextImage2KHR" => proc_address!(acquire2, vk::PFN_vkAcquireNextImage2KHR),
+        b"vkReleaseSwapchainImagesEXT" => {
+            proc_address!(release_ext, vk::PFN_vkReleaseSwapchainImagesEXT)
+        }
+        b"vkReleaseSwapchainImagesKHR" => {
+            proc_address!(release_khr, vk::PFN_vkReleaseSwapchainImagesEXT)
+        }
         b"vkQueuePresentKHR" => proc_address!(queue_present, vk::PFN_vkQueuePresentKHR),
         _ => lower,
     }
 }
 
 pub(super) struct State {
-    live: Registry<Infallible>,
+    live: Registry<Direct>,
+    factory: Option<Arc<Factory>>,
+    release_ext: Option<vk::PFN_vkReleaseSwapchainImagesEXT>,
+    release_khr: Option<vk::PFN_vkReleaseSwapchainImagesEXT>,
     create: vk::PFN_vkCreateSwapchainKHR,
     destroy: vk::PFN_vkDestroySwapchainKHR,
     enumerate: vk::PFN_vkGetSwapchainImagesKHR,
@@ -76,7 +57,13 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) unsafe fn load(device: &loader::Device) -> Result<Self, Status> {
+    pub(super) unsafe fn load(
+        instance: &super::Instance,
+        physical: vk::PhysicalDevice,
+        created: &Created,
+        barriers: &super::barrier::Commands,
+    ) -> Result<Self, Status> {
+        let device = &created.device;
         let resolve = |name: &CStr| {
             // SAFETY: called with the resolver for this device.
             unsafe { (device.get_proc)(device.handle, name.as_ptr()) }
@@ -85,6 +72,22 @@ impl State {
         unsafe {
             Ok(Self {
                 live: Registry::default(),
+                factory: if instance.private_probe {
+                    Some(Factory::new(
+                        &instance.lower,
+                        physical,
+                        created,
+                        barriers.layouts.clone(),
+                    )?)
+                } else {
+                    None
+                },
+                release_ext: mem::transmute::<Proc, Option<vk::PFN_vkReleaseSwapchainImagesEXT>>(
+                    resolve(c"vkReleaseSwapchainImagesEXT"),
+                ),
+                release_khr: mem::transmute::<Proc, Option<vk::PFN_vkReleaseSwapchainImagesEXT>>(
+                    resolve(c"vkReleaseSwapchainImagesKHR"),
+                ),
                 create: mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCreateSwapchainKHR>(
                     resolve(c"vkCreateSwapchainKHR").ok_or(FAILED)?,
                 ),
@@ -116,7 +119,7 @@ impl State {
         }
     }
 
-    fn device(&self, handle: vk::Device) -> wsi::Device<'_, Infallible> {
+    fn device(&self, handle: vk::Device) -> wsi::Device<'_, Direct> {
         wsi::Device {
             handle,
             live: &self.live,
@@ -126,7 +129,12 @@ impl State {
     pub(super) fn summary(&self) {
         let _ = writeln!(
             std::io::stderr(),
-            "framegen-vulkan: native enumerated={} acquired={} presented={}",
+            "framegen-vulkan: {} enumerated={} acquired={} presented={}",
+            if self.factory.is_some() {
+                "managed"
+            } else {
+                "native"
+            },
             self.enumerated.load(Relaxed),
             self.acquired.load(Relaxed),
             self.presented.load(Relaxed)
@@ -164,10 +172,17 @@ unsafe extern "system" fn create(
             if handle == vk::SwapchainKHR::null() {
                 return FAILED;
             }
-            if state.live.publish(handle, None).is_err() {
+            let published = contain(Err(FAILED), || match &state.factory {
+                Some(factory) => factory.publish(state, handle, &*info),
+                None => state
+                    .live
+                    .publish(handle, None)
+                    .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY),
+            });
+            if let Err(error) = published {
                 (state.destroy)(device, handle, alloc);
                 output.write(vk::SwapchainKHR::null());
-                return Status::ERROR_OUT_OF_HOST_MEMORY;
+                return error;
             }
             let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe swapchain create");
             result
@@ -183,7 +198,16 @@ unsafe extern "system" fn destroy(
     // SAFETY: the application owns retirement and has drained outstanding work.
     unsafe {
         let _ = with_state(device.as_raw(), |state| {
-            if state.live.remove(swapchain).is_some() {
+            if let Some(removed) = state.live.remove(swapchain) {
+                if let Removed::Managed { context, .. } = removed {
+                    if let Err(error) = context.retire(state, swapchain) {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "framegen-vulkan: private retirement failed {error:?}"
+                        );
+                        return error;
+                    }
+                }
                 let _ = writeln!(
                     std::io::stderr(),
                     "framegen-vulkan: probe swapchain destroy"
@@ -274,14 +298,28 @@ unsafe extern "system" fn queue_present(
         with_state(queue.as_raw(), |state| {
             record(
                 &state.presented,
-                present::dispatch(
-                    queue,
-                    info,
-                    &state.lower,
-                    &state.live,
-                    |never, _| match *never {},
-                ),
+                present::dispatch(queue, info, &state.lower, &state.live, |context, call| {
+                    context.present(state, call)
+                }),
             )
         })
     }
 }
+
+macro_rules! release {
+    ($name:ident) => {
+        unsafe extern "system" fn $name(
+            device: vk::Device,
+            info: *const vk::ReleaseSwapchainImagesInfoEXT<'_>,
+        ) -> Status {
+            // SAFETY: both spellings share the same input structure.
+            unsafe {
+                with_state(device.as_raw(), |state| {
+                    state.device(device).release(info, state.$name)
+                })
+            }
+        }
+    };
+}
+release!(release_ext);
+release!(release_khr);

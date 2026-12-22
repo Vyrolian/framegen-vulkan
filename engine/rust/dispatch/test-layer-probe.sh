@@ -77,9 +77,10 @@ done
 if [[ ${1:-} == --wsi ]]; then
     # Keep the compositor's parent environment. Only allow the client to
     # connect to the nested display, with all implicit layers disabled.
+    "${build[@]}" --features driver-probe --example private-probe
     ulimit -c 0
     for order in "$probe:$validation" "$validation:$probe"; do
-        for wsi in xcb xlib wayland; do
+        for wsi in xcb xlib wayland private acquired copied; do
             log="$out/${order%%:*}-$wsi.log"
             echo "framegen-vulkan: testing $wsi with $order"
             env -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u VK_ADD_LAYER_PATH \
@@ -95,12 +96,33 @@ if [[ ${1:-} == --wsi ]]; then
                     else
                         [[ -n $DISPLAY && $DISPLAY != "$2" ]]
                     fi
+                    case "$1" in
+                        private|acquired|copied)
+                            export FGVK_RUST_PROBE_PRIVATE=1 FGVK_RUST_PROBE_FAULT="$1"
+                            exec "$4/private-probe" "$2" ;;
+                    esac
                     vkcube --wsi "$1" --c 60 --width 320 --height 180 --suppress_popups
-                ' probe-client "$wsi" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" >"$log" 2>&1 || {
+                ' probe-client "$wsi" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "$out" >"$log" 2>&1 || {
                     tail -n 40 "$log" >&2
                     exit 1
                 }
-            check_count 'native enumerated=[1-9][0-9]* acquired=60 presented=60$' 1
+            case "$wsi" in
+                private)
+                    check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
+                    check_count 'copies=24 timeline=24 retired=24$' 2
+                    check_count 'client private frames=24 released=1' 2
+                    check_count 'private lower image released' 0 ;;
+                acquired|copied)
+                    copies=3
+                    if [[ $wsi == copied ]]; then copies=4; fi
+                    check_count 'managed enumerated=[1-9][0-9]* acquired=30 presented=27$' 1
+                    check_count 'private lower image released' 1
+                    check_count "copies=$copies timeline=4 retired=3$" 1
+                    check_count 'copies=24 timeline=24 retired=24$' 1
+                    check_count 'client private frames=3 released=1' 1
+                    check_count 'client private frames=24 released=1' 1 ;;
+                *) check_count 'native enumerated=[1-9][0-9]* acquired=60 presented=60$' 1 ;;
+            esac
             created=$(grep -c 'probe swapchain create' "$log" || true)
             if (( created < 1 )); then
                 echo "framegen-vulkan: no swapchain in $log" >&2
@@ -108,7 +130,7 @@ if [[ ${1:-} == --wsi ]]; then
             fi
             check_count 'probe swapchain destroy' "$created"
             check_chain 1 1
-            grep 'framegen-vulkan: native' "$log"
+            grep -E 'framegen-vulkan: (native|managed|private images)' "$log"
         done
     done
 fi

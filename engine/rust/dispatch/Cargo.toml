@@ -20,3 +20,7 @@ required-features = ["driver-probe"]
 name = "probe-layer"
 crate-type = ["cdylib"]
 required-features = ["layer-probe"]
+
+[[example]]
+name = "private-probe"
+required-features = ["driver-probe"]

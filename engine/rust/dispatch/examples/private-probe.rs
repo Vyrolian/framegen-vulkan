@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+//! Controlled Xlib transfer client for the explicit Rust layer. Run only
+//! inside the separate headless server started by test-layer-probe.sh.
+use ash::{
+    ext, khr,
+    vk::{self, ImageLayout as Layout, Result as Status},
+    Entry,
+};
+use std::{
+    ffi::{c_char, c_int, c_uint, c_ulong},
+    process::ExitCode,
+    ptr, slice,
+};
+
+type Result<T> = std::result::Result<T, Status>;
+const FRAMES: usize = 24;
+const TIMEOUT: u64 = 2_000_000_000;
+const INVALID: Status = Status::ERROR_VALIDATION_FAILED_EXT;
+
+#[link(name = "X11")]
+extern "C" {
+    fn XOpenDisplay(name: *const c_char) -> *mut vk::Display;
+    fn XDefaultRootWindow(display: *mut vk::Display) -> vk::Window;
+    fn XCreateSimpleWindow(
+        display: *mut vk::Display,
+        parent: vk::Window,
+        x: c_int,
+        y: c_int,
+        width: c_uint,
+        height: c_uint,
+        border: c_uint,
+        border_color: c_ulong,
+        background: c_ulong,
+    ) -> vk::Window;
+    fn XMapWindow(display: *mut vk::Display, window: vk::Window) -> c_int;
+    fn XSync(display: *mut vk::Display, discard: c_int) -> c_int;
+    fn XDestroyWindow(display: *mut vk::Display, window: vk::Window) -> c_int;
+    fn XCloseDisplay(display: *mut vk::Display) -> c_int;
+}
+
+struct Client {
+    device: ash::Device,
+    swaps: khr::swapchain::Device,
+    maintenance: ext::swapchain_maintenance1::Device,
+    queue: vk::Queue,
+    family: u32,
+}
+
+impl Client {
+    unsafe fn new(
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        family: u32,
+    ) -> Result<Self> {
+        let extensions = [
+            khr::swapchain::NAME.as_ptr(),
+            ext::swapchain_maintenance1::NAME.as_ptr(),
+        ];
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family)
+            .queue_priorities(&[1.0])];
+        let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
+            .swapchain_maintenance1(true);
+        let mut sync = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_extension_names(&extensions)
+            .push_next(&mut maintenance)
+            .push_next(&mut sync);
+        // SAFETY: the selected family supports presentation and graphics.
+        unsafe {
+            let device = instance.create_device(physical, &info, None)?;
+            Ok(Self {
+                swaps: khr::swapchain::Device::new(instance, &device),
+                maintenance: ext::swapchain_maintenance1::Device::new(instance, &device),
+                queue: device.get_device_queue(family, 0),
+                family,
+                device,
+            })
+        }
+    }
+
+    fn paint(
+        &self,
+        cmd: vk::CommandBuffer,
+        image: vk::Image,
+        turn: usize,
+        initial: bool,
+    ) -> Result<()> {
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        let change = |old, new, before| {
+            let access = vk::AccessFlags::TRANSFER_WRITE;
+            let src = if before {
+                vk::AccessFlags::empty()
+            } else {
+                access
+            };
+            let dst = if before {
+                access
+            } else {
+                vk::AccessFlags::empty()
+            };
+            // SAFETY: one complete acquired image and a primary recording command.
+            unsafe {
+                if turn.is_multiple_of(2) {
+                    let barrier = vk::ImageMemoryBarrier::default()
+                        .old_layout(old)
+                        .new_layout(new)
+                        .image(image)
+                        .subresource_range(range)
+                        .src_access_mask(src)
+                        .dst_access_mask(dst)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+                    self.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[barrier],
+                    );
+                } else {
+                    let barriers = [vk::ImageMemoryBarrier2::default()
+                        .old_layout(old)
+                        .new_layout(new)
+                        .image(image)
+                        .subresource_range(range)
+                        .src_access_mask(vk::AccessFlags2::from_raw(u64::from(src.as_raw())))
+                        .dst_access_mask(vk::AccessFlags2::from_raw(u64::from(dst.as_raw())))
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+                    self.device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+                    );
+                }
+            }
+        };
+        // SAFETY: each frame owns a fresh command buffer until the final drain.
+        unsafe {
+            self.device
+                .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            change(
+                if initial {
+                    Layout::UNDEFINED
+                } else {
+                    Layout::PRESENT_SRC_KHR
+                },
+                Layout::TRANSFER_DST_OPTIMAL,
+                true,
+            );
+            let clear = vk::ClearColorValue {
+                float32: [(turn % 2) as f32, (turn % 3) as f32 * 0.5, 0.25, 1.0],
+            };
+            self.device.cmd_clear_color_image(
+                cmd,
+                image,
+                Layout::TRANSFER_DST_OPTIMAL,
+                &clear,
+                &[range],
+            );
+            change(Layout::TRANSFER_DST_OPTIMAL, Layout::PRESENT_SRC_KHR, false);
+            self.device.end_command_buffer(cmd)
+        }
+    }
+
+    fn cycle(&self, info: &vk::SwapchainCreateInfoKHR<'_>, interrupt: bool) -> Result<()> {
+        let d = &self.device;
+        // SAFETY: this process owns all handles. On an error it terminates the
+        // isolated client without guessing which submissions completed.
+        unsafe {
+            let handle = self.swaps.create_swapchain(info, None)?;
+            let images = self.swaps.get_swapchain_images(handle)?;
+            let mut count = 1;
+            let mut prefix = vk::Image::null();
+            let got = (self.swaps.fp().get_swapchain_images_khr)(
+                d.handle(),
+                handle,
+                &mut count,
+                &mut prefix,
+            );
+            if images.len() != info.min_image_count as usize
+                || got != Status::INCOMPLETE
+                || count != 1
+                || images.first() != Some(&prefix)
+            {
+                return Err(INVALID);
+            }
+            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let (released, _) =
+                self.swaps
+                    .acquire_next_image(handle, TIMEOUT, vk::Semaphore::null(), fence)?;
+            d.wait_for_fences(&[fence], true, TIMEOUT)?;
+            self.maintenance.release_swapchain_images(
+                &vk::ReleaseSwapchainImagesInfoEXT::default()
+                    .swapchain(handle)
+                    .image_indices(&[released]),
+            )?;
+            d.destroy_fence(fence, None);
+            let pool = d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(self.family),
+                None,
+            )?;
+            let commands = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(FRAMES as u32),
+            )?;
+            let mut semaphores = Vec::new();
+            let mut seen = vec![false; images.len()];
+            for (turn, command) in commands.into_iter().enumerate() {
+                let acquired = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+                let rendered = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+                semaphores.extend([acquired, rendered]);
+                let (index, _) = if turn.is_multiple_of(2) {
+                    self.swaps
+                        .acquire_next_image(handle, TIMEOUT, acquired, vk::Fence::null())?
+                } else {
+                    self.swaps.acquire_next_image2(
+                        &vk::AcquireNextImageInfoKHR::default()
+                            .swapchain(handle)
+                            .timeout(TIMEOUT)
+                            .semaphore(acquired)
+                            .device_mask(1),
+                    )?
+                };
+                let i = index as usize;
+                if i != (released as usize + 1 + turn) % images.len() {
+                    return Err(INVALID);
+                }
+                self.paint(command, images[i], turn, !seen[i])?;
+                seen[i] = true;
+                let submit = vk::SubmitInfo::default()
+                    .wait_semaphores(slice::from_ref(&acquired))
+                    .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+                    .command_buffers(slice::from_ref(&command))
+                    .signal_semaphores(slice::from_ref(&rendered));
+                d.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+                let mut result = [Status::ERROR_UNKNOWN];
+                let present = vk::PresentInfoKHR::default()
+                    .swapchains(slice::from_ref(&handle))
+                    .image_indices(slice::from_ref(&index))
+                    .wait_semaphores(slice::from_ref(&rendered))
+                    .results(&mut result);
+                let outcome = self.swaps.queue_present(self.queue, &present);
+                if interrupt && turn == 3 {
+                    if outcome != Err(Status::ERROR_OUT_OF_DATE_KHR)
+                        || result != [Status::ERROR_OUT_OF_DATE_KHR]
+                    {
+                        return Err(INVALID);
+                    }
+                    break;
+                }
+                let suboptimal = outcome?;
+                if result
+                    != [if suboptimal {
+                        Status::SUBOPTIMAL_KHR
+                    } else {
+                        Status::SUCCESS
+                    }]
+                {
+                    return Err(INVALID);
+                }
+            }
+            d.device_wait_idle()?;
+            for semaphore in semaphores {
+                d.destroy_semaphore(semaphore, None)
+            }
+            d.destroy_command_pool(pool, None);
+            self.swaps.destroy_swapchain(handle, None);
+            let frames = if interrupt { 3 } else { FRAMES };
+            println!(
+                "framegen-vulkan: client private frames={frames} released=1 images={}",
+                images.len()
+            );
+            Ok(())
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    let entry = Entry::linked();
+    let app = vk::ApplicationInfo::default()
+        .application_name(c"fgvk-private-probe")
+        .api_version(vk::API_VERSION_1_3);
+    let names = [
+        khr::surface::NAME.as_ptr(),
+        khr::xlib_surface::NAME.as_ptr(),
+        khr::get_surface_capabilities2::NAME.as_ptr(),
+        ext::surface_maintenance1::NAME.as_ptr(),
+    ];
+    let info = vk::InstanceCreateInfo::default()
+        .application_info(&app)
+        .enabled_extension_names(&names);
+    // SAFETY: this single-threaded client keeps the X display and instance
+    // alive until the swapchains, device and surface have been destroyed.
+    unsafe {
+        let display = XOpenDisplay(ptr::null());
+        if display.is_null() {
+            return Err(Status::ERROR_INITIALIZATION_FAILED);
+        }
+        let window = XCreateSimpleWindow(
+            display,
+            XDefaultRootWindow(display),
+            0,
+            0,
+            320,
+            180,
+            0,
+            0,
+            0,
+        );
+        XMapWindow(display, window);
+        XSync(display, 0);
+        let instance = entry.create_instance(&info, None)?;
+        let surfaces = khr::surface::Instance::new(&entry, &instance);
+        let surface = khr::xlib_surface::Instance::new(&entry, &instance).create_xlib_surface(
+            &vk::XlibSurfaceCreateInfoKHR::default()
+                .dpy(display)
+                .window(window),
+            None,
+        )?;
+        let physical = instance
+            .enumerate_physical_devices()?
+            .into_iter()
+            .next()
+            .ok_or(INVALID)?;
+        let family = instance
+            .get_physical_device_queue_family_properties(physical)
+            .iter()
+            .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .ok_or(INVALID)? as u32;
+        if !surfaces.get_physical_device_surface_support(physical, family, surface)? {
+            return Err(INVALID);
+        }
+        let caps = surfaces.get_physical_device_surface_capabilities(physical, surface)?;
+        let pair = surfaces
+            .get_physical_device_surface_formats(physical, surface)?
+            .into_iter()
+            .find(|f| {
+                matches!(
+                    f.format,
+                    vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM
+                ) && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+            })
+            .ok_or(INVALID)?;
+        let usage = vk::ImageUsageFlags::TRANSFER_DST;
+        let alpha = vk::CompositeAlphaFlagsKHR::OPAQUE;
+        if !caps.supported_usage_flags.contains(usage)
+            || !caps.supported_composite_alpha.contains(alpha)
+        {
+            return Err(Status::ERROR_FEATURE_NOT_PRESENT);
+        }
+        let client = Client::new(&instance, physical, family)?;
+        let count = caps.min_image_count.max(2);
+        let info = vk::SwapchainCreateInfoKHR::default()
+            .surface(surface)
+            .min_image_count(count)
+            .image_format(pair.format)
+            .image_color_space(pair.color_space)
+            .image_extent(caps.current_extent)
+            .image_array_layers(1)
+            .image_usage(usage)
+            .pre_transform(caps.current_transform)
+            .composite_alpha(alpha)
+            .present_mode(vk::PresentModeKHR::FIFO)
+            .clipped(true);
+        let interrupt = matches!(
+            std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
+            Ok("acquired" | "copied")
+        );
+        client.cycle(&info, interrupt)?;
+        client.cycle(&info, false)?;
+        client.device.destroy_device(None);
+        surfaces.destroy_surface(surface, None);
+        instance.destroy_instance(None);
+        XDestroyWindow(display, window);
+        XCloseDisplay(display);
+        Ok(())
+    }
+}
+
+fn main() -> ExitCode {
+    if std::env::var("FGVK_RUST_PROBE_PRIVATE").as_deref() != Ok("1")
+        || std::env::args().len() != 2
+        || std::env::var("DISPLAY").is_err()
+        || std::env::var("DISPLAY").ok() == std::env::args().nth(1)
+    {
+        eprintln!("framegen-vulkan: private probe requires an isolated test display");
+        return ExitCode::FAILURE;
+    }
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(status) => {
+            eprintln!("framegen-vulkan: private probe failed {status:?}");
+            ExitCode::FAILURE
+        }
+    }
+}

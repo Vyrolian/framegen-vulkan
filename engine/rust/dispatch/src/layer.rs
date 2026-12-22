@@ -18,6 +18,7 @@ type Alloc<'a> = *const vk::AllocationCallbacks<'a>;
 
 struct Instance {
     lower: loader::Instance,
+    private_probe: bool,
     commands: Commands,
     destroy: vk::PFN_vkDestroyInstance,
 }
@@ -173,12 +174,20 @@ unsafe extern "system" fn create_instance(
                 Ok(c) => c,
                 Err(error) => return error,
             };
+            let private_probe = version >= vk::API_VERSION_1_3
+                && std::env::var_os("FGVK_RUST_PROBE_PRIVATE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                && (*info).p_application_info.as_ref().is_some_and(|app| {
+                    !app.p_application_name.is_null()
+                        && CStr::from_ptr(app.p_application_name) == c"fgvk-private-probe"
+                });
             let key = dispatch_key(lower.handle.as_raw());
             let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance create");
             INSTANCES.publish(
                 key,
                 Instance {
                     lower,
+                    private_probe,
                     commands,
                     destroy,
                 },
@@ -225,7 +234,13 @@ unsafe extern "system" fn create_device(
             let setup = state
                 .commands
                 .setup(&caps, Default::default(), true, settings);
-            setup.create(info, alloc, output, || false, publish_device)
+            setup.create(
+                info,
+                alloc,
+                output,
+                || false,
+                |created| publish_device(&state, physical, created),
+            )
         }
     })
 }
@@ -261,7 +276,7 @@ unsafe fn check_timeline(lower: &loader::Device) -> Result<(), Status> {
     }
 }
 
-fn publish_device(created: Created) -> Status {
+fn publish_device(instance: &Instance, physical: vk::PhysicalDevice, created: Created) -> Status {
     let lower = &created.device;
     // SAFETY: called synchronously with a successful lower device creation.
     let Some(raw) = (unsafe { (lower.get_proc)(lower.handle, c"vkDestroyDevice".as_ptr()) }) else {
@@ -294,17 +309,17 @@ fn publish_device(created: Created) -> Status {
     let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device create");
     // SAFETY: all live handles are from this newly created device.
     let key = unsafe { dispatch_key(lower.handle.as_raw()) };
+    // SAFETY: all recording hooks use this device's lower resolver.
+    let barriers = unsafe { barrier::Commands::load(lower) };
     let swapchains = if created.queues.is_some() {
         // SAFETY: the swapchain extension is enabled for this device.
-        match unsafe { swapchain::State::load(lower) } {
+        match unsafe { swapchain::State::load(instance, physical, &created, &barriers) } {
             Ok(state) => Some(state),
             Err(error) => return error,
         }
     } else {
         None
     };
-    // SAFETY: all recording hooks use this device’s lower resolver.
-    let barriers = unsafe { barrier::Commands::load(lower) };
     DEVICES.publish(
         key,
         Device {
