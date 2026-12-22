@@ -81,7 +81,7 @@ jobs:
           rustup default "$FGVK_RELEASE_RUST"
           sudo apt-get update
           sudo apt-get install -y gcc-multilib
-          # Some tests compare against the legacy C++ code.
+          # Some tests compare single functions with the legacy C++ headers.
           headers="$RUNNER_TEMP/fgvk-vulkan-headers"
           git clone --depth=1 --branch "$(cat engine/vulkan-headers-revision.txt)" https://github.com/KhronosGroup/Vulkan-Headers "$headers"
           echo "FGVK_VULKAN_HEADERS_INCLUDE_DIR=$headers/include" >> "$GITHUB_ENV"
@@ -96,89 +96,13 @@ jobs:
         working-directory: engine/rust
         run: cargo test --locked --target "${{ matrix.target }}" --features fgvk-dispatch/layer-probe
 
-  renderer:
-    name: Legacy C++ renderer (${{ matrix.toolchain }})
+  scripts:
+    name: Launch, install and packaging scripts
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - toolchain: gcc
-            cc: gcc
-            cxx: g++
-          - toolchain: clang
-            cc: clang
-            cxx: clang++
-    env:
-      CC: ${{ matrix.cc }}
-      CXX: ${{ matrix.cxx }}
+    timeout-minutes: 10
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Install Renderer build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            cmake ninja-build g++ clang \
-            libvulkan-dev libx11-dev libxcb1-dev
-
-      - name: Fetch the native package Vulkan headers
-        run: |
-          revision="$(cat engine/vulkan-headers-revision.txt)"
-          git clone --depth=1 --branch "$revision" \
-            https://github.com/KhronosGroup/Vulkan-Headers "$RUNNER_TEMP/fgvk-vulkan-headers"
-          echo "CXXFLAGS=-I$RUNNER_TEMP/fgvk-vulkan-headers/include" >> "$GITHUB_ENV"
-
-      - name: Configure Renderer tests
-        run: >-
-          cmake -S engine -B engine/build/ci-${{ matrix.toolchain }} -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DBUILD_TESTING=ON
-          -DFGVK_BUILD_VK_LAYER=ON
-          -DFGVK_BUILD_CLI=ON
-          -DFGVK_REQUIRE_NATIVE_PACKAGE_HEADERS=ON
-
-      - name: Build Renderer and test executables
-        run: cmake --build engine/build/ci-${{ matrix.toolchain }}
-
-      - name: Run Renderer tests
-        run: ctest --test-dir engine/build/ci-${{ matrix.toolchain }} --output-on-failure
-
-  renderer-sanitizers:
-    name: Legacy C++ renderer (ASan + UBSan)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      CC: gcc
-      CXX: g++
-      FGVK_ENABLE_SANITIZERS: ON
-    steps:
-      - name: Check out source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Confirm hosted sanitizer toolchain
-        run: |
-          for command in cmake ctest gcc g++; do
-            command -v "$command" >/dev/null || {
-              echo "Required hosted-runner command is missing: $command" >&2
-              exit 1
-            }
-          done
-
-      - name: Install sanitizer build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan-dev libx11-dev libxcb1-dev
-
-      - name: Fetch the shared Vulkan headers
-        run: |
-          revision="$(cat engine/vulkan-headers-revision.txt)"
-          git clone --depth=1 --branch "$revision" \
-            https://github.com/KhronosGroup/Vulkan-Headers "$RUNNER_TEMP/fgvk-vulkan-headers"
-          echo "CXXFLAGS=-I$RUNNER_TEMP/fgvk-vulkan-headers/include" >> "$GITHUB_ENV"
-
-      - name: Run sanitized portable policy tests
-        working-directory: engine
-        run: ./scripts/test-adaptive-scheduler.sh
+      - name: Test the scripts and check generated files
+        run: scripts/dev.sh test-scripts

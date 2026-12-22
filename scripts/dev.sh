@@ -31,11 +31,12 @@ Subcommands:
   build-engine                       Same as build.
   fgvk-ui                            Build the fgvk settings window and entry point in release mode.
   test                               Protected inputs, release candidate, fgvk-ui and the full Renderer CTest suite.
-  test-all                           Protected inputs, release candidate, fgvk-ui, the renderer and the legacy C++ policy tests.
+  test-all                           Protected inputs, release candidate, fgvk-ui, the renderer and the scripts. Builds no C++ renderer.
   test-protected-inputs              Reject licensed inputs and binary payloads in Git.
   test-release-candidate             Verify the local release-candidate checker with complete and incomplete ZIP fixtures.
   test-fgvk-ui                       Run the fgvk crate tests: argument routing, config, launcher state and the process picker.
   test-rust-renderer                 Test the Rust renderer and C++ reference with Vulkan headers and no device.
+  test-scripts                       Test the launch, install and packaging scripts and check generated files.
   test-engine                        Build and run the full framegen-vulkan CTest suite.
   test-engine-portable               Run the portable Renderer policy tests with Vulkan headers and no Vulkan device.
   test-engine-sanitized              Run the portable Renderer policy tests under ASan and UBSan.
@@ -108,6 +109,35 @@ test_rust_renderer() {
   cargo test --locked --manifest-path engine/rust/Cargo.toml --features fgvk-dispatch/layer-probe --jobs "$jobs"
 }
 
+# Each runs on its own, so one failure does not hide the others.
+test_scripts() {
+  local failed=0 command
+  local -a commands=(
+    "bash scripts/test-dev.sh"
+    "bash engine/scripts/test-fgvk-launch.sh"
+    "python3 engine/scripts/test-fgvk-launch-mangohud.py"
+    "bash engine/scripts/test-fgvk-installer.sh"
+    "bash engine/scripts/test-fgvk-flatpak-installer.sh"
+    "python3 engine/scripts/test-install-steamos-build-tools.py"
+    "python3 engine/scripts/test-flatpak-vulkan-headers.py"
+    "python3 -B engine/fgvk-backend/tests/test_flow_artifacts.py"
+    "python3 engine/scripts/generate-flatpak-vulkan-headers.py --check"
+    "python3 engine/scripts/generate-color-conversion-spirv.py --check"
+    "python3 scripts/generate-flatpak-runtimes.py --check"
+    "python3 scripts/generate-launcher-exclusions.py --check"
+    "python3 scripts/check-markdown-links.py"
+    "./engine/dist/arch/check-release-pin.sh"
+    "./engine/dist/arch/test-package-contract.sh"
+  )
+  for command in "${commands[@]}"; do
+    printf '== %s\n' "$command"
+    # The words hold no spaces of their own.
+    # shellcheck disable=SC2086
+    $command || { printf 'framegen-vulkan dev: failed: %s\n' "$command" >&2; failed=1; }
+  done
+  return "$failed"
+}
+
 test_engine() {
   build_engine
   ctest --test-dir engine/build --output-on-failure -j "$jobs"
@@ -162,12 +192,13 @@ main() {
       test_release_candidate
       test_fgvk_ui
       test_rust_renderer
-      test_engine_portable
+      test_scripts
       ;;
     test-protected-inputs) no_arguments "$@"; test_protected_inputs ;;
     test-release-candidate) no_arguments "$@"; test_release_candidate ;;
     test-fgvk-ui) no_arguments "$@"; test_fgvk_ui ;;
     test-rust-renderer) no_arguments "$@"; test_rust_renderer ;;
+    test-scripts) no_arguments "$@"; test_scripts ;;
     test-engine) no_arguments "$@"; test_engine ;;
     test-engine-portable) no_arguments "$@"; test_engine_portable ;;
     test-engine-sanitized) no_arguments "$@"; test_engine_sanitized ;;

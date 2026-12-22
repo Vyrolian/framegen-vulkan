@@ -44,13 +44,12 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libvulkan-dev libx11-dev libxcb1-dev
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev libgl-dev libegl-dev
           source engine/release-toolchain.env
           rustup toolchain install "$FGVK_RELEASE_RUST" --profile minimal
           rustup default "$FGVK_RELEASE_RUST"
           headers="$RUNNER_TEMP/fgvk-vulkan-headers"
           git clone --depth=1 --branch "$(cat engine/vulkan-headers-revision.txt)" https://github.com/KhronosGroup/Vulkan-Headers "$headers"
-          echo "CXXFLAGS=-I$headers/include" >> "$GITHUB_ENV"
           echo "FGVK_VULKAN_HEADERS_INCLUDE_DIR=$headers/include" >> "$GITHUB_ENV"
 
       - name: Run repository gates
