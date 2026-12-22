@@ -2,8 +2,10 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! `fgvk cli`: checks a configuration or a Lossless.dll and writes hitch marks.
+mod preflight;
+
 use fgvk_backend::lossless::Model;
-use fgvk_config::{config_path, Config};
+use fgvk_config::{config_path, Config, Watch};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -24,6 +26,7 @@ COMMANDS:
     validate [-c, --config <PATH>]   Check a configuration file
     mark [NOTE...]                   Add a timestamped hitch mark to $XDG_RUNTIME_DIR/framegen-vulkan/marks.log
     inspect-dll -d, --dll <PATH>     Check which frame generation models a Lossless.dll offers
+    check-launch <COMMAND...>        Check the Lossless.dll of the profile a command will use
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,7 +35,11 @@ enum Command {
     Validate(Option<PathBuf>),
     Mark(String),
     Inspect(PathBuf),
+    CheckLaunch(Vec<OsString>),
 }
+
+/// `check-launch` found a reason not to start. Other failures never stop a game.
+const DO_NOT_START: u8 = 3;
 
 /// `-x VALUE`, `--name VALUE` or `--name=VALUE`, and nothing else.
 fn option(arguments: &[OsString], short: &str, long: &str) -> Option<PathBuf> {
@@ -59,6 +66,7 @@ fn parse(arguments: &[OsString]) -> Option<Command> {
             Some(Command::Mark(words.join(" ").replace(['\n', '\r'], " ")))
         }
         "inspect-dll" => option(rest, "-d", "--dll").map(Command::Inspect),
+        "check-launch" => Some(Command::CheckLaunch(rest.to_vec())),
         _ => None,
     }
 }
@@ -146,6 +154,17 @@ fn main() -> ExitCode {
         }
         Some(Command::Mark(note)) => mark(&note),
         Some(Command::Inspect(dll)) => inspect(&dll),
+        Some(Command::CheckLaunch(command)) => {
+            let get = |name: &str| env::var(name).ok();
+            // The renderer reports a configuration it cannot read.
+            let config = Watch::open(get).ok();
+            let problem = config.and_then(|c| preflight::problem(c.snapshot(), &command, get));
+            if let Some((profile, fault)) = problem {
+                println!("{profile}\n{fault}");
+                return ExitCode::from(DO_NOT_START);
+            }
+            Ok(())
+        }
         None => Err(USAGE.to_owned()),
     };
     match result {

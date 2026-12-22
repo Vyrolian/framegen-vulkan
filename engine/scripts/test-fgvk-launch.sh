@@ -897,6 +897,42 @@ flatpak_logging_output="$(env -u FGVK_PACING_PROFILE -u FGVK_PACING_PROFILE_TRAC
 [[ "$flatpak_logging_output" == '1|unset|unset|1' ]] ||
     fail "Flatpak launch did not receive the logging variables: $flatpak_logging_output"
 
+# A profile with an unusable Lossless.dll opens a window instead of the game. Only
+# status 3 of the CLI helper does so.
+check_prefix="$test_root/check-prefix"
+mkdir -p "$check_prefix/bin" "$check_prefix/libexec/framegen-vulkan"
+cp "$launcher" "$check_prefix/libexec/framegen-vulkan/fgvk-launch"
+cat > "$check_prefix/libexec/framegen-vulkan/fgvk-cli" <<'EOF'
+#!/usr/bin/env bash
+printf '%s|' "$@" > "$CHECK_ROOT/asked"
+printf 'my "profile"\nfirst line\nsecond line\n'
+exit "$CHECK_STATUS"
+EOF
+cat > "$check_prefix/bin/fgvk" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$#" "$FGVK_LAUNCH_PROFILE" "$FGVK_LAUNCH_ERROR" "${LD_LIBRARY_PATH-unset}" > "$CHECK_ROOT/window"
+EOF
+chmod +x "$check_prefix/bin/fgvk" "$check_prefix/libexec/framegen-vulkan/"*
+check_launch() {
+    rm -f "$test_root/asked" "$test_root/window" "$test_root/started"
+    check_launch_status=0
+    env -u DISABLE_FGVK CHECK_ROOT="$test_root" LD_LIBRARY_PATH=/nonexistent "$@" 2> "$test_root/check.stderr" ||
+        check_launch_status=$?
+}
+check_helper="$check_prefix/libexec/framegen-vulkan/fgvk-launch"
+check_launch CHECK_STATUS=3 "$check_helper" touch "$test_root/started" "a b"
+[[ $check_launch_status -eq 1 && ! -e "$test_root/started" ]] || fail "a game with an unusable DLL was started"
+[[ "$(cat "$test_root/asked")" == "check-launch|touch|$test_root/started|a b|" ]] || fail "the check did not get the command"
+[[ "$(cat "$test_root/window")" == $'0\nmy "profile"\nfirst line\nsecond line\nunset' ]] || fail "the window did not get the reason"
+[[ "$(cat "$test_root/check.stderr")" == *'not starting the game, profile "my "profile"": first line'* ]] || fail "the reason was not logged"
+for status in 0 1 127; do
+    check_launch CHECK_STATUS=$status "$check_helper" touch "$test_root/started"
+    [[ $check_launch_status -eq 0 && -e "$test_root/started" && ! -e "$test_root/window" ]] ||
+        fail "check status $status stopped the game"
+done
+check_launch CHECK_STATUS=3 DISABLE_FGVK=1 "$check_helper" touch "$test_root/started"
+[[ -e "$test_root/started" && ! -e "$test_root/asked" ]] || fail "a disabled launch was checked"
+
 set +e
 no_command_output="$({ "$launcher"; } 2>&1)"
 no_command_status=$?

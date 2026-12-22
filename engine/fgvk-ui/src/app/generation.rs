@@ -191,7 +191,10 @@ impl App {
         }
         if let Some(problem) = self.dll_check.check(Path::new(dll)).problem() {
             let palette = theme::current(ui.ctx());
-            ui.label(RichText::new(problem).color(palette.error));
+            let shown = ui.label(RichText::new(problem).color(palette.error));
+            if std::mem::take(&mut self.show_lossless) {
+                shown.scroll_to_me(Some(egui::Align::Center));
+            }
         }
         let (browse, locate) = ui
             .horizontal(|ui| {

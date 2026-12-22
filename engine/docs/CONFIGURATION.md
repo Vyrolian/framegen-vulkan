@@ -27,7 +27,7 @@ framegen-vulkan activates on the next launch of a matched process. Games without
 
 ### Frame generation backend
 
-The Lossless backend (`optical_flow = false`) requires Lossless Scaling's `Lossless.dll`, from its `lsfg-vk` branch in Steam (**Properties** > **Betas**). Turning on **Use Lossless Scaling** checks the configured DLL, looks in the Steam libraries if that one does not work, and stays off if none has the Vulkan models. The settings window also shows a message when the DLL of a profile has gone missing or changed to another branch. A game started with a missing DLL gets no picture, so fix the path or turn Lossless Scaling off first. The Renderer never searches for the DLL on its own.
+The Lossless backend (`optical_flow = false`) requires Lossless Scaling's `Lossless.dll`, from its `lsfg-vk` branch in Steam (**Properties** > **Betas**). Turning on **Use Lossless Scaling** checks the configured DLL, looks in the Steam libraries if that one does not work, and stays off if none has the Vulkan models. The settings window also shows a message when the DLL of a profile has gone missing or changed to another branch. If the DLL of a game's profile is missing or has no Vulkan models at launch, `fgvk` does not start the game. It opens a window with the reason and a button to the settings. Flatpak launches are not checked. The Renderer never searches for the DLL on its own.
 
 The built-in optical-flow interpolator is the default. It uses the same Frame generation multiplier, runs without `Lossless.dll`, and fixes Flow Scale at 100%. Check **Use Lossless Scaling** to select it for the current profile at the next game launch. The profile keeps its Flow scale, Performance mode and Lossless.dll path when you switch back to the built-in interpolator.
 

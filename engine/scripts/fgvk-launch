@@ -607,6 +607,30 @@ fgvk_filter_steam_overlay() {
     fi
 }
 
+# A profile whose Lossless.dll is missing or unusable leaves the game without a
+# picture. Say so in a window instead of starting it. The CLI helper picks the
+# profile like the renderer does and exits with 3 only for this reason; anything
+# else, including a missing helper, starts the game. A Flatpak has its own
+# configuration, so it is not checked.
+fgvk_check_dll() {
+    local directory report status=0 profile
+    [[ "${DISABLE_FGVK:-0}" != 1 && "$fgvk_flatpak_launch" != 1 && -z "${FLATPAK_ID:-}" ]] || return 0
+    directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    [[ -x "$directory/fgvk-cli" ]] || return 0
+    report="$(env -u LD_PRELOAD "$directory/fgvk-cli" check-launch "$@" 2> /dev/null)" || status=$?
+    ((status == 3)) || return 0
+    profile="${report%%$'\n'*}"
+    report="${report#*$'\n'}"
+    echo "framegen-vulkan: not starting the game, profile \"$profile\": $report" >&2
+    # Steam's own libraries and overlay are meant for the game.
+    if [[ -x "$directory/../../bin/fgvk" ]]; then
+        env -u LD_PRELOAD -u LD_LIBRARY_PATH -u FGVK_LAUNCH_HELPER \
+            FGVK_LAUNCH_PROFILE="$profile" FGVK_LAUNCH_ERROR="$report" \
+            "$directory/../../bin/fgvk" || true
+    fi
+    exit 1
+}
+
 fgvk_enable_renderer() {
     # The game's own DXVK_HDR passes through: HDR swapchains get frame generation (H1).
     if [[ "${FGVK_RENDERER:-}" == rust ]]; then
@@ -672,6 +696,7 @@ fgvk_flatpak_launch=0
 if [[ "${1##*/}" == flatpak && "${2:-}" == run ]]; then
     fgvk_flatpak_launch=1
 fi
+fgvk_check_dll "$@"
 
 fgvk_renderer_layer=VK_LAYER_FGVK_render
 if [[ ${FGVK_RENDERER:-} == rust ]]; then

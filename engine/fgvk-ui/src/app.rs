@@ -61,6 +61,8 @@ pub struct App {
     quality: Option<f64>,
     dll_text: Option<String>,
     dll_check: dll_check::Checker,
+    /// Scroll to the Lossless Scaling section once.
+    show_lossless: bool,
     /// The open file picker's answer: Some(path), or None when it was cancelled.
     dll_pick: Option<(ProfileKey, Receiver<Option<PathBuf>>)>,
     new_game: String,
@@ -107,6 +109,7 @@ impl App {
             quality: None,
             dll_text: None,
             dll_check: dll_check::Checker::default(),
+            show_lossless: false,
             dll_pick: None,
             new_game: String::new(),
             picker: None,
@@ -120,6 +123,12 @@ impl App {
             default_repair_tried: false,
             themes,
         }
+    }
+
+    /// Open on the profile whose DLL kept a game from starting.
+    pub fn start_with(&mut self, profile: String) {
+        self.remembered = Some(profile);
+        self.show_lossless = true;
     }
 
     /// True while any edit is unsaved. External reloads wait until it clears.
