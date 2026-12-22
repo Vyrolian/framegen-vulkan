@@ -142,8 +142,8 @@ install_dir="$build_root/target"
 mkdir -p "$(dirname "$output_path")"
 
 renderer_target_dir="$build_work_root/renderer-target"
-# The renderer tests compare against the legacy C++ code and need its compiler
-# and headers, so they are a separate step: scripts/dev.sh test-rust-renderer.
+# Packaging needs no C++ compiler, but the renderer and launcher tests do. They
+# are a separate step: scripts/dev.sh test-all.
 # A Vulkan layer is loaded into the game's process, so 32-bit games need their own copy. Local
 # 64-bit-only builds skip it to shorten the edit/test cycle.
 CARGO_TARGET_DIR="$renderer_target_dir" "$repo_root/rust/build-release.sh" "$install_dir" 64 lib relative
@@ -253,9 +253,6 @@ if [[ ! -x "$install_dir/libexec/framegen-vulkan/fgvk-installer" ]]; then
     exit 1
 fi
 bash -n "$install_dir/libexec/framegen-vulkan/fgvk-launch"
-if [[ "${FGVK_RELEASE_SKIP_TESTS:-0}" != "1" ]]; then
-    bash "$repo_root/scripts/test-fgvk-launch.sh" "$install_dir/libexec/framegen-vulkan/fgvk-launch"
-fi
 
 verify_elf_class() {
     local path="$1"

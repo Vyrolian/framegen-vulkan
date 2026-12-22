@@ -458,7 +458,7 @@ unsafe extern "system" fn create(
                 let factory = match &prepared {
                     Ok(Some((factory, _))) => {
                         match factory.for_surface(state, app, attempt.allow) {
-                            Ok(factory) => Some(factory),
+                            Ok(factory) => factory,
                             Err(error) => return creation_error(error),
                         }
                     }

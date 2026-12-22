@@ -79,6 +79,8 @@ pub struct Queues {
 }
 
 impl Queues {
+    /// The graphics queue, or the compute queue alone on a device whose
+    /// application holds every graphics queue.
     pub fn private_present(&self) -> Option<Bound> {
         self.graphics.or(self.worker)
     }
@@ -238,7 +240,7 @@ impl Setup<'_> {
                 maintenance_supported,
             );
             if attached.as_ref().is_some_and(|route| route.native_fallback)
-                && (plan.graphics.is_none()
+                && ((plan.graphics.is_none() && plan.worker.is_none())
                     || maintenance.is_none()
                     || REQUIRED
                         .iter()

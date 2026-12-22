@@ -486,15 +486,15 @@ fn publish_device(
         if q.dma_buf {
             instance.origins.direct_device(physical);
         }
-        let Some(graphics) = q.graphics else {
+        let Some(present) = q.private_present() else {
             return Status::ERROR_FEATURE_NOT_PRESENT;
         };
-        let worker = q.worker.unwrap_or(graphics);
+        let worker = q.worker.unwrap_or(present);
         if !created.timeline
-            || q.worker.is_some() && graphics.handle == worker.handle
+            || q.graphics.is_some() && q.worker.is_some() && present.handle == worker.handle
             || q.application
                 .iter()
-                .any(|a| a.handle == graphics.handle || a.handle == worker.handle)
+                .any(|a| a.handle == present.handle || a.handle == worker.handle)
         {
             return FAILED;
         }
@@ -504,12 +504,22 @@ fn publish_device(
                 return error;
             }
         }
-        let _ =
-            writeln!(std::io::stderr(),
-            "framegen-vulkan: {} queues application={} graphics={}/{} worker={}/{} timeline=true",
-            if LAUNCHER.get().is_some() { "Rust" } else { "probe" },
-            q.application.len(), graphics.location.family, graphics.location.index,
-            worker.location.family, worker.location.index);
+        let _ = writeln!(
+            std::io::stderr(),
+            "framegen-vulkan: {} queues application={} graphics={} worker={}/{} timeline=true",
+            if LAUNCHER.get().is_some() {
+                "Rust"
+            } else {
+                "probe"
+            },
+            q.application.len(),
+            q.graphics.map_or("none".into(), |g| format!(
+                "{}/{}",
+                g.location.family, g.location.index
+            )),
+            worker.location.family,
+            worker.location.index
+        );
     }
     if LAUNCHER.get().is_none() {
         let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device create");

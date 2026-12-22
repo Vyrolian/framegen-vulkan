@@ -84,14 +84,16 @@ fn nvidia_surface(wayland: bool, env: impl Fn(&str) -> Option<OsString>) -> bool
 }
 
 impl Factory {
+    /// None keeps the swapchain native, because it needs a graphics queue that
+    /// the application does not leave free.
     pub(in crate::layer::swapchain) fn for_surface(
         self: &Arc<Self>,
         state: &State,
         app: &vk::SwapchainCreateInfoKHR<'_>,
         allow: Allow,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<Option<Arc<Self>>> {
         if crate::layer::LAUNCHER.get().is_none() {
-            return Ok(self.clone());
+            return Ok(Some(self.clone()));
         }
         let (graphics, compute) = (self.family, self.provider_family);
         let copies = matches!(
@@ -129,7 +131,7 @@ impl Factory {
         });
         if route == Route::Direct {
             match self.claim(binding.as_deref(), app) {
-                Ok(factory) => return Ok(factory),
+                Ok(factory) => return Ok(Some(factory)),
                 Err(error @ Status::ERROR_NATIVE_WINDOW_IN_USE_KHR) => return Err(error),
                 Err(error) => {
                     let _ = writeln!(std::io::stderr(), "framegen-vulkan: DMA-BUF unavailable ({error:?}), using Vulkan presentation");
@@ -141,27 +143,31 @@ impl Factory {
                 }
             }
         }
+        if !self.private_graphics && matches!(route, Route::Graphics | Route::Handoff) {
+            let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust native swapchain, no free graphics queue and no compute output for format={:?}", app.image_format);
+            return Ok(None);
+        }
         if route == Route::Graphics {
             let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=graphics-wsi generation_family={compute} copy_family={graphics} present_family={graphics} format={:?}", app.image_format);
-            return Ok(self.clone());
+            return Ok(Some(self.clone()));
         }
         let compute_wsi = route != Route::Handoff;
         let Some(private) = self.private.compute_output(compute_wsi) else {
-            return Ok(self.clone());
+            return Ok(Some(self.clone()));
         };
         if route == Route::Nvidia {
             let _ = writeln!(std::io::stderr(), "framegen-vulkan: NVIDIA compute presentation without advertised support (VUID-vkQueuePresentKHR-pSwapchains-01292), set FGVK_COMPUTE_PRESENT=0 to disable");
         }
         let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route={} generation_family={graphics} copy_family={compute} present_family={} format={:?}",
             if compute_wsi {"compute-wsi"} else {"compute-copy-graphics-wsi"}, if compute_wsi {compute} else {graphics}, app.image_format);
-        Ok(Arc::new(Self {
+        Ok(Some(Arc::new(Self {
             private: Arc::new(private),
             family: compute,
             provider_family: graphics,
             sharing: Some([graphics, compute]),
             unadvertised: route == Route::Nvidia,
             ..(**self).clone()
-        }))
+        })))
     }
 
     fn claim(

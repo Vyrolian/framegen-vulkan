@@ -146,6 +146,7 @@ pub(in crate::layer::swapchain) struct Factory {
     pub(super) foreign: Arc<AtomicBool>,
     pub(super) family: u32,
     pub(super) provider_family: u32,
+    pub(super) private_graphics: bool,
     pub(super) set_data: loader::SetDeviceData,
     pub(in crate::layer::swapchain) private: Arc<Private>,
     pub(super) deferred: bool,
@@ -165,11 +166,15 @@ impl Factory {
         profiles: Option<Profiles>,
     ) -> Result<Arc<Self>> {
         let queues = created.queues.as_ref().ok_or(UNSUPPORTED)?;
-        let graphics = queues.graphics.ok_or(UNSUPPORTED)?;
+        let present = queues.private_present().ok_or(UNSUPPORTED)?;
+        // The optical flow runs on the presenting queue of the application, so
+        // compute output works without a private graphics queue.
+        let family = queues.work.location.family;
         if !created.maintenance
             || !created.timeline
             || (!independent && queues.application.len() != 1)
-            || graphics.location.family != queues.work.location.family
+            || queues.graphics.is_some_and(|q| q.location.family != family)
+            || (queues.graphics.is_none() && (!independent || present.location.family == family))
         {
             return Err(UNSUPPORTED);
         }
@@ -190,13 +195,13 @@ impl Factory {
             // Allocate the shared private graphics tail lazily.
             let private = Arc::new(Private::create(
                 lower.handle,
-                graphics.handle,
+                present.handle,
                 worker.map(|q| q.handle),
                 None,
                 false,
             ));
             if created.reflex {
-                mark_out_of_band(lower, worker.unwrap_or(graphics).handle);
+                mark_out_of_band(lower, worker.unwrap_or(present).handle);
             }
             let (interrupt, group_size) = if independent {
                 (None, None)
@@ -233,12 +238,13 @@ impl Factory {
                 queues: queues
                     .application
                     .iter()
-                    .filter(|q| q.location.family == graphics.location.family)
+                    .filter(|q| q.location.family == family)
                     .map(|q| q.handle)
                     .collect(),
                 foreign: Arc::default(),
-                family: graphics.location.family,
-                provider_family: worker.unwrap_or(graphics).location.family,
+                family,
+                provider_family: worker.unwrap_or(present).location.family,
+                private_graphics: queues.graphics.is_some(),
                 set_data: lower.set_data,
                 private,
                 independent,

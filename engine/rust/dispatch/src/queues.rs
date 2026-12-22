@@ -338,6 +338,33 @@ mod attached_tests {
         assert!(!plan.dma_buf);
     }
     #[test]
+    fn a_single_graphics_queue_leaves_a_compute_worker() {
+        let app = [Request::default().queue_priorities(&[1.0])];
+        let families = [
+            (QueueFlags::GRAPHICS | QueueFlags::COMPUTE, 1),
+            (QueueFlags::COMPUTE, 4),
+        ]
+        .map(|(queue_flags, queue_count)| Family {
+            queue_flags,
+            queue_count,
+            timestamp_valid_bits: 64,
+            ..Default::default()
+        });
+        for (vendor, index) in [(NVIDIA, Some(1)), (AMD, Some(0)), (0x8086, None)] {
+            let settings = Settings {
+                provisioned: true,
+                worker_requested: true,
+                compute_present: true,
+                ..Default::default()
+            };
+            let plan = Plan::select(settings, true, &app, &families, vendor, &[])
+                .attached(&app, &families);
+            assert_eq!(plan.work_family, Some(0));
+            assert_eq!(plan.graphics, None);
+            assert_eq!(plan.worker, index.map(|index| Queue { family: 1, index }));
+        }
+    }
+    #[test]
     fn second_private_queue_never_displaces_an_application_queue() {
         let priorities = [0.5, 0.25];
         let app = [Request::default().queue_priorities(&priorities)];

@@ -43,7 +43,7 @@ echo "framegen-vulkan: building v$version, $commit, in $FGVK_RELEASE_IMAGE"
 "$runner" run --rm -i --security-opt label=disable \
     -v "$objects:/repository:ro" -v "$output:/output" \
     -e COMMIT="$commit" -e SNAPSHOT="$FGVK_RELEASE_SNAPSHOT" -e RUST="$FGVK_RELEASE_RUST" \
-    -e FGVK_RELEASE_SKIP_TESTS="${FGVK_RELEASE_SKIP_TESTS:-0}" -e OWNER="$(id -u):$(id -g)" \
+    -e OWNER="$(id -u):$(id -g)" \
     -e ROOTLESS="$([[ $runner == podman ]] && echo 1 || echo 0)" \
     "$FGVK_RELEASE_IMAGE" bash -euo pipefail -s <<'INSIDE'
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C TZ=UTC
