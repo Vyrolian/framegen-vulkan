@@ -20,6 +20,9 @@ pub enum Origin {
     Scratch,
     /// Cleared to zero once, then only sampled.
     Black,
+    /// Cleared once, then kept from one batch to the next. The value goes to
+    /// the first channel as an integer, so other formats need zero.
+    Cleared(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +40,8 @@ pub enum Sampler {
     White,
     /// The nearest edge texel outside the image.
     Edge,
+    /// The same, without interpolation.
+    Nearest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +51,19 @@ pub enum Constants {
     Fixed,
     /// The values of the output being generated.
     Output,
+    /// This many of Graph::tables, from this one on.
+    Tables(usize, usize),
+}
+
+impl Constants {
+    /// Uniform buffers this binds.
+    pub const fn count(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Fixed | Self::Output => 1,
+            Self::Tables(_, count) => count,
+        }
+    }
 }
 
 /// One dispatch and everything it binds, in register order.
@@ -54,6 +72,8 @@ pub struct Pass<P> {
     pub program: P,
     pub sampled: Vec<Image>,
     pub storage: Vec<Image>,
+    /// Also reads its storage images, or keeps some of their content.
+    pub rewrites: bool,
     pub samplers: Vec<Sampler>,
     pub constants: Constants,
     pub groups: vk::Extent2D,
@@ -71,10 +91,16 @@ pub struct Graph<P> {
     pub passes: Vec<Pass<P>>,
     /// Runs once for each source frame, history included.
     pub source: Vec<Batch>,
+    /// Runs once before the first output of a source, if it has any.
+    pub pair: Vec<Batch>,
     /// Runs once for each output, whichever image receives it.
     pub shared: Vec<Batch>,
     /// Finishes into one particular destination.
     pub finish: Vec<Vec<Batch>>,
+    /// Replaces `finish` for an output exactly halfway, unless empty.
+    pub midpoint: Vec<Vec<Batch>>,
+    /// Constants that never change.
+    pub tables: Vec<Vec<u32>>,
     /// Source frames the longest history holds. The first frame fills all of
     /// them, as if the scene had been still.
     pub history: usize,
@@ -94,8 +120,11 @@ impl<P> Graph<P> {
             images: vec![borrowed; 2 + destinations],
             passes: Vec::new(),
             source: Vec::new(),
+            pair: Vec::new(),
             shared: Vec::new(),
             finish: Vec::new(),
+            midpoint: Vec::new(),
+            tables: Vec::new(),
             history: 1,
             fill: 0,
         }
@@ -128,6 +157,11 @@ impl<P> Graph<P> {
     pub fn pass(&mut self, pass: Pass<P>) -> usize {
         self.passes.push(pass);
         self.passes.len() - 1
+    }
+
+    pub fn table(&mut self, words: &[u32]) -> usize {
+        self.tables.push(words.to_vec());
+        self.tables.len() - 1
     }
 
     pub fn extent(&self, image: Image) -> vk::Extent2D {
@@ -169,7 +203,9 @@ pub(crate) mod tests {
     /// dependency inside it, no pass touches its own output twice, and
     /// nothing samples content that no earlier pass produced.
     pub fn check<P: std::fmt::Debug>(graph: &Graph<P>) {
+        let cleared = |i: &Image| matches!(graph.images[*i].origin, Origin::Cleared(_));
         let mut written: BTreeSet<Image> = (0..2).collect();
+        written.extend((0..graph.images.len()).filter(cleared));
         let mut run = |batches: &[Batch], frame: usize| {
             for batch in batches {
                 let passes: Vec<_> = batch
@@ -185,6 +221,7 @@ pub(crate) mod tests {
                     for image in &pass.storage {
                         assert_ne!(graph.images[*image].origin, Origin::Black);
                         assert!(!pass.sampled.contains(image), "{pass:?}");
+                        assert!(!pass.rewrites || written.contains(image), "{pass:?}");
                         let writers = passes.iter().flat_map(|p| &p.storage);
                         assert_eq!(writers.filter(|w| *w == image).count(), 1, "{pass:?}");
                         let shared = |other: &&Pass<P>| other.sampled.contains(image);
@@ -202,8 +239,9 @@ pub(crate) mod tests {
             run(&graph.source, frame);
         }
         for frame in 0..PHASES {
-            for finish in &graph.finish {
+            for finish in graph.finish.iter().chain(&graph.midpoint) {
                 run(&graph.source, frame);
+                run(&graph.pair, frame);
                 run(&graph.shared, frame);
                 run(finish, frame);
             }

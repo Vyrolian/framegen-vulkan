@@ -4,7 +4,9 @@
 //! Frame generation models on a borrowed Vulkan device. No Vulkan loader, no
 //! window system and no knowledge of presentation.
 #![deny(unsafe_op_in_unsafe_fn)]
+mod cache;
 mod context;
+pub mod flow;
 mod gpu;
 pub mod graph;
 pub mod lossless;
@@ -87,4 +89,6 @@ pub struct Exchange<'a> {
     pub timeline: vk::Semaphore,
     pub extent: vk::Extent2D,
     pub encoding: Encoding,
+    /// Where to keep compiled shaders for the next context or game.
+    pub cache: Option<&'a std::path::Path>,
 }

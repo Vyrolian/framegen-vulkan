@@ -378,7 +378,19 @@ impl Generator {
                     .map_or(Ok(Algorithm::OpticalFlow), Profiles::algorithm)?,
             };
             self.context = Some(factory.private.schedule(|queue| {
-                setup.provider.attach_with(
+                // Only the C++ adapter can submit part of a batch.
+                #[cfg(feature = "layer-probe")]
+                let bridge =
+                    std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-partial");
+                #[cfg(not(feature = "layer-probe"))]
+                let bridge = false;
+                let attach = if bridge {
+                    Provider::attach_bridge
+                } else {
+                    Provider::attach_with
+                };
+                attach(
+                    &setup.provider,
                     &Attach {
                         size: Attach::SIZE,
                         family: factory.provider_family,

@@ -41,7 +41,7 @@ impl Contract {
         }
     }
 
-    fn bindings(self) -> BTreeMap<(u32, u32), Kind> {
+    fn bindings(self) -> Bindings {
         [
             (UNIFORMS, self.uniforms, Kind::Uniform),
             (SAMPLERS, self.samplers, Kind::Sampler),
@@ -99,6 +99,40 @@ pub struct Info {
 /// Check the structure, a compute `main` and every descriptor the renderer
 /// binds. Other declarations stay subject to Vulkan's own validation.
 pub fn validate(code: &[u32], required: Contract) -> Result<Info> {
+    let (mut info, actual) = interface(code)?;
+    let expected = required.bindings();
+    for (slot, kind) in &expected {
+        if actual.get(slot) != Some(kind) {
+            return Err(Error::new(format!(
+                "descriptor binding {} is missing or has another type",
+                slot.1
+            )));
+        }
+    }
+    info.exact = actual == expected;
+    Ok(info)
+}
+
+/// Like `validate` for a shader of our own. It may leave descriptors unused,
+/// but must not declare one that the renderer does not bind.
+pub fn validate_own(code: &[u32], bound: Contract) -> Result<()> {
+    let (_, actual) = interface(code)?;
+    let bound = bound.bindings();
+    match actual
+        .iter()
+        .find(|(slot, kind)| bound.get(slot) != Some(kind))
+    {
+        None => Ok(()),
+        Some((slot, _)) => Err(Error::new(format!(
+            "descriptor binding {} is not bound or has another type",
+            slot.1
+        ))),
+    }
+}
+
+type Bindings = BTreeMap<(u32, u32), Kind>;
+
+fn interface(code: &[u32]) -> Result<(Info, Bindings)> {
     #[derive(Clone, Copy)]
     enum Type {
         Image { sampled: u32 },
@@ -151,17 +185,7 @@ pub fn validate(code: &[u32], required: Contract) -> Result<Info> {
             return Err(Error::new("SPIR-V declares a descriptor binding twice"));
         }
     }
-    let expected = required.bindings();
-    for (slot, kind) in &expected {
-        if actual.get(slot) != Some(kind) {
-            return Err(Error::new(format!(
-                "descriptor binding {} is missing or has another type",
-                slot.1
-            )));
-        }
-    }
-    info.exact = actual == expected;
-    Ok(info)
+    Ok((info, actual))
 }
 
 /// Storage image formats, by their SPIR-V number.

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Attached provider. Lossless Scaling runs in Rust. Optical flow and the
-//! experimental FP16 conversion still use a local C++ adapter.
+//! Attached provider. Lossless Scaling and optical flow run in Rust. The
+//! experimental FP16 conversion of a DLL still uses a local C++ adapter.
 use crate::loader::SetDeviceData;
 use ash::vk::{self, Result as Status};
 use fgvk_backend::{
+    flow,
     lossless::{self, Model, Quality},
     Exchange,
 };

@@ -10,6 +10,8 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 export CARGO_TARGET_DIR="$here/target"
 prefix="$CARGO_TARGET_DIR/attached"
 export FGVK_ATTACHED_ADAPTER="$prefix/lib/libfgvk_attached.so"
+# Both backends must run the same optical flow shaders.
+export FGVK_FLOW_SHADERS="$(cd "$1" && pwd -P)/fgvk-backend/src/shaders/optical_flow"
 mkdir -p "$CARGO_TARGET_DIR"
 build=$(mktemp -d "$CARGO_TARGET_DIR/stage.XXXXXXXX")
 trap 'rm -rf -- "$build"' EXIT

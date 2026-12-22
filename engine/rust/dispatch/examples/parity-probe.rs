@@ -1,18 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! Runs the Rust and C++ Lossless backends on the same moving pictures and
-//! compares every output byte.
+//! Runs the Rust and C++ backends on the same moving pictures and compares
+//! every output byte.
 //!
-//! parity-probe ADAPTER DLL WIDTH HEIGHT ENCODING SCALE quality|performance
+//! parity-probe ADAPTER MODEL WIDTH HEIGHT ENCODING SCALE quality|performance
+//!     [OUTPUTS [fp16]]
+//!
+//! MODEL is the path of a Lossless.dll, `flow` or `sleet`. PICTURES may name
+//! a file of raw frames in the chosen size and format, and SKIP how many of
+//! them to leave out. Otherwise a drawn scene moves.
 use ash::vk::{
     self, AccessFlags as Access, ImageLayout as Layout, ImageUsageFlags as Usage,
     MemoryPropertyFlags as Memory, PipelineStageFlags as Stage,
 };
 use fgvk_dispatch::backend::{Algorithm, Attach, Context, Encoding, Options, Provider};
 use fgvk_policy::Plan;
-use std::{path::Path, slice, sync::Arc, time::Instant};
+use std::{
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    slice,
+    sync::Arc,
+    time::Instant,
+};
 
-const OUTPUTS: usize = 4;
 const SETS: usize = 4;
 /// Outputs per source. Zero only records history. Repeats cover all phases.
 const COUNTS: [usize; 14] = [0, 1, 1, 2, 3, 0, 4, 1, 1, 1, 4, 2, 0, 1];
@@ -23,6 +33,8 @@ struct Gpu {
     queue: vk::Queue,
     pool: vk::CommandPool,
     extent: vk::Extent2D,
+    /// Images in each output set.
+    outputs: usize,
 }
 
 fn half(value: f32) -> u16 {
@@ -227,11 +239,14 @@ fn run(
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
         let timeline = d.create_semaphore(&info, None).unwrap();
         let sources = [(); 2].map(|()| gpu.image(encoding.format(), Usage::TRANSFER_DST));
-        let destinations =
-            [(); OUTPUTS * SETS].map(|()| gpu.image(encoding.format(), Usage::TRANSFER_SRC));
+        let destinations: Vec<_> = (0..gpu.outputs * SETS)
+            .map(|_| gpu.image(encoding.format(), Usage::TRANSFER_SRC))
+            .collect();
         attach.timeline = timeline;
         attach.sources = sources.map(|s| s.0);
-        attach.destinations = destinations.map(|s| s.0);
+        for (slot, image) in attach.destinations.iter_mut().zip(&destinations) {
+            *slot = image.0;
+        }
         let started = Instant::now();
         let mut context = open(attach).expect("backend");
         let setup_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -240,7 +255,7 @@ fn run(
         for (i, picture) in pictures.iter().enumerate() {
             upload.2.add(i * bytes).copy_from(picture.as_ptr(), bytes);
         }
-        let readback = gpu.buffer(bytes * OUTPUTS);
+        let readback = gpu.buffer(bytes * gpu.outputs);
         let general = [Layout::GENERAL; 2];
         let finish = |value: u64| {
             let wait = vk::SemaphoreWaitInfo::default()
@@ -256,7 +271,7 @@ fn run(
         let mut last = 0;
         let counts = match mode {
             Mode::Sustain(batches, count) => vec![count; batches],
-            _ => COUNTS.to_vec(),
+            _ => COUNTS.map(|n| n.min(gpu.outputs)).to_vec(),
         };
         let synchronous = mode == Mode::Compare;
         let started = Instant::now();
@@ -285,7 +300,7 @@ fn run(
             if count != 0 && (synchronous || kept) {
                 gpu.copy(timeline, last, false, |c| {
                     for i in 0..count {
-                        let image = attach.destinations[set * OUTPUTS + i];
+                        let image = attach.destinations[set * gpu.outputs + i];
                         gpu.transition(c, image, general, [Access::empty(), Access::TRANSFER_READ]);
                         let region = gpu.region(i * bytes);
                         d.cmd_copy_image_to_buffer(
@@ -358,8 +373,15 @@ fn difference(a: &[u8], b: &[u8], wide: bool) -> (u32, f64) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [adapter, dll, width, height, encoding, scale, mode] = &args[..] else {
-        panic!("seven arguments expected, see the source");
+    let [adapter, model, width, height, encoding, scale, mode, rest @ ..] = &args[..] else {
+        panic!("at least seven arguments expected, see the source");
+    };
+    let outputs = rest.first().map_or(4, |n| n.parse().unwrap());
+    let fp16 = rest.get(1).is_some_and(|word| word == "fp16");
+    let algorithm = match model.as_str() {
+        "flow" => Algorithm::OpticalFlow,
+        "sleet" => Algorithm::Sleet,
+        dll => Algorithm::Lossless(Path::new(dll)),
     };
     let encoding = match encoding.as_str() {
         "sdr" => Encoding::Sdr8,
@@ -374,9 +396,9 @@ fn main() {
     };
     let options = Options {
         encoding,
-        shader_float16: false,
-        allow_fp16: false,
-        algorithm: Algorithm::Lossless(Path::new(dll)),
+        shader_float16: fp16,
+        allow_fp16: fp16,
+        algorithm,
     };
     let entry = ash::Entry::linked();
     // SAFETY: a single-threaded diagnostic that owns every handle it uses.
@@ -398,10 +420,26 @@ fn main() {
             vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(true);
         let mut timeline =
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
-        let info = vk::DeviceCreateInfo::default()
+        let mut half = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
+        let mut memory = vk::PhysicalDeviceVulkanMemoryModelFeatures::default()
+            .vulkan_memory_model(true)
+            .vulkan_memory_model_device_scope(true);
+        let mut matrix =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        let names = [ash::khr::cooperative_matrix::NAME.as_ptr()];
+        let mut info = vk::DeviceCreateInfo::default()
             .enabled_features(&features)
             .queue_create_infos(&queues)
             .push_next(&mut timeline);
+        if fp16 {
+            info = info.push_next(&mut half);
+        }
+        if fp16 && algorithm == Algorithm::Sleet {
+            info = info
+                .push_next(&mut memory)
+                .push_next(&mut matrix)
+                .enabled_extension_names(&names);
+        }
         let device = instance.create_device(physical, &info, None).unwrap();
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
         let gpu = Gpu {
@@ -409,6 +447,7 @@ fn main() {
             queue: device.get_device_queue(family, 0),
             pool: device.create_command_pool(&info, None).unwrap(),
             extent,
+            outputs,
             device,
         };
         let mut attach = Attach {
@@ -425,14 +464,29 @@ fn main() {
             destinations: Default::default(),
             timeline: vk::Semaphore::null(),
             extent,
-            capacity: OUTPUTS as u32,
+            capacity: outputs as u32,
             sets: SETS as u32,
             flow: 1.0 / scale.parse::<f32>().unwrap(),
             performance: u32::from(mode == "performance"),
         };
-        let pictures: Vec<_> = (0..COUNTS.len())
-            .map(|frame| picture(extent, frame, encoding))
-            .collect();
+        let pictures: Vec<_> = match std::env::var_os("PICTURES") {
+            None => (0..COUNTS.len())
+                .map(|frame| picture(extent, frame, encoding))
+                .collect(),
+            Some(path) => {
+                let texel = if encoding == Encoding::Sdr8 { 4 } else { 8 };
+                let bytes = (extent.width * extent.height * texel) as usize;
+                let skip = std::env::var("SKIP").map_or(0, |n| n.parse().unwrap());
+                let mut file = std::fs::File::open(path).unwrap();
+                file.seek(SeekFrom::Start((skip * bytes) as u64)).unwrap();
+                let mut frame = || {
+                    let mut data = vec![0; bytes];
+                    file.read_exact(&mut data).unwrap();
+                    data
+                };
+                COUNTS.map(|_| frame()).to_vec()
+            }
+        };
         let native = |a: &Attach| provider.attach_with(a, options);
         let bridge = |a: &Attach| provider.attach_bridge(a, options);
         let theirs = run(
@@ -460,7 +514,6 @@ fn main() {
             native,
         );
 
-        assert_eq!(ours.outputs.len(), COUNTS.iter().sum::<usize>());
         assert_eq!(ours.outputs.len(), theirs.outputs.len());
         let wide = encoding != Encoding::Sdr8;
         let mut different = 0;
@@ -469,9 +522,10 @@ fn main() {
                 different += 1;
                 let (max, mean) = difference(a, b, wide);
                 println!("output {i} differs: max={max} mean={mean:.4}");
-                // The C++ backend reads a history slot it has not written yet
+                // C++ Lossless reads a history slot it has not written yet
                 // for its first output. Rust fills that slot.
-                assert_eq!(i, 0, "unexpected difference");
+                let lossless = matches!(algorithm, Algorithm::Lossless(_));
+                assert!(i == 0 && lossless, "unexpected difference");
             }
         }
         // Overlapping batches must not change anything.
@@ -480,7 +534,7 @@ fn main() {
             !tail.is_empty() && tail == again.outputs,
             "overlap changed the result"
         );
-        for count in [1, 3] {
+        for count in [1, outputs.min(3)] {
             let mode = Mode::Sustain(600, count);
             // Alternate, so neither side always finds a warmer GPU.
             let mut best = [f64::MAX; 2];

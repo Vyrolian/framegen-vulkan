@@ -3,12 +3,23 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Everything a graph allocates on the borrowed device, released together.
 use crate::{
+    cache::Cache,
     graph::{pick, Batch, Constants, Description, Graph, Origin, Pass},
     spirv::{Contract, SAMPLED, SAMPLERS, STORAGE, UNIFORMS},
     Error, Result,
 };
 use ash::vk;
-use std::{collections::HashMap, hash::Hash, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::Hash,
+    panic::resume_unwind,
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+};
 
 /// One compute stage before it becomes a pipeline.
 pub struct Shader {
@@ -34,6 +45,9 @@ struct Block {
     used: u64,
 }
 
+/// Vulkan never asks for a larger uniform offset alignment.
+pub const STRIDE: u64 = 256;
+
 const SMALLEST_BLOCK: u64 = 4 << 20;
 const LARGEST_GROWTH: u64 = 32 << 20;
 
@@ -55,7 +69,6 @@ fn place(block: &Block, need: &vk::MemoryRequirements) -> Option<u64> {
 struct Bound {
     program: usize,
     set: vk::DescriptorSet,
-    dynamic: bool,
     constants: Constants,
     barriers: Vec<vk::ImageMemoryBarrier<'static>>,
     groups: vk::Extent2D,
@@ -67,11 +80,13 @@ pub struct Resources {
     views: Vec<vk::ImageView>,
     blocks: Vec<Block>,
     pipelines: Vec<Pipeline>,
-    samplers: [vk::Sampler; 3],
+    samplers: [vk::Sampler; 4],
     descriptors: vk::DescriptorPool,
     passes: Vec<Bound>,
     uniforms: vk::Buffer,
     uniform_memory: vk::DeviceMemory,
+    /// Offset and size of each of the graph's tables in the uniform buffer.
+    tables: Vec<(u32, u64)>,
 }
 
 pub const RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
@@ -128,18 +143,28 @@ impl Resources {
             passes: Vec::new(),
             uniforms: vk::Buffer::null(),
             uniform_memory: vk::DeviceMemory::null(),
+            tables: Vec::new(),
         }
     }
 
     /// Persistently mapped constants. Submission makes host writes visible.
+    /// The first `size` bytes are the caller's, and the tables follow.
     ///
     /// # Safety
     /// The device must be live. The pointer is valid until self drops.
     pub unsafe fn uniforms(
         &mut self,
         memory: &vk::PhysicalDeviceMemoryProperties,
-        size: u64,
+        size: usize,
+        tables: &[Vec<u32>],
     ) -> Result<*mut u8> {
+        let mut size = size as u64;
+        for table in tables {
+            let offset = size.next_multiple_of(STRIDE);
+            let bytes = size_of_val(&table[..]) as u64;
+            self.tables.push((offset as u32, bytes));
+            size = offset + bytes;
+        }
         let d = &self.device;
         // SAFETY: each handle is stored before the next fallible step.
         unsafe {
@@ -156,8 +181,14 @@ impl Resources {
             self.uniform_memory = d.allocate_memory(&info, None)?;
             d.bind_buffer_memory(self.uniforms, self.uniform_memory, 0)?;
             let flags = vk::MemoryMapFlags::empty();
-            Ok(d.map_memory(self.uniform_memory, 0, vk::WHOLE_SIZE, flags)?
-                .cast())
+            let mapped = d
+                .map_memory(self.uniform_memory, 0, vk::WHOLE_SIZE, flags)?
+                .cast::<u8>();
+            for (table, &(offset, _)) in tables.iter().zip(&self.tables) {
+                let to = mapped.add(offset as usize).cast();
+                table.as_ptr().copy_to_nonoverlapping(to, table.len());
+            }
+            Ok(mapped)
         }
     }
 
@@ -173,6 +204,7 @@ impl Resources {
         graph: &Graph<P>,
         borrowed: &[vk::Image],
         constants: u64,
+        cache: Option<&Path>,
         mut shader: impl FnMut(P) -> Result<Shader>,
     ) -> Result<()> {
         // SAFETY: forwarded from the caller for all steps.
@@ -194,27 +226,52 @@ impl Resources {
                 self.views.push(self.device.create_image_view(&info, None)?);
             }
             let mut programs = HashMap::new();
+            let mut shaders = Vec::new();
             for pass in &graph.passes {
                 if let std::collections::hash_map::Entry::Vacant(e) = programs.entry(pass.program) {
-                    let shader = shader(pass.program)?;
-                    e.insert(self.pipelines.len());
-                    self.pipeline(&shader)?;
+                    e.insert(shaders.len());
+                    shaders.push(shader(pass.program)?);
                 }
+            }
+            let cache = cache.and_then(|path| Cache::open(&self.device, path));
+            let handle = cache
+                .as_ref()
+                .map_or(vk::PipelineCache::null(), |c| c.handle);
+            self.pipelines(&shaders, handle)?;
+            if let Some(cache) = cache {
+                cache.save();
             }
             self.bind(&graph.passes, &programs, constants)
         }
     }
 
     unsafe fn samplers(&mut self) -> Result<()> {
-        use vk::{BorderColor as Border, SamplerAddressMode as Mode};
-        for (slot, (mode, border)) in self.samplers.iter_mut().zip([
-            (Mode::CLAMP_TO_BORDER, Border::FLOAT_TRANSPARENT_BLACK),
-            (Mode::CLAMP_TO_BORDER, Border::FLOAT_OPAQUE_WHITE),
-            (Mode::CLAMP_TO_EDGE, Border::FLOAT_TRANSPARENT_BLACK),
+        use vk::{BorderColor as Border, Filter, SamplerAddressMode as Mode};
+        for (slot, (mode, border, filter)) in self.samplers.iter_mut().zip([
+            (
+                Mode::CLAMP_TO_BORDER,
+                Border::FLOAT_TRANSPARENT_BLACK,
+                Filter::LINEAR,
+            ),
+            (
+                Mode::CLAMP_TO_BORDER,
+                Border::FLOAT_OPAQUE_WHITE,
+                Filter::LINEAR,
+            ),
+            (
+                Mode::CLAMP_TO_EDGE,
+                Border::FLOAT_TRANSPARENT_BLACK,
+                Filter::LINEAR,
+            ),
+            (
+                Mode::CLAMP_TO_EDGE,
+                Border::FLOAT_TRANSPARENT_BLACK,
+                Filter::NEAREST,
+            ),
         ]) {
             let info = vk::SamplerCreateInfo::default()
-                .mag_filter(vk::Filter::LINEAR)
-                .min_filter(vk::Filter::LINEAR)
+                .mag_filter(filter)
+                .min_filter(filter)
                 .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
                 .address_mode_u(mode)
                 .address_mode_v(mode)
@@ -233,11 +290,13 @@ impl Resources {
         description: &Description,
     ) -> Result<vk::Image> {
         let d = &self.device;
-        let usage = if description.origin == Origin::Black {
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
-        } else {
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE
-        };
+        use vk::ImageUsageFlags as Usage;
+        let usage = Usage::SAMPLED
+            | match description.origin {
+                Origin::Borrowed | Origin::Scratch => Usage::STORAGE,
+                Origin::Black => Usage::TRANSFER_DST,
+                Origin::Cleared(_) => Usage::STORAGE | Usage::TRANSFER_DST,
+            };
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(description.format)
@@ -292,46 +351,76 @@ impl Resources {
         Ok((memory, 0))
     }
 
-    unsafe fn pipeline(&mut self, shader: &Shader) -> Result<()> {
+    /// Create one pipeline for each shader, in the same order.
+    unsafe fn pipelines(&mut self, shaders: &[Shader], cache: vk::PipelineCache) -> Result<()> {
         use vk::DescriptorType as Type;
         let d = self.device.clone();
-        let c = shader.contract;
-        let bindings: Vec<_> = [
-            (UNIFORMS, c.uniforms, Type::UNIFORM_BUFFER_DYNAMIC),
-            (SAMPLERS, c.samplers, Type::SAMPLER),
-            (SAMPLED, c.sampled, Type::SAMPLED_IMAGE),
-            (STORAGE, c.storage, Type::STORAGE_IMAGE),
-        ]
-        .into_iter()
-        .flat_map(|(base, count, kind)| {
-            (0..count).map(move |i| {
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(base + i)
-                    .descriptor_type(kind)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        for shader in shaders {
+            let c = shader.contract;
+            let bindings: Vec<_> = [
+                (UNIFORMS, c.uniforms, Type::UNIFORM_BUFFER_DYNAMIC),
+                (SAMPLERS, c.samplers, Type::SAMPLER),
+                (SAMPLED, c.sampled, Type::SAMPLED_IMAGE),
+                (STORAGE, c.storage, Type::STORAGE_IMAGE),
+            ]
+            .into_iter()
+            .flat_map(|(base, count, kind)| {
+                (0..count).map(move |i| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(base + i)
+                        .descriptor_type(kind)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
             })
-        })
-        .collect();
-        self.pipelines.push(Pipeline::default());
-        let slot = self.pipelines.last_mut().expect("just added");
-        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        // SAFETY: every handle is stored in self before the next call.
-        unsafe {
-            slot.set_layout = d.create_descriptor_set_layout(&info, None)?;
-            let layouts = [slot.set_layout];
-            let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
-            slot.layout = d.create_pipeline_layout(&info, None)?;
-            slot.main = Self::compile(&d, &shader.code, slot.layout)?;
-            if let Some(code) = &shader.second {
-                slot.second = Some(Self::compile(&d, code, slot.layout)?);
+            .collect();
+            self.pipelines.push(Pipeline::default());
+            let slot = self.pipelines.last_mut().expect("just added");
+            let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+            // SAFETY: every handle is stored in self before the next call.
+            unsafe {
+                slot.set_layout = d.create_descriptor_set_layout(&info, None)?;
+                let layouts = [slot.set_layout];
+                let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+                slot.layout = d.create_pipeline_layout(&info, None)?;
             }
         }
-        Ok(())
+        // The largest shaders take seconds to compile the first time. Start
+        // with them, so that no long build is left for the end.
+        let mut order: Vec<_> = (0..shaders.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(shaders[i].code.len()));
+        let next = AtomicUsize::new(0);
+        let slots: Vec<_> = self.pipelines.iter_mut().map(Mutex::new).collect();
+        let work = || -> Result<()> {
+            while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let mut slot = slots[i].lock().expect("one thread takes each pipeline");
+                // SAFETY: the layout is live. Creating pipelines needs no
+                // external synchronization, and self owns each result.
+                unsafe {
+                    slot.main = Self::compile(&d, cache, &shaders[i].code, slot.layout)?;
+                    if let Some(code) = &shaders[i].second {
+                        slot.second = Some(Self::compile(&d, cache, code, slot.layout)?);
+                    }
+                }
+            }
+            Ok(())
+        };
+        thread::scope(|scope| {
+            let cores = thread::available_parallelism().map_or(1, usize::from);
+            let helpers: Vec<_> = (0..(cores / 4).clamp(1, 3))
+                .filter_map(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
+                .collect();
+            let own = work();
+            helpers.into_iter().fold(own, |result, helper| {
+                let other = helper.join().unwrap_or_else(|panic| resume_unwind(panic));
+                result.and(other)
+            })
+        })
     }
 
     unsafe fn compile(
         d: &ash::Device,
+        cache: vk::PipelineCache,
         code: &[u32],
         layout: vk::PipelineLayout,
     ) -> Result<vk::Pipeline> {
@@ -346,7 +435,7 @@ impl Resources {
             let info = vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
                 .layout(layout);
-            let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+            let result = d.create_compute_pipelines(cache, &[info], None);
             d.destroy_shader_module(module, None);
             Ok(result.map_err(|(_, error)| error)?[0])
         }
@@ -362,10 +451,7 @@ impl Resources {
         let d = &self.device;
         let count = |f: fn(&Pass<P>) -> usize| passes.iter().map(f).sum::<usize>() as u32;
         let sizes: Vec<_> = [
-            (
-                Type::UNIFORM_BUFFER_DYNAMIC,
-                count(|p| usize::from(p.constants != Constants::None)),
-            ),
+            (Type::UNIFORM_BUFFER_DYNAMIC, count(|p| p.constants.count())),
             (Type::SAMPLER, count(|p| p.samplers.len())),
             (Type::SAMPLED_IMAGE, count(|p| p.sampled.len())),
             (Type::STORAGE_IMAGE, count(|p| p.storage.len())),
@@ -392,11 +478,6 @@ impl Resources {
                 .set_layouts(&layouts);
             d.allocate_descriptor_sets(&info)?
         };
-        let buffer = [vk::DescriptorBufferInfo {
-            buffer: self.uniforms,
-            offset: 0,
-            range: constants,
-        }];
         for (pass, set) in passes.iter().zip(sets) {
             let view = |&image: &usize| vk::DescriptorImageInfo {
                 image_view: self.views[image],
@@ -430,16 +511,29 @@ impl Resources {
                         .image_info(info)
                 }));
             }
-            let dynamic = pass.constants != Constants::None;
-            if dynamic {
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(UNIFORMS)
-                        .descriptor_type(Type::UNIFORM_BUFFER_DYNAMIC)
-                        .buffer_info(&buffer),
-                );
-            }
+            let ranges: Vec<_> = match pass.constants {
+                Constants::None => Vec::new(),
+                Constants::Fixed | Constants::Output => vec![constants],
+                Constants::Tables(first, count) => {
+                    let tables = &self.tables[first..][..count];
+                    tables.iter().map(|&(_, size)| size).collect()
+                }
+            };
+            let buffers: Vec<_> = ranges
+                .into_iter()
+                .map(|range| vk::DescriptorBufferInfo {
+                    buffer: self.uniforms,
+                    offset: 0,
+                    range,
+                })
+                .collect();
+            writes.extend((UNIFORMS..).zip(buffers.chunks(1)).map(|(binding, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding)
+                    .descriptor_type(Type::UNIFORM_BUFFER_DYNAMIC)
+                    .buffer_info(info)
+            }));
             // SAFETY: the set is unused and every referenced object is live.
             unsafe { d.update_descriptor_sets(&writes, &[]) };
             let general = [vk::ImageLayout::GENERAL; 2];
@@ -450,15 +544,15 @@ impl Resources {
                     .collect()
             };
             let mut barriers = access(&pass.sampled, Access::SHADER_WRITE, Access::SHADER_READ);
-            barriers.extend(access(
-                &pass.storage,
-                Access::SHADER_READ,
-                Access::SHADER_WRITE,
-            ));
+            let [from, to] = if pass.rewrites {
+                [Access::SHADER_READ | Access::SHADER_WRITE; 2]
+            } else {
+                [Access::SHADER_READ, Access::SHADER_WRITE]
+            };
+            barriers.extend(access(&pass.storage, from, to));
             self.passes.push(Bound {
                 program: programs[&pass.program],
                 set,
-                dynamic,
                 constants: pass.constants,
                 barriers,
                 groups: pass.groups,
@@ -467,21 +561,28 @@ impl Resources {
         Ok(())
     }
 
-    /// Give every scratch image a layout and clear the black one.
+    /// Give every owned image a layout and clear the ones that need it.
     ///
     /// # Safety
     /// `command` must be recording, and no earlier work may use the images.
     pub unsafe fn initialize(&self, command: vk::CommandBuffer) {
         use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
-        let owned = |origin| {
-            self.images
-                .iter()
-                .filter(move |(_, d)| d.origin == origin)
-                .map(|&(image, _)| image)
-        };
         let clear = Layout::TRANSFER_DST_OPTIMAL;
-        let mut first: Vec<_> = owned(Origin::Scratch)
-            .map(|image| {
+        let with = |origin: fn(&Origin) -> bool| {
+            let images = self.images.iter();
+            images.filter(move |(_, d)| origin(&d.origin))
+        };
+        let cleared = || {
+            with(|o| matches!(o, Origin::Black | Origin::Cleared(_))).map(|&(image, d)| {
+                let value = match d.origin {
+                    Origin::Cleared(value) => value,
+                    _ => 0,
+                };
+                (image, value)
+            })
+        };
+        let mut first: Vec<_> = with(|o| *o == Origin::Scratch)
+            .map(|&(image, _)| {
                 barrier(
                     image,
                     [Layout::UNDEFINED, Layout::GENERAL],
@@ -489,19 +590,22 @@ impl Resources {
                 )
             })
             .collect();
-        first.extend(owned(Origin::Black).map(|image| {
+        first.extend(cleared().map(|(image, _)| {
             barrier(
                 image,
                 [Layout::UNDEFINED, clear],
                 [Access::empty(), Access::TRANSFER_WRITE],
             )
         }));
-        let last: Vec<_> = owned(Origin::Black)
-            .map(|image| {
+        let last: Vec<_> = cleared()
+            .map(|(image, _)| {
                 barrier(
                     image,
                     [clear, Layout::GENERAL],
-                    [Access::TRANSFER_WRITE, Access::SHADER_READ],
+                    [
+                        Access::TRANSFER_WRITE,
+                        Access::SHADER_READ | Access::SHADER_WRITE,
+                    ],
                 )
             })
             .collect();
@@ -511,9 +615,11 @@ impl Resources {
         unsafe {
             let stages = COMPUTE | Stage::TRANSFER;
             d.cmd_pipeline_barrier(command, stages, stages, none, &[], &[], &first);
-            for image in owned(Origin::Black) {
-                let zero = vk::ClearColorValue::default();
-                d.cmd_clear_color_image(command, image, clear, &zero, &[RANGE]);
+            for (image, value) in cleared() {
+                let value = vk::ClearColorValue {
+                    uint32: [value, 0, 0, 0],
+                };
+                d.cmd_clear_color_image(command, image, clear, &value, &[RANGE]);
             }
             if !last.is_empty() {
                 d.cmd_pipeline_barrier(command, Stage::TRANSFER, COMPUTE, none, &[], &[], &last);
@@ -545,10 +651,14 @@ impl Resources {
                 d.cmd_pipeline_barrier(command, COMPUTE, COMPUTE, none, &[], &[], &barriers);
                 for pass in passes {
                     let pipeline = &self.pipelines[pass.program];
-                    let offset = if pass.constants == Constants::Output {
-                        output
-                    } else {
-                        0
+                    let offsets: Vec<_> = match pass.constants {
+                        Constants::None => Vec::new(),
+                        Constants::Fixed => vec![0],
+                        Constants::Output => vec![output],
+                        Constants::Tables(first, count) => {
+                            let tables = &self.tables[first..][..count];
+                            tables.iter().map(|&(offset, _)| offset).collect()
+                        }
                     };
                     let bind = vk::PipelineBindPoint::COMPUTE;
                     d.cmd_bind_descriptor_sets(
@@ -557,7 +667,7 @@ impl Resources {
                         pipeline.layout,
                         0,
                         &[pass.set],
-                        &[offset][..usize::from(pass.dynamic)],
+                        &offsets,
                     );
                     // The second half writes other images behind the same
                     // barrier, so nothing separates the two dispatches.

@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Opens the Rust backend on the handles the adapter interface describes.
 use super::*;
+use std::{ffi::OsString, path::PathBuf};
 
 pub fn report(error: fgvk_backend::Error) -> Status {
     let _ = writeln!(
@@ -34,14 +35,38 @@ unsafe fn split_outputs(info: &Attach) -> bool {
     }
 }
 
+/// The C++ renderer keeps its own file, since each one replaces it whole.
+fn cache_file(variable: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let folder = |name| {
+        let path = PathBuf::from(variable(name)?);
+        path.is_absolute().then_some(path)
+    };
+    let caches = folder("XDG_CACHE_HOME").or_else(|| Some(folder("HOME")?.join(".cache")))?;
+    Some(caches.join("fgvk_rust_pipeline_cache.bin"))
+}
+
+#[cfg(test)]
+#[test]
+fn the_cache_file_needs_an_absolute_folder() {
+    let find = |set: &'static [(&str, &str)]| {
+        cache_file(|name| {
+            let found = set.iter().find(|(known, _)| *known == name);
+            found.map(|(_, value)| value.into())
+        })
+    };
+    let expect = |path: &str| Some(PathBuf::from(path));
+    let both = &[("XDG_CACHE_HOME", "/x"), ("HOME", "/h")];
+    assert_eq!(find(both), expect("/x/fgvk_rust_pipeline_cache.bin"));
+    let home = &[("XDG_CACHE_HOME", ""), ("HOME", "/h")];
+    assert_eq!(find(home), expect("/h/.cache/fgvk_rust_pipeline_cache.bin"));
+    assert_eq!(find(&[("HOME", "relative")]), None);
+}
+
 /// None leaves the request to the C++ adapter.
 pub unsafe fn open(
     info: &Attach,
     options: Options<'_>,
 ) -> Result<Option<fgvk_backend::Context>, Status> {
-    let Algorithm::Lossless(dll) = options.algorithm else {
-        return Ok(None);
-    };
     options.parameters()?;
     let images = (info.capacity * info.sets) as usize;
     if info.size != Attach::SIZE
@@ -52,7 +77,11 @@ pub unsafe fn open(
     {
         return Err(Status::ERROR_INITIALIZATION_FAILED);
     }
-    let model = match Model::open(dll, options.allow_fp16) {
+    let model = match options.algorithm {
+        Algorithm::Lossless(dll) => Some(Model::open(dll, options.allow_fp16)),
+        Algorithm::OpticalFlow | Algorithm::Sleet => None,
+    };
+    let model = match model.transpose() {
         Ok(model) => model,
         // The DLL has no FP16 stages of its own. A C++ adapter built with
         // the experimental conversion may still provide them.
@@ -85,6 +114,7 @@ pub unsafe fn open(
             },
             info.device,
         );
+        let cache = cache_file(|name| std::env::var_os(name));
         let exchange = Exchange {
             device: &device,
             memory: &memory,
@@ -96,13 +126,17 @@ pub unsafe fn open(
             timeline: info.timeline,
             extent: info.extent,
             encoding: options.encoding,
+            cache: cache.as_deref(),
+        };
+        let started = std::time::Instant::now();
+        let Some(model) = model else {
+            return open_flow(&exchange, options);
         };
         let quality = Quality {
             inverse_scale: info.flow,
             performance: info.performance != 0,
             split_outputs: model.native_fp16() && split_outputs(info),
         };
-        let started = std::time::Instant::now();
         let context = lossless::open(&exchange, &model, quality).map_err(report)?;
         let _ = writeln!(
             std::io::stderr(),
@@ -112,4 +146,41 @@ pub unsafe fn open(
         );
         Ok(Some(context))
     }
+}
+
+/// # Safety
+/// The contract of flow::Prepared::open.
+unsafe fn open_flow(
+    exchange: &Exchange<'_>,
+    options: Options<'_>,
+) -> Result<Option<fgvk_backend::Context>, Status> {
+    let started = std::time::Instant::now();
+    let half = options.allow_fp16;
+    let model = flow::Model::select(
+        exchange.encoding,
+        exchange.extent,
+        exchange.outputs,
+        options.algorithm == Algorithm::Sleet,
+        |name| std::env::var(name).ok(),
+    );
+    let prepared = match flow::prepare(exchange, model, half) {
+        Ok(prepared) => prepared,
+        // The adapter may come from a source tree with other shaders.
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: no native optical flow ({error}), trying the C++ adapter"
+            );
+            return Ok(None);
+        }
+    };
+    // SAFETY: forwarded from the caller.
+    let context = unsafe { prepared.open(exchange) }.map_err(report)?;
+    let _ = writeln!(
+        std::io::stderr(),
+        "framegen-vulkan: optical flow: {} setup_ms={}",
+        model.describe(half, exchange.outputs),
+        started.elapsed().as_millis()
+    );
+    Ok(Some(context))
 }

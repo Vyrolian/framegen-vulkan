@@ -4,7 +4,7 @@
 
 Replace the host renderer in independently testable steps. The behavioral baseline is main at a265858b. The C++ layer remains the shipping implementation until the Rust layer qualifies independently. Keep the existing Rust UI, launcher, CLI surface, config format, layer identity, diagnostics and package paths compatible. The experimental workspace under `engine/rust` has a separate lockfile so testing policy cannot change the UI build or the installed layer.
 
-Backends move to Rust one at a time. Lossless Scaling runs in the `engine/rust/backend` crate, described under [Native Lossless Scaling backend](#native-lossless-scaling-backend). Optical flow still runs in the C++ backend behind the attached adapter. Its host code may be translated, but shaders, weights, precision, training, dispatch parameters and input/output conventions stay unchanged by a translation, including local Sleet work outside main. Never use a main-only rebuild as a substitute for the installed overlay. Compare the exact same model and settings on both sides.
+Both backends run in the `engine/rust/backend` crate, described under [Native Lossless Scaling backend](#native-lossless-scaling-backend) and [Native optical flow](#native-optical-flow). The C++ backend behind the attached adapter remains as a fallback. Shaders, weights, precision, training, dispatch parameters and input/output conventions of optical flow stay unchanged by a translation, including local Sleet work outside main. Never use a main-only rebuild as a substitute for the installed overlay. Compare the exact same model and settings on both sides.
 
 For each step, record observable inputs, outputs, failure behavior and invariants here before implementation. Write independent examples, then compare with the named C++ owners. Resolve differences against the contract before changing either side. Keep reference code in tests only. Run `scripts/dev.sh test-rust-renderer` for the first step with Cargo and a C++20 compiler. No game, driver or licensed DLL is required.
 
@@ -515,7 +515,7 @@ The 64-bit opt-in layer ran with Khronos synchronization validation above and be
 
 `engine/rust/backend` holds models that run on a borrowed device. It has no Vulkan loader, window system or knowledge of presentation. `graph.rs` describes a model's images and compute passes as plain data, so tests check the ordering rules without a GPU. `gpu.rs` allocates and records a graph. `context.rs` runs it on the attached timeline. `lossless/` reads the user's DLL, validates and translates its shaders, and builds the graph. The dispatch crate's `backend/native.rs` opens it with the same request the C++ adapter receives, so the renderer and its recovery rules do not change.
 
-- Read the DLL as untrusted input. Bound every offset, count and total size, and check each shader's exact bindings before the driver sees it. Keep translated shaders for the process, keyed by file identity. Never write DLL content to disk.
+- Read the DLL as untrusted input. Bound every offset, count and total size, and check each shader's exact bindings before the driver sees it. Keep translated shaders for the process, keyed by file identity. Never write DLL content to disk. Only the driver's compiled pipelines go to the cache file below.
 - Record all commands when the context opens. A running batch only writes its timestamps to mapped memory and submits once. That call accepts the whole batch or none of it, so a refused batch can always be abandoned unless the device is lost. An abandoned source advances both the timeline and the history position, as in C++.
 - Wait at most 250 ms for the oldest of three batches in flight. Timestamps live in a slot for each phase and output, so changing them needs no idle GPU.
 - Fill every history slot from the first source. C++ samples a slot it has never written for its first output, which therefore depends on old memory content. This is the only intended difference in output.
@@ -525,6 +525,24 @@ The 64-bit opt-in layer ran with Khronos synchronization validation above and be
 Build `parity-probe` with `cargo build --release -p fgvk-dispatch --features driver-probe,backend-probe --example parity-probe`. It feeds the same moving pictures to both backends, including history-only batches, two to four outputs per source and three output sets. It fails on any differing byte after the first output, and when overlapping batches change a result.
 
 On the RTX 4060 Laptop GPU with the local DLL, 20 of 21 outputs were identical in each run. The runs covered all four encodings, both quality modes, motion scales from 0.5 to 1.0, and even and odd sizes from 640×360 to 3840×2160. The first output differed for the reason above, and with the history fill disabled all 21 matched in the two modes tried. Two runs under core and synchronization validation reported nothing. In sustained runs of 600 batches the two backends differed by at most 1%, for example 3.39 against 3.41 ms at 2560×1440 in quality mode. Setup with warm caches took 61 to 74 ms against 106 to 111 ms in C++. All `test-layer-probe.sh` modes except the client and FP16 ones passed. The DLL here has no FP16 or SPIR-V stages, so those paths and the RADV pipeline split have only portable tests. No game, AMD GPU, HDR display or Flatpak was tested.
+
+### Native optical flow
+
+`engine/rust/backend/src/flow.rs` selects a model by the same rules and environment overrides as C++. `flow/sleet.rs` and `flow/portable.rs` build the graphs of Sleet and of the portable and local models. The shaders and weights are not copied. `build.rs` reads them from the C++ headers that `generate-optical-flow-spirv.py` writes, so both renderers run the same code.
+
+- `FGVK_FLOW_SHADERS` names another source tree's `optical_flow` shader folder at build time. `stage-renderer.sh` sets it to the provider's source, because the current Sleet shaders live on their own branch. Without it the crate embeds the shaders of its own tree.
+- Check every shader against the bindings of its passes before use. If a model's shaders are missing or belong to an older version, log the reason and use the C++ adapter. With this branch's own shaders, Sleet takes that path.
+- A history-only batch computes only the brightness pyramid of its source. Fit motion once for each source pair, before its first output. The first batch must be history-only.
+- Sleet has a separate shader for an output exactly halfway. Record both variants when the context opens and pick one for each output.
+- Clear state that one batch leaves for the next. This includes the brightness images of the older source, which C++ leaves undefined until the first batch has written them.
+- Compile pipelines on up to four threads, largest shader first, and keep them in `fgvk_rust_pipeline_cache.bin` in the user's cache folder. Every game shares the file. Replace it whole, ignore one over 64 MiB, and start again if the driver rejects it. Lossless Scaling uses the same file.
+
+`parity-probe` accepts `flow` or `sleet` instead of a DLL, a number of outputs and `fp16`. `PICTURES` names a file of raw frames. On the RTX 4060 Laptop GPU every output was identical to C++ in 48 configurations:
+
+- Sleet in Fast and Quality mode, FP32 and FP16, with one, two and four outputs, on two parts of a recorded 2560×1440 game clip with fast camera turns.
+- The local model at 1280×720 and 2560×1440, and the portable model in all four encodings, with one to four outputs, motion scales 1, 2, 4 and 8, and sizes from 200×150 to 2560×1440.
+
+Four of these also ran under core and synchronization validation without a message. In runs without other load, batch times were within 1% of C++, for example 2.70 ms for both with Sleet Fast FP16 at 2× including the copies. Starting Sleet at 2× in the layer took 276 ms without the cache file and 18 to 25 ms with it. The first start of a new game, with an empty driver cache, went from 1.06 s to 0.06 s. No game, AMD GPU, HDR display or Flatpak was tested.
 
 ### Waits on present IDs
 

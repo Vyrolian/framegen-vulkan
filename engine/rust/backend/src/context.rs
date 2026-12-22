@@ -7,7 +7,7 @@
 //! a value for each source it wrote. The context waits for it, then signals
 //! one value per output, or a single one when it only records history.
 use crate::{
-    gpu::{barrier, Resources, Shader},
+    gpu::{barrier, Resources, Shader, STRIDE},
     graph::{Batch, Graph, PHASES},
     Error, Exchange, Result,
 };
@@ -23,12 +23,10 @@ const BUDGET: Duration = Duration::from_millis(250);
 /// Words in one output's constants, and the one that holds its timestamp.
 pub const CONSTANTS: usize = 12;
 pub const TIMESTAMP: usize = 7;
-/// Vulkan never asks for a larger uniform offset alignment.
-const STRIDE: usize = 256;
 
 /// Byte offset of one output's constants. Offset zero holds the fixed ones.
 const fn offset(outputs: usize, phase: usize, output: usize) -> usize {
-    (1 + phase * outputs + output) * STRIDE
+    (1 + phase * outputs + output) * STRIDE as usize
 }
 
 pub struct Context {
@@ -39,8 +37,12 @@ pub struct Context {
     first: Option<vk::CommandBuffer>,
     /// One per phase.
     source: Vec<vk::CommandBuffer>,
+    /// One per phase, for models that work on source pairs.
+    pair: Vec<vk::CommandBuffer>,
     /// One per phase and destination.
     generate: Vec<Vec<vk::CommandBuffer>>,
+    /// The same for outputs exactly halfway, if the model treats them apart.
+    midpoint: Vec<Vec<vk::CommandBuffer>>,
     constants: *mut u8,
     outputs: usize,
     sets: usize,
@@ -82,7 +84,9 @@ impl Context {
                 pool,
                 first: None,
                 source: Vec::new(),
+                pair: Vec::new(),
                 generate: Vec::new(),
+                midpoint: Vec::new(),
                 constants: std::ptr::null_mut(),
                 outputs,
                 sets: destinations / outputs,
@@ -93,8 +97,11 @@ impl Context {
                 lost: false,
             };
             let size = offset(outputs, PHASES, 0);
-            context.constants = context.resources.uniforms(exchange.memory, size as u64)?;
-            for slot in (0..size).step_by(STRIDE) {
+            let mapped = context
+                .resources
+                .uniforms(exchange.memory, size, &graph.tables)?;
+            context.constants = mapped;
+            for slot in (0..size).step_by(STRIDE as usize) {
                 let words = context.constants.add(slot).cast::<[u32; CONSTANTS]>();
                 words.write(constants);
             }
@@ -104,6 +111,7 @@ impl Context {
                 graph,
                 &borrowed,
                 size_of::<[u32; CONSTANTS]>() as u64,
+                exchange.cache,
                 shader,
             )?;
             context.record(exchange, graph)?;
@@ -116,11 +124,13 @@ impl Context {
     unsafe fn record<P>(&mut self, exchange: &Exchange<'_>, graph: &Graph<P>) -> Result<()> {
         let d = self.device.clone();
         let destinations = exchange.destinations;
+        let variants = 1 + usize::from(!graph.midpoint.is_empty());
+        let each = 1 + usize::from(!graph.pair.is_empty()) + variants * destinations.len();
         // SAFETY: new command buffers from this context's own pool.
         unsafe {
             let info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.pool)
-                .command_buffer_count((1 + PHASES * (1 + destinations.len())) as u32);
+                .command_buffer_count((1 + PHASES * each) as u32);
             let mut commands = d.allocate_command_buffers(&info)?.into_iter();
             let mut record = |body: &dyn Fn(vk::CommandBuffer)| -> Result<_> {
                 let command = commands.next().expect("allocated for every recording");
@@ -144,26 +154,36 @@ impl Context {
                     self.order(command, &[]);
                     resources.record(command, &graph.source, phase, 0);
                 })?);
-                let mut row = Vec::new();
-                for (index, (&image, finish)) in destinations.iter().zip(&graph.finish).enumerate()
-                {
-                    let output = offset(self.outputs, phase, index % self.outputs) as u32;
-                    row.push(record(&|command| {
-                        // Every pixel is written, so the old content can go.
-                        let discard = barrier(
-                            image,
-                            [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL],
-                            [vk::AccessFlags::empty(), vk::AccessFlags::SHADER_WRITE],
-                        );
-                        self.order(command, &[discard]);
-                        let run = |batches: &[Batch]| {
-                            resources.record(command, batches, phase, output);
-                        };
-                        run(&graph.shared);
-                        run(finish);
+                if !graph.pair.is_empty() {
+                    self.pair.push(record(&|command| {
+                        self.order(command, &[]);
+                        resources.record(command, &graph.pair, phase, 0);
                     })?);
                 }
-                self.generate.push(row);
+                let mut row = |finish: &[Vec<Batch>]| -> Result<Vec<_>> {
+                    let each = destinations.iter().zip(finish).enumerate();
+                    each.map(|(index, (&image, finish))| {
+                        let output = offset(self.outputs, phase, index % self.outputs) as u32;
+                        record(&|command| {
+                            // Every pixel is written, so the old content can go.
+                            let discard = barrier(
+                                image,
+                                [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL],
+                                [vk::AccessFlags::empty(), vk::AccessFlags::SHADER_WRITE],
+                            );
+                            self.order(command, &[discard]);
+                            for batches in [&graph.shared, finish] {
+                                resources.record(command, batches, phase, output);
+                            }
+                        })
+                    })
+                    .collect()
+                };
+                let [finish, midpoint] = [row(&graph.finish)?, row(&graph.midpoint)?];
+                self.generate.push(finish);
+                if !midpoint.is_empty() {
+                    self.midpoint.push(midpoint);
+                }
             }
         }
         Ok(())
@@ -240,7 +260,17 @@ impl Context {
         let source = self.released + 1;
         let mut commands: Vec<_> = self.first.into_iter().collect();
         commands.push(self.source[phase]);
-        let generate = &self.generate[phase][set * self.outputs..][..samples.len()];
+        if !samples.is_empty() {
+            commands.extend(self.pair.get(phase));
+        }
+        let generate: Vec<_> = samples
+            .iter()
+            .enumerate()
+            .map(|(output, &sample)| {
+                let halfway = self.midpoint.get(phase).filter(|_| sample == 0.5);
+                halfway.unwrap_or(&self.generate[phase])[set * self.outputs + output]
+            })
+            .collect();
         let count = samples.len().max(1);
         let signals: Vec<_> = (0..count as u64).map(|i| source + 1 + i).collect();
         let timeline = slice::from_ref(&self.timeline);

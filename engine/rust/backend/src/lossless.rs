@@ -7,7 +7,7 @@ mod dll;
 mod dxbc;
 mod hash;
 mod model;
-mod shaders;
+pub(crate) mod shaders;
 mod translate;
 
 use crate::{
