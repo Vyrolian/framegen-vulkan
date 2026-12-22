@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_FGVK_rust_probe",
+    "type": "GLOBAL",
+    "library_path": "./libprobe_layer.so",
+    "api_version": "1.2.0",
+    "implementation_version": "1",
+    "description": "framegen-vulkan Rust loader integration probe"
+  }
+}

@@ -10,6 +10,8 @@ mod device_sizes;
 pub mod extensions;
 mod features;
 pub mod images;
+#[cfg(feature = "layer-probe")]
+pub mod layer;
 pub mod loader;
 pub mod physical;
 pub mod present;

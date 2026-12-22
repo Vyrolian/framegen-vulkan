@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 //! Headless queue checks. Submission is opt-in.
+#[path = "queue-probe/layer.rs"]
+mod layer;
 #[path = "queue-probe/reuse.rs"]
 mod reuse;
 
@@ -9,6 +11,7 @@ enum Mode {
     Inspect,
     Tail,
     Reuse,
+    Layer,
 }
 use ash::{vk, Entry};
 use fgvk_dispatch::{
@@ -204,6 +207,9 @@ unsafe fn probe(
 
 fn run(mode: Mode) -> Result<(), vk::Result> {
     let entry = Entry::linked();
+    if mode == Mode::Layer {
+        return layer::run(&entry);
+    }
     let app = vk::ApplicationInfo::default()
         .application_name(c"fgvk-queue-probe")
         .api_version(if mode != Mode::Inspect {
@@ -240,8 +246,9 @@ fn main() -> ExitCode {
         (None, None) => Mode::Inspect,
         (Some("--tail"), None) => Mode::Tail,
         (Some("--reuse"), None) => Mode::Reuse,
+        (Some("--layer"), None) => Mode::Layer,
         _ => {
-            eprintln!("framegen-vulkan: usage queue-probe [--tail|--reuse]");
+            eprintln!("framegen-vulkan: usage queue-probe [--tail|--reuse|--layer]");
             return ExitCode::FAILURE;
         }
     };
