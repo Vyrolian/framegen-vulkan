@@ -2,16 +2,12 @@
 #pragma once
 #include "pnext_chain.hpp"
 #include "swapchain/internal_images.hpp"
+#include "swapchain/output_preference.hpp"
 #include "swapchain/output_route.hpp"
 #include <cstdlib>
 #include <string_view>
 
 namespace fgvk::layer {
-    inline bool computePresentEnabled() {
-        const auto* value = std::getenv("FGVK_COMPUTE_PRESENT");
-        return !value || std::string_view(value) != "0";
-    }
-
     constexpr bool packedTenBit(VkFormat format) noexcept {
         return format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     }

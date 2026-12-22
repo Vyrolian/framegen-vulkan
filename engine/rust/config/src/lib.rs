@@ -10,7 +10,7 @@ mod watch;
 pub use identify::{Identity, Match, Selection};
 pub use watch::{config_path, Watch};
 
-use fgvk_policy::profile::{Backend, Device, Multiplier, Profile, Resources, Startup};
+use fgvk_policy::profile::{Backend, Device, Multiplier, Output, Profile, Resources, Startup};
 use std::{fmt, io};
 use toml_edit::{DocumentMut, Item, TableLike};
 
@@ -123,6 +123,12 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
                 allow_fp16: legacy("allow_fp16", false),
                 optical_flow: legacy("optical_flow", true),
             },
+            output: match string("output_route").unwrap_or("auto") {
+                "auto" => Output::Auto,
+                "dmabuf" => Output::Dmabuf,
+                "graphics" => Output::Graphics,
+                _ => return Err(Error::Invalid("output_route")),
+            },
         },
         device: Device { gpu: None },
         resources: Resources {
@@ -196,6 +202,7 @@ impl Config {
                     optical_flow: dll.is_none(),
                     allow_fp16: get("FGVK_NO_FP16").is_some_and(|s| !s.is_empty() && s != "1"),
                 },
+                output: Output::Auto,
             },
             device: Device { gpu: None },
             resources: Resources {

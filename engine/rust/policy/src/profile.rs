@@ -22,11 +22,37 @@ pub struct Backend<'a> {
     pub optical_flow: bool,
 }
 
+/// How finished frames reach the window system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Output {
+    /// Compute queue presentation, then DMA-BUF, then the graphics queue.
+    #[default]
+    Auto,
+    /// DMA-BUF, then the graphics queue.
+    Dmabuf,
+    Graphics,
+}
+
+impl Output {
+    /// The profile supplies each default. A set FGVK_COMPUTE_PRESENT decides.
+    pub fn compute(self, environment: Option<bool>) -> bool {
+        environment.unwrap_or(self == Self::Auto)
+    }
+
+    /// As above for FGVK_DMABUF.
+    pub fn direct(self, environment: Option<bool>) -> bool {
+        environment.unwrap_or(self != Self::Graphics)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Startup<'a> {
     pub provisioned: bool,
     pub image_compatibility: bool,
     pub backend: Backend<'a>,
+    /// Fixed for the process. A later edit waits for a restart without
+    /// holding back other changes.
+    pub output: Output,
 }
 
 /// Identity of the constructed device, which outlives swapchain recreation.

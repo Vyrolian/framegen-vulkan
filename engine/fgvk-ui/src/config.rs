@@ -106,6 +106,34 @@ impl Mode {
     }
 }
 
+/// How finished frames reach the window system. One key holds the choice, so two routes can never
+/// both be selected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Output {
+    #[default]
+    Auto,
+    Dmabuf,
+    Graphics,
+}
+
+impl Output {
+    fn from_setting(text: Option<&str>) -> Self {
+        match text {
+            Some("dmabuf") => Self::Dmabuf,
+            Some("graphics") => Self::Graphics,
+            _ => Self::Auto,
+        }
+    }
+
+    fn setting(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dmabuf => "dmabuf",
+            Self::Graphics => "graphics",
+        }
+    }
+}
+
 /// Identifies a profile by its position and name. Edits refuse to run when the
 /// file changed underneath the window and the profile at that position differs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +152,7 @@ pub struct Profile {
     pub base_fps_cap: i64,
     pub performance_mode: bool,
     pub real_present_lead: bool,
+    pub output: Output,
     pub dll: Option<String>,
     pub allow_fp16: bool,
     pub optical_flow: bool,
@@ -374,6 +403,12 @@ impl Config {
         })
     }
 
+    pub fn set_output(&mut self, key: &ProfileKey, value: Output) -> Result<(), String> {
+        self.edit_profile(key, |table| {
+            set_value(table, "output_route", Value::from(value.setting()));
+        })
+    }
+
     fn location(&self) -> String {
         match &self.path {
             Ok(path) => path.display().to_string(),
@@ -525,6 +560,7 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
             .and_then(Item::as_bool)
             .unwrap_or(DEFAULT_PERFORMANCE_MODE),
         real_present_lead: profile_bool("real_present_lead", DEFAULT_REAL_PRESENT_LEAD),
+        output: Output::from_setting(table.get("output_route").and_then(Item::as_str)),
         dll: table
             .get("dll")
             .and_then(Item::as_str)
@@ -1075,6 +1111,26 @@ mod tests {
         assert!(ready(&config).profiles[0].real_present_lead);
         assert!(saved.contains("low_latency = false"), "{saved}");
         assert!(saved.contains("batch_hold = true"), "{saved}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn output_routes_replace_each_other_and_stay_per_profile() {
+        let dir = temp_dir("output-route");
+        let path = dir.join(FILE_NAME);
+        let text = "version = 2\n[[profile]]\nname = 'Alpha'\n[[profile]]\nname = 'Beta'\noutput_route = 'graphics'\n";
+        fs::write(&path, text).expect("write fixture");
+        let mut config = Config::open(Ok(path.clone()));
+        let alpha = key(0, "Alpha");
+        assert_eq!(ready(&config).profiles[0].output, Output::Auto);
+        for route in [Output::Dmabuf, Output::Graphics, Output::Auto] {
+            config.set_output(&alpha, route).expect("save route");
+            let settings = ready(&Config::open(Ok(path.clone())));
+            assert_eq!(settings.profiles[0].output, route);
+            assert_eq!(settings.profiles[1].output, Output::Graphics);
+        }
+        let saved = fs::read_to_string(&path).expect("read saved file");
+        assert_eq!(saved.matches("output_route").count(), 2, "{saved}");
         fs::remove_dir_all(&dir).ok();
     }
 

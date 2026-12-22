@@ -3,6 +3,7 @@
 #include "dma_output.hpp"
 #include "fgvk-common/helpers/errors.hpp"
 #include "fgvk-common/vulkan/vulkan.hpp"
+#include "swapchain/output_preference.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -32,11 +33,7 @@
 
 namespace dma {
 bool enabled() noexcept {
-    static const bool allowed = [] {
-        const auto* setting = std::getenv("FGVK_DMABUF");
-        return !setting || std::strcmp(setting, "0") != 0;
-    }();
-    return allowed;
+    return fgvk::layer::dmabufEnabled();
 }
 
 // One-plane uncompressed NVIDIA block-linear layout. Require agreement

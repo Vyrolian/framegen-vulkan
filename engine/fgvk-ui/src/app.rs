@@ -608,7 +608,7 @@ fn slider_commit<T>(draft: &mut Option<T>, value: T, response: &egui::Response) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Mode, ProfileKey};
+    use crate::config::{Mode, Output, ProfileKey};
 
     fn profile(name: &str) -> Profile {
         Profile {
@@ -622,6 +622,7 @@ mod tests {
             base_fps_cap: 0,
             performance_mode: false,
             real_present_lead: false,
+            output: Output::Auto,
             dll: None,
             allow_fp16: false,
             optical_flow: true,

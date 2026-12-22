@@ -119,6 +119,13 @@ namespace {
             return Pacing::None;
         throw ls::error("unknown pacing method: " + str);
     }
+    /// parse an output preference from string
+    OutputPreference outputPreferenceFromString(const std::string& str) {
+        if (str == "auto") return OutputPreference::Auto;
+        if (str == "dmabuf") return OutputPreference::Dmabuf;
+        if (str == "graphics") return OutputPreference::Graphics;
+        throw ls::error("unknown output route: " + str);
+    }
     /// validate the shared file/environment game-profile contract
     void validateGameConf(const GameConf& conf) {
         if (conf.multiplier < GameConfLimits::minimumMultiplier ||
@@ -181,6 +188,7 @@ namespace {
                 .optical_flow = tbl["optical_flow"].value_or(legacy["optical_flow"].value_or(true)),
             },
             .real_present_lead = tbl["real_present_lead"].value_or(legacy["real_present_lead"].value_or(false)),
+            .output_route = outputPreferenceFromString(tbl["output_route"].value_or<std::string>("auto")),
         };
 
         if (conf.gpu && conf.gpu->empty()) conf.gpu.reset();
@@ -222,6 +230,17 @@ namespace {
         profile.insert("allow_fp16", conf.backend.allow_fp16);
         profile.insert("optical_flow", conf.backend.optical_flow);
         profile.insert("real_present_lead", conf.real_present_lead);
+        switch (conf.output_route) {
+            case OutputPreference::Auto:
+                profile.insert("output_route", "auto");
+                break;
+            case OutputPreference::Dmabuf:
+                profile.insert("output_route", "dmabuf");
+                break;
+            case OutputPreference::Graphics:
+                profile.insert("output_route", "graphics");
+                break;
+        }
         switch (conf.pacing) {
             case Pacing::None:
                 profile.insert("pacing", "none");

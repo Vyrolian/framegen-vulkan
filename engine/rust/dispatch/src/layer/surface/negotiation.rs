@@ -6,7 +6,8 @@
 //! direct output will be preferred, as negotiateDmabufTiming does.
 use super::{contain, dispatch_key, mem, vk, Handle, Origins, Status, FAILED, INSTANCES};
 use ash::vk::StructureType as Tag;
-use std::io::Write;
+use fgvk_policy::profile::Output;
+use std::{io::Write, sync::OnceLock};
 
 const TIMING: Tag = Tag::from_raw(1_000_208_008);
 
@@ -21,18 +22,29 @@ struct Timing {
     stages: vk::Flags,
 }
 
-fn allowed(name: &str) -> bool {
-    std::env::var_os(name).is_none_or(|value| value != "0")
+/// The startup profile's choice. Every device of the process shares it.
+static CHOSEN: OnceLock<Output> = OnceLock::new();
+
+pub(in crate::layer) fn choose_output(output: Output) {
+    let _ = CHOSEN.set(output);
+}
+
+fn chosen() -> Output {
+    CHOSEN.get().copied().unwrap_or_default()
+}
+
+fn switch(name: &str) -> Option<bool> {
+    std::env::var_os(name).map(|value| value != "0")
 }
 
 /// The user has not turned direct output off. Published builds are 64-bit.
 pub(in crate::layer) fn direct_output() -> bool {
-    cfg!(target_pointer_width = "64") && allowed("FGVK_DMABUF")
+    cfg!(target_pointer_width = "64") && chosen().direct(switch("FGVK_DMABUF"))
 }
 
 /// Vulkan presentation from the compute queue comes before direct output.
 pub(in crate::layer) fn compute_output() -> bool {
-    allowed("FGVK_COMPUTE_PRESENT")
+    chosen().compute(switch("FGVK_COMPUTE_PRESENT"))
 }
 
 impl Origins {

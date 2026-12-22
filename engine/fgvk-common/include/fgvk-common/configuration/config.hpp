@@ -34,6 +34,16 @@ namespace ls {
         None
     };
 
+    /// How finished frames reach the window system. Read once at process start.
+    enum class OutputPreference : uint8_t {
+        /// compute queue presentation, then DMA-BUF, then the graphics queue
+        Auto,
+        /// DMA-BUF, then the graphics queue
+        Dmabuf,
+        /// the graphics queue only
+        Graphics
+    };
+
     /// Renderer defaults used when a game profile omits fields
     struct GameConfDefaults {
         static constexpr size_t multiplier = 2;
@@ -87,6 +97,8 @@ namespace ls {
         ProfileBackend backend{};
         /// Advance real presents based on recent GPU marker spacing. Applies live.
         bool real_present_lead{false};
+        /// Requires restart. FGVK_COMPUTE_PRESENT and FGVK_DMABUF override it.
+        OutputPreference output_route{OutputPreference::Auto};
     };
 
     /// parsed configuration file

@@ -1,5 +1,5 @@
 use super::{hint, parse_in_range, section, slider_commit, text_commit, App, Status};
-use crate::config::{self, Mode, Profile, ProfileKey};
+use crate::config::{self, Mode, Output, Profile, ProfileKey};
 use crate::dll_locate;
 use crate::theme;
 use egui::{Button, Stroke, StrokeKind, Ui};
@@ -197,10 +197,7 @@ impl App {
     }
 
     pub(super) fn experimental_options(&mut self, ui: &mut Ui, profile: &Profile) {
-        hint(
-            ui,
-            "Leave this off for most games. Changes apply while the game is running.",
-        );
+        hint(ui, "Leave these off for most games.");
 
         let mut lead = profile.real_present_lead;
         if ui.checkbox(&mut lead, "Pacing correction").changed() {
@@ -209,8 +206,18 @@ impl App {
         }
         hint(
             ui,
-            "Sends real frames earlier to compensate for GPU queue delay. It can reduce latency or improve some gaps, and can make other gaps less even.",
+            "Sends real frames earlier to compensate for GPU queue delay. It can reduce latency or improve some gaps, and can make other gaps less even. Applies while the game is running.",
         );
+
+        for (route, label, text) in OUTPUT_ROUTES {
+            let mut chosen = profile.output == route;
+            if ui.checkbox(&mut chosen, label).changed() {
+                let output = if chosen { route } else { Output::Auto };
+                let result = self.config.set_output(&profile.key, output);
+                self.report(result);
+            }
+            hint(ui, text);
+        }
     }
 
     fn use_dll(&mut self, key: &ProfileKey, path: &std::path::Path) {
@@ -225,6 +232,20 @@ impl App {
         }
     }
 }
+
+/// Turning one on turns the other off. With both off, the renderer picks the output.
+const OUTPUT_ROUTES: [(Output, &str, &str); 2] = [
+    (
+        Output::Dmabuf,
+        "DMA-BUF output",
+        "Sends frames straight to the Wayland compositor. Needs an NVIDIA GPU, a native Wayland game and in-game VSync off. Anything else uses the graphics queue. Restart the game to apply.",
+    ),
+    (
+        Output::Graphics,
+        "Graphics queue output",
+        "Copies and presents frames on the graphics queue. Try it if a game has problems with the default output. Restart the game to apply.",
+    ),
+];
 
 fn mode_label(mode: Mode) -> String {
     match mode {

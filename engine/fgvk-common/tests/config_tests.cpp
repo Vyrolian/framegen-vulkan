@@ -59,7 +59,27 @@ namespace {
             left.performance_mode == right.performance_mode &&
             left.pacing == right.pacing &&
             left.backend == right.backend &&
-            left.real_present_lead == right.real_present_lead;
+            left.real_present_lead == right.real_present_lead &&
+            left.output_route == right.output_route;
+    }
+
+    void testOutputRoute(const std::filesystem::path& directory) {
+        const auto path = directory / "output-route.toml";
+        writeText(path, "version = 2\n[[profile]]\nname = 'unset'\n"
+            "[[profile]]\nname = 'dmabuf'\noutput_route = 'dmabuf'\n"
+            "[[profile]]\nname = 'graphics'\noutput_route = 'graphics'\n");
+        const ls::ConfigFile routes(path);
+        expect(routes.profiles()[0].output_route == ls::OutputPreference::Auto &&
+                routes.profiles()[1].output_route == ls::OutputPreference::Dmabuf &&
+                routes.profiles()[2].output_route == ls::OutputPreference::Graphics,
+            "Each profile keeps its own output route and an absent key means auto");
+        routes.write(path);
+        expect(std::ranges::equal(routes.profiles(), ls::ConfigFile(path).profiles(), sameGameConf),
+            "Writing preserves the output routes");
+        writeText(path, "version = 2\n[[profile]]\noutput_route = 'vulkan'\n");
+        bool rejected = false;
+        try { const ls::ConfigFile unknown(path); } catch (const ls::error&) { rejected = true; }
+        expect(rejected, "An unknown output route must be rejected");
     }
 
     // GPU Headroom was removed. Files that still carry its key load whatever
@@ -407,6 +427,7 @@ int main() {
     testRetiredCapLeadFrames(directory);
     testLegacyRootSelectionIsIgnored(directory);
     testDefaultProfile(directory);
+    testOutputRoute(directory);
 
     const auto defaultPath = directory / "default.toml";
     ls::ConfigFile::createDefaultConfigFile(defaultPath);

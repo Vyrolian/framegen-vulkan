@@ -58,6 +58,8 @@ Typed values apply when you press Enter or leave the field. Sliders apply when y
 
 Expand **Experimental** below **Precision** to find **Pacing correction** (`real_present_lead`). It sends real frames earlier to compensate for GPU queue delay. This can reduce latency but make some gaps less even. Leave it off for most games. Changes apply live to the selected profile.
 
+**DMA-BUF output** and **Graphics queue output** choose how finished frames reach the screen (`output_route`). Turning one on turns the other off, and with both off the renderer picks. DMA-BUF needs an NVIDIA GPU, a native Wayland game and in-game VSync off, and otherwise falls back to the graphics queue. Restart the game to apply.
+
 ## Themes
 
 The Appearance section at the bottom of the settings window chooses the colours. A change applies at once and is saved to `~/.config/framegen-vulkan/ui.toml` as `theme = "…"` and `catppuccin_accent = "…"`. That file is separate from `conf.toml`, which the layer reads, so the theme choice never reaches the layer. Built-in themes are the four Catppuccin flavours (Mocha is the default; Latte, Frappé and Macchiato are the others), Dracula, Nord, Gruvbox Dark, Tokyo Night, Solarized Dark and Solarized Light. The built-in palettes follow each theme's public colour specification.
@@ -93,6 +95,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | `performance_mode = true` | Uses the lighter Frame Generation model, which reduces GPU work with potentially more artifacts. |
 | `allow_fp16` (restart) | FP16 for supported Frame Generation models; `false` uses FP32. |
 | `real_present_lead` (live) | Off by default. When enabled, a real output that follows a generated output can be sent up to 2.5 ms earlier based on recent GPU marker spacing. `FGVK_REAL_PRESENT_LEAD=1` or `0` overrides it. |
+| `output_route` (restart) | `auto`, `dmabuf` or `graphics`. `dmabuf` sends frames straight to the Wayland compositor where possible, and `graphics` uses only the graphics queue. |
 | `dll` (restart) | Path required by the Lossless backend, only with `optical_flow = false`. |
 | `gpu` (restart) | Optional GPU name, vendor/device ID, or PCI bus ID. Multi-GPU Frame Generation is unsupported. |
 
@@ -114,7 +117,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 
 | Timing | Common settings |
 | --- | --- |
-| Restart | Enabling `frame_generation_provisioned`; `dll`; `optical_flow`; `allow_fp16`; `gpu`; `swapchain_image_count_compatibility`; launcher compatibility settings |
+| Restart | Enabling `frame_generation_provisioned`; `dll`; `optical_flow`; `allow_fp16`; `gpu`; `output_route`; `swapchain_image_count_compatibility`; launcher compatibility settings |
 | Live | `real_present_lead`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 

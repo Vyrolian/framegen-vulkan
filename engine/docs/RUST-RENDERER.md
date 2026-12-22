@@ -769,7 +769,7 @@ The unit test repeats the cases of `liveLatencyResetsAtModeBoundary`. The settin
 
 Follow `swapchain/dma_output.cpp` and `output_route.hpp`. The layer attaches its own exported images to the application's `wl_surface` with explicit synchronization. The driver's swapchain sits on a private surface without a role, so its handle and extension commands stay valid.
 
-- Try compute presentation first, then DMA-BUF, then graphics. `FGVK_COMPUTE_PRESENT=0` skips the first and `FGVK_DMABUF=0` the second.
+- Try compute presentation first, then DMA-BUF, then graphics. `FGVK_COMPUTE_PRESENT=0` skips the first and `FGVK_DMABUF=0` the second. The startup profile's `output_route` supplies the defaults of both switches.
 - Require 64-bit NVIDIA on native Wayland outside Gamescope, IMMEDIATE, `R8G8B8A8_UNORM` with sRGB nonlinear, one layer, exclusive sharing, identity transform and opaque alpha. The compositor must offer linux-dmabuf with the block-linear modifier, linux-drm-syncobj and tearing control.
 - One transport owns a surface's synchronization object at a time. Claim the surface only while the driver has never used it. Hand it back only when no swapchain of the layer can still commit, and then permanently.
 - Keep the private surface until every lower swapchain created for it is destroyed.

@@ -112,8 +112,9 @@ impl Profiles {
         if launcher {
             let builtin = p.startup.backend.optical_flow;
             apply_quality(&mut p, builtin);
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust profile={:?} active={} multiplier={} builtin={} fp16={} scale={} lighter={}",
-                selected.name, p.active(), p.resources.multiplier as usize, builtin, p.startup.backend.allow_fp16, p.resources.scale, p.resources.lighter);
+            crate::layer::surface::choose_output(p.startup.output);
+            let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust profile={:?} active={} multiplier={} builtin={} fp16={} scale={} lighter={} output={:?}",
+                selected.name, p.active(), p.resources.multiplier as usize, builtin, p.startup.backend.allow_fp16, p.resources.scale, p.resources.lighter, p.startup.output);
         }
         // Own the actual path outside the scalar policy. The policy compares
         // path changes on reload without borrowing the old configuration.

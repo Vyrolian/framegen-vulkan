@@ -413,7 +413,7 @@ if(BUILD_TESTING)
     # Internal application images: pure gate and free-image ring tests. The
     # ring test also runs a short two-thread acquire/present exchange.
     add_executable(fgvk-internal-images-tests "tests/internal_images_tests.cpp")
-    target_include_directories(fgvk-internal-images-tests PRIVATE "src")
+    target_include_directories(fgvk-internal-images-tests PRIVATE "src" "../fgvk-common/include")
     target_link_libraries(fgvk-internal-images-tests PRIVATE Threads::Threads)
     add_test(NAME internal-images COMMAND fgvk-internal-images-tests)
     fgvk_register_portable_policy_test(fgvk-internal-images-tests internal-images)

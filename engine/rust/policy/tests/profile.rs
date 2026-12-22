@@ -9,6 +9,7 @@ const BASE: Profile<'static> = Profile {
     startup: Startup {
         provisioned: true,
         image_compatibility: false,
+        output: Output::Auto,
         backend: Backend {
             dll: None,
             allow_fp16: false,

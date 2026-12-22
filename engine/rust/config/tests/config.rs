@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 use fgvk_config::{config_path, Config, Identity, Match, Watch};
 use fgvk_policy::{
-    profile::{Context, Multiplier, Replacement, Runtime, Support},
+    profile::{Context, Multiplier, Output, Replacement, Runtime, Support},
     Pool,
 };
 use std::{
@@ -51,6 +51,31 @@ fn legacy_defaults_and_overrides_are_distinct() {
     assert_eq!(entries[3].profile().device.gpu, None);
     assert_eq!(entries[3].profile().resources.scale, 0.8);
     assert!(!entries[3].profile().resources.lighter);
+}
+
+#[test]
+fn output_route_sets_the_defaults_that_the_environment_overrides() {
+    let read = |value: &str| {
+        Config::parse(&format!("version = 2\n[[profile]]\n{value}\n"))
+            .map(|c| c.entries()[0].profile().startup.output)
+    };
+    assert_eq!(read("").unwrap(), Output::Auto);
+    assert_eq!(read("output_route = 'auto'").unwrap(), Output::Auto);
+    assert_eq!(read("output_route = 'dmabuf'").unwrap(), Output::Dmabuf);
+    assert_eq!(read("output_route = 'graphics'").unwrap(), Output::Graphics);
+    assert!(read("output_route = 'vulkan'").is_err());
+    let switches = |o: Output, c, d| (o.compute(c), o.direct(d));
+    assert_eq!(switches(Output::Auto, None, None), (true, true));
+    assert_eq!(switches(Output::Dmabuf, None, None), (false, true));
+    assert_eq!(switches(Output::Graphics, None, None), (false, false));
+    assert_eq!(
+        switches(Output::Graphics, Some(true), Some(true)),
+        (true, true)
+    );
+    assert_eq!(
+        switches(Output::Auto, Some(false), Some(false)),
+        (false, false)
+    );
 }
 
 #[test]

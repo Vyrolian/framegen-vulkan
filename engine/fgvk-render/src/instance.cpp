@@ -7,6 +7,7 @@
 #include "pnext_chain.hpp"
 #include "present_diagnostics.hpp"
 #include "swapchain/create_policy.hpp"
+#include "swapchain/output_preference.hpp"
 #include "swapchain/real_present_lead.hpp"
 #include "swapchain/swapchain.hpp"
 
@@ -289,6 +290,8 @@ Root::Root() {
     // find active profile
     const auto& profile = findProfile(this->config.get(), identification);
     fgvk::layer::setRealPresentLeadConfigured(profile && profile->second.real_present_lead);
+    fgvk::layer::configuredOutput.store(profile ? profile->second.output_route : ls::OutputPreference::Auto,
+        std::memory_order_relaxed);
     if (present_diagnostics::pacingProfileEnabled()) {
         const auto overlayLibraries = present_diagnostics::steamOverlayLibraries();
         std::ostringstream identity;

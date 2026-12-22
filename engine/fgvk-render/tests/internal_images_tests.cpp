@@ -173,6 +173,12 @@ namespace {
         static_assert(gamescopeOutputRoute(std::nullopt, true, true, false) == OutputRoute::Graphics);
         static_assert(gamescopeOutputRoute(true, false, true, false) == OutputRoute::Graphics);
         static_assert(gamescopeOutputRoute(false, false, true, false) == OutputRoute::Graphics);
+        using enum ls::OutputPreference;
+        static_assert(computePresentAllowed(Auto, nullptr) && dmabufAllowed(Auto, nullptr));
+        static_assert(!computePresentAllowed(Dmabuf, nullptr) && dmabufAllowed(Dmabuf, nullptr));
+        static_assert(!computePresentAllowed(Graphics, nullptr) && !dmabufAllowed(Graphics, nullptr));
+        static_assert(computePresentAllowed(Graphics, "1") && !computePresentAllowed(Auto, "0"));
+        static_assert(dmabufAllowed(Graphics, "1") && !dmabufAllowed(Dmabuf, "0"));
         static_assert(chooseOutputRoute(true, true, true) == OutputRoute::Compute);
         static_assert(chooseOutputRoute(true, true, false) == OutputRoute::Compute);
         static_assert(chooseOutputRoute(false, true, true) == OutputRoute::Dmabuf);
