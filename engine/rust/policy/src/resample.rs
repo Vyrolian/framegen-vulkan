@@ -27,8 +27,9 @@ pub struct Batch {
     /// Length of the source interval.
     pub span_ns: u64,
     /// How far the first output lies behind the earliest point that this
-    /// interval could have shown. Zero when every batch starts alike.
-    pub early_ns: u64,
+    /// interval could have shown. Zero when every batch starts alike. Negative
+    /// when the step became shorter than the time left over from a longer one.
+    pub early_ns: i64,
     /// Unrelated to the outputs before it.
     pub restart: bool,
     /// From exact source times.
@@ -202,7 +203,7 @@ impl Grid {
             step_ns: step as u64,
             span_ns: elapsed,
             // The display runs ahead of the source by up to half a step.
-            early_ns: if held { 0 } else { (step / 2 - before) as u64 },
+            early_ns: if held { 0 } else { step / 2 - before },
             restart: false,
             exact: false,
         }
@@ -274,7 +275,7 @@ impl Grid {
             self.met = if meets { self.met + 1 } else { 0 };
             // Sources on the grid always begin a batch one step after it.
             if !limits.exact || self.met < STEADY {
-                batch.early_ns = first.clamp(0, step as i64) as u64;
+                batch.early_ns = first.clamp(0, step as i64);
             }
             self.last = if points > 0 { end } else { self.last } - span;
         }
@@ -336,7 +337,7 @@ impl Display {
         }
         // The delay must cover the least favourable batch. Shorten it only
         // by what a whole window had to spare.
-        let spare = planned.since(finished + batch.early_ns);
+        let spare = planned.since(finished.offset(batch.early_ns).unwrap_or_default());
         self.spare = Some(self.spare.map_or(spare, |old| old.min(spare)));
         self.seen += 1;
         // A longer memory keeps the delay that an occasional long interval

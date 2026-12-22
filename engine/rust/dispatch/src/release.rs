@@ -58,7 +58,7 @@ pub fn limit(started: Time, timeout: u64) -> Time {
     if timeout >= HOUR {
         Time::NEVER
     } else {
-        started + timeout
+        Time::from_ns(started.ns().saturating_add(timeout))
     }
 }
 

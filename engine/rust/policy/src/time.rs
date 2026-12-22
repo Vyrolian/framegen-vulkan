@@ -39,7 +39,7 @@ impl Time {
 impl Add<u64> for Time {
     type Output = Self;
     fn add(self, length: u64) -> Self {
-        Self(self.0.saturating_add(length))
+        Self(self.0 + length)
     }
 }
 

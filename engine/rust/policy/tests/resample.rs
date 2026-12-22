@@ -410,3 +410,34 @@ fn no_assignment_of_all_real_frames_has_less_motion_error() {
         assert_eq!(spread, 40 * (phases - 1) / phases, "{gap}: {errors:?}");
     }
 }
+
+/// The first output can lie ahead of the earliest one, after a step that was
+/// longer. That leaves more time to spare, not none.
+#[test]
+fn a_shorter_step_does_not_hide_spare_time() {
+    let delay = |early_ns| {
+        let batch = Batch {
+            real: true,
+            step_ns: 8_000_000,
+            span_ns: 8_000_000,
+            early_ns,
+            ..Batch::default()
+        };
+        let mut display = Display::default();
+        let mut last = 0;
+        for i in 0..64 {
+            let arrival = 1_000_000_000 + i * 8_000_000;
+            // The first batch takes longer and leaves its delay behind.
+            let now = at(arrival + if i == 0 { 6_000_000 } else { 1_000_000 });
+            let ready = Ready {
+                arrival: at(arrival),
+                now,
+                finished: Some(now),
+            };
+            last = display.times(ready, &batch)[0].since(at(arrival));
+        }
+        last
+    };
+    assert!(delay(0) < 3_000_000, "{}", delay(0));
+    assert_eq!(delay(-1_000_000), 1_000_000);
+}
