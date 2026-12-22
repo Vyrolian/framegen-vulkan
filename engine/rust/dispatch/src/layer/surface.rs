@@ -39,21 +39,16 @@ pub(super) struct Origins {
     wine: bool,
     surfaces: Option<Arc<Mutex<Surfaces>>>,
     capture: trace::Capture,
-    dxvk: bool,
-    /// Devices that enabled the extensions for direct output.
-    direct: Arc<Mutex<Vec<vk::PhysicalDevice>>>,
 }
 
 impl Origins {
-    pub fn new(independent: bool, dxvk: bool) -> Self {
+    pub fn new(independent: bool) -> Self {
         let wine = independent
             && fgvk_config::Identity::read(Path::new("/proc/self"))
                 .wine
                 .is_some_and(|name| !name.is_empty());
         Self {
             wine,
-            dxvk,
-            direct: Default::default(),
             capture: Default::default(),
             surfaces: (wine || independent && super::LAUNCHER.get().is_some())
                 .then(Default::default),
@@ -114,13 +109,6 @@ impl Origins {
         Some(shared.unwrap_or_else(|| Arc::new(Binding::new(info, surfaces))))
     }
 
-    pub(super) fn direct_device(&self, physical: vk::PhysicalDevice) {
-        let mut devices = self.direct.lock().unwrap();
-        if !devices.contains(&physical) {
-            devices.push(physical);
-        }
-    }
-
     /// Release what surfaces own before their instance goes away.
     pub(super) fn clear(&self) {
         if let Some(set) = &self.surfaces {
@@ -176,7 +164,7 @@ impl Origins {
                 proc_address!(create_xlib, vk::PFN_vkCreateXlibSurfaceKHR)
             }
             b"vkDestroySurfaceKHR" => proc_address!(destroy, vk::PFN_vkDestroySurfaceKHR),
-            b"vkGetPhysicalDeviceSurfaceCapabilities2KHR" if self.dxvk && direct_output() => {
+            b"vkGetPhysicalDeviceSurfaceCapabilities2KHR" if super::LAUNCHER.get().is_some() => {
                 proc_address!(
                     capabilities,
                     vk::PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR

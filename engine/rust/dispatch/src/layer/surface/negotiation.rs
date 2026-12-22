@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! DXVK queries optional presentation timing before it chooses a swapchain
-//! mode, and a swapchain that uses it needs the driver. Report none when
-//! direct output will be preferred, as negotiateDmabufTiming does.
-use super::{contain, dispatch_key, mem, vk, Handle, Origins, Status, FAILED, INSTANCES};
+//! DXVK and VKD3D-Proton ask for optional presentation timing when they create
+//! a swapchain. With VSync they then attach a timing request to every present
+//! and read it back by present ID. Such a present has to reach the driver
+//! before the call returns, so the game would wait for the real output that
+//! frame generation holds back. Report no timing. They pace themselves by
+//! waits on present IDs instead.
+use super::{contain, dispatch_key, mem, vk, Handle, Status, FAILED, INSTANCES};
 use ash::vk::StructureType as Tag;
 use fgvk_policy::profile::Output;
-use std::{io::Write, sync::OnceLock};
+use std::{
+    io::Write,
+    sync::{Once, OnceLock},
+};
 
 const TIMING: Tag = Tag::from_raw(1_000_208_008);
 
@@ -47,45 +53,24 @@ pub(in crate::layer) fn compute_output() -> bool {
     chosen().compute(switch("FGVK_COMPUTE_PRESENT"))
 }
 
-impl Origins {
-    fn prefers_direct(&self, physical: vk::PhysicalDevice, surface: vk::SurfaceKHR) -> bool {
-        self.direct.lock().unwrap().contains(&physical)
-            && self
-                .binding(surface)
-                .is_some_and(|b| b.active() || !compute_output() && b.unclaimed())
-    }
-}
-
-/// Clear the timing node unless the query names another present mode.
+/// Report no presentation timing.
 ///
 /// # Safety
-/// Both chains are valid for vkGetPhysicalDeviceSurfaceCapabilities2KHR.
-unsafe fn withhold(
-    info: &vk::PhysicalDeviceSurfaceInfo2KHR<'_>,
-    caps: &mut vk::SurfaceCapabilities2KHR<'_>,
-) -> bool {
+/// The output chain is valid for vkGetPhysicalDeviceSurfaceCapabilities2KHR.
+unsafe fn withhold(caps: &mut vk::SurfaceCapabilities2KHR<'_>) -> bool {
     // SAFETY: every node starts with the common header, and its tag fixes
     // the type.
     unsafe {
-        let mut next = info.p_next.cast::<vk::BaseInStructure<'_>>();
-        while let Some(node) = next.as_ref() {
-            if node.s_type == Tag::SURFACE_PRESENT_MODE_EXT {
-                let scope = &*next.cast::<vk::SurfacePresentModeEXT<'_>>();
-                if scope.present_mode != vk::PresentModeKHR::IMMEDIATE {
-                    return false;
-                }
-            }
-            next = node.p_next;
-        }
         let mut next = caps.p_next.cast::<vk::BaseOutStructure<'_>>();
         while let Some(node) = next.as_mut() {
             if node.s_type == TIMING {
                 let timing = &mut *next.cast::<Timing>();
+                let offered = timing.supported != vk::FALSE;
                 timing.supported = vk::FALSE;
                 timing.absolute = vk::FALSE;
                 timing.relative = vk::FALSE;
                 timing.stages = 0;
-                return true;
+                return offered;
             }
             next = node.p_next;
         }
@@ -116,15 +101,14 @@ pub(super) unsafe extern "system" fn capabilities(
                 vk::PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR,
             >(lower);
             let status = lower(physical, info, caps);
-            if status == Status::SUCCESS
-                && !(*caps).p_next.is_null()
-                && state.origins.prefers_direct(physical, (*info).surface)
-                && withhold(&*info, &mut *caps)
-            {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "framegen-vulkan: DMA-BUF negotiation: DXVK optional present timing disabled"
-                );
+            if status == Status::SUCCESS && withhold(&mut *caps) {
+                static REPORTED: Once = Once::new();
+                REPORTED.call_once(|| {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "framegen-vulkan: optional present timing withheld from the game"
+                    );
+                });
             }
             status
         }
@@ -136,33 +120,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timing_is_withheld_except_for_another_present_mode() {
-        let query = |mode: Option<vk::PresentModeKHR>| {
-            let mut scope = vk::SurfacePresentModeEXT::default();
-            let mut info = vk::PhysicalDeviceSurfaceInfo2KHR::default();
-            if let Some(mode) = mode {
-                scope.present_mode = mode;
-                info = info.push_next(&mut scope);
-            }
+    fn timing_is_withheld_behind_other_nodes() {
+        for offered in [1, 0] {
             let mut timing = Timing {
                 s_type: TIMING,
                 p_next: std::ptr::null_mut(),
-                supported: 1,
-                absolute: 1,
-                relative: 1,
-                stages: 7,
+                supported: offered,
+                absolute: offered,
+                relative: offered,
+                stages: 7 * offered,
             };
-            let mut caps = vk::SurfaceCapabilities2KHR {
+            let mut first = vk::SurfacePresentScalingCapabilitiesEXT {
                 p_next: std::ptr::from_mut(&mut timing).cast(),
                 ..Default::default()
             };
-            // SAFETY: both chains are live and correctly tagged.
-            let changed = unsafe { withhold(&info, &mut caps) };
-            assert_eq!(changed, timing.supported == 0 && timing.stages == 0);
-            changed
-        };
-        assert!(query(None));
-        assert!(query(Some(vk::PresentModeKHR::IMMEDIATE)));
-        assert!(!query(Some(vk::PresentModeKHR::FIFO)));
+            let mut caps = vk::SurfaceCapabilities2KHR {
+                p_next: std::ptr::from_mut(&mut first).cast(),
+                ..Default::default()
+            };
+            // SAFETY: the chain is live and correctly tagged.
+            assert_eq!(unsafe { withhold(&mut caps) }, offered == 1);
+            assert_eq!([timing.supported, timing.absolute, timing.relative], [0; 3]);
+            assert_eq!(timing.stages, 0);
+        }
+        // SAFETY: an empty chain is valid.
+        assert!(!unsafe { withhold(&mut Default::default()) });
     }
 }

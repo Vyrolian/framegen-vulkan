@@ -271,9 +271,6 @@ unsafe extern "system" fn create_instance(
                 .p_application_info
                 .as_ref()
                 .map_or(0, |app| app.api_version);
-            let dxvk = (*info).p_application_info.as_ref().is_some_and(|app| {
-                !app.p_engine_name.is_null() && CStr::from_ptr(app.p_engine_name) == c"DXVK"
-            });
             let launcher = LAUNCHER.get().is_some();
             if let Some(identity) = LAUNCHER.get() {
                 let _ = writeln!(std::io::stderr(), "{identity}");
@@ -365,7 +362,7 @@ unsafe extern "system" fn create_instance(
                         key,
                         Instance {
                             lower,
-                            origins: surface::Origins::new(independent, dxvk),
+                            origins: surface::Origins::new(independent),
                             version,
                             private_probe,
                             independent,
@@ -548,9 +545,6 @@ fn publish_device(
     let destroy =
         unsafe { mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDestroyDevice>(raw) };
     if let Some(q) = &created.queues {
-        if q.dma_buf {
-            instance.origins.direct_device(physical);
-        }
         let Some(present) = q.private_present() else {
             return Status::ERROR_FEATURE_NOT_PRESENT;
         };

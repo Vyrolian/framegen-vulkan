@@ -560,7 +560,7 @@ Before this, every present with an ID blocked until its whole batch had been sho
 
 The first output of a batch carries the application's present ID. That is when the frame would have been shown without frame generation. A present with explicit timing keeps its ID on the real output, because timing is read back by ID.
 
-D3D12 games wait for shown frames when VSync is on: VKD3D-Proton gives each FIFO present an ID and lets the game continue when that frame is on screen. The real output is held back by half the source interval at 2×. With the ID on it, the wait included that hold. The interval then grew by the hold, the hold grew with the interval, and the game settled far below its own rate. C++ 1.6.0 behaves the same way. In Cyberpunk 2077 at 2×, turning VSync on in a running session took the game from about 80 to 40 real FPS and from about 30 to 100 ms between simulation and display.
+D3D12 games wait for shown frames when VSync is on: VKD3D-Proton gives each FIFO present an ID and lets the game continue when that frame is on screen. The real output is held back by half the source interval at 2×. With the ID on it, the wait included that hold. The interval then grew by the hold, the hold grew with the interval, and the game settled far below its own rate. C++ 1.6.0 behaves the same way.
 
 The test client under headless Gamescope at 2560×1440 and 240 Hz, with Reflex on, FIFO and about 11 ms of GPU work per frame, in real FPS:
 
@@ -572,6 +572,22 @@ The test client under headless Gamescope at 2560×1440 and 240 Hz, with Reflex o
 | No wait, MAILBOX, 2× | 93 | 93 |
 
 With lighter work and a slow stretch in the middle, waiting on the current present, the rate went 80, 40, 80 with the ID on the first output. With it on the real output it went 48, 20, 40 and did not recover within the run. One run each on the RTX 4060 Laptop GPU. About one start in twenty stalls at the second present in this setup, before and after the change, when Gamescope discards the first image before it knows the window.
+
+### Presentation timing is withheld
+
+While a launcher profile applies, `vkGetPhysicalDeviceSurfaceCapabilities2KHR` reports no support for `VK_EXT_present_timing`. This covers every engine, output route and present mode.
+
+With VSync on, VKD3D-Proton attaches a timing request to every present. The driver must have such a present before the call returns, so the call blocked until the real output was out. That is the loop of the previous section on the game's present thread, whatever the game waits on. In Cyberpunk 2077 at 2×, turning VSync on in a running session took the game from about 80 to 40 real FPS and from about 30 to 100 ms between simulation and display. Without the feature VKD3D-Proton paces itself by waits on present IDs.
+
+The test client as above, with a timing request on each present, in real FPS:
+
+| Waits for | Timing offered | Timing withheld |
+| --- | --- | --- |
+| The current present | 32 | 60 |
+| One present back | 41 | 96 |
+| Two presents back | 41 | 96 |
+
+One run each. A swapchain that requests timing without asking for support still works through the blocking path.
 
 ### Vulkan 1.2 application baseline
 
