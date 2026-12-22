@@ -55,7 +55,7 @@ impl Origins {
             dxvk,
             direct: Default::default(),
             capture: Default::default(),
-            surfaces: (wine || independent && super::ADAPTER.get().is_some())
+            surfaces: (wine || independent && super::LAUNCHER.get().is_some())
                 .then(Default::default),
         }
     }
@@ -105,7 +105,7 @@ impl Origins {
         info: &vk::WaylandSurfaceCreateInfoKHR<'_>,
         surfaces: Private,
     ) -> Option<Arc<Binding>> {
-        super::ADAPTER.get()?;
+        super::LAUNCHER.get()?;
         let set = self.surfaces.as_ref()?.lock().ok()?;
         let shared = set.values().find_map(|origin| match origin {
             Origin::Wayland(_, _, Some(binding)) if binding.same(info) => Some(binding.clone()),

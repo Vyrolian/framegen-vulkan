@@ -31,7 +31,7 @@ Subcommands:
   build-engine                       Same as build.
   fgvk-ui                            Build the fgvk settings window and entry point in release mode.
   test                               Protected inputs, release candidate, fgvk-ui and the full Renderer CTest suite.
-  test-all                           Protected inputs, release candidate, fgvk-ui and the portable Renderer policy tests.
+  test-all                           Protected inputs, release candidate, fgvk-ui, the renderer and the legacy C++ policy tests.
   test-protected-inputs              Reject licensed inputs and binary payloads in Git.
   test-release-candidate             Verify the local release-candidate checker with complete and incomplete ZIP fixtures.
   test-fgvk-ui                       Run the fgvk crate tests: argument routing, config, launcher state and the process picker.
@@ -39,7 +39,8 @@ Subcommands:
   test-engine                        Build and run the full framegen-vulkan CTest suite.
   test-engine-portable               Run the portable Renderer policy tests with Vulkan headers and no Vulkan device.
   test-engine-sanitized              Run the portable Renderer policy tests under ASan and UBSan.
-  package-engine                     Build a native archive. Add --experimental-lsfg-fp16 for FP32-only LSFG models.
+  package-engine                     Build a native archive with the toolchain of this computer.
+  package-release                    Build the reproducible release archive in the pinned container.
   package-flatpaks                   Build the framegen-vulkan Flatpak extension archives.
   package-renderer-local-release     Build the complete release-shaped artifact set without publishing.
   check-release-candidate <archive>  Check built complete archives against the pushed source commit (host, optional Flatpak).
@@ -160,6 +161,7 @@ main() {
       test_protected_inputs
       test_release_candidate
       test_fgvk_ui
+      test_rust_renderer
       test_engine_portable
       ;;
     test-protected-inputs) no_arguments "$@"; test_protected_inputs ;;
@@ -169,12 +171,8 @@ main() {
     test-engine) no_arguments "$@"; test_engine ;;
     test-engine-portable) no_arguments "$@"; test_engine_portable ;;
     test-engine-sanitized) no_arguments "$@"; test_engine_sanitized ;;
-    package-engine)
-      if (($# > 0)) && [[ $# != 1 || $1 != --experimental-lsfg-fp16 ]]; then
-        die "package-engine accepts only --experimental-lsfg-fp16"
-      fi
-      ./engine/scripts/package-local.sh "$@"
-      ;;
+    package-engine) no_arguments "$@"; ./engine/scripts/package-local.sh ;;
+    package-release) no_arguments "$@"; ./engine/scripts/build-release.sh ;;
     package-flatpaks) no_arguments "$@"; ./engine/scripts/package-flatpaks.sh ;;
     package-renderer-local-release) no_arguments "$@"; ./engine/scripts/package-local-release.sh ;;
     check-release-candidate)

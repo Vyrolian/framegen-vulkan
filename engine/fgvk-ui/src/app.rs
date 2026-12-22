@@ -46,8 +46,8 @@ struct NameEdit {
 
 pub struct App {
     config: Config,
-    /// Opened for the Rust renderer, which offers more output modes.
-    rust: bool,
+    /// The command that opened this window, for the launch option.
+    command: &'static str,
     /// The standalone launcher's `launcher.conf`, which holds the Logging switches.
     launcher: LauncherConf,
     selected: usize,
@@ -96,7 +96,7 @@ impl App {
         let uid = live::own_uid();
         Self {
             config: Config::open(path),
-            rust: std::env::var_os("FGVK_RENDERER").is_some_and(|name| name == "rust"),
+            command: generation::command(std::env::var_os("FGVK_RENDERER").as_deref()),
             launcher: LauncherConf::open(launcher_path),
             selected: 0,
             status: Status::Idle,
@@ -222,9 +222,7 @@ impl App {
             self.report(result);
         }
 
-        if self.rust {
-            self.launch_option(ui);
-        }
+        self.launch_option(ui);
         section(ui, "Profile");
         self.profile_row(ui, &profiles, default_profile.as_deref());
         self.name_editor(ui);
@@ -245,8 +243,8 @@ impl App {
                 section(ui, "Precision");
                 self.precision(ui, profile);
                 ui.add_space(6.0);
-                egui::CollapsingHeader::new("Experimental").show(ui, |ui| {
-                    self.experimental_options(ui, profile);
+                egui::CollapsingHeader::new("Compatibility").show(ui, |ui| {
+                    self.compatibility_options(ui, profile);
                 });
             }
             None => {
@@ -637,7 +635,6 @@ mod tests {
             target: 0,
             last_target: crate::config::DEFAULT_TARGET,
             performance_mode: false,
-            real_present_lead: false,
             output: Output::Auto,
             dll: None,
             allow_fp16: false,

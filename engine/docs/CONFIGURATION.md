@@ -56,9 +56,9 @@ The window has these controls:
 
 Typed values apply when you press Enter or leave the field. Sliders apply when you release them, and buttons apply at once. Live settings change a running game; restart-only settings apply the next time the game starts. See [Applying changes](#applying-changes).
 
-### Experimental options
+### Compatibility options
 
-Expand **Experimental** below **Precision** to find **Pacing correction** (`real_present_lead`). It sends real frames earlier to compensate for GPU queue delay. This can reduce latency but make some gaps less even. Leave it off for most games. Changes apply live to the selected profile.
+Expand **Compatibility** below **Precision** to find **Pacing correction** (`real_present_lead`). It sends real frames earlier to compensate for GPU queue delay. This can reduce latency but make some gaps less even. Leave it off for most games. Changes apply live to the selected profile.
 
 **Target output rate** (`target_output_fps`) shows a steady number of frames per second, for example 150 from a game that varies between 60 and 90. Even motion comes first, then as many frames of the game itself as possible. In a game with NVIDIA Reflex on, the renderer starts each frame of the game exactly when it is due for an output, so every frame of the game is shown and generated frames fill the outputs between them. The game waits for that moment, so its own frame rate is a little lower than without a target. In other games the renderer caps the game at the target divided by 2, 3, 4 or 5, whichever it can keep up with, and motion is slightly less even while the game misses that cap. Delay is somewhat higher than with a fixed multiplier. Set the target at or below the display's refresh rate and turn in-game VSync off. It uses more GPU memory. Only the Rust renderer supports it.
 

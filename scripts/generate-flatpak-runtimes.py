@@ -19,7 +19,6 @@ GENERATED_HEADER = f"# Generated from {CATALOGUE} and {TEMPLATE}; do not edit.\n
 
 class FlatpakRuntime(TypedDict):
     version: str
-    llvm: int
 
 
 def load_runtimes(root: Path) -> list[FlatpakRuntime]:
@@ -29,17 +28,14 @@ def load_runtimes(root: Path) -> list[FlatpakRuntime]:
     result: list[FlatpakRuntime] = []
     previous = ""
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) != {"version", "llvm"}:
-            raise ValueError("Each Flatpak runtime needs version and llvm")
+        if not isinstance(entry, dict) or set(entry) != {"version"}:
+            raise ValueError("Each Flatpak runtime needs a version only")
         version = entry["version"]
         if not isinstance(version, str) or not re.fullmatch(r"[0-9]{2}\.08", version):
             raise ValueError(f"Invalid Freedesktop runtime version: {version!r}")
         if version <= previous:
             raise ValueError("Flatpak runtime versions must be unique and ordered oldest first")
-        llvm = entry["llvm"]
-        if type(llvm) is not int or llvm <= 0:
-            raise ValueError(f"{version} needs a positive LLVM major version")
-        result.append(FlatpakRuntime(version=version, llvm=llvm))
+        result.append(FlatpakRuntime(version=version))
         previous = version
     return result
 
@@ -47,19 +43,15 @@ def load_runtimes(root: Path) -> list[FlatpakRuntime]:
 def generated_files(root: Path) -> dict[Path, str]:
     entries = load_runtimes(root)
     template = (root / TEMPLATE).read_text(encoding="utf-8")
-    if set(re.findall(r"@[A-Z_]+@", template)) != {
-        "@RUNTIME_VERSION@", "@LLVM_VERSION@"
-    }:
-        raise ValueError("The Flatpak manifest template needs runtime and LLVM placeholders only")
+    if set(re.findall(r"@[A-Z_]+@", template)) != {"@RUNTIME_VERSION@"}:
+        raise ValueError("The Flatpak manifest template needs the runtime placeholder only")
     outputs = {
         MATRIX_DIRECTORY / "runtime-versions.txt": "".join(
             f"{entry['version']}\n" for entry in entries
         ),
     }
     for entry in entries:
-        manifest = template.replace("@RUNTIME_VERSION@", entry["version"]).replace(
-            "@LLVM_VERSION@", str(entry["llvm"])
-        )
+        manifest = template.replace("@RUNTIME_VERSION@", entry["version"])
         outputs[MATRIX_DIRECTORY / f"{MANIFEST_PREFIX}{entry['version']}.yml"] = (
             GENERATED_HEADER
             + "# Regenerate: scripts/dev.sh generate-flatpak-runtimes\n"

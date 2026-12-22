@@ -75,18 +75,16 @@ impl<T> Table<T> {
     }
 }
 
-// Only the launcher cdylib sets this binding. Its lifetime is the loaded library.
-static ADAPTER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+// The build's name. Only the launcher cdylib sets it, every other build is a probe.
+static LAUNCHER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 /// # Safety
-/// Same contract as negotiate. The adapter must be the staged v2 bridge.
+/// Same contract as negotiate.
 pub unsafe fn negotiate_launcher(
     interface: *mut loader::Interface,
-    adapter: &'static str,
+    identity: &'static str,
 ) -> Status {
-    if *ADAPTER.get_or_init(|| adapter) != adapter {
-        return FAILED;
-    }
+    LAUNCHER.get_or_init(|| identity);
     // SAFETY: forwarded unchanged from the layer entry point.
     unsafe { negotiate(interface) }
 }
@@ -145,7 +143,7 @@ unsafe extern "system" fn instance_proc(instance: vk::Instance, name: *const c_c
                 unsafe {
                     let state = INSTANCES.get(dispatch_key(instance.as_raw()))?;
                     let lower = (state.lower.get_proc)(instance, name);
-                    if ADAPTER.get().is_some() && !state.independent {
+                    if LAUNCHER.get().is_some() && !state.independent {
                         return lower;
                     }
                     state.origins.wrap(
@@ -172,7 +170,7 @@ unsafe extern "system" fn device_proc(device: vk::Device, name: *const c_char) -
                 unsafe {
                     let state = DEVICES.get(dispatch_key(device.as_raw()))?;
                     let lower = (state.created.device.get_proc)(device, name);
-                    if ADAPTER.get().is_some() && state.created.queues.is_none() {
+                    if LAUNCHER.get().is_some() && state.created.queues.is_none() {
                         return lower;
                     }
                     let lower = barrier::wrap(command, lower);
@@ -206,7 +204,10 @@ unsafe extern "system" fn create_instance(
             let dxvk = (*info).p_application_info.as_ref().is_some_and(|app| {
                 !app.p_engine_name.is_null() && CStr::from_ptr(app.p_engine_name) == c"DXVK"
             });
-            let launcher = ADAPTER.get().is_some();
+            let launcher = LAUNCHER.get().is_some();
+            if let Some(identity) = LAUNCHER.get() {
+                let _ = writeln!(std::io::stderr(), "{identity}");
+            }
             let private_probe = !launcher
                 && version >= vk::API_VERSION_1_3
                 && std::env::var_os("FGVK_RUST_PROBE_PRIVATE").as_deref()
@@ -286,7 +287,7 @@ unsafe extern "system" fn create_instance(
                         Err(error) => return error,
                     };
                     let key = dispatch_key(lower.handle.as_raw());
-                    if ADAPTER.get().is_none() {
+                    if LAUNCHER.get().is_none() {
                         let _ =
                             writeln!(std::io::stderr(), "framegen-vulkan: probe instance create");
                     }
@@ -317,7 +318,7 @@ unsafe extern "system" fn destroy_instance(instance: vk::Instance, alloc: Alloc<
             if let Some(state) = INSTANCES.remove(dispatch_key(instance.as_raw())) {
                 state.origins.clear();
                 (state.destroy)(instance, alloc);
-                if ADAPTER.get().is_none() {
+                if LAUNCHER.get().is_none() {
                     let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance destroy");
                 }
             }
@@ -338,7 +339,7 @@ unsafe extern "system" fn create_device(
             let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) else {
                 return FAILED;
             };
-            let launcher = ADAPTER.get().is_some();
+            let launcher = LAUNCHER.get().is_some();
             let native = |wsi| {
                 loader::create_device(
                     Some(state.commands.create),
@@ -497,7 +498,7 @@ fn publish_device(
         {
             return FAILED;
         }
-        if ADAPTER.get().is_none() {
+        if LAUNCHER.get().is_none() {
             // SAFETY: the provisioned device enabled the timeline feature and extension.
             if let Err(error) = unsafe { check_timeline(lower) } {
                 return error;
@@ -506,11 +507,11 @@ fn publish_device(
         let _ =
             writeln!(std::io::stderr(),
             "framegen-vulkan: {} queues application={} graphics={}/{} worker={}/{} timeline=true",
-            if ADAPTER.get().is_some() { "Rust" } else { "probe" },
+            if LAUNCHER.get().is_some() { "Rust" } else { "probe" },
             q.application.len(), graphics.location.family, graphics.location.index,
             worker.location.family, worker.location.index);
     }
-    if ADAPTER.get().is_none() {
+    if LAUNCHER.get().is_none() {
         let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device create");
     }
     // SAFETY: all live handles are from this newly created device.
@@ -564,7 +565,7 @@ unsafe extern "system" fn destroy_device(device: vk::Device, alloc: Alloc<'_>) {
             }
             // SAFETY: only the caller owning the device can retire it.
             unsafe { (state.destroy)(device, alloc) };
-            if ADAPTER.get().is_none() {
+            if LAUNCHER.get().is_none() {
                 let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device destroy");
             }
         }

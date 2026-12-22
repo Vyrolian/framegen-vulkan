@@ -1,0 +1,14 @@
+{
+    "file_format_version": "1.2.1",
+    "layer": {
+        "name": "VK_LAYER_FGVK_render",
+        "type": "GLOBAL",
+        "library_path": "@LIBRARY@",
+        "library_arch": "@BITS@",
+        "api_version": "1.4.365",
+        "implementation_version": "3",
+        "description": "framegen-vulkan frame generation",
+        "enable_environment": { "ENABLE_FGVK": "1" },
+        "disable_environment": { "DISABLE_FGVK": "1" }
+    }
+}

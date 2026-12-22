@@ -64,7 +64,7 @@ if ((last_status != 2)); then
   fail "check-release-candidate without an archive exited $last_status, expected 2"
 fi
 
-# Exercise native package dispatch without building the optimizer or downloading sources.
+# Exercise native package dispatch without building anything.
 mkdir -p "$scratch_root/scripts" "$scratch_root/engine/scripts"
 cp "$dev" "$scratch_root/scripts/dev.sh"
 cat > "$scratch_root/engine/scripts/package-local.sh" <<'EOF'
@@ -74,13 +74,9 @@ EOF
 chmod +x "$scratch_root/engine/scripts/package-local.sh"
 run_capture "$scratch_root/scripts/dev.sh" package-engine
 if ((last_status != 0)) || [[ "$last_output" != "0 " ]]; then
-  fail "ordinary native packaging must leave LSFG conversion disabled"
+  fail "package-engine must pass no arguments"
 fi
-run_capture "$scratch_root/scripts/dev.sh" package-engine --experimental-lsfg-fp16
-if ((last_status != 0)) || [[ "$last_output" != "1 --experimental-lsfg-fp16" ]]; then
-  fail "package-engine did not pass the explicit LSFG FP16 option"
-fi
-run_capture "$scratch_root/scripts/dev.sh" package-engine --experimental-lsfg-fp16 extra
+run_capture "$scratch_root/scripts/dev.sh" package-engine extra
 if ((last_status != 2)); then
   fail "package-engine must reject unexpected arguments"
 fi

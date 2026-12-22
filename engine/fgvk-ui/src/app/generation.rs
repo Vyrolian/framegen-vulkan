@@ -8,7 +8,6 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 
 const FPS_SLIDER_RANGE: RangeInclusive<i64> = 10..=360;
-const LAUNCH_OPTION: &str = "fgvk-rust %command%";
 const MODES: [Mode; 5] = [
     Mode::Off,
     Mode::Fixed(2),
@@ -17,10 +16,17 @@ const MODES: [Mode; 5] = [
     Mode::Fixed(5),
 ];
 
+/// `fgvk-rust` is a development build next to an installed release.
+pub(super) fn command(renderer: Option<&std::ffi::OsStr>) -> &'static str {
+    match renderer {
+        Some(name) if name == "rust" => "fgvk-rust",
+        _ => "fgvk",
+    }
+}
+
 impl App {
     pub(super) fn frame_generation(&mut self, ui: &mut Ui, profile: &Profile) {
-        // Only the Rust renderer can follow a target rate.
-        let on_target = self.rust && profile.target != 0 && profile.mode != Mode::Off;
+        let on_target = profile.target != 0 && profile.mode != Mode::Off;
         let mut mode = profile.mode;
         let mut target = on_target;
         ui.horizontal(|ui| {
@@ -30,30 +36,25 @@ impl App {
                     (mode, target) = (option, false);
                 }
             }
-            if self.rust && option_button(ui, "Target FPS".to_owned(), on_target) {
+            if option_button(ui, "Target FPS".to_owned(), on_target) {
                 target = true;
             }
         });
-        if self.rust {
-            if target != on_target || (!target && mode != profile.mode) {
-                let fps = match (target, profile.target) {
-                    // Off keeps the rate for the next time.
-                    (false, fps) if mode == Mode::Off => fps,
-                    (false, _) => 0,
-                    (true, 0) => profile.last_target,
-                    (true, fps) => fps,
-                };
-                if target && mode == Mode::Off {
-                    mode = Mode::Fixed(2);
-                }
-                let result = self.config.set_output_mode(&profile.key, mode, fps);
-                self.report(result);
+        if target != on_target || (!target && mode != profile.mode) {
+            let fps = match (target, profile.target) {
+                // Off keeps the rate for the next time.
+                (false, fps) if mode == Mode::Off => fps,
+                (false, _) => 0,
+                (true, 0) => profile.last_target,
+                (true, fps) => fps,
+            };
+            if target && mode == Mode::Off {
+                mode = Mode::Fixed(2);
             }
-            self.target_rate(ui, profile, on_target);
-        } else if mode != profile.mode {
-            let result = self.config.set_mode(&profile.key, mode);
+            let result = self.config.set_output_mode(&profile.key, mode, fps);
             self.report(result);
         }
+        self.target_rate(ui, profile, on_target);
     }
 
     /// The rate under a selected Target FPS button.
@@ -85,15 +86,16 @@ impl App {
     pub(super) fn launch_option(&mut self, ui: &mut Ui) {
         section(ui, "Steam launch option");
         ui.horizontal(|ui| {
-            ui.monospace(LAUNCH_OPTION);
+            let option = format!("{} %command%", self.command);
+            ui.monospace(&option);
             if ui.button("Copy").clicked() {
-                ui.ctx().copy_text(LAUNCH_OPTION.to_owned());
+                ui.ctx().copy_text(option);
                 self.status = Status::Copied;
             }
         });
         hint(
             ui,
-            "Paste it into the game's properties in Steam. It starts the game with the Rust renderer.",
+            "Paste it into the game's properties in Steam. It starts the game with frame generation.",
         );
     }
 
@@ -261,13 +263,8 @@ impl App {
         );
     }
 
-    pub(super) fn experimental_options(&mut self, ui: &mut Ui, profile: &Profile) {
+    pub(super) fn compatibility_options(&mut self, ui: &mut Ui, profile: &Profile) {
         hint(ui, "Leave these off for most games.");
-
-        // The Rust renderer has no such correction.
-        if !self.rust {
-            self.pacing_correction(ui, profile);
-        }
 
         for (route, label, text) in OUTPUT_ROUTES {
             let mut chosen = profile.output == route;
@@ -278,18 +275,6 @@ impl App {
             }
             hint(ui, text);
         }
-    }
-
-    fn pacing_correction(&mut self, ui: &mut Ui, profile: &Profile) {
-        let mut lead = profile.real_present_lead;
-        if ui.checkbox(&mut lead, "Pacing correction").changed() {
-            let result = self.config.set_real_present_lead(&profile.key, lead);
-            self.report(result);
-        }
-        hint(
-            ui,
-            "Sends real frames earlier to compensate for GPU queue delay. It can reduce latency or improve some gaps, and can make other gaps less even. Applies while the game is running.",
-        );
     }
 
     fn use_dll(&mut self, key: &ProfileKey, path: &std::path::Path) {

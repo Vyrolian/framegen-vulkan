@@ -70,6 +70,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fgvk-cli"
+version = "0.1.0"
+dependencies = [
+ "fgvk-backend",
+ "fgvk-config",
+ "libc",
+]
+
+[[package]]
 name = "fgvk-config"
 version = "0.1.0"
 dependencies = [

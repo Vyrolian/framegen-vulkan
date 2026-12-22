@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Attached provider. Lossless Scaling and optical flow run in Rust. The
-//! experimental FP16 conversion of a DLL still uses a local C++ adapter.
+//! Attached provider. Lossless Scaling and optical flow run in Rust.
+//! Diagnostics can load the legacy C++ backend to compare both.
 use crate::loader::SetDeviceData;
 use ash::vk::{self, Result as Status};
 use fgvk_backend::{
@@ -101,13 +101,20 @@ impl Options<'_> {
     }
 }
 
-pub struct Provider {
+/// The legacy C++ backend behind its v2 ABI.
+struct Bridge {
     open: Open,
     schedule: Schedule,
     abandon: Operation,
     ready: Operation,
     close: Operation,
     _library: Library,
+}
+
+#[derive(Default)]
+pub struct Provider {
+    /// Only diagnostics set one.
+    bridge: Option<Arc<Bridge>>,
 }
 
 impl Provider {
@@ -119,13 +126,16 @@ impl Provider {
         // entry point before creating any live contexts.
         unsafe {
             let library = Library::new(path)?;
-            Ok(Self {
+            let bridge = Bridge {
                 open: *library.get(b"fgvk_attach_v2")?,
                 schedule: *library.get(b"fgvk_schedule_v2")?,
                 abandon: *library.get(b"fgvk_abandon_v2")?,
                 ready: *library.get(b"fgvk_ready_v2")?,
                 close: *library.get(b"fgvk_close_v2")?,
                 _library: library,
+            };
+            Ok(Self {
+                bridge: Some(Arc::new(bridge)),
             })
         }
     }
@@ -175,16 +185,18 @@ impl Provider {
         info: &Attach,
         options: Options<'_>,
     ) -> Result<Context, Status> {
+        let bridge = self.bridge.as_ref();
+        let bridge = bridge.ok_or(Status::ERROR_FEATURE_NOT_PRESENT)?;
         let parameters = options.parameters()?;
         let mut handle = ptr::null_mut();
         // SAFETY: caller upholds the borrowed resource contract and the DLL
         // byte range remains live until the adapter has copied it.
-        unsafe { (self.open)(info, &parameters, &mut handle) }.result()?;
+        unsafe { (bridge.open)(info, &parameters, &mut handle) }.result()?;
         if handle.is_null() {
             return Err(Status::ERROR_INITIALIZATION_FAILED);
         }
         Ok(Context {
-            inner: Inner::Bridge(self.clone(), handle),
+            inner: Inner::Bridge(bridge.clone(), handle),
             cursor: Cursor::default(),
         })
     }
@@ -213,7 +225,7 @@ impl Cursor {
 
 enum Inner {
     Native(Box<fgvk_backend::Context>),
-    Bridge(Arc<Provider>, Handle),
+    Bridge(Arc<Bridge>, Handle),
 }
 
 #[must_use = "explicitly close after proving GPU completion"]

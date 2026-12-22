@@ -68,15 +68,18 @@ impl Setup {
             (None, Some(n)) => n - 1,
             _ => return Err(UNSUPPORTED),
         };
-        let path = crate::layer::ADAPTER
-            .get()
-            .copied()
-            .or(option_env!("FGVK_RUST_TEST_ADAPTER"))
-            .ok_or(UNSUPPORTED)?;
+        // Only the probe compares with the legacy C++ backend.
+        let adapter = match crate::layer::LAUNCHER.get() {
+            Some(_) => None,
+            None => Some(option_env!("FGVK_RUST_TEST_ADAPTER").ok_or(UNSUPPORTED)?),
+        };
         // SAFETY: the probe build pins its own v2 library and the parent
         // remains live until all descendants retire.
         unsafe {
-            let provider = Provider::load(Path::new(path)).map_err(|_| FAILED)?;
+            let provider = match adapter {
+                Some(path) => Provider::load(Path::new(path)).map_err(|_| FAILED)?,
+                None => Provider::default(),
+            };
             let instance_proc = instance.get_proc;
             let instance = instance.handle;
             // Resolve only these two physical queries. Global loader commands

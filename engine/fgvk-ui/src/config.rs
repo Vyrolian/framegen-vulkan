@@ -43,7 +43,6 @@ const DEFAULT_MULTIPLIER: i64 = 2;
 const DEFAULT_FLOW_SCALE: f64 = 0.8;
 const DEFAULT_ALLOW_FP16: bool = false;
 const DEFAULT_OPTICAL_FLOW: bool = true;
-const DEFAULT_REAL_PRESENT_LEAD: bool = false;
 const DEFAULT_PERFORMANCE_MODE: bool = false;
 
 /// Chooses the configuration path from an environment lookup.
@@ -160,7 +159,6 @@ pub struct Profile {
     /// What Target FPS returns to when it is chosen again.
     pub last_target: i64,
     pub performance_mode: bool,
-    pub real_present_lead: bool,
     pub output: Output,
     pub dll: Option<String>,
     pub allow_fp16: bool,
@@ -356,13 +354,6 @@ impl Config {
         self.edit_profile(key, |table| write_active_in(table, entries))
     }
 
-    pub fn set_mode(&mut self, key: &ProfileKey, mode: Mode) -> Result<(), String> {
-        if let Mode::Fixed(multiplier) = mode {
-            check_i64("Frame generation multiplier", multiplier, &MULTIPLIER_RANGE)?;
-        }
-        self.edit_profile(key, |table| mode.write(table))
-    }
-
     /// Stores the flow scale rounded to hundredths, so the file holds `0.85` rather than a float artifact.
     pub fn set_flow_scale(&mut self, key: &ProfileKey, value: f64) -> Result<(), String> {
         let value = (value * 100.0).round() / 100.0;
@@ -437,12 +428,6 @@ impl Config {
     pub fn set_optical_flow(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
         self.edit_profile(key, |table| {
             set_value(table, "optical_flow", Value::from(value));
-        })
-    }
-
-    pub fn set_real_present_lead(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
-        self.edit_profile(key, |table| {
-            set_value(table, "real_present_lead", Value::from(value));
         })
     }
 
@@ -560,7 +545,6 @@ fn new_profile(name: &str) -> Table {
     table.insert("dll", value(""));
     table.insert("allow_fp16", value(DEFAULT_ALLOW_FP16));
     table.insert("optical_flow", value(DEFAULT_OPTICAL_FLOW));
-    table.insert("real_present_lead", value(DEFAULT_REAL_PRESENT_LEAD));
     table
 }
 
@@ -606,7 +590,6 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
             .get("performance_mode")
             .and_then(Item::as_bool)
             .unwrap_or(DEFAULT_PERFORMANCE_MODE),
-        real_present_lead: profile_bool("real_present_lead", DEFAULT_REAL_PRESENT_LEAD),
         output: Output::from_setting(table.get("output_route").and_then(Item::as_str)),
         dll: table
             .get("dll")
@@ -1141,7 +1124,7 @@ mod tests {
 
     #[test]
     fn retired_timing_keys_are_ignored_and_survive_unrelated_edits() {
-        let text = "version = 2\n\n[[profile]]\nname = \"Alpha\"\nframe_generation_enabled = true\nmultiplier = 3\nlow_latency = false\nbatch_hold = true\n";
+        let text = "version = 2\n\n[[profile]]\nname = \"Alpha\"\nframe_generation_enabled = true\nmultiplier = 3\nlow_latency = false\nbatch_hold = true\nreal_present_lead = true\n";
         let doc = parse(text);
         let profile = profiles(&doc).remove(0);
         assert_eq!(profile.mode, Mode::Fixed(3));
@@ -1152,10 +1135,10 @@ mod tests {
         let mut config = Config::open(Ok(path.clone()));
         let alpha = key(0, "Alpha");
         config
-            .set_real_present_lead(&alpha, true)
-            .expect("pacing correction saves");
+            .set_optical_flow(&alpha, true)
+            .expect("backend saves");
         let saved = fs::read_to_string(&path).expect("read saved file");
-        assert!(ready(&config).profiles[0].real_present_lead);
+        assert!(saved.contains("real_present_lead = true"), "{saved}");
         assert!(saved.contains("low_latency = false"), "{saved}");
         assert!(saved.contains("batch_hold = true"), "{saved}");
         fs::remove_dir_all(&dir).ok();
@@ -1265,17 +1248,14 @@ mod tests {
     fn profile_settings_override_legacy_values_and_stay_independent() {
         let dir = temp_dir("profile-settings");
         let path = dir.join(FILE_NAME);
-        let text = "version = 2\n[global]\nallow_fp16 = true\noptical_flow = false\ndll = '/shared/Lossless.dll'\nreal_present_lead = true\n[[profile]]\nname = 'Alpha'\n[[profile]]\nname = 'Beta'\n";
+        let text = "version = 2\n[global]\nallow_fp16 = true\noptical_flow = false\ndll = '/shared/Lossless.dll'\n[[profile]]\nname = 'Alpha'\n[[profile]]\nname = 'Beta'\n";
         fs::write(&path, text).expect("write fixture");
         let mut config = Config::open(Ok(path.clone()));
         let alpha = key(0, "Alpha");
         let beta = ready(&config).profiles[1].clone();
-        assert!(beta.real_present_lead && beta.allow_fp16 && !beta.optical_flow);
+        assert!(beta.allow_fp16 && !beta.optical_flow);
         assert_eq!(beta.dll.as_deref(), Some("/shared/Lossless.dll"));
 
-        config
-            .set_real_present_lead(&alpha, false)
-            .expect("save correction");
         config
             .set_allow_fp16(&alpha, false)
             .expect("save precision");
@@ -1284,7 +1264,7 @@ mod tests {
         let settings = ready(&Config::open(Ok(path)));
         assert_eq!(settings.profiles[1], beta);
         let changed = &settings.profiles[0];
-        assert!(!changed.real_present_lead && !changed.allow_fp16 && changed.optical_flow);
+        assert!(!changed.allow_fp16 && changed.optical_flow);
         assert!(changed.dll.is_none());
         fs::remove_dir_all(&dir).ok();
     }
@@ -1526,7 +1506,7 @@ mod tests {
 
         let mut config = Config::open(Ok(path.clone()));
         config
-            .set_mode(&key(0, "Alpha"), Mode::Fixed(5))
+            .set_output_mode(&key(0, "Alpha"), Mode::Fixed(5), 0)
             .expect("save succeeds");
 
         let saved = fs::read_to_string(&path).expect("read back");
@@ -1544,7 +1524,9 @@ mod tests {
 
         let mut config = Config::open(Ok(path.clone()));
         assert!(matches!(config.view(), ConfigView::Invalid(_)));
-        assert!(config.set_mode(&key(0, "oops"), Mode::Fixed(3)).is_err());
+        assert!(config
+            .set_output_mode(&key(0, "oops"), Mode::Fixed(3), 0)
+            .is_err());
         assert!(
             config.create_default().is_err(),
             "create refuses to replace a file"

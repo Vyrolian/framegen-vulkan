@@ -88,7 +88,7 @@ if FGVK_RENDERER=rust "$rust_launcher" true 2>/dev/null; then
     fail "missing Rust installation accepted"
 fi
 mkdir -p "$rust_layers" "$rust_prefix/lib"
-touch "$rust_layers/VkLayer_FGVK_rust.json" "$rust_prefix/lib/"{libfgvk_attached,libfgvk_rust}.so
+touch "$rust_layers/VkLayer_FGVK_rust.json" "$rust_prefix/lib/libfgvk_rust.so"
 rust_run() {
     env -u DISABLE_FGVK -u DISABLE_FGVK_RUST -u FLATPAK_ID -u FGVK_USE_DEFAULT_PROFILE \
         ENABLE_FGVK=1 ENABLE_FGVK_RUST=1 FGVK_RENDERER=rust XDG_DATA_HOME="$test_data_home" \

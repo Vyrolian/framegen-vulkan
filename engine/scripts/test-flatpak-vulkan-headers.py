@@ -45,19 +45,16 @@ class FlatpakVulkanHeadersTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(output.read_text(), "preserved\n")
 
-    def test_all_runtime_architectures_use_and_require_shared_headers(self):
+    def test_every_runtime_builds_the_rust_renderer_for_both_architectures(self):
         directory = ENGINE_ROOT / "dist/flatpak/fgvk-render"
-        module = json.loads((directory / "vulkan-headers.json").read_text())
-        self.assertEqual(module["cleanup"], ["/include/vulkan", "/include/vk_video"])
         for runtime in (directory / "runtime-versions.txt").read_text().splitlines():
             if not runtime or runtime.startswith("#"):
                 continue
             with self.subTest(runtime=runtime):
                 manifest = (directory / f"org.freedesktop.Platform.VulkanLayer.fgvkrender_{runtime}.yml").read_text()
-                self.assertEqual(manifest.count("  - vulkan-headers.json\n"), 1)
-                self.assertLess(manifest.index("  - vulkan-headers.json\n"), manifest.index("  - name: fgvk\n"))
-                self.assertIn("  cxxflags: -I/usr/lib/extensions/vulkan/fgvkrender/include\n", manifest)
-                self.assertEqual(manifest.count("- -DFGVK_REQUIRE_NATIVE_PACKAGE_HEADERS=ON\n"), 2)
+                for build in ('64 lib64', '32 lib/i386-linux-gnu'):
+                    self.assertEqual(manifest.count(f'build-release.sh "$FLATPAK_DEST" {build} '), 1)
+                self.assertNotIn("cmake", manifest)
 
 
 if __name__ == "__main__":

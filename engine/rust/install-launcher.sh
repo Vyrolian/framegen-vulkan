@@ -19,7 +19,7 @@ case "${1:-}:$#" in
     *) echo "usage: $0 [--uninstall]" >&2; exit 2 ;;
 esac
 staged=$here/target/attached
-for file in lib/libfgvk_rust.so lib/libfgvk_attached.so libexec/framegen-vulkan/fgvk-launch \
+for file in lib/libfgvk_rust.so libexec/framegen-vulkan/fgvk-launch \
     share/framegen-vulkan/rust/implicit_layer.d/VkLayer_FGVK_rust.json; do
     [[ -r $staged/$file ]] || { echo "framegen-vulkan: not staged: $file" >&2; exit 1; }
 done

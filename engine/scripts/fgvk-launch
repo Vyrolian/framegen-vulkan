@@ -455,8 +455,7 @@ fgvk_resolve_manifest_paths() {
     if [[ ${FGVK_RENDERER:-} == rust ]]; then
         fgvk_implicit_layer_path="$fgvk_install_prefix/share/framegen-vulkan/rust/implicit_layer.d"
         if [[ ! -r "$fgvk_implicit_layer_path/VkLayer_FGVK_rust.json" ||
-              ! -r "$fgvk_install_prefix/lib/libfgvk_rust.so" ||
-              ! -r "$fgvk_install_prefix/lib/libfgvk_attached.so" ]]; then
+              ! -r "$fgvk_install_prefix/lib/libfgvk_rust.so" ]]; then
             echo "framegen-vulkan: missing staged Rust renderer" >&2
             exit 1
         fi

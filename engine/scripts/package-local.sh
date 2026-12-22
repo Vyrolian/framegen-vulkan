@@ -14,16 +14,13 @@ fi
 version="$(tr -d '[:space:]' < "$repo_root/VERSION")"
 output_path=""
 build_32_bit=true
-experimental_lsfg_fp16=false
 
 usage() {
     cat <<'EOF'
-Usage: scripts/package-local.sh [--64-bit-only] [--experimental-lsfg-fp16] [output-path]
+Usage: scripts/package-local.sh [--64-bit-only] [output-path]
 
 Build and verify a local Linux engine archive. --64-bit-only omits the 32-bit
 layer and manifest for faster native 64-bit Deck/Steam Machine test builds.
---experimental-lsfg-fp16 enables the optional converter for FP32-only LSFG
-models and gives the default output archive a distinct name.
 The archive is reproducible for a given commit: SOURCE_DATE_EPOCH (default: the
 commit time of HEAD) sets every archive timestamp. The build is native only and
 runs on Linux; any other host exits with status 2.
@@ -34,9 +31,6 @@ while (($#)); do
     case "$1" in
         --64-bit-only)
             build_32_bit=false
-            ;;
-        --experimental-lsfg-fp16)
-            experimental_lsfg_fp16=true
             ;;
         -h|--help)
             usage
@@ -57,11 +51,7 @@ while (($#)); do
     esac
     shift
 done
-archive_suffix=""
-if [[ "$experimental_lsfg_fp16" == true ]]; then
-    archive_suffix="-experimental-lsfg-fp16"
-fi
-output_path="${output_path:-$repo_root/out/framegen-vulkan-v$version-linux$archive_suffix.tar.xz}"
+output_path="${output_path:-$repo_root/out/framegen-vulkan-v$version-linux.tar.xz}"
 
 if [[ "$output_path" != /* ]]; then
     output_path="$PWD/$output_path"
@@ -92,12 +82,6 @@ if [[ ! "$source_date_epoch" =~ ^[0-9]+$ ]]; then
     exit 2
 fi
 export SOURCE_DATE_EPOCH="$source_date_epoch"
-
-vulkan_headers_revision="$(< "$repo_root/vulkan-headers-revision.txt")"
-if [[ ! "$vulkan_headers_revision" =~ ^(vulkan-sdk-|v)[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "vulkan-headers-revision.txt must contain a Vulkan-Headers SDK branch (vulkan-sdk-X.Y.Z) or release tag (vX.Y.Z)." >&2
-    exit 1
-fi
 
 # fgvk (the settings window and `fgvk <command>` entry point) is built with the host toolchain.
 fgvk_ui_binary=""
@@ -140,63 +124,12 @@ build_fgvk_ui() {
 }
 build_fgvk_ui
 
-for command in cmake ninja clang++ nm python3 readelf strings strip tar xz sha256sum; do
+for command in cc nm python3 readelf strings strip tar xz sha256sum; do
     if ! command -v "$command" >/dev/null 2>&1; then
         echo "Required command not found: $command" >&2
         exit 1
     fi
 done
-
-# Builds compile against one explicit Vulkan-Headers include directory, so the pinned revision
-# (not the host SDK) is what the CMake header check and every compile see.
-native_header_args=()
-if [[ -n "${FGVK_VULKAN_HEADERS_INCLUDE_DIR:-}" ]]; then
-    native_vulkan_headers_include_dir="$FGVK_VULKAN_HEADERS_INCLUDE_DIR"
-    if [[ "$native_vulkan_headers_include_dir" != /* ]]; then
-        native_vulkan_headers_include_dir="$PWD/$native_vulkan_headers_include_dir"
-    fi
-    header_source="FGVK_VULKAN_HEADERS_INCLUDE_DIR"
-else
-    headers_parent="$repo_root/build/vulkan-headers"
-    headers_root="$headers_parent/$vulkan_headers_revision"
-    if [[ ! -f "$headers_root/include/vulkan/vulkan_core.h" ]]; then
-        if ! command -v git >/dev/null 2>&1; then
-            echo "Native packaging needs git to fetch Vulkan-Headers $vulkan_headers_revision. Install git or set FGVK_VULKAN_HEADERS_INCLUDE_DIR." >&2
-            exit 1
-        fi
-        echo "Fetching Vulkan-Headers $vulkan_headers_revision into $headers_root..."
-        mkdir -p "$headers_parent"
-        # Clone beside the final directory and rename only after the clone succeeds, so an
-        # interrupted fetch never leaves a directory that looks complete.
-        clone_dir="$(mktemp -d "$headers_parent/.$vulkan_headers_revision.partial.XXXXXX")"
-        if ! git clone --depth=1 -b "$vulkan_headers_revision" \
-                https://github.com/KhronosGroup/Vulkan-Headers "$clone_dir"; then
-            rm -rf "$clone_dir"
-            echo "Failed to fetch Vulkan-Headers $vulkan_headers_revision from GitHub." >&2
-            exit 1
-        fi
-        rm -rf "$headers_root"
-        mv "$clone_dir" "$headers_root"
-    fi
-    native_vulkan_headers_include_dir="$headers_root/include"
-    header_source="pinned $vulkan_headers_revision"
-fi
-if [[ ! -f "$native_vulkan_headers_include_dir/vulkan/vulkan_core.h" ]]; then
-    echo "Vulkan-Headers include directory does not contain vulkan/vulkan_core.h: $native_vulkan_headers_include_dir" >&2
-    exit 1
-fi
-echo "Vulkan-Headers include directory ($header_source): $native_vulkan_headers_include_dir"
-native_header_args+=("-DFGVK_VULKAN_HEADERS_INCLUDE_DIR=$native_vulkan_headers_include_dir")
-
-lsfg_args=()
-if [[ "$experimental_lsfg_fp16" == true ]]; then
-    tools_source="$("$repo_root/scripts/prepare-lsfg-fp16-tools.sh")"
-    # The optimizer source archive has no .git of its own.
-    read -r _ FORCED_BUILD_VERSION_DESCRIPTION < "$tools_source/.fgvk-source-pin"
-    export FORCED_BUILD_VERSION_DESCRIPTION
-    lsfg_args+=(-DFGVK_EXPERIMENTAL_LSFG_FP16=ON
-        "-DFGVK_LSFG_FP16_TOOLS_SOURCE=$tools_source")
-fi
 
 mkdir -p "$build_work_root"
 build_root="$(mktemp -d "$build_work_root/fgvk-package.XXXXXX")"
@@ -205,71 +138,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
-build64_dir="$build_root/build64"
-build32_dir="$build_root/build32"
 install_dir="$build_root/target"
 mkdir -p "$(dirname "$output_path")"
 
-build_testing=ON
+renderer_target_dir="$build_work_root/renderer-target"
 if [[ "${FGVK_RELEASE_SKIP_TESTS:-0}" == "1" ]]; then
-    build_testing=OFF
     echo "Automated tests skipped by maintainer request; package verification remains enabled."
+else
+    cargo test --manifest-path "$repo_root/rust/Cargo.toml" --target-dir "$renderer_target_dir/test" \
+        --locked --features fgvk-dispatch/layer-probe
 fi
-# The C++ compile maps the checkout root to "." so __FILE__, assertions and any debug paths in the
-# binaries name no host directory.
-source_prefix_map_flag="-ffile-prefix-map=$monorepo_root=."
-cmake -S "$repo_root" -B "$build64_dir" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="$install_dir" \
-    -DCMAKE_CXX_COMPILER=clang++ \
-    "-DCMAKE_CXX_FLAGS=$source_prefix_map_flag" \
-    -DCMAKE_INSTALL_LIBDIR=lib \
-    -DBUILD_TESTING="$build_testing" \
-    -DFGVK_REQUIRE_NATIVE_PACKAGE_HEADERS=ON \
-    "${native_header_args[@]}" \
-    "${lsfg_args[@]}" \
-    -DFGVK_BUILD_VK_LAYER=ON \
-    -DFGVK_BUILD_CLI=ON \
-    -DFGVK_LAYER_LIBRARY_PATH="../../../lib/libfgvk-render.so"
-
-# Build the complete configured tree before CTest so CMake remains the single
-# authority for every registered test executable and production dependency.
-cmake --build "$build64_dir"
-if [[ "${FGVK_RELEASE_SKIP_TESTS:-0}" != "1" ]]; then
-    ctest --test-dir "$build64_dir" --output-on-failure
-fi
-# Release archives do not need local symbol tables. CMake's install-time strip
-# preserves the dynamic entrypoints required by the Vulkan loader while
-# keeping both the installed payload and compressed archive smaller.
-cmake --install "$build64_dir" --strip
-
+# A Vulkan layer is loaded into the game's process, so 32-bit games need their own copy. Local
+# 64-bit-only builds skip it to shorten the edit/test cycle.
+CARGO_TARGET_DIR="$renderer_target_dir" "$repo_root/rust/build-release.sh" "$install_dir" 64 lib relative
 if [[ "$build_32_bit" == true ]]; then
-    # A Vulkan layer is loaded into the application's process. Release archives
-    # retain the second copy for genuine 32-bit games; local 64-bit-only builds
-    # skip it to shorten the edit/test cycle.
-    if [[ "$experimental_lsfg_fp16" == true ]]; then
-        # SPIRV-Tools also configures the C toolchain.
-        lsfg_args+=(-DCMAKE_C_FLAGS=-m32)
-    fi
-    cmake -S "$repo_root" -B "$build32_dir" -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="$install_dir" \
-        -DCMAKE_CXX_COMPILER=clang++ \
-        "-DCMAKE_CXX_FLAGS=-m32 $source_prefix_map_flag" \
-        -DCMAKE_SHARED_LINKER_FLAGS=-m32 \
-        -DCMAKE_INSTALL_LIBDIR=lib32 \
-        -DBUILD_TESTING=OFF \
-        -DFGVK_REQUIRE_NATIVE_PACKAGE_HEADERS=ON \
-        "${native_header_args[@]}" \
-        "${lsfg_args[@]}" \
-        -DFGVK_BUILD_VK_LAYER=ON \
-        -DFGVK_BUILD_CLI=OFF \
-        -DFGVK_LAYER_MANIFEST_SUFFIX=.x86 \
-        -DFGVK_LAYER_LIBRARY_PATH="../../../lib32/libfgvk-render.so"
-
-    cmake --build "$build32_dir" --target fgvk-render
-    cmake --install "$build32_dir" --strip
+    CARGO_TARGET_DIR="$renderer_target_dir" "$repo_root/rust/build-release.sh" "$install_dir" 32 lib32 relative
 fi
+install -Dm755 "$repo_root/scripts/fgvk-launch" "$install_dir/libexec/framegen-vulkan/fgvk-launch"
+install -Dm755 "$repo_root/scripts/fgvk-installer" "$install_dir/libexec/framegen-vulkan/fgvk-installer"
+install -Dm644 -t "$install_dir/share/doc/framegen-vulkan" "$monorepo_root/LICENSE" \
+    "$monorepo_root/COPYRIGHT.md" "$monorepo_root/THIRD_PARTY_NOTICES.md" "$monorepo_root/ASSET_PROVENANCE.md"
+python3 "$repo_root/scripts/collect-crate-licenses.py" "$install_dir/share/doc/framegen-vulkan/CRATE_LICENSES.txt"
+install -Dm644 "$repo_root/dist/themes/example.toml" "$install_dir/share/doc/framegen-vulkan/themes/example.toml"
 
 # The settings window and `fgvk <command>` entry point. Built above with host cargo; the
 # staged copy is stripped like the other native tools in this archive.
@@ -290,18 +180,13 @@ required_paths=(
     "lib/libfgvk-render.so" \
     "share/doc/framegen-vulkan/ASSET_PROVENANCE.md" \
     "share/doc/framegen-vulkan/COPYRIGHT.md" \
+    "share/doc/framegen-vulkan/CRATE_LICENSES.txt" \
     "share/doc/framegen-vulkan/LICENSE" \
     "share/doc/framegen-vulkan/THIRD_PARTY_NOTICES.md" \
     "share/doc/framegen-vulkan/themes/example.toml" \
     "share/framegen-vulkan/vulkan/implicit_layer.d/VkLayer_FGVK_render.json" \
     "share/vulkan/implicit_layer.d/VkLayer_FGVK_render.json"
 )
-if [[ "$experimental_lsfg_fp16" == true ]]; then
-    required_paths+=(
-        "share/doc/framegen-vulkan/spirv-tools/LICENSE"
-        "share/doc/framegen-vulkan/spirv-headers/LICENSE"
-    )
-fi
 if [[ "$build_32_bit" == true ]]; then
     required_paths+=(
         "lib32/libfgvk-render.so"
@@ -435,22 +320,17 @@ if [[ "$build_32_bit" == true ]]; then
 fi
 for layer_binary in "${layer_binaries[@]}"; do
     dynamic_dependencies="$(readelf -d "$layer_binary")"
-    if ! grep -Fq 'Shared library: [libstdc++.so.6]' <<< "$dynamic_dependencies"; then
-        echo "Packaging failed: $layer_binary must use SteamOS's dynamic C++ runtime" >&2
-        echo "Static libstdc++ inside a Vulkan layer is not supported." >&2
+    if grep -Eq 'Shared library: \[lib(stdc\+\+|vulkan)' <<< "$dynamic_dependencies"; then
+        echo "Packaging failed: $layer_binary must not load a C++ runtime or the Vulkan loader" >&2
         exit 1
     fi
 
     exported_symbols="$(nm -D --defined-only "$layer_binary" | awk '{print $3}')"
-    for required_entrypoint in \
-            vkNegotiateLoaderLayerInterfaceVersion \
-            vkGetInstanceProcAddr \
-            vkGetDeviceProcAddr; do
-        if ! grep -Fxq "$required_entrypoint" <<< "$exported_symbols"; then
-            echo "Packaging failed: Vulkan entrypoint $required_entrypoint is not exported by $layer_binary" >&2
-            exit 1
-        fi
-    done
+    # The loader takes every other entry point from the negotiation.
+    if ! grep -Fxq vkNegotiateLoaderLayerInterfaceVersion <<< "$exported_symbols"; then
+        echo "Packaging failed: the Vulkan entry point is not exported by $layer_binary" >&2
+        exit 1
+    fi
     expected_identity="VK_LAYER_FGVK_render"
     if ! strings "$layer_binary" |
             grep -F "framegen-vulkan: render layer active; identity=$expected_identity; build=$version" >/dev/null; then

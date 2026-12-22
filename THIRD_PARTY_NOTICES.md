@@ -44,6 +44,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
+## Rust crates
+
+The released binaries contain Rust crates under permissive licences. Each package lists them with their copyright notices and licence texts in `share/doc/framegen-vulkan/CRATE_LICENSES.txt`, which `engine/scripts/collect-crate-licenses.py` writes from the crate versions pinned in the two `Cargo.lock` files.
+
 ## Wayland presentation feedback protocol
 
 framegen-vulkan’s optional native Wayland diagnostic observer declares the version-one requests and events of the stable [presentation-time protocol](https://gitlab.freedesktop.org/wayland/wayland-protocols/-/blob/main/stable/presentation-time/presentation-time.xml). The protocol material carries the following MIT notice:

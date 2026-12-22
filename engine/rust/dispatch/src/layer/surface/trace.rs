@@ -54,7 +54,7 @@ pub(super) struct Capture {
 
 impl Capture {
     fn sink(&self) -> Option<Arc<Sink>> {
-        if super::super::ADAPTER.get().is_none() || !enabled("FGVK_PACING_PROFILE") {
+        if super::super::LAUNCHER.get().is_none() || !enabled("FGVK_PACING_PROFILE") {
             return None;
         }
         self.sink
@@ -72,7 +72,7 @@ impl Capture {
     }
 
     pub(super) fn live(&self) -> Option<&Arc<Live>> {
-        super::super::ADAPTER.get()?;
+        super::super::LAUNCHER.get()?;
         self.live
             .get_or_init(|| Live::open().map(Arc::new))
             .as_ref()
@@ -97,7 +97,7 @@ impl Capture {
         info: &vk::WaylandSurfaceCreateInfoKHR<'_>,
         refresh: &Arc<super::Refresh>,
     ) -> Option<Arc<Mutex<Observer>>> {
-        super::super::ADAPTER.get()?;
+        super::super::LAUNCHER.get()?;
         let sink = if enabled("FGVK_PACING_PROFILE_WAYLAND") {
             self.sink()
         } else {

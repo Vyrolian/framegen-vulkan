@@ -42,7 +42,6 @@ for command in flatpak flatpak-builder nm python3 strings tar; do
 done
 
 python3 "$monorepo_root/scripts/generate-flatpak-runtimes.py" --check
-python3 "$repo_root/scripts/generate-flatpak-vulkan-headers.py" --check
 
 verify_elf_class() {
     local path="$1"
@@ -121,6 +120,7 @@ while IFS= read -r runtime_version || [[ -n "$runtime_version" ]]; do
         "files/share/framegen-vulkan/vulkan/implicit_layer.d/VkLayer_FGVK_render.x86.json" \
         "files/share/doc/framegen-vulkan/ASSET_PROVENANCE.md" \
         "files/share/doc/framegen-vulkan/COPYRIGHT.md" \
+        "files/share/doc/framegen-vulkan/CRATE_LICENSES.txt" \
         "files/share/doc/framegen-vulkan/LICENSE" \
         "files/share/doc/framegen-vulkan/THIRD_PARTY_NOTICES.md" \
         "files/share/doc/framegen-vulkan/themes/example.toml" \

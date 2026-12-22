@@ -1,6 +1,6 @@
 [workspace]
-members = ["policy", "config", "backend", "dispatch", "layer"]
-default-members = ["policy", "config", "backend", "dispatch"]
+members = ["policy", "config", "backend", "dispatch", "layer", "cli"]
+default-members = ["policy", "config", "backend", "dispatch", "cli"]
 resolver = "2"
 
 [workspace.lints.rust]

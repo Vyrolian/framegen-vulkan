@@ -437,7 +437,7 @@ unsafe extern "system" fn create(
                 .transpose();
             let prepared = match prepared {
                 Err(error @ Status::ERROR_FEATURE_NOT_PRESENT)
-                    if super::ADAPTER.get().is_some() =>
+                    if super::LAUNCHER.get().is_some() =>
                 {
                     let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust native swapchain ({error:?}) format={:?} usage={:?} flags={:?} images={}", app.image_format, app.image_usage, app.flags, app.min_image_count);
                     Ok(None)
@@ -509,7 +509,7 @@ unsafe extern "system" fn create(
                     return creation_error(error);
                 }
             }
-            if super::ADAPTER.get().is_none() {
+            if super::LAUNCHER.get().is_none() {
                 let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe swapchain create");
             }
             Status::SUCCESS
@@ -538,7 +538,7 @@ unsafe extern "system" fn destroy(
                         return error;
                     }
                 }
-                if super::ADAPTER.get().is_none() {
+                if super::LAUNCHER.get().is_none() {
                     let _ = writeln!(
                         std::io::stderr(),
                         "framegen-vulkan: probe swapchain destroy"

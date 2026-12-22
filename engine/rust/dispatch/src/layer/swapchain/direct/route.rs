@@ -90,7 +90,7 @@ impl Factory {
         app: &vk::SwapchainCreateInfoKHR<'_>,
         allow: Allow,
     ) -> Result<Arc<Self>> {
-        if crate::layer::ADAPTER.get().is_none() {
+        if crate::layer::LAUNCHER.get().is_none() {
             return Ok(self.clone());
         }
         let (graphics, compute) = (self.family, self.provider_family);

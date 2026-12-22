@@ -312,7 +312,7 @@ impl Host {
         physical: vk::PhysicalDevice,
         device: &loader::Device,
     ) -> Option<Self> {
-        if crate::layer::ADAPTER.get().is_none()
+        if crate::layer::LAUNCHER.get().is_none()
             || std::env::var("FGVK_HOST_ACQUIRE").as_deref() == Ok("0")
         {
             return None;

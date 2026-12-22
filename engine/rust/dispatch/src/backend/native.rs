@@ -62,7 +62,8 @@ fn the_cache_file_needs_an_absolute_folder() {
     assert_eq!(find(&[("HOME", "relative")]), None);
 }
 
-/// None leaves the request to the C++ adapter.
+/// None leaves the request to the legacy C++ backend, which only diagnostics
+/// load. Anywhere else it is an error.
 pub unsafe fn open(
     info: &Attach,
     options: Options<'_>,
@@ -83,12 +84,11 @@ pub unsafe fn open(
     };
     let model = match model.transpose() {
         Ok(model) => model,
-        // The DLL has no FP16 stages of its own. A C++ adapter built with
-        // the experimental conversion may still provide them.
+        // The DLL has no FP16 stages of its own.
         Err(error) if options.allow_fp16 => {
             let _ = writeln!(
                 std::io::stderr(),
-                "framegen-vulkan: no native FP16 model ({error}), trying the C++ adapter"
+                "framegen-vulkan: no native FP16 model ({error}), turn FP16 off for this DLL"
             );
             return Ok(None);
         }
@@ -165,11 +165,10 @@ unsafe fn open_flow(
     );
     let prepared = match flow::prepare(exchange, model, half) {
         Ok(prepared) => prepared,
-        // The adapter may come from a source tree with other shaders.
         Err(error) => {
             let _ = writeln!(
                 std::io::stderr(),
-                "framegen-vulkan: no native optical flow ({error}), trying the C++ adapter"
+                "framegen-vulkan: no native optical flow ({error})"
             );
             return Ok(None);
         }

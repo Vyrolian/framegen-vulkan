@@ -31,6 +31,26 @@ fn loader_abi_matches_vk_layer_header() {
     assert_eq!(offset_of!(Node<Option<SetDeviceData>>, member), 24);
 }
 
+#[test]
+#[cfg(target_pointer_width = "32")]
+fn loader_abi_matches_vk_layer_header() {
+    // The same declarations compiled with -m32.
+    assert_eq!(size_of::<Interface>(), 24);
+    assert_eq!(offset_of!(Interface, next), 4);
+    assert_eq!(offset_of!(Interface, version), 8);
+    assert_eq!(offset_of!(Interface, instance), 12);
+    assert_eq!(offset_of!(Interface, device), 16);
+    assert_eq!(offset_of!(Interface, physical), 20);
+    assert_eq!(size_of::<Link<InstanceProc>>(), 12);
+    assert_eq!(size_of::<Link<DeviceProc>>(), 12);
+    assert_eq!(offset_of!(Link<InstanceProc>, instance), 4);
+    assert_eq!(offset_of!(Link<DeviceProc>, other), 8);
+    assert_eq!(offset_of!(Node<*mut Link<InstanceProc>>, function), 8);
+    assert_eq!(offset_of!(Node<*mut Link<InstanceProc>>, member), 12);
+    assert_eq!(offset_of!(Node<*mut Link<DeviceProc>>, member), 12);
+    assert_eq!(offset_of!(Node<Option<SetDeviceData>>, member), 12);
+}
+
 #[derive(Debug, PartialEq)]
 enum Call {
     Create(u64, usize, usize, usize, u64),

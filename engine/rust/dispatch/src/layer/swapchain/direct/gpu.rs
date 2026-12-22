@@ -22,7 +22,7 @@ impl Clock {
         physical: vk::PhysicalDevice,
         lower: &loader::Device,
     ) -> Option<Self> {
-        if crate::layer::ADAPTER.get().is_none() || !Trace::gpu_enabled() {
+        if crate::layer::LAUNCHER.get().is_none() || !Trace::gpu_enabled() {
             return None;
         }
         // SAFETY: use the downstream instance for its own physical device.
