@@ -121,6 +121,7 @@ macro_rules! proc_address {
 }
 
 mod barrier;
+mod dmabuf;
 mod settings;
 mod surface;
 mod swapchain;
@@ -202,6 +203,9 @@ unsafe extern "system" fn create_instance(
                 .p_application_info
                 .as_ref()
                 .map_or(0, |app| app.api_version);
+            let dxvk = (*info).p_application_info.as_ref().is_some_and(|app| {
+                !app.p_engine_name.is_null() && CStr::from_ptr(app.p_engine_name) == c"DXVK"
+            });
             let launcher = ADAPTER.get().is_some();
             let private_probe = !launcher
                 && version >= vk::API_VERSION_1_3
@@ -290,7 +294,7 @@ unsafe extern "system" fn create_instance(
                         key,
                         Instance {
                             lower,
-                            origins: surface::Origins::new(independent),
+                            origins: surface::Origins::new(independent, dxvk),
                             version,
                             private_probe,
                             independent,
@@ -311,6 +315,7 @@ unsafe extern "system" fn destroy_instance(instance: vk::Instance, alloc: Alloc<
         // SAFETY: the application has drained this instance's children.
         unsafe {
             if let Some(state) = INSTANCES.remove(dispatch_key(instance.as_raw())) {
+                state.origins.clear();
                 (state.destroy)(instance, alloc);
                 if ADAPTER.get().is_none() {
                     let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance destroy");
@@ -408,7 +413,8 @@ unsafe extern "system" fn create_device(
                 provisioned: true,
                 worker_requested: true,
                 compute_present: true,
-                ..Settings::default()
+                gamescope: swapchain::gamescope(),
+                dma_buf: launcher && surface::direct_output(),
             };
             let setup = state.commands.setup(&caps, state.surface, true, settings);
             setup.create_for_route(
@@ -476,6 +482,9 @@ fn publish_device(
     let destroy =
         unsafe { mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDestroyDevice>(raw) };
     if let Some(q) = &created.queues {
+        if q.dma_buf {
+            instance.origins.direct_device(physical);
+        }
         let Some(graphics) = q.graphics else {
             return Status::ERROR_FEATURE_NOT_PRESENT;
         };

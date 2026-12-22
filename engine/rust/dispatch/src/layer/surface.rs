@@ -5,12 +5,16 @@
 //! surface, since the same process can also create X11 surfaces. The surface
 //! also identifies the monitor whose refresh bounds the automatic cap.
 mod live;
+mod negotiation;
 mod refresh;
 mod trace;
 mod x11;
+use super::dmabuf::{Binding, Surfaces as Private};
 use super::{contain, dispatch_key, Alloc, Proc, FAILED, INSTANCES};
 use ash::vk::{self, Handle, Result as Status};
 pub(super) use live::{Frame, Live, Skip};
+use negotiation::capabilities;
+pub(super) use negotiation::{compute_output, direct_output};
 pub(super) use refresh::{Refresh, Sampler};
 use std::{
     collections::HashMap,
@@ -25,7 +29,7 @@ type Surfaces = HashMap<vk::SurfaceKHR, Origin>;
 
 #[derive(Clone)]
 enum Origin {
-    Wayland(Option<Observer>, Arc<Refresh>),
+    Wayland(Option<Observer>, Arc<Refresh>, Option<Arc<Binding>>),
     X11(u32),
 }
 
@@ -34,16 +38,21 @@ pub(super) struct Origins {
     wine: bool,
     surfaces: Option<Arc<Mutex<Surfaces>>>,
     capture: trace::Capture,
+    dxvk: bool,
+    /// Devices that enabled the extensions for direct output.
+    direct: Arc<Mutex<Vec<vk::PhysicalDevice>>>,
 }
 
 impl Origins {
-    pub fn new(independent: bool) -> Self {
+    pub fn new(independent: bool, dxvk: bool) -> Self {
         let wine = independent
             && fgvk_config::Identity::read(Path::new("/proc/self"))
                 .wine
                 .is_some_and(|name| !name.is_empty());
         Self {
             wine,
+            dxvk,
+            direct: Default::default(),
             capture: Default::default(),
             surfaces: (wine || independent && super::ADAPTER.get().is_some())
                 .then(Default::default),
@@ -67,7 +76,7 @@ impl Origins {
     /// X11 windows are queried once, on a thread that never blocks creation.
     pub(super) fn refresh(&self, surface: vk::SurfaceKHR) -> Arc<Refresh> {
         match self.origin(surface) {
-            Some(Origin::Wayland(_, refresh)) => refresh,
+            Some(Origin::Wayland(_, refresh, _)) => refresh,
             Some(Origin::X11(window)) => x11::start(window),
             None => Default::default(),
         }
@@ -76,8 +85,46 @@ impl Origins {
     /// Requests occasional presentation feedback without a pacing capture.
     pub(super) fn sampler(&self, surface: vk::SurfaceKHR) -> Option<Sampler> {
         match self.origin(surface)? {
-            Origin::Wayland(observer, refresh) => Some(Sampler::new(observer?, refresh)),
+            Origin::Wayland(observer, refresh, _) => Some(Sampler::new(observer?, refresh)),
             Origin::X11(_) => None,
+        }
+    }
+
+    /// Who may present on this Wayland surface.
+    pub(super) fn binding(&self, surface: vk::SurfaceKHR) -> Option<Arc<Binding>> {
+        match self.origin(surface)? {
+            Origin::Wayland(_, _, binding) => binding,
+            Origin::X11(_) => None,
+        }
+    }
+
+    /// Several Vulkan surfaces can share one wl_surface.
+    fn bind(
+        &self,
+        info: &vk::WaylandSurfaceCreateInfoKHR<'_>,
+        surfaces: Private,
+    ) -> Option<Arc<Binding>> {
+        super::ADAPTER.get()?;
+        let set = self.surfaces.as_ref()?.lock().ok()?;
+        let shared = set.values().find_map(|origin| match origin {
+            Origin::Wayland(_, _, Some(binding)) if binding.same(info) => Some(binding.clone()),
+            _ => None,
+        });
+        Some(shared.unwrap_or_else(|| Arc::new(Binding::new(info, surfaces))))
+    }
+
+    pub(super) fn direct_device(&self, physical: vk::PhysicalDevice) {
+        let mut devices = self.direct.lock().unwrap();
+        if !devices.contains(&physical) {
+            devices.push(physical);
+        }
+    }
+
+    /// Release what surfaces own before their instance goes away.
+    pub(super) fn clear(&self) {
+        if let Some(set) = &self.surfaces {
+            let old = std::mem::take(&mut *set.lock().unwrap());
+            drop(old);
         }
     }
 
@@ -88,7 +135,7 @@ impl Origins {
 
     pub(super) fn trace(&self, surface: vk::SurfaceKHR) -> Option<Trace> {
         let observer = match self.origin(surface)? {
-            Origin::Wayland(observer, _) => observer,
+            Origin::Wayland(observer, ..) => observer,
             Origin::X11(_) => None,
         };
         self.capture.start(observer)
@@ -104,7 +151,8 @@ impl Origins {
 
     fn remove(&self, surface: vk::SurfaceKHR) {
         if let Some(set) = &self.surfaces {
-            set.lock().unwrap().remove(&surface);
+            let old = set.lock().unwrap().remove(&surface);
+            drop(old);
         }
     }
 
@@ -123,6 +171,12 @@ impl Origins {
                 proc_address!(create_xlib, vk::PFN_vkCreateXlibSurfaceKHR)
             }
             b"vkDestroySurfaceKHR" => proc_address!(destroy, vk::PFN_vkDestroySurfaceKHR),
+            b"vkGetPhysicalDeviceSurfaceCapabilities2KHR" if self.dxvk && direct_output() => {
+                proc_address!(
+                    capabilities,
+                    vk::PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR
+                )
+            }
             _ => lower,
         }
     }
@@ -154,10 +208,24 @@ macro_rules! create {
                     let open = mem::transmute::<unsafe extern "system" fn(), $pfn>(open);
                     let status = open(instance, info, alloc, output);
                     if status == Status::SUCCESS {
-                        let describe: fn(&Origins, &$info) -> Origin = $origin;
+                        let describe: fn(&Origins, &$info, Private) -> Origin = $origin;
+                        let private = Private {
+                            instance,
+                            create: mem::transmute::<
+                                Proc,
+                                Option<vk::PFN_vkCreateWaylandSurfaceKHR>,
+                            >(resolve(
+                                instance,
+                                c"vkCreateWaylandSurfaceKHR".as_ptr(),
+                            )),
+                            destroy: mem::transmute::<
+                                unsafe extern "system" fn(),
+                                vk::PFN_vkDestroySurfaceKHR,
+                            >(close),
+                        };
                         if let Err(error) = state
                             .origins
-                            .insert(*output, describe(&state.origins, &*info))
+                            .insert(*output, describe(&state.origins, &*info, private))
                         {
                             let close = mem::transmute::<
                                 unsafe extern "system" fn(),
@@ -179,11 +247,11 @@ create!(
     vk::WaylandSurfaceCreateInfoKHR<'_>,
     vk::PFN_vkCreateWaylandSurfaceKHR,
     c"vkCreateWaylandSurfaceKHR",
-    |origins, info| {
+    |origins, info, private| {
         let refresh = Arc::<Refresh>::default();
         // SAFETY: the display and surface outlive the Vulkan surface.
         let observer = contain(None, || origins.capture.observe(info, &refresh));
-        Origin::Wayland(observer, refresh)
+        Origin::Wayland(observer, refresh, origins.bind(info, private))
     }
 );
 create!(
@@ -191,7 +259,7 @@ create!(
     vk::XcbSurfaceCreateInfoKHR<'_>,
     vk::PFN_vkCreateXcbSurfaceKHR,
     c"vkCreateXcbSurfaceKHR",
-    |_, info| Origin::X11(info.window)
+    |_, info, _| Origin::X11(info.window)
 );
 create!(
     create_xlib,
@@ -199,7 +267,7 @@ create!(
     vk::PFN_vkCreateXlibSurfaceKHR,
     c"vkCreateXlibSurfaceKHR",
     // An XID has at most 29 significant bits, whatever the width of Window.
-    |_, info| Origin::X11(info.window as u32)
+    |_, info, _| Origin::X11(info.window as u32)
 );
 
 unsafe extern "system" fn destroy(
@@ -230,18 +298,18 @@ mod tests {
     fn origin_is_instance_local_and_dies_before_handle_reuse() {
         let first = Origins {
             wine: true,
-            capture: Default::default(),
             surfaces: Some(Default::default()),
+            ..Default::default()
         };
         let device = first.clone();
         let second = Origins {
             wine: true,
-            capture: Default::default(),
             surfaces: Some(Default::default()),
+            ..Default::default()
         };
         let surface = vk::SurfaceKHR::from_raw(7);
         first
-            .insert(surface, Origin::Wayland(None, Default::default()))
+            .insert(surface, Origin::Wayland(None, Default::default(), None))
             .unwrap();
         assert!(device.wine_wayland(surface));
         assert!(!second.wine_wayland(surface));

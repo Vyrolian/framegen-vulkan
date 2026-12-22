@@ -172,10 +172,10 @@ impl Plan {
     // Keep a dedicated compute queue when available. Otherwise use the
     // next free graphics index or share the private presentation queue.
     pub(crate) fn attached(mut self, requests: &[Request<'_>], families: &[Family]) -> Self {
-        self.dma_buf = false;
         if self.worker.is_some() {
             return self;
         }
+        self.dma_buf = false;
         self.worker = self.graphics.and_then(|graphics| {
             let family = graphics.family;
             let capacity = families.get(family as usize)?.queue_count.checked_sub(1)?;

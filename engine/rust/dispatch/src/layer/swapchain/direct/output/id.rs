@@ -132,22 +132,6 @@ impl Metadata {
         self.fence.take().unwrap_or_default()
     }
 
-    /// The caller's fence while no operation has consumed it.
-    pub(in crate::layer::swapchain::direct) fn fence(&self) -> Option<vk::Fence> {
-        self.fence.filter(|&fence| fence != vk::Fence::null())
-    }
-
-    /// Only the real output may carry the caller's fence, and only once.
-    pub(in crate::layer::swapchain::direct) fn forward_fence(
-        &mut self,
-        index: usize,
-        generated: usize,
-    ) -> Option<vk::Fence> {
-        let fence = self.fence().filter(|_| index >= generated)?;
-        self.fence = None;
-        Some(fence)
-    }
-
     pub(in crate::layer::swapchain::direct) fn timed(self) -> bool {
         self.timing.is_some()
     }
@@ -239,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn application_fence_moves_once_to_the_real_output() {
+    fn application_fence_is_taken_once_and_reaches_no_output() {
         use vk::Handle;
         let fences = [vk::Fence::from_raw(17)];
         let mut node = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
@@ -251,20 +235,12 @@ mod tests {
         metadata
             .output(1, 1)
             .with_chain(|chain| assert!(chain.is_null()));
-        let mut skipped = metadata;
-        for index in 0..2 {
-            assert_eq!(metadata.forward_fence(index, 2), None);
-        }
-        assert_eq!(metadata.forward_fence(2, 2), Some(fences[0]));
-        assert_eq!(metadata.forward_fence(2, 2), None);
+        assert_eq!(metadata.take_fence(), fences[0]);
         assert_eq!(metadata.take_fence(), vk::Fence::null());
-        assert_eq!(skipped.fence(), Some(fences[0]));
-        assert_eq!(skipped.take_fence(), fences[0]);
-        assert_eq!(skipped.fence(), None);
-        // A null entry keeps our own fence on every output.
+        // A null entry asks for no signal.
         let null = [vk::Fence::null()];
         let empty = vk::SwapchainPresentFenceInfoEXT::default().fences(&null);
-        assert_eq!(read(&empty).unwrap().forward_fence(0, 0), None);
+        assert_eq!(read(&empty).unwrap().take_fence(), vk::Fence::null());
         let duplicate = node;
         node.p_next = ptr::from_ref(&duplicate).cast();
         assert_eq!(read(&node), Err(UNSUPPORTED));

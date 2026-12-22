@@ -671,9 +671,18 @@ The 2560×1440 headless burst tests used 360 inputs per run, alternating applica
 
 At 2× with 3,400 evenly spaced inputs, the worker reused 6,786 of 6,797 compute transfers and used 3,400 host acquire signals. A 3× to 2× to 3× live profile change kept its provisioned capacity and retired 588 outputs from 244 inputs without rebuilding the provider. The separate presentation-fence, forced queued acquisition, enable toggle and swapchain replacement controls passed synchronization validation. Steam Linux Runtime 4 retired 663 outputs. The NVIDIA compute presentation exception still requires a new native game capture to evaluate FPS and displayed midpoint error on this revision.
 
-### Forward the application's presentation fence
+### Complete the application's presentation fence
 
 Until this change the Rust producer consumed each application presentation fence through an extra private graphics submission that waited for the source. This advanced the graphics tail on every fenced frame and held it open until the source finished, so an application that acquired soon after presenting took the queued path. vkd3d-proton attaches a fence to every present. Earlier Cyberpunk runs recorded between 5,987 and 7,902 host signals against 7,808 to 8,807 queued ones, and one recorded 3,177 against 12,648. The C++ capture had 11,261 against 15.
+
+The next revision forwarded the fence with the final real present on the worker, as C++ does. The current rule replaces that.
+
+- Submit the caller's fence inside its own `vkQueuePresentKHR` and name it in no later command. The application may wait on it, reset it or destroy it as soon as the call returns, and `vkQueueSubmit` and `vkResetFences` declare it externally synchronized.
+- When the caller's queue made the source copy, follow that copy with an empty submission carrying the fence. It advances no private tail, so the next acquire can still use a host signal. Otherwise the fence goes with the private submission that consumes the waits.
+- This is early enough. The presented image belongs to the layer, and the submission has consumed every wait semaphore. Destroying the swapchain still drains the layer's own work.
+- Lower presents always use the layer's own fence.
+
+The measurements below belong to the forwarding revision. With the current rule the same client used 449 host signals against 1 queued below the cap and 445 against 5 at a saturated GPU. FPS and input to GPU completion match C++ at both loads.
 
 A headless 2560×1440 mailbox client presents 400 frames at 84 FPS with a ring of eight presentation fences, acquiring immediately after each present. At two GPU loads the previous Rust build used 1 and 2 host signals. This revision and the installed C++ renderer used 400 at both loads. An uncapped client can still take the queued path, because the image's own compute release may be unfinished.
 
@@ -740,11 +749,9 @@ AMD Anti-Lag and `FGVK_REFLEX_CAP` are not ported.
 - Poll the lower acquire without a timeout on every output route, so that the lock is never held while waiting for an image.
 - `vkWaitForPresentKHR` and `vkWaitForPresent2KHR` stay outside the lock because they block. An identified present has left the worker before the application's call returns. A present without an ID that follows one is not covered.
 
-The presentation fence needs a separate rule. The GPU can signal it before the worker's call returns, and the application may then reset or destroy it. `vkResetFences` and `vkDestroyFence` wait for the private queue command that currently names one of their fences. In every other case they cost one atomic load.
-
 Before this change one of three headless Reflex runs with validation reported a simultaneous sleep and present. Afterwards none of 23 did: eleven alone, over both output routes, mailbox and FIFO, and twelve in groups of four. Reflex latency did not change. Median input to GPU completion was 12.6 and 12.7 ms at 104 FPS on a saturated GPU against 12.6 and 12.7 ms in C++, and 4.5 ms in both renderers below the cap.
 
-Validation still reports the presentation fence when the application waits on it during the worker's present. The registry declares neither `VkSwapchainPresentFenceInfoKHR::pFences` nor the fences of `vkWaitForFences` externally synchronized, so that pair is allowed. One related case is not: when a newer batch replaces an unstarted one, the worker completes the skipped present's fence through `vkQueueSubmit`, whose fence parameter is externally synchronized, while the application may already wait on it.
+The application's presentation fence is outside these rules because no worker command names it. The threading warning it used to cause no longer appears in the replacement, mode change, Reflex, present wait or fence-free destruction runs.
 
 ### Live readings
 
@@ -757,6 +764,30 @@ Validation still reports the presentation fence when the application waits on it
 - Generated frame GPU time is missing, because the attached provider does not report it.
 
 The unit test repeats the cases of `liveLatencyResetsAtModeBoundary`. The settings window's own parser read a snapshot from a headless Wayland run at 2× with every reading present except GPU time. Reflex latency and FPS were the same with the panel on and off. No game has been run with it.
+
+### Wayland DMA-BUF output
+
+Follow `swapchain/dma_output.cpp` and `output_route.hpp`. The layer attaches its own exported images to the application's `wl_surface` with explicit synchronization. The driver's swapchain sits on a private surface without a role, so its handle and extension commands stay valid.
+
+- Try compute presentation first, then DMA-BUF, then graphics. `FGVK_COMPUTE_PRESENT=0` skips the first and `FGVK_DMABUF=0` the second.
+- Require 64-bit NVIDIA on native Wayland outside Gamescope, IMMEDIATE, `R8G8B8A8_UNORM` with sRGB nonlinear, one layer, exclusive sharing, identity transform and opaque alpha. The compositor must offer linux-dmabuf with the block-linear modifier, linux-drm-syncobj and tearing control.
+- One transport owns a surface's synchronization object at a time. Claim the surface only while the driver has never used it. Hand it back only when no swapchain of the layer can still commit, and then permanently.
+- Keep the private surface until every lower swapchain created for it is destroyed.
+- Each output has a ready timeline and each image its own release timeline. An image is reused only after the compositor signals its release point. The copy signals a binary semaphore that is exported as a sync file into the ready timeline.
+- Images leave the copy in GENERAL, released to `VK_QUEUE_FAMILY_FOREIGN_EXT`. No acquire back is needed, because the next copy discards the contents.
+- Complete `vkWaitForPresentKHR` and `vkWaitForPresent2KHR` from presentation feedback, since the driver sees no present on the private surface.
+- If the transport cannot be created, retry the same swapchain through Vulkan presentation.
+
+A per-present mode other than IMMEDIATE or MAILBOX returns `VK_ERROR_OUT_OF_DATE_KHR`, and the next swapchain on that surface goes through the driver. C++ fails in that case.
+
+Checks ran in a private headless KWin at 2560×1440 and 60 Hz on the RTX 4060 Laptop GPU:
+
+- Synchronization validation reported nothing for 2× and 3×, present IDs with waits, Reflex, two replacements, destruction without fence waits and the change to FIFO.
+- Six compositor screenshots per route matched a per-pixel test pattern exactly, on DMA-BUF, compute and graphics output.
+- With GPU memory exhausted by another process, creation failed with `VK_ERROR_OUT_OF_DEVICE_MEMORY` and retried through Vulkan presentation. C++ did the same.
+- At a saturated GPU both renderers ran at 24.2 FPS with a median 43.7 ms from input to GPU completion. At the 30 FPS cap the medians were 11.1 ms in Rust and 10.9 to 11.1 ms in C++.
+
+Not ported: `FGVK_DMABUF_COMMIT_LEAD_US`, and BGRA output, which needs the graphics conversion. Not tested: a real display, direct scanout, a game, and compositors other than KWin.
 
 ### Game comparison with the C++ renderer
 

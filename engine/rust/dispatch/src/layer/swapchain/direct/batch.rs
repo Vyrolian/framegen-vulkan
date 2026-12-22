@@ -8,15 +8,19 @@ use super::{
     output::{id::Metadata, Mailbox},
     slots::{Slots, MAX},
     timing::{wait_until, Clock, INTERVAL},
-    Direct, Interrupt, Job, Proof, Result, State, FAILED, UNSUPPORTED,
+    Direct, Interrupt, Job, Result, State, FAILED, UNSUPPORTED,
 };
 use crate::{
-    layer::surface::{Skip, Trace},
+    layer::{
+        dmabuf,
+        surface::{Skip, Trace},
+    },
     present,
 };
 use ash::vk::{self, Result as Status};
 use std::{
     io::Write,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -147,12 +151,9 @@ impl Group {
                         trace.skipped(generated, Skip::Replaced);
                     }
                     let job = self.jobs[0].take().ok_or(FAILED)?;
-                    let fence = self.metadata.fence().unwrap_or_default();
                     // SAFETY: no lower acquire or copy has started. The job
                     // owns the source dependency and any graphics handoff.
-                    // The skipped real completes the caller's fence here.
-                    unsafe { job.release(&[], fence) }.result()?;
-                    self.metadata.take_fence();
+                    unsafe { job.release(&[], vk::Fence::null()) }.result()?;
                     return Ok(());
                 }
             }
@@ -205,13 +206,6 @@ impl Group {
             }
             let metadata = self.metadata.output(index, generated);
             request.metadata = metadata;
-            // As in DeferredPresent::submitOutput, the caller's fence belongs
-            // to the real present. Its lower call or rejected drain owns it.
-            let mut proof = Proof::Fence;
-            if let Some(fence) = self.metadata.forward_fence(index, generated) {
-                request.fence = fence;
-                proof = Proof::Caller;
-            }
             if let Some(targets) = &mut targets {
                 self.clock.dispatch(targets.next().ok_or(FAILED)?);
             } else {
@@ -228,14 +222,24 @@ impl Group {
                     sampler.before_present();
                 }
             }
+            if let Some(mode) = metadata.mode() {
+                self.mode = mode;
+            }
+            let tearing = self.mode == vk::PresentModeKHR::IMMEDIATE;
             let ordinal = d.copies;
             let submit = || {
-                let reply = request.on_private(&d.owner.private, &d.pool, self.present);
+                let output = d.resources.direct.as_deref();
+                let reply = request.on_private(
+                    &d.owner.private,
+                    &d.pool,
+                    self.present,
+                    output.map(|o| (o, tearing)),
+                );
                 if reply.enqueued() {
                     self.submitted_ids += u64::from(metadata.identified());
                     self.submitted_modes += u64::from(metadata.has_mode());
                 }
-                d.record(reply, proof)
+                d.record(reply)
             };
             let status = match &trace {
                 Some(t) => t.present(
@@ -288,26 +292,6 @@ impl Group {
             }
         }
         self.len = 0;
-        // No present or release consumed the caller's fence. Complete it
-        // once, after the releases above, so its owner cannot wait forever.
-        if let Some(fence) = self.metadata.fence() {
-            self.metadata.take_fence();
-            if error != Status::ERROR_DEVICE_LOST {
-                let owner = &self.direct.owner;
-                // SAFETY: an unforwarded fence has no pending operation.
-                let status = unsafe {
-                    owner
-                        .private
-                        .signal(owner.device.fp_v1_0().queue_submit, fence)
-                };
-                if status != Status::SUCCESS {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "framegen-vulkan: caller fence release failed {status:?}"
-                    );
-                }
-            }
-        }
         error
     }
 }
@@ -321,6 +305,8 @@ pub(in crate::layer::swapchain) struct Scheduled {
     group: Option<Box<Group>>,
     producer: Option<Box<Producer>>,
     trace: bool,
+    /// Direct output with the modes that a present may select.
+    direct: Option<(Arc<dmabuf::Output>, Vec<vk::PresentModeKHR>)>,
 }
 
 impl Scheduled {
@@ -331,6 +317,7 @@ impl Scheduled {
             group: None,
             producer: None,
             trace: false,
+            direct: None,
         })
     }
 
@@ -342,6 +329,11 @@ impl Scheduled {
         mode: vk::PresentModeKHR,
     ) -> Self {
         self.trace = direct.trace.is_some();
+        self.direct = direct
+            .resources
+            .direct
+            .clone()
+            .map(|output| (output, direct.modes.clone()));
         if direct.owner.sharing.is_some() {
             self.producer = Some(Box::new(Producer::take(&mut direct, mode)));
         }
@@ -418,14 +410,41 @@ impl Scheduled {
         Ok(())
     }
 
+    /// A Wayland commit cannot queue images as FIFO modes require. Ask for a
+    /// new swapchain, which the driver then presents.
+    fn refuses(&self, call: &present::Managed<'_>) -> bool {
+        let Some((output, modes)) = &self.direct else {
+            return false;
+        };
+        // SAFETY: the original chain is live during this present.
+        let mode = unsafe { Metadata::read(call.chain, modes, true) }
+            .ok()
+            .and_then(Metadata::mode);
+        let refused = mode.is_some_and(|mode| {
+            !matches!(
+                mode,
+                vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
+            )
+        });
+        if refused {
+            output.transport().decline();
+        }
+        refused
+    }
+
     pub fn present(&mut self, call: present::Managed<'_>) -> Status {
         // Before any wait of this call, where the panel's latency starts.
         let entered = if self.trace { Trace::arrival_time() } else { 0 };
+        let refused = self.refuses(&call);
         if let Some(producer) = &mut self.producer {
             let Some(worker) = self.worker.as_mut() else {
                 return FAILED;
             };
-            let status = producer.admit(worker);
+            let status = if refused {
+                Status::ERROR_OUT_OF_DATE_KHR
+            } else {
+                producer.admit(worker)
+            };
             if status != Status::SUCCESS {
                 if self.join().is_err() {
                     return FAILED;

@@ -10,11 +10,14 @@ pub(in crate::layer) use generation::Profiles;
 mod output;
 mod readback;
 mod route;
+pub(in crate::layer) use route::gamescope;
+pub(super) use route::Allow;
 mod slots;
 mod support;
 mod timing;
 mod transfers;
 use super::{State, FAILED};
+use crate::layer::dmabuf;
 use crate::{
     acquire::Deferred,
     copy,
@@ -104,6 +107,13 @@ fn device_loss_survives_replacement_but_not_device_recreation() {
 pub(super) struct Factory {
     pub(super) health: Health,
     pub(super) sharing: Option<[u32; 2]>,
+    /// Direct output on the real Wayland surface, for this swapchain only.
+    pub(super) transport: Option<Arc<dmabuf::Transport>>,
+    /// Compute presentation that the driver does not advertise.
+    pub(super) unadvertised: bool,
+    /// The device enabled the extensions for direct output.
+    dma_buf: bool,
+    get_proc: vk::PFN_vkGetDeviceProcAddr,
     interrupt: Arc<Mutex<Option<Interrupt>>>,
     device: ash::Device,
     host: Option<support::Host>,
@@ -235,6 +245,10 @@ impl Factory {
                 group_size,
                 health: Health::default(),
                 sharing: None,
+                transport: None,
+                unadvertised: false,
+                dma_buf: queues.dma_buf,
+                get_proc: lower.get_proc,
                 host: support::Host::load(instance, physical, lower),
                 clock: gpu::Clock::load(instance, physical, lower),
                 interrupt: Arc::new(Mutex::new(interrupt)),
@@ -350,7 +364,7 @@ impl Factory {
                 let releases = pool.clone();
                 let present = state.lower.present;
                 Some(Worker::start(move |request| {
-                    request.on_private(&queue, &releases, present)
+                    request.on_private(&queue, &releases, present, None)
                 })?)
             } else {
                 None
@@ -362,6 +376,7 @@ impl Factory {
             Err(error) => {
                 // SAFETY: no submission can reference unpublished resources.
                 unsafe { resources.free(&self.device, pool) };
+                state.outputs.remove(handle);
                 return Err(error);
             }
         };
@@ -411,7 +426,9 @@ impl Factory {
             }
             None => Route::Single(Box::new(direct)),
         };
-        publish(&state.live, handle, route, images)
+        publish(&state.live, handle, route, images).inspect_err(|_| {
+            state.outputs.remove(handle);
+        })
     }
 }
 
@@ -437,24 +454,12 @@ fn publish(
     Ok(())
 }
 
-/// What proves that the last presentation of a lower image has completed.
-/// Only one fence fits in a presentation, so the caller's replaces ours.
-/// Never wait on or retain that handle. Reacquiring the image retires the
-/// presentation, and a queue idle does so at destruction.
-#[derive(Default, Clone, Copy, Debug, PartialEq)]
-enum Proof {
-    #[default]
-    None,
-    Fence,
-    Caller,
-}
-
 #[derive(Default)]
 struct Destination {
     image: vk::Image,
     copied: vk::Semaphore,
     presented: vk::Fence,
-    pending: Proof,
+    pending: bool,
 }
 
 #[derive(Default)]
@@ -477,6 +482,7 @@ struct Storage {
     overlap: Option<generation::Overlap>,
     bridges: Vec<Bridge>,
     generator: Option<generation::Exchange>,
+    direct: Option<Arc<dmabuf::Output>>,
 }
 
 #[derive(Default)]
@@ -629,6 +635,21 @@ impl Storage {
             if lower.len() != count as usize || lower.contains(&vk::Image::null()) {
                 return Err(FAILED);
             }
+            if let Some(transport) = &factory.transport {
+                // The driver's images only back its handle. Present these.
+                let setup = dmabuf::Setup {
+                    device,
+                    get_proc: factory.get_proc,
+                    memory: &factory.memory,
+                    format: app.image_format,
+                    extent: app.image_extent,
+                    count: lower.len(),
+                };
+                let output = dmabuf::Output::create(transport, &setup)?;
+                lower = output.images().collect();
+                state.outputs.insert(handle, output.clone());
+                self.direct = Some(output);
+            }
             for image in lower {
                 self.targets.push(Destination {
                     image,
@@ -744,13 +765,28 @@ impl Request {
         queue: &Private,
         releases: &Pool,
         present: vk::PFN_vkQueuePresentKHR,
+        direct: Option<(&dmabuf::Output, bool)>,
     ) -> Reply {
-        let named = self.fence;
+        if let Some((output, tearing)) = direct {
+            let frame = dmabuf::Frame {
+                index: self.index,
+                copied: self.copied,
+                fence: self.fence,
+                id: self.metadata.id(),
+                tearing,
+            };
+            // SAFETY: the copy into this acquired image signals the wait on
+            // the same private queue.
+            return self.deferred(
+                |_| unsafe { output.present(queue, &frame) },
+                |error, copied, fence| unsafe { releases.drain_rejected(error, copied, fence) },
+            );
+        }
         // SAFETY: the private graphics queue shares the presenting family.
         // The owner pins all handles until join. Both allocation errors
         // leave the copy wait and fence untouched for the drain.
         self.deferred(
-            |info| unsafe { queue.present(present, info, named, releases.swapchain()) },
+            |info| unsafe { queue.present(present, info, releases.swapchain()) },
             |error, copied, fence| unsafe { releases.drain_rejected(error, copied, fence) },
         )
     }
@@ -830,6 +866,9 @@ impl Direct {
             // swapchain wait for each attempt.
             let status = transfers::poll(
                 || {
+                    if let Some(output) = &self.resources.direct {
+                        return output.acquire(r.acquired, &mut index);
+                    }
                     if !mixed {
                         return access.with(|| {
                             acquire(d.handle(), handle, 0, r.acquired, r.ready, &mut index)
@@ -869,12 +908,10 @@ impl Direct {
                 .targets
                 .get_mut(index as usize)
                 .ok_or(FAILED)?;
-            if target.pending != Proof::None {
-                if target.pending == Proof::Fence {
-                    d.wait_for_fences(&[target.presented], true, TIMEOUT)?;
-                    d.reset_fences(&[target.presented])?;
-                }
-                target.pending = Proof::None;
+            if target.pending {
+                d.wait_for_fences(&[target.presented], true, TIMEOUT)?;
+                d.reset_fences(&[target.presented])?;
+                target.pending = false;
                 self.completed += 1;
             }
             let record = |cmd, readback: Option<&readback::Readback>| -> Result<()> {
@@ -895,7 +932,9 @@ impl Direct {
                     source,
                     target.image,
                     self.extent,
-                    if readback.is_some() {
+                    if self.resources.direct.is_some() {
+                        copy::Destination::Foreign(self.owner.family)
+                    } else if readback.is_some() {
                         copy::Destination::Readback
                     } else {
                         copy::Destination::Present
@@ -1084,10 +1123,7 @@ impl Direct {
             Status::SUCCESS
         } else {
             // SAFETY: the caller still owns its queue and all handles.
-            self.record(
-                request.run(|info| unsafe { (state.lower.present)(queue, info) }),
-                Proof::Fence,
-            )
+            self.record(request.run(|info| unsafe { (state.lower.present)(queue, info) }))
         };
         if status == Status::SUCCESS && (suboptimal || previous == Status::SUBOPTIMAL_KHR) {
             Status::SUBOPTIMAL_KHR
@@ -1156,17 +1192,14 @@ impl Direct {
         Ok((request, suboptimal))
     }
 
-    fn record(&mut self, reply: Reply, proof: Proof) -> Status {
+    fn record(&mut self, reply: Reply) -> Status {
         if reply.enqueued() {
             let (_, index) = self.outstanding.take().expect("one acquired lower image");
-            self.resources.targets[index as usize].pending = proof;
+            self.resources.targets[index as usize].pending = true;
         } else if let Reply::Rejected { drain, .. } = &reply {
             if *drain == Status::SUCCESS {
                 let (_, index) = self.outstanding.expect("rejected lower image");
-                // The drain signaled the caller's fence instead of ours. The
-                // private queue idle at retirement covers that submission.
-                self.drain_fence = (proof == Proof::Fence)
-                    .then_some(self.resources.targets[index as usize].presented);
+                self.drain_fence = Some(self.resources.targets[index as usize].presented);
             } else {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -1188,7 +1221,7 @@ impl Direct {
             return Status::SUCCESS;
         };
         match worker.receive(block) {
-            Ok(Some(reply)) => self.record(reply, Proof::Fence),
+            Ok(Some(reply)) => self.record(reply),
             Ok(None) if worker.pending() => Status::NOT_READY,
             Ok(None) => Status::SUCCESS,
             Err(error) => self.stop(error),
@@ -1264,11 +1297,10 @@ impl Direct {
                     }
                 }
                 for target in &self.resources.targets {
-                    if target.pending == Proof::Fence {
+                    if target.pending {
                         d.wait_for_fences(&[target.presented], true, TIMEOUT)?;
+                        self.completed += 1;
                     }
-                    // The idle above covers a forwarded caller fence.
-                    self.completed += u64::from(target.pending != Proof::None);
                 }
                 if let Some(fence) = self.drain_fence {
                     d.wait_for_fences(&[fence], true, TIMEOUT)?;
@@ -1285,11 +1317,15 @@ impl Direct {
                     if fenced || self.unconsumed {
                         d.wait_for_fences(&[r.ready], true, TIMEOUT)?;
                     }
-                    let release = state.release_khr.or(state.release_ext).ok_or(UNSUPPORTED)?;
-                    let info = vk::ReleaseSwapchainImagesInfoEXT::default()
-                        .swapchain(handle)
-                        .image_indices(slice::from_ref(&index));
-                    release(d.handle(), &info).result()?;
+                    if let Some(output) = &self.resources.direct {
+                        output.release(index);
+                    } else {
+                        let release = state.release_khr.or(state.release_ext).ok_or(UNSUPPORTED)?;
+                        let info = vk::ReleaseSwapchainImagesInfoEXT::default()
+                            .swapchain(handle)
+                            .image_indices(slice::from_ref(&index));
+                        release(d.handle(), &info).result()?;
+                    }
                     let _ = writeln!(
                         std::io::stderr(),
                         "framegen-vulkan: private lower image released"
@@ -1410,6 +1446,9 @@ impl Route {
         };
         if direct.failure.is_none() {
             let _ = direct.stop(Status::ERROR_OUT_OF_DATE_KHR);
+        }
+        if let Some(output) = &direct.resources.direct {
+            output.stop();
         }
         Ok(())
     }

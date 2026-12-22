@@ -27,6 +27,9 @@ impl<'a> Method<'a> {
 pub enum Destination {
     Present,
     Readback,
+    /// Released to the compositor from this queue family. The next write
+    /// discards the contents, so it needs no transfer back.
+    Foreign(u32),
 }
 
 fn barrier(
@@ -121,6 +124,7 @@ pub unsafe fn transfer(
         ),
     ];
     let (layout, access, stage) = match destination {
+        Destination::Foreign(_) => (Layout::GENERAL, Access::empty(), Stage::BOTTOM_OF_PIPE),
         Destination::Present => (
             Layout::PRESENT_SRC_KHR,
             Access::empty(),
@@ -132,7 +136,7 @@ pub unsafe fn transfer(
             Stage::TRANSFER,
         ),
     };
-    let after = [
+    let mut after = [
         barrier(
             source,
             Layout::TRANSFER_SRC_OPTIMAL,
@@ -148,6 +152,11 @@ pub unsafe fn transfer(
             access,
         ),
     ];
+    if let Destination::Foreign(family) = destination {
+        after[1] = after[1]
+            .src_queue_family_index(family)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT);
+    }
     // SAFETY: the caller owns the recording command and both images. The
     // submit waits cover the first transition, including on compute queues.
     unsafe {

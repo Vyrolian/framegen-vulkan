@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Application commands that name a swapchain or its presentation fence while
-//! the output worker may be using it. Everything else about them is unchanged.
+//! Application commands that name a swapchain while the output worker may be
+//! using it. Everything else about them is unchanged.
 //! The present waits are absent. They block, so they cannot share the lock,
 //! and an identified present has already left the worker when it returns.
 use super::{contain, dispatch_key, mem, vk, with_state, Handle, Proc, State, Status};
-use super::{Alloc, DEVICES, FAILED};
+use super::{DEVICES, FAILED};
 use std::ffi::{c_void, CStr};
 
 type HdrMetadata = unsafe extern "system" fn(
@@ -34,8 +34,6 @@ macro_rules! guarded {
             hdr: Option<HdrMetadata>,
             marker: Option<vk::PFN_vkSetLatencyMarkerNV>,
             past: Option<PastTiming>,
-            reset: Option<vk::PFN_vkResetFences>,
-            destroy: Option<vk::PFN_vkDestroyFence>,
             $($field: Option<unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, $($ty),*) -> $ret>,)*
         }
 
@@ -49,8 +47,6 @@ macro_rules! guarded {
                         hdr: mem::transmute::<Proc, Option<HdrMetadata>>(resolve(c"vkSetHdrMetadataEXT")),
                         marker: mem::transmute::<Proc, Option<vk::PFN_vkSetLatencyMarkerNV>>(resolve(c"vkSetLatencyMarkerNV")),
                         past: mem::transmute::<Proc, Option<PastTiming>>(resolve(c"vkGetPastPresentationTimingEXT")),
-                        reset: mem::transmute::<Proc, Option<vk::PFN_vkResetFences>>(resolve(c"vkResetFences")),
-                        destroy: mem::transmute::<Proc, Option<vk::PFN_vkDestroyFence>>(resolve(c"vkDestroyFence")),
                         $($field: mem::transmute::<
                             Proc,
                             Option<unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, $($ty),*) -> $ret>,
@@ -71,8 +67,6 @@ macro_rules! guarded {
                 b"vkSetHdrMetadataEXT" => proc_address!(hdr, HdrMetadata),
                 b"vkSetLatencyMarkerNV" => proc_address!(marker, vk::PFN_vkSetLatencyMarkerNV),
                 b"vkGetPastPresentationTimingEXT" => proc_address!(past, PastTiming),
-                b"vkResetFences" => proc_address!(reset, vk::PFN_vkResetFences),
-                b"vkDestroyFence" => proc_address!(destroy, vk::PFN_vkDestroyFence),
                 _ => return None,
             })
         }
@@ -186,42 +180,5 @@ unsafe extern "system" fn past(
                 .device(device)
                 .exclusive((*info).swapchain, || lower(device, info, properties))
         })
-    }
-}
-
-fn settle(state: &State, fences: &[vk::Fence]) {
-    if let Some(factory) = &state.factory {
-        factory.private.settle(fences);
-    }
-}
-
-unsafe extern "system" fn reset(
-    device: vk::Device,
-    count: u32,
-    fences: *const vk::Fence,
-) -> Status {
-    // SAFETY: the caller's array spans count.
-    unsafe {
-        with_state(device.as_raw(), |state| {
-            let Some(lower) = state.guarded.reset else {
-                return FAILED;
-            };
-            if count != 0 {
-                settle(state, std::slice::from_raw_parts(fences, count as usize));
-            }
-            lower(device, count, fences)
-        })
-    }
-}
-
-unsafe extern "system" fn destroy(device: vk::Device, fence: vk::Fence, alloc: Alloc<'_>) {
-    // SAFETY: forwarded unchanged.
-    unsafe {
-        find(device, (), |state| {
-            if let Some(lower) = state.guarded.destroy {
-                settle(state, &[fence]);
-                lower(device, fence, alloc);
-            }
-        });
     }
 }

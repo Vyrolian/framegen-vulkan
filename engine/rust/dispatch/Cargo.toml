@@ -12,7 +12,7 @@ ash = { version = "0.38", default-features = false, features = ["debug"] }
 libloading = { version = "0.8.9", optional = true }
 libc = { version = "0.2", optional = true }
 wayland-client = { version = "0.31.15", features = ["system", "dlopen"], optional = true }
-wayland-protocols = { version = "0.32.13", features = ["client"], optional = true }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"], optional = true }
 x11rb = { version = "0.13.2", default-features = false, features = ["randr"], optional = true }
 
 [features]

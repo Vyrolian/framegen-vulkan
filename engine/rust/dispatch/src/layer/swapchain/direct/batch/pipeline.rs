@@ -273,11 +273,12 @@ impl Producer {
         // Taken before any work of this present submits.
         let mark = release::enter_present(call.queue);
         // SAFETY: read the original singleton chain only during this call.
-        let metadata = match unsafe { Metadata::read(call.chain, &self.modes, self.id2) } {
+        let mut metadata = match unsafe { Metadata::read(call.chain, &self.modes, self.id2) } {
             Ok(value) if !value.timed() || self.timing => value,
             Ok(_) => return UNSUPPORTED,
             Err(error) => return error,
         };
+        let fence = metadata.take_fence();
         let synchronous = metadata.identified() || metadata.timed();
         let mode = metadata.mode().unwrap_or(self.mode);
         const FIFO_LATEST_READY: vk::PresentModeKHR = vk::PresentModeKHR::from_raw(1_000_361_000);
@@ -343,16 +344,27 @@ impl Producer {
                 None,
                 Some(&mut caller),
             )?;
+            // The caller may wait on its fence as soon as this call returns,
+            // so no later submission may name it. Everything it covers is
+            // consumed here, because the presented image belongs to the layer.
             if let Some(point) = caller.accepted {
                 job.after_source(point);
-            }
-            if caller.accepted.is_none() {
-                // The worker forwards the caller's fence with the real, as
-                // the reference does. An extra submission here for the fence
-                // would hold the graphics tail open until the source ends
-                // and force the next virtual acquire onto the queued path.
+                if fence != vk::Fence::null() {
+                    // SAFETY: the caller holds access to its queue. The fence
+                    // follows the source copy that consumed the waits.
+                    crate::transport::retry_allocation(|| unsafe {
+                        (self.owner.device.fp_v1_0().queue_submit)(
+                            call.queue,
+                            0,
+                            std::ptr::null(),
+                            fence,
+                        )
+                    })
+                    .result()?;
+                }
+            } else {
                 // SAFETY: no source submission consumed these binaries.
-                unsafe { job.stage_for_compute(waits, masks) }.result()?;
+                unsafe { job.stage_for_compute(waits, masks, fence) }.result()?;
             }
             Ok((job, count))
         });
@@ -397,15 +409,6 @@ impl Producer {
             group: group.take(),
             packet: Some(packet),
         }) {
-            // The packet never reached the worker, so nobody else owns the fence.
-            if let Some(fence) = metadata.fence() {
-                // SAFETY: the unforwarded fence has no pending operation.
-                let _ = unsafe {
-                    self.owner
-                        .private
-                        .signal(self.owner.device.fp_v1_0().queue_submit, fence)
-                };
-            }
             return self.fail(error);
         }
         self.retainable = overlap;

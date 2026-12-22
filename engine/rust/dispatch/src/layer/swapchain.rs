@@ -16,8 +16,8 @@ use crate::{
     wsi,
 };
 use ash::vk::{self, Handle, Result as Status};
-pub(super) use direct::Profiles;
-use direct::{Factory, Route};
+pub(super) use direct::{gamescope, Profiles};
+use direct::{Allow, Factory, Route};
 use std::{
     ffi::CStr,
     io::Write,
@@ -72,6 +72,7 @@ type WaitForPresent2 =
 pub(super) struct State {
     live: Registry<Route>,
     origins: super::surface::Origins,
+    outputs: super::dmabuf::Outputs,
     factory: Option<Arc<Factory>>,
     release_ext: Option<vk::PFN_vkReleaseSwapchainImagesEXT>,
     release_khr: Option<vk::PFN_vkReleaseSwapchainImagesEXT>,
@@ -122,6 +123,7 @@ impl State {
             Ok(Self {
                 live: Registry::default(),
                 origins: instance.origins.clone(),
+                outputs: Default::default(),
                 factory: if created.queues.is_some()
                     && (instance.private_probe || instance.independent)
                 {
@@ -301,6 +303,82 @@ fn creation_error(error: Status) -> Status {
     }
 }
 
+/// One try at the lower swapchain. A rejected route is not tried again.
+struct Attempt {
+    allow: Allow,
+    old: vk::SwapchainKHR,
+}
+
+impl Attempt {
+    fn request<'a>(
+        &self,
+        state: &State,
+        app: &vk::SwapchainCreateInfoKHR<'a>,
+        factory: Option<&'a Factory>,
+    ) -> vk::SwapchainCreateInfoKHR<'a> {
+        let direct = factory.and_then(|f| f.transport.as_ref());
+        let mut lower = *app;
+        // The old swapchain must belong to the same Vulkan surface.
+        lower.old_swapchain = if state.outputs.contains(self.old) == direct.is_some() {
+            self.old
+        } else {
+            vk::SwapchainKHR::null()
+        };
+        let Some(factory) = factory else {
+            return lower;
+        };
+        if let Some(transport) = direct {
+            // Nothing is ever presented here, so keep its images small.
+            lower.surface = transport.shadow();
+            lower.image_extent = vk::Extent2D {
+                width: 1,
+                height: 1,
+            };
+        } else if let Some(families) = &factory.sharing {
+            lower = lower
+                .image_sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(families);
+        }
+        if !app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+            lower.image_usage |= vk::ImageUsageFlags::TRANSFER_DST;
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: added lower transfer destination"
+            );
+        }
+        lower
+    }
+
+    /// Whether another route remains after this one failed.
+    fn next(&mut self, error: Status, direct: bool, unadvertised: bool) -> bool {
+        // The failed call has already retired the old swapchain.
+        self.old = vk::SwapchainKHR::null();
+        if direct && error != Status::ERROR_DEVICE_LOST {
+            self.allow.direct = false;
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: DMA-BUF output failed ({error:?}), retrying Vulkan presentation"
+            );
+            return true;
+        }
+        let rejected = matches!(
+            error,
+            Status::ERROR_INITIALIZATION_FAILED
+                | Status::ERROR_FORMAT_NOT_SUPPORTED
+                | Status::ERROR_FEATURE_NOT_PRESENT
+        );
+        if unadvertised && self.allow.compute && rejected {
+            self.allow.compute = false;
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: NVIDIA compute swapchain rejected ({error:?}), trying other output"
+            );
+            return true;
+        }
+        false
+    }
+}
+
 unsafe extern "system" fn create(
     device: vk::Device,
     info: *const vk::SwapchainCreateInfoKHR<'_>,
@@ -332,11 +410,7 @@ unsafe extern "system" fn create(
             let prepared = state
                 .factory
                 .as_ref()
-                .map(|factory| {
-                    factory
-                        .prepare(state, app)
-                        .map(|modes| (factory.for_surface(state, app), modes))
-                })
+                .map(|factory| factory.prepare(state, app).map(|modes| (factory, modes)))
                 .transpose();
             let prepared = match prepared {
                 Err(error @ Status::ERROR_FEATURE_NOT_PRESENT)
@@ -347,53 +421,75 @@ unsafe extern "system" fn create(
                 }
                 other => other,
             };
-            let mut adjusted;
-            let lower = match &prepared {
-                Ok(Some((factory, _))) => {
-                    adjusted = *app;
-                    if let Some(families) = &factory.sharing {
-                        adjusted = adjusted
-                            .image_sharing_mode(vk::SharingMode::CONCURRENT)
-                            .queue_family_indices(families);
-                    }
-                    if !app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
-                        adjusted.image_usage |= vk::ImageUsageFlags::TRANSFER_DST;
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "framegen-vulkan: added lower transfer destination"
-                        );
-                    }
-                    std::ptr::from_ref(&adjusted)
+            if let Err(error) = &prepared {
+                if old == vk::SwapchainKHR::null() {
+                    return creation_error(*error);
                 }
-                Err(error) if old == vk::SwapchainKHR::null() => return creation_error(*error),
-                // A rejected replacement still retires the driver's old
-                // swapchain. Use the unmodified request and roll back below.
-                _ => info,
+            }
+            let mut attempt = Attempt {
+                allow: Allow::new(),
+                old,
             };
-            let result = (state.create)(device, lower, alloc, output);
-            if result != Status::SUCCESS {
-                return result;
-            }
-            let handle = output.read();
-            if handle == vk::SwapchainKHR::null() {
-                return FAILED;
-            }
-            let published = contain(Err(FAILED), || match prepared? {
-                Some((factory, modes)) => factory.publish(state, handle, app, modes),
-                None => state
-                    .live
-                    .publish(handle, None)
-                    .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY),
-            });
-            if let Err(error) = published {
+            let binding = state.origins.binding(app.surface);
+            loop {
+                let factory = match &prepared {
+                    Ok(Some((factory, _))) => {
+                        match factory.for_surface(state, app, attempt.allow) {
+                            Ok(factory) => Some(factory),
+                            Err(error) => return creation_error(error),
+                        }
+                    }
+                    _ => None,
+                };
+                let direct = factory.as_ref().is_some_and(|f| f.transport.is_some());
+                let unadvertised = factory.as_ref().is_some_and(|f| f.unadvertised);
+                // The driver must find the surface free. Leave an unclaimed
+                // one open until it accepts the swapchain.
+                if let Some(binding) = binding.as_ref().filter(|b| !direct && !b.unclaimed()) {
+                    if let Err(error) = binding.release() {
+                        return creation_error(error);
+                    }
+                }
+                let adjusted = attempt.request(state, app, factory.as_deref());
+                let result = (state.create)(device, &adjusted, alloc, output);
+                if result != Status::SUCCESS {
+                    let fresh = old == vk::SwapchainKHR::null()
+                        && binding.as_ref().is_some_and(|b| b.unclaimed());
+                    if attempt.next(result, direct, unadvertised && fresh) {
+                        continue;
+                    }
+                    return result;
+                }
+                let handle = output.read();
+                if handle == vk::SwapchainKHR::null() {
+                    return FAILED;
+                }
+                let published = contain(Err(FAILED), || match (&prepared, &factory) {
+                    (Err(error), _) => Err(*error),
+                    (Ok(Some((_, modes))), Some(factory)) => {
+                        factory.publish(state, handle, app, modes.clone())
+                    }
+                    _ => state
+                        .live
+                        .publish(handle, None)
+                        .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY),
+                });
+                let Err(error) = published else {
+                    if let Some(binding) = binding.as_ref().filter(|_| !direct) {
+                        let _ = binding.release();
+                    }
+                    break;
+                };
                 (state.destroy)(device, handle, alloc);
                 output.write(vk::SwapchainKHR::null());
-                return creation_error(error);
+                if !attempt.next(error, direct, false) {
+                    return creation_error(error);
+                }
             }
             if super::ADAPTER.get().is_none() {
                 let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe swapchain create");
             }
-            result
+            Status::SUCCESS
         })
     }
 }
@@ -407,6 +503,7 @@ unsafe extern "system" fn destroy(
     unsafe {
         let _ = with_state(device.as_raw(), |state| {
             state.reflex.forget(swapchain);
+            let _transport = state.outputs.remove(swapchain);
             if let Some(removed) = state.live.remove(swapchain) {
                 if let Removed::Managed { context, .. } = removed {
                     if let Err(error) = context.retire(state, swapchain) {
@@ -620,7 +717,10 @@ unsafe extern "system" fn wait_present(
                 return FAILED;
             };
             let started = release::now();
-            let status = lower(device, swapchain, id, timeout);
+            let status = match state.outputs.wait(swapchain, id, timeout) {
+                Some(status) => status,
+                None => lower(device, swapchain, id, timeout),
+            };
             hold_present(swapchain, id, timeout, started, status)
         })
     }
@@ -638,8 +738,15 @@ unsafe extern "system" fn wait_present2(
                 return FAILED;
             };
             let started = release::now();
-            let status = lower(device, swapchain, info);
-            let info = &*info;
+            let request = &*info;
+            let status = match state
+                .outputs
+                .wait(swapchain, request.present_id, request.timeout)
+            {
+                Some(status) => status,
+                None => lower(device, swapchain, info),
+            };
+            let info = request;
             hold_present(swapchain, info.present_id, info.timeout, started, status)
         })
     }

@@ -11,6 +11,7 @@ pub(super) struct Queries {
     present: vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
     properties: Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
     physical: vk::PhysicalDevice,
+    images: Option<vk::PFN_vkGetPhysicalDeviceImageFormatProperties2>,
     surface: vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
     format: vk::PFN_vkGetPhysicalDeviceImageFormatProperties,
 }
@@ -38,6 +39,13 @@ impl Queries {
                 >((instance.get_proc)(
                     instance.handle,
                     c"vkGetPhysicalDeviceProperties2".as_ptr(),
+                )),
+                images: mem::transmute::<
+                    vk::PFN_vkVoidFunction,
+                    Option<vk::PFN_vkGetPhysicalDeviceImageFormatProperties2>,
+                >((instance.get_proc)(
+                    instance.handle,
+                    c"vkGetPhysicalDeviceImageFormatProperties2".as_ptr(),
                 )),
                 surface: mem::transmute::<
                     unsafe extern "system" fn(),
@@ -70,6 +78,51 @@ impl Queries {
         // SAFETY: the launcher checked Vulkan 1.2 for this device.
         unsafe { query(self.physical, &mut props) };
         props.properties.vendor_id == 0x10de && driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY
+    }
+
+    /// The render node that can export output images of this kind. The device
+    /// supports VK_EXT_physical_device_drm and the modifier extension.
+    pub(super) fn export_node(
+        &self,
+        format: vk::Format,
+        extent: vk::Extent2D,
+    ) -> Option<(u32, u32)> {
+        const MEMORY: vk::ExternalMemoryHandleTypeFlags =
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+        // SAFETY: the physical device belongs to the live parent instance.
+        unsafe { self.properties?(self.physical, &mut props) };
+        if drm.has_render != vk::TRUE {
+            return None;
+        }
+        let mut tiling = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+            .drm_format_modifier(crate::layer::dmabuf::MODIFIER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(MEMORY);
+        let info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .push_next(&mut tiling)
+            .push_next(&mut external)
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(Usage::TRANSFER_DST);
+        let mut export = vk::ExternalImageFormatProperties::default();
+        let mut limits = vk::ImageFormatProperties2::default().push_next(&mut export);
+        // SAFETY: as above, with both chains live for the call.
+        unsafe { self.images?(self.physical, &info, &mut limits) }
+            .result()
+            .ok()?;
+        let most = limits.image_format_properties.max_extent;
+        let exportable = export
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE);
+        let node = (
+            drm.render_major.try_into().ok()?,
+            drm.render_minor.try_into().ok()?,
+        );
+        (exportable && extent.width <= most.width && extent.height <= most.height).then_some(node)
     }
 
     pub(super) fn check(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> Result<()> {
@@ -214,6 +267,7 @@ mod tests {
             physical: vk::PhysicalDevice::null(),
             present,
             properties: None,
+            images: None,
             surface,
             format,
         }

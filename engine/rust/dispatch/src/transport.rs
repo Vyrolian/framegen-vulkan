@@ -296,13 +296,15 @@ impl Job {
         self.source = Some(point);
     }
 
-    // Only needed on mixed output for bypass. The worker forwards the fence.
+    // Only needed on mixed output for bypass. The caller's presentation fence
+    // covers its waits, which this submission or the one before it consumes.
     // A later compute copy cannot rely on private graphics queue order.
     #[cfg(feature = "layer-probe")]
     pub(crate) unsafe fn stage_for_compute(
         &mut self,
         waits: &[vk::Semaphore],
         masks: &[vk::PipelineStageFlags],
+        fence: vk::Fence,
     ) -> Status {
         let pool = &self.pool;
         let mut next = None;
@@ -325,12 +327,8 @@ impl Job {
             // SAFETY: either the caller copy consumed the binaries and
             // signaled source, or this submission is their sole consumer.
             retry_allocation(|| unsafe {
-                pool.private.submit(
-                    pool.commands.submit,
-                    &submit,
-                    vk::Fence::null(),
-                    Tag::default(),
-                )
+                pool.private
+                    .submit(pool.commands.submit, &submit, fence, Tag::default())
             })
         });
         if status == Status::SUCCESS {

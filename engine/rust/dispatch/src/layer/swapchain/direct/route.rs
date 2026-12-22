@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-use super::{vk, Arc, Factory, State};
-use std::io::Write;
+use super::{dmabuf, vk, Arc, Factory, Result, State, Status, PRESENT_ID2, PRESENT_WAIT2};
+use crate::layer::surface;
+use std::{ffi::OsString, io::Write};
 
 #[derive(PartialEq, Debug)]
 enum Route {
@@ -10,28 +11,71 @@ enum Route {
     Compute,
     Handoff,
     Nvidia,
+    Direct,
+}
+
+/// Routes left to try. Creation drops one after the driver or the
+/// compositor rejects it.
+#[derive(Clone, Copy)]
+pub(in crate::layer::swapchain) struct Allow {
+    pub compute: bool,
+    pub direct: bool,
+}
+
+impl Allow {
+    pub fn new() -> Self {
+        Self {
+            compute: surface::compute_output(),
+            direct: surface::direct_output(),
+        }
+    }
 }
 
 fn choose(
     support: Option<bool>,
     exception: bool,
+    direct: bool,
     graphics_present: impl FnOnce() -> bool,
 ) -> Route {
     match support {
         Some(true) => Route::Compute,
         Some(false) if exception => Route::Nvidia,
+        _ if direct => Route::Direct,
         Some(false) if graphics_present() => Route::Handoff,
         _ => Route::Graphics,
     }
 }
 
-fn nvidia_surface(wayland: bool, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+fn in_gamescope(env: impl Fn(&str) -> Option<OsString>) -> bool {
+    let flag = |key| env(key).is_some_and(|v| v == "1");
+    flag("ENABLE_GAMESCOPE_WSI")
+        || flag("STEAM_GAMESCOPE_HDR_SUPPORTED")
+        || env("GAMESCOPE_WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
+}
+
+pub(in crate::layer) fn gamescope() -> bool {
+    in_gamescope(|key| std::env::var_os(key))
+}
+
+/// Whether a plain Wayland commit can carry this swapchain, as in
+/// dmabufEligible. Generated BGRA output needs a graphics conversion.
+fn eligible(app: &vk::SwapchainCreateInfoKHR<'_>) -> bool {
+    app.image_format == vk::Format::R8G8B8A8_UNORM
+        && app.image_color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+        && app.flags.as_raw() & !(PRESENT_ID2 | PRESENT_WAIT2) == 0
+        && app.image_array_layers == 1
+        && app.image_extent.width != 0
+        && app.image_extent.height != 0
+        && app.image_sharing_mode == vk::SharingMode::EXCLUSIVE
+        && app.pre_transform == vk::SurfaceTransformFlagsKHR::IDENTITY
+        && app.composite_alpha == vk::CompositeAlphaFlagsKHR::OPAQUE
+        && app.present_mode == vk::PresentModeKHR::IMMEDIATE
+}
+
+fn nvidia_surface(wayland: bool, env: impl Fn(&str) -> Option<OsString>) -> bool {
     let flag = |key| env(key).is_some_and(|v| v == "1");
     let wsi = flag("ENABLE_GAMESCOPE_WSI");
-    let gamescope = wsi
-        || flag("STEAM_GAMESCOPE_HDR_SUPPORTED")
-        || env("GAMESCOPE_WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty());
-    if gamescope {
+    if in_gamescope(&env) {
         wsi && !flag("DISABLE_GAMESCOPE_WSI")
             && env("FGVK_GAMESCOPE_NV_COMPUTE").is_none_or(|v| v != "0")
     } else {
@@ -44,19 +88,17 @@ impl Factory {
         self: &Arc<Self>,
         state: &State,
         app: &vk::SwapchainCreateInfoKHR<'_>,
-    ) -> Arc<Self> {
+        allow: Allow,
+    ) -> Result<Arc<Self>> {
         if crate::layer::ADAPTER.get().is_none() {
-            return self.clone();
+            return Ok(self.clone());
         }
         let (graphics, compute) = (self.family, self.provider_family);
         let copies = matches!(
             app.image_format,
             vk::Format::R8G8B8A8_UNORM | vk::Format::R16G16B16A16_SFLOAT
         );
-        let support = if copies
-            && graphics != compute
-            && std::env::var("FGVK_COMPUTE_PRESENT").as_deref() != Ok("0")
-        {
+        let support = if copies && graphics != compute && allow.compute {
             self.support.presentation(app.surface, compute)
         } else {
             None
@@ -68,29 +110,86 @@ impl Factory {
                 std::env::var_os(key)
             })
             && self.support.proprietary_nvidia();
-        let route = choose(support, exception, || {
+        let binding = state.origins.binding(app.surface);
+        let active = binding.as_ref().is_some_and(|b| b.active());
+        let possible = self.dma_buf
+            && allow.direct
+            && !gamescope()
+            && (graphics, compute) == (0, 2)
+            && eligible(app)
+            && binding.as_ref().is_some_and(|b| b.available());
+        // A surface that the layer already owns stays with it if it can.
+        let (support, exception) = if active && possible {
+            (None, false)
+        } else {
+            (support, exception)
+        };
+        let route = choose(support, exception, possible, || {
             self.support.presentation(app.surface, graphics) == Some(true)
         });
+        if route == Route::Direct {
+            match self.claim(binding.as_deref(), app) {
+                Ok(factory) => return Ok(factory),
+                Err(error @ Status::ERROR_NATIVE_WINDOW_IN_USE_KHR) => return Err(error),
+                Err(error) => {
+                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: DMA-BUF unavailable ({error:?}), using Vulkan presentation");
+                    let allow = Allow {
+                        direct: false,
+                        ..allow
+                    };
+                    return self.for_surface(state, app, allow);
+                }
+            }
+        }
         if route == Route::Graphics {
             let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=graphics-wsi generation_family={compute} copy_family={graphics} present_family={graphics} format={:?}", app.image_format);
-            return self.clone();
+            return Ok(self.clone());
         }
         let compute_wsi = route != Route::Handoff;
         let Some(private) = self.private.compute_output(compute_wsi) else {
-            return self.clone();
+            return Ok(self.clone());
         };
         if route == Route::Nvidia {
             let _ = writeln!(std::io::stderr(), "framegen-vulkan: NVIDIA compute presentation without advertised support (VUID-vkQueuePresentKHR-pSwapchains-01292), set FGVK_COMPUTE_PRESENT=0 to disable");
         }
         let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route={} generation_family={graphics} copy_family={compute} present_family={} format={:?}",
             if compute_wsi {"compute-wsi"} else {"compute-copy-graphics-wsi"}, if compute_wsi {compute} else {graphics}, app.image_format);
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             private: Arc::new(private),
             family: compute,
             provider_family: graphics,
             sharing: Some([graphics, compute]),
+            unadvertised: route == Route::Nvidia,
             ..(**self).clone()
-        })
+        }))
+    }
+
+    fn claim(
+        &self,
+        binding: Option<&dmabuf::Binding>,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+    ) -> Result<Arc<Self>> {
+        let binding = binding.ok_or(super::UNSUPPORTED)?;
+        let node = self
+            .support
+            .export_node(app.image_format, app.image_extent)
+            .ok_or(super::UNSUPPORTED)?;
+        let (graphics, compute) = (self.family, self.provider_family);
+        let private = self
+            .private
+            .compute_output(true)
+            .ok_or(super::UNSUPPORTED)?;
+        // SAFETY: the application's surface stays live during creation.
+        let transport = unsafe { binding.claim(node, app.image_format) }?;
+        let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=dmabuf generation_family={graphics} copy_family={compute} format={:?}", app.image_format);
+        Ok(Arc::new(Self {
+            private: Arc::new(private),
+            family: compute,
+            provider_family: graphics,
+            sharing: Some([graphics, compute]),
+            transport: Some(transport),
+            ..self.clone()
+        }))
     }
 }
 
@@ -119,10 +218,49 @@ mod tests {
 
     #[test]
     fn a_failed_query_cannot_trigger_the_driver_exception() {
+        let choose = |support, exception, graphics: fn() -> bool| {
+            super::choose(support, exception, false, graphics)
+        };
         assert_eq!(choose(None, true, || panic!()), Route::Graphics);
         assert_eq!(choose(Some(false), true, || panic!()), Route::Nvidia);
         assert_eq!(choose(Some(true), false, || panic!()), Route::Compute);
         assert_eq!(choose(Some(false), false, || true), Route::Handoff);
         assert_eq!(choose(Some(false), false, || false), Route::Graphics);
+    }
+
+    #[test]
+    fn direct_output_follows_compute_and_precedes_graphics() {
+        let choose = |support, exception| choose(support, exception, true, || panic!());
+        assert_eq!(choose(Some(true), false), Route::Compute);
+        assert_eq!(choose(Some(false), true), Route::Nvidia);
+        assert_eq!(choose(Some(false), false), Route::Direct);
+        assert_eq!(choose(None, false), Route::Direct);
+    }
+
+    #[test]
+    fn a_commit_cannot_replace_fifo_alpha_or_timing() {
+        let good = vk::SwapchainCreateInfoKHR::default()
+            .image_format(vk::Format::R8G8B8A8_UNORM)
+            .image_extent(vk::Extent2D {
+                width: 1,
+                height: 1,
+            })
+            .image_array_layers(1)
+            .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
+            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .present_mode(vk::PresentModeKHR::IMMEDIATE);
+        assert!(eligible(&good));
+        let flags = |raw| good.flags(vk::SwapchainCreateFlagsKHR::from_raw(raw));
+        assert!(eligible(&flags(PRESENT_ID2 | PRESENT_WAIT2)));
+        assert!(!eligible(&flags(super::super::PRESENT_TIMING)));
+        for bad in [
+            good.present_mode(vk::PresentModeKHR::FIFO),
+            good.present_mode(vk::PresentModeKHR::MAILBOX),
+            good.composite_alpha(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED),
+            good.image_color_space(vk::ColorSpaceKHR::HDR10_ST2084_EXT),
+            good.image_format(vk::Format::R8G8B8A8_SRGB),
+        ] {
+            assert!(!eligible(&bad));
+        }
     }
 }
