@@ -2,23 +2,11 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 use fgvk_policy::*;
-use std::{path::Path, process::Command};
+mod common;
 
 #[test]
 fn cpp_policy_parity() {
-    let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join("reference");
-    let status = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "c++".into()))
-        .args([
-            "-std=c++20",
-            "-I../../fgvk-render/src",
-            "tests/reference.cpp",
-            "-o",
-        ])
-        .arg(&exe)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let output = Command::new(exe).output().unwrap();
+    let output = common::reference("reference").output().unwrap();
     assert!(output.status.success());
     let rows = String::from_utf8(output.stdout).unwrap();
     let mut recovery = Ordered::default();

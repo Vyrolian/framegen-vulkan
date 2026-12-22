@@ -45,9 +45,9 @@ Resolve a batch once through `schedule`. Supply the actual remaining wait from t
 
 The gate builds a test-only C++ executable directly against the checked-out headers. It emits 30 timestamp cases, 3,960 pool and budget cases and ten retry transitions. Separate Rust tests cover ownership, error routes and pressure. Compile-fail examples check duplicate acquisition and scheduling. When changing the C++ baseline, review its changes before treating a passing comparison as compatibility evidence.
 
-## Step 2 design for the ordered timeline
+## Step 2 contract for the ordered timeline
 
-This is the next policy boundary. The reference is `swapchain/ordered_present_timeline.hpp` and its replay cases in `tests/presentation_policy_tests.cpp`. Keep the deadline sequence separate from readiness estimation. Losing timing feedback resets the estimator without moving an already promised output. Treat source pacing as a separate producer of an optional submission deadline.
+The reference is `swapchain/ordered_present_timeline.hpp` and its replay cases in `tests/presentation_policy_tests.cpp`. Keep the deadline sequence separate from readiness estimation. Losing timing feedback resets the estimator without moving an already promised output. Treat source pacing as a separate producer of an optional submission deadline.
 
 ### Inputs and ownership
 
@@ -65,3 +65,19 @@ This is the next policy boundary. The reference is `swapchain/ordered_present_ti
 ### Acceptance
 
 Replay both implementations with integer timestamps from the same synthetic trace. Compare every submission and presentation timestamp, including the first valid call after invalid inputs. Include a wrapping legacy ID, a duplicate staged acknowledgement, a dropped first output, a full ring of missing feedback, rate changes, a pause followed by history, generation toggles and a feedback disconnect. Validate deadline arithmetic without sleeping. Measure actual worker timing separately.
+
+### Absolute source cap
+
+Keep the application-side clock separate from the compositor timeline. Its reference is `RealFramePacer::schedule` and `lastLateness` in `swapchain/real_frame_pacer.hpp`. Supply the returned absolute deadline to the ordered timeline when the cap owns source return. Never sleep inside the policy.
+
+- The initial capped frame returns immediately. Early calls return the reserved boundary and advance by a single truncated period. A call at or past the boundary reports the positive excess as lateness, returns immediately and reserves the next period from the arrival. No catch-up burst follows a stall.
+- A normal rate change starts a new episode. A phase-preserving rate change shifts the pending boundary by the signed difference in reciprocal rates, truncated to nanoseconds once. Avoid subtracting separately rounded periods. Disable the cap for nonpositive or nonfinite rates and clear the pending boundary. Invalid clock arithmetic must not wrap.
+- Replay the full deadline and lateness pair through startup, early and late arrivals, stalls, phase adjustments in both directions, disabling and reactivation. The adaptive cadence estimator, detached output chaining and cap ownership transitions are separate work. This clock supplies deadlines only.
+
+### Implemented boundary and test coverage
+
+`fgvk_policy::timeline::Timeline` owns the ordered sequence and a bounded estimator. An immutable `Slot` carries its own deadlines and readiness allowance. Submission consumes the slot. Start each observed source before scheduling its outputs, and report actual submission after backpressure. Invalidate readiness on a clock change and disconnect on feedback loss. A slot from a previous source or invalidated clock cannot register feedback after the boundary, even if the same serial returns. This extra guard is tested independently of the C++ caller's normal event ordering.
+
+`fgvk_policy::source::SourceClock` returns the cap deadline and lateness. A transport must decide whether this clock owns the current return deadline. A cap with no representable positive nanosecond period disables the clock. The observed timeline rejects timestamps without room for the 100 ms observation bound at the end of the unsigned clock range.
+
+The portable gate replays 9,358 additional comparisons through the C++ timing helpers and Rust. These cover 3,278 scheduling attempts with bursts, stalls, feedback changes and invalid inputs, 5,600 outputs paced by application completion and 240 cap calls paired with 240 ordered submissions. The replay writes its input trace in Cargo's test scratch directory. A mismatch reports the event and byte offset. This verifies deterministic arithmetic only. Actual compositor timing and worker costs still require runtime integration and measurement.

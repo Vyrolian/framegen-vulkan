@@ -8,6 +8,8 @@
 mod plan;
 mod recovery;
 mod schedule;
+pub mod source;
+pub mod timeline;
 
 pub use plan::{Plan, PlanError};
 use recovery::{Mode, Recovery};
