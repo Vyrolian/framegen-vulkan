@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 
 const FPS_SLIDER_RANGE: RangeInclusive<i64> = 10..=360;
+const LAUNCH_OPTION: &str = "fgvk-rust %command%";
 const MODES: [Mode; 5] = [
     Mode::Off,
     Mode::Fixed(2),
@@ -18,18 +19,82 @@ const MODES: [Mode; 5] = [
 
 impl App {
     pub(super) fn frame_generation(&mut self, ui: &mut Ui, profile: &Profile) {
+        // Only the Rust renderer can follow a target rate.
+        let on_target = self.rust && profile.target != 0 && profile.mode != Mode::Off;
         let mut mode = profile.mode;
+        let mut target = on_target;
         ui.horizontal(|ui| {
             for option in MODES {
-                if option_button(ui, mode_label(option), profile.mode == option) {
-                    mode = option;
+                let selected = !on_target && profile.mode == option;
+                if option_button(ui, mode_label(option), selected) {
+                    (mode, target) = (option, false);
                 }
             }
+            if self.rust && option_button(ui, "Target FPS".to_owned(), on_target) {
+                target = true;
+            }
         });
-        if mode != profile.mode {
+        if self.rust {
+            if target != on_target || (!target && mode != profile.mode) {
+                let fps = match (target, profile.target) {
+                    // Off keeps the rate for the next time.
+                    (false, fps) if mode == Mode::Off => fps,
+                    (false, _) => 0,
+                    (true, 0) => config::DEFAULT_TARGET,
+                    (true, fps) => fps,
+                };
+                if target && mode == Mode::Off {
+                    mode = Mode::Fixed(2);
+                }
+                let result = self.config.set_output_mode(&profile.key, mode, fps);
+                self.report(result);
+            }
+            self.target_rate(ui, profile, on_target);
+        } else if mode != profile.mode {
             let result = self.config.set_mode(&profile.key, mode);
             self.report(result);
         }
+    }
+
+    /// The rate under a selected Target FPS button.
+    fn target_rate(&mut self, ui: &mut Ui, profile: &Profile, shown: bool) {
+        if !shown {
+            self.target_text = None;
+            return;
+        }
+        let current = profile.target.to_string();
+        let typed = ui
+            .horizontal(|ui| {
+                let typed = text_commit(ui, &mut self.target_text, &current, 56.0, "");
+                ui.label("FPS on screen");
+                typed
+            })
+            .inner;
+        if let Some(text) = typed.filter(|text| text.trim() != current) {
+            let result = parse_in_range(&text, "Target FPS", &config::TARGET_RANGE)
+                .and_then(|value| self.config.set_target(&profile.key, value));
+            self.report(result);
+        }
+        hint(
+            ui,
+            "Generates only as many frames as this needs, up to 5x. Needs in-game VSync off. Applies while the game is running.",
+        );
+    }
+
+    /// What to paste into Steam to start a game with this renderer.
+    pub(super) fn launch_option(&mut self, ui: &mut Ui) {
+        section(ui, "Steam launch option");
+        ui.horizontal(|ui| {
+            ui.monospace(LAUNCH_OPTION);
+            if ui.button("Copy").clicked() {
+                ui.ctx().copy_text(LAUNCH_OPTION.to_owned());
+                self.status = Status::Copied;
+            }
+        });
+        hint(
+            ui,
+            "Paste it into the game's properties in Steam. It starts the game with the Rust renderer.",
+        );
     }
 
     fn quality(&mut self, ui: &mut Ui, profile: &Profile) {
@@ -199,17 +264,10 @@ impl App {
     pub(super) fn experimental_options(&mut self, ui: &mut Ui, profile: &Profile) {
         hint(ui, "Leave these off for most games.");
 
-        let mut lead = profile.real_present_lead;
-        if ui.checkbox(&mut lead, "Pacing correction").changed() {
-            let result = self.config.set_real_present_lead(&profile.key, lead);
-            self.report(result);
+        // The Rust renderer has no such correction.
+        if !self.rust {
+            self.pacing_correction(ui, profile);
         }
-        hint(
-            ui,
-            "Sends real frames earlier to compensate for GPU queue delay. It can reduce latency or improve some gaps, and can make other gaps less even. Applies while the game is running.",
-        );
-
-        self.target(ui, profile);
 
         for (route, label, text) in OUTPUT_ROUTES {
             let mut chosen = profile.output == route;
@@ -222,33 +280,15 @@ impl App {
         }
     }
 
-    fn target(&mut self, ui: &mut Ui, profile: &Profile) {
-        let shown_on = profile.target != 0;
-        let mut on = shown_on;
-        let mut typed = None;
-        ui.horizontal(|ui| {
-            if ui.checkbox(&mut on, "Target output rate").changed() {
-                let value = if on { config::DEFAULT_TARGET } else { 0 };
-                let result = self.config.set_target(&profile.key, value);
-                self.report(result);
-            }
-            if shown_on {
-                let shown = profile.target.to_string();
-                typed = text_commit(ui, &mut self.target_text, &shown, 56.0, "")
-                    .filter(|text| text.trim() != shown);
-                ui.label("FPS");
-            } else {
-                self.target_text = None;
-            }
-        });
-        if let Some(text) = typed {
-            let result = parse_in_range(&text, "Target output rate", &config::TARGET_RANGE)
-                .and_then(|value| self.config.set_target(&profile.key, value));
+    fn pacing_correction(&mut self, ui: &mut Ui, profile: &Profile) {
+        let mut lead = profile.real_present_lead;
+        if ui.checkbox(&mut lead, "Pacing correction").changed() {
+            let result = self.config.set_real_present_lead(&profile.key, lead);
             self.report(result);
         }
         hint(
             ui,
-            "Rust renderer only. Shows evenly spaced frames at this rate from any game frame rate, and generates only as many as that needs. The multiplier above is not used. Most frames shown are then generated ones. Needs in-game VSync off. Applies while the game is running.",
+            "Sends real frames earlier to compensate for GPU queue delay. It can reduce latency or improve some gaps, and can make other gaps less even. Applies while the game is running.",
         );
     }
 

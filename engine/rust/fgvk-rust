@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Vyrolian
+# Without arguments: the settings window. Otherwise: start a game with the
+# Rust renderer, as in `fgvk-rust %command%`. Leaves the C++ install alone.
+set -euo pipefail
+data=${XDG_DATA_HOME:-$HOME/.local/share}/fgvk-rust
+# One build for the whole session, even if a newer one arrives meanwhile.
+prefix=$(readlink -f -- "$data/current") || prefix=
+if [[ ! -x $prefix/bin/fgvk ]]; then
+    echo "framegen-vulkan: no Rust renderer in $data" >&2
+    exit 127
+fi
+export FGVK_RENDERER=rust
+unset FGVK_LAUNCH_HELPER
+if (( $# == 0 )); then
+    exec "$prefix/bin/fgvk"
+fi
+# Every start keeps its own messages. Ten are enough to look back at a crash.
+logs=$HOME/fgvk-logs
+if mkdir -p -- "$logs" 2>/dev/null; then
+    log=$logs/fgvk-rust-launch-$(date +%Y%m%d-%H%M%S)-$$.log
+    if : 2>/dev/null >"$log"; then
+        chmod 600 -- "$log"
+        mapfile -t old < <(printf '%s\n' "$logs"/fgvk-rust-launch-*.log | sort -r | tail -n +11)
+        (( ${#old[@]} == 0 )) || rm -f -- "${old[@]}"
+        echo "framegen-vulkan: build $(basename -- "$prefix")" >>"$log"
+        exec "$prefix/bin/fgvk" "$@" 2>>"$log"
+    fi
+fi
+exec "$prefix/bin/fgvk" "$@"

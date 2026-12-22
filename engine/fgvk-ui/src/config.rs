@@ -388,6 +388,26 @@ impl Config {
         })
     }
 
+    /// Picks one position of the selector that includes a target rate. Zero is a fixed `mode`.
+    /// The renderer reloads after every write, so both keys change together.
+    pub fn set_output_mode(
+        &mut self,
+        key: &ProfileKey,
+        mode: Mode,
+        target: i64,
+    ) -> Result<(), String> {
+        if target != 0 {
+            check_i64("Target FPS", target, &TARGET_RANGE)?;
+        }
+        if let Mode::Fixed(multiplier) = mode {
+            check_i64("Frame generation multiplier", multiplier, &MULTIPLIER_RANGE)?;
+        }
+        self.edit_profile(key, |table| {
+            mode.write(table);
+            set_value(table, "target_output_fps", Value::from(target));
+        })
+    }
+
     pub fn set_performance_mode(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
         self.edit_profile(key, |table| {
             set_value(table, "performance_mode", Value::from(value));
@@ -1148,6 +1168,24 @@ mod tests {
             assert_eq!(settings.profiles[0].target, value);
             assert_eq!(settings.profiles[0].mode, Mode::Fixed(4));
         }
+        config
+            .set_output_mode(&alpha, Mode::Off, 0)
+            .expect("turn off");
+        config
+            .set_output_mode(&alpha, Mode::Fixed(4), 165)
+            .expect("choose a target");
+        let settings = ready(&Config::open(Ok(path.clone())));
+        assert_eq!(settings.profiles[0].target, 165);
+        assert_eq!(settings.profiles[0].mode, Mode::Fixed(4));
+        config
+            .set_output_mode(&alpha, Mode::Fixed(3), 0)
+            .expect("choose a multiplier");
+        let settings = ready(&Config::open(Ok(path.clone())));
+        assert_eq!(settings.profiles[0].target, 0);
+        assert_eq!(settings.profiles[0].mode, Mode::Fixed(3));
+        assert!(config
+            .set_output_mode(&alpha, Mode::Fixed(3), 1001)
+            .is_err());
         assert!(config.set_target(&alpha, 29).is_err());
         assert!(config.set_target(&alpha, 1001).is_err());
         fs::remove_dir_all(&dir).ok();

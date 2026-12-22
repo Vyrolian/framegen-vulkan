@@ -584,6 +584,11 @@ From the checkout, run `engine/rust/stage-renderer.sh ENGINE_SOURCE ENGINE_BUILD
 
 Use `engine/rust/run COMMAND [ARGS...]` or the absolute path of that script followed by `%command%` in Steam. The script uses the local user installation of `fgvk` when available and otherwise searches PATH. To switch back, replace the script with the ordinary installed `fgvk`. The helper rejects a missing stage and Flatpak launches. This is a development path for native 64-bit Linux and Proton clients. The renderer requires Vulkan 1.2, a spare graphics queue, swapchain maintenance and supported attached images. Detached rendering and DMA-BUF remain deferred.
 
+To play with a build, run `engine/rust/install-launcher.sh`. It copies the staged renderer and a settings window to `~/.local/share/fgvk-rust` and adds the command `fgvk-rust` and a menu entry. The C++ installation stays as it is, and later stages cannot change files under a running game. The previous build stays next to the new one, and `--uninstall` removes both.
+
+- `fgvk-rust` without arguments opens the settings window. It edits the same profiles as `fgvk`, offers Target FPS next to the multipliers and shows the Steam launch option.
+- `fgvk-rust %command%` starts a game with the Rust renderer. Its messages go to `~/fgvk-logs/fgvk-rust-launch-*.log`, one file per start, and the last ten remain.
+
 Check stderr for `Rust profile=`, then `Rust delivered generated batches=` at 1, 60 and 300 groups per swapchain. A profile match alone cannot establish that generation ran. A native fallback reports the reason when a profile or GPU does not match. The application and the lower presentation stream have different frame counts.
 
 ### Launcher verification on the RTX 4060 Laptop GPU

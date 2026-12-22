@@ -29,6 +29,7 @@ const MAX_TEXTURE_SIDE: usize = 2048;
 enum Status {
     Idle,
     Saved,
+    Copied,
     Error(String),
 }
 
@@ -45,6 +46,8 @@ struct NameEdit {
 
 pub struct App {
     config: Config,
+    /// Opened for the Rust renderer, which offers more output modes.
+    rust: bool,
     /// The standalone launcher's `launcher.conf`, which holds the Logging switches.
     launcher: LauncherConf,
     selected: usize,
@@ -93,6 +96,7 @@ impl App {
         let uid = live::own_uid();
         Self {
             config: Config::open(path),
+            rust: std::env::var_os("FGVK_RENDERER").is_some_and(|name| name == "rust"),
             launcher: LauncherConf::open(launcher_path),
             selected: 0,
             status: Status::Idle,
@@ -218,6 +222,9 @@ impl App {
             self.report(result);
         }
 
+        if self.rust {
+            self.launch_option(ui);
+        }
         section(ui, "Profile");
         self.profile_row(ui, &profiles, default_profile.as_deref());
         self.name_editor(ui);
@@ -521,6 +528,9 @@ fn status_line(ui: &mut Ui, status: &Status) {
         }
         Status::Saved => {
             ui.label(RichText::new("Saved").color(palette.success));
+        }
+        Status::Copied => {
+            ui.label(RichText::new("Copied").color(palette.success));
         }
         Status::Error(message) => {
             ui.label(RichText::new(message.as_str()).color(palette.error));
