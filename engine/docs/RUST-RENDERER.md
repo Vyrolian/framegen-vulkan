@@ -862,6 +862,16 @@ The last case cannot reach its target. At fixed multipliers it gave 61 outputs a
 
 Lossless Scaling, FIFO and a live change of the target also ran. Eight runs with synchronization validation at targets from 90 to 240, with and without IDs, waits and Reflex, reported nothing. No game and no real display has run this mode, and the image quality of its timestamps was not measured.
 
+### Prompt wake-ups of the output thread
+
+The `fgvk-present` threads sleep until an output is due. When every core has work, a waking thread queues behind the running one for up to that one's scheduler slice. So each of these threads asks for a slice of 0.1 ms with `sched_setattr`, which lets it run first (`direct/output/wake.rs`).
+
+- Only the slice changes. The policy and nice value stay, a real-time thread is left alone, and the application's own threads are not touched. No privilege is needed.
+- Linux before 6.12 ignores the request. A refusal is logged once and presentation continues.
+- `FGVK_WAKE_SLICE=0` skips the request, for comparisons.
+
+Measured with the independent client at target 150 on 16 hardware threads, slice off against on, alternating. With 20 other busy threads (seven runs each) the thread woke 1.13 to 1.29 ms late at p95 without the slice and 0.08 to 0.19 ms with it, and the p95 error of a gap between present calls fell from 1.23-1.46 to 0.41-0.76 ms. Without other load (six runs each) there was no clear difference. The client's frame rate did not change in either case.
+
 ### Low-latency source cap
 
 Follow `release_gate.hpp` and `low_latency.hpp`. Sleeping in the present call stalls every later submission of a D3D12 queue thread. Hold the application's own wait before its next frame instead.

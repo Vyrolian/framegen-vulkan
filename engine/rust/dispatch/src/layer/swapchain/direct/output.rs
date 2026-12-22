@@ -4,6 +4,7 @@
 //! One owned lower presentation at a time. Only the swapchain owner receives
 //! replies and updates its acquired image and maintenance fence records.
 pub(super) mod id;
+mod wake;
 use super::{Interrupt, Result, FAILED};
 use crate::transport::{allocation_error, retry_allocation};
 use ash::vk::{self, Result as Status};
@@ -143,6 +144,7 @@ impl<T: Send + 'static, R: Send + 'static> Mailbox<T, R> {
         let thread = Builder::new()
             .name("fgvk-present".into())
             .spawn(move || {
+                wake::promptly();
                 while let Ok(job) = jobs.recv() {
                     if done.send(present(job)).is_err() {
                         break;
