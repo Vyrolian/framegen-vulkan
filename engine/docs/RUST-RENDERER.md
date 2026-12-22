@@ -420,7 +420,7 @@ When the caller supplies an old swapchain, drain its pending worker and stop fut
 
 ### Application presentation IDs
 
-For the independent client also accept the present ID 2 and present wait 2 swapchain flags. Preserve the application's entire ID namespace. Accept only a single ID structure from either KHR generation for one swapchain. Copy the scalar ID and retain its original structure tag and null-array semantics. Reject unsupported chains before staging a source. Attach the ID to the real presentation after all generated outputs. Retain the layer's maintenance fence on every output. No generated frame consumes an application identifier.
+For the independent client also accept the present ID 2 and present wait 2 swapchain flags. Preserve the application's entire ID namespace. Accept only a single ID structure from either KHR generation for one swapchain. Copy the scalar ID and retain its original structure tag and null-array semantics. Reject unsupported chains before staging a source. Attach the ID to the first output of the batch, see [Which output carries the ID](#which-output-carries-the-id). Retain the layer's maintenance fence on every output. No generated frame consumes an application identifier.
 
 Resolve a group carrying caller IDs before returning to the producer, so a subsequent application present wait always addresses an already submitted ID. Preserve the ordinary deferred path for calls without metadata. Application wait commands continue to reach the driver. Test with an independent client that requests ID2 and WAIT2, uses monotonic IDs and waits for earlier presentations during the run. Verify teardown and replacement.
 
@@ -555,6 +555,23 @@ Four of these also ran under core and synchronization validation without a messa
 - When the worker stops, waits on IDs it still held return its error.
 
 Before this, every present with an ID blocked until its whole batch had been shown. DXVK gives every present an ID. In the headless Gamescope client at 2× that cost 120 to 84 FPS under a light load and 103 to 41 FPS with the GPU saturated. With the registry both are back to the rate without IDs. Waits on the ID of the current present, one back and two back gave the same rate as C++ within 0.3 FPS in mailbox mode. In FIFO, waiting on the current present gave 57.8 FPS against 60.0 in C++, one run each. Validation reported nothing for IDs, waits and replacement in that client. Under headless KWin only the known `VUID-vkQueuePresentKHR-pSwapchains-01292` message remained.
+
+### Which output carries the ID
+
+The first output of a batch carries the application's present ID. That is when the frame would have been shown without frame generation. A present with explicit timing keeps its ID on the real output, because timing is read back by ID.
+
+D3D12 games wait for shown frames when VSync is on: VKD3D-Proton gives each FIFO present an ID and lets the game continue when that frame is on screen. The real output is held back by half the source interval at 2×. With the ID on it, the wait included that hold. The interval then grew by the hold, the hold grew with the interval, and the game settled far below its own rate. C++ 1.6.0 behaves the same way. In Cyberpunk 2077 at 2×, turning VSync on in a running session took the game from about 80 to 40 real FPS and from about 30 to 100 ms between simulation and display.
+
+The test client under headless Gamescope at 2560×1440 and 240 Hz, with Reflex on, FIFO and about 11 ms of GPU work per frame, in real FPS:
+
+| Waits for | ID on the real output | ID on the first output |
+| --- | --- | --- |
+| The current present, 2× | 32 | 60 |
+| The current present, 3× | 22 | 60 |
+| One present back, 2× | 86 | 95 |
+| No wait, MAILBOX, 2× | 93 | 93 |
+
+With lighter work and a slow stretch in the middle, waiting on the current present, the rate went 80, 40, 80 with the ID on the first output. With it on the real output it went 48, 20, 40 and did not recover within the run. One run each on the RTX 4060 Laptop GPU. About one start in twenty stalls at the second present in this setup, before and after the change, when Gamescope discards the first image before it knows the window.
 
 ### Vulkan 1.2 application baseline
 
@@ -823,7 +840,7 @@ Cyberpunk 2077 ran the earlier policy at 150 for 386 s: 75 FPS held for 266 s, 7
 - Cap the source at the lower of the target and the refresh. A lower `base_fps_cap` wins.
 - Show each output a constant delay after its time in the game. That delay must cover a whole source interval and the GPU work, so motion lags a fixed multiplier by about one output interval. Every 16 batches, take back what the slowest of them had to spare. Drop a batch only when it is late by more than it would show and its successor is finished.
 - A batch without a real frame releases its generated images with its last generated copy. Otherwise the next batch in that set could overwrite an image that is still being read.
-- A batch without a real frame gives its application image back when the worker starts it. The application's ID and timing go to the last output. A batch without outputs completes its ID in the layer.
+- A batch without a real frame gives its application image back when the worker starts it. The application's timing, and an ID that comes with timing, go to the last output. An ID alone goes to the first. A batch without outputs completes its ID in the layer.
 - Use the fixed scheduler for presents with explicit timing and while the application waits for recent present IDs. Such a game follows our output times, and holding outputs for even motion would slow it further with every frame. `policy/src/lowest.rs` starts at 2×. The cap hides whether the game could run faster, so after 5 seconds it tries one multiplier lower. Each failed try doubles that wait, up to 80 seconds. A game that waits for the very frame it presented slows down with every added output. A raise therefore has to bring at least half of the outputs it promises, or half of what is missing to the target, or it is undone after two windows that fall short.
 - A target needs room for four generated images in each batch, the most that the models make. The uncapped grid also needs four batches instead of three, and one more application image. At 2560×1440 in SDR that is 16 images or about 236 MB, where Fixed 2× needs 3. Changing between Fixed and a target rebuilds the private resources. A target set in a running game has no extra application image until its next swapchain, so it keeps three batches at most.
 

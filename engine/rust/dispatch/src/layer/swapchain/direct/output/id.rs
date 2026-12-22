@@ -176,15 +176,19 @@ impl Metadata {
         self.mode.is_some()
     }
 
-    pub(in crate::layer::swapchain::direct) fn output(
-        self,
-        index: usize,
-        generated: usize,
-    ) -> Self {
+    /// The part that one output of a batch carries.
+    ///
+    /// The ID goes with the first output. A game may wait for this frame to
+    /// be shown before it starts the next one, as D3D12 games do with VSync.
+    /// The real output is held back for even motion, so a wait for that one
+    /// would slow the game, which lengthens the hold again. Timing is read
+    /// back by ID and stays with it on the real output.
+    pub(in crate::layer::swapchain::direct) fn output(self, index: usize, real: usize) -> Self {
+        let named = if self.timing.is_some() { real } else { 0 };
         Self {
-            timing: self.timing.filter(|_| index == generated),
+            timing: self.timing.filter(|_| index == real),
             fence: None,
-            id: self.id.filter(|_| index == generated),
+            id: self.id.filter(|_| index == named),
             mode: self.mode.filter(|_| index == 0),
             id_first: self.id_first,
         }
@@ -439,13 +443,10 @@ mod tests {
                             assert_eq!(copy.mode, if index == 0 { captured.mode } else { None });
                             assert_eq!(
                                 copy.id,
-                                if index == generated {
-                                    captured.id
-                                } else {
-                                    None
-                                }
+                                if index == 0 { captured.id } else { None },
+                                "a wait for this frame must not include our own hold"
                             );
-                            assert_eq!(copy.id_first, generated == 0 && id_first);
+                            assert_eq!(copy.id_first, index == 0 && id_first);
                         });
                     }
                 }
