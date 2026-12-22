@@ -271,8 +271,12 @@ create!(
     vk::XlibSurfaceCreateInfoKHR<'_>,
     vk::PFN_vkCreateXlibSurfaceKHR,
     c"vkCreateXlibSurfaceKHR",
-    // An XID has at most 29 significant bits, whatever the width of Window.
-    |_, info, _| Origin::X11(info.window as u32)
+    // An XID has at most 29 significant bits. Window is 64 bits wide on 64-bit
+    // systems only.
+    |_, info, _| {
+        #[allow(clippy::unnecessary_cast)]
+        Origin::X11(info.window as u32)
+    }
 );
 
 unsafe extern "system" fn destroy(

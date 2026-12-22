@@ -3,6 +3,7 @@
 #include "fgvk-common/configuration/config.hpp"
 #include "fgvk-common/configuration/detection.hpp"
 #include "fgvk-common/configuration/launch.hpp"
+#include "fgvk-common/helpers/errors.hpp"
 #include "configuration/launcher_exclusions_generated.hpp"
 
 #include <algorithm>
