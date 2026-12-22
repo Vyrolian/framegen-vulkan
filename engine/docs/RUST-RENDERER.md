@@ -593,16 +593,18 @@ One run each. A swapchain that requests timing without asking for support still 
 
 In FIFO and relaxed FIFO the worker waits for a generated batch until it is finished, and it does not catch up by dropping generated outputs. Other modes keep their bounded wait. At about 17 real FPS in the test client, FIFO used to show none of 60 generated images and now shows all of them.
 
-A queue that filled up during a hitch stays full while the source runs at half the refresh rate, because source and display then move at the same speed. Each queued output adds a refresh of latency. `generation/backlog.rs` lowers the source cap to 96% from an output that had to wait for a lower image until 50 outputs later, which takes two more outputs off the queue. The cap reaches the game through Reflex or the layer's own limiter. Holding the game only while no image was free did not work: the cap clock let it catch up, and the queue filled again. A target output rate is not lowered.
+A queue that filled up during a hitch stays full while the source runs at half the refresh rate, because source and display then move at the same speed. Each queued output adds a refresh of latency. In FIFO every output therefore asks for `wp_presentation` feedback, and the producer keeps the game in its present until at most one output is not shown yet (`Queue::wait` in `surface/refresh.rs`). It sleeps on the Wayland socket and wakes on the event. The cap clock starts from the end of the wait, so the game does not catch up afterwards. Without an answer, as for a hidden window, the wait ends after 250 ms. X11 has no such event and does not wait.
 
-The test client in FIFO under headless KWin at 60 Hz, 30 real FPS, outputs that waited for an image and outputs still queued at each present:
+The test client in FIFO under headless KWin at 60 Hz with a 90 ms hitch per frame at 4 s, median time from present to screen at the start and end of the run:
 
-| | Waited, before | Queued, before | Waited, after | Queued, after 6 s |
-| --- | --- | --- | --- | --- |
-| Reflex on | all | 3 | none | 0 |
-| Reflex off | first 2 s | 2 | first 2 s | 0 |
+| | Start | End |
+| --- | --- | --- |
+| Reflex off | 32 ms | 40 ms |
+| Reflex on | 32 ms | 28 ms |
 
-C++ 1.6.0 also showed every output there, but kept 5 queued with Reflex and 4 without for the whole run. With Reflex on, the median time from present to screen in the last two seconds was 87 ms in C++, 56 ms before this change and 5 ms after it. At about 17 real FPS C++ showed none of 60 generated images either.
+No refresh repeated outside the hitch. Without a hitch and with Reflex on, the last two seconds were at 56 ms before any of this and at 87 ms in C++ 1.6.0, which showed every output there but kept 5 queued. At about 17 real FPS C++ showed none of 60 generated images either. In a Cyberpunk log from before this change the wait would not have held any frame of the four benchmarks, and at most 4 ms in the lighter scenes.
+
+Rejected: a 4% lower cap until 50 outputs later, which drained further (7 to 26 ms at the end of the hitch run) but took seconds and rested on two chosen numbers, and delaying one source by a computed number of refreshes. Neither the image count nor the queue length alone gives that number, and a wrong one repeated refreshes.
 
 One run each on the RTX 4060 Laptop GPU.
 
@@ -696,7 +698,7 @@ This audit compares the installed renderer with the attached Rust launcher. The 
 | Concurrent batches | The worker can retain multiple batches. At batch start it can skip a stale, replaceable batch if a newer one is ready in IMMEDIATE, MAILBOX or FIFO_LATEST_READY. A started batch completes. | Mixed output allocates three destination sets and allows up to three released batches, including the active batch. The worker checks the immediately following batch once at readiness. Explicit timing, identified presents and mode changes retain the real. The ID wait registry remains open. |
 | Readiness and backpressure | `present/delivery.cpp` and `DeferredPresent::waitForBatchReadiness` use the remaining deadline budget and one bounded extension for eligible released batches, at most 50 ms total. The worker applies the release limit and skip rules and polls for lower images. | Mixed output uses the remaining deadline, bounded extension and release limit, skips unacquired generated images on a miss, and polls for lower images. Its lower acquire has a semaphore and no fence, as in the reference. The graphics fallback still uses the serial readiness check and a blocking acquire. |
 | Lower image count | The lower request can grow for two-image chains and ordered FIFO. | The lower create retains the application count. |
-| Cap and caller return | The [release gate](WSI-ISOLATION.md#release-point-source-cap) accounts for the application’s release point and FIFO backlog. | The producer waits on its cap deadline. Identified or timed requests join the worker. A FIFO backlog lowers the cap, see [FIFO](#fifo-shows-every-output-and-drains-its-queue). Full release-point handling remains open. |
+| Cap and caller return | The [release gate](WSI-ISOLATION.md#release-point-source-cap) accounts for the application’s release point and FIFO backlog. | The producer waits on its cap deadline. Identified or timed requests join the worker. A FIFO backlog holds the present, see [FIFO](#fifo-shows-every-output-and-drains-its-queue). Full release-point handling remains open. |
 | Copy commands | `image_copy.cpp` caches real commands by application and lower image pair. `resources.cpp` prepares generated commands per pass and lower image. | Mixed output caches transfers by image pair within each rotating copy slot. This keeps the slot’s profiling queries disjoint. Record on first use and invalidate at a provider change. The graphics fallback still rerecords each transfer. |
 | Generated output ordering | `deferred_copy.cpp` waits for staging, acquisition and any preceding copy. A continuation semaphore also covers skipped work. | The worker waits directly on the provider timeline and acquisition. Compute transfers share a queue and buffer barriers. |
 | Other output formats and fallback | `generatedTransfer` can stage packed ten-bit output and eligible BGRA8 output through graphics conversion before compute transfer. The graphics-only real path uses a blit when compute output is disabled. | Mixed transfers currently cover matching RGBA8 UNORM and RGBA16F only. Other formats use graphics output with an image copy for the real frame. |

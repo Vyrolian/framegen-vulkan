@@ -5,9 +5,12 @@
 //! or the X11 query, read without a lock by the presenting thread.
 use super::{outputs, Observer};
 use fgvk_policy::refresh;
-use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-    Arc,
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -43,6 +46,27 @@ impl Refresh {
     }
 }
 
+/// The outputs that the compositor has not shown yet, if all of them ask for
+/// feedback.
+pub(in crate::layer) struct Queue(pub(super) Observer);
+
+impl Queue {
+    /// Wait until at most `left` are queued. Without an answer, as for a hidden
+    /// window, `limit` ends the wait.
+    pub(in crate::layer) fn wait(&self, left: u32, limit: Duration) {
+        let end = Instant::now() + limit;
+        crate::contain((), || loop {
+            // The worker presents meanwhile, so sleep without the lock.
+            let Some(pending) = self.0.lock().ok().and_then(|mut o| o.above(left)) else {
+                return;
+            };
+            if !pending.read(end) {
+                return;
+            }
+        });
+    }
+}
+
 /// Asks for feedback often until a rate is known, then rarely.
 pub(in crate::layer) struct Sampler {
     observer: Observer,
@@ -61,8 +85,8 @@ impl Sampler {
 
     /// Call on the presenting thread, right before the lower present whose
     /// commit the feedback should describe.
-    pub(in crate::layer) fn before_present(&mut self) {
-        let due = refresh::feedback_due(self.presents, self.refresh.hz().is_some());
+    pub(in crate::layer) fn before_present(&mut self, every: bool) {
+        let due = every || refresh::feedback_due(self.presents, self.refresh.hz().is_some());
         self.presents += 1;
         if due {
             crate::contain((), || {

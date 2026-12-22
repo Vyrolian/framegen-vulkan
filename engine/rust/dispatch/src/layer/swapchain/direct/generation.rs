@@ -15,9 +15,7 @@ use fgvk_policy::{
     profile::{Multiplier, Resources},
     Plan,
 };
-mod backlog;
 mod caller;
-pub(super) use backlog::Backlog;
 pub(super) use caller::Caller;
 mod fault;
 mod live;

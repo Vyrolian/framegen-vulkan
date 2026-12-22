@@ -118,7 +118,7 @@ impl Plan {
         // retire while a packet is outstanding.
         let finish =
             |time: Duration| unsafe { device.wait_semaphores(&wait, time.as_nanos() as u64) };
-        let complete = if self.fifo.is_some() {
+        let complete = if self.fifo {
             match finish(PATIENCE) {
                 Ok(()) => true,
                 Err(Status::TIMEOUT) => false,
@@ -243,7 +243,7 @@ impl Plan {
                 .min(batch.span_ns / batch.outputs().max(1) as u64),
             ..*batch
         };
-        let behind = self.fifo.is_none()
+        let behind = !self.fifo
             && self.count > 0
             && batch.real
             && !batch.restart

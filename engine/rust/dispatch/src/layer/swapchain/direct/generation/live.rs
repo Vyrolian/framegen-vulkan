@@ -3,11 +3,11 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! The scheduling thread owns the active exchange and unpublished replacement.
 //! On mixed output only snapshots of submitted work cross to the worker.
-use super::{Backlog, Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
+use super::{Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
 use crate::{
     layer::{
         settings::Settings,
-        surface::{Frame, Refresh},
+        surface::{Frame, Queue, Refresh},
         swapchain::reflex::Reflex,
     },
     release::{self, Token},
@@ -28,7 +28,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const MAX_GENERATED: u32 = 4;
@@ -183,6 +183,7 @@ pub(in crate::layer::swapchain::direct) struct Turn {
 struct Link {
     refresh: Arc<Refresh>,
     reflex: Option<Arc<Reflex>>,
+    queue: Option<Queue>,
 }
 
 /// A target normally uses whole multiples and a source cap that divides it, so
@@ -268,7 +269,6 @@ pub(in crate::layer::swapchain::direct) struct Live {
     /// them or something else is generated.
     batch: Option<resample::Batch>,
     pub(in crate::layer::swapchain::direct) token: Token,
-    pub(in crate::layer::swapchain::direct) backlog: Arc<Backlog>,
 }
 
 impl Live {
@@ -328,7 +328,6 @@ impl Live {
             fixed: profile.resources.multiplier as usize,
             batch: None,
             token: Token::default(),
-            backlog: Arc::default(),
         })
     }
 
@@ -336,8 +335,13 @@ impl Live {
         &mut self,
         refresh: Arc<Refresh>,
         reflex: Option<Arc<Reflex>>,
+        queue: Option<Queue>,
     ) {
-        self.link = Link { refresh, reflex };
+        self.link = Link {
+            refresh,
+            reflex,
+            queue,
+        };
     }
 
     /// What the Live panel shows for this present.
@@ -392,6 +396,15 @@ impl Live {
         }
     }
 
+    /// FIFO shows every output, so what a hitch left in the queue would stay
+    /// there and delay all later ones. Keep the game in its present until
+    /// only the output that is shown next is left.
+    pub(in crate::layer::swapchain::direct) fn drain(&self) {
+        if let (true, Some(queue)) = (self.runtime.applied().active(), &self.link.queue) {
+            queue.wait(1, Duration::from_nanos(release::MAX_DELAY));
+        }
+    }
+
     // Reserve on the producer before publishing this source. With `gate`,
     // the application's own release wait can take over the cap. `resample`
     // lets a target rate choose the outputs.
@@ -423,7 +436,7 @@ impl Live {
             let target = shown.filter(|_| p.active() && !free);
             self.multiplier(now, target, resample)
         };
-        let mut cap = self.auto.step(
+        let cap = self.auto.step(
             p.effective_cap(),
             Output {
                 per_source: if target.is_some() && (free || exact) {
@@ -438,11 +451,6 @@ impl Live {
         );
         self.cap = cap.fps;
         self.log_cap(cap.automatic);
-        // A target decides the output rate by itself.
-        if target.is_none() && self.backlog.pending() {
-            cap.fps *= Backlog::PACE;
-        }
-        self.cap = cap.fps;
         let reflex = self
             .link
             .reflex
