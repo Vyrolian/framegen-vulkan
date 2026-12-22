@@ -80,7 +80,7 @@ if [[ ${1:-} == --wsi ]]; then
     "${build[@]}" --features driver-probe --example private-probe
     ulimit -c 0
     for order in "$probe:$validation" "$validation:$probe"; do
-        for wsi in xcb xlib wayland private acquired copied worker cancelled ahead enqueued suboptimal; do
+        for wsi in xcb xlib wayland private acquired copied worker cancelled ahead enqueued suboptimal retry drain; do
             log="$out/${order%%:*}-$wsi.log"
             echo "framegen-vulkan: testing $wsi with $order"
             env -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u VK_ADD_LAYER_PATH \
@@ -97,27 +97,25 @@ if [[ ${1:-} == --wsi ]]; then
                         [[ -n $DISPLAY && $DISPLAY != "$2" ]]
                     fi
                     case "$1" in
-                        private|acquired|copied|worker|cancelled|ahead|enqueued|suboptimal)
-                            unset FGVK_RUST_PROBE_WORKER
-                            if [[ $1 =~ ^(worker|cancelled|ahead|enqueued|suboptimal)$ ]]; then
-                                export FGVK_RUST_PROBE_WORKER=1
-                            fi
-                            export FGVK_RUST_PROBE_PRIVATE=1 FGVK_RUST_PROBE_FAULT="$1"
-                            exec "$4/private-probe" "$2" ;;
+                        xcb|xlib|wayland)
+                            exec vkcube --wsi "$1" --c 60 --width 320 --height 180 --suppress_popups ;;
+                        private|acquired|copied) unset FGVK_RUST_PROBE_WORKER ;;
+                        *) export FGVK_RUST_PROBE_WORKER=1 ;;
                     esac
-                    vkcube --wsi "$1" --c 60 --width 320 --height 180 --suppress_popups
+                    export FGVK_RUST_PROBE_PRIVATE=1 FGVK_RUST_PROBE_FAULT="$1"
+                    exec "$4/private-probe" "$2"
                 ' probe-client "$wsi" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "$out" >"$log" 2>&1 || {
                     tail -n 40 "$log" >&2
                     exit 1
                 }
             case "$wsi" in
-                private|worker|suboptimal)
+                private|worker|suboptimal|retry)
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
                     check_count 'copies=24 timeline=24 retired=24$' 2
                     check_count 'client private frames=24 released=1' 2
                     check_count 'copy slots=3 reused=21 tail=3$' 2
                     check_count 'private lower image released' 0 ;;
-                acquired|copied|cancelled|ahead|enqueued)
+                acquired|copied|cancelled|ahead|enqueued|drain)
                     acquired=30
                     timeline=4
                     retired=3
@@ -129,7 +127,8 @@ if [[ ${1:-} == --wsi ]]; then
                         retired=4
                         released=0
                     fi
-                    if [[ $wsi == cancelled || $wsi == enqueued ]]; then
+                    if [[ $wsi == drain ]]; then timeline=5; fi
+                    if [[ $wsi =~ ^(cancelled|enqueued|drain)$ ]]; then
                         frames=4
                         check_count 'deferred failure reached acquire$' 1
                     elif [[ $wsi == ahead ]]; then
@@ -149,8 +148,8 @@ if [[ ${1:-} == --wsi ]]; then
                 *) check_count 'native enumerated=[1-9][0-9]* acquired=60 presented=60$' 1 ;;
             esac
             case "$wsi" in
-                worker|suboptimal) check_count 'worker joined handoffs=24 queue_drains=1 device_drains=1$' 2 ;;
-                cancelled|ahead|enqueued)
+                worker|suboptimal|retry) check_count 'worker joined handoffs=24 queue_drains=1 device_drains=1$' 2 ;;
+                cancelled|ahead|enqueued|drain)
                     drains=1
                     if [[ $wsi == ahead ]]; then drains=0; fi
                     check_count "worker joined handoffs=4 queue_drains=$drains device_drains=0$" 1
@@ -162,6 +161,16 @@ if [[ ${1:-} == --wsi ]]; then
                 suboptimal) check_count 'lower=(SUCCESS|SUBOPTIMAL_KHR) injected=SUBOPTIMAL_KHR$' 1 ;;
                 *) check_count 'before injected feedback' 0 ;;
             esac
+            case "$wsi" in
+                retry|drain) check_count 'retried lower presentation$' 1 ;;
+                *) check_count 'retried lower presentation$' 0 ;;
+            esac
+            if [[ $wsi == drain ]]; then
+                check_count 'rejected wait drained$' 1
+            else
+                check_count 'rejected wait drained$' 0
+            fi
+            check_count 'rejected wait drain failed|private probe failed' 0
             if [[ ! $wsi =~ ^(xcb|xlib|wayland)$ ]]; then
                 check_count 'lower verified=24 pixels=1382400$' 1
                 check_count 'lower mismatch|lower verification failed' 0

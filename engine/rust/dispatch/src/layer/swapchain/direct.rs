@@ -38,6 +38,8 @@ enum Interrupt {
     Cancelled,
     Enqueued,
     Suboptimal,
+    Retry,
+    Drain,
 }
 
 pub(super) struct Factory {
@@ -103,6 +105,8 @@ impl Factory {
                 Ok("cancelled" | "ahead") => Some(Interrupt::Cancelled),
                 Ok("enqueued") => Some(Interrupt::Enqueued),
                 Ok("suboptimal") => Some(Interrupt::Suboptimal),
+                Ok("retry") => Some(Interrupt::Retry),
+                Ok("drain") => Some(Interrupt::Drain),
                 _ => None,
             };
             Ok(Arc::new(Self {
@@ -164,11 +168,19 @@ impl Factory {
             let images = wsi::Images::new(&pool, resources.sources.clone().into_boxed_slice())?;
             let worker = if self.deferred {
                 let queue = self.private.clone();
+                let releases = pool.clone();
                 let present = state.lower.present;
                 Some(Worker::start(move |request| {
                     // SAFETY: the private graphics queue shares the caller's
                     // presenting family. The owner pins all handles until join.
-                    request.run(|info| unsafe { queue.present(present, info) })
+                    // Both allocation failures leave the copy wait and fence
+                    // untouched, so the private queue can consume them once.
+                    request.deferred(
+                        |info| unsafe { queue.present(present, info) },
+                        |error, copied, fence| unsafe {
+                            releases.drain_rejected(error, copied, fence)
+                        },
+                    )
                 })?)
             } else {
                 None
@@ -193,6 +205,7 @@ impl Factory {
             queue_drains: 0,
             device_drains: 0,
             outstanding: None,
+            drain_fence: None,
             interrupt: self.interrupt.lock().unwrap().take(),
             extent: app.image_extent,
             copies: 0,
@@ -212,6 +225,7 @@ fn publish(
 ) -> Result<()> {
     if let Err(unpublished) = live.publish_internal(handle, direct, &images) {
         drop(images);
+        drop(unpublished.worker);
         drop(unpublished.registration);
         // SAFETY: no command can reference an unpublished allocation.
         unsafe {
@@ -398,6 +412,7 @@ pub(super) struct Direct {
     device_drains: u64,
     extent: vk::Extent2D,
     outstanding: Option<(usize, u32)>,
+    drain_fence: Option<vk::Fence>,
     interrupt: Option<Interrupt>,
     copies: u64,
     drained: u64,
@@ -584,6 +599,16 @@ impl Direct {
         if reply.enqueued() {
             let (_, index) = self.outstanding.take().expect("one acquired lower image");
             self.resources.targets[index as usize].pending = true;
+        } else if let Reply::Rejected { drain, .. } = &reply {
+            if *drain == Status::SUCCESS {
+                let (_, index) = self.outstanding.expect("rejected lower image");
+                self.drain_fence = Some(self.resources.targets[index as usize].presented);
+            } else {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "framegen-vulkan: rejected wait drain failed {drain:?}"
+                );
+            }
         }
         match reply.status() {
             status @ (Status::SUCCESS | Status::SUBOPTIMAL_KHR) => status,
@@ -661,6 +686,10 @@ impl Direct {
                         d.wait_for_fences(&[target.presented], true, TIMEOUT)?;
                         self.completed += 1;
                     }
+                }
+                if let Some(fence) = self.drain_fence {
+                    d.wait_for_fences(&[fence], true, TIMEOUT)?;
+                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: rejected wait drained");
                 }
                 if let Some((slot, index)) = self.outstanding {
                     // The acquire signal may have no queue consumer. Device

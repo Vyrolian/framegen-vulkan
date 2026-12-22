@@ -4,6 +4,7 @@
 //! One owned lower presentation at a time. Only the swapchain owner receives
 //! replies and updates its acquired image and maintenance fence records.
 use super::{Interrupt, Result, FAILED};
+use crate::transport::{allocation_error, retry_allocation};
 use ash::vk::{self, Result as Status};
 use std::{
     io::Write,
@@ -23,6 +24,7 @@ pub(super) struct Request {
 pub(super) enum Reply {
     Called(Status),
     Cancelled,
+    Rejected { error: Status, drain: Status },
 }
 
 impl Reply {
@@ -43,11 +45,46 @@ impl Reply {
         match self {
             Self::Called(status) => status,
             Self::Cancelled => Status::ERROR_OUT_OF_DATE_KHR,
+            Self::Rejected { error, .. } => error,
         }
     }
 }
 
 impl Request {
+    pub fn deferred(
+        self,
+        mut present: impl FnMut(&vk::PresentInfoKHR<'_>) -> Status,
+        drain: impl FnOnce(Status, vk::Semaphore, vk::Fence) -> Status,
+    ) -> Reply {
+        let (copied, fence, fault) = (self.copied, self.fence, self.interrupt);
+        let mut attempt = 0;
+        let reply = self.run(|info| {
+            retry_allocation(|| {
+                attempt += 1;
+                match (fault, attempt) {
+                    (Some(Interrupt::Retry | Interrupt::Drain), 1) => {
+                        Status::ERROR_OUT_OF_HOST_MEMORY
+                    }
+                    (Some(Interrupt::Drain), 2) => Status::ERROR_OUT_OF_DEVICE_MEMORY,
+                    _ => present(info),
+                }
+            })
+        });
+        if attempt == 2 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: retried lower presentation"
+            );
+        }
+        match reply {
+            Reply::Called(error) if allocation_error(error) => Reply::Rejected {
+                error,
+                drain: drain(error, copied, fence),
+            },
+            other => other,
+        }
+    }
+
     pub fn run(self, present: impl FnOnce(&vk::PresentInfoKHR<'_>) -> Status) -> Reply {
         if self.interrupt == Some(Interrupt::Cancelled) {
             return Reply::Cancelled;
@@ -238,6 +275,52 @@ mod tests {
                     actual
                 }
             );
+        }
+    }
+
+    #[test]
+    fn retry_only_after_rejection_and_drain_only_two_allocation_errors() {
+        for (first, last, expected_calls, expected_drains) in [
+            (Status::ERROR_SURFACE_LOST_KHR, Status::SUCCESS, 1, 0),
+            (Status::ERROR_OUT_OF_DATE_KHR, Status::SUCCESS, 1, 0),
+            (Status::ERROR_OUT_OF_HOST_MEMORY, Status::SUCCESS, 2, 0),
+            (
+                Status::ERROR_OUT_OF_DEVICE_MEMORY,
+                Status::ERROR_OUT_OF_DATE_KHR,
+                2,
+                0,
+            ),
+            (
+                Status::ERROR_OUT_OF_DEVICE_MEMORY,
+                Status::ERROR_OUT_OF_HOST_MEMORY,
+                2,
+                1,
+            ),
+        ] {
+            let mut calls = 0;
+            let mut drains = 0;
+            let mut original = None;
+            let reply = request(0).deferred(
+                |info| {
+                    calls += 1;
+                    let pointer = std::ptr::from_ref(info).cast::<()>();
+                    assert_eq!(*original.get_or_insert(pointer), pointer);
+                    if calls == 1 {
+                        first
+                    } else {
+                        last
+                    }
+                },
+                |error, wait, fence| {
+                    assert_eq!(error, last);
+                    assert_eq!((wait.as_raw(), fence.as_raw()), (8, 9));
+                    drains += 1;
+                    Status::SUCCESS
+                },
+            );
+            assert_eq!((calls, drains), (expected_calls, expected_drains));
+            assert_eq!(reply.enqueued(), expected_drains == 0);
+            assert_eq!(reply.status(), if calls == 1 { first } else { last });
         }
     }
 

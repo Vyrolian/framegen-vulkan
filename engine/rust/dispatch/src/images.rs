@@ -245,6 +245,42 @@ impl Ring {
         })
     }
 
+    // A rejected lower present leaves a binary wait but no pending source
+    // index. Order its drain on the same lane without recycling a source.
+    pub(crate) fn drain_private(&self, signal: impl FnOnce(Stamp) -> Status) -> Status {
+        self.signal(Lane::Private, None, signal)
+    }
+
+    fn signal(
+        &self,
+        lane: Lane,
+        index: Option<u32>,
+        signal: impl FnOnce(Stamp) -> Status,
+    ) -> Status {
+        let sequence = &self.submitted[lane as usize];
+        let _serial = sequence.submit.lock().unwrap();
+        let Some(value) = sequence.last.load(Ordering::Relaxed).checked_add(1) else {
+            self.report(Status::ERROR_UNKNOWN);
+            return Status::ERROR_UNKNOWN;
+        };
+        let stamp = Stamp { lane, value };
+        let status = crate::contain(Status::ERROR_UNKNOWN, || signal(stamp));
+        let mut state = self.state.lock().unwrap();
+        if status == Status::SUCCESS {
+            sequence.last.store(value, Ordering::Release);
+            if let Some(index) = index {
+                state.stamp[index as usize] = Some(stamp);
+            }
+        } else {
+            state.error.get_or_insert(status);
+        }
+        if let Some(index) = index {
+            state.recycle(index);
+        }
+        self.changed.notify_all();
+        status
+    }
+
     pub fn submitted(&self, lane: Lane) -> u64 {
         self.submitted[lane as usize].last.load(Ordering::Acquire)
     }
@@ -275,23 +311,8 @@ impl Pending {
     /// }
     /// ```
     pub fn submit(mut self, lane: Lane, signal: impl FnOnce(Stamp) -> Status) -> Status {
-        let sequence = &self.ring.submitted[lane as usize];
-        let _serial = sequence.submit.lock().unwrap();
-        let Some(value) = sequence.last.load(Ordering::Relaxed).checked_add(1) else {
-            return Status::ERROR_UNKNOWN;
-        };
-        let stamp = Stamp { lane, value };
-        let status = crate::contain(Status::ERROR_UNKNOWN, || signal(stamp));
-        let mut state = self.ring.state.lock().unwrap();
-        if status == Status::SUCCESS {
-            sequence.last.store(value, Ordering::Release);
-            state.stamp[self.index as usize] = Some(stamp);
-        } else {
-            state.error.get_or_insert(status);
-        }
-        state.recycle(self.index);
+        let status = self.ring.signal(lane, Some(self.index), signal);
         self.resolved = true;
-        self.ring.changed.notify_all();
         status
     }
 }

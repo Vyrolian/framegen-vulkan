@@ -379,3 +379,47 @@ fn fenced_release_retries_allocation_errors_once_and_failed_acquire_is_sticky() 
 
 #[path = "transport/wsi.rs"]
 mod wsi;
+
+#[test]
+fn rejected_present_drains_only_the_copy_wait_and_publishes_only_on_success() {
+    for last in [Status::SUCCESS, Status::ERROR_OUT_OF_DEVICE_MEMORY] {
+        let owner = private();
+        let images = pool(&owner, false).unwrap();
+        let error = Status::ERROR_OUT_OF_HOST_MEMORY;
+        // SAFETY: fake driver accepts the copy and rejects its presentation
+        // without consuming the signal or associating the presentation fence.
+        unsafe {
+            let image = images.acquire(0, sem(11), fence(0), false).unwrap();
+            let job = images.present(image.index).unwrap();
+            let target = CopyTarget {
+                index: 1,
+                acquired: sem(12),
+                copied: sem(13),
+                command: vk::CommandBuffer::from_raw(14),
+                fence: fence(15),
+            };
+            assert_eq!(job.copy(Lane::Private, &[sem(11)], target), Status::SUCCESS);
+            driver(|d| d.outcomes = [error, last].into());
+            assert_eq!(images.drain_rejected(error, sem(13), fence(16)), last);
+            let submitted = if last == Status::SUCCESS { 2 } else { 1 };
+            assert_eq!(images.submitted(Lane::Private), Some((sem(102), submitted)));
+            assert_eq!(owner.submitted(), Some((sem(101), submitted)));
+            assert_eq!(images.acquire(0, sem(17), fence(0), false), Err(error));
+        }
+        retire(images, owner);
+        let d = DRIVER.take();
+        assert_eq!(d.submits.len(), 4);
+        assert_eq!(d.submits[2], d.submits[3]);
+        assert_eq!(
+            d.submits[2],
+            Submit {
+                queue: 1,
+                waits: vec![(13, 0)],
+                signals: vec![(102, 2), (101, 2)],
+                commands: vec![],
+                fence: 16,
+                all_commands: true,
+            }
+        );
+    }
+}

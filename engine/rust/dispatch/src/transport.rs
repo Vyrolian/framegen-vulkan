@@ -7,10 +7,26 @@ use crate::{
     private::{Private, Tag, Timeline},
 };
 use ash::vk::{self, Result as Status};
-use std::{ptr, sync::Arc};
+use std::{ptr, slice, sync::Arc};
 
 const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
 const OOM: Status = Status::ERROR_OUT_OF_HOST_MEMORY;
+
+pub(crate) fn allocation_error(status: Status) -> bool {
+    matches!(
+        status,
+        Status::ERROR_OUT_OF_HOST_MEMORY | Status::ERROR_OUT_OF_DEVICE_MEMORY
+    )
+}
+
+pub(crate) fn retry_allocation(mut send: impl FnMut() -> Status) -> Status {
+    let status = send();
+    if allocation_error(status) {
+        send()
+    } else {
+        status
+    }
+}
 
 pub struct Commands {
     pub timeline: Timeline,
@@ -83,6 +99,48 @@ impl Pool {
         Ok(Job {
             pending: self.ring.present(index)?,
             pool: Arc::clone(self),
+        })
+    }
+
+    /// Drain an unconsumed lower wait after deferred presentation failed.
+    ///
+    /// # Safety
+    /// The copy signaling `copied` must have been submitted, and neither
+    /// presentation attempt may have enqueued a wait or associated `fence`.
+    /// Retain the lower image and signal objects through completion.
+    pub unsafe fn drain_rejected(
+        &self,
+        error: Status,
+        copied: vk::Semaphore,
+        fence: vk::Fence,
+    ) -> Status {
+        if !allocation_error(error) || copied == vk::Semaphore::null() {
+            return FAILED;
+        }
+        self.report(error);
+        self.ring.drain_private(|Stamp { lane, value }| {
+            let release = self.release[lane as usize];
+            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                .wait_semaphore_values(&[0])
+                .signal_semaphore_values(slice::from_ref(&value));
+            let request = vk::SubmitInfo::default()
+                .wait_semaphores(slice::from_ref(&copied))
+                .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+                .signal_semaphores(slice::from_ref(&release))
+                .push_next(&mut timeline);
+            // SAFETY: the copy signal has no consumer, and only a rejected
+            // allocation permits resubmitting these same handles and value.
+            retry_allocation(|| unsafe {
+                self.private.submit(
+                    self.commands.submit,
+                    &request,
+                    fence,
+                    Tag {
+                        kind: 2,
+                        ..Tag::default()
+                    },
+                )
+            })
         })
     }
 
@@ -308,17 +366,10 @@ impl Job {
                     Lane::Compute => pool.private.untailed(true, submit, &request, fence),
                 }
             };
-            let result = send();
-            if target.is_none()
-                && fence != vk::Fence::null()
-                && matches!(
-                    result,
-                    Status::ERROR_OUT_OF_HOST_MEMORY | Status::ERROR_OUT_OF_DEVICE_MEMORY
-                )
-            {
-                send()
+            if target.is_none() && fence != vk::Fence::null() {
+                retry_allocation(send)
             } else {
-                result
+                send()
             }
         })
     }

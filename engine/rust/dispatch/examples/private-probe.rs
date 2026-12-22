@@ -52,7 +52,7 @@ struct Client {
 enum Cycle {
     Normal,
     Interrupted,
-    DeferredFailure,
+    DeferredFailure(Status),
     Suboptimal,
     Ahead,
 }
@@ -307,7 +307,7 @@ impl Client {
                 }
                 if turn == 3 && cycle != Cycle::Ahead {
                     d.queue_wait_idle(self.queue)?;
-                    if cycle == Cycle::DeferredFailure {
+                    if let Cycle::DeferredFailure(expected) = cycle {
                         let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
                         let next = self.swaps.acquire_next_image(
                             handle,
@@ -315,7 +315,7 @@ impl Client {
                             vk::Semaphore::null(),
                             fence,
                         );
-                        if next != Err(Status::ERROR_OUT_OF_DATE_KHR) {
+                        if next != Err(expected) {
                             eprintln!(
                                 "framegen-vulkan: unexpected deferred acquire result {next:?}"
                             );
@@ -336,7 +336,7 @@ impl Client {
             let frames = match cycle {
                 Cycle::Normal | Cycle::Suboptimal => FRAMES,
                 Cycle::Interrupted => 3,
-                Cycle::DeferredFailure | Cycle::Ahead => 4,
+                Cycle::DeferredFailure(_) | Cycle::Ahead => 4,
             };
             println!(
                 "framegen-vulkan: client private frames={frames} released=1 images={}",
@@ -439,7 +439,8 @@ fn run() -> Result<()> {
             .clipped(true);
         let cycle = match std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() {
             Ok("acquired" | "copied") => Cycle::Interrupted,
-            Ok("cancelled" | "enqueued") => Cycle::DeferredFailure,
+            Ok("cancelled" | "enqueued") => Cycle::DeferredFailure(Status::ERROR_OUT_OF_DATE_KHR),
+            Ok("drain") => Cycle::DeferredFailure(Status::ERROR_OUT_OF_DEVICE_MEMORY),
             Ok("suboptimal") => Cycle::Suboptimal,
             Ok("ahead") => Cycle::Ahead,
             _ => Cycle::Normal,
