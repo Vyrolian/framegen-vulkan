@@ -5,7 +5,11 @@
 //! On mixed output only snapshots of submitted work cross to the worker.
 use super::{Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
 use crate::{
-    layer::{settings::Settings, surface::Refresh, swapchain::reflex::Reflex},
+    layer::{
+        settings::Settings,
+        surface::{Frame, Refresh},
+        swapchain::reflex::Reflex,
+    },
     release::{self, Token},
 };
 use ash::vk;
@@ -297,6 +301,27 @@ impl Live {
         reflex: Option<Arc<Reflex>>,
     ) {
         self.link = Link { refresh, reflex };
+    }
+
+    /// What the Live panel shows for this present.
+    pub(in crate::layer::swapchain::direct) fn frame(
+        &self,
+        swapchain: vk::SwapchainKHR,
+        mode: vk::PresentModeKHR,
+        entered: u64,
+    ) -> Frame {
+        let applied = self.runtime.applied();
+        Frame {
+            entered,
+            reflex: self.link.reflex.as_ref().map_or(0, |r| r.frame()),
+            swapchain,
+            multiplier: if applied.active() {
+                applied.resources.multiplier as usize
+            } else {
+                0
+            },
+            mode,
+        }
     }
 
     fn now(&self) -> u64 {

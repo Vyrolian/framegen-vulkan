@@ -32,6 +32,7 @@ macro_rules! guarded {
         /// The next layer's commands.
         pub(super) struct Commands {
             hdr: Option<HdrMetadata>,
+            marker: Option<vk::PFN_vkSetLatencyMarkerNV>,
             past: Option<PastTiming>,
             reset: Option<vk::PFN_vkResetFences>,
             destroy: Option<vk::PFN_vkDestroyFence>,
@@ -46,6 +47,7 @@ macro_rules! guarded {
                 unsafe {
                     Self {
                         hdr: mem::transmute::<Proc, Option<HdrMetadata>>(resolve(c"vkSetHdrMetadataEXT")),
+                        marker: mem::transmute::<Proc, Option<vk::PFN_vkSetLatencyMarkerNV>>(resolve(c"vkSetLatencyMarkerNV")),
                         past: mem::transmute::<Proc, Option<PastTiming>>(resolve(c"vkGetPastPresentationTimingEXT")),
                         reset: mem::transmute::<Proc, Option<vk::PFN_vkResetFences>>(resolve(c"vkResetFences")),
                         destroy: mem::transmute::<Proc, Option<vk::PFN_vkDestroyFence>>(resolve(c"vkDestroyFence")),
@@ -67,6 +69,7 @@ macro_rules! guarded {
             })*
             Some(match name {
                 b"vkSetHdrMetadataEXT" => proc_address!(hdr, HdrMetadata),
+                b"vkSetLatencyMarkerNV" => proc_address!(marker, vk::PFN_vkSetLatencyMarkerNV),
                 b"vkGetPastPresentationTimingEXT" => proc_address!(past, PastTiming),
                 b"vkResetFences" => proc_address!(reset, vk::PFN_vkResetFences),
                 b"vkDestroyFence" => proc_address!(destroy, vk::PFN_vkDestroyFence),
@@ -94,7 +97,6 @@ macro_rules! guarded {
 
 guarded! {
     latency_sleep c"vkLatencySleepNV" (info: *const vk::LatencySleepInfoNV<'_>) -> Status = FAILED;
-    latency_marker c"vkSetLatencyMarkerNV" (info: *const vk::SetLatencyMarkerInfoNV<'_>) -> () = ();
     latency_timings c"vkGetLatencyTimingsNV" (info: *mut vk::GetLatencyMarkerInfoNV<'_>) -> () = ();
     status c"vkGetSwapchainStatusKHR" () -> Status = FAILED;
     counter c"vkGetSwapchainCounterEXT" (counter: vk::SurfaceCounterFlagsEXT, value: *mut u64) -> Status = FAILED;
@@ -139,6 +141,32 @@ unsafe extern "system" fn hdr(
                     lower(device, 1, swapchain, metadata.add(index))
                 });
             }
+        });
+    }
+}
+
+unsafe extern "system" fn marker(
+    device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+    info: *const vk::SetLatencyMarkerInfoNV<'_>,
+) {
+    // SAFETY: the caller's info is live for the call and forwarded unchanged.
+    unsafe {
+        find(device, (), |state| {
+            let Some(lower) = state.guarded.marker else {
+                return;
+            };
+            if let Some(live) = state.origins.live() {
+                let (marker, id) = ((*info).marker, (*info).present_id);
+                if marker == vk::LatencyMarkerNV::SIMULATION_START {
+                    live.simulation(swapchain, id);
+                } else {
+                    state.reflex.marker(swapchain, marker, id);
+                }
+            }
+            state
+                .device(device)
+                .exclusive(swapchain, || lower(device, swapchain, info));
         });
     }
 }

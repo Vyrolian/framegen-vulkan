@@ -3,8 +3,11 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Guest connection with a private event queue. Only dispatch events already
 //! read by the application or WSI. Never roundtrip, read or commit a surface.
-use super::{super::Refresh, vk, Arc, Record, Sink, Tag};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use super::{super::Refresh, clock, live, now, vk, Arc, Event, Live, Record, Sink, Tag};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+/// Identifies feedback requests across the process.
+static NEXT: AtomicU64 = AtomicU64::new(1);
 use wayland_client::{
     backend::{Backend, ObjectId},
     protocol::{
@@ -33,11 +36,13 @@ struct Output {
 /// One feedback request. A refresh sample has no tag and no record.
 struct Request {
     tag: Option<Tag>,
+    live: live::Request,
     synced: AtomicU32,
 }
 
 struct State {
     sink: Option<Arc<Sink>>,
+    live: Option<Arc<Live>>,
     refresh: Arc<Refresh>,
     outputs: Vec<Output>,
     presentation: Option<(u32, WpPresentation)>,
@@ -50,6 +55,7 @@ impl Observer {
     pub(super) unsafe fn new(
         info: &vk::WaylandSurfaceCreateInfoKHR<'_>,
         sink: Option<Arc<Sink>>,
+        live: Option<Arc<Live>>,
         refresh: Arc<Refresh>,
     ) -> Option<Self> {
         if info.display.is_null() || info.surface.is_null() {
@@ -72,6 +78,7 @@ impl Observer {
             surface,
             state: State {
                 sink,
+                live,
                 refresh,
                 outputs: Vec::new(),
                 presentation: None,
@@ -90,11 +97,13 @@ impl Observer {
     pub(super) fn request(&mut self, tag: Option<Tag>) -> bool {
         if self.queue.dispatch_pending(&mut self.state).is_ok() && self.state.pending < 128 {
             if let Some((_, presentation)) = &self.state.presentation {
+                let live = self.state.reading(tag);
                 presentation.feedback(
                     &self.surface,
                     &self.queue.handle(),
                     Request {
                         tag,
+                        live,
                         synced: AtomicU32::new(0),
                     },
                 );
@@ -132,6 +141,24 @@ impl Output {
 }
 
 impl State {
+    /// Sample both clocks for the Live panel, just before the request.
+    fn reading(&self, tag: Option<Tag>) -> live::Request {
+        let (Some(live), Some(tag)) = (&self.live, tag) else {
+            return Default::default();
+        };
+        let mut request = live::Request {
+            id: NEXT.fetch_add(1, Relaxed),
+            at: now(),
+            ..Default::default()
+        };
+        if let Some(id) = self.clock {
+            request.clock = clock(id as _);
+            request.span = now() - request.at;
+        }
+        live.send(Event::Requested(tag, request.id));
+        request
+    }
+
     // The rate of the only bound output, or zero.
     fn only(&self) -> u32 {
         match self.outputs.as_slice() {
@@ -256,6 +283,15 @@ impl Dispatch<WpPresentationFeedback, Request> for State {
                 state
                     .refresh
                     .presented(refresh, request.synced.load(Relaxed), state.only());
+                if let (Some(live), Some(tag)) = (&state.live, request.tag) {
+                    live.send(Event::Presented {
+                        tag,
+                        request: request.live,
+                        at: ns,
+                        refresh,
+                        flags: flags.into(),
+                    });
+                }
                 request.tag.map(|tag| {
                     Record::Presented(
                         tag,
@@ -267,7 +303,12 @@ impl Dispatch<WpPresentationFeedback, Request> for State {
                     )
                 })
             }
-            wp_presentation_feedback::Event::Discarded => request.tag.map(Record::Discarded),
+            wp_presentation_feedback::Event::Discarded => {
+                if let (Some(live), Some(_)) = (&state.live, request.tag) {
+                    live.send(Event::Discarded(request.live.id));
+                }
+                request.tag.map(Record::Discarded)
+            }
             _ => return,
         };
         state.pending = state.pending.saturating_sub(1);

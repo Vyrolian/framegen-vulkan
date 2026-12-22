@@ -18,16 +18,27 @@ use std::{
     time::Instant,
 };
 
+use super::live::{self, Event, Frame, Live, Skip};
+
 mod wayland;
 pub(super) use wayland::Observer;
 
-fn now() -> u64 {
+/// Identifies swapchains across the process.
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn now() -> u64 {
+    clock(libc::CLOCK_MONOTONIC)
+}
+
+fn clock(id: libc::clockid_t) -> u64 {
     let mut t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: the output buffer is writable for this synchronous query.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    if unsafe { libc::clock_gettime(id, &mut t) } != 0 || t.tv_sec < 0 {
+        return 0;
+    }
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
@@ -36,14 +47,17 @@ fn enabled(key: &str) -> bool {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Capture(Arc<OnceLock<Option<Arc<Sink>>>>);
+pub(super) struct Capture {
+    sink: Arc<OnceLock<Option<Arc<Sink>>>>,
+    live: Arc<OnceLock<Option<Arc<Live>>>>,
+}
 
 impl Capture {
     fn sink(&self) -> Option<Arc<Sink>> {
         if super::super::ADAPTER.get().is_none() || !enabled("FGVK_PACING_PROFILE") {
             return None;
         }
-        self.0
+        self.sink
             .get_or_init(|| match Sink::open() {
                 Ok(sink) => Some(Arc::new(sink)),
                 Err(e) => {
@@ -55,6 +69,13 @@ impl Capture {
                 }
             })
             .clone()
+    }
+
+    pub(super) fn live(&self) -> Option<&Arc<Live>> {
+        super::super::ADAPTER.get()?;
+        self.live
+            .get_or_init(|| Live::open().map(Arc::new))
+            .as_ref()
     }
 
     pub(super) unsafe fn observe(
@@ -69,17 +90,24 @@ impl Capture {
             None
         };
         // SAFETY: the surface owner removes the observer before lower destruction.
-        unsafe { Observer::new(info, sink, refresh.clone()) }.map(|o| Arc::new(Mutex::new(o)))
+        unsafe { Observer::new(info, sink, self.live().cloned(), refresh.clone()) }
+            .map(|o| Arc::new(Mutex::new(o)))
     }
 
     pub(super) fn start(&self, observer: Option<Arc<Mutex<Observer>>>) -> Option<Trace> {
-        let sink = self.sink()?;
-        let observer = observer.filter(|_| enabled("FGVK_PACING_PROFILE_WAYLAND"));
+        let (sink, live) = (self.sink(), self.live().cloned());
+        if sink.is_none() && live.is_none() {
+            return None;
+        }
+        let capture = sink.is_some() && enabled("FGVK_PACING_PROFILE_WAYLAND");
+        let observer = observer.filter(|_| capture || live.is_some());
         Some(Trace {
-            context: sink.next.fetch_add(1, Relaxed),
+            context: NEXT.fetch_add(1, Relaxed),
             sink,
+            live,
             observer,
             source: 0,
+            mode: Default::default(),
             arrival: 0,
             copy: CopyTimes::default(),
         })
@@ -87,11 +115,11 @@ impl Capture {
 }
 
 #[derive(Clone, Copy)]
-struct Tag {
-    context: u64,
-    source: u64,
-    ordinal: u64,
-    generated: usize,
+pub(super) struct Tag {
+    pub context: u64,
+    pub source: u64,
+    pub ordinal: u64,
+    pub generated: usize,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -158,7 +186,6 @@ struct Sink {
     tx: Option<SyncSender<Record>>,
     writer: Option<JoinHandle<io::Result<()>>>,
     dropped: AtomicU64,
-    next: AtomicU64,
 }
 
 fn destination() -> io::Result<(Box<dyn Write + Send>, PathBuf)> {
@@ -239,7 +266,6 @@ impl Sink {
             tx: Some(tx),
             writer: Some(writer),
             dropped: AtomicU64::new(0),
-            next: AtomicU64::new(1),
         })
     }
     fn send(&self, record: Record) {
@@ -268,16 +294,40 @@ impl Trace {
 }
 
 pub(in crate::layer) struct Trace {
-    sink: Arc<Sink>,
+    sink: Option<Arc<Sink>>,
+    live: Option<Arc<Live>>,
     observer: Option<Arc<Mutex<Observer>>>,
     context: u64,
     source: u64,
+    mode: vk::PresentModeKHR,
     arrival: u64,
     copy: CopyTimes,
 }
 impl Trace {
     pub(in crate::layer) fn gpu_enabled() -> bool {
         enabled("FGVK_PACING_PROFILE") && enabled("FGVK_PACING_PROFILE_GPU_SPLIT")
+    }
+
+    fn record(&self, record: Record) {
+        if let Some(sink) = &self.sink {
+            sink.send(record);
+        }
+    }
+
+    fn tag(&self, ordinal: u64, generated: usize) -> Tag {
+        Tag {
+            context: self.context,
+            source: self.source,
+            ordinal,
+            generated,
+        }
+    }
+
+    /// Generated outputs of the current source that will not be presented.
+    pub(in crate::layer) fn skipped(&self, count: usize, reason: Skip) {
+        if let Some(live) = self.live.as_ref().filter(|_| count != 0) {
+            live.send(Event::Skipped(self.tag(0, 0), count, reason));
+        }
     }
 
     /// Record the slot before waiting for it. Outputs without a slot keep 0.
@@ -302,7 +352,7 @@ impl Trace {
     }
 
     pub(in crate::layer) fn gpu(&self, ordinal: u64, ticks: [u64; 2], period: f32) {
-        self.sink.send(Record::Gpu {
+        self.record(Record::Gpu {
             context: self.context,
             ordinal,
             ticks,
@@ -311,7 +361,7 @@ impl Trace {
     }
 
     pub(in crate::layer) fn calibration(&self, [ticks, host]: [u64; 2], deviation: u64) {
-        self.sink.send(Record::Calibration {
+        self.record(Record::Calibration {
             context: self.context,
             ticks,
             host,
@@ -319,17 +369,17 @@ impl Trace {
         });
     }
 
-    pub(in crate::layer) fn source(&mut self) {
-        self.source_at(now());
-    }
-
     pub(in crate::layer) fn arrival_time() -> u64 {
         now()
     }
 
-    pub(in crate::layer) fn source_at(&mut self, arrival: u64) {
+    pub(in crate::layer) fn source_at(&mut self, arrival: u64, frame: Frame) {
         self.source += 1;
         self.arrival = arrival;
+        self.mode = frame.mode;
+        if let Some(live) = &self.live {
+            live.send(Event::Source(self.tag(0, 0), frame));
+        }
     }
 
     pub(in crate::layer) fn present(
@@ -338,12 +388,7 @@ impl Trace {
         generated: usize,
         call: impl FnOnce() -> vk::Result,
     ) -> vk::Result {
-        let tag = Tag {
-            context: self.context,
-            source: self.source,
-            ordinal,
-            generated,
-        };
+        let tag = self.tag(ordinal, generated);
         let requested = self.observer.as_ref().is_some_and(|observer| {
             crate::contain(false, || {
                 observer
@@ -353,7 +398,10 @@ impl Trace {
         });
         let start = now();
         let result = call();
-        self.sink.send(Record::Output(
+        if let Some(live) = &self.live {
+            live.send(Event::Output(tag, self.mode));
+        }
+        self.record(Record::Output(
             tag,
             self.arrival,
             self.copy,

@@ -49,6 +49,14 @@ pub(super) unsafe fn mark_queue(lower: vk::PFN_vkQueueNotifyOutOfBandNV, queue: 
     );
 }
 
+/// The frame that the application's next present belongs to, from its own
+/// markers. Read by the Live panel only.
+#[derive(Default)]
+struct Markers {
+    out_of_band: u64,
+    start: Option<u64>,
+}
+
 /// One swapchain's sleep mode. The application may set it from any thread,
 /// so the driver call stays under the lock that orders the decisions.
 pub(super) struct Reflex {
@@ -57,6 +65,7 @@ pub(super) struct Reflex {
     lower: vk::PFN_vkSetLatencySleepModeNV,
     access: Arc<Host>,
     state: Mutex<State>,
+    markers: Mutex<Markers>,
 }
 
 impl Reflex {
@@ -70,6 +79,26 @@ impl Reflex {
         // SAFETY: guaranteed by the caller, apart from the worker's calls.
         self.access
             .with(|| unsafe { (self.lower)(self.device, self.handle, info) })
+    }
+
+    fn marker(&self, marker: vk::LatencyMarkerNV, id: u64) {
+        let mut markers = self.markers.lock().unwrap_or_else(PoisonError::into_inner);
+        match marker {
+            vk::LatencyMarkerNV::OUT_OF_BAND_PRESENT_START => markers.out_of_band = id,
+            vk::LatencyMarkerNV::OUT_OF_BAND_PRESENT_END => markers.out_of_band = 0,
+            vk::LatencyMarkerNV::PRESENT_START => markers.start = Some(id),
+            _ => {}
+        }
+    }
+
+    /// As ReflexPresentAttribution. Call once per application present. Zero
+    /// means that no marker named the frame.
+    pub(super) fn frame(&self) -> u64 {
+        let mut markers = self.markers.lock().unwrap_or_else(PoisonError::into_inner);
+        if markers.out_of_band != 0 {
+            return markers.out_of_band;
+        }
+        markers.start.take().unwrap_or(0)
     }
 
     /// # Safety
@@ -168,6 +197,7 @@ impl Swapchains {
             lower: lower?,
             access: access.clone(),
             state: Mutex::default(),
+            markers: Mutex::default(),
         });
         let mut all = self.lock();
         all.retain(|l| l.handle != handle);
@@ -177,6 +207,13 @@ impl Swapchains {
 
     pub(super) fn forget(&self, handle: vk::SwapchainKHR) {
         self.lock().retain(|l| l.handle != handle);
+    }
+
+    pub(super) fn marker(&self, handle: vk::SwapchainKHR, marker: vk::LatencyMarkerNV, id: u64) {
+        let limit = self.lock().iter().find(|l| l.handle == handle).cloned();
+        if let Some(limit) = limit {
+            limit.marker(marker, id);
+        }
     }
 
     /// # Safety

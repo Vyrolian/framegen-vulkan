@@ -746,6 +746,18 @@ Before this change one of three headless Reflex runs with validation reported a 
 
 Validation still reports the presentation fence when the application waits on it during the worker's present. The registry declares neither `VkSwapchainPresentFenceInfoKHR::pFences` nor the fences of `vkWaitForFences` externally synchronized, so that pair is allowed. One related case is not: when a newer batch replaces an unstarted one, the worker completes the skipped present's fence through `vkQueueSubmit`, whose fence parameter is externally synchronized, while the application may already wait on it.
 
+### Live readings
+
+`FGVK_LIVE_READINGS=1` publishes the snapshot that the settings window's Live panel already reads, in the format of `present_records.cpp` and `live_readings.hpp`. It needs no pacing capture.
+
+- Presenting threads put small records in a bounded queue and never wait for it. The `fgvk-live` thread writes one private file per process and replaces it once a second: `/dev/shm/fgvk-live-<uid>/`, or the login runtime folder. It removes the file when the instance goes away, and at start removes files that nobody has written for a minute.
+- Report one window per second for the swapchain with the most sources, with the previous two windows. Mark the snapshot idle after two seconds without a source.
+- Request presentation feedback for every output while the panel is on, and sample the compositor's clock with each request. Latency starts at the application's present call, or at its Reflex simulation marker when one names the frame. A multiplier change or switching generation off resets the averages.
+- `generated_skip_readiness` counts outputs skipped because generation was late, and `generated_skip_mailbox` those of a batch that a newer one replaced. The present modes are the effective ones, so an application without per-present modes shows its swapchain's.
+- Generated frame GPU time is missing, because the attached provider does not report it.
+
+The unit test repeats the cases of `liveLatencyResetsAtModeBoundary`. The settings window's own parser read a snapshot from a headless Wayland run at 2× with every reading present except GPU time. Reflex latency and FPS were the same with the panel on and off. No game has been run with it.
+
 ### Game comparison with the C++ renderer
 
 These results predate the automatic cap, the low-latency release and the Reflex changes above. They are the Cyberpunk 2077 built-in benchmark results of 22 December 2026 on the RTX 4060 Laptop GPU with driver 620.85 on native Wayland, at 2× with identical game settings. The Rust renderer was the launcher build with the matched provider. The first two of its eight runs used the revision that forwards presentation fences. The other six also retire copy slots before the deadline. The C++ renderer was the installed 1.6.0 build, in four runs. All runs had pacing capture on. Two further C++ runs of the same build and settings are not in the table. One averaged 82.08 FPS with a median midpoint error of 75.5 µs, and ran 7% to 8% slow for its last third while the system's power service reported the CPU above its budget. The other ran about two hours before the rest and averaged 83.21 FPS with 56.0 µs. With both included the C++ means are 83.92 FPS and 56.0 µs. No run of these two Rust revisions is excluded. Runs of earlier Rust revisions are not in the table, because they had the presentation fence and acquire differences described above.

@@ -4,11 +4,13 @@
 //! Wine uses PASS_THROUGH for HDR on native Wayland. Track the actual
 //! surface, since the same process can also create X11 surfaces. The surface
 //! also identifies the monitor whose refresh bounds the automatic cap.
+mod live;
 mod refresh;
 mod trace;
 mod x11;
 use super::{contain, dispatch_key, Alloc, Proc, FAILED, INSTANCES};
 use ash::vk::{self, Handle, Result as Status};
+pub(super) use live::{Frame, Live, Skip};
 pub(super) use refresh::{Refresh, Sampler};
 use std::{
     collections::HashMap,
@@ -77,6 +79,11 @@ impl Origins {
             Origin::Wayland(observer, refresh) => Some(Sampler::new(observer?, refresh)),
             Origin::X11(_) => None,
         }
+    }
+
+    /// The Live panel's writer, if the user turned the panel on.
+    pub(super) fn live(&self) -> Option<&Arc<Live>> {
+        self.capture.live()
     }
 
     pub(super) fn trace(&self, surface: vk::SurfaceKHR) -> Option<Trace> {

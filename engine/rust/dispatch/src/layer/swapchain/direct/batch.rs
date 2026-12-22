@@ -10,7 +10,10 @@ use super::{
     timing::{wait_until, Clock, INTERVAL},
     Direct, Interrupt, Job, Proof, Result, State, FAILED, UNSUPPORTED,
 };
-use crate::present;
+use crate::{
+    layer::surface::{Skip, Trace},
+    present,
+};
 use ash::vk::{self, Result as Status};
 use std::{
     io::Write,
@@ -50,14 +53,14 @@ struct Group {
     deadline: Option<Instant>,
     delayed: bool,
     operation: &'static str,
-
+    mode: vk::PresentModeKHR,
     metadata: Metadata,
     submitted_modes: u64,
     submitted_ids: u64,
 }
 
 impl Group {
-    fn stage(&mut self, call: present::Managed<'_>) -> Result<()> {
+    fn stage(&mut self, call: present::Managed<'_>, entered: u64) -> Result<()> {
         let d = &mut self.direct;
         if !d.owner.queues.contains(&call.queue) || (!d.owner.independent && call.waits.len() != 1)
         {
@@ -66,7 +69,14 @@ impl Group {
         self.operation = "stage";
         self.metadata = d.metadata(&call)?;
         if let Some(trace) = &mut d.trace {
-            trace.source();
+            let frame = match &d.resources.generator {
+                Some(Exchange::Live(live)) => {
+                    let mode = self.metadata.mode().unwrap_or(self.mode);
+                    live.frame(call.swapchain, mode, entered)
+                }
+                _ => Default::default(),
+            };
+            trace.source_at(Trace::arrival_time(), frame);
         }
         // The virtual presentation owns the source until release. The caller
         // may destroy its waits once this submission has consumed them.
@@ -125,11 +135,17 @@ impl Group {
             match plan.prepare(&d.owner.device, self.previous_start)? {
                 pipeline::Delivery::Show(slots) => Some(slots),
                 pipeline::Delivery::RealOnly => {
+                    if let Some(trace) = &d.trace {
+                        trace.skipped(generated, Skip::Readiness);
+                    }
                     generated = 0;
                     outputs = 1;
                     Some(Slots::new([Instant::now(); MAX], 1, false, None))
                 }
                 pipeline::Delivery::Replace => {
+                    if let Some(trace) = &d.trace {
+                        trace.skipped(generated, Skip::Replaced);
+                    }
                     let job = self.jobs[0].take().ok_or(FAILED)?;
                     let fence = self.metadata.fence().unwrap_or_default();
                     // SAFETY: no lower acquire or copy has started. The job
@@ -304,6 +320,7 @@ pub(in crate::layer::swapchain) struct Scheduled {
     worker: Option<Mailbox<Task, Reply>>,
     group: Option<Box<Group>>,
     producer: Option<Box<Producer>>,
+    trace: bool,
 }
 
 impl Scheduled {
@@ -313,6 +330,7 @@ impl Scheduled {
             worker: Some(pipeline::start(mixed)?),
             group: None,
             producer: None,
+            trace: false,
         })
     }
 
@@ -323,6 +341,7 @@ impl Scheduled {
         handle: vk::SwapchainKHR,
         mode: vk::PresentModeKHR,
     ) -> Self {
+        self.trace = direct.trace.is_some();
         if direct.owner.sharing.is_some() {
             self.producer = Some(Box::new(Producer::take(&mut direct, mode)));
         }
@@ -338,7 +357,7 @@ impl Scheduled {
             deadline: None,
             delayed: false,
             operation: "stage",
-
+            mode,
             metadata: Metadata::default(),
             submitted_modes: 0,
             submitted_ids: 0,
@@ -400,6 +419,8 @@ impl Scheduled {
     }
 
     pub fn present(&mut self, call: present::Managed<'_>) -> Status {
+        // Before any wait of this call, where the panel's latency starts.
+        let entered = if self.trace { Trace::arrival_time() } else { 0 };
         if let Some(producer) = &mut self.producer {
             let Some(worker) = self.worker.as_mut() else {
                 return FAILED;
@@ -411,7 +432,7 @@ impl Scheduled {
                 }
                 return self.group.as_mut().unwrap().direct.reject(call, status);
             }
-            return producer.present(worker, &mut self.group, call);
+            return producer.present(worker, &mut self.group, call, entered);
         }
         let previous = self.resolve(true);
         let Some(group) = self.group.as_mut() else {
@@ -420,7 +441,7 @@ impl Scheduled {
         if previous != Status::SUCCESS {
             return group.direct.reject(call, previous);
         }
-        if let Err(error) = group.stage(call) {
+        if let Err(error) = group.stage(call, entered) {
             // Independent calls stage exactly one source per group. A
             // preflight rejection leaves that source and its waits intact.
             if group.direct.owner.independent && group.direct.failure.is_none() {

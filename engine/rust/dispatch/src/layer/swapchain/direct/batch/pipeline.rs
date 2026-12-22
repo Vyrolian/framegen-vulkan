@@ -13,7 +13,7 @@ use super::{
     UNSUPPORTED,
 };
 use crate::{
-    layer::surface::Trace,
+    layer::surface::{Frame, Trace},
     release::{self, Kind, GATE},
 };
 use ash::vk::{self, Handle};
@@ -52,6 +52,7 @@ struct Packet {
     plan: Plan,
     metadata: Metadata,
     arrival_ns: u64,
+    frame: Frame,
 }
 
 pub(super) struct Task {
@@ -111,7 +112,7 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
         group.metadata = packet.metadata;
         group.jobs[0] = Some(packet.job);
         if let Some(trace) = &mut group.direct.trace {
-            trace.source_at(packet.arrival_ns);
+            trace.source_at(packet.arrival_ns, packet.frame);
         }
         let before = group.direct.copies;
         let result = match group.direct.failure {
@@ -264,6 +265,7 @@ impl Producer {
         worker: &mut Worker,
         group: &mut Option<Box<Group>>,
         call: present::Managed<'_>,
+        entered: u64,
     ) -> Status {
         if !self.owner.queues.contains(&call.queue) {
             return UNSUPPORTED;
@@ -379,11 +381,17 @@ impl Producer {
             // Only accepted provider submissions can become replacement candidates.
             self.published[set].store(plan.generated.ready().unwrap_or(0), Ordering::Release);
         }
+        let frame = if self.trace {
+            self.live.frame(swapchain, mode, entered)
+        } else {
+            Frame::default()
+        };
         let packet = Packet {
             job,
             plan,
             metadata,
             arrival_ns,
+            frame,
         };
         if let Err(error) = worker.submit(Task {
             group: group.take(),

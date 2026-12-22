@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! Readings for the settings window's Live panel, in the snapshot format of
+//! present_records.cpp and live_readings.hpp. One private file per process is
+//! replaced once a second. Presenting threads only enqueue small records.
+use super::trace::{now, Tag};
+use ash::vk::{self, Handle};
+use std::{
+    collections::VecDeque,
+    fmt::Write as _,
+    io::Write as _,
+    sync::mpsc::{self, RecvTimeoutError, SyncSender},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+mod folder;
+use folder::Folder;
+
+const SECOND: u64 = 1_000_000_000;
+/// The panel compares a window with the one before it.
+const WINDOWS: usize = 3;
+const WINDOW_BYTES: usize = 512 * 1024;
+const HISTORY: usize = 256;
+const ROLLING: usize = 32_768;
+
+/// One application present. `multiplier` is zero while generation is off.
+#[derive(Clone, Copy, Default)]
+pub(in crate::layer) struct Frame {
+    pub entered: u64,
+    pub reflex: u64,
+    pub swapchain: vk::SwapchainKHR,
+    pub multiplier: usize,
+    pub mode: vk::PresentModeKHR,
+}
+
+/// Why generated outputs were not presented.
+#[derive(Clone, Copy)]
+pub(in crate::layer) enum Skip {
+    Readiness,
+    Replaced,
+}
+
+/// A feedback request. `clock` samples the compositor's presentation clock
+/// within `span` nanoseconds after `at` on the host clock.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Request {
+    pub id: u64,
+    pub at: u64,
+    pub clock: u64,
+    pub span: u64,
+}
+
+pub(super) enum Event {
+    Simulation {
+        swapchain: vk::SwapchainKHR,
+        id: u64,
+        at: u64,
+    },
+    Source(Tag, Frame),
+    Output(Tag, vk::PresentModeKHR),
+    Skipped(Tag, usize, Skip),
+    Requested(Tag, u64),
+    Presented {
+        tag: Tag,
+        request: Request,
+        at: u64,
+        refresh: u32,
+        flags: u32,
+    },
+    Discarded(u64),
+}
+
+#[derive(Clone, Copy, Default)]
+struct Mean {
+    sum: f64,
+    count: u64,
+}
+
+impl Mean {
+    fn add(&mut self, value: f64) {
+        self.sum += value;
+        self.count += 1;
+    }
+
+    fn remove(&mut self, value: f64) {
+        self.count -= 1;
+        self.sum = if self.count == 0 {
+            0.0
+        } else {
+            self.sum - value
+        };
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Marker {
+    swapchain: vk::SwapchainKHR,
+    id: u64,
+    at: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Source {
+    context: u64,
+    ordinal: u64,
+    entered: u64,
+    simulation: u64,
+}
+
+const SIMULATION: usize = 0;
+const APPLICATION: usize = 2;
+
+/// LiveLatency. The application's Reflex ID joins its simulation marker to
+/// every output of that source. Feedback supplies the end on screen.
+struct Latency {
+    context: u64,
+    multiplier: Option<usize>,
+    first: u64,
+    markers: [Marker; HISTORY],
+    sources: [Source; HISTORY],
+    session: [Mean; 4],
+    recent: [Mean; 4],
+    samples: VecDeque<(u64, f64, usize)>,
+}
+
+impl Default for Latency {
+    fn default() -> Self {
+        Self {
+            context: 0,
+            multiplier: None,
+            first: 0,
+            markers: [Marker::default(); HISTORY],
+            sources: [Source::default(); HISTORY],
+            session: Default::default(),
+            recent: Default::default(),
+            samples: VecDeque::new(),
+        }
+    }
+}
+
+impl Latency {
+    fn mode(&mut self, context: u64, first: u64, multiplier: usize) {
+        if self.multiplier != Some(multiplier) {
+            self.session = Default::default();
+            self.recent = Default::default();
+            self.samples.clear();
+        }
+        self.multiplier = Some(multiplier);
+        self.context = context;
+        self.first = first;
+    }
+
+    fn simulation(&mut self, swapchain: vk::SwapchainKHR, id: u64, at: u64) {
+        let slot = &mut self.markers[id as usize % HISTORY];
+        if slot.swapchain != swapchain || slot.id != id {
+            *slot = Marker { swapchain, id, at };
+        } else if slot.at != at {
+            // Two starts for one frame. Neither is trustworthy.
+            slot.at = 0;
+        }
+    }
+
+    fn source(&mut self, tag: Tag, frame: Frame) {
+        // A newer swapchain takes over. An older one can still be draining.
+        if self.multiplier.is_none()
+            || tag.context > self.context
+            || tag.context == self.context && self.multiplier != Some(frame.multiplier)
+        {
+            self.mode(tag.context, tag.source, frame.multiplier);
+        }
+        if tag.context != self.context || tag.source < self.first {
+            return;
+        }
+        let mut simulation = 0;
+        let slot = &mut self.markers[frame.reflex as usize % HISTORY];
+        if frame.reflex != 0 && slot.swapchain == frame.swapchain && slot.id == frame.reflex {
+            if slot.at <= frame.entered {
+                simulation = slot.at;
+            }
+            *slot = Marker::default();
+        }
+        self.sources[tag.source as usize % HISTORY] = Source {
+            context: tag.context,
+            ordinal: tag.source,
+            entered: frame.entered,
+            simulation,
+        };
+    }
+
+    fn presented(&mut self, tag: Tag, request: Request, at: u64, now: u64) {
+        if tag.context != self.context
+            || tag.source < self.first
+            || request.clock == 0
+            || at < request.clock
+        {
+            return;
+        }
+        let source = self.sources[tag.source as usize % HISTORY];
+        if source.context != tag.context
+            || source.ordinal != tag.source
+            || source.entered == 0
+            || source.entered > request.at
+        {
+            return;
+        }
+        // Both presentation times share the compositor's clock. Bridge it to
+        // the host clock at the midpoint of the interval around its sample.
+        let screen = (at - request.clock) as f64 + request.span as f64 / 2.0;
+        let output = usize::from(tag.generated != 0);
+        self.expire(now);
+        self.add(
+            now,
+            APPLICATION + output,
+            screen + (request.at - source.entered) as f64,
+        );
+        if source.simulation != 0 {
+            self.add(
+                now,
+                SIMULATION + output,
+                screen + (request.at - source.simulation) as f64,
+            );
+        }
+    }
+
+    fn add(&mut self, now: u64, series: usize, ns: f64) {
+        if self.samples.len() == ROLLING {
+            self.pop();
+        }
+        let ms = ns / 1e6;
+        self.session[series].add(ms);
+        self.recent[series].add(ms);
+        self.samples.push_back((now, ms, series));
+    }
+
+    fn pop(&mut self) {
+        if let Some((_, ms, series)) = self.samples.pop_front() {
+            self.recent[series].remove(ms);
+        }
+    }
+
+    fn expire(&mut self, now: u64) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|&(at, ..)| now.saturating_sub(at) >= 5 * SECOND)
+        {
+            self.pop();
+        }
+    }
+
+    fn write(&mut self, out: &mut String, now: u64) {
+        self.expire(now);
+        for (name, start) in [("simulation", SIMULATION), ("application", APPLICATION)] {
+            let _ = write!(out, "fgvk-live-latency version=2 {name}");
+            for (output, role) in ["real", "generated"].iter().enumerate() {
+                let _ = write!(out, " {role}");
+                for mean in [self.session[start + output], self.recent[start + output]] {
+                    let _ = match mean.count {
+                        0 => write!(out, " -"),
+                        n => write!(out, " {:.4}", mean.sum / n as f64),
+                    };
+                }
+            }
+            out.push('\n');
+        }
+    }
+}
+
+const MODES: [&str; 6] = [
+    "immediate",
+    "mailbox",
+    "fifo",
+    "fifo_relaxed",
+    "fifo_latest_ready",
+    "other",
+];
+
+fn mode_slot(mode: vk::PresentModeKHR) -> usize {
+    match mode.as_raw() {
+        raw @ 0..=3 => raw as usize,
+        1_000_361_000 => 4,
+        _ => 5,
+    }
+}
+
+/// Counts of one swapchain during one window.
+#[derive(Default)]
+struct Window {
+    context: u64,
+    multiplier: usize,
+    sources: u64,
+    outputs: u64,
+    skipped: [u64; 2],
+    application: [u64; 6],
+    real: [u64; 6],
+    generated: [u64; 6],
+}
+
+fn modes(out: &mut String, key: &str, counts: &[u64; 6]) {
+    let _ = write!(out, " {key}=");
+    let mut separator = "";
+    for (name, count) in MODES.iter().zip(counts).filter(|(_, &n)| n != 0) {
+        let _ = write!(out, "{separator}{name}:{count}");
+        separator = ",";
+    }
+    if separator.is_empty() {
+        out.push('-');
+    }
+}
+
+impl Window {
+    /// The fields of `operation=pacing-profile` that the panel reads.
+    fn summary(&self, elapsed: u64) -> String {
+        let mut out = format!(
+            "framegen-vulkan: present diagnostics: operation=pacing-profile version=2 context={} pid={} window_ms={:.3} sources={} output_attempts={} generated_skip_readiness={} generated_skip_expedite=0 generated_skip_give_up=0 generated_skip_acquire=0 generated_skip_mailbox={} generated_skip_other=0 internal_images=1 frame_generation_enabled={} configured_multiplier={}",
+            self.context,
+            std::process::id(),
+            elapsed as f64 / 1e6,
+            self.sources,
+            self.outputs,
+            self.skipped[Skip::Readiness as usize],
+            self.skipped[Skip::Replaced as usize],
+            u8::from(self.multiplier != 0),
+            self.multiplier.max(1),
+        );
+        modes(&mut out, "application_present_modes", &self.application);
+        modes(&mut out, "real_present_modes", &self.real);
+        modes(&mut out, "generated_present_modes", &self.generated);
+        out.push('\n');
+        out
+    }
+}
+
+/// Everything the writer thread owns.
+#[derive(Default)]
+struct Readings {
+    latency: Latency,
+    current: Vec<Window>,
+    pending: String,
+    finished: VecDeque<String>,
+    started: u64,
+    last: u64,
+}
+
+impl Readings {
+    fn window(&mut self, context: u64) -> &mut Window {
+        let index = self.current.iter().position(|w| w.context == context);
+        let index = index.unwrap_or_else(|| {
+            self.current.push(Window {
+                context,
+                ..Default::default()
+            });
+            self.current.len() - 1
+        });
+        &mut self.current[index]
+    }
+
+    fn line(&mut self, event: std::fmt::Arguments<'_>) {
+        if self.pending.len() < WINDOW_BYTES {
+            let _ = writeln!(self.pending, "framegen-vulkan: present diagnostics: operation=pacing-profile-wayland version=2 pid={} surface_token=1 {event}", std::process::id());
+        }
+    }
+
+    fn apply(&mut self, event: Event, now: u64) {
+        match event {
+            Event::Simulation { swapchain, id, at } => self.latency.simulation(swapchain, id, at),
+            Event::Source(tag, frame) => {
+                self.latency.source(tag, frame);
+                let window = self.window(tag.context);
+                window.sources += 1;
+                window.multiplier = frame.multiplier;
+                window.application[mode_slot(frame.mode)] += 1;
+            }
+            Event::Output(tag, mode) => {
+                let window = self.window(tag.context);
+                window.outputs += 1;
+                let slot = mode_slot(mode);
+                if tag.generated == 0 {
+                    window.real[slot] += 1;
+                } else {
+                    window.generated[slot] += 1;
+                }
+            }
+            Event::Skipped(tag, count, reason) => {
+                self.window(tag.context).skipped[reason as usize] += count as u64;
+            }
+            Event::Requested(tag, id) => self.line(format_args!(
+                "event=request feedback={id} context={} source={} generated={}",
+                tag.context,
+                tag.source,
+                u8::from(tag.generated != 0)
+            )),
+            Event::Presented {
+                tag,
+                request,
+                at,
+                refresh,
+                flags,
+            } => {
+                self.latency.presented(tag, request, at, now);
+                self.line(format_args!(
+                    "event=presented feedback={} presented_ns={at} refresh_ns={refresh} flags={flags}",
+                    request.id
+                ));
+            }
+            Event::Discarded(id) => self.line(format_args!("event=discarded feedback={id}")),
+        }
+    }
+
+    /// Ends the window and returns the next snapshot, once a source arrived.
+    /// The panel follows one swapchain, so report only the busiest.
+    fn snapshot(&mut self, now: u64) -> Option<String> {
+        let elapsed = now - self.started;
+        self.started = now;
+        let busiest = std::mem::take(&mut self.current)
+            .into_iter()
+            .filter(|w| w.sources != 0)
+            .max_by_key(|w| (w.sources, w.context));
+        if let Some(window) = busiest {
+            let mut lines = std::mem::take(&mut self.pending);
+            lines.push_str(&window.summary(elapsed));
+            if self.finished.len() == WINDOWS {
+                self.finished.pop_front();
+            }
+            self.finished.push_back(lines);
+            self.last = now;
+        } else if self.last == 0 {
+            return None;
+        }
+        let mut out = String::new();
+        self.latency.write(&mut out, now);
+        if now - self.last >= 2 * SECOND {
+            out.push_str("fgvk-live-idle\n");
+        } else {
+            out.extend(self.finished.iter().map(String::as_str));
+        }
+        Some(out)
+    }
+}
+
+pub(in crate::layer) struct Live {
+    events: Option<SyncSender<Event>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl Live {
+    pub(super) fn open() -> Option<Self> {
+        if std::env::var_os("FGVK_LIVE_READINGS").is_none_or(|v| v != "1") {
+            return None;
+        }
+        let Some(folder) = Folder::open() else {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: Live readings unavailable: no private runtime folder"
+            );
+            return None;
+        };
+        let (events, records) = mpsc::sync_channel::<Event>(4096);
+        let writer = thread::Builder::new()
+            .name("fgvk-live".into())
+            .spawn(move || {
+                let mut readings = Readings {
+                    started: now(),
+                    ..Default::default()
+                };
+                loop {
+                    let due = readings.started + SECOND;
+                    match records.recv_timeout(Duration::from_nanos(due.saturating_sub(now()))) {
+                        Ok(event) => readings.apply(event, now()),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                    let now = now();
+                    if now >= due {
+                        if let Some(text) = readings.snapshot(now) {
+                            folder.replace(text.as_bytes());
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            events: Some(events),
+            writer: Some(writer),
+        })
+    }
+
+    pub(super) fn send(&self, event: Event) {
+        if let Some(events) = &self.events {
+            // A full queue loses a reading, never a frame.
+            let _ = events.try_send(event);
+        }
+    }
+
+    pub(in crate::layer) fn simulation(&self, swapchain: vk::SwapchainKHR, id: u64) {
+        if id != 0 && !swapchain.is_null() {
+            let at = now();
+            self.send(Event::Simulation { swapchain, id, at });
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // The writer removes its file when the queue closes.
+        self.events.take();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+    const MAILBOX: vk::PresentModeKHR = vk::PresentModeKHR::MAILBOX;
+
+    fn tag(context: u64, source: u64, generated: usize) -> Tag {
+        Tag {
+            context,
+            source,
+            ordinal: 0,
+            generated,
+        }
+    }
+
+    fn frame(reflex: u64, multiplier: usize) -> Frame {
+        Frame {
+            entered: 11 * MS,
+            reflex,
+            multiplier,
+            mode: MAILBOX,
+            ..Default::default()
+        }
+    }
+
+    const REQUEST: Request = Request {
+        id: 1,
+        at: 12 * MS,
+        clock: 10 * MS,
+        span: 2 * MS,
+    };
+
+    fn written(latency: &mut Latency, now: u64) -> String {
+        let mut out = String::new();
+        latency.write(&mut out, now);
+        out.replace(".0000", "")
+    }
+
+    // The cases of liveLatencyResetsAtModeBoundary in pacing_profile_tests.cpp.
+    #[test]
+    fn latency_matches_the_reference_and_resets_at_a_mode_boundary() {
+        let mut latency = Latency::default();
+        let none = vk::SwapchainKHR::null();
+        let start = 20 * SECOND;
+        let shown = |delay: u64| (10 + delay) * MS;
+        latency.simulation(none, 91, 9 * MS);
+        latency.source(tag(17, 1, 0), frame(91, 2));
+        latency.source(tag(17, 2, 0), frame(0, 2));
+        latency.presented(tag(17, 1, 0), REQUEST, shown(2), start);
+        latency.presented(tag(17, 1, 1), REQUEST, shown(3), start);
+        latency.presented(tag(17, 2, 0), REQUEST, shown(6), start + 2 * SECOND);
+        assert_eq!(
+            written(&mut latency, start + 2 * SECOND),
+            "fgvk-live-latency version=2 simulation real 6 6 generated 7 7\n\
+             fgvk-live-latency version=2 application real 6 6 generated 5 5\n"
+        );
+        assert_eq!(
+            written(&mut latency, start + 5 * SECOND),
+            "fgvk-live-latency version=2 simulation real 6 - generated 7 -\n\
+             fgvk-live-latency version=2 application real 6 8 generated 5 -\n"
+        );
+        let empty = "fgvk-live-latency version=2 simulation real - - generated - -\n\
+                     fgvk-live-latency version=2 application real - - generated - -\n";
+        latency.simulation(none, 93, 7 * MS);
+        latency.source(tag(17, 3, 0), frame(93, 4));
+        latency.presented(tag(17, 2, 1), REQUEST, shown(88), start + 5 * SECOND);
+        assert_eq!(written(&mut latency, start + 5 * SECOND), empty);
+        latency.presented(tag(17, 3, 0), REQUEST, shown(13), start + 6 * SECOND);
+        // A recreated swapchain in the same mode keeps the session, and the
+        // retired one no longer contributes.
+        latency.source(tag(18, 1, 0), frame(0, 4));
+        latency.source(tag(17, 4, 0), frame(0, 4));
+        latency.presented(tag(17, 4, 0), REQUEST, shown(50), start + 6 * SECOND);
+        assert_eq!(
+            written(&mut latency, start + 6 * SECOND),
+            "fgvk-live-latency version=2 simulation real 19 19 generated - -\n\
+             fgvk-live-latency version=2 application real 15 15 generated - -\n"
+        );
+        latency.source(tag(18, 2, 0), frame(0, 0));
+        assert_eq!(written(&mut latency, start + 6 * SECOND), empty);
+    }
+
+    #[test]
+    fn snapshots_follow_the_busiest_swapchain_and_turn_idle() {
+        let mut r = Readings {
+            started: SECOND,
+            ..Default::default()
+        };
+        assert!(r.snapshot(2 * SECOND).is_none());
+        for source in 1..=3 {
+            r.apply(Event::Source(tag(5, source, 0), frame(0, 2)), 0);
+            r.apply(Event::Output(tag(5, source, 1), MAILBOX), 0);
+            r.apply(Event::Output(tag(5, source, 0), MAILBOX), 0);
+        }
+        r.apply(Event::Source(tag(6, 1, 0), frame(0, 2)), 0);
+        r.apply(Event::Skipped(tag(5, 3, 0), 1, Skip::Replaced), 0);
+        r.apply(Event::Requested(tag(5, 3, 1), 40), 0);
+        r.apply(Event::Discarded(40), 0);
+        let text = r.snapshot(3 * SECOND).unwrap();
+        assert!(text.contains("context=5 ") && !text.contains("context=6 "));
+        assert!(text.contains(" window_ms=1000.000 sources=3 output_attempts=6 "));
+        assert!(text.contains(" generated_skip_mailbox=1 "));
+        assert!(text.contains(" real_present_modes=mailbox:3 generated_present_modes=mailbox:3\n"));
+        assert!(text.contains("event=request feedback=40 context=5 source=3 generated=1\n"));
+        assert!(r.snapshot(4 * SECOND).unwrap().contains("sources=3"));
+        assert!(r
+            .snapshot(5 * SECOND)
+            .unwrap()
+            .ends_with("fgvk-live-idle\n"));
+    }
+}
