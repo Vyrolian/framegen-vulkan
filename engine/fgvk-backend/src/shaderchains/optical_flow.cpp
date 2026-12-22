@@ -27,10 +27,15 @@ VkExtent2D flow_extent(VkExtent2D source) {
     }();
     return {source.width * scale, source.height * scale};
 }
+
+// These SPIR-V modules are embedded as bytes.
+std::span<const uint32_t> words(const std::vector<uint8_t>& code) {
+    return {reinterpret_cast<const uint32_t*>(code.data()), code.size() / sizeof(uint32_t)};
+}
 }
 
 OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
-    : useHalf(fp16),
+    : vk(&vk), useHalf(fp16),
       luma(vk, optical_flow::half_luma, 1, 3, 0, 2),
       downLuma(vk, optical_flow::down_luma3, 1, 3, 0, 1),
       search(vk, fp16 ? std::span<const uint32_t>(optical_flow::half_search_fp16)
@@ -57,10 +62,45 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       synthPlainHighPrecision(vk, optical_flow::synth_plain_high_precision, 6, 2, 1, 2),
       synthHud(vk, optical_flow::synth_hud, 8, 1, 1, 2),
       synthHudHighPrecision(vk, optical_flow::synth_hud_high_precision, 8, 1, 1, 2),
-      pqToScRgb(vk, embedded::hdr10PqToScRgbSpirv, 1, 1, 0, 1),
-      scRgbToPq(vk, embedded::scRgbToHdr10PqSpirv, 1, 1, 0, 1) {}
+      pqToScRgb(vk, words(embedded::hdr10PqToScRgbSpirv), 1, 1, 0, 1),
+      scRgbToPq(vk, words(embedded::scRgbToHdr10PqSpirv), 1, 1, 0, 1),
+      local(vk, fp16) {
+    if (vk.sleetEnabled()) {
+        // Fast is the default. Only FGVK_SLEET_FAST=0 selects the full path.
+        const char* fast = std::getenv("FGVK_SLEET_FAST");
+        sleet.emplace(vk, fp16, !(fast && std::string_view(fast) == "0"));
+    }
+}
 
-OpticalFlow::LocalFlow::LocalFlow(const vk::Vulkan& vk, bool fp16)
+void OpticalFlowShaders::warm(const bool localFlow, const bool useSleet, const size_t capacity) const {
+    ShaderWarmup::List portable{&luma, &downLuma, &search, &wideSearch, &filter, &fine, &scale, &midpoint, &fit,
+        &fitSdr8, &guide, &support, &aggregate, &aggregateTrust, &hudWork, &hudNear, &hudGate, &hudDistanceRows,
+        &hudDistanceCols, &synthPlainEvidence, &synthPlainEvidenceHighPrecision, &synthPlain,
+        &synthPlainHighPrecision, &synthHud, &synthHudHighPrecision, &pqToScRgb, &scRgbToPq};
+    const auto save = [this] { this->vk->persistPipelineCache(); };
+    const ShaderWarmup::List localModel{&local.aggregate, &local.evidence, &local.hud};
+    if (!useSleet) {
+        ShaderWarmup::List later;
+        auto& list = localFlow ? portable : later;
+        list.insert(list.end(), localModel.begin(), localModel.end());
+        this->warmup.start(std::move(portable), std::move(later), save);
+        return;
+    }
+    const auto& s = *this->sleet;
+    const auto& now = s.stages(capacity);
+    const auto& other = s.stages(capacity == 1 ? 2 : 1);
+    // Slowest first, so that no long build is left for the end.
+    ShaderWarmup::List urgent{&s.search, &now.synthPlainEvidence, &now.stroke, &s.chooseLayer, &s.hudInfer,
+        &s.aggregateTrust, &s.relight, &s.synthTimed, &now.vertices, &s.fitSdr8, &s.wideSearch, &s.filter, &s.fine,
+        &s.scale, &s.midpoint, &s.hudDetect, &s.hudFill, &s.hudRestore, &s.luma, &s.downLuma};
+    if (!s.fast) urgent.push_back(&s.estimate);
+    ShaderWarmup::List later{&other.synthPlainEvidence, &other.stroke, &other.vertices};
+    later.insert(later.end(), portable.begin(), portable.end());
+    later.insert(later.end(), localModel.begin(), localModel.end());
+    this->warmup.start(std::move(urgent), std::move(later), save);
+}
+
+LocalFlowShaders::LocalFlowShaders(const vk::Vulkan& vk, bool fp16)
     : aggregate(vk, fp16 ? std::span<const uint32_t>(optical_flow::local_flow_fp16)
                          : std::span<const uint32_t>(optical_flow::local_flow), 5, 1, 2, 2),
       evidence(vk, optical_flow::local_evidence, 7, 8, 1, 2),
@@ -75,19 +115,17 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     : nearest(ctx.vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_COMPARE_OP_NEVER,
           false, VK_FILTER_NEAREST),
       synthesisGroups{(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16} {
+    shaders.warm(localFlow, useSleet, ctx.constantBuffers.size());
     if (useSleet) {
-        // Fast is the default. Only FGVK_SLEET_FAST=0 selects the full path.
-        const char* fast = std::getenv("FGVK_SLEET_FAST");
-        sleetFlow.emplace(ctx.vk, shaders.useHalf, !(fast && std::string_view(fast) == "0"),
-            ctx.constantBuffers.size());
-        setupSleet(ctx, *sleetFlow, sources, outputs);
+        sleetFlow = true;
+        setupSleet(ctx, *shaders.sleet, sources, outputs);
         std::clog << "framegen-vulkan: optical flow: model=sleet precision="
                   << (shaders.useHalf ? "fp16" : "fp32") << " grid=896x464 hud=neural capacity="
-                  << ctx.constantBuffers.size() << " fast=" << (sleetFlow->fast ? 1 : 0) << '\n';
+                  << ctx.constantBuffers.size() << " fast=" << (shaders.sleet->fast ? 1 : 0) << '\n';
         return;
     }
+    const auto* local = localFlow ? &shaders.local : nullptr;
     if (localFlow) {
-        local.emplace(ctx.vk, shaders.useHalf);
         std::clog << "framegen-vulkan: optical flow: model=local24k precision="
                   << (shaders.useHalf ? "fp16" : "fp32") << '\n';
     }
@@ -276,7 +314,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             static_cast<void>(plain.sampled(first).sampled(last).sampled(dense).sampled(competing)
                 .sampled(guide).sampled(hudDistance).storage(outputs.at(outputIndex)).storage(hudGroups)
                 .buffer(ctx.constantBuffers.at(i)));
-            const auto* plainShader = ctx.highPrecision ? &shaders.synthPlainHighPrecision : &shaders.synthPlain;
+            const LazyShader* plainShader = ctx.highPrecision ? &shaders.synthPlainHighPrecision : &shaders.synthPlain;
             if (i == 0) {
                 static_cast<void>(plain.sampled(hudGate).storage(hudCounters).storage(hudCore)
                     .storage(*hudCoreTiles[0]).storage(hudMoving).storage(*hudCoreTiles[1]).storage(hudCoreVersion));

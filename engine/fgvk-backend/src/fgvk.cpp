@@ -77,21 +77,22 @@ Instance::Instance(
     );
 }
 
+/// find the cache file path
+std::filesystem::path backend::pipelineCacheFile() {
+    const char* xdgCacheHome = std::getenv("XDG_CACHE_HOME");
+    if (xdgCacheHome && *xdgCacheHome != '\0')
+        return std::filesystem::path(xdgCacheHome) / "fgvk_pipeline_cache.bin";
+
+    const char* home = std::getenv("HOME");
+    if (home && *home != '\0')
+        return std::filesystem::path(home) / ".cache" / "fgvk_pipeline_cache.bin";
+
+    return{"/tmp/fgvk_pipeline_cache.bin"};
+}
+
 namespace {
     constexpr size_t maximumRetiredContextCount = 2;
 
-    /// find the cache file path
-    std::filesystem::path findCacheFilePath() {
-        const char* xdgCacheHome = std::getenv("XDG_CACHE_HOME");
-        if (xdgCacheHome && *xdgCacheHome != '\0')
-            return std::filesystem::path(xdgCacheHome) / "fgvk_pipeline_cache.bin";
-
-        const char* home = std::getenv("HOME");
-        if (home && *home != '\0')
-            return std::filesystem::path(home) / ".cache" / "fgvk_pipeline_cache.bin";
-
-        return{"/tmp/fgvk_pipeline_cache.bin"};
-    }
     /// create a Vulkan instance
     vk::Vulkan createVulkanInstance(vk::PhysicalDeviceSelector selectPhysicalDevice) {
         try {
@@ -100,7 +101,7 @@ namespace {
                 "fgvk-engine", vk::version{2, 0, 0},
                 selectPhysicalDevice,
                 false, std::nullopt,
-                findCacheFilePath()
+                backend::pipelineCacheFile()
             };
         } catch (const std::exception& e) {
             throw backend::error("Unable to initialize Vulkan", e);
@@ -174,7 +175,8 @@ InstanceImpl::InstanceImpl(vk::PhysicalDeviceSelector selectPhysicalDevice,
     std::clog << "framegen-vulkan: robustImageAccess2 "
         << (owned->supportsRobustImageAccess2() ? "enabled" : "unavailable")
         << '\n';
-    owned->persistPipelineCache(); // will silently fail
+    // The optical-flow shaders are built later and save the cache themselves.
+    if (shaders) owned->persistPipelineCache(); // will silently fail
 }
 
 namespace {
@@ -366,6 +368,8 @@ namespace {
 }
 
 InstanceImpl::~InstanceImpl() {
+    // No background build may outlive the device or see it move.
+    if (this->opticalShaders) this->opticalShaders->stopWarming();
     // A borrowed device belongs to the application: it is neither leaked nor destroyed here.
     if (!leaking || !this->owned) return;
 

@@ -923,7 +923,10 @@ namespace fgvk::layer::entry {
                         true, frameGenerationInteropEnabled), queues.workerIndex && queues.dmaCapable),
                     *queues.graphicsFamily,
                     frameGenerationInteropEnabled,
-                    true, setLoaderData, std::nullopt, features.shaderFloat16Enabled, features.appCalibratedTimestamps
+                    // The attached backend builds its pipelines on this device.
+                    true, setLoaderData, frameGenerationInteropEnabled
+                        ? std::optional{backend::pipelineCacheFile()} : std::nullopt,
+                    features.shaderFloat16Enabled, features.appCalibratedTimestamps
                 )
             );
             if (!inserted)

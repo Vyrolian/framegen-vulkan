@@ -8,18 +8,7 @@
 
 using namespace fgvk::backend;
 
-namespace {
-    // Keep the three pan stages together. Mixing corrected midpoints with
-    // uncorrected timed outputs introduces a jump at higher multipliers.
-    std::span<const uint32_t> selectStage(bool fast, size_t capacity,
-            std::span<const uint32_t> full, std::span<const uint32_t> reduced,
-            std::span<const uint32_t> pan, std::span<const uint32_t> fullPan = {}) {
-        if (!fast) return capacity == 1 && !fullPan.empty() ? fullPan : full;
-        return capacity == 1 ? pan : reduced;
-    }
-}
-
-OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode, size_t capacity)
+SleetShaders::SleetShaders(const vk::Vulkan& vk, bool fp16, bool fastMode)
     : fast(fastMode),
       luma(vk, sleet::half_luma, 1, 5, 0, 1),
       downLuma(vk, sleet::down_luma3, 1, 3, 0, 1),
@@ -38,14 +27,7 @@ OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode, size_t
                         : std::span<const uint32_t>(sleet::aggregate_motion_trust), 5, 1, 2, 2),
       chooseLayer(vk, sleet::choose_layer, 3, 1, 0, 1),
       estimate(vk, sleet::estimate, 5, 1, 0, 1),
-      stroke(vk, selectStage(fast, capacity, sleet::stroke,
-          sleet::stroke_fast, sleet::stroke_fast_pan, sleet::stroke_pan), 3, 1, 0, 1),
-      vertices(vk, selectStage(fast, capacity, sleet::fit_vertices,
-          sleet::fit_vertices_fast, sleet::fit_vertices_fast_pan), 2, 1, 1, 1),
       relight(vk, sleet::relight, 4, 1, 1, 2),
-      synthPlainEvidence(vk, selectStage(fast, capacity, sleet::synth_plain_evidence,
-          sleet::synth_plain_evidence_fast, sleet::synth_plain_evidence_fast_pan,
-          sleet::synth_plain_evidence_pan), 5, 1, 0, 2),
       synthTimed(vk, fast ? std::span<const uint32_t>(sleet::synth_timed_fast)
                          : std::span<const uint32_t>(sleet::synth_timed), 5, 1, 1, 2),
       hudDetect(vk, sleet::hud_detect, 2, 4, 0, 1),
@@ -53,13 +35,30 @@ OpticalFlow::Sleet::Sleet(const vk::Vulkan& vk, bool fp16, bool fastMode, size_t
                         : std::span<const uint32_t>(sleet::hud_infer), 3, 3, 0, 1),
       hudFill(vk, sleet::hud_fill, 4, 2, 0, 1),
       hudRestore(vk, sleet::hud_restore, 5, 1, 1, 1),
+      pan{
+          .stroke{vk, fast ? std::span<const uint32_t>(sleet::stroke_fast_pan)
+                           : std::span<const uint32_t>(sleet::stroke_pan), 3, 1, 0, 1},
+          .vertices{vk, fast ? std::span<const uint32_t>(sleet::fit_vertices_fast_pan)
+                             : std::span<const uint32_t>(sleet::fit_vertices), 2, 1, 1, 1},
+          .synthPlainEvidence{vk, fast ? std::span<const uint32_t>(sleet::synth_plain_evidence_fast_pan)
+                                       : std::span<const uint32_t>(sleet::synth_plain_evidence_pan), 5, 1, 0, 2},
+      },
+      multiplied{
+          .stroke{vk, fast ? std::span<const uint32_t>(sleet::stroke_fast)
+                           : std::span<const uint32_t>(sleet::stroke), 3, 1, 0, 1},
+          .vertices{vk, fast ? std::span<const uint32_t>(sleet::fit_vertices_fast)
+                             : std::span<const uint32_t>(sleet::fit_vertices), 2, 1, 1, 1},
+          .synthPlainEvidence{vk, fast ? std::span<const uint32_t>(sleet::synth_plain_evidence_fast)
+                                       : std::span<const uint32_t>(sleet::synth_plain_evidence), 5, 1, 0, 2},
+      },
       motion(fp16 ? vk::Buffer(vk, sleet::motion_weights_fp16)
                   : vk::Buffer(vk, sleet::motion_weights_fp32)),
       confidence(fp16 ? vk::Buffer(vk, sleet::confidence_weights_fp16)
                       : vk::Buffer(vk, sleet::confidence_weights_fp32)) {}
 
-void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
+void OpticalFlow::setupSleet(const Ctx& ctx, const SleetShaders& shaders,
         const std::pair<vk::Image, vk::Image>& sources, const std::vector<vk::Image>& outputs) {
+    const auto& stages = shaders.stages(ctx.constantBuffers.size());
     constexpr uint32_t levelCount = 7;
     constexpr uint32_t quarterLevel = 2;
     std::array<VkExtent2D, levelCount> extents{}, tiles{};
@@ -154,7 +153,7 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
             static_cast<void>(search.sampler(nearest).sampled(*newest[level]).sampled(*oldest[level]));
             if (seed[level])
                 static_cast<void>(search.sampled(*seed[level]).sampled(filtered));
-            const auto& shader = seed[level] ? shaders.search : shaders.wideSearch;
+            const vk::Shader& shader = seed[level] ? shaders.search : shaders.wideSearch;
             const bool quarterSearch = level == quarterLevel;
             passes.push_back({search.storage(*raw[level]).build(ctx.vk, ctx.pool, shader), extent,
                 quarterSearch ? "of-quarter-search" : "of-coarse-search"});
@@ -210,7 +209,7 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
                 {(quarter.width + 31) / 32, (quarter.height + 7) / 8}, "of-wide"});
         }
         passes.push_back({ManagedShaderBuilder().sampler(ctx.eabSampler).sampled(first).sampled(last).sampled(dense)
-            .storage(competing).readWriteStorage().build(ctx.vk, ctx.pool, shaders.stroke),
+            .storage(competing).readWriteStorage().build(ctx.vk, ctx.pool, stages.stroke),
             {(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16}, "of-stroke+hud-infer", true});
         passes.push_back({hud().sampled(flags).storage(cleanA).storage(cleanB).storage(matte)
             .readWriteStorage().build(ctx.vk, ctx.pool, shaders.hudInfer), hudGroups, {}});
@@ -228,10 +227,10 @@ void OpticalFlow::setupSleet(const Ctx& ctx, const Sleet& shaders,
             };
             sleetOutputs.at(phase).push_back({
                 ManagedShaderBuilder().sampler(ctx.eabSampler).sampled(dense).sampled(competing)
-                    .storage(light).buffer(time).build(ctx.vk, ctx.pool, shaders.vertices),
+                    .storage(light).buffer(time).build(ctx.vk, ctx.pool, stages.vertices),
                 twoSamplers().sampled(first).sampled(last).sampled(dense).sampled(competing)
                     .storage(light).buffer(time).build(ctx.vk, ctx.pool, shaders.relight),
-                bind().build(ctx.vk, ctx.pool, shaders.synthPlainEvidence),
+                bind().build(ctx.vk, ctx.pool, stages.synthPlainEvidence),
                 bind().buffer(time).build(ctx.vk, ctx.pool, shaders.synthTimed),
                 hud().sampled(flags).sampled(cleanA).sampled(cleanB).storage(outputs.at(i))
                     .readWriteStorage().buffer(time).build(ctx.vk, ctx.pool, shaders.hudRestore),

@@ -10,6 +10,7 @@ set(BACKEND_SOURCES
     "src/extraction/model_resource_validation.cpp"
     "src/extraction/model_resources.cpp"
     "src/extraction/shader_registry.cpp"
+    "src/helpers/lazy_shader.cpp"
     "src/helpers/limits.cpp"
     "src/helpers/managed_shader.cpp"
     "src/helpers/utils.cpp"
@@ -101,6 +102,12 @@ if(BUILD_TESTING)
     target_link_libraries(fgvk-independent-dispatch-tests PRIVATE fgvk-common)
     add_test(NAME backend-independent-dispatch COMMAND fgvk-independent-dispatch-tests)
     set_tests_properties(backend-independent-dispatch PROPERTIES LABELS "portable-policy")
+
+    add_executable(fgvk-lazy-shader-tests "tests/lazy_shader_tests.cpp" "src/helpers/lazy_shader.cpp")
+    target_include_directories(fgvk-lazy-shader-tests PRIVATE src)
+    target_link_libraries(fgvk-lazy-shader-tests PRIVATE fgvk-common)
+    add_test(NAME backend-lazy-shader COMMAND fgvk-lazy-shader-tests)
+    set_tests_properties(backend-lazy-shader PROPERTIES LABELS "portable-policy")
 
     add_executable(fgvk-backend-hot-path-tests
         "tests/hot_path_tests.cpp")
