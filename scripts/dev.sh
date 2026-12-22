@@ -35,7 +35,7 @@ Subcommands:
   test-protected-inputs              Reject licensed inputs and binary payloads in Git.
   test-release-candidate             Verify the local release-candidate checker with complete and incomplete ZIP fixtures.
   test-fgvk-ui                       Run the fgvk crate tests: argument routing, config, launcher state and the process picker.
-  test-rust-renderer                 Test the experimental Rust policy against the C++ reference without a Vulkan device.
+  test-rust-renderer                 Test the Rust renderer and C++ reference with Vulkan headers and no device.
   test-engine                        Build and run the full framegen-vulkan CTest suite.
   test-engine-portable               Run the portable Renderer policy tests with Vulkan headers and no Vulkan device.
   test-engine-sanitized              Run the portable Renderer policy tests under ASan and UBSan.

@@ -7,6 +7,7 @@ pub mod acquire;
 pub mod extensions;
 pub mod loader;
 pub mod present;
+pub mod queues;
 pub mod registry;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
