@@ -11,6 +11,7 @@ use std::{
     ffi::{c_char, c_int, c_uint, c_ulong},
     process::ExitCode,
     ptr, slice,
+    time::Instant,
 };
 
 type Result<T> = std::result::Result<T, Status>;
@@ -53,6 +54,7 @@ enum Cycle {
     Normal,
     Interrupted,
     DeferredFailure(Status),
+    BatchFailure,
     Suboptimal,
     Ahead,
 }
@@ -187,7 +189,12 @@ impl Client {
         }
     }
 
-    fn cycle(&self, info: &vk::SwapchainCreateInfoKHR<'_>, cycle: Cycle) -> Result<()> {
+    fn cycle(
+        &self,
+        info: &vk::SwapchainCreateInfoKHR<'_>,
+        cycle: Cycle,
+        batch: usize,
+    ) -> Result<()> {
         let d = &self.device;
         // SAFETY: this process owns all handles. On an error it terminates the
         // isolated client without guessing which submissions completed.
@@ -268,6 +275,10 @@ impl Client {
                 Ok((index, rendered))
             };
             let mut ahead = None;
+            let mut group = 0;
+            let mut complete = 0u64;
+            let mut first = None;
+            let idle_turn = if cycle == Cycle::BatchFailure { 5 } else { 3 };
             for turn in 0..FRAMES {
                 let (index, rendered) = match ahead.take() {
                     Some(frame) => frame,
@@ -284,7 +295,21 @@ impl Client {
                     .image_indices(slice::from_ref(&index))
                     .wait_semaphores(slice::from_ref(&rendered))
                     .results(&mut result);
+                group += 1;
+                let boundary = group == batch;
+                if boundary && first.is_none() {
+                    first = Some(Instant::now());
+                }
                 let outcome = self.swaps.queue_present(self.queue, &present);
+                if boundary {
+                    let required = complete * (batch as u64 * 1_000_000_000 / 60);
+                    if first.unwrap().elapsed().as_nanos() < u128::from(required) {
+                        eprintln!("framegen-vulkan: early source return at frame {turn}");
+                        return Err(INVALID);
+                    }
+                    complete += 1;
+                    group = 0;
+                }
                 if (cycle == Cycle::Interrupted && turn == 3)
                     || (cycle == Cycle::Ahead && turn == 4)
                 {
@@ -305,26 +330,28 @@ impl Client {
                 {
                     return Err(INVALID);
                 }
-                if turn == 3 && cycle != Cycle::Ahead {
+                if turn == idle_turn && cycle != Cycle::Ahead {
+                    group = 0;
                     d.queue_wait_idle(self.queue)?;
-                    if let Cycle::DeferredFailure(expected) = cycle {
-                        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
-                        let next = self.swaps.acquire_next_image(
-                            handle,
-                            TIMEOUT,
-                            vk::Semaphore::null(),
-                            fence,
-                        );
-                        if next != Err(expected) {
-                            eprintln!(
-                                "framegen-vulkan: unexpected deferred acquire result {next:?}"
-                            );
-                            return Err(INVALID);
-                        }
-                        d.destroy_fence(fence, None);
-                        println!("framegen-vulkan: deferred failure reached acquire");
-                        break;
+                    let expected = match cycle {
+                        Cycle::DeferredFailure(error) => error,
+                        Cycle::BatchFailure => Status::ERROR_OUT_OF_DATE_KHR,
+                        _ => continue,
+                    };
+                    let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                    let next = self.swaps.acquire_next_image(
+                        handle,
+                        TIMEOUT,
+                        vk::Semaphore::null(),
+                        fence,
+                    );
+                    if next != Err(expected) {
+                        eprintln!("framegen-vulkan: unexpected deferred acquire result {next:?}");
+                        return Err(INVALID);
                     }
+                    d.destroy_fence(fence, None);
+                    println!("framegen-vulkan: deferred failure reached acquire");
+                    break;
                 }
             }
             d.device_wait_idle()?;
@@ -336,6 +363,7 @@ impl Client {
             let frames = match cycle {
                 Cycle::Normal | Cycle::Suboptimal => FRAMES,
                 Cycle::Interrupted => 3,
+                Cycle::BatchFailure => 6,
                 Cycle::DeferredFailure(_) | Cycle::Ahead => 4,
             };
             println!(
@@ -424,7 +452,18 @@ fn run() -> Result<()> {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
         let client = Client::new(&instance, physical, family)?;
-        let count = caps.min_image_count.max(2);
+        let batch = match std::env::var("FGVK_RUST_PROBE_BATCH") {
+            Ok(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (2..=5).contains(n))
+                .ok_or(INVALID)?,
+            Err(_) => 0,
+        };
+        let count = caps.min_image_count.max(2).max(batch as u32);
+        if caps.max_image_count != 0 && count > caps.max_image_count {
+            return Err(Status::ERROR_FEATURE_NOT_PRESENT);
+        }
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
             .min_image_count(count)
@@ -443,6 +482,7 @@ fn run() -> Result<()> {
             Ok("drain") => Cycle::DeferredFailure(Status::ERROR_OUT_OF_DEVICE_MEMORY),
             Ok("suboptimal") => Cycle::Suboptimal,
             Ok("ahead") => Cycle::Ahead,
+            Ok("batch-failure") => Cycle::BatchFailure,
             _ => Cycle::Normal,
         };
         let readback = usage | vk::ImageUsageFlags::TRANSFER_SRC;
@@ -457,8 +497,9 @@ fn run() -> Result<()> {
                 &checked
             },
             cycle,
+            batch,
         )?;
-        client.cycle(&checked, Cycle::Normal)?;
+        client.cycle(&checked, Cycle::Normal, batch)?;
         client.device.destroy_device(None);
         surfaces.destroy_surface(surface, None);
         instance.destroy_instance(None);

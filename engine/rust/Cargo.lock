@@ -28,6 +28,7 @@ name = "fgvk-dispatch"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "fgvk-policy",
 ]
 
 [[package]]

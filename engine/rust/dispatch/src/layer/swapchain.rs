@@ -13,7 +13,7 @@ use crate::{
     wsi,
 };
 use ash::vk::{self, Handle, Result as Status};
-use direct::{Direct, Factory};
+use direct::{Factory, Route};
 use std::{
     ffi::CStr,
     io::Write,
@@ -44,7 +44,7 @@ pub(super) fn wrap(name: &[u8], lower: Proc) -> Proc {
 }
 
 pub(super) struct State {
-    live: Registry<Direct>,
+    live: Registry<Route>,
     factory: Option<Arc<Factory>>,
     release_ext: Option<vk::PFN_vkReleaseSwapchainImagesEXT>,
     release_khr: Option<vk::PFN_vkReleaseSwapchainImagesEXT>,
@@ -122,7 +122,7 @@ impl State {
         }
     }
 
-    fn device(&self, handle: vk::Device) -> wsi::Device<'_, Direct> {
+    fn device(&self, handle: vk::Device) -> wsi::Device<'_, Route> {
         wsi::Device {
             handle,
             live: &self.live,
@@ -153,7 +153,7 @@ impl State {
     }
 }
 
-fn idle_owner(device: &super::Device) -> Option<Idle<'_, Direct>> {
+fn idle_owner(device: &super::Device) -> Option<Idle<'_, Route>> {
     let state = device.swapchains.as_ref()?;
     Some(Idle {
         device: device.created.device.handle,

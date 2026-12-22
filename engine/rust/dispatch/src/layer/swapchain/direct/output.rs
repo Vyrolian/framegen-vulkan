@@ -113,15 +113,17 @@ impl Request {
     }
 }
 
-pub(super) struct Worker {
-    requests: Option<SyncSender<Request>>,
-    replies: Receiver<Reply>,
+pub(super) type Worker = Mailbox<Request, Reply>;
+
+pub(super) struct Mailbox<T, R> {
+    requests: Option<SyncSender<T>>,
+    replies: Receiver<R>,
     thread: Option<JoinHandle<()>>,
     pending: bool,
 }
 
-impl Worker {
-    pub fn start(mut present: impl FnMut(Request) -> Reply + Send + 'static) -> Result<Self> {
+impl<T: Send + 'static, R: Send + 'static> Mailbox<T, R> {
+    pub fn start(mut present: impl FnMut(T) -> R + Send + 'static) -> Result<Self> {
         let (requests, jobs) = sync_channel(1);
         let (done, replies) = sync_channel(1);
         let thread = Builder::new()
@@ -146,7 +148,7 @@ impl Worker {
         self.pending
     }
 
-    pub fn submit(&mut self, request: Request) -> Result<()> {
+    pub fn submit(&mut self, request: T) -> Result<()> {
         if self.pending {
             return Err(FAILED);
         }
@@ -161,7 +163,7 @@ impl Worker {
 
     // A disconnected worker leaves the request outstanding. Its lower call
     // may have consumed the image, so retirement must fail closed.
-    pub fn receive(&mut self, block: bool) -> Result<Option<Reply>> {
+    pub fn receive(&mut self, block: bool) -> Result<Option<R>> {
         if !self.pending {
             return Ok(None);
         }
@@ -179,7 +181,7 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
+impl<T, R> Drop for Mailbox<T, R> {
     fn drop(&mut self) {
         // Only one reply can be outstanding, so the worker never needs the
         // receiver to run in order to exit after this disconnect.

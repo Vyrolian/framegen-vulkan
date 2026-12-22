@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! Fixed diagnostic groups of client-painted inputs. The same boxed state
+//! moves between the producer and the sole lower image owner.
+use super::{
+    output::Mailbox,
+    timing::{wait_until, Clock, INTERVAL},
+    Direct, Interrupt, Job, Result, State, FAILED, TIMEOUT, UNSUPPORTED,
+};
+use crate::present;
+use ash::vk::{self, Result as Status};
+use std::{
+    io::Write,
+    time::{Duration, Instant},
+};
+
+pub(super) const MAX: usize = 5;
+
+struct Group {
+    direct: Direct,
+    acquire: vk::PFN_vkAcquireNextImageKHR,
+    present: vk::PFN_vkQueuePresentKHR,
+    handle: vk::SwapchainKHR,
+    jobs: [Option<Job>; MAX],
+    len: usize,
+    clock: Clock,
+    deadline: Option<Instant>,
+    delayed: bool,
+}
+
+impl Group {
+    fn stage(&mut self, call: present::Managed<'_>) -> Result<()> {
+        let d = &mut self.direct;
+        if !call.chain.is_null() || call.queue != d.owner.queue || call.waits.len() != 1 {
+            return Err(UNSUPPORTED);
+        }
+        let job = d.pool.present(call.image)?;
+        let submit = vk::SubmitInfo::default()
+            .wait_semaphores(call.waits)
+            .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS]);
+        let fence = d.resources.staged[self.len];
+        // SAFETY: retain only the job. The wait covers all subsequent copy
+        // commands on this private queue. The previous group reset its fences.
+        let status = unsafe {
+            d.owner
+                .private
+                .untailed(false, d.owner.device.fp_v1_0().queue_submit, &submit, fence)
+        };
+        if status != Status::SUCCESS {
+            return Err(d.stop(status));
+        }
+        call.hand_off();
+        self.jobs[self.len] = Some(job);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn deliver(&mut self) -> Result<()> {
+        let d = &mut self.direct;
+        let ready = &d.resources.staged[..self.len];
+        // SAFETY: each fence has an accepted wait submission. No other
+        // thread may submit a new group until it gets this state back.
+        unsafe {
+            d.owner.device.wait_for_fences(ready, true, TIMEOUT)?;
+            d.owner.device.reset_fences(ready)?;
+        }
+        if !self.delayed && d.interrupt == Some(Interrupt::Late) && d.copies > 0 {
+            if let Some(deadline) = self.deadline {
+                wait_until(deadline + Duration::from_nanos(INTERVAL * 2));
+                self.delayed = true;
+            }
+        }
+        let targets = self.clock.targets(self.deadline, self.len);
+        for (slot, target) in self.jobs[..self.len].iter_mut().zip(targets) {
+            let job = slot.take().expect("one job per staged wait");
+            let (request, suboptimal) = d.copy_job(self.acquire, self.handle, job, &[])?;
+            self.clock.dispatch(target);
+            let reply = request.on_private(&d.owner.private, &d.pool, self.present);
+            let status = d.record(reply);
+            if status == Status::SUBOPTIMAL_KHR || (status == Status::SUCCESS && suboptimal) {
+                d.pool.report(Status::SUBOPTIMAL_KHR);
+            } else {
+                status.result()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn abort(&mut self, error: Status) -> Status {
+        let error = self.direct.stop(error);
+        for slot in &mut self.jobs[..self.len] {
+            if let Some(job) = slot.take() {
+                // SAFETY: staging already consumed its wait. The release
+                // follows that submission on the same private queue.
+                let status = unsafe { job.release(&[], vk::Fence::null()) };
+                if status != Status::SUCCESS {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "framegen-vulkan: batch release failed {status:?}"
+                    );
+                }
+            }
+        }
+        self.len = 0;
+        error
+    }
+}
+
+pub(in crate::layer::swapchain) struct Scheduled {
+    size: usize,
+    worker: Option<Mailbox<Box<Group>, Box<Group>>>,
+    group: Option<Box<Group>>,
+}
+
+impl Scheduled {
+    pub fn new(size: usize) -> Result<Self> {
+        let worker = Mailbox::start(|mut group: Box<Group>| {
+            if let Err(error) = group.deliver() {
+                let _ = group.abort(error);
+            }
+            group.len = 0;
+            group
+        })?;
+        Ok(Self {
+            size,
+            worker: Some(worker),
+            group: None,
+        })
+    }
+
+    pub fn attach(mut self, direct: Direct, state: &State, handle: vk::SwapchainKHR) -> Self {
+        self.group = Some(Box::new(Group {
+            direct,
+            acquire: state.acquire,
+            present: state.lower.present,
+            handle,
+            jobs: std::array::from_fn(|_| None),
+            len: 0,
+            clock: Clock::new(),
+            deadline: None,
+            delayed: false,
+        }));
+        self
+    }
+
+    pub fn pending(&self) -> bool {
+        self.worker.as_ref().is_some_and(Mailbox::pending)
+    }
+
+    pub fn resolve(&mut self, block: bool) -> Status {
+        if self.group.is_none() {
+            let Some(worker) = self.worker.as_mut() else {
+                return FAILED;
+            };
+            match worker.receive(block) {
+                Ok(Some(group)) => self.group = Some(group),
+                Ok(None) if worker.pending() => return Status::NOT_READY,
+                _ => return FAILED,
+            }
+        }
+        self.group
+            .as_ref()
+            .unwrap()
+            .direct
+            .failure
+            .unwrap_or(Status::SUCCESS)
+    }
+
+    fn send(&mut self) -> Result<()> {
+        let worker = self.worker.as_mut().ok_or(FAILED)?;
+        let mut group = self.group.take().ok_or(FAILED)?;
+        group.deadline = (group.len == self.size).then(|| group.clock.reserve(self.size));
+        let deadline = group.deadline;
+        worker.submit(group)?;
+        if let Some(deadline) = deadline {
+            wait_until(deadline);
+        }
+        Ok(())
+    }
+
+    pub fn present(&mut self, call: present::Managed<'_>) -> Status {
+        let previous = self.resolve(true);
+        let Some(group) = self.group.as_mut() else {
+            return FAILED;
+        };
+        if previous != Status::SUCCESS {
+            return group.direct.reject(call, previous);
+        }
+        if let Err(error) = group.stage(call) {
+            return group.abort(error);
+        }
+        if group.len == self.size {
+            if let Err(error) = self.send() {
+                return error;
+            }
+        }
+        Status::SUCCESS
+    }
+
+    pub fn flush(&mut self) {
+        if self.group.as_ref().is_some_and(|group| group.len > 0) {
+            let _ = self.send();
+        }
+        let _ = self.resolve(true);
+    }
+
+    pub fn join(&mut self) -> Result<()> {
+        self.flush();
+        drop(self.worker.take());
+        self.group.as_ref().map(|_| ()).ok_or(FAILED)
+    }
+
+    pub fn finish(mut self) -> Result<Direct> {
+        self.join()?;
+        let group = self.group.take().ok_or(FAILED)?;
+        group.clock.report(self.size);
+        Ok(group.direct)
+    }
+}

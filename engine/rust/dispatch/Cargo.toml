@@ -6,11 +6,12 @@ publish = false
 license = "GPL-3.0-only"
 
 [dependencies]
+fgvk-policy = { path = "../policy", optional = true }
 ash = { version = "0.38", default-features = false, features = ["debug"] }
 
 [features]
 driver-probe = ["ash/linked"]
-layer-probe = []
+layer-probe = ["dep:fgvk-policy"]
 
 [[example]]
 name = "queue-probe"

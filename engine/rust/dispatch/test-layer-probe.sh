@@ -51,6 +51,36 @@ check_chain() {
     fi
 }
 
+# Check source groups and the minimum spacing measured just before lower
+# presentation. A real stall may cause a restart in any run.
+check_batches() {
+    local size=$1
+    awk -v size="$size" -v test="$wsi" '
+        /framegen-vulkan: batch size=/ {
+            ++cycles
+            delete stat
+            for (i = 3; i <= NF; i++) {
+                split($i, field, "=")
+                stat[field[1]] = field[2] + 0
+            }
+            failed = test == "batch-failure" && cycles == 1
+            head = failed ? 6 : 4
+            tail = failed ? 0 : 20
+            full = int(head / size) + int(tail / size)
+            short = (head % size != 0) + (tail % size != 0)
+            if (stat["size"] != size || stat["planned"] < 1 ||
+                stat["planned"] + stat["restarted"] != full ||
+                stat["partial"] != short || stat["dispatched"] != (failed ? 3 : 24) ||
+                stat["min_gap_ns"] < 16666666 ||
+                (test == "late" && cycles == 1 && !stat["restarted"])) bad = 1
+        }
+        END {exit bad || cycles != 2}
+    ' "$log" || {
+        echo "framegen-vulkan: unexpected worker timing or batch counts in $log" >&2
+        exit 1
+    }
+}
+
 for order in "$probe:$validation" "$validation:$probe"; do
     for mode in layer reuse; do
         log="$out/${order%%:*}-$mode.log"
@@ -80,7 +110,14 @@ if [[ ${1:-} == --wsi ]]; then
     "${build[@]}" --features driver-probe --example private-probe
     ulimit -c 0
     for order in "$probe:$validation" "$validation:$probe"; do
-        for wsi in xcb xlib wayland private acquired copied worker cancelled ahead enqueued suboptimal retry drain; do
+        for wsi in xcb xlib wayland private acquired copied worker cancelled ahead enqueued suboptimal retry drain batch2 batch3 late batch5 batch-failure; do
+            case "$wsi" in
+                batch2) group=2 ;;
+                batch3|batch-failure) group=3 ;;
+                late) group=4 ;;
+                batch5) group=5 ;;
+                *) group=0 ;;
+            esac
             log="$out/${order%%:*}-$wsi.log"
             echo "framegen-vulkan: testing $wsi with $order"
             env -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u VK_ADD_LAYER_PATH \
@@ -96,6 +133,8 @@ if [[ ${1:-} == --wsi ]]; then
                     else
                         [[ -n $DISPLAY && $DISPLAY != "$2" ]]
                     fi
+                    unset FGVK_RUST_PROBE_BATCH
+                    if (( $5 > 0 )); then export FGVK_RUST_PROBE_BATCH="$5"; fi
                     case "$1" in
                         xcb|xlib|wayland)
                             exec vkcube --wsi "$1" --c 60 --width 320 --height 180 --suppress_popups ;;
@@ -104,18 +143,18 @@ if [[ ${1:-} == --wsi ]]; then
                     esac
                     export FGVK_RUST_PROBE_PRIVATE=1 FGVK_RUST_PROBE_FAULT="$1"
                     exec "$4/private-probe" "$2"
-                ' probe-client "$wsi" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "$out" >"$log" 2>&1 || {
+                ' probe-client "$wsi" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "$out" "$group" >"$log" 2>&1 || {
                     tail -n 40 "$log" >&2
                     exit 1
                 }
             case "$wsi" in
-                private|worker|suboptimal|retry)
+                private|worker|suboptimal|retry|batch2|batch3|late|batch5)
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
                     check_count 'copies=24 timeline=24 retired=24$' 2
                     check_count 'client private frames=24 released=1' 2
                     check_count 'copy slots=3 reused=21 tail=3$' 2
                     check_count 'private lower image released' 0 ;;
-                acquired|copied|cancelled|ahead|enqueued|drain)
+                acquired|copied|cancelled|ahead|enqueued|drain|batch-failure)
                     acquired=30
                     timeline=4
                     retired=3
@@ -130,6 +169,11 @@ if [[ ${1:-} == --wsi ]]; then
                     if [[ $wsi == drain ]]; then timeline=5; fi
                     if [[ $wsi =~ ^(cancelled|enqueued|drain)$ ]]; then
                         frames=4
+                        check_count 'deferred failure reached acquire$' 1
+                    elif [[ $wsi == batch-failure ]]; then
+                        frames=6
+                        acquired=32
+                        timeline=6
                         check_count 'deferred failure reached acquire$' 1
                     elif [[ $wsi == ahead ]]; then
                         frames=4
@@ -170,7 +214,12 @@ if [[ ${1:-} == --wsi ]]; then
             else
                 check_count 'rejected wait drained$' 0
             fi
-            check_count 'rejected wait drain failed|private probe failed' 0
+            if (( group > 0 )); then
+                check_batches "$group"
+            else
+                check_count 'batch size=' 0
+            fi
+            check_count 'rejected wait drain failed|batch release failed|private probe failed|early source return' 0
             if [[ ! $wsi =~ ^(xcb|xlib|wayland)$ ]]; then
                 check_count 'lower verified=24 pixels=1382400$' 1
                 check_count 'lower mismatch|lower verification failed' 0
@@ -182,7 +231,7 @@ if [[ ${1:-} == --wsi ]]; then
             fi
             check_count 'probe swapchain destroy' "$created"
             check_chain 1 1
-            grep -E 'framegen-vulkan: (native|managed|private images|lower verified|worker joined)' "$log"
+            grep -E 'framegen-vulkan: (native|managed|private images|lower verified|worker joined|batch size)' "$log"
         done
     done
 fi
