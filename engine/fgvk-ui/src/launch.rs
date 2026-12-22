@@ -61,6 +61,12 @@ pub fn plan(
     })
 }
 
+/// The installed CLI helper of this executable.
+pub fn cli_helper() -> Option<PathBuf> {
+    let binary = std::env::current_exe().ok()?;
+    helper_path("fgvk-cli", |_| None, Some(&binary)).ok()
+}
+
 /// Resolves the helper from `FGVK_LAUNCH_HELPER`, else from the installed layout.
 fn helper_path(
     name: &str,

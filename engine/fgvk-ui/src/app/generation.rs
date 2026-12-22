@@ -1,9 +1,10 @@
 use super::{hint, parse_in_range, section, slider_commit, text_commit, App, Status};
 use crate::config::{self, Mode, Output, Profile, ProfileKey};
-use crate::dll_locate;
 use crate::theme;
-use egui::{Button, Stroke, StrokeKind, Ui};
+use crate::{dll_check, dll_locate};
+use egui::{Button, RichText, Stroke, StrokeKind, Ui};
 use std::ops::RangeInclusive;
+use std::path::Path;
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 
@@ -153,7 +154,11 @@ impl App {
         let lossless = !profile.optical_flow;
         let mut on = lossless;
         if ui.checkbox(&mut on, "Use Lossless Scaling").changed() {
-            let result = self.config.set_optical_flow(&profile.key, !on);
+            let result = if on {
+                self.enable_lossless(profile)
+            } else {
+                self.config.set_optical_flow(&profile.key, true)
+            };
             self.report(result);
         }
         hint(
@@ -182,8 +187,11 @@ impl App {
         let dll = profile.dll.as_deref().unwrap_or_default();
         let typed = text_commit(ui, &mut self.dll_text, dll, 360.0, "Path to Lossless.dll");
         if let Some(text) = typed.filter(|text| text.trim() != dll.trim()) {
-            let result = self.config.set_dll(&profile.key, &text);
-            self.report(result);
+            self.use_dll(&profile.key, Path::new(text.trim()));
+        }
+        if let Some(problem) = self.dll_check.check(Path::new(dll)).problem() {
+            let palette = theme::current(ui.ctx());
+            ui.label(RichText::new(problem).color(palette.error));
         }
         let (browse, locate) = ui
             .horizontal(|ui| {
@@ -222,7 +230,7 @@ impl App {
         }
         hint(
             ui,
-            "Needed for frame generation. Nothing is searched automatically. Restart the game to apply.",
+            "Only a DLL with the Vulkan models is accepted. Restart the game to apply.",
         );
     }
 
@@ -252,18 +260,35 @@ impl App {
         }
     }
 
-    fn use_dll(&mut self, key: &ProfileKey, path: &std::path::Path) {
+    /// Lossless Scaling turns on only with a DLL it can run with.
+    fn enable_lossless(&mut self, profile: &Profile) -> Result<(), String> {
+        let configured = profile.dll.as_deref().map(Path::new);
+        let path = dll_check::choose(configured, dll_locate::locate_from_env, |path| {
+            self.dll_check.check(path)
+        })?;
+        if configured != Some(&path) {
+            let text = path.to_str().ok_or(NOT_UTF8)?;
+            self.config.set_dll(&profile.key, text)?;
+        }
+        self.config.set_optical_flow(&profile.key, false)
+    }
+
+    pub(super) fn use_dll(&mut self, key: &ProfileKey, path: &Path) {
+        if let Some(problem) = self.dll_check.check(path).problem() {
+            self.status = Status::Error(problem.to_owned());
+            return;
+        }
         match path.to_str() {
             Some(text) => {
                 let result = self.config.set_dll(key, text);
                 self.report(result);
             }
-            None => {
-                self.status = Status::Error("The Lossless.dll path is not valid UTF-8.".to_owned())
-            }
+            None => self.status = Status::Error(NOT_UTF8.to_owned()),
         }
     }
 }
+
+const NOT_UTF8: &str = "The Lossless.dll path is not valid UTF-8.";
 
 /// Turning one on turns the other off. With both off, the renderer picks the output.
 const OUTPUT_ROUTES: [(Output, &str, &str); 2] = [

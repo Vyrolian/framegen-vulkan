@@ -27,7 +27,7 @@ framegen-vulkan activates on the next launch of a matched process. Games without
 
 ### Frame generation backend
 
-The Lossless backend (`optical_flow = false`) requires Lossless Scaling's `Lossless.dll`, from its `lsfg-vk` branch in Steam (**Properties** > **Betas**). If framegen-vulkan reports it missing, set `dll` to the `Lossless.dll` path (Browse or Auto-locate in the settings window), then restart the game. framegen-vulkan never searches for it on its own.
+The Lossless backend (`optical_flow = false`) requires Lossless Scaling's `Lossless.dll`, from its `lsfg-vk` branch in Steam (**Properties** > **Betas**). Turning on **Use Lossless Scaling** checks the configured DLL, looks in the Steam libraries if that one does not work, and stays off if none has the Vulkan models. The settings window also shows a message when the DLL of a profile has gone missing or changed to another branch. A game started with a missing DLL gets no picture, so fix the path or turn Lossless Scaling off first. The Renderer never searches for the DLL on its own.
 
 The built-in optical-flow interpolator is the default. It uses the same Frame generation multiplier, runs without `Lossless.dll`, and fixes Flow Scale at 100%. Check **Use Lossless Scaling** to select it for the current profile at the next game launch. The profile keeps its Flow scale, Performance mode and Lossless.dll path when you switch back to the built-in interpolator.
 
@@ -52,7 +52,7 @@ The window has these controls:
 | Performance mode | `performance_mode` for the selected profile, shown while Use Lossless Scaling is checked. |
 | Use Lossless Scaling | `optical_flow = false` for the selected profile. Selects the backend at the next game launch. |
 | FP16 | `allow_fp16` for the selected profile. Off uses FP32. When enabled, the renderer checks whether the game's GPU supports FP16. Speed depends on the model and GPU. Restart the game to apply. |
-| Lossless.dll | The selected profile's `dll` path. Browse opens the desktop file picker. Auto-locate searches Steam libraries, including those in `libraryfolders.vdf`. Clear the field to unset the path. |
+| Lossless.dll | The selected profile's `dll` path. Browse opens the desktop file picker. Auto-locate searches Steam libraries, including those in `libraryfolders.vdf`. The window saves only a DLL with the Vulkan models. |
 
 Typed values apply when you press Enter or leave the field. Sliders apply when you release them, and buttons apply at once. Live settings change a running game; restart-only settings apply the next time the game starts. See [Applying changes](#applying-changes).
 

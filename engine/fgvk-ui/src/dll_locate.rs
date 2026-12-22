@@ -1,5 +1,5 @@
-//! Finds Lossless.dll in the Steam libraries when the user presses Auto-locate. Nothing here runs on
-//! its own: the renderer uses only the configured path.
+//! Finds Lossless.dll in the Steam libraries when the user presses Auto-locate or turns Lossless
+//! Scaling on. Nothing here runs on its own: the renderer uses only the configured path.
 
 use std::fs;
 use std::path::{Path, PathBuf};

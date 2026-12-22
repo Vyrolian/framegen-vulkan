@@ -9,6 +9,7 @@ use crate::capture_ui::Captures;
 use crate::config::{
     Config, ConfigView, FpsMemory, Profile, ProfileKey, Settings, DEFAULT_PROFILE_DELETE,
 };
+use crate::dll_check;
 use crate::launcher_conf::LauncherConf;
 use crate::live;
 use crate::picker::Picker;
@@ -45,7 +46,6 @@ struct NameEdit {
 
 pub struct App {
     config: Config,
-    /// The command that opened this window, for the launch option.
     /// The standalone launcher's `launcher.conf`, which holds the Logging switches.
     launcher: LauncherConf,
     selected: usize,
@@ -60,6 +60,7 @@ pub struct App {
     target_text: Option<String>,
     quality: Option<f64>,
     dll_text: Option<String>,
+    dll_check: dll_check::Checker,
     /// The open file picker's answer: Some(path), or None when it was cancelled.
     dll_pick: Option<(ProfileKey, Receiver<Option<PathBuf>>)>,
     new_game: String,
@@ -105,6 +106,7 @@ impl App {
             target_text: None,
             quality: None,
             dll_text: None,
+            dll_check: dll_check::Checker::default(),
             dll_pick: None,
             new_game: String::new(),
             picker: None,
@@ -540,8 +542,6 @@ fn hint(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).small().color(palette.subtext0));
 }
 
-/// One note from the theme catalogue: problems in the error colour, the rest in the hint colour.
-
 fn default_name(profiles: &[Profile]) -> String {
     let taken = |name: &str| profiles.iter().any(|profile| profile.key.name == name);
     if !taken("New profile") {
@@ -633,6 +633,24 @@ mod tests {
             allow_fp16: false,
             optical_flow: true,
         }
+    }
+
+    #[test]
+    fn a_dll_that_cannot_work_is_never_saved() {
+        let folder = std::env::temp_dir().join(format!("fgvk-app-dll-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let conf = folder.join("conf.toml");
+        let text = "version = 2\n[[profile]]\nname = 'Alpha'\ndll = '/games/Lossless.dll'\n";
+        std::fs::write(&conf, text).unwrap();
+        let themes = Catalog::open(Err(String::new()), Err(String::new()));
+        let mut app = App::new(Ok(conf.clone()), None, Err(String::new()), themes);
+        let key = profile("Alpha").key;
+        for path in ["", "Lossless.dll", "/nonexistent/Lossless.dll"] {
+            app.use_dll(&key, std::path::Path::new(path));
+            assert!(matches!(&app.status, Status::Error(_)), "{path}");
+            assert_eq!(std::fs::read_to_string(&conf).unwrap(), text);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
