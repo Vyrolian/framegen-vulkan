@@ -7,6 +7,7 @@
 
 pub mod pacing;
 mod plan;
+pub mod profile;
 mod recovery;
 mod schedule;
 pub mod source;
@@ -131,6 +132,11 @@ impl Ordered {
     /// submission or successful preacquire cannot confirm a pending probe.
     pub fn transport_succeeded(&mut self) {
         self.recovery.success();
+    }
+
+    fn disable(&mut self) {
+        self.warmup = 0;
+        self.recovery.reset();
     }
 
     pub fn arm_recreation(&mut self) {
