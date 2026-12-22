@@ -60,16 +60,21 @@ impl Capture {
     pub(super) unsafe fn observe(
         &self,
         info: &vk::WaylandSurfaceCreateInfoKHR<'_>,
+        refresh: &Arc<super::Refresh>,
     ) -> Option<Arc<Mutex<Observer>>> {
-        if !enabled("FGVK_PACING_PROFILE_WAYLAND") {
-            return None;
-        }
+        super::super::ADAPTER.get()?;
+        let sink = if enabled("FGVK_PACING_PROFILE_WAYLAND") {
+            self.sink()
+        } else {
+            None
+        };
         // SAFETY: the surface owner removes the observer before lower destruction.
-        unsafe { Observer::new(info, self.sink()?) }.map(|o| Arc::new(Mutex::new(o)))
+        unsafe { Observer::new(info, sink, refresh.clone()) }.map(|o| Arc::new(Mutex::new(o)))
     }
 
     pub(super) fn start(&self, observer: Option<Arc<Mutex<Observer>>>) -> Option<Trace> {
         let sink = self.sink()?;
+        let observer = observer.filter(|_| enabled("FGVK_PACING_PROFILE_WAYLAND"));
         Some(Trace {
             context: sink.next.fetch_add(1, Relaxed),
             sink,
@@ -255,6 +260,13 @@ impl Drop for Sink {
     }
 }
 
+impl Trace {
+    /// Every output already requests feedback.
+    pub(in crate::layer) fn observes(&self) -> bool {
+        self.observer.is_some()
+    }
+}
+
 pub(in crate::layer) struct Trace {
     sink: Arc<Sink>,
     observer: Option<Arc<Mutex<Observer>>>,
@@ -334,7 +346,9 @@ impl Trace {
         };
         let requested = self.observer.as_ref().is_some_and(|observer| {
             crate::contain(false, || {
-                observer.lock().is_ok_and(|mut state| state.request(tag))
+                observer
+                    .lock()
+                    .is_ok_and(|mut state| state.request(Some(tag)))
             })
         });
         let start = now();

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+use crate::release;
+
 use super::{vk, Duration, Instant, Ordering, Plan, Result, Slots, Status, SLOTS};
 
 pub(in super::super) enum Delivery {
@@ -69,6 +71,9 @@ impl Plan {
             let wait = vk::SemaphoreWaitInfo::default()
                 .semaphores(std::slice::from_ref(&self.generated.timeline))
                 .values(std::slice::from_ref(&ready));
+            // SAFETY: the exchange owns this live timeline.
+            let running =
+                unsafe { device.get_semaphore_counter_value(self.generated.timeline)? } < ready;
             let complete = observe(deadline, extension, Instant::now, |budget| {
                 // SAFETY: submitted by the caller before publication. No
                 // exchange can retire while a packet is outstanding.
@@ -76,6 +81,9 @@ impl Plan {
             })?;
             if !complete {
                 return Ok(Delivery::RealOnly);
+            }
+            if running {
+                self.finished.set(self.source, release::now());
             }
 
             if released && self.replaceable {

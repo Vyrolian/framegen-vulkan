@@ -4,19 +4,23 @@
 //! The scheduling thread owns the active exchange and unpublished replacement.
 //! On mixed output only snapshots of submitted work cross to the worker.
 use super::{Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
-use crate::layer::settings::Settings;
+use crate::{
+    layer::{settings::Settings, surface::Refresh, swapchain::reflex::Reflex},
+    release::{self, Token},
+};
 use ash::vk;
 use fgvk_config::{Entry, Identity};
 use fgvk_policy::{
+    latency::{catch_up, Predictor, Release},
     pacing::{CapMode, Observation, Start},
     profile::{Backend, Context, Device, Drain, Handoff, Profile, Runtime, Startup, Support},
-    source::RateChange,
+    refresh::AutoCap,
     Pool,
 };
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -142,6 +146,82 @@ struct Counts {
     delivered: u64,
 }
 
+/// How one source meets its cap.
+#[derive(Clone, Copy)]
+pub(in crate::layer::swapchain::direct) struct Turn {
+    pub arrival: Instant,
+    /// The present returns no earlier. None leaves the cap to the
+    /// application's own release wait, or there is no cap.
+    pub deadline: Option<Instant>,
+    /// Where the application may start its next frame.
+    pub release_ns: u64,
+    /// No earlier than the predicted end of the GPU's queued work, or zero.
+    pub hold: u64,
+    /// Counts presents. Names this one's batch to the predictor.
+    pub source: u64,
+    /// The release controller is on, so an unawaited present ID is ignored.
+    pub delayed: bool,
+}
+
+/// Which surface and driver limiter this swapchain's cap follows.
+#[derive(Default)]
+struct Link {
+    refresh: Arc<Refresh>,
+    reflex: Option<Arc<Reflex>>,
+}
+
+/// The worker already waits for each batch before it spaces the outputs. The
+/// return of a wait that had to block marks the end of the batch.
+#[derive(Default)]
+pub(in crate::layer::swapchain::direct) struct Finished(Mutex<Option<(u64, u64)>>);
+
+impl Finished {
+    pub(in crate::layer::swapchain::direct) fn set(&self, source: u64, at_ns: u64) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((source, at_ns));
+    }
+    fn take(&self) -> Option<(u64, u64)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl Latency {
+    /// The predicted GPU release of the next source, or zero.
+    fn gpu(&mut self, arrival: u64, interval: u64, returned: Option<u64>) -> u64 {
+        let armed = std::mem::take(&mut self.armed);
+        let previous = std::mem::replace(&mut self.previous, arrival);
+        let finished = self.finished.take();
+        if interval == 0 {
+            self.predictor = None;
+            return 0;
+        }
+        let frame = interval as i64;
+        let predictor = self.predictor.get_or_insert_with(|| Predictor::new(frame));
+        // The release of this frame lies between the two arrivals.
+        if let Some(at) = returned.filter(|&at| at > previous && at <= arrival) {
+            predictor.arrival(self.source, at as i64, arrival as i64, frame, armed);
+        }
+        if let Some((source, at)) = finished {
+            predictor.batch_end(source, at as i64, frame);
+        }
+        let release = predictor.release(self.source + 1);
+        self.armed = release.is_some();
+        release.map_or(0, |at| at.max(0) as u64)
+    }
+}
+
+#[derive(Default)]
+struct Latency {
+    release: Release,
+    predictor: Option<Predictor>,
+    /// The latest batch that the output worker watched finish.
+    finished: Arc<Finished>,
+    source: u64,
+    previous: u64,
+    armed: bool,
+    gated: u64,
+    delayed: u64,
+}
+
 pub(in crate::layer::swapchain::direct) struct Live {
     pub(in crate::layer::swapchain::direct) runtime: Runtime<'static, Generator>,
     profiles: Profiles,
@@ -150,6 +230,13 @@ pub(in crate::layer::swapchain::direct) struct Live {
     origin: Instant,
     revision: u64,
     counts: Counts,
+    link: Link,
+    auto: AutoCap,
+    // The effective source cap of the latest present, or zero.
+    cap: f64,
+    logged: (f64, f64),
+    latency: Latency,
+    pub(in crate::layer::swapchain::direct) token: Token,
 }
 
 impl Live {
@@ -192,10 +279,24 @@ impl Live {
             profiles: profiles.clone(),
             selected,
             color,
-            origin: Instant::now(),
+            origin: release::instant(0),
             revision: 0,
             counts: Counts::default(),
+            link: Link::default(),
+            auto: AutoCap::default(),
+            cap: 0.0,
+            logged: (0.0, 0.0),
+            latency: Latency::default(),
+            token: Token::default(),
         })
+    }
+
+    pub(in crate::layer::swapchain::direct) fn attach(
+        &mut self,
+        refresh: Arc<Refresh>,
+        reflex: Option<Arc<Reflex>>,
+    ) {
+        self.link = Link { refresh, reflex };
     }
 
     fn now(&self) -> u64 {
@@ -206,18 +307,46 @@ impl Live {
         self.counts.replacements
     }
 
-    // Reserve on the producer before publishing this source.
+    pub(in crate::layer::swapchain::direct) fn finished(&self) -> Arc<Finished> {
+        self.latency.finished.clone()
+    }
+
+    fn log_cap(&mut self, automatic: bool) {
+        let hz = self.auto.refresh().unwrap_or(0.0);
+        let fps = if automatic { self.cap } else { 0.0 };
+        if (hz - self.logged.0).abs() > 0.5 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: uncapped auto cap refresh: hz={hz}"
+            );
+            self.logged.0 = hz;
+        }
+        if (fps - self.logged.1).abs() > 0.01 {
+            if automatic {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "framegen-vulkan: uncapped auto cap: fps={fps} configured={} reason=refresh",
+                    self.runtime.applied().effective_cap()
+                );
+            }
+            self.logged.1 = fps;
+        }
+    }
+
+    // Reserve on the producer before publishing this source. With `gate`,
+    // the application's own release wait can take over the cap.
     pub(in crate::layer::swapchain::direct) fn reserve(
         &mut self,
         device: &ash::Device,
-    ) -> Option<Instant> {
+        gate: bool,
+    ) -> Turn {
         let selected = self.profiles.settings.snapshot(false);
         let changed = match (&self.selected, &selected) {
             (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
             (None, None) => false,
             _ => true,
         };
-        let now = self.now();
+        let mut now = self.now();
         if changed {
             let mut next = selected.as_ref().map_or_else(
                 || Profile {
@@ -249,10 +378,48 @@ impl Live {
             self.selected = selected;
         }
         let p = self.runtime.applied();
-        let cap = p.effective_cap();
-        let pacer = &mut self.runtime.pacing;
-        let deadline = pacer.cap(now, f64::from(cap), RateChange::Restart);
-        pacer.observe(
+        let cap = self.auto.step(
+            p.effective_cap(),
+            p.resources.multiplier as usize,
+            p.active(),
+            || self.link.refresh.hz(),
+        );
+        self.cap = cap.fps;
+        self.log_cap(cap.automatic);
+        let reflex = self
+            .link
+            .reflex
+            .as_ref()
+            .is_some_and(|limit| limit.observe(p.active(), cap.fps));
+        let interval = self.interval();
+        let deadline = self.runtime.pacing.cap(now, cap.fps, cap.change);
+        let gated = gate && self.token.active();
+        if gated {
+            // The release wait holds at most three intervals.
+            if let Some(wake) = catch_up(now, deadline.return_ns, interval) {
+                release::sleep_until(wake);
+                now = self.now();
+            }
+            self.latency.gated += 1;
+        }
+        // A present after its deadline has a negative lead.
+        let lead = deadline.return_ns as i64 - now as i64 - deadline.late_ns as i64;
+        // The driver's limiter replaces this one. Never hold a game twice.
+        let delayed = gate && interval > 0 && p.active() && !reflex;
+        let delay = self.latency.release.update(delayed, lead, interval as i64);
+        let release_ns = deadline.return_ns + delay as u64;
+        self.latency.source += 1;
+        let hold = self.latency.gpu(
+            now,
+            if delayed { interval } else { 0 },
+            self.token.take_returned(),
+        );
+        self.latency.delayed += u64::from(delay > 0 || hold > release_ns);
+        if gate {
+            let next = delayed.then(|| release_ns.saturating_sub(interval));
+            self.token.set_acquire(next, hold);
+        }
+        self.runtime.pacing.observe(
             now,
             if p.active() {
                 Observation::Released
@@ -260,7 +427,24 @@ impl Live {
                 Observation::Inactive
             },
         );
-        (cap > 0).then(|| self.origin + Duration::from_nanos(deadline.return_ns))
+        Turn {
+            arrival: release::instant(now),
+            deadline: (interval > 0 && !gated && deadline.return_ns > now)
+                .then(|| release::instant(deadline.return_ns)),
+            release_ns,
+            hold,
+            source: self.latency.source,
+            delayed,
+        }
+    }
+
+    // The cap's period in nanoseconds, or zero without a cap.
+    fn interval(&self) -> u64 {
+        if self.cap > 0.0 {
+            (1e9 / self.cap) as u64
+        } else {
+            0
+        }
     }
 
     // Only replacement needs a host observation of the previous transfer.
@@ -368,11 +552,12 @@ impl Live {
     pub(in crate::layer::swapchain::direct) fn observe_ready(
         &self,
         device: &ash::Device,
+        capped: bool,
     ) -> Result<()> {
         let Some(period) = self.runtime.pacing.learned_period_ns() else {
             return Ok(());
         };
-        if !self.profiles.launcher || self.runtime.applied().effective_cap() != 0 {
+        if !self.profiles.launcher || capped {
             return Ok(());
         }
         let active = self.runtime.active();
@@ -394,36 +579,35 @@ impl Live {
         &mut self,
         deadline: Option<Instant>,
         outputs: usize,
-    ) -> [Instant; 5] {
+    ) -> ([Instant; 5], bool) {
         let now = self.now();
         let mut targets = [self.origin + Duration::from_nanos(now); 5];
-        let profile = self.runtime.applied();
+        let cap = self.cap;
+        let period = self.interval();
         let pacer = &mut self.runtime.pacing;
-        let cap = u64::from(profile.effective_cap());
         if outputs == 1 {
             pacer.reset_outputs();
-            return targets;
+            return (targets, false);
         }
-        let plan = deadline
-            .and_then(|at| {
-                pacer.capped(
-                    now,
-                    at.duration_since(self.origin).as_nanos() as u64,
-                    (cap * outputs as u64) as f64,
-                    outputs,
-                    CapMode::DetachedFixed,
-                )
-            })
-            .or_else(|| {
-                let period = 1_000_000_000u64.checked_div(cap).unwrap_or(0);
-                pacer.released(now, period, outputs, Start::JustInTime)
-            });
+        // Only a present ahead of its deadline spaces its outputs inside the
+        // cap interval. A slower source keeps its learned cadence.
+        let plan = deadline.and_then(|at| {
+            pacer.capped(
+                now,
+                at.duration_since(self.origin).as_nanos() as u64,
+                cap * outputs as f64,
+                outputs,
+                CapMode::DetachedFixed,
+            )
+        });
+        let capped = plan.is_some();
+        let plan = plan.or_else(|| pacer.released(now, period, outputs, Start::JustInTime));
         if let Some(batch) = plan {
             for (slot, target) in targets.iter_mut().zip(batch.targets()) {
                 *slot = self.origin + Duration::from_nanos(target);
             }
         }
-        targets
+        (targets, capped)
     }
 
     pub(in crate::layer::swapchain::direct) fn delivered(&mut self, generated: usize) {
@@ -447,6 +631,13 @@ impl Live {
             writeln!(std::io::stderr(),
             "framegen-vulkan: live history={} bypassed={} batches={} generated={} replacements={}",
             c.history, c.bypassed, c.batches, c.generated, c.replacements);
+        let _ = writeln!(
+            std::io::stderr(),
+            "framegen-vulkan: release gate gated={} delayed={} kinds={}",
+            self.latency.gated,
+            self.latency.delayed,
+            self.token.kinds()
+        );
         let (active, candidate) = self.runtime.into_contexts();
         // SAFETY: the worker joined and all submitted work was drained.
         unsafe {

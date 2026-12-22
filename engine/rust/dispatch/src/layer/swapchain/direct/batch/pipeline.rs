@@ -5,15 +5,18 @@
 //! Only the worker touches lower images. One completion reserves one set
 //! until the worker has submitted the last read and returned its release.
 use super::super::{
-    generation::{Caller, Exchange, Generated, Live, Previous},
+    generation::{Caller, Exchange, Finished, Generated, Live, Previous},
     Bridge, Direct, Factory, Job, Lane, Pool, SLOTS,
 };
 use super::{
     present, wait_until, with_stages, Group, Mailbox, Metadata, Result, Slots, Status, FAILED, MAX,
     UNSUPPORTED,
 };
-use crate::layer::surface::Trace;
-use ash::vk;
+use crate::{
+    layer::surface::Trace,
+    release::{self, Kind, GATE},
+};
+use ash::vk::{self, Handle};
 use std::{
     io::Write,
     mem,
@@ -40,6 +43,8 @@ pub(super) struct Plan {
     set: usize,
     replaceable: bool,
     published: Published,
+    source: u64,
+    finished: Arc<Finished>,
 }
 
 struct Packet {
@@ -189,6 +194,10 @@ impl Producer {
         }
     }
 
+    pub fn token(&self) -> &release::Token {
+        &self.live.token
+    }
+
     pub fn restore(self, d: &mut Direct) {
         let _ = writeln!(
             std::io::stderr(),
@@ -259,6 +268,8 @@ impl Producer {
         if !self.owner.queues.contains(&call.queue) {
             return UNSUPPORTED;
         }
+        // Taken before any work of this present submits.
+        let mark = release::enter_present(call.queue);
         // SAFETY: read the original singleton chain only during this call.
         let metadata = match unsafe { Metadata::read(call.chain, &self.modes, self.id2) } {
             Ok(value) if !value.timed() || self.timing => value,
@@ -275,9 +286,33 @@ impl Producer {
                 vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX | FIFO_LATEST_READY
             );
         self.mode = mode;
-        let arrival = Instant::now();
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
-        let deadline = self.live.reserve(&self.owner.device);
+        let turn = self.live.reserve(&self.owner.device, true);
+        let (arrival, deadline) = (turn.arrival, turn.deadline);
+        // Recorded before any sleep below. The game may already wait on it.
+        if let Some((semaphore, value)) = mark.filter(|_| turn.delayed) {
+            let token = &self.live.token;
+            if token.kinds() & (Kind::Semaphore as u32 | Kind::PresentId as u32) == 0 {
+                GATE.record(
+                    token,
+                    Kind::LastSubmit,
+                    semaphore.as_raw(),
+                    value,
+                    turn.release_ns,
+                    turn.hold,
+                    release::now(),
+                );
+            }
+        }
+        // DXVK gives every present an ID but waits on one only in FIFO modes.
+        let id = metadata.id().filter(|_| {
+            !turn.delayed
+                || !matches!(
+                    mode,
+                    vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
+                )
+        });
+        let (queue, swapchain) = (call.queue, call.swapchain);
         let set = self.next;
         let stage = with_stages(call.waits.len(), |masks| {
             let (mut job, bridge) =
@@ -325,17 +360,19 @@ impl Producer {
         };
         call.hand_off();
         let generated = self.live.runtime.active().snapshot(set);
-        let times = self.live.targets(deadline, count + 1);
+        let (times, capped) = self.live.targets(deadline, count + 1);
         let plan = Plan {
             epoch: self.live.epoch(),
             count,
             generated,
             times,
             arrival,
-            capped: deadline.is_some(),
+            capped,
             set,
             replaceable,
             published: self.published.clone(),
+            source: turn.source,
+            finished: self.live.finished(),
         };
         let overlap = plan.released() && !synchronous;
         if overlap {
@@ -369,9 +406,25 @@ impl Producer {
         if let Some(deadline) = deadline {
             wait_until(deadline);
         }
-        if synchronous {
-            return self.collect(worker, true, 0);
+        let status = if synchronous {
+            self.collect(worker, true, 0)
+        } else {
+            Status::SUCCESS
+        };
+        // Arm last. The application's next submission or ID wait follows.
+        let token = &self.live.token;
+        match id {
+            Some(id) => GATE.record(
+                token,
+                Kind::PresentId,
+                swapchain.as_raw(),
+                id,
+                turn.release_ns,
+                turn.hold,
+                release::now(),
+            ),
+            None => release::arm(token, queue, turn.release_ns, turn.hold),
         }
-        Status::SUCCESS
+        status
     }
 }

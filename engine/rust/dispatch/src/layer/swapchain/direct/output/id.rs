@@ -152,6 +152,10 @@ impl Metadata {
         self.timing.is_some()
     }
 
+    /// The application's non-zero present ID.
+    pub(in crate::layer::swapchain::direct) fn id(&self) -> Option<u64> {
+        self.id.as_ref()?.value.filter(|&id| id != 0)
+    }
     pub(in crate::layer::swapchain::direct) fn identified(self) -> bool {
         self.id.is_some()
     }

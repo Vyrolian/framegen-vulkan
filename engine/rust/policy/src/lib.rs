@@ -5,10 +5,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod latency;
 pub mod pacing;
 mod plan;
 pub mod profile;
 mod recovery;
+pub mod refresh;
 mod schedule;
 pub mod source;
 pub mod timeline;

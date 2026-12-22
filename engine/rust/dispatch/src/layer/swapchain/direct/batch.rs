@@ -143,14 +143,10 @@ impl Group {
         } else if let Some(Exchange::Live(live)) = &mut d.resources.generator {
             if generated > 0 {
                 self.operation = "readiness";
-                live.observe_ready(&d.owner.device)?;
+                live.observe_ready(&d.owner.device, deadline.is_some())?;
             }
-            Some(Slots::new(
-                live.targets(deadline, outputs),
-                outputs,
-                deadline.is_none(),
-                self.previous_start,
-            ))
+            let (times, capped) = live.targets(deadline, outputs);
+            Some(Slots::new(times, outputs, !capped, self.previous_start))
         } else {
             None
         };
@@ -211,6 +207,11 @@ impl Group {
                 "real-present"
             };
             let trace = d.trace.take();
+            if index == generated && !trace.as_ref().is_some_and(|t| t.observes()) {
+                if let Some(sampler) = &mut d.sampler {
+                    sampler.before_present();
+                }
+            }
             let ordinal = d.copies;
             let submit = || {
                 let reply = request.on_private(&d.owner.private, &d.pool, self.present);
@@ -345,6 +346,11 @@ impl Scheduled {
         self
     }
 
+    /// The release state of the producer that owns the application's thread.
+    pub fn token(&self) -> Option<&crate::release::Token> {
+        self.producer.as_ref().map(|p| p.token())
+    }
+
     pub fn pending(&self) -> bool {
         self.worker.as_ref().is_some_and(Mailbox::pending)
     }
@@ -378,7 +384,7 @@ impl Scheduled {
         let worker = self.worker.as_mut().ok_or(FAILED)?;
         let mut group = self.group.take().ok_or(FAILED)?;
         group.deadline = match &mut group.direct.resources.generator {
-            Some(Exchange::Live(live)) => live.reserve(&group.direct.owner.device),
+            Some(Exchange::Live(live)) => live.reserve(&group.direct.owner.device, false).deadline,
             Some(Exchange::Scripted(g)) if group.len + g.count() == self.size => {
                 Some(group.clock.reserve(self.size))
             }

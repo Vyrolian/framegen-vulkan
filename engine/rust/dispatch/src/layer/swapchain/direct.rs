@@ -24,6 +24,7 @@ use crate::{
     loader, present,
     private::{Private, Timeline},
     registry::Registry,
+    release,
     transport::{Commands, CopyTarget, Job, Pool},
     wsi,
 };
@@ -171,6 +172,19 @@ impl Factory {
                 None,
                 false,
             ));
+            if created.reflex {
+                if let Some(notify) =
+                    (lower.get_proc)(lower.handle, c"vkQueueNotifyOutOfBandNV".as_ptr())
+                {
+                    super::reflex::mark_queue(
+                        mem::transmute::<
+                            unsafe extern "system" fn(),
+                            vk::PFN_vkQueueNotifyOutOfBandNV,
+                        >(notify),
+                        worker.unwrap_or(graphics).handle,
+                    );
+                }
+            }
             let probe = |key| {
                 if independent {
                     Err(std::env::VarError::NotPresent)
@@ -352,6 +366,12 @@ impl Factory {
             }
         };
         let trace = state.origins.trace(app.surface);
+        let reflex = state
+            .reflex
+            .track(self.device.handle(), handle, state.sleep_mode);
+        if let Some(generation::Exchange::Live(live)) = &mut resources.generator {
+            live.attach(state.origins.refresh(app.surface), reflex);
+        }
         if self.sharing.is_some() {
             if let (Some(clock), Some(trace)) = (self.clock, trace.as_ref()) {
                 // SAFETY: the device and timestamp-capable mixed family are live.
@@ -360,6 +380,7 @@ impl Factory {
         }
         let direct = Direct {
             trace,
+            sampler: state.origins.sampler(app.surface),
             owner: self.clone(),
             pool,
             resources,
@@ -686,6 +707,7 @@ impl Storage {
 
 pub(super) struct Direct {
     trace: Option<crate::layer::surface::Trace>,
+    sampler: Option<crate::layer::surface::Sampler>,
     owner: Arc<Factory>,
     pool: Arc<Pool>,
     resources: Storage,
@@ -1344,6 +1366,13 @@ pub(super) enum Route {
 }
 
 impl Route {
+    fn token(&self) -> Option<&release::Token> {
+        match self {
+            Self::Single(_) => None,
+            Self::Scheduled(schedule) => schedule.token(),
+        }
+    }
+
     pub(super) fn present(&mut self, state: &State, call: present::Managed<'_>) -> Status {
         match self {
             Self::Single(direct) => direct.present(state, call),
@@ -1420,8 +1449,14 @@ impl wsi::Application for Route {
         false
     }
     fn release_in_ns(&mut self) -> Option<u64> {
-        None
+        let now = release::now();
+        let at = self.token()?.acquire_release(now)?;
+        Some(at.saturating_sub(now))
     }
-    fn released(&mut self, _: u64, _: bool) {}
+    fn released(&mut self, held: u64, expired: bool) {
+        if let Some(token) = self.token().filter(|_| !expired) {
+            token.acquire_returned(held > 0);
+        }
+    }
     fn observe_internal_acquire(&mut self) {}
 }

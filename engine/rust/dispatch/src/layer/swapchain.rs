@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Per-device WSI forwarding and opt-in private copy probe.
 mod direct;
+mod reflex;
 use super::{dispatch_key, Alloc, Proc, DEVICES, FAILED};
 use crate::{
     contain,
@@ -10,6 +11,7 @@ use crate::{
     present,
     private::Idle,
     registry::{Entry, Registry, Removed},
+    release::{self, GATE},
     wsi,
 };
 use ash::vk::{self, Handle, Result as Status};
@@ -40,9 +42,31 @@ pub(super) fn wrap(name: &[u8], lower: Proc) -> Proc {
             proc_address!(release_khr, vk::PFN_vkReleaseSwapchainImagesEXT)
         }
         b"vkQueuePresentKHR" => proc_address!(queue_present, vk::PFN_vkQueuePresentKHR),
+        b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => {
+            proc_address!(submit2, vk::PFN_vkQueueSubmit2)
+        }
+        b"vkWaitSemaphores" | b"vkWaitSemaphoresKHR" => {
+            proc_address!(wait_semaphores, vk::PFN_vkWaitSemaphores)
+        }
+        b"vkWaitForPresentKHR" => proc_address!(wait_present, vk::PFN_vkWaitForPresentKHR),
+        b"vkWaitForPresent2KHR" => proc_address!(wait_present2, WaitForPresent2),
+        b"vkSetLatencySleepModeNV" => {
+            proc_address!(sleep_mode, vk::PFN_vkSetLatencySleepModeNV)
+        }
         _ => lower,
     }
 }
+
+/// VkPresentWait2InfoKHR, newer than the bindings.
+#[repr(C)]
+struct PresentWait2 {
+    s_type: vk::StructureType,
+    p_next: *const std::ffi::c_void,
+    present_id: u64,
+    timeout: u64,
+}
+type WaitForPresent2 =
+    unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *const PresentWait2) -> Status;
 
 pub(super) struct State {
     live: Registry<Route>,
@@ -56,6 +80,12 @@ pub(super) struct State {
     acquire: vk::PFN_vkAcquireNextImageKHR,
     acquire2: Option<vk::PFN_vkAcquireNextImage2KHR>,
     lower: present::Lower,
+    submit2: Option<vk::PFN_vkQueueSubmit2>,
+    wait_semaphores: Option<vk::PFN_vkWaitSemaphores>,
+    wait_present: Option<vk::PFN_vkWaitForPresentKHR>,
+    wait_present2: Option<WaitForPresent2>,
+    sleep_mode: Option<vk::PFN_vkSetLatencySleepModeNV>,
+    reflex: reflex::Swapchains,
     enumerated: AtomicU64,
     acquired: AtomicU64,
     presented: AtomicU64,
@@ -134,6 +164,22 @@ impl State {
                         resolve(c"vkQueueSubmit").ok_or(FAILED)?,
                     ),
                 },
+                submit2: mem::transmute::<Proc, Option<vk::PFN_vkQueueSubmit2>>(
+                    resolve(c"vkQueueSubmit2").or_else(|| resolve(c"vkQueueSubmit2KHR")),
+                ),
+                wait_semaphores: mem::transmute::<Proc, Option<vk::PFN_vkWaitSemaphores>>(
+                    resolve(c"vkWaitSemaphores").or_else(|| resolve(c"vkWaitSemaphoresKHR")),
+                ),
+                wait_present: mem::transmute::<Proc, Option<vk::PFN_vkWaitForPresentKHR>>(resolve(
+                    c"vkWaitForPresentKHR",
+                )),
+                wait_present2: mem::transmute::<Proc, Option<WaitForPresent2>>(resolve(
+                    c"vkWaitForPresent2KHR",
+                )),
+                sleep_mode: mem::transmute::<Proc, Option<vk::PFN_vkSetLatencySleepModeNV>>(
+                    resolve(c"vkSetLatencySleepModeNV"),
+                ),
+                reflex: reflex::Swapchains::default(),
                 enumerated: AtomicU64::new(0),
                 acquired: AtomicU64::new(0),
                 presented: AtomicU64::new(0),
@@ -357,6 +403,7 @@ unsafe extern "system" fn destroy(
     // SAFETY: the application owns retirement and has drained outstanding work.
     unsafe {
         let _ = with_state(device.as_raw(), |state| {
+            state.reflex.forget(swapchain);
             if let Some(removed) = state.live.remove(swapchain) {
                 if let Removed::Managed { context, .. } = removed {
                     if let Err(error) = context.retire(state, swapchain) {
@@ -472,6 +519,142 @@ unsafe extern "system" fn queue_present(
                     context.present(state, call)
                 }),
             )
+        })
+    }
+}
+
+unsafe extern "system" fn submit2(
+    queue: vk::Queue,
+    count: u32,
+    submits: *const vk::SubmitInfo2<'_>,
+    fence: vk::Fence,
+) -> Status {
+    // SAFETY: the application holds queue access and owns the arrays.
+    unsafe {
+        with_state(queue.as_raw(), |state| {
+            let Some(lower) = state.submit2 else {
+                return FAILED;
+            };
+            let all = if count == 0 || submits.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(submits, count as usize)
+            };
+            release::observe_submit(&GATE, queue, all, fence);
+            lower(queue, count, submits, fence)
+        })
+    }
+}
+
+unsafe extern "system" fn wait_semaphores(
+    device: vk::Device,
+    info: *const vk::SemaphoreWaitInfo<'_>,
+    timeout: u64,
+) -> Status {
+    // SAFETY: the caller owns the wait arrays for the call.
+    unsafe {
+        with_state(device.as_raw(), |state| {
+            let Some(lower) = state.wait_semaphores else {
+                return FAILED;
+            };
+            let started = release::now();
+            let status = lower(device, info, timeout);
+            if status != Status::SUCCESS || GATE.is_empty() {
+                return status;
+            }
+            let info = &*info;
+            // A wait for any value proves nothing about each of them.
+            if info.semaphore_count == 0
+                || info.semaphore_count > 1 && info.flags.contains(vk::SemaphoreWaitFlags::ANY)
+            {
+                return status;
+            }
+            let count = info.semaphore_count as usize;
+            let waited = std::slice::from_raw_parts(info.p_semaphores, count)
+                .iter()
+                .copied()
+                .zip(
+                    std::slice::from_raw_parts(info.p_values, count)
+                        .iter()
+                        .copied(),
+                );
+            let limit = release::limit(started, timeout);
+            match GATE.semaphores(waited, release::now(), limit) {
+                Some(release) => release.finish(limit, status),
+                None => status,
+            }
+        })
+    }
+}
+
+fn hold_present(
+    swapchain: vk::SwapchainKHR,
+    id: u64,
+    timeout: u64,
+    started: u64,
+    status: Status,
+) -> Status {
+    if !matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) || GATE.is_empty() {
+        return status;
+    }
+    let limit = release::limit(started, timeout);
+    match GATE.present(swapchain, id, release::now(), limit) {
+        Some(release) => release.finish(limit, status),
+        None => status,
+    }
+}
+
+unsafe extern "system" fn wait_present(
+    device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+    id: u64,
+    timeout: u64,
+) -> Status {
+    // SAFETY: forwarded unchanged.
+    unsafe {
+        with_state(device.as_raw(), |state| {
+            let Some(lower) = state.wait_present else {
+                return FAILED;
+            };
+            let started = release::now();
+            let status = lower(device, swapchain, id, timeout);
+            hold_present(swapchain, id, timeout, started, status)
+        })
+    }
+}
+
+unsafe extern "system" fn wait_present2(
+    device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+    info: *const PresentWait2,
+) -> Status {
+    // SAFETY: forwarded unchanged. The caller's info is live for the call.
+    unsafe {
+        with_state(device.as_raw(), |state| {
+            let Some(lower) = state.wait_present2 else {
+                return FAILED;
+            };
+            let started = release::now();
+            let status = lower(device, swapchain, info);
+            let info = &*info;
+            hold_present(swapchain, info.present_id, info.timeout, started, status)
+        })
+    }
+}
+
+unsafe extern "system" fn sleep_mode(
+    device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+    info: *const vk::LatencySleepModeInfoNV<'_>,
+) -> Status {
+    // SAFETY: the caller's info is null or live for the call.
+    unsafe {
+        with_state(device.as_raw(), |state| {
+            match (state.reflex.request(swapchain, info), state.sleep_mode) {
+                (Some(status), _) => status,
+                (None, Some(lower)) => lower(device, swapchain, info),
+                (None, None) => FAILED,
+            }
         })
     }
 }

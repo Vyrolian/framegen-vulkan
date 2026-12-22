@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! Refresh sources for the automatic cap. They bound output, never GPU load.
+use crate::source::RateChange;
+
+/// Every source passes this range. Anything outside it is unknown.
+pub fn in_range(hz: f64) -> Option<f64> {
+    (20.0..=1000.0).contains(&hz).then_some(hz)
+}
+
+/// wp_presentation reports zero for an unknown or variable refresh.
+pub fn from_period_ns(ns: u32) -> Option<f64> {
+    if ns == 0 {
+        return None;
+    }
+    in_range(1e9 / f64::from(ns))
+}
+
+/// wl_output reports its current mode in mHz, with zero for unknown.
+pub fn from_millihertz(mhz: u32) -> Option<f64> {
+    in_range(f64::from(mhz) / 1000.0)
+}
+
+/// Under variable refresh, use the mode of the output that showed the
+/// surface, else of the only output. A reported refresh period wins.
+pub fn output_millihertz(period_ns: u32, synced: u32, only: u32) -> u32 {
+    match (period_ns, synced) {
+        (0, 0) => only,
+        (0, synced) => synced,
+        _ => 0,
+    }
+}
+
+/// Dot clock over total pixels. Interlaced modes scan two fields per frame
+/// and doublescan repeats each line.
+pub fn from_mode(clock_hz: u32, htotal: u16, vtotal: u16, interlaced: bool, double: bool) -> f64 {
+    if clock_hz == 0 || htotal == 0 || vtotal == 0 {
+        return 0.0;
+    }
+    let hz = f64::from(clock_hz) / (f64::from(htotal) * f64::from(vtotal));
+    hz * if interlaced { 2.0 } else { 1.0 } / if double { 2.0 } else { 1.0 }
+}
+
+/// Whether this present asks the compositor for feedback.
+pub fn feedback_due(presents: u64, known: bool) -> bool {
+    presents.is_multiple_of(if known { 240 } else { 8 })
+}
+
+/// Whether this present reads the refresh again.
+pub fn query_due(presents: u64, known: bool) -> bool {
+    if known {
+        presents >= 64 && presents.is_multiple_of(240)
+    } else {
+        presents < 64 || presents.is_multiple_of(8)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cap {
+    pub fps: f64,
+    pub automatic: bool,
+    /// Moving between automatic values keeps the source boundary. A restart
+    /// would grant a free frame and deepen the GPU queue.
+    pub change: RateChange,
+}
+
+/// The effective source cap and whether the last one was automatic.
+#[derive(Default)]
+pub struct AutoCap {
+    presents: u64,
+    refresh: Option<f64>,
+    applied: bool,
+}
+
+impl AutoCap {
+    /// `eligible` requires active generation on the output worker. A user
+    /// cap at or below refresh / multiplier wins.
+    pub fn step(
+        &mut self,
+        user: u32,
+        multiplier: usize,
+        eligible: bool,
+        refresh: impl FnOnce() -> Option<f64>,
+    ) -> Cap {
+        if query_due(self.presents, self.refresh.is_some()) {
+            self.refresh = refresh();
+        }
+        self.presents += 1;
+        let user = f64::from(user);
+        let ceiling = self
+            .refresh
+            .filter(|_| eligible && multiplier >= 2)
+            .map(|hz| hz / multiplier as f64)
+            .filter(|&ceiling| user <= 0.0 || user > ceiling);
+        let automatic = ceiling.is_some();
+        let change = if automatic && self.applied {
+            RateChange::PreservePhase
+        } else {
+            RateChange::Restart
+        };
+        self.applied = automatic;
+        Cap {
+            fps: ceiling.unwrap_or(user),
+            automatic,
+            change,
+        }
+    }
+
+    pub fn refresh(&self) -> Option<f64> {
+        self.refresh
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_reject_unknown_and_implausible_rates() {
+        assert_eq!(from_period_ns(0), None);
+        assert_eq!(from_period_ns(1), None);
+        assert_eq!(from_period_ns(4_000_000), Some(250.0));
+        assert_eq!(from_millihertz(165_000), Some(165.0));
+        assert_eq!(from_millihertz(19_999), None);
+        assert_eq!(output_millihertz(4_000_000, 240_000, 60_000), 0);
+        assert_eq!(output_millihertz(0, 240_000, 60_000), 240_000);
+        assert_eq!(output_millihertz(0, 0, 60_000), 60_000);
+        assert_eq!(from_mode(148_500_000, 2200, 1125, false, false), 60.0);
+        assert_eq!(from_mode(148_500_000, 2200, 1125, true, false), 120.0);
+        assert_eq!(from_mode(148_500_000, 2200, 1125, false, true), 30.0);
+        assert_eq!(from_mode(0, 2200, 1125, false, false), 0.0);
+    }
+
+    #[test]
+    fn a_binding_user_cap_wins_and_a_loose_one_does_not() {
+        let mut cap = AutoCap::default();
+        let hz = || Some(240.0);
+        assert_eq!(cap.step(0, 2, true, hz).fps, 120.0);
+        assert_eq!(cap.step(60, 2, true, hz).fps, 60.0);
+        assert_eq!(cap.step(120, 2, true, hz).fps, 120.0);
+        assert!(!cap.step(120, 2, true, hz).automatic);
+        assert_eq!(cap.step(200, 2, true, hz).fps, 120.0);
+        assert_eq!(cap.step(0, 4, true, hz).fps, 60.0);
+        // Generation off, or no output worker, leaves the user's value.
+        assert_eq!(cap.step(200, 2, false, hz).fps, 200.0);
+        assert_eq!(cap.step(0, 2, false, hz).fps, 0.0);
+        assert_eq!(AutoCap::default().step(0, 2, true, || None).fps, 0.0);
+    }
+
+    #[test]
+    fn only_consecutive_automatic_caps_preserve_the_source_phase() {
+        let mut cap = AutoCap::default();
+        let hz = || Some(240.0);
+        assert_eq!(cap.step(0, 2, true, hz).change, RateChange::Restart);
+        assert_eq!(cap.step(0, 3, true, hz).change, RateChange::PreservePhase);
+        assert_eq!(cap.step(30, 3, true, hz).change, RateChange::Restart);
+        assert_eq!(cap.step(0, 3, true, hz).change, RateChange::Restart);
+    }
+
+    #[test]
+    fn a_known_rate_is_read_rarely_and_can_become_unknown() {
+        let mut cap = AutoCap::default();
+        let mut reads = 0;
+        for present in 0..481u64 {
+            let _ = cap.step(0, 2, true, || {
+                reads += 1;
+                (present < 480).then_some(240.0)
+            });
+        }
+        assert_eq!(reads, 3);
+        assert_eq!(cap.refresh(), None);
+    }
+}

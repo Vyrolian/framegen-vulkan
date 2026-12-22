@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! Moves a source cap from the application's present call to the wait that
+//! starts its next frame. Holding the present stalls every later submission
+//! of a D3D12 queue thread. See "Low-latency source cap" in RUST-RENDERER.md.
+//!
+//! A present registers a token. The application's own successful wait on that
+//! token sleeps until the release point. An application that never waits on
+//! one keeps the ordinary present hold.
+use ash::vk::{self, Handle};
+use std::{
+    cell::RefCell,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+    },
+    time::{Duration, Instant},
+};
+
+const ACTIVATION: u32 = 2;
+/// D3D12 queues three frames by default. Allow for scheduling jitter.
+const OUTSTANDING: u32 = 6;
+const CAPACITY: usize = 32;
+/// Bounds teardown and stale handle reuse.
+const MAX_DELAY: u64 = 250_000_000;
+const MAX_AGE: u64 = 1_000_000_000;
+const HOUR: u64 = 3_600_000_000_000;
+
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    // Zero stays free to mean "none" in the owner's atomics.
+    *EPOCH.get_or_init(|| Instant::now() - Duration::from_nanos(1))
+}
+
+pub fn now() -> u64 {
+    epoch().elapsed().as_nanos() as u64
+}
+
+pub fn instant(ns: u64) -> Instant {
+    epoch() + Duration::from_nanos(ns)
+}
+
+pub fn sleep_until(ns: u64) {
+    let wait = ns.saturating_sub(now());
+    if wait > 0 {
+        std::thread::sleep(Duration::from_nanos(wait));
+    }
+}
+
+/// End of a caller's timeout. Very long timeouts are unbounded.
+pub fn limit(started: u64, timeout: u64) -> u64 {
+    if timeout >= HOUR {
+        u64::MAX
+    } else {
+        started.saturating_add(timeout)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Semaphore = 1,
+    PresentId = 2,
+    LastSubmit = 4,
+}
+const ACQUIRE: u32 = 8;
+
+#[derive(Default)]
+pub struct Owner {
+    retired: AtomicBool,
+    run: AtomicU32,
+    outstanding: AtomicU32,
+    kinds: AtomicU32,
+    acquire: AtomicU64,
+    acquire_hold: AtomicU64,
+    returned: AtomicU64,
+}
+
+impl Owner {
+    /// Two consumed tokens and a bounded backlog prove that the application
+    /// starts its frames through these waits.
+    pub fn active(&self) -> bool {
+        !self.retired.load(Relaxed)
+            && self.run.load(Relaxed) >= ACTIVATION
+            && self.outstanding.load(Relaxed) <= OUTSTANDING
+    }
+
+    pub fn kinds(&self) -> u32 {
+        self.kinds.load(Relaxed)
+    }
+
+    /// Release point for an application that waits on no token.
+    /// The GPU hold only moves it later.
+    pub fn set_acquire(&self, at: Option<u64>, hold: u64) {
+        self.acquire.store(at.unwrap_or(0), Relaxed);
+        self.acquire_hold.store(hold, Relaxed);
+    }
+
+    pub fn acquire_release(&self, now: u64) -> Option<u64> {
+        let tokens = Kind::Semaphore as u32 | Kind::PresentId as u32 | Kind::LastSubmit as u32;
+        let at = self.acquire.load(Relaxed);
+        if at == 0 || self.kinds() & tokens != 0 {
+            return None;
+        }
+        Some(at.max(self.acquire_hold.load(Relaxed)).min(now + MAX_DELAY))
+    }
+
+    pub fn acquire_returned(&self, held: bool) {
+        if held {
+            self.kinds.fetch_or(ACQUIRE, Relaxed);
+        }
+        self.returned.store(now(), Relaxed);
+    }
+
+    /// When the latest release returned to the application, taken once.
+    pub fn take_returned(&self) -> Option<u64> {
+        Some(self.returned.swap(0, Relaxed)).filter(|&at| at != 0)
+    }
+
+    fn settle(&self) {
+        // Changed only under the registry lock.
+        let left = self.outstanding.load(Relaxed).saturating_sub(1);
+        self.outstanding.store(left, Relaxed);
+    }
+}
+
+/// One swapchain's identity. Dropping it retires its tokens, so a drain or a
+/// reused semaphore handle never sleeps for it.
+#[derive(Default)]
+pub struct Token(Arc<Owner>);
+
+impl std::ops::Deref for Token {
+    type Target = Arc<Owner>;
+    fn deref(&self) -> &Arc<Owner> {
+        &self.0
+    }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        self.0.retired.store(true, Relaxed);
+        GATE.forget(&self.0);
+    }
+}
+
+struct Entry {
+    kind: Kind,
+    key: u64,
+    value: u64,
+    deadline: u64,
+    registered: u64,
+    hold: u64,
+    owner: Weak<Owner>,
+}
+
+impl Entry {
+    fn point(&self, now: u64) -> u64 {
+        self.deadline.max(self.hold).min(now + MAX_DELAY)
+    }
+}
+
+pub struct Release {
+    pub at: u64,
+    /// None keeps the token: the caller's timeout ends first.
+    pub owner: Option<Arc<Owner>>,
+}
+
+impl Release {
+    /// Hold the calling thread, then return the wait's own result. A point
+    /// past the caller's timeout reports the timeout instead.
+    pub fn finish(self, limit: u64, status: vk::Result) -> vk::Result {
+        sleep_until(self.at.min(limit));
+        let Some(owner) = self.owner else {
+            return vk::Result::TIMEOUT;
+        };
+        owner.returned.store(now(), Relaxed);
+        status
+    }
+}
+
+pub struct Gate {
+    entries: Mutex<Vec<Entry>>,
+    count: AtomicUsize,
+}
+
+pub static GATE: Gate = Gate::new();
+
+impl Gate {
+    const fn new() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count.load(Acquire) == 0
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Entry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        owner: &Arc<Owner>,
+        kind: Kind,
+        key: u64,
+        value: u64,
+        deadline: u64,
+        hold: u64,
+        now: u64,
+    ) {
+        let mut entries = self.lock();
+        // An equal or lower value means that the handle was reused. Older
+        // tokens can no longer be matched.
+        entries.retain(|e| {
+            let stale = e.kind == kind && e.key == key && e.value >= value
+                || now.saturating_sub(e.registered) > MAX_AGE;
+            if stale {
+                if let Some(owner) = e.owner.upgrade() {
+                    owner.settle();
+                }
+            }
+            !stale
+        });
+        // The application stopped waiting. Hold presents again, and keep a
+        // bounded backlog so that a later wait can be observed.
+        if owner.outstanding.load(Relaxed) >= OUTSTANDING {
+            owner.run.store(0, Relaxed);
+            let old = Arc::downgrade(owner);
+            match entries.iter().position(|e| e.owner.ptr_eq(&old)) {
+                Some(index) => {
+                    entries.remove(index);
+                    owner.settle();
+                }
+                None => owner.outstanding.store(0, Relaxed),
+            }
+        }
+        if entries.len() >= CAPACITY {
+            if let Some(owner) = entries.remove(0).owner.upgrade() {
+                owner.settle();
+            }
+        }
+        if entries.try_reserve(1).is_ok() {
+            entries.push(Entry {
+                kind,
+                key,
+                value,
+                deadline,
+                registered: now,
+                hold,
+                owner: Arc::downgrade(owner),
+            });
+            owner.outstanding.fetch_add(1, Relaxed);
+        }
+        self.count.store(entries.len(), Release);
+    }
+
+    fn satisfied(&self, now: u64, limit: u64, matches: impl Fn(&Entry) -> bool) -> Option<Release> {
+        let mut entries = self.lock();
+        let mut latest: Option<(u64, Arc<Owner>)> = None;
+        for entry in entries.iter() {
+            if !matches(entry) || now.saturating_sub(entry.registered) > MAX_AGE {
+                continue;
+            }
+            let Some(owner) = entry.owner.upgrade() else {
+                continue;
+            };
+            if owner.retired.load(Relaxed) {
+                continue;
+            }
+            let at = entry.point(now);
+            if latest.as_ref().is_none_or(|(old, _)| at > *old) {
+                latest = Some((at, owner));
+            }
+        }
+        if let Some((at, _)) = latest.as_ref().filter(|(at, _)| *at > limit) {
+            return Some(Release {
+                at: *at,
+                owner: None,
+            });
+        }
+        entries.retain(|e| {
+            if !matches(e) {
+                return true;
+            }
+            if let Some(owner) = e.owner.upgrade() {
+                owner.settle();
+                owner.run.fetch_add(1, Relaxed);
+                owner.kinds.fetch_or(e.kind as u32, Relaxed);
+            }
+            false
+        });
+        self.count.store(entries.len(), Release);
+        latest.map(|(at, owner)| Release {
+            at,
+            owner: Some(owner),
+        })
+    }
+
+    /// Call after a successful wait for all of these timeline values.
+    pub fn semaphores(
+        &self,
+        waited: impl Iterator<Item = (vk::Semaphore, u64)> + Clone,
+        now: u64,
+        limit: u64,
+    ) -> Option<Release> {
+        self.satisfied(now, limit, |e| {
+            e.kind != Kind::PresentId
+                && waited
+                    .clone()
+                    .any(|(s, value)| s.as_raw() == e.key && e.value <= value)
+        })
+    }
+
+    /// Call after a successful wait for a present ID, which also covers
+    /// every lower ID of the swapchain.
+    pub fn present(
+        &self,
+        swapchain: vk::SwapchainKHR,
+        id: u64,
+        now: u64,
+        limit: u64,
+    ) -> Option<Release> {
+        self.satisfied(now, limit, |e| {
+            e.kind == Kind::PresentId && e.key == swapchain.as_raw() && e.value <= id
+        })
+    }
+
+    fn forget(&self, owner: &Arc<Owner>) {
+        let mut entries = self.lock();
+        entries.retain(|e| {
+            e.owner
+                .upgrade()
+                .is_some_and(|live| !Arc::ptr_eq(&live, owner))
+        });
+        self.count.store(entries.len(), Release);
+    }
+}
+
+/// The timeline signal of a thread's last submission to a queue.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    queue: vk::Queue,
+    signal: Option<(vk::Semaphore, u64)>,
+}
+
+struct Armed {
+    owner: Arc<Owner>,
+    queue: vk::Queue,
+    deadline: u64,
+    hold: u64,
+}
+
+#[derive(Default)]
+struct Thread {
+    armed: Option<Armed>,
+    marks: [Mark; 4],
+    next: usize,
+}
+
+thread_local! {
+    static THREAD: RefCell<Thread> = RefCell::default();
+}
+
+fn with_thread<R>(call: impl FnOnce(&mut Thread) -> R) -> Option<R> {
+    // A thread can still submit from a destructor after its storage ended.
+    THREAD
+        .try_with(|t| t.try_borrow_mut().ok().map(|mut t| call(&mut t)))
+        .ok()
+        .flatten()
+}
+
+/// Only the submission right after a present can carry its token.
+pub fn arm(owner: &Arc<Owner>, queue: vk::Queue, deadline: u64, hold: u64) {
+    with_thread(|t| {
+        t.armed = Some(Armed {
+            owner: owner.clone(),
+            queue,
+            deadline,
+            hold,
+        })
+    });
+}
+
+/// A present takes the mark on entry, so none carries an earlier frame's.
+pub fn enter_present(queue: vk::Queue) -> Option<(vk::Semaphore, u64)> {
+    with_thread(|t| {
+        t.armed = None;
+        t.marks
+            .iter_mut()
+            .find(|m| m.queue == queue)
+            .and_then(|m| m.signal.take())
+    })
+    .flatten()
+}
+
+fn timeline(infos: &[vk::SemaphoreSubmitInfo<'_>]) -> Option<(vk::Semaphore, u64)> {
+    infos
+        .iter()
+        .rev()
+        .find(|s| s.semaphore != vk::Semaphore::null() && s.value != 0)
+        .map(|s| (s.semaphore, s.value))
+}
+
+/// # Safety
+/// The submissions and their arrays must be readable, as vkQueueSubmit2
+/// requires of its caller.
+pub unsafe fn observe_submit(
+    gate: &Gate,
+    queue: vk::Queue,
+    submits: &[vk::SubmitInfo2<'_>],
+    fence: vk::Fence,
+) {
+    fn signals<'a>(s: &'a vk::SubmitInfo2<'a>) -> &'a [vk::SemaphoreSubmitInfo<'a>] {
+        if s.signal_semaphore_info_count == 0 || s.p_signal_semaphore_infos.is_null() {
+            return &[];
+        }
+        // SAFETY: the caller supplies a readable array for each nonzero count.
+        unsafe {
+            std::slice::from_raw_parts(
+                s.p_signal_semaphore_infos,
+                s.signal_semaphore_info_count as usize,
+            )
+        }
+    }
+    let armed = with_thread(|t| {
+        if let Some(last) = submits.last() {
+            let index = t
+                .marks
+                .iter()
+                .position(|m| m.queue == queue)
+                .unwrap_or_else(|| {
+                    let index = t.next;
+                    t.next = (index + 1) % t.marks.len();
+                    index
+                });
+            t.marks[index] = Mark {
+                queue,
+                signal: timeline(signals(last)),
+            };
+        }
+        t.armed.take()
+    })
+    .flatten();
+    let Some(armed) = armed.filter(|a| a.queue == queue && fence == vk::Fence::null()) else {
+        return;
+    };
+    let [only] = submits else {
+        return;
+    };
+    if only.command_buffer_info_count != 0 || only.wait_semaphore_info_count != 0 {
+        return;
+    }
+    let [signal] = signals(only) else {
+        return;
+    };
+    if let Some((semaphore, value)) = timeline(std::slice::from_ref(signal)) {
+        gate.record(
+            &armed.owner,
+            Kind::Semaphore,
+            semaphore.as_raw(),
+            value,
+            armed.deadline,
+            armed.hold,
+            now(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+    fn semaphore(raw: u64) -> vk::Semaphore {
+        vk::Semaphore::from_raw(raw)
+    }
+    fn wait(gate: &Gate, value: u64, now: u64, limit: u64) -> Option<Release> {
+        gate.semaphores([(semaphore(7), value)].into_iter(), now, limit)
+    }
+    fn token(gate: &Gate, owner: &Arc<Owner>, value: u64, deadline: u64, now: u64) {
+        gate.record(owner, Kind::Semaphore, 7, value, deadline, 0, now);
+    }
+
+    #[test]
+    fn two_waits_activate_and_an_abandoned_backlog_deactivates() {
+        let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
+        for value in 1..=2 {
+            assert!(!owner.active());
+            token(&gate, &owner, value, 10, 0);
+            assert_eq!(wait(&gate, value, 0, u64::MAX).unwrap().at, 10);
+        }
+        assert!(owner.active());
+        assert_eq!(owner.kinds(), Kind::Semaphore as u32);
+        for value in 3..=9 {
+            token(&gate, &owner, value, 10, 0);
+        }
+        assert!(!owner.active());
+        assert_eq!(gate.lock().len(), OUTSTANDING as usize);
+    }
+
+    #[test]
+    fn a_short_timeout_keeps_the_token_and_its_gpu_hold() {
+        let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
+        gate.record(&owner, Kind::LastSubmit, 7, 1, MS, 7 * MS, 0);
+        let first = wait(&gate, 1, 2 * MS, 3 * MS).unwrap();
+        assert!(first.owner.is_none());
+        assert_eq!(first.at, 7 * MS);
+        let second = wait(&gate, 1, 6 * MS, u64::MAX).unwrap();
+        assert!(second.owner.is_some());
+        assert_eq!(second.at, 7 * MS);
+        assert!(gate.is_empty());
+    }
+
+    #[test]
+    fn unrelated_older_and_retired_tokens_never_hold() {
+        let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
+        token(&gate, &owner, 5, 10 * MS, 0);
+        assert!(wait(&gate, 4, 0, u64::MAX).is_none());
+        assert!(gate
+            .present(vk::SwapchainKHR::from_raw(7), 9, 0, u64::MAX)
+            .is_none());
+        // A stale registration is consumed without a delay.
+        assert!(wait(&gate, 5, MAX_AGE + 1, u64::MAX).is_none());
+        token(&gate, &owner, 6, 10 * MS, 0);
+        gate.forget(&owner);
+        assert!(gate.is_empty());
+        token(&gate, &owner, 6, 900 * MS, 0);
+        assert_eq!(wait(&gate, 6, 0, u64::MAX).unwrap().at, MAX_DELAY);
+    }
+
+    #[test]
+    fn present_ids_cover_lower_ids_and_reused_values_replace_old_tokens() {
+        let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
+        let chain = vk::SwapchainKHR::from_raw(3);
+        for (id, deadline) in [(1, 10), (2, 20), (3, 30)] {
+            gate.record(&owner, Kind::PresentId, 3, id, deadline, 0, 0);
+        }
+        assert_eq!(gate.present(chain, 2, 0, u64::MAX).unwrap().at, 20);
+        gate.record(&owner, Kind::PresentId, 3, 1, 40, 0, 0);
+        assert_eq!(gate.lock().len(), 1);
+        assert_eq!(owner.outstanding.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn only_the_next_signal_only_submission_carries_the_token() {
+        let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
+        let queue = vk::Queue::from_raw(1);
+        let signal = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(semaphore(7))
+            .value(4)];
+        let command = [vk::CommandBufferSubmitInfo::default()];
+        let plain = [vk::SubmitInfo2::default().signal_semaphore_infos(&signal)];
+        let work = [plain[0].command_buffer_infos(&command)];
+        // SAFETY: all arrays are live, and nothing reaches Vulkan.
+        let submit = |queue, submits: &[vk::SubmitInfo2<'_>]| unsafe {
+            observe_submit(&gate, queue, submits, vk::Fence::null())
+        };
+        arm(&owner, queue, 10, 0);
+        submit(queue, &work);
+        submit(queue, &plain);
+        assert!(gate.is_empty());
+        arm(&owner, queue, 10, 0);
+        submit(vk::Queue::from_raw(2), &plain);
+        submit(queue, &plain);
+        assert!(gate.is_empty());
+        arm(&owner, queue, 10, 0);
+        submit(queue, &plain);
+        assert_eq!(wait(&gate, 4, 0, u64::MAX).unwrap().at, 10);
+        // The mark is per queue, taken once, and entering a present disarms.
+        arm(&owner, queue, 10, 0);
+        assert_eq!(enter_present(queue), Some((semaphore(7), 4)));
+        assert_eq!(enter_present(queue), None);
+        submit(queue, &plain);
+        assert!(gate.is_empty());
+    }
+
+    #[test]
+    fn acquire_fallback_stops_once_any_token_is_used() {
+        let owner = Owner::default();
+        assert_eq!(owner.acquire_release(0), None);
+        owner.set_acquire(Some(10), 25);
+        assert_eq!(owner.acquire_release(20), Some(25));
+        assert_eq!(owner.acquire_release(24), Some(25));
+        owner.kinds.store(Kind::LastSubmit as u32, Relaxed);
+        assert_eq!(owner.acquire_release(24), None);
+    }
+
+    #[test]
+    fn finite_timeouts_end_and_long_ones_do_not() {
+        assert_eq!(limit(5, 10), 15);
+        assert_eq!(limit(5, HOUR), u64::MAX);
+        assert_eq!(limit(5, u64::MAX), u64::MAX);
+    }
+}

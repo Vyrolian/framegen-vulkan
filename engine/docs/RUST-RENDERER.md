@@ -687,9 +687,53 @@ In a compressed batch both renderers place the generated slot midway between the
 
 The Rust worker waited on the reused copy slot's fence, read its timestamps and reset its fences after that wake. `Direct::recycle` now does this before the wait. In six headless runs of each build the median time from wake to acquire fell from about 45 to 36 µs for generated outputs and from 39 to 31 µs for real ones. The midpoint offset itself did not change measurably, because the generated wake varied from 7 to 43 µs between runs. In the game the offset at submission fell from between 47 and 49 µs to between 43 and 48 µs, but the median displayed midpoint error did not improve.
 
+### Automatic source cap
+
+Follow `UncappedAutoCap` and `Swapchain::prepareSourceCap`. The cap bounds output to what the monitor can show. It says nothing about GPU load.
+
+- While generation is active, use the refresh rate divided by the multiplier. A profile cap at or below that value wins. Without a known refresh the profile's own cap applies unchanged. Keep the value fractional.
+- Accept a refresh between 20 and 1000 Hz. On Wayland use the period from presentation feedback. Under variable refresh that period is zero, so use the current mode of the output that showed the surface, or of the only output. On X11 query RandR once for the monitor under most of the window, on a detached thread that never delays swapchain creation. When Xwayland's output has a `wl_output` of the same name, prefer its exact rate.
+- Ask for feedback on every eighth real present until a rate is known, then on every 240th. This does not need a pacing capture.
+- Moving between two automatic values keeps the source boundary. Any other change restarts it.
+- Space outputs inside the cap interval only when the source arrives before its deadline. A slower source keeps its learned cadence. Previously any nonzero cap selected cap spacing.
+
+`fgvk_policy::refresh` holds the rules and `layer/surface/refresh.rs` and `x11.rs` the sources. The refresh reported by an application's own present timing is not used. The X11 query has unit coverage only and has not run against a real X server.
+
+### Low-latency source cap
+
+Follow `release_gate.hpp` and `low_latency.hpp`. Sleeping in the present call stalls every later submission of a D3D12 queue thread. Hold the application's own wait before its next frame instead.
+
+- A present registers a token: the first signal-only `vkQueueSubmit2` that follows it on the same thread and queue, its present ID, or the timeline value that the thread last signalled on that queue. A successful `vkWaitSemaphores` or `vkWaitForPresent` for the token returns at the release point. A point past the caller's timeout keeps the token and returns `VK_TIMEOUT`.
+- Two consumed tokens activate the gate. More than six outstanding ones deactivate it, and presents hold the cap again. An application that waits on no token has its next acquire held instead. No hold exceeds 250 ms.
+- With a cap and generation, the release point follows the deadline by a delay that settles where presents arrive one margin early. It is also no earlier than the predicted end of the GPU's queued batch.
+- The predictor needs the end time of each batch. The attached provider does not report it, so the output worker records when its readiness wait returns, and only if that wait had to block.
+- Leave the delay and the prediction off while the application's Reflex mode is on.
+
+The tests replay more than 20,000 controller and predictor steps through C++ and Rust. A headless client compared both layers at 2560×1440 and 2× without Reflex. Input to GPU completion had a median of 4.6 ms in both at the automatic cap, 11.0 ms in Rust and 11.1 ms in C++ at about 103 FPS on a saturated GPU, and 19.6 and 19.9 ms at about 70 FPS. Without the prediction the 103 FPS case took 27.8 ms. The FIFO hold for a worker that waits for a free lower image is not ported.
+
+### Reflex
+
+- When a cap applies, raise the application's minimum interval in `vkSetLatencySleepModeNV` to the cap interval, so that the driver holds the game before it samples input. Send it again only when the interval changes. A null request clears it.
+- If the application enabled `VK_NV_low_latency2`, mark the private presentation queue as an out-of-band present queue. `FGVK_REFLEX_OUT_OF_BAND=off` disables this.
+- Pass all markers and the sleep call through unchanged.
+
+C++ also wraps every lower present in an out-of-band marker pair with the application's frame ID. Rust does not. The headless client measured each part with real Reflex calls at 2560×1440, 2× and a saturated GPU, in two alternating runs each:
+
+| Configuration | FPS | Median input to GPU completion | Median Reflex sleep |
+| --- | --- | --- | --- |
+| Neither part | 103.6, 103.7 | 27.6, 27.4 ms | 0.1, 0.3 ms |
+| Marker pairs only | 103.7, 103.7 | 27.5, 24.0 ms | 0.3, 4.0 ms |
+| Marked queue only | 104.0, 104.0 | 12.6, 12.7 ms | 7.3, 7.3 ms |
+| Both | 104.0, 103.9 | 12.7, 12.7 ms | 7.3, 7.3 ms |
+| C++ renderer | 103.5, 103.5 | 12.7, 12.6 ms | 7.4, 7.3 ms |
+
+Marker pairs also made no difference at 4×, or when the client sent its own out-of-band pair. At a 60 FPS cap they were 0.3 ms apart in one run each, within the spread between runs. The Frame Attribution section of the specification describes such pairs for frame generation, so reconsider them if a driver or game behaves differently. No game has been measured with this change.
+
+Validation occasionally reports that `vkLatencySleepNV` on the application's thread and a present or acquire on the worker use the swapchain at the same time. This appeared in Rust and not in two matching C++ runs, although C++ forwards the call in the same way. It is unresolved. AMD Anti-Lag and `FGVK_REFLEX_CAP` are not ported.
+
 ### Game comparison with the C++ renderer
 
-These are the Cyberpunk 2077 built-in benchmark results of 22 December 2026 on the RTX 4060 Laptop GPU with driver 620.85 on native Wayland, at 2× with identical game settings. The Rust renderer was the launcher build with the matched provider. The first two of its eight runs used the revision that forwards presentation fences. The other six also retire copy slots before the deadline. The C++ renderer was the installed 1.6.0 build, in four runs. All runs had pacing capture on. Two further C++ runs of the same build and settings are not in the table. One averaged 82.08 FPS with a median midpoint error of 75.5 µs, and ran 7% to 8% slow for its last third while the system's power service reported the CPU above its budget. The other ran about two hours before the rest and averaged 83.21 FPS with 56.0 µs. With both included the C++ means are 83.92 FPS and 56.0 µs. No run of these two Rust revisions is excluded. Runs of earlier Rust revisions are not in the table, because they had the presentation fence and acquire differences described above.
+These results predate the automatic cap, the low-latency release and the Reflex changes above. They are the Cyberpunk 2077 built-in benchmark results of 22 December 2026 on the RTX 4060 Laptop GPU with driver 620.85 on native Wayland, at 2× with identical game settings. The Rust renderer was the launcher build with the matched provider. The first two of its eight runs used the revision that forwards presentation fences. The other six also retire copy slots before the deadline. The C++ renderer was the installed 1.6.0 build, in four runs. All runs had pacing capture on. Two further C++ runs of the same build and settings are not in the table. One averaged 82.08 FPS with a median midpoint error of 75.5 µs, and ran 7% to 8% slow for its last third while the system's power service reported the CPU above its budget. The other ran about two hours before the rest and averaged 83.21 FPS with 56.0 µs. With both included the C++ means are 83.92 FPS and 56.0 µs. No run of these two Rust revisions is excluded. Runs of earlier Rust revisions are not in the table, because they had the presentation fence and acquire differences described above.
 
 | Metric | C++ mean (range), 4 runs | Rust mean (range), 8 runs |
 | --- | --- | --- |

@@ -40,6 +40,7 @@ impl Created {
             device,
             timeline: false,
             maintenance: false,
+            reflex: false,
             queues: None,
         }
     }
@@ -56,6 +57,8 @@ pub struct Created {
     pub device: Device,
     pub timeline: bool,
     pub maintenance: bool,
+    /// The application itself enabled VK_NV_low_latency2.
+    pub reflex: bool,
     /// Absent on native and compute-only devices.
     pub queues: Option<Queues>,
 }
@@ -265,6 +268,7 @@ impl Setup<'_> {
             }
             let maintenance_named = names.has(c"VK_EXT_swapchain_maintenance1")
                 || names.has(c"VK_KHR_swapchain_maintenance1");
+            let reflex = names.has(c"VK_NV_low_latency2");
             let required = Features {
                 timeline: self.settings.provisioned,
                 maintenance: maintenance.is_some(),
@@ -293,6 +297,7 @@ impl Setup<'_> {
                                     device,
                                     timeline: enabled.timeline,
                                     maintenance: maintenance_named && enabled.maintenance,
+                                    reflex,
                                     queues,
                                 })
                             })

@@ -21,6 +21,8 @@ pub mod present;
 pub mod private;
 pub mod queues;
 pub mod registry;
+#[cfg(feature = "layer-probe")]
+mod release;
 pub mod transport;
 pub mod wsi;
 
