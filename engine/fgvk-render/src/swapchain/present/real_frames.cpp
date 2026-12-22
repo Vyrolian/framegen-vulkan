@@ -243,7 +243,7 @@ void Swapchain::abandonInlineSourceFrame() {
 
 bool Swapchain::recordRenderSplitBegin(const vk::Vulkan& vk,
         const VkCommandBuffer command, RenderSlot& slot) {
-    if (!present_diagnostics::pacingGpuSplitProfileEnabled() || this->splitRenderUnavailable ||
+    if (!present_diagnostics::pacingGpuSplitProfileEnabled() || !present_diagnostics::pacingDetailEnabled() || this->splitRenderUnavailable ||
             !this->instance || this->destinationImages.empty() ||
             !this->instance->splitProfileEnabled(this->ctx.get()))
         return false;

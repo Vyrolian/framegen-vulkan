@@ -113,7 +113,7 @@ struct PresentMarker {
 }
 
 std::shared_ptr<void> createPresentMarker(const vk::Vulkan& vk, const bool calibration) noexcept {
-    const bool log = present_diagnostics::pacingProfileEnabled() &&
+    const bool log = present_diagnostics::pacingDetailEnabled() &&
         present_diagnostics::pacingGpuSplitProfileEnabled();
     const bool keep = realPresentLeadEnvironment() != 0;
     if (!log && !keep) return nullptr;

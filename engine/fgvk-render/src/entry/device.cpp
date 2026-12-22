@@ -657,7 +657,7 @@ namespace fgvk::layer::entry {
             if (vk.df().CreateSemaphore(device, &tailInfo, nullptr, &tail) == VK_SUCCESS)
                 privateQueue->tail = tail;
             // The submit history exists only with the pacing profile.
-            privateQueue->history = present_diagnostics::pacingProfileEnabled();
+            privateQueue->history = present_diagnostics::pacingDetailEnabled();
         }
         // The host acquire signal needs the tail timeline and both counter functions.
         // It is also refused for the device's lifetime after a failed import.

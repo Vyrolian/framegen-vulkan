@@ -210,7 +210,7 @@ void Swapchain::beginSourceDiagnostics(VkSwapchainKHR swapchain, DiagnosticsCloc
             this->pacingProfile->gpuMicroseconds(Profile::GpuReadback, gpu->cpuReadbackUs);
         }
     }
-    if (this->pacingProfile && present_diagnostics::pacingGpuSplitProfileEnabled() &&
+    if (this->pacingProfile && present_diagnostics::pacingGpuSplitProfileEnabled() && present_diagnostics::pacingDetailEnabled() &&
             this->instance && !this->destinationImages.empty()) {
         // Samples were collected after their fences signalled; reading them adds no GPU wait. The
         // backend half can complete before the render half is collected (the L5 poll reads batches

@@ -287,7 +287,7 @@ namespace fgvk::layer::entry {
         static thread_local CachedLower<PFN_vkQueueSubmit2, VkQueue> lower;
         const auto next = lower.get(queue, [&] { return lowerQueueCommand(queue, Name); });
         ReleaseGate::global().observeSubmit2(queue, submitCount, submits, fence);
-        if (!present_diagnostics::pacingProfileEnabled()) return next(queue, submitCount, submits, fence);
+        if (!present_diagnostics::pacingDetailEnabled()) return next(queue, submitCount, submits, fence);
         observeSubmitTags(queue, submitCount, submits);
         // The game's own submits carry the frame's start and end timestamps; fgvk's submits call the lower
         // function directly and are untouched. vkQueueSubmit (v1) is not probed: VKD3D-Proton submits with
@@ -702,7 +702,7 @@ namespace fgvk::layer::entry {
     // vkGetLatencyTimingsNV calls (the count, then up to 64 reports); each report with a new present ID is recorded.
     // Nothing here changes the sleep's result, and no other path calls it.
     void recordReflexTimings(const VkDevice device, const VkSwapchainKHR swapchain) {
-        if (!present_diagnostics::pacingProfileEnabled()) return;
+        if (!present_diagnostics::pacingDetailEnabled()) return;
         const auto attribution = ReflexPresentAttributionRegistry::find(swapchain);
         if (!attribution || !attribution->timing().due()) return;
         static thread_local CachedLower<PFN_vkGetLatencyTimingsNV, VkDevice> lower;
@@ -814,7 +814,7 @@ namespace fgvk::layer::entry {
         // With the pacing profile, every entry the driver returns is recorded, gated or not. Without the profile this is one
         // false test, and the call and its result are the same as before.
         const bool recorded = info && properties && properties->pPresentationTimings &&
-            present_diagnostics::pacingProfileEnabled();
+            present_diagnostics::pacingDetailEnabled();
         std::shared_ptr<OnScreenIds> ids;
         if (info && properties && properties->pPresentationTimings && OnScreenRegistry::anyActive())
             ids = OnScreenRegistry::find({handleBits(device), handleBits(info->swapchain)});

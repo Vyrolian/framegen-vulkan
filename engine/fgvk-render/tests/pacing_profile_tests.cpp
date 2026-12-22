@@ -645,6 +645,41 @@ int main() {
         tail.find("this must not replace") == std::string::npos && retainedSize <= captureLimit,
         "Wayland capture overwrote earlier phases, lost its limit marker or exceeded its bound");
     std::filesystem::remove(retained); // Release the RAM-backed fixture before the remaining scenarios.
+    // The light profile keeps the frame start marker, the present frame and display feedback, and no other call record.
+    const auto light = root / "light.log";
+    const auto lightChild = fork();
+    expect(lightChild >= 0, "cannot fork light profile regression");
+    if (lightChild == 0) {
+        setenv("FGVK_PACING_PROFILE", "1", 1);
+        setenv("FGVK_PACING_PROFILE_LIGHT", "1", 1);
+        setenv("FGVK_PACING_PROFILE_GPU", "0", 1);
+        setenv("FGVK_PACING_PROFILE_WAYLAND", "1", 1);
+        setenv("FGVK_PACING_PROFILE_LOG", light.c_str(), 1);
+        unsetenv("FGVK_LIVE_READINGS");
+        initializePacingRecorder();
+        const auto now = Clock::now();
+        recordReflexMarker(41, VK_LATENCY_MARKER_SIMULATION_START_NV, now);
+        recordReflexMarker(42, VK_LATENCY_MARKER_SIMULATION_END_NV, now);
+        recordReflexMarker(43, VK_LATENCY_MARKER_SIMULATION_START_NV, now, true);
+        recordReflexSleep(now, now, VK_SUCCESS);
+        { LayerCallSpan wait(LayerCall::QueueWaitIdle); }
+        { LayerCallSpan present(LayerCall::QueuePresent); }
+        const bool request = recordWaylandSample(1, {.event = WaylandEvent::Request, .id = 7});
+        const bool shown = recordWaylandSample(1, {.event = WaylandEvent::Presented, .id = 7});
+        flushPacingProfileForTests();
+        std::exit(request && shown ? 0 : 1);
+    }
+    expect(waitpid(lightChild, &childStatus, 0) == lightChild && WIFEXITED(childStatus) && WEXITSTATUS(childStatus) == 0,
+        "light profile regression failed");
+    const auto kept = read(light);
+    expect(kept.find("present_id=41 marker=0") != std::string::npos &&
+        kept.find("operation=pacing-profile-app-frame") != std::string::npos &&
+        kept.find("event=presented") != std::string::npos &&
+        kept.find("present_id=42") == std::string::npos && kept.find("present_id=43") == std::string::npos &&
+        kept.find("operation=pacing-profile-reflex-sleep") == std::string::npos &&
+        kept.find("operation=pacing-profile-call ") == std::string::npos &&
+        kept.find("event=request") == std::string::npos,
+        "light profile lost a kept record or wrote a detailed one");
     const auto trace = root / "detailed.log";
     const auto traceChild = fork();
     expect(traceChild >= 0, "cannot fork detailed trace regression");

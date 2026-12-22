@@ -238,7 +238,8 @@ void Swapchain::initializeGpuPacingProfile(backend::Instance& backend,
     // enables only its non-draining state and the context's own fence reads. They
     // run for the diagnostics log, and for the GPU release of low_latency (L5).
     // Retaining every completed sample is the log's alone.
-    const bool diagnostics = this->pacingProfile && present_diagnostics::pacingGpuSplitProfileEnabled();
+    const bool diagnostics = this->pacingProfile && present_diagnostics::pacingGpuSplitProfileEnabled() &&
+        present_diagnostics::pacingDetailEnabled();
     try {
         backend.enableSplitProfile(context, diagnostics);
     } catch (const std::exception& error) {

@@ -433,6 +433,14 @@ bool pacingProfileEnabled() {
     return value;
 }
 
+bool pacingDetailEnabled() {
+    static const bool value = [] {
+        const char* light = std::getenv("FGVK_PACING_PROFILE_LIGHT");
+        return pacingProfileEnabled() && !(light && std::string_view(light) == "1");
+    }();
+    return value;
+}
+
 void logPacingOutput(const uint64_t context, const VkSwapchainKHR swapchain,
         const PacingProfile::OutputSample& sample) noexcept {
     if (!pacingFrameTraceEnabled()) return;
@@ -610,7 +618,7 @@ ApplicationAcquireScope::~ApplicationAcquireScope() {
 
 void recordPacingAcquire(const bool host, const Clock::time_point enter, const Clock::time_point exit,
         const Clock::duration lockWait, const uint64_t tailWaitValue, const Clock::time_point tailSeen) noexcept {
-    if (!pacingProfileEnabled()) return;
+    if (!pacingDetailEnabled()) return;
     present_records::enqueue(trace_recorder::RecordKind::PacingAcquire, present_records::PacingAcquirePayload{
         .thread = trace_recorder::currentThreadId(), .enter = enter, .exit = exit, .host = host,
         .lockWaitNs = std::chrono::duration_cast<std::chrono::nanoseconds>(lockWait).count(),
@@ -628,7 +636,7 @@ void recordApplicationAcquireDriver(const uint64_t timeout, const VkResult resul
     auto& observation = applicationAcquireScope->observation;
     ++observation.lowerCalls;
     observation.lowerDuration += finished - started;
-    if (!pacingProfileEnabled()) return;
+    if (!pacingDetailEnabled()) return;
     present_records::PacingAcquireDriverPayload payload{.thread = trace_recorder::currentThreadId(),
         .callId = observation.callId, .attempt = observation.lowerCalls, .timeout = timeout,
         .started = started, .finished = finished, .result = result,
@@ -813,6 +821,8 @@ void recordReflexMarker(const uint64_t presentId, const VkLatencyMarkerNV marker
         const Clock::time_point at, const bool layer, const VkSwapchainKHR swapchain) noexcept {
     if (!pacingProfileEnabled() && !(liveReadingsEnabled() && !layer &&
             marker == VK_LATENCY_MARKER_SIMULATION_START_NV && swapchain && presentId)) return;
+    if (!pacingDetailEnabled() && (layer || (marker != VK_LATENCY_MARKER_SIMULATION_START_NV &&
+            marker != VK_LATENCY_MARKER_PRESENT_START_NV))) return;
     present_records::enqueue(trace_recorder::RecordKind::ReflexMarker, present_records::ReflexMarkerPayload{
         trace_recorder::currentThreadId(), presentId, marker, trace_recorder::nanoseconds(at), layer, swapchain});
 }
@@ -823,7 +833,7 @@ void recordLayerReflexMarker(const uint64_t presentId, const VkLatencyMarkerNV m
 
 void recordReflexSleep(const Clock::time_point entered, const Clock::time_point exited,
         const VkResult result) noexcept {
-    if (!pacingProfileEnabled()) return;
+    if (!pacingDetailEnabled()) return;
     present_records::enqueue(trace_recorder::RecordKind::ReflexSleep, present_records::ReflexSleepPayload{
         trace_recorder::currentThreadId(), entered, exited, result});
 }
@@ -880,6 +890,8 @@ void recordLiveSource(VkSwapchainKHR swapchain, uint64_t context, uint64_t sourc
 
 bool recordWaylandSample(const uint64_t token, const WaylandSample& sample) noexcept {
     if (!pacingProfileEnabled() && !liveReadingsEnabled()) return false;
+    if (!pacingDetailEnabled() && !liveReadingsEnabled() &&
+            (sample.event == WaylandEvent::Request || sample.event == WaylandEvent::Call)) return true;
     return present_records::enqueue(trace_recorder::RecordKind::WaylandSample,
         present_records::WaylandSamplePayload{token, sample});
 }
@@ -970,7 +982,7 @@ uint64_t lowerPresentId(const void* chain) noexcept {
 }
 
 LayerCallSpan::LayerCallSpan(const LayerCall callKind) noexcept : call(callKind) {
-    if (!pacingProfileEnabled()) return;
+    if (!pacingProfileEnabled() || (call != LayerCall::QueuePresent && !pacingDetailEnabled())) return;
     active = true;
     auto& state = layerThreadState();
     outermost = state.depth == 0;

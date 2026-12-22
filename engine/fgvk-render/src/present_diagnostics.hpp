@@ -29,6 +29,9 @@ namespace fgvk::layer::present_diagnostics {
 
     [[nodiscard]] uint64_t allocateContextId();
     [[nodiscard]] bool pacingProfileEnabled();
+    /// The profile without FGVK_PACING_PROFILE_LIGHT=1. The light profile keeps output times, display feedback, copy
+    /// timestamps, present frames and the simulation start and present start markers. It wraps no application call or submit.
+    [[nodiscard]] bool pacingDetailEnabled();
     [[nodiscard]] bool liveReadingsEnabled();
     [[nodiscard]] bool recordLiveMode(uint64_t context, uint64_t source, size_t multiplier) noexcept;
     void recordLiveSource(VkSwapchainKHR swapchain, uint64_t context, uint64_t source,
