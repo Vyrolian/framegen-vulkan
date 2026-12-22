@@ -19,36 +19,13 @@ const TIMING: Tag = Tag::from_raw(1_000_208_008);
 
 /// VkPresentTimingSurfaceCapabilitiesEXT, newer than the bindings.
 #[repr(C)]
-pub(in crate::layer) struct Timing {
+struct Timing {
     s_type: Tag,
     p_next: *mut std::ffi::c_void,
     supported: vk::Bool32,
     absolute: vk::Bool32,
     relative: vk::Bool32,
     stages: vk::Flags,
-}
-
-impl Default for Timing {
-    fn default() -> Self {
-        Self {
-            s_type: TIMING,
-            p_next: std::ptr::null_mut(),
-            supported: vk::FALSE,
-            absolute: vk::FALSE,
-            relative: vk::FALSE,
-            stages: 0,
-        }
-    }
-}
-
-impl Timing {
-    /// The first pixel leaving for the display, or else becoming visible.
-    pub(in crate::layer) fn stage(&self) -> Option<vk::Flags> {
-        [4, 8]
-            .into_iter()
-            .find(|stage| self.stages & stage != 0)
-            .filter(|_| self.supported == vk::TRUE && self.absolute == vk::TRUE)
-    }
 }
 
 /// The startup profile's choice. Every device of the process shares it.
@@ -166,20 +143,6 @@ mod tests {
             assert_eq!([timing.supported, timing.absolute, timing.relative], [0; 3]);
             assert_eq!(timing.stages, 0);
         }
-        let stage = |absolute, stages| {
-            let supported = vk::TRUE;
-            Timing {
-                supported,
-                absolute,
-                stages,
-                ..Default::default()
-            }
-            .stage()
-        };
-        assert_eq!(
-            [stage(1, 5), stage(1, 8), stage(1, 3), stage(0, 5)],
-            [Some(4), Some(8), None, None]
-        );
         // SAFETY: an empty chain is valid.
         assert!(!unsafe { withhold(&mut Default::default()) });
     }

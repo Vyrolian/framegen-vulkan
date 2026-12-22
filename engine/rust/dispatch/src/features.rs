@@ -24,36 +24,6 @@ pub(crate) struct Features {
     pub maintenance: bool,
 }
 
-/// VkPhysicalDevicePresentTimingFeaturesEXT, newer than the bindings.
-#[repr(C)]
-struct Timing {
-    s_type: Tag,
-    p_next: *mut c_void,
-    timing: vk::Bool32,
-    absolute: vk::Bool32,
-    relative: vk::Bool32,
-}
-
-/// Whether the application enabled presents at absolute times.
-///
-/// # Safety
-/// The chain must be a valid, acyclic VkDeviceCreateInfo chain.
-pub(crate) unsafe fn timed(head: *const c_void) -> bool {
-    let mut node = head.cast::<Header>();
-    // SAFETY: every node starts with the common header, and its tag fixes
-    // the type.
-    unsafe {
-        while let Some(header) = node.as_ref() {
-            if header.s_type == Tag::from_raw(1_000_208_000) {
-                let node = &*node.cast::<Timing>();
-                return node.timing == vk::TRUE && node.absolute == vk::TRUE;
-            }
-            node = header.p_next;
-        }
-    }
-    false
-}
-
 #[repr(C, align(16))]
 struct Block([MaybeUninit<u8>; 16]);
 

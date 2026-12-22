@@ -329,7 +329,6 @@ fn creation_error(error: Status) -> Status {
 /// One try at the lower swapchain. A rejected route is not tried again.
 struct Attempt {
     allow: Allow,
-    timed: bool,
     old: vk::SwapchainKHR,
 }
 
@@ -452,7 +451,6 @@ unsafe extern "system" fn create(
             }
             let mut attempt = Attempt {
                 allow: Allow::new(),
-                timed: true,
                 old,
             };
             let binding = state.origins.binding(app.surface);
@@ -475,21 +473,9 @@ unsafe extern "system" fn create(
                         return creation_error(error);
                     }
                 }
-                let mut adjusted = attempt.request(state, app, factory.as_deref());
-                let stage = factory
-                    .as_ref()
-                    .filter(|_| attempt.timed)
-                    .and_then(|f| f.timed_stage(app.surface));
-                if stage.is_some() {
-                    adjusted.flags |= vk::SwapchainCreateFlagsKHR::from_raw(direct::PRESENT_TIMING);
-                }
+                let adjusted = attempt.request(state, app, factory.as_deref());
                 let result = (state.create)(device, &adjusted, alloc, output);
                 if result != Status::SUCCESS {
-                    if stage.is_some() && result == Status::ERROR_INITIALIZATION_FAILED {
-                        attempt.timed = false;
-                        attempt.old = vk::SwapchainKHR::null();
-                        continue;
-                    }
                     let fresh = old == vk::SwapchainKHR::null()
                         && binding.as_ref().is_some_and(|b| b.unclaimed());
                     if attempt.next(result, direct, unadvertised && fresh) {
@@ -504,7 +490,7 @@ unsafe extern "system" fn create(
                 let published = contain(Err(FAILED), || match (&prepared, &factory) {
                     (Err(error), _) => Err(*error),
                     (Ok(Some((_, modes))), Some(factory)) => {
-                        factory.publish(state, handle, app, modes.clone(), stage)
+                        factory.publish(state, handle, app, modes.clone())
                     }
                     _ => state
                         .live

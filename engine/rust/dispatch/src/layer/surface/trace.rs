@@ -26,8 +26,7 @@ pub(super) use wayland::Observer;
 /// Identifies swapchains across the process.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-/// CLOCK_MONOTONIC in nanoseconds, or zero.
-pub(in crate::layer) fn now() -> u64 {
+pub(super) fn now() -> u64 {
     clock(libc::CLOCK_MONOTONIC)
 }
 

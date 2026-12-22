@@ -41,7 +41,6 @@ impl Created {
             timeline: false,
             maintenance: false,
             reflex: false,
-            timed: false,
             queues: None,
         }
     }
@@ -60,8 +59,6 @@ pub struct Created {
     pub maintenance: bool,
     /// The application itself enabled VK_NV_low_latency2.
     pub reflex: bool,
-    /// It also enabled VK_EXT_present_timing with absolute times.
-    pub timed: bool,
     /// Absent on native and compute-only devices.
     pub queues: Option<Queues>,
 }
@@ -274,10 +271,6 @@ impl Setup<'_> {
             let maintenance_named = names.has(c"VK_EXT_swapchain_maintenance1")
                 || names.has(c"VK_KHR_swapchain_maintenance1");
             let reflex = names.has(c"VK_NV_low_latency2");
-            // SAFETY: the caller's chain is valid through creation.
-            let timed = names.has(c"VK_EXT_present_timing")
-                && names.has(c"VK_KHR_calibrated_timestamps")
-                && unsafe { features::timed(request.p_next) };
             let required = Features {
                 timeline: self.settings.provisioned,
                 maintenance: maintenance.is_some(),
@@ -307,7 +300,6 @@ impl Setup<'_> {
                                     timeline: enabled.timeline,
                                     maintenance: maintenance_named && enabled.maintenance,
                                     reflex,
-                                    timed,
                                     queues,
                                 })
                             })

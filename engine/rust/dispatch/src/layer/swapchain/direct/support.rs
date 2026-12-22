@@ -3,9 +3,8 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Check additions against both WSI and ordinary image creation limits.
 use super::{loader, Result, FAILED, UNSUPPORTED};
-use crate::layer::surface::Timing;
 use ash::vk::{self, ImageUsageFlags as Usage, Result as Status};
-use std::{mem, ptr};
+use std::mem;
 
 #[derive(Clone)]
 pub(super) struct Queries {
@@ -13,7 +12,6 @@ pub(super) struct Queries {
     properties: Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
     physical: vk::PhysicalDevice,
     images: Option<vk::PFN_vkGetPhysicalDeviceImageFormatProperties2>,
-    capabilities: Option<vk::PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>,
     surface: vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
     format: vk::PFN_vkGetPhysicalDeviceImageFormatProperties,
 }
@@ -49,13 +47,6 @@ impl Queries {
                     instance.handle,
                     c"vkGetPhysicalDeviceImageFormatProperties2".as_ptr(),
                 )),
-                capabilities: mem::transmute::<
-                    vk::PFN_vkVoidFunction,
-                    Option<vk::PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>,
-                >((instance.get_proc)(
-                    instance.handle,
-                    c"vkGetPhysicalDeviceSurfaceCapabilities2KHR".as_ptr(),
-                )),
                 surface: mem::transmute::<
                     unsafe extern "system" fn(),
                     vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
@@ -76,22 +67,6 @@ impl Queries {
             .result()
             .ok()?;
         Some(supported == vk::TRUE)
-    }
-
-    /// The stage that a present on this surface can reach at an absolute time.
-    /// The driver reports one if the compositor has commit timing.
-    pub(super) fn timed_stage(&self, surface: vk::SurfaceKHR) -> Option<u32> {
-        let mut timing = Timing::default();
-        let mut caps = vk::SurfaceCapabilities2KHR {
-            p_next: ptr::from_mut(&mut timing).cast(),
-            ..Default::default()
-        };
-        let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(surface);
-        // SAFETY: the surface is live and the chain is correctly tagged.
-        unsafe { self.capabilities?(self.physical, &info, &mut caps) }
-            .result()
-            .ok()?;
-        timing.stage()
     }
 
     pub(super) fn proprietary_nvidia(&self) -> bool {
@@ -293,7 +268,6 @@ mod tests {
             present,
             properties: None,
             images: None,
-            capabilities: None,
             surface,
             format,
         }

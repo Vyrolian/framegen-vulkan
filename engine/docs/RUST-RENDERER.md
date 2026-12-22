@@ -599,28 +599,20 @@ Rejected: a 4% lower cap until 50 outputs later, which rested on two chosen numb
 
 One run each on the RTX 4060 Laptop GPU.
 
-### Commit timing in FIFO
+### Commit timing in FIFO, rejected
 
-A compositor with `wp_commit_timing_manager_v1` can hold an output until a given time. The driver then reports absolute times in `VkPresentTimingSurfaceCapabilitiesEXT`. In that case, and if the application's device enabled `VK_EXT_present_timing` with `presentAtAbsoluteTime` and `VK_KHR_calibrated_timestamps`, the lower swapchain is created with the timing flag and every FIFO output carries the time at which it should be shown (`swapchain/direct/aim.rs`). VKD3D-Proton enables both, DXVK does not, so this covers D3D12 games. The application still sees no timing support, and its own request on a swapchain that has one stays as it is.
+Commit `86e05327` gave every FIFO output of a D3D12 game its display time through `VK_EXT_present_timing`, where the driver reported absolute times. The time was the output's slot plus one output step, and the driver passed exactly that to KWin 6.8.4 as `wp_commit_timer_v1.set_timestamp`, next to the usual FIFO barrier. In headless KWin at 60 and 240 Hz no output was lost. On the real 240 Hz display it was worse than plain FIFO.
 
-The time is the output's scheduled slot plus the step to the next output. Generated and real outputs get the same allowance for their way to the display, so a late wake-up or a slow copy inside that step does not move them. It costs up to one output step of latency. The worker still sends each output at its slot. If the compositor needs longer than one step, the output is shown as soon as it can be, as without a time.
+Cyberpunk 2077 benchmark at 2x, RTX 4060 Laptop GPU:
 
-The time is converted to the swapchain's own time domain with `vkGetCalibratedTimestampsKHR` for each output. The driver's extension is used instead of the Wayland protocol, because a surface accepts one commit timer only and the driver may already own it. DMA-BUF output is unchanged, as it does not run in FIFO.
-
-KWin 6.8.4 offers the protocol only with `KWIN_WAYLAND_SUPPORT_COMMIT_TIMING_V1=1` in its environment. The log then says `commit timing available, FIFO outputs carry their display time`.
-
-The test client in FIFO under headless KWin at 60 Hz, one run each on the RTX 4060 Laptop GPU:
-
-| Run | Timing | Midpoint error median, p95, p99 | Send to screen, median |
+| Run | Midpoint error median, p95, p99 | Simulation to screen, median | Outputs not shown |
 | --- | --- | --- | --- |
-| 30 FPS, uneven load | Off | 0, 8.33, 16.67 ms | 12.0 ms |
-| 30 FPS, uneven load | On | 0, 8.33, 8.33 ms | 43.0 ms |
-| 40 FPS | Off | 8.33, 8.33, 8.33 ms | 10.4 ms |
-| 40 FPS | On | 8.33, 8.33, 8.33 ms | 33.5 ms |
-| 60 FPS | Off | 0, 0, 0 ms | 43.5 ms |
-| 60 FPS | On | 0, 0, 0 ms | 45.2 ms |
+| Umbriel, VRR off, plain | 1835, 2338, 2781 µs | 31.8 ms | 0 of 10730 |
+| KWin, VRR off, timed | 1944, 2388, 2849 µs | 37.7 ms | 50 of 10852 |
+| Umbriel, VRR on, plain | 76, 322, 592 µs | 30.9 ms | 0 of 10680 |
+| KWin, VRR on, timed | 102, 430, 848 µs | 34.4 ms | 0 of 10832 |
 
-40 FPS cannot be even on a fixed 60 Hz display. No output was skipped, and validation reported the same messages with and without it. VRR, other refresh rates and a real game were not tested.
+At 4x and 240 outputs per second with VRR off, 119 of 15356 outputs were not shown. With VRR the outputs appeared about 1.5 ms before their time. The compositors differ, and KWin without these times was not measured, so the lost outputs may have another cause there. The step of added latency is inherent.
 
 ### Vulkan 1.2 application baseline
 
