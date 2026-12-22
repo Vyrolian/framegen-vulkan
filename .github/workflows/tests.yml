@@ -24,9 +24,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - name: Check out source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Set up portable Python runtime
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.10"
       - name: Reject protected licensed inputs and binary payloads
@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install settings launcher build dependencies
         run: |
@@ -62,8 +62,42 @@ jobs:
         working-directory: engine/fgvk-ui
         run: cargo build --locked
 
+  rust-renderer:
+    name: Renderer (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, i686-unknown-linux-gnu]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Install the release Rust version
+        run: |
+          source engine/release-toolchain.env
+          rustup toolchain install "$FGVK_RELEASE_RUST" --profile minimal --component clippy,rustfmt --target "${{ matrix.target }}"
+          rustup default "$FGVK_RELEASE_RUST"
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib
+          # Some tests compare against the legacy C++ code.
+          headers="$RUNNER_TEMP/fgvk-vulkan-headers"
+          git clone --depth=1 --branch "$(cat engine/vulkan-headers-revision.txt)" https://github.com/KhronosGroup/Vulkan-Headers "$headers"
+          echo "FGVK_VULKAN_HEADERS_INCLUDE_DIR=$headers/include" >> "$GITHUB_ENV"
+
+      - name: Check formatting and lints
+        working-directory: engine/rust
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets --target "${{ matrix.target }}" --features fgvk-dispatch/layer-probe -- -D warnings
+
+      - name: Run the renderer tests
+        working-directory: engine/rust
+        run: cargo test --locked --target "${{ matrix.target }}" --features fgvk-dispatch/layer-probe
+
   renderer:
-    name: framegen-vulkan (${{ matrix.toolchain }})
+    name: Legacy C++ renderer (${{ matrix.toolchain }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -81,7 +115,7 @@ jobs:
       CXX: ${{ matrix.cxx }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install Renderer build dependencies
         run: |
@@ -113,7 +147,7 @@ jobs:
         run: ctest --test-dir engine/build/ci-${{ matrix.toolchain }} --output-on-failure
 
   renderer-sanitizers:
-    name: framegen-vulkan (ASan + UBSan)
+    name: Legacy C++ renderer (ASan + UBSan)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -122,7 +156,7 @@ jobs:
       FGVK_ENABLE_SANITIZERS: ON
     steps:
       - name: Check out source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Confirm hosted sanitizer toolchain
         run: |

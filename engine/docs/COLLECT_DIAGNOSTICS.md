@@ -170,8 +170,3 @@ For reproducible CPU bookkeeping/publication measurements, build the non-CTest `
 ## Gamescope on-screen completion
 
 Inside Gamescope with `FGVK_PACING_PROFILE=1` the layer owns the lower present IDs of its swapchain: every lower present gets the next ID, the application's waits are translated to the lower ID that was presented for them, and a watcher thread (`fgvk-onscreen`) logs `pacing-profile-onscreen` when the driver's WSI reports each lower present completed. Completion means the WSI saw Gamescope's presented event, not the scanout itself, so read the spacing rather than the absolute offsets. The output records keep `present_id=` (now the lower ID) and append `app_present_id=`. Read a run with `python3 -I engine/scripts/analyze-onscreen.py <log> [--from SECONDS] [--to SECONDS]`. A line `gamescope on-screen profile: state=unavailable reason=<input>` names the first condition that kept the profile off for that swapchain; the line also gains `kind=gamescope|x11` when the surface kind is known. The watcher also runs outside Gamescope on Xwayland and plain X11 surfaces with the same profile flag.
-
-
-## Real-frame pacing correction
-
-The **Pacing correction** checkbox enables `real_present_lead` for the selected profile. Vulkan GPU timestamps after the lower presents measure extra GPU wait between the final generated output and its real output. The worker advances the real output by the measured wait, up to 2.5 ms. Pacing summaries report whether the lead is active (`real_lead`) and its current value in microseconds (`real_lead_us`).

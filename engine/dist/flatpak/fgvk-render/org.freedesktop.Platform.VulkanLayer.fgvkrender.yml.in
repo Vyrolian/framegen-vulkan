@@ -15,11 +15,11 @@ sdk-extensions:
 build-options:
   prefix: /usr/lib/extensions/vulkan/fgvkrender
   append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/toolchain-i386/bin
-  # Cargo downloads the crates. Cargo.lock pins each one by checksum.
-  build-args:
-    - --share=network
   env:
+    # The build has no network. package-flatpaks.sh fetches the crates that
+    # Cargo.lock pins by checksum into engine/build/flatpak-vendor.
     CARGO_HOME: /run/build/fgvk/cargo
+    CARGO_NET_OFFLINE: 'true'
     CARGO_TARGET_DIR: /run/build/fgvk/target
     CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER: i686-unknown-linux-gnu-gcc
 
@@ -27,6 +27,7 @@ modules:
   - name: fgvk
     buildsystem: simple
     build-commands:
+      - install -Dm644 vendor/config.toml cargo/config.toml
       - engine/rust/build-release.sh "$FLATPAK_DEST" 64 lib64 "$FLATPAK_DEST"
       - engine/rust/build-release.sh "$FLATPAK_DEST" 32 lib/i386-linux-gnu "$FLATPAK_DEST"
       - rm -r "$FLATPAK_DEST/libexec"
@@ -45,3 +46,6 @@ modules:
           - Testing
           - vkd3d-proton
           - target
+      - type: dir
+        path: ../../../build/flatpak-vendor
+        dest: vendor

@@ -580,7 +580,9 @@ Allow the launcher to consume waits from any application queue belonging to the 
 
 ### Running the staged build
 
-From the checkout, run `engine/rust/stage-renderer.sh ENGINE_SOURCE ENGINE_BUILD VULKAN_INCLUDE` with the existing local provider source tree, its matching 64-bit static archives and the pinned Vulkan header directory. Use the directory containing `fgvk-backend` for each of the first two paths. The staging build embeds the adapter's absolute path. Restage after moving the checkout or changing the provider. Run `engine/rust/test-launcher.sh` for a headless Gamescope check using the installed frontend, vkcube, the replacement client and synchronization validation.
+This section is about the separate development command. Packages install the same renderer as the ordinary `fgvk`, see [Building from source](BUILDING-FROM-SOURCE.md).
+
+From the checkout, run `engine/rust/stage-renderer.sh`. It needs only Cargo. Run `engine/rust/test-launcher.sh` for a headless Gamescope check using the installed frontend, vkcube, the replacement client and synchronization validation.
 
 Use `engine/rust/run COMMAND [ARGS...]` or the absolute path of that script followed by `%command%` in Steam. The script uses the local user installation of `fgvk` when available and otherwise searches PATH. To switch back, replace the script with the ordinary installed `fgvk`. The helper rejects a missing stage and Flatpak launches. This is a development path for native 64-bit Linux and Proton clients. The renderer requires Vulkan 1.2, a spare graphics queue, swapchain maintenance and supported attached images. Detached rendering and DMA-BUF remain deferred.
 

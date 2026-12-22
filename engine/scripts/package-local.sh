@@ -142,12 +142,8 @@ install_dir="$build_root/target"
 mkdir -p "$(dirname "$output_path")"
 
 renderer_target_dir="$build_work_root/renderer-target"
-if [[ "${FGVK_RELEASE_SKIP_TESTS:-0}" == "1" ]]; then
-    echo "Automated tests skipped by maintainer request; package verification remains enabled."
-else
-    cargo test --manifest-path "$repo_root/rust/Cargo.toml" --target-dir "$renderer_target_dir/test" \
-        --locked --features fgvk-dispatch/layer-probe
-fi
+# The renderer tests compare against the legacy C++ code and need its compiler
+# and headers, so they are a separate step: scripts/dev.sh test-rust-renderer.
 # A Vulkan layer is loaded into the game's process, so 32-bit games need their own copy. Local
 # 64-bit-only builds skip it to shorten the edit/test cycle.
 CARGO_TARGET_DIR="$renderer_target_dir" "$repo_root/rust/build-release.sh" "$install_dir" 64 lib relative

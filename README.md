@@ -6,18 +6,20 @@ framegen-vulkan (`fgvk`) is a Vulkan layer that brings frame generation to Linux
 
 - Built-in optical-flow frame generation that keeps game HUDs and overlays steady
 - Optional Lossless Scaling frame generation with your own copy of Lossless Scaling
-- Fixed frame generation multipliers from 2× to 5×
+- Fixed frame generation multipliers from 2× to 5×, or a target FPS that generates only as many frames as it needs
 - NVIDIA Reflex support in games that offer it
 - Configurable FPS cap and an automatic cap based on refresh rate and multiplier
 - Wayland, X11/Xwayland, and gamescope support
 - Variable refresh rate (VRR) support
 - HDR10 and scRGB frame generation
+- One renderer in Rust for 64-bit games, 32-bit games and Flatpak apps
 
 ## Installation
 
 ### Requirements
 
-- Linux on x86_64 with a Vulkan 1.2 driver. Testing has focused on NVIDIA. AMD and Intel remain unverified.
+- Linux on x86_64 with a Vulkan 1.2 driver.
+- For generated frames, a driver with a graphics queue that the game leaves free and with `VK_EXT_swapchain_maintenance1`. The NVIDIA driver has both, and all testing was on NVIDIA. AMD and Intel drivers usually offer a single graphics queue. On those, games run normally but without generated frames.
 - Optional, only for Lossless Scaling frame generation: a purchased copy of Lossless Scaling installed through Steam on the default public branch. `fgvk` reads `Lossless.dll` from that installation at runtime; enable it with **Use Lossless Scaling** in the settings window. [Lossless Scaling on Steam](https://store.steampowered.com/app/993090/Lossless_Scaling/)
 
 ### Install a release
@@ -37,6 +39,8 @@ For Flatpak apps, run the extension installer and follow the guide to configure 
 cd framegen-vulkan-vX.Y.Z/flatpak
 ./install-flatpak
 ```
+
+Each release also has the native package alone as `framegen-vulkan-vX.Y.Z-linux.tar.xz`. You can [build the same file yourself](#reproducible-builds) and compare the two.
 
 Releases up to v1.1.0 ship separate `-linux.tar.xz` and `-flatpak.tar.xz` archives. The original v1.0.0 archives use `"./Install framegen-vulkan"` and `"./Install framegen-vulkan Flatpak Extensions"`.
 
@@ -60,33 +64,39 @@ Repeat for each installed runtime branch. Your profiles and app overrides remain
 
 ### Build dependencies
 
-For source builds, use Clang with C++20 support, CMake 3.15 or newer, Ninja, Python 3, Git, Vulkan, X11 and XCB development files, and Rust 1.78 or newer with Cargo.
+A source build needs Rust 1.95 or newer with Cargo, a C compiler for linking, binutils, Python 3, Git, tar and xz. Cargo downloads the Rust crates at the versions pinned in `Cargo.lock`. No C++ compiler, CMake or Vulkan SDK is needed.
 
 **Arch Linux and SteamOS with a writable root**
 
 ```bash
-sudo pacman -S --needed base-devel clang cmake ninja git python vulkan-headers vulkan-icd-loader libx11 libxcb xorgproto rust
+sudo pacman -S --needed base-devel git python rust
 ```
 
-**Debian and Ubuntu**
+**Debian and Ubuntu**, with Rust from [rustup](https://rustup.rs/), because the packaged Rust is often too old
 
 ```bash
-sudo apt install build-essential clang cmake ninja-build git python3 libvulkan-dev libx11-dev libxcb1-dev cargo
+sudo apt install build-essential git python3 xz-utils curl
+curl --proto '=https' -sSf https://sh.rustup.rs | sh
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install gcc-c++ clang cmake ninja-build git python3 vulkan-loader-devel vulkan-headers libX11-devel libxcb-devel cargo
+sudo dnf install gcc binutils git python3 xz tar cargo
 ```
 
-**openSUSE**
+**openSUSE Tumbleweed**
 
 ```bash
-sudo zypper install gcc-c++ clang cmake ninja git python3 vulkan-devel vulkan-headers libX11-devel libxcb-devel cargo
+sudo zypper install gcc binutils git python3 xz tar gzip cargo
 ```
 
-The maintainer has tested the Arch Linux command. If your distribution ships Rust older than 1.78, use rustup to install a current toolchain. The build fetches its pinned Vulkan-Headers revision automatically. [rustup](https://rustup.rs/)
+For the 32-bit renderer, also install the 32-bit C library and the 32-bit Rust target:
+
+| Distribution | Packages |
+| --- | --- |
+| Arch Linux (multilib repository) | `lib32-glibc lib32-gcc-libs lib32-rust-libs` |
+| Debian and Ubuntu | `gcc-multilib`, then `rustup target add i686-unknown-linux-gnu` |
 
 ### Build and install
 
@@ -103,7 +113,22 @@ The installer puts everything under `~/.local`, keeps existing profiles, and pri
 
 The original v1.0.0 package uses `~/.local/bin/fgvk-cli validate` for configuration checks.
 
-To also build the 32-bit layer, omit `--64-bit-only` and install multilib support. [Building from source](engine/docs/BUILDING-FROM-SOURCE.md)
+To also build the 32-bit layer, omit `--64-bit-only`. [Building from source](engine/docs/BUILDING-FROM-SOURCE.md)
+
+### Reproducible builds
+
+Anyone can check that a release was built from the public source and nothing else. The native package of a commit is the same file, byte for byte, on every computer. The build runs in a container with a pinned Ubuntu image, pinned Ubuntu packages and a pinned Rust version, all listed in [`engine/release-toolchain.env`](engine/release-toolchain.env). It needs only Git and Podman or Docker.
+
+```bash
+git clone https://github.com/Vyrolian/framegen-vulkan
+cd framegen-vulkan
+engine/scripts/build-release.sh --commit vX.Y.Z my-build
+cat my-build/framegen-vulkan-vX.Y.Z-linux.tar.xz.sha256
+```
+
+The checksum must match `framegen-vulkan-vX.Y.Z-linux.tar.xz.sha256` on the release page. The `native` folder in the release zip has the same content, so its `framegen-vulkan-install-manifest.txt` matches the one in your build too. GitHub Actions does the same check: two machines build every release, and it is published only when both files are identical.
+
+This covers the native package from v2.0.0 on. The Flatpak packages are built from the same source, but the Flatpak SDK has no pinned version, so their files can differ. A local `package-local.sh` build uses your own compiler and will not match either.
 
 ## Launch a game
 
@@ -139,7 +164,7 @@ The built-in optical flow derives from [AMD FidelityFX](https://github.com/GPUOp
 
 ## Licence
 
-framegen-vulkan is free software under the GNU General Public License version 3 or later. The exception is the Rust renderer in `engine/rust`, which is under version 3 only, with no later version. [Licence text](LICENSE)
+framegen-vulkan is free software under the GNU General Public License version 3 or later. The exception is the Rust renderer in `engine/rust`, which every release contains and which is under version 3 only, with no later version. [Licence text](LICENSE)
 
 The copyright and third-party notices document the copyright holders and the lsfg-vk lineage. [Copyright](COPYRIGHT.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 

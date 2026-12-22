@@ -34,7 +34,7 @@ if ! command -v flatpak >/dev/null 2>&1 || ! command -v flatpak-builder >/dev/nu
     exit 1
 fi
 
-for command in flatpak flatpak-builder nm python3 strings tar; do
+for command in cargo flatpak flatpak-builder nm python3 strings tar; do
     if ! command -v "$command" >/dev/null 2>&1; then
         echo "Required command not found: $command" >&2
         exit 1
@@ -64,6 +64,20 @@ cleanup() {
     rm -rf "$build_root"
 }
 trap cleanup EXIT
+
+# The sandbox builds without a network, from crates that Cargo checks against
+# Cargo.lock here. This runs before HOME moves away from the Cargo cache.
+vendor_dir="$repo_root/build/flatpak-vendor"
+rm -rf "$vendor_dir"
+mkdir -p "$vendor_dir"
+(cd "$repo_root/rust" && cargo vendor --quiet --locked --versioned-dirs "$vendor_dir/crates" >/dev/null)
+cat >"$vendor_dir/config.toml" <<'CONFIG'
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "/run/build/fgvk/vendor/crates"
+CONFIG
 
 # Keep downloaded SDKs outside the disposable staging tree.  This directory is
 # ignored by Git and makes repeated native Linux release builds incremental.

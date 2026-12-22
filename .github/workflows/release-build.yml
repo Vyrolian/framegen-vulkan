@@ -17,18 +17,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release-archive:
-    name: framegen-vulkan Linux release archive (Ubuntu 22.04)
+  checks:
+    name: Version and repository checks
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
-    outputs:
-      archive: ${{ steps.archive.outputs.archive }}
+    timeout-minutes: 40
     steps:
       - name: Check out source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          # Full history: the build fingerprint reads the last commit that touched engine/, and the
-          # archive timestamp reads the HEAD commit time. A shallow clone can change either one.
           fetch-depth: 0
           persist-credentials: false
 
@@ -45,51 +41,95 @@ jobs:
             node scripts/read-release-notes.mjs engine/RELEASE_NOTES.md framegen-vulkan "$version" >/dev/null
           fi
 
-      - name: Install build dependencies
+      - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            build-essential binutils clang-14 g++-multilib \
-            cmake ninja-build git python3 pkg-config xz-utils \
-            libvulkan-dev libx11-dev libxcb1-dev \
-            libwayland-dev libxkbcommon-dev libgl-dev libegl-dev
-          mkdir -p "$RUNNER_TEMP/fgvk-toolchain"
-          ln -s /usr/bin/clang-14 "$RUNNER_TEMP/fgvk-toolchain/clang"
-          ln -s /usr/bin/clang++-14 "$RUNNER_TEMP/fgvk-toolchain/clang++"
-          echo "$RUNNER_TEMP/fgvk-toolchain" >> "$GITHUB_PATH"
-
-      - name: Show toolchain versions
-        run: |
-          uname -srm
-          ldd --version | head -n 1
-          clang++ --version | head -n 1
-          g++ --version | head -n 1
-          cmake --version | head -n 1
-          ninja --version
-          python3 --version
-          cargo --version
-          rustc --version
-
-      - name: Fetch the pinned Vulkan headers for tests and packaging
-        run: |
-          revision="$(cat engine/vulkan-headers-revision.txt)"
+          sudo apt-get install -y cmake ninja-build libvulkan-dev libx11-dev libxcb1-dev
+          source engine/release-toolchain.env
+          rustup toolchain install "$FGVK_RELEASE_RUST" --profile minimal
+          rustup default "$FGVK_RELEASE_RUST"
           headers="$RUNNER_TEMP/fgvk-vulkan-headers"
-          git clone --depth=1 --branch "$revision" https://github.com/KhronosGroup/Vulkan-Headers "$headers"
-          git -C "$headers" rev-parse HEAD
+          git clone --depth=1 --branch "$(cat engine/vulkan-headers-revision.txt)" https://github.com/KhronosGroup/Vulkan-Headers "$headers"
           echo "CXXFLAGS=-I$headers/include" >> "$GITHUB_ENV"
           echo "FGVK_VULKAN_HEADERS_INCLUDE_DIR=$headers/include" >> "$GITHUB_ENV"
 
       - name: Run repository gates
         run: scripts/dev.sh test-all
 
-      - name: Build the release archive natively
-        run: scripts/dev.sh package-engine
+  # Two separate machines build the same commit. The release needs equal bytes.
+  native:
+    name: Native archive (${{ matrix.copy }} build)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        copy: [first, second]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          # The build fingerprint names the last commit that touched engine/.
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Verify the packaged binaries on Ubuntu 22.04
+      - name: Build in the pinned container
+        env:
+          FGVK_CONTAINER: docker
+        run: engine/scripts/build-release.sh "$RUNNER_TEMP/archive"
+
+      - name: Upload this build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: native-${{ matrix.copy }}
+          path: ${{ runner.temp }}/archive
+          if-no-files-found: error
+          retention-days: 7
+
+  release-archive:
+    name: Compare both builds and test the package
+    needs: [native]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    outputs:
+      archive: ${{ steps.archive.outputs.archive }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download the first build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: native-first
+          path: first
+
+      - name: Download the second build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: native-second
+          path: second
+
+      - name: Require identical builds
+        id: archive
         run: |
           version="$(tr -d '[:space:]' < engine/VERSION)"
+          archive="framegen-vulkan-v${version}-linux.tar.xz"
+          for copy in first second; do
+            (cd "$copy" && sha256sum --check "$archive.sha256")
+          done
+          cmp "first/$archive" "second/$archive"
+          echo "Reproducible: both builds are $(cut -d' ' -f1 "first/$archive.sha256")" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the packaged binaries on Ubuntu 22.04
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.archive }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libc6-i386 lib32gcc-s1
           mkdir "$RUNNER_TEMP/fgvk-package"
-          tar -xJf "engine/out/framegen-vulkan-v${version}-linux.tar.xz" -C "$RUNNER_TEMP/fgvk-package"
+          tar -xJf "first/$ARCHIVE" -C "$RUNNER_TEMP/fgvk-package"
           cd "$RUNNER_TEMP/fgvk-package"
           sha256sum --check --quiet framegen-vulkan-install-manifest.txt
           test "$(find bin -mindepth 1 -maxdepth 1 -printf '%f\n')" = fgvk
@@ -116,27 +156,13 @@ jobs:
           "$installed_fgvk" uninstall
           test ! -e "$installed_fgvk"
 
-      - name: Write and verify the SHA-256 file
-        id: archive
-        run: |
-          version="$(tr -d '[:space:]' < engine/VERSION)"
-          archive="framegen-vulkan-v${version}-linux.tar.xz"
-          test -s "engine/out/$archive"
-          (
-            cd engine/out
-            sha256sum "$archive" > "$archive.sha256"
-            sha256sum --check "$archive.sha256"
-          )
-          cat "engine/out/$archive.sha256"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
-
       - name: Upload the archive and its SHA-256 file
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: framegen-vulkan-linux
           path: |
-            engine/out/${{ steps.archive.outputs.archive }}
-            engine/out/${{ steps.archive.outputs.archive }}.sha256
+            first/${{ steps.archive.outputs.archive }}
+            first/${{ steps.archive.outputs.archive }}.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -148,7 +174,7 @@ jobs:
       archive: ${{ steps.archive.outputs.archive }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
@@ -158,6 +184,9 @@ jobs:
           sudo apt-get install -y binutils flatpak flatpak-builder xz-utils
           flatpak --version
           flatpak-builder --version
+          source engine/release-toolchain.env
+          rustup toolchain install "$FGVK_RELEASE_RUST" --profile minimal
+          rustup default "$FGVK_RELEASE_RUST"
 
       - name: Build and verify Flatpak extensions
         run: scripts/dev.sh package-flatpaks
@@ -174,7 +203,7 @@ jobs:
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
 
       - name: Upload the Flatpak archive and its SHA-256 file
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: framegen-vulkan-flatpak
           path: |
@@ -185,25 +214,25 @@ jobs:
 
   bundle:
     name: One release zip with the native and Flatpak installers
-    needs: [release-archive, flatpak-archive]
+    needs: [checks, release-archive, flatpak-archive]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     outputs:
       zip: ${{ steps.zip.outputs.zip }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
       - name: Download the verified Linux archive
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: framegen-vulkan-linux
           path: parts
 
       - name: Download the verified Flatpak archive
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: framegen-vulkan-flatpak
           path: parts
@@ -240,7 +269,7 @@ jobs:
           echo "zip=$name.zip" >> "$GITHUB_OUTPUT"
 
       - name: Upload the release zip and its SHA-256 file
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: framegen-vulkan-release
           path: |
@@ -252,30 +281,37 @@ jobs:
   publish:
     name: Publish the release zip to GitHub Releases
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [bundle]
+    needs: [bundle, release-archive]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - name: Check out release notes
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
       - name: Download the verified release zip
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: framegen-vulkan-release
           path: release-assets
 
+      - name: Download the reproducible native archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: framegen-vulkan-linux
+          path: release-assets
+
       - name: Create the GitHub release
         env:
+          LINUX_ARCHIVE: ${{ needs.release-archive.outputs.archive }}
           RELEASE_ZIP: ${{ needs.bundle.outputs.zip }}
           GH_TOKEN: ${{ github.token }}
         run: |
           cd release-assets
-          sha256sum --check "$RELEASE_ZIP.sha256"
+          sha256sum --check "$RELEASE_ZIP.sha256" "$LINUX_ARCHIVE.sha256"
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "framegen-vulkan $GITHUB_REF_NAME" \
             --notes-file ../engine/RELEASE_NOTES.md \
-            "$RELEASE_ZIP" "$RELEASE_ZIP.sha256"
+            "$RELEASE_ZIP" "$RELEASE_ZIP.sha256" "$LINUX_ARCHIVE" "$LINUX_ARCHIVE.sha256"
