@@ -40,7 +40,7 @@ impl App {
                     // Off keeps the rate for the next time.
                     (false, fps) if mode == Mode::Off => fps,
                     (false, _) => 0,
-                    (true, 0) => config::DEFAULT_TARGET,
+                    (true, 0) => profile.last_target,
                     (true, fps) => fps,
                 };
                 if target && mode == Mode::Off {

@@ -635,6 +635,7 @@ mod tests {
             flow_scale: 0.8,
             base_fps_cap: 0,
             target: 0,
+            last_target: crate::config::DEFAULT_TARGET,
             performance_mode: false,
             real_present_lead: false,
             output: Output::Auto,

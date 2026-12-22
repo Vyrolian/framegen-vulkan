@@ -63,6 +63,8 @@ See [Fixed pacing](WSI-ISOLATION.md#fixed-pacing-paths) for pacing details.
 
 ### Retired keys
 
+The settings window writes `last_target_output_fps` when a multiplier replaces a target, so that Target FPS returns to that rate. The renderers ignore it.
+
 The renderer ignores the retired `batch_hold` key and omits it from configuration exports. The settings window preserves unknown keys when editing existing profiles.
 
 The `pacing_correction` key is accepted and ignored. Its `FGVK_REAL_OFFSET_US` and `FGVK_ONSCREEN_CORRECTION` overrides are retired.

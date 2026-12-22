@@ -32,8 +32,10 @@ pub const MULTIPLIER_RANGE: RangeInclusive<i64> = 2..=5;
 pub const FPS_LIMIT_RANGE: RangeInclusive<i64> = 1..=1000;
 pub const BASE_FPS_CAP_RANGE: RangeInclusive<i64> = 0..=1000;
 pub const TARGET_RANGE: RangeInclusive<i64> = 30..=1000;
-/// Turning the target output rate on starts here.
+/// Turning the target output rate on starts here, unless the profile remembers one.
 pub const DEFAULT_TARGET: i64 = 120;
+/// The window's own key for the last rate. The renderers ignore keys that they do not know.
+const LAST_TARGET: &str = "last_target_output_fps";
 pub const FLOW_SCALE_RANGE: RangeInclusive<f64> = 0.25..=1.0;
 
 /// Values shown for keys the file leaves out. They match the Renderer defaults.
@@ -155,6 +157,8 @@ pub struct Profile {
     pub base_fps_cap: i64,
     /// Outputs per second, or zero for the fixed multiplier.
     pub target: i64,
+    /// What Target FPS returns to when it is chosen again.
+    pub last_target: i64,
     pub performance_mode: bool,
     pub real_present_lead: bool,
     pub output: Output,
@@ -404,6 +408,10 @@ impl Config {
         }
         self.edit_profile(key, |table| {
             mode.write(table);
+            let last = int_or(table, "target_output_fps", 0);
+            if target == 0 && TARGET_RANGE.contains(&last) {
+                set_value(table, LAST_TARGET, Value::from(last));
+            }
             set_value(table, "target_output_fps", Value::from(target));
         })
     }
@@ -591,6 +599,9 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
         flow_scale: float_or(table, "flow_scale", DEFAULT_FLOW_SCALE),
         base_fps_cap: int_or(table, "base_fps_cap", 0),
         target: int_or(table, "target_output_fps", 0),
+        last_target: Some(int_or(table, LAST_TARGET, DEFAULT_TARGET))
+            .filter(|last| TARGET_RANGE.contains(last))
+            .unwrap_or(DEFAULT_TARGET),
         performance_mode: table
             .get("performance_mode")
             .and_then(Item::as_bool)
@@ -1188,6 +1199,45 @@ mod tests {
             .is_err());
         assert!(config.set_target(&alpha, 29).is_err());
         assert!(config.set_target(&alpha, 1001).is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_target_rate_returns_after_a_multiplier() {
+        let dir = temp_dir("last-target");
+        let path = dir.join(FILE_NAME);
+        fs::write(
+            &path,
+            "version = 2\n[[profile]]\nname = 'Alpha'\nmultiplier = 2\n[[profile]]\nname = 'Beta'\n",
+        )
+        .expect("write fixture");
+        // Every read opens the file again, as after closing the window.
+        let read = || ready(&Config::open(Ok(path.clone())));
+        let alpha = key(0, "Alpha");
+        assert_eq!(read().profiles[0].last_target, DEFAULT_TARGET);
+        let mut config = Config::open(Ok(path.clone()));
+        for (mode, target, last) in [
+            (Mode::Fixed(2), 150, DEFAULT_TARGET),
+            (Mode::Fixed(3), 0, 150),
+            (Mode::Fixed(4), 0, 150),
+            (Mode::Off, 0, 150),
+            (Mode::Fixed(2), 90, 150),
+            (Mode::Fixed(2), 0, 90),
+        ] {
+            config
+                .set_output_mode(&alpha, mode, target)
+                .expect("choose a mode");
+            let settings = read();
+            assert_eq!(settings.profiles[0].target, target);
+            assert_eq!(settings.profiles[0].last_target, last);
+            assert_eq!(settings.profiles[1].last_target, DEFAULT_TARGET);
+        }
+        fs::write(
+            &path,
+            "version = 2\n[[profile]]\nname = 'Alpha'\nlast_target_output_fps = 5\n",
+        )
+        .expect("write fixture");
+        assert_eq!(read().profiles[0].last_target, DEFAULT_TARGET);
         fs::remove_dir_all(&dir).ok();
     }
 
