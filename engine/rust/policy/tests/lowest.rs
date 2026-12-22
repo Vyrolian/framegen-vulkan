@@ -123,19 +123,24 @@ fn a_raise_has_time_to_settle() {
     assert!(raised.unwrap() < 2.0 * SECOND);
 }
 
-/// 74 FPS misses a cap of 80 slightly. The next multiplier would cap it at 60.
+/// Pacing comes first: a source that cannot hold a cap gets the next one. A
+/// loose target only waits until that is certain.
 #[test]
-fn a_loose_target_keeps_real_frames() {
-    for (name, demand, usual) in [("strict", STRICT, 4), ("loose", LOOSE, 3)] {
+fn a_loose_target_holds_a_cap_that_it_almost_meets() {
+    for (name, demand, fps, usual) in [
+        ("strict", STRICT, 74.0, 4),
+        ("loose", LOOSE, 74.0, 4),
+        ("loose", LOOSE, 78.0, 3),
+    ] {
         let mut lowest = Lowest::default();
         let (mut now, mut seen) = (SECOND, Vec::new());
         while now < 121.0 * SECOND {
             let multiplier = lowest.source(now as u64, 240.0, demand);
             seen.push((now / SECOND - 1.0, multiplier));
-            now += SECOND / f64::min(74.0, 240.0 / multiplier as f64);
+            now += SECOND / f64::min(fps, 240.0 / multiplier as f64);
         }
-        let part = share(&seen, 2.0, usual);
-        assert!(part > 0.85, "{name}: {part}");
+        let part = share(&seen, 6.0, usual);
+        assert!(part > 0.8, "{name} {fps}: {part}");
     }
 }
 

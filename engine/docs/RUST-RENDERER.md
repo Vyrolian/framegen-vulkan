@@ -764,9 +764,34 @@ Follow `UncappedAutoCap` and `Swapchain::prepareSourceCap`. The cap bounds outpu
 
 `target_output_fps` replaces the fixed plan with evenly spaced outputs. `policy/src/resample.rs` holds the policy, and only the shared output worker uses it. `Grid` runs on the application's thread and `Display` on the worker.
 
-By default the source gets a cap of the target divided by a whole multiplier. Every source then ends on the grid, so every real frame is shown and motion error stays in the generated ones. A source that cannot hold the cap still shows every real frame, and some sources get one more output to keep the target.
+Even motion comes first, then the most real frames.
 
-- `policy/src/lowest.rs` picks the lowest multiplier. It rises when the faster 14 of 16 source intervals average more than 0.8 outputs above the multiplier, five windows in a row (`LOOSE`), so a hitch does not lower the cap. At a target of 150 that is a source below 54 FPS at 2×, where the next cap is 50. A game that waits for recent present IDs or gives explicit times uses 5% (`STRICT`) and the fixed scheduler instead of `Display`.
+#### Frames on the beat
+
+What a frame shows is as old as its start. `policy/src/beat.rs` therefore starts the application's frames on the beat of the output, and `Limits::exact` makes `Grid` generate every other output at its own time. Timing and motion are then both exact, and every real frame is shown.
+
+- It needs a game with Reflex. The game calls `vkLatencySleepNV`, waits for the semaphore of that call and begins its frame. `Swapchains::woke` in `swapchain/reflex.rs` holds the return of that wait until the next beat. The game has not sampled input by then.
+- `SIMULATION_START` with the present ID gives the time that the grid uses for the source, instead of its arrival. A frame without a held start or marker falls back to its arrival and restarts the grid.
+- The game's frame gets the first beat that it can reach, up to a sixteenth of a step late. No schedule on the beat starts more frames, because an earlier start never delays a later one. `policy/tests/beat.rs` compares this with every possible schedule for 32,768 orders of five frame costs.
+- `Grid::beat` gives the beat back after each source, so a frame that slipped is replaced by a generated one at the exact time and the next frame is on the beat again.
+- The driver's own limit is 8% above the target, so that the game wakes before its beat. Two beats are not forced: a game that reaches the target by itself gets no generated frames.
+- `Display` keeps the delay that its longest interval needs. It looks at 16, 32, 64 and then 128 batches before it gives some back, and starts over after a hitch.
+
+RTX 4060 Laptop GPU, headless Gamescope, Reflex client, 400 frames each. Motion is the change of the delay from simulation start to present between neighbouring real frames. Rounded is the policy of the next section. Latency is from simulation start to the present of a real frame.
+
+| Target | Real frames per second | Rounded | Motion, median and p95 | Rounded | Latency | Rounded |
+| --- | --- | --- | --- | --- | --- | --- |
+| 150, light load | 91.5 | 75.1 | 0.02 and 0.36 ms | 0.03 and 0.17 ms | 24.6 ms | 20.6 ms |
+| 150, heavier load | 57.1 | 62.7 | 0.02 and 0.34 ms | 2.74 and 4.46 ms | 39.3 ms | 34.0 ms |
+| 150, heaviest load | 45.3 | 49.9 | 0.02 and 0.42 ms | 0.11 and 0.81 ms | 57.3 ms | 37.8 ms |
+
+The heaviest load is just at three beats per frame. Many frames miss them and take four, which costs real frames and delay. No game has run this mode.
+
+#### Whole multiples
+
+Other applications get a cap of the target divided by a whole multiplier. Every source then ends on the grid, so every real frame is shown and motion error stays in the generated ones. A source that cannot hold the cap still shows every real frame, and some sources get one more output to keep the target.
+
+- `policy/src/lowest.rs` picks the lowest multiplier. It rises when the faster 14 of 16 source intervals average more than 0.1 outputs above the multiplier, five windows in a row (`LOOSE`), so a hitch does not lower the cap. A game that waits for recent present IDs or gives explicit times uses 5% (`STRICT`) and the fixed scheduler instead of `Display`.
 - `Limits::whole` makes `Grid` end every batch on its real frame. `Display` still spaces the outputs evenly, so the jitter of the source does not reach the screen. That costs about 1 ms against the fixed scheduler.
 - Below the cap, `Grid::whole` rounds each source to the nearest whole number of steps and carries the rest over. Filling every step and showing every real frame then costs at most half a step of motion error. No assignment that shows them all can guarantee less: a source that meets `q` evenly spread phases needs a spread of `(q - 1) / q` steps. `policy/tests/resample.rs` checks both on the code, the bound with 418,177 sequences of six intervals.
 - Within 1% of the cap the step follows the source instead, because a cap holds slightly below its rate.

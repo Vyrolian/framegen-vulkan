@@ -443,8 +443,18 @@ impl Live {
         let p = self.runtime.applied();
         let target = (p.resources.target > 0).then(|| f64::from(p.resources.target));
         let free = resample && even_grid();
+        // Without a refresh limit, more than the display shows would wait.
+        let shown = target.map(|t| self.auto.refresh().map_or(t, |hz| hz.min(t)));
+        let reflex = self.link.reflex.clone();
+        // The game starts its frames on the beat. Without its own start time
+        // a source goes by its arrival, which says less about its motion.
+        let started = shown
+            .filter(|_| resample && !free && p.active())
+            .and(reflex.as_ref())
+            .and_then(|r| r.started());
+        let exact = started.is_some();
         // The source cap divides the target, so every real frame meets the grid.
-        self.fixed = match target.filter(|_| p.active() && !free) {
+        self.fixed = match target.filter(|_| p.active() && !free && !exact) {
             Some(target) => {
                 let old = self.lowest.get();
                 let shown = self.auto.refresh().map_or(target, |hz| hz.min(target));
@@ -462,13 +472,17 @@ impl Live {
             }
             None => {
                 self.lowest = Lowest::default();
-                p.resources.multiplier as usize
+                if exact {
+                    self.lowest.get()
+                } else {
+                    p.resources.multiplier as usize
+                }
             }
         };
         let cap = self.auto.step(
             p.effective_cap(),
             Output {
-                per_source: if target.is_some() && free {
+                per_source: if target.is_some() && (free || exact) {
                     1
                 } else {
                     self.fixed
@@ -484,7 +498,10 @@ impl Live {
             .link
             .reflex
             .as_ref()
-            .is_some_and(|limit| limit.observe(p.active(), cap.fps));
+            // The driver must wake the game before the beat.
+            .is_some_and(|limit| {
+                limit.observe(p.active(), cap.fps * if exact { 1.08 } else { 1.0 })
+            });
         let interval = self.interval();
         let deadline = self.runtime.pacing.cap(now, cap.fps, cap.change);
         let gated = gate && self.token.active();
@@ -499,7 +516,7 @@ impl Live {
         // A present after its deadline has a negative lead.
         let lead = deadline.return_ns as i64 - now as i64 - deadline.late_ns as i64;
         // The driver's limiter replaces this one. Never hold a game twice.
-        let delayed = gate && interval > 0 && p.active() && !reflex;
+        let delayed = gate && interval > 0 && p.active() && !reflex && !exact;
         let delay = self.latency.release.update(delayed, lead, interval as i64);
         let release_ns = deadline.return_ns + delay as u64;
         self.latency.source += 1;
@@ -523,21 +540,30 @@ impl Live {
             self.token.set_acquire(next, hold);
         }
         self.batch = if let Some(target) = target.filter(|_| resample && p.active()) {
-            // More than the display shows would only wait for it.
-            let target = self.auto.refresh().map_or(target, |hz| hz.min(target));
+            let target = shown.unwrap_or(target);
             let limits = Limits {
                 target,
-                multiplier: if free {
+                multiplier: if free || exact {
                     p.resources.multiplier as usize
                 } else {
                     self.fixed
                 },
                 capacity: p.demand(),
                 whole: !free,
+                exact,
             };
-            Some(self.grid.source(now, &limits))
+            let batch = self.grid.source(started.unwrap_or(now), &limits);
+            if let Some(link) = self.link.reflex.as_ref().filter(|_| !free) {
+                let step = (1e9 / target) as u64;
+                let least = (target / cap.fps.max(1.0) + 0.95) as u64;
+                link.follow(self.grid.beat().map(|beat| (beat, step, least)));
+            }
+            Some(batch)
         } else {
             self.grid = Grid::default();
+            if let Some(link) = &self.link.reflex {
+                link.follow(None);
+            }
             None
         };
         self.runtime.pacing.observe(
@@ -550,7 +576,7 @@ impl Live {
         );
         Turn {
             arrival: release::instant(now),
-            deadline: (interval > 0 && !gated && deadline.return_ns > now)
+            deadline: (interval > 0 && !gated && !exact && deadline.return_ns > now)
                 .then(|| release::instant(deadline.return_ns)),
             release_ns,
             hold,

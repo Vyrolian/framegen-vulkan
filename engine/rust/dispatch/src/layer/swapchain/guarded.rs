@@ -34,6 +34,7 @@ macro_rules! guarded {
             hdr: Option<HdrMetadata>,
             marker: Option<vk::PFN_vkSetLatencyMarkerNV>,
             past: Option<PastTiming>,
+            sleep: Option<vk::PFN_vkLatencySleepNV>,
             $($field: Option<unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, $($ty),*) -> $ret>,)*
         }
 
@@ -47,6 +48,7 @@ macro_rules! guarded {
                         hdr: mem::transmute::<Proc, Option<HdrMetadata>>(resolve(c"vkSetHdrMetadataEXT")),
                         marker: mem::transmute::<Proc, Option<vk::PFN_vkSetLatencyMarkerNV>>(resolve(c"vkSetLatencyMarkerNV")),
                         past: mem::transmute::<Proc, Option<PastTiming>>(resolve(c"vkGetPastPresentationTimingEXT")),
+                        sleep: mem::transmute::<Proc, Option<vk::PFN_vkLatencySleepNV>>(resolve(c"vkLatencySleepNV")),
                         $($field: mem::transmute::<
                             Proc,
                             Option<unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, $($ty),*) -> $ret>,
@@ -66,6 +68,7 @@ macro_rules! guarded {
             Some(match name {
                 b"vkSetHdrMetadataEXT" => proc_address!(hdr, HdrMetadata),
                 b"vkSetLatencyMarkerNV" => proc_address!(marker, vk::PFN_vkSetLatencyMarkerNV),
+                b"vkLatencySleepNV" => proc_address!(sleep, vk::PFN_vkLatencySleepNV),
                 b"vkGetPastPresentationTimingEXT" => proc_address!(past, PastTiming),
                 _ => return None,
             })
@@ -90,7 +93,6 @@ macro_rules! guarded {
 }
 
 guarded! {
-    latency_sleep c"vkLatencySleepNV" (info: *const vk::LatencySleepInfoNV<'_>) -> Status = FAILED;
     latency_timings c"vkGetLatencyTimingsNV" (info: *mut vk::GetLatencyMarkerInfoNV<'_>) -> () = ();
     status c"vkGetSwapchainStatusKHR" () -> Status = FAILED;
     counter c"vkGetSwapchainCounterEXT" (counter: vk::SurfaceCounterFlagsEXT, value: *mut u64) -> Status = FAILED;
@@ -150,18 +152,40 @@ unsafe extern "system" fn marker(
             let Some(lower) = state.guarded.marker else {
                 return;
             };
-            if state.origins.follows_markers() {
-                let (marker, id) = ((*info).marker, (*info).present_id);
-                if marker == vk::LatencyMarkerNV::SIMULATION_START {
-                    state.origins.simulation(swapchain, id);
-                } else {
-                    state.reflex.marker(swapchain, marker, id);
-                }
+            let (marker, id) = ((*info).marker, (*info).present_id);
+            if marker == vk::LatencyMarkerNV::SIMULATION_START && state.origins.follows_markers() {
+                state.origins.simulation(swapchain, id);
             }
+            state.reflex.marker(swapchain, marker, id);
             state
                 .device(device)
                 .exclusive(swapchain, || lower(device, swapchain, info));
         });
+    }
+}
+
+unsafe extern "system" fn sleep(
+    device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+    info: *const vk::LatencySleepInfoNV<'_>,
+) -> Status {
+    // SAFETY: the caller's info is live for the call and forwarded unchanged.
+    unsafe {
+        find(device, FAILED, |state| {
+            let Some(lower) = state.guarded.sleep else {
+                return FAILED;
+            };
+            let status = state
+                .device(device)
+                .exclusive(swapchain, || lower(device, swapchain, info));
+            if status == Status::SUCCESS {
+                let info = &*info;
+                state
+                    .reflex
+                    .sleep(swapchain, info.signal_semaphore, info.value);
+            }
+            status
+        })
     }
 }
 

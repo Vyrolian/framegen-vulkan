@@ -5,6 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod beat;
 pub mod latency;
 pub mod lowest;
 pub mod pacing;

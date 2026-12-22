@@ -6,11 +6,15 @@
 //! markers pass through untouched. See "Reflex" in RUST-RENDERER.md.
 use super::Status;
 use crate::host::Host;
+use crate::release;
 use ash::vk;
-use fgvk_policy::latency::reflex_interval_us;
+use fgvk_policy::{beat::Beat, latency::reflex_interval_us};
 use std::{
     io::Write,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -50,11 +54,25 @@ pub(super) unsafe fn mark_queue(lower: vk::PFN_vkQueueNotifyOutOfBandNV, queue: 
 }
 
 /// The frame that the application's next present belongs to, from its own
-/// markers. Read by the Live panel only.
+/// markers.
 #[derive(Default)]
 struct Markers {
     out_of_band: u64,
     start: Option<u64>,
+}
+
+const FRAMES: usize = 16;
+
+/// Starts of the game's frames, held to the beat of a target rate.
+#[derive(Default)]
+struct Starts {
+    beat: Beat,
+    /// The timeline value that the latest vkLatencySleepNV will signal.
+    sleep: Option<(vk::Semaphore, u64)>,
+    /// A held frame began and has no marker yet.
+    held: bool,
+    /// The present ID and start of recent held frames.
+    frames: [(u64, u64); FRAMES],
 }
 
 /// One swapchain's sleep mode. The application may set it from any thread,
@@ -66,9 +84,58 @@ pub(super) struct Reflex {
     access: Arc<Host>,
     state: Mutex<State>,
     markers: Mutex<Markers>,
+    starts: Mutex<Starts>,
 }
 
 impl Reflex {
+    fn starts(&self) -> MutexGuard<'_, Starts> {
+        self.starts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Start later frames on this beat. None lets them start at once.
+    pub(super) fn follow(&self, beat: Option<(u64, u64, u64)>) {
+        let mut starts = self.starts();
+        match beat {
+            Some((origin, step, least)) => starts.beat.follow(origin, step, least),
+            None if starts.beat.running() => *starts = Starts::default(),
+            None => {}
+        }
+    }
+
+    /// When the frame of the current present started, if a beat held it.
+    /// Call before `frame`.
+    pub(super) fn started(&self) -> Option<u64> {
+        let id = {
+            let markers = self.markers.lock().unwrap_or_else(PoisonError::into_inner);
+            match markers.out_of_band {
+                0 => markers.start?,
+                id => id,
+            }
+        };
+        let (frame, at) = self.starts().frames[id as usize % FRAMES];
+        (id != 0 && frame == id).then_some(at)
+    }
+
+    fn simulation(&self, id: u64) {
+        let mut starts = self.starts();
+        if std::mem::take(&mut starts.held) {
+            starts.frames[id as usize % FRAMES] = (id, release::now());
+        }
+    }
+
+    /// The application's wait for these timeline values succeeded. Returns
+    /// when its frame has to start if one of them was its Reflex sleep.
+    fn woke(&self, mut waited: impl Iterator<Item = (vk::Semaphore, u64)>) -> Option<u64> {
+        let mut starts = self.starts();
+        let (semaphore, value) = starts.sleep?;
+        if !waited.any(|(s, v)| s == semaphore && v >= value) {
+            return None;
+        }
+        starts.sleep = None;
+        starts.held = starts.beat.running();
+        Some(starts.beat.start(release::now()))
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -177,11 +244,43 @@ impl Reflex {
 
 /// Managed swapchains of one device whose application enabled Reflex.
 #[derive(Default)]
-pub(super) struct Swapchains(Mutex<Vec<Arc<Reflex>>>);
+pub(super) struct Swapchains {
+    all: Mutex<Vec<Arc<Reflex>>>,
+    /// A Reflex sleep that no wait has consumed yet. Most waits need no lock.
+    asleep: AtomicBool,
+}
 
 impl Swapchains {
     fn lock(&self) -> MutexGuard<'_, Vec<Arc<Reflex>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.all.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn find(&self, handle: vk::SwapchainKHR) -> Option<Arc<Reflex>> {
+        self.lock().iter().find(|l| l.handle == handle).cloned()
+    }
+
+    /// The application asked the driver for its sleep before a frame.
+    pub(super) fn sleep(&self, handle: vk::SwapchainKHR, semaphore: vk::Semaphore, value: u64) {
+        if let Some(limit) = self.find(handle) {
+            limit.starts().sleep = Some((semaphore, value));
+            self.asleep.store(true, Relaxed);
+        }
+    }
+
+    /// Hold the thread that starts the next frame until its beat.
+    pub(super) fn woke(
+        &self,
+        waited: impl Iterator<Item = (vk::Semaphore, u64)> + Clone,
+        limit: u64,
+    ) {
+        if !self.asleep.load(Relaxed) {
+            return;
+        }
+        let all = self.lock().clone();
+        if let Some(at) = all.iter().find_map(|l| l.woke(waited.clone())) {
+            self.asleep.store(false, Relaxed);
+            release::sleep_until(at.min(limit));
+        }
     }
 
     pub(super) fn track(
@@ -198,6 +297,7 @@ impl Swapchains {
             access: access.clone(),
             state: Mutex::default(),
             markers: Mutex::default(),
+            starts: Mutex::default(),
         });
         let mut all = self.lock();
         all.retain(|l| l.handle != handle);
@@ -210,8 +310,10 @@ impl Swapchains {
     }
 
     pub(super) fn marker(&self, handle: vk::SwapchainKHR, marker: vk::LatencyMarkerNV, id: u64) {
-        let limit = self.lock().iter().find(|l| l.handle == handle).cloned();
-        if let Some(limit) = limit {
+        if let Some(limit) = self.find(handle) {
+            if marker == vk::LatencyMarkerNV::SIMULATION_START {
+                limit.simulation(id);
+            }
             limit.marker(marker, id);
         }
     }
@@ -223,7 +325,7 @@ impl Swapchains {
         handle: vk::SwapchainKHR,
         info: *const vk::LatencySleepModeInfoNV<'_>,
     ) -> Option<Status> {
-        let limit = self.lock().iter().find(|l| l.handle == handle).cloned()?;
+        let limit = self.find(handle)?;
         // SAFETY: forwarded from the caller.
         Some(unsafe { limit.request(info) })
     }
@@ -278,5 +380,46 @@ mod tests {
             SENT.take(),
             [Some((1, 10_000)), Some((1, 20_000)), Some((1, 0)), None]
         );
+    }
+
+    #[test]
+    fn a_followed_beat_holds_only_the_reflex_sleep() {
+        let chains = Swapchains::default();
+        let handle = vk::SwapchainKHR::from_raw(1);
+        let limit = chains
+            .track(vk::Device::null(), handle, Some(driver), &Arc::default())
+            .unwrap();
+        let (sleep, other) = (vk::Semaphore::from_raw(5), vk::Semaphore::from_raw(6));
+        let present = |id| {
+            chains.marker(handle, vk::LatencyMarkerNV::SIMULATION_START, id);
+            chains.marker(handle, vk::LatencyMarkerNV::PRESENT_START, id);
+            let started = limit.started();
+            assert_eq!(limit.frame(), id);
+            started
+        };
+        let step = 4_000_000;
+        // Without a beat nothing is held, and no start is known.
+        chains.sleep(handle, sleep, 1);
+        chains.woke([(sleep, 1)].into_iter(), u64::MAX);
+        assert_eq!(present(1), None);
+        let origin = release::now();
+        limit.follow(Some((origin, step, 1)));
+        for id in 2..6 {
+            chains.sleep(handle, sleep, id);
+            // Neither another semaphore nor an older value is the sleep.
+            chains.woke([(other, id), (sleep, id - 1)].into_iter(), u64::MAX);
+            assert!(chains.asleep.load(Relaxed));
+            chains.woke([(sleep, id)].into_iter(), u64::MAX);
+            assert!(!chains.asleep.load(Relaxed));
+            let woken = release::now();
+            let started = present(id).unwrap();
+            assert!(started >= woken && started > origin);
+        }
+        // A frame that did not begin with the sleep has no exact start.
+        assert_eq!(present(6), None);
+        limit.follow(None);
+        chains.sleep(handle, sleep, 7);
+        chains.woke([(sleep, 7)].into_iter(), u64::MAX);
+        assert_eq!(present(7), None);
     }
 }

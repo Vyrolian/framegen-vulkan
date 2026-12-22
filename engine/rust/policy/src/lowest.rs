@@ -33,11 +33,11 @@ pub const STRICT: Demand = Demand {
     more: 0.0,
     windows: 1,
 };
-/// Any other game can get one more output for some sources. A cap for the next
-/// multiplier has to cost almost no real frames, and a hitch must not set it.
+/// Any other game gets one more output for some sources until the next
+/// multiplier is due. A hitch must not cap it lower for seconds.
 pub const LOOSE: Demand = Demand {
     slack: 1.0,
-    more: 0.8,
+    more: 0.1,
     windows: 5,
 };
 /// The slowest intervals of a window say more about loading than about speed.

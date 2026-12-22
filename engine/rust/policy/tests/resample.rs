@@ -97,6 +97,7 @@ fn limits(target: f64, multiplier: usize) -> Limits {
         multiplier,
         capacity: multiplier.min(4),
         whole: false,
+        exact: false,
     }
 }
 

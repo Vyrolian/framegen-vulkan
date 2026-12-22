@@ -683,7 +683,7 @@ unsafe extern "system" fn wait_semaphores(
             };
             let started = release::now();
             let status = lower(device, info, timeout);
-            if status != Status::SUCCESS || GATE.is_empty() {
+            if status != Status::SUCCESS {
                 return status;
             }
             let info = &*info;
@@ -703,6 +703,10 @@ unsafe extern "system" fn wait_semaphores(
                         .copied(),
                 );
             let limit = release::limit(started, timeout);
+            state.reflex.woke(waited.clone(), limit);
+            if GATE.is_empty() {
+                return status;
+            }
             match GATE.semaphores(waited, release::now(), limit) {
                 Some(release) => release.finish(limit, status),
                 None => status,

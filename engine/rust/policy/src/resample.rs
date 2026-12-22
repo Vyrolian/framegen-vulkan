@@ -31,6 +31,8 @@ pub struct Batch {
     pub early_ns: u64,
     /// Unrelated to the outputs before it.
     pub restart: bool,
+    /// From exact source times.
+    pub exact: bool,
 }
 
 impl Batch {
@@ -50,6 +52,9 @@ pub struct Limits {
     /// Show every real frame. The source has a cap at `multiplier` outputs
     /// each. A slower source gets one more output whenever a step is missing.
     pub whole: bool,
+    /// Source times say when a frame started, and `beat::Beat` starts frames
+    /// on the grid. Generate every other output at its exact time.
+    pub exact: bool,
 }
 
 pub struct Grid {
@@ -64,6 +69,9 @@ pub struct Grid {
     target: f64,
     /// Source time that the outputs of whole sources have not covered yet.
     carry: i64,
+    exact: bool,
+    /// Consecutive sources on the grid.
+    met: usize,
 }
 
 impl Default for Grid {
@@ -76,6 +84,8 @@ impl Default for Grid {
             steady: 0,
             target: 0.0,
             carry: 0,
+            exact: false,
+            met: 0,
         }
     }
 }
@@ -115,6 +125,7 @@ impl Grid {
         self.arrive(now);
         self.last = 0;
         self.carry = 0;
+        self.met = 0;
         self.locked = false;
         self.steady = 0;
         Batch {
@@ -134,6 +145,9 @@ impl Grid {
         if limited > target {
             self.locked = true;
             return (limited, true);
+        }
+        if limits.exact {
+            return (target, false);
         }
         // Keep whole ratios exact, so real frames stay on the grid.
         let mean = self.mean(LONG).unwrap_or(target);
@@ -190,13 +204,19 @@ impl Grid {
             // The display runs ahead of the source by up to half a step.
             early_ns: if held { 0 } else { (step / 2 - before) as u64 },
             restart: false,
+            exact: false,
         }
+    }
+
+    /// The time of the last output on the grid, near the latest source.
+    pub fn beat(&self) -> Option<u64> {
+        self.latest()?.checked_add_signed(self.last)
     }
 
     pub fn source(&mut self, now: u64, limits: &Limits) -> Batch {
         let target = (1e9 / limits.target) as u64;
-        if self.target != limits.target {
-            self.target = limits.target;
+        if self.target != limits.target || self.exact != limits.exact {
+            (self.target, self.exact) = (limits.target, limits.exact);
             return self.restart(now, target);
         }
         let elapsed = match self.latest() {
@@ -210,7 +230,7 @@ impl Grid {
             return self.restart(now, target);
         }
         self.arrive(now);
-        if limits.whole {
+        if limits.whole && !limits.exact {
             return self.whole(elapsed, target, limits);
         }
         let (step, even) = self.spacing(elapsed, limits);
@@ -229,6 +249,7 @@ impl Grid {
             real: meets,
             step_ns: step,
             span_ns: elapsed,
+            exact: limits.exact,
             ..Batch::default()
         };
         let mut samples = [0.0; MAX];
@@ -250,7 +271,11 @@ impl Grid {
         } else {
             let generated = (points - usize::from(meets)) as i64;
             (0..generated).for_each(|i| add(first + step as i64 * i));
-            batch.early_ns = first.clamp(0, step as i64) as u64;
+            self.met = if meets { self.met + 1 } else { 0 };
+            // Sources on the grid always begin a batch one step after it.
+            if !limits.exact || self.met < STEADY {
+                batch.early_ns = first.clamp(0, step as i64) as u64;
+            }
             self.last = if points > 0 { end } else { self.last } - span;
         }
         batch.samples = Plan::explicit(&samples[..count]).unwrap_or_default();
@@ -260,6 +285,8 @@ impl Grid {
 
 /// Batches to observe before spending spare delay.
 const WINDOW: u8 = 16;
+/// Up to 128 batches with exact source times.
+const CALM: u8 = 3;
 /// After a hitch.
 const BRIEF: u8 = 4;
 
@@ -269,6 +296,8 @@ pub struct Display {
     slot: Option<u64>,
     spare: Option<u64>,
     seen: u8,
+    /// Doublings of the window.
+    calm: u8,
     excess: u64,
     /// From the arrival of a source to its finished batch.
     work: Option<u64>,
@@ -311,9 +340,16 @@ impl Display {
         let spare = planned.saturating_sub(finished + batch.early_ns);
         self.spare = Some(self.spare.map_or(spare, |old| old.min(spare)));
         self.seen += 1;
-        if self.seen == WINDOW {
+        // A longer memory keeps the delay that an occasional long interval
+        // needs. Finding it again would cost an uneven output each time.
+        if self.seen >= WINDOW << self.calm {
             self.excess = self.spare.take().unwrap_or(0).saturating_sub(step / 8);
             self.seen = 0;
+            self.calm = if batch.exact {
+                (self.calm + 1).min(CALM)
+            } else {
+                0
+            };
         }
         let mut next = planned;
         for time in &mut times[..batch.outputs()] {
@@ -332,6 +368,7 @@ impl Display {
     /// Real frames alone are catching up. Measure what is left at once.
     pub fn catch_up(&mut self) {
         self.seen = WINDOW - BRIEF;
+        self.calm = 0;
         self.spare = None;
     }
 
