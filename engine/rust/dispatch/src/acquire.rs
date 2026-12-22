@@ -32,6 +32,15 @@ pub fn acquire(
     if !owner.retained() {
         return lower(timeout_ns);
     }
+    retained(owner, timeout_ns, elapsed_ns, lower)
+}
+
+pub(crate) fn retained(
+    owner: &mut impl Deferred,
+    timeout_ns: u64,
+    elapsed_ns: impl FnOnce() -> u64,
+    mut lower: impl FnMut(u64) -> Status,
+) -> Status {
     let first = owner.complete(0, false);
     if !matches!(
         first,

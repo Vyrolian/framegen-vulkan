@@ -133,6 +133,10 @@ pub struct Ring {
 }
 
 impl Ring {
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
     pub fn new(count: u32) -> Result<Arc<Self>, Status> {
         if !(2..=MAX as u32).contains(&count) {
             return Err(INVALID);

@@ -376,3 +376,6 @@ fn fenced_release_retries_allocation_errors_once_and_failed_acquire_is_sticky() 
     assert_eq!(d.submits[1].signals, [(102, 1), (101, 1)]);
     assert_eq!(d.submits[1].fence, 21);
 }
+
+#[path = "transport/wsi.rs"]
+mod wsi;

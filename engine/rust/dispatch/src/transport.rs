@@ -29,6 +29,10 @@ pub struct Pool {
 }
 
 impl Pool {
+    pub fn count(&self) -> u32 {
+        self.ring.count()
+    }
+
     /// # Safety
     /// The device must have enabled timelines. All commands must belong
     /// to it. Supply an importer only for supported temporary SYNC_FD

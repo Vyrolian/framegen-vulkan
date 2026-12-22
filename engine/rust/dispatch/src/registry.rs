@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Per-device live swapchains. The map lock protects publication only.
+use crate::wsi::Images;
 use ash::vk::SwapchainKHR;
 use std::{
     collections::HashMap,
@@ -26,14 +27,23 @@ pub enum Entry<T> {
 }
 
 /// A pin keeps the record alive, but removal can still detach the context.
-pub struct Context<T>(Arc<Mutex<Option<T>>>);
+pub struct Context<T>(Arc<Record<T>>);
+
+struct Record<T> {
+    state: Mutex<Option<T>>,
+    images: Option<Arc<Images>>,
+}
 
 impl<T> Context<T> {
     /// Returns None after removal or a previous panic. Do not recursively
     /// visit, remove or lock this same entry from the callback.
     pub fn with<R>(&self, operation: impl FnOnce(&mut T) -> R) -> Option<R> {
-        let mut guard = self.0.lock().ok()?;
+        let mut guard = self.0.state.lock().ok()?;
         guard.as_mut().map(operation)
+    }
+
+    pub(crate) fn images(&self) -> Option<&Images> {
+        self.0.images.as_deref()
     }
 
     fn pin(&self) -> Self {
@@ -58,6 +68,26 @@ impl<T> Registry<T> {
     /// None registers native forwarding. Return the unpublished context on
     /// a null or duplicate handle, or when the map cannot reserve space.
     pub fn publish(&self, handle: SwapchainKHR, context: Option<T>) -> Result<(), Option<T>> {
+        self.insert(handle, context, None)
+    }
+
+    /// The owner retains the images until all users and GPU work have drained.
+    pub fn publish_internal(
+        &self,
+        handle: SwapchainKHR,
+        context: T,
+        images: &Arc<Images>,
+    ) -> Result<(), T> {
+        self.insert(handle, Some(context), Some(images))
+            .map_err(|c| c.expect("internal context"))
+    }
+
+    fn insert(
+        &self,
+        handle: SwapchainKHR,
+        context: Option<T>,
+        images: Option<&Arc<Images>>,
+    ) -> Result<(), Option<T>> {
         let mut entries = self.lock();
         if handle == SwapchainKHR::null()
             || entries.contains_key(&handle)
@@ -66,7 +96,10 @@ impl<T> Registry<T> {
             return Err(context);
         }
         let entry = match context {
-            Some(value) => Entry::Managed(Context(Arc::new(Mutex::new(Some(value))))),
+            Some(value) => Entry::Managed(Context(Arc::new(Record {
+                state: Mutex::new(Some(value)),
+                images: images.cloned(),
+            }))),
             None => Entry::Native,
         };
         entries.insert(handle, entry);
@@ -85,7 +118,7 @@ impl<T> Registry<T> {
         Some(match entry {
             Entry::Native => Removed::Native,
             Entry::Managed(context) => {
-                let (mut guard, poisoned) = match context.0.lock() {
+                let (mut guard, poisoned) = match context.0.state.lock() {
                     Ok(guard) => (guard, false),
                     Err(error) => (error.into_inner(), true),
                 };
