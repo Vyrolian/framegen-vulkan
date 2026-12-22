@@ -238,7 +238,7 @@ void surroundingLight(){
 // Look for a sliding layer above a planar zoom. Each subgroup tests
 // two axes across a 16x16 site using normalized gradient correlation.
 // The integer search is against a single source so odd shifts remain exact.
-void zoomLayers(){
+void zoomLayers(float scale){
     int lane=int(gl_SubgroupInvocationID);
     ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
     vec2 center=vec2(tile*16+8);
@@ -257,11 +257,29 @@ void zoomLayers(){
     vec4 x=verticalStats,y=horizontalStats;
     float sv=x.x*inversesqrt(max(x.y*x.z,1.e-7))*smoothstep(.0008,.008,min(x.y,x.z));
     float sh=y.x*inversesqrt(max(y.y*y.z,1.e-7))*smoothstep(.0008,.008,min(y.y,y.z));
+    // Away from the center the zoom itself looks like a small shift. Score it
+    // on the same patch, with one sample position per lane.
+    vec3 zoomStats=vec3(0.);
+    if(lane<24){
+        vec2 p=center+vec2(lane%6*5-12,lane/6*6-9);
+        vec2 middle=.5*vec2(textureSize(first,0));
+        vec4 a=textureGather(first,p*inv,1),b;
+        for(int i=0;i<4;i++){
+            vec2 q=p+vec2(i==1 || i==2 ? .5 : -.5,i<2 ? .5 : -.5);
+            b[i]=textureLod(last,(middle+(q-middle)*(1.-scale)/(1.+scale))*inv,0).g;
+        }
+        a-=a.yzwx;b-=b.yzwx;
+        zoomStats=vec3(dot(a,b),dot(a,a),dot(b,b));
+    }
+    zoomStats=subgroupAdd(zoomStats);
+    float zoom=zoomStats.x*inversesqrt(max(zoomStats.y*zoomStats.z,1.e-7));
     float score=max(sh,sv);
     float best=subgroupMax(score);
     int id=subgroupMin(best==score ? lane : 32);
     if(lane==id){
         vec2 shift=sv>=sh?vertical:horizontal;
+        // A separate layer has to account for most of what the zoom misses.
+        best*=float(2.*(1.-best)<1.-zoom);
         imageStore(outputChoice,strokeOrigin+tile,vec4(-.5*shift,best,0.));
     }
 }
@@ -683,7 +701,7 @@ void rigid(ivec2 size,vec4 scene){
     if(usesSlide(scene))localLayer();
     if(scene.x==SLIDE)return;
     if(scene.x==ZOOM){
-        zoomLayers();
+        zoomLayers(scene.w);
         return;
     }
 #ifdef SLEET_PAN_EDGE

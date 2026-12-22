@@ -158,6 +158,7 @@ void compareStructure(uint tid){
 // Only a one-sided change in fine contrast needs this extra test.
 shared vec4 gradientFits[4];
 shared vec2 translationFits[4];
+shared vec4 zoomFits[4];
 vec2 gradientMatch(vec2 uv,vec2 v){
     // Carry the same displacement to a nearby point. Matching the
     // colour at the centre by chance need not preserve the edge.
@@ -188,6 +189,28 @@ void compareGradients(uint tid,vec2 dominant){
         gradientFits[gl_SubgroupID]=local;
         translationFits[gl_SubgroupID]=rigid;
     }
+}
+// The votes only find the most common scale. A minority of the screen can
+// win them while characters or a turning camera move differently, and one
+// scale for the whole frame then dissolves everything else. Compare edges on
+// the motion lattice. They survive the fade of an opening map.
+void compareZoom(uint tid,float scale){
+    vec4 sum=vec4(0.);
+    for(uint i=tid;i<1024u;i+=128u){
+        vec2 uv=(vec2(i%32u,i/32u)+.5)/32.;
+        vec2 v=textureLod(denseMotion,uv,0).xy*vec2(2./2560.,2./1440.);
+        float screen=gradientMatch(uv,vec2(0.)).x;
+        float gain=gradientMatch(uv,(uv-.5)*scale).x-screen;
+        sum+=vec4(gain,gain*gain,gradientMatch(uv,v).x-screen,0.);
+    }
+    sum=subgroupAdd(sum);
+    if(gl_SubgroupInvocationID==0u)zoomFits[gl_SubgroupID]=sum;
+}
+// Require a decisive improvement over a stationary screen and most of the
+// improvement that the motion field achieves.
+bool supportsZoom(){
+    vec4 fit=zoomFits[0]+zoomFits[1]+zoomFits[2]+zoomFits[3];
+    return fit.x>2.*sqrt(fit.y) && 2.*fit.x>fit.z;
 }
 // Compare each warp with the same stationary hypothesis. A decisive
 // improvement supports motion even when absolute agreement is low.
@@ -398,7 +421,7 @@ Contrast measureContrast(uint tid,vec2 adjusted,vec2 dominant){
 // A single invocation chooses the pair's motion, lighting and transition
 // once the workgroup has finished writing the shared measurements.
 vec4 chooseScene(ivec2 size,vec2 dominant,vec2 adjusted,Contrast contrast,
-                 bool broadChange,float transport){
+                 float scale,float transport){
     // Average the eight strip summaries. Each component keeps its
     // original meaning from the 32x32 sampling loop above.
     vec4 intensity=vec4(0.); // endpoint means and second moments
@@ -441,7 +464,7 @@ vec4 chooseScene(ivec2 size,vec2 dominant,vec2 adjusted,Contrast contrast,
     // new content can enter across the image boundary.
     uint votes=activePan[0]+activePan[1]+activePan[2]+activePan[3];
     bool pan=votes>=5u;
-    bool unsupported=broadChange && 2.*matches.x>=matches.z && 2.*errors.z>errors.y;
+    bool unsupported=errors.w>.25 && 2.*matches.x>=matches.z && 2.*errors.z>errors.y;
     // At a pan boundary, changing one of the 1024 motion samples can
     // flip both majorities and freeze the whole frame. Treat a single
     // vote and one SDR code value as a tie when good warps outnumber
@@ -455,13 +478,12 @@ vec4 chooseScene(ivec2 size,vec2 dominant,vec2 adjusted,Contrast contrast,
     // Flat regions can produce long, arbitrary matches during a logo fade.
     // If even one code value of mean change is missing, stay in screen space.
     if(pan && errors.y<1./255.)fade=true;
-    float scale=zoomFit();
     // Avoid prolonging an almost blank intermediate when detail arrives.
     bool reveal=cut && var.x<.002 && var.y>.01;
     float motion=pan ? (sweep>180. ? SWEEP : PAN) : MOTION;
     float transition=reveal ? REVEAL_LAST : (cut ? HOLD_FIRST : 0.);
     vec4 flags=vec4(motion,fade ? FADE : 0.,transition,float(panel>.12));
-    if(!cut && !fade && broadChange && scale!=0.)flags=vec4(ZOOM,0.,0.,scale);
+    if(!cut && !fade && scale!=0. && supportsZoom())flags=vec4(ZOOM,0.,0.,scale);
     // A localized slide assumes a stationary scene. Even a slow camera
     // can give distant wall edges enough votes to override a fast subject.
     // The median measures half the endpoint separation in output pixels.
@@ -549,6 +571,12 @@ void classifyTransition(ivec2 size){
     }
     vec2 adjusted=compareExposure(tid,lane);
     Contrast contrast=measureContrast(tid,adjusted,dominant);
+    // Uniform across the workgroup.
+    float scale=broadChange ? zoomFit() : 0.;
+    if(scale!=0.){
+        compareZoom(tid,scale);
+        barrier();
+    }
     if(gl_SubgroupID!=0u)return;
     // The integral of the absolute CDF difference is the minimum
     // brightness error over any permutation of these samples.
@@ -557,7 +585,7 @@ void classifyTransition(ivec2 size){
     int distance=subgroupAdd(abs(prefix-b)+abs(prefix));
     float transport=float(distance)/(1024.*64.);
     if(lane!=0u)return;
-    vec4 flags=chooseScene(size,dominant,adjusted,contrast,broadChange,transport);
+    vec4 flags=chooseScene(size,dominant,adjusted,contrast,scale,transport);
     imageStore(outputChoice,size-1,flags);
 }
 
