@@ -121,6 +121,9 @@ pub(super) struct Factory {
     support: support::Queries,
     memory: vk::PhysicalDeviceMemoryProperties,
     queues: Vec<vk::Queue>,
+    /// The application presents from another queue family. Shared by all
+    /// swapchains of the device, whose later ones stay native.
+    foreign: Arc<AtomicBool>,
     family: u32,
     provider_family: u32,
     set_data: loader::SetDeviceData,
@@ -261,6 +264,7 @@ impl Factory {
                     .filter(|q| q.location.family == graphics.location.family)
                     .map(|q| q.handle)
                     .collect(),
+                foreign: Arc::default(),
                 family: graphics.location.family,
                 provider_family: worker.unwrap_or(graphics).location.family,
                 set_data: lower.set_data,
@@ -289,6 +293,9 @@ impl Factory {
         } else {
             0
         };
+        if self.foreign.load(Ordering::Acquire) {
+            return Err(UNSUPPORTED);
+        }
         if self.independent {
             generation::color::Color::classify(app, state.origins.wine_wayland(app.surface))?;
         } else if !matches!(
@@ -323,6 +330,19 @@ impl Factory {
         let modes = unsafe { output::id::declared_modes(app)? };
         self.support.check(app)?;
         Ok(modes)
+    }
+
+    /// The source copies use graphics commands on the presenting queue. Ask
+    /// an application that presents elsewhere for a native swapchain instead.
+    fn foreign(&self, call: &present::Managed<'_>) -> bool {
+        let foreign = self.independent && !self.queues.contains(&call.queue);
+        if foreign && !self.foreign.swap(true, Ordering::AcqRel) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: the application presents from another queue family, continuing without frame generation"
+            );
+        }
+        foreign
     }
 
     pub(super) fn publish(
@@ -1047,17 +1067,13 @@ impl Direct {
         Ok((job, Some(bridge.ready)))
     }
 
-    // An image can already have been acquired when a deferred WSI error
+    // An image can already have been acquired when a deferred error
     // reaches the producer. Return its waits exactly once without acquiring
     // a new lower image, on either presentation path.
     fn reject(&mut self, call: present::Managed<'_>, error: Status) -> Status {
-        if !matches!(
-            error,
-            Status::ERROR_OUT_OF_DATE_KHR
-                | Status::ERROR_SURFACE_LOST_KHR
-                | Status::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-        ) || !self.owner.queues.contains(&call.queue)
-        {
+        // The private queue consumes the waits, which any queue may signal.
+        let known = self.owner.independent || self.owner.queues.contains(&call.queue);
+        if error == Status::ERROR_DEVICE_LOST || !known {
             return error;
         }
         let fence = match self.metadata(&call) {

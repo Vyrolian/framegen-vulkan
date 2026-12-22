@@ -5,6 +5,8 @@ use crate::registry::{Entry, Registry};
 use ash::vk::{self, Result as Status};
 use std::{cell::Cell, ffi::c_void, ptr, slice};
 
+const PRESENT_TIMING_QUEUE_FULL: Status = Status::from_raw(-1_000_208_000);
+
 /// Entry points for the device that owns the presenting queue.
 pub struct Lower {
     pub present: vk::PFN_vkQueuePresentKHR,
@@ -19,6 +21,7 @@ pub struct Managed<'a> {
     pub waits: &'a [vk::Semaphore],
     pub chain: *const c_void,
     handoff: &'a Cell<bool>,
+    consumed: &'a Cell<bool>,
 }
 
 impl Managed<'_> {
@@ -32,7 +35,30 @@ impl Managed<'_> {
     /// }
     /// ```
     pub fn hand_off(self) {
+        self.consumed.set(true);
         self.handoff.set(true);
+    }
+
+    /// An accepted submission waits on the application's semaphores. The
+    /// call can no longer fail without having affected them.
+    pub fn consume_waits(&self) {
+        self.consumed.set(true);
+    }
+}
+
+/// A failed present must leave its semaphores unaffected, unless it reports
+/// one of the errors under which the waits still execute, or device loss.
+/// Out of date also asks for the recreation that a failed output needs.
+fn after_waits(status: Status) -> Status {
+    match status {
+        Status::SUCCESS
+        | Status::SUBOPTIMAL_KHR
+        | Status::ERROR_OUT_OF_DATE_KHR
+        | Status::ERROR_SURFACE_LOST_KHR
+        | Status::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+        | Status::ERROR_DEVICE_LOST => status,
+        other if other == PRESENT_TIMING_QUEUE_FULL => status,
+        _ => Status::ERROR_OUT_OF_DATE_KHR,
     }
 }
 
@@ -92,6 +118,7 @@ pub unsafe fn dispatch<T>(
             Some(Entry::Native) => unsafe { (lower.present)(queue, info) },
             Some(Entry::Managed(context)) => {
                 let handoff = Cell::new(false);
+                let consumed = Cell::new(false);
                 let waits = if info.wait_semaphore_count == 0 {
                     &[][..]
                 } else {
@@ -111,12 +138,16 @@ pub unsafe fn dispatch<T>(
                     waits,
                     chain: info.p_next,
                     handoff: &handoff,
+                    consumed: &consumed,
                 };
-                let result = crate::contain(Status::ERROR_UNKNOWN, || {
+                let mut result = crate::contain(Status::ERROR_UNKNOWN, || {
                     context
                         .with(|state| managed(state, call))
                         .unwrap_or(Status::ERROR_INITIALIZATION_FAILED)
                 });
+                if consumed.get() {
+                    result = after_waits(result);
+                }
                 if !handoff.get() {
                     // SAFETY: the transport did not take the application fence.
                     unsafe { signal(lower, queue, fences(info).first().copied()) };

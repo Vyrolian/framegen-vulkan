@@ -640,7 +640,7 @@ Trace `entry/device.cpp::initializePrivateQueues`, `image_copy.cpp::submitCopyLo
 
 ### Record the attached source blit
 
-Follow `present/real_frames.cpp::submitSourceCopy` and `fgvk-common/src/vulkan/command_buffer.cpp::blitImage`. Blit the full source extent with nearest filtering on graphics even when both images are RGBA8. Transition from top of pipe to transfer and from transfer to bottom of pipe, restoring the source to GENERAL with memory read access. The Rust exchange seeds both history images on the first input. Keep the source in transfer layout across those two reads. Subsequent inputs update one history image. Verify the recorded commands for both cases.
+Follow `present/real_frames.cpp::submitSourceCopy` and `fgvk-common/src/vulkan/command_buffer.cpp::blitImage`. Blit the full source extent with nearest filtering on graphics even when both images are RGBA8. Transition at the transfer stage, where C++ names the top of the pipe. That stage is empty in a first scope, so it would not order the transition after the submission's waits. Finish from transfer to bottom of pipe, restoring the source to GENERAL with memory read access. The Rust exchange seeds both history images on the first input. Keep the source in transfer layout across those two reads. Subsequent inputs update one history image. Verify the recorded commands for both cases.
 
 ### Evidence for the transfer and acquisition changes
 
@@ -788,6 +788,22 @@ Checks ran in a private headless KWin at 2560×1440 and 60 Hz on the RTX 4060 La
 - At a saturated GPU both renderers ran at 24.2 FPS with a median 43.7 ms from input to GPU completion. At the 30 FPS cap the medians were 11.1 ms in Rust and 10.9 to 11.1 ms in C++.
 
 Not ported: `FGVK_DMABUF_COMMIT_LEAD_US`, and BGRA output, which needs the graphics conversion. Not tested: a real display, direct scanout, a game, and compositors other than KWin.
+
+### Audit against the Vulkan specification
+
+The application-facing swapchain commands, private images, submissions, barriers, layout substitution, queue selection and device creation were read against Vulkan 1.4.365. These points were wrong and are fixed:
+
+- Skip presentation structures that the layer does not know, such as `VkPresentRegionsKHR` and `VkFrameBoundaryEXT`. The `pNext` rules require this of every layer. They describe the application's own image, so none of them reaches the outputs. A repeated known structure is still refused, and the first skipped type is logged.
+- A present that fails must leave its semaphores unaffected, except for out of date, surface lost, full-screen loss, a full timing queue and device loss. Once a submission has taken the waits, report any other failure as out of date. The application then recreates the swapchain, which a failed output needs anyway.
+- A present after a failed one consumes its waits and fence for every recorded error except device loss.
+- Commands other than swapchain creation never return initialization, extension, feature or format errors, which only creation defines. They become `VK_ERROR_UNKNOWN`.
+- An application may present from a queue family other than its graphics one. The source copy needs graphics commands, so the first such present consumes its waits, returns out of date and leaves all later swapchains of that device native. C++ decides this at creation from the queues that the application requested, which gives up frame generation even if they never present.
+
+Two gaps remain, both shared with C++. A present that combines a managed swapchain with others is refused as a whole before its waits are consumed. An image that the application binds to swapchain memory itself, through `VkImageSwapchainCreateInfoKHR` and `VkBindImageMemorySwapchainInfoKHR`, gets the driver's image rather than the layer's private one, so its contents would not be presented. No known game does either.
+
+Swapchains with concurrent sharing stay native in Rust, while C++ can manage them.
+
+The headless client presented its first swapchain from the compute family on all three output routes. Each run got one out-of-date result, signaled all present fences and continued natively, with no validation message.
 
 ### Game comparison with the C++ renderer
 

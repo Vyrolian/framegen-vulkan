@@ -195,6 +195,10 @@ impl Producer {
         }
     }
 
+    pub fn foreign(&self, call: &present::Managed<'_>) -> bool {
+        self.owner.foreign(call)
+    }
+
     pub fn token(&self) -> &release::Token {
         &self.live.token
     }
@@ -333,7 +337,7 @@ impl Producer {
                 set,
                 accepted: None,
             };
-            let count = self.live.run(
+            let run = self.live.run(
                 &self.owner,
                 self.extent,
                 self.sources[job.index() as usize],
@@ -343,7 +347,11 @@ impl Producer {
                 },
                 None,
                 Some(&mut caller),
-            )?;
+            );
+            if caller.accepted.is_some() {
+                call.consume_waits();
+            }
+            let count = run?;
             // The caller may wait on its fence as soon as this call returns,
             // so no later submission may name it. Everything it covers is
             // consumed here, because the presented image belongs to the layer.

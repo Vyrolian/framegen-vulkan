@@ -184,7 +184,8 @@ fn managed_fence_transfers_once_even_on_unwind() {
             );
             assert_eq!(
                 status,
-                if unwind {
+                // Consumed waits leave only errors under which they execute.
+                if unwind && !handed {
                     Status::ERROR_UNKNOWN
                 } else {
                     Status::ERROR_OUT_OF_DATE_KHR
@@ -257,4 +258,37 @@ fn panic_quarantines_one_context_but_preserves_fence_and_retirement_ownership() 
             poisoned: true
         })
     ));
+}
+
+#[test]
+fn consumed_waits_restrict_the_reported_errors() {
+    let oom = Status::ERROR_OUT_OF_DEVICE_MEMORY;
+    let outdated = Status::ERROR_OUT_OF_DATE_KHR;
+    for (returned, consumed, expected) in [
+        (oom, false, oom),
+        (oom, true, outdated),
+        (Status::ERROR_UNKNOWN, true, outdated),
+        (Status::SUBOPTIMAL_KHR, true, Status::SUBOPTIMAL_KHR),
+        (
+            Status::ERROR_SURFACE_LOST_KHR,
+            true,
+            Status::ERROR_SURFACE_LOST_KHR,
+        ),
+        (Status::ERROR_DEVICE_LOST, true, Status::ERROR_DEVICE_LOST),
+    ] {
+        let swaps = [vk::SwapchainKHR::from_raw(1)];
+        let info = vk::PresentInfoKHR::default()
+            .swapchains(&swaps)
+            .image_indices(&[0]);
+        // SAFETY: both arrays contain the one declared entry.
+        let status = unsafe {
+            dispatch(queue(), &info, &LOWER, &registry(), |_, call| {
+                if consumed {
+                    call.consume_waits();
+                }
+                returned
+            })
+        };
+        assert_eq!(status, expected);
+    }
 }

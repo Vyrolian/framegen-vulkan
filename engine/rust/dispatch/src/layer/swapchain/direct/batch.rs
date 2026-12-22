@@ -440,7 +440,7 @@ impl Scheduled {
             let Some(worker) = self.worker.as_mut() else {
                 return FAILED;
             };
-            let status = if refused {
+            let status = if refused || producer.foreign(&call) {
                 Status::ERROR_OUT_OF_DATE_KHR
             } else {
                 producer.admit(worker)
@@ -453,10 +453,13 @@ impl Scheduled {
             }
             return producer.present(worker, &mut self.group, call, entered);
         }
-        let previous = self.resolve(true);
+        let mut previous = self.resolve(true);
         let Some(group) = self.group.as_mut() else {
             return FAILED;
         };
+        if previous == Status::SUCCESS && group.direct.owner.foreign(&call) {
+            previous = Status::ERROR_OUT_OF_DATE_KHR;
+        }
         if previous != Status::SUCCESS {
             return group.direct.reject(call, previous);
         }

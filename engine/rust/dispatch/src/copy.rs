@@ -288,7 +288,8 @@ pub(crate) unsafe fn source(
     unsafe {
         device.cmd_pipeline_barrier(
             command,
-            Stage::TOP_OF_PIPE,
+            // Part of the submit wait's scope, unlike the top of the pipe.
+            Stage::TRANSFER,
             Stage::TRANSFER,
             vk::DependencyFlags::empty(),
             &[],

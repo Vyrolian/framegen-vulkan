@@ -241,9 +241,9 @@ fn idle_owner(device: &super::Device) -> Option<Idle<'_, Route>> {
 unsafe extern "system" fn device_idle(handle: vk::Device) -> Status {
     // SAFETY: the application has synchronized all of its queues. Drain
     // outstanding lower calls before taking the private queue lock.
-    contain(FAILED, || unsafe {
+    contain(Status::ERROR_UNKNOWN, || unsafe {
         let Some(device) = DEVICES.get(dispatch_key(handle.as_raw())) else {
-            return FAILED;
+            return Status::ERROR_UNKNOWN;
         };
         let status = match idle_owner(&device) {
             Some(owner) => owner.device_idle(device.device_idle, |direct| direct.flush(true)),
@@ -259,9 +259,9 @@ unsafe extern "system" fn device_idle(handle: vk::Device) -> Status {
 unsafe extern "system" fn queue_idle(queue: vk::Queue) -> Status {
     // SAFETY: the application holds host access to this queue. The device
     // dispatch key is also valid for queues without swapchain support.
-    contain(FAILED, || unsafe {
+    contain(Status::ERROR_UNKNOWN, || unsafe {
         let Some(device) = DEVICES.get(dispatch_key(queue.as_raw())) else {
-            return FAILED;
+            return Status::ERROR_UNKNOWN;
         };
         let status = match idle_owner(&device) {
             Some(owner) => owner.queue_idle(queue, device.queue_idle, |direct| direct.flush(false)),
@@ -274,7 +274,24 @@ unsafe extern "system" fn queue_idle(queue: vk::Queue) -> Status {
     })
 }
 
+/// Internal refusals use codes that only creation may return. Report them to
+/// the application within the result set of the other commands.
+fn defined(status: Status) -> Status {
+    match status {
+        Status::ERROR_INITIALIZATION_FAILED
+        | Status::ERROR_EXTENSION_NOT_PRESENT
+        | Status::ERROR_FEATURE_NOT_PRESENT
+        | Status::ERROR_FORMAT_NOT_SUPPORTED => Status::ERROR_UNKNOWN,
+        other => other,
+    }
+}
+
 unsafe fn with_state(raw: u64, call: impl FnOnce(&State) -> Status) -> Status {
+    // SAFETY: guaranteed by the caller.
+    defined(unsafe { with_creation(raw, call) })
+}
+
+unsafe fn with_creation(raw: u64, call: impl FnOnce(&State) -> Status) -> Status {
     contain(FAILED, || {
         // SAFETY: a live device or queue from the loader.
         let Some(device) = DEVICES.get(unsafe { dispatch_key(raw) }) else {
@@ -390,7 +407,7 @@ unsafe extern "system" fn create(
     }
     // SAFETY: lower call uses the original device, allocator and output slot.
     unsafe {
-        with_state(device.as_raw(), |state| {
+        with_creation(device.as_raw(), |state| {
             // vkCreateSwapchainKHR retires the old chain even on failure.
             // Drain before crossing that boundary, outside the map lock.
             let old = (*info).old_swapchain;
@@ -616,7 +633,8 @@ unsafe extern "system" fn queue_present(
                     if state.lost() {
                         return Status::ERROR_DEVICE_LOST;
                     }
-                    context.present(state, call)
+                    // Also the value written to pResults.
+                    defined(context.present(state, call))
                 }),
             )
         })

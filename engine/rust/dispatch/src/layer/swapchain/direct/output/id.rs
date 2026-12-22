@@ -5,7 +5,12 @@
 //! and persist. The caller's ID belongs only to the real output.
 mod timings;
 use ash::vk::{self, PresentModeKHR as Mode, Result as Status, StructureType as Tag};
-use std::{ffi::c_void, ptr, slice};
+use std::{
+    ffi::c_void,
+    io::Write,
+    ptr, slice,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 
 // Vulkan-Headers v1.4.365 gives VkPresentId2KHR the same C layout as
 // VkPresentIdKHR. The pinned ash version only names the original tag.
@@ -72,6 +77,16 @@ pub(in crate::layer::swapchain::direct) struct Metadata {
     id_first: bool,
 }
 
+fn ignored(tag: Tag) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if !REPORTED.swap(true, Relaxed) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "framegen-vulkan: ignoring presentation extension {tag:?}"
+        );
+    }
+}
+
 impl Metadata {
     /// # Safety
     /// Supply a null pointer or a readable Vulkan presentation chain. A
@@ -84,7 +99,7 @@ impl Metadata {
         let mut result = Self::default();
         let mut next = chain.cast::<vk::BaseInStructure<'_>>();
         // SAFETY: validate each tag and count before accessing its array.
-        // At most four distinct nodes are admitted.
+        // A known node may appear once. The rest only have a common header.
         unsafe {
             while let Some(header) = next.as_ref() {
                 match header.s_type {
@@ -120,7 +135,16 @@ impl Metadata {
                         result.mode = Some(mode);
                         result.id_first = result.id.is_some();
                     }
-                    _ => return Err(UNSUPPORTED),
+                    timings::ARRAY
+                    | Tag::SWAPCHAIN_PRESENT_FENCE_INFO_EXT
+                    | Tag::PRESENT_ID_KHR
+                    | ID2
+                    | Tag::SWAPCHAIN_PRESENT_MODE_INFO_EXT => return Err(UNSUPPORTED),
+                    // The pNext rules require a layer to skip what it does
+                    // not know. These requests describe the application's own
+                    // image, such as its changed regions or frame boundary,
+                    // and would be wrong for the images presented here.
+                    other => ignored(other),
                 }
                 next = header.p_next;
             }
@@ -308,14 +332,36 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_headers_tails_and_counts_other_than_one() {
-        let unknown = vk::BaseInStructure::default();
-        let tail = ptr::from_ref(&unknown).cast();
+    fn skips_unknown_headers_and_rejects_counts_other_than_one() {
+        let region = vk::PresentRegionsKHR::default();
+        let tail = ptr::from_ref(&region).cast();
         let rejected = Err(Status::ERROR_FEATURE_NOT_PRESENT);
-        // SAFETY: the unsupported tag has only a readable common header.
-        assert_eq!(unsafe { Metadata::read(tail, &[], true) }, rejected);
+        // SAFETY: only the common header of the unknown node is read.
+        assert_eq!(
+            unsafe { Metadata::read(tail, &[], true) },
+            Ok(Metadata::default())
+        );
         for tag in [Tag::PRESENT_ID_KHR, ID2] {
-            for (swapchain_count, p_next) in [(0, ptr::null()), (2, ptr::null()), (1, tail)] {
+            let node = vk::PresentIdKHR {
+                s_type: tag,
+                p_next: tail,
+                swapchain_count: 1,
+                ..Default::default()
+            };
+            // SAFETY: both nodes are live and the null array is permitted.
+            let id = unsafe { Metadata::read(ptr::from_ref(&node).cast(), &[], true) }.unwrap();
+            assert!(id.identified());
+            let duplicate = vk::PresentIdKHR {
+                s_type: tag,
+                p_next: ptr::from_ref(&node).cast(),
+                swapchain_count: 1,
+                ..Default::default()
+            };
+            for (swapchain_count, p_next) in [
+                (0, ptr::null()),
+                (2, ptr::null()),
+                (1, ptr::from_ref(&duplicate).cast()),
+            ] {
                 let node = vk::PresentIdKHR {
                     s_type: tag,
                     p_next,

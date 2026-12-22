@@ -203,7 +203,7 @@ fn source_blits_same_extent_for_initial_history_and_steady_state() {
         }
         let mut expected = vec![
             Event::Images(
-                Stage::TOP_OF_PIPE,
+                Stage::TRANSFER,
                 Stage::TRANSFER,
                 Layout::GENERAL,
                 Layout::TRANSFER_SRC_OPTIMAL,
