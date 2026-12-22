@@ -16,20 +16,28 @@ const WINDOW: usize = 16;
 /// When the outputs count as too few.
 #[derive(Clone, Copy)]
 pub struct Demand {
-    /// How far they may fall below the target.
+    /// Outputs that a source at each multiplier may lack.
     slack: f64,
+    more: f64,
     /// Windows in a row that must fall short.
     windows: u8,
+}
+impl Demand {
+    fn most(&self, multiplier: usize) -> f64 {
+        multiplier as f64 * self.slack + self.more
+    }
 }
 /// A game that waits for its frames gets a higher multiplier early.
 pub const STRICT: Demand = Demand {
     slack: 1.05,
+    more: 0.0,
     windows: 1,
 };
-/// Any other game keeps more real frames at the lower multiplier. A hitch
-/// must not cap it lower for seconds.
+/// Any other game can get one more output for some sources. A cap for the next
+/// multiplier has to cost almost no real frames, and a hitch must not set it.
 pub const LOOSE: Demand = Demand {
-    slack: 1.2,
+    slack: 1.0,
+    more: 0.8,
     windows: 5,
 };
 /// The slowest intervals of a window say more about loading than about speed.
@@ -138,7 +146,7 @@ impl Lowest {
         // Outputs that one source has to bring at the rate of this window.
         let needed = mean * target / 1e9;
         let rate = self.multiplier as f64 * 1e9 / mean;
-        let short = needed > self.multiplier as f64 * demand.slack;
+        let short = needed > demand.most(self.multiplier);
         if let Some(raise) = &mut self.raise {
             // At least half of what the outputs alone would add.
             let promised = raise.rate * self.multiplier as f64 / raise.from as f64;
@@ -172,14 +180,14 @@ impl Lowest {
                 if core::mem::take(&mut self.trying) {
                     self.patience = (2 * self.patience).min(LONGEST);
                 }
-                let next = (needed / demand.slack) as usize + 1;
+                let next = (self.multiplier + 1..MOST).find(|&m| needed <= demand.most(m));
                 self.raise = Some(Raise {
                     from: self.multiplier,
                     rate,
                     windows: PROOF,
                     failed: false,
                 });
-                self.change(now, next.clamp(self.multiplier + 1, MOST));
+                self.change(now, next.unwrap_or(MOST));
             }
         } else {
             if core::mem::take(&mut self.trying) {

@@ -764,13 +764,15 @@ Follow `UncappedAutoCap` and `Swapchain::prepareSourceCap`. The cap bounds outpu
 
 `target_output_fps` replaces the fixed plan with evenly spaced outputs. `policy/src/resample.rs` holds the policy, and only the shared output worker uses it. `Grid` runs on the application's thread and `Display` on the worker.
 
-By default the source gets a cap of the target divided by a whole multiplier. Every source then ends on the grid, so every real frame is shown and motion error stays in the generated ones.
+By default the source gets a cap of the target divided by a whole multiplier. Every source then ends on the grid, so every real frame is shown and motion error stays in the generated ones. A source that cannot hold the cap still shows every real frame, and some sources get one more output to keep the target.
 
-- `policy/src/lowest.rs` picks the lowest multiplier. It rises when 14 of 16 source intervals average more than 20% too long, five windows in a row (`LOOSE`), so a hitch does not lower the cap. A game that waits for recent present IDs or gives explicit times uses 5% (`STRICT`) and the fixed scheduler instead of `Display`.
+- `policy/src/lowest.rs` picks the lowest multiplier. It rises when the faster 14 of 16 source intervals average more than 0.8 outputs above the multiplier, five windows in a row (`LOOSE`), so a hitch does not lower the cap. At a target of 150 that is a source below 54 FPS at 2×, where the next cap is 50. A game that waits for recent present IDs or gives explicit times uses 5% (`STRICT`) and the fixed scheduler instead of `Display`.
 - `Limits::whole` makes `Grid` end every batch on its real frame. `Display` still spaces the outputs evenly, so the jitter of the source does not reach the screen. That costs about 1 ms against the fixed scheduler.
-- A source that misses its cap by less than the tolerance divides its own interval. The output then falls below the target instead of losing real frames.
+- Below the cap, `Grid::whole` rounds each source to the nearest whole number of steps and carries the rest over. Filling every step and showing every real frame then costs at most half a step of motion error. No assignment that shows them all can guarantee less: a source that meets `q` evenly spread phases needs a spread of `(q - 1) / q` steps. `policy/tests/resample.rs` checks both on the code, the bound with 418,177 sequences of six intervals.
+- Within 1% of the cap the step follows the source instead, because a cap holds slightly below its rate.
+- The extra output delays real frames by up to one step. `Batch::early_ns` tells `Display` how far a batch runs ahead of its source.
 - After a hitch, batches queue up, and an even display would show them all late for seconds. When the next batch has finished before this one begins, the worker shows only its real frame. The next four batches then measure what delay is left.
-- A long source interval gets no more outputs than the multiplier. The GPU is usually busy then.
+- A long source interval gets at most one output more than the multiplier. The GPU is usually busy then.
 - It queues three batches like Fixed. The even grid below needs four and one more application image.
 - `FGVK_TARGET_GRID=1` leaves the source uncapped and shows only the real frames that meet the grid. The rules and tables after the following one describe that mode.
 
@@ -783,7 +785,15 @@ RTX 4060 Laptop GPU, headless Gamescope, a source of 95 FPS without a cap, 400 t
 | 240 | whole | 79.8 | 239.4 | 80 | 0.17 ms | 21.1 ms |
 | 240 | grid | 89.6 | 239.8 | 21 | 0.14 ms | 26.2 ms |
 
-Replayed against the frame times of one Cyberpunk 2077 benchmark (70 to 105 FPS), the multiplier did not change at targets of 120 and 144, and changed 7 times in 64 s at 240. No game has run this mode.
+The same client under heavier GPU loads at a target of 150, 350 frames each. Before is the policy that divided a slow source by its multiplier.
+
+| Source FPS | Outputs per second | Before | Real frames per second | Neighbour | Latency | Before |
+| --- | --- | --- | --- | --- | --- | --- |
+| 74.9 | 149.8 | | 75 | 0.21 ms | 18.5 ms | |
+| 62.5 | 150.0 | 126 | 62 | 0.18 ms | 31.8 ms | 27.4 ms |
+| 49.7, capped at 3× | 149.3 | | 50 | 0.14 ms | 35.7 ms | |
+
+Cyberpunk 2077 ran the earlier policy at 150 for 386 s: 75 FPS held for 266 s, 71 on average in 94 s and 66 in 26 s. No game has run the carried remainder.
 
 - Lay points one target interval apart over the arrival times of the game's frames. Each source interval shows the points inside it, each generated at its own position between the two frames. A point within an eighth of a step of the source shows the real frame. Otherwise that frame is not shown.
 - Ignore the profile's `multiplier`. The spacing alone decides how many outputs a source gets, so it is never more than the target needs. The models can make at most 5 outputs per source. When the source is too slow even for that, end every interval on its real frame and divide it evenly, as Fixed does. Do the same when a steady source divides into whole steps, so 60 to 120 shows every real frame.

@@ -47,8 +47,8 @@ pub struct Limits {
     pub multiplier: usize,
     /// Generated outputs in one batch.
     pub capacity: usize,
-    /// Every source ends a batch of `multiplier` outputs. Its cap makes that
-    /// the target.
+    /// Show every real frame. The source has a cap at `multiplier` outputs
+    /// each. A slower source gets one more output whenever a step is missing.
     pub whole: bool,
 }
 
@@ -62,6 +62,8 @@ pub struct Grid {
     /// Consecutive intervals close to that whole number.
     steady: usize,
     target: f64,
+    /// Source time that the outputs of whole sources have not covered yet.
+    carry: i64,
 }
 
 impl Default for Grid {
@@ -73,6 +75,7 @@ impl Default for Grid {
             locked: false,
             steady: 0,
             target: 0.0,
+            carry: 0,
         }
     }
 }
@@ -111,6 +114,7 @@ impl Grid {
         self.count = 0;
         self.arrive(now);
         self.last = 0;
+        self.carry = 0;
         self.locked = false;
         self.steady = 0;
         Batch {
@@ -127,17 +131,6 @@ impl Grid {
         let target = (1e9 / limits.target) as u64;
         let recent = self.mean(SHORT).unwrap_or(target);
         let limited = recent / limits.multiplier as u64;
-        if limits.whole {
-            self.locked = true;
-            // The long average is steadier, but it remembers a hitch.
-            let usual = self.mean(LONG).unwrap_or(target) / limits.multiplier as u64;
-            let step = if usual.abs_diff(limited) > usual / 10 {
-                limited
-            } else {
-                usual
-            };
-            return (step.max(target), true);
-        }
         if limited > target {
             self.locked = true;
             return (limited, true);
@@ -159,6 +152,47 @@ impl Grid {
         }
     }
 
+    /// Every source ends on its real frame. Outputs stay one step apart, and
+    /// what is left of a step carries over to the next source.
+    fn whole(&mut self, elapsed: u64, target: u64, limits: &Limits) -> Batch {
+        // One more than the cap needs, also in a hitch: the GPU is busy then.
+        let most = (limits.multiplier + 1).min(limits.capacity.min(MAX) + 1);
+        let recent = self.mean(SHORT).unwrap_or(target) / most as u64;
+        let capped = limits.multiplier as u64 * target;
+        let usual = self.mean(LONG).unwrap_or(capped);
+        let held = usual.abs_diff(capped) < capped / 100;
+        // A cap holds a little below its rate. Follow it, or the display runs
+        // out of images over and over.
+        let slowest = if held {
+            usual / limits.multiplier as u64
+        } else {
+            recent
+        };
+        let step = target.max(slowest) as i64;
+        let before = self.carry;
+        let due = elapsed as i64 + before;
+        let outputs = ((due + step / 2) / step).clamp(1, most as i64);
+        self.carry = (due - outputs * step).clamp(-step / 2, step / 2);
+        if held {
+            // Settle where the jitter of the source cannot add an output.
+            self.carry -= self.carry / 8;
+        }
+        self.last = 0;
+        let mut samples = [0.0; MAX];
+        for (i, sample) in samples[..outputs as usize - 1].iter_mut().enumerate() {
+            *sample = (i + 1) as f32 / outputs as f32;
+        }
+        Batch {
+            samples: Plan::explicit(&samples[..outputs as usize - 1]).unwrap_or_default(),
+            real: true,
+            step_ns: step as u64,
+            span_ns: elapsed,
+            // The display runs ahead of the source by up to half a step.
+            early_ns: if held { 0 } else { (step / 2 - before) as u64 },
+            restart: false,
+        }
+    }
+
     pub fn source(&mut self, now: u64, limits: &Limits) -> Batch {
         let target = (1e9 / limits.target) as u64;
         if self.target != limits.target {
@@ -176,6 +210,9 @@ impl Grid {
             return self.restart(now, target);
         }
         self.arrive(now);
+        if limits.whole {
+            return self.whole(elapsed, target, limits);
+        }
         let (step, even) = self.spacing(elapsed, limits);
         let capacity = limits.capacity.min(MAX);
         let (span, near) = (elapsed as i64, step as i64 / 8);
@@ -206,13 +243,7 @@ impl Grid {
         if even || points - usize::from(meets) > capacity {
             // End on the source and divide what is left evenly.
             let left = span - self.last;
-            // More outputs for a long interval would cost a busy GPU more.
-            let most = if limits.whole {
-                capacity.min(limits.multiplier - 1)
-            } else {
-                capacity
-            };
-            let parts = ((left + step as i64 / 2) / step as i64).clamp(1, most as i64 + 1);
+            let parts = ((left + step as i64 / 2) / step as i64).clamp(1, capacity as i64 + 1);
             (1..parts).for_each(|i| add(self.last + left * i / parts));
             batch.real = true;
             self.last = 0;

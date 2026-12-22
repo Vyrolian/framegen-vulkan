@@ -297,18 +297,108 @@ fn a_whole_source_shows_every_real_frame_on_an_even_grid() {
 }
 
 #[test]
-fn a_whole_source_below_its_cap_keeps_every_real_frame() {
-    let mut grid = Grid::default();
+fn a_whole_source_below_its_cap_still_reaches_the_target() {
+    for (fps, target, multiplier) in [
+        (71.0, 150.0, 2),
+        (63.0, 150.0, 2),
+        (54.0, 150.0, 2),
+        (74.0, 240.0, 3),
+        (50.0, 240.0, 4),
+    ] {
+        let limits = Limits {
+            whole: true,
+            capacity: 4,
+            ..limits(target, multiplier)
+        };
+        // Two milliseconds of jitter around the usual interval.
+        let interval = |i: usize| 1000.0 / fps + (i * 7919 % 200) as f64 / 100.0 - 1.0;
+        let run = play(limits, 4000, 0.0, interval);
+        let name = format!("{fps} to {target}");
+        assert!((run.rate() / target - 1.0).abs() < 0.01, "{name}");
+        let real = run.outputs.iter().filter(|o| o.2).count();
+        assert_eq!(real, run.sources, "{name}");
+        let (gaps, step) = (run.gaps(), 1000.0 / target);
+        assert!(gaps[0] > step * 0.85, "{name}: {}", gaps[0]);
+        assert!(
+            share(&gaps, 0.995) < step * 1.15,
+            "{name}: {}",
+            share(&gaps, 0.995)
+        );
+        // Motion strays from the display by at most about half a step each way.
+        let delays = run.delays();
+        let spread = share(&delays, 0.99) - share(&delays, 0.01);
+        assert!(spread < step * 1.6, "{name}: {spread} of {step}");
+    }
+}
+
+/// Positions of the real frames against an even display, in units of
+/// `STEP / 40`, for sources `gaps` apart. None when a gap has no output.
+fn errors(gaps: &[u64]) -> Option<Vec<i64>> {
+    const STEP: u64 = 10_000_000;
     let limits = Limits {
         whole: true,
-        ..limits(240.0, 3)
+        capacity: 4,
+        ..limits(100.0, 2)
     };
-    for i in 0..500u64 {
-        let batch = grid.source(1_000_000_000 + i * 13_500_000, &limits);
-        assert!(batch.real);
-        if i > 40 {
-            assert_eq!(batch.outputs(), 3);
-            assert!(batch.step_ns.abs_diff(4_500_000) < 10_000);
+    let mut grid = Grid::default();
+    let mut now = 1_000_000_000;
+    assert!(grid.source(now, &limits).real);
+    let mut error = 0;
+    let mut errors = vec![0];
+    for gap in gaps {
+        now += gap * STEP / 40;
+        let batch = grid.source(now, &limits);
+        if !batch.real || batch.restart || batch.step_ns != STEP {
+            return None;
         }
+        error += batch.outputs() as i64 * 40 - *gap as i64;
+        errors.push(error);
+    }
+    Some(errors)
+}
+
+/// Whether a source looks held by its cap, where the step follows it instead.
+fn held(gaps: &[u64]) -> bool {
+    (1..=gaps.len()).any(|n| {
+        let sum: u64 = gaps[..n].iter().sum();
+        sum.abs_diff(80 * n as u64) * 100 <= 80 * n as u64
+    })
+}
+
+/// Every order of six intervals from one to three steps: all real frames are
+/// shown, no step stays empty, and motion is never off by more than half a
+/// step.
+#[test]
+fn every_short_sequence_stays_within_half_a_step() {
+    const GAPS: [u64; 9] = [40, 47, 55, 63, 71, 86, 97, 109, 120];
+    let mut checked = 0;
+    for code in 0..9usize.pow(6) {
+        let gaps: [u64; 6] = std::array::from_fn(|i| GAPS[code / 9usize.pow(i as u32) % 9]);
+        if held(&gaps) {
+            continue;
+        }
+        let errors = errors(&gaps).unwrap_or_else(|| panic!("{gaps:?}"));
+        assert!(errors.iter().all(|e| e.abs() <= 20), "{gaps:?}: {errors:?}");
+        checked += 1;
+    }
+    assert!(checked > 300_000, "{checked}");
+}
+
+/// A source that meets `q` evenly spread phases of a step needs a spread of at
+/// least `(q - 1) / q` steps, whichever step each real frame takes.
+#[test]
+fn no_assignment_of_all_real_frames_has_less_motion_error() {
+    for (gap, phases) in [
+        (90, 4),
+        (100, 2),
+        (88, 5),
+        (85, 8),
+        (92, 10),
+        (84, 10),
+        (110, 4),
+    ] {
+        let errors = errors(&vec![gap; 60]).unwrap();
+        let spread = errors.iter().max().unwrap() - errors.iter().min().unwrap();
+        assert_eq!(spread, 40 * (phases - 1) / phases, "{gap}: {errors:?}");
     }
 }
