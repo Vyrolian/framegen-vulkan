@@ -209,24 +209,63 @@ pub unsafe fn create_device(
     publish: impl FnOnce(Device) -> Status,
 ) -> Status {
     contain(FAILED, || {
-        let Some(create) = create else { return FAILED };
-        if info.is_null() || output.is_null() {
+        // SAFETY: consume the link before any feature chain is copied.
+        let Some(link) = (unsafe { DeviceLink::take(create, info, output) }) else {
             return FAILED;
+        };
+        // SAFETY: original loader inputs and the matching device link.
+        unsafe { link.create(physical, info, allocator, output, publish) }
+    })
+}
+
+pub(crate) struct DeviceLink {
+    create: vk::PFN_vkCreateDevice,
+    get_proc: DeviceProc,
+    set_data: SetDeviceData,
+}
+
+impl DeviceLink {
+    /// The original loader chain must be live with an exclusively writable cursor.
+    pub(crate) unsafe fn take(
+        create: Option<vk::PFN_vkCreateDevice>,
+        info: *const vk::DeviceCreateInfo<'_>,
+        output: *mut vk::Device,
+    ) -> Option<Self> {
+        let create = create?;
+        if info.is_null() || output.is_null() {
+            return None;
         }
         // SAFETY: select only the device link and device callback union arms.
         let head = unsafe { (*info).p_next };
         let tag = Tag::LOADER_DEVICE_CREATE_INFO;
         // SAFETY: the device link ends with the device resolver.
-        let Some(get_proc) = (unsafe { consume::<DeviceProc, _>(head, tag, |l| (*l).other) })
-        else {
-            return FAILED;
-        };
+        let get_proc = unsafe { consume::<DeviceProc, _>(head, tag, |l| (*l).other)? };
         // SAFETY: the selected loader callback slot contains a nullable function.
-        let Some(set_data) = (unsafe {
+        let set_data = unsafe {
             member::<Option<SetDeviceData>>(head, tag, DATA_CALLBACK).and_then(|p| p.read())
-        }) else {
-            return FAILED;
-        };
+        }?;
+        Some(Self {
+            create,
+            get_proc,
+            set_data,
+        })
+    }
+
+    /// Same contract as create_device, using the prepared description for
+    /// the original device. A consumed link can issue only one lower call.
+    pub(crate) unsafe fn create(
+        self,
+        physical: vk::PhysicalDevice,
+        info: *const vk::DeviceCreateInfo<'_>,
+        allocator: *const vk::AllocationCallbacks<'_>,
+        output: *mut vk::Device,
+        publish: impl FnOnce(Device) -> Status,
+    ) -> Status {
+        let Self {
+            create,
+            get_proc,
+            set_data,
+        } = self;
         // SAFETY: create and rollback use the same device chain and allocator.
         unsafe {
             finish(
@@ -250,5 +289,5 @@ pub unsafe fn create_device(
                 },
             )
         }
-    })
+    }
 }

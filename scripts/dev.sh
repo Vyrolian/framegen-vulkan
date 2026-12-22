@@ -51,6 +51,7 @@ Subcommands:
   generate-flatpak-headers           Generate the Flatpak Vulkan-Headers module from the shared pin.
   sync-arch-package                  Sync the Arch package recipe to the checksum-pinned release.
   check-arch-package                 Check the Arch release pin and the Arch package contract.
+  check-device-create-sizes          Verify the C++ and Rust device chain layouts with pinned Vulkan headers.
   check-color-conversion-spirv       Reject stale embedded colour-conversion SPIR-V without invoking glslangValidator.
   check-optical-flow-spirv           Verify the embedded optical-flow SPIR-V.
   install-hooks                      Enable the commit hook that rejects licensed inputs (Lossless.dll) and binary payloads.
@@ -88,6 +89,16 @@ fgvk_ui() {
 test_fgvk_ui() {
   resolve_jobs
   cargo test --locked --manifest-path engine/fgvk-ui/Cargo.toml --jobs "$jobs"
+}
+
+check_device_create_sizes() {
+  local headers="engine/build/vulkan-headers/$(< engine/vulkan-headers-revision.txt)"
+  if [[ -n "${FGVK_VULKAN_HEADERS_INCLUDE_DIR:-}" ]]; then
+    headers="$FGVK_VULKAN_HEADERS_INCLUDE_DIR/.."
+  fi
+  [[ -f "$headers/registry/vk.xml" ]] || die "need the pinned Vulkan-Headers checkout at $headers including registry/vk.xml"
+  python3 engine/scripts/generate-device-create-sizes.py "$headers" --check
+  python3 engine/scripts/generate-device-create-sizes.py "$headers" --rust --check
 }
 
 test_rust_renderer() {
@@ -189,6 +200,7 @@ main() {
       python3 engine/dist/arch/sync-release-pin.py engine/renderer-release.json engine/dist/arch/PKGBUILD
       ;;
     check-arch-package) no_arguments "$@"; check_arch_package ;;
+    check-device-create-sizes) no_arguments "$@"; check_device_create_sizes ;;
     check-color-conversion-spirv) no_arguments "$@"; python3 engine/scripts/generate-color-conversion-spirv.py --check ;;
     check-optical-flow-spirv) no_arguments "$@"; python3 engine/scripts/generate-optical-flow-spirv.py --check ;;
     install-hooks) no_arguments "$@"; ./scripts/install-git-hooks.sh ;;

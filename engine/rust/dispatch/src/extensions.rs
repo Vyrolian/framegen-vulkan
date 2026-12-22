@@ -5,7 +5,11 @@
 //! before there is a live lower instance.
 use crate::{contain, loader};
 use ash::vk::{self, Result as Status};
-use std::{ffi::CStr, ptr, slice};
+use std::{
+    ffi::{c_char, CStr},
+    marker::PhantomData,
+    ptr, slice,
+};
 
 const SURFACE: &CStr = c"VK_KHR_surface";
 const CAPS: &CStr = c"VK_KHR_get_surface_capabilities2";
@@ -18,6 +22,64 @@ const REQUIRED: [&CStr; 3] = [
 ];
 const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
 const OOM: Status = Status::ERROR_OUT_OF_HOST_MEMORY;
+
+/// Owned pointer list. String storage belongs to the application or is static.
+pub(crate) struct Names<'a> {
+    pointers: Vec<*const c_char>,
+    lifetime: PhantomData<&'a CStr>,
+}
+
+impl<'a> Names<'a> {
+    /// Input must span count names. Their strings must be valid through 'a.
+    pub(crate) unsafe fn copy(input: *const *const c_char, count: u32) -> Result<Self, Status> {
+        let mut pointers = Vec::new();
+        if count > 0 {
+            if input.is_null() {
+                return Err(FAILED);
+            }
+            // SAFETY: the caller supplies a readable array of valid C strings.
+            let requested = unsafe { slice::from_raw_parts(input, count as usize) };
+            if requested.iter().any(|p| p.is_null()) {
+                return Err(FAILED);
+            }
+            pointers
+                .try_reserve_exact(requested.len())
+                .map_err(|_| OOM)?;
+            pointers.extend_from_slice(requested);
+        }
+        Ok(Self {
+            pointers,
+            lifetime: PhantomData,
+        })
+    }
+
+    pub(crate) fn has(&self, name: &CStr) -> bool {
+        // SAFETY: the constructor guarantees the input lifetime. Appended names are static.
+        self.pointers
+            .iter()
+            .any(|&p| unsafe { CStr::from_ptr(p) == name })
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        names: impl IntoIterator<Item = &'static CStr>,
+    ) -> Result<(), Status> {
+        for name in names {
+            if !self.has(name) {
+                if self.pointers.len() == u32::MAX as usize {
+                    return Err(OOM);
+                }
+                self.pointers.try_reserve(1).map_err(|_| OOM)?;
+                self.pointers.push(name.as_ptr());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn as_slice(&self) -> &[*const c_char] {
+        &self.pointers
+    }
+}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct SurfaceSupport {
@@ -135,45 +197,25 @@ pub unsafe fn create_instance(
         }
         // SAFETY: the caller provides a live input description and global resolver.
         let mut request = unsafe { info.read() };
-        let count = request.enabled_extension_count as usize;
-        if count != 0 && request.pp_enabled_extension_names.is_null() {
-            return FAILED;
-        }
+        // SAFETY: all names are valid for this synchronous creation.
+        let mut names = match unsafe {
+            Names::copy(
+                request.pp_enabled_extension_names,
+                request.enabled_extension_count,
+            )
+        } {
+            Ok(names) => names,
+            Err(error) => return error,
+        };
         // SAFETY: no use of the lower instance resolver during enumeration.
         let support = match unsafe { query(enumerate) } {
             Ok(support) => support,
             Err(error) => return error,
         };
-        let mut names = Vec::new();
-        let Some(capacity) = count.checked_add(4 + REQUIRED.len()) else {
-            return OOM;
-        };
-        if names.try_reserve_exact(capacity).is_err() {
-            return OOM;
+        if let Err(error) = names.append(support.additions()) {
+            return error;
         }
-        if count != 0 {
-            // SAFETY: a nonempty, readable array was provided for this call.
-            let requested =
-                unsafe { slice::from_raw_parts(request.pp_enabled_extension_names, count) };
-            if requested.iter().any(|p| p.is_null()) {
-                return FAILED;
-            }
-            names.extend_from_slice(requested);
-        }
-        for additional in support.additions() {
-            // SAFETY: all non-null names live through lower creation.
-            if !names
-                .iter()
-                .any(|&name| unsafe { CStr::from_ptr(name) == additional })
-            {
-                names.push(additional.as_ptr());
-            }
-        }
-        let Ok(count) = u32::try_from(names.len()) else {
-            return OOM;
-        };
-        request.pp_enabled_extension_names = names.as_ptr();
-        request.enabled_extension_count = count;
+        request = request.enabled_extension_names(names.as_slice());
         // SAFETY: the loader borrows the local request and names synchronously.
         unsafe { loader::create_instance(&request, allocator, output, |i| publish(i, support)) }
     })
