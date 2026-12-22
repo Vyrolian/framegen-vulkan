@@ -11,6 +11,7 @@ mod features;
 pub mod loader;
 pub mod physical;
 pub mod present;
+pub mod private;
 pub mod queues;
 pub mod registry;
 

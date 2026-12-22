@@ -1,15 +1,86 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! Opt-in headless check. No swapchain, submissions, or renderer installation.
+//! Opt-in headless check. Only --tail makes two empty submissions.
 use ash::{vk, Entry};
 use fgvk_dispatch::{
     loader,
     physical::{Commands, Physical},
+    private::{Private, Tag, Timeline},
     queues::{Plan, Queue, Settings},
 };
 use std::process::ExitCode;
 
-unsafe fn probe(instance: &ash::Instance, physical: &Physical) -> Result<(), vk::Result> {
+unsafe fn check_tail(
+    device: &ash::Device,
+    application: vk::Queue,
+    present: vk::Queue,
+    compute: Option<vk::Queue>,
+) -> vk::Result {
+    let lower = device.fp_v1_0();
+    // SAFETY: the device was created with timeline support, and the probe
+    // owns every queue. Neither submit contains a command buffer.
+    unsafe {
+        let owner = Private::create(
+            device.handle(),
+            present,
+            compute,
+            Some(Timeline {
+                create: lower.create_semaphore,
+                destroy: lower.destroy_semaphore,
+            }),
+            false,
+        );
+        let Some((tail, _)) = owner.submitted() else {
+            owner.retire();
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        };
+        let mut status = vk::Result::SUCCESS;
+        for _ in 0..2 {
+            status = owner.submit(
+                lower.queue_submit,
+                &vk::SubmitInfo::default(),
+                vk::Fence::null(),
+                Tag::default(),
+            );
+            if status != vk::Result::SUCCESS {
+                break;
+            }
+        }
+        let idle = owner.queue_idle(application, lower.queue_wait_idle);
+        if idle != vk::Result::SUCCESS {
+            let fallback = owner.device_idle(lower.device_wait_idle);
+            if !matches!(
+                fallback,
+                vk::Result::SUCCESS | vk::Result::ERROR_DEVICE_LOST
+            ) {
+                // Avoid destroying resources with unknown completion.
+                eprintln!("framegen-vulkan: queue probe cannot establish completion, exiting");
+                std::process::exit(1);
+            }
+            status = idle;
+        }
+        if status == vk::Result::SUCCESS {
+            let submitted = owner.submitted().unwrap().1;
+            match device.get_semaphore_counter_value(tail) {
+                Ok(completed) if completed == 2 && submitted == completed => {
+                    println!(
+                        "framegen-vulkan: queue probe submitted={submitted} completed={completed}"
+                    );
+                }
+                Ok(_) => status = vk::Result::ERROR_UNKNOWN,
+                Err(error) => status = error,
+            }
+        }
+        owner.retire();
+        status
+    }
+}
+
+unsafe fn probe(
+    instance: &ash::Instance,
+    physical: &Physical,
+    tail: bool,
+) -> Result<(), vk::Result> {
     let family = physical
         .families
         .iter()
@@ -31,39 +102,87 @@ unsafe fn probe(instance: &ash::Instance, physical: &Physical) -> Result<(), vk:
         physical.vendor,
         &physical.extensions,
     );
+    if tail {
+        if plan.graphics.or(plan.worker).is_none() {
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        }
+        // SAFETY: the selected physical device was enumerated by this instance.
+        unsafe {
+            if instance
+                .get_physical_device_properties(physical.handle)
+                .api_version
+                < vk::API_VERSION_1_2
+            {
+                return Err(vk::Result::ERROR_INCOMPATIBLE_DRIVER);
+            }
+            let mut supported = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported);
+            instance.get_physical_device_features2(physical.handle, &mut features);
+            if supported.timeline_semaphore != vk::TRUE {
+                return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+            }
+        }
+    }
     // SAFETY: all requests use the unmodified device counts. Handles are
-    // inspected only during this callback. No GPU work is issued.
+    // inspected only during this callback, before device destruction.
     let result = unsafe {
         plan.with_requests(&application, |requests| {
-        let info = vk::DeviceCreateInfo::default().queue_create_infos(requests);
-        let device = match instance.create_device(physical.handle, &info, None) {
-            Ok(device) => device,
-            Err(error) => return error,
-        };
-        let mut handles = Vec::new();
-        let mut status = vk::Result::SUCCESS;
-        for location in [Some(Queue { family, index: 0 }), plan.graphics, plan.worker].into_iter().flatten() {
-            let handle = device.get_device_queue(location.family, location.index);
-            if handle == vk::Queue::null() || handles.contains(&handle) {
-                status = vk::Result::ERROR_INITIALIZATION_FAILED;
-                break;
+            let mut feature =
+                vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+            let mut info = vk::DeviceCreateInfo::default().queue_create_infos(requests);
+            if tail {
+                info = info.push_next(&mut feature);
             }
-            handles.push(handle);
-        }
-        device.destroy_device(None);
-        println!("framegen-vulkan: queue probe vendor={:#x} families={} extensions={} graphics={:?} worker={:?} distinct={}",
-            physical.vendor, physical.families.len(), physical.extensions.len(), plan.graphics, plan.worker, handles.len());
-        status
-    })
+            let device = match instance.create_device(physical.handle, &info, None) {
+                Ok(device) => device,
+                Err(error) => return error,
+            };
+            let mut handles = Vec::new();
+            let mut status = vk::Result::SUCCESS;
+            let caller = Queue { family, index: 0 };
+            for location in [Some(caller), plan.graphics, plan.worker]
+                .into_iter()
+                .flatten()
+            {
+                let handle = device.get_device_queue(location.family, location.index);
+                if handle == vk::Queue::null() || handles.contains(&handle) {
+                    status = vk::Result::ERROR_INITIALIZATION_FAILED;
+                    break;
+                }
+                handles.push(handle);
+            }
+            if tail && status == vk::Result::SUCCESS {
+                let compute = plan.worker.map(|_| *handles.last().unwrap());
+                status = check_tail(&device, handles[0], handles[1], compute);
+            }
+            device.destroy_device(None);
+            println!(
+                concat!(
+                    "framegen-vulkan: queue probe vendor={:#x} families={} extensions={} ",
+                    "graphics={:?} worker={:?} distinct={}"
+                ),
+                physical.vendor,
+                physical.families.len(),
+                physical.extensions.len(),
+                plan.graphics,
+                plan.worker,
+                handles.len()
+            );
+            status
+        })
     };
     result.result()
 }
 
-fn run() -> Result<(), vk::Result> {
+fn run(tail: bool) -> Result<(), vk::Result> {
     let entry = Entry::linked();
     let app = vk::ApplicationInfo::default()
         .application_name(c"fgvk-queue-probe")
-        .api_version(vk::API_VERSION_1_1);
+        .api_version(if tail {
+            vk::API_VERSION_1_2
+        } else {
+            vk::API_VERSION_1_1
+        });
     let info = vk::InstanceCreateInfo::default().application_info(&app);
     // SAFETY: this probe owns the instance through all queries. The same
     // system loader supplies dispatch for that instance and its children.
@@ -80,7 +199,7 @@ fn run() -> Result<(), vk::Result> {
                 .next()
                 .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
             let device = commands.inspect(physical)?;
-            probe(&instance, &device)
+            probe(&instance, &device, tail)
         })();
         instance.destroy_instance(None);
         result
@@ -88,7 +207,16 @@ fn run() -> Result<(), vk::Result> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let mut args = std::env::args().skip(1);
+    let tail = match (args.next().as_deref(), args.next()) {
+        (None, None) => false,
+        (Some("--tail"), None) => true,
+        _ => {
+            eprintln!("framegen-vulkan: usage queue-probe [--tail]");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(tail) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("framegen-vulkan: queue probe failed with {error:?}");

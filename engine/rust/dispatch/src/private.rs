@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! Serialize access to both private queues and publish successful tail signals.
+use ash::vk::{self, Result as Status};
+use std::{
+    ptr, slice,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tag {
+    pub kind: u8,
+    pub application: Option<u32>,
+    pub lower: Option<u32>,
+    pub reason: u8,
+    pub source: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Submission {
+    pub value: u64,
+    pub tag: Tag,
+    pub waits: u32,
+    pub fence: vk::Fence,
+}
+
+pub struct Timeline {
+    pub create: vk::PFN_vkCreateSemaphore,
+    pub destroy: vk::PFN_vkDestroySemaphore,
+}
+
+type History = [Option<Submission>; 16];
+
+#[must_use = "retire the private timeline after the device has finished using it"]
+pub struct Private {
+    device: vk::Device,
+    present: vk::Queue,
+    compute: Option<vk::Queue>,
+    tail: Option<(vk::Semaphore, vk::PFN_vkDestroySemaphore)>,
+    submitted: AtomicU64,
+    lock: Mutex<Option<Box<History>>>,
+}
+
+impl Private {
+    /// # Safety
+    /// Queues must be live private queues of this device and remain exclusively
+    /// synchronized by this owner. Supply timeline functions only when the
+    /// device has the feature enabled. All handles must outlive this owner.
+    pub unsafe fn create(
+        device: vk::Device,
+        present: vk::Queue,
+        compute: Option<vk::Queue>,
+        timeline: Option<Timeline>,
+        profile: bool,
+    ) -> Self {
+        let tail = timeline.and_then(|functions| {
+            let mut kind =
+                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+            let mut handle = vk::Semaphore::null();
+            // SAFETY: the caller has enabled timeline semaphores for this device.
+            let status = unsafe { (functions.create)(device, &info, ptr::null(), &mut handle) };
+            if status != Status::SUCCESS {
+                return None;
+            }
+            (handle != vk::Semaphore::null()).then_some((handle, functions.destroy))
+        });
+        Self {
+            device,
+            present,
+            compute: compute.filter(|&q| q != present),
+            tail,
+            submitted: AtomicU64::new(0),
+            lock: Mutex::new((profile && tail.is_some()).then(|| Box::new([None; 16]))),
+        }
+    }
+
+    /// Latest successful signal submission. Completion needs a driver query.
+    pub fn submitted(&self) -> Option<(vk::Semaphore, u64)> {
+        self.tail
+            .map(|(handle, _)| (handle, self.submitted.load(Ordering::Acquire)))
+    }
+
+    pub fn recent(&self, value: u64) -> Option<Submission> {
+        let history = self.lock.try_lock().ok()?;
+        history.as_ref()?[value as usize % 16].filter(|s| s.value == value)
+    }
+
+    /// # Safety
+    /// The original submit must be valid for the private presentation queue.
+    /// The caller retains wait and signal arrays through the call and must
+    /// never include the private tail itself. Keep all submitted resources
+    /// live until the device finishes using them.
+    pub unsafe fn submit(
+        &self,
+        lower: vk::PFN_vkQueueSubmit,
+        info: &vk::SubmitInfo<'_>,
+        fence: vk::Fence,
+        tag: Tag,
+    ) -> Status {
+        let Ok(mut history) = self.lock.lock() else {
+            return Status::ERROR_UNKNOWN;
+        };
+        // SAFETY: the queue is locked and the input is valid unchanged.
+        let forward = || unsafe { lower(self.present, 1, info, fence) };
+        let Some((tail, _)) = self.tail else {
+            return forward();
+        };
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default();
+        if !info.p_next.is_null() {
+            let header = info.p_next.cast::<vk::BaseInStructure<'_>>();
+            // SAFETY: read only the common header before checking the tag.
+            if unsafe { (*header).s_type } != vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO {
+                return forward();
+            }
+            // SAFETY: the tag identifies the structure. Modify only a local copy.
+            timeline = unsafe {
+                info.p_next
+                    .cast::<vk::TimelineSemaphoreSubmitInfo<'_>>()
+                    .read()
+            };
+            if !timeline.p_next.is_null()
+                || (timeline.signal_semaphore_value_count != 0
+                    && timeline.signal_semaphore_value_count != info.signal_semaphore_count)
+            {
+                return forward();
+            }
+        }
+        let Some(count) = info.signal_semaphore_count.checked_add(1) else {
+            return Status::ERROR_OUT_OF_HOST_MEMORY;
+        };
+        let Some(next) = self.submitted.load(Ordering::Relaxed).checked_add(1) else {
+            return Status::ERROR_UNKNOWN;
+        };
+        let mut stack_signals = [vk::Semaphore::null(); 3];
+        let mut stack_values = [0u64; 3];
+        let (mut extra_signals, mut extra_values) = (Vec::new(), Vec::new());
+        let count = count as usize;
+        let (signals, values) = if count <= 3 {
+            (&mut stack_signals[..count], &mut stack_values[..count])
+        } else {
+            if extra_signals.try_reserve_exact(count).is_err()
+                || extra_values.try_reserve_exact(count).is_err()
+            {
+                return Status::ERROR_OUT_OF_HOST_MEMORY;
+            }
+            extra_signals.resize(count, vk::Semaphore::null());
+            extra_values.resize(count, 0);
+            (extra_signals.as_mut_slice(), extra_values.as_mut_slice())
+        };
+        let n = count - 1;
+        if n != 0 {
+            // SAFETY: application arrays span n original signals and, when
+            // present, exactly n values. The final slots are our private tail.
+            unsafe {
+                signals[..n].copy_from_slice(slice::from_raw_parts(info.p_signal_semaphores, n));
+                if timeline.signal_semaphore_value_count != 0 {
+                    values[..n].copy_from_slice(slice::from_raw_parts(
+                        timeline.p_signal_semaphore_values,
+                        n,
+                    ));
+                }
+            }
+        }
+        signals[n] = tail;
+        values[n] = next;
+        timeline = timeline.signal_semaphore_values(values);
+        let mut request = (*info).signal_semaphores(signals);
+        request.p_next = ptr::from_ref(&timeline).cast();
+        // SAFETY: both arrays and the timeline node stay live through the call.
+        let status = unsafe { lower(self.present, 1, &request, fence) };
+        if status == Status::SUCCESS {
+            self.submitted.store(next, Ordering::Release);
+            if let Some(records) = history.as_mut() {
+                records[next as usize % 16] = Some(Submission {
+                    value: next,
+                    tag,
+                    waits: info.wait_semaphore_count,
+                    fence,
+                });
+            }
+        }
+        status
+    }
+
+    /// # Safety
+    /// The caller must synchronize all application queues and provide the
+    /// matching lower wait function. Drain workers before taking this lock.
+    pub unsafe fn device_idle(&self, lower: vk::PFN_vkDeviceWaitIdle) -> Status {
+        let Ok(_guard) = self.lock.lock() else {
+            return Status::ERROR_UNKNOWN;
+        };
+        // SAFETY: both private queues remain synchronized across the wait.
+        unsafe { lower(self.device) }
+    }
+
+    /// # Safety
+    /// The caller holds host access to this recognized application queue,
+    /// has drained workers and supplies the device's lower wait function.
+    pub unsafe fn queue_idle(
+        &self,
+        application: vk::Queue,
+        lower: vk::PFN_vkQueueWaitIdle,
+    ) -> Status {
+        {
+            let Ok(_guard) = self.lock.lock() else {
+                return Status::ERROR_UNKNOWN;
+            };
+            for queue in [Some(self.present), self.compute].into_iter().flatten() {
+                // SAFETY: the owner serializes both distinct private queues.
+                let status = unsafe { lower(queue) };
+                if status != Status::SUCCESS {
+                    return status;
+                }
+            }
+        }
+        // SAFETY: caller owns host access to the application queue.
+        unsafe { lower(application) }
+    }
+
+    /// # Safety
+    /// All operations using the private tail must have completed. No
+    /// destructor can establish this condition by itself.
+    pub unsafe fn retire(self) {
+        if let Some((handle, destroy)) = self.tail {
+            // SAFETY: consumed once, with the original device and allocator.
+            unsafe { destroy(self.device, handle, ptr::null()) };
+        }
+    }
+}
+
+/// Borrow one device's live records for the duration of an idle call.
+pub struct Idle<'a, T> {
+    pub device: vk::Device,
+    pub application: &'a [crate::device::Bound],
+    pub private: Option<&'a Private>,
+    pub live: &'a crate::registry::Registry<T>,
+}
+
+impl<T> Idle<'_, T> {
+    fn drain(&self, mut complete: impl FnMut(&mut T)) {
+        self.live.visit(|_, context| {
+            // Do not skip the other contexts if one completion unwinds.
+            crate::contain((), || {
+                context.with(&mut complete);
+            });
+        });
+    }
+
+    /// # Safety
+    /// The caller owns host access to every application queue of this device,
+    /// supplies the matching lower wait, and joins all work in complete.
+    pub unsafe fn device_idle(
+        &self,
+        lower: vk::PFN_vkDeviceWaitIdle,
+        complete: impl FnMut(&mut T),
+    ) -> Status {
+        self.drain(complete);
+        // SAFETY: the owner locks both private queues after the worker joins.
+        unsafe {
+            match self.private {
+                Some(owner) => owner.device_idle(lower),
+                None => lower(self.device),
+            }
+        }
+    }
+
+    /// # Safety
+    /// The caller owns host access to queue and provides its lower wait.
+    /// For registered queues complete joins all deferred work for a context.
+    pub unsafe fn queue_idle(
+        &self,
+        queue: vk::Queue,
+        lower: vk::PFN_vkQueueWaitIdle,
+        complete: impl FnMut(&mut T),
+    ) -> Status {
+        if self.application.iter().any(|q| q.handle == queue) {
+            self.drain(complete);
+            if let Some(owner) = self.private {
+                // SAFETY: this device owns both the queue and all drained work.
+                return unsafe { owner.queue_idle(queue, lower) };
+            }
+        }
+        // SAFETY: no private queue participates in this wait.
+        unsafe { lower(queue) }
+    }
+}
