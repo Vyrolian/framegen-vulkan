@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! One bounded writer per launch instance. The rendering thread only enqueues
+//! fixed-size records. Timestamps from unrelated clock domains stay distinct.
+use ash::vk;
+use std::{
+    fs::{self, DirBuilder, OpenOptions},
+    io::{self, BufWriter, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc::{self, SyncSender},
+        Arc, Mutex, OnceLock,
+    },
+    thread::{self, JoinHandle},
+};
+
+mod wayland;
+pub(super) use wayland::Observer;
+
+fn now() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the output buffer is writable for this synchronous query.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+fn enabled(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Capture(Arc<OnceLock<Option<Arc<Sink>>>>);
+
+impl Capture {
+    fn sink(&self) -> Option<Arc<Sink>> {
+        if super::super::ADAPTER.get().is_none() || !enabled("FGVK_PACING_PROFILE") {
+            return None;
+        }
+        self.0
+            .get_or_init(|| match Sink::open() {
+                Ok(sink) => Some(Arc::new(sink)),
+                Err(e) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "framegen-vulkan: Rust pacing capture unavailable: {e}"
+                    );
+                    None
+                }
+            })
+            .clone()
+    }
+
+    pub(super) unsafe fn observe(
+        &self,
+        info: &vk::WaylandSurfaceCreateInfoKHR<'_>,
+    ) -> Option<Arc<Mutex<Observer>>> {
+        if !enabled("FGVK_PACING_PROFILE_WAYLAND") {
+            return None;
+        }
+        // SAFETY: the surface owner removes the observer before lower destruction.
+        unsafe { Observer::new(info, self.sink()?) }.map(|o| Arc::new(Mutex::new(o)))
+    }
+
+    pub(super) fn start(&self, observer: Option<Arc<Mutex<Observer>>>) -> Option<Trace> {
+        let sink = self.sink()?;
+        Some(Trace {
+            context: sink.next.fetch_add(1, Relaxed),
+            sink,
+            observer,
+            source: 0,
+            arrival: 0,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Tag {
+    context: u64,
+    source: u64,
+    ordinal: u64,
+    generated: usize,
+}
+
+enum Record {
+    Output(Tag, u64, u64, u64, i32, bool),
+    Presented(Tag, u64, u32, u32, u32, u64),
+    Discarded(Tag),
+    End(u32, u64),
+}
+
+impl Record {
+    fn write(self, file: &mut impl Write) -> io::Result<()> {
+        let tag = match self {
+            Self::Output(t, ..) | Self::Presented(t, ..) | Self::Discarded(t) => t,
+            Self::End(pending, missed) => {
+                return writeln!(
+                file,
+                "framegen-vulkan: Rust pacing event=surface-end pending={pending} missed={missed}"
+            )
+            }
+        };
+        let Tag {
+            context,
+            source,
+            ordinal,
+            generated,
+        } = tag;
+        write!(file,"framegen-vulkan: Rust pacing context={context} source={source} ordinal={ordinal} generated={generated} ")?;
+        match self {
+            Self::Output(_, arrival, start, end, result, requested) =>
+                writeln!(file,"event=output arrival_ns={arrival} started_ns={start} finished_ns={end} result={result} feedback={}",u8::from(requested)),
+            Self::Presented(_, time, clock, refresh, flags, sequence) =>
+                writeln!(file,"event=presented presented_ns={time} clock_id={clock} refresh_ns={refresh} flags={flags} sequence={sequence}"),
+            Self::Discarded(_) => writeln!(file,"event=discarded"),
+            Self::End(..) => unreachable!(),
+        }
+    }
+}
+
+struct Sink {
+    tx: Option<SyncSender<Record>>,
+    writer: Option<JoinHandle<io::Result<()>>>,
+    dropped: AtomicU64,
+    next: AtomicU64,
+}
+
+fn destination() -> io::Result<(Box<dyn Write + Send>, PathBuf)> {
+    let path = match std::env::var_os("FGVK_PACING_PROFILE_LOG").filter(|v| !v.is_empty()) {
+        Some(value) if value == "stderr" => return Ok((Box::new(io::stderr()), value.into())),
+        Some(value) => PathBuf::from(value),
+        None => {
+            let home = std::env::var_os("HOME").ok_or(io::ErrorKind::NotFound)?;
+            let dir = PathBuf::from(home).join("fgvk-logs");
+            if !dir.is_absolute() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            if let Err(error) = DirBuilder::new().mode(0o700).create(&dir) {
+                if error.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+            }
+            let meta = fs::symlink_metadata(&dir)?;
+            // SAFETY: geteuid takes no arguments.
+            if !meta.is_dir()
+                || meta.uid() != unsafe { libc::geteuid() }
+                || meta.mode() & 0o077 != 0
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            dir.join(format!(
+                "fgvk-rust-pacing-{}-{}.log",
+                std::process::id(),
+                now()
+            ))
+        }
+    };
+    if !path.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    Ok((Box::new(file), path))
+}
+
+impl Sink {
+    fn open() -> io::Result<Self> {
+        let (file, path) = destination()?;
+        let (tx, rx) = mpsc::sync_channel::<Record>(2048);
+        let writer = thread::Builder::new()
+            .name("fgvk-pacing".into())
+            .spawn(move || {
+                let mut file = BufWriter::with_capacity(32768, file);
+                writeln!(
+                    file,
+                    "framegen-vulkan: Rust pacing version=1 pid={} host_clock=CLOCK_MONOTONIC",
+                    std::process::id()
+                )?;
+                let mut count = 0;
+                for record in rx {
+                    record.write(&mut file)?;
+                    count += 1;
+                    if count % 256 == 0 {
+                        file.flush()?;
+                    }
+                    if count == 2_000_000 {
+                        writeln!(file, "framegen-vulkan: Rust pacing capture limit reached")?;
+                        break;
+                    }
+                }
+                file.flush()
+            })?;
+        let _ = writeln!(
+            io::stderr(),
+            "framegen-vulkan: Rust pacing capture path={}",
+            path.display()
+        );
+        Ok(Self {
+            tx: Some(tx),
+            writer: Some(writer),
+            dropped: AtomicU64::new(0),
+            next: AtomicU64::new(1),
+        })
+    }
+    fn send(&self, record: Record) {
+        if self.tx.as_ref().unwrap().try_send(record).is_err() {
+            self.dropped.fetch_add(1, Relaxed);
+        }
+    }
+}
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.tx.take();
+        let ok = matches!(self.writer.take().unwrap().join(), Ok(Ok(())));
+        let _ = writeln!(
+            io::stderr(),
+            "framegen-vulkan: Rust pacing writer ok={ok} dropped={}",
+            self.dropped.load(Relaxed)
+        );
+    }
+}
+
+pub(in crate::layer) struct Trace {
+    sink: Arc<Sink>,
+    observer: Option<Arc<Mutex<Observer>>>,
+    context: u64,
+    source: u64,
+    arrival: u64,
+}
+impl Trace {
+    pub(in crate::layer) fn source(&mut self) {
+        self.source += 1;
+        self.arrival = now();
+    }
+
+    pub(in crate::layer) fn present(
+        &self,
+        ordinal: u64,
+        generated: usize,
+        call: impl FnOnce() -> vk::Result,
+    ) -> vk::Result {
+        let tag = Tag {
+            context: self.context,
+            source: self.source,
+            ordinal,
+            generated,
+        };
+        let requested = self.observer.as_ref().is_some_and(|observer| {
+            crate::contain(false, || {
+                observer.lock().is_ok_and(|mut state| state.request(tag))
+            })
+        });
+        let start = now();
+        let result = call();
+        self.sink.send(Record::Output(
+            tag,
+            self.arrival,
+            start,
+            now(),
+            result.as_raw(),
+            requested,
+        ));
+        result
+    }
+}

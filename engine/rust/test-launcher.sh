@@ -32,6 +32,7 @@ timeout -k 4s 45s gamescope --backend headless -W 1280 -H 720 -r 120 --expose-wa
         ./run vkcube --wsi xlib --c 30 --width 320 --height 180 --suppress_popups >"$3/native" 2>&1
         # Select replacement mode in the test executable only.
         client="$PWD/target/release/examples/private-probe"
+        export FGVK_PACING_PROFILE=1 FGVK_PACING_PROFILE_LOG="$3/trace"
         FGVK_RUST_CLIENT="$client" ./run "$client" "$1" >"$3/attached" 2>&1
         touch "$3/complete"
     ' client "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "$work" >"$work/compositor" 2>&1
@@ -48,4 +49,11 @@ grep -F 'Rust profile="attached" active=true multiplier=3 builtin=true fp16=fals
 grep -F 'replacement waits=9 stale=1' "$work/attached"
 test "$(grep -c 'copies=9 .* retired=9$' "$work/attached")" -eq 2
 test "$(grep -c 'batches=2 generated=4 replacements=0$' "$work/attached")" -eq 2
+grep -F 'Rust pacing writer ok=true dropped=0' "$work/attached"
+# Both SUCCESS and SUBOPTIMAL_KHR enqueue the image during replacement.
+test "$(grep -Ec 'event=output .* result=(0|1000001003) feedback=0$' "$work/trace")" -eq 18
+test "$(grep -c 'generated=0 event=output' "$work/trace")" -eq 10
+for index in 1 2; do
+    test "$(grep -c "generated=$index event=output" "$work/trace")" -eq 4
+done
 echo "framegen-vulkan: launcher passed, 8 generated and 18 retired"

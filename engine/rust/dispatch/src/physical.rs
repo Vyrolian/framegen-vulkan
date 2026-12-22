@@ -9,6 +9,9 @@ use std::{ffi::CStr, mem, ptr};
 const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
 const OOM: Status = Status::ERROR_OUT_OF_HOST_MEMORY;
 
+#[cfg(feature = "layer-probe")]
+mod sleet;
+
 pub struct Commands {
     families: vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties,
     extensions: vk::PFN_vkEnumerateDeviceExtensionProperties,

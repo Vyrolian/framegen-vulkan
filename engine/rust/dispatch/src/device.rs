@@ -49,6 +49,7 @@ pub(crate) struct Attached {
     #[cfg(feature = "layer-probe")]
     pub fp16: bool,
     pub native_fallback: bool,
+    pub matrices: bool,
 }
 
 pub struct Created {
@@ -252,7 +253,13 @@ impl Setup<'_> {
                 .into_iter()
                 .filter(|_| plan.dma_buf)
                 .chain(REQUIRED.into_iter().filter(|_| self.settings.provisioned))
-                .chain(maintenance);
+                .chain(maintenance)
+                .chain(
+                    attached
+                        .as_ref()
+                        .is_some_and(|a| a.matrices)
+                        .then_some(ash::khr::cooperative_matrix::NAME),
+                );
             if let Err(error) = names.append(additions) {
                 return error;
             }
@@ -292,7 +299,12 @@ impl Setup<'_> {
                         };
                         if let Some(_route) = attached.filter(|_| presentation) {
                             #[cfg(feature = "layer-probe")]
-                            return features::with_extended_storage(&prepared, _route.fp16, create);
+                            return features::with_extended_storage(
+                                &prepared,
+                                _route.fp16,
+                                _route.matrices,
+                                create,
+                            );
                             #[cfg(not(feature = "layer-probe"))]
                             return FAILED;
                         }

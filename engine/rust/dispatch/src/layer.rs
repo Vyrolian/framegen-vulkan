@@ -19,6 +19,7 @@ type Alloc<'a> = *const vk::AllocationCallbacks<'a>;
 struct Instance {
     lower: loader::Instance,
     origins: surface::Origins,
+    version: u32,
     private_probe: bool,
     independent: bool,
     profiles: Option<swapchain::Profiles>,
@@ -290,6 +291,7 @@ unsafe extern "system" fn create_instance(
                         Instance {
                             lower,
                             origins: surface::Origins::new(independent),
+                            version,
                             private_probe,
                             independent,
                             profiles,
@@ -365,7 +367,7 @@ unsafe extern "system" fn create_device(
                 Err(error) => return error,
             };
             let managed = state.independent || state.private_probe;
-            let profiles = if launcher {
+            let mut profiles = if launcher {
                 if !state
                     .profiles
                     .as_ref()
@@ -393,6 +395,15 @@ unsafe extern "system" fn create_device(
                 }
                 return Status::ERROR_FEATURE_NOT_PRESENT;
             }
+            let sleet = launcher
+                && state.version >= vk::API_VERSION_1_3
+                && profiles
+                    .as_ref()
+                    .is_some_and(|p| p.startup.startup.backend.optical_flow)
+                && state.commands.sleet_supported(&state.lower, &caps, fp16);
+            if let Some(profile) = profiles.as_mut() {
+                profile.sleet = sleet;
+            }
             let settings = Settings {
                 provisioned: true,
                 worker_requested: true,
@@ -412,7 +423,7 @@ unsafe extern "system" fn create_device(
                     }
                     publish_device(&state, physical, created, profiles, native_wsi)
                 },
-                managed.then_some(crate::device::Attached { fp16, native_fallback: launcher }),
+                managed.then_some(crate::device::Attached { fp16, matrices: sleet && fp16, native_fallback: launcher }),
             )
         }
     })

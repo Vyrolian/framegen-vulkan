@@ -7,7 +7,7 @@ use std::{
     ptr, slice,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 
@@ -57,12 +57,13 @@ type History = [Option<Submission>; 16];
 #[must_use = "retire the private timeline after the device has finished using it"]
 pub struct Private {
     device: vk::Device,
-    present: vk::Queue,
-    compute: Option<vk::Queue>,
+    wsi: vk::Queue,
+    output: vk::Queue,
+    provider: Option<vk::Queue>,
     tail: Option<(vk::Semaphore, vk::PFN_vkDestroySemaphore)>,
     submitted: AtomicU64,
     host_disabled: AtomicBool,
-    lock: Mutex<Option<Box<History>>>,
+    lock: Arc<Mutex<Option<Box<History>>>>,
 }
 
 impl Private {
@@ -85,13 +86,36 @@ impl Private {
         });
         Self {
             device,
-            present,
-            compute,
+            wsi: present,
+            output: present,
+            provider: compute,
             tail,
             submitted: AtomicU64::new(0),
             host_disabled: AtomicBool::new(false),
-            lock: Mutex::new((profile && tail.is_some()).then(|| Box::new([None; 16]))),
+            lock: Arc::new(Mutex::new(
+                (profile && tail.is_some()).then(|| Box::new([None; 16])),
+            )),
         }
+    }
+
+    // One surface can support compute presentation while another needs
+    // graphics. Both views serialize the same two queues, including idle.
+    #[cfg(feature = "layer-probe")]
+    pub(crate) fn compute_output(&self, compute_wsi: bool) -> Option<Self> {
+        let output = self.provider?;
+        if self.tail.is_some() {
+            return None;
+        }
+        Some(Self {
+            device: self.device,
+            wsi: if compute_wsi { output } else { self.output },
+            output,
+            provider: Some(self.output),
+            tail: None,
+            submitted: AtomicU64::new(0),
+            host_disabled: AtomicBool::new(false),
+            lock: self.lock.clone(),
+        })
     }
 
     pub(crate) fn device(&self) -> vk::Device {
@@ -99,7 +123,7 @@ impl Private {
     }
 
     pub(crate) fn has_compute(&self) -> bool {
-        self.compute.is_some()
+        self.provider.is_some()
     }
 
     pub(crate) fn host_available(&self) -> bool {
@@ -116,7 +140,7 @@ impl Private {
         submit: impl FnOnce(vk::Queue) -> Result<T, Status>,
     ) -> Result<T, Status> {
         let _guard = self.lock.lock().map_err(|_| Status::ERROR_UNKNOWN)?;
-        submit(self.compute.unwrap_or(self.present))
+        submit(self.provider.unwrap_or(self.output))
     }
 
     /// The request must be valid for the chosen private queue. A compute
@@ -129,12 +153,12 @@ impl Private {
         fence: vk::Fence,
     ) -> Status {
         let queue = if compute {
-            let Some(queue) = self.compute else {
+            let Some(queue) = self.provider else {
                 return Status::ERROR_INITIALIZATION_FAILED;
             };
             queue
         } else {
-            self.present
+            self.output
         };
         let Ok(_guard) = self.lock.lock() else {
             return Status::ERROR_UNKNOWN;
@@ -155,7 +179,7 @@ impl Private {
             return Status::ERROR_UNKNOWN;
         };
         // SAFETY: this mutex also serializes submit and idle on this queue.
-        unsafe { lower(self.present, info) }
+        unsafe { lower(self.wsi, info) }
     }
 
     /// Latest successful signal submission. Completion needs a driver query.
@@ -185,7 +209,7 @@ impl Private {
             return Status::ERROR_UNKNOWN;
         };
         // SAFETY: the queue is locked and the input is valid unchanged.
-        let forward = || unsafe { lower(self.present, 1, info, fence) };
+        let forward = || unsafe { lower(self.output, 1, info, fence) };
         let Some((tail, _)) = self.tail else {
             return forward();
         };
@@ -251,7 +275,7 @@ impl Private {
         let mut request = (*info).signal_semaphores(signals);
         request.p_next = ptr::from_ref(&timeline).cast();
         // SAFETY: both arrays and the timeline node stay live through the call.
-        let status = unsafe { lower(self.present, 1, &request, fence) };
+        let status = unsafe { lower(self.output, 1, &request, fence) };
         if status == Status::SUCCESS {
             self.submitted.store(next, Ordering::Release);
             if let Some(records) = history.as_mut() {
@@ -286,8 +310,8 @@ impl Private {
                 return Status::ERROR_UNKNOWN;
             };
             for queue in [
-                Some(self.present),
-                self.compute.filter(|&q| q != self.present),
+                Some(self.output),
+                self.provider.filter(|&q| q != self.output),
             ]
             .into_iter()
             .flatten()
@@ -384,5 +408,64 @@ impl<T> Idle<'_, T> {
         }
         // SAFETY: no private queue participates in this wait.
         unsafe { lower(queue) }
+    }
+}
+
+#[cfg(all(test, feature = "layer-probe"))]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    unsafe extern "system" fn copy(
+        queue: vk::Queue,
+        _: u32,
+        _: *const vk::SubmitInfo<'_>,
+        _: vk::Fence,
+    ) -> Status {
+        if queue.as_raw() == 2 {
+            Status::SUCCESS
+        } else {
+            Status::ERROR_UNKNOWN
+        }
+    }
+
+    unsafe extern "system" fn present(
+        queue: vk::Queue,
+        _: *const vk::PresentInfoKHR<'_>,
+    ) -> Status {
+        if queue.as_raw() == 2 {
+            Status::SUCCESS
+        } else {
+            Status::SUBOPTIMAL_KHR
+        }
+    }
+
+    #[test]
+    fn both_output_routes_submit_copies_on_compute_and_share_synchronization() {
+        let graphics = vk::Queue::from_raw(1);
+        let compute = vk::Queue::from_raw(2);
+        // SAFETY: all calls use local fakes with opaque handles and no GPU resources.
+        unsafe {
+            let original =
+                Private::create(vk::Device::null(), graphics, Some(compute), None, false);
+            for compute_wsi in [true, false] {
+                let view = original.compute_output(compute_wsi).unwrap();
+                assert!(Arc::ptr_eq(&original.lock, &view.lock));
+                assert_eq!(view.schedule(Ok), Ok(graphics));
+                assert_eq!(
+                    view.untailed(false, copy, &vk::SubmitInfo::default(), vk::Fence::null()),
+                    Status::SUCCESS
+                );
+                assert_eq!(
+                    view.present(present, &vk::PresentInfoKHR::default()),
+                    if compute_wsi {
+                        Status::SUCCESS
+                    } else {
+                        Status::SUBOPTIMAL_KHR
+                    }
+                );
+            }
+            assert_eq!(original.schedule(Ok), Ok(compute));
+        }
     }
 }

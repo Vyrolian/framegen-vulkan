@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-// Probe-only ABI. All Vulkan handles in Attach are borrowed.
+// Attached provider ABI. All Vulkan handles in Attach are borrowed.
 #include <fgvk-backend/fgvk.hpp>
 #include <fgvk-common/helpers/errors.hpp>
 #include <fgvk-common/vulkan/vulkan.hpp>
@@ -50,6 +50,11 @@ std::optional<FrameEncoding> encoding(uint32_t tag) {
     }
 }
 
+vk::Vulkan& configure(vk::Vulkan& wrapper, const Parameters& p) {
+    if (p.algorithm == 2) wrapper.enableSleet();
+    return wrapper;
+}
+
 struct Attached {
     VkDevice device;
     uint32_t family, capacity, sets;
@@ -67,8 +72,8 @@ struct Attached {
                   vk::initVulkanDeviceFuncs(funcs, device, false, false), family, false, false,
                   a.setData ? std::optional{a.setData} : std::nullopt,
                   std::nullopt, p.shaderFloat16 != 0),
-          provider(wrapper, dll, p.allowFp16 != 0,
-                   p.algorithm == 0 ? Algorithm::OpticalFlow : Algorithm::Lossless),
+          provider(configure(wrapper, p), dll, p.allowFp16 != 0,
+                   p.algorithm != 1 ? Algorithm::OpticalFlow : Algorithm::Lossless),
           context(provider.openContext({a.sources[0], a.sources[1]},
                      std::span(a.destinations, capacity * sets), a.timeline,
                      a.extent.width, a.extent.height, format,
@@ -104,12 +109,12 @@ EXPORT VkResult fgvk_attach_v2(const Attach* a, const Parameters* p, Attached** 
         !a->timeline || !a->extent.width || !a->extent.height || !a->sources[0] || !a->sources[1] ||
         !a->capacity || a->capacity > 4 || !a->sets || a->sets > 3 ||
         !(a->flow >= 1 && a->flow <= 4) || a->performance > 1 ||
-        p->shaderFloat16 > 1 || p->allowFp16 > 1 || p->algorithm > 1)
+        p->shaderFloat16 > 1 || p->allowFp16 > 1 || p->algorithm > 2)
         return VK_ERROR_INITIALIZATION_FAILED;
     for (uint32_t i = 0; i < a->capacity * a->sets; ++i)
         if (!a->destinations[i]) return VK_ERROR_INITIALIZATION_FAILED;
     const auto format = encoding(p->encoding);
-    if (!format || (p->algorithm == 0 && (p->dll || p->dllSize)) ||
+    if (!format || (p->algorithm != 1 && (p->dll || p->dllSize)) ||
         (p->algorithm == 1 && (!p->dll || !p->dllSize || std::memchr(p->dll, 0, p->dllSize))))
         return VK_ERROR_INITIALIZATION_FAILED;
     if (p->allowFp16 && !p->shaderFloat16) return VK_ERROR_FEATURE_NOT_PRESENT;

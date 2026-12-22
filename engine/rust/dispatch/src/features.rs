@@ -12,6 +12,8 @@ use std::{
 
 type Header = vk::BaseInStructure<'static>;
 type Maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT<'static>;
+type Memory = vk::PhysicalDeviceVulkanMemoryModelFeatures<'static>;
+type Matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR<'static>;
 type Half = vk::PhysicalDeviceShaderFloat16Int8Features<'static>;
 type Timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>;
 type Core = vk::PhysicalDeviceVulkan12Features<'static>;
@@ -42,7 +44,7 @@ pub(crate) unsafe fn prepare(
 ) -> Status {
     // SAFETY: the original chain remains valid through the callback.
     unsafe {
-        prepare_chain(head, required, None, |chain, enabled, _| {
+        prepare_chain(head, required, None, false, |chain, enabled, _| {
             lower(chain, enabled)
         })
     }
@@ -58,6 +60,7 @@ pub(crate) unsafe fn prepare(
 pub(crate) unsafe fn with_extended_storage(
     info: *const vk::DeviceCreateInfo<'_>,
     fp16: bool,
+    matrices: bool,
     lower: impl FnOnce(*const vk::DeviceCreateInfo<'_>) -> Status,
 ) -> Status {
     if info.is_null() {
@@ -71,6 +74,7 @@ pub(crate) unsafe fn with_extended_storage(
             request.p_next,
             Features::default(),
             Some(fp16),
+            matrices,
             |chain, _, features2| {
                 request.p_next = chain;
                 if features2 {
@@ -99,12 +103,16 @@ unsafe fn prepare_chain(
     head: *const c_void,
     required: Features,
     attached: Option<bool>,
+    matrices: bool,
     lower: impl FnOnce(*const c_void, Features, bool) -> Status,
 ) -> Status {
     let mut timeline_bit = Bit::default();
     let mut maintenance_bit = Bit::default();
     let mut storage_bit = Bit::default();
     let mut half_bit = Bit::default();
+    let mut model = Bit::default();
+    let mut scope = Bit::default();
+    let mut matrix = Bit::default();
     let mut length = Some(0usize);
     let mut copy_length = 0;
     let mut node = head.cast::<Header>();
@@ -114,30 +122,59 @@ unsafe fn prepare_chain(
             let tag = (*node).s_type;
             let start = length;
             length = length.and_then(|n| n.checked_add(device_sizes::size(tag)?.div_ceil(16)));
-            // The core 1.2 node may need two edits. Never prepend a
-            // standalone shader feature alongside that node (VUID 02830).
+            // Core 1.2 can need multiple edits. Never prepend standalone
+            // alternatives to an existing promoted feature block.
+            let mut edit = |bit: &mut Bit, offset: usize| {
+                if bit.seen {
+                    return false;
+                }
+                bit.seen = true;
+                if node.cast::<u8>().add(offset).cast::<vk::Bool32>().read() != vk::TRUE {
+                    let (Some(begin), Some(end)) = (start, length) else {
+                        return false;
+                    };
+                    copy_length = end;
+                    bit.edit = Some(begin * 16 + offset);
+                }
+                true
+            };
             if attached == Some(true) {
-                let field = match tag {
+                let valid = match tag {
                     Tag::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
-                        Some(offset_of!(Core, shader_float16))
+                        edit(&mut half_bit, offset_of!(Core, shader_float16))
                     }
                     Tag::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES => {
-                        Some(offset_of!(Half, shader_float16))
+                        edit(&mut half_bit, offset_of!(Half, shader_float16))
                     }
-                    _ => None,
+                    _ => true,
                 };
-                if let Some(offset) = field {
-                    if half_bit.seen {
-                        return Status::ERROR_INITIALIZATION_FAILED;
+                if !valid {
+                    return Status::ERROR_INITIALIZATION_FAILED;
+                }
+            }
+            if matrices {
+                let valid = match tag {
+                    Tag::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
+                        edit(&mut model, offset_of!(Core, vulkan_memory_model))
+                            && edit(
+                                &mut scope,
+                                offset_of!(Core, vulkan_memory_model_device_scope),
+                            )
                     }
-                    half_bit.seen = true;
-                    if node.cast::<u8>().add(offset).cast::<vk::Bool32>().read() != vk::TRUE {
-                        let (Some(begin), Some(end)) = (start, length) else {
-                            return Status::ERROR_INITIALIZATION_FAILED;
-                        };
-                        copy_length = end;
-                        half_bit.edit = Some(begin * 16 + offset);
+                    Tag::PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES => {
+                        edit(&mut model, offset_of!(Memory, vulkan_memory_model))
+                            && edit(
+                                &mut scope,
+                                offset_of!(Memory, vulkan_memory_model_device_scope),
+                            )
                     }
+                    Tag::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR => {
+                        edit(&mut matrix, offset_of!(Matrix, cooperative_matrix))
+                    }
+                    _ => true,
+                };
+                if !valid {
+                    return Status::ERROR_INITIALIZATION_FAILED;
                 }
             }
             let feature = match tag {
@@ -215,6 +252,9 @@ unsafe fn prepare_chain(
                 maintenance_bit.edit,
                 storage_bit.edit,
                 half_bit.edit,
+                model.edit,
+                scope.edit,
+                matrix.edit,
             ]
             .into_iter()
             .flatten()
@@ -241,6 +281,18 @@ unsafe fn prepare_chain(
         half.p_next = chain.cast_mut();
         chain = ptr::from_ref(&half).cast();
     }
+    let mut memory = Memory::default()
+        .vulkan_memory_model(true)
+        .vulkan_memory_model_device_scope(true);
+    if matrices && !model.seen {
+        memory.p_next = chain.cast_mut();
+        chain = ptr::from_ref(&memory).cast();
+    }
+    let mut cooperative = Matrix::default().cooperative_matrix(true);
+    if matrices && !matrix.seen {
+        cooperative.p_next = chain.cast_mut();
+        chain = ptr::from_ref(&cooperative).cast();
+    }
     let enabled = Features {
         timeline: timeline_bit.enabled || required.timeline,
         maintenance: maintenance_bit.enabled || required.maintenance,
@@ -251,6 +303,55 @@ unsafe fn prepare_chain(
 #[cfg(all(test, feature = "layer-probe"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_edits_preserve_app_features_and_promoted_nodes() {
+        let mut core = Core::default().timeline_semaphore(true);
+        let mut matrix = Matrix::default().cooperative_matrix_robust_buffer_access(true);
+        let request = vk::DeviceCreateInfo::default()
+            .push_next(&mut core)
+            .push_next(&mut matrix);
+        // SAFETY: both nodes remain live, and the callback examines only the private copy.
+        let result = unsafe {
+            with_extended_storage(&request, true, true, |copy| {
+                let m = &*(*copy).p_next.cast::<Matrix>();
+                assert_eq!(
+                    m.s_type,
+                    Tag::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR
+                );
+                assert_eq!(
+                    (
+                        m.cooperative_matrix,
+                        m.cooperative_matrix_robust_buffer_access
+                    ),
+                    (1, 1)
+                );
+                let c = &*m.p_next.cast::<Core>();
+                assert_eq!(c.s_type, Tag::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+                assert!(c.p_next.is_null());
+                assert_eq!(
+                    (
+                        c.shader_float16,
+                        c.vulkan_memory_model,
+                        c.vulkan_memory_model_device_scope,
+                        c.timeline_semaphore
+                    ),
+                    (1, 1, 1, 1)
+                );
+                Status::SUCCESS
+            })
+        };
+        assert_eq!(result, Status::SUCCESS);
+        assert_eq!(
+            (
+                core.shader_float16,
+                core.vulkan_memory_model,
+                core.vulkan_memory_model_device_scope,
+                matrix.cooperative_matrix
+            ),
+            (0, 0, 0, 0)
+        );
+    }
 
     fn unknown(next: *const Header) -> Header {
         Header {
@@ -275,7 +376,7 @@ mod tests {
                     p_next: input.cast(),
                     ..Default::default()
                 };
-                let result = with_extended_storage(&request, true, |prepared| {
+                let result = with_extended_storage(&request, true, false, |prepared| {
                     let node = (*prepared).p_next.cast::<Header>();
                     assert_ne!(node, input);
                     assert!((*node).p_next.is_null());
@@ -317,7 +418,7 @@ mod tests {
             };
             // SAFETY: both possible feature pointers and the tail live through the call.
             let result = unsafe {
-                with_extended_storage(&request, false, |copy| {
+                with_extended_storage(&request, false, false, |copy| {
                     assert_ne!(copy, ptr::from_ref(&request));
                     assert_eq!((*copy).p_next, request.p_next);
                     let enabled = (*copy).p_enabled_features;
@@ -351,7 +452,7 @@ mod tests {
         };
         // SAFETY: all tagged structures are live, and only the callback reads the copy.
         let result = unsafe {
-            with_extended_storage(&request, false, |copy| {
+            with_extended_storage(&request, false, false, |copy| {
                 assert!((*copy).p_enabled_features.is_null());
                 assert_ne!((*copy).p_next, request.p_next);
                 let prefix = &*(*copy).p_next.cast::<Timeline>();
@@ -392,7 +493,7 @@ mod tests {
             };
             // SAFETY: the unknown node exposes only the common header.
             let result = unsafe {
-                with_extended_storage(&request, false, |copy| {
+                with_extended_storage(&request, false, false, |copy| {
                     assert!(enabled);
                     assert_eq!((*copy).p_next, request.p_next);
                     assert!((*copy).p_enabled_features.is_null());
@@ -432,7 +533,7 @@ mod tests {
         ] {
             // SAFETY: both malformed combinations use readable, acyclic chains.
             let result = unsafe {
-                with_extended_storage(&request, false, |_| panic!("unexpected creation"))
+                with_extended_storage(&request, false, false, |_| panic!("unexpected creation"))
             };
             assert_eq!(result, Status::ERROR_INITIALIZATION_FAILED);
         }

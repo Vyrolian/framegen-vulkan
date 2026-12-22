@@ -252,7 +252,11 @@ unsafe extern "system" fn create(
             let prepared = state
                 .factory
                 .as_ref()
-                .map(|factory| factory.prepare(state, app).map(|modes| (factory, modes)))
+                .map(|factory| {
+                    factory
+                        .prepare(state, app)
+                        .map(|modes| (factory.for_surface(state, app), modes))
+                })
                 .transpose();
             let prepared = match prepared {
                 Err(error @ Status::ERROR_FEATURE_NOT_PRESENT)
@@ -265,13 +269,20 @@ unsafe extern "system" fn create(
             };
             let mut adjusted;
             let lower = match &prepared {
-                Ok(Some(_)) if !app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST) => {
+                Ok(Some((factory, _))) => {
                     adjusted = *app;
-                    adjusted.image_usage |= vk::ImageUsageFlags::TRANSFER_DST;
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "framegen-vulkan: added lower transfer destination"
-                    );
+                    if let Some(families) = &factory.sharing {
+                        adjusted = adjusted
+                            .image_sharing_mode(vk::SharingMode::CONCURRENT)
+                            .queue_family_indices(families);
+                    }
+                    if !app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+                        adjusted.image_usage |= vk::ImageUsageFlags::TRANSFER_DST;
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "framegen-vulkan: added lower transfer destination"
+                        );
+                    }
                     std::ptr::from_ref(&adjusted)
                 }
                 Err(error) if old == vk::SwapchainKHR::null() => return creation_error(*error),

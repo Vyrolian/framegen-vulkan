@@ -6,7 +6,7 @@
 use super::{
     generation::Exchange,
     output::{id::Metadata, Mailbox},
-    timing::{wait_until, Clock, INTERVAL},
+    timing::{wait_until, Clock, Slots, INTERVAL},
     Direct, Interrupt, Job, Result, State, FAILED, UNSUPPORTED,
 };
 use crate::present;
@@ -47,6 +47,7 @@ struct Group {
     jobs: [Option<Job>; MAX],
     len: usize,
     clock: Clock,
+    previous_start: Option<Instant>,
     deadline: Option<Instant>,
     delayed: bool,
     metadata: Metadata,
@@ -62,6 +63,9 @@ impl Group {
             return Err(UNSUPPORTED);
         }
         self.metadata = d.metadata(&call)?;
+        if let Some(trace) = &mut d.trace {
+            trace.source();
+        }
         // The virtual presentation owns the source until release. The caller
         // may destroy its waits once this submission has consumed them.
         let fence = self.metadata.take_fence();
@@ -112,13 +116,9 @@ impl Group {
         };
         let outputs = self.len + generated;
         let deadline = if outputs == 1 { None } else { self.deadline };
-        let live_targets = match &mut d.resources.generator {
-            Some(Exchange::Live(live)) => Some(live.targets(deadline, outputs)),
-            _ => None,
-        };
-        let mut targets = live_targets
-            .is_none()
-            .then(|| self.clock.targets(deadline, outputs));
+        let live = matches!(d.resources.generator, Some(Exchange::Live(_)));
+        let mut slots = None;
+        let mut targets = (!live).then(|| self.clock.targets(deadline, outputs));
         for index in 0..outputs {
             let (mut request, suboptimal) = if index < generated {
                 d.copy_generated(self.acquire, self.handle, index)?
@@ -128,18 +128,47 @@ impl Group {
             };
             let metadata = self.metadata.output(index, generated);
             request.metadata = metadata;
-            if let Some(times) = &live_targets {
-                wait_until(times[index]);
+            if let Some(Exchange::Live(live)) = &mut d.resources.generator {
+                if index == 0 {
+                    if generated > 0 {
+                        live.observe_ready(&d.owner.device);
+                    }
+                    slots = Some(Slots::new(
+                        live.targets(deadline, outputs),
+                        outputs,
+                        deadline.is_none(),
+                        self.previous_start,
+                    ));
+                }
+                let target = slots
+                    .as_ref()
+                    .ok_or(FAILED)?
+                    .target(index, self.previous_start);
+                wait_until(target);
+                self.previous_start = Some(Instant::now());
             } else {
                 self.clock
                     .dispatch(targets.as_mut().and_then(Iterator::next).ok_or(FAILED)?);
             }
-            let reply = request.on_private(&d.owner.private, &d.pool, self.present);
-            if reply.enqueued() {
-                self.submitted_ids += u64::from(metadata.identified());
-                self.submitted_modes += u64::from(metadata.has_mode());
-            }
-            let status = d.record(reply);
+            let trace = d.trace.take();
+            let ordinal = d.copies;
+            let submit = || {
+                let reply = request.on_private(&d.owner.private, &d.pool, self.present);
+                if reply.enqueued() {
+                    self.submitted_ids += u64::from(metadata.identified());
+                    self.submitted_modes += u64::from(metadata.has_mode());
+                }
+                d.record(reply)
+            };
+            let status = match &trace {
+                Some(t) => t.present(
+                    ordinal,
+                    if index < generated { index + 1 } else { 0 },
+                    submit,
+                ),
+                None => submit(),
+            };
+            d.trace = trace;
             if status == Status::SUBOPTIMAL_KHR || (status == Status::SUCCESS && suboptimal) {
                 d.pool.report(Status::SUBOPTIMAL_KHR);
             } else {
@@ -203,6 +232,7 @@ impl Scheduled {
             jobs: std::array::from_fn(|_| None),
             len: 0,
             clock: Clock::new(),
+            previous_start: None,
             deadline: None,
             delayed: false,
             metadata: Metadata::default(),

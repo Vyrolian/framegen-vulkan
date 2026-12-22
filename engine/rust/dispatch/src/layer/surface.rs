@@ -3,17 +3,25 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Wine uses PASS_THROUGH for HDR on native Wayland. Track the actual
 //! surface, since the same process can also create X11 surfaces.
+mod trace;
 use super::{contain, dispatch_key, Alloc, Proc, FAILED, INSTANCES};
 use ash::vk::{self, Handle, Result as Status};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     mem,
     path::Path,
     sync::{Arc, Mutex},
 };
+pub(super) use trace::Trace;
+
+type Surfaces = HashMap<vk::SurfaceKHR, Option<Arc<Mutex<trace::Observer>>>>;
 
 #[derive(Clone, Default)]
-pub(super) struct Origins(Option<Arc<Mutex<HashSet<vk::SurfaceKHR>>>>);
+pub(super) struct Origins {
+    wine: bool,
+    surfaces: Option<Arc<Mutex<Surfaces>>>,
+    capture: trace::Capture,
+}
 
 impl Origins {
     pub fn new(independent: bool) -> Self {
@@ -21,31 +29,55 @@ impl Origins {
             && fgvk_config::Identity::read(Path::new("/proc/self"))
                 .wine
                 .is_some_and(|name| !name.is_empty());
-        Self(wine.then(Default::default))
+        Self {
+            wine,
+            capture: Default::default(),
+            surfaces: (wine || independent && super::ADAPTER.get().is_some())
+                .then(Default::default),
+        }
     }
 
     pub fn wine_wayland(&self, surface: vk::SurfaceKHR) -> bool {
-        self.0
+        self.wine && self.wayland(surface)
+    }
+    pub fn wayland(&self, surface: vk::SurfaceKHR) -> bool {
+        self.surfaces
             .as_ref()
-            .is_some_and(|set| set.lock().unwrap().contains(&surface))
+            .is_some_and(|set| set.lock().unwrap().contains_key(&surface))
     }
 
-    fn insert(&self, surface: vk::SurfaceKHR) -> Result<(), Status> {
-        let mut set = self.0.as_ref().ok_or(FAILED)?.lock().unwrap();
+    pub(super) fn trace(&self, surface: vk::SurfaceKHR) -> Option<Trace> {
+        let observer = self
+            .surfaces
+            .as_ref()?
+            .lock()
+            .ok()?
+            .get(&surface)
+            .cloned()
+            .flatten();
+        self.capture.start(observer)
+    }
+
+    fn insert(
+        &self,
+        surface: vk::SurfaceKHR,
+        observer: Option<Arc<Mutex<trace::Observer>>>,
+    ) -> Result<(), Status> {
+        let mut set = self.surfaces.as_ref().ok_or(FAILED)?.lock().unwrap();
         set.try_reserve(1)
             .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY)?;
-        set.insert(surface);
+        set.insert(surface, observer);
         Ok(())
     }
 
     fn remove(&self, surface: vk::SurfaceKHR) {
-        if let Some(set) = &self.0 {
+        if let Some(set) = &self.surfaces {
             set.lock().unwrap().remove(&surface);
         }
     }
 
     pub fn wrap(&self, name: &[u8], lower: Proc) -> Proc {
-        if self.0.is_none() || lower.is_none() {
+        if self.surfaces.is_none() || lower.is_none() {
             return lower;
         }
         match name {
@@ -84,7 +116,8 @@ unsafe extern "system" fn create(
             >(open);
             let status = open(instance, info, alloc, output);
             if status == Status::SUCCESS {
-                if let Err(error) = state.origins.insert(*output) {
+                let observer = contain(None, || state.origins.capture.observe(&*info));
+                if let Err(error) = state.origins.insert(*output, observer) {
                     let close = mem::transmute::<
                         unsafe extern "system" fn(),
                         vk::PFN_vkDestroySurfaceKHR,
@@ -125,11 +158,19 @@ mod tests {
     use super::*;
     #[test]
     fn origin_is_instance_local_and_dies_before_handle_reuse() {
-        let first = Origins(Some(Default::default()));
+        let first = Origins {
+            wine: true,
+            capture: Default::default(),
+            surfaces: Some(Default::default()),
+        };
         let device = first.clone();
-        let second = Origins(Some(Default::default()));
+        let second = Origins {
+            wine: true,
+            capture: Default::default(),
+            surfaces: Some(Default::default()),
+        };
         let surface = vk::SurfaceKHR::from_raw(7);
-        first.insert(surface).unwrap();
+        first.insert(surface, None).unwrap();
         assert!(device.wine_wayland(surface));
         assert!(!second.wine_wayland(surface));
         assert!(!Origins::default().wine_wayland(surface));

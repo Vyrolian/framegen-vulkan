@@ -22,7 +22,8 @@ use std::{
 
 #[derive(Clone)]
 pub(in crate::layer) struct Profiles {
-    pub(super) startup: Profile<'static>,
+    pub(in crate::layer) sleet: bool,
+    pub(in crate::layer) startup: Profile<'static>,
     settings: Arc<Settings>,
     dll: Option<Arc<str>>,
     gpu: Option<Arc<str>>,
@@ -72,7 +73,11 @@ impl Profiles {
 
     pub(super) fn algorithm(&self) -> Result<crate::backend::Algorithm<'_>> {
         if self.startup.startup.backend.optical_flow {
-            Ok(crate::backend::Algorithm::OpticalFlow)
+            Ok(if self.sleet {
+                crate::backend::Algorithm::Sleet
+            } else {
+                crate::backend::Algorithm::OpticalFlow
+            })
         } else {
             let path = self.dll.as_deref().ok_or(UNSUPPORTED)?;
             Ok(crate::backend::Algorithm::Lossless(Path::new(path)))
@@ -118,6 +123,7 @@ impl Profiles {
         };
         Ok(Self {
             startup,
+            sleet: false,
             gpu: p.device.gpu.map(Arc::from),
             launcher,
             settings,
@@ -338,6 +344,31 @@ impl Live {
             self.counts.generated += count as u64;
         }
         Ok(count)
+    }
+
+    // The first copy already waits on this value on the GPU. This bounded
+    // observation only places the worker clock and holds no queue lock.
+    pub(in crate::layer::swapchain::direct) fn observe_ready(&self, device: &ash::Device) {
+        let Some(period) = self.runtime.pacing.learned_period_ns() else {
+            return;
+        };
+        if !self.profiles.launcher || self.runtime.applied().effective_cap() != 0 {
+            return;
+        }
+        let active = self.runtime.active();
+        let semaphores = [active.timeline];
+        let Ok(first) = active.outputs.value(0) else {
+            return;
+        };
+        let values = [first];
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        // SAFETY: the worker owns the live exchange until delivery completes.
+        // The provider already submitted this output's signal.
+        // Even a missed observation must continue to present the prepared
+        // image. The normal GPU waits and lower present own error recovery.
+        let _ = unsafe { device.wait_semaphores(&wait, period.min(50_000_000)) };
     }
 
     pub(in crate::layer::swapchain::direct) fn targets(

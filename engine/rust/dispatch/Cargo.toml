@@ -10,10 +10,13 @@ fgvk-policy = { path = "../policy", optional = true }
 fgvk-config = { path = "../config", optional = true }
 ash = { version = "0.38", default-features = false, features = ["debug"] }
 libloading = { version = "0.8.9", optional = true }
+libc = { version = "0.2", optional = true }
+wayland-client = { version = "0.31.15", features = ["system", "dlopen"], optional = true }
+wayland-protocols = { version = "0.32.13", features = ["client"], optional = true }
 
 [features]
 driver-probe = ["ash/linked"]
-layer-probe = ["backend-probe", "dep:fgvk-config"]
+layer-probe = ["backend-probe", "dep:fgvk-config", "dep:libc", "dep:wayland-client", "dep:wayland-protocols"]
 backend-probe = ["dep:libloading", "dep:fgvk-policy"]
 
 [[example]]

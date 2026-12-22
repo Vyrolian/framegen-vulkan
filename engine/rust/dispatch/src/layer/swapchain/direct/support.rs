@@ -6,7 +6,10 @@ use super::{loader, Result, FAILED, UNSUPPORTED};
 use ash::vk::{self, ImageUsageFlags as Usage, Result as Status};
 use std::mem;
 
+#[derive(Clone)]
 pub(super) struct Queries {
+    present: vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
+    properties: Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
     physical: vk::PhysicalDevice,
     surface: vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
     format: vk::PFN_vkGetPhysicalDeviceImageFormatProperties,
@@ -17,7 +20,7 @@ impl Queries {
         instance: &loader::Instance,
         physical: vk::PhysicalDevice,
     ) -> Result<Self> {
-        // SAFETY: both commands come from the live parent instance and
+        // SAFETY: these commands come from the live parent instance and
         // their exact Vulkan names determine the function signatures.
         unsafe {
             let lookup = |name: &std::ffi::CStr| {
@@ -25,6 +28,17 @@ impl Queries {
             };
             Ok(Self {
                 physical,
+                present: mem::transmute::<
+                    unsafe extern "system" fn(),
+                    vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
+                >(lookup(c"vkGetPhysicalDeviceSurfaceSupportKHR")?),
+                properties: mem::transmute::<
+                    vk::PFN_vkVoidFunction,
+                    Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
+                >((instance.get_proc)(
+                    instance.handle,
+                    c"vkGetPhysicalDeviceProperties2".as_ptr(),
+                )),
                 surface: mem::transmute::<
                     unsafe extern "system" fn(),
                     vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
@@ -35,6 +49,27 @@ impl Queries {
                 >(lookup(c"vkGetPhysicalDeviceImageFormatProperties")?),
             })
         }
+    }
+
+    pub(super) fn presentation(&self, surface: vk::SurfaceKHR, family: u32) -> Option<bool> {
+        let mut supported = 0;
+        // SAFETY: both queues belong to this device and the original surface
+        // is borrowed during swapchain creation.
+        unsafe { (self.present)(self.physical, family, surface, &mut supported) }
+            .result()
+            .ok()?;
+        Some(supported == vk::TRUE)
+    }
+
+    pub(super) fn proprietary_nvidia(&self) -> bool {
+        let Some(query) = self.properties else {
+            return false;
+        };
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: the launcher checked Vulkan 1.2 for this device.
+        unsafe { query(self.physical, &mut props) };
+        props.properties.vendor_id == 0x10de && driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY
     }
 
     pub(super) fn check(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> Result<()> {
@@ -160,13 +195,43 @@ mod tests {
         Status::SUCCESS
     }
 
-    #[test]
-    fn color_only_checks_source_and_destination_limits_separately() {
-        let queries = Queries {
+    unsafe extern "system" fn present(
+        _: vk::PhysicalDevice,
+        family: u32,
+        _: vk::SurfaceKHR,
+        out: *mut vk::Bool32,
+    ) -> Status {
+        if family > 1 {
+            return Status::ERROR_SURFACE_LOST_KHR;
+        }
+        // SAFETY: the query supplies writable output.
+        unsafe { out.write(family) };
+        Status::SUCCESS
+    }
+
+    fn queries() -> Queries {
+        Queries {
             physical: vk::PhysicalDevice::null(),
+            present,
+            properties: None,
             surface,
             format,
-        };
+        }
+    }
+
+    #[test]
+    fn surface_loss_is_distinct_from_negative_support() {
+        let queries = queries();
+        let check = |family| queries.presentation(vk::SurfaceKHR::null(), family);
+        assert_eq!(check(0), Some(false));
+        assert_eq!(check(1), Some(true));
+        assert_eq!(check(2), None);
+        assert!(!queries.proprietary_nvidia());
+    }
+
+    #[test]
+    fn color_only_checks_source_and_destination_limits_separately() {
+        let queries = queries();
         let check = |width, height| {
             queries.check(
                 &vk::SwapchainCreateInfoKHR::default()

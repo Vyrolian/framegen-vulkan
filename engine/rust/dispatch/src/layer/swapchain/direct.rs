@@ -8,6 +8,7 @@ mod generation;
 pub(in crate::layer) use generation::Profiles;
 mod output;
 mod readback;
+mod route;
 mod support;
 mod timing;
 use super::{State, FAILED};
@@ -56,8 +57,10 @@ enum Interrupt {
     ProviderSubmit(u32),
 }
 
+#[derive(Clone)]
 pub(super) struct Factory {
-    interrupt: Mutex<Option<Interrupt>>,
+    pub(super) sharing: Option<[u32; 2]>,
+    interrupt: Arc<Mutex<Option<Interrupt>>>,
     device: ash::Device,
     support: support::Queries,
     memory: vk::PhysicalDeviceMemoryProperties,
@@ -171,7 +174,8 @@ impl Factory {
             Ok(Arc::new(Self {
                 backend,
                 group_size,
-                interrupt: Mutex::new(interrupt),
+                sharing: None,
+                interrupt: Arc::new(Mutex::new(interrupt)),
                 device,
                 support: support::Queries::load(instance, physical)?,
                 memory,
@@ -293,6 +297,7 @@ impl Factory {
             }
         };
         let direct = Direct {
+            trace: state.origins.trace(app.surface),
             owner: self.clone(),
             pool,
             resources,
@@ -474,6 +479,12 @@ impl Storage {
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(app.image_usage | vk::ImageUsageFlags::TRANSFER_SRC);
+        let desc = match &factory.sharing {
+            Some(families) => desc
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(families),
+            None => desc,
+        };
         for slot in &mut self.slots {
             slot.allocate(factory, app)?;
         }
@@ -565,6 +576,7 @@ impl Storage {
 }
 
 pub(super) struct Direct {
+    trace: Option<crate::layer::surface::Trace>,
     owner: Arc<Factory>,
     pool: Arc<Pool>,
     resources: Storage,
@@ -686,7 +698,7 @@ impl Direct {
                 } else {
                     copy::Destination::Present
                 },
-                generated,
+                generated && self.owner.sharing.is_none(),
             );
             if let Some(readback) = &r.readback {
                 readback.record(d, r.command, target.image);

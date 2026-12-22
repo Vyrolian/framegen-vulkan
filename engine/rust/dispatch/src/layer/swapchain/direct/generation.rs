@@ -22,6 +22,7 @@ use std::{io::Write, mem, path::Path, ptr, sync::Arc};
 
 use crate::backend::{Algorithm, Options};
 
+#[derive(Clone)]
 pub(super) struct Setup {
     provider: Arc<Provider>,
     physical: vk::PhysicalDevice,
@@ -396,7 +397,7 @@ impl Generator {
                     target,
                     extent,
                     copy::Destination::Exchange,
-                    true,
+                    owner.sharing.is_none(),
                 );
             }
             d.end_command_buffer(command)?;
