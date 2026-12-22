@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! Per-queue dispatch helpers. No Vulkan loader or global layer state.
+#![deny(unsafe_op_in_unsafe_fn)]
+pub mod acquire;
+pub mod present;
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+fn contain<T>(failure: T, operation: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(operation)) {
+        Ok(status) => status,
+        Err(payload) => {
+            // A user-supplied panic payload can itself panic when dropped.
+            if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(second);
+            }
+            failure
+        }
+    }
+}

@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+use ash::vk::{self, Handle, Result as Status};
+use fgvk_dispatch::present::{dispatch, Lower, Mapping};
+use std::{cell::RefCell, ptr};
+
+#[derive(Debug, PartialEq)]
+enum Call {
+    Forward(u64, usize, usize, u32),
+    Signal(u64, u32, bool, u64),
+}
+
+thread_local! {
+    static CALLS: RefCell<Vec<Call>> = const {RefCell::new(Vec::new())};
+}
+
+fn take() -> Vec<Call> {
+    CALLS.with(|log| log.take())
+}
+
+unsafe extern "system" fn forward(queue: vk::Queue, info: *const vk::PresentInfoKHR<'_>) -> Status {
+    // SAFETY: all test descriptions use initialized storage for their full count.
+    let data = unsafe { &*info };
+    CALLS.with(|log| {
+        log.borrow_mut().push(Call::Forward(
+            queue.as_raw(),
+            info as usize,
+            data.p_next as usize,
+            data.wait_semaphore_count,
+        ))
+    });
+    if !data.p_results.is_null() {
+        for i in 0..data.swapchain_count as usize {
+            // SAFETY: the test supplies one output per swapchain.
+            unsafe {
+                data.p_results.add(i).write(if i == 0 {
+                    Status::SUCCESS
+                } else {
+                    Status::SUBOPTIMAL_KHR
+                })
+            };
+        }
+    }
+    Status::SUBOPTIMAL_KHR
+}
+
+unsafe extern "system" fn signal(
+    queue: vk::Queue,
+    count: u32,
+    submits: *const vk::SubmitInfo<'_>,
+    fence: vk::Fence,
+) -> Status {
+    CALLS.with(|log| {
+        log.borrow_mut().push(Call::Signal(
+            queue.as_raw(),
+            count,
+            submits.is_null(),
+            fence.as_raw(),
+        ))
+    });
+    if fence.as_raw() == 11 {
+        Status::ERROR_DEVICE_LOST
+    } else {
+        Status::SUCCESS
+    }
+}
+
+const LOWER: Lower = Lower {
+    present: forward,
+    submit: signal,
+};
+
+fn lookup(s: vk::SwapchainKHR) -> Mapping {
+    match s.as_raw() {
+        0 => Mapping::Missing,
+        1 => Mapping::Managed,
+        _ => Mapping::Native,
+    }
+}
+fn queue() -> vk::Queue {
+    vk::Queue::from_raw(44)
+}
+
+#[test]
+fn native_forwarding_preserves_the_application_pointer_and_chain() {
+    let swaps = [2, 3].map(vk::SwapchainKHR::from_raw);
+    let mut results = [Status::ERROR_UNKNOWN; 2];
+    let waits = [vk::Semaphore::from_raw(6)];
+    let mut next = vk::PresentIdKHR::default().present_ids(&[12, 13]);
+    let info = vk::PresentInfoKHR::default()
+        .swapchains(&swaps)
+        .image_indices(&[4, 5])
+        .wait_semaphores(&waits)
+        .results(&mut results)
+        .push_next(&mut next);
+    let expected = Call::Forward(44, ptr::from_ref(&info) as usize, info.p_next as usize, 1);
+    // SAFETY: initialized arrays live for the whole call. All dispatch is fake.
+    let status = unsafe {
+        dispatch(queue(), &info, &LOWER, lookup, |_| {
+            panic!("managed native batch")
+        })
+    };
+    assert_eq!(status, Status::SUBOPTIMAL_KHR);
+    assert_eq!(take(), [expected]);
+    assert_eq!(results, [Status::SUCCESS, Status::SUBOPTIMAL_KHR]);
+}
+
+#[test]
+fn mixed_batch_never_forwards_waits_and_signals_only_owned_fences() {
+    let swaps = [2, 0, 1, 3, 4].map(vk::SwapchainKHR::from_raw);
+    let mut results = [Status::SUCCESS; 5];
+    let waits = [vk::Semaphore::from_raw(6)];
+    // A shorter list tests defensive handling without an out-of-bounds read.
+    let fences = [11, 12, 13, 0].map(vk::Fence::from_raw);
+    let mut fence = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+    let mut ids = vk::PresentIdKHR::default().present_ids(&[1, 2, 3, 4, 5]);
+    let info = vk::PresentInfoKHR::default()
+        .swapchains(&swaps)
+        .image_indices(&[0; 5])
+        .wait_semaphores(&waits)
+        .results(&mut results)
+        .push_next(&mut fence)
+        .push_next(&mut ids);
+    let mut entered = false;
+    // SAFETY: both advertised array lengths have matching backing storage.
+    let status = unsafe {
+        dispatch(queue(), &info, &LOWER, lookup, |_| {
+            entered = true;
+            Status::SUCCESS
+        })
+    };
+    assert!(!entered);
+    assert_eq!(status, Status::ERROR_UNKNOWN);
+    assert_eq!(results, [Status::ERROR_UNKNOWN; 5]);
+    assert_eq!(
+        take(),
+        [Call::Signal(44, 0, true, 11), Call::Signal(44, 0, true, 13)]
+    );
+}
+
+#[test]
+fn managed_fence_transfers_once_even_on_unwind() {
+    for handed in [false, true] {
+        for unwind in [false, true] {
+            let swaps = [vk::SwapchainKHR::from_raw(1)];
+            let waits = [7, 8].map(vk::Semaphore::from_raw);
+            let fences = [vk::Fence::from_raw(10)];
+            let mut next = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+            let mut results = [Status::SUCCESS];
+            let info = vk::PresentInfoKHR::default()
+                .swapchains(&swaps)
+                .image_indices(&[9])
+                .wait_semaphores(&waits)
+                .results(&mut results)
+                .push_next(&mut next);
+            let mut observed = None;
+            // SAFETY: all extension, input and result arrays span their declared counts.
+            let status = unsafe {
+                dispatch(queue(), &info, &LOWER, lookup, |call| {
+                    observed = Some((
+                        call.queue,
+                        call.image,
+                        call.swapchain,
+                        call.waits.to_vec(),
+                        call.chain,
+                    ));
+                    if handed {
+                        call.hand_off();
+                    }
+                    if unwind {
+                        panic!("simulated transport panic");
+                    }
+                    Status::ERROR_OUT_OF_DATE_KHR
+                })
+            };
+            assert_eq!(
+                observed,
+                Some((queue(), 9, swaps[0], waits.to_vec(), info.p_next))
+            );
+            assert_eq!(
+                status,
+                if unwind {
+                    Status::ERROR_UNKNOWN
+                } else {
+                    Status::ERROR_OUT_OF_DATE_KHR
+                }
+            );
+            assert_eq!(results, [status]);
+            if handed {
+                assert!(take().is_empty());
+            } else {
+                assert_eq!(take(), [Call::Signal(44, 0, true, 10)]);
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_mapping_empty_and_optional_arrays() {
+    let swaps = [vk::SwapchainKHR::from_raw(1)];
+    let valid = vk::PresentInfoKHR::default()
+        .swapchains(&swaps)
+        .image_indices(&[2]);
+    // SAFETY: explicit null and empty inputs are handled before dereferencing.
+    unsafe {
+        for info in [ptr::null(), &vk::PresentInfoKHR::default(), &valid] {
+            assert_eq!(
+                dispatch(
+                    queue(),
+                    info,
+                    &LOWER,
+                    |_| Mapping::Missing,
+                    |_| Status::SUCCESS
+                ),
+                Status::ERROR_INITIALIZATION_FAILED
+            );
+        }
+        assert_eq!(
+            dispatch(queue(), &valid, &LOWER, lookup, |call| {
+                assert!(call.waits.is_empty());
+                Status::SUCCESS
+            }),
+            Status::SUCCESS
+        );
+    }
+    assert!(take().is_empty());
+}

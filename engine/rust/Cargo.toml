@@ -1,3 +1,3 @@
 [workspace]
-members = ["policy", "config"]
+members = ["policy", "config", "dispatch"]
 resolver = "2"

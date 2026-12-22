@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+use ash::vk::{self, Result as Status};
+use std::{cell::Cell, ffi::c_void, ptr, slice};
+
+/// Entry points for the device that owns the presenting queue.
+pub struct Lower {
+    pub present: vk::PFN_vkQueuePresentKHR,
+    pub submit: vk::PFN_vkQueueSubmit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mapping {
+    Missing,
+    Native,
+    Managed,
+}
+
+/// Caller-owned metadata. The transport may only keep an owned copy.
+pub struct Managed<'a> {
+    pub queue: vk::Queue,
+    pub swapchain: vk::SwapchainKHR,
+    pub image: u32,
+    pub waits: &'a [vk::Semaphore],
+    pub chain: *const c_void,
+    handoff: &'a Cell<bool>,
+}
+
+impl Managed<'_> {
+    /// Consume the call when responsibility for its application chain passes
+    /// to the lower presentation, internal-image path or worker.
+    ///
+    /// ```compile_fail
+    /// fn duplicate(call: fgvk_dispatch::present::Managed<'_>) {
+    ///     call.hand_off();
+    ///     call.hand_off();
+    /// }
+    /// ```
+    pub fn hand_off(self) {
+        self.handoff.set(true);
+    }
+}
+
+/// # Safety
+/// `info` must be null or point to a valid VkPresentInfoKHR for the entire
+/// call. All non-null arrays must span their advertised counts and pResults
+/// must be exclusively writable. The pNext chain must be valid and acyclic.
+/// The caller holds queue access and supplies valid lower device functions,
+/// a stable mapping for this call and a transport that honors fence ownership.
+pub unsafe fn dispatch(
+    queue: vk::Queue,
+    info: *const vk::PresentInfoKHR<'_>,
+    lower: &Lower,
+    lookup: impl Fn(vk::SwapchainKHR) -> Mapping,
+    managed: impl FnOnce(Managed<'_>) -> Status,
+) -> Status {
+    crate::contain(Status::ERROR_UNKNOWN, || {
+        // SAFETY: supplied by the dispatch caller. Null inputs fail closed.
+        let Some(info) = (unsafe { info.as_ref() }) else {
+            return Status::ERROR_INITIALIZATION_FAILED;
+        };
+        let count = info.swapchain_count as usize;
+        if info.s_type != vk::StructureType::PRESENT_INFO_KHR
+            || count == 0
+            || info.p_swapchains.is_null()
+            || info.p_image_indices.is_null()
+            || (info.wait_semaphore_count != 0 && info.p_wait_semaphores.is_null())
+        {
+            return Status::ERROR_INITIALIZATION_FAILED;
+        }
+        // SAFETY: count and pointers checked above, storage borrowed for this call.
+        let handles = unsafe { slice::from_raw_parts(info.p_swapchains, count) };
+        let first = lookup(handles[0]);
+        if count > 1
+            && (first == Mapping::Managed
+                || handles[1..].iter().any(|&s| lookup(s) == Mapping::Managed))
+        {
+            // SAFETY: all application arrays and extension nodes remain valid.
+            let fences = unsafe { fences(info) };
+            for (index, &handle) in handles.iter().enumerate() {
+                if lookup(handle) != Mapping::Missing {
+                    // SAFETY: this rejected batch has not consumed any fences.
+                    unsafe { signal(lower, queue, fences.get(index).copied()) };
+                }
+                if !info.p_results.is_null() {
+                    // SAFETY: index is bounded by the writable result count.
+                    unsafe { info.p_results.add(index).write(Status::ERROR_UNKNOWN) };
+                }
+            }
+            return Status::ERROR_UNKNOWN;
+        }
+        match first {
+            Mapping::Missing => Status::ERROR_INITIALIZATION_FAILED,
+            // SAFETY: preserve the exact application batch for the next layer.
+            Mapping::Native => unsafe { (lower.present)(queue, info) },
+            Mapping::Managed => {
+                let handoff = Cell::new(false);
+                let waits = if info.wait_semaphore_count == 0 {
+                    &[][..]
+                } else {
+                    // SAFETY: the caller supplies all nonempty input arrays.
+                    unsafe {
+                        slice::from_raw_parts(
+                            info.p_wait_semaphores,
+                            info.wait_semaphore_count as usize,
+                        )
+                    }
+                };
+                let call = Managed {
+                    queue,
+                    swapchain: handles[0],
+                    // SAFETY: this path has exactly one input index.
+                    image: unsafe { *info.p_image_indices },
+                    waits,
+                    chain: info.p_next,
+                    handoff: &handoff,
+                };
+                let result = crate::contain(Status::ERROR_UNKNOWN, || managed(call));
+                if !handoff.get() {
+                    // SAFETY: the transport did not take the application fence.
+                    unsafe { signal(lower, queue, fences(info).first().copied()) };
+                }
+                if !info.p_results.is_null() {
+                    // SAFETY: the caller provided one writable result.
+                    unsafe { info.p_results.write(result) };
+                }
+                result
+            }
+        }
+    })
+}
+
+unsafe fn signal(lower: &Lower, queue: vk::Queue, fence: Option<vk::Fence>) {
+    if let Some(fence) = fence.filter(|&f| f != vk::Fence::null()) {
+        // SAFETY: the owner did not forward the fence. Submit no waits or commands.
+        let _ = unsafe { (lower.submit)(queue, 0, ptr::null(), fence) };
+    }
+}
+
+unsafe fn fences<'a>(info: &'a vk::PresentInfoKHR<'_>) -> &'a [vk::Fence] {
+    let mut node = info.p_next.cast::<vk::BaseInStructure<'_>>();
+    while !node.is_null() {
+        // SAFETY: read the common header fields only, without creating a
+        // typed reference to the unknown extension payload.
+        let kind = unsafe { ptr::addr_of!((*node).s_type).read() };
+        if kind == vk::StructureType::SWAPCHAIN_PRESENT_FENCE_INFO_EXT {
+            // SAFETY: the tag identifies the concrete fence extension.
+            let data = unsafe { &*node.cast::<vk::SwapchainPresentFenceInfoEXT<'_>>() };
+            if data.p_fences.is_null() || data.swapchain_count == 0 {
+                return &[];
+            }
+            // SAFETY: array lifetime is bounded by the input description.
+            return unsafe { slice::from_raw_parts(data.p_fences, data.swapchain_count as usize) };
+        }
+        // SAFETY: this is a valid, finite chain supplied by the application.
+        node = unsafe { ptr::addr_of!((*node).p_next).read() };
+    }
+    &[]
+}
