@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+use crate::registry::{Entry, Registry};
 use ash::vk::{self, Result as Status};
 use std::{cell::Cell, ffi::c_void, ptr, slice};
 
@@ -8,13 +9,6 @@ use std::{cell::Cell, ffi::c_void, ptr, slice};
 pub struct Lower {
     pub present: vk::PFN_vkQueuePresentKHR,
     pub submit: vk::PFN_vkQueueSubmit,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mapping {
-    Missing,
-    Native,
-    Managed,
 }
 
 /// Caller-owned metadata. The transport may only keep an owned copy.
@@ -48,12 +42,12 @@ impl Managed<'_> {
 /// must be exclusively writable. The pNext chain must be valid and acyclic.
 /// The caller holds queue access and supplies valid lower device functions,
 /// a stable mapping for this call and a transport that honors fence ownership.
-pub unsafe fn dispatch(
+pub unsafe fn dispatch<T>(
     queue: vk::Queue,
     info: *const vk::PresentInfoKHR<'_>,
     lower: &Lower,
-    lookup: impl Fn(vk::SwapchainKHR) -> Mapping,
-    managed: impl FnOnce(Managed<'_>) -> Status,
+    registry: &Registry<T>,
+    managed: impl FnOnce(&mut T, Managed<'_>) -> Status,
 ) -> Status {
     crate::contain(Status::ERROR_UNKNOWN, || {
         // SAFETY: supplied by the dispatch caller. Null inputs fail closed.
@@ -71,15 +65,17 @@ pub unsafe fn dispatch(
         }
         // SAFETY: count and pointers checked above, storage borrowed for this call.
         let handles = unsafe { slice::from_raw_parts(info.p_swapchains, count) };
-        let first = lookup(handles[0]);
+        let first = registry.find(handles[0]);
         if count > 1
-            && (first == Mapping::Managed
-                || handles[1..].iter().any(|&s| lookup(s) == Mapping::Managed))
+            && (matches!(first, Some(Entry::Managed(_)))
+                || handles[1..]
+                    .iter()
+                    .any(|&s| matches!(registry.find(s), Some(Entry::Managed(_)))))
         {
             // SAFETY: all application arrays and extension nodes remain valid.
             let fences = unsafe { fences(info) };
             for (index, &handle) in handles.iter().enumerate() {
-                if lookup(handle) != Mapping::Missing {
+                if registry.find(handle).is_some() {
                     // SAFETY: this rejected batch has not consumed any fences.
                     unsafe { signal(lower, queue, fences.get(index).copied()) };
                 }
@@ -91,10 +87,10 @@ pub unsafe fn dispatch(
             return Status::ERROR_UNKNOWN;
         }
         match first {
-            Mapping::Missing => Status::ERROR_INITIALIZATION_FAILED,
+            None => Status::ERROR_INITIALIZATION_FAILED,
             // SAFETY: preserve the exact application batch for the next layer.
-            Mapping::Native => unsafe { (lower.present)(queue, info) },
-            Mapping::Managed => {
+            Some(Entry::Native) => unsafe { (lower.present)(queue, info) },
+            Some(Entry::Managed(context)) => {
                 let handoff = Cell::new(false);
                 let waits = if info.wait_semaphore_count == 0 {
                     &[][..]
@@ -116,7 +112,11 @@ pub unsafe fn dispatch(
                     chain: info.p_next,
                     handoff: &handoff,
                 };
-                let result = crate::contain(Status::ERROR_UNKNOWN, || managed(call));
+                let result = crate::contain(Status::ERROR_UNKNOWN, || {
+                    context
+                        .with(|state| managed(state, call))
+                        .unwrap_or(Status::ERROR_INITIALIZATION_FAILED)
+                });
                 if !handoff.get() {
                     // SAFETY: the transport did not take the application fence.
                     unsafe { signal(lower, queue, fences(info).first().copied()) };

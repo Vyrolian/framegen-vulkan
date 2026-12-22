@@ -2,7 +2,10 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 use ash::vk::{self, Handle, Result as Status};
-use fgvk_dispatch::present::{dispatch, Lower, Mapping};
+use fgvk_dispatch::{
+    present::{dispatch, Lower},
+    registry::Registry,
+};
 use std::{cell::RefCell, ptr};
 
 #[derive(Debug, PartialEq)]
@@ -71,12 +74,13 @@ const LOWER: Lower = Lower {
     submit: signal,
 };
 
-fn lookup(s: vk::SwapchainKHR) -> Mapping {
-    match s.as_raw() {
-        0 => Mapping::Missing,
-        1 => Mapping::Managed,
-        _ => Mapping::Native,
+fn registry() -> Registry<()> {
+    let live = Registry::default();
+    for key in 1..=4 {
+        live.publish(vk::SwapchainKHR::from_raw(key), (key == 1).then_some(()))
+            .unwrap();
     }
+    live
 }
 fn queue() -> vk::Queue {
     vk::Queue::from_raw(44)
@@ -97,7 +101,7 @@ fn native_forwarding_preserves_the_application_pointer_and_chain() {
     let expected = Call::Forward(44, ptr::from_ref(&info) as usize, info.p_next as usize, 1);
     // SAFETY: initialized arrays live for the whole call. All dispatch is fake.
     let status = unsafe {
-        dispatch(queue(), &info, &LOWER, lookup, |_| {
+        dispatch(queue(), &info, &LOWER, &registry(), |_, _| {
             panic!("managed native batch")
         })
     };
@@ -125,7 +129,7 @@ fn mixed_batch_never_forwards_waits_and_signals_only_owned_fences() {
     let mut entered = false;
     // SAFETY: both advertised array lengths have matching backing storage.
     let status = unsafe {
-        dispatch(queue(), &info, &LOWER, lookup, |_| {
+        dispatch(queue(), &info, &LOWER, &registry(), |_, _| {
             entered = true;
             Status::SUCCESS
         })
@@ -157,7 +161,7 @@ fn managed_fence_transfers_once_even_on_unwind() {
             let mut observed = None;
             // SAFETY: all extension, input and result arrays span their declared counts.
             let status = unsafe {
-                dispatch(queue(), &info, &LOWER, lookup, |call| {
+                dispatch(queue(), &info, &LOWER, &registry(), |_, call| {
                     observed = Some((
                         call.queue,
                         call.image,
@@ -206,18 +210,14 @@ fn missing_mapping_empty_and_optional_arrays() {
     unsafe {
         for info in [ptr::null(), &vk::PresentInfoKHR::default(), &valid] {
             assert_eq!(
-                dispatch(
-                    queue(),
-                    info,
-                    &LOWER,
-                    |_| Mapping::Missing,
-                    |_| Status::SUCCESS
-                ),
+                dispatch(queue(), info, &LOWER, &Registry::<()>::default(), |_, _| {
+                    Status::SUCCESS
+                }),
                 Status::ERROR_INITIALIZATION_FAILED
             );
         }
         assert_eq!(
-            dispatch(queue(), &valid, &LOWER, lookup, |call| {
+            dispatch(queue(), &valid, &LOWER, &registry(), |_, call| {
                 assert!(call.waits.is_empty());
                 Status::SUCCESS
             }),
@@ -225,4 +225,36 @@ fn missing_mapping_empty_and_optional_arrays() {
         );
     }
     assert!(take().is_empty());
+}
+
+#[test]
+fn panic_quarantines_one_context_but_preserves_fence_and_retirement_ownership() {
+    use fgvk_dispatch::registry::Removed;
+    let live = Registry::default();
+    let swaps = [vk::SwapchainKHR::from_raw(1)];
+    live.publish(swaps[0], Some(0)).unwrap();
+    let fences = [vk::Fence::from_raw(10)];
+    let mut next = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+    let info = vk::PresentInfoKHR::default()
+        .swapchains(&swaps)
+        .image_indices(&[1])
+        .push_next(&mut next);
+    for expected in [Status::ERROR_UNKNOWN, Status::ERROR_INITIALIZATION_FAILED] {
+        // SAFETY: all application storage is live and the queue is fake.
+        let status = unsafe {
+            dispatch(queue(), &info, &LOWER, &live, |state, _| {
+                *state += 1;
+                panic!("private transport failed");
+            })
+        };
+        assert_eq!(status, expected);
+        assert_eq!(take(), [Call::Signal(44, 0, true, 10)]);
+    }
+    assert!(matches!(
+        live.remove(swaps[0]),
+        Some(Removed::Managed {
+            context: 1,
+            poisoned: true
+        })
+    ));
 }
