@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Explicit loader probe. No link to libvulkan and no application hooks beyond
-//! device provisioning. Each live object retains its own downstream dispatch.
+//! Explicit loader probe. Each live object retains its own downstream dispatch.
 use crate::{
     contain, device::Created, loader, physical::Commands, private::Timeline, queues::Settings,
 };
@@ -23,11 +22,12 @@ struct Instance {
     destroy: vk::PFN_vkDestroyInstance,
 }
 struct Device {
+    swapchains: Option<swapchain::State>,
     created: Created,
     destroy: vk::PFN_vkDestroyDevice,
 }
 
-// Only used for creation, dispatch lookup and destruction. Never run a
+// Small instance and device tables. Never run a
 // resolver or lower call under the table lock. Free storage before dlclose.
 struct Table<T>(Mutex<Vec<(u64, Arc<T>)>>);
 impl<T> Table<T> {
@@ -69,12 +69,12 @@ impl<T> Table<T> {
 static INSTANCES: Table<Instance> = Table::new();
 static DEVICES: Table<Device> = Table::new();
 
-unsafe fn instance_key(handle: u64) -> u64 {
+unsafe fn dispatch_key(handle: u64) -> u64 {
     if handle == 0 {
         return 0;
     }
-    // SAFETY: the first word of a loader dispatchable instance or physical
-    // device is the dispatch pointer common to that instance's children.
+    // SAFETY: a dispatchable handle starts with the loader dispatch pointer.
+    // Physical devices share the instance key and queues share the device key.
     unsafe { (handle as *const usize).read() as u64 }
 }
 
@@ -95,6 +95,8 @@ macro_rules! proc_address {
     }};
 }
 
+mod swapchain;
+
 unsafe extern "system" fn instance_proc(instance: vk::Instance, name: *const c_char) -> Proc {
     contain(None, || {
         if name.is_null() {
@@ -109,11 +111,11 @@ unsafe extern "system" fn instance_proc(instance: vk::Instance, name: *const c_c
             b"vkDestroyInstance" => proc_address!(destroy_instance, vk::PFN_vkDestroyInstance),
             b"vkCreateDevice" => proc_address!(create_device, vk::PFN_vkCreateDevice),
             b"vkDestroyDevice" => proc_address!(destroy_device, vk::PFN_vkDestroyDevice),
-            _ => {
+            command => {
                 // SAFETY: the instance is live and belongs to this chain.
                 unsafe {
-                    let state = INSTANCES.get(instance_key(instance.as_raw()))?;
-                    (state.lower.get_proc)(instance, name)
+                    let state = INSTANCES.get(dispatch_key(instance.as_raw()))?;
+                    swapchain::wrap(command, (state.lower.get_proc)(instance, name))
                 }
             }
         }
@@ -129,10 +131,17 @@ unsafe extern "system" fn device_proc(device: vk::Device, name: *const c_char) -
         match unsafe { CStr::from_ptr(name) }.to_bytes() {
             b"vkGetDeviceProcAddr" => proc_address!(device_proc, vk::PFN_vkGetDeviceProcAddr),
             b"vkDestroyDevice" => proc_address!(destroy_device, vk::PFN_vkDestroyDevice),
-            _ => {
-                let state = DEVICES.get(device.as_raw())?;
+            command => {
                 // SAFETY: preserve the device-specific lower query.
-                unsafe { (state.created.device.get_proc)(device, name) }
+                unsafe {
+                    let state = DEVICES.get(dispatch_key(device.as_raw()))?;
+                    let lower = (state.created.device.get_proc)(device, name);
+                    if state.swapchains.is_some() {
+                        swapchain::wrap(command, lower)
+                    } else {
+                        lower
+                    }
+                }
             }
         }
     })
@@ -146,17 +155,21 @@ unsafe extern "system" fn create_instance(
     // SAFETY: preserve the loader cursor, allocator and output slot. The
     // helper contains unwinds and handles lower rollback before returning.
     unsafe {
-        loader::create_instance(info, alloc, output, |lower| {
+        crate::extensions::create_instance(info, alloc, output, true, None, |lower, _| {
             let Some(raw) = (lower.get_proc)(lower.handle, c"vkDestroyInstance".as_ptr()) else {
                 return FAILED;
             };
             let destroy =
                 mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDestroyInstance>(raw);
-            let commands = match Commands::load(&lower) {
+            let version = (*info)
+                .p_application_info
+                .as_ref()
+                .map_or(0, |app| app.api_version);
+            let commands = match Commands::load(&lower, version) {
                 Ok(c) => c,
                 Err(error) => return error,
             };
-            let key = instance_key(lower.handle.as_raw());
+            let key = dispatch_key(lower.handle.as_raw());
             let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance create");
             INSTANCES.publish(
                 key,
@@ -174,7 +187,7 @@ unsafe extern "system" fn destroy_instance(instance: vk::Instance, alloc: Alloc<
     contain((), || {
         // SAFETY: the application has drained this instance's children.
         unsafe {
-            if let Some(state) = INSTANCES.remove(instance_key(instance.as_raw())) {
+            if let Some(state) = INSTANCES.remove(dispatch_key(instance.as_raw())) {
                 (state.destroy)(instance, alloc);
                 let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance destroy");
             }
@@ -192,7 +205,7 @@ unsafe extern "system" fn create_device(
         // SAFETY: the physical device belongs to this instance. Lower
         // commands and the loader link are live through creation.
         unsafe {
-            let Some(state) = INSTANCES.get(instance_key(physical.as_raw())) else {
+            let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) else {
                 return FAILED;
             };
             let caps = match state.commands.inspect(physical) {
@@ -275,12 +288,34 @@ fn publish_device(created: Created) -> Status {
             worker.location.family, worker.location.index);
     }
     let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device create");
-    DEVICES.publish(lower.handle.as_raw(), Device { created, destroy })
+    // SAFETY: all live handles are from this newly created device.
+    let key = unsafe { dispatch_key(lower.handle.as_raw()) };
+    let swapchains = if created.queues.is_some() {
+        // SAFETY: the swapchain extension is enabled for this device.
+        match unsafe { swapchain::State::load(lower) } {
+            Ok(state) => Some(state),
+            Err(error) => return error,
+        }
+    } else {
+        None
+    };
+    DEVICES.publish(
+        key,
+        Device {
+            created,
+            destroy,
+            swapchains,
+        },
+    )
 }
 
 unsafe extern "system" fn destroy_device(device: vk::Device, alloc: Alloc<'_>) {
     contain((), || {
-        if let Some(state) = DEVICES.remove(device.as_raw()) {
+        // SAFETY: the device remains live through removal.
+        if let Some(state) = DEVICES.remove(unsafe { dispatch_key(device.as_raw()) }) {
+            if let Some(wsi) = &state.swapchains {
+                wsi.summary();
+            }
             // SAFETY: only the caller owning the device can retire it.
             unsafe { (state.destroy)(device, alloc) };
             let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device destroy");

@@ -223,10 +223,13 @@ fn run(mode: Mode) -> Result<(), vk::Result> {
     unsafe {
         let instance = entry.create_instance(&info, None)?;
         let result = (|| {
-            let commands = Commands::load(&loader::Instance {
-                handle: instance.handle(),
-                get_proc: entry.static_fn().get_instance_proc_addr,
-            })?;
+            let commands = Commands::load(
+                &loader::Instance {
+                    handle: instance.handle(),
+                    get_proc: entry.static_fn().get_instance_proc_addr,
+                },
+                app.api_version,
+            )?;
             let physical = instance
                 .enumerate_physical_devices()?
                 .into_iter()

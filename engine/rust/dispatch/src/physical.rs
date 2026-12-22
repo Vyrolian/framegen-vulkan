@@ -28,10 +28,18 @@ impl Commands {
     /// # Safety
     /// The instance must be live and its lower resolver must return the
     /// function type corresponding to each requested Vulkan command.
-    pub unsafe fn load(instance: &Instance) -> Result<Self, Status> {
+    /// Pass the instance's requested Vulkan API version, or zero if omitted.
+    pub unsafe fn load(instance: &Instance, api_version: u32) -> Result<Self, Status> {
         let resolve = |name: &CStr| {
             // SAFETY: lookup through the owning instance with a C string.
             unsafe { (instance.get_proc)(instance.handle, name.as_ptr()) }
+        };
+        let promoted = |core: &CStr, khr: &CStr| {
+            if api_version >= vk::API_VERSION_1_1 {
+                resolve(core).or_else(|| resolve(khr))
+            } else {
+                resolve(khr)
+            }
         };
         // SAFETY: each cast matches the named command, including its promoted alias.
         unsafe {
@@ -51,17 +59,17 @@ impl Commands {
                 properties: mem::transmute::<
                     vk::PFN_vkVoidFunction,
                     Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
-                >(
-                    resolve(c"vkGetPhysicalDeviceProperties2")
-                        .or_else(|| resolve(c"vkGetPhysicalDeviceProperties2KHR")),
-                ),
+                >(promoted(
+                    c"vkGetPhysicalDeviceProperties2",
+                    c"vkGetPhysicalDeviceProperties2KHR",
+                )),
                 features: mem::transmute::<
                     vk::PFN_vkVoidFunction,
                     Option<vk::PFN_vkGetPhysicalDeviceFeatures2>,
-                >(
-                    resolve(c"vkGetPhysicalDeviceFeatures2")
-                        .or_else(|| resolve(c"vkGetPhysicalDeviceFeatures2KHR")),
-                ),
+                >(promoted(
+                    c"vkGetPhysicalDeviceFeatures2",
+                    c"vkGetPhysicalDeviceFeatures2KHR",
+                )),
                 create: mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCreateDevice>(
                     resolve(c"vkCreateDevice").ok_or(FAILED)?,
                 ),
@@ -189,6 +197,7 @@ mod tests {
         static LIMIT: Cell<u32> = const { Cell::new(2) };
         static FAIL: Cell<Status> = const { Cell::new(Status::SUCCESS) };
         static OPTIONAL: Cell<bool> = const { Cell::new(true) };
+        static CORE_QUERIES: Cell<u32> = const { Cell::new(0) };
         static FAMILY_COUNT: Cell<u32> = const { Cell::new(1) };
     }
 
@@ -288,6 +297,10 @@ mod tests {
                     vk::PFN_vkEnumerateDeviceExtensionProperties,
                     unsafe extern "system" fn(),
                 >(extensions)),
+                b"vkGetPhysicalDeviceProperties2" | b"vkGetPhysicalDeviceFeatures2" => {
+                    CORE_QUERIES.set(CORE_QUERIES.get() + 1);
+                    None
+                }
                 b"vkGetPhysicalDeviceProperties2KHR" if OPTIONAL.get() => {
                     Some(mem::transmute::<
                         vk::PFN_vkGetPhysicalDeviceProperties2,
@@ -306,6 +319,22 @@ mod tests {
                 >(create)),
                 _ => None,
             }
+        }
+    }
+
+    #[test]
+    fn version_one_clients_only_request_enabled_extension_aliases() {
+        let parent = Instance {
+            handle: vk::Instance::from_raw(1),
+            get_proc: resolve,
+        };
+        OPTIONAL.set(true);
+        for (api, expected) in [(0, 0), (vk::API_VERSION_1_0, 0), (vk::API_VERSION_1_1, 2)] {
+            CORE_QUERIES.set(0);
+            // SAFETY: fake resolver exposes both KHR aliases.
+            let commands = unsafe { Commands::load(&parent, api) }.unwrap();
+            assert!(commands.features.is_some() && commands.properties.is_some());
+            assert_eq!(CORE_QUERIES.get(), expected);
         }
     }
 
@@ -345,11 +374,11 @@ mod tests {
         let handle = vk::PhysicalDevice::from_raw(7);
         // SAFETY: all resolutions and physical device queries are fake.
         unsafe {
-            assert!(Commands::load(&parent).is_err());
+            assert!(Commands::load(&parent, vk::API_VERSION_1_1).is_err());
             parent.handle = vk::Instance::from_raw(1);
             for optional in [true, false] {
                 OPTIONAL.set(optional);
-                let commands = Commands::load(&parent).unwrap();
+                let commands = Commands::load(&parent, vk::API_VERSION_1_1).unwrap();
                 let physical = commands.inspect(handle).unwrap();
                 assert_eq!(physical.families.len(), 1);
                 assert_eq!(physical.families[0].queue_count, 4);
@@ -357,7 +386,7 @@ mod tests {
                 assert_eq!(physical.vendor, if optional { 0x1002 } else { 0 });
                 assert_eq!(commands.maintenance_supported(&physical), optional);
             }
-            let commands = Commands::load(&parent).unwrap();
+            let commands = Commands::load(&parent, vk::API_VERSION_1_1).unwrap();
             for count in [0, 3] {
                 FAMILY_COUNT.set(count);
                 assert_eq!(commands.inspect(handle).err(), Some(FAILED));
