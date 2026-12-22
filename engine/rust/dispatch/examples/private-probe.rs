@@ -20,6 +20,7 @@ const INVALID: Status = Status::ERROR_VALIDATION_FAILED_EXT;
 
 #[link(name = "X11")]
 extern "C" {
+    fn XInitThreads() -> c_int;
     fn XOpenDisplay(name: *const c_char) -> *mut vk::Display;
     fn XDefaultRootWindow(display: *mut vk::Display) -> vk::Window;
     fn XCreateSimpleWindow(
@@ -45,6 +46,15 @@ struct Client {
     maintenance: ext::swapchain_maintenance1::Device,
     queue: vk::Queue,
     family: u32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cycle {
+    Normal,
+    Interrupted,
+    DeferredFailure,
+    Suboptimal,
+    Ahead,
 }
 
 impl Client {
@@ -177,7 +187,7 @@ impl Client {
         }
     }
 
-    fn cycle(&self, info: &vk::SwapchainCreateInfoKHR<'_>, interrupt: bool) -> Result<()> {
+    fn cycle(&self, info: &vk::SwapchainCreateInfoKHR<'_>, cycle: Cycle) -> Result<()> {
         let d = &self.device;
         // SAFETY: this process owns all handles. On an error it terminates the
         // isolated client without guessing which submissions completed.
@@ -221,11 +231,12 @@ impl Client {
             )?;
             let mut semaphores = Vec::new();
             let mut seen = vec![false; images.len()];
-            for (turn, command) in commands.into_iter().enumerate() {
+            let mut render = |turn: usize| -> Result<(u32, vk::Semaphore)> {
+                let command = commands[turn];
                 let acquired = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
                 let rendered = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
                 semaphores.extend([acquired, rendered]);
-                let (index, _) = if turn.is_multiple_of(2) {
+                let (index, suboptimal) = if turn.is_multiple_of(2) {
                     self.swaps
                         .acquire_next_image(handle, TIMEOUT, acquired, vk::Fence::null())?
                 } else {
@@ -237,6 +248,11 @@ impl Client {
                             .device_mask(1),
                     )?
                 };
+                // Real WSI can independently report suboptimal on any frame.
+                if cycle == Cycle::Suboptimal && turn == 4 && !suboptimal {
+                    eprintln!("framegen-vulkan: unexpected acquire feedback frame={turn} suboptimal={suboptimal}");
+                    return Err(INVALID);
+                }
                 let i = index as usize;
                 if i != (released as usize + 1 + turn) % images.len() {
                     return Err(INVALID);
@@ -249,6 +265,19 @@ impl Client {
                     .command_buffers(slice::from_ref(&command))
                     .signal_semaphores(slice::from_ref(&rendered));
                 d.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+                Ok((index, rendered))
+            };
+            let mut ahead = None;
+            for turn in 0..FRAMES {
+                let (index, rendered) = match ahead.take() {
+                    Some(frame) => frame,
+                    None => render(turn)?,
+                };
+                // Submit the next source before the worker can report the
+                // interruption. No scheduling or GPU speed assumption.
+                if cycle == Cycle::Ahead && turn == 3 {
+                    ahead = Some(render(turn + 1)?);
+                }
                 let mut result = [Status::ERROR_UNKNOWN];
                 let present = vk::PresentInfoKHR::default()
                     .swapchains(slice::from_ref(&handle))
@@ -256,7 +285,9 @@ impl Client {
                     .wait_semaphores(slice::from_ref(&rendered))
                     .results(&mut result);
                 let outcome = self.swaps.queue_present(self.queue, &present);
-                if interrupt && turn == 3 {
+                if (cycle == Cycle::Interrupted && turn == 3)
+                    || (cycle == Cycle::Ahead && turn == 4)
+                {
                     if outcome != Err(Status::ERROR_OUT_OF_DATE_KHR)
                         || result != [Status::ERROR_OUT_OF_DATE_KHR]
                     {
@@ -274,6 +305,27 @@ impl Client {
                 {
                     return Err(INVALID);
                 }
+                if turn == 3 && cycle != Cycle::Ahead {
+                    d.queue_wait_idle(self.queue)?;
+                    if cycle == Cycle::DeferredFailure {
+                        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                        let next = self.swaps.acquire_next_image(
+                            handle,
+                            TIMEOUT,
+                            vk::Semaphore::null(),
+                            fence,
+                        );
+                        if next != Err(Status::ERROR_OUT_OF_DATE_KHR) {
+                            eprintln!(
+                                "framegen-vulkan: unexpected deferred acquire result {next:?}"
+                            );
+                            return Err(INVALID);
+                        }
+                        d.destroy_fence(fence, None);
+                        println!("framegen-vulkan: deferred failure reached acquire");
+                        break;
+                    }
+                }
             }
             d.device_wait_idle()?;
             for semaphore in semaphores {
@@ -281,7 +333,11 @@ impl Client {
             }
             d.destroy_command_pool(pool, None);
             self.swaps.destroy_swapchain(handle, None);
-            let frames = if interrupt { 3 } else { FRAMES };
+            let frames = match cycle {
+                Cycle::Normal | Cycle::Suboptimal => FRAMES,
+                Cycle::Interrupted => 3,
+                Cycle::DeferredFailure | Cycle::Ahead => 4,
+            };
             println!(
                 "framegen-vulkan: client private frames={frames} released=1 images={}",
                 images.len()
@@ -305,9 +361,12 @@ fn run() -> Result<()> {
     let info = vk::InstanceCreateInfo::default()
         .application_info(&app)
         .enabled_extension_names(&names);
-    // SAFETY: this single-threaded client keeps the X display and instance
+    // SAFETY: initialize threaded Xlib before opening the display. Keep it
     // alive until the swapchains, device and surface have been destroyed.
     unsafe {
+        if XInitThreads() == 0 {
+            return Err(Status::ERROR_INITIALIZATION_FAILED);
+        }
         let display = XOpenDisplay(ptr::null());
         if display.is_null() {
             return Err(Status::ERROR_INITIALIZATION_FAILED);
@@ -378,17 +437,27 @@ fn run() -> Result<()> {
             .composite_alpha(alpha)
             .present_mode(vk::PresentModeKHR::FIFO)
             .clipped(true);
-        let interrupt = matches!(
-            std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
-            Ok("acquired" | "copied")
-        );
+        let cycle = match std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() {
+            Ok("acquired" | "copied") => Cycle::Interrupted,
+            Ok("cancelled" | "enqueued") => Cycle::DeferredFailure,
+            Ok("suboptimal") => Cycle::Suboptimal,
+            Ok("ahead") => Cycle::Ahead,
+            _ => Cycle::Normal,
+        };
         let readback = usage | vk::ImageUsageFlags::TRANSFER_SRC;
         if !caps.supported_usage_flags.contains(readback) {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
         let checked = info.image_usage(readback);
-        client.cycle(if interrupt { &checked } else { &info }, interrupt)?;
-        client.cycle(&checked, false)?;
+        client.cycle(
+            if matches!(cycle, Cycle::Normal | Cycle::Suboptimal) {
+                &info
+            } else {
+                &checked
+            },
+            cycle,
+        )?;
+        client.cycle(&checked, Cycle::Normal)?;
         client.device.destroy_device(None);
         surfaces.destroy_surface(surface, None);
         instance.destroy_instance(None);

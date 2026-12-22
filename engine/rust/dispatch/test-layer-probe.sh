@@ -80,7 +80,7 @@ if [[ ${1:-} == --wsi ]]; then
     "${build[@]}" --features driver-probe --example private-probe
     ulimit -c 0
     for order in "$probe:$validation" "$validation:$probe"; do
-        for wsi in xcb xlib wayland private acquired copied; do
+        for wsi in xcb xlib wayland private acquired copied worker cancelled ahead enqueued suboptimal; do
             log="$out/${order%%:*}-$wsi.log"
             echo "framegen-vulkan: testing $wsi with $order"
             env -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u VK_ADD_LAYER_PATH \
@@ -97,7 +97,11 @@ if [[ ${1:-} == --wsi ]]; then
                         [[ -n $DISPLAY && $DISPLAY != "$2" ]]
                     fi
                     case "$1" in
-                        private|acquired|copied)
+                        private|acquired|copied|worker|cancelled|ahead|enqueued|suboptimal)
+                            unset FGVK_RUST_PROBE_WORKER
+                            if [[ $1 =~ ^(worker|cancelled|ahead|enqueued|suboptimal)$ ]]; then
+                                export FGVK_RUST_PROBE_WORKER=1
+                            fi
                             export FGVK_RUST_PROBE_PRIVATE=1 FGVK_RUST_PROBE_FAULT="$1"
                             exec "$4/private-probe" "$2" ;;
                     esac
@@ -107,27 +111,58 @@ if [[ ${1:-} == --wsi ]]; then
                     exit 1
                 }
             case "$wsi" in
-                private)
+                private|worker|suboptimal)
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
                     check_count 'copies=24 timeline=24 retired=24$' 2
                     check_count 'client private frames=24 released=1' 2
                     check_count 'copy slots=3 reused=21 tail=3$' 2
                     check_count 'private lower image released' 0 ;;
-                acquired|copied)
+                acquired|copied|cancelled|ahead|enqueued)
+                    acquired=30
+                    timeline=4
+                    retired=3
+                    released=1
                     copies=3
-                    if [[ $wsi == copied ]]; then copies=4; fi
-                    check_count 'managed enumerated=[1-9][0-9]* acquired=30 presented=27$' 1
+                    frames=3
+                    if [[ $wsi != acquired ]]; then copies=4; fi
+                    if [[ $wsi == enqueued ]]; then
+                        retired=4
+                        released=0
+                    fi
+                    if [[ $wsi == cancelled || $wsi == enqueued ]]; then
+                        frames=4
+                        check_count 'deferred failure reached acquire$' 1
+                    elif [[ $wsi == ahead ]]; then
+                        frames=4
+                        acquired=31
+                        timeline=5
+                    fi
+                    check_count "managed enumerated=[1-9][0-9]* acquired=$acquired presented=$((24 + frames))$" 1
                     check_count 'copy slots=3 reused=21 tail=3$' 1
                     check_count "copy slots=3 reused=1 tail=$((copies - 1))$" 1
                     check_count "lower verified=$copies pixels=$((copies * 320 * 180))$" 1
-                    check_count 'private lower image released' 1
-                    check_count "copies=$copies timeline=4 retired=3$" 1
+                    check_count 'private lower image released' "$released"
+                    check_count "copies=$copies timeline=$timeline retired=$retired$" 1
                     check_count 'copies=24 timeline=24 retired=24$' 1
-                    check_count 'client private frames=3 released=1' 1
+                    check_count "client private frames=$frames released=1" 1
                     check_count 'client private frames=24 released=1' 1 ;;
                 *) check_count 'native enumerated=[1-9][0-9]* acquired=60 presented=60$' 1 ;;
             esac
-            if [[ $wsi == private || $wsi == acquired || $wsi == copied ]]; then
+            case "$wsi" in
+                worker|suboptimal) check_count 'worker joined handoffs=24 queue_drains=1 device_drains=1$' 2 ;;
+                cancelled|ahead|enqueued)
+                    drains=1
+                    if [[ $wsi == ahead ]]; then drains=0; fi
+                    check_count "worker joined handoffs=4 queue_drains=$drains device_drains=0$" 1
+                    check_count 'worker joined handoffs=24 queue_drains=1 device_drains=1$' 1 ;;
+                *) check_count 'worker joined' 0 ;;
+            esac
+            case "$wsi" in
+                enqueued) check_count 'lower=(SUCCESS|SUBOPTIMAL_KHR) injected=ERROR_OUT_OF_DATE_KHR$' 1 ;;
+                suboptimal) check_count 'lower=(SUCCESS|SUBOPTIMAL_KHR) injected=SUBOPTIMAL_KHR$' 1 ;;
+                *) check_count 'before injected feedback' 0 ;;
+            esac
+            if [[ ! $wsi =~ ^(xcb|xlib|wayland)$ ]]; then
                 check_count 'lower verified=24 pixels=1382400$' 1
                 check_count 'lower mismatch|lower verification failed' 0
             fi
@@ -138,7 +173,7 @@ if [[ ${1:-} == --wsi ]]; then
             fi
             check_count 'probe swapchain destroy' "$created"
             check_chain 1 1
-            grep -E 'framegen-vulkan: (native|managed|private images|lower verified)' "$log"
+            grep -E 'framegen-vulkan: (native|managed|private images|lower verified|worker joined)' "$log"
         done
     done
 fi

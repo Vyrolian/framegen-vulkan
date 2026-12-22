@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Per-device WSI forwarding and opt-in synchronous copy probe.
+//! Per-device WSI forwarding and opt-in private copy probe.
 mod direct;
 use super::{dispatch_key, Alloc, Proc, DEVICES, FAILED};
 use crate::{
     contain,
     device::Created,
     present,
+    private::Idle,
     registry::{Registry, Removed},
     wsi,
 };
@@ -24,6 +25,8 @@ use std::{
 pub(super) fn wrap(name: &[u8], lower: Proc) -> Proc {
     lower?;
     match name {
+        b"vkDeviceWaitIdle" => proc_address!(device_idle, vk::PFN_vkDeviceWaitIdle),
+        b"vkQueueWaitIdle" => proc_address!(queue_idle, vk::PFN_vkQueueWaitIdle),
         b"vkCreateSwapchainKHR" => proc_address!(create, vk::PFN_vkCreateSwapchainKHR),
         b"vkDestroySwapchainKHR" => proc_address!(destroy, vk::PFN_vkDestroySwapchainKHR),
         b"vkGetSwapchainImagesKHR" => proc_address!(enumerate, vk::PFN_vkGetSwapchainImagesKHR),
@@ -126,6 +129,14 @@ impl State {
         }
     }
 
+    pub(super) fn shutdown(&self) {
+        self.live.visit(|_, context| {
+            context.with(|direct| {
+                let _ = direct.join();
+            });
+        });
+    }
+
     pub(super) fn summary(&self) {
         let _ = writeln!(
             std::io::stderr(),
@@ -140,6 +151,44 @@ impl State {
             self.presented.load(Relaxed)
         );
     }
+}
+
+fn idle_owner(device: &super::Device) -> Option<Idle<'_, Direct>> {
+    let state = device.swapchains.as_ref()?;
+    Some(Idle {
+        device: device.created.device.handle,
+        application: &device.created.queues.as_ref()?.application,
+        private: Some(&state.factory.as_ref()?.private),
+        live: &state.live,
+    })
+}
+
+unsafe extern "system" fn device_idle(handle: vk::Device) -> Status {
+    // SAFETY: the application has synchronized all of its queues. Drain
+    // outstanding lower calls before taking the private queue lock.
+    contain(FAILED, || unsafe {
+        let Some(device) = DEVICES.get(dispatch_key(handle.as_raw())) else {
+            return FAILED;
+        };
+        match idle_owner(&device) {
+            Some(owner) => owner.device_idle(device.device_idle, |direct| direct.flush(true)),
+            None => (device.device_idle)(handle),
+        }
+    })
+}
+
+unsafe extern "system" fn queue_idle(queue: vk::Queue) -> Status {
+    // SAFETY: the application holds host access to this queue. The device
+    // dispatch key is also valid for queues without swapchain support.
+    contain(FAILED, || unsafe {
+        let Some(device) = DEVICES.get(dispatch_key(queue.as_raw())) else {
+            return FAILED;
+        };
+        match idle_owner(&device) {
+            Some(owner) => owner.queue_idle(queue, device.queue_idle, |direct| direct.flush(false)),
+            None => (device.queue_idle)(queue),
+        }
+    })
 }
 
 unsafe fn with_state(raw: u64, call: impl FnOnce(&State) -> Status) -> Status {

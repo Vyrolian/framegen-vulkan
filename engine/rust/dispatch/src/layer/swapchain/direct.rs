@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Single-threaded private swapchain diagnostic. Three copy slots, with a
+//! Private swapchain diagnostic. Three copy slots, with a
 //! separate presentation fence and binary wait per lower image.
+mod output;
 mod readback;
 use super::{State, FAILED};
 use crate::{
@@ -18,6 +19,7 @@ use crate::{
     wsi,
 };
 use ash::vk::{self, Handle, Result as Status};
+use output::{Reply, Request, Worker};
 use std::{
     io::Write,
     mem, ptr, slice,
@@ -33,6 +35,9 @@ const TIMEOUT: u64 = 2_000_000_000;
 enum Interrupt {
     Acquired,
     Copied,
+    Cancelled,
+    Enqueued,
+    Suboptimal,
 }
 
 pub(super) struct Factory {
@@ -42,7 +47,8 @@ pub(super) struct Factory {
     queue: vk::Queue,
     family: u32,
     set_data: loader::SetDeviceData,
-    private: Arc<Private>,
+    pub(super) private: Arc<Private>,
+    deferred: bool,
     layouts: Arc<Layouts>,
 }
 
@@ -94,6 +100,9 @@ impl Factory {
             let interrupt = match std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() {
                 Ok("acquired") => Some(Interrupt::Acquired),
                 Ok("copied") => Some(Interrupt::Copied),
+                Ok("cancelled" | "ahead") => Some(Interrupt::Cancelled),
+                Ok("enqueued") => Some(Interrupt::Enqueued),
+                Ok("suboptimal") => Some(Interrupt::Suboptimal),
                 _ => None,
             };
             Ok(Arc::new(Self {
@@ -104,6 +113,7 @@ impl Factory {
                 family: graphics.location.family,
                 set_data: lower.set_data,
                 private,
+                deferred: std::env::var("FGVK_RUST_PROBE_WORKER").as_deref() == Ok("1"),
                 layouts,
             }))
         }
@@ -152,9 +162,20 @@ impl Factory {
         let setup = resources.allocate(self, state, handle, app).and_then(|()| {
             let registration = self.layouts.track(&resources.sources)?;
             let images = wsi::Images::new(&pool, resources.sources.clone().into_boxed_slice())?;
-            Ok((registration, images))
+            let worker = if self.deferred {
+                let queue = self.private.clone();
+                let present = state.lower.present;
+                Some(Worker::start(move |request| {
+                    // SAFETY: the private graphics queue shares the caller's
+                    // presenting family. The owner pins all handles until join.
+                    request.run(|info| unsafe { queue.present(present, info) })
+                })?)
+            } else {
+                None
+            };
+            Ok((registration, images, worker))
         });
-        let (registration, images) = match setup {
+        let (registration, images, worker) = match setup {
             Ok(data) => data,
             Err(error) => {
                 // SAFETY: no submission can reference unpublished resources.
@@ -167,6 +188,10 @@ impl Factory {
             pool,
             resources,
             registration,
+            worker,
+            handoffs: 0,
+            queue_drains: 0,
+            device_drains: 0,
             outstanding: None,
             interrupt: self.interrupt.lock().unwrap().take(),
             extent: app.image_extent,
@@ -367,6 +392,10 @@ pub(super) struct Direct {
     pool: Arc<Pool>,
     resources: Storage,
     registration: Registration,
+    worker: Option<Worker>,
+    handoffs: u64,
+    queue_drains: u64,
+    device_drains: u64,
     extent: vk::Extent2D,
     outstanding: Option<(usize, u32)>,
     interrupt: Option<Interrupt>,
@@ -471,8 +500,16 @@ impl Direct {
     }
 
     pub(super) fn present(&mut self, state: &State, call: present::Managed<'_>) -> Status {
-        if let Some(status) = self.failure {
-            return status;
+        let previous = self.resolve(true);
+        if !matches!(
+            previous,
+            Status::SUCCESS
+                | Status::SUBOPTIMAL_KHR
+                | Status::ERROR_OUT_OF_DATE_KHR
+                | Status::ERROR_SURFACE_LOST_KHR
+                | Status::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+        ) {
+            return previous;
         }
         if !call.chain.is_null() || call.queue != self.owner.queue {
             return UNSUPPORTED;
@@ -483,7 +520,14 @@ impl Direct {
         };
         let (queue, handle, waits) = (call.queue, call.swapchain, call.waits);
         call.hand_off();
-        let (copy, suboptimal) = match self.prepare(state.acquire, handle, job.index()) {
+        // An acquire can race a deferred WSI failure. Consume the waits on
+        // that already rendered image without issuing another lower call.
+        let prepared = if previous.as_raw() < 0 {
+            Err(previous)
+        } else {
+            self.prepare(state.acquire, handle, job.index())
+        };
+        let (copy, suboptimal) = match prepared {
             Ok(ready) => ready,
             Err(error) => {
                 // SAFETY: no copy was submitted. We still own the original waits.
@@ -508,32 +552,79 @@ impl Direct {
             if self.interrupt == Some(Interrupt::Copied) && self.copies == 4 {
                 return self.stop(Status::ERROR_OUT_OF_DATE_KHR);
             }
-            let t = &mut self.resources.targets[index as usize];
-            let mut fence =
-                vk::SwapchainPresentFenceInfoEXT::default().fences(slice::from_ref(&t.presented));
-            let info = vk::PresentInfoKHR::default()
-                .push_next(&mut fence)
-                .swapchains(slice::from_ref(&handle))
-                .image_indices(slice::from_ref(&index))
-                .wait_semaphores(slice::from_ref(&copied));
-            let status = (state.lower.present)(queue, &info);
-            t.pending = matches!(
-                status,
+            let request = Request {
+                handle,
+                index,
+                copied,
+                interrupt: if self.copies == 4 {
+                    self.interrupt
+                } else {
+                    None
+                },
+                fence: self.resources.targets[index as usize].presented,
+            };
+            let status = if let Some(worker) = &mut self.worker {
+                if let Err(error) = worker.submit(request) {
+                    return self.stop(error);
+                }
+                self.handoffs += 1;
                 Status::SUCCESS
-                    | Status::SUBOPTIMAL_KHR
-                    | Status::ERROR_OUT_OF_DATE_KHR
-                    | Status::ERROR_SURFACE_LOST_KHR
-                    | Status::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-            );
-            if t.pending {
-                self.outstanding = None;
-            }
-            match status {
-                Status::SUCCESS if suboptimal => Status::SUBOPTIMAL_KHR,
-                Status::SUCCESS | Status::SUBOPTIMAL_KHR => status,
-                error => self.stop(error),
+            } else {
+                self.record(request.run(|info| (state.lower.present)(queue, info)))
+            };
+            if status == Status::SUCCESS && (suboptimal || previous == Status::SUBOPTIMAL_KHR) {
+                Status::SUBOPTIMAL_KHR
+            } else {
+                status
             }
         }
+    }
+
+    fn record(&mut self, reply: Reply) -> Status {
+        if reply.enqueued() {
+            let (_, index) = self.outstanding.take().expect("one acquired lower image");
+            self.resources.targets[index as usize].pending = true;
+        }
+        match reply.status() {
+            status @ (Status::SUCCESS | Status::SUBOPTIMAL_KHR) => status,
+            error => self.stop(error),
+        }
+    }
+
+    fn resolve(&mut self, block: bool) -> Status {
+        if let Some(error) = self.failure {
+            return error;
+        }
+        let Some(worker) = &mut self.worker else {
+            return Status::SUCCESS;
+        };
+        match worker.receive(block) {
+            Ok(Some(reply)) => self.record(reply),
+            Ok(None) if worker.pending() => Status::NOT_READY,
+            Ok(None) => Status::SUCCESS,
+            Err(error) => self.stop(error),
+        }
+    }
+
+    pub(in crate::layer) fn flush(&mut self, device: bool) {
+        if self.pending() {
+            if device {
+                self.device_drains += 1;
+            } else {
+                self.queue_drains += 1;
+            }
+            let _ = self.complete(u64::MAX, false);
+        }
+    }
+
+    pub(in crate::layer) fn join(&mut self) -> Result<()> {
+        let _ = self.resolve(true);
+        let unknown = self.pending();
+        drop(self.worker.take());
+        if unknown {
+            return Err(FAILED);
+        }
+        Ok(())
     }
 
     fn stop(&mut self, error: Status) -> Status {
@@ -547,10 +638,20 @@ impl Direct {
     }
 
     pub(super) fn retire(mut self, state: &State, handle: vk::SwapchainKHR) -> Result<()> {
+        self.join()?;
+        if self.handoffs > 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: worker joined handoffs={} queue_drains={} device_drains={}",
+                self.handoffs,
+                self.queue_drains,
+                self.device_drains
+            );
+        }
         let owner = self.owner.clone();
         let d = &owner.device;
-        // SAFETY: this diagnostic client is single threaded and has unpublished
-        // the mapping. Drain submissions and prove every lower wait separately.
+        // SAFETY: the mapping is unpublished and the worker joined. Drain
+        // submissions and prove every lower wait separately.
         unsafe {
             let idle = self.owner.private.device_idle(d.fp_v1_0().device_wait_idle);
             if idle != Status::ERROR_DEVICE_LOST {
@@ -624,13 +725,21 @@ impl Deferred for Direct {
         false
     }
     fn pending(&self) -> bool {
-        false
+        self.worker.as_ref().is_some_and(Worker::pending)
     }
     fn overlap(&self) -> bool {
         false
     }
-    fn complete(&mut self, _: u64, _: bool) -> Status {
-        self.failure.unwrap_or(Status::SUCCESS)
+    fn complete(&mut self, timeout: u64, _: bool) -> Status {
+        let status = self.resolve(timeout != 0);
+        if status == Status::SUBOPTIMAL_KHR {
+            // An idle drain or a timed-out acquisition must not discard the
+            // notification. The image ring consumes it only on success.
+            self.pool.report(status);
+            Status::SUCCESS
+        } else {
+            status
+        }
     }
     fn poll_spare(&mut self, poll: impl FnOnce() -> Status) -> Status {
         poll()

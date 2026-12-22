@@ -103,7 +103,7 @@ check_device_create_sizes() {
 
 test_rust_renderer() {
   resolve_jobs
-  cargo test --locked --manifest-path engine/rust/Cargo.toml --jobs "$jobs"
+  cargo test --locked --manifest-path engine/rust/Cargo.toml --features fgvk-dispatch/layer-probe --jobs "$jobs"
 }
 
 test_engine() {

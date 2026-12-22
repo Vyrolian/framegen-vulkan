@@ -27,6 +27,8 @@ struct Device {
     swapchains: Option<swapchain::State>,
     created: Created,
     destroy: vk::PFN_vkDestroyDevice,
+    device_idle: vk::PFN_vkDeviceWaitIdle,
+    queue_idle: vk::PFN_vkQueueWaitIdle,
 }
 
 // Small instance and device tables. Never run a
@@ -320,10 +322,26 @@ fn publish_device(instance: &Instance, physical: vk::PhysicalDevice, created: Cr
     } else {
         None
     };
+    // SAFETY: mandatory core functions, resolved on the device whose
+    // dispatch key also identifies its queues.
+    let (device_idle, queue_idle) = unsafe {
+        let resolve = |name: &CStr| (lower.get_proc)(lower.handle, name.as_ptr());
+        let (Some(device), Some(queue)) =
+            (resolve(c"vkDeviceWaitIdle"), resolve(c"vkQueueWaitIdle"))
+        else {
+            return FAILED;
+        };
+        (
+            mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDeviceWaitIdle>(device),
+            mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkQueueWaitIdle>(queue),
+        )
+    };
     DEVICES.publish(
         key,
         Device {
             barriers,
+            queue_idle,
+            device_idle,
             created,
             destroy,
             swapchains,
@@ -336,6 +354,7 @@ unsafe extern "system" fn destroy_device(device: vk::Device, alloc: Alloc<'_>) {
         // SAFETY: the device remains live through removal.
         if let Some(state) = DEVICES.remove(unsafe { dispatch_key(device.as_raw()) }) {
             if let Some(wsi) = &state.swapchains {
+                wsi.shutdown();
                 wsi.summary();
             }
             // SAFETY: only the caller owning the device can retire it.

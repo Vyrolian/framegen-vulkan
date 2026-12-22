@@ -134,6 +134,21 @@ impl Private {
         unsafe { lower(queue, 1, info, fence) }
     }
 
+    /// # Safety
+    /// The request must be valid for this private presentation queue. Keep its
+    /// handles live through retirement and its backing arrays through the call.
+    pub unsafe fn present(
+        &self,
+        lower: vk::PFN_vkQueuePresentKHR,
+        info: &vk::PresentInfoKHR<'_>,
+    ) -> Status {
+        let Ok(_guard) = self.lock.lock() else {
+            return Status::ERROR_UNKNOWN;
+        };
+        // SAFETY: this mutex also serializes submit and idle on this queue.
+        unsafe { lower(self.present, info) }
+    }
+
     /// Latest successful signal submission. Completion needs a driver query.
     pub fn submitted(&self) -> Option<(vk::Semaphore, u64)> {
         self.tail

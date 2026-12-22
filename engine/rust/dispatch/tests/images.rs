@@ -182,6 +182,26 @@ fn no_index_is_exposed_during_signaling_and_suboptimal_is_consumed_once() {
 }
 
 #[test]
+fn suboptimal_survives_an_empty_poll_and_is_consumed_on_one_success() {
+    let ring = Ring::new(2).unwrap();
+    let held = [take(&ring), take(&ring)];
+    ring.report(Status::SUBOPTIMAL_KHR);
+    assert_eq!(ring.acquire(0, false, |_| panic!()), Err(Status::NOT_READY));
+    assert_eq!(ring.release(&held), Status::SUCCESS);
+    assert!(
+        ring.acquire(0, false, |_| Status::SUCCESS)
+            .unwrap()
+            .suboptimal
+    );
+    assert!(
+        !ring
+            .acquire(0, false, |_| Status::SUCCESS)
+            .unwrap()
+            .suboptimal
+    );
+}
+
+#[test]
 fn failed_or_abandoned_submission_wakes_waiters_without_advancing() {
     for abandon in [false, true] {
         let ring = Ring::new(2).unwrap();
