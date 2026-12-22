@@ -15,6 +15,7 @@ pub mod present;
 pub mod private;
 pub mod queues;
 pub mod registry;
+pub mod transport;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 

@@ -6,7 +6,7 @@ use ash::vk::{self, Result as Status};
 use std::{
     ptr, slice,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
 };
@@ -33,6 +33,25 @@ pub struct Timeline {
     pub destroy: vk::PFN_vkDestroySemaphore,
 }
 
+impl Timeline {
+    /// The device must support timeline semaphores and own these functions.
+    pub(crate) unsafe fn allocate(&self, device: vk::Device) -> Result<vk::Semaphore, Status> {
+        let mut kind =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+        let mut handle = vk::Semaphore::null();
+        // SAFETY: the caller enabled timeline semaphores for the device.
+        let status = unsafe { (self.create)(device, &info, ptr::null(), &mut handle) };
+        if status != Status::SUCCESS {
+            return Err(status);
+        }
+        if handle == vk::Semaphore::null() {
+            return Err(Status::ERROR_INITIALIZATION_FAILED);
+        }
+        Ok(handle)
+    }
+}
+
 type History = [Option<Submission>; 16];
 
 #[must_use = "retire the private timeline after the device has finished using it"]
@@ -42,6 +61,7 @@ pub struct Private {
     compute: Option<vk::Queue>,
     tail: Option<(vk::Semaphore, vk::PFN_vkDestroySemaphore)>,
     submitted: AtomicU64,
+    host_disabled: AtomicBool,
     lock: Mutex<Option<Box<History>>>,
 }
 
@@ -58,25 +78,60 @@ impl Private {
         profile: bool,
     ) -> Self {
         let tail = timeline.and_then(|functions| {
-            let mut kind =
-                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-            let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
-            let mut handle = vk::Semaphore::null();
-            // SAFETY: the caller has enabled timeline semaphores for this device.
-            let status = unsafe { (functions.create)(device, &info, ptr::null(), &mut handle) };
-            if status != Status::SUCCESS {
-                return None;
-            }
-            (handle != vk::Semaphore::null()).then_some((handle, functions.destroy))
+            // SAFETY: timeline creation is optional on this device.
+            unsafe { functions.allocate(device) }
+                .ok()
+                .map(|handle| (handle, functions.destroy))
         });
         Self {
             device,
             present,
-            compute: compute.filter(|&q| q != present),
+            compute,
             tail,
             submitted: AtomicU64::new(0),
+            host_disabled: AtomicBool::new(false),
             lock: Mutex::new((profile && tail.is_some()).then(|| Box::new([None; 16]))),
         }
+    }
+
+    pub(crate) fn device(&self) -> vk::Device {
+        self.device
+    }
+
+    pub(crate) fn has_compute(&self) -> bool {
+        self.compute.is_some()
+    }
+
+    pub(crate) fn host_available(&self) -> bool {
+        !self.host_disabled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn disable_host(&self) {
+        self.host_disabled.store(true, Ordering::Release);
+    }
+
+    /// The request must be valid for the chosen private queue. A compute
+    /// copy has its own release timeline. A queued acquire needs no tail.
+    pub(crate) unsafe fn untailed(
+        &self,
+        compute: bool,
+        lower: vk::PFN_vkQueueSubmit,
+        info: &vk::SubmitInfo<'_>,
+        fence: vk::Fence,
+    ) -> Status {
+        let queue = if compute {
+            let Some(queue) = self.compute else {
+                return Status::ERROR_INITIALIZATION_FAILED;
+            };
+            queue
+        } else {
+            self.present
+        };
+        let Ok(_guard) = self.lock.lock() else {
+            return Status::ERROR_UNKNOWN;
+        };
+        // SAFETY: the same mutex covers both queues and the input lives through the call.
+        unsafe { lower(queue, 1, info, fence) }
     }
 
     /// Latest successful signal submission. Completion needs a driver query.
@@ -210,7 +265,13 @@ impl Private {
             let Ok(_guard) = self.lock.lock() else {
                 return Status::ERROR_UNKNOWN;
             };
-            for queue in [Some(self.present), self.compute].into_iter().flatten() {
+            for queue in [
+                Some(self.present),
+                self.compute.filter(|&q| q != self.present),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 // SAFETY: the owner serializes both distinct private queues.
                 let status = unsafe { lower(queue) };
                 if status != Status::SUCCESS {
