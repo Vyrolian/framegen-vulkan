@@ -6,6 +6,7 @@
 //! also identifies the monitor whose refresh bounds the automatic cap.
 mod live;
 mod negotiation;
+mod outputs;
 mod refresh;
 mod trace;
 mod x11;

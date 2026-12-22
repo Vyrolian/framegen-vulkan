@@ -3,17 +3,9 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Refresh of the monitor under an X11 window. Uses its own connections, on
 //! its own thread, because every round trip can block.
-use super::Refresh;
+use super::{outputs, Refresh};
 use fgvk_policy::refresh;
-use std::{error::Error, ffi::CStr, io::Write, sync::Arc, sync::OnceLock, thread};
-use wayland_client::{
-    globals::{registry_queue_init, GlobalListContents},
-    protocol::{
-        wl_output::{self, WlOutput},
-        wl_registry,
-    },
-    Connection, Dispatch, QueueHandle, WEnum,
-};
+use std::{error::Error, io::Write, sync::Arc};
 use x11rb::protocol::{
     randr::{ConnectionExt as _, ModeFlag},
     xproto::ConnectionExt as _,
@@ -21,50 +13,24 @@ use x11rb::protocol::{
 
 type Failure = Box<dyn Error>;
 
-// A detached thread runs this library's code. Keep it mapped.
-fn pinned() -> bool {
-    static PINNED: OnceLock<bool> = OnceLock::new();
-    *PINNED.get_or_init(|| {
-        // SAFETY: the address is in this object, and the name outlives both
-        // calls. NOLOAD only adds a reference to the mapped object.
-        unsafe {
-            let mut info: libc::Dl_info = std::mem::zeroed();
-            if libc::dladdr(pinned as *const () as *const _, &mut info) == 0
-                || info.dli_fname.is_null()
-            {
-                return false;
-            }
-            let flags = libc::RTLD_NOW | libc::RTLD_NOLOAD | libc::RTLD_NODELETE;
-            !libc::dlopen(CStr::from_ptr(info.dli_fname).as_ptr(), flags).is_null()
-        }
-    })
-}
-
 pub(super) fn start(window: u32) -> Arc<Refresh> {
     let cell = Arc::<Refresh>::default();
-    if !pinned() {
-        return cell;
-    }
     let output = cell.clone();
-    let _ = thread::Builder::new()
-        .name("fgvk-x11".into())
-        .spawn(move || {
-            crate::contain((), || {
-                let _ = match query(window) {
-                    Ok((hz, source)) => {
-                        output.set(hz);
-                        writeln!(
-                            std::io::stderr(),
-                            "framegen-vulkan: x11 refresh: hz={hz} source={source}"
-                        )
-                    }
-                    Err(e) => writeln!(
-                        std::io::stderr(),
-                        "framegen-vulkan: x11 refresh: hz=0 reason={e}"
-                    ),
-                };
-            });
-        });
+    outputs::detached(move || {
+        let _ = match query(window) {
+            Ok((hz, source)) => {
+                output.set(hz);
+                writeln!(
+                    std::io::stderr(),
+                    "framegen-vulkan: x11 refresh: hz={hz} source={source}"
+                )
+            }
+            Err(e) => writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: x11 refresh: hz=0 reason={e}"
+            ),
+        };
+    });
     cell
 }
 
@@ -159,81 +125,9 @@ fn query(window: u32) -> Result<(f64, &'static str), Failure> {
                 .ok()?
                 .reply()
                 .ok()?;
-            compositor(std::str::from_utf8(&info.name).ok()?)
+            outputs::named(std::str::from_utf8(&info.name).ok()?)
         });
     Ok(exact.map_or((hz, "randr"), |hz| (hz, "wayland-output")))
-}
-
-#[derive(Default)]
-struct Named {
-    name: String,
-    millihertz: u32,
-}
-struct Outputs(Vec<Named>);
-
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Outputs {
-    fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlOutput, usize> for Outputs {
-    fn event(
-        state: &mut Self,
-        _: &WlOutput,
-        event: wl_output::Event,
-        &index: &usize,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_output::Event::Name { name } => state.0[index].name = name,
-            wl_output::Event::Mode {
-                flags: WEnum::Value(flags),
-                refresh,
-                ..
-            } if flags.contains(wl_output::Mode::Current) && refresh > 0 => {
-                state.0[index].millihertz = refresh as u32;
-            }
-            _ => {}
-        }
-    }
-}
-
-fn compositor(name: &str) -> Option<f64> {
-    let conn = Connection::connect_to_env().ok()?;
-    let (globals, mut queue) = registry_queue_init::<Outputs>(&conn).ok()?;
-    let mut state = Outputs(Vec::new());
-    // Outputs before version 4 have no name to match.
-    let found: Vec<_> = globals.contents().with_list(|list| {
-        list.iter()
-            .filter(|g| g.interface == "wl_output" && g.version >= 4)
-            .map(|g| g.name)
-            .collect()
-    });
-    let mut bound = Vec::new();
-    for global in found {
-        let index = state.0.len();
-        state.0.push(Named::default());
-        bound.push(
-            globals
-                .registry()
-                .bind::<WlOutput, _, _>(global, 4, &queue.handle(), index),
-        );
-    }
-    queue.roundtrip(&mut state).ok()?;
-    for output in bound {
-        output.release();
-    }
-    let _ = conn.flush();
-    let output = state.0.iter().find(|o| o.name == name)?;
-    refresh::from_millihertz(output.millihertz)
 }
 
 #[cfg(test)]

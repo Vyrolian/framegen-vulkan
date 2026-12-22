@@ -22,16 +22,6 @@ pub fn from_millihertz(mhz: u32) -> Option<f64> {
     in_range(f64::from(mhz) / 1000.0)
 }
 
-/// Under variable refresh, use the mode of the output that showed the
-/// surface, else of the only output. A reported refresh period wins.
-pub fn output_millihertz(period_ns: u32, synced: u32, only: u32) -> u32 {
-    match (period_ns, synced) {
-        (0, 0) => only,
-        (0, synced) => synced,
-        _ => 0,
-    }
-}
-
 /// Dot clock over total pixels. Interlaced modes scan two fields per frame
 /// and doublescan repeats each line.
 pub fn from_mode(clock_hz: u32, htotal: u16, vtotal: u16, interlaced: bool, double: bool) -> f64 {
@@ -150,9 +140,6 @@ mod tests {
         assert_eq!(from_period_ns(4_000_000), Some(250.0));
         assert_eq!(from_millihertz(165_000), Some(165.0));
         assert_eq!(from_millihertz(19_999), None);
-        assert_eq!(output_millihertz(4_000_000, 240_000, 60_000), 0);
-        assert_eq!(output_millihertz(0, 240_000, 60_000), 240_000);
-        assert_eq!(output_millihertz(0, 0, 60_000), 60_000);
         assert_eq!(from_mode(148_500_000, 2200, 1125, false, false), 60.0);
         assert_eq!(from_mode(148_500_000, 2200, 1125, true, false), 120.0);
         assert_eq!(from_mode(148_500_000, 2200, 1125, false, true), 30.0);
