@@ -169,6 +169,24 @@ impl Plan {
         plan
     }
 
+    // Keep a dedicated compute queue when available. Otherwise use the
+    // next free graphics index or share the private presentation queue.
+    pub(crate) fn attached(mut self, requests: &[Request<'_>], families: &[Family]) -> Self {
+        self.dma_buf = false;
+        if self.worker.is_some() {
+            return self;
+        }
+        self.worker = self.graphics.and_then(|graphics| {
+            let family = graphics.family;
+            let capacity = families.get(family as usize)?.queue_count.checked_sub(1)?;
+            spare(requests, family, capacity).then_some(Queue {
+                family,
+                index: graphics.index + 1,
+            })
+        });
+        self
+    }
+
     /// Borrow the changed arrays for the lower call only. Original request
     /// storage stays valid for application queue discovery and retries.
     ///
@@ -271,5 +289,95 @@ pub fn route(
         Route::Private
     } else {
         Route::Native
+    }
+}
+
+#[cfg(test)]
+mod attached_tests {
+    use super::*;
+    #[test]
+    fn attached_preserves_a_reserved_compute_family_without_external_memory() {
+        let app = [Request::default().queue_priorities(&[1.0])];
+        let families = [
+            QueueFlags::GRAPHICS | QueueFlags::COMPUTE,
+            QueueFlags::COMPUTE,
+        ]
+        .map(|queue_flags| Family {
+            queue_flags,
+            queue_count: 3,
+            timestamp_valid_bits: 64,
+            ..Default::default()
+        });
+        let plan = Plan::select(
+            Settings {
+                provisioned: true,
+                compute_present: true,
+                ..Default::default()
+            },
+            true,
+            &app,
+            &families,
+            NVIDIA,
+            &[],
+        )
+        .attached(&app, &families);
+        assert_eq!(
+            plan.graphics,
+            Some(Queue {
+                family: 0,
+                index: 1
+            })
+        );
+        assert_eq!(
+            plan.worker,
+            Some(Queue {
+                family: 1,
+                index: 1
+            })
+        );
+        assert!(!plan.dma_buf);
+    }
+    #[test]
+    fn second_private_queue_never_displaces_an_application_queue() {
+        let priorities = [0.5, 0.25];
+        let app = [Request::default().queue_priorities(&priorities)];
+        for count in [3, 4] {
+            let families = [Family {
+                queue_count: count,
+                queue_flags: QueueFlags::GRAPHICS | QueueFlags::COMPUTE,
+                ..Default::default()
+            }];
+            let plan = Plan::select(
+                Settings {
+                    provisioned: true,
+                    ..Default::default()
+                },
+                true,
+                &app,
+                &families,
+                0,
+                &[],
+            )
+            .attached(&app, &families);
+            assert_eq!(plan.graphics.unwrap().index, 2);
+            assert_eq!(plan.worker.map(|q| q.index), (count == 4).then_some(3));
+            // SAFETY: app and priorities are live throughout the callback.
+            unsafe {
+                assert_eq!(
+                    plan.with_requests(&app, |requests| {
+                        assert_eq!(requests.len(), 1);
+                        assert_eq!(requests[0].queue_count, count);
+                        let values = std::slice::from_raw_parts(
+                            requests[0].p_queue_priorities,
+                            count as usize,
+                        );
+                        assert_eq!(values, &[0.5, 0.25, 0.25, 0.25][..count as usize]);
+                        vk::Result::SUCCESS
+                    }),
+                    vk::Result::SUCCESS
+                );
+            }
+            assert_eq!(app[0].queue_count, 2);
+        }
     }
 }

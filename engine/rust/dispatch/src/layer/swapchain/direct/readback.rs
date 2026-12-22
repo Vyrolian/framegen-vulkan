@@ -53,11 +53,17 @@ impl Readback {
             let flags =
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let index = (0..factory.memory.memory_type_count)
-                .find(|&i| {
+                .filter(|&i| {
                     req.memory_type_bits & (1 << i) != 0
                         && factory.memory.memory_types[i as usize]
                             .property_flags
                             .contains(flags)
+                })
+                // Full-frame verification reads every byte on the CPU.
+                .max_by_key(|&i| {
+                    factory.memory.memory_types[i as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::HOST_CACHED)
                 })
                 .ok_or(UNSUPPORTED)?;
             let alloc = vk::MemoryAllocateInfo::default()

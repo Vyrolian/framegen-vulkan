@@ -137,7 +137,14 @@ impl Client {
                 passes: render.then(|| khr::create_renderpass2::Device::new(instance, &device)),
                 continuous: matches!(
                     std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
-                    Ok("generated-stream" | "generated-live")
+                    Ok("generated-stream"
+                        | "generated-overlap"
+                        | "generated-overlap-dll"
+                        | "generated-live"
+                        | "generated-backend"
+                        | "generated-partial"
+                        | "generated-recovery"
+                        | "generated-shared")
                 ),
                 swaps: khr::swapchain::Device::new(instance, &device),
                 maintenance: ext::swapchain_maintenance1::Device::new(instance, &device),
@@ -517,13 +524,17 @@ fn run(replacement: bool) -> Result<()> {
         if display.is_null() {
             return Err(Status::ERROR_INITIALIZATION_FAILED);
         }
+        let measure = matches!(
+            std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
+            Ok("generated-overlap" | "generated-overlap-dll")
+        );
         let window = XCreateSimpleWindow(
             display,
             XDefaultRootWindow(display),
             0,
             0,
-            320,
-            180,
+            if measure { 1280 } else { 320 },
+            if measure { 720 } else { 180 },
             0,
             0,
             0,
@@ -627,6 +638,20 @@ fn run(replacement: bool) -> Result<()> {
                 client.replace(&wait, &create, Some(modes))?;
             } else {
                 client.replace(&wait, &info, None)?;
+            }
+        } else if std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-overlap-dll") {
+            for _ in 0..2 {
+                client.cycle(&info, Cycle::Normal, Source::Stable)?;
+            }
+        } else if matches!(
+            std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
+            Ok("generated-recovery"
+                | "generated-shared"
+                | "generated-backend"
+                | "generated-partial")
+        ) {
+            for _ in 0..2 {
+                client.cycle(&checked, Cycle::Normal, Source::Stable)?;
             }
         } else if let Some(script) = script.as_mut() {
             client.cycle(&checked, Cycle::Normal, Source::Editing(script))?;

@@ -18,6 +18,7 @@ type Alloc<'a> = *const vk::AllocationCallbacks<'a>;
 
 struct Instance {
     lower: loader::Instance,
+    origins: surface::Origins,
     private_probe: bool,
     independent: bool,
     surface: crate::extensions::SurfaceSupport,
@@ -103,6 +104,7 @@ macro_rules! proc_address {
 
 mod barrier;
 mod settings;
+mod surface;
 mod swapchain;
 
 unsafe extern "system" fn instance_proc(instance: vk::Instance, name: *const c_char) -> Proc {
@@ -124,7 +126,10 @@ unsafe extern "system" fn instance_proc(instance: vk::Instance, name: *const c_c
                 unsafe {
                     let state = INSTANCES.get(dispatch_key(instance.as_raw()))?;
                     let lower = (state.lower.get_proc)(instance, name);
-                    swapchain::wrap(command, barrier::wrap(command, lower))
+                    state.origins.wrap(
+                        command,
+                        swapchain::wrap(command, barrier::wrap(command, lower)),
+                    )
                 }
             }
         }
@@ -239,6 +244,7 @@ unsafe extern "system" fn create_instance(
                         key,
                         Instance {
                             lower,
+                            origins: surface::Origins::new(independent),
                             private_probe,
                             independent,
                             surface,
@@ -281,7 +287,17 @@ unsafe extern "system" fn create_device(
                 Ok(caps) => caps,
                 Err(error) => return error,
             };
-            if state.independent && !state.commands.attached_supported(&caps) {
+            let managed = state.independent || state.private_probe;
+            let profiles = if managed {
+                match swapchain::Profiles::requested(state.independent) {
+                    Ok(p) => p,
+                    Err(error) => return error,
+                }
+            } else {
+                None
+            };
+            let fp16 = profiles.as_ref().is_some_and(swapchain::Profiles::fp16);
+            if managed && !state.commands.attached_supported(&caps, fp16) {
                 return Status::ERROR_FEATURE_NOT_PRESENT;
             }
             let settings = Settings {
@@ -296,8 +312,8 @@ unsafe extern "system" fn create_device(
                 alloc,
                 output,
                 || state.independent && state.commands.maintenance_supported(&caps),
-                |created| publish_device(&state, physical, created),
-                state.independent,
+                |created| publish_device(&state, physical, created, profiles),
+                managed.then_some(fp16),
             )
         }
     })
@@ -334,7 +350,12 @@ unsafe fn check_timeline(lower: &loader::Device) -> Result<(), Status> {
     }
 }
 
-fn publish_device(instance: &Instance, physical: vk::PhysicalDevice, created: Created) -> Status {
+fn publish_device(
+    instance: &Instance,
+    physical: vk::PhysicalDevice,
+    created: Created,
+    profiles: Option<swapchain::Profiles>,
+) -> Status {
     let lower = &created.device;
     // SAFETY: called synchronously with a successful lower device creation.
     let Some(raw) = (unsafe { (lower.get_proc)(lower.handle, c"vkDestroyDevice".as_ptr()) }) else {
@@ -344,11 +365,12 @@ fn publish_device(instance: &Instance, physical: vk::PhysicalDevice, created: Cr
     let destroy =
         unsafe { mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDestroyDevice>(raw) };
     if let Some(q) = &created.queues {
-        let (Some(graphics), Some(worker)) = (q.graphics, q.worker) else {
+        let Some(graphics) = q.graphics else {
             return Status::ERROR_FEATURE_NOT_PRESENT;
         };
+        let worker = q.worker.unwrap_or(graphics);
         if !created.timeline
-            || graphics.handle == worker.handle
+            || q.worker.is_some() && graphics.handle == worker.handle
             || q.application
                 .iter()
                 .any(|a| a.handle == graphics.handle || a.handle == worker.handle)
@@ -372,7 +394,7 @@ fn publish_device(instance: &Instance, physical: vk::PhysicalDevice, created: Cr
         unsafe { barrier::Commands::load(lower, instance.private_probe || instance.independent) };
     let swapchains = if created.queues.is_some() {
         // SAFETY: the swapchain extension is enabled for this device.
-        match unsafe { swapchain::State::load(instance, physical, &created, &barriers) } {
+        match unsafe { swapchain::State::load(instance, physical, &created, &barriers, profiles) } {
             Ok(state) => Some(state),
             Err(error) => return error,
         }

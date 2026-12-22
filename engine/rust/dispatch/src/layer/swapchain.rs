@@ -13,6 +13,7 @@ use crate::{
     wsi,
 };
 use ash::vk::{self, Handle, Result as Status};
+pub(super) use direct::Profiles;
 use direct::{Factory, Route};
 use std::{
     ffi::CStr,
@@ -45,6 +46,7 @@ pub(super) fn wrap(name: &[u8], lower: Proc) -> Proc {
 
 pub(super) struct State {
     live: Registry<Route>,
+    origins: super::surface::Origins,
     factory: Option<Arc<Factory>>,
     release_ext: Option<vk::PFN_vkReleaseSwapchainImagesEXT>,
     release_khr: Option<vk::PFN_vkReleaseSwapchainImagesEXT>,
@@ -65,6 +67,7 @@ impl State {
         physical: vk::PhysicalDevice,
         created: &Created,
         barriers: &super::barrier::Commands,
+        profiles: Option<Profiles>,
     ) -> Result<Self, Status> {
         let device = &created.device;
         let resolve = |name: &CStr| {
@@ -75,6 +78,7 @@ impl State {
         unsafe {
             Ok(Self {
                 live: Registry::default(),
+                origins: instance.origins.clone(),
                 factory: if instance.private_probe || instance.independent {
                     Some(Factory::new(
                         &instance.lower,
@@ -82,6 +86,7 @@ impl State {
                         created,
                         barriers.layouts.clone(),
                         instance.independent,
+                        profiles,
                     )?)
                 } else {
                     None

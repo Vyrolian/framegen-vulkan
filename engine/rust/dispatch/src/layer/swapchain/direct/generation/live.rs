@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Project a watched profile onto the attached device. The worker owns the
 //! active exchange and any unpublished replacement as one movable object.
-use super::{Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
+use super::{Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
 use crate::layer::settings::Settings;
 use ash::vk;
 use fgvk_config::{Entry, Identity};
@@ -11,7 +11,7 @@ use fgvk_policy::{
     pacing::{CapMode, Observation, Start},
     profile::{Backend, Context, Device, Drain, Handoff, Profile, Runtime, Startup, Support},
     source::RateChange,
-    Plan, Pool,
+    Pool,
 };
 use std::{
     io::Write,
@@ -20,13 +20,39 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) struct Profiles {
+pub(in crate::layer) struct Profiles {
     pub(super) startup: Profile<'static>,
     settings: Arc<Settings>,
+    dll: Option<Arc<str>>,
 }
 
 impl Profiles {
-    pub(super) fn open(path: PathBuf) -> Result<Self> {
+    pub(in crate::layer) fn requested(independent: bool) -> Result<Option<Self>> {
+        let path = std::env::var_os(if independent {
+            "FGVK_CONFIG"
+        } else {
+            "FGVK_RUST_PROBE_CONFIG"
+        });
+        if independent && path.is_none() {
+            return Err(UNSUPPORTED);
+        }
+        path.map(|p| Self::open(p.into())).transpose()
+    }
+
+    pub(in crate::layer) fn fp16(&self) -> bool {
+        self.startup.startup.backend.allow_fp16
+    }
+
+    pub(super) fn algorithm(&self) -> Result<crate::backend::Algorithm<'_>> {
+        if self.startup.startup.backend.optical_flow {
+            Ok(crate::backend::Algorithm::OpticalFlow)
+        } else {
+            let path = self.dll.as_deref().ok_or(UNSUPPORTED)?;
+            Ok(crate::backend::Algorithm::Lossless(Path::new(path)))
+        }
+    }
+
+    fn open(path: PathBuf) -> Result<Self> {
         let identity =
             Identity::read(Path::new("/proc/self")).with_overrides(|key| std::env::var(key).ok());
         let settings = Arc::new(Settings::open(path, identity).map_err(|_| FAILED)?);
@@ -34,16 +60,15 @@ impl Profiles {
         let p = selected.profile();
         if !p.startup.provisioned
             || p.startup.image_compatibility
-            || !p.startup.backend.optical_flow
-            || p.startup.backend.allow_fp16
-            || p.startup.backend.dll.is_some()
+            || (!p.startup.backend.optical_flow && p.startup.backend.dll.is_none())
             || p.device.gpu.is_some()
             || p.device.ultra
         {
             return Err(UNSUPPORTED);
         }
-        // The attached route accepts no path or device selector. Retain the
-        // applied scalar baseline without extending a config snapshot borrow.
+        // Own the actual path outside the scalar policy. The policy compares
+        // path changes on reload without borrowing the old configuration.
+        let dll = p.startup.backend.dll.map(Arc::from);
         let startup = Profile {
             startup: Startup {
                 backend: Backend {
@@ -58,7 +83,11 @@ impl Profiles {
             },
             ..p
         };
-        Ok(Self { startup, settings })
+        Ok(Self {
+            startup,
+            settings,
+            dll,
+        })
     }
 }
 
@@ -74,8 +103,9 @@ struct Counts {
 pub(in crate::layer::swapchain::direct) struct Live {
     pub(super) runtime: Runtime<'static, Generator>,
     settings: Arc<Settings>,
+    dll: Option<Arc<str>>,
     selected: Option<Arc<Entry>>,
-    format: vk::Format,
+    color: Color,
     origin: Instant,
     revision: u64,
     counts: Counts,
@@ -88,6 +118,7 @@ impl Live {
         profiles: &Profiles,
         app: &vk::SwapchainCreateInfoKHR<'_>,
         returned: u32,
+        color: Color,
     ) -> Result<Self> {
         let selected = profiles.settings.snapshot(true);
         let mut profile = profiles.startup;
@@ -112,18 +143,14 @@ impl Live {
             support: Support::Ready,
             retirement_enabled: false,
         };
-        let generator = Generator::create(
-            factory,
-            setup,
-            app.image_format,
-            app.image_extent,
-            profile.resources,
-        )?;
+        let generator =
+            Generator::create(factory, setup, color, app.image_extent, profile.resources)?;
         Ok(Self {
             runtime: Runtime::new(profile, context, false, generator),
             settings: profiles.settings.clone(),
             selected,
-            format: app.image_format,
+            color,
+            dll: profiles.dll.clone(),
             origin: Instant::now(),
             revision: 0,
             counts: Counts::default(),
@@ -147,13 +174,19 @@ impl Live {
         };
         let now = self.now();
         if changed {
-            let next = selected.as_ref().map_or_else(
+            let mut next = selected.as_ref().map_or_else(
                 || Profile {
                     enabled: false,
                     ..self.runtime.applied()
                 },
                 |entry| entry.profile(),
             );
+            if selected.is_some() {
+                // None in the static baseline represents the original path,
+                // even when that path was configured explicitly.
+                next.startup.backend.dll =
+                    (next.startup.backend.dll != self.dll.as_deref()).then_some("changed");
+            }
             self.revision += 1;
             let edit = self.runtime.edit(now, next, self.revision);
             if let Some(unused) = edit.superseded {
@@ -182,22 +215,35 @@ impl Live {
         (cap > 0).then(|| self.origin + Duration::from_nanos(deadline.return_ns))
     }
 
-    // The caller waited for the most recent real copy on this private queue,
-    // which covers all earlier reads of the single output set.
+    // Only replacement needs a host observation of the previous transfer.
+    // Its real copy fence covers all earlier reads on the presentation queue.
     pub(super) fn run(
         &mut self,
         owner: &Factory,
         extent: vk::Extent2D,
         source: vk::Image,
+        previous: Option<vk::Fence>,
+        fault: Option<super::Interrupt>,
     ) -> Result<usize> {
+        if self.runtime.active().quarantined {
+            self.counts.bypassed += 1;
+            return Ok(0);
+        }
         let setup = owner.backend.as_ref().ok_or(FAILED)?;
-        let format = self.format;
+        let color = self.color;
         let handoff = self.runtime.poll(
             self.now(),
-            |resources| Generator::create(owner, setup, format, extent, resources),
-            |old| match old.context.as_ref().map(|c| c.ready()) {
-                Some(Ok(true)) => Drain::Idle,
-                _ => Drain::BackendBusy,
+            |resources| Generator::create(owner, setup, color, extent, resources),
+            |old| {
+                // SAFETY: the previous copy fence remains owned by this
+                // worker until a later output reuses its slot.
+                let transferred = previous
+                    .is_none_or(|f| unsafe { owner.device.get_fence_status(f) } == Ok(true));
+                if transferred && old.context.as_ref().is_some_and(|c| c.ready() == Ok(true)) {
+                    Drain::Idle
+                } else {
+                    Drain::BackendBusy
+                }
             },
         );
         match handoff {
@@ -226,15 +272,26 @@ impl Live {
             self.counts.bypassed += 1;
             return Ok(0);
         }
-        let plan = if self.runtime.admission.warming_up() {
-            Plan::default()
-        } else {
-            self.runtime.plan()
+        let requested = self.runtime.plan();
+        let Some(plan) = self.runtime.admission.streaming_plan(self.now(), requested) else {
+            self.counts.bypassed += 1;
+            return Ok(0);
         };
-        let count = self
+        let Some(count) = self
             .runtime
             .active_mut()
-            .run(owner, extent, source, plan, false)?;
+            .run(owner, extent, source, plan, fault)?
+        else {
+            self.runtime.admission.transport_failed(self.now());
+            self.counts.bypassed += 1;
+            return Ok(0);
+        };
+        if count == 1 && requested.samples().len() > 1 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: recovery midpoint submitted"
+            );
+        }
         if count == 0 {
             self.runtime.admission.history_submitted();
             self.counts.history += 1;

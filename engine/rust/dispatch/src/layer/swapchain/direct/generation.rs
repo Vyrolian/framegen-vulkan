@@ -12,11 +12,15 @@ use fgvk_policy::{
     profile::{Multiplier, Resources},
     Plan,
 };
+mod fault;
 mod live;
-use live::{Live, Profiles};
+use live::Live;
+pub(in crate::layer) use live::Profiles;
+pub(super) mod color;
+use color::Color;
 use std::{io::Write, mem, path::Path, ptr, sync::Arc};
 
-const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+use crate::backend::{Algorithm, Options};
 
 pub(super) struct Setup {
     provider: Arc<Provider>,
@@ -29,6 +33,7 @@ pub(super) struct Setup {
     pub(super) capacity: usize,
     profiles: Option<Profiles>,
     pub(super) continuous: bool,
+    pub(super) measure: bool,
 }
 
 impl Setup {
@@ -42,24 +47,18 @@ impl Setup {
         lower: &loader::Device,
         size: Option<usize>,
         independent: bool,
+        profiles: Option<Profiles>,
     ) -> Result<Option<Self>> {
         if !independent && std::env::var("FGVK_RUST_PROBE_GENERATE").as_deref() != Ok("1") {
             return Ok(None);
         }
-        let profiles = std::env::var_os(if independent {
-            "FGVK_CONFIG"
-        } else {
-            "FGVK_RUST_PROBE_CONFIG"
-        })
-        .map(|path| Profiles::open(path.into()))
-        .transpose()?;
         let capacity = match (&profiles, size) {
             (Some(p), None) => p.startup.reserved(),
             (None, Some(n)) => n - 1,
             _ => return Err(UNSUPPORTED),
         };
         let path = option_env!("FGVK_RUST_TEST_ADAPTER").ok_or(UNSUPPORTED)?;
-        // SAFETY: the probe build pins its own v1 library and the parent
+        // SAFETY: the probe build pins its own v2 library and the parent
         // remains live until all descendants retire.
         unsafe {
             let provider = Provider::load(Path::new(path)).map_err(|_| FAILED)?;
@@ -87,13 +86,76 @@ impl Setup {
                     vk::PFN_vkGetPhysicalDeviceFormatProperties,
                 >(format),
                 instance_proc,
-                device_proc: lower.get_proc,
+                device_proc: if !independent
+                    && matches!(
+                        std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
+                        Ok("generated-backend" | "generated-partial")
+                    ) {
+                    fault::install(lower)?
+                } else {
+                    lower.get_proc
+                },
                 capacity,
                 profiles,
-                continuous: std::env::var("FGVK_RUST_PROBE_FAULT").as_deref()
-                    == Ok("generated-stream"),
+                continuous: !independent
+                    && matches!(
+                        std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
+                        Ok("generated-stream" | "generated-overlap")
+                    ),
+                measure: !independent
+                    && matches!(
+                        std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
+                        Ok("generated-overlap" | "generated-overlap-dll")
+                    ),
             }))
         }
+    }
+}
+
+#[derive(Default)]
+struct Source {
+    command: vk::CommandBuffer,
+    fence: vk::Fence,
+    pending: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Overlap {
+    queued: u64,
+    completed: u64,
+    timeouts: u64,
+}
+
+impl Overlap {
+    pub(super) fn report(self) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "framegen-vulkan: copies queued before batch completion={}",
+            self.queued
+        );
+        let _ = writeln!(
+            std::io::stderr(),
+            "framegen-vulkan: first copies completed before batch end={} timeouts={}",
+            self.completed,
+            self.timeouts
+        );
+    }
+}
+
+// The attached provider signals one timeline value per completed output.
+// History and an abandoned input advance the cursor but expose no copies.
+#[derive(Clone, Copy, Default)]
+struct Outputs {
+    source: u64,
+    count: usize,
+}
+
+impl Outputs {
+    fn value(self, slot: usize) -> Result<u64> {
+        if slot >= self.count {
+            return Err(FAILED);
+        }
+        self.source.checked_add(slot as u64 + 1).ok_or(FAILED)
     }
 }
 
@@ -103,11 +165,13 @@ pub(super) struct Generator {
     images: Vec<vk::Image>,
     allocations: Vec<vk::DeviceMemory>,
     commands: vk::CommandPool,
-    command: vk::CommandBuffer,
+    sources: [Source; 2],
+    outputs: Outputs,
     timeline: vk::Semaphore,
     inputs: u64,
     generated: u64,
     continuous: bool,
+    quarantined: bool,
     release: u64,
 }
 
@@ -115,12 +179,12 @@ impl Generator {
     fn create(
         factory: &Factory,
         setup: &Setup,
-        format: vk::Format,
+        color: Color,
         extent: vk::Extent2D,
         resources: Resources,
     ) -> Result<Self> {
         let mut result = Self::default();
-        if let Err(error) = result.allocate(factory, setup, format, extent, resources) {
+        if let Err(error) = result.allocate(factory, setup, color, extent, resources) {
             // SAFETY: no source was submitted on this unpublished exchange.
             unsafe { result.free(&factory.device) };
             return Err(error);
@@ -132,7 +196,7 @@ impl Generator {
         &mut self,
         factory: &Factory,
         setup: &Setup,
-        format: vk::Format,
+        color: Color,
         extent: vk::Extent2D,
         resources: Resources,
     ) -> Result<()> {
@@ -144,31 +208,45 @@ impl Generator {
         unsafe {
             let mut count = 0;
             (setup.families)(setup.physical, &mut count, ptr::null_mut());
-            if factory.family >= count {
+            if factory.provider_family >= count {
                 return Err(UNSUPPORTED);
             }
             let mut props = vec![vk::QueueFamilyProperties::default(); count as usize];
             (setup.families)(setup.physical, &mut count, props.as_mut_ptr());
-            if factory.family >= count
-                || !props[factory.family as usize]
+            if factory.provider_family >= count
+                || !props[factory.provider_family as usize]
                     .queue_flags
                     .contains(vk::QueueFlags::COMPUTE)
             {
                 return Err(UNSUPPORTED);
             }
-            for format in [format, FORMAT] {
+            let exchange = color.encoding.format();
+            for format in [color.format, exchange] {
                 let mut props = vk::FormatProperties::default();
                 (setup.format)(setup.physical, format, &mut props);
                 let flags = props.optimal_tiling_features;
-                if !flags
-                    .contains(vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST)
-                {
+                let mut required =
+                    vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST;
+                if format == exchange {
+                    required |= vk::FormatFeatureFlags::STORAGE_IMAGE
+                        | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+                }
+                if !flags.contains(required) {
                     return Err(UNSUPPORTED);
                 }
             }
-            let desc = vk::ImageCreateInfo::default()
+            for transfer in [Usage::TRANSFER_DST, Usage::TRANSFER_SRC] {
+                factory.support.check_image(
+                    exchange,
+                    extent,
+                    1,
+                    Usage::SAMPLED | Usage::STORAGE | transfer,
+                )?;
+            }
+            let families = [factory.family, factory.provider_family];
+            let mut desc = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(FORMAT)
+                .format(exchange)
                 .extent(vk::Extent3D {
                     width: extent.width,
                     height: extent.height,
@@ -177,6 +255,11 @@ impl Generator {
                 .mip_levels(1)
                 .array_layers(1)
                 .samples(vk::SampleCountFlags::TYPE_1);
+            if families[0] != families[1] {
+                desc = desc
+                    .sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(&families);
+            }
             for i in 0..2 + capacity {
                 let transfer = if i < 2 {
                     Usage::TRANSFER_DST
@@ -191,15 +274,21 @@ impl Generator {
                 )?;
             }
             self.commands = d.create_command_pool(
-                &vk::CommandPoolCreateInfo::default().queue_family_index(factory.family),
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(factory.family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
             )?;
-            self.command = d.allocate_command_buffers(
+            let commands = d.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(self.commands)
-                    .command_buffer_count(1),
-            )?[0];
-            (factory.set_data)(d.handle(), self.command.as_raw() as *mut _).result()?;
+                    .command_buffer_count(2),
+            )?;
+            for (source, command) in self.sources.iter_mut().zip(commands) {
+                source.command = command;
+                (factory.set_data)(d.handle(), command.as_raw() as *mut _).result()?;
+                source.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            }
             let mut kind =
                 vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             self.timeline = d.create_semaphore(
@@ -208,24 +297,48 @@ impl Generator {
             )?;
             let mut destinations = [vk::Image::null(); 12];
             destinations[..capacity].copy_from_slice(&self.images[2..]);
-            self.context = Some(setup.provider.attach(&Attach {
-                size: Attach::SIZE,
-                family: factory.family,
-                instance: setup.instance,
-                physical: setup.physical,
-                device: d.handle(),
-                instance_proc: setup.instance_proc,
-                device_proc: setup.device_proc,
-                set_data: Some(factory.set_data),
-                sources: [self.images[0], self.images[1]],
-                destinations,
-                timeline: self.timeline,
-                extent,
-                capacity: capacity as u32,
-                sets: 1,
-                flow: 1.0 / resources.scale,
-                performance: u32::from(resources.lighter),
+            let fp16 = setup.profiles.as_ref().is_some_and(Profiles::fp16);
+            let options = Options {
+                encoding: color.encoding,
+                shader_float16: fp16,
+                allow_fp16: fp16,
+                algorithm: setup
+                    .profiles
+                    .as_ref()
+                    .map_or(Ok(Algorithm::OpticalFlow), Profiles::algorithm)?,
+            };
+            self.context = Some(factory.private.schedule(|queue| {
+                setup.provider.attach_with(
+                    &Attach {
+                        size: Attach::SIZE,
+                        family: factory.provider_family,
+                        queue,
+                        instance: setup.instance,
+                        physical: setup.physical,
+                        device: d.handle(),
+                        instance_proc: setup.instance_proc,
+                        device_proc: setup.device_proc,
+                        set_data: Some(factory.set_data),
+                        sources: [self.images[0], self.images[1]],
+                        destinations,
+                        timeline: self.timeline,
+                        extent,
+                        capacity: capacity as u32,
+                        sets: 1,
+                        flow: 1.0 / resources.scale,
+                        performance: u32::from(resources.lighter),
+                    },
+                    options,
+                )
             })?);
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: attached encoding={:?} fp16={} lossless={} separate_queue={}",
+                color.encoding,
+                fp16,
+                matches!(options.algorithm, Algorithm::Lossless(_)),
+                factory.private.has_compute()
+            );
         }
         Ok(())
     }
@@ -244,8 +357,8 @@ impl Generator {
         extent: vk::Extent2D,
         source: vk::Image,
         plan: Plan,
-        reject: bool,
-    ) -> Result<usize> {
+        fault: Option<Interrupt>,
+    ) -> Result<Option<usize>> {
         let d = &owner.device;
         let mut count = plan.samples().len();
         let context = self.context.as_mut().ok_or(FAILED)?;
@@ -255,15 +368,26 @@ impl Generator {
         } else {
             &self.images[index..=index]
         };
-        // SAFETY: the previous real-copy fence covers all preceding reads of
-        // this set. The source's render wait has already completed on this queue.
+        let slot = &mut self.sources[index];
+        let command = slot.command;
+        // SAFETY: this source copy follows the application waits and every
+        // previous output read on the presentation queue. Its signal gates
+        // the next provider batch, including writes to the same output set.
         unsafe {
-            d.reset_command_pool(self.commands, vk::CommandPoolResetFlags::empty())?;
-            d.begin_command_buffer(self.command, &vk::CommandBufferBeginInfo::default())?;
+            if slot.pending {
+                d.wait_for_fences(&[slot.fence], true, TIMEOUT)?;
+                d.reset_fences(&[slot.fence])?;
+                slot.pending = false;
+            }
+            d.begin_command_buffer(
+                command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
             for &target in targets {
                 copy::transfer(
                     d,
-                    self.command,
+                    command,
                     source,
                     target,
                     extent,
@@ -271,11 +395,11 @@ impl Generator {
                     true,
                 );
             }
-            d.end_command_buffer(self.command)?;
+            d.end_command_buffer(command)?;
             let semaphores = [self.timeline];
             let waits = [self.release];
             let signals = [signal];
-            let commands = [self.command];
+            let commands = [command];
             let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
                 .wait_semaphore_values(&waits)
                 .signal_semaphore_values(&signals);
@@ -285,16 +409,31 @@ impl Generator {
                 .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
                 .command_buffers(&commands)
                 .signal_semaphores(&semaphores);
-            owner
-                .private
-                .untailed(false, d.fp_v1_0().queue_submit, &submit, vk::Fence::null())
-                .result()?;
+            let status = crate::transport::retry_allocation(|| {
+                if fault == Some(Interrupt::SourceAllocation) {
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                } else {
+                    owner
+                        .private
+                        .untailed(false, d.fp_v1_0().queue_submit, &submit, slot.fence)
+                }
+            });
+            if crate::transport::allocation_error(status) {
+                // Neither submit was accepted. Keep the old source cursor.
+                let _ = writeln!(std::io::stderr(), "framegen-vulkan: source allocation failed before submission, presenting real frames");
+                return Ok(None);
+            }
+            status.result()?;
+            slot.pending = true;
             // Set 1 is outside this single-set context. Only this specific
             // pre-submit rejection proves no provider work was accepted.
-            let set = u32::from(reject && self.inputs == 1);
-            let scheduled = owner
-                .private
-                .schedule(|queue| context.schedule(queue, plan, set));
+            let set = u32::from(fault == Some(Interrupt::RejectedBatch) && self.inputs == 1);
+            let scheduled = owner.private.schedule(|queue| match fault {
+                Some(Interrupt::ProviderSubmit(ordinal)) => {
+                    fault::reject(ordinal, || context.schedule(queue, plan, set))
+                }
+                _ => context.schedule(queue, plan, set),
+            });
             self.release = match scheduled {
                 Err(vk::Result::ERROR_INITIALIZATION_FAILED) if set == 1 => {
                     let released = context.abandon()?;
@@ -308,23 +447,46 @@ impl Generator {
                     );
                     released
                 }
+                Err(error)
+                    if error != vk::Result::ERROR_DEVICE_LOST
+                        && owner.backend.as_ref().is_some_and(Setup::live) =>
+                {
+                    // The source was accepted. Only the provider knows if
+                    // the prepass or any outputs were submitted afterwards.
+                    match context.abandon() {
+                        Ok(value) if value == signal => {
+                            self.release = value;
+                            self.inputs += 1;
+                            let _ = writeln!(std::io::stderr(), "framegen-vulkan: provider rejected before submission, abandoned source={value}");
+                        }
+                        Ok(_) => return Err(FAILED),
+                        Err(vk::Result::ERROR_DEVICE_LOST) => {
+                            return Err(vk::Result::ERROR_DEVICE_LOST)
+                        }
+                        Err(_) => {
+                            self.quarantined = true;
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "framegen-vulkan: provider quarantined until swapchain retirement"
+                            );
+                        }
+                    }
+                    return Ok(None);
+                }
                 Ok(_) if set != 0 => return Err(FAILED),
                 other => other?,
             };
             self.inputs += 1;
             self.generated += count as u64;
-            let releases = [self.release];
-            d.wait_semaphores(
-                &vk::SemaphoreWaitInfo::default()
-                    .semaphores(&semaphores)
-                    .values(&releases),
-                TIMEOUT,
-            )?;
-            if d.get_semaphore_counter_value(self.timeline)? != self.release {
+            self.outputs = Outputs {
+                source: signal,
+                count,
+            };
+            if count != 0 && self.outputs.value(count - 1)? != self.release {
                 return Err(FAILED);
             }
         }
-        Ok(count)
+        Ok(Some(count))
     }
 
     pub(super) unsafe fn free(self, d: &ash::Device) {
@@ -344,6 +506,9 @@ impl Generator {
                     self.generated,
                     self.release
                 );
+            }
+            for source in self.sources {
+                d.destroy_fence(source.fence, None);
             }
             d.destroy_command_pool(self.commands, None);
             d.destroy_semaphore(self.timeline, None);
@@ -368,9 +533,10 @@ impl Exchange {
         setup: &Setup,
         app: &vk::SwapchainCreateInfoKHR<'_>,
         returned: u32,
+        color: Color,
     ) -> Result<Self> {
         if let Some(profiles) = &setup.profiles {
-            let live = Live::new(factory, setup, profiles, app, returned)?;
+            let live = Live::new(factory, setup, profiles, app, returned, color)?;
             return Ok(Self::Live(Box::new(live)));
         }
         let multiplier = match setup.capacity {
@@ -383,7 +549,7 @@ impl Exchange {
         Generator::create(
             factory,
             setup,
-            app.image_format,
+            color,
             app.image_extent,
             Resources {
                 multiplier,
@@ -415,25 +581,33 @@ impl Exchange {
 impl Direct {
     pub(super) fn generate(&mut self, index: u32) -> Result<usize> {
         let generator = self.resources.generator.as_mut().ok_or(FAILED)?;
-        if self.copies > 0 {
-            let previous = &self.resources.slots[slot_for(self.copies - 1)];
-            // SAFETY: this is the most recent real copy on the private queue.
-            unsafe {
-                self.owner
-                    .device
-                    .wait_for_fences(&[previous.copy], true, TIMEOUT)?
-            };
-        }
+        let previous = self
+            .copies
+            .checked_sub(1)
+            .map(|i| self.resources.slots[slot_for(i)].copy);
         let source = self.resources.sources[index as usize];
         match generator {
-            Exchange::Scripted(g) => g.run(
-                &self.owner,
-                self.extent,
-                source,
-                Plan::fixed(g.count()).map_err(|_| FAILED)?,
-                self.interrupt == Some(Interrupt::RejectedBatch),
-            ),
-            Exchange::Live(live) => live.run(&self.owner, self.extent, source),
+            Exchange::Scripted(g) => g
+                .run(
+                    &self.owner,
+                    self.extent,
+                    source,
+                    Plan::fixed(g.count()).map_err(|_| FAILED)?,
+                    self.interrupt,
+                )?
+                .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            Exchange::Live(live) => {
+                let fault = if matches!(
+                    self.interrupt,
+                    Some(Interrupt::SourceAllocation | Interrupt::ProviderSubmit(_))
+                ) && self.copies >= 9
+                {
+                    self.interrupt.take()
+                } else {
+                    None
+                };
+                live.run(&self.owner, self.extent, source, previous, fault)
+            }
         }
     }
 
@@ -444,7 +618,8 @@ impl Direct {
         slot: usize,
     ) -> Result<(Request, bool)> {
         let generator = self.resources.generator.as_ref().ok_or(FAILED)?.active();
-        let waits = [generator.release, 0];
+        let waits = [generator.outputs.value(slot)?, 0];
+        let end = generator.release;
         let released = generator.timeline;
         let (copy, suboptimal) = self.prepare(acquire, handle, generator.images[slot + 2], true)?;
         let semaphores = [released, copy.acquired];
@@ -462,16 +637,60 @@ impl Direct {
         // SAFETY: wait independently for generation and lower acquisition.
         // Only the subsequent real copy can consume the pending source job.
         unsafe {
-            self.owner
-                .private
-                .untailed(
+            crate::transport::retry_allocation(|| {
+                self.owner.private.untailed(
                     false,
                     self.owner.device.fp_v1_0().queue_submit,
                     &submit,
                     copy.fence,
                 )
-                .result()?;
+            })
+            .result()?;
+            // Only the explicit measurement waits here. Observe the first
+            // fence before reading the last timeline value a second time.
+            if let Some(stats) = &mut self.resources.overlap {
+                let device = &self.owner.device;
+                if device.get_semaphore_counter_value(released)? < end {
+                    stats.queued += 1;
+                    if slot == 0 {
+                        match device.wait_for_fences(&[copy.fence], true, 50_000_000) {
+                            Ok(()) => {
+                                stats.completed +=
+                                    u64::from(device.get_semaphore_counter_value(released)? < end)
+                            }
+                            Err(vk::Result::TIMEOUT) => stats.timeouts += 1,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
         }
         self.copied(handle, copy.index, copy.copied, suboptimal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wait_for_each_output_instead_of_the_last() {
+        for count in 0..=4 {
+            let outputs = Outputs {
+                source: 0x1_0000_0001,
+                count,
+            };
+            for slot in 0..count {
+                assert_eq!(outputs.value(slot), Ok(0x1_0000_0002 + slot as u64));
+            }
+            assert_eq!(outputs.value(count), Err(FAILED));
+        }
+        assert_eq!(
+            Outputs {
+                source: u64::MAX,
+                count: 1
+            }
+            .value(0),
+            Err(FAILED)
+        );
     }
 }

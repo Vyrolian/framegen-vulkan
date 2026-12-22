@@ -5,7 +5,7 @@ use ash::vk::{
     self, AccessFlags as Access, ImageLayout as Layout, ImageUsageFlags as Usage,
     MemoryPropertyFlags as Memory, PipelineStageFlags as Stage, Result as Status,
 };
-use fgvk_dispatch::backend::{Attach, Provider};
+use fgvk_dispatch::backend::{Algorithm, Attach, Encoding, Options, Provider};
 use fgvk_policy::Plan;
 use std::{
     ffi::{c_char, CStr},
@@ -23,12 +23,51 @@ const EXTENT: vk::Extent3D = vk::Extent3D {
     height: 192,
     depth: 1,
 };
-const BYTES: usize = (EXTENT.width * EXTENT.height * 4) as usize;
+const PIXELS: usize = (EXTENT.width * EXTENT.height) as usize;
 const CAPACITY: usize = 4;
 const SETS: usize = 3;
 
 static DEVICE_PROC: OnceLock<vk::PFN_vkGetDeviceProcAddr> = OnceLock::new();
 static INJECTED: AtomicUsize = AtomicUsize::new(0);
+
+fn color(encoding: Encoding, i: usize) -> [f32; 4] {
+    match encoding {
+        Encoding::Sdr8 => {
+            [32 + 21 * i as u8, 180 - 19 * i as u8, 73, 255].map(|v| v as f32 / 255.0)
+        }
+        // Exact binary16 inputs. The scRGB highlight must survive above white.
+        Encoding::SdrHighPrecision => [0.5, 0.375, 0.75, 1.0],
+        Encoding::ScRgbLinear => [2.125, 0.625, 0.375, 1.0],
+        Encoding::Hdr10Pq => [0.625, 0.59375, 0.5625, 1.0],
+    }
+}
+
+// Every expected channel in this control is positive and normal. Reject any
+// sign, zero, subnormal, infinity or NaN before rebiasing the exponent.
+fn half(bits: [u8; 2]) -> f32 {
+    let raw = u16::from_ne_bytes(bits);
+    if !(0x0400..0x7c00).contains(&raw) {
+        return f32::NAN;
+    }
+    f32::from_bits((u32::from(raw) << 13) + ((127 - 15) << 23))
+}
+
+#[test]
+fn readback_distinguishes_pq_and_linear_highlights_and_rejects_invalid_samples() {
+    for (encoding, bits) in [
+        (
+            Encoding::SdrHighPrecision,
+            [0x3800u16, 0x3600, 0x3a00, 0x3c00],
+        ),
+        (Encoding::ScRgbLinear, [0x4040, 0x3900, 0x3600, 0x3c00]),
+        (Encoding::Hdr10Pq, [0x3900, 0x38c0, 0x3880, 0x3c00]),
+    ] {
+        assert_eq!(bits.map(|v| half(v.to_ne_bytes())), color(encoding, 0));
+    }
+    for bad in [0u16, 1, 0x7c00, 0x7e00, 0xbc00] {
+        assert!(half(bad.to_ne_bytes()).is_nan());
+    }
+}
 
 unsafe extern "system" fn reject_pool(
     _: vk::Device,
@@ -58,6 +97,159 @@ unsafe extern "system" fn inject_pool_failure(
     }
 }
 
+const WIDTH: usize = EXTENT.width as usize;
+const HEIGHT: usize = EXTENT.height as usize;
+const INTERIOR: usize = (WIDTH - 2) * (HEIGHT - 2);
+const OUTLIER: u8 = 12;
+const BORDER_LIMIT: usize = 32;
+
+// Measure the outermost ring separately. All pixels, including the border,
+// still contribute to each frame's mean and must replay byte for byte.
+#[derive(Default)]
+struct Lossless {
+    reference: Vec<[u8; 4]>,
+    peak: [u8; 4],
+    peak_at: [(usize, usize, usize); 4],
+    sum: [u64; 4],
+    worst_mean: [f64; 4],
+    interior_peak: [u8; 4],
+    interior_sum: [u64; 4],
+    interior_outliers: usize,
+    border_outliers: usize,
+    worst_border: usize,
+    max_outlier_inset: usize,
+    replay: Option<usize>,
+}
+
+impl Lossless {
+    fn observe(&mut self, pixels: &[[u8; 4]], expected: [u8; 4]) {
+        assert_eq!(pixels.len(), PIXELS);
+        if let Some(start) = &mut self.replay {
+            let end = *start + pixels.len();
+            if let Some(i) = self.reference[*start..end]
+                .iter()
+                .zip(pixels)
+                .position(|(a, b)| a != b)
+            {
+                panic!(
+                    "Lossless repeat differed at pixel {}: {:?} vs {:?}",
+                    *start + i,
+                    self.reference[*start + i],
+                    pixels[i]
+                );
+            }
+            *start = end;
+            return;
+        }
+        let index = self.reference.len() / PIXELS;
+        let mut frame = [0u64; 4];
+        let mut border = 0;
+        for (offset, pixel) in pixels.iter().enumerate() {
+            let (x, y) = (offset % WIDTH, offset / WIDTH);
+            let inset = x.min(WIDTH - 1 - x).min(y).min(HEIGHT - 1 - y);
+            let mut outlier = false;
+            for c in 0..4 {
+                let error = pixel[c].abs_diff(expected[c]);
+                if error > self.peak[c] {
+                    self.peak[c] = error;
+                    self.peak_at[c] = (index, x, y);
+                }
+                if inset > 0 {
+                    self.interior_peak[c] = self.interior_peak[c].max(error);
+                    self.interior_sum[c] += u64::from(error);
+                }
+                outlier |= error > OUTLIER;
+                frame[c] += u64::from(error);
+            }
+            if outlier {
+                self.max_outlier_inset = self.max_outlier_inset.max(inset);
+                if inset == 0 {
+                    border += 1;
+                } else {
+                    self.interior_outliers += 1;
+                }
+            }
+        }
+        self.border_outliers += border;
+        self.worst_border = self.worst_border.max(border);
+        for (c, sum) in frame.into_iter().enumerate() {
+            self.sum[c] += sum;
+            self.worst_mean[c] = self.worst_mean[c].max(sum as f64 / pixels.len() as f64);
+        }
+        self.reference.extend_from_slice(pixels);
+    }
+
+    fn mean(&self) -> [f64; 4] {
+        self.sum.map(|sum| sum as f64 / self.reference.len() as f64)
+    }
+
+    fn interior_mean(&self) -> [f64; 4] {
+        let count = self.reference.len() / PIXELS * INTERIOR;
+        self.interior_sum.map(|sum| sum as f64 / count as f64)
+    }
+
+    fn within_limits(&self) -> bool {
+        // At most 32 of 61,440 pixels per output can exceed twelve code
+        // values, all at the edge. Enforce a tenth of a code per channel
+        // on every complete frame so rare errors cannot mask a shifted image.
+        self.interior_peak.iter().all(|&max| max <= OUTLIER)
+            && self.worst_border <= BORDER_LIMIT
+            && self.worst_mean.iter().all(|&mean| mean <= 0.1)
+    }
+}
+
+#[test]
+fn lossless_tracks_locations_counts_and_replays_every_pixel() {
+    let expected = [32, 180, 73, 255];
+    let mut pixels = vec![expected; PIXELS];
+    pixels[WIDTH - 1] = [14, 78, 32, 110];
+    pixels[WIDTH + 2] = [32, 178, 72, 253];
+    let mut stats = Lossless::default();
+    stats.observe(&pixels, expected);
+    assert_eq!(stats.peak, [18, 102, 41, 145]);
+    assert_eq!(stats.peak_at, [(0, WIDTH - 1, 0); 4]);
+    assert_eq!(
+        stats.mean(),
+        [18.0, 104.0, 42.0, 147.0].map(|v| v / PIXELS as f64)
+    );
+    assert_eq!(stats.interior_peak, [0, 2, 1, 2]);
+    assert_eq!(
+        stats.interior_mean(),
+        [0.0, 2.0, 1.0, 2.0].map(|v| v / INTERIOR as f64)
+    );
+    assert_eq!((stats.border_outliers, stats.interior_outliers), (1, 0));
+    assert!(stats.within_limits());
+    stats.replay = Some(0);
+    stats.observe(&pixels, expected);
+    assert_eq!(stats.replay, Some(PIXELS));
+}
+
+#[test]
+fn lossless_rejects_blank_rows_sparse_interior_damage_and_frame_bias() {
+    let expected = [32, 180, 73, 255];
+    let reject = |pixels: &[[u8; 4]]| {
+        let mut stats = Lossless::default();
+        stats.observe(&vec![expected; PIXELS], expected);
+        stats.observe(pixels, expected);
+        assert!(!stats.within_limits());
+        stats
+    };
+    let mut pixels = vec![expected; PIXELS];
+    pixels[..WIDTH].fill([0; 4]);
+    assert_eq!(reject(&pixels).worst_border, WIDTH);
+    pixels.fill(expected);
+    pixels[..=BORDER_LIMIT].fill([45, 180, 73, 255]);
+    assert_eq!(reject(&pixels).worst_border, BORDER_LIMIT + 1);
+    pixels.fill(expected);
+    pixels[3 * WIDTH + 7][0] += 13;
+    let stats = reject(&pixels);
+    assert_eq!(stats.peak_at[0], (1, 7, 3));
+    assert_eq!(stats.max_outlier_inset, 3);
+    assert_eq!(stats.interior_outliers, 1);
+    pixels.fill([32, 179, 73, 255]);
+    assert_eq!(reject(&pixels).worst_mean[1], 1.0);
+}
+
 struct Exchange<'a> {
     device: &'a ash::Device,
     queue: vk::Queue,
@@ -66,6 +258,9 @@ struct Exchange<'a> {
     timeline: vk::Semaphore,
     buffer: vk::Buffer,
     mapped: *const u8,
+    encoding: Encoding,
+    bytes: usize,
+    lossless: Option<Lossless>,
 }
 
 fn allocate(
@@ -151,10 +346,8 @@ impl Exchange<'_> {
         }
     }
 
-    fn upload(&self, sources: &[vk::Image], value: u64, rgba: [u8; 4]) {
-        let color = vk::ClearColorValue {
-            float32: rgba.map(|v| v as f32 / 255.0),
-        };
+    fn upload(&self, sources: &[vk::Image], value: u64, rgba: [f32; 4]) {
+        let color = vk::ClearColorValue { float32: rgba };
         self.transfer(value - 1, Some(value), || {
             for &image in sources {
                 self.transition(
@@ -204,7 +397,7 @@ impl Exchange<'_> {
         }
     }
 
-    fn check(&self, images: &[vk::Image], release: u64, rgba: [u8; 4]) {
+    fn check(&mut self, images: &[vk::Image], release: u64, rgba: [f32; 4]) {
         self.transfer(release, None, || {
             for (index, &image) in images.iter().enumerate() {
                 self.transition(
@@ -215,7 +408,7 @@ impl Exchange<'_> {
                     Access::TRANSFER_READ,
                 );
                 let region = vk::BufferImageCopy::default()
-                    .buffer_offset((index * BYTES) as u64)
+                    .buffer_offset((index * self.bytes) as u64)
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -258,19 +451,71 @@ impl Exchange<'_> {
         });
         self.complete(release);
         // SAFETY: no further GPU writes until after this check returns.
-        let bytes = unsafe { slice::from_raw_parts(self.mapped, images.len() * BYTES) };
-        for (i, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            assert!(
-                pixel.iter().zip(rgba).all(|(&a, b)| a.abs_diff(b) <= 1),
-                "release {release}, pixel {i}: {pixel:?} vs {rgba:?}"
-            );
+        let bytes = unsafe { slice::from_raw_parts(self.mapped, images.len() * self.bytes) };
+        if self.encoding == Encoding::Sdr8 {
+            let expected = rgba.map(|v| (v * 255.0).round() as u8);
+            let pixels = bytes.as_chunks::<4>().0;
+            if let Some(stats) = &mut self.lossless {
+                for frame in pixels.as_chunks::<PIXELS>().0 {
+                    stats.observe(frame, expected);
+                }
+                return;
+            }
+            for (i, pixel) in pixels.iter().enumerate() {
+                assert!(
+                    pixel.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 1),
+                    "release {release}, pixel {i}: {pixel:?} vs {expected:?}"
+                );
+            }
+        } else {
+            let tolerance = match self.encoding {
+                Encoding::ScRgbLinear => 0.005,
+                Encoding::Hdr10Pq => 0.003,
+                _ => 0.001,
+            };
+            for (i, pixel) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                let actual =
+                    std::array::from_fn::<_, 4, _>(|c| half([pixel[2 * c], pixel[2 * c + 1]]));
+                assert!(
+                    actual
+                        .iter()
+                        .zip(rgba)
+                        .all(|(&a, b)| (a - b).abs() <= tolerance),
+                    "release {release}, pixel {i}: {actual:?} vs {rgba:?}"
+                );
+            }
         }
     }
 }
 
 fn main() -> Result<(), Status> {
-    let path = std::env::args_os().nth(1).expect("absolute adapter path");
-    // SAFETY: isolated harness supplies its own freshly linked v1 adapter.
+    let mut args = std::env::args_os().skip(1);
+    let path = args.next().expect("absolute adapter path");
+    let case = args.next().unwrap_or_else(|| "sdr".into());
+    let case = case.to_str().expect("probe case");
+    let file = args.next();
+    let algorithm = match (case, file.as_deref()) {
+        ("lossless" | "lossless-fp16", Some(path)) => Algorithm::Lossless(Path::new(path)),
+        ("lossless" | "lossless-fp16", None) | (_, Some(_)) => {
+            return Err(Status::ERROR_INITIALIZATION_FAILED)
+        }
+        _ => Algorithm::OpticalFlow,
+    };
+    let encoding = match case {
+        "sdr" | "sdr-fp16" | "lossless" | "lossless-fp16" => Encoding::Sdr8,
+        "sdr-high" => Encoding::SdrHighPrecision,
+        "scrgb" => Encoding::ScRgbLinear,
+        "hdr10" => Encoding::Hdr10Pq,
+        _ => return Err(Status::ERROR_INITIALIZATION_FAILED),
+    };
+    let fp16 = matches!(case, "sdr-fp16" | "lossless-fp16");
+    let options = Options {
+        encoding,
+        shader_float16: fp16,
+        allow_fp16: fp16,
+        algorithm,
+    };
+    // SAFETY: isolated harness supplies its own freshly linked v2 adapter.
     let provider =
         std::sync::Arc::new(unsafe { Provider::load(Path::new(&path)).expect("load adapter") });
     let entry = ash::Entry::linked();
@@ -298,6 +543,34 @@ fn main() -> Result<(), Status> {
             })
             .ok_or(Status::ERROR_FEATURE_NOT_PRESENT)?;
         let props = instance.get_physical_device_memory_properties(physical);
+        let mut available = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+        let mut support = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut available)
+            .push_next(&mut timeline);
+        instance.get_physical_device_features2(physical, &mut support);
+        if support.features.shader_storage_image_extended_formats == vk::FALSE
+            || timeline.timeline_semaphore == vk::FALSE
+            || (fp16 && available.shader_float16 == vk::FALSE)
+        {
+            return Err(Status::ERROR_FEATURE_NOT_PRESENT);
+        }
+        for transfer in [Usage::TRANSFER_SRC, Usage::TRANSFER_DST] {
+            let limits = instance.get_physical_device_image_format_properties(
+                physical,
+                encoding.format(),
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                transfer | Usage::SAMPLED | Usage::STORAGE,
+                vk::ImageCreateFlags::empty(),
+            )?;
+            if limits.max_extent.width < EXTENT.width
+                || limits.max_extent.height < EXTENT.height
+                || !limits.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
+            {
+                return Err(Status::ERROR_FORMAT_NOT_SUPPORTED);
+            }
+        }
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.0])];
@@ -305,6 +578,8 @@ fn main() -> Result<(), Status> {
             vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(true);
         let mut timeline_feature =
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        let mut precision =
+            vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(fp16);
         let extensions = [ash::khr::timeline_semaphore::NAME.as_ptr()];
         let device = instance.create_device(
             physical,
@@ -312,6 +587,7 @@ fn main() -> Result<(), Status> {
                 .enabled_features(&features)
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&extensions)
+                .push_next(&mut precision)
                 .push_next(&mut timeline_feature),
             None,
         )?;
@@ -331,7 +607,8 @@ fn main() -> Result<(), Status> {
             &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
             None,
         )?;
-        let size = (CAPACITY * BYTES) as u64;
+        let bytes = PIXELS * if encoding == Encoding::Sdr8 { 4 } else { 8 };
+        let size = (CAPACITY * bytes) as u64;
         let buffer = device.create_buffer(
             &vk::BufferCreateInfo::default()
                 .size(size)
@@ -348,7 +625,8 @@ fn main() -> Result<(), Status> {
         let mapped = device
             .map_memory(readback, 0, size, vk::MemoryMapFlags::empty())?
             .cast();
-        let exchange = Exchange {
+        let mut exchange = Exchange {
+            lossless: matches!(algorithm, Algorithm::Lossless(_)).then(Lossless::default),
             device: &device,
             queue,
             pool,
@@ -356,12 +634,14 @@ fn main() -> Result<(), Status> {
             timeline,
             buffer,
             mapped,
+            encoding,
+            bytes,
         };
         let mut images = Vec::new();
         let mut image = |usage| {
             let info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(vk::Format::R8G8B8A8_UNORM)
+                .format(encoding.format())
                 .extent(EXTENT)
                 .mip_levels(1)
                 .array_layers(1)
@@ -381,6 +661,7 @@ fn main() -> Result<(), Status> {
         let mut attach = Attach {
             size: 0,
             family,
+            queue,
             instance: instance.handle(),
             physical,
             device: device.handle(),
@@ -400,54 +681,103 @@ fn main() -> Result<(), Status> {
             performance: 0,
         };
         assert!(matches!(
-            provider.attach(&attach),
+            provider.attach_with(&attach, options),
             Err(Status::ERROR_INITIALIZATION_FAILED)
         ));
         attach.size = Attach::SIZE;
         DEVICE_PROC.set(attach.device_proc).unwrap();
         attach.device_proc = inject_pool_failure;
         assert!(matches!(
-            provider.attach(&attach),
+            provider.attach_with(&attach, options),
             Err(Status::ERROR_OUT_OF_DEVICE_MEMORY)
         ));
         assert_eq!(INJECTED.load(Ordering::Relaxed), 1);
         attach.device_proc = instance.fp_v1_0().get_device_proc_addr;
-        let mut context = provider.attach(&attach)?;
-        let mut outputs = 0;
-        for (i, count) in [1, 2, 3, 4, 4, 4].into_iter().enumerate() {
-            let color = [32 + 21 * i as u8, 180 - 19 * i as u8, 73, 255];
-            let set = i % SETS;
-            for generation in [false, true] {
-                let (index, value) = context.source().unwrap();
-                let sources = if value == 1 {
-                    &attach.sources[..]
-                } else {
-                    &attach.sources[index..=index]
-                };
-                exchange.upload(sources, value, color);
-                let plan = Plan::fixed(if generation { count } else { 0 }).unwrap();
-                let release = context.schedule(queue, plan, set as u32)?;
-                exchange.complete(release);
-                assert!(context.ready()?);
-                if generation {
-                    let start = set * CAPACITY;
-                    exchange.check(&attach.destinations[start..start + count], release, color);
-                    outputs += count;
+        if case == "sdr" {
+            // A regular adapter file cannot be a parent directory. Exercise
+            // an unavailable DLL without depending on any licensed content.
+            let absent = Path::new(&path).join("missing.dll");
+            let missing = Options {
+                algorithm: Algorithm::Lossless(&absent),
+                ..options
+            };
+            assert!(matches!(
+                provider.attach_with(&attach, missing),
+                Err(Status::ERROR_UNKNOWN)
+            ));
+            println!("framegen-vulkan: missing DLL rejected");
+        }
+        let run = |exchange: &mut Exchange<'_>, attach: &Attach| -> Result<usize, Status> {
+            let mut context = provider.attach_with(attach, options)?;
+            let mut outputs = 0;
+            for (i, count) in [1, 2, 3, 4, 4, 4].into_iter().enumerate() {
+                let color = color(encoding, i);
+                let set = i % SETS;
+                for generation in [false, true] {
+                    let (index, value) = context.source().unwrap();
+                    let sources = if value == 1 {
+                        &attach.sources[..]
+                    } else {
+                        &attach.sources[index..=index]
+                    };
+                    exchange.upload(sources, value, color);
+                    let plan = Plan::fixed(if generation { count } else { 0 }).unwrap();
+                    let release = context.schedule(queue, plan, set as u32)?;
+                    exchange.complete(release);
+                    assert!(context.ready()?);
+                    if generation {
+                        let start = set * CAPACITY;
+                        exchange.check(&attach.destinations[start..start + count], release, color);
+                        outputs += count;
+                    }
+                }
+                if i == 2 {
+                    let (index, value) = context.source().unwrap();
+                    exchange.upload(&attach.sources[index..=index], value, color);
+                    assert_eq!(
+                        context.schedule(queue, Plan::fixed(1).unwrap(), SETS as u32),
+                        Err(Status::ERROR_INITIALIZATION_FAILED)
+                    );
+                    assert_eq!(context.abandon()?, value);
+                    exchange.complete(value);
                 }
             }
-            if i == 2 {
-                let (index, value) = context.source().unwrap();
-                exchange.upload(&attach.sources[index..=index], value, color);
-                assert_eq!(
-                    context.schedule(queue, Plan::fixed(1).unwrap(), SETS as u32),
-                    Err(Status::ERROR_INITIALIZATION_FAILED)
-                );
-                assert_eq!(context.abandon()?, value);
-                exchange.complete(value);
-            }
+            assert_eq!(context.source().unwrap(), (1, 38));
+            context.close()?;
+            Ok(outputs)
+        };
+        let mut outputs = run(&mut exchange, &attach)?;
+        if let Some(stats) = &mut exchange.lossless {
+            assert_eq!(stats.reference.len(), outputs * PIXELS);
+            println!(
+                "framegen-vulkan: {case} absolute RGBA error max={:?} mean={:.6?} worst_frame_mean={:.6?} peak_at(frame,x,y)={:?} interior_max={:?} interior_mean={:.6?} outliers_gt_{OUTLIER} border={} interior={} worst_frame_border={} max_inset={}",
+                stats.peak, stats.mean(), stats.worst_mean, stats.peak_at, stats.interior_peak,
+                stats.interior_mean(), stats.border_outliers, stats.interior_outliers,
+                stats.worst_border, stats.max_outlier_inset,
+            );
+            stats.replay = Some(0);
+            // The first context is closed and all transfers are idle. New
+            // provider history starts on a fresh timeline at zero.
+            device.destroy_semaphore(exchange.timeline, None);
+            attach.timeline = device.create_semaphore(
+                &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
+                None,
+            )?;
+            exchange.timeline = attach.timeline;
+            let repeated = run(&mut exchange, &attach)?;
+            let stats = exchange.lossless.as_ref().unwrap();
+            assert_eq!(repeated, outputs);
+            assert_eq!(stats.replay, Some(stats.reference.len()));
+            println!(
+                "framegen-vulkan: {case} repeat matched {} pixels",
+                stats.reference.len()
+            );
+            assert!(
+                stats.within_limits(),
+                "Lossless color error exceeded limits"
+            );
+            outputs += repeated;
         }
-        assert_eq!(context.source().unwrap(), (1, 38));
-        context.close()?;
         device.unmap_memory(readback);
         device.destroy_buffer(buffer, None);
         device.free_memory(readback, None);
@@ -455,13 +785,13 @@ fn main() -> Result<(), Status> {
             device.destroy_image(image, None);
             device.free_memory(memory, None);
         }
-        device.destroy_semaphore(timeline, None);
+        device.destroy_semaphore(exchange.timeline, None);
         device.destroy_command_pool(pool, None);
         device.destroy_device(None);
         instance.destroy_instance(None);
         println!(
-            "framegen-vulkan: attached probe passed, {outputs} generated outputs, {} pixels",
-            outputs * BYTES / 4
+            "framegen-vulkan: attached probe passed, {outputs} generated outputs, {} pixels, case={case}",
+            outputs * PIXELS
         );
     }
     Ok(())

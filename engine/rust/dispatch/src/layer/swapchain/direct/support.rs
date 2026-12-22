@@ -65,30 +65,45 @@ impl Queries {
             if usage.contains(addition) {
                 continue;
             }
-            let mut limits = vk::ImageFormatProperties::default();
-            // SAFETY: these are independent 2D image queries for the lower
-            // destination and the private one-layer source respectively.
-            unsafe {
-                (self.format)(
-                    self.physical,
-                    app.image_format,
-                    vk::ImageType::TYPE_2D,
-                    vk::ImageTiling::OPTIMAL,
-                    usage | addition,
-                    vk::ImageCreateFlags::empty(),
-                    &mut limits,
-                )
-            }
-            .result()?;
-            if limits.max_extent.width < app.image_extent.width
-                || limits.max_extent.height < app.image_extent.height
-                || limits.max_extent.depth < 1
-                || limits.max_mip_levels < 1
-                || limits.max_array_layers < app.image_array_layers
-                || !limits.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
-            {
-                return Err(Status::ERROR_FORMAT_NOT_SUPPORTED);
-            }
+            self.check_image(
+                app.image_format,
+                app.image_extent,
+                app.image_array_layers,
+                usage | addition,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_image(
+        &self,
+        format: vk::Format,
+        extent: vk::Extent2D,
+        layers: u32,
+        usage: Usage,
+    ) -> Result<()> {
+        let mut limits = vk::ImageFormatProperties::default();
+        // SAFETY: the caller supplies a 2D optimal image with no creation flags.
+        unsafe {
+            (self.format)(
+                self.physical,
+                format,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                usage,
+                vk::ImageCreateFlags::empty(),
+                &mut limits,
+            )
+        }
+        .result()?;
+        if limits.max_extent.width < extent.width
+            || limits.max_extent.height < extent.height
+            || limits.max_extent.depth < 1
+            || limits.max_mip_levels < 1
+            || limits.max_array_layers < layers
+            || !limits.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
+        {
+            return Err(Status::ERROR_FORMAT_NOT_SUPPORTED);
         }
         Ok(())
     }

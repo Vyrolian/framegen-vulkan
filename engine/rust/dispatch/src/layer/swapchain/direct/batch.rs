@@ -7,7 +7,7 @@ use super::{
     generation::Exchange,
     output::{id::Metadata, Mailbox},
     timing::{wait_until, Clock, INTERVAL},
-    Direct, Interrupt, Job, Result, State, FAILED, TIMEOUT, UNSUPPORTED,
+    Direct, Interrupt, Job, Result, State, FAILED, UNSUPPORTED,
 };
 use crate::present;
 use ash::vk::{self, Result as Status};
@@ -71,15 +71,14 @@ impl Group {
             let submit = vk::SubmitInfo::default()
                 .wait_semaphores(waits)
                 .wait_dst_stage_mask(masks);
-            let fence = d.resources.staged[self.len];
-            // SAFETY: all waits and masks remain live through submission.
-            // The worker resets this fence before another group can stage.
+            // SAFETY: ALL_COMMANDS covers later source and real copies
+            // on this same queue. No host wait or staging fence is needed.
             let status = crate::transport::retry_allocation(|| unsafe {
                 d.owner.private.untailed(
                     false,
                     d.owner.device.fp_v1_0().queue_submit,
                     &submit,
-                    fence,
+                    vk::Fence::null(),
                 )
             });
             if status != Status::SUCCESS {
@@ -95,13 +94,6 @@ impl Group {
 
     fn deliver(&mut self) -> Result<()> {
         let d = &mut self.direct;
-        let ready = &d.resources.staged[..self.len];
-        // SAFETY: each fence has an accepted wait submission. No other
-        // thread may submit a new group until it gets this state back.
-        unsafe {
-            d.owner.device.wait_for_fences(ready, true, TIMEOUT)?;
-            d.owner.device.reset_fences(ready)?;
-        }
         if !self.delayed && d.interrupt == Some(Interrupt::Late) && d.copies > 0 {
             if let Some(deadline) = self.deadline {
                 wait_until(deadline + Duration::from_nanos(INTERVAL * 2));

@@ -87,15 +87,11 @@ impl Ordered {
         self.warmup = self.warmup.saturating_sub(1);
     }
 
-    pub fn begin(
-        &mut self,
-        now_ns: u64,
-        requested: Plan,
-        pool: Pool,
-        configured_ns: Option<u64>,
-    ) -> Decision<'_> {
+    // Both streaming and ordered delivery share the same probe and
+    // warm-up state. Only ordered delivery preacquires an image budget.
+    fn recover(&mut self, now_ns: u64, requested: Plan) -> Option<(Plan, bool)> {
         let probe = match self.recovery.before(now_ns) {
-            Mode::Native => return Decision::Native,
+            Mode::Native => return None,
             Mode::Ready => false,
             Mode::Probe { begin_warmup } => {
                 if begin_warmup {
@@ -104,10 +100,35 @@ impl Ordered {
                 true
             }
         };
-        if self.warmup > 0 || requested.len() == 0 {
+        let plan = if self.warming_up() || requested.len() == 0 {
+            Plan::default()
+        } else if probe {
+            Plan::midpoint()
+        } else {
+            requested
+        };
+        Some((plan, probe))
+    }
+
+    /// A streaming worker acquires each destination just before its copy.
+    /// None means bypass, and an empty plan means submit history only.
+    pub fn streaming_plan(&mut self, now_ns: u64, requested: Plan) -> Option<Plan> {
+        self.recover(now_ns, requested).map(|(plan, _)| plan)
+    }
+
+    pub fn begin(
+        &mut self,
+        now_ns: u64,
+        requested: Plan,
+        pool: Pool,
+        configured_ns: Option<u64>,
+    ) -> Decision<'_> {
+        let Some((plan, probe)) = self.recover(now_ns, requested) else {
+            return Decision::Native;
+        };
+        if plan.len() == 0 {
             return Decision::History;
         }
-        let plan = if probe { Plan::midpoint() } else { requested };
         let limit = if pool.spare() == plan.len() {
             Some(configured_ns.unwrap_or(u64::MAX).min(50_000_000))
         } else {
@@ -251,5 +272,36 @@ impl Admission<'_> {
             plan: self.plan,
             destination: images,
         }))
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    #[test]
+    fn recovery_requires_completed_midpoint_after_three_history_submissions() {
+        let full = Plan::fixed(3).unwrap();
+        let mut owner = Ordered::default();
+        owner.transport_failed(100);
+        assert!(owner.streaming_plan(250_000_099, full).is_none());
+        for _ in 0..3 {
+            assert_eq!(owner.streaming_plan(250_000_100, full).unwrap().len(), 0);
+            owner.history_submitted();
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                owner.streaming_plan(250_000_101, full).unwrap().samples(),
+                &[0.5]
+            );
+        }
+        owner.transport_failed(250_000_102);
+        assert!(owner.streaming_plan(750_000_101, full).is_none());
+        for _ in 0..3 {
+            assert_eq!(owner.streaming_plan(750_000_102, full).unwrap().len(), 0);
+            owner.history_submitted();
+        }
+        assert_eq!(owner.streaming_plan(750_000_102, full).unwrap().len(), 1);
+        owner.transport_succeeded();
+        assert_eq!(owner.streaming_plan(750_000_103, full).unwrap().len(), 3);
     }
 }

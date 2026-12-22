@@ -5,6 +5,7 @@
 //! separate presentation fence and binary wait per lower image.
 mod batch;
 mod generation;
+pub(in crate::layer) use generation::Profiles;
 mod output;
 mod readback;
 mod support;
@@ -50,6 +51,8 @@ enum Interrupt {
     Drain,
     Late,
     RejectedBatch,
+    SourceAllocation,
+    ProviderSubmit(u32),
 }
 
 pub(super) struct Factory {
@@ -59,6 +62,7 @@ pub(super) struct Factory {
     memory: vk::PhysicalDeviceMemoryProperties,
     queue: vk::Queue,
     family: u32,
+    provider_family: u32,
     set_data: loader::SetDeviceData,
     pub(super) private: Arc<Private>,
     deferred: bool,
@@ -75,6 +79,7 @@ impl Factory {
         created: &Created,
         layouts: Arc<Layouts>,
         independent: bool,
+        profiles: Option<Profiles>,
     ) -> Result<Arc<Self>> {
         let queues = created.queues.as_ref().ok_or(UNSUPPORTED)?;
         let graphics = queues.graphics.ok_or(UNSUPPORTED)?;
@@ -106,11 +111,14 @@ impl Factory {
                 },
                 lower.handle,
             );
+            let shared = !independent
+                && std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-shared");
+            let worker = queues.worker.filter(|_| !shared);
             // Queued acquisition only. No optional device tail to retire.
             let private = Arc::new(Private::create(
                 lower.handle,
                 graphics.handle,
-                None,
+                worker.map(|q| q.handle),
                 None,
                 false,
             ));
@@ -124,6 +132,9 @@ impl Factory {
             let interrupt = match probe("FGVK_RUST_PROBE_FAULT").as_deref() {
                 Ok("acquired") => Some(Interrupt::Acquired),
                 Ok("late") => Some(Interrupt::Late),
+                Ok("generated-backend") => Some(Interrupt::ProviderSubmit(1)),
+                Ok("generated-partial") => Some(Interrupt::ProviderSubmit(2)),
+                Ok("generated-recovery") => Some(Interrupt::SourceAllocation),
                 Ok("generated-reject") => Some(Interrupt::RejectedBatch),
                 Ok("copied" | "batch-failure" | "generated-failure") => Some(Interrupt::Copied),
                 Ok("cancelled" | "ahead") => Some(Interrupt::Cancelled),
@@ -144,8 +155,14 @@ impl Factory {
                 Err(std::env::VarError::NotPresent) => None,
                 Err(_) => return Err(UNSUPPORTED),
             };
-            let backend =
-                generation::Setup::new(instance, physical, lower, group_size, independent)?;
+            let backend = generation::Setup::new(
+                instance,
+                physical,
+                lower,
+                group_size,
+                independent,
+                profiles,
+            )?;
             let group_size = backend
                 .as_ref()
                 .map(|setup| setup.capacity + 1)
@@ -159,6 +176,7 @@ impl Factory {
                 memory,
                 queue: queues.work.handle,
                 family: graphics.location.family,
+                provider_family: worker.unwrap_or(graphics).location.family,
                 set_data: lower.set_data,
                 private,
                 independent,
@@ -185,11 +203,16 @@ impl Factory {
         } else {
             0
         };
-        if !matches!(
+        if self.independent {
+            generation::color::Color::classify(app, state.origins.wine_wayland(app.surface))?;
+        } else if !matches!(
             app.image_format,
             vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM
         ) || app.image_color_space != vk::ColorSpaceKHR::SRGB_NONLINEAR
-            || app.image_array_layers != 1
+        {
+            return Err(UNSUPPORTED);
+        }
+        if app.image_array_layers != 1
             || app.flags.as_raw() & !flags != 0
             || app.image_sharing_mode != vk::SharingMode::EXCLUSIVE
             || !app.image_usage.intersects(
@@ -334,7 +357,7 @@ struct Storage {
     allocations: Vec<vk::DeviceMemory>,
     targets: Vec<Destination>,
     slots: [CopySlot; SLOTS],
-    staged: Vec<vk::Fence>,
+    overlap: Option<generation::Overlap>,
     bridges: Vec<Bridge>,
     generator: Option<generation::Exchange>,
 }
@@ -451,15 +474,6 @@ impl Storage {
         // SAFETY: every successful allocation is retained immediately, including
         // partial targets. On error the factory calls free before rollback.
         unsafe {
-            let staged = if factory.backend.is_some() {
-                1
-            } else {
-                factory.group_size.unwrap_or(0)
-            };
-            for _ in 0..staged {
-                self.staged
-                    .push(device.create_fence(&vk::FenceCreateInfo::default(), None)?);
-            }
             let mut count = 0;
             (state.enumerate)(device.handle(), handle, &mut count, ptr::null_mut()).result()?;
             if count < app.min_image_count || count > 64 {
@@ -496,7 +510,14 @@ impl Storage {
                 }
             }
             if let Some(setup) = &factory.backend {
-                self.generator = Some(generation::Exchange::create(factory, setup, app, count)?);
+                self.overlap = setup.measure.then(generation::Overlap::default);
+                let color = generation::color::Color::classify(
+                    app,
+                    state.origins.wine_wayland(app.surface),
+                )?;
+                self.generator = Some(generation::Exchange::create(
+                    factory, setup, app, count, color,
+                )?);
             }
         }
         Ok(())
@@ -507,14 +528,14 @@ impl Storage {
         // from partial setup are legal destroy arguments.
         unsafe {
             if let Some(generator) = self.generator {
+                if let Some(stats) = self.overlap {
+                    stats.report();
+                }
                 generator.free(device);
             }
             for bridge in self.bridges {
                 device.destroy_fence(bridge.submitted, None);
                 device.destroy_semaphore(bridge.ready, None);
-            }
-            for fence in self.staged {
-                device.destroy_fence(fence, None);
             }
             for slot in self.slots {
                 slot.free(device);

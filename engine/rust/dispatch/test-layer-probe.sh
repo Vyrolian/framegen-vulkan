@@ -4,13 +4,18 @@
 # Opt-in Linux 64-bit hardware test. Surface tests require an explicit mode.
 set -euo pipefail
 mode=${1:-}
+client_format=44
 case "$mode:$#" in
-    --client:2)
+    --lossless:2|--overlap-lossless:2)
+        [[ -r $2 && -f $2 ]] || { echo "framegen-vulkan: expected a local DLL" >&2; exit 2; }
+        dll=$(realpath -- "$2") ;;
+    --client:2|--client-high:2)
+        if [[ $mode == --client-high ]]; then client_format=64; mode=--client; fi
         [[ -x $2 && -f $2 ]] || { echo "framegen-vulkan: expected an executable client" >&2; exit 2; }
         client=$(realpath -- "$2") ;;
-    :0|--wsi:1|--generated:1|--live:1|--replace:1|--passes:1|--modes:1) ;;
+    :0|--wsi:1|--generated:1|--live:1|--replace:1|--passes:1|--modes:1|--recovery:1|--fp16:1|--shared:1|--overlap:1) ;;
     *)
-        echo "usage: $0 [--wsi|--generated|--live|--replace|--passes|--modes|--client PATH]" >&2
+        echo "usage: $0 [--wsi|--generated|--live|--replace|--passes|--modes|--recovery|--shared|--overlap|--overlap-lossless PATH|--fp16|--lossless PATH|--client PATH|--client-high PATH]" >&2
         exit 2 ;;
 esac
 cd "$(dirname "$0")/.."
@@ -86,7 +91,7 @@ check_batches() {
             if (test ~ /^generated/) {
                 full = short = 12
                 dispatched = 12 * (size + 1)
-                if (test == "generated-stream") {
+                if (test == "generated-stream" || test == "generated-overlap") {
                     full = 23
                     short = 1
                     dispatched = 116
@@ -137,7 +142,7 @@ for order in "$probe:$validation" "$validation:$probe"; do
     done
 done
 
-if [[ $mode == --client || $mode == --replace || $mode == --modes ]]; then
+if [[ $mode == --client || $mode == --replace || $mode == --modes || $mode == --fp16 || $mode == --lossless ]]; then
     # Both the checked-in KHR client and the optional multi-queue X11 or
     # xdg-shell test clients use the independent route with oldSwapchain.
     if [[ $mode != --client ]]; then
@@ -147,6 +152,11 @@ if [[ $mode == --client || $mode == --replace || $mode == --modes ]]; then
     directory=$(mktemp -d "$out/client.XXXXXXXX")
     printf '%s\n' 'version=2' '[[profile]]' 'name="attached"' 'multiplier=3' \
         'base_fps_cap=40' 'flow_scale=1.0' > "$directory/profile.toml"
+    if [[ $mode == --fp16 ]]; then
+        echo "allow_fp16=true" >> "$directory/profile.toml"
+    elif [[ $mode == --lossless ]]; then
+        python3 -c 'import json,sys; print("optical_flow=false\ndll="+json.dumps(sys.argv[1], ensure_ascii=False))' "$dll" >> "$directory/profile.toml"
+    fi
     ulimit -c 0
     for order in "$probe:$validation" "$validation:$probe"; do
         log="$out/${order%%:*}-${1#--}.log"
@@ -157,7 +167,7 @@ if [[ $mode == --client || $mode == --replace || $mode == --modes ]]; then
             DISABLE_GAMESCOPE_WSI=1 VK_LOADER_LAYERS_DISABLE='~implicit~' VK_ADD_LAYER_PATH="$out" \
             VK_LOADER_DEBUG=layer VK_INSTANCE_LAYERS="$order" VK_LAYER_VALIDATE_SYNC=1 \
             FGVK_RUST_CLIENT="$client" FGVK_CONFIG="$directory/profile.toml" FGVK_PROFILE=attached \
-            NO_TIMING=1 BATCH=9 STEPS=1 IDS=1 WAIT=1 REPLACE=1 FMT=44 SPACE=0 bash -ec '
+            NO_TIMING=1 BATCH=9 STEPS=1 IDS=1 WAIT=1 REPLACE=1 FMT="$client_format" SPACE=0 bash -ec '
                 [[ -n $DISPLAY && $DISPLAY != "$1" ]]
                 [[ -n $WAYLAND_DISPLAY && $WAYLAND_DISPLAY != "$2" ]]
                 # Allow Xwayland startup to finish before a native window maps.
@@ -165,7 +175,7 @@ if [[ $mode == --client || $mode == --replace || $mode == --modes ]]; then
                 if [[ $3 == --modes ]]; then export FGVK_RUST_PROBE_MODES=1; fi
                 if [[ $3 != --client ]]; then exec "$FGVK_RUST_CLIENT" "$1"; fi
                 exec "$FGVK_RUST_CLIENT" 2
-            ' client "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "$1" >"$log" 2>&1 || { tail -40 "$log" >&2; exit 1; }
+            ' client "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "$mode" >"$log" 2>&1 || { tail -40 "$log" >&2; exit 1; }
         check_chain 1 1
         check_count 'old swapchain drained$' 1
         check_count 'retirement failed|provider close failed|lower verification failed|lower verified=' 0
@@ -177,6 +187,12 @@ if [[ $mode == --client || $mode == --replace || $mode == --modes ]]; then
             else
                 check_count 'client requests no maintenance or timeline extensions$' 1
             fi
+            case "$mode" in
+                --fp16) check_count 'attached encoding=Sdr8 fp16=true lossless=false ' 2 ;;
+                --lossless)
+                    check_count 'attached encoding=Sdr8 fp16=false lossless=true ' 2
+                    check_count 'model DLL inspected: .*precision=fp32' 2 ;;
+            esac
             check_count 'replacement waits=9 stale=1$' 1
             check_count 'real presentation IDs=4$' 1
             check_count 'real presentation IDs=5$' 1
@@ -188,6 +204,7 @@ if [[ $mode == --client || $mode == --replace || $mode == --modes ]]; then
             grep -E 'framegen-vulkan: (managed|private images|real presentation IDs|replacement waits)' "$log"
             continue
         fi
+        if [[ $client_format == 64 ]]; then check_count 'attached encoding=SdrHighPrecision ' 3; fi
         check_count '^  k=111 batch=.*status=0 ' 3
         check_count 'probe queues application=3 ' 1
         check_count 'real presentation IDs=112$' 3
@@ -198,12 +215,22 @@ if [[ $mode == --client || $mode == --replace || $mode == --modes ]]; then
         check_count 'managed enumerated=[1-9][0-9]* acquired=336 presented=336$' 1
         grep -E 'framegen-vulkan: (managed|private images|live history|old swapchain)' "$log"
     done
-elif [[ $# == 1 ]]; then
+elif [[ $# == 1 || $mode == --overlap-lossless ]]; then
     # Keep the compositor's parent environment. Only allow the client to
     # connect to the nested display, with all implicit layers disabled.
     "${build[@]}" --features driver-probe --example private-probe
     ulimit -c 0
     cases=(xcb xlib wayland private acquired copied worker cancelled ahead enqueued suboptimal retry drain batch2 batch3 late batch5 batch-failure)
+    if [[ $1 == --recovery || $1 == --shared ]]; then
+        cases=("generated-${1#--}")
+        if [[ $1 == --recovery ]]; then cases+=(generated-backend generated-partial); fi
+        unset FGVK_PROFILE FGVK_PROFILE_FALLBACK FGVK_USE_DEFAULT_PROFILE
+    fi
+    if [[ $mode == --overlap-lossless ]]; then
+        cases=(generated-overlap-dll)
+        unset FGVK_PROFILE FGVK_PROFILE_FALLBACK FGVK_USE_DEFAULT_PROFILE
+    fi
+    if [[ $1 == --overlap ]]; then cases=(generated-overlap); fi
     if [[ $1 == --passes ]]; then cases=(generated-pass); fi
     if [[ $1 == --generated ]]; then cases=(generated2 generated3 generated4 generated5 generated-failure generated-stream generated-reject); fi
     if [[ $1 == --live ]]; then
@@ -218,7 +245,20 @@ elif [[ $# == 1 ]]; then
                     group=0
                     directory=$(mktemp -d "$out/live.XXXXXXXX")
                     export FGVK_RUST_PROBE_CONFIG="$directory/profile.toml" ;;
-                generated-stream) group=5 ;;
+                generated-recovery|generated-shared|generated-backend|generated-partial)
+                    group=0
+                    directory=$(mktemp -d "$out/stream.XXXXXXXX")
+                    export FGVK_RUST_PROBE_CONFIG="$directory/profile.toml"
+                    printf '%s\n' 'version=2' '[[profile]]' 'name="stream"' 'active_in="private-probe"' \
+                        'multiplier=3' 'base_fps_cap=20' 'flow_scale=1.0' > "$FGVK_RUST_PROBE_CONFIG" ;;
+                generated-overlap-dll)
+                    group=0
+                    directory=$(mktemp -d "$out/overlap.XXXXXXXX")
+                    export FGVK_RUST_PROBE_CONFIG="$directory/profile.toml"
+                    printf '%s\n' 'version=2' '[[profile]]' 'name="stream"' 'active_in="private-probe"' \
+                        'multiplier=5' 'base_fps_cap=20' 'flow_scale=1.0' > "$FGVK_RUST_PROBE_CONFIG"
+                    python3 -c 'import json,sys; print("optical_flow=false\ndll="+json.dumps(sys.argv[1], ensure_ascii=False))' "$dll" >> "$FGVK_RUST_PROBE_CONFIG" ;;
+                generated-stream|generated-overlap) group=5 ;;
                 generated-pass) group=3 ;;
                 generated*) group=${wsi#generated} ;;
                 batch2) group=2 ;;
@@ -258,6 +298,53 @@ elif [[ $# == 1 ]]; then
                     exit 1
                 }
             case "$wsi" in
+                generated-recovery|generated-shared|generated-backend|generated-partial)
+                    check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
+                    check_count 'private lower image released|provider close failed|replacement retry|private retirement failed' 0
+                    if [[ $wsi == generated-shared ]]; then
+                        check_count 'attached encoding=.*separate_queue=false$' 2
+                        check_count 'copies=66 timeline=24 retired=66$' 2
+                        check_count 'lower verified=66 pixels=3801600$' 2
+                    elif [[ $wsi == generated-partial ]]; then
+                        check_count 'provider quarantined until swapchain retirement$' 1
+                        check_count 'recovery midpoint|abandoned source=|still busy' 0
+                        check_count 'live history=3 bypassed=19 batches=2 generated=4 replacements=0$' 1
+                        check_count 'copies=28 timeline=24 retired=28$' 1
+                        check_count 'lower verified=28 pixels=1612800$' 1
+                        check_count 'copies=66 timeline=24 retired=66$' 1
+                        check_count 'lower verified=66 pixels=3801600$' 1
+                    else
+                        if [[ $wsi == generated-backend ]]; then
+                            check_count 'provider rejected before submission, abandoned source=13$' 1
+                        else
+                            check_count 'source allocation failed before submission, presenting real frames$' 1
+                        fi
+                        check_count 'recovery midpoint submitted$' 1
+                        check_count 'live history=3 bypassed=0 batches=21 generated=42 replacements=0$' 1
+                        check_count 'copies=66 timeline=24 retired=66$' 1
+                        # The number of real-only frames during the delay depends on scheduling.
+                        awk '
+                            /live history=6 / {
+                                split($4,skip,"="); split($5,batches,"="); split($6,gen,"=")
+                                if (skip[2] > 0 && batches[2] > 3 && 6+skip[2]+batches[2] == 24 && gen[2] == batches[2]*2-1) ok=1
+                            }
+                            /private images=/ {
+                                split($5,c,"="); split($6,t,"="); split($7,r,"=")
+                                if (c[2] == r[2] && t[2] == 24) total+=c[2]
+                            }
+                            /lower verified=/ {split($3,n,"="); verified+=n[2]}
+                            END {exit !(ok && total==verified && total==90+gen[2])}
+                        ' "$log" || { tail -42 "$log" >&2; exit 1; }
+                    fi ;;
+                generated-overlap-dll)
+                    check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
+                    check_count 'attached encoding=Sdr8 fp16=false lossless=true ' 2
+                    check_count 'model DLL inspected: .*precision=fp32' 2
+                    check_count 'copies=108 timeline=24 retired=108$' 2
+                    check_count 'live history=3 bypassed=0 batches=21 generated=84 replacements=0$' 2
+                    check_count 'first copies completed before batch end=' 2
+                    check_count 'copies queued before batch completion=' 2
+                    check_count 'lower verified=|provider close failed' 0 ;;
                 generated-live)
                     check_count 'live profile probe complete$' 1
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
@@ -305,14 +392,20 @@ elif [[ $# == 1 ]]; then
                         check_count 'added lower transfer destination$' 2
                     fi
                     history=12
-                    if [[ $wsi == generated-stream ]]; then history=1; fi
+                    if [[ $wsi == generated-stream || $wsi == generated-overlap ]]; then history=1; fi
+                    pixels=$((320 * 180))
+                    if [[ $wsi == generated-overlap ]]; then
+                        pixels=$((1280 * 720))
+                        check_count 'first copies completed before batch end=' 2
+                        check_count 'copies queued before batch completion=' 2
+                    fi
                     count=$((history + (24 - history) * group))
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
                     check_count "copies=$count timeline=24 retired=$count$" 2
                     check_count 'client private frames=24 released=1' 2
                     check_count "copy slots=3 reused=$((count - 3)) tail=3$" 2
                     check_count "provider inputs=24 generated=$((count - 24)) release=$((count + history))$" 2
-                    check_count "lower verified=$count pixels=$((count * 320 * 180))$" 1
+                    check_count "lower verified=$count pixels=$((count * pixels))$" 1
                     check_count 'private lower image released|provider close failed' 0 ;;
                 private|worker|suboptimal|retry|batch2|batch3|late|batch5)
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
@@ -397,7 +490,7 @@ elif [[ $# == 1 ]]; then
             fi
             check_count 'probe swapchain destroy' "$created"
             check_chain 1 1
-            grep -E 'framegen-vulkan: (native|managed|private images|lower verified|worker joined|batch size|provider inputs|live )' "$log"
+            grep -E 'framegen-vulkan: (native|managed|private images|lower verified|worker joined|batch size|provider inputs|live |first copies|copies queued|attached encoding|recovery midpoint|source allocation)' "$log"
         done
     done
 fi

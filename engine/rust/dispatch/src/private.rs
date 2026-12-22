@@ -116,7 +116,7 @@ impl Private {
         submit: impl FnOnce(vk::Queue) -> Result<T, Status>,
     ) -> Result<T, Status> {
         let _guard = self.lock.lock().map_err(|_| Status::ERROR_UNKNOWN)?;
-        submit(self.present)
+        submit(self.compute.unwrap_or(self.present))
     }
 
     /// The request must be valid for the chosen private queue. A compute

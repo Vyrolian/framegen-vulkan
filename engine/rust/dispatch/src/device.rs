@@ -153,7 +153,7 @@ impl Setup<'_> {
                 output,
                 maintenance_supported,
                 publish,
-                false,
+                None,
             )
         }
     }
@@ -167,7 +167,7 @@ impl Setup<'_> {
         output: *mut vk::Device,
         maintenance_supported: impl FnOnce() -> bool,
         publish: impl FnOnce(Created) -> Status,
-        attached: bool,
+        attached: Option<bool>,
     ) -> Status {
         contain(FAILED, || {
             // SAFETY: take the original link before copying any prefix.
@@ -206,6 +206,11 @@ impl Setup<'_> {
                 self.vendor,
                 self.extensions,
             );
+            let plan = if attached.is_some() {
+                plan.attached(original, self.families)
+            } else {
+                plan
+            };
             let maintenance = self.surface.device_maintenance(
                 presentation && self.settings.provisioned,
                 self.extensions,
@@ -253,9 +258,9 @@ impl Setup<'_> {
                                 })
                             })
                         };
-                        if attached && presentation {
+                        if let Some(_fp16) = attached.filter(|_| presentation) {
                             #[cfg(feature = "layer-probe")]
-                            return features::with_extended_storage(&prepared, create);
+                            return features::with_extended_storage(&prepared, _fp16, create);
                             #[cfg(not(feature = "layer-probe"))]
                             return FAILED;
                         }

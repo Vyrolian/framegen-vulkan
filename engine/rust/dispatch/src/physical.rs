@@ -138,16 +138,17 @@ impl Commands {
     /// # Safety
     /// Query only on the independent Vulkan 1.3 path.
     #[cfg(feature = "layer-probe")]
-    pub(crate) unsafe fn attached_supported(&self, device: &Physical) -> bool {
+    pub(crate) unsafe fn attached_supported(&self, device: &Physical, fp16: bool) -> bool {
         let Some(query) = self.features else {
             return false;
         };
-        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
-        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut timeline);
+        let mut core = vk::PhysicalDeviceVulkan12Features::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut core);
         // SAFETY: the physical device belongs to the queried instance.
         unsafe { query(device.handle, &mut features) };
         features.features.shader_storage_image_extended_formats == vk::TRUE
-            && timeline.timeline_semaphore == vk::TRUE
+            && core.timeline_semaphore == vk::TRUE
+            && (!fp16 || core.shader_float16 == vk::TRUE)
     }
 
     /// # Safety
