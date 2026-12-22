@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! Lower device discovery. The dispatch table is specific to one instance.
+use crate::{device::Setup, extensions::SurfaceSupport, loader::Instance, queues::Settings};
+use ash::vk::{self, Result as Status};
+use std::{ffi::CStr, mem, ptr};
+
+const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
+const OOM: Status = Status::ERROR_OUT_OF_HOST_MEMORY;
+
+pub struct Commands {
+    families: vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties,
+    extensions: vk::PFN_vkEnumerateDeviceExtensionProperties,
+    properties: Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
+    features: Option<vk::PFN_vkGetPhysicalDeviceFeatures2>,
+    create: vk::PFN_vkCreateDevice,
+}
+
+pub struct Physical {
+    pub handle: vk::PhysicalDevice,
+    pub vendor: u32,
+    pub families: Vec<vk::QueueFamilyProperties>,
+    pub extensions: Vec<vk::ExtensionProperties>,
+}
+
+impl Commands {
+    /// # Safety
+    /// The instance must be live and its lower resolver must return the
+    /// function type corresponding to each requested Vulkan command.
+    pub unsafe fn load(instance: &Instance) -> Result<Self, Status> {
+        let resolve = |name: &CStr| {
+            // SAFETY: lookup through the owning instance with a C string.
+            unsafe { (instance.get_proc)(instance.handle, name.as_ptr()) }
+        };
+        // SAFETY: each cast matches the named command, including its promoted alias.
+        unsafe {
+            Ok(Self {
+                families: mem::transmute::<
+                    unsafe extern "system" fn(),
+                    vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties,
+                >(
+                    resolve(c"vkGetPhysicalDeviceQueueFamilyProperties").ok_or(FAILED)?
+                ),
+                extensions: mem::transmute::<
+                    unsafe extern "system" fn(),
+                    vk::PFN_vkEnumerateDeviceExtensionProperties,
+                >(
+                    resolve(c"vkEnumerateDeviceExtensionProperties").ok_or(FAILED)?
+                ),
+                properties: mem::transmute::<
+                    vk::PFN_vkVoidFunction,
+                    Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
+                >(
+                    resolve(c"vkGetPhysicalDeviceProperties2")
+                        .or_else(|| resolve(c"vkGetPhysicalDeviceProperties2KHR")),
+                ),
+                features: mem::transmute::<
+                    vk::PFN_vkVoidFunction,
+                    Option<vk::PFN_vkGetPhysicalDeviceFeatures2>,
+                >(
+                    resolve(c"vkGetPhysicalDeviceFeatures2")
+                        .or_else(|| resolve(c"vkGetPhysicalDeviceFeatures2KHR")),
+                ),
+                create: mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCreateDevice>(
+                    resolve(c"vkCreateDevice").ok_or(FAILED)?,
+                ),
+            })
+        }
+    }
+
+    /// # Safety
+    /// The physical device and the instance used for lookup must still be
+    /// live, and the handle must have been enumerated by that instance.
+    pub unsafe fn inspect(&self, handle: vk::PhysicalDevice) -> Result<Physical, Status> {
+        let mut count = 0;
+        // SAFETY: lower count query for the supplied physical device.
+        unsafe { (self.families)(handle, &mut count, ptr::null_mut()) };
+        if count == 0 {
+            return Err(FAILED);
+        }
+        let mut families = Vec::new();
+        families
+            .try_reserve_exact(count as usize)
+            .map_err(|_| OOM)?;
+        families.resize(count as usize, vk::QueueFamilyProperties::default());
+        // SAFETY: storage spans the entire lower count.
+        unsafe { (self.families)(handle, &mut count, families.as_mut_ptr()) };
+        if count == 0 || count as usize > families.len() {
+            return Err(FAILED);
+        }
+        families.truncate(count as usize);
+        let vendor = if let Some(query) = self.properties {
+            let mut props = vk::PhysicalDeviceProperties2::default();
+            // SAFETY: a live physical device and an initialized output header.
+            unsafe { query(handle, &mut props) };
+            props.properties.vendor_id
+        } else {
+            0
+        };
+        // SAFETY: device and extension query share the same parent.
+        let extensions = unsafe { enumerate(handle, self.extensions)? };
+        Ok(Physical {
+            handle,
+            vendor,
+            families,
+            extensions,
+        })
+    }
+
+    pub fn setup<'a>(
+        &self,
+        device: &'a Physical,
+        surface: SurfaceSupport,
+        active: bool,
+        settings: Settings,
+    ) -> Setup<'a> {
+        Setup {
+            parent_create: Some(self.create),
+            physical: device.handle,
+            active,
+            settings,
+            vendor: device.vendor,
+            families: &device.families,
+            extensions: &device.extensions,
+            surface,
+        }
+    }
+
+    /// # Safety
+    /// The device must be live under this instance. Call only after the
+    /// corresponding swapchain maintenance extension has been advertised.
+    pub unsafe fn maintenance_supported(&self, device: &Physical) -> bool {
+        let Some(query) = self.features else {
+            return false;
+        };
+        let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut maintenance);
+        // SAFETY: both output nodes remain live during the synchronous query.
+        unsafe { query(device.handle, &mut features) };
+        maintenance.swapchain_maintenance1 == vk::TRUE
+    }
+}
+
+unsafe fn enumerate(
+    physical: vk::PhysicalDevice,
+    query: vk::PFN_vkEnumerateDeviceExtensionProperties,
+) -> Result<Vec<vk::ExtensionProperties>, Status> {
+    for _ in 0..3 {
+        let mut count = 0;
+        // SAFETY: lower query for all device extensions without a layer filter.
+        let result = unsafe { query(physical, ptr::null(), &mut count, ptr::null_mut()) };
+        if result != Status::SUCCESS {
+            return Err(result);
+        }
+        if count > 4096 {
+            return Err(FAILED);
+        }
+        let mut entries = Vec::new();
+        if count == 0 {
+            return Ok(entries);
+        }
+        entries.try_reserve_exact(count as usize).map_err(|_| OOM)?;
+        entries.resize(count as usize, vk::ExtensionProperties::default());
+        // SAFETY: the whole reported capacity is initialized.
+        let result = unsafe { query(physical, ptr::null(), &mut count, entries.as_mut_ptr()) };
+        match result {
+            Status::SUCCESS if count as usize <= entries.len() => {
+                entries.truncate(count as usize);
+                return Ok(entries);
+            }
+            Status::SUCCESS => return Err(FAILED),
+            Status::INCOMPLETE => continue,
+            error => return Err(error),
+        }
+    }
+    Err(Status::INCOMPLETE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+    use std::{cell::Cell, ffi::c_char};
+
+    thread_local! {
+        static ATTEMPTS: Cell<u32> = const { Cell::new(0) };
+        static INCOMPLETE: Cell<u32> = const { Cell::new(0) };
+        static LIMIT: Cell<u32> = const { Cell::new(2) };
+        static FAIL: Cell<Status> = const { Cell::new(Status::SUCCESS) };
+        static OPTIONAL: Cell<bool> = const { Cell::new(true) };
+        static FAMILY_COUNT: Cell<u32> = const { Cell::new(1) };
+    }
+
+    unsafe extern "system" fn extensions(
+        _: vk::PhysicalDevice,
+        layer: *const c_char,
+        count: *mut u32,
+        entries: *mut vk::ExtensionProperties,
+    ) -> Status {
+        if !layer.is_null() {
+            return Status::ERROR_LAYER_NOT_PRESENT;
+        }
+        // SAFETY: the helper supplies a writable count and a matching array.
+        unsafe {
+            if entries.is_null() {
+                ATTEMPTS.set(ATTEMPTS.get() + 1);
+                *count = LIMIT.get();
+                return Status::SUCCESS;
+            }
+            if ATTEMPTS.get() <= INCOMPLETE.get() {
+                return Status::INCOMPLETE;
+            }
+            if FAIL.get() != Status::SUCCESS {
+                return FAIL.get();
+            }
+            if *count < 1 {
+                return Status::INCOMPLETE;
+            }
+            *count = 1;
+            (*entries).spec_version = 7;
+        }
+        Status::SUCCESS
+    }
+
+    unsafe extern "system" fn families(
+        _: vk::PhysicalDevice,
+        count: *mut u32,
+        data: *mut vk::QueueFamilyProperties,
+    ) {
+        // SAFETY: only the first allocated entry is touched, even for the
+        // deliberate invalid returned count.
+        unsafe {
+            if data.is_null() {
+                *count = 2;
+            } else {
+                (*data).queue_count = 4;
+                *count = FAMILY_COUNT.get();
+            }
+        }
+    }
+
+    unsafe extern "system" fn properties(
+        _: vk::PhysicalDevice,
+        props: *mut vk::PhysicalDeviceProperties2<'_>,
+    ) {
+        // SAFETY: a valid output was supplied by inspect.
+        unsafe { (*props).properties.vendor_id = 0x1002 };
+    }
+
+    unsafe extern "system" fn features(
+        _: vk::PhysicalDevice,
+        features: *mut vk::PhysicalDeviceFeatures2<'_>,
+    ) {
+        // SAFETY: maintenance_supported supplies this exact output chain.
+        unsafe {
+            (*(*features)
+                .p_next
+                .cast::<vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT<'_>>())
+            .swapchain_maintenance1 = vk::TRUE
+        };
+    }
+
+    unsafe extern "system" fn create(
+        _: vk::PhysicalDevice,
+        _: *const vk::DeviceCreateInfo<'_>,
+        _: *const vk::AllocationCallbacks<'_>,
+        _: *mut vk::Device,
+    ) -> Status {
+        FAILED
+    }
+
+    unsafe extern "system" fn resolve(
+        instance: vk::Instance,
+        name: *const c_char,
+    ) -> vk::PFN_vkVoidFunction {
+        if instance.as_raw() != 1 {
+            return None;
+        }
+        // SAFETY: lookup passes static names and restores the named type.
+        unsafe {
+            match CStr::from_ptr(name).to_bytes() {
+                b"vkGetPhysicalDeviceQueueFamilyProperties" => Some(mem::transmute::<
+                    vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties,
+                    unsafe extern "system" fn(),
+                >(families)),
+                b"vkEnumerateDeviceExtensionProperties" => Some(mem::transmute::<
+                    vk::PFN_vkEnumerateDeviceExtensionProperties,
+                    unsafe extern "system" fn(),
+                >(extensions)),
+                b"vkGetPhysicalDeviceProperties2KHR" if OPTIONAL.get() => {
+                    Some(mem::transmute::<
+                        vk::PFN_vkGetPhysicalDeviceProperties2,
+                        unsafe extern "system" fn(),
+                    >(properties))
+                }
+                b"vkGetPhysicalDeviceFeatures2KHR" if OPTIONAL.get() => {
+                    Some(mem::transmute::<
+                        vk::PFN_vkGetPhysicalDeviceFeatures2,
+                        unsafe extern "system" fn(),
+                    >(features))
+                }
+                b"vkCreateDevice" => Some(mem::transmute::<
+                    vk::PFN_vkCreateDevice,
+                    unsafe extern "system" fn(),
+                >(create)),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn retry_discards_partial_answers_and_honors_limits() {
+        let handle = vk::PhysicalDevice::from_raw(9);
+        for (limit, incomplete, failure, attempts, expected) in [
+            (0, 0, Status::SUCCESS, 1, Ok(0)),
+            (2, 2, Status::SUCCESS, 3, Ok(1)),
+            (2, 3, Status::SUCCESS, 3, Err(Status::INCOMPLETE)),
+            (4097, 0, Status::SUCCESS, 1, Err(FAILED)),
+            (
+                2,
+                0,
+                Status::ERROR_DEVICE_LOST,
+                1,
+                Err(Status::ERROR_DEVICE_LOST),
+            ),
+        ] {
+            ATTEMPTS.set(0);
+            INCOMPLETE.set(incomplete);
+            LIMIT.set(limit);
+            FAIL.set(failure);
+            // SAFETY: simulated device and query only.
+            let result = unsafe { enumerate(handle, extensions) };
+            assert_eq!(result.map(|v| v.len()), expected);
+            assert_eq!(ATTEMPTS.get(), attempts);
+        }
+    }
+
+    #[test]
+    fn uses_the_owning_instance_and_optional_khr_aliases() {
+        let mut parent = Instance {
+            handle: vk::Instance::null(),
+            get_proc: resolve,
+        };
+        let handle = vk::PhysicalDevice::from_raw(7);
+        // SAFETY: all resolutions and physical device queries are fake.
+        unsafe {
+            assert!(Commands::load(&parent).is_err());
+            parent.handle = vk::Instance::from_raw(1);
+            for optional in [true, false] {
+                OPTIONAL.set(optional);
+                let commands = Commands::load(&parent).unwrap();
+                let physical = commands.inspect(handle).unwrap();
+                assert_eq!(physical.families.len(), 1);
+                assert_eq!(physical.families[0].queue_count, 4);
+                assert_eq!(physical.extensions[0].spec_version, 7);
+                assert_eq!(physical.vendor, if optional { 0x1002 } else { 0 });
+                assert_eq!(commands.maintenance_supported(&physical), optional);
+            }
+            let commands = Commands::load(&parent).unwrap();
+            for count in [0, 3] {
+                FAMILY_COUNT.set(count);
+                assert_eq!(commands.inspect(handle).err(), Some(FAILED));
+            }
+        }
+    }
+}

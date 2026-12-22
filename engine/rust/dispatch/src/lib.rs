@@ -9,6 +9,7 @@ mod device_sizes;
 pub mod extensions;
 mod features;
 pub mod loader;
+pub mod physical;
 pub mod present;
 pub mod queues;
 pub mod registry;
