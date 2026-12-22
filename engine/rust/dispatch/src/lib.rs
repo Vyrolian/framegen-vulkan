@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Per-queue dispatch helpers. No Vulkan loader or global layer state.
+//! Layer ABI helpers. No linked Vulkan loader or global layer state.
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod acquire;
+pub mod loader;
 pub mod present;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
