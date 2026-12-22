@@ -369,8 +369,7 @@ int main() {
     const auto current = fixedProfile();
     auto staticRequest = current;
     staticRequest.gpu = "1002:744c";
-    staticRequest.ultra_performance = true;
-    staticRequest.flow_scale = ls::GameConfDefaults::ultraPerformanceFlowScale;
+    staticRequest.flow_scale = 0.75F;
     staticRequest.performance_mode = true;
     staticRequest.frame_generation_provisioned = false;
     staticRequest.swapchain_image_count_compatibility = true;
@@ -378,16 +377,13 @@ int main() {
     expect(staticProjection.restartRequired() &&
             staticProjection.gpuSelectionPending &&
             staticProjection.frameGenerationProvisioningPending &&
-            staticProjection.ultraPerformancePending &&
             staticProjection.swapchainImageCountCompatibilityPending &&
             staticProjection.runtimeProfile.gpu == current.gpu &&
             staticProjection.runtimeProfile.frame_generation_provisioned ==
                 current.frame_generation_provisioned &&
-            staticProjection.runtimeProfile.ultra_performance ==
-                current.ultra_performance &&
-            staticProjection.runtimeProfile.flow_scale == current.flow_scale &&
+            staticProjection.runtimeProfile.flow_scale == staticRequest.flow_scale &&
             staticProjection.runtimeProfile.performance_mode ==
-                current.performance_mode &&
+                staticRequest.performance_mode &&
             staticProjection.runtimeProfile
                 .swapchain_image_count_compatibility ==
                     current.swapchain_image_count_compatibility,
@@ -571,38 +567,28 @@ int main() {
             mixedPlan.appliedProfile.base_fps_cap == 55,
         "Independent recreation and process deferrals were not both retained");
 
-    next = current;
-    next.ultra_performance = true;
-    expect(ls::effectiveFlowScale(next) ==
-            ls::GameConfDefaults::ultraPerformanceFlowScale &&
-            ls::effectivePerformanceMode(next),
-        "Ultra Performance must force 70% flow and the lighter model");
-    decision = classifyProfileUpdate(current, next, 3, true);
-    expect(decision.action ==
-            ProfileUpdateAction::DeferUntilProcessRestart &&
-            decision.processRestartDeferred &&
-            !decision.swapchainRecreationDeferred &&
-            !liveProfileResourceRecreationAvailable(decision, true),
-        "Ultra Performance changes must never apply to a live context");
-
-    auto runningUltra = current;
-    runningUltra.ultra_performance = true;
-    runningUltra.flow_scale = ls::GameConfDefaults::ultraPerformanceFlowScale;
-    runningUltra.performance_mode = true;
-    auto updatedRunningUltra = runningUltra;
-    updatedRunningUltra.base_fps_cap = 60;
-    decision = classifyProfileUpdate(runningUltra, updatedRunningUltra, 2, true);
+    auto lighter = current;
+    lighter.flow_scale = 0.7F;
+    lighter.performance_mode = true;
+    const auto recreated = profileForExistingBackend(lighter, current);
+    expect(recreated.flow_scale == lighter.flow_scale &&
+            recreated.performance_mode == lighter.performance_mode &&
+            !backendProfileChangePending(current, lighter),
+        "Flow Scale and Performance Mode must survive recreation without a process restart");
+    auto updatedLighter = lighter;
+    updatedLighter.base_fps_cap = 60;
+    decision = classifyProfileUpdate(lighter, updatedLighter, 2, true);
     expect(decision.action == ProfileUpdateAction::ApplyLive &&
             decision.baseFpsCapChanged &&
             !decision.processRestartDeferred,
-        "Compatible cap changes must remain live inside Ultra Performance");
-    updatedRunningUltra.multiplier = 4;
-    decision = classifyProfileUpdate(runningUltra, updatedRunningUltra, 2, true);
+        "Cap changes must remain live with a reduced flow scale and lighter model");
+    updatedLighter.multiplier = 4;
+    decision = classifyProfileUpdate(lighter, updatedLighter, 2, true);
     expect(decision.action == ProfileUpdateAction::ApplyLive &&
             decision.swapchainRecreationDeferred &&
             decision.generatedFrameCapacityExceeded &&
             liveProfileResourceRecreationAvailable(decision, true),
-        "Ultra Performance capacity growth must preserve live policy while requesting recreation");
+        "A larger multiplier with the lighter model must preserve live cap changes");
 
     LiveProfileResourceRecreation resourceRecreation;
     const auto resourceChangeStarted =
@@ -665,19 +651,6 @@ int main() {
             decision.frameGenerationBackendChanged &&
             decision.frameGenerationChanged,
         "A combined resource and frame-generation update must apply the safe subset and retain every deferral");
-
-    auto equivalentUltra = current;
-    equivalentUltra.flow_scale = ls::GameConfDefaults::ultraPerformanceFlowScale;
-    equivalentUltra.performance_mode = true;
-    auto equivalentUltraEnabled = equivalentUltra;
-    equivalentUltraEnabled.ultra_performance = true;
-    decision = classifyProfileUpdate(
-        equivalentUltra, equivalentUltraEnabled, 3, true
-    );
-    expect(decision.action == ProfileUpdateAction::DeferUntilProcessRestart &&
-            decision.processRestartDeferred &&
-            !decision.swapchainRecreationDeferred,
-        "Ultra Performance must require restart even when model settings already match");
 
     next = current;
     next.name = "Renamed";
@@ -809,10 +782,6 @@ int main() {
             generatedFrameCapacityForActivePolicy(unprovisioned) == 0 &&
             !effectiveFrameGenerationEnabled(unprovisioned),
         "an unprovisioned profile must own no generated-frame work");
-    auto fixedUltra = fixed;
-    fixedUltra.ultra_performance = true;
-    expect(generatedFrameCapacityForProfile(fixedUltra) == 1,
-        "Fixed 2x Ultra Performance must allocate only its active output");
     expect(fixedGeneratedFrameCount(2, 2) == 1,
         "Fixed 2x must schedule one frame even with two reserved outputs");
     expect(fixedGeneratedFrameCount(3, 2) == 2,

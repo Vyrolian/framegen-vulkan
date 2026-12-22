@@ -124,10 +124,7 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
                 optical_flow: legacy("optical_flow", true),
             },
         },
-        device: Device {
-            gpu: None,
-            ultra: flag("ultra_performance", false),
-        },
+        device: Device { gpu: None },
         resources: Resources {
             multiplier: multiplier(integer("multiplier", 2)?)?,
             scale,
@@ -200,10 +197,7 @@ impl Config {
                     allow_fp16: get("FGVK_NO_FP16").is_some_and(|s| !s.is_empty() && s != "1"),
                 },
             },
-            device: Device {
-                gpu: None,
-                ultra: one("FGVK_ULTRA_PERFORMANCE"),
-            },
+            device: Device { gpu: None },
             resources: Resources {
                 multiplier: multiplier(
                     get("FGVK_MULTIPLIER")

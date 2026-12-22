@@ -69,10 +69,8 @@ ProfileUpdateDecision Swapchain::updateProfile(
         this->frameGenerationTransition.request(
             request, runtimeStateRevision, std::chrono::milliseconds(500)
         );
-    } else if (ls::effectiveFlowScale(this->profile) ==
-                ls::effectiveFlowScale(nextProfile) &&
-            ls::effectivePerformanceMode(this->profile) ==
-                ls::effectivePerformanceMode(nextProfile) &&
+    } else if (this->profile.flow_scale == nextProfile.flow_scale &&
+            this->profile.performance_mode == nextProfile.performance_mode &&
             requestedGeneratedFrameCapacity <=
                 this->generatedCapacity()) {
         this->frameGenerationTransition.cancel();

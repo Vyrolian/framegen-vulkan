@@ -55,7 +55,6 @@ namespace {
             left.swapchain_image_count_compatibility ==
                 right.swapchain_image_count_compatibility &&
             left.base_fps_cap == right.base_fps_cap &&
-            left.ultra_performance == right.ultra_performance &&
             left.flow_scale == right.flow_scale &&
             left.performance_mode == right.performance_mode &&
             left.pacing == right.pacing &&
@@ -385,8 +384,6 @@ int main() {
             defaults.swapchain_image_count_compatibility ==
                 ls::GameConfDefaults::swapchainImageCountCompatibility &&
             defaults.base_fps_cap == ls::GameConfDefaults::baseFpsCap &&
-            defaults.ultra_performance ==
-                ls::GameConfDefaults::ultraPerformance &&
             defaults.flow_scale == ls::GameConfDefaults::flowScale &&
             defaults.performance_mode ==
                 ls::GameConfDefaults::performanceMode &&
@@ -503,13 +500,9 @@ int main() {
             config.get().profiles().front()
                 .swapchain_image_count_compatibility,
         "The accepted configuration must expose provisioning and image-count compatibility");
-    expect(config.get().profiles().front().ultra_performance &&
-            config.get().profiles().front().flow_scale == 0.95F &&
-            !config.get().profiles().front().performance_mode &&
-            ls::effectiveFlowScale(config.get().profiles().front()) ==
-                ls::GameConfDefaults::ultraPerformanceFlowScale &&
-            ls::effectivePerformanceMode(config.get().profiles().front()),
-        "Ultra Performance must preserve saved settings while overriding backend construction");
+    expect(config.get().profiles().front().flow_scale == 0.95F &&
+            !config.get().profiles().front().performance_mode,
+        "A retired preset must leave the saved scale and model unchanged");
     expect(config.get().profiles().front().multiplier == 2,
         "Unknown legacy options must be inert without disturbing known defaults");
 
@@ -517,7 +510,8 @@ int main() {
     config.get().write(canonicalPath);
     const auto canonicalConfiguration = readText(canonicalPath);
     expect(canonicalConfiguration.find("removed_global_option") == std::string::npos &&
-            canonicalConfiguration.find("removed_profile_option") == std::string::npos,
+            canonicalConfiguration.find("removed_profile_option") == std::string::npos &&
+            canonicalConfiguration.find("ultra_performance") == std::string::npos,
         "A canonical Renderer write must remove unknown legacy options");
     const ls::ConfigFile canonicalConfig(canonicalPath);
     expect(std::ranges::equal(
@@ -805,13 +799,17 @@ flow_scale = 0.95
     unsetenv("FGVK_NO_FP16");
     setenv("FGVK_BASE_FPS_CAP", "30", 1);
     setenv("FGVK_FRAME_GENERATION_PROVISIONED", "0", 1);
+    unsetenv("FGVK_FLOW_SCALE");
+    unsetenv("FGVK_PERFORMANCE_MODE");
     setenv("FGVK_ULTRA_PERFORMANCE", "1", 1);
     setenv("FGVK_SWAPCHAIN_IMAGE_COUNT_COMPATIBILITY", "1", 1);
     const ls::WatchedConfig environmentConfig;
     expect(!environmentConfig.get().profiles().front()
                 .frame_generation_provisioned &&
             environmentConfig.get().profiles().front().base_fps_cap == 30 &&
-            environmentConfig.get().profiles().front().ultra_performance &&
+            environmentConfig.get().profiles().front().flow_scale ==
+                ls::GameConfDefaults::flowScale &&
+            !environmentConfig.get().profiles().front().performance_mode &&
             environmentConfig.get().profiles().front()
                 .swapchain_image_count_compatibility,
         "Environment configuration must expose the cap and swapchain policy");

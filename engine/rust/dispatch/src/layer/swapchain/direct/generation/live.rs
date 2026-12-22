@@ -62,7 +62,6 @@ impl Profiles {
             || p.startup.image_compatibility
             || (!p.startup.backend.optical_flow && p.startup.backend.dll.is_none())
             || p.device.gpu.is_some()
-            || p.device.ultra
         {
             return Err(UNSUPPORTED);
         }
@@ -77,10 +76,7 @@ impl Profiles {
                 },
                 ..p.startup
             },
-            device: Device {
-                gpu: None,
-                ..p.device
-            },
+            device: Device { gpu: None },
             ..p
         };
         Ok(Self {

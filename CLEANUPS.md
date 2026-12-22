@@ -2,7 +2,9 @@
 
 This document owns framegen-vulkan's transitional compatibility and cleanup policy. It is not a general backlog. Add an entry when a change temporarily accepts, imports, rewrites, or rejects an older persisted representation and remove the entry when the compatibility code is removed.
 
-The persisted `allow_fp16` boolean remains the canonical global precision choice; upgrades preserve both true and false values. The corrected runtime applies false even under Ultra Performance and across LSFG and framegen-vulkan Scaler, and reports unavailable true requests rather than silently selecting FP32. No stored-value rewrite is needed or performed.
+The persisted `allow_fp16` boolean remains the canonical global precision choice; upgrades preserve both true and false values. LSFG and framegen-vulkan Scaler honor false and report unavailable FP16 requests. No stored-value rewrite is needed or performed.
+
+The Renderer ignores the retired `ultra_performance` key and `FGVK_ULTRA_PERFORMANCE` variable. Its canonical writer omits the key. Existing files need no migration.
 
 AC/battery profile tables (`[profile.handheld]` and `[profile.docked]`) are retired, accepted and ignored.
 

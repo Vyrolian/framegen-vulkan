@@ -262,7 +262,6 @@ namespace {
     void applyOpticalFlowProfile(ls::GameConf& profile) {
         profile.flow_scale = 1.0F;
         profile.performance_mode = false;
-        profile.ultra_performance = false;
     }
 }
 
@@ -354,14 +353,6 @@ Root::Root() {
             std::cerr << "(identified via fallback)\n";
             break;
     }
-    if (this->active_profile->ultra_performance) {
-        std::cerr << "framegen-vulkan: Ultra Performance active: flow_scale="
-                  << ls::effectiveFlowScale(*this->active_profile)
-                  << "; lighter_model="
-                  << ls::effectivePerformanceMode(*this->active_profile)
-                  << "; resources=active-policy"
-                  << "; compatible_profile_reload=live\n";
-    }
     if (this->active_profile->swapchain_image_count_compatibility) {
         std::cerr << "framegen-vulkan: Game Swapchain Images compatibility "
                      "active: policy=application-minimum; lifetime=process; "
@@ -396,18 +387,12 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
         : std::nullopt;
     if (requestedProfile && this->backendAtStartup.optical_flow)
         applyOpticalFlowProfile(*requestedProfile);
-    const bool activeUltraPerformance = this->active_profile &&
-        this->active_profile->ultra_performance;
-    const bool requestedUltraPerformance = requestedProfile &&
-        requestedProfile->ultra_performance;
 
     auto runtimeProfile = requestedProfile;
     bool profileProcessRestartRequired = runtimeProfile && runtimeProfile->backend != this->backendAtStartup;
     if (runtimeProfile)
         runtimeProfile->backend = this->backendAtStartup;
     bool frameGenerationProvisioningPending = false;
-    bool ultraPerformancePending =
-        activeUltraPerformance != requestedUltraPerformance;
     bool swapchainImageCountCompatibilityPending = false;
     if (runtimeProfile && this->active_profile) {
         auto projection = projectProcessStaticProfileForLiveUpdate(
@@ -418,7 +403,6 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
         *runtimeProfile = std::move(projection.runtimeProfile);
         frameGenerationProvisioningPending =
             projection.frameGenerationProvisioningPending;
-        ultraPerformancePending = projection.ultraPerformancePending;
         swapchainImageCountCompatibilityPending =
             projection.swapchainImageCountCompatibilityPending;
         profileProcessRestartRequired |= projection.restartRequired();
@@ -443,12 +427,6 @@ ConfigurationUpdateResult Root::update(const bool forceConfigurationPoll) {
                      "deferred; restart the game to change LSFG device "
                      "interop and backend ownership; 0x and compatible "
                      "profile changes remain live\n";
-    }
-    if (ultraPerformancePending) {
-        profileProcessRestartRequired = true;
-        std::cerr << "framegen-vulkan: Ultra Performance toggle deferred; "
-                     "restart the game to apply its model and "
-                     "resource policy; compatible profile changes remain live\n";
     }
     if (swapchainImageCountCompatibilityPending) {
         std::cerr << "framegen-vulkan: Game Swapchain Images compatibility "

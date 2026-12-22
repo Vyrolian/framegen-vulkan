@@ -83,7 +83,6 @@ The Adaptive keys `adaptive`, `adaptive_max_multiplier`, `adaptive_auto_base_fps
 | --- | --- | --- |
 | `flow_scale` | `0.8` | LSFG motion-estimation resolution from 0.25–1.0. Lower values reduce GPU cost and may reduce quality. |
 | `performance_mode` | `false` | Uses the lighter LSFG model. |
-| `ultra_performance` | `false` | Restart-bound lighter preset using 70% Flow Scale and the lighter model. Respects the profile's precision choice. |
 | `gpu` | Automatic | Optional GPU name, vendor/device ID, or PCI bus ID. Cross-GPU Frame Generation is unsupported. |
 | `pacing` | `none` | Compatibility field; `none` is the only supported value. |
 
@@ -122,7 +121,7 @@ Set `FGVK_ENV=1` to build one profile from environment variables instead of TOML
 - backend: `FGVK_DLL_PATH`, `FGVK_NO_FP16` (`0` requests FP16, `1` or unset uses FP32);
 - Fixed and identity: `FGVK_GPU`, `FGVK_MULTIPLIER`, `FGVK_FRAME_GENERATION_PROVISIONED`, `FGVK_FRAME_GENERATION_ENABLED`, `FGVK_BASE_FPS_CAP`;
 - Compatibility: `FGVK_SWAPCHAIN_IMAGE_COUNT_COMPATIBILITY`; and
-- resources: `FGVK_ULTRA_PERFORMANCE`, `FGVK_FLOW_SCALE`, `FGVK_PERFORMANCE_MODE`, `FGVK_PACING`.
+- resources: `FGVK_FLOW_SCALE`, `FGVK_PERFORMANCE_MODE`, `FGVK_PACING`.
 
 
 The worker acquires the lower swapchain image at delivery time for paced output across present modes and window systems: it acquires, queues the final copy and presents each generated or real output at its scheduled slot. Frame generation can still run on the game queue into internal images. The Vulkan driver chooses the image index. Direct frame generation can request a third lower image for a two-image game swapchain. With IMMEDIATE, MAILBOX or FIFO_LATEST_READY, the worker checks once at the start of each batch whether the next batch on that swapchain is already ready. If so, it skips the stale batch’s generated frames and releases its private real image without waiting for any output slots. A batch that has started presenting runs to completion. If the real already owns a lower image or requires driver delivery, it takes the first freed slot.

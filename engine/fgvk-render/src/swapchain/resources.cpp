@@ -304,8 +304,8 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
                 std::pair{resources.sourceImages[0].handle(), resources.sourceImages[1].handle()},
                 destinations, resources.syncSemaphore->handle(),
                 extent.width, extent.height, pipeline.encoding,
-                1.0F / ls::effectiveFlowScale(resourceProfile),
-                ls::effectivePerformanceMode(resourceProfile), renderSlotDepth
+                1.0F / resourceProfile.flow_scale,
+                resourceProfile.performance_mode, renderSlotDepth
             )),
             [backend = &backendInstance](ls::R<backend::Context>& context) {
                 backend->closeContext(context);
@@ -338,8 +338,8 @@ Swapchain::buildFrameGenerationResources(const vk::Vulkan& vk,
             (destinationScope.release(), destinationFds),
             (syncScope.release(), syncFd),
             extent.width, extent.height, pipeline.encoding,
-            1.0F / ls::effectiveFlowScale(resourceProfile),
-            ls::effectivePerformanceMode(resourceProfile), renderSlotDepth
+            1.0F / resourceProfile.flow_scale,
+            resourceProfile.performance_mode, renderSlotDepth
         )),
         [backend = &backendInstance](ls::R<backend::Context>& context) {
             backend->closeContext(context);
@@ -470,9 +470,8 @@ bool Swapchain::applyPendingFrameGenerationResources(
 
     std::cerr << "framegen-vulkan: frame-generation resources changed live: "
               << "generated_capacity=" << this->generatedCapacity()
-              << "; flow_scale=" << ls::effectiveFlowScale(this->profile)
-              << "; lighter_model="
-              << ls::effectivePerformanceMode(this->profile)
+              << "; flow_scale=" << this->profile.flow_scale
+              << "; lighter_model=" << this->profile.performance_mode
               << "; transition=private-context\n";
     return true;
 }

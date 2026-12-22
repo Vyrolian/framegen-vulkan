@@ -55,13 +55,11 @@ namespace fgvk::layer {
         ls::GameConf runtimeProfile;
         bool gpuSelectionPending{false};
         bool frameGenerationProvisioningPending{false};
-        bool ultraPerformancePending{false};
         bool swapchainImageCountCompatibilityPending{false};
 
         [[nodiscard]] bool restartRequired() const {
             return this->gpuSelectionPending ||
                 this->frameGenerationProvisioningPending ||
-                this->ultraPerformancePending ||
                 this->swapchainImageCountCompatibilityPending;
         }
     };
@@ -81,8 +79,6 @@ namespace fgvk::layer {
             .frameGenerationProvisioningPending =
                 requested.frame_generation_provisioned !=
                     frameGenerationProvisionedAtStartup,
-            .ultraPerformancePending = requested.ultra_performance !=
-                current.ultra_performance,
             .swapchainImageCountCompatibilityPending =
                 requested.swapchain_image_count_compatibility !=
                     swapchainImageCountCompatibilityConfiguredAtStartup,
@@ -92,13 +88,6 @@ namespace fgvk::layer {
         if (projection.frameGenerationProvisioningPending) {
             projection.runtimeProfile.frame_generation_provisioned =
                 frameGenerationProvisionedAtStartup;
-        }
-        if (projection.ultraPerformancePending) {
-            projection.runtimeProfile.ultra_performance =
-                current.ultra_performance;
-            projection.runtimeProfile.flow_scale = current.flow_scale;
-            projection.runtimeProfile.performance_mode =
-                current.performance_mode;
         }
         if (projection.swapchainImageCountCompatibilityPending) {
             projection.runtimeProfile.swapchain_image_count_compatibility =
@@ -119,8 +108,8 @@ namespace fgvk::layer {
     }
 
     struct RecreatedProfileResourceKey {
-        float effectiveFlowScale{ls::GameConfDefaults::flowScale};
-        bool effectivePerformanceMode{false};
+        float flowScale{ls::GameConfDefaults::flowScale};
+        bool performanceMode{false};
         size_t requiredGeneratedFrameCapacity{0};
 
         friend bool operator==(
@@ -131,8 +120,8 @@ namespace fgvk::layer {
     [[nodiscard]] inline RecreatedProfileResourceKey recreatedProfileResourceKey(
             const ls::GameConf& profile) {
         return {
-            .effectiveFlowScale = ls::effectiveFlowScale(profile),
-            .effectivePerformanceMode = ls::effectivePerformanceMode(profile),
+            .flowScale = profile.flow_scale,
+            .performanceMode = profile.performance_mode,
             .requiredGeneratedFrameCapacity =
                 generatedFrameCapacityForActivePolicy(profile),
         };
@@ -279,18 +268,13 @@ namespace fgvk::layer {
             const ls::GameConf& backendProfile) {
         auto applied = requested;
         applied.gpu = backendProfile.gpu;
-        applied.ultra_performance = backendProfile.ultra_performance;
         return applied;
     }
 
     [[nodiscard]] inline bool backendProfileChangePending(
             const std::optional<ls::GameConf>& backendProfile,
             const ls::GameConf& requestedProfile) {
-        return backendProfile && (
-            backendProfile->gpu != requestedProfile.gpu ||
-            backendProfile->ultra_performance !=
-                requestedProfile.ultra_performance
-        );
+        return backendProfile && backendProfile->gpu != requestedProfile.gpu;
     }
 
     /// Preserve the user's live Frame Generation switch.
@@ -403,10 +387,8 @@ namespace fgvk::layer {
         bool swapchainRecreationDeferred = false;
         bool processRestartDeferred = false;
 
-        // GPU, Frame Generation provisioning, and Ultra Performance participate
-        // in process-wide backend or Vulkan-layer construction. A natural
-        // application swapchain recreation reuses those process owners and
-        // therefore cannot satisfy any of these changes.
+        // GPU selection and Frame Generation provisioning belong to the
+        // process. A new swapchain reuses the existing device and backend.
         if (current.gpu != next.gpu) {
             applied.gpu = current.gpu;
             processRestartDeferred = true;
@@ -417,18 +399,10 @@ namespace fgvk::layer {
                 current.frame_generation_provisioned;
             processRestartDeferred = true;
         }
-        if (current.ultra_performance != next.ultra_performance) {
-            applied.ultra_performance = current.ultra_performance;
-            applied.flow_scale = current.flow_scale;
-            applied.performance_mode = current.performance_mode;
-            processRestartDeferred = true;
-        }
 
         const bool frameGenerationBackendChanged =
-            (current.ultra_performance == next.ultra_performance && (
-            ls::effectiveFlowScale(current) != ls::effectiveFlowScale(next) ||
-            ls::effectivePerformanceMode(current) !=
-                ls::effectivePerformanceMode(next)));
+            current.flow_scale != next.flow_scale ||
+            current.performance_mode != next.performance_mode;
         const bool generatedCapacityExceeded =
             generatedFrameCapacityForActivePolicy(next) >
                 generatedFrameCapacity;
@@ -442,13 +416,8 @@ namespace fgvk::layer {
         // pacing shapes the game-owned swapchain. They remain at their
         // actually applied values until recreation completes inside an
         // already compatible process.
-        if (ls::effectiveFlowScale(current) !=
-                ls::effectiveFlowScale(applied)) {
+        if (frameGenerationBackendChanged) {
             applied.flow_scale = current.flow_scale;
-            swapchainRecreationDeferred |= !frameGenerationPrivateRebuild;
-        }
-        if (ls::effectivePerformanceMode(current) !=
-                ls::effectivePerformanceMode(applied)) {
             applied.performance_mode = current.performance_mode;
             swapchainRecreationDeferred |= !frameGenerationPrivateRebuild;
         }

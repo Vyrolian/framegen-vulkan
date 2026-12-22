@@ -40,7 +40,6 @@ frame_generation_provisioned = true
 frame_generation_enabled = true
 swapchain_image_count_compatibility = false
 base_fps_cap = 0
-ultra_performance = false
 flow_scale = 0.85
 performance_mode = true
 pacing = 'none' # see the wiki for more info
@@ -71,7 +70,6 @@ ConfigFile::ConfigFile() {
         .swapchain_image_count_compatibility =
             GameConfDefaults::swapchainImageCountCompatibility,
         .base_fps_cap = GameConfDefaults::baseFpsCap,
-        .ultra_performance = GameConfDefaults::ultraPerformance,
         .flow_scale = 0.85F,
         .performance_mode = true,
         .pacing = GameConfDefaults::pacing
@@ -172,9 +170,6 @@ namespace {
                     GameConfDefaults::swapchainImageCountCompatibility
                 ),
             .base_fps_cap = tbl["base_fps_cap"].value_or(GameConfDefaults::baseFpsCap),
-            .ultra_performance = tbl["ultra_performance"].value_or(
-                GameConfDefaults::ultraPerformance
-            ),
             .flow_scale = tbl["flow_scale"].value_or(GameConfDefaults::flowScale),
             .performance_mode = tbl["performance_mode"].value_or(
                 GameConfDefaults::performanceMode
@@ -220,7 +215,6 @@ namespace {
             conf.swapchain_image_count_compatibility
         );
         profile.insert("base_fps_cap", static_cast<int64_t>(conf.base_fps_cap));
-        profile.insert("ultra_performance", conf.ultra_performance);
         profile.insert("flow_scale", conf.flow_scale);
         profile.insert("performance_mode", conf.performance_mode);
         if (conf.backend.dll)
@@ -250,7 +244,6 @@ namespace {
             .swapchain_image_count_compatibility =
                 GameConfDefaults::swapchainImageCountCompatibility,
             .base_fps_cap = GameConfDefaults::baseFpsCap,
-            .ultra_performance = GameConfDefaults::ultraPerformance,
             .flow_scale = GameConfDefaults::flowScale,
             .performance_mode = GameConfDefaults::performanceMode,
             .pacing = GameConfDefaults::pacing
@@ -280,9 +273,6 @@ namespace {
             conf.base_fps_cap = static_cast<uint32_t>(std::stoul(base_fps_cap));
         const char* flow_scale = std::getenv("FGVK_FLOW_SCALE");
         if (flow_scale) conf.flow_scale = std::stof(flow_scale);
-        const char* ultra_performance = std::getenv("FGVK_ULTRA_PERFORMANCE");
-        if (ultra_performance)
-            conf.ultra_performance = std::string(ultra_performance) == "1";
         const char* performance = std::getenv("FGVK_PERFORMANCE_MODE");
         if (performance) conf.performance_mode = std::string(performance) == "1";
         const char* pacing = std::getenv("FGVK_PACING");

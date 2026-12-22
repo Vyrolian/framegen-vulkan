@@ -15,10 +15,7 @@ const BASE: Profile<'static> = Profile {
             optical_flow: true,
         },
     },
-    device: Device {
-        gpu: None,
-        ultra: false,
-    },
+    device: Device { gpu: None },
     resources: Resources {
         multiplier: Multiplier::Two,
         scale: 1.0,
@@ -65,15 +62,12 @@ fn projected_updates_match_cpp() {
         let scenario = fields[2];
         let mut current = BASE;
         current.enabled = base & 1 != 0;
-        current.device.ultra = base & 2 != 0;
+        current.resources.lighter = base & 2 != 0;
         let mut next = current;
         next.device.gpu = (bits & 1 != 0).then_some("secondary");
         next.startup.provisioned = bits & 2 == 0;
         next.startup.image_compatibility = bits & 4 != 0;
-        next.device.ultra ^= bits & 8 != 0;
-        if bits & 16 != 0 {
-            next.resources.scale = 0.5;
-        }
+        next.resources.scale = [1.0, 0.875, 0.5, 0.625][((bits >> 3) & 3) as usize];
         next.resources.lighter = bits & 32 != 0;
         next.enabled ^= bits & 64 != 0;
         if bits & 128 != 0 {
@@ -111,12 +105,10 @@ fn projected_updates_match_cpp() {
             pending.gpu as u32,
             pending.provisioning as u32,
             pending.image_compatibility as u32,
-            pending.ultra as u32,
             (p.device.gpu == current.device.gpu) as u32,
             p.startup.provisioned as u32,
             p.startup.image_compatibility as u32,
-            p.device.ultra as u32,
-            (p.resources.scale == 0.5) as u32,
+            (p.resources.scale * 8.0) as u32,
             p.resources.lighter as u32,
             p.enabled as u32,
             p.base_fps_cap,

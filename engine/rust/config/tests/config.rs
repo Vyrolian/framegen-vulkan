@@ -49,7 +49,25 @@ fn legacy_defaults_and_overrides_are_distinct() {
     assert_eq!((game.demand(), game.effective_cap()), (2, 60));
     assert_eq!(entries[2].profile().reserved(), 0);
     assert_eq!(entries[3].profile().device.gpu, None);
-    assert!(entries[3].profile().device.ultra);
+    assert_eq!(entries[3].profile().resources.scale, 0.8);
+    assert!(!entries[3].profile().resources.lighter);
+}
+
+#[test]
+fn retired_preset_does_not_change_saved_or_environment_settings() {
+    let plain = "version = 2\n[[profile]]\nflow_scale = 0.95\nperformance_mode = false\n";
+    let saved = Config::parse(&format!("{plain}ultra_performance = true\n")).unwrap();
+    assert_eq!(
+        saved.entries()[0].profile(),
+        Config::parse(plain).unwrap().entries()[0].profile()
+    );
+    let old =
+        Config::environment(env(&[("FGVK_ENV", "1"), ("FGVK_ULTRA_PERFORMANCE", "1")])).unwrap();
+    let normal = Config::environment(env(&[("FGVK_ENV", "1")])).unwrap();
+    assert_eq!(
+        old.unwrap().entries()[0].profile(),
+        normal.unwrap().entries()[0].profile()
+    );
 }
 
 #[test]

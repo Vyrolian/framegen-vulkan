@@ -33,7 +33,6 @@ pub struct Startup<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Device<'a> {
     pub gpu: Option<&'a str>,
-    pub ultra: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,7 +55,6 @@ pub struct Profile<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pending {
     pub gpu: bool,
-    pub ultra: bool,
     pub provisioning: bool,
     pub image_compatibility: bool,
     pub backend: bool,
@@ -88,11 +86,6 @@ impl<'a> Profile<'a> {
         if let Some(current) = current {
             runtime.device = current.device;
             pending.gpu = self.device.gpu != current.device.gpu;
-            pending.ultra = self.device.ultra != current.device.ultra;
-            if pending.ultra {
-                runtime.resources.scale = current.resources.scale;
-                runtime.resources.lighter = current.resources.lighter;
-            }
         }
         Projection { runtime, pending }
     }
@@ -129,12 +122,8 @@ impl<'a> Profile<'a> {
     fn key(self, capacity: usize) -> Key {
         Key {
             capacity,
-            scale: if self.device.ultra {
-                0.7
-            } else {
-                self.resources.scale
-            },
-            lighter: self.device.ultra || self.resources.lighter,
+            scale: self.resources.scale,
+            lighter: self.resources.lighter,
         }
     }
     fn active_key(self) -> Key {

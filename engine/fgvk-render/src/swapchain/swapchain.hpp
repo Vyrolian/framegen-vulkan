@@ -385,10 +385,8 @@ namespace fgvk::layer {
             friend bool operator==(
                     const FrameGenerationResourceRequest& left,
                     const FrameGenerationResourceRequest& right) {
-                return ls::effectiveFlowScale(left.profile) ==
-                        ls::effectiveFlowScale(right.profile) &&
-                    ls::effectivePerformanceMode(left.profile) ==
-                        ls::effectivePerformanceMode(right.profile) &&
+                return left.profile.flow_scale == right.profile.flow_scale &&
+                    left.profile.performance_mode == right.profile.performance_mode &&
                     generatedFrameCapacityForProfile(left.profile) ==
                         generatedFrameCapacityForProfile(right.profile);
             }

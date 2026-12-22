@@ -11,12 +11,12 @@ Saving a clone under a new name changes the runtime profile identity without res
 | Boundary | State | Completion |
 | --- | --- | --- |
 | Process start | Frame Generation provisioning, Game Swapchain Images compatibility, layer membership and order, Zink, audio compatibility, and the profile's FP16 precision, backend choice, and DLL path | Start a new game process |
-| Process-wide backend | GPU and Ultra Performance policy | Construct a new backend, normally by restarting the process |
+| Process-wide backend | GPU selection | Construct a new backend, normally by restarting the process |
 | Private FG context | Flow Scale, lighter model, and generated-output capacity | Prepare, drain framegen-vulkan-owned work, and atomically replace |
 | Live policy | Frame Generation `0x`/active execution state, Fixed policy, caps, pacing correction, and cadence controls | Next successful reload and application present |
 | Dormant value | A setting for an inactive mode or unavailable private resource | Save now; apply when its owning mode or resource becomes active |
 
-The process-wide backend is created lazily when the first active swapchain needs it. The profile's precision, backend choice, and DLL path are captured at process start, even when the backend is dormant. Once built, pending GPU and Ultra changes are compared with the actual construction baseline.
+The process-wide backend is created lazily when the first active swapchain needs it. The profile's precision, backend choice, and DLL path are captured at process start, even when the backend is dormant. Once built, pending GPU changes are compared with the actual construction baseline.
 
 ## Update flow
 
@@ -60,11 +60,11 @@ For example, a write that changes Base FPS Cap and Flow Scale applies the cap wh
 | Flow Scale and Lighter FG Model | Private FG replacement | Coalesces for 500 ms, prepares a complete candidate, drains framegen-vulkan-owned work, switches atomically, and warms history. |
 | Generated-output capacity | Private FG replacement when the current WSI pool fits; otherwise recreation | Keeps the old active policy until enough resources and WSI headroom exist. A compatible maintenance1 context may request one. |
 | Pacing | Natural recreation | Does not change a live swapchain or its transport. |
-| DLL, backend choice, FP16, GPU, and Ultra Performance | Restart | Existing contexts retain the actual backend baseline. |
+| DLL, backend choice, FP16 and GPU | Restart | Existing contexts retain the actual backend baseline. |
 | Steam overlay removal, WSI compatibility, external layer, Zink, and ALSA | Restart | These affect discovery or application initialization. |
 | Active profile match | Live for compatible fields | Losing the match disables generation immediately; static differences remain pending. |
 
-Normal profiles reserve capacity for the configured Fixed multiplier. Ultra Performance reserves only its startup-active policy. A later capacity increase can still use private replacement when the lower WSI pool has `application minimum + generated capacity` images; otherwise it remains pending for recreation.
+Profiles reserve capacity for the configured Fixed multiplier. A later capacity increase can still use private replacement when the lower WSI pool has `application minimum + generated capacity` images; otherwise it remains pending for recreation.
 
 ## Private replacement contract
 
@@ -111,7 +111,7 @@ Cadence stalls and low FPS never request swapchain recreation. Live mode, multip
 
 `GeneratedDeliveryWindow` compares requested outputs with outputs queued inside framegen-vulkan's budget. It does not claim compositor scanout. Diagnostics distinguish requested, admitted, scheduled, and delivered counts.
 
-Private Flow Scale, model, or generated-capacity changes retain the old policy while replacement resources are prepared. Capacity growth that does not fit the current WSI pool remains pending for game-owned recreation. [Private replacement contract](#private-replacement-contract) owns that lifecycle. Ultra Performance is a restart-bound resource policy.
+Private Flow Scale, model, or generated-capacity changes retain the old policy while replacement resources are prepared. Capacity growth that does not fit the current WSI pool remains pending for game-owned recreation. [Private replacement contract](#private-replacement-contract) owns that lifecycle.
 
 ## State resets
 
@@ -128,13 +128,11 @@ Reset only state whose assumptions changed:
 
 A broad “configuration changed” reset would discard validated cadence after unrelated edits and is not allowed.
 
-## Frame Generation provisioning, 0x, and Ultra Performance
+## Frame Generation provisioning and 0x
 
 Disabling Frame Generation provisioning before launch omits LSFG device interop and backend/private generation ownership. The Renderer remains dormant when Frame Generation provisioning is off.
 
 The `0x` execution state submits no LSFG model work, generated-image acquisition, or generated presents. The saved cap is dormant. When provisioning is on, the process retains interop, backend, private images, and synchronization so `0x` can return to an active factor live. Failed provisioning leaves real-frame presentation active and reports restart pending.
-
-Ultra Performance remains a process-start policy: the profile's FP16 choice, Flow Scale 0.7, lighter model, active-policy-sized capacity. Compatible live controls still work, but changing Ultra itself waits for restart and cannot partially mutate the active backend.
 
 ## Runtime status and diagnostics
 
@@ -149,9 +147,8 @@ Before adding or changing a field, define:
 3. requested, applied, and construction-baseline state;
 4. behavior in mixed writes and inactive modes;
 5. the smallest scheduler, pacing, history, recovery, or resource reset;
-6. behavior inside an active Ultra Performance process;
-7. diagnostics that prove application; and
-8. portable, sanitizer, Vulkan, hardware, and package evidence.
+6. diagnostics that prove application; and
+7. portable, sanitizer, Vulkan, hardware, and package evidence.
 
 Extend `ProfileUpdatePlan` and the existing transition owner rather than adding a second reload path.
 

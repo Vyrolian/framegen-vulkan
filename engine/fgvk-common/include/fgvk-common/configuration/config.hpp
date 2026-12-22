@@ -41,8 +41,6 @@ namespace ls {
         static constexpr bool frameGenerationEnabled = true;
         static constexpr bool swapchainImageCountCompatibility = false;
         static constexpr uint32_t baseFpsCap = 0;
-        static constexpr bool ultraPerformance = false;
-        static constexpr float ultraPerformanceFlowScale = 0.7F;
         static constexpr float flowScale = 0.8F;
         static constexpr bool performanceMode = false;
         static constexpr Pacing pacing = Pacing::None;
@@ -80,8 +78,6 @@ namespace ls {
         };
         /// maximum application-present rate before frame generation; zero disables it
         uint32_t base_fps_cap{GameConfDefaults::baseFpsCap};
-        /// trade live profile reloads for the lowest supported resource cost
-        bool ultra_performance{GameConfDefaults::ultraPerformance};
         /// non-inverted flow scale
         float flow_scale{GameConfDefaults::flowScale};
         /// use performance mode
@@ -92,20 +88,6 @@ namespace ls {
         /// Advance real presents based on recent GPU marker spacing. Applies live.
         bool real_present_lead{false};
     };
-
-    /// Flow scale selected for backend construction after applying presets.
-    [[nodiscard]] constexpr float effectiveFlowScale(
-            const GameConf& profile) noexcept {
-        return profile.ultra_performance
-            ? GameConfDefaults::ultraPerformanceFlowScale
-            : profile.flow_scale;
-    }
-
-    /// Model selected for backend construction after applying presets.
-    [[nodiscard]] constexpr bool effectivePerformanceMode(
-            const GameConf& profile) noexcept {
-        return profile.ultra_performance || profile.performance_mode;
-    }
 
     /// parsed configuration file
     class ConfigFile {

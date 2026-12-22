@@ -89,8 +89,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 
 | Setting | What it does |
 | --- | --- |
-| `ultra_performance = true` (restart) | Uses 70% Flow Scale and the lighter model. |
-| `flow_scale` | 25–100% motion-estimation resolution; lower saves GPU work at a quality cost. Ultra Performance fixes it at 70%. |
+| `flow_scale` | 25–100% motion-estimation resolution; lower saves GPU work at a quality cost. |
 | `performance_mode = true` | Uses the lighter Frame Generation model, which reduces GPU work with potentially more artifacts. |
 | `allow_fp16` (restart) | FP16 for supported Frame Generation models; `false` uses FP32. |
 | `real_present_lead` (live) | Off by default. When enabled, a real output that follows a generated output can be sent up to 2.5 ms earlier based on recent GPU marker spacing. `FGVK_REAL_PRESENT_LEAD=1` or `0` overrides it. |
@@ -115,7 +114,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 
 | Timing | Common settings |
 | --- | --- |
-| Restart | Enabling `frame_generation_provisioned`; `dll`; `optical_flow`; `allow_fp16`; `gpu`; `ultra_performance`; `swapchain_image_count_compatibility`; launcher compatibility settings |
+| Restart | Enabling `frame_generation_provisioned`; `dll`; `optical_flow`; `allow_fp16`; `gpu`; `swapchain_image_count_compatibility`; launcher compatibility settings |
 | Live | `real_present_lead`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 

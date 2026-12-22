@@ -122,8 +122,8 @@ void Swapchain::openInlineFrameGenerationContext(const vk::Vulkan& vk,
             std::pair{this->sourceImages[0].handle(), this->sourceImages[1].handle()},
             destinations, this->syncSemaphore->handle(),
             extent.width, extent.height, this->colorPipeline.encoding,
-            1.0F / ls::effectiveFlowScale(this->profile),
-            ls::effectivePerformanceMode(this->profile), renderSlotDepth
+            1.0F / this->profile.flow_scale,
+            this->profile.performance_mode, renderSlotDepth
         )),
         [backend = &backend](ls::R<backend::Context>& ctx) {
             backend->closeContext(ctx);
@@ -248,8 +248,8 @@ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance* backend,
                         (syncScope.release(), syncFd),
                         generationExtent.width, generationExtent.height,
                         this->colorPipeline.encoding,
-                        1.0F / ls::effectiveFlowScale(this->profile),
-                        ls::effectivePerformanceMode(this->profile), renderSlotDepth
+                        1.0F / this->profile.flow_scale,
+                        this->profile.performance_mode, renderSlotDepth
                     )),
                     [backend](ls::R<backend::Context>& ctx) {
                         backend->closeContext(ctx);
