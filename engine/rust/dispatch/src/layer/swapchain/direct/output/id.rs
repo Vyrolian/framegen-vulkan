@@ -11,6 +11,7 @@ use std::{
     ptr, slice,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
+pub(in crate::layer::swapchain::direct) use timings::Timing;
 
 // Vulkan-Headers v1.4.365 gives VkPresentId2KHR the same C layout as
 // VkPresentIdKHR. The pinned ash version only names the original tag.
@@ -191,6 +192,13 @@ impl Metadata {
             id: self.id.filter(|_| index == named),
             mode: self.mode.filter(|_| index == 0),
             id_first: self.id_first,
+        }
+    }
+
+    /// The application's own request stays as it is.
+    pub(in crate::layer::swapchain::direct) fn aim(&mut self, at: Option<Timing>) {
+        if let (None, Some(at)) = (self.timing, at) {
+            self.timing = Some(Some(at));
         }
     }
 

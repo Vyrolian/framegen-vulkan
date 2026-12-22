@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Decides whether a swapchain can be managed, and builds it.
 use super::{
-    dmabuf, generation, gpu, output, present, slots, support, vk, Arc, AtomicBool, Direct,
+    aim, dmabuf, generation, gpu, output, present, slots, support, vk, Arc, AtomicBool, Direct,
     Interrupt, Ordering, Pool, Private, Profiles, Result, Route, Scheduled, State, Status, Storage,
     Worker, Write, FAILED, PRESENT_ID2, PRESENT_TIMING, PRESENT_WAIT2, UNSUPPORTED,
 };
@@ -131,6 +131,8 @@ pub(in crate::layer::swapchain) struct Factory {
     pub(in crate::layer::swapchain) transport: Option<Arc<dmabuf::Transport>>,
     /// Compute presentation that the driver does not advertise.
     pub(in crate::layer::swapchain) unadvertised: bool,
+    /// The device can present at absolute times.
+    pub(super) timed: bool,
     /// The device enabled the extensions for direct output.
     pub(super) dma_buf: bool,
     pub(super) get_proc: vk::PFN_vkGetDeviceProcAddr,
@@ -227,6 +229,7 @@ impl Factory {
                 sharing: None,
                 transport: None,
                 unadvertised: false,
+                timed: created.timed,
                 dma_buf: queues.dma_buf,
                 get_proc: lower.get_proc,
                 host: support::Host::load(instance, physical, lower),
@@ -323,6 +326,13 @@ impl Factory {
         foreign
     }
 
+    /// The stage for presents at absolute times, if this surface has them.
+    pub(in crate::layer::swapchain) fn timed_stage(&self, surface: vk::SurfaceKHR) -> Option<u32> {
+        (self.timed && self.transport.is_none())
+            .then(|| self.support.timed_stage(surface))
+            .flatten()
+    }
+
     /// A real frame keeps its image until it is shown. At a target rate that
     /// takes longer, and the application would wait for an image.
     pub(super) fn source_count(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> u32 {
@@ -340,6 +350,7 @@ impl Factory {
         handle: vk::SwapchainKHR,
         app: &vk::SwapchainCreateInfoKHR<'_>,
         modes: Vec<vk::PresentModeKHR>,
+        stage: Option<u32>,
     ) -> Result<()> {
         let f = self.device.fp_v1_0();
         let commands = Commands {
@@ -408,8 +419,15 @@ impl Factory {
                 };
             }
         }
+        let aim = stage.and_then(|stage| {
+            let device = self.device.handle();
+            let access = pool.swapchain().clone();
+            // SAFETY: creation succeeded with the timing flag.
+            unsafe { aim::Aim::new(self.get_proc, device, handle, access, stage) }.ok()
+        });
         let direct = Direct {
             trace,
+            aim,
             sampler: state.origins.sampler(app.surface),
             owner: self.clone(),
             pool,

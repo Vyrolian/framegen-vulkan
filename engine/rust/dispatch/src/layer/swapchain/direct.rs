@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Private swapchain diagnostic. Three copy slots, with a
 //! separate presentation fence and binary wait per lower image.
+mod aim;
 mod batch;
 mod entry;
 pub(super) use entry::Route;
@@ -54,7 +55,7 @@ const UNSUPPORTED: Status = Status::ERROR_FEATURE_NOT_PRESENT;
 // VK_KHR_present_id2 and VK_KHR_present_wait2 postdate ash 0.38.
 const PRESENT_ID2: u32 = 0x40;
 const PRESENT_WAIT2: u32 = 0x80;
-const PRESENT_TIMING: u32 = 0x200;
+pub(super) const PRESENT_TIMING: u32 = 0x200;
 /// Copies in flight.
 const SLOTS: usize = 3;
 /// Batches in flight at most. See `Generator::sets`.
@@ -79,6 +80,8 @@ enum Interrupt {
 pub(super) struct Direct {
     trace: Option<crate::layer::surface::Trace>,
     sampler: Option<crate::layer::surface::Sampler>,
+    /// Present on a compositor that shows outputs at chosen times.
+    aim: Option<aim::Aim>,
     owner: Arc<Factory>,
     pool: Arc<Pool>,
     resources: Storage,
