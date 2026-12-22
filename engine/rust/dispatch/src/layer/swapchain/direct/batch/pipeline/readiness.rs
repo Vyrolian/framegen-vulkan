@@ -9,6 +9,8 @@ use super::{nanoseconds, vk, Duration, Instant, Ordering, Plan, Result, Slots, S
 
 pub(in super::super) enum Outcome {
     Show(Slots),
+    /// The next batch is finished too. Skip the generated outputs of this one.
+    CatchUp(Slots),
     RealOnly,
     Replace,
 }
@@ -124,9 +126,11 @@ impl Plan {
     /// One check at batch start. A later source cannot replace a partially
     /// displayed batch. The worker consumes in order.
     fn superseded(&self, device: &ash::Device) -> Result<bool> {
-        if !self.replaceable {
-            return Ok(false);
-        }
+        Ok(self.replaceable && self.followed(device)?)
+    }
+
+    /// Whether the next batch has finished as well.
+    fn followed(&self, device: &ash::Device) -> Result<bool> {
         let ready = self.generated.ready()?;
         let next = self.published[(self.set + 1) % self.sets].load(Ordering::Acquire);
         // SAFETY: a pending successor uses the same live timeline.
@@ -220,13 +224,30 @@ impl Plan {
                 return Ok(Outcome::Replace);
             }
         }
+        // A finished successor means that a hitch left whole batches of delay
+        // behind. Real frames alone take them back one step each.
+        let real = Batch {
+            samples: Default::default(),
+            step_ns: batch
+                .step_ns
+                .min(batch.span_ns / batch.outputs().max(1) as u64),
+            ..*batch
+        };
+        let behind = self.count > 0 && batch.real && !batch.restart && self.followed(device)?;
+        let batch = if behind { &real } else { batch };
         let ready = Ready {
             arrival: nanoseconds(self.arrival),
             now: nanoseconds(Instant::now()),
             finished,
         };
         let times = display.times(ready, batch).map(release::instant);
-        Ok(Outcome::Show(Slots::exact(times)))
+        let slots = Slots::exact(times);
+        Ok(if behind {
+            display.catch_up();
+            Outcome::CatchUp(slots)
+        } else {
+            Outcome::Show(slots)
+        })
     }
 }
 

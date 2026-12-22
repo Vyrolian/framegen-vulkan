@@ -129,8 +129,14 @@ impl Grid {
         let limited = recent / limits.multiplier as u64;
         if limits.whole {
             self.locked = true;
+            // The long average is steadier, but it remembers a hitch.
             let usual = self.mean(LONG).unwrap_or(target) / limits.multiplier as u64;
-            return (usual.max(limited).max(target), true);
+            let step = if usual.abs_diff(limited) > usual / 10 {
+                limited
+            } else {
+                usual
+            };
+            return (step.max(target), true);
         }
         if limited > target {
             self.locked = true;
@@ -200,7 +206,13 @@ impl Grid {
         if even || points - usize::from(meets) > capacity {
             // End on the source and divide what is left evenly.
             let left = span - self.last;
-            let parts = ((left + step as i64 / 2) / step as i64).clamp(1, capacity as i64 + 1);
+            // More outputs for a long interval would cost a busy GPU more.
+            let most = if limits.whole {
+                capacity.min(limits.multiplier - 1)
+            } else {
+                capacity
+            };
+            let parts = ((left + step as i64 / 2) / step as i64).clamp(1, most as i64 + 1);
             (1..parts).for_each(|i| add(self.last + left * i / parts));
             batch.real = true;
             self.last = 0;
@@ -217,6 +229,8 @@ impl Grid {
 
 /// Batches to observe before spending spare delay.
 const WINDOW: u8 = 16;
+/// After a hitch.
+const BRIEF: u8 = 4;
 
 /// Display times on the output worker.
 #[derive(Default)]
@@ -272,7 +286,8 @@ impl Display {
         }
         let mut next = planned;
         for time in &mut times[..batch.outputs()] {
-            let cut = self.excess.min(step / 32);
+            // A hitch can leave much of it. Take that back sooner.
+            let cut = (self.excess / 12).max(step / 32).min(self.excess);
             self.excess -= cut;
             *time = (next - cut).max(ready);
             next = *time + step;
@@ -281,6 +296,12 @@ impl Display {
             self.slot = Some(next - step);
         }
         times
+    }
+
+    /// Real frames alone are catching up. Measure what is left at once.
+    pub fn catch_up(&mut self) {
+        self.seen = WINDOW - BRIEF;
+        self.spare = None;
     }
 
     /// How far the next output of a batch finished at `ready` is late.

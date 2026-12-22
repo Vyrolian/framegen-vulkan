@@ -153,6 +153,13 @@ impl Group {
                 &self.watched,
             )? {
                 pipeline::Outcome::Show(slots) => Some(slots),
+                pipeline::Outcome::CatchUp(slots) => {
+                    if let Some(trace) = &d.trace {
+                        trace.skipped(generated, Skip::Replaced);
+                    }
+                    (generated, outputs) = (0, 1);
+                    Some(slots)
+                }
                 pipeline::Outcome::RealOnly => {
                     if let Some(trace) = &d.trace {
                         trace.skipped(generated, Skip::Readiness);

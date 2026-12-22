@@ -126,15 +126,27 @@ fn a_raise_has_time_to_settle() {
 /// 74 FPS misses a cap of 80 slightly. The next multiplier would cap it at 60.
 #[test]
 fn a_loose_target_keeps_real_frames() {
-    for (slack, usual) in [(STRICT, 4), (LOOSE, 3)] {
+    for (name, demand, usual) in [("strict", STRICT, 4), ("loose", LOOSE, 3)] {
         let mut lowest = Lowest::default();
         let (mut now, mut seen) = (SECOND, Vec::new());
         while now < 121.0 * SECOND {
-            let multiplier = lowest.source(now as u64, 240.0, slack);
+            let multiplier = lowest.source(now as u64, 240.0, demand);
             seen.push((now / SECOND - 1.0, multiplier));
             now += SECOND / f64::min(74.0, 240.0 / multiplier as f64);
         }
         let part = share(&seen, 2.0, usual);
-        assert!(part > 0.85, "{slack}: {part}");
+        assert!(part > 0.85, "{name}: {part}");
+    }
+}
+
+/// Loading in an open world: up to a second at 30 FPS.
+#[test]
+fn a_hitch_does_not_raise_a_loose_target() {
+    let mut lowest = Lowest::default();
+    let mut now = SECOND;
+    while now < 61.0 * SECOND {
+        assert_eq!(lowest.source(now as u64, 120.0, LOOSE), 2);
+        let hitch = now % (7.0 * SECOND) < SECOND;
+        now += SECOND / if hitch { 30.0 } else { 60.0 };
     }
 }

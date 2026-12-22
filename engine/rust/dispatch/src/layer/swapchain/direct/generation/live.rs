@@ -65,7 +65,7 @@ impl Profiles {
 
     pub(super) fn target(&self) -> bool {
         let selected = self.settings.snapshot(true);
-        selected.is_some_and(|entry| entry.profile().resources.target > 0)
+        even_grid() && selected.is_some_and(|entry| entry.profile().resources.target > 0)
     }
 
     fn builtin(&self) -> bool {
@@ -187,7 +187,7 @@ struct Link {
 /// A target normally uses whole multiples and a source cap that divides it, so
 /// every real frame is shown. FGVK_TARGET_GRID=1 leaves the source uncapped
 /// and shows only the real frames that meet an even grid.
-fn even_grid() -> bool {
+pub(super) fn even_grid() -> bool {
     static GRID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| std::env::var_os("FGVK_TARGET_GRID").is_some_and(|v| v == "1"))
 }

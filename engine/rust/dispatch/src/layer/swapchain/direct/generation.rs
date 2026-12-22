@@ -317,10 +317,11 @@ impl Generator {
                     .sharing_mode(vk::SharingMode::CONCURRENT)
                     .queue_family_indices(&families);
             }
-            // Even motion at a target rate holds an output for about one
-            // source interval more than a fixed multiplier does.
+            // An uncapped source on an even grid holds an output for about
+            // one source interval more. Elsewhere, a deeper queue only adds
+            // delay after a hitch.
             let sets = match factory.sharing {
-                Some(_) if resources.target > 0 => super::BATCHES,
+                Some(_) if resources.target > 0 && live::even_grid() => super::BATCHES,
                 Some(_) => super::SLOTS,
                 None => 1,
             };

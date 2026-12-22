@@ -766,9 +766,12 @@ Follow `UncappedAutoCap` and `Swapchain::prepareSourceCap`. The cap bounds outpu
 
 By default the source gets a cap of the target divided by a whole multiplier. Every source then ends on the grid, so every real frame is shown and motion error stays in the generated ones.
 
-- `policy/src/lowest.rs` picks the lowest multiplier. It rises when 14 of 16 source intervals average more than 20% too long (`LOOSE`). A game that waits for recent present IDs or gives explicit times uses 5% (`STRICT`) and the fixed scheduler instead of `Display`.
+- `policy/src/lowest.rs` picks the lowest multiplier. It rises when 14 of 16 source intervals average more than 20% too long, five windows in a row (`LOOSE`), so a hitch does not lower the cap. A game that waits for recent present IDs or gives explicit times uses 5% (`STRICT`) and the fixed scheduler instead of `Display`.
 - `Limits::whole` makes `Grid` end every batch on its real frame. `Display` still spaces the outputs evenly, so the jitter of the source does not reach the screen. That costs about 1 ms against the fixed scheduler.
 - A source that misses its cap by less than the tolerance divides its own interval. The output then falls below the target instead of losing real frames.
+- After a hitch, batches queue up, and an even display would show them all late for seconds. When the next batch has finished before this one begins, the worker shows only its real frame. The next four batches then measure what delay is left.
+- A long source interval gets no more outputs than the multiplier. The GPU is usually busy then.
+- It queues three batches like Fixed. The even grid below needs four and one more application image.
 - `FGVK_TARGET_GRID=1` leaves the source uncapped and shows only the real frames that meet the grid. The rules and tables after the following one describe that mode.
 
 RTX 4060 Laptop GPU, headless Gamescope, a source of 95 FPS without a cap, 400 to 500 frames each. The neighbour column is the 95th percentile of the change between neighbouring gaps at the present call. Latency is the median from arrival to the present of a real frame.
@@ -790,7 +793,7 @@ Replayed against the frame times of one Cyberpunk 2077 benchmark (70 to 105 FPS)
 - A batch without a real frame releases its generated images with its last generated copy. Otherwise the next batch in that set could overwrite an image that is still being read.
 - A batch without a real frame gives its application image back when the worker starts it. The application's ID and timing go to the last output. A batch without outputs completes its ID in the layer.
 - Use the fixed scheduler for presents with explicit timing and while the application waits for recent present IDs. Such a game follows our output times, and holding outputs for even motion would slow it further with every frame. `policy/src/lowest.rs` starts at 2×. The cap hides whether the game could run faster, so after 5 seconds it tries one multiplier lower. Each failed try doubles that wait, up to 80 seconds. A game that waits for the very frame it presented slows down with every added output. A raise therefore has to bring at least half of the outputs it promises, or half of what is missing to the target, or it is undone after two windows that fall short.
-- A target needs room for four generated images in each batch, the most that the models make, four batches instead of three, and one more application image. At 2560×1440 in SDR that is 16 images or about 236 MB, where Fixed 2× needs 3. Changing between Fixed and a target rebuilds the private resources. A target set in a running game has no extra application image until its next swapchain, so it keeps three batches at most.
+- A target needs room for four generated images in each batch, the most that the models make. The uncapped grid also needs four batches instead of three, and one more application image. At 2560×1440 in SDR that is 16 images or about 236 MB, where Fixed 2× needs 3. Changing between Fixed and a target rebuilds the private resources. A target set in a running game has no extra application image until its next swapchain, so it keeps three batches at most.
 
 The low-latency release needs the time at which each batch ends. The worker no longer waits for most batches here, because it still shows the one before. While it waits for an output time it therefore watches the next batches finish.
 

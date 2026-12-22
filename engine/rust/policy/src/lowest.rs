@@ -13,11 +13,25 @@ const LEAST: usize = 2;
 /// Outputs per source that the models can make.
 pub const MOST: usize = 5;
 const WINDOW: usize = 16;
-/// How far the outputs may fall below the target. A game that waits for its
-/// frames gets a higher multiplier early.
-pub const STRICT: f64 = 1.05;
-/// Any other game keeps more real frames at the lower multiplier.
-pub const LOOSE: f64 = 1.2;
+/// When the outputs count as too few.
+#[derive(Clone, Copy)]
+pub struct Demand {
+    /// How far they may fall below the target.
+    slack: f64,
+    /// Windows in a row that must fall short.
+    windows: u8,
+}
+/// A game that waits for its frames gets a higher multiplier early.
+pub const STRICT: Demand = Demand {
+    slack: 1.05,
+    windows: 1,
+};
+/// Any other game keeps more real frames at the lower multiplier. A hitch
+/// must not cap it lower for seconds.
+pub const LOOSE: Demand = Demand {
+    slack: 1.2,
+    windows: 5,
+};
 /// The slowest intervals of a window say more about loading than about speed.
 const HITCHES: usize = 2;
 /// Longer gaps are pauses.
@@ -50,6 +64,8 @@ pub struct Lowest {
     patience: u64,
     trying: bool,
     raise: Option<Raise>,
+    /// Windows in a row that fell short.
+    short: u8,
     /// No raise before this time. The next refusal lasts twice as long.
     refused: u64,
     refusal: u64,
@@ -68,6 +84,7 @@ impl Default for Lowest {
             patience: PATIENCE,
             trying: false,
             raise: None,
+            short: 0,
             refused: 0,
             refusal: PATIENCE,
         }
@@ -84,10 +101,11 @@ impl Lowest {
         self.since = now;
         self.count = 0;
         self.settling = true;
+        self.short = 0;
     }
 
     /// Call once per source while a fixed multiplier serves the target.
-    pub fn source(&mut self, now: u64, target: f64, slack: f64) -> usize {
+    pub fn source(&mut self, now: u64, target: f64, demand: Demand) -> usize {
         if self.target != target {
             self.target = target;
             self.patience = PATIENCE;
@@ -120,7 +138,7 @@ impl Lowest {
         // Outputs that one source has to bring at the rate of this window.
         let needed = mean * target / 1e9;
         let rate = self.multiplier as f64 * 1e9 / mean;
-        let short = needed > self.multiplier as f64 * slack;
+        let short = needed > self.multiplier as f64 * demand.slack;
         if let Some(raise) = &mut self.raise {
             // At least half of what the outputs alone would add.
             let promised = raise.rate * self.multiplier as f64 / raise.from as f64;
@@ -142,12 +160,19 @@ impl Lowest {
             self.raise = None;
             self.refusal = PATIENCE;
         }
+        self.short = if short {
+            self.short.saturating_add(1)
+        } else {
+            0
+        };
         if short {
-            if self.multiplier < MOST && now >= self.refused {
+            // A try that fails ends at once.
+            let proved = self.trying || self.short >= demand.windows;
+            if proved && self.multiplier < MOST && now >= self.refused {
                 if core::mem::take(&mut self.trying) {
                     self.patience = (2 * self.patience).min(LONGEST);
                 }
-                let next = (needed / slack) as usize + 1;
+                let next = (needed / demand.slack) as usize + 1;
                 self.raise = Some(Raise {
                     from: self.multiplier,
                     rate,
