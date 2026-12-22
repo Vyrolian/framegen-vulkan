@@ -8,6 +8,7 @@ use ash::vk::{
 use fgvk_dispatch::{
     copy::{self, Destination},
     images::Lane,
+    layout::Layouts,
     private::{Private, Timeline},
     transport::{Commands, CopyTarget, Pool},
 };
@@ -135,6 +136,7 @@ impl Scratch<'_> {
 
     fn paint(
         &mut self,
+        layouts: &Layouts,
         source: vk::Image,
         color: [u8; 4],
         initial: bool,
@@ -152,13 +154,13 @@ impl Scratch<'_> {
             .old_layout(if initial {
                 Layout::UNDEFINED
             } else {
-                Layout::GENERAL
+                Layout::PRESENT_SRC_KHR
             })
             .new_layout(Layout::TRANSFER_DST_OPTIMAL)
             .dst_access_mask(Access::TRANSFER_WRITE);
         let after = before
             .old_layout(Layout::TRANSFER_DST_OPTIMAL)
-            .new_layout(Layout::GENERAL)
+            .new_layout(Layout::PRESENT_SRC_KHR)
             .src_access_mask(Access::TRANSFER_WRITE)
             .dst_access_mask(Access::empty());
         let clear = vk::ClearColorValue {
@@ -166,15 +168,17 @@ impl Scratch<'_> {
         };
         // SAFETY: acquire orders the previous copy before this clear.
         unsafe {
-            self.device.cmd_pipeline_barrier(
-                command,
-                Stage::TRANSFER,
-                Stage::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[before],
-            );
+            layouts.barriers(&[before], |translated| {
+                self.device.cmd_pipeline_barrier(
+                    command,
+                    Stage::TRANSFER,
+                    Stage::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    translated,
+                )
+            })?;
             self.device.cmd_clear_color_image(
                 command,
                 source,
@@ -182,15 +186,17 @@ impl Scratch<'_> {
                 &clear,
                 &[range],
             );
-            self.device.cmd_pipeline_barrier(
-                command,
-                Stage::TRANSFER,
-                Stage::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[after],
-            );
+            layouts.barriers(&[after], |translated| {
+                self.device.cmd_pipeline_barrier(
+                    command,
+                    Stage::TRANSFER,
+                    Stage::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    translated,
+                )
+            })?;
             self.device.end_command_buffer(command)?;
         }
         Ok(command)
@@ -257,13 +263,15 @@ impl Scratch<'_> {
 
     fn exercise(&mut self, pool: &Arc<Pool>, application: vk::Queue) -> Result<()> {
         let source = self.image()?;
+        let layouts = Arc::new(Layouts::default());
+        let _tracking = layouts.track(&[source])?;
         let mut held = None;
         for (turn, lane) in LANES.into_iter().cycle().take(6).enumerate() {
             let v = turn as u8 + 1;
             let color = [v & 1, (v >> 1) & 1, (v >> 2) & 1, 1].map(|bit| bit * 255);
             let ready = self.semaphore()?;
             let rendered = self.semaphore()?;
-            let paint = self.paint(source, color, turn == 0)?;
+            let paint = self.paint(&layouts, source, color, turn == 0)?;
             let target = self.record(source, color, lane)?;
             // SAFETY: all waits have one producer and one consumer. Every
             // binary semaphore and command buffer is unique to this turn.

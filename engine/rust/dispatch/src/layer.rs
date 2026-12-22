@@ -22,6 +22,7 @@ struct Instance {
     destroy: vk::PFN_vkDestroyInstance,
 }
 struct Device {
+    barriers: barrier::Commands,
     swapchains: Option<swapchain::State>,
     created: Created,
     destroy: vk::PFN_vkDestroyDevice,
@@ -95,6 +96,7 @@ macro_rules! proc_address {
     }};
 }
 
+mod barrier;
 mod swapchain;
 
 unsafe extern "system" fn instance_proc(instance: vk::Instance, name: *const c_char) -> Proc {
@@ -115,7 +117,8 @@ unsafe extern "system" fn instance_proc(instance: vk::Instance, name: *const c_c
                 // SAFETY: the instance is live and belongs to this chain.
                 unsafe {
                     let state = INSTANCES.get(dispatch_key(instance.as_raw()))?;
-                    swapchain::wrap(command, (state.lower.get_proc)(instance, name))
+                    let lower = (state.lower.get_proc)(instance, name);
+                    swapchain::wrap(command, barrier::wrap(command, lower))
                 }
             }
         }
@@ -136,6 +139,7 @@ unsafe extern "system" fn device_proc(device: vk::Device, name: *const c_char) -
                 unsafe {
                     let state = DEVICES.get(dispatch_key(device.as_raw()))?;
                     let lower = (state.created.device.get_proc)(device, name);
+                    let lower = barrier::wrap(command, lower);
                     if state.swapchains.is_some() {
                         swapchain::wrap(command, lower)
                     } else {
@@ -299,9 +303,12 @@ fn publish_device(created: Created) -> Status {
     } else {
         None
     };
+    // SAFETY: all recording hooks use this device’s lower resolver.
+    let barriers = unsafe { barrier::Commands::load(lower) };
     DEVICES.publish(
         key,
         Device {
+            barriers,
             created,
             destroy,
             swapchains,
