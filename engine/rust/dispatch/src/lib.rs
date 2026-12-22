@@ -8,6 +8,7 @@ pub mod device;
 mod device_sizes;
 pub mod extensions;
 mod features;
+pub mod images;
 pub mod loader;
 pub mod physical;
 pub mod present;

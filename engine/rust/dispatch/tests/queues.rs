@@ -6,7 +6,8 @@ use ash::vk::{
     QueueFamilyProperties as Family, QueueFlags,
 };
 use fgvk_dispatch::queues::{route, ApplicationFamily, Plan, Queue, Route, Settings};
-use std::{path::Path, process::Command, ptr, slice};
+use std::{ptr, slice};
+mod common;
 
 const ENABLED: Settings = Settings {
     provisioned: true,
@@ -244,24 +245,7 @@ fn amd_advertising_uses_only_the_returned_prefix() {
 
 #[test]
 fn cpp_family_routes_and_support_queries() {
-    let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join("family-routes");
-    let revision = include_str!("../../../vulkan-headers-revision.txt").trim();
-    let include = std::env::var_os("FGVK_VULKAN_HEADERS_INCLUDE_DIR")
-        .unwrap_or_else(|| format!("../../build/vulkan-headers/{revision}/include").into());
-    let status = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "c++".into()))
-        .args(["-std=c++20", "-I../../fgvk-render/src", "-I"])
-        .arg(include)
-        .args(["tests/queues.cpp", "-o"])
-        .arg(&exe)
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "set FGVK_VULKAN_HEADERS_INCLUDE_DIR to the Vulkan headers include directory"
-    );
-    let output = Command::new(exe).output().unwrap();
-    assert!(output.status.success());
-    let rows = String::from_utf8(output.stdout).unwrap();
+    let rows = common::reference("queues");
     assert_eq!(rows.lines().count(), 1728);
     for row in rows.lines() {
         let [flags, mask, worker, states, expected, queries]: [u32; 6] = row
