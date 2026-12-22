@@ -82,14 +82,15 @@ impl Client {
         physical: vk::PhysicalDevice,
         family: u32,
         replacement: bool,
+        provision: bool,
     ) -> Result<Self> {
         let generate = std::env::var("FGVK_RUST_PROBE_GENERATE").as_deref() == Ok("1");
         let render = std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-pass");
-        let mut extensions = vec![
-            khr::swapchain::NAME.as_ptr(),
-            ext::swapchain_maintenance1::NAME.as_ptr(),
-        ];
-        if generate || replacement {
+        let mut extensions = vec![khr::swapchain::NAME.as_ptr()];
+        if !provision {
+            extensions.push(ext::swapchain_maintenance1::NAME.as_ptr());
+        }
+        if !provision && (generate || replacement) {
             extensions.push(khr::timeline_semaphore::NAME.as_ptr());
         }
         if replacement {
@@ -115,9 +116,11 @@ impl Client {
             vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
-            .enabled_extension_names(&extensions)
-            .push_next(&mut maintenance)
-            .push_next(&mut sync);
+            .enabled_extension_names(&extensions);
+        if !provision {
+            info = info.push_next(&mut maintenance);
+        }
+        info = info.push_next(&mut sync);
         if replacement {
             info = info.push_next(&mut ids).push_next(&mut waits);
         } else if generate {
@@ -487,12 +490,20 @@ fn run(replacement: bool) -> Result<()> {
             c"fgvk-private-probe"
         })
         .api_version(vk::API_VERSION_1_3);
-    let names = [
+    let modes = std::env::var("FGVK_RUST_PROBE_MODES").as_deref() == Ok("1");
+    let provision = replacement && !modes;
+    let mut names = vec![
         khr::surface::NAME.as_ptr(),
         khr::xlib_surface::NAME.as_ptr(),
-        khr::get_surface_capabilities2::NAME.as_ptr(),
-        ext::surface_maintenance1::NAME.as_ptr(),
     ];
+    if provision {
+        println!("framegen-vulkan: client requests no maintenance or timeline extensions");
+    } else {
+        names.extend([
+            khr::get_surface_capabilities2::NAME.as_ptr(),
+            ext::surface_maintenance1::NAME.as_ptr(),
+        ]);
+    }
     let info = vk::InstanceCreateInfo::default()
         .application_info(&app)
         .enabled_extension_names(&names);
@@ -561,7 +572,7 @@ fn run(replacement: bool) -> Result<()> {
         {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
-        let client = Client::new(&instance, physical, family, replacement)?;
+        let client = Client::new(&instance, physical, family, replacement, provision)?;
         let batch = match std::env::var("FGVK_RUST_PROBE_BATCH") {
             Ok(value) => value
                 .parse::<usize>()
@@ -606,7 +617,7 @@ fn run(replacement: bool) -> Result<()> {
         let checked = info.image_usage(readback);
         if replacement {
             let wait = khr::present_wait::Device::new(&instance, &client.device);
-            if std::env::var("FGVK_RUST_PROBE_MODES").as_deref() == Ok("1") {
+            if modes {
                 let (modes, minimum) = replace::compatible(&entry, &instance, physical, surface)?;
                 let mut declaration =
                     vk::SwapchainPresentModesCreateInfoEXT::default().present_modes(&modes);

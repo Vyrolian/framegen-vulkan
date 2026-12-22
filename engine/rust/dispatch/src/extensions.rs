@@ -96,13 +96,16 @@ fn has(properties: &[vk::ExtensionProperties], name: &CStr) -> bool {
 
 impl SurfaceSupport {
     #[cfg(feature = "layer-probe")]
-    pub(crate) fn requested(names: &Names<'_>) -> Self {
-        let capabilities2 = names.has(SURFACE) && names.has(CAPS);
-        Self {
+    pub(crate) fn requested(names: &Names<'_>) -> Option<Self> {
+        if !names.has(SURFACE) {
+            return None;
+        }
+        let capabilities2 = names.has(CAPS);
+        Some(Self {
             capabilities2,
             khr: capabilities2 && names.has(KHR),
             ext: capabilities2 && names.has(EXT),
-        }
+        })
     }
 
     fn advertised(properties: &[vk::ExtensionProperties]) -> Self {
@@ -244,6 +247,25 @@ mod tests {
                     .unwrap()
             })
             .collect()
+    }
+
+    #[cfg(feature = "layer-probe")]
+    #[test]
+    fn distinguish_no_surface_from_a_surface_needing_provisioning() {
+        // SAFETY: the original list is empty, appended names are static.
+        let mut names = unsafe { Names::copy(ptr::null(), 0) }.unwrap();
+        assert_eq!(SurfaceSupport::requested(&names), None);
+        names.append([SURFACE]).unwrap();
+        assert_eq!(
+            SurfaceSupport::requested(&names),
+            Some(SurfaceSupport::default())
+        );
+        names.append([CAPS, EXT]).unwrap();
+        let requested = SurfaceSupport::requested(&names).unwrap();
+        assert!(requested.ext && !requested.khr);
+        names.append([KHR]).unwrap();
+        let requested = SurfaceSupport::requested(&names).unwrap();
+        assert!(requested.ext && requested.khr);
     }
 
     #[test]

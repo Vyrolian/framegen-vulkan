@@ -162,23 +162,17 @@ unsafe extern "system" fn create_instance(
     alloc: Alloc<'_>,
     output: *mut vk::Instance,
 ) -> Status {
-    // SAFETY: preserve the loader cursor, allocator and output slot. The
-    // helper contains unwinds and handles lower rollback before returning.
-    unsafe {
-        crate::extensions::create_instance(info, alloc, output, true, None, |lower, _| {
-            let Some(raw) = (lower.get_proc)(lower.handle, c"vkDestroyInstance".as_ptr()) else {
-                return FAILED;
-            };
-            let destroy =
-                mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDestroyInstance>(raw);
+    contain(FAILED, || {
+        if info.is_null() || output.is_null() {
+            return FAILED;
+        }
+        // SAFETY: the loader supplies a live create description, names and
+        // application metadata, a writable link cursor and the output slot.
+        unsafe {
             let version = (*info)
                 .p_application_info
                 .as_ref()
                 .map_or(0, |app| app.api_version);
-            let commands = match Commands::load(&lower, version) {
-                Ok(c) => c,
-                Err(error) => return error,
-            };
             let private_probe = version >= vk::API_VERSION_1_3
                 && std::env::var_os("FGVK_RUST_PROBE_PRIVATE").as_deref()
                     == Some(std::ffi::OsStr::new("1"))
@@ -191,8 +185,7 @@ unsafe extern "system" fn create_instance(
                 && std::env::var_os("FGVK_RUST_CLIENT").is_some_and(|path| {
                     std::env::current_exe().is_ok_and(|exe| exe.as_os_str() == path)
                 });
-            let mut surface = crate::extensions::SurfaceSupport::default();
-            if independent {
+            let requested = if independent {
                 let names = match crate::extensions::Names::copy(
                     (*info).pp_enabled_extension_names,
                     (*info).enabled_extension_count,
@@ -200,23 +193,63 @@ unsafe extern "system" fn create_instance(
                     Ok(names) => names,
                     Err(error) => return error,
                 };
-                surface = crate::extensions::SurfaceSupport::requested(&names);
-            }
-            let key = dispatch_key(lower.handle.as_raw());
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance create");
-            INSTANCES.publish(
-                key,
-                Instance {
-                    lower,
-                    private_probe,
-                    independent,
-                    surface,
-                    commands,
-                    destroy,
+                crate::extensions::SurfaceSupport::requested(&names)
+            } else {
+                None
+            };
+            // Global enumeration is not a command on the next layer's
+            // partially initialized instance. Borrow the loader directly and
+            // keep its handle alive throughout synchronous creation.
+            let global = if requested.is_some_and(|s| !s.khr && !s.ext) {
+                libloading::Library::new("libvulkan.so.1").ok()
+            } else {
+                None
+            };
+            let enumerate = global.as_ref().and_then(|loader| {
+                loader
+                    .get::<vk::PFN_vkEnumerateInstanceExtensionProperties>(
+                        b"vkEnumerateInstanceExtensionProperties\0",
+                    )
+                    .ok()
+                    .map(|symbol| *symbol)
+            });
+            crate::extensions::create_instance(
+                info,
+                alloc,
+                output,
+                true,
+                enumerate,
+                |lower, negotiated| {
+                    let surface = requested.filter(|s| s.khr || s.ext).unwrap_or(negotiated);
+                    let Some(raw) = (lower.get_proc)(lower.handle, c"vkDestroyInstance".as_ptr())
+                    else {
+                        return FAILED;
+                    };
+                    let destroy = mem::transmute::<
+                        unsafe extern "system" fn(),
+                        vk::PFN_vkDestroyInstance,
+                    >(raw);
+                    let commands = match Commands::load(&lower, version) {
+                        Ok(c) => c,
+                        Err(error) => return error,
+                    };
+                    let key = dispatch_key(lower.handle.as_raw());
+                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance create");
+                    INSTANCES.publish(
+                        key,
+                        Instance {
+                            lower,
+                            private_probe,
+                            independent,
+                            surface,
+                            commands,
+                            destroy,
+                        },
+                    )
                 },
             )
-        })
-    }
+        }
+    })
 }
 
 unsafe extern "system" fn destroy_instance(instance: vk::Instance, alloc: Alloc<'_>) {

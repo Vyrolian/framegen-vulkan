@@ -174,6 +174,8 @@ if [[ $mode == --client || $mode == --replace || $mode == --modes ]]; then
                 check_count 'switching from FIFO to (FIFO_RELAXED|IMMEDIATE|MAILBOX) minimum=' 1
                 check_count 'submitted presentation modes=4$' 2
                 check_count 'retried rejected replacement$' 1
+            else
+                check_count 'client requests no maintenance or timeline extensions$' 1
             fi
             check_count 'replacement waits=9 stale=1$' 1
             check_count 'real presentation IDs=4$' 1
