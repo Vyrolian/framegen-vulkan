@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Fixed diagnostic groups of client-painted inputs. The same boxed state
+//! Fixed diagnostic groups of supplied or generated outputs. The same boxed state
 //! moves between the producer and the sole lower image owner.
 use super::{
     output::Mailbox,
@@ -71,10 +71,22 @@ impl Group {
                 self.delayed = true;
             }
         }
-        let targets = self.clock.targets(self.deadline, self.len);
-        for (slot, target) in self.jobs[..self.len].iter_mut().zip(targets) {
-            let job = slot.take().expect("one job per staged wait");
-            let (request, suboptimal) = d.copy_job(self.acquire, self.handle, job, &[])?;
+        let generated = if d.resources.generator.is_some() {
+            let source = self.jobs[0].as_ref().ok_or(FAILED)?.index();
+            d.generate(source)?
+        } else {
+            0
+        };
+        let outputs = self.len + generated;
+        let deadline = if outputs == 1 { None } else { self.deadline };
+        let targets = self.clock.targets(deadline, outputs);
+        for (index, target) in targets.enumerate() {
+            let (request, suboptimal) = if index < generated {
+                d.copy_generated(self.acquire, self.handle, index)?
+            } else {
+                let job = self.jobs[index - generated].take().ok_or(FAILED)?;
+                d.copy_job(self.acquire, self.handle, job, &[])?
+            };
             self.clock.dispatch(target);
             let reply = request.on_private(&d.owner.private, &d.pool, self.present);
             let status = d.record(reply);
@@ -170,7 +182,14 @@ impl Scheduled {
     fn send(&mut self) -> Result<()> {
         let worker = self.worker.as_mut().ok_or(FAILED)?;
         let mut group = self.group.take().ok_or(FAILED)?;
-        group.deadline = (group.len == self.size).then(|| group.clock.reserve(self.size));
+        let outputs = group.len
+            + group
+                .direct
+                .resources
+                .generator
+                .as_ref()
+                .map_or(0, |g| g.count());
+        group.deadline = (outputs == self.size).then(|| group.clock.reserve(self.size));
         let deadline = group.deadline;
         worker.submit(group)?;
         if let Some(deadline) = deadline {
@@ -190,7 +209,7 @@ impl Scheduled {
         if let Err(error) = group.stage(call) {
             return group.abort(error);
         }
-        if group.len == self.size {
+        if group.direct.resources.generator.is_some() || group.len == self.size {
             if let Err(error) = self.send() {
                 return error;
             }

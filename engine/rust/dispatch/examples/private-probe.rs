@@ -47,6 +47,8 @@ struct Client {
     maintenance: ext::swapchain_maintenance1::Device,
     queue: vk::Queue,
     family: u32,
+    generate: bool,
+    continuous: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -55,6 +57,7 @@ enum Cycle {
     Interrupted,
     DeferredFailure(Status),
     BatchFailure,
+    GenerationFailure,
     Suboptimal,
     Ahead,
 }
@@ -65,9 +68,11 @@ impl Client {
         physical: vk::PhysicalDevice,
         family: u32,
     ) -> Result<Self> {
+        let generate = std::env::var("FGVK_RUST_PROBE_GENERATE").as_deref() == Ok("1");
         let extensions = [
             khr::swapchain::NAME.as_ptr(),
             ext::swapchain_maintenance1::NAME.as_ptr(),
+            khr::timeline_semaphore::NAME.as_ptr(),
         ];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -75,15 +80,23 @@ impl Client {
         let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
             .swapchain_maintenance1(true);
         let mut sync = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
-        let info = vk::DeviceCreateInfo::default()
+        let features =
+            vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(true);
+        let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
-            .enabled_extension_names(&extensions)
+            .enabled_extension_names(&extensions[..2 + usize::from(generate)])
             .push_next(&mut maintenance)
             .push_next(&mut sync);
+        if generate {
+            info = info.enabled_features(&features);
+        }
         // SAFETY: the selected family supports presentation and graphics.
         unsafe {
             let device = instance.create_device(physical, &info, None)?;
             Ok(Self {
+                generate,
+                continuous: std::env::var("FGVK_RUST_PROBE_FAULT").as_deref()
+                    == Ok("generated-stream"),
                 swaps: khr::swapchain::Device::new(instance, &device),
                 maintenance: ext::swapchain_maintenance1::Device::new(instance, &device),
                 queue: device.get_device_queue(family, 0),
@@ -169,6 +182,13 @@ impl Client {
                 Layout::TRANSFER_DST_OPTIMAL,
                 true,
             );
+            let turn = if self.continuous {
+                5
+            } else if self.generate {
+                turn / 2
+            } else {
+                turn
+            };
             let clear = vk::ClearColorValue {
                 float32: [
                     (turn % 2) as f32,
@@ -278,7 +298,11 @@ impl Client {
             let mut group = 0;
             let mut complete = 0u64;
             let mut first = None;
-            let idle_turn = if cycle == Cycle::BatchFailure { 5 } else { 3 };
+            let idle_turn = match cycle {
+                Cycle::BatchFailure => 5,
+                Cycle::GenerationFailure => 1,
+                _ => 3,
+            };
             for turn in 0..FRAMES {
                 let (index, rendered) = match ahead.take() {
                     Some(frame) => frame,
@@ -296,7 +320,13 @@ impl Client {
                     .wait_semaphores(slice::from_ref(&rendered))
                     .results(&mut result);
                 group += 1;
-                let boundary = group == batch;
+                let boundary = if self.continuous {
+                    turn > 0
+                } else if self.generate {
+                    turn % 2 == 1
+                } else {
+                    group == batch
+                };
                 if boundary && first.is_none() {
                     first = Some(Instant::now());
                 }
@@ -335,7 +365,9 @@ impl Client {
                     d.queue_wait_idle(self.queue)?;
                     let expected = match cycle {
                         Cycle::DeferredFailure(error) => error,
-                        Cycle::BatchFailure => Status::ERROR_OUT_OF_DATE_KHR,
+                        Cycle::BatchFailure | Cycle::GenerationFailure => {
+                            Status::ERROR_OUT_OF_DATE_KHR
+                        }
                         _ => continue,
                     };
                     let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
@@ -364,6 +396,7 @@ impl Client {
                 Cycle::Normal | Cycle::Suboptimal => FRAMES,
                 Cycle::Interrupted => 3,
                 Cycle::BatchFailure => 6,
+                Cycle::GenerationFailure => 2,
                 Cycle::DeferredFailure(_) | Cycle::Ahead => 4,
             };
             println!(
@@ -460,7 +493,10 @@ fn run() -> Result<()> {
                 .ok_or(INVALID)?,
             Err(_) => 0,
         };
-        let count = caps.min_image_count.max(2).max(batch as u32);
+        let count = caps
+            .min_image_count
+            .max(2)
+            .max(if client.generate { 0 } else { batch as u32 });
         if caps.max_image_count != 0 && count > caps.max_image_count {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
@@ -483,6 +519,7 @@ fn run() -> Result<()> {
             Ok("suboptimal") => Cycle::Suboptimal,
             Ok("ahead") => Cycle::Ahead,
             Ok("batch-failure") => Cycle::BatchFailure,
+            Ok("generated-failure") => Cycle::GenerationFailure,
             _ => Cycle::Normal,
         };
         let readback = usage | vk::ImageUsageFlags::TRANSFER_SRC;
@@ -491,7 +528,9 @@ fn run() -> Result<()> {
         }
         let checked = info.image_usage(readback);
         client.cycle(
-            if matches!(cycle, Cycle::Normal | Cycle::Suboptimal) {
+            if matches!(cycle, Cycle::Normal | Cycle::Suboptimal)
+                && std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() != Ok("generated-reject")
+            {
                 &info
             } else {
                 &checked

@@ -4,6 +4,7 @@
 //! Private swapchain diagnostic. Three copy slots, with a
 //! separate presentation fence and binary wait per lower image.
 mod batch;
+mod generation;
 mod output;
 mod readback;
 mod timing;
@@ -44,6 +45,7 @@ enum Interrupt {
     Retry,
     Drain,
     Late,
+    RejectedBatch,
 }
 
 pub(super) struct Factory {
@@ -56,6 +58,7 @@ pub(super) struct Factory {
     pub(super) private: Arc<Private>,
     deferred: bool,
     group_size: Option<usize>,
+    backend: Option<generation::Setup>,
     layouts: Arc<Layouts>,
 }
 
@@ -107,7 +110,8 @@ impl Factory {
             let interrupt = match std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() {
                 Ok("acquired") => Some(Interrupt::Acquired),
                 Ok("late") => Some(Interrupt::Late),
-                Ok("copied" | "batch-failure") => Some(Interrupt::Copied),
+                Ok("generated-reject") => Some(Interrupt::RejectedBatch),
+                Ok("copied" | "batch-failure" | "generated-failure") => Some(Interrupt::Copied),
                 Ok("cancelled" | "ahead") => Some(Interrupt::Cancelled),
                 Ok("enqueued") => Some(Interrupt::Enqueued),
                 Ok("suboptimal") => Some(Interrupt::Suboptimal),
@@ -127,6 +131,7 @@ impl Factory {
                 Err(_) => return Err(UNSUPPORTED),
             };
             Ok(Arc::new(Self {
+                backend: generation::Setup::new(instance, physical, lower, group_size)?,
                 group_size,
                 interrupt: Mutex::new(interrupt),
                 device,
@@ -164,10 +169,9 @@ impl Factory {
         {
             return Err(UNSUPPORTED);
         }
-        if self
-            .group_size
-            .is_some_and(|count| !self.deferred || count > app.min_image_count as usize)
-        {
+        if self.group_size.is_some_and(|count| {
+            !self.deferred || (self.backend.is_none() && count > app.min_image_count as usize)
+        }) {
             return Err(UNSUPPORTED);
         }
         if state.release_ext.is_none() {
@@ -274,6 +278,7 @@ struct Storage {
     targets: Vec<Destination>,
     slots: [CopySlot; SLOTS],
     staged: Vec<vk::Fence>,
+    generator: Option<generation::Generator>,
 }
 
 #[derive(Default)]
@@ -328,6 +333,36 @@ impl CopySlot {
     }
 }
 
+fn allocate_image(
+    factory: &Factory,
+    desc: &vk::ImageCreateInfo<'_>,
+    images: &mut Vec<vk::Image>,
+    allocations: &mut Vec<vk::DeviceMemory>,
+) -> Result<()> {
+    let device = &factory.device;
+    // SAFETY: retain each partial allocation through rollback.
+    unsafe {
+        let image = device.create_image(desc, None)?;
+        images.push(image);
+        let req = device.get_image_memory_requirements(image);
+        let index = (0..factory.memory.memory_type_count)
+            .find(|&i| {
+                req.memory_type_bits & (1 << i) != 0
+                    && factory.memory.memory_types[i as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .ok_or(UNSUPPORTED)?;
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(index);
+        let memory = device.allocate_memory(&alloc, None)?;
+        allocations.push(memory);
+        device.bind_image_memory(image, memory, 0)?;
+    }
+    Ok(())
+}
+
 impl Storage {
     fn allocate(
         &mut self,
@@ -357,7 +392,12 @@ impl Storage {
         // SAFETY: every successful allocation is retained immediately, including
         // partial targets. On error the factory calls free before rollback.
         unsafe {
-            for _ in 0..factory.group_size.unwrap_or(0) {
+            let staged = if factory.backend.is_some() {
+                1
+            } else {
+                factory.group_size.unwrap_or(0)
+            };
+            for _ in 0..staged {
                 self.staged
                     .push(device.create_fence(&vk::FenceCreateInfo::default(), None)?);
             }
@@ -381,23 +421,15 @@ impl Storage {
                 target.presented = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
             }
             for _ in 0..app.min_image_count {
-                let image = device.create_image(&desc, None)?;
-                self.sources.push(image);
-                let req = device.get_image_memory_requirements(image);
-                let index = (0..factory.memory.memory_type_count)
-                    .find(|&i| {
-                        req.memory_type_bits & (1 << i) != 0
-                            && factory.memory.memory_types[i as usize]
-                                .property_flags
-                                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                    })
-                    .ok_or(UNSUPPORTED)?;
-                let alloc = vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(index);
-                let memory = device.allocate_memory(&alloc, None)?;
-                self.allocations.push(memory);
-                device.bind_image_memory(image, memory, 0)?;
+                allocate_image(factory, &desc, &mut self.sources, &mut self.allocations)?;
+            }
+            if let Some(setup) = &factory.backend {
+                self.generator.get_or_insert_default().allocate(
+                    factory,
+                    setup,
+                    app,
+                    &mut self.allocations,
+                )?;
             }
         }
         Ok(())
@@ -407,6 +439,9 @@ impl Storage {
         // SAFETY: the caller has established completion or no use. Null handles
         // from partial setup are legal destroy arguments.
         unsafe {
+            if let Some(generator) = self.generator {
+                generator.free(device);
+            }
             for fence in self.staged {
                 device.destroy_fence(fence, None);
             }
@@ -479,7 +514,11 @@ impl Direct {
         unsafe {
             d.wait_for_fences(&[slot.copy, slot.ready], true, TIMEOUT)?;
             if let Some(readback) = &slot.readback {
-                readback.verify(d, self.drained)?;
+                readback.verify(
+                    d,
+                    self.drained,
+                    self.interrupt == Some(Interrupt::RejectedBatch),
+                )?;
             }
         }
         self.drained += 1;
@@ -490,7 +529,8 @@ impl Direct {
         &mut self,
         acquire: vk::PFN_vkAcquireNextImageKHR,
         handle: vk::SwapchainKHR,
-        source: u32,
+        source: vk::Image,
+        generated: bool,
     ) -> Result<(CopyTarget, bool)> {
         let slot = slot_for(self.copies);
         let reuse = self.copies - self.drained == SLOTS as u64;
@@ -531,10 +571,10 @@ impl Direct {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-            copy::record(
+            copy::transfer(
                 d,
                 r.command,
-                self.resources.sources[source as usize],
+                source,
                 target.image,
                 self.extent,
                 if r.readback.is_some() {
@@ -542,6 +582,7 @@ impl Direct {
                 } else {
                     copy::Destination::Present
                 },
+                generated,
             );
             if let Some(readback) = &r.readback {
                 readback.record(d, r.command, target.image);
@@ -636,35 +677,47 @@ impl Direct {
         job: Job,
         waits: &[vk::Semaphore],
     ) -> Result<(Request, bool)> {
-        let (copy, suboptimal) = match self.prepare(acquire, handle, job.index()) {
+        let (copy, suboptimal) = match self.prepare(
+            acquire,
+            handle,
+            self.resources.sources[job.index() as usize],
+            false,
+        ) {
             Ok(ready) => ready,
             Err(error) => return Err(self.release_failed(job, waits, error)),
         };
-        let index = copy.index;
-        let copied = copy.copied;
+        let (index, copied) = (copy.index, copy.copied);
         // SAFETY: prepare proved completion and recorded the copy.
-        unsafe {
-            let result = job.copy(Lane::Private, waits, copy);
-            if result != Status::SUCCESS {
-                return Err(self.stop(result));
-            }
-            self.copies += 1;
-            if self.interrupt == Some(Interrupt::Copied) && self.copies == 4 {
-                return Err(self.stop(Status::ERROR_OUT_OF_DATE_KHR));
-            }
-            let request = Request {
-                handle,
-                index,
-                copied,
-                interrupt: if self.copies == 4 {
-                    self.interrupt
-                } else {
-                    None
-                },
-                fence: self.resources.targets[index as usize].presented,
-            };
-            Ok((request, suboptimal))
+        let result = unsafe { job.copy(Lane::Private, waits, copy) };
+        if result != Status::SUCCESS {
+            return Err(self.stop(result));
         }
+        self.copied(handle, index, copied, suboptimal)
+    }
+
+    fn copied(
+        &mut self,
+        handle: vk::SwapchainKHR,
+        index: u32,
+        copied: vk::Semaphore,
+        suboptimal: bool,
+    ) -> Result<(Request, bool)> {
+        self.copies += 1;
+        if self.interrupt == Some(Interrupt::Copied) && self.copies == 4 {
+            return Err(self.stop(Status::ERROR_OUT_OF_DATE_KHR));
+        }
+        let request = Request {
+            handle,
+            index,
+            copied,
+            interrupt: if self.copies == 4 {
+                self.interrupt
+            } else {
+                None
+            },
+            fence: self.resources.targets[index as usize].presented,
+        };
+        Ok((request, suboptimal))
     }
 
     fn record(&mut self, reply: Reply) -> Status {

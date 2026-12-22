@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Vyrolian
-# Opt-in Linux 64-bit hardware test. Only --wsi creates surfaces.
+# Opt-in Linux 64-bit hardware test. Only --wsi and --generated create surfaces.
 set -euo pipefail
-if (( $# > 1 )) || [[ $# == 1 && $1 != --wsi ]]; then
-    echo "usage: $0 [--wsi]" >&2
+if (( $# > 1 )) || [[ $# == 1 && $1 != --wsi && $1 != --generated ]]; then
+    echo "usage: $0 [--wsi|--generated]" >&2
     exit 2
 fi
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target"
+unset FGVK_RUST_TEST_ADAPTER FGVK_RUST_PROBE_GENERATE
+if [[ ${1:-} == --generated ]]; then
+    export FGVK_RUST_TEST_ADAPTER="$CARGO_TARGET_DIR/release/examples/libfgvk_backend_probe.so"
+    test -f "$FGVK_RUST_TEST_ADAPTER" || {
+        echo 'framegen-vulkan: run test-backend-probe.sh first' >&2
+        exit 1
+    }
+fi
 build=(cargo build --offline --locked --release -p fgvk-dispatch)
 "${build[@]}" --features layer-probe --example probe-layer
 "${build[@]}" --features driver-probe --example queue-probe
@@ -68,9 +76,28 @@ check_batches() {
             tail = failed ? 0 : 20
             full = int(head / size) + int(tail / size)
             short = (head % size != 0) + (tail % size != 0)
-            if (stat["size"] != size || stat["planned"] < 1 ||
+            dispatched = failed ? 3 : 24
+            if (test ~ /^generated/) {
+                full = short = 12
+                dispatched = 12 * (size + 1)
+                if (test == "generated-stream") {
+                    full = 23
+                    short = 1
+                    dispatched = 116
+                }
+                if (test == "generated-reject" && cycles == 1) {
+                    full = 11
+                    short = 13
+                    dispatched = 57
+                }
+                if (test == "generated-failure" && cycles == 1) {
+                    full = short = 1
+                    dispatched = 3
+                }
+            }
+            if (stat["size"] != size || (full > 1 && stat["planned"] < 1) ||
                 stat["planned"] + stat["restarted"] != full ||
-                stat["partial"] != short || stat["dispatched"] != (failed ? 3 : 24) ||
+                stat["partial"] != short || stat["dispatched"] != dispatched ||
                 stat["min_gap_ns"] < 16666666 ||
                 (test == "late" && cycles == 1 && !stat["restarted"])) bad = 1
         }
@@ -104,14 +131,19 @@ for order in "$probe:$validation" "$validation:$probe"; do
     done
 done
 
-if [[ ${1:-} == --wsi ]]; then
+if [[ $# == 1 ]]; then
     # Keep the compositor's parent environment. Only allow the client to
     # connect to the nested display, with all implicit layers disabled.
     "${build[@]}" --features driver-probe --example private-probe
     ulimit -c 0
+    cases=(xcb xlib wayland private acquired copied worker cancelled ahead enqueued suboptimal retry drain batch2 batch3 late batch5 batch-failure)
+    if [[ $1 == --generated ]]; then cases=(generated2 generated3 generated4 generated5 generated-failure generated-stream generated-reject); fi
     for order in "$probe:$validation" "$validation:$probe"; do
-        for wsi in xcb xlib wayland private acquired copied worker cancelled ahead enqueued suboptimal retry drain batch2 batch3 late batch5 batch-failure; do
+        for wsi in "${cases[@]}"; do
             case "$wsi" in
+                generated-failure|generated-reject) group=4 ;;
+                generated-stream) group=5 ;;
+                generated*) group=${wsi#generated} ;;
                 batch2) group=2 ;;
                 batch3|batch-failure) group=3 ;;
                 late) group=4 ;;
@@ -139,6 +171,7 @@ if [[ ${1:-} == --wsi ]]; then
                         xcb|xlib|wayland)
                             exec vkcube --wsi "$1" --c 60 --width 320 --height 180 --suppress_popups ;;
                         private|acquired|copied) unset FGVK_RUST_PROBE_WORKER ;;
+                        generated*) export FGVK_RUST_PROBE_WORKER=1 FGVK_RUST_PROBE_GENERATE=1 ;;
                         *) export FGVK_RUST_PROBE_WORKER=1 ;;
                     esac
                     export FGVK_RUST_PROBE_PRIVATE=1 FGVK_RUST_PROBE_FAULT="$1"
@@ -148,6 +181,39 @@ if [[ ${1:-} == --wsi ]]; then
                     exit 1
                 }
             case "$wsi" in
+                generated-reject)
+                    check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
+                    check_count 'rejected batch abandoned source=3$' 1
+                    check_count 'provider inputs=24 generated=33 release=69$' 1
+                    check_count 'copies=57 timeline=24 retired=57$' 1
+                    check_count 'lower verified=57 pixels=3283200$' 1
+                    check_count 'provider inputs=24 generated=36 release=72$' 1
+                    check_count 'copies=60 timeline=24 retired=60$' 1
+                    check_count 'lower verified=60 pixels=3456000$' 1
+                    check_count 'private lower image released|provider close failed' 0 ;;
+                generated-failure)
+                    check_count 'managed enumerated=[1-9][0-9]* acquired=28 presented=26$' 1
+                    check_count 'client private frames=2 released=1' 1
+                    check_count 'provider inputs=2 generated=3 release=6$' 1
+                    check_count 'copies=4 timeline=2 retired=3$' 1
+                    check_count 'lower verified=4 pixels=230400$' 1
+                    check_count 'private lower image released' 1
+                    check_count 'deferred failure reached acquire$' 1
+                    check_count 'provider inputs=24 generated=36 release=72$' 1
+                    check_count 'copies=60 timeline=24 retired=60$' 1
+                    check_count 'lower verified=60 pixels=3456000$' 1
+                    check_count 'provider close failed' 0 ;;
+                generated*)
+                    history=12
+                    if [[ $wsi == generated-stream ]]; then history=1; fi
+                    count=$((history + (24 - history) * group))
+                    check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
+                    check_count "copies=$count timeline=24 retired=$count$" 2
+                    check_count 'client private frames=24 released=1' 2
+                    check_count "copy slots=3 reused=$((count - 3)) tail=3$" 2
+                    check_count "provider inputs=24 generated=$((count - 24)) release=$((count + history))$" 2
+                    check_count "lower verified=$count pixels=$((count * 320 * 180))$" 1
+                    check_count 'private lower image released|provider close failed' 0 ;;
                 private|worker|suboptimal|retry|batch2|batch3|late|batch5)
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
                     check_count 'copies=24 timeline=24 retired=24$' 2
@@ -221,7 +287,7 @@ if [[ ${1:-} == --wsi ]]; then
             fi
             check_count 'rejected wait drain failed|batch release failed|private probe failed|early source return' 0
             if [[ ! $wsi =~ ^(xcb|xlib|wayland)$ ]]; then
-                check_count 'lower verified=24 pixels=1382400$' 1
+                if [[ $wsi != generated* ]]; then check_count 'lower verified=24 pixels=1382400$' 1; fi
                 check_count 'lower mismatch|lower verification failed' 0
             fi
             created=$(grep -c 'probe swapchain create' "$log" || true)
@@ -231,7 +297,7 @@ if [[ ${1:-} == --wsi ]]; then
             fi
             check_count 'probe swapchain destroy' "$created"
             check_chain 1 1
-            grep -E 'framegen-vulkan: (native|managed|private images|lower verified|worker joined|batch size)' "$log"
+            grep -E 'framegen-vulkan: (native|managed|private images|lower verified|worker joined|batch size|provider inputs)' "$log"
         done
     done
 fi

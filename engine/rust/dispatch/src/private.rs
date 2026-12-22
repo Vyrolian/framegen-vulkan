@@ -110,6 +110,15 @@ impl Private {
         self.host_disabled.store(true, Ordering::Release);
     }
 
+    #[cfg(feature = "layer-probe")]
+    pub(crate) fn schedule<T>(
+        &self,
+        submit: impl FnOnce(vk::Queue) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        let _guard = self.lock.lock().map_err(|_| Status::ERROR_UNKNOWN)?;
+        submit(self.present)
+    }
+
     /// The request must be valid for the chosen private queue. A compute
     /// copy has its own release timeline. A queued acquire needs no tail.
     pub(crate) unsafe fn untailed(

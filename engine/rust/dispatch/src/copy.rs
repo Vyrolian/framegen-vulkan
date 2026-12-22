@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Matching-format color transfers between identically sized images.
+//! Color transfers between identically sized images.
 use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
 #[derive(Clone, Copy)]
 pub enum Destination {
     Present,
     Readback,
+    Exchange,
 }
 
 fn barrier(
@@ -47,6 +48,21 @@ pub unsafe fn record(
     extent: vk::Extent2D,
     destination: Destination,
 ) {
+    // SAFETY: the caller supplies matching images.
+    unsafe { transfer(device, command, source, target, extent, destination, false) }
+}
+
+/// The same contract as record, with differing formats allowed for blits
+/// on a graphics family supporting the corresponding SRC and DST features.
+pub(crate) unsafe fn transfer(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    source: vk::Image,
+    target: vk::Image,
+    extent: vk::Extent2D,
+    destination: Destination,
+    blit: bool,
+) {
     let subresource = vk::ImageSubresourceLayers::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .layer_count(1);
@@ -75,6 +91,7 @@ pub unsafe fn record(
         ),
     ];
     let (layout, access, stage) = match destination {
+        Destination::Exchange => (Layout::GENERAL, Access::empty(), Stage::TRANSFER),
         Destination::Present => (
             Layout::PRESENT_SRC_KHR,
             Access::empty(),
@@ -114,14 +131,39 @@ pub unsafe fn record(
             &[],
             &before,
         );
-        device.cmd_copy_image(
-            command,
-            source,
-            Layout::TRANSFER_SRC_OPTIMAL,
-            target,
-            Layout::TRANSFER_DST_OPTIMAL,
-            &[region],
-        );
+        if blit {
+            let offsets = [
+                vk::Offset3D::default(),
+                vk::Offset3D {
+                    x: extent.width as i32,
+                    y: extent.height as i32,
+                    z: 1,
+                },
+            ];
+            let blit = vk::ImageBlit::default()
+                .src_subresource(subresource)
+                .src_offsets(offsets)
+                .dst_subresource(subresource)
+                .dst_offsets(offsets);
+            device.cmd_blit_image(
+                command,
+                source,
+                Layout::TRANSFER_SRC_OPTIMAL,
+                target,
+                Layout::TRANSFER_DST_OPTIMAL,
+                &[blit],
+                vk::Filter::NEAREST,
+            );
+        } else {
+            device.cmd_copy_image(
+                command,
+                source,
+                Layout::TRANSFER_SRC_OPTIMAL,
+                target,
+                Layout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
         device.cmd_pipeline_barrier(
             command,
             Stage::TRANSFER,

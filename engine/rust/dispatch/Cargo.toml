@@ -12,7 +12,7 @@ libloading = { version = "0.8.9", optional = true }
 
 [features]
 driver-probe = ["ash/linked"]
-layer-probe = ["dep:fgvk-policy"]
+layer-probe = ["backend-probe"]
 backend-probe = ["dep:libloading", "dep:fgvk-policy"]
 
 [[example]]

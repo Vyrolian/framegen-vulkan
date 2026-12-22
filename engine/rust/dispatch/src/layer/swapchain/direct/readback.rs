@@ -14,6 +14,7 @@ pub(super) struct Readback {
     extent: vk::Extent3D,
     bytes: usize,
     bgra: bool,
+    generation: Option<(usize, bool)>,
 }
 
 impl Readback {
@@ -29,6 +30,11 @@ impl Readback {
             height,
             depth: 1,
         };
+        self.generation = factory
+            .backend
+            .as_ref()
+            .zip(factory.group_size)
+            .map(|(s, n)| (n, s.continuous));
         self.bgra = app.image_format == vk::Format::B8G8R8A8_UNORM;
         self.bytes = (width as usize)
             .checked_mul(height as usize)
@@ -106,7 +112,23 @@ impl Readback {
         }
     }
 
-    pub(super) unsafe fn verify(&self, d: &ash::Device, frame: u64) -> Result<()> {
+    pub(super) unsafe fn verify(&self, d: &ash::Device, frame: u64, rejected: bool) -> Result<()> {
+        let (frame, tolerance) = if let Some((size, true)) = self.generation {
+            (5, u8::from(!frame.is_multiple_of(size as u64)))
+        } else if let Some((size, false)) = self.generation {
+            // Map the fallback real copy and all later outputs past the
+            // missing generated slots in the first pair.
+            let frame = if rejected && frame > 0 {
+                frame + size as u64 - 1
+            } else {
+                frame
+            };
+            let span = size as u64 + 1;
+            let position = frame % span;
+            (frame / span, u8::from(position > 0 && position < span - 1))
+        } else {
+            (frame, 0)
+        };
         if frame >= 24 {
             return Err(FAILED);
         }
@@ -125,7 +147,12 @@ impl Readback {
                 vk::MemoryMapFlags::empty(),
             )?;
             let pixels = slice::from_raw_parts(mapped.cast::<[u8; 4]>(), self.bytes / 4);
-            let mismatch = pixels.iter().position(|pixel| *pixel != color);
+            let mismatch = pixels.iter().position(|pixel| {
+                pixel
+                    .iter()
+                    .zip(color)
+                    .any(|(&a, b)| a.abs_diff(b) > tolerance)
+            });
             d.unmap_memory(self.memory);
             mismatch
         };

@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 // Probe-only ABI. All Vulkan handles in Attach are borrowed.
 #include <fgvk-backend/fgvk.hpp>
+#include <fgvk-common/helpers/errors.hpp>
 #include <fgvk-common/vulkan/vulkan.hpp>
 
 #include <cstdio>
@@ -51,6 +52,10 @@ VkResult protect(F operation) noexcept {
         return operation();
     } catch (const std::bad_alloc&) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
+    } catch (const ls::vulkan_error& e) {
+        std::fprintf(stderr, "framegen-vulkan: attached probe failed (%s)\n", e.what());
+        const auto status = e.error();
+        return status < VK_SUCCESS ? status : VK_ERROR_UNKNOWN;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "framegen-vulkan: attached probe failed (%s)\n", e.what());
     } catch (...) {

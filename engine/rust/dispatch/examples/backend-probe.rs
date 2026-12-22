@@ -7,7 +7,16 @@ use ash::vk::{
 };
 use fgvk_dispatch::backend::{Attach, Provider};
 use fgvk_policy::Plan;
-use std::{path::Path, slice};
+use std::{
+    ffi::{c_char, CStr},
+    mem,
+    path::Path,
+    slice,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
+};
 
 const EXTENT: vk::Extent3D = vk::Extent3D {
     width: 320,
@@ -17,6 +26,37 @@ const EXTENT: vk::Extent3D = vk::Extent3D {
 const BYTES: usize = (EXTENT.width * EXTENT.height * 4) as usize;
 const CAPACITY: usize = 4;
 const SETS: usize = 3;
+
+static DEVICE_PROC: OnceLock<vk::PFN_vkGetDeviceProcAddr> = OnceLock::new();
+static INJECTED: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn reject_pool(
+    _: vk::Device,
+    _: *const vk::CommandPoolCreateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    _: *mut vk::CommandPool,
+) -> Status {
+    INJECTED.fetch_add(1, Ordering::Relaxed);
+    Status::ERROR_OUT_OF_DEVICE_MEMORY
+}
+
+unsafe extern "system" fn inject_pool_failure(
+    device: vk::Device,
+    name: *const c_char,
+) -> vk::PFN_vkVoidFunction {
+    // SAFETY: the adapter supplies a Vulkan command name and restores the
+    // corresponding signature. All other queries use the original resolver.
+    unsafe {
+        if CStr::from_ptr(name) == c"vkCreateCommandPool" {
+            Some(mem::transmute::<
+                vk::PFN_vkCreateCommandPool,
+                unsafe extern "system" fn(),
+            >(reject_pool))
+        } else {
+            (DEVICE_PROC.get()?)(device, name)
+        }
+    }
+}
 
 struct Exchange<'a> {
     device: &'a ash::Device,
@@ -364,6 +404,14 @@ fn main() -> Result<(), Status> {
             Err(Status::ERROR_INITIALIZATION_FAILED)
         ));
         attach.size = Attach::SIZE;
+        DEVICE_PROC.set(attach.device_proc).unwrap();
+        attach.device_proc = inject_pool_failure;
+        assert!(matches!(
+            provider.attach(&attach),
+            Err(Status::ERROR_OUT_OF_DEVICE_MEMORY)
+        ));
+        assert_eq!(INJECTED.load(Ordering::Relaxed), 1);
+        attach.device_proc = instance.fp_v1_0().get_device_proc_addr;
         let mut context = provider.attach(&attach)?;
         let mut outputs = 0;
         for (i, count) in [1, 2, 3, 4, 4, 4].into_iter().enumerate() {
