@@ -3,7 +3,7 @@ framegen-vulkan standalone archive
 
 framegen-vulkan provides Frame Generation for Vulkan games on SteamOS and Linux. The archive includes matching 64-bit and 32-bit Vulkan layers, the command-line tools, and the managed installer.
 
-Frame Generation works out of the box with the built-in optical flow. Lossless Scaling is optional: to use it, install the default public version from Steam and turn on Use Lossless Scaling in the settings window.
+Frame Generation works out of the box with the built-in optical flow. Lossless Scaling is optional: to use it, install it from Steam, select its lsfg-vk branch under Properties > Betas and turn on Use Lossless Scaling in the settings window.
 
 Install or update
 -----------------

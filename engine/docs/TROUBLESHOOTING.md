@@ -29,7 +29,7 @@ If the loader reports `GLIBC_2.43 not found` for `fgvk`, the archive was built a
 ## The layer loads but a feature does not start
 
 - Enable the feature before launching and restart for options marked **Restart**.
-- For Frame Generation, install Lossless Scaling's default Steam version and check **Lossless.dll Path**.
+- For Lossless Scaling frame generation, select its `lsfg-vk` branch in Steam (**Properties** > **Betas**) and check the **Lossless.dll** path.
 - Clear an unnecessary **GPU** override; Frame Generation must use the game's GPU.
 - Compare V-Sync on/off and test features separately.
 - Zink (`enable_zink`, OpenGL through Vulkan) can run frame generation on its 8-bit swapchains, logged as `mode=passthrough-sdr8`.

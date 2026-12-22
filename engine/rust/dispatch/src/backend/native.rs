@@ -79,20 +79,8 @@ pub unsafe fn open(
         return Err(Status::ERROR_INITIALIZATION_FAILED);
     }
     let model = match options.algorithm {
-        Algorithm::Lossless(dll) => Some(Model::open(dll, options.allow_fp16)),
+        Algorithm::Lossless(dll) => Some(Model::open(dll, options.allow_fp16).map_err(report)?),
         Algorithm::OpticalFlow | Algorithm::Sleet => None,
-    };
-    let model = match model.transpose() {
-        Ok(model) => model,
-        // The DLL has no FP16 stages of its own.
-        Err(error) if options.allow_fp16 => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: no native FP16 model ({error}), turn FP16 off for this DLL"
-            );
-            return Ok(None);
-        }
-        Err(error) => return Err(report(error)),
     };
     // SAFETY: the caller supplies matching live handles and resolvers.
     unsafe {
@@ -144,6 +132,17 @@ pub unsafe fn open(
             model.describe(),
             started.elapsed().as_millis()
         );
+        if !model.vulkan() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: this Lossless.dll has no Vulkan models, use the lsfg-vk branch of Lossless Scaling in Steam"
+            );
+        } else if options.allow_fp16 && !model.native_fp16() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: this Lossless.dll has no FP16 models, using FP32"
+            );
+        }
         Ok(Some(context))
     }
 }

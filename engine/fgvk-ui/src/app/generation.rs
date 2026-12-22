@@ -158,7 +158,7 @@ impl App {
         }
         hint(
             ui,
-            "Uses Lossless Scaling for this profile at the next game launch.",
+            "Uses Lossless Scaling for this profile at the next game launch. Needs its lsfg-vk branch, selected in Steam under Properties > Betas.",
         );
         if let Some((key, receiver)) = self.dll_pick.take() {
             match receiver.try_recv() {

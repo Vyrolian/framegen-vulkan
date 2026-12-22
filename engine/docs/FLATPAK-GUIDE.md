@@ -6,7 +6,7 @@ Complete the steps below for each app. Installing the native Renderer or creatin
 
 In `~/.config/framegen-vulkan/conf.toml`, set `active_in` to the game's executable, such as `Game.exe` or `dolphin-emu`, and enable the features you want. Match the executable, not the Flatpak application ID.
 
-For the default Lossless backend, set `dll` to the absolute path of `Lossless.dll` from the Steam version of Lossless Scaling. The experimental optical-flow backend uses the shaders bundled with the Renderer.
+For the default Lossless backend, set `dll` to the absolute path of `Lossless.dll` from the `lsfg-vk` branch of Lossless Scaling in Steam. The experimental optical-flow backend uses the shaders bundled with the Renderer.
 
 ## Identify the application and runtime
 

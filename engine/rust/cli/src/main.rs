@@ -118,11 +118,17 @@ fn inspect(dll: &Path) -> Result<(), String> {
     let full = Model::open(dll, false);
     for (name, model) in [("FP32", &full), ("FP16", &Model::open(dll, true))] {
         match model {
+            Ok(model) if name == "FP16" && !model.native_fp16() => {
+                println!("{name}: not in this DLL, FP32 is used instead");
+            }
             Ok(model) => println!("{name}: compatible; {}", model.describe()),
             Err(error) => println!("{name}: unsupported ({error})"),
         }
     }
     // Every GPU can run FP32, so it alone decides.
+    if full.as_ref().is_ok_and(|model| !model.vulkan()) {
+        println!("Only DirectX models. Select the lsfg-vk branch of Lossless Scaling in Steam.");
+    }
     full.map(drop)
         .map_err(|_| "framegen-vulkan: this DLL has no usable frame generation model".to_owned())
 }

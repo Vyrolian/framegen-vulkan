@@ -190,6 +190,9 @@ fn discover(archive: &Archive, anchor: u32, accept: impl Fn(i64) -> Result<()>) 
 fn locate(archive: &Archive, lane: Lane) -> Result<Table> {
     let table = |offset| Table { lane, offset };
     let error = match table(0).validate(archive) {
+        Ok(float16) if lane == (Lane::Native { fp16: !float16 }) => {
+            Error::new("LSFG stages have the other precision")
+        }
         Ok(_) => return Ok(table(0)),
         Err(error) => error,
     };
@@ -231,20 +234,25 @@ pub struct Model {
 }
 
 impl Model {
-    /// FP16 is available only when the DLL ships its own FP16 stages.
+    /// The DLL's Vulkan stages come first, in FP16 if requested and present.
+    /// The DirectX stages need a translator and serve older DLLs.
     pub fn open(dll: &Path, fp16: bool) -> Result<Self> {
         Self::select(super::dll::load(dll)?, dll, fp16)
     }
 
     fn select(archive: Arc<Archive>, dll: &Path, fp16: bool) -> Result<Self> {
-        let find = || {
-            locate(&archive, Lane::Native { fp16 }).or_else(|native| {
-                if fp16 {
-                    return Err(native);
-                }
+        let full = || {
+            locate(&archive, Lane::Native { fp16: false }).or_else(|native| {
                 locate(&archive, Lane::DirectX)
                     .map_err(|directx| Error::new(format!("{native}; DirectX: {directx}")))
             })
+        };
+        let find = || {
+            if fp16 {
+                locate(&archive, Lane::Native { fp16 }).or_else(|_| full())
+            } else {
+                full()
+            }
         };
         let table = archive.cache.tables[usize::from(fp16)]
             .get_or_init(find)
@@ -259,6 +267,11 @@ impl Model {
 
     pub fn native_fp16(&self) -> bool {
         self.table.lane == Lane::Native { fp16: true }
+    }
+
+    /// Whether the DLL has its own Vulkan stages, as on the `lsfg-vk` branch.
+    pub fn vulkan(&self) -> bool {
+        self.table.lane != Lane::DirectX
     }
 
     /// The SPIR-V of one stage, translated at most once per DLL.
@@ -395,8 +408,21 @@ mod tests {
         let performance = wrong.iter().find(|r| r.0 == 290).unwrap().1.clone();
         wrong.iter_mut().find(|r| r.0 == 267).unwrap().1 = performance;
         assert!(select(wrong, false).is_err());
-        // An explicit FP16 request never falls back to another precision.
-        assert!(select(directx, true).is_err());
+        // Without FP16 stages an FP16 request runs in FP32, on Vulkan stages
+        // before DirectX ones.
+        let lane = Lane::DirectX;
+        assert_eq!(select(directx.clone(), true), Ok(Table { lane, offset: 0 }));
+        let lane = Lane::Native { fp16: false };
+        let both = [table(lane, 0), directx].concat();
+        for fp16 in [false, true] {
+            assert_eq!(select(both.clone(), fp16), Ok(Table { lane, offset: 0 }));
+        }
+        // Stages of the other precision in the usual place do not count.
+        let mixed = [true, false]
+            .into_iter()
+            .flat_map(|fp16| table(Lane::Native { fp16 }, if fp16 { 49 } else { -49 }))
+            .collect();
+        assert!(select(mixed, false).is_err());
         // A moved table must prove which precision comes first.
         let swapped = [true, false]
             .into_iter()

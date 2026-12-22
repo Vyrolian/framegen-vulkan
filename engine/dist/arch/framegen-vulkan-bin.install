@@ -106,8 +106,8 @@ Use the absolute path: if you put ~/.local/bin ahead of /usr/bin in PATH, a
 user-local fgvk would otherwise shadow the packaged one.
 
 Frame generation needs a user-owned Lossless.dll from
-Lossless Scaling. DirectX LSFG models
-additionally need vkd3d (lib32-vkd3d for 32-bit games). Both are optional dependencies.
+Lossless Scaling on its lsfg-vk branch in Steam. The DirectX models of the default
+branch additionally need vkd3d (lib32-vkd3d for 32-bit games), an optional dependency.
 
 Do not run the standalone archive installer: it targets ~/.local and would create a
 second, independently managed copy. Remove the package with pacman instead.
