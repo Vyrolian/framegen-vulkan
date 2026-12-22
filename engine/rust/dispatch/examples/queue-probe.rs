@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! Opt-in headless check. Only --tail makes two empty submissions.
+//! Headless queue checks. Submission is opt-in.
+#[path = "queue-probe/reuse.rs"]
+mod reuse;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Inspect,
+    Tail,
+    Reuse,
+}
 use ash::{vk, Entry};
 use fgvk_dispatch::{
     loader,
@@ -79,7 +88,7 @@ unsafe fn check_tail(
 unsafe fn probe(
     instance: &ash::Instance,
     physical: &Physical,
-    tail: bool,
+    mode: Mode,
 ) -> Result<(), vk::Result> {
     let family = physical
         .families
@@ -102,7 +111,7 @@ unsafe fn probe(
         physical.vendor,
         &physical.extensions,
     );
-    if tail {
+    if mode != Mode::Inspect {
         if plan.graphics.or(plan.worker).is_none() {
             return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
         }
@@ -130,7 +139,7 @@ unsafe fn probe(
             let mut feature =
                 vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(requests);
-            if tail {
+            if mode != Mode::Inspect {
                 info = info.push_next(&mut feature);
             }
             let device = match instance.create_device(physical.handle, &info, None) {
@@ -151,9 +160,28 @@ unsafe fn probe(
                 }
                 handles.push(handle);
             }
-            if tail && status == vk::Result::SUCCESS {
+            if status == vk::Result::SUCCESS && mode != Mode::Inspect {
                 let compute = plan.worker.map(|_| *handles.last().unwrap());
-                status = check_tail(&device, handles[0], handles[1], compute);
+                status = if mode == Mode::Reuse {
+                    match (plan.graphics, plan.worker, compute) {
+                        (Some(graphics), Some(worker), Some(compute)) => {
+                            let memory =
+                                instance.get_physical_device_memory_properties(physical.handle);
+                            reuse::run(
+                                &device,
+                                memory,
+                                graphics.family,
+                                worker.family,
+                                handles[0],
+                                handles[1],
+                                compute,
+                            )
+                        }
+                        _ => vk::Result::ERROR_FEATURE_NOT_PRESENT,
+                    }
+                } else {
+                    check_tail(&device, handles[0], handles[1], compute)
+                };
             }
             device.destroy_device(None);
             println!(
@@ -174,11 +202,11 @@ unsafe fn probe(
     result.result()
 }
 
-fn run(tail: bool) -> Result<(), vk::Result> {
+fn run(mode: Mode) -> Result<(), vk::Result> {
     let entry = Entry::linked();
     let app = vk::ApplicationInfo::default()
         .application_name(c"fgvk-queue-probe")
-        .api_version(if tail {
+        .api_version(if mode != Mode::Inspect {
             vk::API_VERSION_1_2
         } else {
             vk::API_VERSION_1_1
@@ -199,7 +227,7 @@ fn run(tail: bool) -> Result<(), vk::Result> {
                 .next()
                 .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
             let device = commands.inspect(physical)?;
-            probe(&instance, &device, tail)
+            probe(&instance, &device, mode)
         })();
         instance.destroy_instance(None);
         result
@@ -208,15 +236,16 @@ fn run(tail: bool) -> Result<(), vk::Result> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    let tail = match (args.next().as_deref(), args.next()) {
-        (None, None) => false,
-        (Some("--tail"), None) => true,
+    let mode = match (args.next().as_deref(), args.next()) {
+        (None, None) => Mode::Inspect,
+        (Some("--tail"), None) => Mode::Tail,
+        (Some("--reuse"), None) => Mode::Reuse,
         _ => {
-            eprintln!("framegen-vulkan: usage queue-probe [--tail]");
+            eprintln!("framegen-vulkan: usage queue-probe [--tail|--reuse]");
             return ExitCode::FAILURE;
         }
     };
-    match run(tail) {
+    match run(mode) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("framegen-vulkan: queue probe failed with {error:?}");
