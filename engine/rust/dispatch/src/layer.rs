@@ -335,7 +335,8 @@ fn publish_device(instance: &Instance, physical: vk::PhysicalDevice, created: Cr
     // SAFETY: all live handles are from this newly created device.
     let key = unsafe { dispatch_key(lower.handle.as_raw()) };
     // SAFETY: all recording hooks use this device's lower resolver.
-    let barriers = unsafe { barrier::Commands::load(lower) };
+    let barriers =
+        unsafe { barrier::Commands::load(lower, instance.private_probe || instance.independent) };
     let swapchains = if created.queues.is_some() {
         // SAFETY: the swapchain extension is enabled for this device.
         match unsafe { swapchain::State::load(instance, physical, &created, &barriers) } {

@@ -5,7 +5,7 @@
 //! moves between the producer and the sole lower image owner.
 use super::{
     generation::Exchange,
-    output::{id::Id, Mailbox},
+    output::{id::Metadata, Mailbox},
     timing::{wait_until, Clock, INTERVAL},
     Direct, Interrupt, Job, Result, State, FAILED, TIMEOUT, UNSUPPORTED,
 };
@@ -18,6 +18,27 @@ use std::{
 
 pub(super) const MAX: usize = 5;
 
+// The application array is already live for the entire submission. Only
+// the matching stage masks need storage, including one for an empty-list
+// bridge. Allocate any spill before taking ownership of the source.
+fn with_stages<T>(
+    count: usize,
+    stage: impl FnOnce(&[vk::PipelineStageFlags]) -> Result<T>,
+) -> Result<T> {
+    const ALL: vk::PipelineStageFlags = vk::PipelineStageFlags::ALL_COMMANDS;
+    const INLINE: [vk::PipelineStageFlags; 3] = [ALL; 3];
+    let count = count.max(1);
+    if let Some(masks) = INLINE.get(..count) {
+        return stage(masks);
+    }
+    let mut masks = Vec::new();
+    masks
+        .try_reserve_exact(count)
+        .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY)?;
+    masks.resize(count, ALL);
+    stage(&masks)
+}
+
 struct Group {
     direct: Direct,
     acquire: vk::PFN_vkAcquireNextImageKHR,
@@ -28,32 +49,44 @@ struct Group {
     clock: Clock,
     deadline: Option<Instant>,
     delayed: bool,
-    id: Option<Id>,
+    metadata: Metadata,
+    submitted_modes: u64,
     submitted_ids: u64,
 }
 
 impl Group {
     fn stage(&mut self, call: present::Managed<'_>) -> Result<()> {
         let d = &mut self.direct;
-        if call.queue != d.owner.queue || call.waits.len() != 1 {
+        if call.queue != d.owner.queue || (!d.owner.independent && call.waits.len() != 1) {
             return Err(UNSUPPORTED);
         }
-        self.id = d.caller_id(&call)?;
-        let job = d.pool.present(call.image)?;
-        let submit = vk::SubmitInfo::default()
-            .wait_semaphores(call.waits)
-            .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS]);
-        let fence = d.resources.staged[self.len];
-        // SAFETY: retain only the job. The wait covers all subsequent copy
-        // commands on this private queue. The previous group reset its fences.
-        let status = unsafe {
-            d.owner
-                .private
-                .untailed(false, d.owner.device.fp_v1_0().queue_submit, &submit, fence)
-        };
-        if status != Status::SUCCESS {
-            return Err(d.stop(status));
-        }
+        self.metadata = d.metadata(&call)?;
+        let job = with_stages(call.waits.len(), |masks| {
+            let (job, bridge) = d.take_source(&call)?;
+            let waits = if bridge.is_some() {
+                bridge.as_slice()
+            } else {
+                call.waits
+            };
+            let submit = vk::SubmitInfo::default()
+                .wait_semaphores(waits)
+                .wait_dst_stage_mask(masks);
+            let fence = d.resources.staged[self.len];
+            // SAFETY: all waits and masks remain live through submission.
+            // The worker resets this fence before another group can stage.
+            let status = crate::transport::retry_allocation(|| unsafe {
+                d.owner.private.untailed(
+                    false,
+                    d.owner.device.fp_v1_0().queue_submit,
+                    &submit,
+                    fence,
+                )
+            });
+            if status != Status::SUCCESS {
+                return Err(d.stop(status));
+            }
+            Ok(job)
+        })?;
         call.hand_off();
         self.jobs[self.len] = Some(job);
         self.len += 1;
@@ -97,10 +130,8 @@ impl Group {
                 let job = self.jobs[index - generated].take().ok_or(FAILED)?;
                 d.copy_job(self.acquire, self.handle, job, &[])?
             };
-            if index == generated {
-                request.id = self.id.take();
-            }
-            let identified = request.id.is_some();
+            let metadata = self.metadata.output(index, generated);
+            request.metadata = metadata;
             if let Some(times) = &live_targets {
                 wait_until(times[index]);
             } else {
@@ -108,8 +139,9 @@ impl Group {
                     .dispatch(targets.as_mut().and_then(Iterator::next).ok_or(FAILED)?);
             }
             let reply = request.on_private(&d.owner.private, &d.pool, self.present);
-            if identified && reply.enqueued() {
-                self.submitted_ids += 1;
+            if reply.enqueued() {
+                self.submitted_ids += u64::from(metadata.identified());
+                self.submitted_modes += u64::from(metadata.has_mode());
             }
             let status = d.record(reply);
             if status == Status::SUBOPTIMAL_KHR || (status == Status::SUCCESS && suboptimal) {
@@ -128,7 +160,7 @@ impl Group {
         let error = self.direct.stop(error);
         for slot in &mut self.jobs[..self.len] {
             if let Some(job) = slot.take() {
-                // SAFETY: staging already consumed its wait. The release
+                // SAFETY: staging already consumed its waits. The release
                 // follows that submission on the same private queue.
                 let status = unsafe { job.release(&[], vk::Fence::null()) };
                 if status != Status::SUCCESS {
@@ -177,7 +209,8 @@ impl Scheduled {
             clock: Clock::new(),
             deadline: None,
             delayed: false,
-            id: None,
+            metadata: Metadata::default(),
+            submitted_modes: 0,
             submitted_ids: 0,
         }));
         self
@@ -234,9 +267,14 @@ impl Scheduled {
             return group.direct.reject(call, previous);
         }
         if let Err(error) = group.stage(call) {
+            // Independent calls stage exactly one source per group. A
+            // preflight rejection leaves that source and its waits intact.
+            if group.direct.owner.independent && group.direct.failure.is_none() {
+                return error;
+            }
             return group.abort(error);
         }
-        let wait_for_id = group.id.is_some();
+        let wait_for_id = group.metadata.identified();
         if group.direct.resources.generator.is_some() || group.len == self.size {
             if let Err(error) = self.send() {
                 return error;
@@ -276,6 +314,13 @@ impl Scheduled {
     pub fn finish(mut self) -> Result<Direct> {
         self.join()?;
         let group = self.group.take().ok_or(FAILED)?;
+        if group.direct.owner.independent {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: submitted presentation modes={}",
+                group.submitted_modes
+            );
+        }
         if group.submitted_ids != 0 {
             let _ = writeln!(
                 std::io::stderr(),
@@ -287,5 +332,32 @@ impl Scheduled {
             group.clock.report(self.size);
         }
         Ok(group.direct)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_masks_cover_bridge_inline_and_spilled_waits() {
+        for count in [0, 1, 2, 3, 4, 16] {
+            with_stages(count, |masks| {
+                assert_eq!(masks.len(), count.max(1));
+                assert!(masks
+                    .iter()
+                    .all(|&mask| mask == vk::PipelineStageFlags::ALL_COMMANDS));
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn spill_failure_precedes_source_ownership() {
+        assert_eq!(
+            with_stages::<()>(usize::MAX, |_| panic!("must not stage waits")),
+            Err(Status::ERROR_OUT_OF_HOST_MEMORY)
+        );
     }
 }

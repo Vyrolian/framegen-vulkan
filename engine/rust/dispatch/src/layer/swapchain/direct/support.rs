@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! Check additions against both WSI and ordinary image creation limits.
+use super::{loader, Result, FAILED, UNSUPPORTED};
+use ash::vk::{self, ImageUsageFlags as Usage, Result as Status};
+use std::mem;
+
+pub(super) struct Queries {
+    physical: vk::PhysicalDevice,
+    surface: vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
+    format: vk::PFN_vkGetPhysicalDeviceImageFormatProperties,
+}
+
+impl Queries {
+    pub(super) unsafe fn load(
+        instance: &loader::Instance,
+        physical: vk::PhysicalDevice,
+    ) -> Result<Self> {
+        // SAFETY: both commands come from the live parent instance and
+        // their exact Vulkan names determine the function signatures.
+        unsafe {
+            let lookup = |name: &std::ffi::CStr| {
+                (instance.get_proc)(instance.handle, name.as_ptr()).ok_or(FAILED)
+            };
+            Ok(Self {
+                physical,
+                surface: mem::transmute::<
+                    unsafe extern "system" fn(),
+                    vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
+                >(lookup(c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR")?),
+                format: mem::transmute::<
+                    unsafe extern "system" fn(),
+                    vk::PFN_vkGetPhysicalDeviceImageFormatProperties,
+                >(lookup(c"vkGetPhysicalDeviceImageFormatProperties")?),
+            })
+        }
+    }
+
+    pub(super) fn check(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> Result<()> {
+        // The supported flags imply no VkImageCreateFlags. The original
+        // usage is already a valid application request on this surface.
+        let usage = app.image_usage;
+        if !usage.contains(Usage::TRANSFER_DST) {
+            if !matches!(
+                app.present_mode,
+                vk::PresentModeKHR::FIFO
+                    | vk::PresentModeKHR::FIFO_RELAXED
+                    | vk::PresentModeKHR::IMMEDIATE
+                    | vk::PresentModeKHR::MAILBOX
+            ) {
+                return Err(UNSUPPORTED);
+            }
+            let mut caps = vk::SurfaceCapabilitiesKHR::default();
+            // SAFETY: the application's surface stays live during creation.
+            unsafe { (self.surface)(self.physical, app.surface, &mut caps) }.result()?;
+            if !caps
+                .supported_usage_flags
+                .contains(usage | Usage::TRANSFER_DST)
+            {
+                return Err(UNSUPPORTED);
+            }
+        }
+        for addition in [Usage::TRANSFER_DST, Usage::TRANSFER_SRC] {
+            if usage.contains(addition) {
+                continue;
+            }
+            let mut limits = vk::ImageFormatProperties::default();
+            // SAFETY: these are independent 2D image queries for the lower
+            // destination and the private one-layer source respectively.
+            unsafe {
+                (self.format)(
+                    self.physical,
+                    app.image_format,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    usage | addition,
+                    vk::ImageCreateFlags::empty(),
+                    &mut limits,
+                )
+            }
+            .result()?;
+            if limits.max_extent.width < app.image_extent.width
+                || limits.max_extent.height < app.image_extent.height
+                || limits.max_extent.depth < 1
+                || limits.max_mip_levels < 1
+                || limits.max_array_layers < app.image_array_layers
+                || !limits.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
+            {
+                return Err(Status::ERROR_FORMAT_NOT_SUPPORTED);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "system" fn surface(
+        _: vk::PhysicalDevice,
+        _: vk::SurfaceKHR,
+        out: *mut vk::SurfaceCapabilitiesKHR,
+    ) -> Status {
+        // SAFETY: the query supplies initialized, writable output.
+        unsafe {
+            (*out).supported_usage_flags = Usage::COLOR_ATTACHMENT | Usage::TRANSFER_DST;
+        }
+        Status::SUCCESS
+    }
+
+    unsafe extern "system" fn format(
+        _: vk::PhysicalDevice,
+        _: vk::Format,
+        _: vk::ImageType,
+        _: vk::ImageTiling,
+        usage: Usage,
+        _: vk::ImageCreateFlags,
+        out: *mut vk::ImageFormatProperties,
+    ) -> Status {
+        let extent = match usage & (Usage::TRANSFER_SRC | Usage::TRANSFER_DST) {
+            Usage::TRANSFER_SRC => vk::Extent3D {
+                width: 20,
+                height: 10,
+                depth: 1,
+            },
+            Usage::TRANSFER_DST => vk::Extent3D {
+                width: 10,
+                height: 20,
+                depth: 1,
+            },
+            _ => return Status::ERROR_UNKNOWN,
+        };
+        // SAFETY: the query supplies writable output.
+        unsafe {
+            out.write(
+                vk::ImageFormatProperties::default()
+                    .max_extent(extent)
+                    .max_mip_levels(1)
+                    .max_array_layers(1)
+                    .sample_counts(vk::SampleCountFlags::TYPE_1),
+            );
+        }
+        Status::SUCCESS
+    }
+
+    #[test]
+    fn color_only_checks_source_and_destination_limits_separately() {
+        let queries = Queries {
+            physical: vk::PhysicalDevice::null(),
+            surface,
+            format,
+        };
+        let check = |width, height| {
+            queries.check(
+                &vk::SwapchainCreateInfoKHR::default()
+                    .image_array_layers(1)
+                    .image_usage(Usage::COLOR_ATTACHMENT)
+                    .image_extent(vk::Extent2D { width, height }),
+            )
+        };
+        assert_eq!(check(10, 10), Ok(()));
+        assert_eq!(check(11, 10), Err(Status::ERROR_FORMAT_NOT_SUPPORTED));
+        assert_eq!(check(10, 11), Err(Status::ERROR_FORMAT_NOT_SUPPORTED));
+    }
+}

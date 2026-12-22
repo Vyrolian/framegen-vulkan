@@ -2,9 +2,14 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Preserve the queried command spelling and all non-image arguments.
+mod pass;
 use super::{dispatch_key, Proc, DEVICES, FAILED};
 use crate::{contain, layout::Layouts, loader};
 use ash::vk::{self, Handle, Result as Status};
+use pass::{
+    begin_pass, begin_pass2, begin_pass2_khr, create_framebuffer, create_pass, create_pass2,
+    create_pass2_khr, create_view, destroy_framebuffer, destroy_pass, destroy_view,
+};
 use std::{mem, slice, sync::Arc};
 
 // Bind the lower pointer and checked wrapper to the same command name.
@@ -13,13 +18,15 @@ macro_rules! commands {
     ($($name:literal => $hook:ident : $ty:ty),+ $(,)?) => {
         pub(super) struct Commands {
             pub(super) layouts: Arc<Layouts>,
+            passes: Option<pass::Store>,
             $($hook: Option<$ty>),+
         }
 
         impl Commands {
-            pub(super) unsafe fn load(device: &loader::Device) -> Self {
+            pub(super) unsafe fn load(device: &loader::Device, private: bool) -> Self {
                 Self {
                     layouts: Default::default(),
+                    passes: private.then(|| pass::Store::new(device.handle)),
                     $($hook: {
                         let name = concat!($name, "\0");
                         // SAFETY: each static command name fixes its signature.
@@ -41,6 +48,17 @@ macro_rules! commands {
 }
 
 commands! {
+    "vkCreateImageView" => create_view: vk::PFN_vkCreateImageView,
+    "vkDestroyImageView" => destroy_view: vk::PFN_vkDestroyImageView,
+    "vkCreateFramebuffer" => create_framebuffer: vk::PFN_vkCreateFramebuffer,
+    "vkDestroyFramebuffer" => destroy_framebuffer: vk::PFN_vkDestroyFramebuffer,
+    "vkCreateRenderPass" => create_pass: vk::PFN_vkCreateRenderPass,
+    "vkCreateRenderPass2" => create_pass2: vk::PFN_vkCreateRenderPass2,
+    "vkCreateRenderPass2KHR" => create_pass2_khr: vk::PFN_vkCreateRenderPass2,
+    "vkDestroyRenderPass" => destroy_pass: vk::PFN_vkDestroyRenderPass,
+    "vkCmdBeginRenderPass" => begin_pass: vk::PFN_vkCmdBeginRenderPass,
+    "vkCmdBeginRenderPass2" => begin_pass2: vk::PFN_vkCmdBeginRenderPass2,
+    "vkCmdBeginRenderPass2KHR" => begin_pass2_khr: vk::PFN_vkCmdBeginRenderPass2,
     "vkBeginCommandBuffer" => begin: vk::PFN_vkBeginCommandBuffer,
     "vkEndCommandBuffer" => end: vk::PFN_vkEndCommandBuffer,
     "vkCmdPipelineBarrier" => pipeline: vk::PFN_vkCmdPipelineBarrier,
@@ -78,13 +96,29 @@ unsafe extern "system" fn begin(
     }
 }
 
+// A private pass can fail to build even for a valid application recording.
+// Keep the selection error internal until this boundary. vkEndCommandBuffer
+// cannot report feature or initialization failures.
+fn finish_recording(layouts: &Layouts, buffer: vk::CommandBuffer, lower: Status) -> Status {
+    let status = layouts.finish(buffer, lower);
+    if lower != Status::SUCCESS {
+        return lower;
+    }
+    match status {
+        Status::SUCCESS
+        | Status::ERROR_OUT_OF_HOST_MEMORY
+        | Status::ERROR_OUT_OF_DEVICE_MEMORY
+        | Status::ERROR_VALIDATION_FAILED_EXT => status,
+        _ => Status::ERROR_UNKNOWN,
+    }
+}
+
 unsafe extern "system" fn end(buffer: vk::CommandBuffer) -> Status {
     // SAFETY: the caller has exclusive access to this recording buffer.
     unsafe {
         command(buffer.as_raw(), |state| {
-            state
-                .layouts
-                .finish(buffer, state.end.map_or(FAILED, |next| next(buffer)))
+            let lower = state.end.map_or(Status::ERROR_UNKNOWN, |next| next(buffer));
+            finish_recording(&state.layouts, buffer, lower)
         })
     }
 }
@@ -241,3 +275,46 @@ macro_rules! host {
 }
 host!(transition);
 host!(transition_ext);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_failures_use_end_command_buffer_results_once() {
+        let layouts = Layouts::default();
+        let buffer = vk::CommandBuffer::from_raw(1);
+        for error in [Status::ERROR_FEATURE_NOT_PRESENT, FAILED] {
+            layouts.fail(buffer, error);
+            assert_eq!(
+                finish_recording(&layouts, buffer, Status::SUCCESS),
+                Status::ERROR_UNKNOWN
+            );
+            assert_eq!(
+                finish_recording(&layouts, buffer, Status::SUCCESS),
+                Status::SUCCESS
+            );
+        }
+        for error in [
+            Status::ERROR_OUT_OF_HOST_MEMORY,
+            Status::ERROR_OUT_OF_DEVICE_MEMORY,
+            Status::ERROR_VALIDATION_FAILED_EXT,
+        ] {
+            layouts.fail(buffer, error);
+            assert_eq!(finish_recording(&layouts, buffer, Status::SUCCESS), error);
+        }
+    }
+
+    #[test]
+    fn lower_failure_takes_precedence_and_clears_the_deferred_error() {
+        let layouts = Layouts::default();
+        let buffer = vk::CommandBuffer::from_raw(2);
+        layouts.fail(buffer, Status::ERROR_FEATURE_NOT_PRESENT);
+        let lower = Status::ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        assert_eq!(finish_recording(&layouts, buffer, lower), lower);
+        assert_eq!(
+            finish_recording(&layouts, buffer, Status::SUCCESS),
+            Status::SUCCESS
+        );
+    }
+}

@@ -20,7 +20,7 @@ pub(super) struct Request {
     pub copied: vk::Semaphore,
     pub fence: vk::Fence,
     pub interrupt: Option<Interrupt>,
-    pub id: Option<id::Id>,
+    pub metadata: id::Metadata,
 }
 
 pub(super) enum Reply {
@@ -102,10 +102,7 @@ impl Request {
             info.p_next = std::ptr::from_ref(&fence).cast();
             present(&info)
         };
-        let actual = match self.id {
-            Some(id) => id.with_chain(send),
-            None => send(std::ptr::null()),
-        };
+        let actual = self.metadata.with_chain(send);
         if !matches!(actual, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
             return Reply::Called(actual);
         }
@@ -214,17 +211,21 @@ mod tests {
             copied: vk::Semaphore::from_raw(8),
             fence: vk::Fence::from_raw(9),
             interrupt: None,
-            id: None,
+            metadata: Default::default(),
         }
     }
 
     #[test]
-    fn retries_keep_the_same_real_id_behind_the_private_fence() {
+    fn retries_keep_the_same_mode_and_real_id_behind_the_private_fence() {
         let ids = [0xabc0_0001_0002];
-        let input = vk::PresentIdKHR::default().present_ids(&ids);
+        let modes = [vk::PresentModeKHR::MAILBOX];
+        let mode = vk::SwapchainPresentModeInfoEXT::default().present_modes(&modes);
+        let mut input = vk::PresentIdKHR::default().present_ids(&ids);
+        input.p_next = std::ptr::from_ref(&mode).cast();
         let mut job = request(2);
-        // SAFETY: a single valid node and its array remain live.
-        job.id = unsafe { id::Id::read(std::ptr::from_ref(&input).cast()) }.unwrap();
+        // SAFETY: both valid nodes and their arrays remain live.
+        job.metadata =
+            unsafe { id::Metadata::read(std::ptr::from_ref(&input).cast(), &modes, true) }.unwrap();
         let mut attempts = 0;
         let reply = job.deferred(
             |info| {
@@ -239,7 +240,15 @@ mod tests {
                     assert_eq!(id.swapchain_count, 1);
                     assert_ne!(id.p_present_ids, ids.as_ptr());
                     assert_eq!(*id.p_present_ids, ids[0]);
-                    assert!(id.p_next.is_null());
+                    let mode = &*id.p_next.cast::<vk::SwapchainPresentModeInfoEXT<'_>>();
+                    assert_eq!(
+                        mode.s_type,
+                        vk::StructureType::SWAPCHAIN_PRESENT_MODE_INFO_EXT
+                    );
+                    assert_eq!(mode.swapchain_count, 1);
+                    assert_ne!(mode.p_present_modes, modes.as_ptr());
+                    assert_eq!(*mode.p_present_modes, modes[0]);
+                    assert!(mode.p_next.is_null());
                 }
                 if attempts == 1 {
                     Status::ERROR_OUT_OF_DEVICE_MEMORY

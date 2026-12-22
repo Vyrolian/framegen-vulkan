@@ -7,6 +7,7 @@ mod batch;
 mod generation;
 mod output;
 mod readback;
+mod support;
 mod timing;
 use super::{State, FAILED};
 use crate::{
@@ -54,6 +55,7 @@ enum Interrupt {
 pub(super) struct Factory {
     interrupt: Mutex<Option<Interrupt>>,
     device: ash::Device,
+    support: support::Queries,
     memory: vk::PhysicalDeviceMemoryProperties,
     queue: vk::Queue,
     family: u32,
@@ -153,6 +155,7 @@ impl Factory {
                 group_size,
                 interrupt: Mutex::new(interrupt),
                 device,
+                support: support::Queries::load(instance, physical)?,
                 memory,
                 queue: queues.work.handle,
                 family: graphics.location.family,
@@ -166,15 +169,18 @@ impl Factory {
         }
     }
 
-    pub(super) fn publish(
-        self: &Arc<Self>,
+    /// # Safety
+    /// The original create chain and all referenced arrays must remain
+    /// readable throughout preparation.
+    pub(super) unsafe fn prepare(
+        &self,
         state: &State,
-        handle: vk::SwapchainKHR,
         app: &vk::SwapchainCreateInfoKHR<'_>,
-    ) -> Result<()> {
-        let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+    ) -> Result<Vec<vk::PresentModeKHR>> {
+        let usage = vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::COLOR_ATTACHMENT;
         let flags = if self.independent {
-            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
             PRESENT_ID2 | PRESENT_WAIT2
         } else {
             0
@@ -186,9 +192,11 @@ impl Factory {
             || app.image_array_layers != 1
             || app.flags.as_raw() & !flags != 0
             || app.image_sharing_mode != vk::SharingMode::EXCLUSIVE
-            || !app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
+            || !app.image_usage.intersects(
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            )
             || !(app.image_usage & !usage).is_empty()
-            || !app.p_next.is_null()
+            || (!self.independent && !app.p_next.is_null())
             || !(2..=8).contains(&app.min_image_count)
         {
             return Err(UNSUPPORTED);
@@ -198,9 +206,23 @@ impl Factory {
         }) {
             return Err(UNSUPPORTED);
         }
-        if state.release_ext.is_none() {
+        if state.release_khr.or(state.release_ext).is_none() {
             return Err(UNSUPPORTED);
         }
+        // SAFETY: the original creation chain and all its arrays remain
+        // live through publication. Only owned modes enter the mapping.
+        let modes = unsafe { output::id::declared_modes(app)? };
+        self.support.check(app)?;
+        Ok(modes)
+    }
+
+    pub(super) fn publish(
+        self: &Arc<Self>,
+        state: &State,
+        handle: vk::SwapchainKHR,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+        modes: Vec<vk::PresentModeKHR>,
+    ) -> Result<()> {
         let f = self.device.fp_v1_0();
         let commands = Commands {
             timeline: Timeline {
@@ -216,7 +238,9 @@ impl Factory {
             unsafe { Pool::create(app.min_image_count, self.private.clone(), None, commands)? };
         let mut resources = Storage::default();
         let setup = resources.allocate(self, state, handle, app).and_then(|()| {
-            let registration = self.layouts.track(&resources.sources)?;
+            let registration = self
+                .layouts
+                .track_with_usage(&resources.sources, app.image_usage)?;
             let images = wsi::Images::new(&pool, resources.sources.clone().into_boxed_slice())?;
             let schedule = self.group_size.map(Scheduled::new).transpose()?;
             let worker = if self.deferred && schedule.is_none() {
@@ -251,6 +275,7 @@ impl Factory {
             outstanding: None,
             drain_fence: None,
             interrupt: self.interrupt.lock().unwrap().take(),
+            modes,
             id2: app.flags.as_raw() & PRESENT_ID2 != 0,
             extent: app.image_extent,
             copies: 0,
@@ -297,12 +322,20 @@ struct Destination {
 }
 
 #[derive(Default)]
+struct Bridge {
+    ready: vk::Semaphore,
+    submitted: vk::Fence,
+    pending: bool,
+}
+
+#[derive(Default)]
 struct Storage {
     sources: Vec<vk::Image>,
     allocations: Vec<vk::DeviceMemory>,
     targets: Vec<Destination>,
     slots: [CopySlot; SLOTS],
     staged: Vec<vk::Fence>,
+    bridges: Vec<Bridge>,
     generator: Option<generation::Exchange>,
 }
 
@@ -446,8 +479,21 @@ impl Storage {
                 target.copied = device.create_semaphore(&binary, None)?;
                 target.presented = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
             }
+            if factory.independent {
+                self.bridges
+                    .try_reserve_exact(app.min_image_count as usize)
+                    .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY)?;
+            }
             for _ in 0..app.min_image_count {
                 allocate_image(factory, &desc, &mut self.sources, &mut self.allocations)?;
+                if factory.independent {
+                    self.bridges.push(Bridge {
+                        ready: device.create_semaphore(&binary, None)?,
+                        ..Default::default()
+                    });
+                    self.bridges.last_mut().unwrap().submitted =
+                        device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                }
             }
             if let Some(setup) = &factory.backend {
                 self.generator = Some(generation::Exchange::create(factory, setup, app, count)?);
@@ -462,6 +508,10 @@ impl Storage {
         unsafe {
             if let Some(generator) = self.generator {
                 generator.free(device);
+            }
+            for bridge in self.bridges {
+                device.destroy_fence(bridge.submitted, None);
+                device.destroy_semaphore(bridge.ready, None);
             }
             for fence in self.staged {
                 device.destroy_fence(fence, None);
@@ -499,6 +549,7 @@ pub(super) struct Direct {
     outstanding: Option<(usize, u32)>,
     drain_fence: Option<vk::Fence>,
     interrupt: Option<Interrupt>,
+    modes: Vec<vk::PresentModeKHR>,
     id2: bool,
     copies: u64,
     drained: u64,
@@ -625,20 +676,45 @@ impl Direct {
         }
     }
 
-    fn caller_id(&self, call: &present::Managed<'_>) -> Result<Option<output::id::Id>> {
-        if call.chain.is_null() {
-            return Ok(None);
-        }
-        if !self.owner.independent {
+    fn metadata(&self, call: &present::Managed<'_>) -> Result<output::id::Metadata> {
+        if !self.owner.independent && !call.chain.is_null() {
             return Err(UNSUPPORTED);
         }
         // SAFETY: the present dispatcher validated the single-swapchain
         // envelope. The original pNext chain is live only in this call.
-        let id = unsafe { output::id::Id::read(call.chain)? };
-        if !self.id2 && id.is_some_and(output::id::Id::requires_id2) {
-            return Err(UNSUPPORTED);
+        unsafe { output::id::Metadata::read(call.chain, &self.modes, self.id2) }
+    }
+
+    // Only the presenting thread owns the application queue. With no
+    // application waits, signal a binary after its preceding work. A bridge
+    // per source permits consecutive stale presents after the worker joins.
+    fn take_source(&mut self, call: &present::Managed<'_>) -> Result<(Job, Option<vk::Semaphore>)> {
+        let job = self.pool.present(call.image)?;
+        if !self.owner.independent || !call.waits.is_empty() {
+            return Ok((job, None));
         }
-        Ok(id)
+        let bridge = &mut self.resources.bridges[call.image as usize];
+        let signal = vk::SubmitInfo::default().signal_semaphores(slice::from_ref(&bridge.ready));
+        let device = &self.owner.device;
+        // SAFETY: the caller holds queue access. Reacquiring the image
+        // orders reuse after the private wait. The fence also covers a
+        // signal whose matching private submission failed.
+        let result = (|| unsafe {
+            if bridge.pending {
+                device.wait_for_fences(&[bridge.submitted], true, TIMEOUT)?;
+                device.reset_fences(&[bridge.submitted])?;
+                bridge.pending = false;
+            }
+            crate::transport::retry_allocation(|| {
+                (device.fp_v1_0().queue_submit)(call.queue, 1, &signal, bridge.submitted)
+            })
+            .result()
+        })();
+        if let Err(error) = result {
+            return Err(self.stop(error));
+        }
+        bridge.pending = true;
+        Ok((job, Some(bridge.ready)))
     }
 
     // An image can already have been acquired when a deferred WSI error
@@ -650,23 +726,29 @@ impl Direct {
             Status::ERROR_OUT_OF_DATE_KHR
                 | Status::ERROR_SURFACE_LOST_KHR
                 | Status::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-        ) || (!call.chain.is_null() && self.caller_id(&call).is_err())
-            || call.queue != self.owner.queue
+        ) || call.queue != self.owner.queue
         {
             return error;
         }
-        let job = match self.pool.present(call.image) {
-            Ok(job) => job,
+        if let Err(invalid) = self.metadata(&call) {
+            return invalid;
+        }
+        let (job, bridge) = match self.take_source(&call) {
+            Ok(source) => source,
             Err(invalid) => return invalid,
         };
-        let waits = call.waits;
+        let waits = if bridge.is_some() {
+            bridge.as_slice()
+        } else {
+            call.waits
+        };
         call.hand_off();
         self.release_failed(job, waits, error)
     }
 
     fn release_failed(&mut self, job: Job, waits: &[vk::Semaphore], error: Status) -> Status {
-        // SAFETY: no copy has consumed this job. Only original waits that
-        // have not been consumed by a staging submission are supplied.
+        // SAFETY: no copy has consumed this job. Only outstanding waits
+        // (application binaries or the zero-wait bridge) are supplied.
         let release = unsafe { job.release(waits, vk::Fence::null()) };
         self.stop(if release == Status::SUCCESS {
             error
@@ -756,7 +838,7 @@ impl Direct {
                 None
             },
             fence: self.resources.targets[index as usize].presented,
-            id: None,
+            metadata: Default::default(),
         };
         Ok((request, suboptimal))
     }
@@ -844,9 +926,14 @@ impl Direct {
         // SAFETY: the mapping is unpublished and the worker joined. Drain
         // submissions and prove every lower wait separately.
         unsafe {
-            let idle = self.owner.private.device_idle(d.fp_v1_0().device_wait_idle);
+            let idle = self.owner.private.private_idle(d.fp_v1_0().queue_wait_idle);
             if idle != Status::ERROR_DEVICE_LOST {
                 idle.result()?;
+                for bridge in &self.resources.bridges {
+                    if bridge.pending {
+                        d.wait_for_fences(&[bridge.submitted], true, TIMEOUT)?;
+                    }
+                }
                 for target in &self.resources.targets {
                     if target.pending {
                         d.wait_for_fences(&[target.presented], true, TIMEOUT)?;
@@ -861,7 +948,7 @@ impl Direct {
                     // The acquire signal may have no queue consumer. Device
                     // idle alone does not prove its WSI operation completed.
                     d.wait_for_fences(&[self.resources.slots[slot].ready], true, TIMEOUT)?;
-                    let release = state.release_ext.ok_or(UNSUPPORTED)?;
+                    let release = state.release_khr.or(state.release_ext).ok_or(UNSUPPORTED)?;
                     let info = vk::ReleaseSwapchainImagesInfoEXT::default()
                         .swapchain(handle)
                         .image_indices(slice::from_ref(&index));
@@ -874,7 +961,7 @@ impl Direct {
                 let reused = self.drained;
                 while self.drained < self.copies {
                     if let Err(error) = self.drain_oldest() {
-                        // Device idle proves submitted work completed. Keep
+                        // Private work has completed. Keep
                         // the failed verification visible through teardown.
                         let _ = writeln!(
                             std::io::stderr(),

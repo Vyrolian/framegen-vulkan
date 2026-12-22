@@ -202,6 +202,22 @@ unsafe fn with_state(raw: u64, call: impl FnOnce(&State) -> Status) -> Status {
     })
 }
 
+// Keep internal capability and provider errors within vkCreateSwapchainKHR's
+// result set. Forward errors from the actual lower create unchanged.
+fn creation_error(error: Status) -> Status {
+    match error {
+        Status::ERROR_OUT_OF_HOST_MEMORY
+        | Status::ERROR_OUT_OF_DEVICE_MEMORY
+        | Status::ERROR_DEVICE_LOST
+        | Status::ERROR_SURFACE_LOST_KHR
+        | Status::ERROR_NATIVE_WINDOW_IN_USE_KHR
+        | Status::ERROR_COMPRESSION_EXHAUSTED_EXT
+        | Status::ERROR_UNKNOWN
+        | Status::ERROR_VALIDATION_FAILED_EXT => error,
+        _ => FAILED,
+    }
+}
+
 unsafe extern "system" fn create(
     device: vk::Device,
     info: *const vk::SwapchainCreateInfoKHR<'_>,
@@ -220,12 +236,34 @@ unsafe extern "system" fn create(
             if old != vk::SwapchainKHR::null() {
                 if let Some(Entry::Managed(context)) = state.live.find(old) {
                     if let Err(error) = context.with(Route::supersede).unwrap_or(Err(FAILED)) {
-                        return error;
+                        return creation_error(error);
                     }
                     let _ = writeln!(std::io::stderr(), "framegen-vulkan: old swapchain drained");
                 }
             }
-            let result = (state.create)(device, info, alloc, output);
+            let app = &*info;
+            let prepared = state
+                .factory
+                .as_ref()
+                .map(|factory| factory.prepare(state, app).map(|modes| (factory, modes)))
+                .transpose();
+            let mut adjusted;
+            let lower = match &prepared {
+                Ok(Some(_)) if !app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST) => {
+                    adjusted = *app;
+                    adjusted.image_usage |= vk::ImageUsageFlags::TRANSFER_DST;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "framegen-vulkan: added lower transfer destination"
+                    );
+                    std::ptr::from_ref(&adjusted)
+                }
+                Err(error) if old == vk::SwapchainKHR::null() => return creation_error(*error),
+                // A rejected replacement still retires the driver's old
+                // swapchain. Use the unmodified request and roll back below.
+                _ => info,
+            };
+            let result = (state.create)(device, lower, alloc, output);
             if result != Status::SUCCESS {
                 return result;
             }
@@ -233,8 +271,8 @@ unsafe extern "system" fn create(
             if handle == vk::SwapchainKHR::null() {
                 return FAILED;
             }
-            let published = contain(Err(FAILED), || match &state.factory {
-                Some(factory) => factory.publish(state, handle, &*info),
+            let published = contain(Err(FAILED), || match prepared? {
+                Some((factory, modes)) => factory.publish(state, handle, app, modes),
                 None => state
                     .live
                     .publish(handle, None)
@@ -243,7 +281,7 @@ unsafe extern "system" fn create(
             if let Err(error) = published {
                 (state.destroy)(device, handle, alloc);
                 output.write(vk::SwapchainKHR::null());
-                return error;
+                return creation_error(error);
             }
             let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe swapchain create");
             result

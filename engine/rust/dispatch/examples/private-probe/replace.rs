@@ -4,11 +4,59 @@
 use super::{khr, vk, Client, Result, Status, INVALID, TIMEOUT};
 use std::slice;
 
+pub(super) unsafe fn compatible(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    surface: vk::SurfaceKHR,
+) -> Result<([vk::PresentModeKHR; 2], u32)> {
+    use vk::PresentModeKHR as Mode;
+    let query = khr::get_surface_capabilities2::Instance::new(entry, instance);
+    let mut fifo = vk::SurfacePresentModeEXT::default().present_mode(Mode::FIFO);
+    let input = vk::PhysicalDeviceSurfaceInfo2KHR::default()
+        .surface(surface)
+        .push_next(&mut fifo);
+    let mut count = vk::SurfacePresentModeCompatibilityEXT::default();
+    // SAFETY: the selected surface belongs to this instance. Keep the input and
+    // output chains live for each corresponding surface query.
+    unsafe {
+        query.get_physical_device_surface_capabilities2(
+            physical,
+            &input,
+            &mut vk::SurfaceCapabilities2KHR::default().push_next(&mut count),
+        )?;
+        let mut modes = vec![Mode::FIFO; count.present_mode_count as usize];
+        let mut list = vk::SurfacePresentModeCompatibilityEXT::default().present_modes(&mut modes);
+        let mut caps = vk::SurfaceCapabilities2KHR::default().push_next(&mut list);
+        query.get_physical_device_surface_capabilities2(physical, &input, &mut caps)?;
+        let minimum = caps.surface_capabilities.min_image_count;
+        let returned = list.present_mode_count as usize;
+        modes.truncate(returned);
+        let other = [Mode::FIFO_RELAXED, Mode::MAILBOX, Mode::IMMEDIATE]
+            .into_iter()
+            .find(|mode| modes.contains(mode))
+            .ok_or(Status::ERROR_FEATURE_NOT_PRESENT)?;
+        let mut select = vk::SurfacePresentModeEXT::default().present_mode(other);
+        let mut second = vk::SurfaceCapabilities2KHR::default();
+        query.get_physical_device_surface_capabilities2(
+            physical,
+            &vk::PhysicalDeviceSurfaceInfo2KHR::default()
+                .surface(surface)
+                .push_next(&mut select),
+            &mut second,
+        )?;
+        let required = minimum.max(second.surface_capabilities.min_image_count);
+        println!("framegen-vulkan: switching from FIFO to {other:?} minimum={required}");
+        Ok(([Mode::FIFO, other], required))
+    }
+}
+
 impl Client {
     pub(super) fn replace(
         &self,
         wait: &khr::present_wait::Device,
         info: &vk::SwapchainCreateInfoKHR<'_>,
+        modes: Option<[vk::PresentModeKHR; 2]>,
     ) -> Result<()> {
         let d = &self.device;
         // SAFETY: the isolated client owns both swapchains. Each command and
@@ -33,8 +81,17 @@ impl Client {
                 )?;
                 let mut render = |turn: usize| -> Result<_> {
                     let acquire = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
-                    let done = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
-                    semaphores.extend([acquire, done]);
+                    semaphores.push(acquire);
+                    let count = if modes.is_some() {
+                        [0, 1, 2, 17, 0, 0][turn]
+                    } else {
+                        1
+                    };
+                    let mut done = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        done.push(d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
+                    }
+                    semaphores.extend_from_slice(&done);
                     let (index, _) = self.swaps.acquire_next_image(
                         chain,
                         TIMEOUT,
@@ -47,8 +104,17 @@ impl Client {
                         .wait_semaphores(slice::from_ref(&acquire))
                         .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
                         .command_buffers(slice::from_ref(&commands[turn]))
-                        .signal_semaphores(slice::from_ref(&done));
-                    d.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+                        .signal_semaphores(&done);
+                    if done.is_empty() {
+                        // Finish the layout transition before presenting without
+                        // a semaphore, including when validation sees the app side.
+                        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                        d.queue_submit(self.queue, &[submit], fence)?;
+                        d.wait_for_fences(&[fence], true, TIMEOUT)?;
+                        d.destroy_fence(fence, None);
+                    } else {
+                        d.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+                    }
                     Ok((index, done))
                 };
                 let mut ahead = None;
@@ -63,9 +129,21 @@ impl Client {
                     }
                     let stale = retiring && turn == 5;
                     if stale {
-                        current = self
-                            .swaps
-                            .create_swapchain(&info.old_swapchain(old), None)?;
+                        let replacement = info.old_swapchain(old);
+                        if modes.is_some() {
+                            // An unsupported but valid request still retires old.
+                            let rejected = replacement
+                                .flags(vk::SwapchainCreateFlagsKHR::DEFERRED_MEMORY_ALLOCATION_EXT);
+                            if self.swaps.create_swapchain(&rejected, None)
+                                != Err(Status::ERROR_INITIALIZATION_FAILED)
+                            {
+                                return Err(INVALID);
+                            }
+                            current = self.swaps.create_swapchain(info, None)?;
+                            println!("framegen-vulkan: retried rejected replacement");
+                        } else {
+                            current = self.swaps.create_swapchain(&replacement, None)?;
+                        }
                     }
                     let ids = [0x1_0000_0001u64 + turn as u64];
                     let mut id = vk::PresentIdKHR::default().present_ids(&ids);
@@ -73,11 +151,22 @@ impl Client {
                     let mut present = vk::PresentInfoKHR::default()
                         .swapchains(slice::from_ref(&chain))
                         .image_indices(slice::from_ref(&index))
-                        .wait_semaphores(slice::from_ref(&ready))
+                        .wait_semaphores(&ready)
                         .results(&mut result);
-                    if !deferred {
-                        present = present.push_next(&mut id);
-                    }
+                    // Exercise both pNext orders, mode only, and ID only. The
+                    // retired image also has no explicit application wait.
+                    let selected = [modes.map_or(info.present_mode, |values| {
+                        values[usize::from(matches!(turn, 2 | 4))]
+                    })];
+                    let mut mode =
+                        vk::SwapchainPresentModeInfoEXT::default().present_modes(&selected);
+                    present = match (modes.is_some(), turn, deferred) {
+                        (false, _, true) => present,
+                        (false, _, false) | (true, 1, _) => present.push_next(&mut id),
+                        (true, _, true) => present.push_next(&mut mode),
+                        (true, 2, _) => present.push_next(&mut mode).push_next(&mut id),
+                        _ => present.push_next(&mut id).push_next(&mut mode),
+                    };
                     let outcome = self.swaps.queue_present(self.queue, &present);
                     if stale {
                         if outcome != Err(Status::ERROR_OUT_OF_DATE_KHR)

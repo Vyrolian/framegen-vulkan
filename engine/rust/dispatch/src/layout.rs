@@ -4,7 +4,7 @@
 //! Translate application layout transitions for private swapchain images.
 use ash::vk::{self, ImageLayout as Layout, Result as Status};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     slice,
     sync::{
         atomic::{
@@ -22,7 +22,7 @@ const INLINE: usize = 8;
 #[derive(Default)]
 pub struct Layouts {
     active: AtomicBool,
-    images: RwLock<HashSet<vk::Image>>,
+    images: RwLock<HashMap<vk::Image, vk::ImageUsageFlags>>,
     errors: Mutex<HashMap<vk::CommandBuffer, Status>>,
     pending: AtomicBool,
     lost: AtomicBool,
@@ -92,19 +92,40 @@ impl Layouts {
         self.active.load(Acquire)
     }
 
+    #[cfg(feature = "layer-probe")]
+    pub(crate) fn usage(&self, image: vk::Image) -> Result<Option<vk::ImageUsageFlags>, Status> {
+        if !self.active() {
+            return Ok(None);
+        }
+        Ok(self
+            .images
+            .read()
+            .map_err(|_| Status::ERROR_UNKNOWN)?
+            .get(&image)
+            .copied())
+    }
+
     pub fn track(self: &Arc<Self>, handles: &[vk::Image]) -> Result<Registration, Status> {
+        self.track_with_usage(handles, vk::ImageUsageFlags::empty())
+    }
+
+    pub(crate) fn track_with_usage(
+        self: &Arc<Self>,
+        handles: &[vk::Image],
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Registration, Status> {
         if handles.is_empty() || handles.len() > 8 {
             return Err(INVALID);
         }
         let mut images = self.images.write().map_err(|_| Status::ERROR_UNKNOWN)?;
         for (i, h) in handles.iter().enumerate() {
-            if *h == vk::Image::null() || handles[..i].contains(h) || images.contains(h) {
+            if *h == vk::Image::null() || handles[..i].contains(h) || images.contains_key(h) {
                 return Err(INVALID);
             }
         }
         let owned = copy(handles)?;
         images.try_reserve(handles.len()).map_err(|_| OOM)?;
-        images.extend(handles);
+        images.extend(handles.iter().map(|&image| (image, usage)));
         self.active.store(true, Release);
         Ok(Registration {
             owner: self.clone(),
@@ -124,7 +145,7 @@ impl Layouts {
             return Ok(call(input));
         };
         let images = self.images.read().map_err(|_| Status::ERROR_UNKNOWN)?;
-        let needs = |b: &B| b.present() && images.contains(&b.image());
+        let needs = |b: &B| b.present() && images.contains_key(&b.image());
         let Some(first) = input[start..].iter().position(needs) else {
             drop(images);
             return Ok(call(input));

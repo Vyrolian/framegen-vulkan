@@ -278,13 +278,9 @@ impl Private {
     }
 
     /// # Safety
-    /// The caller holds host access to this recognized application queue,
-    /// has drained workers and supplies the device's lower wait function.
-    pub unsafe fn queue_idle(
-        &self,
-        application: vk::Queue,
-        lower: vk::PFN_vkQueueWaitIdle,
-    ) -> Status {
+    /// Supply the device's lower wait command after draining the retiring
+    /// worker. No access to an application queue is required.
+    pub unsafe fn private_idle(&self, lower: vk::PFN_vkQueueWaitIdle) -> Status {
         {
             let Ok(_guard) = self.lock.lock() else {
                 return Status::ERROR_UNKNOWN;
@@ -302,6 +298,22 @@ impl Private {
                     return status;
                 }
             }
+        }
+        Status::SUCCESS
+    }
+
+    /// # Safety
+    /// The caller holds host access to this recognized application queue,
+    /// has drained workers and supplies the device's lower wait function.
+    pub unsafe fn queue_idle(
+        &self,
+        application: vk::Queue,
+        lower: vk::PFN_vkQueueWaitIdle,
+    ) -> Status {
+        // SAFETY: the caller drained workers and supplied the matching command.
+        let status = unsafe { self.private_idle(lower) };
+        if status != Status::SUCCESS {
+            return status;
         }
         // SAFETY: caller owns host access to the application queue.
         unsafe { lower(application) }

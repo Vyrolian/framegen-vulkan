@@ -3,16 +3,20 @@
 # Copyright (C) 2026 Vyrolian
 # Opt-in Linux 64-bit hardware test. Surface tests require an explicit mode.
 set -euo pipefail
-if [[ $# == 2 && $1 == --client && -x $2 && -f $2 ]]; then
-    client=$(realpath -- "$2")
-elif (( $# > 1 )) || [[ $# == 1 && $1 != --wsi && $1 != --generated && $1 != --live && $1 != --replace ]]; then
-    echo "usage: $0 [--wsi|--generated|--live|--replace|--client PATH]" >&2
-    exit 2
-fi
+mode=${1:-}
+case "$mode:$#" in
+    --client:2)
+        [[ -x $2 && -f $2 ]] || { echo "framegen-vulkan: expected an executable client" >&2; exit 2; }
+        client=$(realpath -- "$2") ;;
+    :0|--wsi:1|--generated:1|--live:1|--replace:1|--passes:1|--modes:1) ;;
+    *)
+        echo "usage: $0 [--wsi|--generated|--live|--replace|--passes|--modes|--client PATH]" >&2
+        exit 2 ;;
+esac
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target"
-unset FGVK_RUST_CLIENT FGVK_RUST_TEST_ADAPTER FGVK_RUST_PROBE_GENERATE FGVK_RUST_PROBE_CONFIG
-if [[ ${1:-} == --generated || ${1:-} == --live || ${1:-} == --client || ${1:-} == --replace ]]; then
+unset FGVK_RUST_CLIENT FGVK_RUST_TEST_ADAPTER FGVK_RUST_PROBE_GENERATE FGVK_RUST_PROBE_CONFIG FGVK_RUST_PROBE_MODES
+if [[ -n $mode && $mode != --wsi ]]; then
     export FGVK_RUST_TEST_ADAPTER="$CARGO_TARGET_DIR/release/examples/libfgvk_backend_probe.so"
     test -f "$FGVK_RUST_TEST_ADAPTER" || {
         echo 'framegen-vulkan: run test-backend-probe.sh first' >&2
@@ -111,14 +115,14 @@ check_batches() {
 }
 
 for order in "$probe:$validation" "$validation:$probe"; do
-    for mode in layer reuse; do
-        log="$out/${order%%:*}-$mode.log"
-        echo "framegen-vulkan: testing $mode with $order"
-        VK_INSTANCE_LAYERS="$order" timeout 20s "$out/queue-probe" "--$mode" >"$log" 2>&1 || {
+    for control in layer reuse; do
+        log="$out/${order%%:*}-$control.log"
+        echo "framegen-vulkan: testing $control with $order"
+        VK_INSTANCE_LAYERS="$order" timeout 20s "$out/queue-probe" "--$control" >"$log" 2>&1 || {
             tail -n 40 "$log" >&2
             exit 1
         }
-        if [[ $mode == layer ]]; then
+        if [[ $control == layer ]]; then
             instances=2
             devices=3
             check_count 'probe queues application=1 .* timeline=true' 3
@@ -133,10 +137,10 @@ for order in "$probe:$validation" "$validation:$probe"; do
     done
 done
 
-if [[ ${1:-} == --client || ${1:-} == --replace ]]; then
+if [[ $mode == --client || $mode == --replace || $mode == --modes ]]; then
     # Both the checked-in KHR client and the optional multi-queue X11 or
     # xdg-shell test clients use the independent route with oldSwapchain.
-    if [[ $1 == --replace ]]; then
+    if [[ $mode != --client ]]; then
         "${build[@]}" --features driver-probe --example private-probe
         client="$out/private-probe"
     fi
@@ -158,13 +162,19 @@ if [[ ${1:-} == --client || ${1:-} == --replace ]]; then
                 [[ -n $WAYLAND_DISPLAY && $WAYLAND_DISPLAY != "$2" ]]
                 # Allow Xwayland startup to finish before a native window maps.
                 sleep 0.5
-                if [[ $3 == --replace ]]; then exec "$FGVK_RUST_CLIENT" "$1"; fi
+                if [[ $3 == --modes ]]; then export FGVK_RUST_PROBE_MODES=1; fi
+                if [[ $3 != --client ]]; then exec "$FGVK_RUST_CLIENT" "$1"; fi
                 exec "$FGVK_RUST_CLIENT" 2
             ' client "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "$1" >"$log" 2>&1 || { tail -40 "$log" >&2; exit 1; }
         check_chain 1 1
         check_count 'old swapchain drained$' 1
         check_count 'retirement failed|provider close failed|lower verification failed|lower verified=' 0
-        if [[ $1 == --replace ]]; then
+        if [[ $mode != --client ]]; then
+            if [[ $mode == --modes ]]; then
+                check_count 'switching from FIFO to (FIFO_RELAXED|IMMEDIATE|MAILBOX) minimum=' 1
+                check_count 'submitted presentation modes=4$' 2
+                check_count 'retried rejected replacement$' 1
+            fi
             check_count 'replacement waits=9 stale=1$' 1
             check_count 'real presentation IDs=4$' 1
             check_count 'real presentation IDs=5$' 1
@@ -192,6 +202,7 @@ elif [[ $# == 1 ]]; then
     "${build[@]}" --features driver-probe --example private-probe
     ulimit -c 0
     cases=(xcb xlib wayland private acquired copied worker cancelled ahead enqueued suboptimal retry drain batch2 batch3 late batch5 batch-failure)
+    if [[ $1 == --passes ]]; then cases=(generated-pass); fi
     if [[ $1 == --generated ]]; then cases=(generated2 generated3 generated4 generated5 generated-failure generated-stream generated-reject); fi
     if [[ $1 == --live ]]; then
         cases=(generated-live)
@@ -206,6 +217,7 @@ elif [[ $# == 1 ]]; then
                     directory=$(mktemp -d "$out/live.XXXXXXXX")
                     export FGVK_RUST_PROBE_CONFIG="$directory/profile.toml" ;;
                 generated-stream) group=5 ;;
+                generated-pass) group=3 ;;
                 generated*) group=${wsi#generated} ;;
                 batch2) group=2 ;;
                 batch3|batch-failure) group=3 ;;
@@ -286,6 +298,10 @@ elif [[ $# == 1 ]]; then
                     check_count 'lower verified=60 pixels=3456000$' 1
                     check_count 'provider close failed' 0 ;;
                 generated*)
+                    if [[ $wsi == generated-pass ]]; then
+                        check_count 'render passes legacy=8 core=8 khr=8 imageless=12$' 2
+                        check_count 'added lower transfer destination$' 2
+                    fi
                     history=12
                     if [[ $wsi == generated-stream ]]; then history=1; fi
                     count=$((history + (24 - history) * group))

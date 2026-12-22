@@ -320,6 +320,13 @@ fn drain_precedes_idle_and_unknown_queues_pass_through() {
             assert_eq!(CALLS.take(), [Call::Create(0), Call::Queue(4)]);
             assert_eq!(owner.device_idle(idle, drain), Status::SUCCESS);
             assert_eq!(CALLS.take(), [Call::Drain(42), Call::Device(10)]);
+            LOST.set(0);
+            assert_eq!(private.private_idle(wait), Status::SUCCESS);
+            let mut queues = vec![Call::Queue(2)];
+            if compute != 2 {
+                queues.push(Call::Queue(3));
+            }
+            assert_eq!(CALLS.take(), queues);
             for lost in [0, 2, 3] {
                 LOST.set(lost);
                 let status = owner.queue_idle(application[0].handle, wait, drain);

@@ -4,6 +4,8 @@
 //! inside the separate headless server started by test-layer-probe.sh.
 #[path = "private-probe/live.rs"]
 mod live;
+#[path = "private-probe/passes.rs"]
+mod passes;
 #[path = "private-probe/replace.rs"]
 mod replace;
 
@@ -54,6 +56,7 @@ struct Client {
     family: u32,
     generate: bool,
     continuous: bool,
+    passes: Option<khr::create_renderpass2::Device>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -81,13 +84,25 @@ impl Client {
         replacement: bool,
     ) -> Result<Self> {
         let generate = std::env::var("FGVK_RUST_PROBE_GENERATE").as_deref() == Ok("1");
-        let extensions = [
+        let render = std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-pass");
+        let mut extensions = vec![
             khr::swapchain::NAME.as_ptr(),
             ext::swapchain_maintenance1::NAME.as_ptr(),
-            khr::timeline_semaphore::NAME.as_ptr(),
-            khr::present_id::NAME.as_ptr(),
-            khr::present_wait::NAME.as_ptr(),
         ];
+        if generate || replacement {
+            extensions.push(khr::timeline_semaphore::NAME.as_ptr());
+        }
+        if replacement {
+            extensions.extend([
+                khr::present_id::NAME.as_ptr(),
+                khr::present_wait::NAME.as_ptr(),
+            ]);
+        }
+        if render {
+            extensions.push(khr::create_renderpass2::NAME.as_ptr());
+        }
+        let mut imageless =
+            vk::PhysicalDeviceImagelessFramebufferFeatures::default().imageless_framebuffer(true);
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.0])];
@@ -100,22 +115,23 @@ impl Client {
             vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
-            .enabled_extension_names(&extensions[..2 + usize::from(generate)])
+            .enabled_extension_names(&extensions)
             .push_next(&mut maintenance)
             .push_next(&mut sync);
         if replacement {
-            info = info
-                .enabled_extension_names(&extensions)
-                .push_next(&mut ids)
-                .push_next(&mut waits);
+            info = info.push_next(&mut ids).push_next(&mut waits);
         } else if generate {
             info = info.enabled_features(&features);
+        }
+        if render {
+            info = info.push_next(&mut imageless);
         }
         // SAFETY: the selected family supports presentation and graphics.
         unsafe {
             let device = instance.create_device(physical, &info, None)?;
             Ok(Self {
                 generate,
+                passes: render.then(|| khr::create_renderpass2::Device::new(instance, &device)),
                 continuous: matches!(
                     std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
                     Ok("generated-stream" | "generated-live")
@@ -126,6 +142,24 @@ impl Client {
                 family,
                 device,
             })
+        }
+    }
+
+    fn color(&self, turn: usize) -> vk::ClearColorValue {
+        let turn = if self.continuous {
+            5
+        } else if self.generate {
+            turn / 2
+        } else {
+            turn
+        };
+        vk::ClearColorValue {
+            float32: [
+                (turn % 2) as f32,
+                ((turn / 2) % 2) as f32,
+                (turn * 10) as f32 / 255.0,
+                1.0,
+            ],
         }
     }
 
@@ -205,21 +239,7 @@ impl Client {
                 Layout::TRANSFER_DST_OPTIMAL,
                 true,
             );
-            let turn = if self.continuous {
-                5
-            } else if self.generate {
-                turn / 2
-            } else {
-                turn
-            };
-            let clear = vk::ClearColorValue {
-                float32: [
-                    (turn % 2) as f32,
-                    ((turn / 2) % 2) as f32,
-                    (turn * 10) as f32 / 255.0,
-                    1.0,
-                ],
-            };
+            let clear = self.color(turn);
             self.device.cmd_clear_color_image(
                 cmd,
                 image,
@@ -242,9 +262,18 @@ impl Client {
         // SAFETY: this process owns all handles. On an error it terminates the
         // isolated client without guessing which submissions completed.
         unsafe {
+            // Pass creation deliberately precedes the first swapchain.
+            let mut pass_set = self
+                .passes
+                .as_ref()
+                .map(|khr| passes::Passes::new(d, khr, info))
+                .transpose()?;
             let handle = self.swaps.create_swapchain(info, None)?;
             let images = self.swaps.get_swapchain_images(handle)?;
             let mut count = 1;
+            if let Some(passes) = &mut pass_set {
+                passes.bind(&images)?;
+            }
             let mut prefix = vk::Image::null();
             let got = (self.swaps.fp().get_swapchain_images_khr)(
                 d.handle(),
@@ -307,7 +336,11 @@ impl Client {
                 if i != (released as usize + 1 + turn) % images.len() {
                     return Err(INVALID);
                 }
-                self.paint(command, images[i], turn, !seen[i])?;
+                if let Some(passes) = &mut pass_set {
+                    passes.paint(command, i, turn, self.color(turn))?;
+                } else {
+                    self.paint(command, images[i], turn, !seen[i])?;
+                }
                 seen[i] = true;
                 let submit = vk::SubmitInfo::default()
                     .wait_semaphores(slice::from_ref(&acquired))
@@ -424,6 +457,9 @@ impl Client {
                 d.destroy_semaphore(semaphore, None)
             }
             d.destroy_command_pool(pool, None);
+            if let Some(passes) = pass_set {
+                passes.destroy();
+            }
             self.swaps.destroy_swapchain(handle, None);
             let frames = match cycle {
                 Cycle::Normal | Cycle::Suboptimal => FRAMES,
@@ -515,7 +551,10 @@ fn run(replacement: bool) -> Result<()> {
                 ) && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
             })
             .ok_or(INVALID)?;
-        let usage = vk::ImageUsageFlags::TRANSFER_DST;
+        let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
+        if std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-pass") {
+            usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
         let alpha = vk::CompositeAlphaFlagsKHR::OPAQUE;
         if !caps.supported_usage_flags.contains(usage)
             || !caps.supported_composite_alpha.contains(alpha)
@@ -567,7 +606,17 @@ fn run(replacement: bool) -> Result<()> {
         let checked = info.image_usage(readback);
         if replacement {
             let wait = khr::present_wait::Device::new(&instance, &client.device);
-            client.replace(&wait, &info)?;
+            if std::env::var("FGVK_RUST_PROBE_MODES").as_deref() == Ok("1") {
+                let (modes, minimum) = replace::compatible(&entry, &instance, physical, surface)?;
+                let mut declaration =
+                    vk::SwapchainPresentModesCreateInfoEXT::default().present_modes(&modes);
+                let create = info
+                    .min_image_count(minimum.max(count))
+                    .push_next(&mut declaration);
+                client.replace(&wait, &create, Some(modes))?;
+            } else {
+                client.replace(&wait, &info, None)?;
+            }
         } else if let Some(script) = script.as_mut() {
             client.cycle(&checked, Cycle::Normal, Source::Editing(script))?;
             client.cycle(&checked, Cycle::Normal, Source::Stable)?;
