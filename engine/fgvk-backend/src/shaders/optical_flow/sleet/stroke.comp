@@ -490,6 +490,52 @@ void stationaryMarks(ivec2 at,ivec2 mid,int lane,int tile){
 }
 
 #ifdef SLEET_PAN_EDGE
+// A fast pan can expose a strip wider than the reach of the local vote. Nothing in the strip has a match, so its
+// own vectors are noise. Look for the motion that most of the row shares. Use it only where it carries one of the
+// two sources off the screen and the local motion does not already follow it.
+vec2 exposedCamera(ivec2 mid,ivec2 size,int lane,vec2 local){
+    ivec2 q=clamp(ivec2((lane%16)*size.x/16+size.x/32,mid.y+(lane/16)*24-12),ivec2(0),size-1);
+    vec4 field=texelFetch(denseMotion,q,0);
+    vec2 v=2.*field.xy;
+    float speed=length(v);
+    float w=smoothstep(68.,115.,speed)*(1.-.95*smoothstep(.03,.095,field.z));
+    if(subgroupAdd(w)<5.)return local;
+    float votes=0.;
+    for(int i=0;i<32;i++){
+        vec3 other=subgroupShuffle(vec3(v,w),uint(i));
+        vec2 e=v-other.xy;
+        votes+=other.z/(1.+dot(e,e)*64./max(1.,speed*speed));
+    }
+    float best=subgroupMax(w*votes);
+    vec2 mode=subgroupShuffle(v,uint(subgroupMin(w*votes==best?lane:32)));
+    vec2 e=v-mode;
+    w/=1.+dot(e,e)*64./dot(mode,mode);
+    float mass=subgroupAdd(w);
+    if(mass<5.)return local;
+    vec2 pan=subgroupAdd(v*w)/mass;
+    float squared=dot(pan,pan);
+    if(dot(local,pan)>.85*squared)return local;
+    vec2 at=(vec2(mid)+.5)/vec2(size)*vec2(2560.,1440.);
+    // A nearer or slower object that matches in both sources keeps its own motion.
+    vec2 own=2.*texelFetch(denseMotion,mid,0).xy;
+    float loss=0.;
+    vec3 a0=vec3(1.),a1=vec3(0.);
+    if(lane<25){
+        vec2 d=(vec2(lane%5,lane/5)-2.)*9.;
+        a0=a1=readA(at+d+own);
+        loss=rgbDistance(a0,readC(at+d-own));
+    }
+    loss=subgroupAdd(loss)/25.;
+    vec3 span=subgroupMax(a1)-subgroupMin(a0);
+    if(loss<.035 && loss<.16*max(span.r,max(span.g,span.b)))return local;
+    // The same reach as recoverPanEdge.
+    float reach=2.83;
+    vec2 l=at+pan*reach,r=at-pan*reach;
+    bool exposed=any(greaterThan(abs(l-vec2(1280.,720.)),vec2(1280.,720.)))!=
+                 any(greaterThan(abs(r-vec2(1280.,720.)),vec2(1280.,720.)));
+    return exposed?pan:local;
+}
+
 // Use the spare camera grid during a pan. Each subgroup votes over a
 // wide area like estimate.comp, then checks for fixed detail locally.
 // Four subgroups per stroke workgroup cover the 112x58 grid once.
@@ -512,6 +558,10 @@ void cameraField(ivec2 size){
     }
     sum=subgroupAdd(sum);
     vec2 motion=2.*sum.xy/max(sum.z,1.);
+    // w marks a vector taken from the row. Vertex fitting extends those farther into the image.
+    vec2 voted=motion;
+    motion=exposedCamera(mid,size,lane,motion);
+    float wide=float(motion!=voted);
 
     float still=0.;
     if(lane<25 && length(motion)>12.){
@@ -520,7 +570,7 @@ void cameraField(ivec2 size){
         still=float(rgbDistance(textureLod(first,uv,0).rgb,textureLod(last,uv,0).rgb)<.006);
     }
     float fixedArea=subgroupAdd(still);
-    if(lane==0)imageStore(outputChoice,at+cameraOrigin,vec4(motion,smoothstep(.2,3.,fixedArea),0.));
+    if(lane==0)imageStore(outputChoice,at+cameraOrigin,vec4(motion,smoothstep(.2,3.,fixedArea),wide));
 }
 
 // Score a 3x3 patch in both sources. Contrast must be present on

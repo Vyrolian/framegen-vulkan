@@ -124,12 +124,14 @@ vec4 panAt(vec2 loc){
 
 // A newly revealed strip lacks a match in one image. Extend the
 // camera fit by at most 320 pixels to cover the unreliable patches.
+// Where the camera came from the whole row, the local search failed
+// over a wider area, so allow the full reach.
 void recoverPanEdge(vec2 loc,bool turn,inout vec4 node,inout float fade){
     vec4 field=panAt(loc);
     vec2 cam=field.xy;
     float speed=length(cam);
     vec2 halfSize=outputSize*.5;
-    float reach=min(2.83,1.+320./max(speed,1.));
+    float reach=mix(min(2.83,1.+320./max(speed,1.)),2.83,step(.5,field.w));
     vec2 l0=halfSize-abs(loc+TO_FIRST(cam)*reach-halfSize);
     vec2 r0=halfSize-abs(loc-TO_LAST(cam)*reach-halfSize);
     float border=smoothstep(0.,84.,min(r0.x,r0.y))-smoothstep(0.,84.,min(l0.x,l0.y));
