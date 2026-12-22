@@ -38,6 +38,13 @@ namespace {
         const auto read = access(1, VK_ACCESS_SHADER_READ_BIT);
         const auto write = access(1, VK_ACCESS_SHADER_WRITE_BIT);
         const auto otherWrite = access(2, VK_ACCESS_SHADER_WRITE_BIT);
+        const auto update = access(1, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        require(independent({{update}, {otherWrite}}), "isolated read/write output rejected");
+        require(!independent({{update}, {read}}), "reading a concurrent update admitted");
+        require(!independent({{write}, {update}}), "concurrent writers admitted");
+        require(!independent({{update}, {update}}), "overlapping updates admitted");
+        require(!independent({{access(1, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)}}),
+            "non-shader access admitted");
         require(independent({}), "empty group rejected");
         require(independent({{read}, {read}}), "shared immutable input rejected");
         require(independent({{write}, {otherWrite}}), "disjoint outputs rejected");

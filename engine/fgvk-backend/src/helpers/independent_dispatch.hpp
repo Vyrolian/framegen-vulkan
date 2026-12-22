@@ -17,7 +17,8 @@ namespace fgvk::backend {
             for (const auto& a : accesses[i]) {
                 if (a.image == VK_NULL_HANDLE ||
                     (a.dstAccessMask != VK_ACCESS_SHADER_READ_BIT &&
-                     a.dstAccessMask != VK_ACCESS_SHADER_WRITE_BIT) ||
+                     a.dstAccessMask != VK_ACCESS_SHADER_WRITE_BIT &&
+                     a.dstAccessMask != (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)) ||
                     a.oldLayout != VK_IMAGE_LAYOUT_GENERAL ||
                     a.newLayout != VK_IMAGE_LAYOUT_GENERAL ||
                     a.srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED ||

@@ -27,10 +27,15 @@ VkExtent2D flow_extent(VkExtent2D source) {
     }();
     return {source.width * scale, source.height * scale};
 }
+
+// These SPIR-V modules are embedded as bytes.
+std::span<const uint32_t> words(const std::vector<uint8_t>& code) {
+    return {reinterpret_cast<const uint32_t*>(code.data()), code.size() / sizeof(uint32_t)};
+}
 }
 
 OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
-    : useHalf(fp16),
+    : vk(&vk), useHalf(fp16),
       luma(vk, optical_flow::half_luma, 1, 3, 0, 2),
       downLuma(vk, optical_flow::down_luma3, 1, 3, 0, 1),
       search(vk, fp16 ? std::span<const uint32_t>(optical_flow::half_search_fp16)
@@ -57,10 +62,45 @@ OpticalFlowShaders::OpticalFlowShaders(const vk::Vulkan& vk, bool fp16)
       synthPlainHighPrecision(vk, optical_flow::synth_plain_high_precision, 6, 2, 1, 2),
       synthHud(vk, optical_flow::synth_hud, 8, 1, 1, 2),
       synthHudHighPrecision(vk, optical_flow::synth_hud_high_precision, 8, 1, 1, 2),
-      pqToScRgb(vk, embedded::hdr10PqToScRgbSpirv, 1, 1, 0, 1),
-      scRgbToPq(vk, embedded::scRgbToHdr10PqSpirv, 1, 1, 0, 1) {}
+      pqToScRgb(vk, words(embedded::hdr10PqToScRgbSpirv), 1, 1, 0, 1),
+      scRgbToPq(vk, words(embedded::scRgbToHdr10PqSpirv), 1, 1, 0, 1),
+      local(vk, fp16) {
+    if (vk.sleetEnabled()) {
+        // Fast is the default. Only FGVK_SLEET_FAST=0 selects the full path.
+        const char* fast = std::getenv("FGVK_SLEET_FAST");
+        sleet.emplace(vk, fp16, !(fast && std::string_view(fast) == "0"));
+    }
+}
 
-OpticalFlow::LocalFlow::LocalFlow(const vk::Vulkan& vk, bool fp16)
+void OpticalFlowShaders::warm(const bool localFlow, const bool useSleet, const size_t capacity) const {
+    ShaderWarmup::List portable{&luma, &downLuma, &search, &wideSearch, &filter, &fine, &scale, &midpoint, &fit,
+        &fitSdr8, &guide, &support, &aggregate, &aggregateTrust, &hudWork, &hudNear, &hudGate, &hudDistanceRows,
+        &hudDistanceCols, &synthPlainEvidence, &synthPlainEvidenceHighPrecision, &synthPlain,
+        &synthPlainHighPrecision, &synthHud, &synthHudHighPrecision, &pqToScRgb, &scRgbToPq};
+    const auto save = [this] { this->vk->persistPipelineCache(); };
+    const ShaderWarmup::List localModel{&local.aggregate, &local.evidence, &local.hud};
+    if (!useSleet) {
+        ShaderWarmup::List later;
+        auto& list = localFlow ? portable : later;
+        list.insert(list.end(), localModel.begin(), localModel.end());
+        this->warmup.start(std::move(portable), std::move(later), save);
+        return;
+    }
+    const auto& s = *this->sleet;
+    const auto& now = s.stages(capacity);
+    const auto& other = s.stages(capacity == 1 ? 2 : 1);
+    // Slowest first, so that no long build is left for the end.
+    ShaderWarmup::List urgent{&s.search, &now.synthPlainEvidence, &now.stroke, &s.chooseLayer, &s.hudInfer,
+        &s.aggregateTrust, &s.relight, &s.synthTimed, &now.vertices, &s.fitSdr8, &s.wideSearch, &s.filter, &s.fine,
+        &s.scale, &s.midpoint, &s.hudDetect, &s.hudFill, &s.hudRestore, &s.luma, &s.downLuma};
+    if (!s.fast) urgent.push_back(&s.estimate);
+    ShaderWarmup::List later{&other.synthPlainEvidence, &other.stroke, &other.vertices};
+    later.insert(later.end(), portable.begin(), portable.end());
+    later.insert(later.end(), localModel.begin(), localModel.end());
+    this->warmup.start(std::move(urgent), std::move(later), save);
+}
+
+LocalFlowShaders::LocalFlowShaders(const vk::Vulkan& vk, bool fp16)
     : aggregate(vk, fp16 ? std::span<const uint32_t>(optical_flow::local_flow_fp16)
                          : std::span<const uint32_t>(optical_flow::local_flow), 5, 1, 2, 2),
       evidence(vk, optical_flow::local_evidence, 7, 8, 1, 2),
@@ -74,20 +114,18 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         const std::pair<vk::Image, vk::Image>& sources, const std::vector<vk::Image>& outputs, bool localFlow, bool useSleet)
     : nearest(ctx.vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_COMPARE_OP_NEVER,
           false, VK_FILTER_NEAREST),
-      midpointSize(ctx.vk, useSleet ? std::array<uint32_t, 8>{1792u, 928u} : std::array<uint32_t, 8>{
-          (flow_extent(ctx.sourceExtent).width + 1) / 2, (flow_extent(ctx.sourceExtent).height + 1) / 2}),
-      patchStride(ctx.vk, std::array<uint32_t, 8>{0, 0, 0, 0, 0, patch_stride(ctx.highPrecision)}),
       synthesisGroups{(ctx.sourceExtent.width + 63) / 64, (ctx.sourceExtent.height + 15) / 16} {
+    shaders.warm(localFlow, useSleet, ctx.constantBuffers.size());
     if (useSleet) {
-        sleetFlow.emplace(ctx.vk, shaders.useHalf);
-        setupSleet(ctx, *sleetFlow, sources, outputs);
+        sleetFlow = true;
+        setupSleet(ctx, *shaders.sleet, sources, outputs);
         std::clog << "framegen-vulkan: optical flow: model=sleet precision="
-                  << (shaders.useHalf ? "fp16" : "fp32") << " grid=896x464 capacity="
-                  << ctx.constantBuffers.size() << '\n';
+                  << (shaders.useHalf ? "fp16" : "fp32") << " grid=896x464 hud=neural capacity="
+                  << ctx.constantBuffers.size() << " fast=" << (shaders.sleet->fast ? 1 : 0) << '\n';
         return;
     }
+    const auto* local = localFlow ? &shaders.local : nullptr;
     if (localFlow) {
-        local.emplace(ctx.vk, shaders.useHalf);
         std::clog << "framegen-vulkan: optical flow: model=local24k precision="
                   << (shaders.useHalf ? "fp16" : "fp32") << '\n';
     }
@@ -107,6 +145,8 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto quarterTiles = tiles[quarterLevel];
     const auto halfTiles = tiles[1];
     const auto stride = patch_stride(ctx.highPrecision);
+    midpointSize.emplace(ctx.vk, std::array<uint32_t, 8>{extents[1].width, extents[1].height});
+    patchStride.emplace(ctx.vk, std::array<uint32_t, 8>{0, 0, 0, 0, 0, stride});
     const VkExtent2D patches{(quarter.width + stride - 1) / stride, (quarter.height + stride - 1) / stride};
 
     // Keep image references stable while creating descriptor sets, including the fifteen HUD images.
@@ -163,7 +203,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
     const auto& hudDistance = *image(hudBlockExtent, VK_FORMAT_R8_UINT);
     // A reallocation would leave the image pointers above dangling.
     assert(scratch.capacity() == reserved);
-    hudImagesToClear = {hudCounters.handle(), hudCoreTiles[0]->handle(), hudCoreTiles[1]->handle(),
+    persistentImages = {hudCounters.handle(), hudCoreTiles[0]->handle(), hudCoreTiles[1]->handle(),
         hudMoving.handle(), hudGate.handle(), hudNearDirty.handle(), hudCore.handle(),
         hudCoreVersion.handle(), hudNearStamp.handle(), hudNear.handle()};
 
@@ -218,20 +258,20 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             .sampled(first).storage(fineMotion).build(ctx.vk, ctx.pool, shaders.fine),
             {(halfTiles.width + 1) / 2, (halfTiles.height + 1) / 2}, "of-fine-search"});
         passes.push_back({twoSamplers().sampled(cHalf).sampled(aHalf).sampled(fineMotion)
-            .storage(midpoint).buffer(midpointSize).build(ctx.vk, ctx.pool, shaders.midpoint),
+            .storage(midpoint).buffer(*midpointSize).build(ctx.vk, ctx.pool, shaders.midpoint),
             {(halfTiles.width + 15) / 16, (halfTiles.height + 7) / 8}, "of-midpoint"});
         passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
-            .storage(patchMotion).buffer(patchStride)
+            .storage(patchMotion).buffer(*patchStride)
             .build(ctx.vk, ctx.pool, ctx.highPrecision ? shaders.fit : shaders.fitSdr8),
             {(patches.width + 15) / 16, (patches.height + 7) / 8}, "of-fit"});
         // Only high-precision synthesis calls selectWarp and reads the forward guide.
         if (ctx.highPrecision)
             passes.push_back({twoSamplers().sampled(a).sampled(c).sampled(midpoint)
-                .storage(guide).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.guide),
+                .storage(guide).buffer(*patchStride).build(ctx.vk, ctx.pool, shaders.guide),
                 {(quarterTiles.width + 15) / 16, (quarterTiles.height + 7) / 8}, "of-guide"});
         else if (!local)
             passes.push_back({ManagedShaderBuilder().sampled(patchMotion).sampled(a).sampler(nearest)
-                .storage(guide).buffer(patchStride).build(ctx.vk, ctx.pool, shaders.support),
+                .storage(guide).buffer(*patchStride).build(ctx.vk, ctx.pool, shaders.support),
                 {(patches.width + 15) / 16, (patches.height + 7) / 8}, "of-support"});
         // SDR also scores each texel's vector against the source images for the synthesis fade, which high
         // precision does not have.
@@ -245,7 +285,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
         } else {
             if (!ctx.highPrecision)
                 static_cast<void>(aggregate.sampled(aHalf).sampled(cHalf).sampled(guide));
-            passes.push_back({aggregate.storage(dense).storage(competing).buffer(patchStride)
+            passes.push_back({aggregate.storage(dense).storage(competing).buffer(*patchStride)
                 .build(ctx.vk, ctx.pool, ctx.highPrecision ? shaders.aggregate : shaders.aggregateTrust),
                 {(quarter.width + 15) / 16, (quarter.height + 7) / 8}, "of-aggregate"});
         }
@@ -274,7 +314,7 @@ OpticalFlow::OpticalFlow(const Ctx& ctx, const OpticalFlowShaders& shaders,
             static_cast<void>(plain.sampled(first).sampled(last).sampled(dense).sampled(competing)
                 .sampled(guide).sampled(hudDistance).storage(outputs.at(outputIndex)).storage(hudGroups)
                 .buffer(ctx.constantBuffers.at(i)));
-            const auto* plainShader = ctx.highPrecision ? &shaders.synthPlainHighPrecision : &shaders.synthPlain;
+            const LazyShader* plainShader = ctx.highPrecision ? &shaders.synthPlainHighPrecision : &shaders.synthPlain;
             if (i == 0) {
                 static_cast<void>(plain.sampled(hudGate).storage(hudCounters).storage(hudCore)
                     .storage(*hudCoreTiles[0]).storage(hudMoving).storage(*hudCoreTiles[1]).storage(hudCoreVersion));
@@ -312,8 +352,19 @@ void OpticalFlow::luma(const Ctx& ctx, const vk::CommandBuffer& cmd, const size_
 
 void OpticalFlow::fit(const Ctx& ctx, const vk::CommandBuffer& cmd, const size_t frame,
         const OpticalFlowMark& mark) const {
-    for (const auto& pass : motion.at(frame % 2)) {
-        pass.shader.dispatch(ctx.vk, cmd, pass.groups);
+    const auto& passes = motion.at(frame % 2);
+    for (size_t i = 0; i < passes.size(); ++i) {
+        const auto& pass = passes[i];
+        if (pass.pairWithNext) {
+            const auto& next = passes.at(++i);
+            const std::array pair{
+                ManagedDispatch{std::cref(pass.shader), pass.groups},
+                ManagedDispatch{std::cref(next.shader), next.groups},
+            };
+            ManagedShader::dispatchIndependent(ctx.vk, cmd, pair);
+        } else {
+            pass.shader.dispatch(ctx.vk, cmd, pass.groups);
+        }
         mark(pass.step);
     }
 }
@@ -332,6 +383,8 @@ void OpticalFlow::synthesize(const Ctx& ctx, const vk::CommandBuffer& cmd,
         const auto& shader = timestamp == 0.5F ? pass.midpoint : pass.timed;
         shader.dispatch(ctx.vk, cmd, synthesisGroups);
         mark("optical-flow-synthesis");
+        pass.restore.dispatch(ctx.vk, cmd, hudGroups);
+        mark("of-hud-restore");
         return;
     }
     const auto& passes = synthesis.at(frame % 2).at(output);
@@ -343,15 +396,14 @@ void OpticalFlow::synthesize(const Ctx& ctx, const vk::CommandBuffer& cmd,
 }
 
 void OpticalFlow::initialize(const vk::Vulkan& vk, const VkCommandBuffer cmd) const {
-    if (usesSleet()) return; // Only the portable path has persistent HUD counters.
-    // Start with zero counters and a closed gate for the first pair.
+    // Start with no motion history, or with zero HUD counters and a closed gate, for the first pair.
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     const VkClearColorValue zero{};
     const VkClearColorValue far{.uint32 = {16}};
-    std::array<VkImageMemoryBarrier, std::tuple_size_v<decltype(hudImagesToClear)>> barriers{};
+    std::vector<VkImageMemoryBarrier> barriers(persistentImages.size());
     for (size_t i = 0; i < barriers.size(); ++i) {
-        const auto& value = i + 1 == barriers.size() ? far : zero;
-        vk.df().CmdClearColorImage(cmd, hudImagesToClear[i], VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+        const auto& value = !usesSleet() && i + 1 == barriers.size() ? far : zero;
+        vk.df().CmdClearColorImage(cmd, persistentImages[i], VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
         barriers[i] = VkImageMemoryBarrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -360,7 +412,7 @@ void OpticalFlow::initialize(const vk::Vulkan& vk, const VkCommandBuffer cmd) co
             .newLayout = VK_IMAGE_LAYOUT_GENERAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = hudImagesToClear[i],
+            .image = persistentImages[i],
             .subresourceRange = range,
         };
     }

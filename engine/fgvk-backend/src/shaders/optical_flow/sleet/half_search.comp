@@ -4,6 +4,7 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
 #ifdef USE_FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define SearchVec f16vec4
@@ -11,7 +12,6 @@
 #define SearchVec vec4
 #endif
 layout(binding=16) uniform sampler nearestEdge;
-layout(binding=17) uniform sampler linearEdge;
 #ifdef WIDE
 layout(local_size_x=16,local_size_y=16) in;
 #else
@@ -21,10 +21,15 @@ layout(binding=32) uniform utexture2D currentTexture;
 #define current usampler2D(currentTexture,nearestEdge)
 layout(binding=33) uniform utexture2D previousTexture;
 #define previous usampler2D(previousTexture,nearestEdge)
+#ifndef WIDE
 layout(binding=34) uniform itexture2D predictionTexture;
 #define prediction isampler2D(predictionTexture,nearestEdge)
+// The previous source pair's filtered motion: one vector per 8x8 tile of the 896-wide level, from newest to oldest.
+// Cleared to zero before the first pair.
+layout(binding=35) uniform itexture2D historyTexture;
+#define history isampler2D(historyTexture,nearestEdge)
+#endif
 layout(binding=48,rgba16i) uniform writeonly iimage2D result;
-layout(binding=0) uniform Dimensions { uvec4 dims; };
 shared uint best;
 float attenuation;
 shared uint farKey;
@@ -176,6 +181,7 @@ uint searchAround(ivec2 g, ivec2 seed, uint lane, bool firstWindow){
 // Project zero onto that interval for a conservative shared offset.
 shared uint differences[256];
 shared int exposure;
+shared float correlation[8][5];
 void estimateExposure(uint lane){
     vec2 uv=(vec2(lane%16u,lane/16u)+.5)/16.;
     ivec2 p=ivec2(uv*vec2(textureSize(current,0)));
@@ -200,6 +206,37 @@ void estimateExposure(uint lane){
         if(gl_SubgroupInvocationID==0u)exposure=offsetEstimate;
     }
     barrier();
+}
+
+#include "camera_shift.glsl"
+// Correlate the overlap of both pictures. A change in brightness or contrast
+// does not matter. Pack the group's best score above its index.
+int correlateShifts(ivec2 group,uint lane,ivec2 size){
+    int bestShift=0;
+    for(int i=0;i<cameraShifts;i++){
+        ivec2 d=cameraShift(group,i),low=max(ivec2(0),-d),extent=size-abs(d);
+        int count=extent.x*extent.y;
+        vec4 sums=vec4(0.);
+        float cross=0.;
+        for(int j=int(lane);j<count;j+=256){
+            ivec2 p=low+ivec2(j%extent.x,j/extent.x);
+            vec2 y=vec2(texelFetch(current,p,0).r,texelFetch(previous,p+d,0).r)/255.;
+            sums+=vec4(y,y*y);
+            cross+=y.x*y.y;
+        }
+        sums=subgroupAdd(sums);
+        cross=subgroupAdd(cross);
+        if(gl_SubgroupInvocationID==0u)correlation[gl_SubgroupID]=float[5](sums.x,sums.y,sums.z,sums.w,cross);
+        barrier();
+        float total[5]=float[5](0.,0.,0.,0.,0.);
+        for(int s=0;s<8;s++)for(int m=0;m<5;m++)total[m]+=correlation[s][m];
+        barrier();
+        float n=float(count);
+        float spread=(total[2]-total[0]*total[0]/n)*(total[3]-total[1]*total[1]/n);
+        float score=(total[4]-total[0]*total[1]/n)*inversesqrt(max(spread,1.e-6));
+        bestShift=max(bestShift,int(clamp(score,0.,1.)*2047.)*16+i);
+    }
+    return bestShift;
 }
 
 shared float wideCurrent[12*12];
@@ -246,7 +283,8 @@ void main(){
     barrier();
     uint k=best&2047u;
     ivec2 v=best==0xffffffffu ? ivec2(0) : ivec2(k%uint(2*WR+1),k/uint(2*WR+1))-WR;
-    if(lane==0) imageStore(result,g,ivec4(v,exposure,0));
+    int camera=correlateShifts(g,lane,size);
+    if(lane==0) imageStore(result,g,ivec4(v,exposure,camera));
 }
 #else
 void main(){
@@ -276,6 +314,7 @@ void main(){
             v=ivec2((zero&255u)%16u,(zero&255u)/16u)-8;
         key=min(key,zero);
     }
+    uint bestKey=key;
     // The reverse case: a tile beside a followed object can inherit the object's vector and never reach the
     // background's. Also search around the neighbour prediction farthest from this tile's own; ties keep ours.
     if((key>>16)!=0u){
@@ -284,8 +323,55 @@ void main(){
         // A zero neighbour this far away was already searched above.
         if(spread>(textureSize(current,0).x<=224?7:3) && far!=ivec2(0)){
             uint other=searchAround(g,far,lane,false);
-            if((other>>16)<(key>>16))
+            if((other>>16)<(key>>16)){
                 v=far+ivec2((other&255u)%16u,(other&255u)/16u)-8;
+                bestKey=other;
+            }
+        }
+    }
+    // The first level after the coarsest one can also start from the camera's shift. The match cost decides.
+    if(textureSize(current,0).x==112 && (bestKey>>16)>48u){
+        ivec2 offer=2*(ivec2(prior.w%64,prior.w/64)-32);
+        if(any(greaterThan(abs(offer-v),ivec2(1)))){
+            uint other=searchAround(g,offer,lane,false);
+            if((other>>16)<(bestKey>>16)){
+                bestKey=other;
+                v=offer+ivec2((other&255u)%16u,(other&255u)/16u)-8;
+            }
+        }
+    }
+    // Motion usually continues from one source pair to the next. Offer poor matches the vector that ended the
+    // previous pair at the place this tile came from, then the one at the same screen position. The match cost
+    // still decides, so history from another scene cannot replace a better match.
+    if((bestKey>>16)>48u){
+        int up=896/textureSize(current,0).x;
+        ivec2 edge=textureSize(history,0)-1, at=g*up+up/2;
+        ivec2 still=texelFetch(history,clamp(at,ivec2(0),edge),0).xy;
+        ivec2 moved=texelFetch(history,clamp(at+ivec2(round(vec2(still)/8.)),ivec2(0),edge),0).xy;
+        for(int i=0;i<2 && (bestKey>>16)>48u;i++){
+            ivec2 offer=ivec2(round(vec2(i==0?moved:still)/float(up)));
+            if(all(lessThanEqual(abs(offer-v),ivec2(1))) || (i==1 && still==moved))continue;
+            uint other=searchAround(g,offer,lane,false);
+            if((other>>16)*8u<(bestKey>>16)*7u){
+                bestKey=other;
+                v=offer+ivec2((other&255u)%16u,(other&255u)/16u)-8;
+            }
+        }
+    }
+    // A tile whose whole neighbourhood missed a fast pan has no way back to it. At the finest search level, offer
+    // poor matches the predictions from farther away, and take one only when it is clearly better. Coarser levels
+    // would hand a wrong choice down and erase objects that move against the pan.
+    if(textureSize(current,0).x>=896){
+        const ivec2 remote[4]=ivec2[4](ivec2(-3,0),ivec2(3,0),ivec2(0,-2),ivec2(0,2));
+        ivec2 last=textureSize(prediction,0)-1;
+        for(int i=0;i<4 && (bestKey>>16)>48u;i++){
+            ivec2 offer=texelFetch(prediction,clamp(g+remote[i],ivec2(0),last),0).xy;
+            if(all(lessThanEqual(abs(offer-v),ivec2(1))))continue;
+            uint other=searchAround(g,offer,lane,false);
+            if((other>>16)*8u<(bestKey>>16)*7u){
+                bestKey=other;
+                v=offer+ivec2((other&255u)%16u,(other&255u)/16u)-8;
+            }
         }
     }
     if(lane==0) imageStore(result,g,ivec4(v,exposure,0));

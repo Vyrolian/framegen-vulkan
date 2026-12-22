@@ -9,6 +9,8 @@ import struct
 import subprocess
 import tempfile
 
+from sleet_hud import hud_layers
+
 DIRECTORY = Path(__file__).resolve().parents[1] / "fgvk-backend/src/shaders/optical_flow"
 SHADERS = (
     ("half_luma", "half_luma", ()),
@@ -45,9 +47,19 @@ SHADERS = (
 
 
 SLEET_SHADERS = (
+    ("hud_detect", "hud_detect", ()),
+    ("hud_infer", "hud_infer", ()),
+    ("hud_infer_fp16", "hud_infer", ("USE_FP16",)),
+    ("hud_fill", "hud_fill", ()),
+    ("hud_restore", "hud_restore", ()),
     ("estimate", "estimate", ()),
     ("stroke", "stroke", ()),
+    ("stroke_fast", "stroke", ("SLEET_FAST",)),
+    ("stroke_pan", "stroke", ("SLEET_PAN_LAYERS",)),
+    ("stroke_fast_pan", "stroke", ("SLEET_FAST", "SLEET_PAN_EDGE", "SLEET_PAN_LAYERS")),
     ("fit_vertices", "fit_vertices", ()),
+    ("fit_vertices_fast", "fit_vertices", ("SLEET_FAST",)),
+    ("fit_vertices_fast_pan", "fit_vertices", ("SLEET_FAST", "SLEET_PAN_EDGE")),
     ("relight", "relight", ()),
     ("choose_layer", "choose_layer", ()),
     ("half_luma", "half_luma", ()),
@@ -57,13 +69,20 @@ SLEET_SHADERS = (
     ("coarse_wide_search", "half_search", ("WIDE",)),
     ("coarse_filter", "../coarse_filter", ()),
     ("fine_search", "fine_search", ()),
+    ("fine_search_fast", "fine_search", ("SLEET_FAST",)),
     ("coarse_scale", "coarse_scale", ()),
     ("half_midpoint", "half_midpoint", ()),
+    ("half_midpoint_fast", "half_midpoint", ("SLEET_FAST",)),
     ("full_fit_sdr8", "full_fit", ("SDR8",)),
+    ("full_fit_sdr8_fast", "full_fit", ("SDR8", "SLEET_FAST")),
     ("aggregate_motion_trust", "aggregate_motion", ("TRUST",)),
     ("aggregate_motion_trust_fp16", "aggregate_motion", ("TRUST", "USE_FP16")),
     ("synth_timed", "synth_forward_guide", ("TIMED",)),
+    ("synth_timed_fast", "synth_forward_guide", ("TIMED", "SLEET_FAST")),
     ("synth_plain_evidence", "synth_forward_guide", ("EVIDENCE",)),
+    ("synth_plain_evidence_fast", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST")),
+    ("synth_plain_evidence_pan", "synth_forward_guide", ("EVIDENCE", "SLEET_PAN_LAYERS",)),
+    ("synth_plain_evidence_fast_pan", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "SLEET_PAN_EDGE", "SLEET_PAN_LAYERS")),
 )
 
 
@@ -76,22 +95,38 @@ def source_digest(source, defines):
     return digest.hexdigest()
 
 
+def network_weights(values, sleet, network, precision):
+    """Read the three padded 32x32 matrices of one checkpoint network."""
+    if sleet and network == "motion" and precision == 16:
+        # Five transposed 16x16 tiles for subgroup cooperative matrices.
+        return [values[32 * (row + j) + col + i]
+                for row, col in ((0, 0), (0, 16), (32, 0), (64, 0), (80, 0))
+                for i in range(16) for j in range(16)]
+
+    # Each std140 vector computes four output rows. Sleet uses two
+    # 16-wide hidden layers. Drop padding, including the eight unused
+    # candidate offsets inside the confidence input.
+    if not sleet:
+        layers = [(32, range(32))] * 3
+    elif network == "motion":
+        layers = [(16, range(32)), (16, range(16)), (32, range(16))]
+    else:
+        layers = [(16, (*range(20), *range(28, 32))), (16, range(16)), (4, range(16))]
+    return [values[1024 * layer + 32 * (row + lane) + col]
+            for layer, (outputs, inputs) in enumerate(layers)
+            for row in range(0, outputs, 4) for col in inputs for lane in range(4)]
+
+
 def local_weights(source, sleet=False):
-    """Pack each 3-layer network into its own std140 block, four output rows at a time."""
+    """Pack each 3-layer network into its own std140 block."""
     data = source.read_bytes()
     values = struct.unpack("<6144f", data)
     lines = [f"// {'Sleet' if sleet else 'Local 24k'} checkpoint {hashlib.sha256(data).hexdigest()}"]
     for network, name in enumerate(("motion", "confidence")):
-        rows = range(network * 96, (network + 1) * 96, 4)
-        packed = [values[32 * (row + lane) + col] for row in rows for col in range(32) for lane in range(4)]
+        weights = values[3072 * network:3072 * (network + 1)]
         for precision, fmt in ((16, "e"), (32, "f")):
-            block_values = packed
-            if sleet and network == 0 and precision == 16:
-                # The cooperative matrix path reads five column-major 16x16 tiles.
-                block_values = [values[32 * (row + j) + col + i]
-                                for row, col in ((0, 0), (0, 16), (32, 0), (64, 0), (80, 0))
-                                for i in range(16) for j in range(16)] + [0.0] * (3072 - 5 * 256)
-            block = struct.pack(f"<3072{fmt}", *block_values)
+            packed = network_weights(weights, sleet, name, precision)
+            block = struct.pack(f"<{len(packed)}{fmt}", *packed)
             words = struct.unpack(f"<{len(block) // 4}I", block)
             lines.append(f"inline constexpr uint32_t {name}_weights_fp{precision}[] = {{")
             for offset in range(0, len(words), 8):
@@ -152,4 +187,10 @@ if __name__ == "__main__":
     action = check if parser.parse_args().check else generate
     action(DIRECTORY, SHADERS, "optical_flow", local_weights(DIRECTORY / "local24k.f32"))
     sleet = DIRECTORY / "sleet"
+    layers = sleet / "hud_layers.glsl"
+    network = hud_layers(sleet / "hud.f32")
+    if action is generate:
+        layers.write_text(network)
+    elif not layers.exists() or layers.read_text() != network:
+        raise SystemExit(f"Stale HUD layers. Run {Path(__file__).name}.")
     action(sleet, SLEET_SHADERS, "sleet", local_weights(sleet / "sleet.f32", True))

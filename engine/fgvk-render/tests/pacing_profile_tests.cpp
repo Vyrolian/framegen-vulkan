@@ -427,6 +427,63 @@ void fgTimelineLedgerWrapsAndTagsStaging() {
     expect(ledger.size() == 0 && ledger.describe(0).empty(), "forgetting every context left a probe line");
 }
 
+// The stall recovery reads the same registry, with or without the pacing profile.
+void fgTimelineStallsReportTheOldestStuckCopy() {
+    FgTimelineLedger ledger;
+    const auto device = fgHandle<VkDevice>(0x1000);
+    const auto sync = fgHandle<VkSemaphore>(0x2000);
+    const auto first = fgHandle<VkSemaphore>(0x3000), second = fgHandle<VkSemaphore>(0x4000);
+    constexpr int64_t ms = 1'000'000;
+    fakeCounterValue = 10; fakeCounterResult = VK_SUCCESS;
+    ledger.noteSourceCopy(7, device, sync, fakeCounter, 1, 10, {}, 0);
+    ledger.noteSourceCopy(7, device, sync, fakeCounter, 2, 14, first, 100 * ms);
+    ledger.noteSourceCopy(7, device, sync, fakeCounter, 3, 18, second, 110 * ms);
+    ledger.noteSourceCopy(8, device, sync, nullptr, 1, 99, {}, 0);
+    expect(ledger.stalls(1599 * ms, 1500 * ms).empty(), "a finished or a recent copy was reported as stuck");
+    const auto stuck = ledger.stalls(1700 * ms, 1500 * ms);
+    expect(stuck.size() == 1 && stuck[0].context == 7 && stuck[0].source == 2 && stuck[0].value == 14 &&
+        stuck[0].reached == 10 && stuck[0].ageNs == 1600 * ms && stuck[0].hostAcquire == first &&
+        stuck[0].device == device, "the oldest stuck copy was not reported with its acquire semaphore");
+    expect(!ledger.finished(7, 14), "an unfinished copy was reported as finished");
+    fakeCounterResult = VK_ERROR_DEVICE_LOST;
+    expect(ledger.stalls(1700 * ms, 1500 * ms).empty(), "a failed counter query was reported as a stall");
+    fakeCounterResult = VK_SUCCESS;
+    fakeCounterValue = 14;
+    expect(ledger.stalls(1700 * ms, 1500 * ms).size() == 1 && ledger.stalls(1700 * ms, 1500 * ms)[0].value == 18,
+        "the next stuck copy was not reported once the first finished");
+    expect(ledger.finished(7, 14), "a finished copy was reported as unfinished");
+    ledger.forget(7);
+    expect(ledger.stalls(1700 * ms, 1500 * ms).empty() && !ledger.finished(7, 14),
+        "a forgotten context was still read");
+}
+void gpuStallWatchRecoversOnce() {
+    using namespace fgvk::layer;
+    using Kind = GpuStallEvent::Kind;
+    constexpr int64_t ms = 1'000'000;
+    const std::array one{GpuStall{.context = 7, .value = 14}};
+    const std::array next{GpuStall{.context = 7, .value = 18}};
+    GpuStallWatch watch;
+    expect(watch.observe(one, 0).empty(), "one poll alone started a recovery");
+    expect(watch.observe({}, 500 * ms).empty(), "a stall that cleared by itself was reported");
+    expect(watch.observe(one, 1000 * ms).empty(), "a cleared stall was remembered");
+    auto events = watch.observe(one, 1500 * ms);
+    expect(events.size() == 1 && events[0].kind == Kind::Recover, "a confirmed stall was not recovered");
+    expect(watch.observe(one, 2000 * ms).empty(), "one stall was recovered twice");
+    events = watch.observe(one, 3500 * ms);
+    expect(events.size() == 1 && events[0].kind == Kind::Failed && events[0].sinceNs == 2000 * ms,
+        "a failed recovery was not reported");
+    expect(watch.observe(one, 9000 * ms).empty(), "a failed recovery was reported twice");
+    // The stuck copy finished, and a newer one is stuck in the same context.
+    events = watch.observe(next, 9500 * ms);
+    expect(events.size() == 1 && events[0].kind == Kind::Cleared && events[0].stall.value == 14,
+        "the end of a stall was not reported");
+    events = watch.observe(next, 10000 * ms);
+    expect(events.size() == 1 && events[0].kind == Kind::Recover && events[0].stall.value == 18,
+        "a later stall was not recovered");
+    expect(parseHostAcquireSwitch(nullptr) && parseHostAcquireSwitch("1") && !parseHostAcquireSwitch("0"),
+        "FGVK_HOST_ACQUIRE was read wrongly");
+}
+
 // The frame trace must not select GPU timing. The switch caches per process, so the case runs in its own child.
 void traceSwitchOnly() {
     const auto child = fork();
@@ -730,5 +787,7 @@ int main() {
         "detailed trace lost acquire partitions, actual return results or bounded submission dependencies");
     std::filesystem::remove_all(root);
     fgTimelineLedgerWrapsAndTagsStaging();
+    fgTimelineStallsReportTheOldestStuckCopy();
+    gpuStallWatchRecoversOnce();
     std::cout << "pacing profile tests passed\n";
 }

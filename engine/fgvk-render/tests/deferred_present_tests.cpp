@@ -196,6 +196,15 @@ void queueRequest() {
     const float* roomyExtra = roomyModified.pQueueCreateInfos[0].pQueuePriorities;
     expect(roomyExtra[0] == 0.25F && roomyExtra[1] == 0.75F && roomyExtra[2] == 0.75F,
         "the single extra queue did not take the last requested priority");
+    // The compute family also asks for the recovery queue, and gives it up first when space is short.
+    PrivatePresentQueueRequest spare(roomyOriginal, roomyFamilies, 0, true);
+    auto spareModified = roomyOriginal;
+    spare.apply(spareModified);
+    expect(spare.index == 2 && spare.spare == 3 && spareModified.pQueueCreateInfos[0].queueCount == 4 &&
+        spareModified.pQueueCreateInfos[0].pQueuePriorities[3] == 0.75F, "did not reserve the recovery queue");
+    roomyFamilies[0].queueCount = 3;
+    const PrivatePresentQueueRequest tight(roomyOriginal, roomyFamilies, 0, true);
+    expect(tight.index == 2 && !tight.spare, "the recovery queue displaced the present queue");
 }
 
 void crossFamilyHandoff() {

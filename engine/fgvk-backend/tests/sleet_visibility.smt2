@@ -1,0 +1,68 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Real-arithmetic model of resolveMotion and the following anchor blend.
+; The local scores are arbitrary. The wider fit can only move the
+; weight toward the same cap. First prove the local limits.
+(set-logic QF_NRA)
+(define-fun unit ((x Real)) Bool (and (<= 0 x) (<= x 1)))
+(define-fun clamp ((x Real)) Real (ite (< x 0) 0 (ite (> x 1) 1 x)))
+(define-fun positive ((x Real)) Real (ite (> x 0) x 0))
+(define-fun bounded ((score Real) (gain Real) (distance Real)) Real
+    (ite (> distance 0)
+        (ite (<= (* distance (clamp score)) gain) (clamp score) (/ gain distance))
+        0))
+
+(declare-const error Real)
+(declare-const otherError Real)
+(declare-const screenError Real)
+(declare-const otherDistance Real)
+(declare-const screenDistance Real)
+(declare-const alternateScore Real)
+(declare-const screenScore Real)
+(declare-const supported Bool)
+(declare-const inside Bool)
+(define-fun motionLimit () Real (positive (- error (* 0.5 otherError))))
+(define-fun screenLimit () Real (positive (- error screenError)))
+(declare-const strength Real)
+(assert (unit strength))
+(define-fun base () Real (bounded alternateScore motionLimit otherDistance))
+(define-fun cap () Real (bounded 1 motionLimit otherDistance))
+(define-fun move () Real
+    (ite (and supported inside) (+ (* (- 1 strength) base) (* strength cap)) 0))
+(define-fun hold () Real (bounded screenScore screenLimit screenDistance))
+(assert (and (unit error) (unit otherError) (unit screenError)
+             (unit otherDistance) (unit screenDistance)))
+(push)
+(assert (not (and
+    (unit move) (unit hold)
+    (<= (* move otherDistance) motionLimit) (<= motionLimit error)
+    (<= (* hold screenDistance) screenLimit) (<= screenLimit error)
+    (<= base cap)
+    (=> (or (not inside) (not supported) (and (= strength 0) (<= alternateScore 0))) (= move 0))
+    (=> (and inside supported (= strength 0)) (= move base))
+    (=> (or (<= error screenError) (<= screenScore 0)) (= hold 0))
+    (=> (= error 0) (= move hold 0)))))
+(check-sat)
+(pop)
+
+; Compose arbitrary bounded contributions at fixed evidence. The triangle
+; inequality bounds mean absolute RGB change by their weighted distances.
+(declare-const t Real)
+(declare-const anchor Real)
+(declare-const m Real)
+(declare-const h Real)
+(declare-const moveChange Real)
+(declare-const holdChange Real)
+(define-fun scale ((time Real)) Real (* 4 time (- 1 time)))
+(define-fun primary () Real (* (- 1 anchor) (+ (- 1 (scale t)) (* (scale t) (- 1 h) (- 1 m)))))
+(define-fun alternate () Real (* (- 1 anchor) (scale t) (- 1 h) m))
+(define-fun stationary () Real (* (- 1 anchor) (scale t) h))
+(assert (and (unit t) (unit anchor) (unit m) (unit h)
+             (<= 0 moveChange error) (<= 0 holdChange error)))
+(assert (not (and
+    (unit (scale t)) (= (scale t) (scale (- 1 t)))
+    (= (scale 0) (scale 1) 0) (= (scale 0.5) 1)
+    (unit primary) (unit alternate) (unit stationary)
+    (= (+ primary alternate stationary anchor) 1)
+    (=> (= anchor 1) (= primary alternate stationary 0))
+    (<= (* (scale t) (+ (* (- 1 h) moveChange) (* h holdChange))) error))))
+(check-sat)

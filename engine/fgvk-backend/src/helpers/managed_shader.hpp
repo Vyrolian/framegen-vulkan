@@ -73,6 +73,8 @@ namespace fgvk::backend {
         /// @param images images to add
         [[nodiscard]] ManagedShaderBuilder& sampleds(std::span<const vk::Image> images);
 
+        /// Include reads of prior writes for shaders updating their storage images in place.
+        [[nodiscard]] ManagedShaderBuilder& readWriteStorage();
         /// add a storage image
         /// @param image image to add
         [[nodiscard]] ManagedShaderBuilder& storage(const vk::Image& image);
@@ -106,6 +108,7 @@ namespace fgvk::backend {
             const vk::DescriptorPool& pool, const vk::Shader& shader) const;
     private:
         std::vector<ls::R<const vk::Image>> sampledImages;
+        bool readWrite{};
         std::vector<ls::R<const vk::Image>> storageImages;
         std::vector<ls::R<const vk::Sampler>> imageSamplers;
         std::vector<ls::R<const vk::Buffer>> constantBuffers;

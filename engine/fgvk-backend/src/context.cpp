@@ -226,14 +226,15 @@ namespace {
             .storage_images = static_cast<uint32_t>(74 + 7 * count + 6 * extraModelOutputs + 12 * extraEvidenceSets),
         } : backend::calculateDescriptorPoolLimits(count, perf, conversion);
         if (optical && useSleetFlow(encoding, count, extent.width, extent.height, vk.sleetEnabled())) {
-            // Each source phase binds fit, relight, midpoint and timed passes per destination.
+            // Each source phase binds fit, relight, midpoint, timed and HUD restore per destination.
             const auto destinations = static_cast<uint32_t>(count) * outputSets;
             limits = vk::Limits{
-                .sets = 48u + 8u * destinations,
-                .uniform_buffers = 24u + 6u * destinations,
-                .samplers = 96u + 14u * destinations,
-                .sampled_images = 144u + 32u * destinations,
-                .storage_images = 64u + 8u * destinations,
+                .sets = 54u + 10u * destinations,
+                .uniform_buffers = 24u + 8u * destinations,
+                .samplers = 102u + 16u * destinations,
+                .sampled_images = 162u + 42u * destinations,
+                // HUD detection also initializes both cleaned sources and the matte in each phase.
+                .storage_images = 82u + 10u * destinations,
             };
         }
         if (!optical) {
@@ -540,7 +541,7 @@ void ContextImpl::initializeImages() {
     const vk::CommandBuffer cmdbuf = this->newCommandBuffer();
     cmdbuf.begin(ctx.vk);
     if (this->opticalFlow) {
-        // Order initial layout transitions before HUD transfer clears and the first compute passes.
+        // Order initial layout transitions before the transfer clears and the first compute passes.
         for (auto& barrier : barriers)
             barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         ctx.vk.get().df().CmdPipelineBarrier(cmdbuf.handle(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,

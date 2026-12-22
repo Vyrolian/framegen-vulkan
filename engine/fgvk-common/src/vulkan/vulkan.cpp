@@ -19,9 +19,11 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include <dlfcn.h>
+#include <unistd.h>
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan_core.h>
 
@@ -377,18 +379,24 @@ namespace {
         );
     }
 
-    /// try to read the pipeline cache from file
-    void readCacheFile(const std::filesystem::path& cachefile, std::vector<uint8_t>& data) {
+    /// A larger file has collected shaders from many old versions. Start again instead of loading it.
+    constexpr std::streamsize maximumCacheFileSize = 64 << 20;
+
+    /// Read the pipeline cache from file. Any failure gives an empty cache.
+    std::vector<uint8_t> readCacheFile(const std::filesystem::path& cachefile) {
         std::ifstream file(cachefile, std::ios::binary | std::ios::ate);
         if (!file.is_open())
-            return;
+            return {};
 
         const std::streamsize size = static_cast<std::streamsize>(file.tellg());
-        data = std::vector<uint8_t>(static_cast<size_t>(size));
+        if (size <= 0 || size > maximumCacheFileSize)
+            return {};
+        std::vector<uint8_t> data(static_cast<size_t>(size));
 
         file.seekg(0, std::ios::beg);
         if (!file.read(reinterpret_cast<char*>(data.data()), size))
-            return;
+            return {};
+        return data;
     }
 
     /// create a pipeline cache
@@ -398,15 +406,23 @@ namespace {
         VkPipelineCache handle{};
 
         std::vector<uint8_t> cache{};
-        if (cachefile && std::filesystem::exists(*cachefile))
-            readCacheFile(*cachefile, cache);
+        if (cachefile)
+            cache = readCacheFile(*cachefile);
 
-        const VkPipelineCacheCreateInfo pipelineCacheInfo{
+        VkPipelineCacheCreateInfo pipelineCacheInfo{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
             .initialDataSize = cache.size(),
             .pInitialData = cache.data()
         };
         auto res = fd.CreatePipelineCache(device, &pipelineCacheInfo, VK_NULL_HANDLE, &handle);
+        if (res != VK_SUCCESS && !cache.empty()) {
+            // NVIDIA rejects a damaged file instead of ignoring it. Remove it and start with an empty cache.
+            std::error_code error;
+            std::filesystem::remove(*cachefile, error);
+            pipelineCacheInfo.initialDataSize = 0;
+            pipelineCacheInfo.pInitialData = nullptr;
+            res = fd.CreatePipelineCache(device, &pipelineCacheInfo, VK_NULL_HANDLE, &handle);
+        }
         if (res != VK_SUCCESS)
             throw ls::vulkan_error(res, "vkCreatePipelineCache() failed");
 
@@ -802,12 +818,26 @@ void Vulkan::persistPipelineCache() const noexcept {
     if (res != VK_SUCCESS)
         return;
 
-    std::ofstream file(*this->cachefile, std::ios::binary | std::ios::trunc);
-    if (!file.is_open())
-        return;
+    cacheData.resize(cacheSize);
 
-    file.write(reinterpret_cast<const char*>(cacheData.data()),
-        static_cast<std::streamsize>(cacheData.size()));
-    if (!file.good())
-        return;
+    try {
+        // The driver only ever adds to the cache, so an equal size means that nothing new was built.
+        std::error_code error;
+        if (std::filesystem::file_size(*this->cachefile, error) == cacheSize && !error)
+            return;
+
+        // Another game may read or replace the file at any time. Give each a complete one.
+        auto temporary = *this->cachefile;
+        temporary += "." + std::to_string(getpid()) + ".tmp";
+        std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(cacheData.data()),
+            static_cast<std::streamsize>(cacheData.size()));
+        file.close();
+        if (file.good())
+            std::filesystem::rename(temporary, *this->cachefile, error);
+        if (!file.good() || error)
+            std::filesystem::remove(temporary, error);
+    } catch (const std::exception&) {
+        // Without the file the next launch builds the shaders again.
+    }
 }

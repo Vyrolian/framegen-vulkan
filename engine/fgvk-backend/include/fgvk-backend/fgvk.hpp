@@ -395,4 +395,8 @@ namespace fgvk::backend {
     ///
     void makeLeaking();
 
+    /// The pipeline cache file shared by every game, under XDG_CACHE_HOME or ~/.cache. Give it to the device that an
+    /// attached instance will borrow, so that the shaders it builds are saved and loaded there.
+    [[nodiscard]] std::filesystem::path pipelineCacheFile();
+
 }

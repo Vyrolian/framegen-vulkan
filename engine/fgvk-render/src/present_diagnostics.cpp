@@ -133,15 +133,49 @@ std::string fgCounterText(const FgTimelineLedger::Entry& entry) {
 
 void FgTimelineLedger::noteSourceCopy(const uint64_t context, const VkDevice device,
         const VkSemaphore sync, const PFN_vkGetSemaphoreCounterValueKHR counter,
-        const uint64_t source, const uint64_t sourceValue) {
+        const uint64_t source, const uint64_t sourceValue, const VkSemaphore hostAcquire,
+        const int64_t submittedNs) {
     try {
         const std::lock_guard lock(mutex);
         Entry& entry = entries[context];
         entry.device = device;
         entry.sync = sync;
         entry.counter = counter;
-        entry.recent[entry.next++ % recentCount] = {source, sourceValue, 0};
+        entry.recent[entry.next++ % recentCount] = {source, sourceValue, 0, hostAcquire, submittedNs};
     } catch (...) {}
+}
+
+bool FgTimelineLedger::finished(const uint64_t context, const uint64_t value) const {
+    const std::lock_guard lock(mutex);
+    const auto entry = entries.find(context);
+    uint64_t reached{};
+    return entry != entries.end() && entry->second.counter &&
+        entry->second.counter(entry->second.device, entry->second.sync, &reached) == VK_SUCCESS && reached >= value;
+}
+
+std::vector<GpuStall> FgTimelineLedger::stalls(const int64_t nowNs, const int64_t minimumAgeNs) const {
+    std::vector<GpuStall> found;
+    try {
+        const std::lock_guard lock(mutex);
+        for (const auto& [context, entry] : entries) {
+            // Read the clock ages first: a healthy context needs no counter query.
+            const auto old = [&](const FgRecord& record) {
+                return record.sourceValue != 0 && nowNs - record.submittedNs >= minimumAgeNs;
+            };
+            if (!entry.counter || std::ranges::none_of(entry.recent, old)) continue;
+            uint64_t reached{};
+            if (entry.counter(entry.device, entry.sync, &reached) != VK_SUCCESS) continue;
+            for (uint32_t step = 0; step < recentCount; ++step) {
+                const FgRecord& record = entry.recent[(entry.next + step) % recentCount];
+                if (!old(record) || record.sourceValue <= reached) continue;
+                found.push_back({.context = context, .device = entry.device, .source = record.source,
+                    .value = record.sourceValue, .reached = reached, .ageNs = nowNs - record.submittedNs,
+                    .hostAcquire = record.hostAcquire});
+                break;
+            }
+        }
+    } catch (...) {}
+    return found;
 }
 
 void FgTimelineLedger::noteStagingWait(const uint64_t context, const uint64_t value) {
@@ -194,12 +228,20 @@ size_t FgTimelineLedger::size() const {
 
 void noteFgSourceCopy(const uint64_t context, const VkDevice device, const VkSemaphore sync,
         const PFN_vkGetSemaphoreCounterValueKHR counter, const uint64_t source,
-        const uint64_t sourceValue) {
-    if (!pacingProfileEnabled())
-        return;
+        const uint64_t sourceValue, const VkSemaphore hostAcquire) {
     try {
-        fgTimelineLedger().noteSourceCopy(context, device, sync, counter, source, sourceValue);
+        fgTimelineLedger().noteSourceCopy(context, device, sync, counter, source, sourceValue, hostAcquire,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
     } catch (...) {}
+}
+
+bool fgTimelineFinished(const uint64_t context, const uint64_t value) {
+    return fgTimelineLedger().finished(context, value);
+}
+
+std::vector<GpuStall> fgTimelineStalls(const int64_t minimumAgeNs) {
+    return fgTimelineLedger().stalls(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        Clock::now().time_since_epoch()).count(), minimumAgeNs);
 }
 
 void noteFgStagingWait(const uint64_t context, const uint64_t value) {
@@ -211,8 +253,6 @@ void noteFgStagingWait(const uint64_t context, const uint64_t value) {
 }
 
 void forgetFgTimeline(const uint64_t context) {
-    if (!pacingProfileEnabled())
-        return;
     try {
         fgTimelineLedger().forget(context);
     } catch (...) {}

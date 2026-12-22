@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from flow_artifacts import false_seams, measure, overlay_errors, shift_errors, shift_profile
+from flow_artifacts import (false_seams, flicker, measure, noise_response, overlay_errors, shift_errors,
+                            shift_profile, worst_tile_change)
 
 
 class FlowArtifacts(unittest.TestCase):
@@ -112,6 +113,32 @@ class FlowArtifacts(unittest.TestCase):
             check(line + self.base[19 * 4:], False, True)
             check(self.base[:19 * 4] + line + self.base[38 * 4:], False)
 
+    def test_partial_flash(self):
+        # A bright flash covers four fifths of each row. The last four
+        # columns form a stationary cyan stripe outside the metric crop.
+        def image(level, line=220):
+            return (bytes([level, level, level, 255]) * 16 + bytes([0, line, line, 255]) * 4) * 16
+
+        with tempfile.TemporaryDirectory() as tmp:
+            first, mid, last = (Path(tmp) / s for s in ("first", "mid", "last"))
+            first.write_bytes(image(15))
+            last.write_bytes(image(255))
+            cmd = [sys.executable, Path(__file__).with_name("flow_artifacts.py"),
+                   first, mid, last, "--size", "20", "16", "--crop", "2", "2", "12", "12",
+                   "--expect-transition", "dissolve", "--phase"]
+
+            def result(step, count):
+                return subprocess.run(cmd + [str(step), str(count)], capture_output=True).returncode
+
+            for step in (1, 2, 3):
+                mid.write_bytes(image(15 + step * 60))
+                self.assertEqual(result(step, 4), 0)
+            self.assertEqual(result(1, 4), 1)
+            mid.write_bytes(image(195, line=218))
+            self.assertEqual(result(3, 4), 1)
+            for step in (0, 4, 5):
+                self.assertEqual(result(step, 4), 2)
+
     def test_invalid_inputs(self):
         for crop in ((0, 0, 20, 10), (1, -1, 10, 10), (0, 0, 3, 4)):
             with self.assertRaises(ValueError):
@@ -148,6 +175,38 @@ class FlowArtifacts(unittest.TestCase):
         self.assertAlmostEqual(spread, 7 ** 0.5)
         self.assertEqual(shift_profile(self.base, stripe, size, (0, 0, 7, 8)), (0, None))
 
+    def test_tile_regression_despite_lower_mean_error(self):
+        # A large improvement hides a damaged two-column strip in the frame average.
+        target = bytes([20, 20, 20, 255]) * (35 * 4)
+        baseline = bytes([30, 30, 30, 255]) * (35 * 4)
+        mid = (bytes([255] * 4) + bytes([20, 20, 20, 0]) * 32 + bytes([5, 5, 5, 0]) * 2) * 4
+        args = ((35, 4), (1, 0, 34, 4))
+        self.assertEqual(worst_tile_change(mid, baseline, target, *args), (5, (33, 0, 2, 4)))
+        self.assertEqual(worst_tile_change(target, baseline, target, *args)[0], -10)
+        with self.assertRaises(ValueError):
+            worst_tile_change(mid, baseline[:-1], target, *args)
+        with self.assertRaises(ValueError):
+            worst_tile_change(mid, baseline, target, (35, 4), (1, 0, 35, 4))
+
+    def test_tile_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref, mid = (Path(tmp) / s for s in ("ref", "mid"))
+            ref.write_bytes(self.base)
+            mid.write_bytes(bytes([6, 0, 0, 255]) * (19 * 15))
+            cmd = [sys.executable, Path(__file__).with_name("flow_artifacts.py"),
+                   ref, mid, ref, "--size", "19", "15", "--crop", "0", "0", "19", "15"]
+
+            def result(*args):
+                return subprocess.run(cmd + list(args), capture_output=True).returncode
+
+            self.assertEqual(result("--baseline", ref), 2)
+            self.assertEqual(result("--reference", ref, "--max-tile-regression", "1"), 2)
+            cmd.extend(["--baseline", ref, "--reference", ref, "--max-tile-regression"])
+            self.assertEqual(result("2"), 0)
+            self.assertEqual(result("1.99"), 1)
+            for limit in ("nan", "inf", "-1"):
+                self.assertEqual(result(limit), 2)
+
     def test_missing_and_doubled_icon(self):
         # A displaced icon loses its red stroke and leaves a second stroke
         # outside the mask. Ignore the bright pixel beyond the crop.
@@ -159,6 +218,43 @@ class FlowArtifacts(unittest.TestCase):
         self.assertEqual(overlay_errors(mid, mid, bytes(4), *args), [(None, 0), (0, 0)])
         with self.assertRaises(ValueError):
             overlay_errors(mid, target, mask[:-1], *args)
+
+    def test_noise_response_ignores_small_changes_and_alpha(self):
+        mid = bytes(16)
+        noisy = bytes([24, 24, 24, 255, 25, 24, 24, 0, 0, 73, 0, 0, 255, 255, 255, 0])
+        self.assertEqual(noise_response(mid, noisy, (4, 1), (0, 0, 3, 1)), 200 / 3)
+        self.assertEqual(noise_response(mid, noisy, (4, 1), (0, 0, 1, 1)), 0)
+        with self.assertRaises(ValueError):
+            noise_response(mid, noisy[:-1], (4, 1), (0, 0, 3, 1))
+
+    def test_flicker_scores_changing_errors_only(self):
+        dark, light = bytes([10, 10, 10, 0] * 4), bytes([50, 50, 50, 255] * 4)
+        high = bytes([56, 56, 56, 0] * 4)
+        args = ((4, 1), (1, 0, 2, 1))
+        self.assertEqual(flicker(bytes([16, 16, 16, 0] * 4), dark, high, light, *args), 0)
+        self.assertEqual(flicker(bytes([4, 4, 4, 0] * 4), dark, high, light, *args), 12)
+        with self.assertRaises(ValueError):
+            flicker(dark, dark, high, light, (4, 1), (3, 0, 2, 1))
+
+    def test_stability_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref, mid = (Path(tmp) / s for s in ("ref", "mid"))
+            ref.write_bytes(self.base)
+            mid.write_bytes(bytes([90, 0, 0, 255]) * (19 * 15))
+            cmd = [sys.executable, Path(__file__).with_name("flow_artifacts.py"),
+                   ref, mid, ref, "--size", "19", "15", "--crop", "0", "0", "19", "15"]
+
+            def result(*args):
+                return subprocess.run(cmd + list(args), capture_output=True).returncode
+
+            self.assertEqual(result("--noisy", ref, "--max-noisy-pixels", "100"), 0)
+            self.assertEqual(result("--noisy", ref, "--max-noisy-pixels", "99"), 1)
+            self.assertEqual(result("--max-noisy-pixels", "1"), 2)
+            self.assertEqual(result("--earlier", ref, ref), 2)
+            earlier = ("--reference", ref, "--earlier", ref, ref, "--max-flicker")
+            self.assertEqual(result(*earlier, "30"), 0)
+            self.assertEqual(result(*earlier, "29.9"), 1)
+            self.assertEqual(result(*earlier, "nan"), 2)
 
 
 if __name__ == "__main__":

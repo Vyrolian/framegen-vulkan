@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One invocation owns the same 2x2 quad in every HUD pass.
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=16) uniform sampler pointSampler;
+layout(binding=32) uniform texture2D originalA;
+layout(binding=33) uniform texture2D originalB;
+
+ivec2 quadOrigin(){return ivec2(gl_GlobalInvocationID.xy)*2;}
+ivec2 corner(int k){return ivec2(k&1,k>>1);}
+vec3 readSource(int slot,ivec2 p){
+    p=clamp(p,ivec2(0),ivec2(2559,1439));
+    return slot==0?texelFetch(sampler2D(originalA,pointSampler),p,0).rgb:
+                   texelFetch(sampler2D(originalB,pointSampler),p,0).rgb;
+}
+
+#ifndef DETECT
+layout(binding=34) uniform utexture2D tileFlags;
+uint flags(ivec2 tile){return texelFetch(usampler2D(tileFlags,pointSampler),tile,0).r;}
+bool selected(){return (flags(ivec2(gl_WorkGroupID.xy))&4u)!=0u;}
+#endif

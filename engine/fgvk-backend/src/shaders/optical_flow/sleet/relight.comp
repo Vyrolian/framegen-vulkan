@@ -270,13 +270,13 @@ void registerScreen(int group){
         vec4 m=registration[j]+registration[j+1]+registration[j+19]+registration[j+20];
         // A single straight edge cannot constrain both axes of motion.
         float detail=smoothstep(.0005,.006,m.w);
-        imageStore(result,ivec2(321,0)+site,vec4(coverage,m.xy,m.z*detail));
+        imageStore(result,secondGrid+site,vec4(coverage,m.xy,m.z*detail));
     }
 }
 
 void main(){
     vec4 scene=texelFetch(competingMotion,textureSize(competingMotion,0)-1,0);
-    if(isCut(scene))return;
+    if(isScreenTransition(scene))return;
     vec4 lp=texelFetch(competingMotion,leftPanel,0);
     vec4 rp=texelFetch(competingMotion,rightPanel,0);
     if(usesPanelSurface(scene,lp,rp)){
@@ -288,7 +288,7 @@ void main(){
     }
     // A translated overlay uses yz for its offset. Only ordinary
     // motion and pan modes use y=2 for a moving exposure change.
-    if(scene.y!=2. || scene.x<0. || scene.x>1.)return;
+    if(scene.y!=EXPOSURE || !supportsExposure(scene))return;
     // Sleet requires 32-lane subgroups, four per workgroup.
     int group=int(gl_WorkGroupID.x);
     int tid=int(gl_LocalInvocationIndex);
@@ -325,7 +325,7 @@ void main(){
         if(index<82*92){
             ivec2 site=ivec2(index%82,index/82);
             vec3 surface=fitSurface(site);
-            if(gl_SubgroupInvocationID==0u)imageStore(result,ivec2(321,0)+site,vec4(surface,0.));
+            if(gl_SubgroupInvocationID==0u)imageStore(result,secondGrid+site,vec4(surface,0.));
         }
     }
 }

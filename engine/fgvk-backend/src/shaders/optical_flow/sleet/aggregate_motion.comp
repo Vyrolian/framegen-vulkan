@@ -10,24 +10,22 @@
 
 // Sleet motion and confidence networks. Each invocation predicts a 2x2 block.
 // The first network estimates motion and endpoint visibility, the second refines distrust.
-// Both are three bias-free 32x32 layers with ReLU between layers.
+// Each network has two 16-wide hidden layers with ReLU. The checkpoint
+// pads all three matrices to 32x32. Confidence uses 24 inputs and 4 outputs.
 #ifdef USE_FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define S float16_t
 #define Q f16vec4
 #define D f16vec2
+layout(binding=0,std140) uniform MotionWeights { uvec4 motion[160]; };
+layout(binding=1,std140) uniform ConfidenceWeights { uvec4 confidence[88]; };
+Q weights4(uvec2 w){return Q(unpackFloat2x16(w.x),unpackFloat2x16(w.y));}
 #else
 #define S float
 #define Q vec4
 #define D vec2
-#endif
-#ifdef USE_FP16
-layout(binding=1,std140) uniform MotionWeights { uvec4 motion[384]; };
-layout(binding=2,std140) uniform ConfidenceWeights { uvec4 confidence[384]; };
-Q weights4(uvec2 w){return Q(unpackFloat2x16(w.x),unpackFloat2x16(w.y));}
-#else
-layout(binding=1,std140) uniform MotionWeights { vec4 motion[768]; };
-layout(binding=2,std140) uniform ConfidenceWeights { vec4 confidence[768]; };
+layout(binding=0,std140) uniform MotionWeights { vec4 motion[320]; };
+layout(binding=1,std140) uniform ConfidenceWeights { vec4 confidence[176]; };
 #endif
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;
@@ -96,135 +94,78 @@ void matrixNet(S features[32],out S result[32]){
     subgroupBarrier();
     [[unroll]] for(int i=0;i<32;i++)result[i]=activations[lane+i];
 }
-#endif
-
-// Coefficients are grouped by four output rows. Keep the 32 input products
-// unrolled but loop over row groups to bound compilation cost.
-Q predictM0(int group,S features[32]){
-    Q v=Q(0.);
-#ifdef USE_FP16
-    [[unroll]] for(int j=0;j<16;j++){
-
-        uvec4 u=motion[group*16+j];
-        v+=weights4(u.xy)*features[2*j];
-        v+=weights4(u.zw)*features[2*j+1];
-    }
 #else
-    [[unroll]] for(int j=0;j<32;j++){
-
-        v+=motion[group*32+j]*features[j];
-    }
-#endif
+// A group holds four rows. Count offsets in 16-column groups.
+// The 32-column input takes eight groups and the hidden layer four.
+vec4 motionInput(int group,float features[32]){
+    vec4 v=vec4(0.);
+    [[unroll]] for(int j=0;j<32;j++)v+=motion[group*32+j]*features[j];
     return v;
 }
-Q predictM1(int group,S features[32]){
-    Q v=Q(0.);
-#ifdef USE_FP16
-    [[unroll]] for(int j=0;j<8;j++){
-
-        uvec4 u=motion[group*16+j];
-        v+=weights4(u.xy)*features[2*j];
-        v+=weights4(u.zw)*features[2*j+1];
-    }
-#else
-    [[unroll]] for(int j=0;j<16;j++){
-
-        v+=motion[group*32+j]*features[j];
-    }
-#endif
+vec4 motionLayer(int group,float features[16]){
+    vec4 v=vec4(0.);
+    [[unroll]] for(int j=0;j<16;j++)v+=motion[group*16+j]*features[j];
     return v;
 }
-Q predictM2(int group,S features[32]){
-    Q v=Q(0.);
-#ifdef USE_FP16
-    [[unroll]] for(int j=0;j<8;j++){
-
-        uvec4 u=motion[group*16+j];
-        v+=weights4(u.xy)*features[2*j];
-        v+=weights4(u.zw)*features[2*j+1];
-    }
-#else
-    [[unroll]] for(int j=0;j<16;j++){
-
-        v+=motion[group*32+j]*features[j];
-    }
-#endif
-    return v;
-}
-void hiddenM0(S features[32],out S result[32]){
+void matrixNet(float features[32],out float result[32]){
+    float h[16],g[16];
     [[dont_unroll]] for(int i=0;i<4;i++){
-        Q v=max(predictM0(0+i,features),Q(0.));
+        vec4 v=max(motionInput(i,features),vec4(0.));
+        [[unroll]] for(int j=0;j<4;j++)h[4*i+j]=v[j];
+    }
+    [[dont_unroll]] for(int i=0;i<4;i++){
+        vec4 v=max(motionLayer(8+i,h),vec4(0.));
+        [[unroll]] for(int j=0;j<4;j++)g[4*i+j]=v[j];
+    }
+    [[dont_unroll]] for(int i=0;i<8;i++){
+        vec4 v=motionLayer(12+i,g);
         [[unroll]] for(int j=0;j<4;j++)result[4*i+j]=v[j];
     }
 }
-void hiddenM1(S features[32],out S result[32]){
-    [[dont_unroll]] for(int i=0;i<4;i++){
-        Q v=max(predictM1(8+i,features),Q(0.));
-        [[unroll]] for(int j=0;j<4;j++)result[4*i+j]=v[j];
-    }
-}
-Q predictC0(int group,S features[32]){
+#endif
+
+// A group holds four rows. The packed confidence input has no
+// holes. Each layer starts immediately after the previous matrix.
+Q confidenceInput(int group,S features[24]){
     Q v=Q(0.);
 #ifdef USE_FP16
-    [[unroll]] for(int j=0;j<16;j++){
-        if(j>=10 && j<14)continue;
-        uvec4 u=confidence[group*16+j];
+    [[unroll]] for(int j=0;j<12;j++){
+        uvec4 u=confidence[group*12+j];
         v+=weights4(u.xy)*features[2*j];
         v+=weights4(u.zw)*features[2*j+1];
     }
 #else
-    [[unroll]] for(int j=0;j<32;j++){
-        if(j>=20 && j<28)continue;
-        v+=confidence[group*32+j]*features[j];
-    }
+    [[unroll]] for(int j=0;j<24;j++)
+        v+=confidence[group*24+j]*features[j];
 #endif
     return v;
 }
-Q predictC1(int group,S features[32]){
+Q confidenceLayer(int group,S features[16]){
     Q v=Q(0.);
 #ifdef USE_FP16
     [[unroll]] for(int j=0;j<8;j++){
-
-        uvec4 u=confidence[group*16+j];
+        uvec4 u=confidence[group*8+j];
         v+=weights4(u.xy)*features[2*j];
         v+=weights4(u.zw)*features[2*j+1];
     }
 #else
     [[unroll]] for(int j=0;j<16;j++){
-
-        v+=confidence[group*32+j]*features[j];
+        v+=confidence[group*16+j]*features[j];
     }
 #endif
     return v;
 }
-Q predictC2(int group,S features[32]){
-    Q v=Q(0.);
-#ifdef USE_FP16
-    [[unroll]] for(int j=0;j<8;j++){
-
-        uvec4 u=confidence[group*16+j];
-        v+=weights4(u.xy)*features[2*j];
-        v+=weights4(u.zw)*features[2*j+1];
-    }
-#else
-    [[unroll]] for(int j=0;j<16;j++){
-
-        v+=confidence[group*32+j]*features[j];
-    }
-#endif
-    return v;
-}
-void hiddenC0(S features[32],out S result[32]){
+Q confidenceNet(S features[24]){
+    S h[16],g[16];
     [[dont_unroll]] for(int i=0;i<4;i++){
-        Q v=max(predictC0(0+i,features),Q(0.));
-        [[unroll]] for(int j=0;j<4;j++)result[4*i+j]=v[j];
+        Q v=max(confidenceInput(i,features),Q(0.));
+        [[unroll]] for(int j=0;j<4;j++)h[4*i+j]=v[j];
     }
-}
-void hiddenC1(S features[32],out S result[32]){
     [[dont_unroll]] for(int i=0;i<4;i++){
-        Q v=max(predictC1(8+i,features),Q(0.));
-        [[unroll]] for(int j=0;j<4;j++)result[4*i+j]=v[j];
+        Q v=max(confidenceLayer(6+i,h),Q(0.));
+        [[unroll]] for(int j=0;j<4;j++)g[4*i+j]=v[j];
     }
+    return confidenceLayer(10,g);
 }
 float interp(utexture2D t,vec2 p,vec2 size){
     vec4 v=vec4(textureGather(usampler2D(t,nearestEdge),p/size));
@@ -302,7 +243,7 @@ void main(){
     bool protect=protectOutline(loc/4,end,p,size,subject);
     if(protect) seed=subject;
 
-    S x[32],h[32],g[32],y[32];
+    S x[32],y[32];
     vec2 moves[4];
     vec4 rs[4];
     float low=1e10,high=-1.;
@@ -342,19 +283,11 @@ void main(){
     }
 #ifdef USE_FP16
     prepare();
-    matrixNet(x,y);
-#else
-    hiddenM0(x,h);
-    hiddenM1(h,g);
-    [[dont_unroll]] for(int i=0;i<8;i++){
-        Q v=predictM2(16+i,g);
-        [[unroll]] for(int j=0;j<4;j++) y[4*i+j]=v[j];
-    }
-
 #endif
+    matrixNet(x,y);
     // Per texel, use four candidate logits, a subpixel correction,
     // a distrust adjustment and the visibility of the last endpoint.
-    vec4 result[4]; S z[32]; float mag=0.;
+    vec4 result[4]; S z[24]; float mag=0.;
     [[unroll]] for(int k=0;k<4;k++){
         ivec2 q=loc+ivec2(k%2,k/2);
         int j=k*8;
@@ -389,16 +322,12 @@ void main(){
         z[8+k]=S(trust*10.);
         z[12+k]=S(mono/32.);
         z[16+k]=S(abs(float(x[28+k])));
-        z[20+2*k]=x[6*k];
-        z[21+2*k]=x[6*k+1];
         mag+=abs(mv.x)+abs(mv.y);
     }
     vec2 margin=min(p,size-p)/32.;
-    z[28]=S(min(1.,margin.x));z[29]=S(min(1.,margin.y));
-    z[30]=S(mag/256.);z[31]=S(1.);
-    hiddenC0(z,h);
-    hiddenC1(h,g);
-    Q correction=predictC2(16,g);
+    z[20]=S(min(1.,margin.x));z[21]=S(min(1.,margin.y));
+    z[22]=S(mag/256.);z[23]=S(1.);
+    Q correction=confidenceNet(z);
     [[unroll]] for(int k=0;k<4;k++){
         ivec2 q=loc+ivec2(k%2,k/2);
         if(any(greaterThanEqual(q,imageSize(denseMotion)))) continue;

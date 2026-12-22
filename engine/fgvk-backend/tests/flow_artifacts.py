@@ -1,6 +1,7 @@
 """Measure local artifact indicators on native RGBA8 replays."""
 
 import argparse
+import math
 import statistics
 from pathlib import Path
 
@@ -14,12 +15,12 @@ def held_source(frames):
     return None
 
 
-def is_midpoint_dissolve(frames):
+def is_dissolve(frames, step, count):
     """Allow one level of RGB8 rounding, but no displacement of the fading detail."""
     first, mid, last = frames
     for channel in range(3):
         samples = zip(first[channel::4], mid[channel::4], last[channel::4])
-        if any(abs(2 * m - a - b) > 2 for a, m, b in samples):
+        if any(abs(count * m - (count - step) * a - step * b) > count for a, m, b in samples):
             return False
     return True
 
@@ -79,6 +80,63 @@ def overlay_errors(mid, target, mask, size, crop):
                 bucket[1] += delta
                 bucket[2] += delta > 30
     return [(error / n if n else None, large) for n, error, large in totals]
+
+
+def worst_tile_change(mid, baseline, target, size, crop):
+    """Return the largest signed change in RGB MAE and its crop-relative tile in frame coordinates."""
+    width, height = size
+    x, y, w, h = crop
+    if any(len(frame) != width * height * 4 for frame in (mid, baseline, target)):
+        raise ValueError("Expected three complete RGBA8 frames")
+    if min(x, y) < 0 or min(w, h) <= 0 or x + w > width or y + h > height:
+        raise ValueError("Comparison crop must fit the frame")
+    worst = -math.inf
+    for top in range(y, y + h, 32):
+        th = min(32, y + h - top)
+        for left in range(x, x + w, 32):
+            tw = min(32, x + w - left)
+            delta = 0
+            for row in range(top, top + th):
+                start = 4 * (row * width + left)
+                for pos in range(start, start + 4 * tw, 4):
+                    for i in (pos, pos + 1, pos + 2):
+                        delta += abs(mid[i] - target[i]) - abs(baseline[i] - target[i])
+            change = delta / (3 * tw * th)
+            if change > worst:
+                worst, tile = change, (left, top, tw, th)
+    return worst, tile
+
+
+def crop_bytes(frame, size, crop):
+    """Yield the interleaved RGBA bytes of each crop row."""
+    width, height = size
+    x, y, w, h = crop
+    if len(frame) != width * height * 4:
+        raise ValueError("Expected a complete RGBA8 frame")
+    if min(x, y) < 0 or min(w, h) <= 0 or x + w > width or y + h > height:
+        raise ValueError("Crop must fit the frame")
+    for row in range(y, y + h):
+        start = 4 * (row * width + x)
+        yield frame[start:start + 4 * w]
+
+
+def noise_response(mid, noisy, size, crop):
+    """Return the percentage of pixels whose mean RGB change exceeds 24 levels after noise on the inputs."""
+    changed = 0
+    for a, b in zip(crop_bytes(mid, size, crop), crop_bytes(noisy, size, crop)):
+        for i in range(0, len(a), 4):
+            changed += abs(a[i] - b[i]) + abs(a[i + 1] - b[i + 1]) + abs(a[i + 2] - b[i + 2]) > 72
+    return 100 * changed / (crop[2] * crop[3])
+
+
+def flicker(earlier, earlier_target, mid, target, size, crop):
+    """Mean absolute RGB change of the signed error between two consecutive outputs. A constant error scores zero."""
+    total = 0
+    rows = [crop_bytes(frame, size, crop) for frame in (earlier, earlier_target, mid, target)]
+    for a, s, b, t in zip(*rows):
+        for c in range(3):
+            total += sum(abs((p - q) - (m - n)) for p, q, m, n in zip(a[c::4], s[c::4], b[c::4], t[c::4]))
+    return total / (3 * crop[2] * crop[3])
 
 
 def grid_lines(size, crop):
@@ -171,23 +229,48 @@ if __name__ == "__main__":
     parser.add_argument("--crop", type=int, nargs=4, required=True, metavar=("X", "Y", "W", "H"))
     parser.add_argument("--limits", type=int, nargs=3, metavar=("SPIKES", "SEAMS", "TRANSIENTS"))
     parser.add_argument("--expect-transition", choices=("cut", "motion", "dissolve"),
-                        help="check for a held input, a non-held frame, or a full-frame midpoint dissolve")
+                        help="check for a held input, a non-held frame, or a full-frame dissolve")
+    parser.add_argument("--phase", type=int, nargs=2, metavar=("STEP", "MULTIPLIER"),
+                        help="generated phase for a dissolve, default 1 2")
     parser.add_argument("--shifted", type=Path, help="output with both inputs moved right and down one pixel")
     parser.add_argument("--reference", type=Path, help="withheld RGBA8 target at the generated phase")
+    parser.add_argument("--baseline", type=Path, help="previous RGBA8 output for the same pair and phase")
+    parser.add_argument("--max-tile-regression", type=float, metavar="LEVELS",
+                        help="maximum increase in RGB MAE on any 32x32 tile against the baseline")
     parser.add_argument("--overlay-mask", type=Path, help="raw R8 mask of known overlay pixels at the target phase")
     parser.add_argument("--max-false-seams", type=int, help="limit grid seam pixels on flat reference regions")
+    parser.add_argument("--noisy", type=Path, help="output for the same pair with +/-1 level of noise on both inputs")
+    parser.add_argument("--max-noisy-pixels", type=float, metavar="PERCENT",
+                        help="maximum share of crop pixels changing by more than 24 levels under input noise")
+    parser.add_argument("--earlier", type=Path, nargs=2, metavar=("OUTPUT", "TARGET"),
+                        help="generated frame and withheld target one step earlier, to score flicker")
+    parser.add_argument("--max-flicker", type=float, metavar="LEVELS", help="maximum mean change of the signed error")
     args = parser.parse_args()
+    if args.phase and (args.expect_transition != "dissolve" or not 0 < args.phase[0] < args.phase[1]):
+        parser.error("--phase requires a dissolve and 0 < STEP < MULTIPLIER")
     if args.overlay_mask and not args.reference:
         parser.error("--overlay-mask requires --reference")
+    if args.baseline and not args.reference:
+        parser.error("--baseline requires --reference")
+    limit = args.max_tile_regression
+    if limit is not None and (not args.baseline or not math.isfinite(limit) or limit < 0):
+        parser.error("--max-tile-regression requires --baseline and a finite nonnegative limit")
     if args.max_false_seams is not None and (not args.reference or args.max_false_seams < 0):
         parser.error("--max-false-seams requires --reference and a nonnegative limit")
+    for name, value, needs in (("--max-noisy-pixels", args.max_noisy_pixels, args.noisy),
+                               ("--max-flicker", args.max_flicker, args.earlier)):
+        if value is not None and (not needs or not math.isfinite(value) or value < 0):
+            parser.error(f"{name} requires its input and a finite nonnegative limit")
+    if args.earlier and not args.reference:
+        parser.error("--earlier requires --reference")
     frames = [p.read_bytes() for p in args.frames]
     values = measure(frames, args.size, args.crop)
     print("spikes %d, seam pixels %d, transient pixels %d" % values)
     failed = args.limits and any(v > limit for v, limit in zip(values, args.limits))
     if args.expect_transition == "dissolve":
-        matched = is_midpoint_dissolve(frames)
-        print("midpoint dissolve", "yes" if matched else "no")
+        step, count = args.phase or (1, 2)
+        matched = is_dissolve(frames, step, count)
+        print(f"dissolve at {step}/{count}", "yes" if matched else "no")
         if not matched:
             failed = True
     elif args.expect_transition:
@@ -201,6 +284,11 @@ if __name__ == "__main__":
         print("seam pixels on flat reference regions %d" % count)
         if args.max_false_seams is not None and count > args.max_false_seams:
             failed = True
+        if args.baseline:
+            change, tile = worst_tile_change(frames[1], args.baseline.read_bytes(), target, args.size, args.crop)
+            print(f"Worst tile RGB MAE change {change:+.5f} at {tile}")
+            if limit is not None and change > limit:
+                failed = True
         if args.overlay_mask:
             scores = overlay_errors(frames[1], target, args.overlay_mask.read_bytes(), args.size, args.crop)
             for name, (mean, large) in zip(("overlay", "surroundings"), scores):
@@ -211,5 +299,15 @@ if __name__ == "__main__":
         print("shift errors %d of %d RGB channels" % (errors, 3 * args.crop[2] * args.crop[3]))
         if spread is not None:
             print(f"8x8 relative RMS of shift error {spread:.2%}")
+    if args.noisy:
+        share = noise_response(frames[1], args.noisy.read_bytes(), args.size, args.crop)
+        print(f"pixels changed by input noise {share:.3f}%")
+        if args.max_noisy_pixels is not None and share > args.max_noisy_pixels:
+            failed = True
+    if args.earlier:
+        score = flicker(*(p.read_bytes() for p in args.earlier), frames[1], target, args.size, args.crop)
+        print(f"flicker {score:.4f} levels")
+        if args.max_flicker is not None and score > args.max_flicker:
+            failed = True
     if failed:
         raise SystemExit(1)

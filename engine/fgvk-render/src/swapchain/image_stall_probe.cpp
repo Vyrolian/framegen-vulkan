@@ -91,8 +91,8 @@ namespace fgvk::layer {
         const std::lock_guard lock(stallRegistryMutex());
         try {
             stallRegistry().push_back(owner);
-            // The watchdog runs inside this DSO. When the pin fails, it does not start and no stall
-            // dumps are written.
+            // The watchdog runs inside this DSO. When the pin fails, it does not start: no stall dumps are
+            // written, and a stuck GPU copy is neither reported nor recovered.
             if (!stallWatchdogStarted() && pinLayerLibrary()) {
                 std::thread(&InternalSwapchainImages::stallWatchdogLoop).detach();
                 stallWatchdogStarted() = true;
@@ -112,8 +112,19 @@ namespace fgvk::layer {
         // Dumps made in the current stall. A new present sets a new baseline and re-arms them.
         int dumps = 0;
         int64_t stallBaseline = started;
+        GpuStallWatch gpuStalls;
         for (;;) {
             std::this_thread::sleep_for(stallPollInterval);
+            try {
+                for (const auto& event : gpuStalls.observe(present_diagnostics::fgTimelineStalls(gpuStallMinimumAgeNs),
+                        steadyNanoseconds(present_diagnostics::Clock::now())))
+                    handleGpuStall(event);
+            } catch (const std::exception& error) {
+                std::cerr << "framegen-vulkan: GPU stall check failed: " << error.what() << '\n';
+            }
+            // The application-stall dumps below need the pacing profile's present clock.
+            if (!present_diagnostics::pacingProfileEnabled())
+                continue;
             // Before the first application present, the stall is measured from the watchdog's start.
             const int64_t lastPresent = present_diagnostics::lastApplicationPresentNanoseconds();
             const int64_t baseline = lastPresent != 0 ? lastPresent : started;
@@ -134,6 +145,61 @@ namespace fgvk::layer {
             // The FG timelines of the swapchains, after their per-owner lines.
             present_diagnostics::writeFgTimelineProbe(stalled);
         }
+    }
+
+    const char* InternalSwapchainImages::resendHostAcquire(const GpuStall& stall) const {
+        if (stall.hostAcquire == VK_NULL_HANDLE)
+            return "none-queued-signal";
+        const VkQueue spare = impl->queue->spare;
+        if (spare == VK_NULL_HANDLE)
+            return "none-no-spare-queue";
+        // vkDeviceWaitIdle holds this mutex, so the spare queue is externally synchronised with it.
+        std::unique_lock lock(impl->queue->mutex, std::defer_lock);
+        for (int attempt = 0; !lock.try_lock(); ++attempt) {
+            if (attempt == queueLockAttempts)
+                return "none-queue-busy";
+            std::this_thread::sleep_for(queueLockRetryInterval);
+        }
+        // The frame may have finished since the poll. Its semaphore then has no waiter.
+        const auto current = present_diagnostics::fgTimelineStalls(gpuStallMinimumAgeNs);
+        if (std::ranges::none_of(current, [&](const GpuStall& other) {
+                return other.context == stall.context && other.value == stall.value; }))
+            return "none-already-finished";
+        const VkSubmitInfo submit{
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &stall.hostAcquire,
+        };
+        return impl->funcs.QueueSubmit(spare, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS ? "sent" : "failed";
+    }
+
+    void InternalSwapchainImages::handleGpuStall(const GpuStallEvent& event) {
+        const GpuStall& stall = event.stall;
+        std::ostringstream line;
+        line << "framegen-vulkan: GPU stall: state=";
+        if (event.kind == GpuStallEvent::Kind::Recover) {
+            const char* resend = "none-no-swapchain";
+            {
+                const std::lock_guard lock(stallRegistryMutex());
+                for (const InternalSwapchainImages* owner : stallRegistry()) {
+                    if (owner->impl->device != stall.device) continue;
+                    owner->writeStallProbe(stall.ageNs);
+                    // Owners of one device share its queues, so the first one is enough.
+                    if (std::string_view(resend) == "none-no-swapchain") resend = owner->resendHostAcquire(stall);
+                }
+            }
+            line << "stuck resend=" << resend;
+        } else if (event.kind == GpuStallEvent::Kind::Cleared) {
+            // The copy also leaves the list when its swapchain or its timeline is replaced.
+            line << (present_diagnostics::fgTimelineFinished(stall.context, stall.value) ? "cleared" : "replaced")
+                 << " after_ms=" << event.sinceNs / 1'000'000;
+        } else {
+            line << "not-recovered after_ms=" << event.sinceNs / 1'000'000 << " (restart the game)";
+        }
+        line << " context=" << stall.context << " source=" << stall.source << " copy=" << stall.value
+             << " reached=" << stall.reached << " age_ms=" << stall.ageNs / 1'000'000
+             << " acquire=" << (stall.hostAcquire ? "host" : "queued") << '\n';
+        std::cerr << line.str();
     }
 
     // Diagnostics only. It never blocks the normal path: the queue mutex is try-locked for at

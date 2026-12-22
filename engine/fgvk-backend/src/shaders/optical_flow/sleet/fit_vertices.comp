@@ -6,29 +6,14 @@
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
 layout(local_size_x=128) in;
-layout(binding=0) uniform Constants { layout(offset=28) float timestamp; };
 layout(binding=16) uniform sampler linearEdge;
 layout(binding=32) uniform texture2D denseMotionTexture;
 layout(binding=33) uniform texture2D competingMotionTexture;
 layout(binding=48,rgba32f) uniform writeonly image2D result;
 #define denseMotion sampler2D(denseMotionTexture,linearEdge)
 #define competingMotion sampler2D(competingMotionTexture,linearEdge)
-#define TO_FIRST(v) ((v)*(2.*timestamp))
-#define TO_LAST(v) ((v)*(2.*(1.-timestamp)))
-const vec2 pixel=1./vec2(2560.,1440.);
-
-float visibilityAtTime(float visibility){
-    float a=(1.-visibility)*(1.-timestamp),b=visibility*timestamp;
-    return b/(a+b);
-}
-const vec2 outputSize=vec2(2560.,1440.);
-
-const vec2 extent=vec2(896,464);
-
-vec4 screenEvidence(vec2 loc){
-    vec2 p=clamp(loc*.125,vec2(.5),vec2(319.5,179.5));
-    return textureLod(competingMotion,(p+vec2(448.,59.))/extent,0);
-}
+#define TIMED
+#include "reconstruction.glsl"
 
 // Fit a second motion mode at each 8 px vertex. Source patches can
 // disagree at a depth edge. Count only nearby votes for the same motion.
@@ -42,7 +27,7 @@ vec3 residualMode(vec2 pos){
         ivec2 c=origin+offset;
         vec2 d=vec2(c)-grid;
         c=clamp(c,ivec2(0),ivec2(159,89));
-        vec3 s=texelFetch(competingMotion,ivec2(848+c.x/4,1+4*c.y+c.x%4),0).xyz;
+        vec3 s=texelFetch(competingMotion,residualSite(c),0).xyz;
         s.z*=max(0.,1.-.10*dot(d,d));
         votes[k]=s;
         sum+=s.z;
@@ -70,7 +55,7 @@ vec3 residualMode(vec2 pos){
 // already covered by a slower, independently observed surface.
 float slowCoverage(vec2 loc){
     vec2 grid=clamp(loc*extent*pixel/8.,vec2(.5),extent/8.-.5);
-    return textureLod(competingMotion,(grid+vec2(448.,0.))/extent,0).w;
+    return textureLod(competingMotion,(grid+vec2(cameraOrigin))/extent,0).w;
 }
 // Each observation lives at the midpoint. Project it to the requested
 // instant before testing spatial support. A narrow surface can move past
@@ -80,7 +65,7 @@ vec3 residualField(vec2 pos){
     float phase=2.*timestamp-1.;
     vec2 grid=pos/16.-.5;
     ivec2 at=clamp(ivec2(pos*vec2(112,58)/outputSize),ivec2(0),ivec2(111,57));
-    vec2 cam=texelFetch(competingMotion,ivec2(448,0)+at,0).xy;
+    vec2 cam=texelFetch(competingMotion,cameraOrigin+at,0).xy;
     vec2 span=.7*phase*cam/16.;
     ivec2 lo=max(ivec2(0),ivec2(floor(grid+min(vec2(0.),span)))-2);
     ivec2 hi=min(ivec2(159,89),ivec2(ceil(grid+max(vec2(0.),span)))+2);
@@ -88,7 +73,7 @@ vec3 residualField(vec2 pos){
     vec2 seed=vec2(0.);
     for(int y=lo.y;y<=hi.y;y++){
         for(int x=lo.x;x<=hi.x;x++){
-            vec3 s=texelFetch(competingMotion,ivec2(848+x/4,1+4*y+x%4),0).xyz;
+            vec3 s=texelFetch(competingMotion,residualSite(ivec2(x,y)),0).xyz;
             vec2 d=vec2(x,y)-grid-phase*s.xy/16.;
             float weight=s.z*max(0.,1.-.1*dot(d,d));
             if(weight>best){best=weight;seed=s.xy;}
@@ -102,7 +87,7 @@ vec3 residualField(vec2 pos){
     for(int k=0;k<81;k++){
         ivec2 c=anchor+ivec2(k%9,k/9)-4;
         if(any(lessThan(c,ivec2(0))) || any(greaterThanEqual(c,ivec2(160,90))))continue;
-        vec3 s=texelFetch(competingMotion,ivec2(848+c.x/4,1+4*c.y+c.x%4),0).xyz;
+        vec3 s=texelFetch(competingMotion,residualSite(c),0).xyz;
         vec2 d=vec2(c)-grid-phase*s.xy/16.;
         vec2 e=s.xy-seed;
         float vote=s.z*max(0.,1.-dot(e,e)/144.);
@@ -131,9 +116,128 @@ vec3 residualField(vec2 pos){
     return vec3(velocity*strength,strength);
 }
 
+#ifdef SLEET_PAN_EDGE
+vec4 panAt(vec2 loc){
+    vec2 at=clamp(loc*extent*pixel/8.,vec2(.5),extent/8.-.5);
+    return textureLod(competingMotion,(at+vec2(cameraOrigin))/extent,0);
+}
+
+// A newly revealed strip lacks a match in one image. Extend the
+// camera fit by at most 320 pixels to cover the unreliable patches.
+// Where the camera came from the whole row, the local search failed
+// over a wider area, so allow the full reach.
+void recoverPanEdge(vec2 loc,bool turn,inout vec4 node,inout float fade){
+    vec4 field=panAt(loc);
+    // Each row votes alone, so its speed can jump. Smooth it over the neighbouring rows that also used a row vote.
+    if(field.w>.5){
+        vec3 sum=vec3(field.xy,1.)*1.5;
+        for(int i=1;i<=3;i++)for(int s=-1;s<=1;s+=2){
+            vec4 near=panAt(loc+vec2(0.,float(s*i)*23.));
+            float w=step(.5,near.w)*(1.-.2*float(i));
+            sum+=vec3(near.xy,1.)*w;
+        }
+        field.xy=sum.xy/sum.z;
+    }
+    vec2 cam=field.xy;
+    float speed=length(cam);
+    vec2 halfSize=outputSize*.5;
+    float reach=mix(min(2.83,1.+320./max(speed,1.)),2.83,step(.5,field.w));
+    vec2 l0=halfSize-abs(loc+TO_FIRST(cam)*reach-halfSize);
+    vec2 r0=halfSize-abs(loc-TO_LAST(cam)*reach-halfSize);
+    float border=smoothstep(0.,84.,min(r0.x,r0.y))-smoothstep(0.,84.,min(l0.x,l0.y));
+    // The sign selects the source facing into the frame. Reject
+    // stationary detail both here and at that source.
+    float side=step(0.,border);
+    vec2 offset=side==0. ? TO_FIRST(cam) : -TO_LAST(cam);
+    float fixedSource=panAt(loc+offset).z;
+    float support=abs(border)*smoothstep(68.,115.,speed);
+    support*=1.-smoothstep(.01,.25,fixedSource);
+    support*=1.-smoothstep(.04,.5,field.z);
+    // Keep a local fit that already follows the scene. A moving
+    // object alone cannot establish a pan across the frame.
+    float squared=max(1.,speed*speed);
+    float along=dot(node.xy,cam)/squared;
+    support*=1.-smoothstep(.43,.80,along);
+    vec2 across=panAt(mix(loc,halfSize,.4)).xy;
+    support*=smoothstep(.20,.65,dot(across,cam)/squared);
+    vec2 opposite=panAt(mix(loc,halfSize,1.45)).xy;
+    support*=smoothstep(.10,.46,dot(opposite,cam)/squared);
+    support*=smoothstep(96.,154.,max(length(across),speed));
+    if(support>.5){
+        if(turn){
+            vec2 corrected=rimMotion(loc,cam);
+            vec2 src=loc+(side==0.?corrected:-corrected);
+            if(all(lessThan(abs(src-halfSize),halfSize)) && panAt(src).z<.1)cam=corrected;
+        }
+        node=vec4(cam,side,1.);
+        // Negative fade marks a single visible source.
+        fade=-1.;
+    }
+}
+
+vec4 subjectAt(vec2 pos){
+    ivec2 cell=clamp(ivec2(pos/16.),ivec2(0),ivec2(159,89));
+    return texelFetch(competingMotion,subjectOrigin+cell,0);
+}
+
+// Require agreement across nearby cells before replacing a faster
+// background fit. Preserve an existing single-source border decision.
+void recoverSubject(ivec2 q,inout vec4 node,inout float fade){
+    vec2 cam=panAt(vec2(q)).xy;
+    // Outside this interior, an off-screen subject can look like
+    // a confident occluder because the motion grid clamps to its rim.
+    vec2 margin=min(vec2(q),outputSize-vec2(q));
+    if(length(cam)<=84. || any(lessThan(margin,abs(cam)+16.)))return;
+    ivec2 at=clamp(q/16,ivec2(0),ivec2(159,89));
+    vec4 other=vec4(0.);
+    vec3 mean=vec3(0.);
+    for(int i=0;i<9;i++){
+        ivec2 c=clamp(at+ivec2(i%3,i/3)-1,ivec2(0),ivec2(159,89));
+        vec4 r=texelFetch(competingMotion,subjectOrigin+c,0);
+        vec2 g=vec2(c)+.5-vec2(q)/16.;
+        float w=r.z*max(0.,1.-.23*dot(g,g));
+        mean+=vec3(r.xy,1.)*w;
+        if(w>other.z)other=vec4(r.xy,w,r.w);
+    }
+    vec2 est=mean.xy/max(.01,mean.z);
+    if(mean.z<1.6 || length(other.xy-est)>5.0)other.z=0.;
+    other.xy=mix(other.xy,est,.55);
+
+    // Invert the subject motion at each projected endpoint. Only
+    // reject a source if the second lookup confirms that trajectory.
+    if(length(node.xy)>30.){
+        vec2 hidden=vec2(0.);
+        vec2 pos=vec2(q);
+        for(int k=0;k<8;k++){
+            float side=k<4 ? 1. : -1.;
+            vec2 tap=pos+side*node.xy*(.18+.19*float(k%4));
+            vec4 vote=subjectAt(tap);
+            vec2 pre=pos+side*(node.xy-vote.xy);
+            vec4 meet=subjectAt(pre);
+            float strength=min(meet.z,vote.z)*(1.-smoothstep(3.,10.,length(vote.xy-meet.xy)));
+            strength*=smoothstep(12.,30.,length(pre-pos));
+            strength*=1.-smoothstep(.72,.92,length(vote.xy)/length(node.xy));
+            hidden[k/4]=max(hidden[k/4],strength);
+        }
+        float choose=hidden.x-hidden.y;
+        if(abs(choose)>.36){
+            node.z=step(0.,choose);
+            fade=-1.;
+        }
+    }
+    float speed=length(other.xy);
+    if(fade>=0. && other.z>.35 && speed>38. && speed<.78*length(cam) &&
+       dot(other.xy,cam)>.75*speed*length(cam) && length(node.xy)>speed*1.2){
+        node=vec4(other.xy,.5,1.);
+        fade=0.;
+    }
+}
+#endif
+
 // Fit each vertex once, including the shared edges of neighboring tiles.
 // This mode and the exposure solver below never consume the same frame.
-void fitVertex(ivec2 site,bool pan){
+void fitVertex(ivec2 site,vec4 scene){
+    bool pan=isPan(scene);
     ivec2 q=site*8;
     vec2 at=vec2(q)*pixel;
     if(timestamp!=.5){
@@ -189,6 +293,7 @@ void fitVertex(ivec2 site,bool pan){
     vec2 delta=node.xy;
     vec2 l=vec2(q)+TO_FIRST(delta),r=vec2(q)-TO_LAST(delta);
     float vis=timestamp==.5?node.z:visibilityAtTime(node.z);
+#ifndef SLEET_FAST
     vec2 masks=vec2(0.);
     if(length(delta)>12.){
         masks=vec2(screenEvidence(l).y,screenEvidence(r).y);
@@ -196,12 +301,27 @@ void fitVertex(ivec2 site,bool pan){
     vec2 veto=smoothstep(vec2(.025),vec2(.34),masks);
     float prefer=veto.x-veto.y;
     vis=mix(vis,step(0.,prefer),abs(prefer));
+#endif
     node.z=vis;
     float fade=smoothstep(.04,.12,distrust/sum);
+#ifdef SLEET_PAN_EDGE
+    if(pan && timestamp==.5){
+        recoverPanEdge(vec2(q),scene.x==PAN,node,fade);
+        if(scene.x==PAN && fade>=0.)recoverSubject(q,node,fade);
+        // Hold interface marks where the fitted motion would carry them along with the scene.
+        vec4 field=panAt(vec2(q));
+        float hold=smoothstep(.1,.5,-field.w)*smoothstep(.25,.5,length(node.xy)/max(1.,length(field.xy)));
+        if(hold>0.)fade=max(max(fade,0.),hold);
+    }
+#endif
     imageStore(result,site,node);
+#ifndef SLEET_FAST
     // The second plane stores the anchor weight and the pan residual
     // (supported displacement times confidence and the confidence).
-    imageStore(result,site+ivec2(321,0),vec4(fade,pan?residualField(vec2(q)):vec3(0.)));
+    imageStore(result,site+secondGrid,vec4(fade,pan?residualField(vec2(q)):vec3(0.)));
+#else
+    imageStore(result,site+secondGrid,vec4(fade,0.,0.,0.));
+#endif
 }
 
 void main(){
@@ -211,5 +331,5 @@ void main(){
     vec4 rp=texelFetch(competingMotion,rightPanel,0);
     if(usesPanelSurface(scene,lp,rp))return;
     int i=int(gl_GlobalInvocationID.x);
-    if(i<321*181)fitVertex(ivec2(i%321,i/321),scene.x>.5);
+    if(i<321*181)fitVertex(ivec2(i%321,i/321),scene);
 }
