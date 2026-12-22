@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! The scheduling thread owns the active exchange and unpublished replacement.
 //! On mixed output only snapshots of submitted work cross to the worker.
-use super::{Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
+use super::{Backlog, Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
 use crate::{
     layer::{
         settings::Settings,
@@ -268,6 +268,7 @@ pub(in crate::layer::swapchain::direct) struct Live {
     /// them or something else is generated.
     batch: Option<resample::Batch>,
     pub(in crate::layer::swapchain::direct) token: Token,
+    pub(in crate::layer::swapchain::direct) backlog: Arc<Backlog>,
 }
 
 impl Live {
@@ -327,6 +328,7 @@ impl Live {
             fixed: profile.resources.multiplier as usize,
             batch: None,
             token: Token::default(),
+            backlog: Arc::default(),
         })
     }
 
@@ -421,7 +423,7 @@ impl Live {
             let target = shown.filter(|_| p.active() && !free);
             self.multiplier(now, target, resample)
         };
-        let cap = self.auto.step(
+        let mut cap = self.auto.step(
             p.effective_cap(),
             Output {
                 per_source: if target.is_some() && (free || exact) {
@@ -436,6 +438,11 @@ impl Live {
         );
         self.cap = cap.fps;
         self.log_cap(cap.automatic);
+        // A target decides the output rate by itself.
+        if target.is_none() && self.backlog.pending() {
+            cap.fps *= Backlog::PACE;
+        }
+        self.cap = cap.fps;
         let reflex = self
             .link
             .reflex

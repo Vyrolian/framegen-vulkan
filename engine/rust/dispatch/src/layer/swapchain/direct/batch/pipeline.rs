@@ -5,7 +5,7 @@
 //! Only the worker touches lower images. One completion reserves one set
 //! until the worker has submitted the last read and returned its release.
 use super::super::{
-    generation::{Caller, Exchange, Finished, Generated, Live, Previous, Turn},
+    generation::{Backlog, Caller, Exchange, Finished, Generated, Live, Previous, Turn},
     Bridge, Direct, Factory, Job, Lane, Pool, BATCHES,
 };
 use super::{
@@ -44,6 +44,8 @@ pub(super) struct Plan {
     set: usize,
     sets: usize,
     replaceable: bool,
+    /// Set in FIFO, where every output is shown and a backlog slows the game.
+    fifo: Option<Arc<Backlog>>,
     published: Published,
     source: u64,
     finished: Arc<Finished>,
@@ -123,6 +125,7 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
         group.direct.resources.epoch = packet.plan.epoch;
         group.len = 1;
         group.metadata = packet.metadata;
+        group.direct.backlog.clone_from(&packet.plan.fifo);
         group.jobs[0] = Some(packet.job);
         if let Some(trace) = &mut group.direct.trace {
             trace.source_at(packet.arrival_ns, packet.frame);
@@ -487,12 +490,21 @@ impl Producer {
             set,
             sets: self.live.sets(),
             replaceable,
+            fifo: ordered(self.mode).then(|| self.live.backlog.clone()),
             published: self.published.clone(),
             source: turn.source,
             finished: self.live.finished(),
             resampled,
         }
     }
+}
+
+/// Modes that show every image in order.
+fn ordered(mode: vk::PresentModeKHR) -> bool {
+    matches!(
+        mode,
+        vk::PresentModeKHR::FIFO | vk::PresentModeKHR::FIFO_RELAXED
+    )
 }
 
 /// Modes in which a newer frame may replace one that waits.

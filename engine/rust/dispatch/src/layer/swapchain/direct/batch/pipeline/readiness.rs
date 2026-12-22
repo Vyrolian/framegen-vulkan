@@ -16,6 +16,8 @@ pub(in super::super) enum Outcome {
 }
 
 const MAX_WAIT: Duration = Duration::from_millis(50);
+/// FIFO shows every output, however late. Only a stuck GPU ends this wait.
+const PATIENCE: Duration = Duration::from_secs(2);
 /// Leaves the exact output time to the ordinary wait.
 const EARLY: Duration = Duration::from_micros(500);
 /// Longest look away, in nanoseconds, that still dates the end of a batch.
@@ -112,11 +114,19 @@ impl Plan {
         // SAFETY: the exchange owns this live timeline.
         let running =
             unsafe { device.get_semaphore_counter_value(self.generated.timeline)? } < ready;
-        let complete = observe(self.arrival + budget, extension, Instant::now, |budget| {
-            // SAFETY: submitted by the caller before publication. No
-            // exchange can retire while a packet is outstanding.
-            unsafe { device.wait_semaphores(&wait, budget.as_nanos() as u64) }
-        })?;
+        // SAFETY: submitted by the caller before publication. No exchange can
+        // retire while a packet is outstanding.
+        let finish =
+            |time: Duration| unsafe { device.wait_semaphores(&wait, time.as_nanos() as u64) };
+        let complete = if self.fifo.is_some() {
+            match finish(PATIENCE) {
+                Ok(()) => true,
+                Err(Status::TIMEOUT) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            observe(self.arrival + budget, extension, Instant::now, finish)?
+        };
         if complete && running {
             self.finished.set(self.source, release::now());
         }
@@ -233,7 +243,11 @@ impl Plan {
                 .min(batch.span_ns / batch.outputs().max(1) as u64),
             ..*batch
         };
-        let behind = self.count > 0 && batch.real && !batch.restart && self.followed(device)?;
+        let behind = self.fifo.is_none()
+            && self.count > 0
+            && batch.real
+            && !batch.restart
+            && self.followed(device)?;
         let batch = if behind { &real } else { batch };
         let ready = Ready {
             arrival: release::time(self.arrival),

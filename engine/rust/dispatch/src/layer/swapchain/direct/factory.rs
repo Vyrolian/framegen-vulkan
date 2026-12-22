@@ -431,6 +431,7 @@ impl Factory {
             drained: 0,
             completed: 0,
             failure: None,
+            backlog: None,
         };
         let route = match schedule {
             Some(schedule) => {

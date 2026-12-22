@@ -100,6 +100,8 @@ pub(super) struct Direct {
     drained: u64,
     completed: u64,
     failure: Option<Status>,
+    /// Set in FIFO, where a full queue slows the game.
+    backlog: Option<Arc<generation::Backlog>>,
 }
 
 /// One output's copy into a lower image.
@@ -335,6 +337,7 @@ impl Direct {
             access.with(|| acquire(d.handle(), handle, 0, slot.acquired, fence, index))
         };
         let begun = std::time::Instant::now();
+        let blocked = std::cell::Cell::new(false);
         let status = transfers::poll(
             || {
                 if let Some(output) = &self.resources.direct {
@@ -350,11 +353,15 @@ impl Direct {
                     .unwrap_or_else(|error| error)
             },
             || {
+                blocked.set(true);
                 self.resources.stopping.load(Ordering::Acquire)
                     || !mixed && begun.elapsed().as_nanos() >= u128::from(TIMEOUT)
             },
             std::thread::sleep,
         );
+        if let Some(backlog) = &self.backlog {
+            backlog.acquired(blocked.get());
+        }
         if !matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
             return Err(status);
         }
