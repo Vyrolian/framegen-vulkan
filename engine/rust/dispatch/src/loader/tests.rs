@@ -39,6 +39,9 @@ enum Call {
 
 thread_local! {
     static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+    static NAMES: RefCell<Vec<std::ffi::CString>> = const { RefCell::new(Vec::new()) };
+    static ENUMERATIONS: Cell<u32> = const { Cell::new(0) };
+    static ENUMERATED: Cell<Status> = const { Cell::new(Status::SUCCESS) };
     static LOWER: Cell<Status> = const { Cell::new(Status::SUCCESS) };
     static OMIT_DESTROY: Cell<bool> = const { Cell::new(false) };
 }
@@ -65,6 +68,10 @@ unsafe extern "system" fn make_instance(
             output as usize,
             (*output).as_raw(),
         ));
+        for i in 0..(*info).enabled_extension_count as usize {
+            let name = CStr::from_ptr(*(*info).pp_enabled_extension_names.add(i));
+            NAMES.with(|names| names.borrow_mut().push(name.to_owned()));
+        }
         if LOWER.get() == Status::SUCCESS {
             *output = vk::Instance::from_raw(42);
         }
@@ -422,4 +429,132 @@ fn incomplete_instance_chain_never_publishes_or_destroys() {
     assert!(!published);
     assert_eq!(output.as_raw(), 91);
     assert!(take().is_empty());
+}
+
+unsafe extern "system" fn enumerate(
+    layer: *const c_char,
+    count: *mut u32,
+    entries: *mut vk::ExtensionProperties,
+) -> Status {
+    ENUMERATIONS.set(ENUMERATIONS.get() + 1);
+    if !layer.is_null() {
+        return Status::ERROR_LAYER_NOT_PRESENT;
+    }
+    let names = [
+        c"VK_EXT_surface_maintenance1",
+        c"VK_KHR_surface",
+        c"VK_KHR_get_surface_capabilities2",
+        c"VK_KHR_surface_maintenance1",
+    ];
+    // SAFETY: query provides a writable count and, on the second call,
+    // at least that many properties. Simulate a shrinking list.
+    unsafe {
+        if entries.is_null() {
+            *count = names.len() as u32 + 1;
+            return Status::SUCCESS;
+        }
+        if (*count as usize) < names.len() {
+            return Status::INCOMPLETE;
+        }
+        *count = names.len() as u32;
+        for (i, name) in names.iter().enumerate() {
+            entries.add(i).write(
+                vk::ExtensionProperties::default()
+                    .extension_name(name)
+                    .unwrap(),
+            );
+        }
+    }
+    ENUMERATED.get()
+}
+
+#[test]
+fn instance_negotiation_preserves_requested_names_and_ignores_partial_support() {
+    use crate::extensions::{self, SurfaceSupport};
+    for (provisioned, result) in [
+        (false, Status::SUCCESS),
+        (true, Status::SUCCESS),
+        (true, Status::INCOMPLETE),
+        (true, Status::ERROR_LAYER_NOT_PRESENT),
+    ] {
+        ENUMERATIONS.set(0);
+        ENUMERATED.set(result);
+        let mut link = Link::<InstanceProc> {
+            next: ptr::null_mut(),
+            instance: Some(instance_proc),
+            other: None,
+        };
+        let mut node = Node {
+            tag: Tag::LOADER_INSTANCE_CREATE_INFO,
+            next: ptr::null(),
+            function: LINK,
+            member: ptr::from_mut(&mut link),
+        };
+        let mut expected = vec![
+            c"VK_APP_custom",
+            c"VK_KHR_surface",
+            c"VK_KHR_external_memory_capabilities",
+        ];
+        let names: Vec<_> = expected.iter().map(|s| s.as_ptr()).collect();
+        let info = vk::InstanceCreateInfo {
+            p_next: ptr::from_mut(&mut node).cast(),
+            ..vk::InstanceCreateInfo::default().enabled_extension_names(&names)
+        };
+        let mut output = vk::Instance::from_raw(17);
+        let mut published = None;
+        // SAFETY: all names and the fake loader chain remain live through creation.
+        let status = unsafe {
+            extensions::create_instance(
+                &info,
+                ptr::null(),
+                &mut output,
+                provisioned,
+                Some(enumerate),
+                |instance, support| {
+                    published = Some((instance.handle.as_raw(), support));
+                    Status::SUCCESS
+                },
+            )
+        };
+        assert_eq!(status, Status::SUCCESS);
+        assert_eq!(ENUMERATIONS.get(), if provisioned { 2 } else { 0 });
+        assert_eq!(info.pp_enabled_extension_names, names.as_ptr());
+        assert_eq!(info.enabled_extension_count, 3);
+        assert!(node.member.is_null());
+        let supported = provisioned && result == Status::SUCCESS;
+        assert_eq!(
+            published,
+            Some((
+                42,
+                SurfaceSupport {
+                    capabilities2: supported,
+                    khr: supported,
+                    ext: supported
+                }
+            ))
+        );
+        if supported {
+            expected.extend([
+                c"VK_KHR_get_surface_capabilities2",
+                c"VK_KHR_surface_maintenance1",
+                c"VK_EXT_surface_maintenance1",
+            ]);
+        }
+        if provisioned {
+            expected.extend([
+                c"VK_KHR_get_physical_device_properties2",
+                c"VK_KHR_external_semaphore_capabilities",
+            ]);
+        }
+        let lower = NAMES.with(|names| names.take());
+        assert_eq!(
+            lower.iter().map(|n| n.as_c_str()).collect::<Vec<_>>(),
+            expected
+        );
+        let calls = take();
+        let [Call::Create(0, request, 0, _, 17)] = calls.as_slice() else {
+            panic!("{calls:?}")
+        };
+        assert_eq!(*request == ptr::from_ref(&info) as usize, !provisioned);
+    }
 }

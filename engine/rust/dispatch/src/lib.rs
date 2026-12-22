@@ -4,6 +4,7 @@
 //! Layer ABI helpers. No linked Vulkan loader or global layer state.
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod acquire;
+pub mod extensions;
 pub mod loader;
 pub mod present;
 
