@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! Decides whether a swapchain can be managed, and builds it.
+use super::{
+    dmabuf, generation, gpu, output, present, slots, support, vk, Arc, AtomicBool, Direct,
+    Interrupt, Ordering, Pool, Private, Profiles, Result, Route, Scheduled, State, Status, Storage,
+    Worker, Write, FAILED, PRESENT_ID2, PRESENT_TIMING, PRESENT_WAIT2, UNSUPPORTED,
+};
+use crate::{
+    device::Created, layout::Layouts, loader, private::Timeline, registry::Registry,
+    transport::Commands, wsi,
+};
+use std::{mem, ptr, sync::Mutex};
+
+// Surface-specific queue views share one logical device. Only device loss
+// survives swapchain replacement. A newly created device gets a fresh flag.
+#[derive(Default, Clone)]
+pub(in crate::layer::swapchain) struct Health(Arc<AtomicBool>);
+
+impl Health {
+    pub(in crate::layer::swapchain) fn observe(&self, status: Status) {
+        if status == Status::ERROR_DEVICE_LOST {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    pub(in crate::layer::swapchain) fn lost(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn device_loss_survives_replacement_but_not_device_recreation() {
+    let device = Health::default();
+    let surface = device.clone();
+    for status in [
+        Status::SUBOPTIMAL_KHR,
+        Status::ERROR_OUT_OF_DATE_KHR,
+        Status::ERROR_SURFACE_LOST_KHR,
+    ] {
+        surface.observe(status);
+        assert!(!device.lost());
+    }
+    surface.observe(Status::ERROR_DEVICE_LOST);
+    device.observe(Status::SUCCESS);
+    assert!(device.lost());
+    assert!(!Health::default().lost());
+}
+
+#[derive(Clone)]
+pub(in crate::layer::swapchain) struct Factory {
+    pub(in crate::layer::swapchain) health: Health,
+    pub(in crate::layer::swapchain) sharing: Option<[u32; 2]>,
+    /// Direct output on the real Wayland surface, for this swapchain only.
+    pub(in crate::layer::swapchain) transport: Option<Arc<dmabuf::Transport>>,
+    /// Compute presentation that the driver does not advertise.
+    pub(in crate::layer::swapchain) unadvertised: bool,
+    /// The device enabled the extensions for direct output.
+    pub(super) dma_buf: bool,
+    pub(super) get_proc: vk::PFN_vkGetDeviceProcAddr,
+    pub(super) interrupt: Arc<Mutex<Option<Interrupt>>>,
+    pub(super) device: ash::Device,
+    pub(super) host: Option<support::Host>,
+    pub(super) clock: Option<gpu::Clock>,
+    pub(super) support: support::Queries,
+    pub(super) memory: vk::PhysicalDeviceMemoryProperties,
+    pub(super) queues: Vec<vk::Queue>,
+    /// The application presents from another queue family. Shared by all
+    /// swapchains of the device, whose later ones stay native.
+    pub(super) foreign: Arc<AtomicBool>,
+    pub(super) family: u32,
+    pub(super) provider_family: u32,
+    pub(super) set_data: loader::SetDeviceData,
+    pub(in crate::layer::swapchain) private: Arc<Private>,
+    pub(super) deferred: bool,
+    pub(super) independent: bool,
+    pub(super) group_size: Option<usize>,
+    pub(super) backend: Option<generation::Setup>,
+    pub(super) layouts: Arc<Layouts>,
+}
+
+impl Factory {
+    pub(in crate::layer::swapchain) unsafe fn new(
+        instance: &loader::Instance,
+        physical: vk::PhysicalDevice,
+        created: &Created,
+        layouts: Arc<Layouts>,
+        independent: bool,
+        profiles: Option<Profiles>,
+    ) -> Result<Arc<Self>> {
+        let queues = created.queues.as_ref().ok_or(UNSUPPORTED)?;
+        let graphics = queues.graphics.ok_or(UNSUPPORTED)?;
+        if !created.maintenance
+            || !created.timeline
+            || (!independent && queues.application.len() != 1)
+            || graphics.location.family != queues.work.location.family
+        {
+            return Err(UNSUPPORTED);
+        }
+        let lower = &created.device;
+        // SAFETY: use the parent and device's downstream dispatch exclusively.
+        unsafe {
+            let raw = (instance.get_proc)(
+                instance.handle,
+                c"vkGetPhysicalDeviceMemoryProperties".as_ptr(),
+            )
+            .ok_or(FAILED)?;
+            let query = mem::transmute::<
+                unsafe extern "system" fn(),
+                vk::PFN_vkGetPhysicalDeviceMemoryProperties,
+            >(raw);
+            let mut memory = vk::PhysicalDeviceMemoryProperties::default();
+            query(physical, &mut memory);
+            let device = ash::Device::load_with(
+                |name| {
+                    (lower.get_proc)(lower.handle, name.as_ptr())
+                        .map_or(ptr::null(), |f| f as *const _)
+                },
+                lower.handle,
+            );
+            let shared = !independent
+                && std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-shared");
+            let worker = queues.worker.filter(|_| !shared);
+            // Allocate the shared private graphics tail lazily.
+            let private = Arc::new(Private::create(
+                lower.handle,
+                graphics.handle,
+                worker.map(|q| q.handle),
+                None,
+                false,
+            ));
+            if created.reflex {
+                if let Some(notify) =
+                    (lower.get_proc)(lower.handle, c"vkQueueNotifyOutOfBandNV".as_ptr())
+                {
+                    super::super::reflex::mark_queue(
+                        mem::transmute::<
+                            unsafe extern "system" fn(),
+                            vk::PFN_vkQueueNotifyOutOfBandNV,
+                        >(notify),
+                        worker.unwrap_or(graphics).handle,
+                    );
+                }
+            }
+            let probe = |key| {
+                if independent {
+                    Err(std::env::VarError::NotPresent)
+                } else {
+                    std::env::var(key)
+                }
+            };
+            let interrupt = match probe("FGVK_RUST_PROBE_FAULT").as_deref() {
+                Ok("acquired") => Some(Interrupt::Acquired),
+                Ok("late") => Some(Interrupt::Late),
+                Ok("generated-backend") => Some(Interrupt::ProviderSubmit(1)),
+                Ok("generated-partial") => Some(Interrupt::ProviderSubmit(2)),
+                Ok("generated-recovery") => Some(Interrupt::SourceAllocation),
+                Ok("generated-reject") => Some(Interrupt::RejectedBatch),
+                Ok("copied" | "batch-failure" | "generated-failure") => Some(Interrupt::Copied),
+                Ok("cancelled" | "ahead") => Some(Interrupt::Cancelled),
+                Ok("enqueued") => Some(Interrupt::Enqueued),
+                Ok("suboptimal") => Some(Interrupt::Suboptimal),
+                Ok("retry") => Some(Interrupt::Retry),
+                Ok("drain") => Some(Interrupt::Drain),
+                _ => None,
+            };
+            let group_size = match probe("FGVK_RUST_PROBE_BATCH") {
+                Ok(value) => Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (2..=slots::MAX).contains(n))
+                        .ok_or(UNSUPPORTED)?,
+                ),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(_) => return Err(UNSUPPORTED),
+            };
+            let backend = generation::Setup::new(
+                instance,
+                physical,
+                lower,
+                group_size,
+                independent,
+                profiles,
+            )?;
+            let group_size = backend
+                .as_ref()
+                .map(|setup| setup.capacity + 1)
+                .or(group_size);
+            Ok(Arc::new(Self {
+                backend,
+                group_size,
+                health: Health::default(),
+                sharing: None,
+                transport: None,
+                unadvertised: false,
+                dma_buf: queues.dma_buf,
+                get_proc: lower.get_proc,
+                host: support::Host::load(instance, physical, lower),
+                clock: gpu::Clock::load(instance, physical, lower),
+                interrupt: Arc::new(Mutex::new(interrupt)),
+                device,
+                support: support::Queries::load(instance, physical)?,
+                memory,
+                queues: queues
+                    .application
+                    .iter()
+                    .filter(|q| q.location.family == graphics.location.family)
+                    .map(|q| q.handle)
+                    .collect(),
+                foreign: Arc::default(),
+                family: graphics.location.family,
+                provider_family: worker.unwrap_or(graphics).location.family,
+                set_data: lower.set_data,
+                private,
+                independent,
+                deferred: independent
+                    || std::env::var("FGVK_RUST_PROBE_WORKER").as_deref() == Ok("1"),
+                layouts,
+            }))
+        }
+    }
+
+    /// # Safety
+    /// The original create chain and all referenced arrays must remain
+    /// readable throughout preparation.
+    pub(in crate::layer::swapchain) unsafe fn prepare(
+        &self,
+        state: &State,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+    ) -> Result<Vec<vk::PresentModeKHR>> {
+        let usage = vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        let flags = if self.independent {
+            PRESENT_ID2 | PRESENT_WAIT2 | PRESENT_TIMING
+        } else {
+            0
+        };
+        if self.foreign.load(Ordering::Acquire) {
+            return Err(UNSUPPORTED);
+        }
+        if self.independent {
+            generation::color::Color::classify(app, state.origins.wine_wayland(app.surface))?;
+        } else if !matches!(
+            app.image_format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM
+        ) || app.image_color_space != vk::ColorSpaceKHR::SRGB_NONLINEAR
+        {
+            return Err(UNSUPPORTED);
+        }
+        if app.image_array_layers != 1
+            || app.flags.as_raw() & !flags != 0
+            || app.image_sharing_mode != vk::SharingMode::EXCLUSIVE
+            || !app.image_usage.intersects(
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            )
+            || !(app.image_usage & !usage).is_empty()
+            || (!self.independent && !app.p_next.is_null())
+            || !(2..=8).contains(&app.min_image_count)
+        {
+            return Err(UNSUPPORTED);
+        }
+        if self.group_size.is_some_and(|count| {
+            !self.deferred || (self.backend.is_none() && count > app.min_image_count as usize)
+        }) {
+            return Err(UNSUPPORTED);
+        }
+        if state.release_khr.or(state.release_ext).is_none() {
+            return Err(UNSUPPORTED);
+        }
+        // SAFETY: the original creation chain and all its arrays remain
+        // live through publication. Only owned modes enter the mapping.
+        let modes = unsafe { output::id::declared_modes(app)? };
+        self.support.check(app)?;
+        Ok(modes)
+    }
+
+    /// The source copies use graphics commands on the presenting queue. Ask
+    /// an application that presents elsewhere for a native swapchain instead.
+    pub(super) fn foreign(&self, call: &present::Managed<'_>) -> bool {
+        let foreign = self.independent && !self.queues.contains(&call.queue);
+        if foreign && !self.foreign.swap(true, Ordering::AcqRel) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: the application presents from another queue family, continuing without frame generation"
+            );
+        }
+        foreign
+    }
+
+    /// A real frame keeps its image until it is shown. At a target rate that
+    /// takes longer, and the application would wait for an image.
+    pub(super) fn source_count(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> u32 {
+        let target = self.sharing.is_some() && self.backend.as_ref().is_some_and(|b| b.target());
+        if target {
+            (app.min_image_count + 1).min(8)
+        } else {
+            app.min_image_count
+        }
+    }
+
+    pub(in crate::layer::swapchain) fn publish(
+        self: &Arc<Self>,
+        state: &State,
+        handle: vk::SwapchainKHR,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+        modes: Vec<vk::PresentModeKHR>,
+    ) -> Result<()> {
+        let f = self.device.fp_v1_0();
+        let commands = Commands {
+            timeline: Timeline {
+                create: f.create_semaphore,
+                destroy: f.destroy_semaphore,
+            },
+            submit: f.queue_submit,
+            counter: self.host.map(|h| h.counter),
+            import: self.host.map(|h| h.import),
+        };
+        if self.host.is_some() {
+            // SAFETY: the queue belongs to this timeline-enabled device.
+            unsafe { self.private.enable_tail(&commands.timeline) };
+        }
+        // SAFETY: feature enablement and same-family private queue checked at setup.
+        let pool =
+            unsafe { Pool::create(self.source_count(app), self.private.clone(), None, commands)? };
+        let mut resources = Storage::default();
+        let setup = resources.allocate(self, state, handle, app).and_then(|()| {
+            let registration = self
+                .layouts
+                .track_with_usage(&resources.sources, app.image_usage)?;
+            let images = wsi::Images::new(&pool, resources.sources.clone().into_boxed_slice())?;
+            let schedule = self
+                .group_size
+                .map(|size| Scheduled::new(size, self.sharing.is_some()))
+                .transpose()?;
+            let worker = if self.deferred && schedule.is_none() {
+                let queue = self.private.clone();
+                let releases = pool.clone();
+                let present = state.lower.present;
+                Some(Worker::start(move |request| {
+                    request.on_private(&queue, &releases, present, None)
+                })?)
+            } else {
+                None
+            };
+            Ok((registration, images, worker, schedule))
+        });
+        let (registration, images, worker, schedule) = match setup {
+            Ok(data) => data,
+            Err(error) => {
+                // SAFETY: no submission can reference unpublished resources.
+                unsafe { resources.free(&self.device, pool) };
+                state.outputs.remove(handle);
+                state.ids.forget(handle);
+                return Err(error);
+            }
+        };
+        let trace = state.origins.trace(app.surface);
+        let reflex = state.reflex.track(
+            self.device.handle(),
+            handle,
+            state.sleep_mode,
+            pool.swapchain(),
+        );
+        if let Some(generation::Exchange::Live(live)) = &mut resources.generator {
+            live.attach(state.origins.refresh(app.surface), reflex);
+        }
+        if self.sharing.is_some() {
+            if let (Some(clock), Some(trace)) = (self.clock, trace.as_ref()) {
+                // SAFETY: the device and timestamp-capable mixed family are live.
+                resources.gpu = unsafe {
+                    gpu::Queries::new(&mut resources.handles, &self.device, clock, trace)
+                };
+            }
+        }
+        let direct = Direct {
+            trace,
+            sampler: state.origins.sampler(app.surface),
+            owner: self.clone(),
+            pool,
+            resources,
+            registration,
+            worker,
+            handoffs: 0,
+            queue_drains: 0,
+            device_drains: 0,
+            outstanding: None,
+            unconsumed: false,
+            drain_fence: None,
+            interrupt: self.interrupt.lock().unwrap().take(),
+            modes,
+            timing: app.flags.as_raw() & PRESENT_TIMING != 0,
+            id2: app.flags.as_raw() & PRESENT_ID2 != 0,
+            extent: app.image_extent,
+            copies: 0,
+            drained: 0,
+            completed: 0,
+            failure: None,
+        };
+        let route = match schedule {
+            Some(schedule) => {
+                Route::Scheduled(schedule.attach(direct, state, handle, app.present_mode))
+            }
+            None => Route::Single(Box::new(direct)),
+        };
+        publish(&state.live, handle, route, images).inspect_err(|_| {
+            state.outputs.remove(handle);
+            state.ids.forget(handle);
+        })
+    }
+}
+
+fn publish(
+    live: &Registry<Route>,
+    handle: vk::SwapchainKHR,
+    direct: Route,
+    images: Arc<wsi::Images>,
+) -> Result<()> {
+    if let Err(unpublished) = live.publish_internal(handle, direct, &images) {
+        drop(images);
+        let unpublished = unpublished.into_direct()?;
+        drop(unpublished.worker);
+        drop(unpublished.registration);
+        // SAFETY: no command can reference an unpublished allocation.
+        unsafe {
+            unpublished
+                .resources
+                .free(&unpublished.owner.device, unpublished.pool)
+        };
+        return Err(Status::ERROR_OUT_OF_HOST_MEMORY);
+    }
+    Ok(())
+}
