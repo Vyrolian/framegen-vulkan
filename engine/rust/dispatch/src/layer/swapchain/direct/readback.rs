@@ -4,6 +4,7 @@
 //! Inspect lower image pixels immediately before presentation. Each buffer
 //! belongs to the same fenced slot as the copy command.
 use super::{Factory, Result, FAILED, UNSUPPORTED};
+use crate::handles::{memory_types, Handles};
 use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 use std::{io::Write, slice};
 
@@ -21,6 +22,7 @@ pub(super) struct Readback {
 impl Readback {
     pub(super) fn allocate(
         &mut self,
+        handles: &mut Handles,
         factory: &Factory,
         app: &vk::SwapchainCreateInfoKHR<'_>,
     ) -> Result<()> {
@@ -46,19 +48,13 @@ impl Readback {
         let desc = vk::BufferCreateInfo::default()
             .size(self.bytes as u64)
             .usage(vk::BufferUsageFlags::TRANSFER_DST);
-        // SAFETY: the caller retains partial allocations for cleanup.
+        // SAFETY: a new buffer with memory of a type that it allows.
         unsafe {
-            self.buffer = d.create_buffer(&desc, None)?;
+            self.buffer = handles.buffer(d, &desc)?;
             let req = d.get_buffer_memory_requirements(self.buffer);
             let flags =
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let index = (0..factory.memory.memory_type_count)
-                .filter(|&i| {
-                    req.memory_type_bits & (1 << i) != 0
-                        && factory.memory.memory_types[i as usize]
-                            .property_flags
-                            .contains(flags)
-                })
+            let index = memory_types(&factory.memory, req.memory_type_bits, flags)
                 // Full-frame verification reads every byte on the CPU.
                 .max_by_key(|&i| {
                     factory.memory.memory_types[i as usize]
@@ -69,7 +65,7 @@ impl Readback {
             let alloc = vk::MemoryAllocateInfo::default()
                 .allocation_size(req.size)
                 .memory_type_index(index);
-            self.memory = d.allocate_memory(&alloc, None)?;
+            self.memory = handles.memory(d, &alloc)?;
             d.bind_buffer_memory(self.buffer, self.memory, 0)
         }
     }
@@ -180,13 +176,5 @@ impl Readback {
             return Err(FAILED);
         }
         Ok(())
-    }
-
-    pub(super) unsafe fn free(self, d: &ash::Device) {
-        // SAFETY: creation failed before use or terminal completion was proven.
-        unsafe {
-            d.destroy_buffer(self.buffer, None);
-            d.free_memory(self.memory, None);
-        }
     }
 }

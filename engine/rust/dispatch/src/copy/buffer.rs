@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! One scratch allocation for all outputs on a swapchain's compute queue.
 use super::{vk, Access, Layout, Stage};
+use crate::handles::{memory_type, Handles};
 
 fn bytes(format: vk::Format, extent: vk::Extent2D) -> Option<u64> {
     let pixel = match format {
@@ -17,17 +18,18 @@ fn bytes(format: vk::Format, extent: vk::Extent2D) -> Option<u64> {
     pixels.checked_mul(pixel).filter(|&n| n != 0)
 }
 
-#[must_use = "retire after the last transfer on the output queue"]
 pub struct TransferBuffer {
     buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
     size: vk::DeviceSize,
 }
 
 impl TransferBuffer {
+    /// The buffer lives as long as `handles`.
+    ///
     /// # Safety
     /// The memory properties must belong to this live device.
     pub unsafe fn create(
+        handles: &mut Handles,
         device: &ash::Device,
         properties: &vk::PhysicalDeviceMemoryProperties,
         format: vk::Format,
@@ -38,47 +40,22 @@ impl TransferBuffer {
             .size(size)
             .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: the buffer remains unpublished until its dedicated binding
-        // succeeds. Clean up every partial allocation on failure.
-        unsafe {
-            let buffer = device.create_buffer(&info, None)?;
-            let mut storage = Self {
-                buffer,
-                memory: vk::DeviceMemory::null(),
-                size,
-            };
-            if let Err(error) = storage.bind(device, properties) {
-                storage.retire(device);
-                return Err(error);
-            }
-            Ok(storage)
-        }
-    }
-
-    unsafe fn bind(
-        &mut self,
-        device: &ash::Device,
-        properties: &vk::PhysicalDeviceMemoryProperties,
-    ) -> Result<(), vk::Result> {
         // SAFETY: fresh buffer on the same device. The allocation uses the
         // driver's size including padding and a compatible local memory type.
         unsafe {
-            let req = device.get_buffer_memory_requirements(self.buffer);
-            let index = (0..properties.memory_type_count)
-                .find(|&i| {
-                    req.memory_type_bits & (1 << i) != 0
-                        && properties.memory_types[i as usize]
-                            .property_flags
-                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                })
+            let buffer = handles.buffer(device, &info)?;
+            let req = device.get_buffer_memory_requirements(buffer);
+            let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+            let index = memory_type(properties, req.memory_type_bits, local)
                 .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(self.buffer);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
             let info = vk::MemoryAllocateInfo::default()
                 .allocation_size(req.size)
                 .memory_type_index(index)
                 .push_next(&mut dedicated);
-            self.memory = device.allocate_memory(&info, None)?;
-            device.bind_buffer_memory(self.buffer, self.memory, 0)
+            let memory = handles.memory(device, &info)?;
+            device.bind_buffer_memory(buffer, memory, 0)?;
+            Ok(Self { buffer, size })
         }
     }
 
@@ -138,17 +115,6 @@ impl TransferBuffer {
                 Layout::TRANSFER_DST_OPTIMAL,
                 &[region],
             );
-        }
-    }
-
-    /// # Safety
-    /// The owning device is live and all uses have completed or the device is lost.
-    pub unsafe fn retire(self, device: &ash::Device) {
-        // SAFETY: caller drained this queue. Freeing a null allocation on
-        // construction failure is allowed.
-        unsafe {
-            device.destroy_buffer(self.buffer, None);
-            device.free_memory(self.memory, None);
         }
     }
 }

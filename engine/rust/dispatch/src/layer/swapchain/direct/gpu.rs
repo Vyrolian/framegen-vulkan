@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Optional timing for the mixed output family, which has 64 valid timestamp bits.
 use super::{loader, slot_for, SLOTS};
-use crate::layer::surface::Trace;
+use crate::{handles::Handles, layer::surface::Trace};
 use ash::vk;
 use std::{
     mem,
@@ -107,12 +107,17 @@ pub(super) struct Queries {
 }
 
 impl Queries {
-    pub(super) unsafe fn new(device: &ash::Device, clock: Clock, trace: &Trace) -> Option<Self> {
+    pub(super) unsafe fn new(
+        handles: &mut Handles,
+        device: &ash::Device,
+        clock: Clock,
+        trace: &Trace,
+    ) -> Option<Self> {
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             .query_count(2 * SLOTS as u32);
         // SAFETY: the owning storage frees this pool after draining the worker.
-        let pool = unsafe { device.create_query_pool(&info, None) }.ok()?;
+        let pool = unsafe { handles.queries(device, &info) }.ok()?;
         clock.sample(device, trace);
         Some(Self {
             pool,
@@ -174,10 +179,5 @@ impl Queries {
             self.clock.sample(device, trace);
             self.last = Instant::now();
         }
-    }
-
-    pub(super) unsafe fn free(self, device: &ash::Device) {
-        // SAFETY: same lifetime as the copy command pools.
-        unsafe { device.destroy_query_pool(self.pool, None) };
     }
 }

@@ -7,6 +7,7 @@ use ash::vk::{
 };
 use fgvk_dispatch::{
     copy::{self, Destination},
+    handles::{memory_type, Handles},
     images::Lane,
     layout::Layouts,
     private::{Private, Timeline},
@@ -29,39 +30,13 @@ struct Scratch<'a> {
     device: &'a ash::Device,
     properties: vk::PhysicalDeviceMemoryProperties,
     families: [u32; 2],
-    pools: Vec<vk::CommandPool>,
-    images: Vec<vk::Image>,
-    buffers: Vec<vk::Buffer>,
-    transfer: Option<copy::TransferBuffer>,
-    allocations: Vec<vk::DeviceMemory>,
-    semaphores: Vec<vk::Semaphore>,
+    handles: Handles,
     fences: Vec<vk::Fence>,
+    transfer: Option<copy::TransferBuffer>,
     results: Vec<(vk::DeviceMemory, [u8; 4])>,
 }
 
 impl Scratch<'_> {
-    fn allocate(
-        &mut self,
-        req: vk::MemoryRequirements,
-        flags: vk::MemoryPropertyFlags,
-    ) -> Result<vk::DeviceMemory> {
-        let index = (0..self.properties.memory_type_count)
-            .find(|&i| {
-                req.memory_type_bits & (1 << i) != 0
-                    && self.properties.memory_types[i as usize]
-                        .property_flags
-                        .contains(flags)
-            })
-            .ok_or(Status::ERROR_FEATURE_NOT_PRESENT)?;
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(index);
-        // SAFETY: the memory type matches the resource's requirements.
-        let memory = unsafe { self.device.allocate_memory(&info, None)? };
-        self.allocations.push(memory);
-        Ok(memory)
-    }
-
     fn image(&mut self) -> Result<vk::Image> {
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -75,16 +50,7 @@ impl Scratch<'_> {
             .sharing_mode(vk::SharingMode::CONCURRENT)
             .queue_family_indices(&self.families);
         // SAFETY: both distinct families were created on this device.
-        unsafe {
-            let image = self.device.create_image(&info, None)?;
-            self.images.push(image);
-            let memory = self.allocate(
-                self.device.get_image_memory_requirements(image),
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )?;
-            self.device.bind_image_memory(image, memory, 0)?;
-            Ok(image)
-        }
+        unsafe { self.handles.image(self.device, &self.properties, &info) }
     }
 
     fn readback(&mut self, expected: [u8; 4]) -> Result<vk::Buffer> {
@@ -93,12 +59,16 @@ impl Scratch<'_> {
             .usage(vk::BufferUsageFlags::TRANSFER_DST);
         // SAFETY: this buffer is used by only one copy queue, once.
         unsafe {
-            let buffer = self.device.create_buffer(&info, None)?;
-            self.buffers.push(buffer);
-            let memory = self.allocate(
-                self.device.get_buffer_memory_requirements(buffer),
-                vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_VISIBLE,
-            )?;
+            let buffer = self.handles.buffer(self.device, &info)?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+            let flags =
+                vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_VISIBLE;
+            let index = memory_type(&self.properties, req.memory_type_bits, flags)
+                .ok_or(Status::ERROR_FEATURE_NOT_PRESENT)?;
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(index);
+            let memory = self.handles.memory(self.device, &info)?;
             self.device.bind_buffer_memory(buffer, memory, 0)?;
             self.results.push((memory, expected));
             Ok(buffer)
@@ -107,12 +77,7 @@ impl Scratch<'_> {
 
     fn semaphore(&mut self) -> Result<vk::Semaphore> {
         // SAFETY: ordinary binary semaphore, retained until after device idle.
-        let handle = unsafe {
-            self.device
-                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
-        };
-        self.semaphores.push(handle);
-        Ok(handle)
+        unsafe { self.handles.semaphore(self.device) }
     }
 
     fn command(&mut self, compute: bool) -> Result<vk::CommandBuffer> {
@@ -120,8 +85,7 @@ impl Scratch<'_> {
         let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
         // SAFETY: fresh pool for this single command on a requested family.
         unsafe {
-            let pool = self.device.create_command_pool(&pool_info, None)?;
-            self.pools.push(pool);
+            let pool = self.handles.commands(self.device, &pool_info)?;
             let info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(pool)
                 .command_buffer_count(1);
@@ -229,6 +193,7 @@ impl Scratch<'_> {
             let method = if lane == Lane::Compute {
                 if self.transfer.is_none() {
                     self.transfer = Some(copy::TransferBuffer::create(
+                        &mut self.handles,
                         self.device,
                         &self.properties,
                         vk::Format::R8G8B8A8_UNORM,
@@ -265,9 +230,7 @@ impl Scratch<'_> {
                 &[],
             );
             self.device.end_command_buffer(command)?;
-            let fence = self
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let fence = self.handles.fence(self.device)?;
             self.fences.push(fence);
             Ok(CopyTarget {
                 index: (self.results.len() - 1) as u32,
@@ -368,29 +331,7 @@ impl Scratch<'_> {
 
     unsafe fn retire(self) {
         // SAFETY: no submitted work remains, including on partial construction.
-        unsafe {
-            for pool in self.pools {
-                self.device.destroy_command_pool(pool, None);
-            }
-            if let Some(transfer) = self.transfer {
-                transfer.retire(self.device);
-            }
-            for handle in self.fences {
-                self.device.destroy_fence(handle, None);
-            }
-            for handle in self.semaphores {
-                self.device.destroy_semaphore(handle, None);
-            }
-            for image in self.images {
-                self.device.destroy_image(image, None);
-            }
-            for buffer in self.buffers {
-                self.device.destroy_buffer(buffer, None);
-            }
-            for memory in self.allocations {
-                self.device.free_memory(memory, None);
-            }
-        }
+        unsafe { self.handles.free(self.device) };
     }
 }
 
@@ -434,13 +375,9 @@ pub(super) unsafe fn run(
             device,
             properties,
             families: [graphics, compute],
-            pools: vec![],
-            images: vec![],
-            buffers: vec![],
-            transfer: None,
-            allocations: vec![],
-            semaphores: vec![],
+            handles: Handles::default(),
             fences: vec![],
+            transfer: None,
             results: vec![],
         };
         let submitted = scratch.exercise(&pool, application);

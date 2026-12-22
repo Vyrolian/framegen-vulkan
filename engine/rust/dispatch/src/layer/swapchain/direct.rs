@@ -22,6 +22,7 @@ use crate::{
     acquire::Deferred,
     copy,
     device::Created,
+    handles::Handles,
     images::Lane,
     layout::{Layouts, Registration},
     loader, present,
@@ -428,7 +429,9 @@ impl Factory {
         if self.sharing.is_some() {
             if let (Some(clock), Some(trace)) = (self.clock, trace.as_ref()) {
                 // SAFETY: the device and timestamp-capable mixed family are live.
-                resources.gpu = unsafe { gpu::Queries::new(&self.device, clock, trace) };
+                resources.gpu = unsafe {
+                    gpu::Queries::new(&mut resources.handles, &self.device, clock, trace)
+                };
             }
         }
         let direct = Direct {
@@ -507,8 +510,9 @@ struct Bridge {
 
 #[derive(Default)]
 struct Storage {
+    /// Every object below that is not in the generator.
+    handles: Handles,
     sources: Vec<vk::Image>,
-    allocations: Vec<vk::DeviceMemory>,
     targets: Vec<Destination>,
     slots: [CopySlot; SLOTS],
     gpu: Option<gpu::Queries>,
@@ -534,19 +538,23 @@ struct CopySlot {
 }
 
 impl CopySlot {
-    fn allocate(&mut self, factory: &Factory, app: &vk::SwapchainCreateInfoKHR<'_>) -> Result<()> {
+    fn allocate(
+        &mut self,
+        handles: &mut Handles,
+        factory: &Factory,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+    ) -> Result<()> {
         let device = &factory.device;
         if !factory.independent && app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
             self.readback
                 .get_or_insert_default()
-                .allocate(factory, app)?;
+                .allocate(handles, factory, app)?;
         }
-        let binary = vk::SemaphoreCreateInfo::default();
-        // SAFETY: Storage retains partially initialized slots for cleanup.
+        // SAFETY: a live device and its own pool.
         unsafe {
-            self.commands = device.create_command_pool(
+            self.commands = handles.commands(
+                device,
                 &vk::CommandPoolCreateInfo::default().queue_family_index(factory.family),
-                None,
             )?;
             self.command = device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
@@ -554,55 +562,12 @@ impl CopySlot {
                     .command_buffer_count(1),
             )?[0];
             (factory.set_data)(device.handle(), self.command.as_raw() as *mut _).result()?;
-            self.acquired = device.create_semaphore(&binary, None)?;
-            self.ready = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
-            self.copy = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            self.acquired = handles.semaphore(device)?;
+            self.ready = handles.fence(device)?;
+            self.copy = handles.fence(device)?;
         }
         Ok(())
     }
-
-    unsafe fn free(self, device: &ash::Device) {
-        // SAFETY: this slot was never submitted or all its work completed.
-        unsafe {
-            device.destroy_command_pool(self.commands, None);
-            if let Some(readback) = self.readback {
-                readback.free(device);
-            }
-            device.destroy_fence(self.ready, None);
-            device.destroy_fence(self.copy, None);
-            device.destroy_semaphore(self.acquired, None);
-        }
-    }
-}
-
-fn allocate_image(
-    factory: &Factory,
-    desc: &vk::ImageCreateInfo<'_>,
-    images: &mut Vec<vk::Image>,
-    allocations: &mut Vec<vk::DeviceMemory>,
-) -> Result<()> {
-    let device = &factory.device;
-    // SAFETY: retain each partial allocation through rollback.
-    unsafe {
-        let image = device.create_image(desc, None)?;
-        images.push(image);
-        let req = device.get_image_memory_requirements(image);
-        let index = (0..factory.memory.memory_type_count)
-            .find(|&i| {
-                req.memory_type_bits & (1 << i) != 0
-                    && factory.memory.memory_types[i as usize]
-                        .property_flags
-                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
-            .ok_or(UNSUPPORTED)?;
-        let alloc = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(index);
-        let memory = device.allocate_memory(&alloc, None)?;
-        allocations.push(memory);
-        device.bind_image_memory(image, memory, 0)?;
-    }
-    Ok(())
 }
 
 impl Storage {
@@ -638,6 +603,7 @@ impl Storage {
             // and private compute queue. Storage owns rollback and retirement.
             let transfer = unsafe {
                 copy::TransferBuffer::create(
+                    &mut self.handles,
                     device,
                     &factory.memory,
                     app.image_format,
@@ -655,9 +621,8 @@ impl Storage {
             self.transfer = Some(transfer);
         }
         for slot in &mut self.slots {
-            slot.allocate(factory, app)?;
+            slot.allocate(&mut self.handles, factory, app)?;
         }
-        let binary = vk::SemaphoreCreateInfo::default();
         // SAFETY: every successful allocation is retained immediately, including
         // partial targets. On error the factory calls free before rollback.
         unsafe {
@@ -692,8 +657,8 @@ impl Storage {
                     ..Default::default()
                 });
                 let target = self.targets.last_mut().unwrap();
-                target.copied = device.create_semaphore(&binary, None)?;
-                target.presented = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                target.copied = self.handles.semaphore(device)?;
+                target.presented = self.handles.fence(device)?;
             }
             if factory.independent {
                 self.bridges
@@ -701,14 +666,14 @@ impl Storage {
                     .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY)?;
             }
             for _ in 0..factory.source_count(app) {
-                allocate_image(factory, &desc, &mut self.sources, &mut self.allocations)?;
+                let image = self.handles.image(device, &factory.memory, &desc)?;
+                self.sources.push(image);
                 if factory.independent {
                     self.bridges.push(Bridge {
-                        ready: device.create_semaphore(&binary, None)?,
+                        ready: self.handles.semaphore(device)?,
+                        submitted: self.handles.fence(device)?,
                         ..Default::default()
                     });
-                    self.bridges.last_mut().unwrap().submitted =
-                        device.create_fence(&vk::FenceCreateInfo::default(), None)?;
                 }
             }
             if let Some(setup) = &factory.backend {
@@ -735,29 +700,7 @@ impl Storage {
                 }
                 generator.free(device);
             }
-            for bridge in self.bridges {
-                device.destroy_fence(bridge.submitted, None);
-                device.destroy_semaphore(bridge.ready, None);
-            }
-            for slot in self.slots {
-                slot.free(device);
-            }
-            if let Some(transfer) = self.transfer {
-                transfer.retire(device);
-            }
-            if let Some(gpu) = self.gpu {
-                gpu.free(device);
-            }
-            for t in self.targets {
-                device.destroy_fence(t.presented, None);
-                device.destroy_semaphore(t.copied, None);
-            }
-            for image in self.sources {
-                device.destroy_image(image, None)
-            }
-            for memory in self.allocations {
-                device.free_memory(memory, None)
-            }
+            self.handles.free(device);
             Arc::into_inner(pool)
                 .expect("exclusive retired pool")
                 .retire();

@@ -3,10 +3,13 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Provider history is shared. Each mixed render slot owns its own destinations.
 use super::{
-    allocate_image, copy, loader, slot_for, Direct, Factory, Interrupt, Request, Result, FAILED,
-    TIMEOUT, UNSUPPORTED,
+    copy, loader, slot_for, Direct, Factory, Interrupt, Request, Result, FAILED, TIMEOUT,
+    UNSUPPORTED,
 };
-use crate::backend::{Attach, Context, Provider};
+use crate::{
+    backend::{Attach, Context, Provider},
+    handles::Handles,
+};
 use ash::vk::{self, Handle, ImageUsageFlags as Usage};
 use fgvk_policy::{
     profile::{Multiplier, Resources},
@@ -179,9 +182,8 @@ impl Outputs {
 #[derive(Default)]
 pub(super) struct Generator {
     context: Option<Context>,
+    handles: Handles,
     images: Vec<vk::Image>,
-    allocations: Vec<vk::DeviceMemory>,
-    commands: vk::CommandPool,
     sources: [Source; super::BATCHES],
     capacity: usize,
     /// Batches whose images can be waiting for their output times.
@@ -333,14 +335,12 @@ impl Generator {
                 } else {
                     Usage::TRANSFER_SRC
                 };
-                allocate_image(
-                    factory,
-                    &desc.usage(Usage::SAMPLED | Usage::STORAGE | transfer),
-                    &mut self.images,
-                    &mut self.allocations,
-                )?;
+                let desc = desc.usage(Usage::SAMPLED | Usage::STORAGE | transfer);
+                let image = self.handles.image(d, &factory.memory, &desc)?;
+                self.images.push(image);
             }
-            self.commands = d.create_command_pool(
+            let pool = self.handles.commands(
+                d,
                 &vk::CommandPoolCreateInfo::default()
                     .queue_family_index(
                         factory
@@ -348,24 +348,18 @@ impl Generator {
                             .map_or(factory.family, |[graphics, _]| graphics),
                     )
                     .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                None,
             )?;
             let commands = d.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.commands)
+                    .command_pool(pool)
                     .command_buffer_count(if sets == 1 { 2 } else { sets as u32 }),
             )?;
             for (source, command) in self.sources.iter_mut().zip(commands) {
                 source.command = command;
                 (factory.set_data)(d.handle(), command.as_raw() as *mut _).result()?;
-                source.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                source.fence = self.handles.fence(d)?;
             }
-            let mut kind =
-                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-            self.timeline = d.create_semaphore(
-                &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
-                None,
-            )?;
+            self.timeline = self.handles.timeline(d)?;
             let mut destinations = [vk::Image::null(); 4 * super::BATCHES];
             destinations[..capacity * sets].copy_from_slice(&self.images[2..]);
             let fp16 = setup.profiles.as_ref().is_some_and(Profiles::fp16);
@@ -621,17 +615,7 @@ impl Generator {
                     self.caller_sources
                 );
             }
-            for source in self.sources {
-                d.destroy_fence(source.fence, None);
-            }
-            d.destroy_command_pool(self.commands, None);
-            d.destroy_semaphore(self.timeline, None);
-            for image in self.images {
-                d.destroy_image(image, None);
-            }
-            for memory in self.allocations {
-                d.free_memory(memory, None);
-            }
+            self.handles.free(d);
         }
     }
 }
