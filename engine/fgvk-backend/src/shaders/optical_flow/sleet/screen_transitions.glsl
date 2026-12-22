@@ -401,11 +401,17 @@ void resolveExposure(ivec2 p,ivec2 here,ivec2 origin,int tid){
 }
 
 void resolveScreen(ivec2 p,float transition){
+    // A cut can fall anywhere between the inputs, so the nearer one is the
+    // likelier match. A tie keeps the first.
+    bool showLast=transition==REVEAL_LAST;
+#ifdef TIMED
+    showLast=showLast || (transition==HOLD_NEAREST && timestamp>.5);
+#endif
     for(int i=0;i<4;i++){
         ivec2 q=p+ivec2(i%2,i/2);
         vec3 c;
         if(transition==DISSOLVE)c=dissolveAt(q);
-        else c=transition==REVEAL_LAST?texelFetch(last,q,0).rgb:texelFetch(first,q,0).rgb;
+        else c=showLast?texelFetch(last,q,0).rgb:texelFetch(first,q,0).rgb;
         imageStore(result,q,vec4(c,1.));
     }
 }

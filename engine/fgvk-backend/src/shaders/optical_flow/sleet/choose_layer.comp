@@ -481,7 +481,7 @@ vec4 chooseScene(ivec2 size,vec2 dominant,vec2 adjusted,Contrast contrast,
     // Avoid prolonging an almost blank intermediate when detail arrives.
     bool reveal=cut && var.x<.002 && var.y>.01;
     float motion=pan ? (sweep>180. ? SWEEP : PAN) : MOTION;
-    float transition=reveal ? REVEAL_LAST : (cut ? HOLD_FIRST : 0.);
+    float transition=reveal ? REVEAL_LAST : (cut ? HOLD_NEAREST : 0.);
     vec4 flags=vec4(motion,fade ? FADE : 0.,transition,float(panel>.12));
     if(!cut && !fade && scale!=0. && supportsZoom())flags=vec4(ZOOM,0.,0.,scale);
     // A localized slide assumes a stationary scene. Even a slow camera
@@ -537,7 +537,7 @@ vec4 chooseScene(ivec2 size,vec2 dominant,vec2 adjusted,Contrast contrast,
     bool exposure=corr>.96 && bias>.8 && errors.w>.12;
     if(!cut && (alignedFade || exposure))flags=vec4(MOTION,FADE,0.,0.);
     else if(!cut && !fade && (replacement || (broadWarp && localFit==UNMATCHED)))
-        flags=vec4(MOTION,0.,HOLD_FIRST,0.);
+        flags=vec4(MOTION,0.,HOLD_NEAREST,0.);
     // When lighting shifts across the frame, reconstruct motion in
     // the same brightness-invariant model used for the search.
     // A majority signed shift and displaced edges distinguish a

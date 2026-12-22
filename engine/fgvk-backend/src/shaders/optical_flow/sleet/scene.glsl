@@ -8,7 +8,7 @@ const float ZOOM=2., SLIDE=3., TRANSLATION=4.;
 // TRANSLATION owns yz for displacement. Other modes use y for lighting
 // and z for a full-screen decision that takes precedence over panels.
 const float FADE=1., EXPOSURE=2.;
-const float DISSOLVE=-1., HOLD_FIRST=1., REVEAL_LAST=2.;
+const float DISSOLVE=-1., HOLD_NEAREST=1., REVEAL_LAST=2.;
 bool isTranslation(vec4 scene){return scene.x==TRANSLATION;}
 bool isScreenTransition(vec4 scene){return !isTranslation(scene) && scene.z!=0.;}
 bool supportsExposure(vec4 scene){return scene.x==MOTION || scene.x==PAN;}
