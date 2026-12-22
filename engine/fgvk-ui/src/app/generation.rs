@@ -16,13 +16,7 @@ const MODES: [Mode; 5] = [
     Mode::Fixed(5),
 ];
 
-/// `fgvk-rust` is a development build next to an installed release.
-pub(super) fn command(renderer: Option<&std::ffi::OsStr>) -> &'static str {
-    match renderer {
-        Some(name) if name == "rust" => "fgvk-rust",
-        _ => "fgvk",
-    }
-}
+const LAUNCH_OPTION: &str = "fgvk %command%";
 
 impl App {
     pub(super) fn frame_generation(&mut self, ui: &mut Ui, profile: &Profile) {
@@ -86,10 +80,9 @@ impl App {
     pub(super) fn launch_option(&mut self, ui: &mut Ui) {
         section(ui, "Steam launch option");
         ui.horizontal(|ui| {
-            let option = format!("{} %command%", self.command);
-            ui.monospace(&option);
+            ui.monospace(LAUNCH_OPTION);
             if ui.button("Copy").clicked() {
-                ui.ctx().copy_text(option);
+                ui.ctx().copy_text(LAUNCH_OPTION.to_owned());
                 self.status = Status::Copied;
             }
         });

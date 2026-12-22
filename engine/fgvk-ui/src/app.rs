@@ -47,7 +47,6 @@ struct NameEdit {
 pub struct App {
     config: Config,
     /// The command that opened this window, for the launch option.
-    command: &'static str,
     /// The standalone launcher's `launcher.conf`, which holds the Logging switches.
     launcher: LauncherConf,
     selected: usize,
@@ -96,7 +95,6 @@ impl App {
         let uid = live::own_uid();
         Self {
             config: Config::open(path),
-            command: generation::command(std::env::var_os("FGVK_RENDERER").as_deref()),
             launcher: LauncherConf::open(launcher_path),
             selected: 0,
             status: Status::Idle,

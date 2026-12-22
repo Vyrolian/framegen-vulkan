@@ -580,16 +580,11 @@ Allow the launcher to consume waits from any application queue belonging to the 
 
 ### Running the staged build
 
-This section is about the separate development command. Packages install the same renderer as the ordinary `fgvk`, see [Building from source](BUILDING-FROM-SOURCE.md).
+This section is about running a development build from the checkout. Packages install the same renderer as the ordinary `fgvk`, see [Building from source](BUILDING-FROM-SOURCE.md).
 
 From the checkout, run `engine/rust/stage-renderer.sh`. It needs only Cargo. Run `engine/rust/test-launcher.sh` for a headless Gamescope check using the installed frontend, vkcube, the replacement client and synchronization validation.
 
 Use `engine/rust/run COMMAND [ARGS...]` or the absolute path of that script followed by `%command%` in Steam. The script uses the local user installation of `fgvk` when available and otherwise searches PATH. To switch back, replace the script with the ordinary installed `fgvk`. The helper rejects a missing stage and Flatpak launches. This is a development path for native 64-bit Linux and Proton clients. The renderer requires Vulkan 1.2, swapchain maintenance, supported attached images and a private queue. With compute output the optical flow runs on the presenting queue of the application, and copies and presents on a private compute queue, so no spare graphics queue is needed. Without one, a swapchain that cannot use compute output stays native. Detached rendering and DMA-BUF remain deferred.
-
-To play with a build, run `engine/rust/install-launcher.sh`. It copies the staged renderer and a settings window to `~/.local/share/fgvk-rust` and adds the command `fgvk-rust` and a menu entry. The C++ installation stays as it is, and later stages cannot change files under a running game. The previous build stays next to the new one, and `--uninstall` removes both.
-
-- `fgvk-rust` without arguments opens the settings window. It edits the same profiles as `fgvk`, offers Target FPS next to the multipliers and shows the Steam launch option.
-- `fgvk-rust %command%` starts a game with the Rust renderer. Its messages go to `~/fgvk-logs/fgvk-rust-launch-*.log`, one file per start, and the last ten remain.
 
 Check stderr for `Rust profile=`, then `Rust delivered generated batches=` at 1, 60 and 300 groups per swapchain. A profile match alone cannot establish that generation ran. A native fallback reports the reason when a profile or GPU does not match. The application and the lower presentation stream have different frame counts.
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Vyrolian
-# Stage a 64-bit development build for the separate `fgvk-rust` command.
+# Stage a 64-bit development build for run and test-launcher.sh, next to an
+# installed release.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 export CARGO_TARGET_DIR="$here/target"
