@@ -67,7 +67,8 @@ pub struct Resources {
     pub scale: f32,
     pub lighter: bool,
     /// Outputs per second, or zero for the fixed multiplier. With a target
-    /// the multiplier limits the outputs per source.
+    /// the multiplier is the most that the models can make, and the renderer
+    /// uses only what the target needs.
     pub target: u32,
 }
 

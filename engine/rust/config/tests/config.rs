@@ -320,10 +320,11 @@ fn a_target_rate_is_optional_and_bounded() {
     // Retired keys of the old adaptive mode still select nothing.
     let old = read("adaptive = true\ntarget_fps = 144").unwrap();
     assert_eq!((old.target, old.capacity()), (0, 1));
-    let new = read("target_output_fps = 144\nmultiplier = 3").unwrap();
-    assert_eq!((new.target, new.capacity()), (144, 3));
-    let most = read("target_output_fps = 1000\nmultiplier = 5").unwrap();
-    assert_eq!(most.capacity(), 4);
+    // A target needs no multiplier and ignores one.
+    for line in ["", "multiplier = 2", "multiplier = 5"] {
+        let new = read(&format!("target_output_fps = 144\n{line}")).unwrap();
+        assert_eq!((new.target, new.capacity()), (144, 4));
+    }
     for bad in ["29", "1001", "-1", "'144'", "144.5"] {
         assert!(
             read(&format!("target_output_fps = {bad}")).is_err(),

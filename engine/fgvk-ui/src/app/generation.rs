@@ -248,7 +248,7 @@ impl App {
         }
         hint(
             ui,
-            "Rust renderer only. Shows evenly spaced frames at this rate from any game frame rate, up to the chosen multiplier. Most frames shown are then generated ones. Needs in-game VSync off. Applies while the game is running.",
+            "Rust renderer only. Shows evenly spaced frames at this rate from any game frame rate, and generates only as many as that needs. The multiplier above is not used. Most frames shown are then generated ones. Needs in-game VSync off. Applies while the game is running.",
         );
     }
 

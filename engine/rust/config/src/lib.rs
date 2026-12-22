@@ -117,6 +117,9 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
             .or_else(|| v.as_integer().map(|n| n as f64))
             .ok_or(Error::Invalid("flow_scale"))? as f32,
     };
+    let fixed = multiplier(integer("multiplier", 2)?)?;
+    let target = u32::try_from(integer("target_output_fps", 0)?)
+        .map_err(|_| Error::Invalid("target_output_fps"))?;
     let values = Profile {
         startup: Startup {
             provisioned: flag("frame_generation_provisioned", true),
@@ -135,11 +138,11 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
         },
         device: Device { gpu: None },
         resources: Resources {
-            multiplier: multiplier(integer("multiplier", 2)?)?,
+            // A target finds its own multiplier.
+            multiplier: if target > 0 { Multiplier::Five } else { fixed },
             scale,
             lighter: flag("performance_mode", false),
-            target: u32::try_from(integer("target_output_fps", 0)?)
-                .map_err(|_| Error::Invalid("target_output_fps"))?,
+            target,
         },
         enabled: flag("frame_generation_enabled", true),
         base_fps_cap: u32::try_from(integer("base_fps_cap", 0)?)

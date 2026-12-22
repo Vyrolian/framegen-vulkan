@@ -16,11 +16,12 @@ use ash::vk;
 use fgvk_config::{Entry, Identity};
 use fgvk_policy::{
     latency::{catch_up, Predictor, Release},
+    lowest::Lowest,
     pacing::{CapMode, Observation, Start},
     profile::{Backend, Context, Device, Drain, Handoff, Profile, Runtime, Startup, Support},
     refresh::{AutoCap, Output},
     resample::{self, Grid, Limits},
-    Pool,
+    Plan, Pool,
 };
 use std::{
     io::Write,
@@ -250,6 +251,10 @@ pub(in crate::layer::swapchain::direct) struct Live {
     logged: (f64, f64),
     latency: Latency,
     grid: Grid,
+    /// Finds the multiplier for a target that `grid` cannot serve.
+    lowest: Lowest,
+    /// Outputs per source outside `grid`.
+    fixed: usize,
     /// This source's outputs at the target rate, until the provider refuses
     /// them or something else is generated.
     batch: Option<resample::Batch>,
@@ -310,6 +315,8 @@ impl Live {
             logged: (0.0, 0.0),
             latency: Latency::default(),
             grid: Grid::default(),
+            lowest: Lowest::default(),
+            fixed: profile.resources.multiplier as usize,
             batch: None,
             token: Token::default(),
         })
@@ -335,11 +342,7 @@ impl Live {
             entered,
             reflex: self.link.reflex.as_ref().map_or(0, |r| r.frame()),
             swapchain,
-            multiplier: if applied.active() {
-                applied.resources.multiplier as usize
-            } else {
-                0
-            },
+            multiplier: if applied.active() { self.fixed } else { 0 },
             mode,
         }
     }
@@ -431,13 +434,33 @@ impl Live {
         }
         let p = self.runtime.applied();
         let target = (p.resources.target > 0).then(|| f64::from(p.resources.target));
+        // A game that waits to see its frames keeps whole multiples.
+        self.fixed = match target.filter(|_| p.active() && !resample) {
+            Some(target) => {
+                let old = self.lowest.get();
+                let shown = self.auto.refresh().map_or(target, |hz| hz.min(target));
+                let new = self.lowest.source(now, shown);
+                if new != old {
+                    self.runtime.pacing.reset_outputs();
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "framegen-vulkan: target={shown} multiplier={new} previous={old}"
+                    );
+                }
+                new
+            }
+            None => {
+                self.lowest = Lowest::default();
+                p.resources.multiplier as usize
+            }
+        };
         let cap = self.auto.step(
             p.effective_cap(),
             Output {
                 per_source: if target.is_some() && resample {
                     1
                 } else {
-                    p.resources.multiplier as usize
+                    self.fixed
                 },
                 target,
             },
@@ -604,7 +627,13 @@ impl Live {
             self.counts.bypassed += 1;
             return Ok(0);
         }
-        let requested = batch.map_or_else(|| self.runtime.plan(), |b| b.samples);
+        let requested = batch.map_or_else(
+            || {
+                let most = self.runtime.plan().samples().len();
+                Plan::fixed(most.min(self.fixed - 1)).unwrap_or_default()
+            },
+            |b| b.samples,
+        );
         let Some(plan) = self.runtime.admission.streaming_plan(self.now(), requested) else {
             self.counts.bypassed += 1;
             return Ok(0);

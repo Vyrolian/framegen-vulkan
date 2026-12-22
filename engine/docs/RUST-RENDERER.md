@@ -758,13 +758,14 @@ Follow `UncappedAutoCap` and `Swapchain::prepareSourceCap`. The cap bounds outpu
 `target_output_fps` replaces the fixed plan with evenly spaced outputs. `policy/src/resample.rs` holds the policy, and only the shared output worker uses it. `Grid` runs on the application's thread and `Display` on the worker.
 
 - Lay points one target interval apart over the arrival times of the game's frames. Each source interval shows the points inside it, each generated at its own position between the two frames. A point within an eighth of a step of the source shows the real frame. Otherwise that frame is not shown.
-- `multiplier` limits the average outputs per source. When the source is too slow for the target, end every interval on its real frame and divide it evenly, as Fixed does. Do the same when a steady source divides into whole steps, so 60 to 120 shows every real frame.
+- Ignore the profile's `multiplier`. The spacing alone decides how many outputs a source gets, so it is never more than the target needs. The models can make at most 5 outputs per source. When the source is too slow even for that, end every interval on its real frame and divide it evenly, as Fixed does. Do the same when a steady source divides into whole steps, so 60 to 120 shows every real frame.
 - After a pause, or a gap far beyond the usual interval, show the real frame at once and start again from it.
 - Cap the source at the lower of the target and the refresh. A lower `base_fps_cap` wins.
 - Show each output a constant delay after its time in the game. That delay must cover a whole source interval and the GPU work, so motion lags a fixed multiplier by about one output interval. Every 16 batches, take back what the slowest of them had to spare. Drop a batch only when it is late by more than it would show and its successor is finished.
+- A batch without a real frame releases its generated images with its last generated copy. Otherwise the next batch in that set could overwrite an image that is still being read.
 - A batch without a real frame gives its application image back when the worker starts it. The application's ID and timing go to the last output. A batch without outputs completes its ID in the layer.
-- Use the fixed plan, limited to the target, for presents with explicit timing and while the application waits for recent present IDs. Such a game follows our output times, and holding outputs for even motion would slow it further with every frame.
-- A target needs room for `multiplier` generated images in each batch, four batches instead of three, and one more application image. Changing between Fixed and a target rebuilds the private resources. A target set in a running game has no extra application image until its next swapchain, so it keeps three batches at most.
+- Use whole multiples for presents with explicit timing and while the application waits for recent present IDs. Such a game follows our output times, and holding outputs for even motion would slow it further with every frame. `policy/src/lowest.rs` finds the lowest multiplier that reaches the target. It starts at 2× and rises when 14 of 16 source intervals average more than 5% too long. The cap hides whether the game could run faster, so after 5 seconds it tries one multiplier lower. Each failed try doubles that wait, up to 80 seconds. A game that waits for the very frame it presented slows down with every added output. A raise therefore has to bring at least half of the outputs it promises, or half of what is missing to the target, or it is undone after two windows that fall short.
+- A target needs room for four generated images in each batch, the most that the models make, four batches instead of three, and one more application image. At 2560×1440 in SDR that is 16 images or about 236 MB, where Fixed 2× needs 3. Changing between Fixed and a target rebuilds the private resources. A target set in a running game has no extra application image until its next swapchain, so it keeps three batches at most.
 
 The low-latency release needs the time at which each batch ends. The worker no longer waits for most batches here, because it still shows the one before. While it waits for an output time it therefore watches the next batches finish.
 
@@ -780,7 +781,23 @@ Unit tests simulate steady, uneven, changing and bursty sources, hitches and sou
 | 46 FPS, GPU saturated | 120 | 120.1 | 7.47 to 9.20 ms | 23.8 ms (Fixed 4×: 24.1 ms) |
 | 45 FPS, GPU saturated | 165 | 165.2 | 5.92 to 6.20 ms | 23.9 ms (Fixed 4×: 24.1 ms) |
 
-A saturated source just below the target is the weakest case. At 108 FPS and a target of 120 the median latency was 10.8 ms, but the 95th percentile was 17.4 ms. Lossless Scaling, FIFO and a live change of the target also ran, and validation reported nothing for a target with IDs, waits, replacement and live changes in that client. No game and no real display has run this mode, and the image quality of its timestamps was not measured.
+A saturated source just below the target is the weakest case. At 108 FPS and a target of 120 the median latency was 10.8 ms, but the 95th percentile was 17.4 ms.
+
+With only the target set, the automatic multiplier measured the following in runs of 200 to 300 frames. A game that waits for its frames is the fallback above.
+
+| Source | Waits for | Target | Outputs per second | Multiplier |
+| --- | --- | --- | --- | --- |
+| 76 FPS | nothing | 120 | 120.4 | average 1.6× |
+| 72 FPS | nothing | 165 | 166.4 | average 2.3× |
+| 69 FPS | nothing | 240 | 241.5 | average 3.5× |
+| 60 FPS | previous frame | 120 | 120.0 | 2× |
+| 55 FPS | previous frame | 165 | 165.1 | 3× |
+| 31 FPS | previous frame | 120 | 118.9 | 4×, then 3× as a try |
+| 27 FPS | this frame | 120 | 64.3 | 2×, a raise to 4× undone |
+
+The last case cannot reach its target. At fixed multipliers it gave 61 outputs at 2×, 67 at 3× and 81 at 5×, while the game itself fell from 30 to 16 FPS.
+
+Lossless Scaling, FIFO and a live change of the target also ran. Eight runs with synchronization validation at targets from 90 to 240, with and without IDs, waits and Reflex, reported nothing. No game and no real display has run this mode, and the image quality of its timestamps was not measured.
 
 ### Low-latency source cap
 
