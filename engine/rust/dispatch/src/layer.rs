@@ -146,6 +146,12 @@ unsafe extern "system" fn instance_proc(instance: vk::Instance, name: *const c_c
                     if LAUNCHER.get().is_some() && !state.independent {
                         return lower;
                     }
+                    if lower.is_some() && state.independent {
+                        let query = queue_query(command, state.commands.has_families2());
+                        if query.is_some() {
+                            return query;
+                        }
+                    }
                     state.origins.wrap(
                         command,
                         swapchain::wrap(command, barrier::wrap(command, lower)),
@@ -183,6 +189,70 @@ unsafe extern "system" fn device_proc(device: vk::Device, name: *const c_char) -
             }
         }
     })
+}
+
+fn queue_query(command: &[u8], extended: bool) -> Proc {
+    match command {
+        b"vkGetPhysicalDeviceQueueFamilyProperties" => proc_address!(
+            queue_families,
+            vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties
+        ),
+        b"vkGetPhysicalDeviceQueueFamilyProperties2"
+        | b"vkGetPhysicalDeviceQueueFamilyProperties2KHR"
+            if extended =>
+        {
+            proc_address!(
+                queue_families2,
+                vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties2
+            )
+        }
+        _ => None,
+    }
+}
+
+fn queue_settings() -> Settings {
+    Settings {
+        provisioned: true,
+        worker_requested: true,
+        compute_present: true,
+        gamescope: swapchain::gamescope(),
+        dma_buf: LAUNCHER.get().is_some() && surface::direct_output(),
+    }
+}
+
+unsafe extern "system" fn queue_families(
+    physical: vk::PhysicalDevice,
+    count: *mut u32,
+    data: *mut vk::QueueFamilyProperties,
+) {
+    contain((), || {
+        // SAFETY: the physical device belongs to a live instance of this
+        // layer, and the application's output is forwarded unchanged.
+        unsafe {
+            if let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) {
+                state
+                    .commands
+                    .advertise(queue_settings(), physical, count, data);
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn queue_families2(
+    physical: vk::PhysicalDevice,
+    count: *mut u32,
+    data: *mut vk::QueueFamilyProperties2<'_>,
+) {
+    contain((), || {
+        // SAFETY: as in queue_families.
+        unsafe {
+            if let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) {
+                state
+                    .commands
+                    .advertise2(queue_settings(), physical, count, data);
+            }
+        }
+    });
 }
 
 unsafe extern "system" fn create_instance(
@@ -410,14 +480,9 @@ unsafe extern "system" fn create_device(
             if let Some(profile) = profiles.as_mut() {
                 profile.sleet = sleet;
             }
-            let settings = Settings {
-                provisioned: true,
-                worker_requested: true,
-                compute_present: true,
-                gamescope: swapchain::gamescope(),
-                dma_buf: launcher && surface::direct_output(),
-            };
-            let setup = state.commands.setup(&caps, state.surface, true, settings);
+            let setup = state
+                .commands
+                .setup(&caps, state.surface, true, queue_settings());
             setup.create_for_route(
                 info,
                 alloc,
@@ -580,4 +645,23 @@ unsafe extern "system" fn destroy_device(device: vk::Device, alloc: Alloc<'_>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_family_queries_go_through_the_layer() {
+        for (name, extended, hooked) in [
+            ("vkGetPhysicalDeviceQueueFamilyProperties", false, true),
+            ("vkGetPhysicalDeviceQueueFamilyProperties2", true, true),
+            ("vkGetPhysicalDeviceQueueFamilyProperties2KHR", true, true),
+            ("vkGetPhysicalDeviceQueueFamilyProperties2", false, false),
+            ("vkGetPhysicalDeviceProperties", true, false),
+        ] {
+            let query = queue_query(name.as_bytes(), extended);
+            assert_eq!(query.is_some(), hooked, "{name}");
+        }
+    }
 }

@@ -14,6 +14,7 @@ mod sleet;
 
 pub struct Commands {
     families: vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties,
+    families2: Option<vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties2>,
     extensions: vk::PFN_vkEnumerateDeviceExtensionProperties,
     properties: Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
     features: Option<vk::PFN_vkGetPhysicalDeviceFeatures2>,
@@ -55,6 +56,13 @@ impl Commands {
                 >(
                     resolve(c"vkGetPhysicalDeviceQueueFamilyProperties").ok_or(FAILED)?
                 ),
+                families2: mem::transmute::<
+                    vk::PFN_vkVoidFunction,
+                    Option<vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties2>,
+                >(promoted(
+                    c"vkGetPhysicalDeviceQueueFamilyProperties2",
+                    c"vkGetPhysicalDeviceQueueFamilyProperties2KHR",
+                )),
                 extensions: mem::transmute::<
                     unsafe extern "system" fn(),
                     vk::PFN_vkEnumerateDeviceExtensionProperties,
@@ -130,6 +138,70 @@ impl Commands {
             api_version,
             families,
             extensions,
+        })
+    }
+
+    /// Answer the application's queue family query, less the compute queue
+    /// that [`Settings::advertise`] holds back. Device creation reads the
+    /// unmodified lower counts through inspect.
+    ///
+    /// # Safety
+    /// Same contract as vkGetPhysicalDeviceQueueFamilyProperties.
+    #[cfg(feature = "layer-probe")]
+    pub(crate) unsafe fn advertise(
+        &self,
+        settings: Settings,
+        handle: vk::PhysicalDevice,
+        count: *mut u32,
+        data: *mut vk::QueueFamilyProperties,
+    ) {
+        // SAFETY: forwarded unchanged. The driver returns the length of the
+        // prefix it wrote in count.
+        unsafe {
+            (self.families)(handle, count, data);
+            if !data.is_null() && *count > 0 {
+                let families = std::slice::from_raw_parts_mut(data, *count as usize);
+                settings.advertise(self.vendor(handle), families);
+            }
+        }
+    }
+
+    /// # Safety
+    /// Same contract as vkGetPhysicalDeviceQueueFamilyProperties2.
+    #[cfg(feature = "layer-probe")]
+    pub(crate) unsafe fn advertise2(
+        &self,
+        settings: Settings,
+        handle: vk::PhysicalDevice,
+        count: *mut u32,
+        data: *mut vk::QueueFamilyProperties2<'_>,
+    ) {
+        let Some(query) = self.families2 else { return };
+        // SAFETY: as in advertise. The output chains are left alone.
+        unsafe {
+            query(handle, count, data.cast());
+            if !data.is_null() && *count > 0 {
+                let families = std::slice::from_raw_parts_mut(data, *count as usize);
+                settings.advertise(
+                    self.vendor(handle),
+                    families.iter_mut().map(|f| &mut f.queue_family_properties),
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "layer-probe")]
+    pub(crate) fn has_families2(&self) -> bool {
+        self.families2.is_some()
+    }
+
+    #[cfg(feature = "layer-probe")]
+    unsafe fn vendor(&self, handle: vk::PhysicalDevice) -> u32 {
+        self.properties.map_or(0, |query| {
+            let mut props = vk::PhysicalDeviceProperties2::default();
+            // SAFETY: a live physical device and an initialized output header.
+            unsafe { query(handle, &mut props) };
+            props.properties.vendor_id
         })
     }
 
@@ -314,6 +386,83 @@ mod tests {
                 .cast::<vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT<'_>>())
             .swapchain_maintenance1 = vk::TRUE
         };
+    }
+
+    #[cfg(feature = "layer-probe")]
+    unsafe extern "system" fn amd_families(
+        _: vk::PhysicalDevice,
+        count: *mut u32,
+        data: *mut vk::QueueFamilyProperties,
+    ) {
+        // SAFETY: the test supplies two entries.
+        unsafe {
+            *count = 2;
+            if !data.is_null() {
+                for (i, (flags, queues)) in
+                    [(vk::QueueFlags::GRAPHICS, 1), (vk::QueueFlags::COMPUTE, 4)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    let family = &mut *data.add(i);
+                    family.queue_flags = flags;
+                    family.queue_count = queues;
+                    family.timestamp_valid_bits = 64;
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "layer-probe")]
+    unsafe extern "system" fn amd_families2(
+        device: vk::PhysicalDevice,
+        count: *mut u32,
+        data: *mut vk::QueueFamilyProperties2<'_>,
+    ) {
+        let mut plain = [vk::QueueFamilyProperties::default(); 2];
+        // SAFETY: the test supplies two entries.
+        unsafe {
+            amd_families(device, count, plain.as_mut_ptr());
+            if !data.is_null() {
+                for (i, family) in plain.into_iter().enumerate() {
+                    (*data.add(i)).queue_family_properties = family;
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "layer-probe")]
+    #[test]
+    fn the_application_sees_one_amd_compute_queue_less() {
+        let commands = Commands {
+            families: amd_families,
+            families2: Some(amd_families2),
+            extensions,
+            properties: Some(properties),
+            features: None,
+            create,
+        };
+        let settings = Settings {
+            provisioned: true,
+            worker_requested: true,
+            compute_present: true,
+            ..Settings::default()
+        };
+        let device = vk::PhysicalDevice::from_raw(2);
+        let mut plain = [vk::QueueFamilyProperties::default(); 2];
+        let mut extended = [vk::QueueFamilyProperties2::default(); 2];
+        let mut count = 0;
+        // SAFETY: the fake commands write at most two entries.
+        unsafe {
+            commands.advertise(settings, device, &mut count, ptr::null_mut());
+            assert_eq!(count, 2);
+            commands.advertise(settings, device, &mut count, plain.as_mut_ptr());
+            commands.advertise2(settings, device, &mut count, extended.as_mut_ptr());
+        }
+        assert_eq!(plain.map(|f| f.queue_count), [1, 3]);
+        assert_eq!(
+            extended.map(|f| f.queue_family_properties.queue_count),
+            [1, 3]
+        );
     }
 
     unsafe extern "system" fn create(
