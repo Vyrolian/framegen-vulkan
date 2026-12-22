@@ -406,17 +406,7 @@ impl Generator {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-            for &target in targets {
-                copy::transfer(
-                    d,
-                    command,
-                    source,
-                    target,
-                    extent,
-                    copy::Destination::Exchange,
-                    owner.sharing.is_none(),
-                );
-            }
+            copy::source(d, command, source, targets, extent);
             d.end_command_buffer(command)?;
             let queue = caller.as_ref().map(|c| c.queue);
             let status = if fault == Some(Interrupt::SourceAllocation) {
@@ -711,8 +701,17 @@ impl Direct {
         // Only the subsequent real copy can consume the pending source job.
         unsafe {
             crate::transport::retry_allocation(|| {
+                let lower = self.owner.device.fp_v1_0().queue_submit;
+                if self.copy_lane() == super::Lane::Compute {
+                    // The copy fence covers the generated read. Never
+                    // advance the private graphics tail on compute.
+                    return self
+                        .owner
+                        .private
+                        .untailed(true, lower, &submit, copy.fence);
+                }
                 self.owner.private.submit(
-                    self.owner.device.fp_v1_0().queue_submit,
+                    lower,
                     &submit,
                     copy.fence,
                     crate::private::Tag {

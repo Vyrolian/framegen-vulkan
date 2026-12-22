@@ -121,12 +121,24 @@ impl Queries {
         })
     }
 
-    pub(super) unsafe fn begin(&self, device: &ash::Device, cmd: vk::CommandBuffer, slot: usize) {
+    pub(super) unsafe fn begin(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        generated: bool,
+    ) {
         let first = 2 * slot as u32;
         // SAFETY: the previous copy in this slot has retired before reuse.
         unsafe {
             device.cmd_reset_query_pool(cmd, self.pool, first, 2);
-            device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.pool, first);
+            // Match resources.cpp (generated) and image_copy.cpp (real).
+            let stage = if generated {
+                vk::PipelineStageFlags::TOP_OF_PIPE
+            } else {
+                vk::PipelineStageFlags::TRANSFER
+            };
+            device.cmd_write_timestamp(cmd, stage, self.pool, first);
         }
     }
 

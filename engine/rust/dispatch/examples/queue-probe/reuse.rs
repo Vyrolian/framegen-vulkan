@@ -32,6 +32,7 @@ struct Scratch<'a> {
     pools: Vec<vk::CommandPool>,
     images: Vec<vk::Image>,
     buffers: Vec<vk::Buffer>,
+    transfer: Option<copy::TransferBuffer>,
     allocations: Vec<vk::DeviceMemory>,
     semaphores: Vec<vk::Semaphore>,
     fences: Vec<vk::Fence>,
@@ -219,16 +220,33 @@ impl Scratch<'_> {
         // SAFETY: fresh target and output buffer, and one complete source
         // image. The lower image is retained in transfer-source layout.
         unsafe {
-            copy::record(
+            // Both compute turns use the same scratch with different colors.
+            // Keep the graphics turns as direct image-copy controls.
+            let extent = vk::Extent2D {
+                width: SIZE,
+                height: SIZE,
+            };
+            let method = if lane == Lane::Compute {
+                if self.transfer.is_none() {
+                    self.transfer = Some(copy::TransferBuffer::create(
+                        self.device,
+                        &self.properties,
+                        vk::Format::R8G8B8A8_UNORM,
+                        extent,
+                    )?);
+                }
+                copy::Method::Buffered(self.transfer.as_ref().unwrap())
+            } else {
+                copy::Method::Image
+            };
+            copy::transfer(
                 self.device,
                 command,
                 source,
                 image,
-                vk::Extent2D {
-                    width: SIZE,
-                    height: SIZE,
-                },
+                extent,
                 Destination::Readback,
+                method,
             );
             self.device.cmd_copy_image_to_buffer(
                 command,
@@ -354,6 +372,9 @@ impl Scratch<'_> {
             for pool in self.pools {
                 self.device.destroy_command_pool(pool, None);
             }
+            if let Some(transfer) = self.transfer {
+                transfer.retire(self.device);
+            }
             for handle in self.fences {
                 self.device.destroy_fence(handle, None);
             }
@@ -416,6 +437,7 @@ pub(super) unsafe fn run(
             pools: vec![],
             images: vec![],
             buffers: vec![],
+            transfer: None,
             allocations: vec![],
             semaphores: vec![],
             fences: vec![],

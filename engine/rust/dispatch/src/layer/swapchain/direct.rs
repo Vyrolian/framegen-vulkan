@@ -162,7 +162,7 @@ impl Factory {
             let shared = !independent
                 && std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-shared");
             let worker = queues.worker.filter(|_| !shared);
-            // Allocate a tail lazily on each actual output queue.
+            // Allocate the shared private graphics tail lazily.
             let private = Arc::new(Private::create(
                 lower.handle,
                 graphics.handle,
@@ -428,6 +428,7 @@ struct Storage {
     targets: Vec<Destination>,
     slots: [CopySlot; SLOTS],
     gpu: Option<gpu::Queries>,
+    transfer: Option<copy::TransferBuffer>,
     overlap: Option<generation::Overlap>,
     bridges: Vec<Bridge>,
     generator: Option<generation::Exchange>,
@@ -544,6 +545,27 @@ impl Storage {
                 .queue_family_indices(families),
             None => desc,
         };
+        if factory.sharing.is_some() {
+            // SAFETY: both output kinds use this swapchain's format, extent
+            // and private compute queue. Storage owns rollback and retirement.
+            let transfer = unsafe {
+                copy::TransferBuffer::create(
+                    device,
+                    &factory.memory,
+                    app.image_format,
+                    app.image_extent,
+                )?
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: compute output transfer format={:?} width={} height={} bytes={}",
+                app.image_format,
+                app.image_extent.width,
+                app.image_extent.height,
+                transfer.size()
+            );
+            self.transfer = Some(transfer);
+        }
         for slot in &mut self.slots {
             slot.allocate(factory, app)?;
         }
@@ -616,6 +638,9 @@ impl Storage {
             }
             for slot in self.slots {
                 slot.free(device);
+            }
+            if let Some(transfer) = self.transfer {
+                transfer.retire(device);
             }
             if let Some(gpu) = self.gpu {
                 gpu.free(device);
@@ -753,7 +778,7 @@ impl Direct {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
             if let Some(gpu) = &self.resources.gpu {
-                gpu.begin(d, r.command, slot);
+                gpu.begin(d, r.command, slot, generated);
             }
             copy::transfer(
                 d,
@@ -766,7 +791,7 @@ impl Direct {
                 } else {
                     copy::Destination::Present
                 },
-                generated && self.owner.sharing.is_none(),
+                copy::Method::output(self.resources.transfer.as_ref(), generated),
             );
             if let Some(gpu) = &self.resources.gpu {
                 gpu.end(d, r.command, slot);
@@ -918,6 +943,14 @@ impl Direct {
         }
     }
 
+    fn copy_lane(&self) -> Lane {
+        if self.resources.transfer.is_some() {
+            Lane::Compute
+        } else {
+            Lane::Private
+        }
+    }
+
     fn copy_job(
         &mut self,
         acquire: vk::PFN_vkAcquireNextImageKHR,
@@ -936,7 +969,7 @@ impl Direct {
         };
         let (index, copied) = (copy.index, copy.copied);
         // SAFETY: prepare proved completion and recorded the copy.
-        let result = unsafe { job.copy(Lane::Private, waits, copy) };
+        let result = unsafe { job.copy(self.copy_lane(), waits, copy) };
         if result != Status::SUCCESS {
             return Err(self.stop(result));
         }
@@ -1121,10 +1154,16 @@ impl Direct {
                     "framegen-vulkan: virtual acquire host={host} queued={queued} tail={}",
                     self.owner.private.submitted().is_some()
                 );
-                let (timeline, submitted) = self.pool.submitted(Lane::Private).ok_or(FAILED)?;
-                let value = d.get_semaphore_counter_value(timeline)?;
-                if value != submitted {
-                    return Err(FAILED);
+                let mut value = 0;
+                for lane in [Lane::Private, Lane::Compute] {
+                    if let Some((timeline, submitted)) = self.pool.submitted(lane) {
+                        if d.get_semaphore_counter_value(timeline)? != submitted {
+                            return Err(FAILED);
+                        }
+                        if lane == self.copy_lane() {
+                            value = submitted;
+                        }
+                    }
                 }
                 let _ =
                     writeln!(std::io::stderr(),

@@ -288,6 +288,46 @@ impl Job {
         self.source = Some(point);
     }
 
+    // Only needed on mixed output for bypass or an application fence.
+    // A later compute copy cannot rely on private graphics queue order.
+    #[cfg(feature = "layer-probe")]
+    pub(crate) unsafe fn stage_for_compute(
+        &mut self,
+        waits: &[vk::Semaphore],
+        masks: &[vk::PipelineStageFlags],
+        fence: vk::Fence,
+    ) -> Status {
+        let pool = &self.pool;
+        let mut next = None;
+        let status = pool.ring.drain_private(|Stamp { lane, value }| {
+            let release = pool.release[lane as usize];
+            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                .signal_semaphore_values(slice::from_ref(&value));
+            let waits = if let Some((handle, point)) = &self.source {
+                timeline = timeline.wait_semaphore_values(slice::from_ref(point));
+                slice::from_ref(handle)
+            } else {
+                waits
+            };
+            let submit = vk::SubmitInfo::default()
+                .push_next(&mut timeline)
+                .wait_semaphores(waits)
+                .wait_dst_stage_mask(&masks[..waits.len()])
+                .signal_semaphores(slice::from_ref(&release));
+            next = Some((release, value));
+            // SAFETY: either the caller copy consumed the binaries and
+            // signaled source, or this submission is their sole consumer.
+            retry_allocation(|| unsafe {
+                pool.private
+                    .submit(pool.commands.submit, &submit, fence, Tag::default())
+            })
+        });
+        if status == Status::SUCCESS {
+            self.source = next;
+        }
+        status
+    }
+
     pub fn index(&self) -> u32 {
         self.pending.index()
     }

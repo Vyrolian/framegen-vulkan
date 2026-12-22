@@ -79,7 +79,6 @@ impl Group {
             } else {
                 call.waits
             };
-            let mut accepted = None;
             if d.owner.sharing.is_some() {
                 // Only the producer can borrow the caller queue and waits.
                 // A new source cannot overwrite the shared exchange until
@@ -92,36 +91,31 @@ impl Group {
                 let mut caller = Caller {
                     queue: call.queue,
                     waits,
-                    reuse: d.pool.submitted(super::Lane::Private).ok_or(FAILED)?,
+                    reuse: d.pool.submitted(super::Lane::Compute).ok_or(FAILED)?,
                     accepted: None,
                 };
                 let count = d
                     .generate(job.index(), Some(&mut caller))
                     .map_err(|e| d.stop(e))?;
                 self.scheduled = Some(count);
-                accepted = caller.accepted;
-                if let Some(point) = accepted {
+                if let Some(point) = caller.accepted {
                     job.after_source(point);
                     if fence == vk::Fence::null() {
                         return Ok(job);
                     }
                 }
+                // SAFETY: the job tracks whether the caller consumed the
+                // waits. Publish a graphics dependency to the copy queue.
+                let status = unsafe { job.stage_for_compute(waits, masks, fence) };
+                if status != Status::SUCCESS {
+                    return Err(d.stop(status));
+                }
+                return Ok(job);
             }
-            // A source submission consumed the binary waits. Signal an
-            // application fence only after that submission. Bypass without
-            // a source instead consumes the original waits exactly once.
-            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default();
-            let mut submit = vk::SubmitInfo::default();
-            if let Some((semaphore, value)) = &accepted {
-                timeline = timeline.wait_semaphore_values(std::slice::from_ref(value));
-                submit = submit
-                    .push_next(&mut timeline)
-                    .wait_semaphores(std::slice::from_ref(semaphore))
-                    .wait_dst_stage_mask(&masks[..1]);
-            } else {
-                submit = submit.wait_semaphores(waits).wait_dst_stage_mask(masks);
-            }
-            // SAFETY: both paths use live handles through this synchronous call.
+            let submit = vk::SubmitInfo::default()
+                .wait_semaphores(waits)
+                .wait_dst_stage_mask(masks);
+            // SAFETY: private source and output copies follow these waits on graphics.
             let status = crate::transport::retry_allocation(|| unsafe {
                 d.owner.private.submit(
                     d.owner.device.fp_v1_0().queue_submit,

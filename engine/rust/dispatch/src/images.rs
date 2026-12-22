@@ -245,8 +245,8 @@ impl Ring {
         })
     }
 
-    // A rejected lower present leaves a binary wait but no pending source
-    // index. Order its drain on the same lane without recycling a source.
+    // Order a drain or a graphics-to-compute handoff on the private
+    // timeline without recycling an application image.
     pub(crate) fn drain_private(&self, signal: impl FnOnce(Stamp) -> Status) -> Status {
         self.signal(Lane::Private, None, signal)
     }

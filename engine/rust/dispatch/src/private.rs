@@ -79,11 +79,12 @@ impl Tail {
 pub struct Private {
     device: vk::Device,
     wsi: vk::Queue,
-    output: vk::Queue,
-    provider: Option<vk::Queue>,
-    // Views of one queue share the counter, regardless of where they present.
-    tails: Arc<[Tail; 2]>,
-    output_index: usize,
+    graphics: vk::Queue,
+    compute: Option<vk::Queue>,
+    #[cfg(feature = "layer-probe")]
+    provider: vk::Queue,
+    // Graphics tail only. Compute copies have a separate release timeline.
+    tail: Arc<Tail>,
     host_disabled: Arc<AtomicBool>,
     lock: Arc<Mutex<Option<Box<History>>>>,
 }
@@ -100,19 +101,20 @@ impl Private {
         timeline: Option<Timeline>,
         profile: bool,
     ) -> Self {
-        let tails = Arc::new([Tail::default(), Tail::default()]);
+        let tail = Arc::new(Tail::default());
         if let Some(functions) = timeline {
             // SAFETY: the device and timeline support are provided by the caller.
-            unsafe { tails[0].enable(device, &functions) };
+            unsafe { tail.enable(device, &functions) };
         }
-        let history = profile && tails[0].handle().is_some();
+        let history = profile && tail.handle().is_some();
         Self {
             device,
             wsi: present,
-            output: present,
-            provider: compute,
-            tails,
-            output_index: 0,
+            graphics: present,
+            compute,
+            #[cfg(feature = "layer-probe")]
+            provider: compute.unwrap_or(present),
+            tail,
             host_disabled: Arc::new(AtomicBool::new(false)),
             lock: Arc::new(Mutex::new(history.then(|| Box::new([None; 16])))),
         }
@@ -122,14 +124,14 @@ impl Private {
     // graphics. Both views serialize the same two queues, including idle.
     #[cfg(feature = "layer-probe")]
     pub(crate) fn compute_output(&self, compute_wsi: bool) -> Option<Self> {
-        let output = self.provider?;
+        let compute = self.compute?;
         Some(Self {
             device: self.device,
-            wsi: if compute_wsi { output } else { self.output },
-            output,
-            provider: Some(self.output),
-            tails: self.tails.clone(),
-            output_index: 1 - self.output_index,
+            wsi: if compute_wsi { compute } else { self.graphics },
+            graphics: self.graphics,
+            compute: Some(compute),
+            provider: self.graphics,
+            tail: self.tail.clone(),
             host_disabled: self.host_disabled.clone(),
             lock: self.lock.clone(),
         })
@@ -138,7 +140,7 @@ impl Private {
     #[cfg(feature = "layer-probe")]
     pub(crate) unsafe fn enable_tail(&self, functions: &Timeline) {
         // SAFETY: called before publishing any pool on this queue.
-        unsafe { self.tails[self.output_index].enable(self.device, functions) }
+        unsafe { self.tail.enable(self.device, functions) }
     }
 
     pub(crate) fn device(&self) -> vk::Device {
@@ -146,7 +148,7 @@ impl Private {
     }
 
     pub(crate) fn has_compute(&self) -> bool {
-        self.provider.is_some()
+        self.compute.is_some()
     }
 
     pub(crate) fn host_available(&self) -> bool {
@@ -163,7 +165,7 @@ impl Private {
         submit: impl FnOnce(vk::Queue) -> Result<T, Status>,
     ) -> Result<T, Status> {
         let _guard = self.lock.lock().map_err(|_| Status::ERROR_UNKNOWN)?;
-        submit(self.provider.unwrap_or(self.output))
+        submit(self.provider)
     }
 
     /// The request must be valid for the chosen private queue. A compute
@@ -176,12 +178,12 @@ impl Private {
         fence: vk::Fence,
     ) -> Status {
         let queue = if compute {
-            let Some(queue) = self.provider else {
+            let Some(queue) = self.compute else {
                 return Status::ERROR_INITIALIZATION_FAILED;
             };
             queue
         } else {
-            self.output
+            self.graphics
         };
         let Ok(_guard) = self.lock.lock() else {
             return Status::ERROR_UNKNOWN;
@@ -207,7 +209,7 @@ impl Private {
 
     /// Latest successful signal submission. Completion needs a driver query.
     pub fn submitted(&self) -> Option<(vk::Semaphore, u64)> {
-        let tail = &self.tails[self.output_index];
+        let tail = &self.tail;
         Some((tail.handle()?, tail.submitted.load(Ordering::Acquire)))
     }
 
@@ -217,7 +219,7 @@ impl Private {
     }
 
     /// # Safety
-    /// The original submit must be valid for the private presentation queue.
+    /// The original submit must be valid for the private graphics queue.
     /// The caller retains wait and signal arrays through the call and must
     /// never include the private tail itself. Keep all submitted resources
     /// live until the device finishes using them.
@@ -232,8 +234,8 @@ impl Private {
             return Status::ERROR_UNKNOWN;
         };
         // SAFETY: the queue is locked and the input is valid unchanged.
-        let forward = || unsafe { lower(self.output, 1, info, fence) };
-        let cursor = &self.tails[self.output_index];
+        let forward = || unsafe { lower(self.graphics, 1, info, fence) };
+        let cursor = &self.tail;
         let Some(tail) = cursor.handle() else {
             return forward();
         };
@@ -299,7 +301,7 @@ impl Private {
         let mut request = (*info).signal_semaphores(signals);
         request.p_next = ptr::from_ref(&timeline).cast();
         // SAFETY: both arrays and the timeline node stay live through the call.
-        let status = unsafe { lower(self.output, 1, &request, fence) };
+        let status = unsafe { lower(self.graphics, 1, &request, fence) };
         if status == Status::SUCCESS {
             cursor.submitted.store(next, Ordering::Release);
             if let Some(records) = history.as_mut() {
@@ -334,8 +336,8 @@ impl Private {
                 return Status::ERROR_UNKNOWN;
             };
             for queue in [
-                Some(self.output),
-                self.provider.filter(|&q| q != self.output),
+                Some(self.graphics),
+                self.compute.filter(|&q| q != self.graphics),
             ]
             .into_iter()
             .flatten()
@@ -377,11 +379,9 @@ impl Private {
 
     // Only the device owner retires tails. Dropping a surface view never does.
     pub(crate) unsafe fn retire_tails(&self) {
-        for tail in self.tails.iter() {
-            if let Some(Some((handle, destroy))) = tail.handle.get() {
-                // SAFETY: once per device after the last use of both queues.
-                unsafe { destroy(self.device, *handle, ptr::null()) };
-            }
+        if let Some(Some((handle, destroy))) = self.tail.handle.get() {
+            // SAFETY: once per device after the last use of both queues.
+            unsafe { destroy(self.device, *handle, ptr::null()) };
         }
     }
 }
@@ -461,6 +461,19 @@ mod tests {
         }
     }
 
+    unsafe extern "system" fn graphics_submit(
+        queue: vk::Queue,
+        _: u32,
+        _: *const vk::SubmitInfo<'_>,
+        _: vk::Fence,
+    ) -> Status {
+        if queue.as_raw() == 1 {
+            Status::SUCCESS
+        } else {
+            Status::ERROR_UNKNOWN
+        }
+    }
+
     unsafe extern "system" fn present(
         queue: vk::Queue,
         _: *const vk::PresentInfoKHR<'_>,
@@ -473,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_views_share_only_the_compute_completion_counter() {
+    fn compute_views_share_the_graphics_tail_but_never_signal_it_from_compute() {
         use std::sync::atomic::Ordering::Relaxed;
         static CREATED: AtomicU64 = AtomicU64::new(0);
         static DESTROYED: AtomicU64 = AtomicU64::new(0);
@@ -510,20 +523,24 @@ mod tests {
             device.enable_tail(&timeline);
             first.enable_tail(&timeline);
             next.enable_tail(&timeline);
-            assert_eq!(CREATED.load(Relaxed), 2);
+            assert_eq!(CREATED.load(Relaxed), 1);
             for view in [&first, &next] {
                 assert_eq!(
-                    view.submit(
-                        copy,
-                        &vk::SubmitInfo::default(),
-                        vk::Fence::null(),
-                        Tag::default()
-                    ),
+                    view.untailed(true, copy, &vk::SubmitInfo::default(), vk::Fence::null()),
                     Status::SUCCESS
                 );
+                assert_eq!(view.submitted(), Some((vk::Semaphore::from_raw(1), 0)));
             }
-            assert_eq!(device.submitted(), Some((vk::Semaphore::from_raw(1), 0)));
-            assert_eq!(first.submitted(), Some((vk::Semaphore::from_raw(2), 2)));
+            assert_eq!(
+                first.submit(
+                    graphics_submit,
+                    &vk::SubmitInfo::default(),
+                    vk::Fence::null(),
+                    Tag::default()
+                ),
+                Status::SUCCESS
+            );
+            assert_eq!(device.submitted(), Some((vk::Semaphore::from_raw(1), 1)));
             assert_eq!(first.submitted(), next.submitted());
             next.disable_host();
             assert!(!first.host_available());
@@ -531,7 +548,7 @@ mod tests {
             drop((first, next));
             device.retire();
         }
-        assert_eq!(DESTROYED.load(Relaxed), 3);
+        assert_eq!(DESTROYED.load(Relaxed), 1);
     }
 
     #[test]
@@ -547,7 +564,7 @@ mod tests {
                 assert!(Arc::ptr_eq(&original.lock, &view.lock));
                 assert_eq!(view.schedule(Ok), Ok(graphics));
                 assert_eq!(
-                    view.untailed(false, copy, &vk::SubmitInfo::default(), vk::Fence::null()),
+                    view.untailed(true, copy, &vk::SubmitInfo::default(), vk::Fence::null()),
                     Status::SUCCESS
                 );
                 assert_eq!(
