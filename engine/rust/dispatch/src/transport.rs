@@ -117,6 +117,21 @@ impl Pool {
         self.ring.release(indices)
     }
 
+    /// The callback must signal the supplied release on this lane's queue.
+    #[cfg(feature = "layer-probe")]
+    pub(crate) fn order(
+        &self,
+        lane: Lane,
+        submit: impl FnOnce(vk::Semaphore, u64) -> Status,
+    ) -> Status {
+        let release = self.release[lane as usize];
+        if release == vk::Semaphore::null() {
+            return FAILED;
+        }
+        self.ring
+            .order(lane, |Stamp { value, .. }| submit(release, value))
+    }
+
     pub fn present(self: &Arc<Self>, index: u32) -> Result<Job, Status> {
         Ok(Job {
             pending: self.ring.present(index)?,

@@ -755,6 +755,7 @@ impl Direct {
         handle: vk::SwapchainKHR,
         slot: usize,
         batch: Option<&Generated>,
+        ends: bool,
     ) -> Result<(Request, bool)> {
         let local;
         let batch = match batch {
@@ -776,22 +777,25 @@ impl Direct {
         let (copy, suboptimal) = self.prepare(acquire, handle, batch.images[slot], true)?;
         let semaphores = [released, copy.acquired];
         let commands = [copy.command];
-        let signals = [copy.copied];
-        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(&waits)
-            .signal_semaphore_values(&[0]);
-        let submit = vk::SubmitInfo::default()
-            .push_next(&mut timeline)
-            .wait_semaphores(&semaphores)
-            .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS; 2])
-            .command_buffers(&commands)
-            .signal_semaphores(&signals);
-        // SAFETY: wait independently for generation and lower acquisition.
-        // Only the subsequent real copy can consume the pending source job.
-        unsafe {
-            crate::transport::retry_allocation(|| {
+        let compute = self.copy_lane() == super::Lane::Compute;
+        let send = |release: Option<(vk::Semaphore, u64)>| {
+            let (handle, value) = release.unwrap_or_default();
+            let (signals, values) = ([copy.copied, handle], [0, value]);
+            let count = 1 + usize::from(release.is_some());
+            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                .wait_semaphore_values(&waits)
+                .signal_semaphore_values(&values[..count]);
+            let submit = vk::SubmitInfo::default()
+                .push_next(&mut timeline)
+                .wait_semaphores(&semaphores)
+                .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS; 2])
+                .command_buffers(&commands)
+                .signal_semaphores(&signals[..count]);
+            // SAFETY: wait independently for generation and lower acquisition.
+            // Only a subsequent real copy can consume the pending source job.
+            crate::transport::retry_allocation(|| unsafe {
                 let lower = self.owner.device.fp_v1_0().queue_submit;
-                if self.copy_lane() == super::Lane::Compute {
+                if compute {
                     // The copy fence covers the generated read. Never
                     // advance the private graphics tail on compute.
                     return self
@@ -810,7 +814,20 @@ impl Direct {
                     },
                 )
             })
-            .result()?;
+        };
+        // A real copy releases every generated image read before it. Without
+        // one the last generated copy has to, or the next batch in this set
+        // would overwrite an image that is still being read.
+        if ends && compute {
+            self.pool.order(super::Lane::Compute, |handle, value| {
+                send(Some((handle, value)))
+            })
+        } else {
+            send(None)
+        }
+        .result()?;
+        // SAFETY: the timeline and the copy fence are live.
+        unsafe {
             // Only the explicit measurement waits here. Observe the first
             // fence before reading the last timeline value a second time.
             if let Some(stats) = &mut self.resources.overlap {

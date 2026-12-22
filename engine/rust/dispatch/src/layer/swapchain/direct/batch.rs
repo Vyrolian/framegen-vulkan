@@ -231,6 +231,7 @@ impl Group {
                     self.handle,
                     index,
                     frame.map(|p| &p.generated),
+                    index + 1 == outputs,
                 )?
             } else {
                 self.operation = "real-copy";

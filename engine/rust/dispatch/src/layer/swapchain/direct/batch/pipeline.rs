@@ -142,8 +142,8 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
             Err(error) => (0, group.abort(error)),
         };
         group.len = 0;
-        // Only this worker submits on this pool's compute lane. The real
-        // release covers all preceding generated reads on that queue.
+        // Only this worker submits on this pool's compute lane. The release of
+        // the last output covers all preceding generated reads on that queue.
         let release = group
             .direct
             .pool
