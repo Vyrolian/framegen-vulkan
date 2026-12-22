@@ -5,6 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod pacing;
 mod plan;
 mod recovery;
 mod schedule;

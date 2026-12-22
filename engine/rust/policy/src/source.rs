@@ -25,6 +25,10 @@ struct Active {
 pub struct SourceClock(Option<Active>);
 
 impl SourceClock {
+    pub(crate) fn rate(&self) -> Option<f64> {
+        self.0.as_ref().map(|active| active.hz)
+    }
+
     /// Disable the clock when there is no representable positive period.
     /// Rebase after a stall instead of accumulating missed deadlines.
     pub fn schedule(&mut self, now_ns: u64, hz: f64, change: RateChange) -> Deadline {
