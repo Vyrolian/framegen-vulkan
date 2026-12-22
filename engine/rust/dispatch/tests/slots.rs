@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+mod common;
+#[path = "../src/layer/swapchain/direct/slots.rs"]
+mod slots;
+
+use slots::{Slots, MAX};
+use std::time::{Duration, Instant};
+
+#[test]
+fn early_slots_share_the_window_and_late_slots_keep_their_spacing() {
+    let last = Instant::now();
+    let ms = Duration::from_millis;
+    let plan = |first: u64| std::array::from_fn(|i| last + ms(first + i as u64 * 8));
+    let mut early = Slots::new(plan(2), 3, true, Some(last));
+    assert_eq!(
+        std::array::from_fn(|i| early.target(i, None)),
+        [last + ms(6), last + ms(12), last + ms(18)]
+    );
+    assert_eq!(early.target(2, Some(last + ms(17))), last + ms(19));
+    let mut guarded = Slots::new(plan(0), 2, true, Some(last));
+    assert_eq!(
+        std::array::from_fn(|i| guarded.target(i, None)),
+        [last + ms(5), last + ms(10)]
+    );
+    for count in 2..=MAX {
+        for (times, jit) in [(plan(10), true), (plan(4), false)] {
+            let mut slots = Slots::new(times, count, jit, Some(last));
+            for (index, expected) in times.into_iter().take(count).enumerate() {
+                assert_eq!(slots.target(index, None), expected);
+            }
+        }
+    }
+    let mut warmup = Slots::new([last; MAX], 1, true, Some(last));
+    assert_eq!(warmup.target(0, Some(last)), last);
+}
+
+#[test]
+fn ordinary_copy_slots_rephase_only_beyond_half_an_interval() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let plan = std::array::from_fn(|i| at(i as u64 * 8));
+    let mut slots = Slots::new(plan, MAX, true, None);
+    assert_eq!(slots.target(0, None), t);
+    assert_eq!(slots.target(1, Some(at(4))), at(8));
+    assert_eq!(slots.target(2, Some(at(13))), at(21));
+    assert_eq!(slots.target(3, Some(at(22))), at(30));
+    assert_eq!(slots.target(4, Some(at(30))), at(38));
+}
+
+#[test]
+fn cap_grid_does_not_take_the_just_in_time_guard() {
+    let t = Instant::now();
+    let plan = std::array::from_fn(|i| t + Duration::from_millis(i as u64 * 8));
+    let mut slots = Slots::new(plan, 2, false, Some(t));
+    assert_eq!(slots.target(0, Some(t)), t);
+}
+
+#[test]
+fn ordinary_delivery_matches_cpp_deadlines_and_copy_floor() {
+    let t = Instant::now();
+    let reference = common::reference("slots");
+    assert_eq!(reference.lines().count(), 512);
+    for row in reference.lines() {
+        let mut times = row
+            .split_whitespace()
+            .map(|s| Duration::from_nanos(s.parse().unwrap()));
+        let step = times.next().unwrap();
+        let plan = std::array::from_fn(|i| t + step * i as u32);
+        let mut slots = Slots::new(plan, MAX, true, None);
+        assert_eq!(slots.target(0, None), t);
+        for i in 1..MAX {
+            let started = t + times.next().unwrap();
+            let scheduled = t + times.next().unwrap();
+            assert_eq!(
+                slots.target(i, Some(started)),
+                scheduled,
+                "slot {i} in {row}"
+            );
+        }
+        assert!(times.next().is_none());
+    }
+}

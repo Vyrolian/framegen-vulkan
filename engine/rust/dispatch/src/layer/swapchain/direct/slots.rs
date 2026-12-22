@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+use std::time::{Duration, Instant};
+
+pub(super) const MAX: usize = 5;
+
+/// Absolute worker deadlines. Only the generated slots of an early
+/// just-in-time batch move inward. The real keeps its readiness-based slot.
+pub(super) struct Slots {
+    times: [Instant; MAX],
+    interval: Duration,
+    compressed: bool,
+    previous_slot: Option<Instant>,
+}
+
+impl Slots {
+    pub(super) fn new(
+        mut times: [Instant; MAX],
+        count: usize,
+        just_in_time: bool,
+        previous: Option<Instant>,
+    ) -> Self {
+        let interval = if count > 1 {
+            times[1].duration_since(times[0])
+        } else {
+            Duration::ZERO
+        };
+        let guard = interval / 4;
+        let mut compressed = false;
+        if let Some(last) = previous.filter(|_| just_in_time && !interval.is_zero()) {
+            let start = times[0].max(last + guard);
+            let shift = start - times[0];
+            let shortfall = interval.saturating_sub(start - last);
+            let compression = shortfall / count as u32;
+            compressed = !compression.is_zero();
+            for (index, slot) in times[..count].iter_mut().enumerate() {
+                *slot += shift + compression * (count - 1 - index) as u32;
+            }
+        }
+        Self {
+            times,
+            interval,
+            compressed,
+            previous_slot: None,
+        }
+    }
+
+    // Match nextOutputDeadline and copyTailFloor in deferred_present.hpp.
+    // The former compares against the original plan even if the preceding
+    // slot was moved. The latter protects the actual scheduled copy slot.
+    pub(super) fn target(&mut self, index: usize, previous: Option<Instant>) -> Instant {
+        let mut at = self.times[index];
+        if let Some(last) = previous.filter(|_| index > 0) {
+            if self.compressed {
+                at = at.max(last + self.interval / 4);
+            } else {
+                let requested = self.times[index - 1];
+                let step = at.duration_since(requested);
+                if last > requested + step / 2 {
+                    at = at.max(last + step);
+                }
+                let scheduled = self.previous_slot.unwrap_or(requested);
+                let base = if last > scheduled + self.interval / 2 {
+                    last
+                } else {
+                    scheduled
+                };
+                at = at.max(base + self.interval);
+            }
+        }
+        self.previous_slot = Some(at);
+        at
+    }
+}

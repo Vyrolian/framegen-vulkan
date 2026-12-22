@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! One source clock and one sequence of absolute worker targets per swapchain.
-use super::batch::MAX;
+use super::slots::MAX;
 use fgvk_policy::{
     pacing::{CapMode, Pacer},
     source::RateChange,
@@ -127,44 +127,6 @@ impl Clock {
     }
 }
 
-/// Absolute worker deadlines. Only the generated slots of an early
-/// just-in-time batch move inward. The real keeps its readiness-based slot.
-pub(super) struct Slots {
-    times: [Instant; MAX],
-    guard: Duration,
-}
-
-impl Slots {
-    pub(super) fn new(
-        mut times: [Instant; MAX],
-        count: usize,
-        just_in_time: bool,
-        previous: Option<Instant>,
-    ) -> Self {
-        let interval = if count > 1 {
-            times[1].duration_since(times[0])
-        } else {
-            Duration::ZERO
-        };
-        let guard = interval / 4;
-        if let Some(last) = previous.filter(|_| just_in_time && !interval.is_zero()) {
-            let start = times[0].max(last + guard);
-            let shift = start - times[0];
-            let shortfall = interval.saturating_sub(start - last);
-            let compression = shortfall / count as u32;
-            for (index, slot) in times[..count].iter_mut().enumerate() {
-                *slot += shift + compression * (count - 1 - index) as u32;
-            }
-        }
-        Self { times, guard }
-    }
-
-    pub(super) fn target(&self, index: usize, previous: Option<Instant>) -> Instant {
-        let at = self.times[index];
-        previous.map_or(at, |last| at.max(last + self.guard))
-    }
-}
-
 pub(super) fn wait_until(at: Instant) {
     while let Some(left) = at.checked_duration_since(Instant::now()) {
         if left.is_zero() {
@@ -177,30 +139,6 @@ pub(super) fn wait_until(at: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn early_slots_share_the_window_and_late_slots_keep_their_spacing() {
-        let last = Instant::now();
-        let ms = Duration::from_millis;
-        let plan = |first: u64| std::array::from_fn(|i| last + ms(first + i as u64 * 8));
-        let early = Slots::new(plan(2), 3, true, Some(last));
-        assert_eq!(
-            early.times[..3],
-            [last + ms(6), last + ms(12), last + ms(18)]
-        );
-        assert_eq!(early.target(2, Some(last + ms(17))), last + ms(19));
-        let guarded = Slots::new(plan(0), 2, true, Some(last));
-        assert_eq!(guarded.times[..2], [last + ms(5), last + ms(10)]);
-        for count in 2..=MAX {
-            assert_eq!(
-                Slots::new(plan(10), count, true, Some(last)).times,
-                plan(10)
-            );
-            assert_eq!(Slots::new(plan(4), count, false, Some(last)).times, plan(4));
-        }
-        let warmup = Slots::new([last; MAX], 1, true, Some(last));
-        assert_eq!(warmup.target(0, Some(last)), last);
-    }
 
     #[test]
     fn source_deadline_and_worker_phase_are_independent() {

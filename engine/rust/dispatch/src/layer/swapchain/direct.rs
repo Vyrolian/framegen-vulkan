@@ -5,10 +5,12 @@
 //! separate presentation fence and binary wait per lower image.
 mod batch;
 mod generation;
+mod gpu;
 pub(in crate::layer) use generation::Profiles;
 mod output;
 mod readback;
 mod route;
+mod slots;
 mod support;
 mod timing;
 use super::{State, FAILED};
@@ -102,6 +104,7 @@ pub(super) struct Factory {
     pub(super) sharing: Option<[u32; 2]>,
     interrupt: Arc<Mutex<Option<Interrupt>>>,
     device: ash::Device,
+    clock: Option<gpu::Clock>,
     support: support::Queries,
     memory: vk::PhysicalDeviceMemoryProperties,
     queues: Vec<vk::Queue>,
@@ -193,7 +196,7 @@ impl Factory {
                     value
                         .parse::<usize>()
                         .ok()
-                        .filter(|n| (2..=batch::MAX).contains(n))
+                        .filter(|n| (2..=slots::MAX).contains(n))
                         .ok_or(UNSUPPORTED)?,
                 ),
                 Err(std::env::VarError::NotPresent) => None,
@@ -216,6 +219,7 @@ impl Factory {
                 group_size,
                 health: Health::default(),
                 sharing: None,
+                clock: gpu::Clock::load(instance, physical, lower),
                 interrupt: Arc::new(Mutex::new(interrupt)),
                 device,
                 support: support::Queries::load(instance, physical)?,
@@ -337,8 +341,15 @@ impl Factory {
                 return Err(error);
             }
         };
+        let trace = state.origins.trace(app.surface);
+        if self.sharing.is_some() {
+            if let (Some(clock), Some(trace)) = (self.clock, trace.as_ref()) {
+                // SAFETY: the device and timestamp-capable mixed family are live.
+                resources.gpu = unsafe { gpu::Queries::new(&self.device, clock, trace) };
+            }
+        }
         let direct = Direct {
-            trace: state.origins.trace(app.surface),
+            trace,
             owner: self.clone(),
             pool,
             resources,
@@ -410,6 +421,7 @@ struct Storage {
     allocations: Vec<vk::DeviceMemory>,
     targets: Vec<Destination>,
     slots: [CopySlot; SLOTS],
+    gpu: Option<gpu::Queries>,
     overlap: Option<generation::Overlap>,
     bridges: Vec<Bridge>,
     generator: Option<generation::Exchange>,
@@ -599,6 +611,9 @@ impl Storage {
             for slot in self.slots {
                 slot.free(device);
             }
+            if let Some(gpu) = self.gpu {
+                gpu.free(device);
+            }
             for t in self.targets {
                 device.destroy_fence(t.presented, None);
                 device.destroy_semaphore(t.copied, None);
@@ -668,6 +683,9 @@ impl Direct {
         // prove the acquire signal completed and the copy consumed it.
         unsafe {
             d.wait_for_fences(&[slot.copy, slot.ready], true, TIMEOUT)?;
+            if let (Some(gpu), Some(trace)) = (&mut self.resources.gpu, &self.trace) {
+                gpu.collect(d, self.drained, trace);
+            }
             if let Some(readback) = &slot.readback {
                 readback.verify(
                     d,
@@ -728,6 +746,9 @@ impl Direct {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            if let Some(gpu) = &self.resources.gpu {
+                gpu.begin(d, r.command, slot);
+            }
             copy::transfer(
                 d,
                 r.command,
@@ -741,6 +762,9 @@ impl Direct {
                 },
                 generated && self.owner.sharing.is_none(),
             );
+            if let Some(gpu) = &self.resources.gpu {
+                gpu.end(d, r.command, slot);
+            }
             if let Some(readback) = &r.readback {
                 readback.record(d, r.command, target.image);
             }

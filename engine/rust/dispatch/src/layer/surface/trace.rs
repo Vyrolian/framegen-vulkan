@@ -75,6 +75,7 @@ impl Capture {
             observer,
             source: 0,
             arrival: 0,
+            copy: CopyTimes::default(),
         })
     }
 }
@@ -87,8 +88,26 @@ struct Tag {
     generated: usize,
 }
 
+#[derive(Default, Clone, Copy)]
+struct CopyTimes {
+    begin: u64,
+    submitted: u64,
+}
+
 enum Record {
-    Output(Tag, u64, u64, u64, i32, bool),
+    Output(Tag, u64, CopyTimes, u64, u64, i32, bool),
+    Gpu {
+        context: u64,
+        ordinal: u64,
+        ticks: [u64; 2],
+        period: f32,
+    },
+    Calibration {
+        context: u64,
+        ticks: u64,
+        host: u64,
+        deviation: u64,
+    },
     Presented(Tag, u64, u32, u32, u32, u64),
     Discarded(Tag),
     End(u32, u64),
@@ -98,6 +117,10 @@ impl Record {
     fn write(self, file: &mut impl Write) -> io::Result<()> {
         let tag = match self {
             Self::Output(t, ..) | Self::Presented(t, ..) | Self::Discarded(t) => t,
+            Self::Gpu { context, ordinal, ticks: [begin, end], period } => return writeln!(file,
+                "framegen-vulkan: Rust pacing context={context} ordinal={ordinal} event=copy-gpu begin_ticks={begin} end_ticks={end} period_ns={period}"),
+            Self::Calibration { context, ticks, host, deviation } => return writeln!(file,
+                "framegen-vulkan: Rust pacing context={context} event=calibration gpu_ticks={ticks} monotonic_ns={host} max_deviation_ns={deviation}"),
             Self::End(pending, missed) => {
                 return writeln!(
                 file,
@@ -113,12 +136,12 @@ impl Record {
         } = tag;
         write!(file,"framegen-vulkan: Rust pacing context={context} source={source} ordinal={ordinal} generated={generated} ")?;
         match self {
-            Self::Output(_, arrival, start, end, result, requested) =>
-                writeln!(file,"event=output arrival_ns={arrival} started_ns={start} finished_ns={end} result={result} feedback={}",u8::from(requested)),
+            Self::Output(_, arrival, CopyTimes {begin, submitted}, start, end, result, requested) =>
+                writeln!(file,"event=output arrival_ns={arrival} copy_begin_ns={begin} copy_submit_return_ns={submitted} started_ns={start} finished_ns={end} result={result} feedback={}",u8::from(requested)),
             Self::Presented(_, time, clock, refresh, flags, sequence) =>
                 writeln!(file,"event=presented presented_ns={time} clock_id={clock} refresh_ns={refresh} flags={flags} sequence={sequence}"),
             Self::Discarded(_) => writeln!(file,"event=discarded"),
-            Self::End(..) => unreachable!(),
+            Self::End(..) | Self::Gpu {..} | Self::Calibration {..} => unreachable!(),
         }
     }
 }
@@ -235,8 +258,39 @@ pub(in crate::layer) struct Trace {
     context: u64,
     source: u64,
     arrival: u64,
+    copy: CopyTimes,
 }
 impl Trace {
+    pub(in crate::layer) fn gpu_enabled() -> bool {
+        enabled("FGVK_PACING_PROFILE") && enabled("FGVK_PACING_PROFILE_GPU_SPLIT")
+    }
+
+    pub(in crate::layer) fn copy_begin(&mut self) {
+        self.copy.begin = now();
+    }
+
+    pub(in crate::layer) fn copy_submitted(&mut self) {
+        self.copy.submitted = now();
+    }
+
+    pub(in crate::layer) fn gpu(&self, ordinal: u64, ticks: [u64; 2], period: f32) {
+        self.sink.send(Record::Gpu {
+            context: self.context,
+            ordinal,
+            ticks,
+            period,
+        });
+    }
+
+    pub(in crate::layer) fn calibration(&self, [ticks, host]: [u64; 2], deviation: u64) {
+        self.sink.send(Record::Calibration {
+            context: self.context,
+            ticks,
+            host,
+            deviation,
+        });
+    }
+
     pub(in crate::layer) fn source(&mut self) {
         self.source += 1;
         self.arrival = now();
@@ -264,6 +318,7 @@ impl Trace {
         self.sink.send(Record::Output(
             tag,
             self.arrival,
+            self.copy,
             start,
             now(),
             result.as_raw(),

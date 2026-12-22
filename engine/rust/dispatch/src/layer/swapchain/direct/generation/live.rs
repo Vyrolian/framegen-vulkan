@@ -347,8 +347,8 @@ impl Live {
         Ok(count)
     }
 
-    // The first copy already waits on this value on the GPU. This bounded
-    // observation only places the worker clock and holds no queue lock.
+    // As in beginDeferredPresentBatch, time the batch against its last
+    // generated signal. The bounded observation holds no queue lock.
     pub(in crate::layer::swapchain::direct) fn observe_ready(
         &self,
         device: &ash::Device,
@@ -361,17 +361,13 @@ impl Live {
         }
         let active = self.runtime.active();
         let semaphores = [active.timeline];
-        let Ok(first) = active.outputs.value(0) else {
-            return Ok(());
-        };
-        let values = [first];
+        let values = [active.outputs.ready()?];
         let wait = vk::SemaphoreWaitInfo::default()
             .semaphores(&semaphores)
             .values(&values);
         // SAFETY: the worker owns the live exchange until delivery completes.
-        // The provider already submitted this output's signal.
-        // Even a missed observation must continue to present the prepared
-        // image. The normal GPU waits and lower present own error recovery.
+        // The provider already submitted the batch's final signal.
+        // A timeout leaves delivery protected by the normal GPU waits.
         match unsafe { device.wait_semaphores(&wait, period.min(50_000_000)) } {
             Err(vk::Result::ERROR_DEVICE_LOST) => Err(vk::Result::ERROR_DEVICE_LOST),
             _ => Ok(()),

@@ -8,7 +8,12 @@ pub fn reference(name: &str) -> String {
     let include = std::env::var_os("FGVK_VULKAN_HEADERS_INCLUDE_DIR")
         .unwrap_or_else(|| format!("../../build/vulkan-headers/{revision}/include").into());
     let status = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "c++".into()))
-        .args(["-std=c++20", "-I../../fgvk-render/src", "-I"])
+        .args([
+            "-std=c++20",
+            "-I../../fgvk-render/src",
+            "-I../../fgvk-common/include",
+            "-I",
+        ])
         .arg(include)
         .arg(format!("tests/{name}.cpp"))
         .arg("-o")

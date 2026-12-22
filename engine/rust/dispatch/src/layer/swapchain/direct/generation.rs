@@ -156,6 +156,11 @@ struct Outputs {
 }
 
 impl Outputs {
+    // Host pacing observes the batch. Each GPU copy waits for its own slot.
+    fn ready(self) -> Result<u64> {
+        self.value(self.count.checked_sub(1).ok_or(FAILED)?)
+    }
+
     fn value(self, slot: usize) -> Result<u64> {
         if slot >= self.count {
             return Err(FAILED);
@@ -501,7 +506,7 @@ impl Generator {
                 source: signal,
                 count,
             };
-            if count != 0 && self.outputs.value(count - 1)? != self.release {
+            if count != 0 && self.outputs.ready()? != self.release {
                 return Err(FAILED);
             }
         }
@@ -693,7 +698,7 @@ impl Direct {
 mod tests {
     use super::*;
     #[test]
-    fn wait_for_each_output_instead_of_the_last() {
+    fn host_observes_the_batch_and_gpu_waits_for_each_output() {
         for count in 0..=4 {
             let outputs = Outputs {
                 source: 0x1_0000_0001,
@@ -703,6 +708,14 @@ mod tests {
                 assert_eq!(outputs.value(slot), Ok(0x1_0000_0002 + slot as u64));
             }
             assert_eq!(outputs.value(count), Err(FAILED));
+            assert_eq!(
+                outputs.ready(),
+                if count == 0 {
+                    Err(FAILED)
+                } else {
+                    Ok(0x1_0000_0001 + count as u64)
+                }
+            );
         }
         assert_eq!(
             Outputs {

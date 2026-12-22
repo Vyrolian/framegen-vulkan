@@ -53,6 +53,29 @@ grep -F 'Rust pacing writer ok=true dropped=0' "$work/attached"
 # Both SUCCESS and SUBOPTIMAL_KHR enqueue the image during replacement.
 test "$(grep -Ec 'event=output .* result=(0|1000001003) feedback=0$' "$work/trace")" -eq 18
 test "$(grep -c 'generated=0 event=output' "$work/trace")" -eq 10
+# At 40 Hz with 3 outputs, a slot is 8.33 ms. Check that both the second
+# generated frame and the real start copying in their own slot. Allow a
+# delayed wake or a long acquire in one batch during swapchain replacement.
+awk '
+/event=output / {
+    for (i = 4; i <= NF; ++i) {
+        split($i, pair, "=")
+        field[pair[1]] = pair[2]
+    }
+    begin = field["copy_begin_ns"] + 0
+    submitted = field["copy_submit_return_ns"] + 0
+    start = field["started_ns"] + 0
+    if (!(field["arrival_ns"] <= begin && begin <= submitted && submitted <= start && start <= field["finished_ns"])) exit 1
+    context = field["context"]
+    kind = field["generated"]
+    if (prev[context] == field["source"] && begin - last[context] > 4000000 && start - submitted < 4000000)
+        paced[context, kind]++
+    prev[context] = field["source"]
+    last[context] = start
+}
+END {
+    for (id in prev) if (!paced[id, 2] || !paced[id, 0]) exit 1
+}' "$work/trace"
 for index in 1 2; do
     test "$(grep -c "generated=$index event=output" "$work/trace")" -eq 4
 done
