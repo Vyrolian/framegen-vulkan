@@ -298,6 +298,10 @@ void fitVertex(ivec2 site,vec4 scene){
     if(pan && timestamp==.5){
         recoverPanEdge(vec2(q),scene.x==PAN,node,fade);
         if(scene.x==PAN && fade>=0.)recoverSubject(q,node,fade);
+        // Hold interface marks where the fitted motion would carry them along with the scene.
+        vec4 field=panAt(vec2(q));
+        float hold=smoothstep(.1,.5,-field.w)*smoothstep(.25,.5,length(node.xy)/max(1.,length(field.xy)));
+        if(hold>0.)fade=max(max(fade,0.),hold);
     }
 #endif
     imageStore(result,site,node);

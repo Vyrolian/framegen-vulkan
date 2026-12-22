@@ -536,6 +536,26 @@ vec2 exposedCamera(ivec2 mid,ivec2 size,int lane,vec2 local){
     return exposed?pan:local;
 }
 
+// Translucent interface marks change colour with the scene behind them, so equal pixels cannot find them. Their
+// outlines still have the same gradient at the same screen position in both sources. Use only the gradient along the
+// motion: a long edge parallel to the pan also stays in place.
+float fixedMarks(vec2 at,vec2 motion,int lane){
+    vec2 dir=normalize(motion);
+    // Count strong gradients, then those that stay in place.
+    vec2 sum=vec2(0.);
+    vec2 inv=1./vec2(2560.,1440.);
+    for(int i=0;i<8;i++){
+        int k=lane+32*i;
+        vec2 p=floor(at)+(vec2(k%16,k/16)-7.5)*2.;
+        vec4 a=textureGather(first,p*inv,1),b=textureGather(last,p*inv,1);
+        float x=dot(vec2(a.y+a.z-a.x-a.w,a.x+a.y-a.w-a.z),dir),y=dot(vec2(b.y+b.z-b.x-b.w,b.x+b.y-b.w-b.z),dir);
+        float peak=max(abs(x),abs(y));
+        if(peak>.05)sum+=vec2(1.,float(abs(x-y)<.5*peak));
+    }
+    sum=subgroupAdd(sum);
+    return smoothstep(7.,14.,sum.y)*smoothstep(.35,.55,sum.y/max(1.,sum.x));
+}
+
 // Use the spare camera grid during a pan. Each subgroup votes over a
 // wide area like estimate.comp, then checks for fixed detail locally.
 // Four subgroups per stroke workgroup cover the 112x58 grid once.
@@ -570,7 +590,10 @@ void cameraField(ivec2 size){
         still=float(rgbDistance(textureLod(first,uv,0).rgb,textureLod(last,uv,0).rgb)<.006);
     }
     float fixedArea=subgroupAdd(still);
-    if(lane==0)imageStore(outputChoice,at+cameraOrigin,vec4(motion,smoothstep(.2,3.,fixedArea),wide));
+    float mark=length(motion)>68.?fixedMarks((vec2(mid)+.5)/vec2(size)*vec2(2560.,1440.),motion,lane):0.;
+    // A negative w holds a screen-fixed mark in place.
+    if(mark>0.)wide=-mark;
+    if(lane==0)imageStore(outputChoice,at+cameraOrigin,vec4(motion,max(mark,smoothstep(.2,3.,fixedArea)),wide));
 }
 
 // Score a 3x3 patch in both sources. Contrast must be present on

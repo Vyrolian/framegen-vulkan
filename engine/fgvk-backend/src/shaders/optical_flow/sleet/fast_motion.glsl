@@ -37,6 +37,12 @@ void resolveFast(ivec2 p,PanelEdge edge,ivec2 origin,ivec2 here,vec4 scene){
         nodes[j]=vec4(v.xy*pixel,v.z,.05+v.w*v.w);
         fade[j]=texelFetch(relightField,site+secondGrid,0).x;
     }
+#if defined(SLEET_PAN_LAYERS) && defined(SLEET_PAN_EDGE)
+    // The two-layer blend compares both sources. A strip recovered from the row's motion has only one.
+    bool oneSource=isPan(scene) && sceneAt(vec2(p)+1.).w>.5 && any(lessThan(fade,vec4(0.)));
+#else
+    const bool oneSource=false;
+#endif
     // Each 2x2 block shares its vertices. Reuse the registers across
     // pixels while keeping the four pairs of texture reads independent.
     [[dont_unroll]] for(int k=0;k<4;k++){
@@ -91,7 +97,7 @@ void resolveFast(ivec2 p,PanelEdge edge,ivec2 origin,ivec2 here,vec4 scene){
         }
 #endif
 #ifdef SLEET_PAN_LAYERS
-        if(isPan(scene))color=blendPanLayers(uv,layers,color,a,b,coverage);
+        if(isPan(scene) && !oneSource)color=blendPanLayers(uv,layers,color,a,b,coverage);
 #endif
         if(edge.overlaps){
             float across=panelDistance(q.x,edge.left);
