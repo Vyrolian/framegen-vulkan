@@ -128,6 +128,16 @@ vec4 panAt(vec2 loc){
 // over a wider area, so allow the full reach.
 void recoverPanEdge(vec2 loc,bool turn,inout vec4 node,inout float fade){
     vec4 field=panAt(loc);
+    // Each row votes alone, so its speed can jump. Smooth it over the neighbouring rows that also used a row vote.
+    if(field.w>.5){
+        vec3 sum=vec3(field.xy,1.)*1.5;
+        for(int i=1;i<=3;i++)for(int s=-1;s<=1;s+=2){
+            vec4 near=panAt(loc+vec2(0.,float(s*i)*23.));
+            float w=step(.5,near.w)*(1.-.2*float(i));
+            sum+=vec3(near.xy,1.)*w;
+        }
+        field.xy=sum.xy/sum.z;
+    }
     vec2 cam=field.xy;
     float speed=length(cam);
     vec2 halfSize=outputSize*.5;

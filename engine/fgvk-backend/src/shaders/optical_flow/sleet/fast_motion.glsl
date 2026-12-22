@@ -75,6 +75,14 @@ void resolveFast(ivec2 p,PanelEdge edge,ivec2 origin,ivec2 here,vec4 scene){
             disagreement+=error*weight;
         }
         color/=mass;
+#ifdef SLEET_PAN_EDGE
+        // Neighbouring rows of a recovered strip move at different speeds. Separate projections would mix offset
+        // copies of the same source, so interpolate the displacement and read it once.
+        if(oneSource && all(lessThan(fade,vec4(0.))) && nodes[0].z==nodes[1].z && nodes[0].z==nodes[2].z && nodes[0].z==nodes[3].z){
+            vec2 move=mix(mix(nodes[0].xy,nodes[1].xy,h.x),mix(nodes[2].xy,nodes[3].xy,h.x),h.y);
+            color=nodes[0].z<.5?textureLod(first,uv+TO_FIRST(move),0).rgb:textureLod(last,uv-TO_LAST(move),0).rgb;
+        }
+#endif
         // Move towards screen space only by the improvement it offers
         // over the weighted projection error. Keep at least 35% of the
         // moving image on ambiguous edges. Fade at timed endpoints.
