@@ -622,20 +622,24 @@ The test client in FIFO under headless KWin at 60 Hz, one run each on the RTX 40
 
 40 FPS cannot be even on a fixed 60 Hz display. No output was skipped, and validation reported the same messages with and without it.
 
-Cyberpunk 2077 benchmark on the real 240 Hz display, one run each. The plain runs were on Umbriel and the timed ones on KWin 6.8.4, so the compositor differs too:
+Cyberpunk 2077 benchmark on the real 240 Hz display, one run each, FIFO on Umbriel and on KWin 6.8.4. The plain KWin run with VRR reached 81.8 real FPS and the others 83 to 84.5, so its spread is not comparable in detail:
 
 | Run | Midpoint error median, p95, p99 | Simulation to screen, median | Outputs not shown |
 | --- | --- | --- | --- |
-| Plain, VRR off, 2x | 1835, 2338, 2781 µs | 31.8 ms | 0 of 10730 |
-| Timed, VRR off, 2x | 1944, 2388, 2849 µs | 37.7 ms | 50 of 10852 |
-| Plain, VRR on, 2x | 76, 322, 592 µs | 30.9 ms | 0 of 10680 |
-| Timed, VRR on, 2x | 102, 430, 848 µs | 34.4 ms | 0 of 10832 |
-| Timed, VRR off, 4x | 72, 298, 2258 µs | 43.8 ms | 119 of 15356 |
+| Umbriel, plain, VRR off, 2x | 1835, 2338, 2781 µs | 31.8 ms | 0 of 10730 |
+| KWin, plain, VRR off, 2x | 1922, 2375, 2764 µs | 37.0 ms | 28 of 10790 |
+| KWin, timed, VRR off, 2x | 1944, 2388, 2849 µs | 37.7 ms | 50 of 10852 |
+| Umbriel, plain, VRR on, 2x | 76, 322, 592 µs | 30.9 ms | 0 of 10680 |
+| KWin, plain, VRR on, 2x | 82, 527, 1047 µs | 32.9 ms | 0 of 10508 |
+| KWin, timed, VRR on, 2x | 102, 430, 848 µs | 34.4 ms | 0 of 10832 |
+| KWin, timed, VRR off, 4x | 72, 298, 2258 µs | 43.8 ms | 119 of 15356 |
 
 The driver passes each time to `wp_commit_timer_v1.set_timestamp` unchanged, next to the FIFO barrier. The rest happens in KWin:
 
-- **Lost outputs.** KWin clears the FIFO barrier when it has painted an output, not when the display has shown it. Without VRR it lets two painted frames wait for the display, and `DrmCommitThread::optimizeCommits` merges them if the first one missed its refresh. The first is then never shown. In the logs all but one of the lost outputs had their refresh directly before that of the output after them, which fits. With VRR only one frame may wait, and none was lost. `KWIN_DRM_DISABLE_TRIPLE_BUFFERING=1` sets the same limit without VRR, not tested. Whether KWin loses plain FIFO outputs as well is open. `VKD3D_DISABLE_EXTENSIONS=VK_EXT_present_timing` turns the times off for one launch.
-- **Early outputs with VRR.** KWin starts to paint ahead of the time by its estimate of the paint duration plus its margins, and flips as soon as it is done. The outputs appeared about 1.5 ms early, by an amount that varies with the paint duration.
+- **Lost outputs.** KWin clears the FIFO barrier when it has painted an output, not when the display has shown it. Without VRR it lets two painted frames wait for the display, and `DrmCommitThread::optimizeCommits` merges them if the first one missed its refresh. The first is then never shown. In the logs all but one of the lost outputs had their refresh directly before that of the output after them, which fits. With VRR only one frame may wait, and none was lost. `KWIN_DRM_DISABLE_TRIPLE_BUFFERING=1` sets the same limit without VRR, not tested. KWin loses plain FIFO outputs in the same way, and in both modes it lost 15 to 20% of them in the first 30 seconds of a session at up to about 225 outputs per second. `VKD3D_DISABLE_EXTENSIONS=VK_EXT_present_timing` turns the times off for one launch.
+- **Early outputs with VRR.** KWin starts to paint ahead of the time by its estimate of the paint duration plus its margins, and flips as soon as it is done. The outputs appeared about 1.5 ms early, by an amount that varies with the paint duration. Without a time KWin showed them about 1.1 ms after they were sent.
+
+The times added about 0.7 ms of latency without VRR and 1.5 ms with it. They showed no clear gain in midpoint error on this display.
 
 ### Vulkan 1.2 application baseline
 
