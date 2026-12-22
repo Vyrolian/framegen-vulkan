@@ -249,7 +249,7 @@ private:
 
 // The parts of low_latency that one present uses. It is on for a capped swapchain with
 // frame generation. `justInTime` starts each released output batch at
-// its own readiness (L2, L3: batch_phase.hpp and the worker). `releaseDelay` runs the
+// its own readiness in the worker. `releaseDelay` runs the
 // controller above with its holds: the release point moves by the delay, the DXVK
 // token is recorded and the native acquire fallback holds. The GPU release (L5,
 // GpuReleasePredictor or GpuSteppingHold) runs with `releaseDelay` too. While the

@@ -26,7 +26,6 @@ const BASE: Profile<'static> = Profile {
     },
     enabled: true,
     base_fps_cap: 60,
-    batch_hold: false,
     real_present_lead: false,
 };
 const ROOM: Context = Context {
@@ -167,7 +166,6 @@ fn replacement_keeps_new_live_edits_and_requires_both_completion_proofs() {
     assert!(rt.edit(0, GROW, 2).superseded.is_none());
     let newer = Profile {
         base_fps_cap: 85,
-        batch_hold: true,
         ..GROW
     };
     let _ = rt.edit(450 * MS, newer, 3);

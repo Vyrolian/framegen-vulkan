@@ -40,7 +40,6 @@ frame_generation_provisioned = true
 frame_generation_enabled = true
 swapchain_image_count_compatibility = false
 base_fps_cap = 0
-batch_hold = false # experimental; true holds each output batch about 2 ms after its frames are ready
 ultra_performance = false
 flow_scale = 0.85
 performance_mode = true
@@ -72,7 +71,6 @@ ConfigFile::ConfigFile() {
         .swapchain_image_count_compatibility =
             GameConfDefaults::swapchainImageCountCompatibility,
         .base_fps_cap = GameConfDefaults::baseFpsCap,
-        .batch_hold = GameConfDefaults::batchHold,
         .ultra_performance = GameConfDefaults::ultraPerformance,
         .flow_scale = 0.85F,
         .performance_mode = true,
@@ -174,7 +172,6 @@ namespace {
                     GameConfDefaults::swapchainImageCountCompatibility
                 ),
             .base_fps_cap = tbl["base_fps_cap"].value_or(GameConfDefaults::baseFpsCap),
-            .batch_hold = tbl["batch_hold"].value_or(GameConfDefaults::batchHold),
             .ultra_performance = tbl["ultra_performance"].value_or(
                 GameConfDefaults::ultraPerformance
             ),
@@ -223,7 +220,6 @@ namespace {
             conf.swapchain_image_count_compatibility
         );
         profile.insert("base_fps_cap", static_cast<int64_t>(conf.base_fps_cap));
-        profile.insert("batch_hold", conf.batch_hold);
         profile.insert("ultra_performance", conf.ultra_performance);
         profile.insert("flow_scale", conf.flow_scale);
         profile.insert("performance_mode", conf.performance_mode);
@@ -254,7 +250,6 @@ namespace {
             .swapchain_image_count_compatibility =
                 GameConfDefaults::swapchainImageCountCompatibility,
             .base_fps_cap = GameConfDefaults::baseFpsCap,
-            .batch_hold = GameConfDefaults::batchHold,
             .ultra_performance = GameConfDefaults::ultraPerformance,
             .flow_scale = GameConfDefaults::flowScale,
             .performance_mode = GameConfDefaults::performanceMode,

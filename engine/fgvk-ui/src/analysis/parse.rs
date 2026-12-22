@@ -56,7 +56,6 @@ impl Capture {
                         .round() as u64,
                     configured_cap: number(fields, "configured_base_cap_fps").unwrap_or(0),
                     mode: number(fields, "present_mode").unwrap_or(u8::MAX),
-                    hold: field(fields, "batch_hold") == Some("1"),
                     correction: field(fields, "real_lead")
                         .or_else(|| field(fields, "real_offset_auto"))
                         == Some("1"),

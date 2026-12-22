@@ -309,7 +309,7 @@ namespace fgvk::layer {
         /// complete source window without those holds so faster work cannot
         /// remain hidden behind the old phase. Within-batch spacing stays on.
         ///
-        /// justInTime (BH3, detachedReadyBatchJustInTime): the worker starts the
+        /// justInTime (detachedReadyBatchJustInTime): the worker starts the
         /// batch at its own readiness, so its nominal first output is `now` and
         /// it takes no chained phase hold (see chainDetachedOutputs). A
         /// synchronous batch ignores it.
@@ -351,7 +351,7 @@ namespace fgvk::layer {
         /// that cadence is proven, return nullopt so the caller's ready-output
         /// path carries the warm-up.
         ///
-        /// justInTime (low_latency or batch_hold): the batch's nominal first
+        /// justInTime: the batch's nominal first
         /// output is `now`, and the worker starts it at the batch's own readiness
         /// instead of after the previous batch's planned output phase.
         [[nodiscard]] std::optional<OutputBatch> scheduleReleasedOutputs(
@@ -482,8 +482,8 @@ namespace fgvk::layer {
         /// thread, where any join stalls later game submissions. Bound the
         /// phase hold to three quarters of a slot and shorten only that gap.
         ///
-        /// justInTime batches (released or detached ready batches with low_latency
-        /// or batch_hold, BH3) take no such hold and count no requalification: their nominal first output is `now`, and the
+        /// Just-in-time batches skip this hold and count no requalification.
+        /// Their nominal first output is `now`, and the
         /// worker moves it to readiness. lastOutputAt, readyOutputCount and
         /// readyOutputHold are still written, so a later batch that is not
         /// just-in-time chains from the same bookkeeping. readyOutputHold is

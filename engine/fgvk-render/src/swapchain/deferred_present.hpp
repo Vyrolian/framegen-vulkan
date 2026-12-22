@@ -2,7 +2,6 @@
 #pragma once
 
 #include "generated_frame_plan.hpp"
-#include "swapchain/batch_phase.hpp"
 #include "swapchain/copy_phase.hpp"
 #include "swapchain/commit_timing.hpp"
 #include "swapchain/deferred_present_queue.hpp"
@@ -153,11 +152,6 @@ public:
         // The batch started at its own readiness (Readiness::justInTime). Its readiness shift is
         // not carried into the planned phase of the next batch.
         bool justInTime{};
-        // BH2: the batch took the phase-locked hold (Readiness::batchHold), just in time or not.
-        bool held{};
-        // Diagnostics only: the batch's start minus its readiness, from the phase lock. Zero for
-        // a batch that took no hold and for a readiness miss.
-        Clock::duration batchPhaseHold{};
         // Presented generated outputs whose following real output in the same batch
         // started less than outputInterval/2 after the generated start.
         [[nodiscard]] size_t compressedGeneratedPairs() const {
@@ -188,13 +182,9 @@ public:
         // admitted. Its first planned slot can chain from the previous batch's
         // last output, and late readiness gets one bounded extension.
         bool overlap{};
-        // Just in time: released batches with low_latency or batch_hold, and detached ready batches with
-        // low_latency or batch_hold (BH3). The first output starts at a phase-locked time just after the batch's
-        // readiness. With batch hold, the phase lock sets the start. Without it, an early batch can
-        // spread its timing across the generated slots (see run()).
+        // Start at readiness with a quarter-interval guard after the last real.
+        // Early generated outputs can share the time up to the real slot.
         bool justInTime{};
-        // batch_hold: the phase lock adds its 2 ms margin to the batch's start, just in time or not.
-        bool batchHold{false};
         bool acquireAtDeadline{};
         // TF1: FIFO with late acquire keeps every output in order; a generated output waits for its lower image.
         // trueFifo (FIFO only) also drives the game hold.
@@ -982,12 +972,6 @@ private:
     RealPresentLead realPresentLead;
     std::optional<uint64_t> realLeadState;
     bool realLeadOn{};
-    // L3, worker thread only: the phase of consecutive
-    // batches that take the hold (BH2: just in time or not, with batch_hold on).
-    BatchPhaseLock batchPhase;
-    // BH2, worker thread only: whether the batch that last reached batchPhase was just in time.
-    // A change between just in time and not starts the next batch from no phase.
-    bool batchPhaseJustInTime{};
     uint64_t markerCursor{};
 
     // Refresh the lead setting at the start of each batch.

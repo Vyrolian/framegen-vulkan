@@ -8,6 +8,10 @@ Optical flow stays outside the rewrite. Keep existing implementations, shaders, 
 
 For each step, record observable inputs, outputs, failure behavior and invariants here before implementation. Write independent examples, then compare with the named C++ owners. Resolve differences against the contract before changing either side. Keep reference code in tests only. Run `scripts/dev.sh test-rust-renderer` for the first step with Cargo and a C++20 compiler. No game, driver or licensed DLL is required.
 
+## Retired timing option
+
+Ignore the former `batch_hold` key in existing profiles. Use the previous default timing for every profile, including after a reload or swapchain replacement. Apply no extra two-millisecond delay after readiness. Preserve source caps, just-in-time spacing, chained scheduling, the minimum gap after a late output and FIFO backpressure. Keep the settings window's ordinary preservation of unknown TOML keys. Renderer configuration exports and pacing diagnostics omit the retired fields.
+
 ## Ownership and sequence
 
 1. **Fixed ordered presentation policy** owns decisions per swapchain. A safe, allocation-free crate accepts counts, timestamps and outcomes. Time is supplied by the caller in monotonic nanoseconds. No clock reads, Vulkan calls, blocking, logging, environment or global state. The detailed contract follows. This is the first implementation on this branch.
@@ -116,7 +120,7 @@ This boundary starts with a matched, validated profile. The parser, game matchin
 
 - Preserve the save independently of what can apply now. Project provisioning, image-count compatibility and backend identity from startup. While a current profile exists keep its GPU and Ultra values. A pending Ultra change also pins its saved scale and model choice. When creating another swapchain against an existing backend, keep that backend's GPU and Ultra baseline.
 - Represent only validated multipliers 2 through 5. Reserve multiplier minus one outputs while provisioned. Active demand and effective cap are both zero when generation is off. Use the effective model and scale for resource equality. Ultra forces the lighter model and 0.7 scale. Only one pacing enum value exists in this baseline.
-- Classify pending process and swapchain changes independently of live changes. Merge unrelated edits, including batch hold and pacing correction, without resetting unrelated state. An effective model or scale change, or capacity growth, can prepare privately when the backend, images, format and pool permit. Lower headroom is returned images beyond the application minimum. Existing capacity always fits. Keep incompatible fields at applied values. Enabling without resources is deferred.
+- Classify pending process and swapchain changes independently of live changes. Merge unrelated edits, including pacing correction, without resetting unrelated state. An effective model or scale change, or capacity growth, can prepare privately when the backend, images, format and pool permit. Lower headroom is returned images beyond the application minimum. Existing capacity always fits. Keep incompatible fields at applied values. Enabling without resources is deferred.
 - Match the call site for resets. A changed effective cap or enable switch resets the pacer. Multiplier or effective cap changes clear transient acquisition pressure and recovery. Enabling starts three history submissions and disabling cancels warm-up. On ordered transport only enabling or an active multiplier change arms the one-shot transport permission. This last rule follows `Swapchain::updateProfile`, which is narrower than the general recovery description for cap-only changes.
 
 ### Private replacement and recreation

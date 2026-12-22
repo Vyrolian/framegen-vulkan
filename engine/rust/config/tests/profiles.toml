@@ -20,7 +20,6 @@ active_in = ["app.exe", "sample"]
 gpu = "card"
 multiplier = 3
 base_fps_cap = 60
-batch_hold = true
 swapchain_image_count_compatibility = true
 performance_mode = true
 flow_scale = 0.75

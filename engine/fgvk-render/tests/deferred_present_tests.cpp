@@ -3944,7 +3944,7 @@ struct ReleasedPair {
 // B is admitted while A is still outputting and can start with generated copies.
 ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds readyB,
         const bool generated = false,
-        const bool batchHold = true, const bool acquireAtDeadline = false,
+        const bool acquireAtDeadline = false,
         const size_t secondCount = 2, const std::chrono::milliseconds interval = 8ms,
         const PFN_vkAcquireNextImageKHR secondGeneratedAcquire = copyAcquire) {
     auto queue = std::make_shared<DeferredPresentQueue>();
@@ -3967,7 +3967,7 @@ ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds
     }
     expect(worker.beginBatch(2, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31),
             .value = 1, .wait = readyAtInstant, .deadline = pair.start + 1s, .overlap = true,
-            .justInTime = justInTime, .batchHold = batchHold, .outputInterval = interval}),
+            .justInTime = justInTime, .outputInterval = interval}),
         "first released batch rejected");
     expect(worker.enqueue(info, pair.start), "first released batch's first output rejected");
     image = 1;
@@ -3975,7 +3975,7 @@ ReleasedPair releasedPair(const bool justInTime, const std::chrono::milliseconds
     worker.closeBatch();
     expect(worker.beginBatch(secondCount, {.device = handle<VkDevice>(21), .semaphore = handle<VkSemaphore>(31),
             .value = 2, .wait = readyAtInstant, .deadline = pair.start + 1s, .overlap = true,
-            .justInTime = justInTime, .batchHold = batchHold, .acquireAtDeadline = acquireAtDeadline,
+            .justInTime = justInTime, .acquireAtDeadline = acquireAtDeadline,
             .outputInterval = interval, .profile = acquireAtDeadline}),
         "second released batch rejected while the first was outputting");
     if (generated) {
@@ -4010,18 +4010,14 @@ DeferredPresent::Clock::time_point chainedFloorAfter(const DeferredPresent::Comp
     const auto& last = previous.calls[previous.count - 1];
     return std::min(last.scheduled, last.started) + interval - interval / 16;
 }
-// L3 (low_latency): a released batch starts 0 to 4 ms after its own readiness, phase-locked to the batch
-// cadence (batch_phase.hpp). Batch A is ready 10 ms after the start and starts at 12 ms. Batch B becomes
-// ready one batch period after A's readiness (2 × 8 ms), the steady cadence, so the lock starts it 2 ms
-// after its readiness.
 void justInTimeBatchStartsAtItsReadiness() {
     const auto interval = 8ms;
     const auto justInTime = releasedPair(true, 26ms);
     expect(releasedPairCompleted(justInTime), "just-in-time released pair did not complete");
-    const auto readyB = justInTime.start + 26ms;
     const auto& firstOfB = justInTime.second->calls[0];
-    expect(firstOfB.scheduled >= readyB && firstOfB.scheduled < readyB + 4ms,
-        "just-in-time batch did not start within [0, 4 ms] of its own readiness");
+    const auto earliest = std::max(justInTime.second->readyAt, justInTime.first->calls[1].started + interval / 4);
+    expect(firstOfB.scheduled == earliest,
+        "just-in-time batch added a delay beyond readiness and the minimum gap");
     // Planned slots, not actual starts: the worker keeps absolute slots (nextOutputDeadline), so a first output that
     // wakes late under load does not move the next slot.
     expect(justInTime.second->calls[1].scheduled >= firstOfB.scheduled + interval,
@@ -4034,7 +4030,7 @@ void justInTimeBatchStartsAtItsReadiness() {
         "chained batch was not held to the previous batch's planned phase");
 }
 // L2 (low_latency): a batch ready before the previous real output started keeps a quarter interval after
-// that real output's actual start. Its phase lock still starts it at or after that bound.
+// that real output's actual start.
 void justInTimeBatchKeepsQuarterIntervalAfterPreviousReal() {
     const auto interval = 8ms;
     const auto early = releasedPair(true, 12ms);
@@ -4049,7 +4045,7 @@ void justInTimeBatchKeepsQuarterIntervalAfterPreviousReal() {
 
 void deadlineAcquireUsesTheNormalPacingSchedule() {
     constexpr auto interval = 8ms;
-    const auto pair = releasedPair(true, 12ms, true, false, true);
+    const auto pair = releasedPair(true, 12ms, true, true);
     expect(releasedPairCompleted(pair), "deadline-acquire released pair did not complete");
     const auto previousReal = pair.first->calls[1].started;
     const auto& generated = pair.second->calls[0];
@@ -4060,22 +4056,22 @@ void deadlineAcquireUsesTheNormalPacingSchedule() {
     expect(generated.copyAcquireReturned >= generated.scheduled,
         "the worker acquired before the first generated slot");
 }
-void holdOffSpreadsAnEarlyGapAcrossThreeGeneratedSlots() {
+void workerSpreadsAnEarlyGapAcrossThreeGeneratedSlots() {
     constexpr auto interval = 20ms;
-    const auto pair = releasedPair(true, 12ms, true, false, true, 4, interval);
+    const auto pair = releasedPair(true, 12ms, true, true, 4, interval);
     expect(pair.first && pair.second && pair.first->count == 2 && pair.second->count == 4,
-        "four-output hold-off batch did not complete");
+        "four-output batch did not complete");
     const auto previousReal = pair.first->calls[1].started;
     const auto& batch = *pair.second;
     const auto realSlot = std::max(batch.readyAt, previousReal + interval / 4) + 3 * interval;
     const auto spacedInterval = (realSlot - previousReal) / 4;
     for (size_t index = 0; index < batch.count; ++index) {
         const auto& call = batch.calls[index];
-        expect(!call.skipped && call.generated == (index < 3), "hold-off output order changed");
+        expect(!call.skipped && call.generated == (index < 3), "generated output order changed");
         const auto expected = realSlot - spacedInterval * static_cast<int64_t>(3 - index);
         const auto rounding = index < 3 ? 3ns : 0ns;
         expect(call.scheduled >= expected - rounding && call.scheduled <= expected + rounding,
-            "hold-off batch did not evenly distribute its generated slots around the original real slot");
+            "batch did not evenly distribute its generated slots around the original real slot");
     }
 }
 VkResult VKAPI_CALL stalledCopyAcquire(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
@@ -4083,9 +4079,9 @@ VkResult VKAPI_CALL stalledCopyAcquire(VkDevice device, VkSwapchainKHR swapchain
     std::this_thread::sleep_for(20ms);
     return copyAcquire(device, swapchain, timeout, semaphore, fence, image);
 }
-void holdOffRecoversAfterSecondGeneratedAcquireStalls() {
+void workerRecoversAfterSecondGeneratedAcquireStalls() {
     constexpr auto interval = 20ms;
-    const auto pair = releasedPair(true, 12ms, true, false, true, 4, interval, stalledCopyAcquire);
+    const auto pair = releasedPair(true, 12ms, true, true, 4, interval, stalledCopyAcquire);
     expect(pair.first && pair.second && pair.first->count == 2 && pair.second->count == 4,
         "stalled four-output batch did not complete");
     const auto& batch = *pair.second;
@@ -4105,59 +4101,13 @@ void holdOffRecoversAfterSecondGeneratedAcquireStalls() {
     expect(batch.calls[3].scheduled == std::max(originalRealSlot, next.started + interval / 4),
         "worker shifted the real frame beyond its original slot and minimum spacing");
 }
-// BH1 (batch_hold): the same just-in-time pair with the hold on and off. On, batch B starts 2 ms after its readiness
-// (the phase lock, as in justInTimeBatchStartsAtItsReadiness). Off, it starts at its readiness with no lock and no
-// margin, and its spacing is kept.
-void justInTimeBatchHoldOffStartsAtReadiness() {
-    const auto interval = 8ms;
-    const auto on = releasedPair(true, 26ms, false, true);
-    const auto off = releasedPair(true, 26ms, false, false);
-    expect(releasedPairCompleted(on) && releasedPairCompleted(off),
-        "batch hold pair did not complete");
-    expect(on.second->batchPhaseHold > 1ms && on.second->batchPhaseHold < 3ms,
-        "batch hold on did not hold the batch about 2 ms after its readiness");
-    expect(on.second->calls[0].scheduled == on.second->readyAt + on.second->batchPhaseHold,
-        "batch hold on did not start the first output at its readiness plus the hold");
-    expect(off.second->batchPhaseHold == 0ns,
-        "batch hold off still held the batch after its readiness");
-    expect(off.second->calls[0].scheduled == off.second->readyAt,
-        "batch hold off did not start the first output at its readiness");
-    expect(off.second->calls[1].scheduled >= off.second->calls[0].scheduled + interval,
-        "batch hold off lost its spacing from its first output");
-}
-// BH2 (batch_hold, low_latency off): a batch that is not just in time takes the same phase-locked hold. Batch B is
-// ready 26 ms after the start, and its lock starts it 2 ms later. The chained floor (27.5 ms here) is 0.5 ms earlier,
-// so the hold sets the start, and the batch starts at its readiness plus the recorded hold.
-void chainedBatchHoldStartsAfterReadiness() {
-    const auto interval = 8ms;
-    const auto on = releasedPair(false, 26ms, false, true);
-    expect(releasedPairCompleted(on), "low-latency-off batch hold pair did not complete");
-    expect(on.second->batchPhaseHold > 1ms && on.second->batchPhaseHold < 3ms,
-        "batch hold on did not hold a batch that is not just in time about 2 ms after its readiness");
-    expect(on.second->calls[0].scheduled == on.second->readyAt + on.second->batchPhaseHold,
-        "batch hold on did not start a batch that is not just in time at its readiness plus the hold");
-    expect(on.second->calls[1].scheduled >= on.second->calls[0].scheduled + interval,
-        "batch hold on lost the spacing of a batch that is not just in time");
-}
-// BH2: the same batch shape with the hold off, ready 30 ms after the start (after the chained floor): it starts at its
-// readiness, with no lock and no margin.
-void chainedBatchHoldOffStartsAtReadiness() {
-    const auto off = releasedPair(false, 30ms, false, false);
-    expect(releasedPairCompleted(off), "low-latency-off batch hold off pair did not complete");
-    expect(off.second->batchPhaseHold == 0ns,
-        "batch hold off still held a batch that is not just in time after its readiness");
-    expect(off.second->calls[0].scheduled == off.second->readyAt,
-        "batch hold off did not start a batch that is not just in time at its readiness");
-}
-// BH2: a batch ready 20 ms after the start has its schedule (the chained floor) well after its readiness plus the
-// hold, so the hold does not move it: it starts at the schedule with the hold on and with it off.
-void chainedBatchHoldKeepsItsSchedule() {
-    const auto interval = 8ms;
-    for (const bool batchHold : {true, false}) {
-        const auto pair = releasedPair(false, 20ms, false, batchHold);
-        expect(releasedPairCompleted(pair), "low-latency-off batch schedule pair did not complete");
-        expect(pair.second->calls[0].scheduled == chainedFloorAfter(*pair.first, interval),
-            "a batch ready well before its schedule was moved off its schedule by the batch hold");
+// A chained batch keeps its scheduled floor when early and starts at readiness when late.
+void chainedBatchRespectsScheduleAndReadiness() {
+    for (const auto ready : {20ms, 30ms}) {
+        const auto pair = releasedPair(false, ready);
+        expect(releasedPairCompleted(pair), "chained pair did not complete");
+        const auto earliest = std::max(pair.second->readyAt, chainedFloorAfter(*pair.first, 8ms));
+        expect(pair.second->calls[0].scheduled == earliest, "chained batch added an extra delay");
     }
 }
 
@@ -4328,19 +4278,18 @@ void copyPhaseKeepsThePresentSlot() {
     // Scheduling jitter can miss the window, so allow a few attempts under load.
     struct Probe {
         CopyPhase phase;
-        bool haveMarker, busy, hold;
+        bool haveMarker, busy;
         uint32_t advance;
     };
     constexpr Probe probes[]{
-        {CopyPhase::Off, true, false, false, 0},
-        {CopyPhase::Marker, true, false, false, 310'000},
-        {CopyPhase::Marker, true, true, false, 310'000},
-        {CopyPhase::Marker, false, false, false, 0},
-        {CopyPhase::Fixed, false, false, false, 300'000},
-        {CopyPhase::Fixed, true, true, false, 300'000},
-        {CopyPhase::Fixed, true, false, true, 0},
+        {CopyPhase::Off, true, false, 0},
+        {CopyPhase::Marker, true, false, 310'000},
+        {CopyPhase::Marker, true, true, 310'000},
+        {CopyPhase::Marker, false, false, 0},
+        {CopyPhase::Fixed, false, false, 300'000},
+        {CopyPhase::Fixed, true, true, 300'000},
     };
-    for (const auto& [phase, haveMarker, busy, hold, advance] : probes) {
+    for (const auto& [phase, haveMarker, busy, advance] : probes) {
         bool tested{};
         for (int attempt = 0; attempt < 8 && !tested; ++attempt) {
             auto queue = std::make_shared<DeferredPresentQueue>();
@@ -4367,7 +4316,7 @@ void copyPhaseKeepsThePresentSlot() {
             fake->notReadyPolls = busy ? 1 : 0;
             fake->presentWait = handle<VkSemaphore>(95);
             const auto due = prior + 11340us;
-            expect(worker.beginBatch(2, {.overlap = true, .batchHold = hold, .acquireAtDeadline = true,
+            expect(worker.beginBatch(2, {.overlap = true, .acquireAtDeadline = true,
                     .outputInterval = 5ms, .context = 1, .source = 2, .profile = true, .copyPhase = phase}) &&
                 worker.enqueueGeneratedCopy(sc, nullptr, prior + 5336us, copy) &&
                 worker.enqueueInternalReal(real, due, internalCopy(fake, image)), "copy phase admission");
@@ -6235,10 +6184,9 @@ int main(int argc, char** argv) {
     overlappedChainShiftsLaterOutputs();
     justInTimeBatchStartsAtItsReadiness(); justInTimeBatchKeepsQuarterIntervalAfterPreviousReal();
     deadlineAcquireUsesTheNormalPacingSchedule();
-    holdOffSpreadsAnEarlyGapAcrossThreeGeneratedSlots();
-    holdOffRecoversAfterSecondGeneratedAcquireStalls();
-    justInTimeBatchHoldOffStartsAtReadiness();
-    chainedBatchHoldStartsAfterReadiness(); chainedBatchHoldOffStartsAtReadiness(); chainedBatchHoldKeepsItsSchedule();
+    workerSpreadsAnEarlyGapAcrossThreeGeneratedSlots();
+    workerRecoversAfterSecondGeneratedAcquireStalls();
+    chainedBatchRespectsScheduleAndReadiness();
     meteringRespectsCaller();
 #if defined(VK_NV_present_metering)
     generatedCopyPresentsAcquiredImage(true);

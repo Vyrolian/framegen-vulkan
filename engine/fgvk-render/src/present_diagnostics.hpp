@@ -329,10 +329,6 @@ namespace fgvk::layer::present_diagnostics {
             uint32_t lowLatencyKinds{};
             // Released batches start at their own readiness (the just-in-time flag, as for low_latency).
             bool justInTime{};
-            // batch_hold: the profile's batch_hold setting at the window's latest present (1: the 2 ms hold).
-            bool batchHold{false};
-            // L3, BH2: each held batch's start minus its readiness.
-            Samples batchPhaseHold;
             // L5: the GPU release mode of the window's latest capped present, the hold its release
             // token carried when a predicted release was armed (or the stepping hold), and the sum
             // and count of resolved previous-batch-end leads (previous end minus arrival, ms).
@@ -445,12 +441,11 @@ namespace fgvk::layer::present_diagnostics {
             window.configuredCapFps = configuredCap;
         }
         // One call per present; delay samples only the capped sources that release just in time.
-        void lowLatency(bool enabled, Clock::duration delay, uint32_t kinds, bool justInTime, bool batchHold) {
+        void lowLatency(bool enabled, Clock::duration delay, uint32_t kinds, bool justInTime) {
             window.lowLatency = enabled;
             if (enabled) window.lowLatencyExtra.add(delay);
             window.lowLatencyKinds = kinds;
             window.justInTime = justInTime;
-            window.batchHold = batchHold;
         }
         void phaseTiming(const std::array<Clock::duration, 9>& durations) {
             lastPhases = durations;
@@ -475,8 +470,6 @@ namespace fgvk::layer::present_diagnostics {
             window.gpuPrevEndSumMs += std::chrono::duration<double, std::milli>(lead).count();
             ++window.gpuPrevEndCount;
         }
-        // L3, BH2: one held batch that became ready, and how far its phase-locked start came after that.
-        void justInTimeBatch(Clock::duration hold) { window.batchPhaseHold.add(hold); }
         void generatedSkipped(GeneratedSkip kind) { ++window.generatedSkips[kind]; }
         void lateReadinessBatch() { ++window.lateReadinessBatches; }
         void generatedCompressedPairs(size_t pairs) { window.generatedCompressed += pairs; }

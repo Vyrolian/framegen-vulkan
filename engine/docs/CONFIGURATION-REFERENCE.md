@@ -43,7 +43,6 @@ If an older file has `dll`, `optical_flow`, `allow_fp16`, or `real_present_lead`
 | `frame_generation_provisioned` | `true` | Prepares Frame Generation at process start. Set `false` to skip Frame Generation interop. Requires restart. |
 | `frame_generation_enabled` | `true` | Live execution state. `false` pauses generation. |
 | `multiplier` | `2` | Fixed total output multiplier, from 2–5. |
-| `batch_hold` | `false` | With the hold off, the worker spreads early just-in-time generated slots between the previous real and the current real's scheduled slot. `true` starts each released output batch about 2 ms after its frames are ready, phase-locked to the batch cadence. Available in the Experimental section. Applies live. |
 | `real_present_lead` | `false` | Advances a real output up to 2.5 ms based on recent GPU marker spacing. The Experimental section calls this Pacing correction. Applies live. `FGVK_REAL_PRESENT_LEAD` overrides it. |
 | `dll` | Unset | Absolute path to `Lossless.dll`. Required for Lossless Scaling. Requires restart. |
 | `optical_flow` | `true` | Built-in optical flow with fixed 100% Flow Scale. `false` selects Lossless Scaling and uses the profile's Lossless settings. Requires restart. |
@@ -61,6 +60,8 @@ See [Fixed pacing](WSI-ISOLATION.md#fixed-pacing-paths) for pacing details.
 | `swapchain_image_count_compatibility` | `false` | Preserves the application's requested minimum for the driver swapchain. The private game image count is independent of this setting. Requires restart. |
 
 ### Retired keys
+
+The renderer ignores the retired `batch_hold` key and omits it from configuration exports. The settings window preserves unknown keys when editing existing profiles.
 
 The `pacing_correction` key is accepted and ignored. Its `FGVK_REAL_OFFSET_US` and `FGVK_ONSCREEN_CORRECTION` overrides are retired.
 
@@ -146,7 +147,7 @@ The session header records `bench_metering`. Check for `metering_frames=2` and t
 
 Run `FGVK_BENCH_COPY_PHASE=0 fgvk COMMAND` for the Cyberpunk copy scheduling control. Restart the game with `1` for marker-based scheduling or `2` for a fixed advance. All three settings enable CPU, GPU split and Wayland capture and disable real present lead unless explicitly overridden. Leave the variable unset for normal play. The launcher leaves the saved profile alone.
 
-Both experiments target 2× IMMEDIATE with private real images, batch hold and real present lead off, and no application metering or explicit present timing request. Mode `1` tries to acquire and submit the real copy 160–340 µs before its slot when the preceding real's GPU marker suggests a long wait. It needs a calibrated marker and matching Wayland feedback ID. Mode `2` targets 300 µs before each eligible real slot, even without a marker. The worker makes one nonblocking attempt while time remains. A busy image falls back to the usual acquisition at the deadline. The present keeps its original target.
+Both experiments target 2× IMMEDIATE with private real images, real present lead off, and no application metering or explicit present timing request. Mode `1` tries to acquire and submit the real copy 160–340 µs before its slot when the preceding real's GPU marker suggests a long wait. It needs a calibrated marker and matching Wayland feedback ID. Mode `2` targets 300 µs before each eligible real slot, even without a marker. The worker makes one nonblocking attempt while time remains. A busy image falls back to the usual acquisition at the deadline. The present keeps its original target.
 
 The session header records `bench_copy_phase`. Real outputs with an early attempt record the requested advance in `copy_phase_ns` and whether preparation succeeded in `copy_phase_prepared`. Compare displayed intervals and discards using Wayland feedback.
 

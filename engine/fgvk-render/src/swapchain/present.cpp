@@ -639,7 +639,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
             tokenHold);
     if (this->pacingProfile) this->pacingProfile->lowLatency(latency.justInTime, releaseDelay,
         this->releaseGate.consumedKinds() | (latency.reflexHolds ? reflexKindBit : 0u),
-        latency.justInTime, this->profile.batch_hold);
+        latency.justInTime);
     const bool readyOutputPacing = fixedReadyOutputPacingEligible(
         this->profile, directUnthrottled || nativeFifoOutputPacing,
         compositorOutputTiming || applicationTimingOwner,

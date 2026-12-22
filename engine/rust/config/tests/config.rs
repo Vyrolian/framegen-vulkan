@@ -43,13 +43,25 @@ fn legacy_defaults_and_overrides_are_distinct() {
     assert_eq!(game.startup.backend.dll, None);
     assert!(game.startup.backend.optical_flow && game.startup.image_compatibility);
     assert!(!game.startup.backend.allow_fp16 && !game.real_present_lead);
-    assert!(game.batch_hold && game.resources.lighter);
+    assert!(game.resources.lighter);
     assert_eq!(game.resources.scale, 0.75);
     assert_eq!(game.device.gpu, Some("card"));
     assert_eq!((game.demand(), game.effective_cap()), (2, 60));
     assert_eq!(entries[2].profile().reserved(), 0);
     assert_eq!(entries[3].profile().device.gpu, None);
     assert!(entries[3].profile().device.ultra);
+}
+
+#[test]
+fn retired_batch_hold_has_no_effect_on_the_profile() {
+    let plain = "version = 2\n[[profile]]\nname = 'game'\nbase_fps_cap = 60\n";
+    let with_key = format!("{plain}batch_hold = true\n");
+    let expected = Config::parse(plain).unwrap();
+    let actual = Config::parse(&with_key).unwrap();
+    assert_eq!(
+        actual.entries()[0].profile(),
+        expected.entries()[0].profile()
+    );
 }
 
 #[test]

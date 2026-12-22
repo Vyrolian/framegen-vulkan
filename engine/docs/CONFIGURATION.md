@@ -56,12 +56,7 @@ Typed values apply when you press Enter or leave the field. Sliders apply when y
 
 ### Experimental options
 
-Expand **Experimental** below **Precision** in the settings window. Both controls default to Off. Leave them off for most games. They apply live to the selected profile.
-
-| Control | What it sets |
-| --- | --- |
-| Batch hold | `batch_hold` for the selected profile. Waiting about 2 ms after a batch is ready can steady uneven frame groups and adds latency. |
-| Pacing correction | `real_present_lead` for the selected profile. Sending the real frame earlier can reduce latency or improve some gaps and make other gaps less even. |
+Expand **Experimental** below **Precision** to find **Pacing correction** (`real_present_lead`). It sends real frames earlier to compensate for GPU queue delay. This can reduce latency but make some gaps less even. Leave it off for most games. Changes apply live to the selected profile.
 
 ## Themes
 
@@ -87,7 +82,6 @@ Enable `frame_generation_provisioned` before launching to allow Frame Generation
 | --- | --- |
 | `multiplier` | Fixed output multiplier, 2–5. Start at 2. |
 | `base_fps_cap` | Limits real FPS. Off adds no manual cap. |
-| `batch_hold` | Off by default. Early just-in-time generated frames share the time between the two real frames. On starts each output batch about 2 ms after its frames are ready, phase-locked to the batch cadence. Live. |
 
 Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_auto_base_fps_cap`, `adaptive_fractional_real_frame_priority`, `adaptive_target_refresh_rate`, `target_fps`, `dynamic_cadence_recovery`, and `dynamic_cadence_probe_interval_seconds`. These keys are accepted and ignored: a profile with `adaptive = true` runs Fixed with its `multiplier`, and framegen-vulkan does not write them.
 

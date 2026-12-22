@@ -621,7 +621,6 @@ mod tests {
             flow_scale: 0.8,
             base_fps_cap: 0,
             performance_mode: false,
-            batch_hold: false,
             real_present_lead: false,
             dll: None,
             allow_fp16: false,

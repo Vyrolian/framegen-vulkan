@@ -190,11 +190,7 @@ struct DeferredPresent::Worker {
     Clock::duration readinessShift{};
     Clock::time_point readyAt{};
     Clock::duration slack{};
-    // A held batch's start minus readyAt (diagnostics only).
-    Clock::duration batchPhaseHold{};
-    // The first output's readiness block took the phase-locked hold.
-    bool batchHeld{};
-    // Readiness shift shared by the batch. An early hold-off batch can shorten its
+    // Readiness shift shared by the batch. An early just-in-time batch can shorten its
     // generated intervals to spread the timing without shifting the real slot.
     Clock::duration batchShift{};
     Clock::duration slotCompression{};
@@ -290,7 +286,6 @@ struct DeferredPresent::Worker {
         const auto limit = out.limit;
         if (first && (lastBatchFinished != Clock::time_point{} &&
                 Clock::now() - lastBatchFinished > std::chrono::milliseconds{250})) {
-            owner.batchPhase.reset();
             owner.realPresentLead.forget();
 #if defined(VK_EXT_present_timing)
             relativeTiming = {};
@@ -404,13 +399,6 @@ struct DeferredPresent::Worker {
         readinessShift = {};
         readyAt = {};
         slack = {};
-        batchPhaseHold = {};
-        batchHeld = false;
-        // L3, BH2: a batch that takes no hold, or whose just-in-time mode differs from the previous batch's,
-        // starts from no phase.
-        if ((!ready.justInTime && !ready.batchHold) || ready.justInTime != owner.batchPhaseJustInTime)
-            owner.batchPhase.reset();
-        owner.batchPhaseJustInTime = ready.justInTime;
         batchShift = {};
         slotCompression = {};
         readinessMiss = false;
@@ -421,53 +409,24 @@ struct DeferredPresent::Worker {
             readinessWait = owner.waitForBatchReadiness(ready, limit);
             workerWait += readinessWait.elapsed;
             readinessMiss = readinessWait.result != VK_SUCCESS;
-            if (readinessMiss) {
-                owner.batchPhase.reset();
-            } else {
+            if (!readinessMiss) {
                 readyAt = Clock::now();
                 if (current.reflexPresentId && owner.reflexMarkers.attribution)
                     owner.reflexMarkers.attribution->backlog.ready(current.reflexPresentId);
                 slack = unmovedReady - readyAt;
-                // A just-in-time batch starts at its phase-locked time after its readiness
-                // (batch_phase.hpp). Only the quarter-interval guard after the previous real
-                // output's actual start can hold it later, and the lock then follows that start.
-                // A batch that is not just in time (only the cap-scheduled path, whose deadlines are the
-                // cap grid, since BH3) takes the same phase-locked start with batch_hold on, and no guard
-                // (the schedule spaces those). Its scheduled deadline below can hold it later.
-                // batchShift below carries readiness to the batch's later outputs.
-                auto start = readyAt;
-                if (ready.justInTime) {
-                    if (ready.batchHold) {
-                        start = owner.batchPhase.start(readyAt, ready.outputInterval * static_cast<int64_t>(limit));
-                    } else {
-                        owner.batchPhase.reset();
-                    }
-                    if (havePrevious) {
-                        const auto guard = previousStarted + ready.outputInterval / 4;
-                        if (guard > start) {
-                            start = guard;
-                            if (ready.batchHold) owner.batchPhase.forceStart(start);
-                        }
-                    }
-                } else if (ready.batchHold) {
-                    start = owner.batchPhase.start(readyAt, ready.outputInterval * static_cast<int64_t>(limit));
-                }
-                batchHeld = ready.batchHold;
-                batchPhaseHold = start - readyAt;
+                // Respect readiness and keep the minimum gap after the preceding output.
+                const auto start = ready.justInTime && havePrevious
+                    ? std::max(readyAt, previousStarted + ready.outputInterval / 4)
+                    : readyAt;
                 readinessShift = std::max(Clock::duration{}, start - unmovedReady);
                 unmovedReady += readinessShift;
                 out.deadline = std::max(out.deadline, start);
-                // A held batch that is not just in time starts at the later of its schedule and the
-                // lock. When the schedule is later, the lock follows it, as the guard does. Never the unset maximum.
-                if (!ready.justInTime && ready.batchHold && out.deadline > start &&
-                        out.deadline != Clock::time_point::max())
-                    owner.batchPhase.forceStart(out.deadline);
             }
         }
         staleBatch = ready.mailbox && !readinessMiss && owner.newerBatchReady(current.swapchain);
         batchShift = unmovedReady - current.deadline;
         if (ready.wait && !readinessMiss) {
-            if (ready.justInTime && !ready.batchHold && !staleBatch && current.generated &&
+            if (ready.justInTime && !staleBatch && current.generated &&
                     limit > 1 && previousRealSwapchain == current.swapchain &&
                     previousRealSwapchain != VK_NULL_HANDLE &&
                     unmovedReady + ready.outputInterval * static_cast<int64_t>(limit - 1) <= ready.latestOutput) {
@@ -551,7 +510,7 @@ struct DeferredPresent::Worker {
             // original deadline path. Never move an output or a batch anchor.
             if (ready.copyPhase != CopyPhase::Off && out.copyTail && current.internalActive && !prep.prepared &&
                     !current.metadata.hasMetering &&
-                    !owner.realLeadOn && !staleBatch && !ready.batchHold && ready.acquireAtDeadline &&
+                    !owner.realLeadOn && !staleBatch && ready.acquireAtDeadline &&
                     limit == 2 && index == 1 && batch.aggregate.calls[0].result >= 0 &&
 #if defined(VK_EXT_present_timing)
                     !current.metadata.hasTiming &&
@@ -739,7 +698,6 @@ struct DeferredPresent::Worker {
             if (out.abortOutput && result.result == VK_SUCCESS) result.result = owner.terminalError;
             result.finished = Clock::now();
             result.skipReason = result.result == VK_SUCCESS ? SkipReason::Mailbox : SkipReason::Error;
-            owner.batchPhase.reset();
         } else if (prep.settled) {
             // The preparation ended the job. Nothing was waited or presented. FI2: a call-prepared
             // real's copy was made at its present call, so it is not a worker copy.
@@ -1025,8 +983,6 @@ struct DeferredPresent::Worker {
         batch.aggregate.source = ready.source;
         batch.aggregate.outputInterval = ready.outputInterval;
         batch.aggregate.justInTime = ready.justInTime;
-        batch.aggregate.held = batchHeld;
-        batch.aggregate.batchPhaseHold = batchPhaseHold;
         batch.aggregate.readinessShift = readinessShift;
         batch.aggregate.readyAt = readyAt;
         batch.aggregate.slack = slack;

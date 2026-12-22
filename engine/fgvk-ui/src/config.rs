@@ -40,7 +40,6 @@ const DEFAULT_ALLOW_FP16: bool = false;
 const DEFAULT_OPTICAL_FLOW: bool = true;
 const DEFAULT_REAL_PRESENT_LEAD: bool = false;
 const DEFAULT_PERFORMANCE_MODE: bool = false;
-const DEFAULT_BATCH_HOLD: bool = false;
 
 /// Chooses the configuration path from an environment lookup.
 ///
@@ -124,8 +123,6 @@ pub struct Profile {
     pub flow_scale: f64,
     pub base_fps_cap: i64,
     pub performance_mode: bool,
-    /// Start each output batch about 2 ms after its frames are ready. Off starts it at readiness.
-    pub batch_hold: bool,
     pub real_present_lead: bool,
     pub dll: Option<String>,
     pub allow_fp16: bool,
@@ -353,12 +350,6 @@ impl Config {
         })
     }
 
-    pub fn set_batch_hold(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
-        self.edit_profile(key, |table| {
-            set_value(table, "batch_hold", Value::from(value));
-        })
-    }
-
     pub fn set_dll(&mut self, key: &ProfileKey, dll: &str) -> Result<(), String> {
         self.edit_profile(key, |table| {
             set_value(table, "dll", Value::from(dll.trim()));
@@ -533,10 +524,6 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
             .get("performance_mode")
             .and_then(Item::as_bool)
             .unwrap_or(DEFAULT_PERFORMANCE_MODE),
-        batch_hold: table
-            .get("batch_hold")
-            .and_then(Item::as_bool)
-            .unwrap_or(DEFAULT_BATCH_HOLD),
         real_present_lead: profile_bool("real_present_lead", DEFAULT_REAL_PRESENT_LEAD),
         dll: table
             .get("dll")
@@ -1070,8 +1057,8 @@ mod tests {
     }
 
     #[test]
-    fn retired_low_latency_key_reads_and_survives_edits() {
-        let text = "version = 2\n\n[[profile]]\nname = \"Alpha\"\nframe_generation_enabled = true\nmultiplier = 3\nlow_latency = false\n";
+    fn retired_timing_keys_are_ignored_and_survive_unrelated_edits() {
+        let text = "version = 2\n\n[[profile]]\nname = \"Alpha\"\nframe_generation_enabled = true\nmultiplier = 3\nlow_latency = false\nbatch_hold = true\n";
         let doc = parse(text);
         let profile = profiles(&doc).remove(0);
         assert_eq!(profile.mode, Mode::Fixed(3));
@@ -1082,43 +1069,12 @@ mod tests {
         let mut config = Config::open(Ok(path.clone()));
         let alpha = key(0, "Alpha");
         config
-            .set_batch_hold(&alpha, true)
-            .expect("batch hold saves");
+            .set_real_present_lead(&alpha, true)
+            .expect("pacing correction saves");
         let saved = fs::read_to_string(&path).expect("read saved file");
+        assert!(ready(&config).profiles[0].real_present_lead);
         assert!(saved.contains("low_latency = false"), "{saved}");
         assert!(saved.contains("batch_hold = true"), "{saved}");
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn batch_hold_defaults_off_and_round_trips() {
-        let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\n");
-        assert!(
-            !profiles(&doc).remove(0).batch_hold,
-            "missing key reads as off"
-        );
-        let doc = parse("version = 2\n\n[[profile]]\nname = \"Bare\"\nbatch_hold = 0\n");
-        assert!(
-            !profiles(&doc).remove(0).batch_hold,
-            "non-boolean reads as the default (off)"
-        );
-
-        let dir = temp_dir("batch-hold");
-        let path = dir.join(FILE_NAME);
-        fs::write(&path, BASE).expect("write fixture");
-        let mut config = Config::open(Ok(path.clone()));
-        let alpha = key(0, "Alpha");
-        assert!(!ready(&config).profiles[0].batch_hold);
-        config
-            .set_batch_hold(&alpha, true)
-            .expect("batch hold on saves");
-        assert!(ready(&config).profiles[0].batch_hold);
-        let saved = fs::read_to_string(&path).expect("read saved file");
-        assert!(saved.contains("batch_hold = true"), "{saved}");
-        config
-            .set_batch_hold(&alpha, false)
-            .expect("batch hold off saves");
-        assert!(!ready(&config).profiles[0].batch_hold);
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1152,7 +1108,7 @@ mod tests {
 
     #[test]
     fn new_profile_uses_factory_values_with_a_custom_default_profile() {
-        let mut doc = parse("version = 2\n[global]\ndefault_profile = 'Beta'\ndll = '/shared/Lossless.dll'\nallow_fp16 = true\noptical_flow = false\nreal_present_lead = true\n[[profile]]\nname = 'Alpha'\nbatch_hold = true\nmultiplier = 4\n[[profile]]\nname = 'Beta'\nactive_in = ['Beta.exe']\nallow_fp16 = false\nbase_fps_cap = 60\n");
+        let mut doc = parse("version = 2\n[global]\ndefault_profile = 'Beta'\ndll = '/shared/Lossless.dll'\nallow_fp16 = true\noptical_flow = false\nreal_present_lead = true\n[[profile]]\nname = 'Alpha'\nmultiplier = 4\n[[profile]]\nname = 'Beta'\nactive_in = ['Beta.exe']\nallow_fp16 = false\nbase_fps_cap = 60\n");
         let existing = read_profiles(&doc);
         let mut expected = read_profiles(&default_document()).remove(0);
         let index = append_profile(&mut doc, "New", None).expect("add profile");

@@ -113,11 +113,10 @@ namespace fgvk::layer {
         return generatedImagesPreacquired && admittedGeneratedFrameCount > 0;
     }
 
-    /// BH3: a detached ready batch starts at its own readiness when low_latency's just-in-time start
-    /// or batch_hold asks for it. A synchronous batch never does. Passed to RealFramePacer::scheduleReadyOutputs.
+    /// Synchronous batches keep their scheduled start.
     [[nodiscard]] inline bool detachedReadyBatchJustInTime(
-            const bool detachedOutput, const bool lowLatencyJustInTime, const bool batchHold) {
-        return detachedOutput && (lowLatencyJustInTime || batchHold);
+            const bool detachedOutput, const bool lowLatencyJustInTime) {
+        return detachedOutput && lowLatencyJustInTime;
     }
 
     struct GeneratedImageAdmissionRecovery {

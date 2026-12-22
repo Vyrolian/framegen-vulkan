@@ -55,7 +55,6 @@ namespace {
             left.swapchain_image_count_compatibility ==
                 right.swapchain_image_count_compatibility &&
             left.base_fps_cap == right.base_fps_cap &&
-            left.batch_hold == right.batch_hold &&
             left.ultra_performance == right.ultra_performance &&
             left.flow_scale == right.flow_scale &&
             left.performance_mode == right.performance_mode &&
@@ -346,7 +345,7 @@ dynamic_cadence_probe_interval_seconds = 0.5
     // writes it.
     void testRetiredLowLatencyKey(const std::filesystem::path& directory) {
         const std::string profile = "version = 2\n[[profile]]\nname = 'game'\nmultiplier = 3\n"
-            "base_fps_cap = 60\nbatch_hold = true\nflow_scale = 0.85\n";
+            "base_fps_cap = 60\nflow_scale = 0.85\n";
         const auto retiredPath = directory / "retired-low-latency.toml";
         writeText(retiredPath, profile + "low_latency = false\n");
         const auto plainPath = directory / "plain-low-latency.toml";
@@ -361,24 +360,19 @@ dynamic_cadence_probe_interval_seconds = 0.5
             "Rewriting a configuration must never write the retired low_latency key");
     }
 
-    // batch_hold defaults off for a profile that omits it, keeps an explicit on across a rewrite, and
-    // sameGameConf tells the two apart.
-    void testBatchHoldKey(const std::filesystem::path& directory) {
-        const auto path = directory / "batch-hold.toml";
-        writeText(path, "version = 2\n[[profile]]\nname = 'game'\n");
-        const ls::ConfigFile omitted(path);
-        expect(!omitted.profiles().front().batch_hold,
-            "A profile without batch_hold must read as off");
-        writeText(path, "version = 2\n[[profile]]\nname = 'game'\nbatch_hold = true\n");
-        const ls::ConfigFile on(path);
-        expect(on.profiles().front().batch_hold, "An explicit batch_hold = true must be read");
-        expect(!sameGameConf(omitted.profiles().front(), on.profiles().front()),
-            "sameGameConf must distinguish batch_hold");
-        on.write(path);
-        expect(readText(path).find("batch_hold = true") != std::string::npos,
-            "Rewriting a configuration must keep batch_hold = true");
-        expect(ls::ConfigFile(path).profiles().front().batch_hold,
-            "A rewritten batch_hold = true must read back as on");
+    void testRetiredBatchHoldKey(const std::filesystem::path& directory) {
+        const auto path = directory / "retired-batch-hold.toml";
+        const std::string profile = "version = 2\n[[profile]]\nname = 'game'\nbase_fps_cap = 60\n";
+        writeText(path, profile);
+        const ls::ConfigFile plain(path);
+        writeText(path, profile + "batch_hold = true\n");
+        const ls::ConfigFile retired(path);
+        expect(retired.profiles().size() == 1 && plain.profiles().size() == 1 &&
+                sameGameConf(retired.profiles().front(), plain.profiles().front()),
+            "The retired batch_hold key must leave the profile unchanged");
+        retired.write(path);
+        expect(readText(path).find("batch_hold") == std::string::npos,
+            "Rewriting a configuration must drop the retired batch_hold key");
     }
 
 int main() {
@@ -391,7 +385,6 @@ int main() {
             defaults.swapchain_image_count_compatibility ==
                 ls::GameConfDefaults::swapchainImageCountCompatibility &&
             defaults.base_fps_cap == ls::GameConfDefaults::baseFpsCap &&
-            defaults.batch_hold == ls::GameConfDefaults::batchHold &&
             defaults.ultra_performance ==
                 ls::GameConfDefaults::ultraPerformance &&
             defaults.flow_scale == ls::GameConfDefaults::flowScale &&
@@ -411,7 +404,7 @@ int main() {
     testRetiredAdaptiveKeys(directory);
     testRetiredStableCadenceKey(directory);
     testRetiredLowLatencyKey(directory);
-    testBatchHoldKey(directory);
+    testRetiredBatchHoldKey(directory);
     testOptionalLosslessDll(directory);
     testRetiredPowerTables(directory);
     testRetiredCapLeadFrames(directory);

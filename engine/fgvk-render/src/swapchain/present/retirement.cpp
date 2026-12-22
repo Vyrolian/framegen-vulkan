@@ -96,8 +96,6 @@ VkResult Swapchain::completeDeferredPresent(const uint64_t timeoutNs, const bool
                 present_diagnostics::logPacingSkip(this->diagnosticsState.contextId,
                     completion.source, reason, call.scheduled, call.started);
             }
-            if (completion.count && !completion.readinessMiss && (completion.justInTime || completion.held))
-                this->pacingProfile->justInTimeBatch(completion.batchPhaseHold);
             if (completion.count && completion.calls[0].lateReadiness)
                 this->pacingProfile->lateReadinessBatch();
             this->pacingProfile->generatedCompressedPairs(completion.compressedGeneratedPairs());
@@ -221,7 +219,6 @@ bool Swapchain::beginDeferredPresentBatch(const vk::Vulkan& vk, const size_t lim
     readiness.latestOutput = releasedOutputLimit.value_or(DiagnosticsClock::time_point::max());
     readiness.overlap = overlap;
     readiness.justInTime = justInTime;
-    readiness.batchHold = this->profile.batch_hold;
     if (readiness.profile && limit == 2 && this->currentPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
         const int arm = copyPhaseBenchmark();
         if (arm == 1) readiness.copyPhase = CopyPhase::Marker;

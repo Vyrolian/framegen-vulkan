@@ -34,7 +34,6 @@ struct Window {
     cap: u64, // Thousandths of an FPS, so formatting changes do not split runs.
     configured_cap: u64,
     mode: u8,
-    hold: bool,
     correction: bool,
 }
 
@@ -211,7 +210,6 @@ impl Segment {
             && self.first.cap == window.cap
             && self.first.configured_cap == window.configured_cap
             && self.first.mode == window.mode
-            && self.first.hold == window.hold
             && self.first.correction == window.correction
             && window.end.saturating_sub(previous_end)
                 <= (window.duration_ms * MS as f64) as u64 + 250 * MS
@@ -387,8 +385,7 @@ impl Capture {
             let on = |enabled| if enabled { "on" } else { "off" };
             let _ = writeln!(
                 details,
-                "\nBatch Hold {} · Pacing Correction {}",
-                on(segment.first.hold),
+                "\nPacing Correction {}",
                 on(segment.first.correction)
             );
             let timing = &mut segment.timing;
@@ -530,7 +527,6 @@ mod tests {
                 cap: 0,
                 configured_cap: 0,
                 mode: 0,
-                hold: false,
                 correction: false,
             });
             capture.legacy_app.entry((1, 1)).or_default().push(app);
@@ -608,7 +604,6 @@ mod tests {
             cap: 0,
             configured_cap: 0,
             mode: 0,
-            hold: false,
             correction: false,
         }
     }

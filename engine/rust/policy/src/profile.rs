@@ -50,7 +50,6 @@ pub struct Profile<'a> {
     pub resources: Resources,
     pub enabled: bool,
     pub base_fps_cap: u32,
-    pub batch_hold: bool,
     pub real_present_lead: bool,
 }
 
@@ -157,7 +156,6 @@ impl<'a> Profile<'a> {
             resources: projected.runtime.resources,
             enabled: next.enabled,
             base_fps_cap: next.base_fps_cap,
-            batch_hold: next.batch_hold,
             real_present_lead: next.real_present_lead,
         };
         let mut restart = projected.pending != Pending::default();

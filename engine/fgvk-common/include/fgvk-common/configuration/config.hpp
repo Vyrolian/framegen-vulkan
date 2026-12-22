@@ -41,7 +41,6 @@ namespace ls {
         static constexpr bool frameGenerationEnabled = true;
         static constexpr bool swapchainImageCountCompatibility = false;
         static constexpr uint32_t baseFpsCap = 0;
-        static constexpr bool batchHold = false;
         static constexpr bool ultraPerformance = false;
         static constexpr float ultraPerformanceFlowScale = 0.7F;
         static constexpr float flowScale = 0.8F;
@@ -81,9 +80,6 @@ namespace ls {
         };
         /// maximum application-present rate before frame generation; zero disables it
         uint32_t base_fps_cap{GameConfDefaults::baseFpsCap};
-        /// start each released output batch about 2 ms after its frames are ready, phase-locked to the
-        /// batch cadence; off starts it at readiness (swapchain/batch_phase.hpp)
-        bool batch_hold{GameConfDefaults::batchHold};
         /// trade live profile reloads for the lowest supported resource cost
         bool ultra_performance{GameConfDefaults::ultraPerformance};
         /// non-inverted flow scale

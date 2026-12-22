@@ -361,12 +361,6 @@ if(BUILD_TESTING)
     add_test(NAME low-latency COMMAND fgvk-low-latency-tests)
     fgvk_register_portable_policy_test(fgvk-low-latency-tests low-latency)
 
-    # Just-in-time batch start: the phase lock that places each released batch after its readiness.
-    add_executable(fgvk-batch-phase-tests "tests/batch_phase_tests.cpp")
-    target_include_directories(fgvk-batch-phase-tests PRIVATE "src")
-    add_test(NAME batch-phase COMMAND fgvk-batch-phase-tests)
-    fgvk_register_portable_policy_test(fgvk-batch-phase-tests batch-phase)
-
     # GP1: the on-screen gate, the lower present ID owner and the watcher (fake wait, no driver).
     add_executable(fgvk-onscreen-profile-tests "tests/onscreen_profile_tests.cpp" "src/swapchain/onscreen_watch.cpp")
     target_include_directories(fgvk-onscreen-profile-tests PRIVATE "src")

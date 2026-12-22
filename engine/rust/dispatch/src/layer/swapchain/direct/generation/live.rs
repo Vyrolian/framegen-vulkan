@@ -99,7 +99,6 @@ impl Live {
             profile.resources = runtime.resources;
             profile.enabled = runtime.enabled;
             profile.base_fps_cap = runtime.base_fps_cap;
-            profile.batch_hold = runtime.batch_hold;
             profile.real_present_lead = runtime.real_present_lead;
         } else {
             profile.enabled = false;
@@ -272,12 +271,7 @@ impl Live {
             })
             .or_else(|| {
                 let period = 1_000_000_000u64.checked_div(cap).unwrap_or(0);
-                let start = if profile.batch_hold {
-                    Start::Chained
-                } else {
-                    Start::JustInTime
-                };
-                pacer.released(now, period, outputs, start)
+                pacer.released(now, period, outputs, Start::JustInTime)
             });
         if let Some(batch) = plan {
             for (slot, target) in targets.iter_mut().zip(batch.targets()) {

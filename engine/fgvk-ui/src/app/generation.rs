@@ -199,17 +199,7 @@ impl App {
     pub(super) fn experimental_options(&mut self, ui: &mut Ui, profile: &Profile) {
         hint(
             ui,
-            "Leave both Off for most games. Changes apply while the game is running.",
-        );
-
-        let mut hold = profile.batch_hold;
-        if ui.checkbox(&mut hold, "Batch hold").changed() {
-            let result = self.config.set_batch_hold(&profile.key, hold);
-            self.report(result);
-        }
-        hint(
-            ui,
-            "Can steady uneven frame groups by waiting about 2 ms after they are ready, adding latency.",
+            "Leave this off for most games. Changes apply while the game is running.",
         );
 
         let mut lead = profile.real_present_lead;

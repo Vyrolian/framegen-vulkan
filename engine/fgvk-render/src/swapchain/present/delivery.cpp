@@ -313,10 +313,8 @@ void Swapchain::paceOutputs(PresentInvocation& invocation, const PresentationFra
         // interval, or on the measured source period when a GPU-bound source
         // is slower, while the game continues; the release wait owns the cap.
         const auto count = plan.scheduledGeneratedFrames.size() + 1;
-        // A held batch (batch_hold) is just in time whether or not the cap's release asks for it.
-        const bool justInTime = pacing.justInTime || this->profile.batch_hold;
         invocation.pacedOutputs = this->realFramePacer.scheduleReleasedOutputs(
-            DiagnosticsClock::now(), pacing.capInterval, count, justInTime);
+            DiagnosticsClock::now(), pacing.capInterval, count, pacing.justInTime);
         if (invocation.pacedOutputs) {
             const auto batchPeriod = invocation.pacedOutputs->interval * static_cast<int64_t>(count);
             invocation.readyOutputPacing = true;
@@ -324,10 +322,7 @@ void Swapchain::paceOutputs(PresentInvocation& invocation, const PresentationFra
             // slots so the next Present that has to join it has less spacing to wait through.
             invocation.readinessDeadline = limiterArrival + 3 * batchPeriod;
             invocation.releasedOverlap = true;
-            // With just-in-time release or batch_hold the worker starts this batch at its own readiness (see
-            // RealFramePacer::scheduleReleasedOutputs and the worker's justInTime rule).
-            // Reflex does not change this.
-            invocation.justInTime = justInTime;
+            invocation.justInTime = pacing.justInTime;
             invocation.releasedOutputLimit = limiterArrival + 3 * batchPeriod +
                 invocation.pacedOutputs->interval / 8;
             invocation.originalPresentDeadline = invocation.pacedOutputs->at(count - 1);
@@ -350,10 +345,8 @@ void Swapchain::paceOutputs(PresentInvocation& invocation, const PresentationFra
             invocation.readinessWait += waited;
             invocation.outputWait += waited;
             if (ready) {
-                // A detached batch is just in time with low_latency or batch_hold, as a released batch is
-                // above. A synchronous batch is never just in time.
                 const bool justInTime = detachedReadyBatchJustInTime(
-                    invocation.deferredOutputEligible, pacing.justInTime, this->profile.batch_hold);
+                    invocation.deferredOutputEligible, pacing.justInTime);
                 invocation.pacedOutputs = this->realFramePacer.scheduleReadyOutputs(
                     DiagnosticsClock::now(), plan.scheduledGeneratedFrames.size() + 1,
                     invocation.deferredOutputEligible, justInTime);
