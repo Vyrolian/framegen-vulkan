@@ -39,8 +39,69 @@ pub(crate) unsafe fn prepare(
     required: Features,
     lower: impl FnOnce(*const c_void, Features) -> Status,
 ) -> Status {
+    // SAFETY: the original chain remains valid through the callback.
+    unsafe {
+        prepare_chain(head, required, false, |chain, enabled, _| {
+            lower(chain, enabled)
+        })
+    }
+}
+
+/// Enable the attached provider's core storage feature on the prepared request.
+///
+/// # Safety
+/// The device must support the feature. The loader link must already be
+/// advanced. Keep the request, its feature block and the acyclic chain readable
+/// through the callback, which must not retain pointers to the temporary copies.
+#[cfg(feature = "layer-probe")]
+pub(crate) unsafe fn with_extended_storage(
+    info: *const vk::DeviceCreateInfo<'_>,
+    lower: impl FnOnce(*const vk::DeviceCreateInfo<'_>) -> Status,
+) -> Status {
+    if info.is_null() {
+        return Status::ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: all pointers are borrowed for this synchronous call. The chain
+    // editor keeps private nodes alive until the lower callback returns.
+    unsafe {
+        let mut request = info.read();
+        prepare_chain(
+            request.p_next,
+            Features::default(),
+            true,
+            |chain, _, features2| {
+                request.p_next = chain;
+                if features2 {
+                    // VUID-VkDeviceCreateInfo-pNext-00373 forbids specifying both.
+                    if !request.p_enabled_features.is_null() {
+                        return Status::ERROR_INITIALIZATION_FAILED;
+                    }
+                    return lower(&request);
+                }
+                let legacy = request
+                    .p_enabled_features
+                    .as_ref()
+                    .copied()
+                    .unwrap_or_default()
+                    .shader_storage_image_extended_formats(true);
+                request.p_enabled_features = &legacy;
+                lower(&request)
+            },
+        )
+    }
+}
+
+/// Same chain contract as prepare. The final callback flag reports whether
+/// the storage request was handled by an existing Features2 node.
+unsafe fn prepare_chain(
+    head: *const c_void,
+    required: Features,
+    extended_storage: bool,
+    lower: impl FnOnce(*const c_void, Features, bool) -> Status,
+) -> Status {
     let mut timeline_bit = Bit::default();
     let mut maintenance_bit = Bit::default();
+    let mut storage_bit = Bit::default();
     let mut length = Some(0usize);
     let mut copy_length = 0;
     let mut node = head.cast::<Header>();
@@ -65,6 +126,14 @@ pub(crate) unsafe fn prepare(
                     &mut maintenance_bit,
                     required.maintenance,
                     offset_of!(Maintenance, swapchain_maintenance1),
+                )),
+                Tag::PHYSICAL_DEVICE_FEATURES_2 if extended_storage => Some((
+                    &mut storage_bit,
+                    true,
+                    offset_of!(
+                        vk::PhysicalDeviceFeatures2<'_>,
+                        features.shader_storage_image_extended_formats
+                    ),
                 )),
                 _ => None,
             };
@@ -112,7 +181,7 @@ pub(crate) unsafe fn prepare(
                 }
                 node = (*node).p_next;
             }
-            for bit in [timeline_bit.edit, maintenance_bit.edit]
+            for bit in [timeline_bit.edit, maintenance_bit.edit, storage_bit.edit]
                 .into_iter()
                 .flatten()
             {
@@ -137,5 +206,150 @@ pub(crate) unsafe fn prepare(
         timeline: timeline_bit.enabled || required.timeline,
         maintenance: maintenance_bit.enabled || required.maintenance,
     };
-    lower(chain, enabled)
+    lower(chain, enabled, storage_bit.seen)
+}
+
+#[cfg(all(test, feature = "layer-probe"))]
+mod tests {
+    use super::*;
+
+    fn unknown(next: *const Header) -> Header {
+        Header {
+            s_type: Tag::from_raw(1999999999),
+            p_next: next,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn legacy_and_absent_features_get_private_storage() {
+        let tail = unknown(ptr::null());
+        let features = vk::PhysicalDeviceFeatures::default().sampler_anisotropy(true);
+        for legacy in [ptr::null(), ptr::from_ref(&features)] {
+            let request = vk::DeviceCreateInfo {
+                p_enabled_features: legacy,
+                p_next: ptr::from_ref(&tail).cast(),
+                ..Default::default()
+            };
+            // SAFETY: both possible feature pointers and the tail live through the call.
+            let result = unsafe {
+                with_extended_storage(&request, |copy| {
+                    assert_ne!(copy, ptr::from_ref(&request));
+                    assert_eq!((*copy).p_next, request.p_next);
+                    let enabled = (*copy).p_enabled_features;
+                    assert!(!enabled.is_null() && enabled != legacy);
+                    assert_eq!((*enabled).shader_storage_image_extended_formats, vk::TRUE);
+                    assert_eq!((*enabled).sampler_anisotropy == vk::TRUE, !legacy.is_null());
+                    Status::ERROR_DEVICE_LOST
+                })
+            };
+            assert_eq!(result, Status::ERROR_DEVICE_LOST);
+            assert_eq!(request.p_enabled_features, legacy);
+            assert_eq!(features.shader_storage_image_extended_formats, vk::FALSE);
+        }
+    }
+
+    #[test]
+    fn features2_edits_preserve_the_prepared_prefix_and_share_the_unknown_tail() {
+        let tail = unknown(ptr::null());
+        let features = vk::PhysicalDeviceFeatures2 {
+            p_next: ptr::from_ref(&tail).cast_mut().cast(),
+            features: vk::PhysicalDeviceFeatures::default().geometry_shader(true),
+            ..Default::default()
+        };
+        let timeline = Timeline {
+            p_next: ptr::from_ref(&features).cast_mut().cast(),
+            ..Timeline::default().timeline_semaphore(true)
+        };
+        let request = vk::DeviceCreateInfo {
+            p_next: ptr::from_ref(&timeline).cast(),
+            ..Default::default()
+        };
+        // SAFETY: all tagged structures are live, and only the callback reads the copy.
+        let result = unsafe {
+            with_extended_storage(&request, |copy| {
+                assert!((*copy).p_enabled_features.is_null());
+                assert_ne!((*copy).p_next, request.p_next);
+                let prefix = &*(*copy).p_next.cast::<Timeline>();
+                assert_eq!(prefix.timeline_semaphore, vk::TRUE);
+                assert_ne!(prefix.p_next, timeline.p_next);
+                let node = &*prefix.p_next.cast::<vk::PhysicalDeviceFeatures2<'_>>();
+                assert_eq!(node.p_next, features.p_next);
+                assert_eq!(node.features.geometry_shader, vk::TRUE);
+                assert_eq!(
+                    node.features.shader_storage_image_extended_formats,
+                    vk::TRUE
+                );
+                Status::SUCCESS
+            })
+        };
+        assert_eq!(result, Status::SUCCESS);
+        assert_eq!(
+            timeline.p_next.cast_const(),
+            ptr::from_ref(&features).cast()
+        );
+        assert_eq!(
+            features.features.shader_storage_image_extended_formats,
+            vk::FALSE
+        );
+    }
+
+    #[test]
+    fn unknown_prefix_requires_already_enabled_storage() {
+        for enabled in [false, true] {
+            let features = vk::PhysicalDeviceFeatures2::default().features(
+                vk::PhysicalDeviceFeatures::default()
+                    .shader_storage_image_extended_formats(enabled),
+            );
+            let prefix = unknown(ptr::from_ref(&features).cast());
+            let request = vk::DeviceCreateInfo {
+                p_next: ptr::from_ref(&prefix).cast(),
+                ..Default::default()
+            };
+            // SAFETY: the unknown node exposes only the common header.
+            let result = unsafe {
+                with_extended_storage(&request, |copy| {
+                    assert!(enabled);
+                    assert_eq!((*copy).p_next, request.p_next);
+                    assert!((*copy).p_enabled_features.is_null());
+                    Status::SUCCESS
+                })
+            };
+            assert_eq!(
+                result,
+                if enabled {
+                    Status::SUCCESS
+                } else {
+                    Status::ERROR_INITIALIZATION_FAILED
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_core_feature_sources_never_reach_device_creation() {
+        let enabled =
+            vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(true);
+        let first = vk::PhysicalDeviceFeatures2::default().features(enabled);
+        let duplicate = vk::PhysicalDeviceFeatures2 {
+            p_next: ptr::from_ref(&first).cast_mut().cast(),
+            ..first
+        };
+        for request in [
+            vk::DeviceCreateInfo {
+                p_next: ptr::from_ref(&duplicate).cast(),
+                ..Default::default()
+            },
+            vk::DeviceCreateInfo {
+                p_next: ptr::from_ref(&first).cast(),
+                p_enabled_features: &enabled,
+                ..Default::default()
+            },
+        ] {
+            // SAFETY: both malformed combinations use readable, acyclic chains.
+            let result =
+                unsafe { with_extended_storage(&request, |_| panic!("unexpected creation")) };
+            assert_eq!(result, Status::ERROR_INITIALIZATION_FAILED);
+        }
+    }
 }

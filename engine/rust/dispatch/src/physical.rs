@@ -136,6 +136,21 @@ impl Commands {
     }
 
     /// # Safety
+    /// Query only on the independent Vulkan 1.3 path.
+    #[cfg(feature = "layer-probe")]
+    pub(crate) unsafe fn attached_supported(&self, device: &Physical) -> bool {
+        let Some(query) = self.features else {
+            return false;
+        };
+        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut timeline);
+        // SAFETY: the physical device belongs to the queried instance.
+        unsafe { query(device.handle, &mut features) };
+        features.features.shader_storage_image_extended_formats == vk::TRUE
+            && timeline.timeline_semaphore == vk::TRUE
+    }
+
+    /// # Safety
     /// The device must be live under this instance. Call only after the
     /// corresponding swapchain maintenance extension has been advertised.
     pub unsafe fn maintenance_supported(&self, device: &Physical) -> bool {

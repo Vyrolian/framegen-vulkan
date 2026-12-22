@@ -95,6 +95,16 @@ fn has(properties: &[vk::ExtensionProperties], name: &CStr) -> bool {
 }
 
 impl SurfaceSupport {
+    #[cfg(feature = "layer-probe")]
+    pub(crate) fn requested(names: &Names<'_>) -> Self {
+        let capabilities2 = names.has(SURFACE) && names.has(CAPS);
+        Self {
+            capabilities2,
+            khr: capabilities2 && names.has(KHR),
+            ext: capabilities2 && names.has(EXT),
+        }
+    }
+
     fn advertised(properties: &[vk::ExtensionProperties]) -> Self {
         let capabilities2 = has(properties, CAPS);
         let maintenance = capabilities2 && has(properties, SURFACE);

@@ -4,6 +4,8 @@
 //! inside the separate headless server started by test-layer-probe.sh.
 #[path = "private-probe/live.rs"]
 mod live;
+#[path = "private-probe/replace.rs"]
+mod replace;
 
 use ash::{
     ext, khr,
@@ -76,12 +78,15 @@ impl Client {
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
         family: u32,
+        replacement: bool,
     ) -> Result<Self> {
         let generate = std::env::var("FGVK_RUST_PROBE_GENERATE").as_deref() == Ok("1");
         let extensions = [
             khr::swapchain::NAME.as_ptr(),
             ext::swapchain_maintenance1::NAME.as_ptr(),
             khr::timeline_semaphore::NAME.as_ptr(),
+            khr::present_id::NAME.as_ptr(),
+            khr::present_wait::NAME.as_ptr(),
         ];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -89,6 +94,8 @@ impl Client {
         let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
             .swapchain_maintenance1(true);
         let mut sync = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
+        let mut ids = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+        let mut waits = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
         let features =
             vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(true);
         let mut info = vk::DeviceCreateInfo::default()
@@ -96,7 +103,12 @@ impl Client {
             .enabled_extension_names(&extensions[..2 + usize::from(generate)])
             .push_next(&mut maintenance)
             .push_next(&mut sync);
-        if generate {
+        if replacement {
+            info = info
+                .enabled_extension_names(&extensions)
+                .push_next(&mut ids)
+                .push_next(&mut waits);
+        } else if generate {
             info = info.enabled_features(&features);
         }
         // SAFETY: the selected family supports presentation and graphics.
@@ -429,11 +441,15 @@ impl Client {
     }
 }
 
-fn run() -> Result<()> {
+fn run(replacement: bool) -> Result<()> {
     let mut script = live::Script::start()?;
     let entry = Entry::linked();
     let app = vk::ApplicationInfo::default()
-        .application_name(c"fgvk-private-probe")
+        .application_name(if replacement {
+            c"fgvk-replacement"
+        } else {
+            c"fgvk-private-probe"
+        })
         .api_version(vk::API_VERSION_1_3);
     let names = [
         khr::surface::NAME.as_ptr(),
@@ -506,7 +522,7 @@ fn run() -> Result<()> {
         {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
-        let client = Client::new(&instance, physical, family)?;
+        let client = Client::new(&instance, physical, family, replacement)?;
         let batch = match std::env::var("FGVK_RUST_PROBE_BATCH") {
             Ok(value) => value
                 .parse::<usize>()
@@ -545,11 +561,14 @@ fn run() -> Result<()> {
             _ => Cycle::Normal,
         };
         let readback = usage | vk::ImageUsageFlags::TRANSFER_SRC;
-        if !caps.supported_usage_flags.contains(readback) {
+        if !replacement && !caps.supported_usage_flags.contains(readback) {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
         let checked = info.image_usage(readback);
-        if let Some(script) = script.as_mut() {
+        if replacement {
+            let wait = khr::present_wait::Device::new(&instance, &client.device);
+            client.replace(&wait, &info)?;
+        } else if let Some(script) = script.as_mut() {
             client.cycle(&checked, Cycle::Normal, Source::Editing(script))?;
             client.cycle(&checked, Cycle::Normal, Source::Stable)?;
             println!("framegen-vulkan: live profile probe complete");
@@ -577,7 +596,9 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    if std::env::var("FGVK_RUST_PROBE_PRIVATE").as_deref() != Ok("1")
+    let replacement = std::env::var_os("FGVK_RUST_CLIENT")
+        .is_some_and(|path| std::env::current_exe().is_ok_and(|exe| exe.as_os_str() == path));
+    if (!replacement && std::env::var("FGVK_RUST_PROBE_PRIVATE").as_deref() != Ok("1"))
         || std::env::args().len() != 2
         || std::env::var("DISPLAY").is_err()
         || std::env::var("DISPLAY").ok() == std::env::args().nth(1)
@@ -585,7 +606,7 @@ fn main() -> ExitCode {
         eprintln!("framegen-vulkan: private probe requires an isolated test display");
         return ExitCode::FAILURE;
     }
-    match run() {
+    match run(replacement) {
         Ok(()) => ExitCode::SUCCESS,
         Err(status) => {
             eprintln!("framegen-vulkan: private probe failed {status:?}");

@@ -9,7 +9,7 @@ use crate::{
     device::Created,
     present,
     private::Idle,
-    registry::{Registry, Removed},
+    registry::{Entry, Registry, Removed},
     wsi,
 };
 use ash::vk::{self, Handle, Result as Status};
@@ -75,12 +75,13 @@ impl State {
         unsafe {
             Ok(Self {
                 live: Registry::default(),
-                factory: if instance.private_probe {
+                factory: if instance.private_probe || instance.independent {
                     Some(Factory::new(
                         &instance.lower,
                         physical,
                         created,
                         barriers.layouts.clone(),
+                        instance.independent,
                     )?)
                 } else {
                     None
@@ -213,6 +214,17 @@ unsafe extern "system" fn create(
     // SAFETY: lower call uses the original device, allocator and output slot.
     unsafe {
         with_state(device.as_raw(), |state| {
+            // vkCreateSwapchainKHR retires the old chain even on failure.
+            // Drain before crossing that boundary, outside the map lock.
+            let old = (*info).old_swapchain;
+            if old != vk::SwapchainKHR::null() {
+                if let Some(Entry::Managed(context)) = state.live.find(old) {
+                    if let Err(error) = context.with(Route::supersede).unwrap_or(Err(FAILED)) {
+                        return error;
+                    }
+                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: old swapchain drained");
+                }
+            }
             let result = (state.create)(device, info, alloc, output);
             if result != Status::SUCCESS {
                 return result;

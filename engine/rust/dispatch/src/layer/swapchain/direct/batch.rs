@@ -5,7 +5,7 @@
 //! moves between the producer and the sole lower image owner.
 use super::{
     generation::Exchange,
-    output::Mailbox,
+    output::{id::Id, Mailbox},
     timing::{wait_until, Clock, INTERVAL},
     Direct, Interrupt, Job, Result, State, FAILED, TIMEOUT, UNSUPPORTED,
 };
@@ -28,14 +28,17 @@ struct Group {
     clock: Clock,
     deadline: Option<Instant>,
     delayed: bool,
+    id: Option<Id>,
+    submitted_ids: u64,
 }
 
 impl Group {
     fn stage(&mut self, call: present::Managed<'_>) -> Result<()> {
         let d = &mut self.direct;
-        if !call.chain.is_null() || call.queue != d.owner.queue || call.waits.len() != 1 {
+        if call.queue != d.owner.queue || call.waits.len() != 1 {
             return Err(UNSUPPORTED);
         }
+        self.id = d.caller_id(&call)?;
         let job = d.pool.present(call.image)?;
         let submit = vk::SubmitInfo::default()
             .wait_semaphores(call.waits)
@@ -88,12 +91,16 @@ impl Group {
             .is_none()
             .then(|| self.clock.targets(deadline, outputs));
         for index in 0..outputs {
-            let (request, suboptimal) = if index < generated {
+            let (mut request, suboptimal) = if index < generated {
                 d.copy_generated(self.acquire, self.handle, index)?
             } else {
                 let job = self.jobs[index - generated].take().ok_or(FAILED)?;
                 d.copy_job(self.acquire, self.handle, job, &[])?
             };
+            if index == generated {
+                request.id = self.id.take();
+            }
+            let identified = request.id.is_some();
             if let Some(times) = &live_targets {
                 wait_until(times[index]);
             } else {
@@ -101,6 +108,9 @@ impl Group {
                     .dispatch(targets.as_mut().and_then(Iterator::next).ok_or(FAILED)?);
             }
             let reply = request.on_private(&d.owner.private, &d.pool, self.present);
+            if identified && reply.enqueued() {
+                self.submitted_ids += 1;
+            }
             let status = d.record(reply);
             if status == Status::SUBOPTIMAL_KHR || (status == Status::SUCCESS && suboptimal) {
                 d.pool.report(Status::SUBOPTIMAL_KHR);
@@ -167,6 +177,8 @@ impl Scheduled {
             clock: Clock::new(),
             deadline: None,
             delayed: false,
+            id: None,
+            submitted_ids: 0,
         }));
         self
     }
@@ -224,9 +236,15 @@ impl Scheduled {
         if let Err(error) = group.stage(call) {
             return group.abort(error);
         }
+        let wait_for_id = group.id.is_some();
         if group.direct.resources.generator.is_some() || group.len == self.size {
             if let Err(error) = self.send() {
                 return error;
+            }
+            // Wait commands bypass this worker. Publish the real ID to
+            // the driver before a caller can wait for it.
+            if wait_for_id {
+                return self.resolve(true);
             }
         }
         Status::SUCCESS
@@ -245,9 +263,26 @@ impl Scheduled {
         self.group.as_ref().map(|_| ()).ok_or(FAILED)
     }
 
+    pub(super) fn joined(&mut self) -> Result<&mut Direct> {
+        if self.worker.is_some() {
+            return Err(FAILED);
+        }
+        self.group
+            .as_mut()
+            .map(|group| &mut group.direct)
+            .ok_or(FAILED)
+    }
+
     pub fn finish(mut self) -> Result<Direct> {
         self.join()?;
         let group = self.group.take().ok_or(FAILED)?;
+        if group.submitted_ids != 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: real presentation IDs={}",
+                group.submitted_ids
+            );
+        }
         if !matches!(group.direct.resources.generator, Some(Exchange::Live(_))) {
             group.clock.report(self.size);
         }

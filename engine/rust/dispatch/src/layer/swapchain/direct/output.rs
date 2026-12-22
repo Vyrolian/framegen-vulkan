@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! One owned lower presentation at a time. Only the swapchain owner receives
 //! replies and updates its acquired image and maintenance fence records.
+pub(super) mod id;
 use super::{Interrupt, Result, FAILED};
 use crate::transport::{allocation_error, retry_allocation};
 use ash::vk::{self, Result as Status};
@@ -19,6 +20,7 @@ pub(super) struct Request {
     pub copied: vk::Semaphore,
     pub fence: vk::Fence,
     pub interrupt: Option<Interrupt>,
+    pub id: Option<id::Id>,
 }
 
 pub(super) enum Reply {
@@ -89,14 +91,21 @@ impl Request {
         if self.interrupt == Some(Interrupt::Cancelled) {
             return Reply::Cancelled;
         }
-        let mut fence =
-            vk::SwapchainPresentFenceInfoEXT::default().fences(slice::from_ref(&self.fence));
-        let info = vk::PresentInfoKHR::default()
-            .push_next(&mut fence)
-            .swapchains(slice::from_ref(&self.handle))
-            .image_indices(slice::from_ref(&self.index))
-            .wait_semaphores(slice::from_ref(&self.copied));
-        let actual = present(&info);
+        let send = |chain| {
+            let mut fence =
+                vk::SwapchainPresentFenceInfoEXT::default().fences(slice::from_ref(&self.fence));
+            fence.p_next = chain;
+            let mut info = vk::PresentInfoKHR::default()
+                .swapchains(slice::from_ref(&self.handle))
+                .image_indices(slice::from_ref(&self.index))
+                .wait_semaphores(slice::from_ref(&self.copied));
+            info.p_next = std::ptr::from_ref(&fence).cast();
+            present(&info)
+        };
+        let actual = match self.id {
+            Some(id) => id.with_chain(send),
+            None => send(std::ptr::null()),
+        };
         if !matches!(actual, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
             return Reply::Called(actual);
         }
@@ -205,7 +214,43 @@ mod tests {
             copied: vk::Semaphore::from_raw(8),
             fence: vk::Fence::from_raw(9),
             interrupt: None,
+            id: None,
         }
+    }
+
+    #[test]
+    fn retries_keep_the_same_real_id_behind_the_private_fence() {
+        let ids = [0xabc0_0001_0002];
+        let input = vk::PresentIdKHR::default().present_ids(&ids);
+        let mut job = request(2);
+        // SAFETY: a single valid node and its array remain live.
+        job.id = unsafe { id::Id::read(std::ptr::from_ref(&input).cast()) }.unwrap();
+        let mut attempts = 0;
+        let reply = job.deferred(
+            |info| {
+                attempts += 1;
+                // SAFETY: Request builds this chain for the callback's lifetime.
+                unsafe {
+                    let fence = &*info.p_next.cast::<vk::SwapchainPresentFenceInfoEXT<'_>>();
+                    assert_eq!(fence.swapchain_count, 1);
+                    assert_eq!((*fence.p_fences).as_raw(), 9);
+                    let id = &*fence.p_next.cast::<vk::PresentIdKHR<'_>>();
+                    assert_eq!(id.s_type, vk::StructureType::PRESENT_ID_KHR);
+                    assert_eq!(id.swapchain_count, 1);
+                    assert_ne!(id.p_present_ids, ids.as_ptr());
+                    assert_eq!(*id.p_present_ids, ids[0]);
+                    assert!(id.p_next.is_null());
+                }
+                if attempts == 1 {
+                    Status::ERROR_OUT_OF_DEVICE_MEMORY
+                } else {
+                    Status::SUCCESS
+                }
+            },
+            |_, _, _| panic!("successful retry needs no drain"),
+        );
+        assert_eq!(attempts, 2);
+        assert!(reply.enqueued());
     }
 
     #[test]

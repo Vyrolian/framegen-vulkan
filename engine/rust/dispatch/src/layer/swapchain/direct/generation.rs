@@ -41,13 +41,18 @@ impl Setup {
         physical: vk::PhysicalDevice,
         lower: &loader::Device,
         size: Option<usize>,
+        independent: bool,
     ) -> Result<Option<Self>> {
-        if std::env::var("FGVK_RUST_PROBE_GENERATE").as_deref() != Ok("1") {
+        if !independent && std::env::var("FGVK_RUST_PROBE_GENERATE").as_deref() != Ok("1") {
             return Ok(None);
         }
-        let profiles = std::env::var_os("FGVK_RUST_PROBE_CONFIG")
-            .map(|path| Profiles::open(path.into()))
-            .transpose()?;
+        let profiles = std::env::var_os(if independent {
+            "FGVK_CONFIG"
+        } else {
+            "FGVK_RUST_PROBE_CONFIG"
+        })
+        .map(|path| Profiles::open(path.into()))
+        .transpose()?;
         let capacity = match (&profiles, size) {
             (Some(p), None) => p.startup.reserved(),
             (None, Some(n)) => n - 1,

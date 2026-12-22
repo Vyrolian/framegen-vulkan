@@ -3,14 +3,16 @@
 # Copyright (C) 2026 Vyrolian
 # Opt-in Linux 64-bit hardware test. Surface tests require an explicit mode.
 set -euo pipefail
-if (( $# > 1 )) || [[ $# == 1 && $1 != --wsi && $1 != --generated && $1 != --live ]]; then
-    echo "usage: $0 [--wsi|--generated|--live]" >&2
+if [[ $# == 2 && $1 == --client && -x $2 && -f $2 ]]; then
+    client=$(realpath -- "$2")
+elif (( $# > 1 )) || [[ $# == 1 && $1 != --wsi && $1 != --generated && $1 != --live && $1 != --replace ]]; then
+    echo "usage: $0 [--wsi|--generated|--live|--replace|--client PATH]" >&2
     exit 2
 fi
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target"
-unset FGVK_RUST_TEST_ADAPTER FGVK_RUST_PROBE_GENERATE FGVK_RUST_PROBE_CONFIG
-if [[ ${1:-} == --generated || ${1:-} == --live ]]; then
+unset FGVK_RUST_CLIENT FGVK_RUST_TEST_ADAPTER FGVK_RUST_PROBE_GENERATE FGVK_RUST_PROBE_CONFIG
+if [[ ${1:-} == --generated || ${1:-} == --live || ${1:-} == --client || ${1:-} == --replace ]]; then
     export FGVK_RUST_TEST_ADAPTER="$CARGO_TARGET_DIR/release/examples/libfgvk_backend_probe.so"
     test -f "$FGVK_RUST_TEST_ADAPTER" || {
         echo 'framegen-vulkan: run test-backend-probe.sh first' >&2
@@ -131,7 +133,60 @@ for order in "$probe:$validation" "$validation:$probe"; do
     done
 done
 
-if [[ $# == 1 ]]; then
+if [[ ${1:-} == --client || ${1:-} == --replace ]]; then
+    # Both the checked-in KHR client and the optional multi-queue X11 or
+    # xdg-shell test clients use the independent route with oldSwapchain.
+    if [[ $1 == --replace ]]; then
+        "${build[@]}" --features driver-probe --example private-probe
+        client="$out/private-probe"
+    fi
+    directory=$(mktemp -d "$out/client.XXXXXXXX")
+    printf '%s\n' 'version=2' '[[profile]]' 'name="attached"' 'multiplier=3' \
+        'base_fps_cap=40' 'flow_scale=1.0' > "$directory/profile.toml"
+    ulimit -c 0
+    for order in "$probe:$validation" "$validation:$probe"; do
+        log="$out/${order%%:*}-${1#--}.log"
+        env -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u VK_ADD_LAYER_PATH \
+            timeout -k 4s 60s gamescope --backend headless -W 1280 -H 720 -r 120 --expose-wayland -- \
+            env -u FGVK_RUST_PROBE_PRIVATE -u ALTERNATE -u SINGLE -u NVPRESENT_ENABLE_SMOOTH_MOTION \
+            -u FGVK_RUST_PROBE_FAULT -u FGVK_RUST_PROBE_BATCH -u FGVK_RUST_PROBE_WORKER \
+            DISABLE_GAMESCOPE_WSI=1 VK_LOADER_LAYERS_DISABLE='~implicit~' VK_ADD_LAYER_PATH="$out" \
+            VK_LOADER_DEBUG=layer VK_INSTANCE_LAYERS="$order" VK_LAYER_VALIDATE_SYNC=1 \
+            FGVK_RUST_CLIENT="$client" FGVK_CONFIG="$directory/profile.toml" FGVK_PROFILE=attached \
+            NO_TIMING=1 BATCH=9 STEPS=1 IDS=1 WAIT=1 REPLACE=1 FMT=44 SPACE=0 bash -ec '
+                [[ -n $DISPLAY && $DISPLAY != "$1" ]]
+                [[ -n $WAYLAND_DISPLAY && $WAYLAND_DISPLAY != "$2" ]]
+                # Allow Xwayland startup to finish before a native window maps.
+                sleep 0.5
+                if [[ $3 == --replace ]]; then exec "$FGVK_RUST_CLIENT" "$1"; fi
+                exec "$FGVK_RUST_CLIENT" 2
+            ' client "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "$1" >"$log" 2>&1 || { tail -40 "$log" >&2; exit 1; }
+        check_chain 1 1
+        check_count 'old swapchain drained$' 1
+        check_count 'retirement failed|provider close failed|lower verification failed|lower verified=' 0
+        if [[ $1 == --replace ]]; then
+            check_count 'replacement waits=9 stale=1$' 1
+            check_count 'real presentation IDs=4$' 1
+            check_count 'real presentation IDs=5$' 1
+            check_count 'probe swapchain (create|destroy)$' 4
+            check_count 'copies=9 timeline=6 retired=9$' 1
+            check_count 'copies=9 timeline=5 retired=9$' 1
+            check_count 'live history=3 bypassed=0 batches=2 generated=4 replacements=0$' 2
+            check_count 'managed enumerated=[1-9][0-9]* acquired=11 presented=10$' 1
+            grep -E 'framegen-vulkan: (managed|private images|real presentation IDs|replacement waits)' "$log"
+            continue
+        fi
+        check_count '^  k=111 batch=.*status=0 ' 3
+        check_count 'probe queues application=3 ' 1
+        check_count 'real presentation IDs=112$' 3
+        check_count 'probe swapchain (create|destroy)$' 6
+        check_count 'copies=330 timeline=112 retired=330$' 3
+        check_count 'live history=3 bypassed=0 batches=109 generated=218 replacements=0$' 3
+        check_count 'provider inputs=112 generated=218 release=333$' 3
+        check_count 'managed enumerated=[1-9][0-9]* acquired=336 presented=336$' 1
+        grep -E 'framegen-vulkan: (managed|private images|live history|old swapchain)' "$log"
+    done
+elif [[ $# == 1 ]]; then
     # Keep the compositor's parent environment. Only allow the client to
     # connect to the nested display, with all implicit layers disabled.
     "${build[@]}" --features driver-probe --example private-probe

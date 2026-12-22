@@ -19,6 +19,8 @@ type Alloc<'a> = *const vk::AllocationCallbacks<'a>;
 struct Instance {
     lower: loader::Instance,
     private_probe: bool,
+    independent: bool,
+    surface: crate::extensions::SurfaceSupport,
     commands: Commands,
     destroy: vk::PFN_vkDestroyInstance,
 }
@@ -184,6 +186,22 @@ unsafe extern "system" fn create_instance(
                     !app.p_application_name.is_null()
                         && CStr::from_ptr(app.p_application_name) == c"fgvk-private-probe"
                 });
+            let independent = version >= vk::API_VERSION_1_3
+                && !private_probe
+                && std::env::var_os("FGVK_RUST_CLIENT").is_some_and(|path| {
+                    std::env::current_exe().is_ok_and(|exe| exe.as_os_str() == path)
+                });
+            let mut surface = crate::extensions::SurfaceSupport::default();
+            if independent {
+                let names = match crate::extensions::Names::copy(
+                    (*info).pp_enabled_extension_names,
+                    (*info).enabled_extension_count,
+                ) {
+                    Ok(names) => names,
+                    Err(error) => return error,
+                };
+                surface = crate::extensions::SurfaceSupport::requested(&names);
+            }
             let key = dispatch_key(lower.handle.as_raw());
             let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance create");
             INSTANCES.publish(
@@ -191,6 +209,8 @@ unsafe extern "system" fn create_instance(
                 Instance {
                     lower,
                     private_probe,
+                    independent,
+                    surface,
                     commands,
                     destroy,
                 },
@@ -228,21 +248,23 @@ unsafe extern "system" fn create_device(
                 Ok(caps) => caps,
                 Err(error) => return error,
             };
+            if state.independent && !state.commands.attached_supported(&caps) {
+                return Status::ERROR_FEATURE_NOT_PRESENT;
+            }
             let settings = Settings {
                 provisioned: true,
                 worker_requested: true,
                 compute_present: true,
                 ..Settings::default()
             };
-            let setup = state
-                .commands
-                .setup(&caps, Default::default(), true, settings);
-            setup.create(
+            let setup = state.commands.setup(&caps, state.surface, true, settings);
+            setup.create_for_route(
                 info,
                 alloc,
                 output,
-                || false,
+                || state.independent && state.commands.maintenance_supported(&caps),
                 |created| publish_device(&state, physical, created),
+                state.independent,
             )
         }
     })

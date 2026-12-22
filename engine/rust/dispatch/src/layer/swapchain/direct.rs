@@ -32,6 +32,9 @@ use std::{
 
 type Result<T> = std::result::Result<T, Status>;
 const UNSUPPORTED: Status = Status::ERROR_FEATURE_NOT_PRESENT;
+// VK_KHR_present_id2 and VK_KHR_present_wait2 postdate ash 0.38.
+const PRESENT_ID2: u32 = 0x40;
+const PRESENT_WAIT2: u32 = 0x80;
 const SLOTS: usize = 3;
 const TIMEOUT: u64 = 2_000_000_000;
 
@@ -57,6 +60,7 @@ pub(super) struct Factory {
     set_data: loader::SetDeviceData,
     pub(super) private: Arc<Private>,
     deferred: bool,
+    independent: bool,
     group_size: Option<usize>,
     backend: Option<generation::Setup>,
     layouts: Arc<Layouts>,
@@ -68,12 +72,13 @@ impl Factory {
         physical: vk::PhysicalDevice,
         created: &Created,
         layouts: Arc<Layouts>,
+        independent: bool,
     ) -> Result<Arc<Self>> {
         let queues = created.queues.as_ref().ok_or(UNSUPPORTED)?;
         let graphics = queues.graphics.ok_or(UNSUPPORTED)?;
         if !created.maintenance
             || !created.timeline
-            || queues.application.len() != 1
+            || (!independent && queues.application.len() != 1)
             || graphics.location.family != queues.work.location.family
         {
             return Err(UNSUPPORTED);
@@ -107,7 +112,14 @@ impl Factory {
                 None,
                 false,
             ));
-            let interrupt = match std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() {
+            let probe = |key| {
+                if independent {
+                    Err(std::env::VarError::NotPresent)
+                } else {
+                    std::env::var(key)
+                }
+            };
+            let interrupt = match probe("FGVK_RUST_PROBE_FAULT").as_deref() {
                 Ok("acquired") => Some(Interrupt::Acquired),
                 Ok("late") => Some(Interrupt::Late),
                 Ok("generated-reject") => Some(Interrupt::RejectedBatch),
@@ -119,7 +131,7 @@ impl Factory {
                 Ok("drain") => Some(Interrupt::Drain),
                 _ => None,
             };
-            let group_size = match std::env::var("FGVK_RUST_PROBE_BATCH") {
+            let group_size = match probe("FGVK_RUST_PROBE_BATCH") {
                 Ok(value) => Some(
                     value
                         .parse::<usize>()
@@ -130,7 +142,8 @@ impl Factory {
                 Err(std::env::VarError::NotPresent) => None,
                 Err(_) => return Err(UNSUPPORTED),
             };
-            let backend = generation::Setup::new(instance, physical, lower, group_size)?;
+            let backend =
+                generation::Setup::new(instance, physical, lower, group_size, independent)?;
             let group_size = backend
                 .as_ref()
                 .map(|setup| setup.capacity + 1)
@@ -145,7 +158,9 @@ impl Factory {
                 family: graphics.location.family,
                 set_data: lower.set_data,
                 private,
-                deferred: std::env::var("FGVK_RUST_PROBE_WORKER").as_deref() == Ok("1"),
+                independent,
+                deferred: independent
+                    || std::env::var("FGVK_RUST_PROBE_WORKER").as_deref() == Ok("1"),
                 layouts,
             }))
         }
@@ -157,19 +172,23 @@ impl Factory {
         handle: vk::SwapchainKHR,
         app: &vk::SwapchainCreateInfoKHR<'_>,
     ) -> Result<()> {
+        let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        let flags = if self.independent {
+            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+            PRESENT_ID2 | PRESENT_WAIT2
+        } else {
+            0
+        };
         if !matches!(
             app.image_format,
             vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM
         ) || app.image_color_space != vk::ColorSpaceKHR::SRGB_NONLINEAR
             || app.image_array_layers != 1
-            || !app.flags.is_empty()
+            || app.flags.as_raw() & !flags != 0
             || app.image_sharing_mode != vk::SharingMode::EXCLUSIVE
             || !app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
-            || !(app.image_usage
-                & !(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC))
-                .is_empty()
+            || !(app.image_usage & !usage).is_empty()
             || !app.p_next.is_null()
-            || app.old_swapchain != vk::SwapchainKHR::null()
             || !(2..=8).contains(&app.min_image_count)
         {
             return Err(UNSUPPORTED);
@@ -232,6 +251,7 @@ impl Factory {
             outstanding: None,
             drain_fence: None,
             interrupt: self.interrupt.lock().unwrap().take(),
+            id2: app.flags.as_raw() & PRESENT_ID2 != 0,
             extent: app.image_extent,
             copies: 0,
             drained: 0,
@@ -300,7 +320,7 @@ struct CopySlot {
 impl CopySlot {
     fn allocate(&mut self, factory: &Factory, app: &vk::SwapchainCreateInfoKHR<'_>) -> Result<()> {
         let device = &factory.device;
-        if app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+        if !factory.independent && app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
             self.readback
                 .get_or_insert_default()
                 .allocate(factory, app)?;
@@ -479,6 +499,7 @@ pub(super) struct Direct {
     outstanding: Option<(usize, u32)>,
     drain_fence: Option<vk::Fence>,
     interrupt: Option<Interrupt>,
+    id2: bool,
     copies: u64,
     drained: u64,
     completed: u64,
@@ -604,6 +625,22 @@ impl Direct {
         }
     }
 
+    fn caller_id(&self, call: &present::Managed<'_>) -> Result<Option<output::id::Id>> {
+        if call.chain.is_null() {
+            return Ok(None);
+        }
+        if !self.owner.independent {
+            return Err(UNSUPPORTED);
+        }
+        // SAFETY: the present dispatcher validated the single-swapchain
+        // envelope. The original pNext chain is live only in this call.
+        let id = unsafe { output::id::Id::read(call.chain)? };
+        if !self.id2 && id.is_some_and(output::id::Id::requires_id2) {
+            return Err(UNSUPPORTED);
+        }
+        Ok(id)
+    }
+
     // An image can already have been acquired when a deferred WSI error
     // reaches the producer. Return its waits exactly once without acquiring
     // a new lower image, on either presentation path.
@@ -613,7 +650,7 @@ impl Direct {
             Status::ERROR_OUT_OF_DATE_KHR
                 | Status::ERROR_SURFACE_LOST_KHR
                 | Status::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-        ) || !call.chain.is_null()
+        ) || (!call.chain.is_null() && self.caller_id(&call).is_err())
             || call.queue != self.owner.queue
         {
             return error;
@@ -719,6 +756,7 @@ impl Direct {
                 None
             },
             fence: self.resources.targets[index as usize].presented,
+            id: None,
         };
         Ok((request, suboptimal))
     }
@@ -919,6 +957,18 @@ impl Route {
             Self::Single(direct) => direct.join(),
             Self::Scheduled(schedule) => schedule.join(),
         }
+    }
+
+    pub(super) fn supersede(&mut self) -> Result<()> {
+        self.join()?;
+        let direct = match self {
+            Self::Single(direct) => direct.as_mut(),
+            Self::Scheduled(schedule) => schedule.joined()?,
+        };
+        if direct.failure.is_none() {
+            let _ = direct.stop(Status::ERROR_OUT_OF_DATE_KHR);
+        }
+        Ok(())
     }
 
     fn into_direct(self) -> Result<Direct> {

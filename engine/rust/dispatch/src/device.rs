@@ -145,6 +145,30 @@ impl Setup<'_> {
         maintenance_supported: impl FnOnce() -> bool,
         publish: impl FnOnce(Created) -> Status,
     ) -> Status {
+        // SAFETY: the default route makes no extra storage format request.
+        unsafe {
+            self.create_for_route(
+                info,
+                allocator,
+                output,
+                maintenance_supported,
+                publish,
+                false,
+            )
+        }
+    }
+
+    /// The same contract as create, with verified extended storage image
+    /// format support if attaching the built-in provider.
+    pub(crate) unsafe fn create_for_route(
+        &self,
+        info: *const vk::DeviceCreateInfo<'_>,
+        allocator: *const vk::AllocationCallbacks<'_>,
+        output: *mut vk::Device,
+        maintenance_supported: impl FnOnce() -> bool,
+        publish: impl FnOnce(Created) -> Status,
+        attached: bool,
+    ) -> Status {
         contain(FAILED, || {
             // SAFETY: take the original link before copying any prefix.
             let Some(link) = (unsafe { DeviceLink::take(self.parent_create, info, output) }) else {
@@ -211,22 +235,31 @@ impl Setup<'_> {
                             .queue_create_infos(queues)
                             .enabled_extension_names(names.as_slice());
                         prepared.p_next = chain;
-                        link.create(self.physical, &prepared, allocator, output, |device| {
-                            let queues = if self.active && presentation {
-                                match Queues::bind(&device, plan, original) {
-                                    Ok(queues) => Some(queues),
-                                    Err(error) => return error,
-                                }
-                            } else {
-                                None
-                            };
-                            publish(Created {
-                                device,
-                                timeline: enabled.timeline,
-                                maintenance: maintenance_named && enabled.maintenance,
-                                queues,
+                        let create = |info: *const vk::DeviceCreateInfo<'_>| {
+                            link.create(self.physical, info, allocator, output, |device| {
+                                let queues = if self.active && presentation {
+                                    match Queues::bind(&device, plan, original) {
+                                        Ok(queues) => Some(queues),
+                                        Err(error) => return error,
+                                    }
+                                } else {
+                                    None
+                                };
+                                publish(Created {
+                                    device,
+                                    timeline: enabled.timeline,
+                                    maintenance: maintenance_named && enabled.maintenance,
+                                    queues,
+                                })
                             })
-                        })
+                        };
+                        if attached && presentation {
+                            #[cfg(feature = "layer-probe")]
+                            return features::with_extended_storage(&prepared, create);
+                            #[cfg(not(feature = "layer-probe"))]
+                            return FAILED;
+                        }
+                        create(&prepared)
                     })
                 })
             }
