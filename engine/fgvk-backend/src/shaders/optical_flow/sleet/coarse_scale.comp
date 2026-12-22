@@ -25,6 +25,8 @@
 // The coarse vectors are the 3x3 Manhattan medoid of the raw search result (coarse_filter.comp's rule),
 // computed here because this pass is their only reader; a separate filter pass cost ~5 us per level.
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "camera_shift.glsl"
 layout(local_size_x=4,local_size_y=4) in;
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=32) uniform utexture2D currentLuma;
@@ -66,6 +68,21 @@ void main() {
     barrier();
     if (any(greaterThanEqual(p,imageSize(outputMotion)))) return;
     int exposure=texelFetch(isampler2D(rawMotion,nearestEdge),p/2,0).z;
+    // The best whole-picture shift, in texels of the coarsest level.
+    int camera=0;
+    if(coarseSize==cameraGroups){
+        int score=-1;
+        ivec2 shift=ivec2(0);
+        for(int i=0;i<cameraGroups.x*cameraGroups.y;i++){
+            ivec2 group=ivec2(i%cameraGroups.x,i/cameraGroups.x);
+            int offer=texelFetch(isampler2D(rawMotion,nearestEdge),group,0).w;
+            if(offer/16>score){
+                score=offer/16;
+                shift=cameraShift(group,offer%16);
+            }
+        }
+        camera=(shift.y+32)*64+shift.x+32;
+    }
     uint best = 0xffffffffu;
     ivec2 chosen = ivec2(0);
     // Score in this level's luma coordinates. Double the winner for the next level.
@@ -89,5 +106,5 @@ void main() {
             chosen = 2*shift;
         }
     }
-    imageStore(outputMotion,p,ivec4(chosen,exposure,0));
+    imageStore(outputMotion,p,ivec4(chosen,exposure,camera));
 }

@@ -4,6 +4,7 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
 #ifdef USE_FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define SearchVec f16vec4
@@ -180,6 +181,7 @@ uint searchAround(ivec2 g, ivec2 seed, uint lane, bool firstWindow){
 // Project zero onto that interval for a conservative shared offset.
 shared uint differences[256];
 shared int exposure;
+shared float correlation[8][5];
 void estimateExposure(uint lane){
     vec2 uv=(vec2(lane%16u,lane/16u)+.5)/16.;
     ivec2 p=ivec2(uv*vec2(textureSize(current,0)));
@@ -204,6 +206,37 @@ void estimateExposure(uint lane){
         if(gl_SubgroupInvocationID==0u)exposure=offsetEstimate;
     }
     barrier();
+}
+
+#include "camera_shift.glsl"
+// Correlate the overlap of both pictures. A change in brightness or contrast
+// does not matter. Pack the group's best score above its index.
+int correlateShifts(ivec2 group,uint lane,ivec2 size){
+    int bestShift=0;
+    for(int i=0;i<cameraShifts;i++){
+        ivec2 d=cameraShift(group,i),low=max(ivec2(0),-d),extent=size-abs(d);
+        int count=extent.x*extent.y;
+        vec4 sums=vec4(0.);
+        float cross=0.;
+        for(int j=int(lane);j<count;j+=256){
+            ivec2 p=low+ivec2(j%extent.x,j/extent.x);
+            vec2 y=vec2(texelFetch(current,p,0).r,texelFetch(previous,p+d,0).r)/255.;
+            sums+=vec4(y,y*y);
+            cross+=y.x*y.y;
+        }
+        sums=subgroupAdd(sums);
+        cross=subgroupAdd(cross);
+        if(gl_SubgroupInvocationID==0u)correlation[gl_SubgroupID]=float[5](sums.x,sums.y,sums.z,sums.w,cross);
+        barrier();
+        float total[5]=float[5](0.,0.,0.,0.,0.);
+        for(int s=0;s<8;s++)for(int m=0;m<5;m++)total[m]+=correlation[s][m];
+        barrier();
+        float n=float(count);
+        float spread=(total[2]-total[0]*total[0]/n)*(total[3]-total[1]*total[1]/n);
+        float score=(total[4]-total[0]*total[1]/n)*inversesqrt(max(spread,1.e-6));
+        bestShift=max(bestShift,int(clamp(score,0.,1.)*2047.)*16+i);
+    }
+    return bestShift;
 }
 
 shared float wideCurrent[12*12];
@@ -250,7 +283,8 @@ void main(){
     barrier();
     uint k=best&2047u;
     ivec2 v=best==0xffffffffu ? ivec2(0) : ivec2(k%uint(2*WR+1),k/uint(2*WR+1))-WR;
-    if(lane==0) imageStore(result,g,ivec4(v,exposure,0));
+    int camera=correlateShifts(g,lane,size);
+    if(lane==0) imageStore(result,g,ivec4(v,exposure,camera));
 }
 #else
 void main(){
@@ -292,6 +326,17 @@ void main(){
             if((other>>16)<(key>>16)){
                 v=far+ivec2((other&255u)%16u,(other&255u)/16u)-8;
                 bestKey=other;
+            }
+        }
+    }
+    // The first level after the coarsest one can also start from the camera's shift. The match cost decides.
+    if(textureSize(current,0).x==112 && (bestKey>>16)>48u){
+        ivec2 offer=2*(ivec2(prior.w%64,prior.w/64)-32);
+        if(any(greaterThan(abs(offer-v),ivec2(1)))){
+            uint other=searchAround(g,offer,lane,false);
+            if((other>>16)<(bestKey>>16)){
+                bestKey=other;
+                v=offer+ivec2((other&255u)%16u,(other&255u)/16u)-8;
             }
         }
     }
