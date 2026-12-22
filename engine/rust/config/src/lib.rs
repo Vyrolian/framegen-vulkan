@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+//! Read-only renderer snapshots. No UI, Vulkan or backend dependencies.
+#![forbid(unsafe_code)]
+
+mod identify;
+mod watch;
+
+pub use identify::{Identity, Match, Selection};
+pub use watch::{config_path, Watch};
+
+use fgvk_policy::profile::{Backend, Device, Multiplier, Profile, Resources, Startup};
+use std::{fmt, io};
+use toml_edit::{DocumentMut, Item, TableLike};
+
+#[derive(Debug)]
+pub enum Error {
+    Read(io::Error),
+    Parse(toml_edit::TomlError),
+    Invalid(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(e) => e.fmt(f),
+            Self::Parse(e) => e.fmt(f),
+            Self::Invalid(field) => write!(f, "invalid renderer setting {field}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub name: String,
+    pub active_in: Vec<String>,
+    gpu: Option<String>,
+    dll: Option<String>,
+    // The owned strings above are borrowed only while projecting a snapshot.
+    values: Profile<'static>,
+}
+
+impl Entry {
+    pub fn profile(&self) -> Profile<'_> {
+        let mut profile = self.values;
+        profile.device.gpu = self.gpu.as_deref();
+        profile.startup.backend.dll = self.dll.as_deref();
+        profile
+    }
+}
+
+#[derive(Debug)]
+pub struct Config {
+    entries: Vec<Entry>,
+    default: Option<String>,
+    environment: bool,
+}
+
+fn multiplier(value: i64) -> Result<Multiplier, Error> {
+    match value {
+        2 => Ok(Multiplier::Two),
+        3 => Ok(Multiplier::Three),
+        4 => Ok(Multiplier::Four),
+        5 => Ok(Multiplier::Five),
+        _ => Err(Error::Invalid("multiplier")),
+    }
+}
+
+fn validate(values: Profile<'static>, pacing: &str) -> Result<Profile<'static>, Error> {
+    if values.base_fps_cap > 1000 {
+        return Err(Error::Invalid("base_fps_cap"));
+    }
+    if !(0.25..=1.).contains(&values.resources.scale) {
+        return Err(Error::Invalid("flow_scale"));
+    }
+    if pacing != "none" {
+        return Err(Error::Invalid("pacing"));
+    }
+    Ok(values)
+}
+
+fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<Entry, Error> {
+    let string = |key: &str| table.get(key).and_then(Item::as_str);
+    let flag = |key: &str, fallback| table.get(key).and_then(Item::as_bool).unwrap_or(fallback);
+    let legacy = |key: &str, fallback| {
+        flag(
+            key,
+            global
+                .and_then(|t| t.get(key))
+                .and_then(Item::as_bool)
+                .unwrap_or(fallback),
+        )
+    };
+    let integer = |key: &'static str, default| match table.get(key) {
+        Some(item) => item.as_integer().ok_or(Error::Invalid(key)),
+        None => Ok(default),
+    };
+    let active_in = match table.get("active_in").and_then(Item::as_array) {
+        Some(items) => items
+            .iter()
+            .filter_map(|s| s.as_str())
+            .map(String::from)
+            .collect(),
+        _ => string("active_in").map(String::from).into_iter().collect(),
+    };
+    let dll = string("dll").or_else(|| global?.get("dll")?.as_str());
+    let scale = match table.get("flow_scale") {
+        None => 0.8,
+        Some(v) => v
+            .as_float()
+            .or_else(|| v.as_integer().map(|n| n as f64))
+            .ok_or(Error::Invalid("flow_scale"))? as f32,
+    };
+    let values = Profile {
+        startup: Startup {
+            provisioned: flag("frame_generation_provisioned", true),
+            image_compatibility: flag("swapchain_image_count_compatibility", false),
+            backend: Backend {
+                dll: None,
+                allow_fp16: legacy("allow_fp16", false),
+                optical_flow: legacy("optical_flow", true),
+            },
+        },
+        device: Device {
+            gpu: None,
+            ultra: flag("ultra_performance", false),
+        },
+        resources: Resources {
+            multiplier: multiplier(integer("multiplier", 2)?)?,
+            scale,
+            lighter: flag("performance_mode", false),
+        },
+        enabled: flag("frame_generation_enabled", true),
+        base_fps_cap: u32::try_from(integer("base_fps_cap", 0)?)
+            .map_err(|_| Error::Invalid("base_fps_cap"))?,
+        batch_hold: flag("batch_hold", false),
+        real_present_lead: legacy("real_present_lead", false),
+    };
+    Ok(Entry {
+        name: string("name").unwrap_or("unnamed").to_owned(),
+        active_in,
+        gpu: string("gpu").filter(|s| !s.is_empty()).map(String::from),
+        dll: dll.filter(|s| !s.is_empty()).map(String::from),
+        values: validate(values, string("pacing").unwrap_or("none"))?,
+    })
+}
+
+impl Config {
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let document = text.parse::<DocumentMut>().map_err(Error::Parse)?;
+        if document.get("version").and_then(Item::as_integer) != Some(2) {
+            return Err(Error::Invalid("version"));
+        }
+        let global = document.get("global").and_then(Item::as_table_like);
+        let default = global
+            .and_then(|g| g.get("default_profile")?.as_str())
+            .map(String::from);
+        let mut entries = Vec::new();
+        if let Some(profiles) = document.get("profile") {
+            if let Some(tables) = profiles.as_array_of_tables() {
+                for table in tables {
+                    entries.push(parse_entry(table, global)?);
+                }
+            } else if let Some(array) = profiles.as_array() {
+                if array.iter().all(|v| v.is_inline_table()) {
+                    for table in array.iter().filter_map(|v| v.as_inline_table()) {
+                        entries.push(parse_entry(table, global)?);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            entries,
+            default,
+            environment: false,
+        })
+    }
+
+    /// FGVK_ENV is selected by presence, even when its value is empty.
+    pub fn environment(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, Error> {
+        if get("FGVK_ENV").is_none() {
+            return Ok(None);
+        }
+        let dll = get("FGVK_DLL_PATH").filter(|s| !s.is_empty());
+        let switch = |key: &str, default| get(key).map_or(default, |s| s != "0");
+        let one = |key: &str| get(key).as_deref() == Some("1");
+        let values = Profile {
+            startup: Startup {
+                provisioned: switch("FGVK_FRAME_GENERATION_PROVISIONED", true),
+                image_compatibility: switch("FGVK_SWAPCHAIN_IMAGE_COUNT_COMPATIBILITY", false),
+                backend: Backend {
+                    dll: None,
+                    optical_flow: dll.is_none(),
+                    allow_fp16: get("FGVK_NO_FP16").is_some_and(|s| !s.is_empty() && s != "1"),
+                },
+            },
+            device: Device {
+                gpu: None,
+                ultra: one("FGVK_ULTRA_PERFORMANCE"),
+            },
+            resources: Resources {
+                multiplier: multiplier(
+                    get("FGVK_MULTIPLIER")
+                        .as_deref()
+                        .unwrap_or("2")
+                        .parse()
+                        .map_err(|_| Error::Invalid("FGVK_MULTIPLIER"))?,
+                )?,
+                scale: get("FGVK_FLOW_SCALE")
+                    .as_deref()
+                    .unwrap_or("0.8")
+                    .parse()
+                    .map_err(|_| Error::Invalid("FGVK_FLOW_SCALE"))?,
+                lighter: one("FGVK_PERFORMANCE_MODE"),
+            },
+            enabled: switch("FGVK_FRAME_GENERATION_ENABLED", true),
+            base_fps_cap: get("FGVK_BASE_FPS_CAP")
+                .as_deref()
+                .unwrap_or("0")
+                .parse()
+                .map_err(|_| Error::Invalid("FGVK_BASE_FPS_CAP"))?,
+            batch_hold: false,
+            real_present_lead: false,
+        };
+        let entry = Entry {
+            name: "(environment)".into(),
+            active_in: vec![],
+            gpu: get("FGVK_GPU"),
+            dll,
+            values: validate(values, get("FGVK_PACING").as_deref().unwrap_or("none"))?,
+        };
+        Ok(Some(Self {
+            entries: vec![entry],
+            default: None,
+            environment: true,
+        }))
+    }
+}

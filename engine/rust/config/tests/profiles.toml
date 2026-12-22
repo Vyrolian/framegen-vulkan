@@ -1,0 +1,45 @@
+version = 2
+
+[global]
+default_profile = "default"
+allow_fp16 = true
+optical_flow = false
+real_present_lead = true
+dll = "/synthetic/example.dll"
+
+[[profile]]
+name = "default"
+active_in = "inactive.exe"
+multiplier = 5
+base_fps_cap = 30
+frame_generation_enabled = false
+
+[[profile]]
+name = "game"
+active_in = ["app.exe", "sample"]
+gpu = "card"
+multiplier = 3
+base_fps_cap = 60
+batch_hold = true
+swapchain_image_count_compatibility = true
+performance_mode = true
+flow_scale = 0.75
+allow_fp16 = false
+real_present_lead = false
+dll = ""
+optical_flow = true
+
+[[profile]]
+name = "native"
+active_in = "wine64"
+frame_generation_provisioned = false
+
+[[profile]]
+name = "thread"
+active_in = "worker"
+ultra_performance = true
+gpu = ""
+
+[[profile]]
+name = "other"
+active_in = ["app.exe", "Launcher.exe"]

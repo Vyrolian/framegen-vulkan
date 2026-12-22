@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+use fgvk_config::{config_path, Config, Identity, Match, Watch};
+use fgvk_policy::{
+    profile::{Context, Multiplier, Replacement, Runtime, Support},
+    Pool,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+const FIXTURE: &str = include_str!("profiles.toml");
+fn env<'a>(items: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    move |key| {
+        items
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.to_string())
+    }
+}
+
+#[test]
+fn legacy_defaults_and_overrides_are_distinct() {
+    let cfg = Config::parse(FIXTURE).unwrap();
+    let entries = cfg.entries();
+    assert_eq!(entries.len(), 5);
+    let fallback = entries[0].profile();
+    assert_eq!(fallback.startup.backend.dll, Some("/synthetic/example.dll"));
+    assert!(fallback.startup.backend.allow_fp16 && fallback.real_present_lead);
+    assert!(!fallback.startup.backend.optical_flow);
+    assert_eq!(
+        (
+            fallback.reserved(),
+            fallback.demand(),
+            fallback.effective_cap()
+        ),
+        (4, 0, 0)
+    );
+    let game = entries[1].profile();
+    assert_eq!(game.startup.backend.dll, None);
+    assert!(game.startup.backend.optical_flow && game.startup.image_compatibility);
+    assert!(!game.startup.backend.allow_fp16 && !game.real_present_lead);
+    assert!(game.batch_hold && game.resources.lighter);
+    assert_eq!(game.resources.scale, 0.75);
+    assert_eq!(game.device.gpu, Some("card"));
+    assert_eq!((game.demand(), game.effective_cap()), (2, 60));
+    assert_eq!(entries[2].profile().reserved(), 0);
+    assert_eq!(entries[3].profile().device.gpu, None);
+    assert!(entries[3].profile().device.ultra);
+}
+
+#[test]
+fn profile_validation_handles_versions_bounds_and_legacy_keys() {
+    for version in ["1", "3", "2.0", "'2'"] {
+        assert!(Config::parse(&format!("version = {version}")).is_err());
+    }
+    for field in [
+        "multiplier=1",
+        "multiplier=6",
+        "multiplier=-1",
+        "base_fps_cap=1001",
+        "base_fps_cap=-1",
+        "flow_scale=nan",
+        "flow_scale=0.249",
+        "flow_scale=1.001",
+        "pacing='auto'",
+    ] {
+        assert!(
+            Config::parse(&format!("version=2\n[[profile]]\n{field}")).is_err(),
+            "{field}"
+        );
+    }
+    let cfg = Config::parse("version=2\nprofile=[{ flow_scale=1, retired_key=1 }]").unwrap();
+    assert_eq!(cfg.entries()[0].name, "unnamed");
+    assert_eq!(cfg.entries()[0].profile().resources.scale, 1.);
+}
+
+#[test]
+fn selection_priority_and_launcher_exclusion() {
+    let cfg = Config::parse(FIXTURE).unwrap();
+    let mut id = Identity {
+        executable: "/bin/wine64".into(),
+        wine: Some("/games/app.exe".into()),
+        process: "worker".into(),
+        requested: Some("other".into()),
+        fallback: Some("game".into()),
+        use_default: true,
+    };
+    let check = |id: &Identity, how, name: &str| {
+        let found = cfg.select(id).unwrap();
+        assert_eq!(found.how, how);
+        assert_eq!(found.entry.name, name);
+    };
+    check(&id, Match::Override, "other");
+    id.requested = Some("missing".into());
+    check(&id, Match::Executable, "native");
+    id.executable = "/usr/bin/proton".into();
+    check(&id, Match::Wine, "game");
+    id.wine = None;
+    check(&id, Match::Process, "thread");
+    id.process = "Worker".into();
+    check(&id, Match::Fallback, "game");
+    id.fallback = None;
+    check(&id, Match::Fallback, "default");
+    id.use_default = false;
+    assert!(cfg.select(&id).is_none());
+    id.wine = Some("Launcher.exe".into());
+    check(&id, Match::Wine, "other");
+    id.requested = Some("game".into());
+    id.wine = Some(r"C:\test\ReDLauncher.ExE".into());
+    assert!(cfg.select(&id).is_none());
+    id.executable = "/tmp/REDlauncher.exe".into();
+    id.wine = Some("child.exe".into());
+    check(&id, Match::Override, "game");
+}
+
+#[test]
+fn environment_profile_is_static_and_skips_launchers() {
+    let mut w = Watch::open(env(&[
+        ("FGVK_ENV", ""),
+        ("FGVK_CONFIG", "/no-file"),
+        ("FGVK_NO_FP16", "0"),
+        ("FGVK_DLL_PATH", "/synthetic/legacy.dll"),
+        ("FGVK_MULTIPLIER", "4"),
+        ("FGVK_BASE_FPS_CAP", "50"),
+        ("FGVK_PERFORMANCE_MODE", "1"),
+    ]))
+    .unwrap();
+    assert!(!w.poll(10, true).unwrap());
+    let profile = w
+        .snapshot()
+        .select(&Identity::default())
+        .unwrap()
+        .entry
+        .profile();
+    assert_eq!(profile.resources.multiplier, Multiplier::Four);
+    assert_eq!(profile.effective_cap(), 50);
+    assert!(profile.resources.lighter && profile.startup.backend.allow_fp16);
+    assert!(!profile.startup.backend.optical_flow);
+    assert!(w
+        .snapshot()
+        .select(&Identity {
+            executable: "upc.exe".into(),
+            ..Identity::default()
+        })
+        .is_none());
+    for raw in ["3bad", "6", "0"] {
+        assert!(Config::environment(env(&[("FGVK_ENV", "1"), ("FGVK_MULTIPLIER", raw)])).is_err());
+    }
+}
+
+#[test]
+fn process_files_and_explicit_overrides_stay_separate() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("identity");
+    fs::create_dir_all(&dir).unwrap();
+    let link = dir.join("exe");
+    if !link.is_symlink() {
+        std::os::unix::fs::symlink("/bin/proton", &link).unwrap();
+    }
+    fs::write(
+        dir.join("maps"),
+        "a /usr/bin/wine\nb /games/a b/App.EXE\nc /games/second.exe\n",
+    )
+    .unwrap();
+    fs::write(dir.join("comm"), "render\n").unwrap();
+    let id = Identity::read(&dir);
+    assert_eq!(id.executable, "/bin/proton");
+    assert_eq!(id.wine.as_deref(), Some("/games/a b/App.EXE"));
+    assert_eq!(id.process, "render");
+    assert_eq!(id.requested, None);
+    let scoped = id.with_overrides(env(&[
+        ("FGVK_PROFILE", "game"),
+        ("FGVK_USE_DEFAULT_PROFILE", "1"),
+    ]));
+    assert_eq!(scoped.requested.as_deref(), Some("game"));
+    assert!(scoped.use_default);
+}
+
+#[test]
+fn path_precedence() {
+    for (keys, expected) in [
+        (
+            &[("FGVK_CONFIG", "/a"), ("XDG_CONFIG_HOME", "/b")][..],
+            "/a",
+        ),
+        (
+            &[("XDG_CONFIG_HOME", "/a"), ("HOME", "/b")],
+            "/a/framegen-vulkan/conf.toml",
+        ),
+        (&[("HOME", "/b")], "/b/.config/framegen-vulkan/conf.toml"),
+        (&[], "/etc/framegen-vulkan/conf.toml"),
+    ] {
+        assert_eq!(config_path(env(keys)), PathBuf::from(expected));
+    }
+}
+
+#[test]
+fn failed_reload_preserves_snapshot_and_same_stamp_is_retryable() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("watched.toml");
+    let write = |text: &str, stamp: u64| {
+        fs::write(&path, text).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(stamp))
+            .unwrap();
+    };
+    write(FIXTURE, 10);
+    let mut w = Watch::open(env(&[("FGVK_CONFIG", path.to_str().unwrap())])).unwrap();
+    let initial = w.snapshot().entries()[1].clone();
+    let start = initial.profile();
+    let mut rt = Runtime::new(
+        start,
+        Context {
+            support: Support::Ready,
+            capacity: 2,
+            pool: Pool {
+                minimum: 3,
+                returned: 7,
+            },
+            retirement_enabled: true,
+        },
+        true,
+        (),
+    );
+    assert!(!w.poll(0, false).unwrap());
+    write("version=2\n[[profile]", 20);
+    assert!(!w.poll(249_999_999, false).unwrap());
+    assert!(w.poll(250_000_000, false).is_err());
+    assert_eq!(w.snapshot().entries()[1].profile(), start);
+    write(
+        &FIXTURE
+            .replace("multiplier = 3", "multiplier = 4")
+            .replace("base_fps_cap = 60", "base_fps_cap = 80"),
+        20,
+    );
+    assert!(!w.poll(299_999_999, true).unwrap());
+    assert!(w.poll(300_000_000, true).unwrap());
+    let profile = w.snapshot().entries()[1]
+        .profile()
+        .project(start.startup, Some(start));
+    let edit = rt.edit(300_000_000, profile.runtime, 1);
+    assert_eq!(edit.update.replacement, Replacement::Private);
+    assert_eq!(rt.applied().effective_cap(), 80);
+    assert_eq!(rt.applied().resources.multiplier, Multiplier::Three);
+    write(FIXTURE, 30);
+    assert!(w.poll(301_000_000, true).unwrap());
+    let cancel = rt.edit(301_000_000, w.snapshot().entries()[1].profile(), 2);
+    assert_eq!(cancel.update.replacement, Replacement::None);
+    assert_eq!(rt.applied(), start);
+}
