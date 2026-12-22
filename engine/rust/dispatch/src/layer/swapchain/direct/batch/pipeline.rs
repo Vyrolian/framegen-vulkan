@@ -44,7 +44,7 @@ pub(super) struct Plan {
     set: usize,
     sets: usize,
     replaceable: bool,
-    /// Set in FIFO, where every output is shown and a backlog holds the game.
+    /// Set in FIFO, where every output is shown.
     fifo: bool,
     published: Published,
     source: u64,
@@ -125,7 +125,6 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
         group.direct.resources.epoch = packet.plan.epoch;
         group.len = 1;
         group.metadata = packet.metadata;
-        group.direct.fifo = packet.plan.fifo;
         group.jobs[0] = Some(packet.job);
         if let Some(trace) = &mut group.direct.trace {
             trace.source_at(packet.arrival_ns, packet.frame);
@@ -313,9 +312,6 @@ impl Producer {
         let resample = !synchronous && mode == self.mode && !paced;
         self.mode = mode;
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
-        if ordered(mode) {
-            self.live.drain();
-        }
         let turn = self.live.reserve(&self.owner.device, true, resample);
         // Recorded before any sleep below. The game may already wait on it.
         self.record_mark(mark, &turn);

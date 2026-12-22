@@ -1,25 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Guest connection with a private event queue. Presents only dispatch events
-//! already read by the application or WSI. The FIFO wait also reads, by the
-//! protocol that lets several threads share the socket. Never roundtrip or
-//! commit a surface.
+//! Guest connection with a private event queue. Only dispatch events already
+//! read by the application or WSI. Never roundtrip, read or commit a surface.
 //! Never bind wl_output here. The compositor names every output object of the
 //! client in wl_surface.enter, and Wine writes through the user data of each
 //! one as if it were its own.
 use super::{super::Refresh, clock, live, now, vk, Arc, Event, Live, Record, Sink, Tag};
-use std::{
-    io,
-    os::fd::AsRawFd,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-    time::Instant,
-};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Identifies feedback requests across the process.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 use wayland_client::{
-    backend::{Backend, ObjectId, ReadEventsGuard, WaylandError},
+    backend::{Backend, ObjectId},
     protocol::{wl_registry, wl_surface::WlSurface},
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
@@ -86,22 +79,6 @@ impl Observer {
         })
     }
 
-    /// More than `left` outputs are not shown yet. Returns the read that
-    /// waits for the next event.
-    pub(in crate::layer::surface) fn above(&mut self, left: u32) -> Option<Pending> {
-        loop {
-            self.queue.dispatch_pending(&mut self.state).ok()?;
-            if self.state.pending <= left {
-                return None;
-            }
-            self.queue.flush().ok()?;
-            // None means that events arrived since the dispatch.
-            if let Some(guard) = self.queue.prepare_read() {
-                return Some(Pending(guard));
-            }
-        }
-    }
-
     /// Requests feedback that only updates the refresh.
     pub(in crate::layer::surface) fn sample(&mut self) {
         self.request(None);
@@ -118,31 +95,6 @@ impl Observer {
         }
         self.state.missed += 1;
         false
-    }
-}
-
-/// One announced read of the shared socket. Dropping it cancels the read.
-pub(in crate::layer::surface) struct Pending(ReadEventsGuard);
-
-impl Pending {
-    /// False once `end` has passed or the connection failed. Another thread's
-    /// read also ends the sleep.
-    pub(in crate::layer::surface) fn read(self, end: Instant) -> bool {
-        let left = end.saturating_duration_since(Instant::now());
-        let mut wait = libc::pollfd {
-            fd: self.0.connection_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: the descriptor and the struct live through the call.
-        match unsafe { libc::poll(&mut wait, 1, left.as_millis() as i32) } {
-            0 => false,
-            1.. => match self.0.read() {
-                Err(WaylandError::Io(error)) => error.kind() == io::ErrorKind::WouldBlock,
-                result => result.is_ok(),
-            },
-            _ => io::Error::last_os_error().raw_os_error() == Some(libc::EINTR),
-        }
     }
 }
 

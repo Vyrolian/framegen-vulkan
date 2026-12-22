@@ -100,8 +100,6 @@ pub(super) struct Direct {
     drained: u64,
     completed: u64,
     failure: Option<Status>,
-    /// In FIFO every output asks when it was shown.
-    fifo: bool,
 }
 
 /// One output's copy into a lower image.

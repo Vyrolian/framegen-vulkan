@@ -398,11 +398,7 @@ impl Factory {
             pool.swapchain(),
         );
         if let Some(generation::Exchange::Live(live)) = &mut resources.generator {
-            live.attach(
-                state.origins.refresh(app.surface),
-                reflex,
-                state.origins.queue(app.surface),
-            );
+            live.attach(state.origins.refresh(app.surface), reflex);
         }
         if self.sharing.is_some() {
             if let (Some(clock), Some(trace)) = (self.clock, trace.as_ref()) {
@@ -435,7 +431,6 @@ impl Factory {
             drained: 0,
             completed: 0,
             failure: None,
-            fifo: false,
         };
         let route = match schedule {
             Some(schedule) => {

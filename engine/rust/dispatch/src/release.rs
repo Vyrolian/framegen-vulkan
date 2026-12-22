@@ -24,7 +24,7 @@ const ACTIVATION: u32 = 2;
 const OUTSTANDING: u32 = 6;
 const CAPACITY: usize = 32;
 /// Bounds teardown and stale handle reuse.
-pub const MAX_DELAY: u64 = 250_000_000;
+const MAX_DELAY: u64 = 250_000_000;
 const MAX_AGE: u64 = 1_000_000_000;
 const HOUR: u64 = 3_600_000_000_000;
 

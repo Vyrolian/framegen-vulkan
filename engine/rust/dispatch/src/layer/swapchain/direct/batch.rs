@@ -371,7 +371,7 @@ impl Group {
         let d = &mut self.direct;
         if !d.trace.as_ref().is_some_and(|t| t.observes()) {
             if let Some(sampler) = &mut d.sampler {
-                sampler.before_present(d.fifo);
+                sampler.before_present();
             }
         }
     }

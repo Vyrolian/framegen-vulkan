@@ -16,7 +16,7 @@ use ash::vk::{self, Handle, Result as Status};
 pub(super) use live::{Frame, Skip};
 use negotiation::capabilities;
 pub(super) use negotiation::{choose_output, compute_output, direct_output};
-pub(super) use refresh::{Queue, Refresh, Sampler};
+pub(super) use refresh::{Refresh, Sampler};
 use std::{
     collections::HashMap,
     mem,
@@ -82,14 +82,6 @@ impl Origins {
     pub(super) fn sampler(&self, surface: vk::SurfaceKHR) -> Option<Sampler> {
         match self.origin(surface)? {
             Origin::Wayland(observer, refresh, _) => Some(Sampler::new(observer?, refresh)),
-            Origin::X11(_) => None,
-        }
-    }
-
-    /// The outputs waiting for the display. Unknown on X11.
-    pub(super) fn queue(&self, surface: vk::SurfaceKHR) -> Option<Queue> {
-        match self.origin(surface)? {
-            Origin::Wayland(observer, ..) => observer.map(Queue),
             Origin::X11(_) => None,
         }
     }

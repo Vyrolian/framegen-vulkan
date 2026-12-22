@@ -7,7 +7,7 @@ use super::{Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
 use crate::{
     layer::{
         settings::Settings,
-        surface::{Frame, Queue, Refresh},
+        surface::{Frame, Refresh},
         swapchain::reflex::Reflex,
     },
     release::{self, Token},
@@ -28,7 +28,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const MAX_GENERATED: u32 = 4;
@@ -183,7 +183,6 @@ pub(in crate::layer::swapchain::direct) struct Turn {
 struct Link {
     refresh: Arc<Refresh>,
     reflex: Option<Arc<Reflex>>,
-    queue: Option<Queue>,
 }
 
 /// A target normally uses whole multiples and a source cap that divides it, so
@@ -335,13 +334,8 @@ impl Live {
         &mut self,
         refresh: Arc<Refresh>,
         reflex: Option<Arc<Reflex>>,
-        queue: Option<Queue>,
     ) {
-        self.link = Link {
-            refresh,
-            reflex,
-            queue,
-        };
+        self.link = Link { refresh, reflex };
     }
 
     /// What the Live panel shows for this present.
@@ -393,15 +387,6 @@ impl Live {
                 );
             }
             self.logged.1 = fps;
-        }
-    }
-
-    /// FIFO shows every output, so what a hitch left in the queue would stay
-    /// there and delay all later ones. Keep the game in its present until
-    /// only the output that is shown next is left.
-    pub(in crate::layer::swapchain::direct) fn drain(&self) {
-        if let (true, Some(queue)) = (self.runtime.applied().active(), &self.link.queue) {
-            queue.wait(1, Duration::from_nanos(release::MAX_DELAY));
         }
     }
 
