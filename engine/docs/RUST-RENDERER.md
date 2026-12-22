@@ -689,23 +689,23 @@ The Rust worker waited on the reused copy slot's fence, read its timestamps and 
 
 ### Game comparison with the C++ renderer
 
-These are the Cyberpunk 2077 built-in benchmark results of 22 December 2026 on the RTX 4060 Laptop GPU with driver 620.85 on native Wayland, at 2× with identical game settings. The Rust renderer was the launcher build with the matched provider. The first two of its six runs used the revision that forwards presentation fences. The other four also retire copy slots before the deadline. The C++ renderer was the installed 1.6.0 build, in four runs. All runs had pacing capture on. Two further C++ runs of the same build and settings are not in the table. One averaged 82.08 FPS with a median midpoint error of 75.5 µs, and ran 7% to 8% slow for its last third while the system's power service reported the CPU above its budget. The other ran about two hours before the rest and averaged 83.21 FPS with 56.0 µs. With both included the C++ means are 83.92 FPS and 56.0 µs. No run of these two Rust revisions is excluded. Runs of earlier Rust revisions are not in the table, because they had the presentation fence and acquire differences described above.
+These are the Cyberpunk 2077 built-in benchmark results of 22 December 2026 on the RTX 4060 Laptop GPU with driver 620.85 on native Wayland, at 2× with identical game settings. The Rust renderer was the launcher build with the matched provider. The first two of its eight runs used the revision that forwards presentation fences. The other six also retire copy slots before the deadline. The C++ renderer was the installed 1.6.0 build, in four runs. All runs had pacing capture on. Two further C++ runs of the same build and settings are not in the table. One averaged 82.08 FPS with a median midpoint error of 75.5 µs, and ran 7% to 8% slow for its last third while the system's power service reported the CPU above its budget. The other ran about two hours before the rest and averaged 83.21 FPS with 56.0 µs. With both included the C++ means are 83.92 FPS and 56.0 µs. No run of these two Rust revisions is excluded. Runs of earlier Rust revisions are not in the table, because they had the presentation fence and acquire differences described above.
 
-| Metric | C++ mean (range), 4 runs | Rust mean (range), 6 runs |
+| Metric | C++ mean (range), 4 runs | Rust mean (range), 8 runs |
 | --- | --- | --- |
-| Average FPS | 84.56 (84.45 to 84.64) | 84.67 (83.61 to 85.16) |
-| 1% low FPS, from the P99 frame time | 62.8 (61.9 to 63.6) | 63.5 (61.9 to 64.5) |
-| Displayed FPS | 169.2 (169.0 to 169.4) | 169.4 (167.4 to 170.4) |
-| Median displayed midpoint error | 51.1 µs (49.8 to 54.5) | 53.3 µs (51.5 to 55.5) |
-| P95 midpoint error | 293 µs (266 to 327) | 285 µs (276 to 303) |
-| P99 midpoint error | 622 µs (589 to 708) | 608 µs (565 to 669) |
-| Midpoint errors above 1 ms, per run | 17.5 (14 to 23) | 15.2 (11 to 21) |
-| Arrival to display, real frames, mean | 19.62 ms (19.57 to 19.70) | 19.42 ms (19.35 to 19.63) |
-| Arrival to display, generated frames, mean | 13.73 ms (13.67 to 13.79) | 13.54 ms (13.48 to 13.67) |
-| Generated copies above 600 µs | 1.38% (1.28 to 1.53) | 1.32% (1.04 to 1.51) |
-| Median real copy time on the GPU | 510 µs (505 to 516) | 502 µs (501 to 503) |
+| Average FPS | 84.56 (84.45 to 84.64) | 84.73 (83.61 to 85.16) |
+| 1% low FPS, from the P99 frame time | 62.8 (61.9 to 63.6) | 63.6 (61.9 to 64.5) |
+| Displayed FPS | 169.2 (169.0 to 169.4) | 169.5 (167.4 to 170.4) |
+| Median displayed midpoint error | 51.1 µs (49.8 to 54.5) | 53.6 µs (51.5 to 56.0) |
+| P95 midpoint error | 293 µs (266 to 327) | 281 µs (246 to 303) |
+| P99 midpoint error | 622 µs (589 to 708) | 592 µs (508 to 669) |
+| Midpoint errors above 1 ms, per run | 17.5 (14 to 23) | 14.6 (9 to 21) |
+| Arrival to display, real frames, mean | 19.62 ms (19.57 to 19.70) | 19.40 ms (19.34 to 19.63) |
+| Arrival to display, generated frames, mean | 13.73 ms (13.67 to 13.79) | 13.53 ms (13.48 to 13.67) |
+| Generated copies above 600 µs | 1.38% (1.28 to 1.53) | 1.30% (1.04 to 1.51) |
+| Median real copy time on the GPU | 510 µs (505 to 516) | 502 µs (501 to 509) |
 
-FPS, lows, tail pacing and slow copies are level within the spread between runs. Rust shows about 0.2 ms less latency from the present call to the display, and its real copies are about 8 µs shorter. Its median midpoint error is about 2 µs higher. With this few runs that last difference may be chance.
+FPS, lows, tail pacing and slow copies are level within the spread between runs. Rust shows about 0.2 ms less latency from the present call to the display, and its real copies are about 7 µs shorter. Its median midpoint error is about 2.5 µs higher. The ranges overlap, but a small real difference is likely.
 
 The first five Rust runs were also compared with C++ stage by stage. With each run's constant shift removed, the median midpoint error when the GPU copy ends was 26.2 µs in Rust and 28.1 µs in C++. On the display it was 52.5 and 50.6 µs. The difference therefore appears between the end of the copy and the presentation feedback, in the driver or the compositor, and not in the renderer's scheduling, submission or copy.
 
