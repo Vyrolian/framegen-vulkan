@@ -50,6 +50,9 @@ struct Group {
     previous_start: Option<Instant>,
     deadline: Option<Instant>,
     delayed: bool,
+    operation: &'static str,
+    // Some(0) means the producer already scheduled history or bypass.
+    scheduled: Option<usize>,
     metadata: Metadata,
     submitted_modes: u64,
     submitted_ids: u64,
@@ -62,6 +65,7 @@ impl Group {
         {
             return Err(UNSUPPORTED);
         }
+        self.operation = "stage";
         self.metadata = d.metadata(&call)?;
         if let Some(trace) = &mut d.trace {
             trace.source();
@@ -108,9 +112,12 @@ impl Group {
                 self.delayed = true;
             }
         }
-        let generated = if d.resources.generator.is_some() {
+        self.operation = "generation";
+        let generated = if let Some(count) = self.scheduled.take() {
+            count
+        } else if d.resources.generator.is_some() {
             let source = self.jobs[0].as_ref().ok_or(FAILED)?.index();
-            d.generate(source)?
+            d.generate(source, None)?
         } else {
             0
         };
@@ -121,8 +128,10 @@ impl Group {
         let mut targets = (!live).then(|| self.clock.targets(deadline, outputs));
         for index in 0..outputs {
             let (mut request, suboptimal) = if index < generated {
+                self.operation = "generated-copy";
                 d.copy_generated(self.acquire, self.handle, index)?
             } else {
+                self.operation = "real-copy";
                 let job = self.jobs[index - generated].take().ok_or(FAILED)?;
                 d.copy_job(self.acquire, self.handle, job, &[])?
             };
@@ -131,7 +140,8 @@ impl Group {
             if let Some(Exchange::Live(live)) = &mut d.resources.generator {
                 if index == 0 {
                     if generated > 0 {
-                        live.observe_ready(&d.owner.device);
+                        self.operation = "readiness";
+                        live.observe_ready(&d.owner.device)?;
                     }
                     slots = Some(Slots::new(
                         live.targets(deadline, outputs),
@@ -150,6 +160,11 @@ impl Group {
                 self.clock
                     .dispatch(targets.as_mut().and_then(Iterator::next).ok_or(FAILED)?);
             }
+            self.operation = if index < generated {
+                "generated-present"
+            } else {
+                "real-present"
+            };
             let trace = d.trace.take();
             let ordinal = d.copies;
             let submit = || {
@@ -182,12 +197,26 @@ impl Group {
     }
 
     fn abort(&mut self, error: Status) -> Status {
-        let error = self.direct.stop(error);
+        let _ = writeln!(
+            std::io::stderr(),
+            "framegen-vulkan: batch failed operation={} copies={} result={error:?}",
+            self.operation,
+            self.direct.copies
+        );
+        let mut error = self.direct.stop(error);
         for slot in &mut self.jobs[..self.len] {
             if let Some(job) = slot.take() {
+                if error == Status::ERROR_DEVICE_LOST {
+                    // The pool is stopped. Dropping the pending token keeps
+                    // the image unavailable without submitting to a lost GPU.
+                    continue;
+                }
                 // SAFETY: staging already consumed its waits. The release
                 // follows that submission on the same private queue.
                 let status = unsafe { job.release(&[], vk::Fence::null()) };
+                if status == Status::ERROR_DEVICE_LOST {
+                    error = self.direct.stop(status);
+                }
                 if status != Status::SUCCESS {
                     let _ = writeln!(
                         std::io::stderr(),
@@ -235,6 +264,8 @@ impl Scheduled {
             previous_start: None,
             deadline: None,
             delayed: false,
+            operation: "stage",
+            scheduled: None,
             metadata: Metadata::default(),
             submitted_modes: 0,
             submitted_ids: 0,
@@ -265,7 +296,7 @@ impl Scheduled {
             .unwrap_or(Status::SUCCESS)
     }
 
-    fn send(&mut self) -> Result<()> {
+    fn send(&mut self, caller: Option<&vk::Queue>) -> Result<()> {
         let worker = self.worker.as_mut().ok_or(FAILED)?;
         let mut group = self.group.take().ok_or(FAILED)?;
         group.deadline = match &mut group.direct.resources.generator {
@@ -276,6 +307,25 @@ impl Scheduled {
             None if group.len == self.size => Some(group.clock.reserve(self.size)),
             _ => None,
         };
+        // Only the producer can borrow the application's queue. Stage has
+        // already checked membership in the application's graphics family.
+        // Keep the group in our possession on failure so retirement can drain it.
+        if let Some(caller) = caller.filter(|_| group.direct.owner.sharing.is_some()) {
+            group.operation = "caller-generation";
+            let result = group.jobs[0]
+                .as_ref()
+                .map(Job::index)
+                .ok_or(FAILED)
+                .and_then(|source| group.direct.generate(source, Some(caller)));
+            match result {
+                Ok(count) => group.scheduled = Some(count),
+                Err(error) => {
+                    let status = group.abort(error);
+                    self.group = Some(group);
+                    return Err(status);
+                }
+            }
+        }
         let deadline = group.deadline;
         worker.submit(group)?;
         if let Some(deadline) = deadline {
@@ -292,6 +342,7 @@ impl Scheduled {
         if previous != Status::SUCCESS {
             return group.direct.reject(call, previous);
         }
+        let caller = call.queue;
         if let Err(error) = group.stage(call) {
             // Independent calls stage exactly one source per group. A
             // preflight rejection leaves that source and its waits intact.
@@ -302,7 +353,7 @@ impl Scheduled {
         }
         let synchronous = group.metadata.identified() || group.metadata.timed();
         if group.direct.resources.generator.is_some() || group.len == self.size {
-            if let Err(error) = self.send() {
+            if let Err(error) = self.send(Some(&caller)) {
                 return error;
             }
             // Wait commands bypass this worker. Publish the real ID to
@@ -316,7 +367,7 @@ impl Scheduled {
 
     pub fn flush(&mut self) {
         if self.group.as_ref().is_some_and(|group| group.len > 0) {
-            let _ = self.send();
+            let _ = self.send(None);
         }
         let _ = self.resolve(true);
     }

@@ -338,10 +338,11 @@ impl Generator {
             })?);
             let _ = writeln!(
                 std::io::stderr(),
-                "framegen-vulkan: attached encoding={:?} fp16={} lossless={} separate_queue={}",
+                "framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={}",
                 color.encoding,
                 fp16,
                 matches!(options.algorithm, Algorithm::Lossless(_)),
+                if factory.sharing.is_some() { "caller" } else { "private" },
                 factory.private.has_compute()
             );
         }
@@ -363,6 +364,7 @@ impl Generator {
         source: vk::Image,
         plan: Plan,
         fault: Option<Interrupt>,
+        caller: Option<&vk::Queue>,
     ) -> Result<Option<usize>> {
         let d = &owner.device;
         let mut count = plan.samples().len();
@@ -433,12 +435,18 @@ impl Generator {
             // Set 1 is outside this single-set context. Only this specific
             // pre-submit rejection proves no provider work was accepted.
             let set = u32::from(fault == Some(Interrupt::RejectedBatch) && self.inputs == 1);
-            let scheduled = owner.private.schedule(|queue| match fault {
+            let mut submit = |queue| match fault {
                 Some(Interrupt::ProviderSubmit(ordinal)) => {
                     fault::reject(ordinal, || context.schedule(queue, plan, set))
                 }
                 _ => context.schedule(queue, plan, set),
-            });
+            };
+            // The source timeline joins the output queue to this exact
+            // caller, even if the application alternates graphics queues.
+            let scheduled = match caller {
+                Some(&queue) => submit(queue),
+                None => owner.private.schedule(submit),
+            };
             self.release = match scheduled {
                 Err(vk::Result::ERROR_INITIALIZATION_FAILED) if set == 1 => {
                     let released = context.abandon()?;
@@ -470,6 +478,12 @@ impl Generator {
                         }
                         Err(_) => {
                             self.quarantined = true;
+                            // A partial batch has no reliable completion
+                            // fence. Drain it while the caller still owns
+                            // this queue. Private queues drain on retirement.
+                            if let Some(&queue) = caller {
+                                d.queue_wait_idle(queue)?;
+                            }
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "framegen-vulkan: provider quarantined until swapchain retirement"
@@ -584,7 +598,7 @@ impl Exchange {
 }
 
 impl Direct {
-    pub(super) fn generate(&mut self, index: u32) -> Result<usize> {
+    pub(super) fn generate(&mut self, index: u32, caller: Option<&vk::Queue>) -> Result<usize> {
         let generator = self.resources.generator.as_mut().ok_or(FAILED)?;
         let previous = self
             .copies
@@ -599,6 +613,7 @@ impl Direct {
                     source,
                     Plan::fixed(g.count()).map_err(|_| FAILED)?,
                     self.interrupt,
+                    None,
                 )?
                 .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
             Exchange::Live(live) => {
@@ -611,7 +626,7 @@ impl Direct {
                 } else {
                     None
                 };
-                live.run(&self.owner, self.extent, source, previous, fault)
+                live.run(&self.owner, self.extent, source, previous, fault, caller)
             }
         }
     }

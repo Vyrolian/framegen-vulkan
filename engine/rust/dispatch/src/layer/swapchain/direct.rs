@@ -30,7 +30,10 @@ use output::{Reply, Request, Worker};
 use std::{
     io::Write,
     mem, ptr, slice,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 type Result<T> = std::result::Result<T, Status>;
@@ -57,8 +60,45 @@ enum Interrupt {
     ProviderSubmit(u32),
 }
 
+// Surface-specific queue views share one logical device. Only device loss
+// survives swapchain replacement. A newly created device gets a fresh flag.
+#[derive(Default, Clone)]
+pub(super) struct Health(Arc<AtomicBool>);
+
+impl Health {
+    pub(super) fn observe(&self, status: Status) {
+        if status == Status::ERROR_DEVICE_LOST {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn lost(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn device_loss_survives_replacement_but_not_device_recreation() {
+    let device = Health::default();
+    let surface = device.clone();
+    for status in [
+        Status::SUBOPTIMAL_KHR,
+        Status::ERROR_OUT_OF_DATE_KHR,
+        Status::ERROR_SURFACE_LOST_KHR,
+    ] {
+        surface.observe(status);
+        assert!(!device.lost());
+    }
+    surface.observe(Status::ERROR_DEVICE_LOST);
+    device.observe(Status::SUCCESS);
+    assert!(device.lost());
+    assert!(!Health::default().lost());
+}
+
 #[derive(Clone)]
 pub(super) struct Factory {
+    pub(super) health: Health,
     pub(super) sharing: Option<[u32; 2]>,
     interrupt: Arc<Mutex<Option<Interrupt>>>,
     device: ash::Device,
@@ -174,6 +214,7 @@ impl Factory {
             Ok(Arc::new(Self {
                 backend,
                 group_size,
+                health: Health::default(),
                 sharing: None,
                 interrupt: Arc::new(Mutex::new(interrupt)),
                 device,
@@ -799,6 +840,9 @@ impl Direct {
         error: Status,
         fence: vk::Fence,
     ) -> Status {
+        if error == Status::ERROR_DEVICE_LOST {
+            return self.stop(error);
+        }
         // SAFETY: no copy has consumed this job. Only outstanding waits
         // (application binaries or the zero-wait bridge) are supplied.
         let release = unsafe { job.release(waits, fence) };
@@ -957,6 +1001,7 @@ impl Direct {
             Status::TIMEOUT | Status::NOT_READY => Status::ERROR_OUT_OF_DATE_KHR,
             other => other,
         };
+        self.owner.health.observe(error);
         self.failure = Some(error);
         self.pool.report(error);
         error
@@ -979,6 +1024,7 @@ impl Direct {
         // submissions and prove every lower wait separately.
         unsafe {
             let idle = self.owner.private.private_idle(d.fp_v1_0().queue_wait_idle);
+            owner.health.observe(idle);
             if idle != Status::ERROR_DEVICE_LOST {
                 idle.result()?;
                 for bridge in &self.resources.bridges {

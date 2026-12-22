@@ -62,6 +62,17 @@ pub(super) struct State {
 }
 
 impl State {
+    fn lost(&self) -> bool {
+        self.factory.as_ref().is_some_and(|f| f.health.lost())
+    }
+
+    fn observe(&self, result: Status) -> Status {
+        if let Some(factory) = &self.factory {
+            factory.health.observe(result);
+        }
+        result
+    }
+
     pub(super) unsafe fn load(
         instance: &super::Instance,
         physical: vk::PhysicalDevice,
@@ -178,10 +189,14 @@ unsafe extern "system" fn device_idle(handle: vk::Device) -> Status {
         let Some(device) = DEVICES.get(dispatch_key(handle.as_raw())) else {
             return FAILED;
         };
-        match idle_owner(&device) {
+        let status = match idle_owner(&device) {
             Some(owner) => owner.device_idle(device.device_idle, |direct| direct.flush(true)),
             None => (device.device_idle)(handle),
-        }
+        };
+        device
+            .swapchains
+            .as_ref()
+            .map_or(status, |state| state.observe(status))
     })
 }
 
@@ -192,10 +207,14 @@ unsafe extern "system" fn queue_idle(queue: vk::Queue) -> Status {
         let Some(device) = DEVICES.get(dispatch_key(queue.as_raw())) else {
             return FAILED;
         };
-        match idle_owner(&device) {
+        let status = match idle_owner(&device) {
             Some(owner) => owner.queue_idle(queue, device.queue_idle, |direct| direct.flush(false)),
             None => (device.queue_idle)(queue),
-        }
+        };
+        device
+            .swapchains
+            .as_ref()
+            .map_or(status, |state| state.observe(status))
     })
 }
 
@@ -205,7 +224,10 @@ unsafe fn with_state(raw: u64, call: impl FnOnce(&State) -> Status) -> Status {
         let Some(device) = DEVICES.get(unsafe { dispatch_key(raw) }) else {
             return FAILED;
         };
-        device.swapchains.as_ref().map_or(FAILED, call)
+        let Some(state) = device.swapchains.as_ref() else {
+            return FAILED;
+        };
+        state.observe(call(state))
     })
 }
 
@@ -247,6 +269,10 @@ unsafe extern "system" fn create(
                     }
                     let _ = writeln!(std::io::stderr(), "framegen-vulkan: old swapchain drained");
                 }
+            }
+            // A worker may have reported loss while draining the old chain.
+            if state.lost() {
+                return Status::ERROR_DEVICE_LOST;
             }
             let app = &*info;
             let prepared = state
@@ -388,6 +414,9 @@ unsafe extern "system" fn acquire(
     // SAFETY: the caller owns the signal targets and output slot.
     unsafe {
         with_state(device.as_raw(), |state| {
+            if state.lost() {
+                return Status::ERROR_DEVICE_LOST;
+            }
             record(
                 &state.acquired,
                 state.device(device).acquire(
@@ -411,6 +440,9 @@ unsafe extern "system" fn acquire2(
     // SAFETY: the caller retains the request and output for the call.
     unsafe {
         with_state(device.as_raw(), |state| {
+            if state.lost() {
+                return Status::ERROR_DEVICE_LOST;
+            }
             record(
                 &state.acquired,
                 state.device(device).acquire2(info, index, state.acquire2),
@@ -429,6 +461,9 @@ unsafe extern "system" fn queue_present(
             record(
                 &state.presented,
                 present::dispatch(queue, info, &state.lower, &state.live, |context, call| {
+                    if state.lost() {
+                        return Status::ERROR_DEVICE_LOST;
+                    }
                     context.present(state, call)
                 }),
             )

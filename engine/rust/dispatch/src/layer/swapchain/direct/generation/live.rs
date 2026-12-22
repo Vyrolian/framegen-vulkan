@@ -268,6 +268,7 @@ impl Live {
         source: vk::Image,
         previous: Option<vk::Fence>,
         fault: Option<super::Interrupt>,
+        caller: Option<&vk::Queue>,
     ) -> Result<usize> {
         if self.runtime.active().quarantined {
             self.counts.bypassed += 1;
@@ -324,7 +325,7 @@ impl Live {
         let Some(count) = self
             .runtime
             .active_mut()
-            .run(owner, extent, source, plan, fault)?
+            .run(owner, extent, source, plan, fault, caller)?
         else {
             self.runtime.admission.transport_failed(self.now());
             self.counts.bypassed += 1;
@@ -348,17 +349,20 @@ impl Live {
 
     // The first copy already waits on this value on the GPU. This bounded
     // observation only places the worker clock and holds no queue lock.
-    pub(in crate::layer::swapchain::direct) fn observe_ready(&self, device: &ash::Device) {
+    pub(in crate::layer::swapchain::direct) fn observe_ready(
+        &self,
+        device: &ash::Device,
+    ) -> Result<()> {
         let Some(period) = self.runtime.pacing.learned_period_ns() else {
-            return;
+            return Ok(());
         };
         if !self.profiles.launcher || self.runtime.applied().effective_cap() != 0 {
-            return;
+            return Ok(());
         }
         let active = self.runtime.active();
         let semaphores = [active.timeline];
         let Ok(first) = active.outputs.value(0) else {
-            return;
+            return Ok(());
         };
         let values = [first];
         let wait = vk::SemaphoreWaitInfo::default()
@@ -368,7 +372,10 @@ impl Live {
         // The provider already submitted this output's signal.
         // Even a missed observation must continue to present the prepared
         // image. The normal GPU waits and lower present own error recovery.
-        let _ = unsafe { device.wait_semaphores(&wait, period.min(50_000_000)) };
+        match unsafe { device.wait_semaphores(&wait, period.min(50_000_000)) } {
+            Err(vk::Result::ERROR_DEVICE_LOST) => Err(vk::Result::ERROR_DEVICE_LOST),
+            _ => Ok(()),
+        }
     }
 
     pub(in crate::layer::swapchain::direct) fn targets(
