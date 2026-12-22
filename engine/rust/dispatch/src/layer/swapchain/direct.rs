@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Single-threaded private swapchain diagnostic. One copy in flight, with a
 //! separate presentation fence and binary wait per lower image.
+mod readback;
 use super::{State, FAILED};
 use crate::{
     acquire::Deferred,
@@ -120,7 +121,10 @@ impl Factory {
             || app.image_array_layers != 1
             || !app.flags.is_empty()
             || app.image_sharing_mode != vk::SharingMode::EXCLUSIVE
-            || app.image_usage != vk::ImageUsageFlags::TRANSFER_DST
+            || !app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
+            || !(app.image_usage
+                & !(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC))
+                .is_empty()
             || !app.p_next.is_null()
             || app.old_swapchain != vk::SwapchainKHR::null()
             || !(2..=8).contains(&app.min_image_count)
@@ -211,6 +215,7 @@ struct Storage {
     acquired: vk::Semaphore,
     copy: vk::Fence,
     ready: vk::Fence,
+    readback: Option<readback::Readback>,
 }
 
 impl Storage {
@@ -235,6 +240,11 @@ impl Storage {
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(app.image_usage | vk::ImageUsageFlags::TRANSFER_SRC);
+        if app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+            self.readback
+                .get_or_insert_default()
+                .allocate(factory, app)?;
+        }
         let binary = vk::SemaphoreCreateInfo::default();
         // SAFETY: every successful allocation is retained immediately, including
         // partial targets. On error the factory calls free before rollback.
@@ -305,6 +315,9 @@ impl Storage {
         // from partial setup are legal destroy arguments.
         unsafe {
             device.destroy_command_pool(self.commands, None);
+            if let Some(readback) = self.readback {
+                readback.free(device);
+            }
             device.destroy_fence(self.ready, None);
             device.destroy_fence(self.copy, None);
             device.destroy_semaphore(self.acquired, None);
@@ -351,6 +364,9 @@ impl Direct {
         // semaphore. Each lower image separately owns its present resources.
         unsafe {
             d.wait_for_fences(&[r.copy, r.ready], true, TIMEOUT)?;
+            if let Some(readback) = &mut r.readback {
+                readback.verify(d, self.copies)?;
+            }
             d.reset_fences(&[r.ready])?;
             let mut index = 0;
             let status = acquire(d.handle(), handle, TIMEOUT, r.acquired, r.ready, &mut index);
@@ -380,8 +396,15 @@ impl Direct {
                 r.sources[source as usize],
                 target.image,
                 self.extent,
-                copy::Destination::Present,
+                if r.readback.is_some() {
+                    copy::Destination::Readback
+                } else {
+                    copy::Destination::Present
+                },
             );
+            if let Some(readback) = &r.readback {
+                readback.record(d, r.command, target.image);
+            }
             d.end_command_buffer(r.command)?;
             d.reset_fences(&[r.copy])?;
             Ok((
@@ -500,6 +523,16 @@ impl Direct {
                         std::io::stderr(),
                         "framegen-vulkan: private lower image released"
                     );
+                }
+                if let Some(readback) = &mut self.resources.readback {
+                    if let Err(error) = readback.verify(d, self.copies) {
+                        // Completion still permits teardown. The test requires
+                        // all 24 frames, so a short verified count fails it.
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "framegen-vulkan: lower verification failed {error:?}"
+                        );
+                    }
                 }
                 let (timeline, submitted) = self.pool.submitted(Lane::Private).ok_or(FAILED)?;
                 let value = d.get_semaphore_counter_value(timeline)?;

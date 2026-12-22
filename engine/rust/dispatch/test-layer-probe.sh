@@ -123,6 +123,10 @@ if [[ ${1:-} == --wsi ]]; then
                     check_count 'client private frames=24 released=1' 1 ;;
                 *) check_count 'native enumerated=[1-9][0-9]* acquired=60 presented=60$' 1 ;;
             esac
+            if [[ $wsi == private || $wsi == acquired || $wsi == copied ]]; then
+                check_count 'lower verified=24 pixels=1382400$' 1
+                check_count 'lower mismatch|lower verification failed' 0
+            fi
             created=$(grep -c 'probe swapchain create' "$log" || true)
             if (( created < 1 )); then
                 echo "framegen-vulkan: no swapchain in $log" >&2
@@ -130,7 +134,7 @@ if [[ ${1:-} == --wsi ]]; then
             fi
             check_count 'probe swapchain destroy' "$created"
             check_chain 1 1
-            grep -E 'framegen-vulkan: (native|managed|private images)' "$log"
+            grep -E 'framegen-vulkan: (native|managed|private images|lower verified)' "$log"
         done
     done
 fi

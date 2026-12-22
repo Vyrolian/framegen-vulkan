@@ -158,7 +158,12 @@ impl Client {
                 true,
             );
             let clear = vk::ClearColorValue {
-                float32: [(turn % 2) as f32, (turn % 3) as f32 * 0.5, 0.25, 1.0],
+                float32: [
+                    (turn % 2) as f32,
+                    ((turn / 2) % 2) as f32,
+                    (turn * 10) as f32 / 255.0,
+                    1.0,
+                ],
             };
             self.device.cmd_clear_color_image(
                 cmd,
@@ -378,7 +383,11 @@ fn run() -> Result<()> {
             Ok("acquired" | "copied")
         );
         client.cycle(&info, interrupt)?;
-        client.cycle(&info, false)?;
+        let readback = usage | vk::ImageUsageFlags::TRANSFER_SRC;
+        if !caps.supported_usage_flags.contains(readback) {
+            return Err(Status::ERROR_FEATURE_NOT_PRESENT);
+        }
+        client.cycle(&info.image_usage(readback), false)?;
         client.device.destroy_device(None);
         surfaces.destroy_surface(surface, None);
         instance.destroy_instance(None);
