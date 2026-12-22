@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Inspect lower image pixels immediately before presentation. The one buffer
+//! Inspect lower image pixels immediately before presentation. Each buffer
 //! belongs to the same fenced slot as the copy command.
 use super::{Factory, Result, FAILED, UNSUPPORTED};
 use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
@@ -14,7 +14,6 @@ pub(super) struct Readback {
     extent: vk::Extent3D,
     bytes: usize,
     bgra: bool,
-    checked: u64,
 }
 
 impl Readback {
@@ -107,14 +106,11 @@ impl Readback {
         }
     }
 
-    pub(super) unsafe fn verify(&mut self, d: &ash::Device, copies: u64) -> Result<()> {
-        if self.checked == copies {
-            return Ok(());
-        }
-        if copies != self.checked + 1 || copies > 24 {
+    pub(super) unsafe fn verify(&self, d: &ash::Device, frame: u64) -> Result<()> {
+        if frame >= 24 {
             return Err(FAILED);
         }
-        let frame = self.checked as u8;
+        let frame = frame as u8;
         let mut color = [255 * (frame & 1), 255 * ((frame >> 1) & 1), frame * 10, 255];
         if self.bgra {
             color.swap(0, 2)
@@ -140,7 +136,6 @@ impl Readback {
             );
             return Err(FAILED);
         }
-        self.checked = copies;
         Ok(())
     }
 
@@ -150,11 +145,5 @@ impl Readback {
             d.destroy_buffer(self.buffer, None);
             d.free_memory(self.memory, None);
         }
-        let _ = writeln!(
-            std::io::stderr(),
-            "framegen-vulkan: lower verified={} pixels={}",
-            self.checked,
-            self.checked * (self.bytes / 4) as u64
-        );
     }
 }

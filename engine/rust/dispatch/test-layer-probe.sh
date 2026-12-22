@@ -111,11 +111,15 @@ if [[ ${1:-} == --wsi ]]; then
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
                     check_count 'copies=24 timeline=24 retired=24$' 2
                     check_count 'client private frames=24 released=1' 2
+                    check_count 'copy slots=3 reused=21 tail=3$' 2
                     check_count 'private lower image released' 0 ;;
                 acquired|copied)
                     copies=3
                     if [[ $wsi == copied ]]; then copies=4; fi
                     check_count 'managed enumerated=[1-9][0-9]* acquired=30 presented=27$' 1
+                    check_count 'copy slots=3 reused=21 tail=3$' 1
+                    check_count "copy slots=3 reused=1 tail=$((copies - 1))$" 1
+                    check_count "lower verified=$copies pixels=$((copies * 320 * 180))$" 1
                     check_count 'private lower image released' 1
                     check_count "copies=$copies timeline=4 retired=3$" 1
                     check_count 'copies=24 timeline=24 retired=24$' 1

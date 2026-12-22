@@ -382,12 +382,13 @@ fn run() -> Result<()> {
             std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
             Ok("acquired" | "copied")
         );
-        client.cycle(&info, interrupt)?;
         let readback = usage | vk::ImageUsageFlags::TRANSFER_SRC;
         if !caps.supported_usage_flags.contains(readback) {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
-        client.cycle(&info.image_usage(readback), false)?;
+        let checked = info.image_usage(readback);
+        client.cycle(if interrupt { &checked } else { &info }, interrupt)?;
+        client.cycle(&checked, false)?;
         client.device.destroy_device(None);
         surfaces.destroy_surface(surface, None);
         instance.destroy_instance(None);

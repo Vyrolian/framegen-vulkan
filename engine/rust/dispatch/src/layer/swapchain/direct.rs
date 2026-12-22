@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Single-threaded private swapchain diagnostic. One copy in flight, with a
+//! Single-threaded private swapchain diagnostic. Three copy slots, with a
 //! separate presentation fence and binary wait per lower image.
 mod readback;
 use super::{State, FAILED};
@@ -26,6 +26,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, Status>;
 const UNSUPPORTED: Status = Status::ERROR_FEATURE_NOT_PRESENT;
+const SLOTS: usize = 3;
 const TIMEOUT: u64 = 2_000_000_000;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -170,6 +171,7 @@ impl Factory {
             interrupt: self.interrupt.lock().unwrap().take(),
             extent: app.image_extent,
             copies: 0,
+            drained: 0,
             completed: 0,
             failure: None,
         };
@@ -210,12 +212,59 @@ struct Storage {
     sources: Vec<vk::Image>,
     allocations: Vec<vk::DeviceMemory>,
     targets: Vec<Destination>,
+    slots: [CopySlot; SLOTS],
+}
+
+#[derive(Default)]
+struct CopySlot {
     commands: vk::CommandPool,
     command: vk::CommandBuffer,
     acquired: vk::Semaphore,
     copy: vk::Fence,
     ready: vk::Fence,
     readback: Option<readback::Readback>,
+}
+
+impl CopySlot {
+    fn allocate(&mut self, factory: &Factory, app: &vk::SwapchainCreateInfoKHR<'_>) -> Result<()> {
+        let device = &factory.device;
+        if app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+            self.readback
+                .get_or_insert_default()
+                .allocate(factory, app)?;
+        }
+        let binary = vk::SemaphoreCreateInfo::default();
+        // SAFETY: Storage retains partially initialized slots for cleanup.
+        unsafe {
+            self.commands = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(factory.family),
+                None,
+            )?;
+            self.command = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.commands)
+                    .command_buffer_count(1),
+            )?[0];
+            (factory.set_data)(device.handle(), self.command.as_raw() as *mut _).result()?;
+            self.acquired = device.create_semaphore(&binary, None)?;
+            self.ready = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            self.copy = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+        }
+        Ok(())
+    }
+
+    unsafe fn free(self, device: &ash::Device) {
+        // SAFETY: this slot was never submitted or all its work completed.
+        unsafe {
+            device.destroy_command_pool(self.commands, None);
+            if let Some(readback) = self.readback {
+                readback.free(device);
+            }
+            device.destroy_fence(self.ready, None);
+            device.destroy_fence(self.copy, None);
+            device.destroy_semaphore(self.acquired, None);
+        }
+    }
 }
 
 impl Storage {
@@ -240,10 +289,8 @@ impl Storage {
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(app.image_usage | vk::ImageUsageFlags::TRANSFER_SRC);
-        if app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
-            self.readback
-                .get_or_insert_default()
-                .allocate(factory, app)?;
+        for slot in &mut self.slots {
+            slot.allocate(factory, app)?;
         }
         let binary = vk::SemaphoreCreateInfo::default();
         // SAFETY: every successful allocation is retained immediately, including
@@ -287,25 +334,6 @@ impl Storage {
                 self.allocations.push(memory);
                 device.bind_image_memory(image, memory, 0)?;
             }
-            self.commands = device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default().queue_family_index(factory.family),
-                None,
-            )?;
-            self.command = device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.commands)
-                    .command_buffer_count(1),
-            )?[0];
-            (factory.set_data)(device.handle(), self.command.as_raw() as *mut _).result()?;
-            self.acquired = device.create_semaphore(&binary, None)?;
-            self.ready = device.create_fence(
-                &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
-                None,
-            )?;
-            self.copy = device.create_fence(
-                &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
-                None,
-            )?;
         }
         Ok(())
     }
@@ -314,13 +342,9 @@ impl Storage {
         // SAFETY: the caller has established completion or no use. Null handles
         // from partial setup are legal destroy arguments.
         unsafe {
-            device.destroy_command_pool(self.commands, None);
-            if let Some(readback) = self.readback {
-                readback.free(device);
+            for slot in self.slots {
+                slot.free(device);
             }
-            device.destroy_fence(self.ready, None);
-            device.destroy_fence(self.copy, None);
-            device.destroy_semaphore(self.acquired, None);
             for t in self.targets {
                 device.destroy_fence(t.presented, None);
                 device.destroy_semaphore(t.copied, None);
@@ -344,47 +368,74 @@ pub(super) struct Direct {
     resources: Storage,
     registration: Registration,
     extent: vk::Extent2D,
-    outstanding: Option<u32>,
+    outstanding: Option<(usize, u32)>,
     interrupt: Option<Interrupt>,
     copies: u64,
+    drained: u64,
     completed: u64,
     failure: Option<Status>,
 }
 
+fn slot_for(frame: u64) -> usize {
+    (frame % SLOTS as u64) as usize
+}
+
 impl Direct {
+    fn drain_oldest(&mut self) -> Result<()> {
+        let d = &self.owner.device;
+        let slot = &self.resources.slots[slot_for(self.drained)];
+        // SAFETY: only successful submissions advance copies. The two fences
+        // prove the acquire signal completed and the copy consumed it.
+        unsafe {
+            d.wait_for_fences(&[slot.copy, slot.ready], true, TIMEOUT)?;
+            if let Some(readback) = &slot.readback {
+                readback.verify(d, self.drained)?;
+            }
+        }
+        self.drained += 1;
+        Ok(())
+    }
+
     fn prepare(
         &mut self,
         acquire: vk::PFN_vkAcquireNextImageKHR,
         handle: vk::SwapchainKHR,
         source: u32,
     ) -> Result<(CopyTarget, bool)> {
+        let slot = slot_for(self.copies);
+        let reuse = self.copies - self.drained == SLOTS as u64;
+        if reuse {
+            self.drain_oldest()?;
+        }
         let d = &self.owner.device;
-        let r = &mut self.resources;
-        // SAFETY: the copy fence protects the command pool and acquisition
-        // semaphore. Each lower image separately owns its present resources.
+        let r = &self.resources.slots[slot];
+        // SAFETY: unused slots start with unsignaled fences. Reuse requires
+        // a drain above. Lower indices own their presentation waits separately.
         unsafe {
-            d.wait_for_fences(&[r.copy, r.ready], true, TIMEOUT)?;
-            if let Some(readback) = &mut r.readback {
-                readback.verify(d, self.copies)?;
+            if reuse {
+                d.reset_fences(&[r.ready, r.copy])?;
+                d.reset_command_pool(r.commands, vk::CommandPoolResetFlags::empty())?;
             }
-            d.reset_fences(&[r.ready])?;
             let mut index = 0;
             let status = acquire(d.handle(), handle, TIMEOUT, r.acquired, r.ready, &mut index);
             if !matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
                 return Err(status);
             }
-            self.outstanding = Some(index);
+            self.outstanding = Some((slot, index));
             if self.interrupt == Some(Interrupt::Acquired) && self.copies == 3 {
                 return Err(Status::ERROR_OUT_OF_DATE_KHR);
             }
-            let target = r.targets.get_mut(index as usize).ok_or(FAILED)?;
+            let target = self
+                .resources
+                .targets
+                .get_mut(index as usize)
+                .ok_or(FAILED)?;
             if target.pending {
                 d.wait_for_fences(&[target.presented], true, TIMEOUT)?;
                 target.pending = false;
                 self.completed += 1;
                 d.reset_fences(&[target.presented])?;
             }
-            d.reset_command_pool(r.commands, vk::CommandPoolResetFlags::empty())?;
             d.begin_command_buffer(
                 r.command,
                 &vk::CommandBufferBeginInfo::default()
@@ -393,7 +444,7 @@ impl Direct {
             copy::record(
                 d,
                 r.command,
-                r.sources[source as usize],
+                self.resources.sources[source as usize],
                 target.image,
                 self.extent,
                 if r.readback.is_some() {
@@ -406,7 +457,6 @@ impl Direct {
                 readback.record(d, r.command, target.image);
             }
             d.end_command_buffer(r.command)?;
-            d.reset_fences(&[r.copy])?;
             Ok((
                 CopyTarget {
                     index,
@@ -497,7 +547,8 @@ impl Direct {
     }
 
     pub(super) fn retire(mut self, state: &State, handle: vk::SwapchainKHR) -> Result<()> {
-        let d = &self.owner.device;
+        let owner = self.owner.clone();
+        let d = &owner.device;
         // SAFETY: this diagnostic client is single threaded and has unpublished
         // the mapping. Drain submissions and prove every lower wait separately.
         unsafe {
@@ -510,10 +561,10 @@ impl Direct {
                         self.completed += 1;
                     }
                 }
-                if let Some(index) = self.outstanding {
+                if let Some((slot, index)) = self.outstanding {
                     // The acquire signal may have no queue consumer. Device
                     // idle alone does not prove its WSI operation completed.
-                    d.wait_for_fences(&[self.resources.ready], true, TIMEOUT)?;
+                    d.wait_for_fences(&[self.resources.slots[slot].ready], true, TIMEOUT)?;
                     let release = state.release_ext.ok_or(UNSUPPORTED)?;
                     let info = vk::ReleaseSwapchainImagesInfoEXT::default()
                         .swapchain(handle)
@@ -524,15 +575,31 @@ impl Direct {
                         "framegen-vulkan: private lower image released"
                     );
                 }
-                if let Some(readback) = &mut self.resources.readback {
-                    if let Err(error) = readback.verify(d, self.copies) {
-                        // Completion still permits teardown. The test requires
-                        // all 24 frames, so a short verified count fails it.
+                let reused = self.drained;
+                while self.drained < self.copies {
+                    if let Err(error) = self.drain_oldest() {
+                        // Device idle proves submitted work completed. Keep
+                        // the failed verification visible through teardown.
                         let _ = writeln!(
                             std::io::stderr(),
                             "framegen-vulkan: lower verification failed {error:?}"
                         );
+                        break;
                     }
+                }
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "framegen-vulkan: copy slots={SLOTS} reused={reused} tail={}",
+                    self.drained - reused
+                );
+                if self.resources.slots[0].readback.is_some() {
+                    let pixels = u64::from(self.extent.width) * u64::from(self.extent.height);
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "framegen-vulkan: lower verified={} pixels={}",
+                        self.drained,
+                        self.drained * pixels
+                    );
                 }
                 let (timeline, submitted) = self.pool.submitted(Lane::Private).ok_or(FAILED)?;
                 let value = d.get_semaphore_counter_value(timeline)?;
