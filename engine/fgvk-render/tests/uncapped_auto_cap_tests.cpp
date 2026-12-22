@@ -73,17 +73,6 @@ void refreshFromWaylandNs() {
 }
 
 void waylandOutputRate() {
-    // A non-zero presented refresh is the rate, so the output's mode is not used.
-    expect(UncappedAutoCap::waylandOutputMilliHz(8'000'000, 165'000, 165'000) == 0,
-        "a fixed presented refresh still used the output mode rate");
-    // Under VRR the output the feedback named wins over the only bound output.
-    expect(UncappedAutoCap::waylandOutputMilliHz(0, 60'000, 165'000) == 60'000,
-        "the output named by sync_output did not win over the only output");
-    // Without a named output, the only bound output's mode rate is used.
-    expect(UncappedAutoCap::waylandOutputMilliHz(0, 0, 165'000) == 165'000,
-        "the only bound output's rate was not used without sync_output");
-    expect(UncappedAutoCap::waylandOutputMilliHz(0, 0, 0) == 0,
-        "no output rate was not reported as unknown");
     expect(near(UncappedAutoCap::refreshHzFromWaylandMilliHz(239'958), 239.958, 1e-9),
         "a 239 958 mHz output mode is not 239.958 Hz");
     expect(UncappedAutoCap::refreshHzFromWaylandMilliHz(165'000) == 165.0,

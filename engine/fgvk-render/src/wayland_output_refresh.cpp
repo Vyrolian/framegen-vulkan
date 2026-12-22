@@ -2,6 +2,7 @@
 
 #include "wayland_output_refresh.hpp"
 #include "wayland_client_abi.hpp"
+#include "library_pin.hpp"
 #include "x11_refresh_policy.hpp"
 
 #include <algorithm>
@@ -12,14 +13,16 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace fgvk::layer {
 namespace {
     // wl_output.mode flag of the mode the output is using now (wayland-client-protocol.h).
     constexpr uint32_t modeCurrent = 0x1;
-    // wl_output.name arrived in version 4. Older outputs cannot be matched by name.
-    constexpr uint32_t nameSinceVersion = 4;
+    // The newest version whose events the listener covers. wl_output.name arrived in it.
+    constexpr uint32_t listenedVersion = 4;
 
     // libwayland-client entry points this query needs, resolved at run time.
     struct WaylandApi {
@@ -122,12 +125,12 @@ namespace {
             return registry != nullptr && api.listen(registry, listener, this) == 0;
         }
 
-        // Called from the registry's global event during the first round trip. Binds version 4+
+        // Called from the registry's global event during the first round trip. Binds the
         // wl_output globals; the events for the bound outputs arrive during the second round trip.
         void bindOutput(const uint32_t name, const char* interface, const uint32_t version) {
-            if (version < nameSinceVersion || !interface || std::strcmp(interface, api.output->name) != 0)
+            if (!version || !interface || std::strcmp(interface, api.output->name) != 0)
                 return;
-            const uint32_t bound = std::min(version, nameSinceVersion);
+            const uint32_t bound = std::min(version, listenedVersion);
             wl_argument args[4]{};
             args[0].u = name;
             args[1].s = api.output->name;
@@ -153,6 +156,13 @@ namespace {
             return !outputs.empty();
         }
 
+        [[nodiscard]] uint32_t fastestMilliHz() const {
+            uint32_t fastest{0};
+            for (const auto& output : outputs)
+                fastest = std::max(fastest, output->milliHz);
+            return fastest;
+        }
+
         [[nodiscard]] std::optional<uint32_t> milliHzOf(const std::string_view name) const {
             std::vector<NamedRefresh> named;
             named.reserve(outputs.size());
@@ -175,7 +185,8 @@ namespace {
     }
 } // namespace
 
-WaylandOutputRefresh queryWaylandOutputRefresh(const std::string_view outputName) {
+// Without a name, reads the fastest output.
+static WaylandOutputRefresh query(const std::optional<std::string_view> outputName) {
     WaylandOutputRefresh result;
     try {
         const auto& loaded = loadWaylandApi();
@@ -200,10 +211,10 @@ WaylandOutputRefresh queryWaylandOutputRefresh(const std::string_view outputName
             return result;
         }
         if (!connection.hasOutputs()) {
-            result.reason = "no-wl-output-v4";
+            result.reason = "no-wl-output";
             return result;
         }
-        const auto milliHz = connection.milliHzOf(outputName);
+        const auto milliHz = outputName ? connection.milliHzOf(*outputName) : connection.fastestMilliHz();
         if (!milliHz) {
             result.reason = "no-output-match";
             return result;
@@ -214,6 +225,21 @@ WaylandOutputRefresh queryWaylandOutputRefresh(const std::string_view outputName
         result.reason = "internal-error";
     }
     return result;
+}
+
+WaylandOutputRefresh queryWaylandOutputRefresh(const std::string_view outputName) {
+    return query(outputName);
+}
+
+void startWaylandOutputRefreshQuery(std::shared_ptr<std::atomic<uint32_t>> milliHz) noexcept {
+    if (!pinLayerLibrary())
+        return;
+    try {
+        std::thread([milliHz = std::move(milliHz)]() noexcept {
+            if (const auto rate = query(std::nullopt).milliHz)
+                milliHz->store(rate, std::memory_order_release);
+        }).detach();
+    } catch (...) {} // Without a thread the rate stays unknown.
 }
 
 } // namespace fgvk::layer
