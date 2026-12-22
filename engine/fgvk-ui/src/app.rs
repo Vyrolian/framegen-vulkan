@@ -29,7 +29,6 @@ const MAX_TEXTURE_SIDE: usize = 2048;
 enum Status {
     Idle,
     Saved,
-    Copied,
     Error(String),
 }
 
@@ -220,7 +219,6 @@ impl App {
             self.report(result);
         }
 
-        self.launch_option(ui);
         section(ui, "Profile");
         self.profile_row(ui, &profiles, default_profile.as_deref());
         self.name_editor(ui);
@@ -524,9 +522,6 @@ fn status_line(ui: &mut Ui, status: &Status) {
         }
         Status::Saved => {
             ui.label(RichText::new("Saved").color(palette.success));
-        }
-        Status::Copied => {
-            ui.label(RichText::new("Copied").color(palette.success));
         }
         Status::Error(message) => {
             ui.label(RichText::new(message.as_str()).color(palette.error));

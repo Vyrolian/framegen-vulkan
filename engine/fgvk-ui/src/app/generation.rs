@@ -16,8 +16,6 @@ const MODES: [Mode; 5] = [
     Mode::Fixed(5),
 ];
 
-const LAUNCH_OPTION: &str = "fgvk %command%";
-
 impl App {
     pub(super) fn frame_generation(&mut self, ui: &mut Ui, profile: &Profile) {
         let on_target = profile.target != 0 && profile.mode != Mode::Off;
@@ -73,22 +71,6 @@ impl App {
         hint(
             ui,
             "Generates only as many frames as this needs, up to 5x. Needs in-game VSync off. Applies while the game is running.",
-        );
-    }
-
-    /// What to paste into Steam to start a game with this renderer.
-    pub(super) fn launch_option(&mut self, ui: &mut Ui) {
-        section(ui, "Steam launch option");
-        ui.horizontal(|ui| {
-            ui.monospace(LAUNCH_OPTION);
-            if ui.button("Copy").clicked() {
-                ui.ctx().copy_text(LAUNCH_OPTION.to_owned());
-                self.status = Status::Copied;
-            }
-        });
-        hint(
-            ui,
-            "Paste it into the game's properties in Steam. It starts the game with frame generation.",
         );
     }
 
