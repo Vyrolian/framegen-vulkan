@@ -1473,7 +1473,7 @@ impl wsi::Application for Route {
     fn release_in_ns(&mut self) -> Option<u64> {
         let now = release::now();
         let at = self.token()?.acquire_release(now)?;
-        Some(at.saturating_sub(now))
+        Some(at.since(now))
     }
     fn released(&mut self, held: u64, expired: bool) {
         if let Some(token) = self.token().filter(|_| !expired) {

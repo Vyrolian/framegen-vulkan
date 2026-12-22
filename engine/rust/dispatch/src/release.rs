@@ -9,6 +9,7 @@
 //! token sleeps until the release point. An application that never waits on
 //! one keeps the ordinary present hold.
 use ash::vk::{self, Handle};
+use fgvk_policy::Time;
 use std::{
     cell::RefCell,
     sync::{
@@ -33,27 +34,31 @@ fn epoch() -> Instant {
     *EPOCH.get_or_init(|| Instant::now() - Duration::from_nanos(1))
 }
 
-pub fn now() -> u64 {
-    epoch().elapsed().as_nanos() as u64
+pub fn now() -> Time {
+    Time::from_ns(epoch().elapsed().as_nanos() as u64)
 }
 
-pub fn instant(ns: u64) -> Instant {
-    epoch() + Duration::from_nanos(ns)
+pub fn time(at: Instant) -> Time {
+    Time::from_ns(at.saturating_duration_since(epoch()).as_nanos() as u64)
 }
 
-pub fn sleep_until(ns: u64) {
-    let wait = ns.saturating_sub(now());
+pub fn instant(at: Time) -> Instant {
+    epoch() + Duration::from_nanos(at.ns())
+}
+
+pub fn sleep_until(at: Time) {
+    let wait = at.since(now());
     if wait > 0 {
         std::thread::sleep(Duration::from_nanos(wait));
     }
 }
 
 /// End of a caller's timeout. Very long timeouts are unbounded.
-pub fn limit(started: u64, timeout: u64) -> u64 {
+pub fn limit(started: Time, timeout: u64) -> Time {
     if timeout >= HOUR {
-        u64::MAX
+        Time::NEVER
     } else {
-        started.saturating_add(timeout)
+        started + timeout
     }
 }
 
@@ -91,30 +96,31 @@ impl Owner {
 
     /// Release point for an application that waits on no token.
     /// The GPU hold only moves it later.
-    pub fn set_acquire(&self, at: Option<u64>, hold: u64) {
-        self.acquire.store(at.unwrap_or(0), Relaxed);
-        self.acquire_hold.store(hold, Relaxed);
+    pub fn set_acquire(&self, at: Option<Time>, hold: Time) {
+        self.acquire.store(at.unwrap_or_default().ns(), Relaxed);
+        self.acquire_hold.store(hold.ns(), Relaxed);
     }
 
-    pub fn acquire_release(&self, now: u64) -> Option<u64> {
+    pub fn acquire_release(&self, now: Time) -> Option<Time> {
         let tokens = Kind::Semaphore as u32 | Kind::PresentId as u32 | Kind::LastSubmit as u32;
-        let at = self.acquire.load(Relaxed);
-        if at == 0 || self.kinds() & tokens != 0 {
+        let at = Time::from_ns(self.acquire.load(Relaxed));
+        if at == Time::ZERO || self.kinds() & tokens != 0 {
             return None;
         }
-        Some(at.max(self.acquire_hold.load(Relaxed)).min(now + MAX_DELAY))
+        let hold = Time::from_ns(self.acquire_hold.load(Relaxed));
+        Some(at.max(hold).min(now + MAX_DELAY))
     }
 
     pub fn acquire_returned(&self, held: bool) {
         if held {
             self.kinds.fetch_or(ACQUIRE, Relaxed);
         }
-        self.returned.store(now(), Relaxed);
+        self.returned.store(now().ns(), Relaxed);
     }
 
     /// When the latest release returned to the application, taken once.
-    pub fn take_returned(&self) -> Option<u64> {
-        Some(self.returned.swap(0, Relaxed)).filter(|&at| at != 0)
+    pub fn take_returned(&self) -> Option<Time> {
+        Some(Time::from_ns(self.returned.swap(0, Relaxed))).filter(|&at| at != Time::ZERO)
     }
 
     fn settle(&self) {
@@ -147,20 +153,20 @@ struct Entry {
     kind: Kind,
     key: u64,
     value: u64,
-    deadline: u64,
-    registered: u64,
-    hold: u64,
+    deadline: Time,
+    registered: Time,
+    hold: Time,
     owner: Weak<Owner>,
 }
 
 impl Entry {
-    fn point(&self, now: u64) -> u64 {
+    fn point(&self, now: Time) -> Time {
         self.deadline.max(self.hold).min(now + MAX_DELAY)
     }
 }
 
 pub struct Release {
-    pub at: u64,
+    pub at: Time,
     /// None keeps the token: the caller's timeout ends first.
     pub owner: Option<Arc<Owner>>,
 }
@@ -168,12 +174,12 @@ pub struct Release {
 impl Release {
     /// Hold the calling thread, then return the wait's own result. A point
     /// past the caller's timeout reports the timeout instead.
-    pub fn finish(self, limit: u64, status: vk::Result) -> vk::Result {
+    pub fn finish(self, limit: Time, status: vk::Result) -> vk::Result {
         sleep_until(self.at.min(limit));
         let Some(owner) = self.owner else {
             return vk::Result::TIMEOUT;
         };
-        owner.returned.store(now(), Relaxed);
+        owner.returned.store(now().ns(), Relaxed);
         status
     }
 }
@@ -208,16 +214,16 @@ impl Gate {
         kind: Kind,
         key: u64,
         value: u64,
-        deadline: u64,
-        hold: u64,
-        now: u64,
+        deadline: Time,
+        hold: Time,
+        now: Time,
     ) {
         let mut entries = self.lock();
         // An equal or lower value means that the handle was reused. Older
         // tokens can no longer be matched.
         entries.retain(|e| {
             let stale = e.kind == kind && e.key == key && e.value >= value
-                || now.saturating_sub(e.registered) > MAX_AGE;
+                || now.since(e.registered) > MAX_AGE;
             if stale {
                 if let Some(owner) = e.owner.upgrade() {
                     owner.settle();
@@ -258,11 +264,16 @@ impl Gate {
         self.count.store(entries.len(), Release);
     }
 
-    fn satisfied(&self, now: u64, limit: u64, matches: impl Fn(&Entry) -> bool) -> Option<Release> {
+    fn satisfied(
+        &self,
+        now: Time,
+        limit: Time,
+        matches: impl Fn(&Entry) -> bool,
+    ) -> Option<Release> {
         let mut entries = self.lock();
-        let mut latest: Option<(u64, Arc<Owner>)> = None;
+        let mut latest: Option<(Time, Arc<Owner>)> = None;
         for entry in entries.iter() {
-            if !matches(entry) || now.saturating_sub(entry.registered) > MAX_AGE {
+            if !matches(entry) || now.since(entry.registered) > MAX_AGE {
                 continue;
             }
             let Some(owner) = entry.owner.upgrade() else {
@@ -304,8 +315,8 @@ impl Gate {
     pub fn semaphores(
         &self,
         waited: impl Iterator<Item = (vk::Semaphore, u64)> + Clone,
-        now: u64,
-        limit: u64,
+        now: Time,
+        limit: Time,
     ) -> Option<Release> {
         self.satisfied(now, limit, |e| {
             e.kind != Kind::PresentId
@@ -321,8 +332,8 @@ impl Gate {
         &self,
         swapchain: vk::SwapchainKHR,
         id: u64,
-        now: u64,
-        limit: u64,
+        now: Time,
+        limit: Time,
     ) -> Option<Release> {
         self.satisfied(now, limit, |e| {
             e.kind == Kind::PresentId && e.key == swapchain.as_raw() && e.value <= id
@@ -350,8 +361,8 @@ struct Mark {
 struct Armed {
     owner: Arc<Owner>,
     queue: vk::Queue,
-    deadline: u64,
-    hold: u64,
+    deadline: Time,
+    hold: Time,
 }
 
 #[derive(Default)]
@@ -374,7 +385,7 @@ fn with_thread<R>(call: impl FnOnce(&mut Thread) -> R) -> Option<R> {
 }
 
 /// Only the submission right after a present can carry its token.
-pub fn arm(owner: &Arc<Owner>, queue: vk::Queue, deadline: u64, hold: u64) {
+pub fn arm(owner: &Arc<Owner>, queue: vk::Queue, deadline: Time, hold: Time) {
     with_thread(|t| {
         t.armed = Some(Armed {
             owner: owner.clone(),
@@ -475,14 +486,18 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+    fn at(ns: u64) -> Time {
+        Time::from_ns(ns)
+    }
     fn semaphore(raw: u64) -> vk::Semaphore {
         vk::Semaphore::from_raw(raw)
     }
-    fn wait(gate: &Gate, value: u64, now: u64, limit: u64) -> Option<Release> {
-        gate.semaphores([(semaphore(7), value)].into_iter(), now, limit)
+    fn wait(gate: &Gate, value: u64, now: u64, limit: Time) -> Option<Release> {
+        gate.semaphores([(semaphore(7), value)].into_iter(), at(now), limit)
     }
     fn token(gate: &Gate, owner: &Arc<Owner>, value: u64, deadline: u64, now: u64) {
-        gate.record(owner, Kind::Semaphore, 7, value, deadline, 0, now);
+        let deadline = at(deadline);
+        gate.record(owner, Kind::Semaphore, 7, value, deadline, at(0), at(now));
     }
 
     #[test]
@@ -491,7 +506,7 @@ mod tests {
         for value in 1..=2 {
             assert!(!owner.active());
             token(&gate, &owner, value, 10, 0);
-            assert_eq!(wait(&gate, value, 0, u64::MAX).unwrap().at, 10);
+            assert_eq!(wait(&gate, value, 0, Time::NEVER).unwrap().at, at(10));
         }
         assert!(owner.active());
         assert_eq!(owner.kinds(), Kind::Semaphore as u32);
@@ -505,13 +520,13 @@ mod tests {
     #[test]
     fn a_short_timeout_keeps_the_token_and_its_gpu_hold() {
         let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
-        gate.record(&owner, Kind::LastSubmit, 7, 1, MS, 7 * MS, 0);
-        let first = wait(&gate, 1, 2 * MS, 3 * MS).unwrap();
+        gate.record(&owner, Kind::LastSubmit, 7, 1, at(MS), at(7 * MS), at(0));
+        let first = wait(&gate, 1, 2 * MS, at(3 * MS)).unwrap();
         assert!(first.owner.is_none());
-        assert_eq!(first.at, 7 * MS);
-        let second = wait(&gate, 1, 6 * MS, u64::MAX).unwrap();
+        assert_eq!(first.at, at(7 * MS));
+        let second = wait(&gate, 1, 6 * MS, Time::NEVER).unwrap();
         assert!(second.owner.is_some());
-        assert_eq!(second.at, 7 * MS);
+        assert_eq!(second.at, at(7 * MS));
         assert!(gate.is_empty());
     }
 
@@ -519,17 +534,17 @@ mod tests {
     fn unrelated_older_and_retired_tokens_never_hold() {
         let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
         token(&gate, &owner, 5, 10 * MS, 0);
-        assert!(wait(&gate, 4, 0, u64::MAX).is_none());
+        assert!(wait(&gate, 4, 0, Time::NEVER).is_none());
         assert!(gate
-            .present(vk::SwapchainKHR::from_raw(7), 9, 0, u64::MAX)
+            .present(vk::SwapchainKHR::from_raw(7), 9, at(0), Time::NEVER)
             .is_none());
         // A stale registration is consumed without a delay.
-        assert!(wait(&gate, 5, MAX_AGE + 1, u64::MAX).is_none());
+        assert!(wait(&gate, 5, MAX_AGE + 1, Time::NEVER).is_none());
         token(&gate, &owner, 6, 10 * MS, 0);
         gate.forget(&owner);
         assert!(gate.is_empty());
         token(&gate, &owner, 6, 900 * MS, 0);
-        assert_eq!(wait(&gate, 6, 0, u64::MAX).unwrap().at, MAX_DELAY);
+        assert_eq!(wait(&gate, 6, 0, Time::NEVER).unwrap().at, at(MAX_DELAY));
     }
 
     #[test]
@@ -537,10 +552,13 @@ mod tests {
         let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
         let chain = vk::SwapchainKHR::from_raw(3);
         for (id, deadline) in [(1, 10), (2, 20), (3, 30)] {
-            gate.record(&owner, Kind::PresentId, 3, id, deadline, 0, 0);
+            gate.record(&owner, Kind::PresentId, 3, id, at(deadline), at(0), at(0));
         }
-        assert_eq!(gate.present(chain, 2, 0, u64::MAX).unwrap().at, 20);
-        gate.record(&owner, Kind::PresentId, 3, 1, 40, 0, 0);
+        assert_eq!(
+            gate.present(chain, 2, at(0), Time::NEVER).unwrap().at,
+            at(20)
+        );
+        gate.record(&owner, Kind::PresentId, 3, 1, at(40), at(0), at(0));
         assert_eq!(gate.lock().len(), 1);
         assert_eq!(owner.outstanding.load(Relaxed), 1);
     }
@@ -559,19 +577,19 @@ mod tests {
         let submit = |queue, submits: &[vk::SubmitInfo2<'_>]| unsafe {
             observe_submit(&gate, queue, submits, vk::Fence::null())
         };
-        arm(&owner, queue, 10, 0);
+        arm(&owner, queue, at(10), at(0));
         submit(queue, &work);
         submit(queue, &plain);
         assert!(gate.is_empty());
-        arm(&owner, queue, 10, 0);
+        arm(&owner, queue, at(10), at(0));
         submit(vk::Queue::from_raw(2), &plain);
         submit(queue, &plain);
         assert!(gate.is_empty());
-        arm(&owner, queue, 10, 0);
+        arm(&owner, queue, at(10), at(0));
         submit(queue, &plain);
-        assert_eq!(wait(&gate, 4, 0, u64::MAX).unwrap().at, 10);
+        assert_eq!(wait(&gate, 4, 0, Time::NEVER).unwrap().at, at(10));
         // The mark is per queue, taken once, and entering a present disarms.
-        arm(&owner, queue, 10, 0);
+        arm(&owner, queue, at(10), at(0));
         assert_eq!(enter_present(queue), Some((semaphore(7), 4)));
         assert_eq!(enter_present(queue), None);
         submit(queue, &plain);
@@ -581,18 +599,18 @@ mod tests {
     #[test]
     fn acquire_fallback_stops_once_any_token_is_used() {
         let owner = Owner::default();
-        assert_eq!(owner.acquire_release(0), None);
-        owner.set_acquire(Some(10), 25);
-        assert_eq!(owner.acquire_release(20), Some(25));
-        assert_eq!(owner.acquire_release(24), Some(25));
+        assert_eq!(owner.acquire_release(at(0)), None);
+        owner.set_acquire(Some(at(10)), at(25));
+        assert_eq!(owner.acquire_release(at(20)), Some(at(25)));
+        assert_eq!(owner.acquire_release(at(24)), Some(at(25)));
         owner.kinds.store(Kind::LastSubmit as u32, Relaxed);
-        assert_eq!(owner.acquire_release(24), None);
+        assert_eq!(owner.acquire_release(at(24)), None);
     }
 
     #[test]
     fn finite_timeouts_end_and_long_ones_do_not() {
-        assert_eq!(limit(5, 10), 15);
-        assert_eq!(limit(5, HOUR), u64::MAX);
-        assert_eq!(limit(5, u64::MAX), u64::MAX);
+        assert_eq!(limit(at(5), 10), at(15));
+        assert_eq!(limit(at(5), HOUR), Time::NEVER);
+        assert_eq!(limit(at(5), u64::MAX), Time::NEVER);
     }
 }

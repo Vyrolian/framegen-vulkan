@@ -6,7 +6,7 @@
 //! interval shows the points inside it, so a long frame gets more generated
 //! outputs than a short one. A real frame is shown when a point meets it.
 //! `Display` then shows each point a nearly constant delay after its time.
-use crate::{plan::MAX, Plan};
+use crate::{plan::MAX, Plan, Time};
 
 /// Longer gaps are pauses, not motion. Shorter ones are too, down to
 /// `HITCH`, when they are far from the usual interval.
@@ -58,7 +58,7 @@ pub struct Limits {
 }
 
 pub struct Grid {
-    arrivals: [u64; LONG + 1],
+    arrivals: [Time; LONG + 1],
     count: usize,
     /// Time of the last output, relative to the latest source.
     last: i64,
@@ -77,7 +77,7 @@ pub struct Grid {
 impl Default for Grid {
     fn default() -> Self {
         Self {
-            arrivals: [0; LONG + 1],
+            arrivals: [Time::ZERO; LONG + 1],
             count: 0,
             last: 0,
             locked: false,
@@ -91,7 +91,7 @@ impl Default for Grid {
 }
 
 impl Grid {
-    fn latest(&self) -> Option<u64> {
+    fn latest(&self) -> Option<Time> {
         let newest = self.count.checked_sub(1)?;
         Some(self.arrivals[newest % (LONG + 1)])
     }
@@ -103,10 +103,10 @@ impl Grid {
             return None;
         }
         let old = self.arrivals[(self.count - 1 - intervals) % (LONG + 1)];
-        Some((self.latest()? - old) / intervals as u64)
+        Some(self.latest()?.since(old) / intervals as u64)
     }
 
-    fn arrive(&mut self, now: u64) {
+    fn arrive(&mut self, now: Time) {
         self.arrivals[self.count % (LONG + 1)] = now;
         self.count += 1;
         // Stay small without losing the ring position or the fill level.
@@ -120,7 +120,7 @@ impl Grid {
         self.last = 0;
     }
 
-    fn restart(&mut self, now: u64, step: u64) -> Batch {
+    fn restart(&mut self, now: Time, step: u64) -> Batch {
         self.count = 0;
         self.arrive(now);
         self.last = 0;
@@ -209,18 +209,18 @@ impl Grid {
     }
 
     /// The time of the last output on the grid, near the latest source.
-    pub fn beat(&self) -> Option<u64> {
-        self.latest()?.checked_add_signed(self.last)
+    pub fn beat(&self) -> Option<Time> {
+        self.latest()?.offset(self.last)
     }
 
-    pub fn source(&mut self, now: u64, limits: &Limits) -> Batch {
+    pub fn source(&mut self, now: Time, limits: &Limits) -> Batch {
         let target = (1e9 / limits.target) as u64;
         if self.target != limits.target || self.exact != limits.exact {
             (self.target, self.exact) = (limits.target, limits.exact);
             return self.restart(now, target);
         }
         let elapsed = match self.latest() {
-            Some(previous) => now.saturating_sub(previous),
+            Some(previous) => now.since(previous),
             None => 0,
         };
         // A few intervals say little about a source that arrives in bursts.
@@ -293,7 +293,7 @@ const BRIEF: u8 = 4;
 /// Display times on the output worker.
 #[derive(Default)]
 pub struct Display {
-    slot: Option<u64>,
+    slot: Option<Time>,
     spare: Option<u64>,
     seen: u8,
     /// Doublings of the window.
@@ -306,17 +306,16 @@ pub struct Display {
 /// One batch as the worker finds it.
 #[derive(Clone, Copy, Debug)]
 pub struct Ready {
-    pub arrival: u64,
-    pub now: u64,
+    pub arrival: Time,
+    pub now: Time,
     /// When the images finished. None is some time before `now`.
-    pub finished: Option<u64>,
+    pub finished: Option<Time>,
 }
 
 impl Display {
-    pub fn times(&mut self, ready: Ready, batch: &Batch) -> [u64; MAX + 1] {
+    pub fn times(&mut self, ready: Ready, batch: &Batch) -> [Time; MAX + 1] {
         let step = batch.step_ns;
-        let work = ready.finished.unwrap_or(ready.now);
-        let work = work.saturating_sub(ready.arrival);
+        let work = ready.finished.unwrap_or(ready.now).since(ready.arrival);
         let work = match self.work {
             Some(old) if ready.finished.is_none() => old.min(work),
             _ => work,
@@ -337,7 +336,7 @@ impl Display {
         }
         // The delay must cover the least favourable batch. Shorten it only
         // by what a whole window had to spare.
-        let spare = planned.saturating_sub(finished + batch.early_ns);
+        let spare = planned.since(finished + batch.early_ns);
         self.spare = Some(self.spare.map_or(spare, |old| old.min(spare)));
         self.seen += 1;
         // A longer memory keeps the delay that an occasional long interval
@@ -373,13 +372,12 @@ impl Display {
     }
 
     /// How far the next output of a batch finished at `ready` is late.
-    pub fn late_ns(&self, ready: u64, step: u64) -> u64 {
-        self.slot
-            .map_or(0, |slot| ready.saturating_sub(slot + step))
+    pub fn late_ns(&self, ready: Time, step: u64) -> u64 {
+        self.slot.map_or(0, |slot| ready.since(slot + step))
     }
 
     /// The source was shown at `at` without the planned outputs.
-    pub fn shown(&mut self, at: u64) {
+    pub fn shown(&mut self, at: Time) {
         *self = Self {
             slot: Some(at),
             ..Self::default()
@@ -387,7 +385,7 @@ impl Display {
     }
 
     /// When the last output really left. Blocked output moves the grid.
-    pub fn sent(&mut self, at: u64, step: u64) {
+    pub fn sent(&mut self, at: Time, step: u64) {
         if let Some(slot) = &mut self.slot {
             if at > *slot + step / 2 {
                 *slot = at;

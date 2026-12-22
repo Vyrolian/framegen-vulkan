@@ -16,11 +16,13 @@ pub mod refresh;
 pub mod resample;
 mod schedule;
 pub mod source;
+pub mod time;
 pub mod timeline;
 
 pub use plan::{Plan, PlanError};
 use recovery::{Mode, Recovery};
 pub use schedule::{Batch, Fallback, Wait};
+pub use time::Time;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pool {

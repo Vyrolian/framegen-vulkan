@@ -16,7 +16,7 @@ use crate::{
         dmabuf,
         surface::{Skip, Trace},
     },
-    present,
+    present, release,
 };
 use ash::vk::{self, Result as Status};
 use fgvk_policy::resample::Display;
@@ -309,7 +309,7 @@ impl Group {
             live.delivered(generated);
         }
         if let (Some(_), Some(at)) = (frame, self.previous_start) {
-            let at = pipeline::nanoseconds(at);
+            let at = release::time(at);
             match resampled {
                 Some(batch) if outputs > 0 => self.display.sent(at, batch.step_ns),
                 Some(_) => {}

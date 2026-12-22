@@ -19,6 +19,7 @@ use crate::{
 use ash::vk::{self, Handle, Result as Status};
 pub(super) use direct::{gamescope, Profiles};
 use direct::{Allow, Factory, Route};
+use fgvk_policy::Time;
 use ids::Answer;
 use std::{
     ffi::CStr,
@@ -719,7 +720,7 @@ fn hold_present(
     swapchain: vk::SwapchainKHR,
     id: u64,
     timeout: u64,
-    started: u64,
+    started: Time,
     status: Status,
 ) -> Status {
     if !matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) || GATE.is_empty() {

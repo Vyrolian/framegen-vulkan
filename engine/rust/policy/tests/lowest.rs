@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-use fgvk_policy::lowest::{Lowest, LOOSE, MOST, STRICT};
+use fgvk_policy::{
+    lowest::{Lowest, LOOSE, MOST, STRICT},
+    Time,
+};
 
 const SECOND: f64 = 1e9;
 
@@ -11,7 +14,7 @@ fn play(speed: impl Fn(f64) -> f64, target: f64, seconds: f64) -> Vec<(f64, usiz
     let (mut now, mut seen) = (SECOND, Vec::new());
     while now < (1.0 + seconds) * SECOND {
         let at = now / SECOND - 1.0;
-        let multiplier = lowest.source(now as u64, target, STRICT);
+        let multiplier = lowest.source(Time::from_ns(now as u64), target, STRICT);
         seen.push((at, multiplier));
         now += SECOND / speed(at).min(target / multiplier as f64);
     }
@@ -83,7 +86,7 @@ fn hitches_and_pauses_do_not_raise_it() {
             f if f % 40 == 0 => 120_000_000,
             _ => 16_700_000,
         };
-        assert_eq!(lowest.source(now, 120.0, STRICT), 2);
+        assert_eq!(lowest.source(Time::from_ns(now), 120.0, STRICT), 2);
     }
 }
 
@@ -94,7 +97,7 @@ fn a_game_that_only_slows_down_keeps_the_least_multiplier() {
     let (mut now, mut interval) = (SECOND, 28e6);
     let mut seen = Vec::new();
     while now < 301.0 * SECOND {
-        let multiplier = lowest.source(now as u64, 120.0, STRICT);
+        let multiplier = lowest.source(Time::from_ns(now as u64), 120.0, STRICT);
         seen.push((now / SECOND - 1.0, multiplier));
         // It takes a while to settle at the new speed.
         interval += (14e6 * multiplier as f64 - interval) / 8.0;
@@ -110,7 +113,7 @@ fn a_raise_has_time_to_settle() {
     let mut lowest = Lowest::default();
     let (mut now, mut interval, mut raised) = (SECOND, 13.5e6, None);
     for _ in 0..250 {
-        let multiplier = lowest.source(now as u64, 165.0, STRICT);
+        let multiplier = lowest.source(Time::from_ns(now as u64), 165.0, STRICT);
         if multiplier == 3 && raised.is_none() {
             raised = Some(now);
             interval = 23e6;
@@ -135,7 +138,7 @@ fn a_loose_target_holds_a_cap_that_it_almost_meets() {
         let mut lowest = Lowest::default();
         let (mut now, mut seen) = (SECOND, Vec::new());
         while now < 121.0 * SECOND {
-            let multiplier = lowest.source(now as u64, 240.0, demand);
+            let multiplier = lowest.source(Time::from_ns(now as u64), 240.0, demand);
             seen.push((now / SECOND - 1.0, multiplier));
             now += SECOND / f64::min(fps, 240.0 / multiplier as f64);
         }
@@ -150,7 +153,7 @@ fn a_hitch_does_not_raise_a_loose_target() {
     let mut lowest = Lowest::default();
     let mut now = SECOND;
     while now < 61.0 * SECOND {
-        assert_eq!(lowest.source(now as u64, 120.0, LOOSE), 2);
+        assert_eq!(lowest.source(Time::from_ns(now as u64), 120.0, LOOSE), 2);
         let hitch = now % (7.0 * SECOND) < SECOND;
         now += SECOND / if hitch { 30.0 } else { 60.0 };
     }

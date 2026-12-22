@@ -17,7 +17,7 @@ use crate::{
     release::{self, Kind, GATE},
 };
 use ash::vk::{self, Handle};
-use fgvk_policy::resample;
+use fgvk_policy::{resample, Time};
 use std::{
     io::Write,
     mem,
@@ -55,14 +55,9 @@ pub(super) struct Plan {
 #[derive(Default)]
 pub(super) struct Watched {
     source: u64,
-    at: u64,
+    at: Time,
     /// The batch after it, at the last look that found it unfinished.
-    running: (u64, u64),
-}
-
-/// Host time on the clock of the output policy.
-pub(super) fn nanoseconds(at: Instant) -> u64 {
-    at.saturating_duration_since(release::instant(0)).as_nanos() as u64
+    running: (u64, Time),
 }
 
 struct Packet {
@@ -332,7 +327,7 @@ impl Producer {
                     Kind::LastSubmit,
                     semaphore.as_raw(),
                     value,
-                    turn.release_ns,
+                    turn.release,
                     turn.hold,
                     release::now(),
                 );
@@ -480,11 +475,11 @@ impl Producer {
                 Kind::PresentId,
                 swapchain.as_raw(),
                 id,
-                turn.release_ns,
+                turn.release,
                 turn.hold,
                 release::now(),
             ),
-            None => release::arm(token, queue, turn.release_ns, turn.hold),
+            None => release::arm(token, queue, turn.release, turn.hold),
         }
         status
     }

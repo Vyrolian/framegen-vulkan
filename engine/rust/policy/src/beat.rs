@@ -5,22 +5,30 @@
 //! on one without any motion error. See "Output at a target rate" in
 //! RUST-RENDERER.md.
 
+use crate::Time;
+
 /// Longest hold of one frame.
 const MOST: u64 = 250_000_000;
 
+/// Which moments are on the beat, and how far apart frames have to start.
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// Any moment on the beat.
+    pub origin: Time,
+    pub step_ns: u64,
+    /// Beats from one frame to the next.
+    pub least: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Beat {
-    /// Any time on the beat.
-    origin: u64,
-    /// Zero holds nothing.
-    step: u64,
-    least: u64,
-    last: Option<u64>,
+    pace: Option<Pace>,
+    last: Option<Time>,
 }
 
 impl Beat {
-    pub fn follow(&mut self, origin: u64, step: u64, least: u64) {
-        (self.origin, self.step, self.least) = (origin, step, least.max(1));
+    pub fn follow(&mut self, pace: Pace) {
+        self.pace = Some(pace).filter(|pace| pace.step_ns > 0);
     }
 
     pub fn stop(&mut self) {
@@ -28,7 +36,7 @@ impl Beat {
     }
 
     pub fn running(&self) -> bool {
-        self.step > 0
+        self.pace.is_some()
     }
 
     /// When a frame that could start now has to start: on the next beat, at
@@ -36,18 +44,20 @@ impl Beat {
     /// still belongs to it. Taking the first beat every time shows the most
     /// frames, because starting later never lets a following frame start
     /// earlier.
-    pub fn start(&mut self, now: u64) -> u64 {
-        let step = self.step;
-        if step == 0 {
+    pub fn start(&mut self, now: Time) -> Time {
+        let Some(pace) = self.pace else {
             return now;
-        }
+        };
+        let step = pace.step_ns;
         let due = self
             .last
-            .map_or(0, |last| last + self.least * step - step / 2)
-            .max(now.saturating_sub(step / 16));
+            .map_or(Time::ZERO, |last| {
+                last + pace.least.max(1) * step - step / 2
+            })
+            .max(now - step / 16);
         // The next beat at or after `due`, on either side of the origin.
-        let phase = self.origin % step;
-        let at = due + (phase + step - due % step) % step;
+        let phase = pace.origin.ns() % step;
+        let at = due + (phase + step - due.ns() % step) % step;
         if at > now + MOST {
             self.last = None;
             return now;

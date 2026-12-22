@@ -8,7 +8,11 @@ use super::Status;
 use crate::host::Host;
 use crate::release;
 use ash::vk;
-use fgvk_policy::{beat::Beat, latency::reflex_interval_us};
+use fgvk_policy::{
+    beat::{Beat, Pace},
+    latency::reflex_interval_us,
+    Time,
+};
 use std::{
     io::Write,
     sync::{
@@ -72,7 +76,7 @@ struct Starts {
     /// A held frame began and has no marker yet.
     held: bool,
     /// The present ID and start of recent held frames.
-    frames: [(u64, u64); FRAMES],
+    frames: [(u64, Time); FRAMES],
 }
 
 /// One swapchain's sleep mode. The application may set it from any thread,
@@ -93,10 +97,10 @@ impl Reflex {
     }
 
     /// Start later frames on this beat. None lets them start at once.
-    pub(super) fn follow(&self, beat: Option<(u64, u64, u64)>) {
+    pub(super) fn follow(&self, pace: Option<Pace>) {
         let mut starts = self.starts();
-        match beat {
-            Some((origin, step, least)) => starts.beat.follow(origin, step, least),
+        match pace {
+            Some(pace) => starts.beat.follow(pace),
             None if starts.beat.running() => *starts = Starts::default(),
             None => {}
         }
@@ -104,7 +108,7 @@ impl Reflex {
 
     /// When the frame of the current present started, if a beat held it.
     /// Call before `frame`.
-    pub(super) fn started(&self) -> Option<u64> {
+    pub(super) fn started(&self) -> Option<Time> {
         let id = {
             let markers = self.markers.lock().unwrap_or_else(PoisonError::into_inner);
             match markers.out_of_band {
@@ -125,7 +129,7 @@ impl Reflex {
 
     /// The application's wait for these timeline values succeeded. Returns
     /// when its frame has to start if one of them was its Reflex sleep.
-    fn woke(&self, mut waited: impl Iterator<Item = (vk::Semaphore, u64)>) -> Option<u64> {
+    fn woke(&self, mut waited: impl Iterator<Item = (vk::Semaphore, u64)>) -> Option<Time> {
         let mut starts = self.starts();
         let (semaphore, value) = starts.sleep?;
         if !waited.any(|(s, v)| s == semaphore && v >= value) {
@@ -272,7 +276,7 @@ impl Swapchains {
     pub(super) fn woke(
         &self,
         waited: impl Iterator<Item = (vk::Semaphore, u64)> + Clone,
-        limit: u64,
+        limit: Time,
     ) {
         if !self.asleep.load(Relaxed) {
             return;
@@ -398,19 +402,22 @@ mod tests {
             assert_eq!(limit.frame(), id);
             started
         };
-        let step = 4_000_000;
         // Without a beat nothing is held, and no start is known.
         chains.sleep(handle, sleep, 1);
-        chains.woke([(sleep, 1)].into_iter(), u64::MAX);
+        chains.woke([(sleep, 1)].into_iter(), Time::NEVER);
         assert_eq!(present(1), None);
         let origin = release::now();
-        limit.follow(Some((origin, step, 1)));
+        limit.follow(Some(Pace {
+            origin,
+            step_ns: 4_000_000,
+            least: 1,
+        }));
         for id in 2..6 {
             chains.sleep(handle, sleep, id);
             // Neither another semaphore nor an older value is the sleep.
-            chains.woke([(other, id), (sleep, id - 1)].into_iter(), u64::MAX);
+            chains.woke([(other, id), (sleep, id - 1)].into_iter(), Time::NEVER);
             assert!(chains.asleep.load(Relaxed));
-            chains.woke([(sleep, id)].into_iter(), u64::MAX);
+            chains.woke([(sleep, id)].into_iter(), Time::NEVER);
             assert!(!chains.asleep.load(Relaxed));
             let woken = release::now();
             let started = present(id).unwrap();
@@ -420,7 +427,7 @@ mod tests {
         assert_eq!(present(6), None);
         limit.follow(None);
         chains.sleep(handle, sleep, 7);
-        chains.woke([(sleep, 7)].into_iter(), u64::MAX);
+        chains.woke([(sleep, 7)].into_iter(), Time::NEVER);
         assert_eq!(present(7), None);
     }
 }

@@ -15,19 +15,20 @@ use crate::{
 use ash::vk;
 use fgvk_config::{Entry, Identity};
 use fgvk_policy::{
+    beat::Pace,
     latency::{catch_up, Predictor, Release},
     lowest::{Lowest, LOOSE, STRICT},
     pacing::{CapMode, Observation, Start},
     profile::{Backend, Context, Device, Drain, Handoff, Profile, Runtime, Startup, Support},
     refresh::{AutoCap, Output},
     resample::{self, Grid, Limits},
-    Plan, Pool,
+    Plan, Pool, Time,
 };
 use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const MAX_GENERATED: u32 = 4;
@@ -168,9 +169,9 @@ pub(in crate::layer::swapchain::direct) struct Turn {
     /// application's own release wait, or there is no cap.
     pub deadline: Option<Instant>,
     /// Where the application may start its next frame.
-    pub release_ns: u64,
+    pub release: Time,
     /// No earlier than the predicted end of the GPU's queued work, or zero.
-    pub hold: u64,
+    pub hold: Time,
     /// Counts presents. Names this one's batch to the predictor.
     pub source: u64,
     /// The release controller is on, so an unawaited present ID is ignored.
@@ -195,39 +196,40 @@ pub(super) fn even_grid() -> bool {
 /// The worker already waits for each batch before it spaces the outputs. The
 /// return of a wait that had to block marks the end of the batch.
 #[derive(Default)]
-pub(in crate::layer::swapchain::direct) struct Finished(Mutex<Option<(u64, u64)>>);
+pub(in crate::layer::swapchain::direct) struct Finished(Mutex<Option<(u64, Time)>>);
 
 impl Finished {
-    pub(in crate::layer::swapchain::direct) fn set(&self, source: u64, at_ns: u64) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((source, at_ns));
+    pub(in crate::layer::swapchain::direct) fn set(&self, source: u64, at: Time) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((source, at));
     }
-    fn take(&self) -> Option<(u64, u64)> {
+    fn take(&self) -> Option<(u64, Time)> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }
 
 impl Latency {
     /// The predicted GPU release of the next source, or zero.
-    fn gpu(&mut self, arrival: u64, interval: u64, returned: Option<u64>) -> u64 {
+    fn gpu(&mut self, arrival: Time, interval: u64, returned: Option<Time>) -> Time {
         let armed = std::mem::take(&mut self.armed);
         let previous = std::mem::replace(&mut self.previous, arrival);
         let finished = self.finished.take();
         if interval == 0 {
             self.predictor = None;
-            return 0;
+            return Time::ZERO;
         }
         let frame = interval as i64;
         let predictor = self.predictor.get_or_insert_with(|| Predictor::new(frame));
         // The release of this frame lies between the two arrivals.
         if let Some(at) = returned.filter(|&at| at > previous && at <= arrival) {
-            predictor.arrival(self.source, at as i64, arrival as i64, frame, armed);
+            let (at, arrival) = (at.ns() as i64, arrival.ns() as i64);
+            predictor.arrival(self.source, at, arrival, frame, armed);
         }
         if let Some((source, at)) = finished {
-            predictor.batch_end(source, at as i64, frame);
+            predictor.batch_end(source, at.ns() as i64, frame);
         }
         let release = predictor.release(self.source + 1);
         self.armed = release.is_some();
-        release.map_or(0, |at| at.max(0) as u64)
+        release.map_or(Time::ZERO, |at| Time::from_ns(at.max(0) as u64))
     }
 }
 
@@ -238,7 +240,7 @@ struct Latency {
     /// The latest batch that the output worker watched finish.
     finished: Arc<Finished>,
     source: u64,
-    previous: u64,
+    previous: Time,
     armed: bool,
     gated: u64,
     delayed: u64,
@@ -249,7 +251,6 @@ pub(in crate::layer::swapchain::direct) struct Live {
     profiles: Profiles,
     selected: Option<Arc<Entry>>,
     color: Color,
-    origin: Instant,
     revision: u64,
     counts: Counts,
     link: Link,
@@ -314,7 +315,6 @@ impl Live {
             profiles: profiles.clone(),
             selected,
             color,
-            origin: release::instant(0),
             revision: 0,
             counts: Counts::default(),
             link: Link::default(),
@@ -353,10 +353,6 @@ impl Live {
             multiplier: if applied.active() { self.fixed } else { 0 },
             mode,
         }
-    }
-
-    fn now(&self) -> u64 {
-        self.origin.elapsed().as_nanos() as u64
     }
 
     /// Batches that may wait for the output worker.
@@ -409,7 +405,7 @@ impl Live {
             (None, None) => false,
             _ => true,
         };
-        let mut now = self.now();
+        let mut now = release::now();
         if changed {
             let mut next = selected.as_ref().map_or_else(
                 || Profile {
@@ -428,7 +424,7 @@ impl Live {
                 apply_quality(&mut next, self.profiles.builtin());
             }
             self.revision += 1;
-            let edit = self.runtime.edit(now, next, self.revision);
+            let edit = self.runtime.edit(now.ns(), next, self.revision);
             if let Some(unused) = edit.superseded {
                 // SAFETY: a superseded candidate has never received a source.
                 unsafe { unused.free(device) };
@@ -503,22 +499,23 @@ impl Live {
                 limit.observe(p.active(), cap.fps * if exact { 1.08 } else { 1.0 })
             });
         let interval = self.interval();
-        let deadline = self.runtime.pacing.cap(now, cap.fps, cap.change);
+        let deadline = self.runtime.pacing.cap(now.ns(), cap.fps, cap.change);
         let gated = gate && self.token.active();
         if gated {
             // The release wait holds at most three intervals.
-            if let Some(wake) = catch_up(now, deadline.return_ns, interval) {
-                release::sleep_until(wake);
-                now = self.now();
+            if let Some(wake) = catch_up(now.ns(), deadline.return_ns, interval) {
+                release::sleep_until(Time::from_ns(wake));
+                now = release::now();
             }
             self.latency.gated += 1;
         }
         // A present after its deadline has a negative lead.
-        let lead = deadline.return_ns as i64 - now as i64 - deadline.late_ns as i64;
+        let lead = deadline.return_ns as i64 - now.ns() as i64 - deadline.late_ns as i64;
         // The driver's limiter replaces this one. Never hold a game twice.
         let delayed = gate && interval > 0 && p.active() && !reflex && !exact;
         let delay = self.latency.release.update(delayed, lead, interval as i64);
-        let release_ns = deadline.return_ns + delay as u64;
+        let due = Time::from_ns(deadline.return_ns);
+        let release = due + delay as u64;
         self.latency.source += 1;
         let hold = self.latency.gpu(
             now,
@@ -534,9 +531,9 @@ impl Live {
             },
             self.token.take_returned(),
         );
-        self.latency.delayed += u64::from(delay > 0 || hold > release_ns);
+        self.latency.delayed += u64::from(delay > 0 || hold > release);
         if gate {
-            let next = delayed.then(|| release_ns.saturating_sub(interval));
+            let next = delayed.then(|| release - interval);
             self.token.set_acquire(next, hold);
         }
         self.batch = if let Some(target) = target.filter(|_| resample && p.active()) {
@@ -556,7 +553,11 @@ impl Live {
             if let Some(link) = self.link.reflex.as_ref().filter(|_| !free) {
                 let step = (1e9 / target) as u64;
                 let least = (target / cap.fps.max(1.0) + 0.95) as u64;
-                link.follow(self.grid.beat().map(|beat| (beat, step, least)));
+                link.follow(self.grid.beat().map(|origin| Pace {
+                    origin,
+                    step_ns: step,
+                    least,
+                }));
             }
             Some(batch)
         } else {
@@ -567,7 +568,7 @@ impl Live {
             None
         };
         self.runtime.pacing.observe(
-            now,
+            now.ns(),
             if p.active() {
                 Observation::Released
             } else {
@@ -576,9 +577,9 @@ impl Live {
         );
         Turn {
             arrival: release::instant(now),
-            deadline: (interval > 0 && !gated && !exact && deadline.return_ns > now)
-                .then(|| release::instant(deadline.return_ns)),
-            release_ns,
+            deadline: (interval > 0 && !gated && !exact && due > now)
+                .then(|| release::instant(due)),
+            release,
             hold,
             source: self.latency.source,
             delayed,
@@ -614,7 +615,7 @@ impl Live {
         let setup = owner.backend.as_ref().ok_or(FAILED)?;
         let color = self.color;
         let handoff = self.runtime.poll(
-            self.now(),
+            release::now().ns(),
             |resources| Generator::create(owner, setup, color, extent, resources),
             |old| {
                 let signaled = |fence| {
@@ -679,7 +680,11 @@ impl Live {
             },
             |b| b.samples,
         );
-        let Some(plan) = self.runtime.admission.streaming_plan(self.now(), requested) else {
+        let Some(plan) = self
+            .runtime
+            .admission
+            .streaming_plan(release::now().ns(), requested)
+        else {
             self.counts.bypassed += 1;
             return Ok(0);
         };
@@ -688,7 +693,7 @@ impl Live {
             .active_mut()
             .run(owner, extent, source, plan, fault, caller)?
         else {
-            self.runtime.admission.transport_failed(self.now());
+            self.runtime.admission.transport_failed(release::now().ns());
             self.counts.bypassed += 1;
             return Ok(0);
         };
@@ -755,8 +760,9 @@ impl Live {
         deadline: Option<Instant>,
         outputs: usize,
     ) -> ([Instant; 5], bool) {
-        let now = self.now();
-        let mut targets = [self.origin + Duration::from_nanos(now); 5];
+        let now = release::now();
+        let mut targets = [release::instant(now); 5];
+        let now = now.ns();
         let cap = self.cap;
         let period = self.interval();
         let pacer = &mut self.runtime.pacing;
@@ -769,7 +775,7 @@ impl Live {
         let plan = deadline.and_then(|at| {
             pacer.capped(
                 now,
-                at.duration_since(self.origin).as_nanos() as u64,
+                release::time(at).ns(),
                 cap * outputs as f64,
                 outputs,
                 CapMode::DetachedFixed,
@@ -779,7 +785,7 @@ impl Live {
         let plan = plan.or_else(|| pacer.released(now, period, outputs, Start::JustInTime));
         if let Some(batch) = plan {
             for (slot, target) in targets.iter_mut().zip(batch.targets()) {
-                *slot = self.origin + Duration::from_nanos(target);
+                *slot = release::instant(Time::from_ns(target));
             }
         }
         (targets, capped)
@@ -796,7 +802,7 @@ impl Live {
                 );
             }
             self.runtime.admission.transport_succeeded();
-            self.runtime.pacing.complete(self.now(), 0);
+            self.runtime.pacing.complete(release::now().ns(), 0);
         }
     }
 

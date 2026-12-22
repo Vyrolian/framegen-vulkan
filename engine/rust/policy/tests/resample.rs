@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 //! Runs simulated games through the grid and the display clock.
-use fgvk_policy::resample::{Batch, Display, Grid, Limits, Ready};
+use fgvk_policy::{
+    resample::{Batch, Display, Grid, Limits, Ready},
+    Time,
+};
+
+fn at(ns: u64) -> Time {
+    Time::from_ns(ns)
+}
 
 const MS: f64 = 1e6;
 
@@ -58,7 +65,7 @@ fn play(limits: Limits, frames: usize, jitter: f64, period: impl Fn(usize) -> f6
     for i in 0..frames {
         let previous = now;
         now += (period(i) + jitter * noise(&mut seed)) * MS;
-        let batch = grid.source(now as u64, &limits);
+        let batch = grid.source(at(now as u64), &limits);
         assert!(batch.samples.samples().len() <= limits.capacity);
         if i == settle {
             start = now;
@@ -67,11 +74,11 @@ fn play(limits: Limits, frames: usize, jitter: f64, period: impl Fn(usize) -> f6
         let finished = now + 3.0 * MS;
         let ready = finished.max(worker);
         let found = Ready {
-            arrival: now as u64,
-            now: ready as u64,
-            finished: (finished >= worker).then_some(ready as u64),
+            arrival: at(now as u64),
+            now: at(ready as u64),
+            finished: (finished >= worker).then_some(at(ready as u64)),
         };
-        let times = display.times(found, &batch);
+        let times = display.times(found, &batch).map(Time::ns);
         let content = batch
             .samples
             .samples()
@@ -216,15 +223,15 @@ fn a_source_above_the_target_drops_frames_instead_of_queueing() {
 #[test]
 fn refused_generation_and_new_targets_start_from_the_real_frame() {
     let mut grid = Grid::default();
-    let first = grid.source(1_000_000_000, &limits(120.0, 4));
+    let first = grid.source(at(1_000_000_000), &limits(120.0, 4));
     assert!(first.restart && first.real && first.outputs() == 1);
-    let next = grid.source(1_011_000_000, &limits(120.0, 4));
+    let next = grid.source(at(1_011_000_000), &limits(120.0, 4));
     assert_eq!((next.samples.samples().len(), next.real), (1, false));
     grid.shown();
-    let after = grid.source(1_022_000_000, &limits(120.0, 4));
+    let after = grid.source(at(1_022_000_000), &limits(120.0, 4));
     assert_eq!(after.samples.samples().len(), 1);
     assert!((after.samples.samples()[0] - 8.333 / 11.0).abs() < 1e-3);
-    let other = grid.source(1_033_000_000, &limits(144.0, 4));
+    let other = grid.source(at(1_033_000_000), &limits(144.0, 4));
     assert_eq!(
         other,
         Batch {
@@ -244,24 +251,24 @@ fn blocked_output_moves_later_slots() {
         span_ns: 8_000_000,
         ..Batch::default()
     };
-    let mut at = |now| {
+    let mut first = |now| {
         let found = Ready {
-            arrival: now,
-            now,
-            finished: Some(now),
+            arrival: at(now),
+            now: at(now),
+            finished: Some(at(now)),
         };
-        display.times(found, &batch)[0]
+        display.times(found, &batch)[0].ns()
     };
-    assert_eq!(at(100), 100);
-    assert_eq!(at(200), 8_000_100);
-    display.sent(20_000_000, 8_000_000);
+    assert_eq!(first(100), 100);
+    assert_eq!(first(200), 8_000_100);
+    display.sent(at(20_000_000), 8_000_000);
     let found = Ready {
-        arrival: 300,
-        now: 300,
-        finished: Some(300),
+        arrival: at(300),
+        now: at(300),
+        finished: Some(at(300)),
     };
-    assert_eq!(display.times(found, &batch)[0], 28_000_000);
-    assert_eq!(display.late_ns(50_000_000, 8_000_000), 14_000_000);
+    assert_eq!(display.times(found, &batch)[0], at(28_000_000));
+    assert_eq!(display.late_ns(at(50_000_000), 8_000_000), 14_000_000);
 }
 
 #[test]
@@ -276,17 +283,17 @@ fn a_whole_source_shows_every_real_frame_on_an_even_grid() {
     let (mut last, mut worst) = (0u64, 0u64);
     for i in 0..2000u64 {
         let now = 1_000_000_000 + i * 13_888_889 + (i * 7919 % 2_000) * 1_000;
-        let batch = grid.source(now, &limits);
+        let batch = grid.source(at(now), &limits);
         assert!(batch.real, "source {i}");
         if i > 0 {
             assert_eq!(batch.outputs(), 2, "source {i}");
         }
         let ready = Ready {
-            arrival: now,
-            now: now + 4_000_000,
-            finished: Some(now + 4_000_000),
+            arrival: at(now),
+            now: at(now + 4_000_000),
+            finished: Some(at(now + 4_000_000)),
         };
-        let times = display.times(ready, &batch);
+        let times = display.times(ready, &batch).map(Time::ns);
         for &at in &times[..batch.outputs()] {
             if i > 200 {
                 worst = worst.max((at - last).abs_diff(6_944_444));
@@ -343,12 +350,12 @@ fn errors(gaps: &[u64]) -> Option<Vec<i64>> {
     };
     let mut grid = Grid::default();
     let mut now = 1_000_000_000;
-    assert!(grid.source(now, &limits).real);
+    assert!(grid.source(at(now), &limits).real);
     let mut error = 0;
     let mut errors = vec![0];
     for gap in gaps {
         now += gap * STEP / 40;
-        let batch = grid.source(now, &limits);
+        let batch = grid.source(at(now), &limits);
         if !batch.real || batch.restart || batch.step_ns != STEP {
             return None;
         }

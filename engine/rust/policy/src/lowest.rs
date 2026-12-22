@@ -9,6 +9,8 @@
 //! A game that waits for the very frame it presented slows down with every
 //! output in between. A higher multiplier then costs game frames and adds few
 //! outputs, so a raise has to prove itself.
+use crate::Time;
+
 const LEAST: usize = 2;
 /// Outputs per source that the models can make.
 pub const MOST: usize = 5;
@@ -62,20 +64,20 @@ struct Raise {
 pub struct Lowest {
     multiplier: usize,
     target: f64,
-    previous: Option<u64>,
+    previous: Option<Time>,
     intervals: [u64; WINDOW],
     count: usize,
     /// The window still holds sources from before a change.
     settling: bool,
     /// When the current multiplier began.
-    since: u64,
+    since: Time,
     patience: u64,
     trying: bool,
     raise: Option<Raise>,
     /// Windows in a row that fell short.
     short: u8,
     /// No raise before this time. The next refusal lasts twice as long.
-    refused: u64,
+    refused: Time,
     refusal: u64,
 }
 
@@ -88,12 +90,12 @@ impl Default for Lowest {
             intervals: [0; WINDOW],
             count: 0,
             settling: true,
-            since: 0,
+            since: Time::ZERO,
             patience: PATIENCE,
             trying: false,
             raise: None,
             short: 0,
-            refused: 0,
+            refused: Time::ZERO,
             refusal: PATIENCE,
         }
     }
@@ -104,7 +106,7 @@ impl Lowest {
         self.multiplier
     }
 
-    fn change(&mut self, now: u64, multiplier: usize) {
+    fn change(&mut self, now: Time, multiplier: usize) {
         self.multiplier = multiplier;
         self.since = now;
         self.count = 0;
@@ -113,20 +115,17 @@ impl Lowest {
     }
 
     /// Call once per source while a fixed multiplier serves the target.
-    pub fn source(&mut self, now: u64, target: f64, demand: Demand) -> usize {
+    pub fn source(&mut self, now: Time, target: f64, demand: Demand) -> usize {
         if self.target != target {
             self.target = target;
             self.patience = PATIENCE;
             self.trying = false;
             self.raise = None;
-            self.refused = 0;
+            self.refused = Time::ZERO;
             self.refusal = PATIENCE;
             self.change(now, self.multiplier);
         }
-        let elapsed = self
-            .previous
-            .replace(now)
-            .map(|old| now.saturating_sub(old));
+        let elapsed = self.previous.replace(now).map(|old| now.since(old));
         let Some(elapsed) = elapsed.filter(|gap| (1..=PAUSE).contains(gap)) else {
             self.count = 0;
             return self.multiplier;
@@ -193,7 +192,7 @@ impl Lowest {
             if core::mem::take(&mut self.trying) {
                 self.patience = PATIENCE;
             }
-            if self.multiplier > LEAST && now - self.since >= self.patience {
+            if self.multiplier > LEAST && now.since(self.since) >= self.patience {
                 self.change(now, self.multiplier - 1);
                 self.trying = true;
             }

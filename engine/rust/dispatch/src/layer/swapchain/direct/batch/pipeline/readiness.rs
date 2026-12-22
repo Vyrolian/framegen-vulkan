@@ -5,7 +5,7 @@ use crate::release;
 
 use fgvk_policy::resample::{Batch, Display, Ready};
 
-use super::{nanoseconds, vk, Duration, Instant, Ordering, Plan, Result, Slots, Status, Watched};
+use super::{vk, Duration, Instant, Ordering, Plan, Result, Slots, Status, Watched};
 
 pub(in super::super) enum Outcome {
     Show(Slots),
@@ -191,7 +191,7 @@ impl Plan {
             // the look before that is close enough.
             let at = release::now();
             let (last, seen) = watched.running;
-            if !done || last == source && at - seen < BLIND {
+            if !done || last == source && at.since(seen) < BLIND {
                 (watched.source, watched.at) = (source, at);
                 self.finished.set(source, at);
             }
@@ -216,7 +216,7 @@ impl Plan {
             }
             // Queued batches are normal here. Drop one only when it is late
             // by more than it would show.
-            let now = nanoseconds(Instant::now());
+            let now = release::now();
             if !batch.restart
                 && display.late_ns(now, batch.step_ns) > batch.span_ns
                 && self.superseded(device)?
@@ -236,8 +236,8 @@ impl Plan {
         let behind = self.count > 0 && batch.real && !batch.restart && self.followed(device)?;
         let batch = if behind { &real } else { batch };
         let ready = Ready {
-            arrival: nanoseconds(self.arrival),
-            now: nanoseconds(Instant::now()),
+            arrival: release::time(self.arrival),
+            now: release::now(),
             finished,
         };
         let times = display.times(ready, batch).map(release::instant);
