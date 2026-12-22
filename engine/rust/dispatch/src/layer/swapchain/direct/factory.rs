@@ -49,6 +49,80 @@ fn device_loss_survives_replacement_but_not_device_recreation() {
     assert!(!Health::default().lost());
 }
 
+/// # Safety
+/// The physical device must belong to this live instance.
+unsafe fn memory_properties(
+    instance: &loader::Instance,
+    physical: vk::PhysicalDevice,
+) -> Result<vk::PhysicalDeviceMemoryProperties> {
+    // SAFETY: the caller supplies the handles. The name selects the type.
+    unsafe {
+        let raw = (instance.get_proc)(
+            instance.handle,
+            c"vkGetPhysicalDeviceMemoryProperties".as_ptr(),
+        )
+        .ok_or(FAILED)?;
+        let query = mem::transmute::<
+            unsafe extern "system" fn(),
+            vk::PFN_vkGetPhysicalDeviceMemoryProperties,
+        >(raw);
+        let mut memory = vk::PhysicalDeviceMemoryProperties::default();
+        query(physical, &mut memory);
+        Ok(memory)
+    }
+}
+
+/// Tell the driver's latency tools that this queue is not the game's own.
+///
+/// # Safety
+/// The queue must belong to this live device, which enabled low latency.
+unsafe fn mark_out_of_band(lower: &loader::Device, queue: vk::Queue) {
+    // SAFETY: the caller supplies the handles. The name selects the type.
+    unsafe {
+        let name = c"vkQueueNotifyOutOfBandNV".as_ptr();
+        if let Some(notify) = (lower.get_proc)(lower.handle, name) {
+            let notify = mem::transmute::<
+                unsafe extern "system" fn(),
+                vk::PFN_vkQueueNotifyOutOfBandNV,
+            >(notify);
+            super::super::reflex::mark_queue(notify, queue);
+        }
+    }
+}
+
+/// The failure that a test run asks for.
+fn probe_fault() -> Option<Interrupt> {
+    Some(match std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() {
+        Ok("acquired") => Interrupt::Acquired,
+        Ok("late") => Interrupt::Late,
+        Ok("generated-backend") => Interrupt::ProviderSubmit(1),
+        Ok("generated-partial") => Interrupt::ProviderSubmit(2),
+        Ok("generated-recovery") => Interrupt::SourceAllocation,
+        Ok("generated-reject") => Interrupt::RejectedBatch,
+        Ok("copied" | "batch-failure" | "generated-failure") => Interrupt::Copied,
+        Ok("cancelled" | "ahead") => Interrupt::Cancelled,
+        Ok("enqueued") => Interrupt::Enqueued,
+        Ok("suboptimal") => Interrupt::Suboptimal,
+        Ok("retry") => Interrupt::Retry,
+        Ok("drain") => Interrupt::Drain,
+        _ => return None,
+    })
+}
+
+/// The presents per batch that a test run asks for.
+fn probe_group() -> Result<Option<usize>> {
+    match std::env::var("FGVK_RUST_PROBE_BATCH") {
+        Ok(value) => value
+            .parse()
+            .ok()
+            .filter(|n| (2..=slots::MAX).contains(n))
+            .map(Some)
+            .ok_or(UNSUPPORTED),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(UNSUPPORTED),
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::layer::swapchain) struct Factory {
     pub(in crate::layer::swapchain) health: Health,
@@ -102,17 +176,7 @@ impl Factory {
         let lower = &created.device;
         // SAFETY: use the parent and device's downstream dispatch exclusively.
         unsafe {
-            let raw = (instance.get_proc)(
-                instance.handle,
-                c"vkGetPhysicalDeviceMemoryProperties".as_ptr(),
-            )
-            .ok_or(FAILED)?;
-            let query = mem::transmute::<
-                unsafe extern "system" fn(),
-                vk::PFN_vkGetPhysicalDeviceMemoryProperties,
-            >(raw);
-            let mut memory = vk::PhysicalDeviceMemoryProperties::default();
-            query(physical, &mut memory);
+            let memory = memory_properties(instance, physical)?;
             let device = ash::Device::load_with(
                 |name| {
                     (lower.get_proc)(lower.handle, name.as_ptr())
@@ -132,50 +196,12 @@ impl Factory {
                 false,
             ));
             if created.reflex {
-                if let Some(notify) =
-                    (lower.get_proc)(lower.handle, c"vkQueueNotifyOutOfBandNV".as_ptr())
-                {
-                    super::super::reflex::mark_queue(
-                        mem::transmute::<
-                            unsafe extern "system" fn(),
-                            vk::PFN_vkQueueNotifyOutOfBandNV,
-                        >(notify),
-                        worker.unwrap_or(graphics).handle,
-                    );
-                }
+                mark_out_of_band(lower, worker.unwrap_or(graphics).handle);
             }
-            let probe = |key| {
-                if independent {
-                    Err(std::env::VarError::NotPresent)
-                } else {
-                    std::env::var(key)
-                }
-            };
-            let interrupt = match probe("FGVK_RUST_PROBE_FAULT").as_deref() {
-                Ok("acquired") => Some(Interrupt::Acquired),
-                Ok("late") => Some(Interrupt::Late),
-                Ok("generated-backend") => Some(Interrupt::ProviderSubmit(1)),
-                Ok("generated-partial") => Some(Interrupt::ProviderSubmit(2)),
-                Ok("generated-recovery") => Some(Interrupt::SourceAllocation),
-                Ok("generated-reject") => Some(Interrupt::RejectedBatch),
-                Ok("copied" | "batch-failure" | "generated-failure") => Some(Interrupt::Copied),
-                Ok("cancelled" | "ahead") => Some(Interrupt::Cancelled),
-                Ok("enqueued") => Some(Interrupt::Enqueued),
-                Ok("suboptimal") => Some(Interrupt::Suboptimal),
-                Ok("retry") => Some(Interrupt::Retry),
-                Ok("drain") => Some(Interrupt::Drain),
-                _ => None,
-            };
-            let group_size = match probe("FGVK_RUST_PROBE_BATCH") {
-                Ok(value) => Some(
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|n| (2..=slots::MAX).contains(n))
-                        .ok_or(UNSUPPORTED)?,
-                ),
-                Err(std::env::VarError::NotPresent) => None,
-                Err(_) => return Err(UNSUPPORTED),
+            let (interrupt, group_size) = if independent {
+                (None, None)
+            } else {
+                (probe_fault(), probe_group()?)
             };
             let backend = generation::Setup::new(
                 instance,

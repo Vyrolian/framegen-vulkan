@@ -95,6 +95,118 @@ impl Storage {
         app: &vk::SwapchainCreateInfoKHR<'_>,
     ) -> Result<()> {
         let device = &factory.device;
+        if factory.sharing.is_some() {
+            self.transfer = Some(self.transfer(factory, app)?);
+        }
+        for slot in &mut self.slots {
+            slot.allocate(&mut self.handles, factory, app)?;
+        }
+        // Every allocation is recorded at once, including those of a partial
+        // setup. On error the factory calls free before rollback.
+        let lower = self.lower_images(factory, state, handle, app)?;
+        let count = lower.len() as u32;
+        for image in lower {
+            // SAFETY: a live device. The handles keep both objects.
+            let (copied, presented) =
+                unsafe { (self.handles.semaphore(device)?, self.handles.fence(device)?) };
+            self.targets.push(Destination {
+                image,
+                copied,
+                presented,
+                pending: false,
+            });
+        }
+        self.source_images(factory, app)?;
+        if let Some(setup) = &factory.backend {
+            self.overlap = setup.measure.then(generation::Overlap::default);
+            let color =
+                generation::color::Color::classify(app, state.origins.wine_wayland(app.surface))?;
+            self.generator = Some(generation::Exchange::create(
+                factory, setup, app, count, color,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn transfer(
+        &mut self,
+        factory: &Factory,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+    ) -> Result<copy::TransferBuffer> {
+        // SAFETY: both output kinds use this swapchain's format, extent
+        // and private compute queue. Storage owns rollback and retirement.
+        let transfer = unsafe {
+            copy::TransferBuffer::create(
+                &mut self.handles,
+                &factory.device,
+                &factory.memory,
+                app.image_format,
+                app.image_extent,
+            )?
+        };
+        let _ = writeln!(
+            std::io::stderr(),
+            "framegen-vulkan: compute output transfer format={:?} width={} height={} bytes={}",
+            app.image_format,
+            app.image_extent.width,
+            app.image_extent.height,
+            transfer.size()
+        );
+        Ok(transfer)
+    }
+
+    /// The images that reach the display.
+    fn lower_images(
+        &mut self,
+        factory: &Factory,
+        state: &State,
+        handle: vk::SwapchainKHR,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+    ) -> Result<Vec<vk::Image>> {
+        let device = &factory.device;
+        let mut count = 0;
+        // SAFETY: the driver just created this swapchain. The array holds the
+        // count that it is given.
+        let lower = unsafe {
+            (state.enumerate)(device.handle(), handle, &mut count, ptr::null_mut()).result()?;
+            if count < app.min_image_count || count > 64 {
+                return Err(UNSUPPORTED);
+            }
+            let mut lower = vec![vk::Image::null(); count as usize];
+            (state.enumerate)(device.handle(), handle, &mut count, lower.as_mut_ptr()).result()?;
+            lower
+        };
+        if lower.len() != count as usize || lower.contains(&vk::Image::null()) {
+            return Err(FAILED);
+        }
+        let Some(transport) = &factory.transport else {
+            return Ok(lower);
+        };
+        // The driver's images only back its handle. Present these.
+        let setup = dmabuf::Setup {
+            device,
+            get_proc: factory.get_proc,
+            memory: &factory.memory,
+            format: app.image_format,
+            extent: app.image_extent,
+            count: lower.len(),
+        };
+        // SAFETY: a transport exists only if the device enabled its extensions.
+        // The device outlives this swapchain.
+        let output = unsafe { dmabuf::Output::create(transport, &setup)? };
+        let images = output.images().collect();
+        state.outputs.insert(handle, output.clone());
+        self.direct = Some(output);
+        Ok(images)
+    }
+
+    /// The images that the application draws into.
+    fn source_images(
+        &mut self,
+        factory: &Factory,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+    ) -> Result<()> {
+        let device = &factory.device;
         let desc = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(app.image_format)
@@ -114,93 +226,25 @@ impl Storage {
                 .queue_family_indices(families),
             None => desc,
         };
-        if factory.sharing.is_some() {
-            // SAFETY: both output kinds use this swapchain's format, extent
-            // and private compute queue. Storage owns rollback and retirement.
-            let transfer = unsafe {
-                copy::TransferBuffer::create(
-                    &mut self.handles,
-                    device,
-                    &factory.memory,
-                    app.image_format,
-                    app.image_extent,
-                )?
-            };
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: compute output transfer format={:?} width={} height={} bytes={}",
-                app.image_format,
-                app.image_extent.width,
-                app.image_extent.height,
-                transfer.size()
-            );
-            self.transfer = Some(transfer);
+        let count = factory.source_count(app);
+        if factory.independent {
+            self.bridges
+                .try_reserve_exact(count as usize)
+                .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY)?;
         }
-        for slot in &mut self.slots {
-            slot.allocate(&mut self.handles, factory, app)?;
-        }
-        // SAFETY: every successful allocation is retained immediately, including
-        // partial targets. On error the factory calls free before rollback.
-        unsafe {
-            let mut count = 0;
-            (state.enumerate)(device.handle(), handle, &mut count, ptr::null_mut()).result()?;
-            if count < app.min_image_count || count > 64 {
-                return Err(UNSUPPORTED);
-            }
-            let mut lower = vec![vk::Image::null(); count as usize];
-            (state.enumerate)(device.handle(), handle, &mut count, lower.as_mut_ptr()).result()?;
-            if lower.len() != count as usize || lower.contains(&vk::Image::null()) {
-                return Err(FAILED);
-            }
-            if let Some(transport) = &factory.transport {
-                // The driver's images only back its handle. Present these.
-                let setup = dmabuf::Setup {
-                    device,
-                    get_proc: factory.get_proc,
-                    memory: &factory.memory,
-                    format: app.image_format,
-                    extent: app.image_extent,
-                    count: lower.len(),
-                };
-                let output = dmabuf::Output::create(transport, &setup)?;
-                lower = output.images().collect();
-                state.outputs.insert(handle, output.clone());
-                self.direct = Some(output);
-            }
-            for image in lower {
-                self.targets.push(Destination {
-                    image,
-                    ..Default::default()
-                });
-                let target = self.targets.last_mut().unwrap();
-                target.copied = self.handles.semaphore(device)?;
-                target.presented = self.handles.fence(device)?;
-            }
-            if factory.independent {
-                self.bridges
-                    .try_reserve_exact(factory.source_count(app) as usize)
-                    .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY)?;
-            }
-            for _ in 0..factory.source_count(app) {
+        for _ in 0..count {
+            // SAFETY: a live device, and a description that the factory
+            // checked against it. The handles keep all objects.
+            unsafe {
                 let image = self.handles.image(device, &factory.memory, &desc)?;
                 self.sources.push(image);
                 if factory.independent {
                     self.bridges.push(Bridge {
                         ready: self.handles.semaphore(device)?,
                         submitted: self.handles.fence(device)?,
-                        ..Default::default()
+                        pending: false,
                     });
                 }
-            }
-            if let Some(setup) = &factory.backend {
-                self.overlap = setup.measure.then(generation::Overlap::default);
-                let color = generation::color::Color::classify(
-                    app,
-                    state.origins.wine_wayland(app.surface),
-                )?;
-                self.generator = Some(generation::Exchange::create(
-                    factory, setup, app, count, color,
-                )?);
             }
         }
         Ok(())

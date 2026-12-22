@@ -125,6 +125,49 @@ impl Setup {
             }))
         }
     }
+
+    /// Whether the device can generate this kind of output on its queue.
+    fn check(&self, factory: &Factory, color: Color, extent: vk::Extent2D) -> Result<()> {
+        // SAFETY: both queries belong to this physical device's instance. The
+        // array holds the count that it is given.
+        let families = unsafe {
+            let mut count = 0;
+            (self.families)(self.physical, &mut count, ptr::null_mut());
+            let mut props = vec![vk::QueueFamilyProperties::default(); count as usize];
+            (self.families)(self.physical, &mut count, props.as_mut_ptr());
+            props.truncate(count as usize);
+            props
+        };
+        if !families
+            .get(factory.provider_family as usize)
+            .is_some_and(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+        {
+            return Err(UNSUPPORTED);
+        }
+        let exchange = color.encoding.format();
+        for format in [color.format, exchange] {
+            let mut props = vk::FormatProperties::default();
+            // SAFETY: as above.
+            unsafe { (self.format)(self.physical, format, &mut props) };
+            let mut required = vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST;
+            if format == exchange {
+                required |=
+                    vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+            }
+            if !props.optimal_tiling_features.contains(required) {
+                return Err(UNSUPPORTED);
+            }
+        }
+        for transfer in [Usage::TRANSFER_DST, Usage::TRANSFER_SRC] {
+            factory.support.check_image(
+                exchange,
+                extent,
+                1,
+                Usage::SAMPLED | Usage::STORAGE | transfer,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -260,165 +303,159 @@ impl Generator {
         resources: Resources,
     ) -> Result<()> {
         self.continuous = setup.continuous;
-        let d = &factory.device;
-        let capacity = resources.capacity();
-        // SAFETY: all queries and allocations use downstream dispatch. Storage
-        // owns every allocation even if a later step fails.
-        unsafe {
-            let mut count = 0;
-            (setup.families)(setup.physical, &mut count, ptr::null_mut());
-            if factory.provider_family >= count {
-                return Err(UNSUPPORTED);
-            }
-            let mut props = vec![vk::QueueFamilyProperties::default(); count as usize];
-            (setup.families)(setup.physical, &mut count, props.as_mut_ptr());
-            if factory.provider_family >= count
-                || !props[factory.provider_family as usize]
-                    .queue_flags
-                    .contains(vk::QueueFlags::COMPUTE)
-            {
-                return Err(UNSUPPORTED);
-            }
-            let exchange = color.encoding.format();
-            for format in [color.format, exchange] {
-                let mut props = vk::FormatProperties::default();
-                (setup.format)(setup.physical, format, &mut props);
-                let flags = props.optimal_tiling_features;
-                let mut required =
-                    vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST;
-                if format == exchange {
-                    required |= vk::FormatFeatureFlags::STORAGE_IMAGE
-                        | vk::FormatFeatureFlags::SAMPLED_IMAGE;
-                }
-                if !flags.contains(required) {
-                    return Err(UNSUPPORTED);
-                }
-            }
-            for transfer in [Usage::TRANSFER_DST, Usage::TRANSFER_SRC] {
-                factory.support.check_image(
-                    exchange,
-                    extent,
-                    1,
-                    Usage::SAMPLED | Usage::STORAGE | transfer,
-                )?;
-            }
-            let families = [factory.family, factory.provider_family];
-            let mut desc = vk::ImageCreateInfo::default()
-                .image_type(vk::ImageType::TYPE_2D)
-                .format(exchange)
-                .extent(vk::Extent3D {
-                    width: extent.width,
-                    height: extent.height,
-                    depth: 1,
-                })
-                .mip_levels(1)
-                .array_layers(1)
-                .samples(vk::SampleCountFlags::TYPE_1);
-            if families[0] != families[1] {
-                desc = desc
-                    .sharing_mode(vk::SharingMode::CONCURRENT)
-                    .queue_family_indices(&families);
-            }
-            // An uncapped source on an even grid holds an output for about
-            // one source interval more. Elsewhere, a deeper queue only adds
-            // delay after a hitch.
-            let sets = match factory.sharing {
-                Some(_) if resources.target > 0 && live::even_grid() => super::BATCHES,
-                Some(_) => super::SLOTS,
-                None => 1,
+        setup.check(factory, color, extent)?;
+        // An uncapped source on an even grid holds an output for about
+        // one source interval more. Elsewhere, a deeper queue only adds
+        // delay after a hitch.
+        self.sets = match factory.sharing {
+            Some(_) if resources.target > 0 && live::even_grid() => super::BATCHES,
+            Some(_) => super::SLOTS,
+            None => 1,
+        };
+        self.capacity = resources.capacity();
+        self.exchange_images(factory, color.encoding.format(), extent)?;
+        self.source_commands(factory)?;
+        // SAFETY: a live device. The handles keep the timeline.
+        self.timeline = unsafe { self.handles.timeline(&factory.device)? };
+        self.context = Some(self.attach(factory, setup, color, extent, resources)?);
+        Ok(())
+    }
+
+    /// Two sources, then every output of every set.
+    fn exchange_images(
+        &mut self,
+        factory: &Factory,
+        format: vk::Format,
+        extent: vk::Extent2D,
+    ) -> Result<()> {
+        let families = [factory.family, factory.provider_family];
+        let mut desc = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1);
+        if families[0] != families[1] {
+            desc = desc
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&families);
+        }
+        for i in 0..2 + self.capacity * self.sets {
+            let transfer = if i < 2 {
+                Usage::TRANSFER_DST
+            } else {
+                Usage::TRANSFER_SRC
             };
-            self.capacity = capacity;
-            self.sets = sets;
-            for i in 0..2 + capacity * sets {
-                let transfer = if i < 2 {
-                    Usage::TRANSFER_DST
-                } else {
-                    Usage::TRANSFER_SRC
-                };
-                let desc = desc.usage(Usage::SAMPLED | Usage::STORAGE | transfer);
-                let image = self.handles.image(d, &factory.memory, &desc)?;
-                self.images.push(image);
-            }
+            let desc = desc.usage(Usage::SAMPLED | Usage::STORAGE | transfer);
+            // SAFETY: the setup checked this format, extent and usage. The
+            // handles keep every image, even if a later step fails.
+            let image = unsafe {
+                self.handles
+                    .image(&factory.device, &factory.memory, &desc)?
+            };
+            self.images.push(image);
+        }
+        Ok(())
+    }
+
+    fn source_commands(&mut self, factory: &Factory) -> Result<()> {
+        let d = &factory.device;
+        let family = factory
+            .sharing
+            .map_or(factory.family, |[graphics, _]| graphics);
+        let count = if self.sets == 1 { 2 } else { self.sets as u32 };
+        // SAFETY: a live device and its own pool. The handles keep the pool
+        // and the fences.
+        unsafe {
             let pool = self.handles.commands(
                 d,
                 &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(
-                        factory
-                            .sharing
-                            .map_or(factory.family, |[graphics, _]| graphics),
-                    )
+                    .queue_family_index(family)
                     .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
             )?;
             let commands = d.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(pool)
-                    .command_buffer_count(if sets == 1 { 2 } else { sets as u32 }),
+                    .command_buffer_count(count),
             )?;
             for (source, command) in self.sources.iter_mut().zip(commands) {
                 source.command = command;
                 (factory.set_data)(d.handle(), command.as_raw() as *mut _).result()?;
                 source.fence = self.handles.fence(d)?;
             }
-            self.timeline = self.handles.timeline(d)?;
-            let mut destinations = [vk::Image::null(); 4 * super::BATCHES];
-            destinations[..capacity * sets].copy_from_slice(&self.images[2..]);
-            let fp16 = setup.profiles.as_ref().is_some_and(Profiles::fp16);
-            let options = Options {
-                encoding: color.encoding,
-                shader_float16: fp16,
-                allow_fp16: fp16,
-                algorithm: setup
-                    .profiles
-                    .as_ref()
-                    .map_or(Ok(Algorithm::OpticalFlow), Profiles::algorithm)?,
-            };
-            self.context = Some(factory.private.schedule(|queue| {
-                // Only the C++ adapter can submit part of a batch.
-                #[cfg(feature = "layer-probe")]
-                let bridge =
-                    std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-partial");
-                #[cfg(not(feature = "layer-probe"))]
-                let bridge = false;
-                let attach = if bridge {
-                    Provider::attach_bridge
-                } else {
-                    Provider::attach_with
-                };
-                attach(
-                    &setup.provider,
-                    &Attach {
-                        size: Attach::SIZE,
-                        family: factory.provider_family,
-                        queue,
-                        instance: setup.instance,
-                        physical: setup.physical,
-                        device: d.handle(),
-                        instance_proc: setup.instance_proc,
-                        device_proc: setup.device_proc,
-                        set_data: Some(factory.set_data),
-                        sources: [self.images[0], self.images[1]],
-                        destinations,
-                        timeline: self.timeline,
-                        extent,
-                        capacity: capacity as u32,
-                        sets: sets as u32,
-                        flow: 1.0 / resources.scale,
-                        performance: u32::from(resources.lighter),
-                    },
-                    options,
-                )
-            })?);
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={}",
-                color.encoding,
-                fp16,
-                matches!(options.algorithm, Algorithm::Lossless(_)),
-                if factory.sharing.is_some() { "caller" } else { "private" },
-                factory.private.has_compute()
-            );
         }
         Ok(())
+    }
+
+    fn attach(
+        &self,
+        factory: &Factory,
+        setup: &Setup,
+        color: Color,
+        extent: vk::Extent2D,
+        resources: Resources,
+    ) -> Result<Context> {
+        let mut destinations = [vk::Image::null(); 4 * super::BATCHES];
+        destinations[..self.capacity * self.sets].copy_from_slice(&self.images[2..]);
+        let fp16 = setup.profiles.as_ref().is_some_and(Profiles::fp16);
+        let options = Options {
+            encoding: color.encoding,
+            shader_float16: fp16,
+            allow_fp16: fp16,
+            algorithm: setup
+                .profiles
+                .as_ref()
+                .map_or(Ok(Algorithm::OpticalFlow), Profiles::algorithm)?,
+        };
+        // Only the C++ adapter can submit part of a batch.
+        #[cfg(feature = "layer-probe")]
+        let bridge = std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-partial");
+        #[cfg(not(feature = "layer-probe"))]
+        let bridge = false;
+        let attach = if bridge {
+            Provider::attach_bridge
+        } else {
+            Provider::attach_with
+        };
+        let context = factory.private.schedule(|queue| {
+            let request = Attach {
+                size: Attach::SIZE,
+                family: factory.provider_family,
+                queue,
+                instance: setup.instance,
+                physical: setup.physical,
+                device: factory.device.handle(),
+                instance_proc: setup.instance_proc,
+                device_proc: setup.device_proc,
+                set_data: Some(factory.set_data),
+                sources: [self.images[0], self.images[1]],
+                destinations,
+                timeline: self.timeline,
+                extent,
+                capacity: self.capacity as u32,
+                sets: self.sets as u32,
+                flow: 1.0 / resources.scale,
+                performance: u32::from(resources.lighter),
+            };
+            // SAFETY: every handle belongs to this live device, and the
+            // exchange keeps its images longer than the context.
+            unsafe { attach(&setup.provider, &request, options) }
+        })?;
+        let _ = writeln!(
+            std::io::stderr(),
+            "framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={}",
+            color.encoding,
+            fp16,
+            matches!(options.algorithm, Algorithm::Lossless(_)),
+            if factory.sharing.is_some() { "caller" } else { "private" },
+            factory.private.has_compute()
+        );
+        Ok(context)
     }
 
     pub(super) fn count(&self) -> usize {
