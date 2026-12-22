@@ -1,0 +1,67 @@
+# Rust renderer migration
+
+## Scope and evidence
+
+Replace the host renderer in independently testable steps. The behavioral baseline is main at a265858b. The C++ layer remains the shipping implementation until the Rust layer qualifies independently. Keep the existing Rust UI, launcher, CLI surface, config format, layer identity, diagnostics and package paths compatible. The experimental workspace under `engine/rust` has a separate lockfile so testing policy cannot change the UI build or the installed layer.
+
+Optical flow stays outside the rewrite. Keep existing implementations, shaders, weights, precision, training, dispatch parameters and input/output conventions intact, including local Sleet work outside main. Treat the current backend as an opaque provider. Never use a main-only rebuild as a substitute for the installed overlay. A future adapter must compare the exact same backend and settings on both sides.
+
+For each step, record observable inputs, outputs, failure behavior and invariants here before implementation. Write independent examples, then compare with the named C++ owners. Resolve differences against the contract before changing either side. Keep reference code in tests only. Run `scripts/dev.sh test-rust-renderer` for the first step with Cargo and a C++20 compiler. No game, driver or licensed DLL is required.
+
+## Ownership and sequence
+
+1. **Fixed ordered presentation policy** owns decisions per swapchain. A safe, allocation-free crate accepts counts, timestamps and outcomes. Time is supplied by the caller in monotonic nanoseconds. No clock reads, Vulkan calls, blocking, logging, environment or global state. The detailed contract follows. This is the first implementation on this branch.
+2. **Pacing and output scheduling** consume admitted timestamps and real frame deadlines. Port the real pacer and ordered timeline separately. Replay jitter, dropped feedback, discontinuities, cap changes, clock changes, FIFO and VRR. Compare every output target, wait, queue choice and preserved application ID. Only the owner of a feedback namespace may consume it. See [WSI isolation](WSI-ISOLATION.md).
+3. **Profile projection** keeps requested, applied and backend startup state separate. Differentially test existing config fixtures, matching, live-off, reactivation, restart-only changes, handoff cancellation and replacement failure against [runtime transitions](RUNTIME-TRANSITIONS.md). Preserve the UI's independence from Vulkan.
+4. **Layer and resources** isolate raw ABI calls at the edge. Borrow application handles for their valid scope, copy data retained by workers, and contain errors and panics at entry points. Keep one presentation owner per swapchain. Forward unmanaged calls and reject unsupported managed multi-swapchain batches before consuming any waits. Verify dispatch, layer ordering, extension negotiation, pNext preservation and partial creation cleanup with fake dispatch before hardware tests.
+5. **Transport and backend adapter** own the actual images, queues and synchronization. A source copy consumes the application waits once. An attached schedule runs after that copy, a detached schedule before it. Keep backend history indexed by actual backend submissions. Preserve the existing backend through a narrow versioned interface with opaque contexts, explicit status and no cross-language unwinding. Exercise failure after each acquisition, copy and submission. Validate worker fallback and semaphore chains, including skipped copies. A Rust value going out of scope cannot establish GPU completion. Retire resources only with the completion evidence in [memory management](MEMORY-MANAGEMENT.md) and [lifecycle](LIFECYCLE.md).
+6. **Qualification** uses a separate selectable layer build. Never load both implementations into the same chain. Compare paired runs on the same build inputs, driver, game replay and warmed settings. Cover native and Proton, Wayland and X11, DMA-BUF, mixed output, SDR and HDR, 0× and 2× through 5×, focus loss, resize, live changes, teardown and recovery. Record validation errors, delivered counts, output order, frame interval and latency percentiles, CPU time, GPU timings, allocations and peak memory. Establish repeatability on the reference first. Investigate differences outside its measured variation. Keep AMD, FP16 and Flatpak evidence separate. No default switch based on portable tests alone.
+
+## Step 1 contract
+
+Reference owners are `generated_frame_plan.hpp`, `swapchain/image_admission.hpp`, `ordered_acquire_recovery.hpp`, `inline_generation.hpp` and the call sites in `swapchain/present/{admission,delivery,generated_frames,real_frames}.cpp`. Scope starts after generation readiness. The transport must establish prior slot completion before any acquisition. Real-only decisions here describe generated work only. Preserve real presentation and distinguish a native bypass from submitting history.
+
+### Plans and acquisition
+
+- Accept zero to four generated samples. Fixed requests use single-precision i / (count + 1) for i from 1 through count. Explicit samples must be finite, strictly increasing and interior to (0, 1). Reject excess admission. Full admission keeps exact bits. Partial admission redistributes evenly, including an empty result. For example, admitting two of four gives thirds.
+- Fixed uses the configured workload without a refresh-rate reduction. Preparing before the cap requires positive full configured capacity, enough images beyond the application minimum and no current pressure. Test headroom without unsigned subtraction wrapping.
+- If headroom is insufficient, preacquire in order with zero wait until full or unavailable. Success and suboptimal each transfer one image. Timeout and not-ready stop the batch and mark pressure even on partial admission. A full opportunistic batch clears pressure. Other errors propagate with every image already acquired. Ordinary pressure never starts transport backoff.
+- Otherwise acquire during delivery. Exact fit caps the shared batch budget at 50 ms. Spare capacity preserves the optional configured budget. Subtract cumulative wait before each attempt. Exhaustion stops the batch even when configured zero. Without a budget use a 100 ms safety limit per attempt. A stalled path polls only while budget remains.
+- A pending probe replaces a positive request with one midpoint after warm-up, even with insufficient headroom. Apply the exact-fit cap to that single image. The current Fixed caller provides no refresh estimate, so absent a budget the probe polls. An unavailable probe returns to native drain immediately.
+- A scheduled batch owns any preacquired images. Scheduling failure returns those images for retirement. Attached failure waits on post-copy, detached failure on application waits. A decision can transfer its images only once. The policy never closes, presents or destroys handles itself.
+
+### Ordered recovery
+
+- Only observed timeout, exhausted deadline or failed probe starts a drain. Back off for 250, 500, 1000, 2000, 5000, 15000, then 30000 ms, repeating the last delay. Before the deadline bypass without touching history. At equality request warm-up once and retain a pending probe.
+- Warm-up requires three successful history submissions. Repeated readiness requests preserve partial progress. A new interruption restarts it. Empty work and warm-up cannot consume the probe. Acquiring a probe alone does not establish delivery success. Successful probe transport clears the failure series.
+- A transition can arm one recreation request. Success before a failure disarms it. A failure while armed permits one signal for the lifetime of this swapchain. Resetting recovery discards pending retries and permissions but never replenishes a spent signal.
+- Test the state machine with injected time, including exact deadlines, failed probes, a reset after signaling and a fresh failure after recovery. Compare decisions against the reference helpers. The comparison covers policy only, excludes diagnostic counters and makes no claim about real driver execution.
+
+### Integration boundary
+
+The transport creates one `Ordered` per swapchain. Call `begin` once for each eligible ordered present. A native decision does no backend work. A history decision advances warm-up only after successful submission. An acquire decision exclusively borrows policy until the caller resolves or abandons it. The transport supplies all driver calls and observed completion times. Pass non-copyable lease and wait types at integration. A returned error carries prior leases for explicit retirement. Dropping a token or a result is never proof of retirement.
+
+Resolve a batch once through `schedule`. Supply the actual remaining wait from the transport. On success the destination contains either the preacquired leases or the remaining-wait policy for delivery. Report only generated transport outcomes to recovery. No production call sites are switched yet.
+
+The gate builds a test-only C++ executable directly against the checked-out headers. It emits 30 timestamp cases, 3,960 pool and budget cases and ten retry transitions. Separate Rust tests cover ownership, error routes and pressure. Compile-fail examples check duplicate acquisition and scheduling. When changing the C++ baseline, review its changes before treating a passing comparison as compatibility evidence.
+
+## Step 2 design for the ordered timeline
+
+This is the next policy boundary. The reference is `swapchain/ordered_present_timeline.hpp` and its replay cases in `tests/presentation_policy_tests.cpp`. Keep the deadline sequence separate from readiness estimation. Losing timing feedback resets the estimator without moving an already promised output. Treat source pacing as a separate producer of an optional submission deadline.
+
+### Inputs and ownership
+
+- One swapchain owns one sequence. Accept monotonic times in nanoseconds, output and refresh rates, a batch size including the real frame, generation state and an optional source deadline. Reject non-finite rates, rates outside 1 through 1000 Hz and counts outside 1 through 5 without mutating state.
+- A source serial starts a batch once. Retain at most 16 batches of five outputs. Register only submitted outputs, after backpressure. Match legacy feedback by wrapping 32-bit ID and desired time. Match staged feedback by 64-bit serial. Separate the two record types so a legacy acknowledgement cannot retire a staged output.
+- Legacy latch feedback retires an ordered prefix even if readiness data is absent. Staged acknowledgements retire individual outputs, including dropped outputs, once. Expire missing staged acknowledgements on ring reuse. Never treat a drop as a zero-duration readiness sample.
+
+### Deadlines and feedback
+
+- Truncate periods to whole nanoseconds. Space outputs by the slower of the output and display rates. With generation off use zero lead. Without observed batches reserve the longer of two refresh periods and a full batch. With observations use the maximum of the last four valid readiness samples and a queue reserve of one refresh when at most a batch is pending, three otherwise. Start unknown work at four refreshes. Cap observed readiness and reserves at 100 ms.
+- Normally choose the later of the previous target plus one interval and now plus lead. Keep the next future slot when measured work fits and at most one batch is queued. Record only the lead actually granted for feedback. Submit one refresh before the nominal lead, clamped to the source deadline and never earlier than now. The source deadline cannot pull the display target forward.
+- Each batch supplies at most one readiness sample. Staged timing uses queue completion minus that output's submission time, bounded by receipt. Legacy timing uses earliest latch minus margin relative to the first target, adding actual lead and half the margin capped to one refresh before halving. Subtract queued spacing that was not already reserved. Reject impossible clocks and samples over 100 ms.
+- A clock reversal invalidates readiness. A gap over one second discards pending observations and retains the previous estimate for one generated restart. Native warm-up cannot consume that restart allowance. Growing the admitted batch beyond the previous high-water mark triggers fresh estimation. Alternating smaller and larger batches within that limit must not repeatedly prime it.
+
+### Acceptance
+
+Replay both implementations with integer timestamps from the same synthetic trace. Compare every submission and presentation timestamp, including the first valid call after invalid inputs. Include a wrapping legacy ID, a duplicate staged acknowledgement, a dropped first output, a full ring of missing feedback, rate changes, a pause followed by history, generation toggles and a feedback disconnect. Validate deadline arithmetic without sleeping. Measure actual worker timing separately.

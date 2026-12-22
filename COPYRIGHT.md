@@ -6,7 +6,21 @@ Copyright (C) 2025-2026 Eugenio Segala and contributors.
 
 Copyright (C) the respective lsfg-vk copyright holders (see "lsfg-vk renderer lineage")
 
-Except for the third-party material identified below, framegen-vulkan is distributed under the GNU General Public License version 3 or (at your option) any later version (`GPL-3.0-or-later`), full text in [LICENSE](LICENSE).
+Except for the Rust renderer and the third-party material identified below, framegen-vulkan is distributed under the GNU General Public License version 3 or (at your option) any later version (`GPL-3.0-or-later`), full text in [LICENSE](LICENSE).
+
+## Rust renderer
+
+Everything in `engine/rust` is licensed under the GNU General Public License, version 3 only (`GPL-3.0-only`), full text in [LICENSE](LICENSE). No later version of the license applies to it. The same goes for every build of the Rust renderer as a whole.
+
+Copyright (C) 2026 Vyrolian
+
+Parts are ported from this project's C++ renderer, which descends from lsfg-vk and MAKO. For those parts, also:
+
+Copyright (C) 2025-2026 Eugenio Segala and contributors.
+
+Copyright (C) the respective lsfg-vk copyright holders (see "lsfg-vk renderer lineage")
+
+The C++ code was received under `GPL-3.0-or-later`, and the port uses it under version 3. Vyrolian ported it to Rust and modified it from 22 December 2026 on. Files with ported parts say so in their header. The license of the original C++ code does not change.
 
 ---
 

@@ -2,6 +2,8 @@
 
 This map identifies code owners and call boundaries. The behavior contracts remain in [WSI isolation](WSI-ISOLATION.md) for presentation and scheduling, [Runtime transitions](RUNTIME-TRANSITIONS.md) for transport recovery and live transitions, and [Memory management](MEMORY-MANAGEMENT.md).
 
+The [Rust renderer migration](RUST-RENDERER.md) describes the experimental host architecture and its portable comparison tests. The C++ layer below remains the runtime implementation.
+
 ## Ownership from launch to present
 
 | Concern | Owner | Boundary |

@@ -139,7 +139,7 @@ The built-in optical flow derives from [AMD FidelityFX](https://github.com/GPUOp
 
 ## Licence
 
-framegen-vulkan is free software under the GNU General Public License version 3 or later. [Licence text](LICENSE)
+framegen-vulkan is free software under the GNU General Public License version 3 or later. The exception is the Rust renderer in `engine/rust`, which is under version 3 only, with no later version. [Licence text](LICENSE)
 
 The copyright and third-party notices document the copyright holders and the lsfg-vk lineage. [Copyright](COPYRIGHT.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
