@@ -161,10 +161,16 @@ impl Group {
             // A live deadline starts acquisition. Keep the semaphore-backed
             // copy adjacent to its present, including the final real image.
             if let Some(slots) = slots.as_mut() {
+                self.operation = "recycle";
+                d.recycle()?;
                 let target = slots.target(index, self.previous_start);
-                wait_until(frame.map_or(target, |p| {
+                let target = frame.map_or(target, |p| {
                     p.clamp(target, if index > 0 { self.previous_start } else { None })
-                }));
+                });
+                if let Some(trace) = &mut d.trace {
+                    trace.scheduled(target);
+                }
+                wait_until(target);
             }
             if let Some(trace) = &mut d.trace {
                 trace.copy_begin();

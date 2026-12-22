@@ -761,6 +761,26 @@ impl Direct {
         Ok(())
     }
 
+    /// Retire the copy slot that the next output reuses. A worker calls this
+    /// before it waits for the output's deadline. Otherwise the fence, query
+    /// and reset calls delay the copy after its slot has already begun.
+    fn recycle(&mut self) -> Result<()> {
+        if self.copies - self.drained < SLOTS as u64 {
+            return Ok(());
+        }
+        self.drain_oldest()?;
+        let d = &self.owner.device;
+        let r = &self.resources.slots[slot_for(self.copies)];
+        // SAFETY: the drain proved that this slot's last copy has completed.
+        unsafe {
+            d.reset_fences(&[r.ready, r.copy])?;
+            if self.resources.transfer.is_none() {
+                d.reset_command_pool(r.commands, vk::CommandPoolResetFlags::empty())?;
+            }
+        }
+        Ok(())
+    }
+
     fn prepare(
         &mut self,
         acquire: vk::PFN_vkAcquireNextImageKHR,
@@ -768,23 +788,14 @@ impl Direct {
         source: vk::Image,
         generated: bool,
     ) -> Result<(CopyTarget, bool)> {
+        self.recycle()?;
         let slot = slot_for(self.copies);
-        let reuse = self.copies - self.drained == SLOTS as u64;
-        if reuse {
-            self.drain_oldest()?;
-        }
         let d = &self.owner.device;
         let r = &mut self.resources.slots[slot];
         r.generated = generated;
         // SAFETY: unused slots start with unsignaled fences. Reuse requires
-        // a drain above. Lower indices own their presentation waits separately.
+        // the recycling above. Lower indices own their presentation waits.
         unsafe {
-            if reuse {
-                d.reset_fences(&[r.ready, r.copy])?;
-                if self.resources.transfer.is_none() {
-                    d.reset_command_pool(r.commands, vk::CommandPoolResetFlags::empty())?;
-                }
-            }
             let mut index = 0;
             let mixed = self.resources.transfer.is_some();
             let status = if mixed {
@@ -817,6 +828,9 @@ impl Direct {
             }
             self.outstanding = Some((slot, index));
             self.unconsumed = true;
+            if let Some(trace) = &mut self.trace {
+                trace.copy_acquired();
+            }
             if self.interrupt == Some(Interrupt::Acquired) && self.copies == 3 {
                 return Err(Status::ERROR_OUT_OF_DATE_KHR);
             }

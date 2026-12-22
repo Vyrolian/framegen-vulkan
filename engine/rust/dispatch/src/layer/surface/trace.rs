@@ -15,6 +15,7 @@ use std::{
         Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 mod wayland;
@@ -90,7 +91,9 @@ struct Tag {
 
 #[derive(Default, Clone, Copy)]
 struct CopyTimes {
+    scheduled: u64,
     begin: u64,
+    acquired: u64,
     submitted: u64,
 }
 
@@ -136,8 +139,8 @@ impl Record {
         } = tag;
         write!(file,"framegen-vulkan: Rust pacing context={context} source={source} ordinal={ordinal} generated={generated} ")?;
         match self {
-            Self::Output(_, arrival, CopyTimes {begin, submitted}, start, end, result, requested) =>
-                writeln!(file,"event=output arrival_ns={arrival} copy_begin_ns={begin} copy_submit_return_ns={submitted} started_ns={start} finished_ns={end} result={result} feedback={}",u8::from(requested)),
+            Self::Output(_, arrival, CopyTimes {scheduled, begin, acquired, submitted}, start, end, result, requested) =>
+                writeln!(file,"event=output arrival_ns={arrival} scheduled_ns={scheduled} copy_begin_ns={begin} copy_acquire_return_ns={acquired} copy_submit_return_ns={submitted} started_ns={start} finished_ns={end} result={result} feedback={}",u8::from(requested)),
             Self::Presented(_, time, clock, refresh, flags, sequence) =>
                 writeln!(file,"event=presented presented_ns={time} clock_id={clock} refresh_ns={refresh} flags={flags} sequence={sequence}"),
             Self::Discarded(_) => writeln!(file,"event=discarded"),
@@ -265,8 +268,21 @@ impl Trace {
         enabled("FGVK_PACING_PROFILE") && enabled("FGVK_PACING_PROFILE_GPU_SPLIT")
     }
 
+    /// Record the slot before waiting for it. Outputs without a slot keep 0.
+    pub(in crate::layer) fn scheduled(&mut self, at: Instant) {
+        let (host, instant) = (now(), Instant::now());
+        self.copy.scheduled = match at.checked_duration_since(instant) {
+            Some(ahead) => host + ahead.as_nanos() as u64,
+            None => host.saturating_sub(instant.duration_since(at).as_nanos() as u64),
+        };
+    }
+
     pub(in crate::layer) fn copy_begin(&mut self) {
         self.copy.begin = now();
+    }
+
+    pub(in crate::layer) fn copy_acquired(&mut self) {
+        self.copy.acquired = now();
     }
 
     pub(in crate::layer) fn copy_submitted(&mut self) {
