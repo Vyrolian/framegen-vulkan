@@ -366,9 +366,12 @@ impl Factory {
             }
         };
         let trace = state.origins.trace(app.surface);
-        let reflex = state
-            .reflex
-            .track(self.device.handle(), handle, state.sleep_mode);
+        let reflex = state.reflex.track(
+            self.device.handle(),
+            handle,
+            state.sleep_mode,
+            pool.swapchain(),
+        );
         if let Some(generation::Exchange::Live(live)) = &mut resources.generator {
             live.attach(state.origins.refresh(app.surface), reflex);
         }
@@ -742,11 +745,12 @@ impl Request {
         releases: &Pool,
         present: vk::PFN_vkQueuePresentKHR,
     ) -> Reply {
+        let named = self.fence;
         // SAFETY: the private graphics queue shares the presenting family.
         // The owner pins all handles until join. Both allocation errors
         // leave the copy wait and fence untouched for the drain.
         self.deferred(
-            |info| unsafe { queue.present(present, info) },
+            |info| unsafe { queue.present(present, info, named, releases.swapchain()) },
             |error, copied, fence| unsafe { releases.drain_rejected(error, copied, fence) },
         )
     }
@@ -820,31 +824,35 @@ impl Direct {
         unsafe {
             let mut index = 0;
             let mixed = self.resources.transfer.is_some();
-            let status = if mixed {
-                transfers::poll(
-                    || {
-                        self.owner
-                            .private
-                            .schedule(|_| {
-                                Ok(acquire(
-                                    d.handle(),
-                                    handle,
-                                    0,
-                                    r.acquired,
-                                    // As in tryAcquireLowerLocked. Rollback
-                                    // drains the semaphore at retirement.
-                                    vk::Fence::null(),
-                                    &mut index,
-                                ))
-                            })
-                            .unwrap_or_else(|error| error)
-                    },
-                    || self.resources.stopping.load(Ordering::Acquire),
-                    std::thread::sleep,
-                )
-            } else {
-                acquire(d.handle(), handle, TIMEOUT, r.acquired, r.ready, &mut index)
-            };
+            let access = self.pool.swapchain();
+            let begun = std::time::Instant::now();
+            // Poll without a timeout. The application's own commands on this
+            // swapchain wait for each attempt.
+            let status = transfers::poll(
+                || {
+                    if !mixed {
+                        return access.with(|| {
+                            acquire(d.handle(), handle, 0, r.acquired, r.ready, &mut index)
+                        });
+                    }
+                    // As in tryAcquireLowerLocked, without a fence. Rollback
+                    // drains the semaphore at retirement.
+                    let none = vk::Fence::null();
+                    self.owner
+                        .private
+                        .schedule(|_| {
+                            Ok(access.with(|| {
+                                acquire(d.handle(), handle, 0, r.acquired, none, &mut index)
+                            }))
+                        })
+                        .unwrap_or_else(|error| error)
+                },
+                || {
+                    self.resources.stopping.load(Ordering::Acquire)
+                        || !mixed && begun.elapsed().as_nanos() >= u128::from(TIMEOUT)
+                },
+                std::thread::sleep,
+            );
             if !matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
                 return Err(status);
             }

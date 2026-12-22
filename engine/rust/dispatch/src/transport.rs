@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Application image transport. Resource retirement needs actual GPU evidence.
 use crate::{
+    host::Host,
     images::{Acquired, Lane, Pending, Ring, Stamp},
     private::{Private, Tag, Timeline},
 };
@@ -50,6 +51,7 @@ pub struct Pool {
     release: [vk::Semaphore; 3],
     host: AtomicU64,
     queued: AtomicU64,
+    swapchain: Arc<Host>,
 }
 
 impl Pool {
@@ -59,6 +61,11 @@ impl Pool {
 
     pub fn count(&self) -> u32 {
         self.ring.count()
+    }
+
+    /// Host access to the lower swapchain behind these images.
+    pub fn swapchain(&self) -> &Arc<Host> {
+        &self.swapchain
     }
 
     /// # Safety
@@ -80,6 +87,7 @@ impl Pool {
             release: [vk::Semaphore::null(); 3],
             host: AtomicU64::new(0),
             queued: AtomicU64::new(0),
+            swapchain: Arc::default(),
         };
         for (lane, enabled) in [
             (Lane::Private, true),

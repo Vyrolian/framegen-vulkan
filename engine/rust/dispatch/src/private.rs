@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Serialize access to both private queues and publish successful tail signals.
+use crate::host::{Host, Named};
 use ash::vk::{self, Result as Status};
 use std::{
     ptr, slice,
@@ -86,6 +87,7 @@ pub struct Private {
     // Graphics tail only. Compute copies have a separate release timeline.
     tail: Arc<Tail>,
     host_disabled: Arc<AtomicBool>,
+    named: Arc<Named>,
     lock: Arc<Mutex<Option<Box<History>>>>,
 }
 
@@ -116,6 +118,7 @@ impl Private {
             provider: compute.unwrap_or(present),
             tail,
             host_disabled: Arc::new(AtomicBool::new(false)),
+            named: Arc::default(),
             lock: Arc::new(Mutex::new(history.then(|| Box::new([None; 16])))),
         }
     }
@@ -133,6 +136,7 @@ impl Private {
             provider: self.graphics,
             tail: self.tail.clone(),
             host_disabled: self.host_disabled.clone(),
+            named: self.named.clone(),
             lock: self.lock.clone(),
         })
     }
@@ -188,6 +192,7 @@ impl Private {
         let Ok(_guard) = self.lock.lock() else {
             return Status::ERROR_UNKNOWN;
         };
+        let _named = self.named.enter(fence);
         // SAFETY: the same mutex covers both queues and the input lives through the call.
         unsafe { lower(queue, 1, info, fence) }
     }
@@ -195,16 +200,30 @@ impl Private {
     /// # Safety
     /// The request must be valid for this private presentation queue. Keep its
     /// handles live through retirement and its backing arrays through the call.
+    /// `fence` is the presentation fence in its chain and `swapchain` guards
+    /// the presented swapchain.
     pub unsafe fn present(
         &self,
         lower: vk::PFN_vkQueuePresentKHR,
         info: &vk::PresentInfoKHR<'_>,
+        fence: vk::Fence,
+        swapchain: &Host,
     ) -> Status {
         let Ok(_guard) = self.lock.lock() else {
             return Status::ERROR_UNKNOWN;
         };
+        let _named = self.named.enter(fence);
         // SAFETY: this mutex also serializes submit and idle on this queue.
-        unsafe { lower(self.wsi, info) }
+        swapchain.with(|| unsafe { lower(self.wsi, info) })
+    }
+
+    /// Call before the application resets or destroys fences. They have
+    /// signaled, so any private command that names one has already begun.
+    #[cfg(feature = "layer-probe")]
+    pub(crate) fn settle(&self, fences: &[vk::Fence]) {
+        if self.named.contains(fences) {
+            drop(self.lock.lock());
+        }
     }
 
     /// Latest successful signal submission. Completion needs a driver query.
@@ -233,6 +252,7 @@ impl Private {
         let Ok(mut history) = self.lock.lock() else {
             return Status::ERROR_UNKNOWN;
         };
+        let _named = self.named.enter(fence);
         // SAFETY: the queue is locked and the input is valid unchanged.
         let forward = || unsafe { lower(self.graphics, 1, info, fence) };
         let cursor = &self.tail;
@@ -580,7 +600,12 @@ mod tests {
                     Status::SUCCESS
                 );
                 assert_eq!(
-                    view.present(present, &vk::PresentInfoKHR::default()),
+                    view.present(
+                        present,
+                        &vk::PresentInfoKHR::default(),
+                        vk::Fence::null(),
+                        &Host::default()
+                    ),
                     if compute_wsi {
                         Status::SUCCESS
                     } else {
@@ -590,5 +615,40 @@ mod tests {
             }
             assert_eq!(original.schedule(Ok), Ok(compute));
         }
+    }
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static RETURNED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn slow_present(
+        _: vk::Queue,
+        _: *const vk::PresentInfoKHR<'_>,
+    ) -> Status {
+        STARTED.store(true, Ordering::Release);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        RETURNED.store(true, Ordering::Release);
+        Status::SUCCESS
+    }
+
+    #[test]
+    fn a_fence_is_not_reset_inside_the_present_that_names_it() {
+        let (fence, other) = (vk::Fence::from_raw(7), vk::Fence::from_raw(8));
+        let queue = vk::Queue::from_raw(1);
+        // SAFETY: local fakes with opaque handles and no GPU resources.
+        let private = unsafe { Private::create(vk::Device::null(), queue, None, None, false) };
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let info = vk::PresentInfoKHR::default();
+                // SAFETY: as above.
+                unsafe { private.present(slow_present, &info, fence, &Host::default()) }
+            });
+            while !STARTED.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            private.settle(&[other]);
+            assert!(!RETURNED.load(Ordering::Acquire));
+            private.settle(&[other, fence]);
+            assert!(RETURNED.load(Ordering::Acquire));
+        });
+        assert!(!private.named.contains(&[fence, vk::Fence::null()]));
     }
 }

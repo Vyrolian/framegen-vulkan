@@ -5,6 +5,7 @@
 //! the driver's own limiter holds the game, before it samples input. Present
 //! markers pass through untouched. See "Reflex" in RUST-RENDERER.md.
 use super::Status;
+use crate::host::Host;
 use ash::vk;
 use fgvk_policy::latency::reflex_interval_us;
 use std::{
@@ -54,6 +55,7 @@ pub(super) struct Reflex {
     device: vk::Device,
     handle: vk::SwapchainKHR,
     lower: vk::PFN_vkSetLatencySleepModeNV,
+    access: Arc<Host>,
     state: Mutex<State>,
 }
 
@@ -63,13 +65,21 @@ impl Reflex {
     }
 
     /// # Safety
+    /// As for vkSetLatencySleepModeNV on this live swapchain.
+    unsafe fn send(&self, info: *const vk::LatencySleepModeInfoNV<'_>) -> Status {
+        // SAFETY: guaranteed by the caller, apart from the worker's calls.
+        self.access
+            .with(|| unsafe { (self.lower)(self.device, self.handle, info) })
+    }
+
+    /// # Safety
     /// `info` is null or a valid sleep mode whose chain is live.
     unsafe fn request(&self, info: *const vk::LatencySleepModeInfoNV<'_>) -> Status {
         let mut state = self.lock();
         // SAFETY: the caller supplies a live info or null.
         let Some(app) = (unsafe { info.as_ref() }) else {
             // A null request turns the driver's low latency mode off.
-            let status = unsafe { (self.lower)(self.device, self.handle, info) };
+            let status = unsafe { self.send(info) };
             if status == Status::SUCCESS {
                 state.request = None;
                 state.forwarded_us = 0;
@@ -84,7 +94,7 @@ impl Reflex {
             state.cap,
         );
         // SAFETY: a copy of the live request, with its original chain.
-        let status = unsafe { (self.lower)(self.device, self.handle, &sent) };
+        let status = unsafe { self.send(&sent) };
         if status == Status::SUCCESS {
             state.request = Some(Request {
                 low_latency: app.low_latency_mode,
@@ -119,7 +129,7 @@ impl Reflex {
                 ..Default::default()
             };
             // SAFETY: the swapchain is live for the whole present.
-            if unsafe { (self.lower)(self.device, self.handle, &info) } == Status::SUCCESS {
+            if unsafe { self.send(&info) } == Status::SUCCESS {
                 self.accepted(&mut state, request.interval_us, interval);
             }
         }
@@ -150,11 +160,13 @@ impl Swapchains {
         device: vk::Device,
         handle: vk::SwapchainKHR,
         lower: Option<vk::PFN_vkSetLatencySleepModeNV>,
+        access: &Arc<Host>,
     ) -> Option<Arc<Reflex>> {
         let limit = Arc::new(Reflex {
             device,
             handle,
             lower: lower?,
+            access: access.clone(),
             state: Mutex::default(),
         });
         let mut all = self.lock();
@@ -202,9 +214,12 @@ mod tests {
     fn the_driver_holds_the_cap_and_hears_only_changes() {
         let chains = Swapchains::default();
         let handle = vk::SwapchainKHR::from_raw(1);
-        assert!(chains.track(vk::Device::null(), handle, None).is_none());
+        let access = Arc::default();
+        assert!(chains
+            .track(vk::Device::null(), handle, None, &access)
+            .is_none());
         let limit = chains
-            .track(vk::Device::null(), handle, Some(driver))
+            .track(vk::Device::null(), handle, Some(driver), &access)
             .unwrap();
         assert!(!limit.observe(true, 100.0));
         let on = vk::LatencySleepModeInfoNV::default().low_latency_mode(true);

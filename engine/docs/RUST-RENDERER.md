@@ -729,7 +729,22 @@ C++ also wraps every lower present in an out-of-band marker pair with the applic
 
 Marker pairs also made no difference at 4×, or when the client sent its own out-of-band pair. At a 60 FPS cap they were 0.3 ms apart in one run each, within the spread between runs. The Frame Attribution section of the specification describes such pairs for frame generation, so reconsider them if a driver or game behaves differently. No game has been measured with this change.
 
-Validation occasionally reports that `vkLatencySleepNV` on the application's thread and a present or acquire on the worker use the swapchain at the same time. This appeared in Rust and not in two matching C++ runs, although C++ forwards the call in the same way. It is unresolved. AMD Anti-Lag and `FGVK_REFLEX_CAP` are not ported.
+AMD Anti-Lag and `FGVK_REFLEX_CAP` are not ported.
+
+### Application commands on a presented swapchain
+
+`vkQueuePresentKHR` and `vkAcquireNextImageKHR` declare the swapchain externally synchronized. The threading rules forbid any other command on it at the same time, even one like `vkLatencySleepNV` that declares nothing. The application cannot know that a worker is inside such a call, so the layer has to keep them apart.
+
+- Each lower swapchain has one host lock (`host::Host`, owned by its `Pool`). The worker holds it for one lower acquire or present. Take it last, inside the private queue lock.
+- Take the same lock for each application command that names a managed swapchain: the four low-latency commands, HDR metadata, swapchain status and counters, local dimming, and the GOOGLE and EXT presentation timing commands. `layer/swapchain/guarded.rs` lists them. Forward everything else about them unchanged. The renderer's own sleep mode updates use it too.
+- Poll the lower acquire without a timeout on every output route, so that the lock is never held while waiting for an image.
+- `vkWaitForPresentKHR` and `vkWaitForPresent2KHR` stay outside the lock because they block. An identified present has left the worker before the application's call returns. A present without an ID that follows one is not covered.
+
+The presentation fence needs a separate rule. The GPU can signal it before the worker's call returns, and the application may then reset or destroy it. `vkResetFences` and `vkDestroyFence` wait for the private queue command that currently names one of their fences. In every other case they cost one atomic load.
+
+Before this change one of three headless Reflex runs with validation reported a simultaneous sleep and present. Afterwards none of 23 did: eleven alone, over both output routes, mailbox and FIFO, and twelve in groups of four. Reflex latency did not change. Median input to GPU completion was 12.6 and 12.7 ms at 104 FPS on a saturated GPU against 12.6 and 12.7 ms in C++, and 4.5 ms in both renderers below the cap.
+
+Validation still reports the presentation fence when the application waits on it during the worker's present. The registry declares neither `VkSwapchainPresentFenceInfoKHR::pFences` nor the fences of `vkWaitForFences` externally synchronized, so that pair is allowed. One related case is not: when a newer batch replaces an unstarted one, the worker completes the skipped present's fence through `vkQueueSubmit`, whose fence parameter is externally synchronized, while the application may already wait on it.
 
 ### Game comparison with the C++ renderer
 

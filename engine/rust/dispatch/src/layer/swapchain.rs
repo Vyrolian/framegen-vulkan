@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Per-device WSI forwarding and opt-in private copy probe.
 mod direct;
+mod guarded;
 mod reflex;
 use super::{dispatch_key, Alloc, Proc, DEVICES, FAILED};
 use crate::{
@@ -53,7 +54,7 @@ pub(super) fn wrap(name: &[u8], lower: Proc) -> Proc {
         b"vkSetLatencySleepModeNV" => {
             proc_address!(sleep_mode, vk::PFN_vkSetLatencySleepModeNV)
         }
-        _ => lower,
+        _ => guarded::wrap(name).unwrap_or(lower),
     }
 }
 
@@ -86,6 +87,7 @@ pub(super) struct State {
     wait_present2: Option<WaitForPresent2>,
     sleep_mode: Option<vk::PFN_vkSetLatencySleepModeNV>,
     reflex: reflex::Swapchains,
+    guarded: guarded::Commands,
     enumerated: AtomicU64,
     acquired: AtomicU64,
     presented: AtomicU64,
@@ -180,6 +182,7 @@ impl State {
                     resolve(c"vkSetLatencySleepModeNV"),
                 ),
                 reflex: reflex::Swapchains::default(),
+                guarded: guarded::Commands::load(resolve),
                 enumerated: AtomicU64::new(0),
                 acquired: AtomicU64::new(0),
                 presented: AtomicU64::new(0),

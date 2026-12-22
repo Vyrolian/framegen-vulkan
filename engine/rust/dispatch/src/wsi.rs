@@ -121,6 +121,14 @@ impl<T> Device<'_, T> {
         })
     }
 
+    /// Run a lower command that names this swapchain apart from the worker's.
+    pub fn exclusive<R>(&self, handle: vk::SwapchainKHR, call: impl FnOnce() -> R) -> R {
+        match internal(&self.live.find(handle)) {
+            Some(images) => images.pool.swapchain().with(call),
+            None => call(),
+        }
+    }
+
     pub fn present_wait(&self, handle: vk::SwapchainKHR, wait: impl FnOnce() -> Status) -> Status {
         crate::contain(Status::ERROR_UNKNOWN, || {
             let entry = self.live.find(handle);
