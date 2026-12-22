@@ -5,6 +5,10 @@ edition = "2021"
 publish = false
 license = "GPL-3.0-only"
 
+[features]
+# Diagnostics may replace single shaders with files.
+flow-override = []
+
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["debug"] }
 libloading = "0.8.9"

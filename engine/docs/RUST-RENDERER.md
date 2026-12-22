@@ -537,6 +537,8 @@ On the RTX 4060 Laptop GPU with the local DLL, 20 of 21 outputs were identical i
 - Clear state that one batch leaves for the next. This includes the brightness images of the older source, which C++ leaves undefined until the first batch has written them.
 - Compile pipelines on up to four threads, largest shader first, and keep them in `fgvk_rust_pipeline_cache.bin` in the user's cache folder. Every game shares the file. Replace it whole, ignore one over 64 MiB, and start again if the driver rejects it. Lossless Scaling uses the same file.
 
+`flow-probe` (feature `flow-probe`) generates frames from a list of raw frames and times without the C++ adapter. `FGVK_FLOW_OVERRIDE` names a folder with compiled shaders to try in place of the embedded ones. Only this probe's build reads it.
+
 `parity-probe` accepts `flow` or `sleet` instead of a DLL, a number of outputs and `fp16`. `PICTURES` names a file of raw frames. On the RTX 4060 Laptop GPU every output was identical to C++ in 48 configurations:
 
 - Sleet in Fast and Quality mode, FP32 and FP16, with one, two and four outputs, on two parts of a recorded 2560×1440 game clip with fast camera turns.

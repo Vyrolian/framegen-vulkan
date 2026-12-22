@@ -161,6 +161,13 @@ fn convert(graph: &mut Graph<Program>, program: Program, from: Image, to: Image)
 }
 
 fn table(name: &str, sleet: bool) -> Result<Vec<u32>> {
+    #[cfg(feature = "flow-override")]
+    if let Some(folder) = std::env::var_os("FGVK_FLOW_OVERRIDE") {
+        let path = std::path::Path::new(&folder).join(format!("{name}.spv"));
+        if let Ok(bytes) = std::fs::read(path) {
+            return spirv::words(&bytes);
+        }
+    }
     let list = if sleet { SLEET } else { PORTABLE };
     let (_, bytes) = list
         .iter()

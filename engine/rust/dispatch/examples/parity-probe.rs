@@ -4,17 +4,21 @@
 //! every output byte.
 //!
 //! parity-probe ADAPTER MODEL WIDTH HEIGHT ENCODING SCALE quality|performance
-//!     [OUTPUTS [fp16]]
+//!     [attach.capacity as usizePUTS [fp16]]
 //!
 //! MODEL is the path of a Lossless.dll, `flow` or `sleet`. PICTURES may name
 //! a file of raw frames in the chosen size and format, and SKIP how many of
 //! them to leave out. Otherwise a drawn scene moves.
+#[path = "support/gpu.rs"]
+mod gpu;
+
 use ash::vk::{
     self, AccessFlags as Access, ImageLayout as Layout, ImageUsageFlags as Usage,
-    MemoryPropertyFlags as Memory, PipelineStageFlags as Stage,
+    PipelineStageFlags as Stage,
 };
 use fgvk_dispatch::backend::{Algorithm, Attach, Context, Encoding, Options, Provider};
 use fgvk_policy::Plan;
+use gpu::Gpu;
 use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -26,16 +30,6 @@ use std::{
 const SETS: usize = 4;
 /// Outputs per source. Zero only records history. Repeats cover all phases.
 const COUNTS: [usize; 14] = [0, 1, 1, 2, 3, 0, 4, 1, 1, 1, 4, 2, 0, 1];
-
-struct Gpu {
-    device: ash::Device,
-    memory: vk::PhysicalDeviceMemoryProperties,
-    queue: vk::Queue,
-    pool: vk::CommandPool,
-    extent: vk::Extent2D,
-    /// Images in each output set.
-    outputs: usize,
-}
 
 fn half(value: f32) -> u16 {
     // Test content is zero or a normal binary16 value.
@@ -78,131 +72,6 @@ fn picture(extent: vk::Extent2D, frame: usize, encoding: Encoding) -> Vec<u8> {
     bytes
 }
 
-impl Gpu {
-    fn allocate(&self, need: vk::MemoryRequirements, flags: Memory) -> vk::DeviceMemory {
-        let kind = (0..self.memory.memory_type_count)
-            .find(|&i| {
-                need.memory_type_bits & (1 << i) != 0
-                    && self.memory.memory_types[i as usize]
-                        .property_flags
-                        .contains(flags)
-            })
-            .unwrap();
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(need.size)
-            .memory_type_index(kind);
-        // SAFETY: the type comes from this resource's own requirements.
-        unsafe { self.device.allocate_memory(&info, None).unwrap() }
-    }
-
-    fn buffer(&self, size: usize) -> (vk::Buffer, vk::DeviceMemory, *mut u8) {
-        let info = vk::BufferCreateInfo::default()
-            .size(size as u64)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST);
-        // SAFETY: new resources on a live device.
-        unsafe {
-            let buffer = self.device.create_buffer(&info, None).unwrap();
-            let need = self.device.get_buffer_memory_requirements(buffer);
-            let flags = Memory::HOST_VISIBLE | Memory::HOST_COHERENT;
-            let memory = self.allocate(need, flags);
-            self.device.bind_buffer_memory(buffer, memory, 0).unwrap();
-            let map = vk::MemoryMapFlags::empty();
-            let pointer = self.device.map_memory(memory, 0, vk::WHOLE_SIZE, map);
-            (buffer, memory, pointer.unwrap().cast())
-        }
-    }
-
-    fn image(&self, format: vk::Format, usage: Usage) -> (vk::Image, vk::DeviceMemory) {
-        let info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(self.extent.into())
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .usage(usage | Usage::STORAGE | Usage::SAMPLED);
-        // SAFETY: new resources on a live device.
-        unsafe {
-            let image = self.device.create_image(&info, None).unwrap();
-            let need = self.device.get_image_memory_requirements(image);
-            let memory = self.allocate(need, Memory::DEVICE_LOCAL);
-            self.device.bind_image_memory(image, memory, 0).unwrap();
-            (image, memory)
-        }
-    }
-
-    /// Submit one copy, wait for `wait` first, then signal the next value.
-    fn copy(
-        &self,
-        timeline: vk::Semaphore,
-        wait: u64,
-        signal: bool,
-        record: impl FnOnce(vk::CommandBuffer),
-    ) {
-        let d = &self.device;
-        let values = [wait, wait + 1];
-        let semaphores = [timeline];
-        let signals = &semaphores[..usize::from(signal)];
-        let mut info = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(&values[..1])
-            .signal_semaphore_values(&values[1..][..usize::from(signal)]);
-        // SAFETY: a new command buffer. The single queue is used from here only.
-        unsafe {
-            let allocate = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.pool)
-                .command_buffer_count(1);
-            let commands = d.allocate_command_buffers(&allocate).unwrap();
-            d.begin_command_buffer(commands[0], &vk::CommandBufferBeginInfo::default())
-                .unwrap();
-            record(commands[0]);
-            d.end_command_buffer(commands[0]).unwrap();
-            let submit = vk::SubmitInfo::default()
-                .push_next(&mut info)
-                .wait_semaphores(&semaphores)
-                .wait_dst_stage_mask(&[Stage::ALL_COMMANDS])
-                .command_buffers(&commands)
-                .signal_semaphores(signals);
-            d.queue_submit(self.queue, &[submit], vk::Fence::null())
-                .unwrap();
-        }
-    }
-
-    fn transition(&self, c: vk::CommandBuffer, image: vk::Image, l: [Layout; 2], a: [Access; 2]) {
-        let barrier = vk::ImageMemoryBarrier::default()
-            .image(image)
-            .old_layout(l[0])
-            .new_layout(l[1])
-            .src_access_mask(a[0])
-            .dst_access_mask(a[1])
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                level_count: 1,
-                layer_count: 1,
-                ..Default::default()
-            });
-        let stage = Stage::TRANSFER;
-        let none = vk::DependencyFlags::empty();
-        // SAFETY: recording into the caller's command buffer.
-        unsafe {
-            self.device
-                .cmd_pipeline_barrier(c, stage, stage, none, &[], &[], &[barrier]);
-        }
-    }
-
-    fn region(&self, offset: usize) -> vk::BufferImageCopy {
-        vk::BufferImageCopy::default()
-            .buffer_offset(offset as u64)
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                layer_count: 1,
-                ..Default::default()
-            })
-            .image_extent(self.extent.into())
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     /// Finish each batch and read all of its outputs.
@@ -239,7 +108,7 @@ fn run(
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
         let timeline = d.create_semaphore(&info, None).unwrap();
         let sources = [(); 2].map(|()| gpu.image(encoding.format(), Usage::TRANSFER_DST));
-        let destinations: Vec<_> = (0..gpu.outputs * SETS)
+        let destinations: Vec<_> = (0..attach.capacity as usize * SETS)
             .map(|_| gpu.image(encoding.format(), Usage::TRANSFER_SRC))
             .collect();
         attach.timeline = timeline;
@@ -255,7 +124,7 @@ fn run(
         for (i, picture) in pictures.iter().enumerate() {
             upload.2.add(i * bytes).copy_from(picture.as_ptr(), bytes);
         }
-        let readback = gpu.buffer(bytes * gpu.outputs);
+        let readback = gpu.buffer(bytes * attach.capacity as usize);
         let general = [Layout::GENERAL; 2];
         let finish = |value: u64| {
             let wait = vk::SemaphoreWaitInfo::default()
@@ -271,7 +140,7 @@ fn run(
         let mut last = 0;
         let counts = match mode {
             Mode::Sustain(batches, count) => vec![count; batches],
-            _ => COUNTS.map(|n| n.min(gpu.outputs)).to_vec(),
+            _ => COUNTS.map(|n| n.min(attach.capacity as usize)).to_vec(),
         };
         let synchronous = mode == Mode::Compare;
         let started = Instant::now();
@@ -300,7 +169,7 @@ fn run(
             if count != 0 && (synchronous || kept) {
                 gpu.copy(timeline, last, false, |c| {
                     for i in 0..count {
-                        let image = attach.destinations[set * gpu.outputs + i];
+                        let image = attach.destinations[set * attach.capacity as usize + i];
                         gpu.transition(c, image, general, [Access::empty(), Access::TRANSFER_READ]);
                         let region = gpu.region(i * bytes);
                         d.cmd_copy_image_to_buffer(
@@ -400,65 +269,19 @@ fn main() {
         allow_fp16: fp16,
         algorithm,
     };
-    let entry = ash::Entry::linked();
+    let gpu = Gpu::open(extent, fp16, algorithm == Algorithm::Sleet);
     // SAFETY: a single-threaded diagnostic that owns every handle it uses.
     unsafe {
         let provider = Arc::new(Provider::load(Path::new(adapter)).expect("adapter"));
-        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-        let info = vk::InstanceCreateInfo::default().application_info(&app);
-        let instance = entry.create_instance(&info, None).unwrap();
-        let physical = instance.enumerate_physical_devices().unwrap()[0];
-        let family = instance
-            .get_physical_device_queue_family_properties(physical)
-            .iter()
-            .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
-            .unwrap() as u32;
-        let queues = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&[1.0])];
-        let features =
-            vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(true);
-        let mut timeline =
-            vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
-        let mut half = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
-        let mut memory = vk::PhysicalDeviceVulkanMemoryModelFeatures::default()
-            .vulkan_memory_model(true)
-            .vulkan_memory_model_device_scope(true);
-        let mut matrix =
-            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
-        let names = [ash::khr::cooperative_matrix::NAME.as_ptr()];
-        let mut info = vk::DeviceCreateInfo::default()
-            .enabled_features(&features)
-            .queue_create_infos(&queues)
-            .push_next(&mut timeline);
-        if fp16 {
-            info = info.push_next(&mut half);
-        }
-        if fp16 && algorithm == Algorithm::Sleet {
-            info = info
-                .push_next(&mut memory)
-                .push_next(&mut matrix)
-                .enabled_extension_names(&names);
-        }
-        let device = instance.create_device(physical, &info, None).unwrap();
-        let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
-        let gpu = Gpu {
-            memory: instance.get_physical_device_memory_properties(physical),
-            queue: device.get_device_queue(family, 0),
-            pool: device.create_command_pool(&info, None).unwrap(),
-            extent,
-            outputs,
-            device,
-        };
         let mut attach = Attach {
             size: Attach::SIZE,
-            family,
+            family: gpu.family,
             queue: gpu.queue,
-            instance: instance.handle(),
-            physical,
+            instance: gpu.instance.handle(),
+            physical: gpu.physical,
             device: gpu.device.handle(),
-            instance_proc: entry.static_fn().get_instance_proc_addr,
-            device_proc: instance.fp_v1_0().get_device_proc_addr,
+            instance_proc: gpu.entry.static_fn().get_instance_proc_addr,
+            device_proc: gpu.instance.fp_v1_0().get_device_proc_addr,
             set_data: None,
             sources: Default::default(),
             destinations: Default::default(),
@@ -553,8 +376,6 @@ fn main() {
             theirs.setup_ms, ours.setup_ms
         );
         println!("{different} of {} outputs differ", ours.outputs.len());
-        gpu.device.destroy_command_pool(gpu.pool, None);
-        gpu.device.destroy_device(None);
-        instance.destroy_instance(None);
     }
+    gpu.close();
 }
