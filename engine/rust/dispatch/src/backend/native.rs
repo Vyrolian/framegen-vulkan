@@ -46,7 +46,7 @@ pub unsafe fn open(
     let images = (info.capacity * info.sets) as usize;
     if info.size != Attach::SIZE
         || !(1..=4).contains(&info.capacity)
-        || !(1..=3).contains(&info.sets)
+        || !(1..=4).contains(&info.sets)
         || info.extent.width == 0
         || info.extent.height == 0
     {

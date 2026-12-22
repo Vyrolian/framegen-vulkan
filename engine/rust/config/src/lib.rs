@@ -73,6 +73,9 @@ fn validate(values: Profile<'static>, pacing: &str) -> Result<Profile<'static>, 
     if values.base_fps_cap > 1000 {
         return Err(Error::Invalid("base_fps_cap"));
     }
+    if !matches!(values.resources.target, 0 | 30..=1000) {
+        return Err(Error::Invalid("target_output_fps"));
+    }
     if !(0.25..=1.).contains(&values.resources.scale) {
         return Err(Error::Invalid("flow_scale"));
     }
@@ -135,6 +138,8 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
             multiplier: multiplier(integer("multiplier", 2)?)?,
             scale,
             lighter: flag("performance_mode", false),
+            target: u32::try_from(integer("target_output_fps", 0)?)
+                .map_err(|_| Error::Invalid("target_output_fps"))?,
         },
         enabled: flag("frame_generation_enabled", true),
         base_fps_cap: u32::try_from(integer("base_fps_cap", 0)?)
@@ -219,6 +224,7 @@ impl Config {
                     .parse()
                     .map_err(|_| Error::Invalid("FGVK_FLOW_SCALE"))?,
                 lighter: one("FGVK_PERFORMANCE_MODE"),
+                target: 0,
             },
             enabled: switch("FGVK_FRAME_GENERATION_ENABLED", true),
             base_fps_cap: get("FGVK_BASE_FPS_CAP")

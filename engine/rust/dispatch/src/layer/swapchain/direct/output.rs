@@ -176,6 +176,10 @@ impl<T: Send + 'static, R: Send + 'static> Mailbox<T, R> {
             .ok_or(FAILED)?
             .send(request)
             .map_err(|_| FAILED)?;
+        // It may be waiting for an output time and watch its successors.
+        if let Some(worker) = &self.thread {
+            worker.thread().unpark();
+        }
         self.pending += 1;
         Ok(())
     }

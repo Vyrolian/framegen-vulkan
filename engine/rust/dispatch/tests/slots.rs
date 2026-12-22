@@ -82,3 +82,21 @@ fn ordinary_delivery_matches_cpp_deadlines_and_copy_floor() {
         assert!(times.next().is_none());
     }
 }
+
+#[test]
+fn exact_slots_only_move_after_a_late_output() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    // Spacing may shrink within a batch.
+    let plan = [at(0), at(8), at(15), at(22), at(29)];
+    let mut slots = Slots::exact(plan);
+    for (index, expected) in plan.into_iter().enumerate() {
+        assert_eq!(
+            slots.target(index, index.checked_sub(1).map(|i| plan[i])),
+            expected
+        );
+    }
+    let mut slots = Slots::exact(plan);
+    assert_eq!(slots.target(0, None), at(0));
+    assert_eq!(slots.target(1, Some(at(6))), at(14));
+}

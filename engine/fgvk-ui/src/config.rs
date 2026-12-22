@@ -31,6 +31,9 @@ pub const DEFAULT_FPS_LIMIT: i64 = 60;
 pub const MULTIPLIER_RANGE: RangeInclusive<i64> = 2..=5;
 pub const FPS_LIMIT_RANGE: RangeInclusive<i64> = 1..=1000;
 pub const BASE_FPS_CAP_RANGE: RangeInclusive<i64> = 0..=1000;
+pub const TARGET_RANGE: RangeInclusive<i64> = 30..=1000;
+/// Turning the target output rate on starts here.
+pub const DEFAULT_TARGET: i64 = 120;
 pub const FLOW_SCALE_RANGE: RangeInclusive<f64> = 0.25..=1.0;
 
 /// Values shown for keys the file leaves out. They match the Renderer defaults.
@@ -150,6 +153,8 @@ pub struct Profile {
     pub mode: Mode,
     pub flow_scale: f64,
     pub base_fps_cap: i64,
+    /// Outputs per second, or zero for the fixed multiplier.
+    pub target: i64,
     pub performance_mode: bool,
     pub real_present_lead: bool,
     pub output: Output,
@@ -373,6 +378,16 @@ impl Config {
         })
     }
 
+    /// Zero returns to the fixed multiplier.
+    pub fn set_target(&mut self, key: &ProfileKey, value: i64) -> Result<(), String> {
+        if value != 0 {
+            check_i64("Target output rate", value, &TARGET_RANGE)?;
+        }
+        self.edit_profile(key, |table| {
+            set_value(table, "target_output_fps", Value::from(value));
+        })
+    }
+
     pub fn set_performance_mode(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
         self.edit_profile(key, |table| {
             set_value(table, "performance_mode", Value::from(value));
@@ -555,6 +570,7 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
         mode: Mode::from_settings(enabled, int_or(table, "multiplier", DEFAULT_MULTIPLIER)),
         flow_scale: float_or(table, "flow_scale", DEFAULT_FLOW_SCALE),
         base_fps_cap: int_or(table, "base_fps_cap", 0),
+        target: int_or(table, "target_output_fps", 0),
         performance_mode: table
             .get("performance_mode")
             .and_then(Item::as_bool)
@@ -1111,6 +1127,29 @@ mod tests {
         assert!(ready(&config).profiles[0].real_present_lead);
         assert!(saved.contains("low_latency = false"), "{saved}");
         assert!(saved.contains("batch_hold = true"), "{saved}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_target_rate_is_bounded_and_keeps_the_multiplier() {
+        let dir = temp_dir("target-rate");
+        let path = dir.join(FILE_NAME);
+        fs::write(
+            &path,
+            "version = 2\n[[profile]]\nname = 'Alpha'\nmultiplier = 4\n",
+        )
+        .expect("write fixture");
+        let mut config = Config::open(Ok(path.clone()));
+        let alpha = key(0, "Alpha");
+        assert_eq!(ready(&config).profiles[0].target, 0);
+        for value in [144, 0] {
+            config.set_target(&alpha, value).expect("save target");
+            let settings = ready(&Config::open(Ok(path.clone())));
+            assert_eq!(settings.profiles[0].target, value);
+            assert_eq!(settings.profiles[0].mode, Mode::Fixed(4));
+        }
+        assert!(config.set_target(&alpha, 29).is_err());
+        assert!(config.set_target(&alpha, 1001).is_err());
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+//! Output at a target rate from a source of any rate.
+//!
+//! `Grid` lays evenly spaced points over the game's own time. A source
+//! interval shows the points inside it, so a long frame gets more generated
+//! outputs than a short one. A real frame is shown when a point meets it.
+//! `Display` then shows each point a nearly constant delay after its time.
+use crate::{plan::MAX, Plan};
+
+/// Longer gaps are pauses, not motion. Shorter ones are too, down to
+/// `HITCH`, when they are far from the usual interval.
+const PAUSE: u64 = 250_000_000;
+const HITCH: u64 = 50_000_000;
+const LONG: usize = 32;
+const SHORT: usize = 8;
+const STEADY: usize = 16;
+
+/// Outputs of one source interval, in order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Batch {
+    pub samples: Plan,
+    /// The source frame itself follows the samples.
+    pub real: bool,
+    /// Between neighbouring outputs, across batches too.
+    pub step_ns: u64,
+    /// Length of the source interval.
+    pub span_ns: u64,
+    /// How far the first output lies behind the earliest point that this
+    /// interval could have shown. Zero when every batch starts alike.
+    pub early_ns: u64,
+    /// Unrelated to the outputs before it.
+    pub restart: bool,
+}
+
+impl Batch {
+    pub fn outputs(&self) -> usize {
+        self.samples.len() + usize::from(self.real)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Outputs per second.
+    pub target: f64,
+    /// Outputs per source, on average.
+    pub multiplier: usize,
+    /// Generated outputs in one batch.
+    pub capacity: usize,
+}
+
+pub struct Grid {
+    arrivals: [u64; LONG + 1],
+    count: usize,
+    /// Time of the last output, relative to the latest source.
+    last: i64,
+    /// Every source ends one whole number of outputs.
+    locked: bool,
+    /// Consecutive intervals close to that whole number.
+    steady: usize,
+    target: f64,
+}
+
+impl Default for Grid {
+    fn default() -> Self {
+        Self {
+            arrivals: [0; LONG + 1],
+            count: 0,
+            last: 0,
+            locked: false,
+            steady: 0,
+            target: 0.0,
+        }
+    }
+}
+
+impl Grid {
+    fn latest(&self) -> Option<u64> {
+        let newest = self.count.checked_sub(1)?;
+        Some(self.arrivals[newest % (LONG + 1)])
+    }
+
+    /// Average interval over up to `sources` intervals.
+    fn mean(&self, sources: usize) -> Option<u64> {
+        let intervals = self.count.checked_sub(1)?.min(sources);
+        if intervals == 0 {
+            return None;
+        }
+        let old = self.arrivals[(self.count - 1 - intervals) % (LONG + 1)];
+        Some((self.latest()? - old) / intervals as u64)
+    }
+
+    fn arrive(&mut self, now: u64) {
+        self.arrivals[self.count % (LONG + 1)] = now;
+        self.count += 1;
+        // Stay small without losing the ring position or the fill level.
+        if self.count == 4 * (LONG + 1) {
+            self.count -= 2 * (LONG + 1);
+        }
+    }
+
+    /// The source was shown without the planned outputs.
+    pub fn shown(&mut self) {
+        self.last = 0;
+    }
+
+    fn restart(&mut self, now: u64, step: u64) -> Batch {
+        self.count = 0;
+        self.arrive(now);
+        self.last = 0;
+        self.locked = false;
+        self.steady = 0;
+        Batch {
+            real: true,
+            step_ns: step,
+            span_ns: step,
+            restart: true,
+            ..Batch::default()
+        }
+    }
+
+    /// Output spacing, and whether sources divide into it evenly.
+    fn spacing(&mut self, elapsed: u64, limits: &Limits) -> (u64, bool) {
+        let target = (1e9 / limits.target) as u64;
+        let recent = self.mean(SHORT).unwrap_or(target);
+        let limited = recent / limits.multiplier as u64;
+        if limited > target {
+            self.locked = true;
+            return (limited, true);
+        }
+        // Keep whole ratios exact, so real frames stay on the grid.
+        let mean = self.mean(LONG).unwrap_or(target);
+        let whole = ((mean + target / 2) / target).max(1);
+        let error = mean as f64 / (whole * target) as f64 - 1.0;
+        // Uneven frames look better at their own times than on whole steps.
+        let close = elapsed.abs_diff(whole * target) <= target / 4;
+        self.steady = if close { self.steady + 1 } else { 0 };
+        let slack = if self.locked { 2.0 } else { 1.0 };
+        self.locked = (-0.0025 * slack..=0.005 * slack).contains(&error)
+            && self.steady >= if self.locked { 1 } else { STEADY };
+        if self.locked {
+            (mean / whole, true)
+        } else {
+            (target, false)
+        }
+    }
+
+    pub fn source(&mut self, now: u64, limits: &Limits) -> Batch {
+        let target = (1e9 / limits.target) as u64;
+        if self.target != limits.target {
+            self.target = limits.target;
+            return self.restart(now, target);
+        }
+        let elapsed = match self.latest() {
+            Some(previous) => now.saturating_sub(previous),
+            None => 0,
+        };
+        // A few intervals say little about a source that arrives in bursts.
+        let usual = self.mean(SHORT).filter(|_| self.count > SHORT);
+        let longest = usual.map_or(PAUSE, |mean| (3 * mean).clamp(HITCH, PAUSE));
+        if !(1..=longest).contains(&elapsed) {
+            return self.restart(now, target);
+        }
+        self.arrive(now);
+        let (step, even) = self.spacing(elapsed, limits);
+        let capacity = limits.capacity.min(MAX);
+        let (span, near) = (elapsed as i64, step as i64 / 8);
+        let first = self.last + step as i64;
+        // Grid points in reach, where the last may stand for the source.
+        let points = if span + near < first {
+            0
+        } else {
+            (span + near - first) as usize / step as usize + 1
+        };
+        let end = first + step as i64 * (points as i64 - 1);
+        let meets = points > 0 && (span - end).abs() <= near;
+        let mut batch = Batch {
+            real: meets,
+            step_ns: step,
+            span_ns: elapsed,
+            ..Batch::default()
+        };
+        let mut samples = [0.0; MAX];
+        let mut count = 0;
+        let mut add = |at: i64| {
+            // The previous source was already on screen by then.
+            if at > near && count < capacity {
+                samples[count] = (at as f64 / span as f64) as f32;
+                count += 1;
+            }
+        };
+        if even || points - usize::from(meets) > capacity {
+            // End on the source and divide what is left evenly.
+            let left = span - self.last;
+            let parts = ((left + step as i64 / 2) / step as i64).clamp(1, capacity as i64 + 1);
+            (1..parts).for_each(|i| add(self.last + left * i / parts));
+            batch.real = true;
+            self.last = 0;
+        } else {
+            let generated = (points - usize::from(meets)) as i64;
+            (0..generated).for_each(|i| add(first + step as i64 * i));
+            batch.early_ns = first.clamp(0, step as i64) as u64;
+            self.last = if points > 0 { end } else { self.last } - span;
+        }
+        batch.samples = Plan::explicit(&samples[..count]).unwrap_or_default();
+        batch
+    }
+}
+
+/// Batches to observe before spending spare delay.
+const WINDOW: u8 = 16;
+
+/// Display times on the output worker.
+#[derive(Default)]
+pub struct Display {
+    slot: Option<u64>,
+    spare: Option<u64>,
+    seen: u8,
+    excess: u64,
+    /// From the arrival of a source to its finished batch.
+    work: Option<u64>,
+}
+
+/// One batch as the worker finds it.
+#[derive(Clone, Copy, Debug)]
+pub struct Ready {
+    pub arrival: u64,
+    pub now: u64,
+    /// When the images finished. None is some time before `now`.
+    pub finished: Option<u64>,
+}
+
+impl Display {
+    pub fn times(&mut self, ready: Ready, batch: &Batch) -> [u64; MAX + 1] {
+        let step = batch.step_ns;
+        let work = ready.finished.unwrap_or(ready.now);
+        let work = work.saturating_sub(ready.arrival);
+        let work = match self.work {
+            Some(old) if ready.finished.is_none() => old.min(work),
+            _ => work,
+        };
+        let finished = ready.arrival + work;
+        let ready = ready.now;
+        let mut times = [ready; MAX + 1];
+        let planned = match self.slot {
+            Some(slot) if !batch.restart => slot + step,
+            _ => {
+                *self = Self::default();
+                ready
+            }
+        };
+        self.work = Some(work);
+        if planned < ready {
+            self.excess = 0;
+        }
+        // The delay must cover the least favourable batch. Shorten it only
+        // by what a whole window had to spare.
+        let spare = planned.saturating_sub(finished + batch.early_ns);
+        self.spare = Some(self.spare.map_or(spare, |old| old.min(spare)));
+        self.seen += 1;
+        if self.seen == WINDOW {
+            self.excess = self.spare.take().unwrap_or(0).saturating_sub(step / 8);
+            self.seen = 0;
+        }
+        let mut next = planned;
+        for time in &mut times[..batch.outputs()] {
+            let cut = self.excess.min(step / 32);
+            self.excess -= cut;
+            *time = (next - cut).max(ready);
+            next = *time + step;
+        }
+        if batch.outputs() > 0 {
+            self.slot = Some(next - step);
+        }
+        times
+    }
+
+    /// How far the next output of a batch finished at `ready` is late.
+    pub fn late_ns(&self, ready: u64, step: u64) -> u64 {
+        self.slot
+            .map_or(0, |slot| ready.saturating_sub(slot + step))
+    }
+
+    /// The source was shown at `at` without the planned outputs.
+    pub fn shown(&mut self, at: u64) {
+        *self = Self {
+            slot: Some(at),
+            ..Self::default()
+        };
+    }
+
+    /// When the last output really left. Blocked output moves the grid.
+    pub fn sent(&mut self, at: u64, step: u64) {
+        if let Some(slot) = &mut self.slot {
+            if at > *slot + step / 2 {
+                *slot = at;
+            }
+        }
+    }
+}

@@ -49,7 +49,10 @@ const UNSUPPORTED: Status = Status::ERROR_FEATURE_NOT_PRESENT;
 const PRESENT_ID2: u32 = 0x40;
 const PRESENT_WAIT2: u32 = 0x80;
 const PRESENT_TIMING: u32 = 0x200;
+/// Copies in flight.
 const SLOTS: usize = 3;
+/// Batches in flight at most. See `Generator::sets`.
+const BATCHES: usize = 4;
 const TIMEOUT: u64 = 2_000_000_000;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -345,6 +348,17 @@ impl Factory {
         foreign
     }
 
+    /// A real frame keeps its image until it is shown. At a target rate that
+    /// takes longer, and the application would wait for an image.
+    fn source_count(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> u32 {
+        let target = self.sharing.is_some() && self.backend.as_ref().is_some_and(|b| b.target());
+        if target {
+            (app.min_image_count + 1).min(8)
+        } else {
+            app.min_image_count
+        }
+    }
+
     pub(super) fn publish(
         self: &Arc<Self>,
         state: &State,
@@ -368,7 +382,7 @@ impl Factory {
         }
         // SAFETY: feature enablement and same-family private queue checked at setup.
         let pool =
-            unsafe { Pool::create(app.min_image_count, self.private.clone(), None, commands)? };
+            unsafe { Pool::create(self.source_count(app), self.private.clone(), None, commands)? };
         let mut resources = Storage::default();
         let setup = resources.allocate(self, state, handle, app).and_then(|()| {
             let registration = self
@@ -683,10 +697,10 @@ impl Storage {
             }
             if factory.independent {
                 self.bridges
-                    .try_reserve_exact(app.min_image_count as usize)
+                    .try_reserve_exact(factory.source_count(app) as usize)
                     .map_err(|_| Status::ERROR_OUT_OF_HOST_MEMORY)?;
             }
-            for _ in 0..app.min_image_count {
+            for _ in 0..factory.source_count(app) {
                 allocate_image(factory, &desc, &mut self.sources, &mut self.allocations)?;
                 if factory.independent {
                     self.bridges.push(Bridge {

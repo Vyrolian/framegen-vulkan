@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+//! Runs simulated games through the grid and the display clock.
+use fgvk_policy::resample::{Batch, Display, Grid, Limits, Ready};
+
+const MS: f64 = 1e6;
+
+#[derive(Default)]
+struct Run {
+    /// Game time and display time of every output, and whether it was real.
+    outputs: Vec<(f64, f64, bool)>,
+    sources: usize,
+    seconds: f64,
+}
+
+impl Run {
+    fn rate(&self) -> f64 {
+        self.outputs.len() as f64 / self.seconds
+    }
+    fn real(&self) -> f64 {
+        self.outputs.iter().filter(|o| o.2).count() as f64 / self.sources as f64
+    }
+    fn gaps(&self) -> Vec<f64> {
+        let mut gaps: Vec<_> = self
+            .outputs
+            .windows(2)
+            .map(|w| (w[1].1 - w[0].1) / MS)
+            .collect();
+        gaps.sort_by(f64::total_cmp);
+        gaps
+    }
+    fn delays(&self) -> Vec<f64> {
+        let mut delays: Vec<_> = self.outputs.iter().map(|o| (o.1 - o.0) / MS).collect();
+        delays.sort_by(f64::total_cmp);
+        delays
+    }
+}
+
+fn share(sorted: &[f64], part: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * part) as usize]
+}
+
+/// Deterministic noise between minus one and one.
+fn noise(seed: &mut u64) -> f64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    (*seed % 20001) as f64 / 10000.0 - 1.0
+}
+
+/// `period(i)` is the i-th frame time in milliseconds, plus jitter.
+fn play(limits: Limits, frames: usize, jitter: f64, period: impl Fn(usize) -> f64) -> Run {
+    let (mut grid, mut display) = (Grid::default(), Display::default());
+    let (mut run, mut seed) = (Run::default(), 0x9e37_79b9_7f4a_7c15);
+    let (mut now, mut worker) = (1e9, 0.0f64);
+    let settle = frames / 4;
+    let mut start = 0.0;
+    for i in 0..frames {
+        let previous = now;
+        now += (period(i) + jitter * noise(&mut seed)) * MS;
+        let batch = grid.source(now as u64, &limits);
+        assert!(batch.samples.samples().len() <= limits.capacity);
+        if i == settle {
+            start = now;
+        }
+        // Generation takes 3 ms. The worker finishes the last batch first.
+        let finished = now + 3.0 * MS;
+        let ready = finished.max(worker);
+        let found = Ready {
+            arrival: now as u64,
+            now: ready as u64,
+            finished: (finished >= worker).then_some(ready as u64),
+        };
+        let times = display.times(found, &batch);
+        let content = batch
+            .samples
+            .samples()
+            .iter()
+            .map(|&t| (previous + (now - previous) * f64::from(t), false))
+            .chain(batch.real.then_some((now, true)));
+        for ((at, real), &shown) in content.zip(&times) {
+            assert!(shown as f64 >= ready - 1.0);
+            worker = shown as f64;
+            if i > settle {
+                run.outputs.push((at, shown as f64, real));
+            }
+        }
+        run.sources += usize::from(i > settle);
+    }
+    run.seconds = (now - start) / 1e9;
+    run
+}
+
+fn limits(target: f64, multiplier: usize) -> Limits {
+    Limits {
+        target,
+        multiplier,
+        capacity: multiplier.min(4),
+    }
+}
+
+#[test]
+fn any_source_rate_reaches_the_target_evenly() {
+    for target in [90.0, 120.0, 144.0, 165.0, 240.0] {
+        for fps in [48.0, 60.0, 71.0, 83.0, 97.0, 110.0] {
+            if fps * 4.0 < target || fps > target {
+                continue;
+            }
+            let run = play(limits(target, 4), 4000, 0.0, |_| 1000.0 / fps);
+            let step = 1000.0 / target;
+            let name = format!("{fps} to {target}");
+            assert!(
+                (run.rate() / target - 1.0).abs() < 0.01,
+                "{name}: {}",
+                run.rate()
+            );
+            let gaps = run.gaps();
+            assert!(gaps[0] > step * 0.95, "{name}: {}", gaps[0]);
+            assert!(share(&gaps, 0.999) < step * 1.05, "{name}: {gaps:?}");
+            // Motion advances with the display.
+            let delays = run.delays();
+            let spread = delays.last().unwrap() - delays[0];
+            assert!(spread < step * 0.3, "{name}: {spread}");
+        }
+    }
+}
+
+#[test]
+fn whole_ratios_show_every_real_frame() {
+    for (fps, target, multiplier) in [
+        (60.0, 120.0, 4),
+        (60.1, 120.0, 4),
+        (59.8, 120.0, 4),
+        (48.0, 144.0, 3),
+        (120.0, 120.0, 2),
+        // Beyond the limit, spread what the limit allows.
+        (30.0, 240.0, 3),
+        (50.0, 240.0, 2),
+    ] {
+        let run = play(limits(target, multiplier), 3000, 0.1, |_| 1000.0 / fps);
+        let name = format!("{fps} to {target}");
+        assert!(run.real() > 0.995, "{name}: {}", run.real());
+        let expected = (target / fps).round().min(multiplier as f64);
+        let ratio = run.outputs.len() as f64 / run.sources as f64;
+        assert!((ratio - expected).abs() < 0.01, "{name}: {ratio}");
+    }
+}
+
+#[test]
+fn uneven_frame_times_keep_the_rate_and_the_motion() {
+    for (fps, jitter) in [(75.0, 1.5), (60.0, 3.0), (45.0, 4.0)] {
+        let run = play(limits(120.0, 4), 4000, jitter, |_| 1000.0 / fps);
+        let name = format!("{fps} ± {jitter} ms");
+        assert!(
+            (run.rate() / 120.0 - 1.0).abs() < 0.02,
+            "{name}: {}",
+            run.rate()
+        );
+        let gaps = run.gaps();
+        assert!(gaps[0] > 7.9, "{name}: {}", gaps[0]);
+        assert!(share(&gaps, 0.97) < 9.0, "{name}: {}", share(&gaps, 0.97));
+        // The delay covers one source interval, generation and the jitter.
+        let delay = share(&run.delays(), 0.5);
+        let bound = 1000.0 / fps + 3.0 + jitter + 2.0;
+        println!(
+            "{name}: rate {:.1} real {:.2} delay p1 {:.1} p50 {delay:.1} p99 {:.1}",
+            run.rate(),
+            run.real(),
+            share(&run.delays(), 0.01),
+            share(&run.delays(), 0.99)
+        );
+        assert!(delay < bound, "{name}: {delay} over {bound}");
+    }
+}
+
+#[test]
+fn a_changing_rate_is_followed_and_never_exceeds_the_target() {
+    let swing = |i: usize| 14.0 + 6.0 * (i as f64 / 90.0).sin();
+    let run = play(limits(144.0, 4), 6000, 0.3, swing);
+    assert!((run.rate() / 144.0 - 1.0).abs() < 0.02, "{}", run.rate());
+    assert!(share(&run.gaps(), 0.99) < 1000.0 / 144.0 * 1.25);
+}
+
+#[test]
+fn bursts_do_not_look_like_pauses() {
+    for frames in [[4.0, 17.0, 9.0], [2.0, 24.0, 2.0]] {
+        let run = play(limits(120.0, 4), 4000, 0.5, |i| frames[i % 3]);
+        assert!((run.rate() / 120.0 - 1.0).abs() < 0.02, "{}", run.rate());
+        assert!(share(&run.gaps(), 0.99) < 9.0);
+    }
+}
+
+#[test]
+fn a_hitch_costs_its_own_gap_only() {
+    let hitch = |i: usize| if i % 200 == 199 { 90.0 } else { 1000.0 / 70.0 };
+    let run = play(limits(120.0, 4), 3000, 0.2, hitch);
+    let delays = run.delays();
+    assert!(*delays.last().unwrap() < 30.0, "{:?}", delays.last());
+    let long = run.gaps().iter().filter(|&&gap| gap > 60.0).count();
+    let hitches = run.sources / 200;
+    assert!(
+        (hitches - 1..=hitches + 1).contains(&long),
+        "{long} of {hitches}"
+    );
+}
+
+#[test]
+fn a_source_above_the_target_drops_frames_instead_of_queueing() {
+    let run = play(limits(60.0, 2), 4000, 0.2, |_| 1000.0 / 97.0);
+    assert!((run.rate() - 60.0).abs() < 1.0, "{}", run.rate());
+    assert!(*run.delays().last().unwrap() < 40.0);
+}
+
+#[test]
+fn refused_generation_and_new_targets_start_from_the_real_frame() {
+    let mut grid = Grid::default();
+    let first = grid.source(1_000_000_000, &limits(120.0, 4));
+    assert!(first.restart && first.real && first.outputs() == 1);
+    let next = grid.source(1_011_000_000, &limits(120.0, 4));
+    assert_eq!((next.samples.samples().len(), next.real), (1, false));
+    grid.shown();
+    let after = grid.source(1_022_000_000, &limits(120.0, 4));
+    assert_eq!(after.samples.samples().len(), 1);
+    assert!((after.samples.samples()[0] - 8.333 / 11.0).abs() < 1e-3);
+    let other = grid.source(1_033_000_000, &limits(144.0, 4));
+    assert_eq!(
+        other,
+        Batch {
+            restart: true,
+            real: true,
+            ..other
+        }
+    );
+}
+
+#[test]
+fn blocked_output_moves_later_slots() {
+    let mut display = Display::default();
+    let batch = Batch {
+        real: true,
+        step_ns: 8_000_000,
+        span_ns: 8_000_000,
+        ..Batch::default()
+    };
+    let mut at = |now| {
+        let found = Ready {
+            arrival: now,
+            now,
+            finished: Some(now),
+        };
+        display.times(found, &batch)[0]
+    };
+    assert_eq!(at(100), 100);
+    assert_eq!(at(200), 8_000_100);
+    display.sent(20_000_000, 8_000_000);
+    let found = Ready {
+        arrival: 300,
+        now: 300,
+        finished: Some(300),
+    };
+    assert_eq!(display.times(found, &batch)[0], 28_000_000);
+    assert_eq!(display.late_ns(50_000_000, 8_000_000), 14_000_000);
+}

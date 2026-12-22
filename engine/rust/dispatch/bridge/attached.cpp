@@ -22,7 +22,7 @@ struct Attach {
     PFN_vkGetDeviceProcAddr deviceProc;
     PFN_vkSetDeviceLoaderData setData;
     VkImage sources[2];
-    VkImage destinations[12];
+    VkImage destinations[16];
     VkSemaphore timeline;
     VkExtent2D extent;
     uint32_t capacity, sets;
@@ -107,7 +107,7 @@ EXPORT VkResult fgvk_attach_v2(const Attach* a, const Parameters* p, Attached** 
     if (!a || a->size != sizeof(Attach) || !p || p->size != sizeof(Parameters) ||
         !a->queue || !a->instanceProc || !a->deviceProc || !a->instance || !a->physical || !a->device ||
         !a->timeline || !a->extent.width || !a->extent.height || !a->sources[0] || !a->sources[1] ||
-        !a->capacity || a->capacity > 4 || !a->sets || a->sets > 3 ||
+        !a->capacity || a->capacity > 4 || !a->sets || a->sets > 4 ||
         !(a->flow >= 1 && a->flow <= 4) || a->performance > 1 ||
         p->shaderFloat16 > 1 || p->allowFp16 > 1 || p->algorithm > 2)
         return VK_ERROR_INITIALIZATION_FAILED;

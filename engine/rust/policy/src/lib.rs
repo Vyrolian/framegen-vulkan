@@ -11,6 +11,7 @@ mod plan;
 pub mod profile;
 mod recovery;
 pub mod refresh;
+pub mod resample;
 mod schedule;
 pub mod source;
 pub mod timeline;

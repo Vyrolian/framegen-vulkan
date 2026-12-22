@@ -19,6 +19,7 @@ use crate::{
     present,
 };
 use ash::vk::{self, Result as Status};
+use fgvk_policy::resample::Display;
 use std::{
     io::Write,
     sync::Arc,
@@ -64,6 +65,9 @@ struct Group {
     submitted_ids: u64,
     /// Only the shared worker returns presents before their IDs settle.
     ids: Option<Arc<Delivery>>,
+    /// Output times at a target rate.
+    display: Display,
+    watched: pipeline::Watched,
 }
 
 impl Group {
@@ -118,7 +122,8 @@ impl Group {
         Ok(())
     }
 
-    fn deliver(&mut self, frame: Option<&pipeline::Plan>) -> Result<()> {
+    /// Returns the number of generated outputs presented.
+    fn deliver(&mut self, frame: Option<&pipeline::Plan>) -> Result<usize> {
         let d = &mut self.direct;
         if !self.delayed && d.interrupt == Some(Interrupt::Late) && d.copies > 0 {
             if let Some(deadline) = self.deadline {
@@ -135,17 +140,25 @@ impl Group {
         } else {
             0
         };
-        let mut outputs = self.len + generated;
+        let mut resampled = frame.and_then(|plan| plan.resampled);
+        let mut real = resampled.is_none_or(|batch| batch.real);
+        let mut outputs = generated + if real { self.len } else { 0 };
         let deadline = if outputs == 1 { None } else { self.deadline };
         let mut slots = if let Some(plan) = frame {
             self.operation = "readiness";
-            match plan.prepare(&d.owner.device, self.previous_start)? {
+            match plan.prepare(
+                &d.owner.device,
+                self.previous_start,
+                &mut self.display,
+                &self.watched,
+            )? {
                 pipeline::Outcome::Show(slots) => Some(slots),
                 pipeline::Outcome::RealOnly => {
                     if let Some(trace) = &d.trace {
                         trace.skipped(generated, Skip::Readiness);
                     }
                     generated = 0;
+                    (real, resampled) = (true, None);
                     outputs = 1;
                     Some(Slots::new([Instant::now(); MAX], 1, false, None))
                 }
@@ -158,7 +171,7 @@ impl Group {
                     // owns the source dependency and any graphics handoff.
                     unsafe { job.release(&[], vk::Fence::null()) }.result()?;
                     self.settle(self.metadata.id(), false);
-                    return Ok(());
+                    return Ok(0);
                 }
             }
         } else if let Some(Exchange::Live(live)) = &mut d.resources.generator {
@@ -171,6 +184,22 @@ impl Group {
         } else {
             None
         };
+        if !real {
+            // Generation read its own copy of the source.
+            let job = self.jobs[0].take().ok_or(FAILED)?;
+            // SAFETY: as above. This source has no output of its own.
+            unsafe { job.release(&[], vk::Fence::null()) }.result()?;
+            if outputs == 0 {
+                self.settle(self.metadata.id(), false);
+            }
+        }
+        // The output that carries the application's ID and timing.
+        let last = if real {
+            generated
+        } else {
+            outputs.saturating_sub(1)
+        };
+        let d = &mut self.direct;
         let mut targets = slots
             .is_none()
             .then(|| self.clock.targets(deadline, outputs));
@@ -186,6 +215,9 @@ impl Group {
                 });
                 if let Some(trace) = &mut d.trace {
                     trace.scheduled(target);
+                }
+                if let Some(plan) = frame.filter(|_| resampled.is_some()) {
+                    plan.watch(&d.owner.device, target, &mut self.watched)?;
                 }
                 wait_until(target);
             }
@@ -208,7 +240,7 @@ impl Group {
             if let Some(trace) = &mut d.trace {
                 trace.copy_submitted();
             }
-            let metadata = self.metadata.output(index, generated);
+            let metadata = self.metadata.output(index, last);
             request.metadata = metadata;
             if let Some(targets) = &mut targets {
                 self.clock.dispatch(targets.next().ok_or(FAILED)?);
@@ -221,7 +253,7 @@ impl Group {
                 "real-present"
             };
             let trace = d.trace.take();
-            if index == generated && !trace.as_ref().is_some_and(|t| t.observes()) {
+            if index == last && !trace.as_ref().is_some_and(|t| t.observes()) {
                 if let Some(sampler) = &mut d.sampler {
                     sampler.before_present();
                 }
@@ -268,7 +300,15 @@ impl Group {
         if let Some(Exchange::Live(live)) = &mut d.resources.generator {
             live.delivered(generated);
         }
-        Ok(())
+        if let (Some(_), Some(at)) = (frame, self.previous_start) {
+            let at = pipeline::nanoseconds(at);
+            match resampled {
+                Some(batch) if outputs > 0 => self.display.sent(at, batch.step_ns),
+                Some(_) => {}
+                None => self.display.shown(at),
+            }
+        }
+        Ok(generated)
     }
 
     fn settle(&self, id: Option<u64>, presented: bool) {
@@ -375,6 +415,8 @@ impl Scheduled {
             submitted_modes: 0,
             submitted_ids: 0,
             ids,
+            display: Display::default(),
+            watched: Default::default(),
         }));
         self
     }
@@ -417,7 +459,10 @@ impl Scheduled {
         let worker = self.worker.as_mut().ok_or(FAILED)?;
         let mut group = self.group.take().ok_or(FAILED)?;
         group.deadline = match &mut group.direct.resources.generator {
-            Some(Exchange::Live(live)) => live.reserve(&group.direct.owner.device, false).deadline,
+            Some(Exchange::Live(live)) => {
+                live.reserve(&group.direct.owner.device, false, false)
+                    .deadline
+            }
             Some(Exchange::Scripted(g)) if group.len + g.count() == self.size => {
                 Some(group.clock.reserve(self.size))
             }

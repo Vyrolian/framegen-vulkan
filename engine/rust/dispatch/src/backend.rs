@@ -33,7 +33,7 @@ pub struct Attach {
     pub device_proc: vk::PFN_vkGetDeviceProcAddr,
     pub set_data: Option<SetDeviceData>,
     pub sources: [vk::Image; 2],
-    pub destinations: [vk::Image; 12],
+    pub destinations: [vk::Image; 16],
     pub timeline: vk::Semaphore,
     pub extent: vk::Extent2D,
     pub capacity: u32,

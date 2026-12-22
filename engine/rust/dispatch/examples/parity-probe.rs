@@ -13,7 +13,7 @@ use fgvk_policy::Plan;
 use std::{path::Path, slice, sync::Arc, time::Instant};
 
 const OUTPUTS: usize = 4;
-const SETS: usize = 3;
+const SETS: usize = 4;
 /// Outputs per source. Zero only records history. Repeats cover all phases.
 const COUNTS: [usize; 14] = [0, 1, 1, 2, 3, 0, 4, 1, 1, 1, 4, 2, 0, 1];
 

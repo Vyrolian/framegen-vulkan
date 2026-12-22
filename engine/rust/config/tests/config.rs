@@ -308,3 +308,26 @@ fn failed_reload_preserves_snapshot_and_same_stamp_is_retryable() {
     assert_eq!(cancel.update.replacement, Replacement::None);
     assert_eq!(rt.applied(), start);
 }
+
+#[test]
+fn a_target_rate_is_optional_and_bounded() {
+    let read = |line: &str| {
+        let config = Config::parse(&format!("version=2\n[[profile]]\nname='a'\n{line}\n"))?;
+        Ok::<_, fgvk_config::Error>(config.entries()[0].profile().resources)
+    };
+    assert_eq!(read("").unwrap().target, 0);
+    assert_eq!(read("").unwrap().capacity(), 1);
+    // Retired keys of the old adaptive mode still select nothing.
+    let old = read("adaptive = true\ntarget_fps = 144").unwrap();
+    assert_eq!((old.target, old.capacity()), (0, 1));
+    let new = read("target_output_fps = 144\nmultiplier = 3").unwrap();
+    assert_eq!((new.target, new.capacity()), (144, 3));
+    let most = read("target_output_fps = 1000\nmultiplier = 5").unwrap();
+    assert_eq!(most.capacity(), 4);
+    for bad in ["29", "1001", "-1", "'144'", "144.5"] {
+        assert!(
+            read(&format!("target_output_fps = {bad}")).is_err(),
+            "{bad}"
+        );
+    }
+}

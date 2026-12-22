@@ -18,7 +18,8 @@ use fgvk_policy::{
     latency::{catch_up, Predictor, Release},
     pacing::{CapMode, Observation, Start},
     profile::{Backend, Context, Device, Drain, Handoff, Profile, Runtime, Startup, Support},
-    refresh::AutoCap,
+    refresh::{AutoCap, Output},
+    resample::{self, Grid, Limits},
     Pool,
 };
 use std::{
@@ -27,6 +28,8 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
+
+const MAX_GENERATED: u32 = 4;
 
 #[derive(Clone)]
 pub(in crate::layer) struct Profiles {
@@ -57,6 +60,11 @@ impl Profiles {
 
     pub(in crate::layer) fn matches(&self, name: Option<&str>) -> bool {
         self.gpu.is_none() || self.gpu.as_deref() == name
+    }
+
+    pub(super) fn target(&self) -> bool {
+        let selected = self.settings.snapshot(true);
+        selected.is_some_and(|entry| entry.profile().resources.target > 0)
     }
 
     fn builtin(&self) -> bool {
@@ -113,8 +121,8 @@ impl Profiles {
             let builtin = p.startup.backend.optical_flow;
             apply_quality(&mut p, builtin);
             crate::layer::surface::choose_output(p.startup.output);
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust profile={:?} active={} multiplier={} builtin={} fp16={} scale={} lighter={} output={:?}",
-                selected.name, p.active(), p.resources.multiplier as usize, builtin, p.startup.backend.allow_fp16, p.resources.scale, p.resources.lighter, p.startup.output);
+            let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust profile={:?} active={} multiplier={} target={} builtin={} fp16={} scale={} lighter={} output={:?}",
+                selected.name, p.active(), p.resources.multiplier as usize, p.resources.target, builtin, p.startup.backend.allow_fp16, p.resources.scale, p.resources.lighter, p.startup.output);
         }
         // Own the actual path outside the scalar policy. The policy compares
         // path changes on reload without borrowing the old configuration.
@@ -241,6 +249,10 @@ pub(in crate::layer::swapchain::direct) struct Live {
     cap: f64,
     logged: (f64, f64),
     latency: Latency,
+    grid: Grid,
+    /// This source's outputs at the target rate, until the provider refuses
+    /// them or something else is generated.
+    batch: Option<resample::Batch>,
     pub(in crate::layer::swapchain::direct) token: Token,
 }
 
@@ -272,7 +284,12 @@ impl Live {
             capacity: profile.reserved(),
             pool: Pool {
                 minimum: app.min_image_count,
-                returned,
+                // The shared worker holds one lower image at a time, however
+                // many outputs a source has.
+                returned: match factory.sharing {
+                    Some(_) => returned.max(app.min_image_count + MAX_GENERATED),
+                    None => returned,
+                },
             },
             support: Support::Ready,
             retirement_enabled: false,
@@ -292,6 +309,8 @@ impl Live {
             cap: 0.0,
             logged: (0.0, 0.0),
             latency: Latency::default(),
+            grid: Grid::default(),
+            batch: None,
             token: Token::default(),
         })
     }
@@ -329,6 +348,11 @@ impl Live {
         self.origin.elapsed().as_nanos() as u64
     }
 
+    /// Batches that may wait for the output worker.
+    pub(in crate::layer::swapchain::direct) fn sets(&self) -> usize {
+        self.runtime.active().sets
+    }
+
     pub(in crate::layer::swapchain::direct) fn epoch(&self) -> u64 {
         self.counts.replacements
     }
@@ -360,11 +384,13 @@ impl Live {
     }
 
     // Reserve on the producer before publishing this source. With `gate`,
-    // the application's own release wait can take over the cap.
+    // the application's own release wait can take over the cap. `resample`
+    // lets a target rate choose the outputs.
     pub(in crate::layer::swapchain::direct) fn reserve(
         &mut self,
         device: &ash::Device,
         gate: bool,
+        resample: bool,
     ) -> Turn {
         let selected = self.profiles.settings.snapshot(false);
         let changed = match (&self.selected, &selected) {
@@ -398,15 +424,23 @@ impl Live {
             }
             let p = edit.update.applied;
             let _ = writeln!(std::io::stderr(),
-                "framegen-vulkan: live revision={} active={} multiplier={} cap={} restart={} replacement={:?}",
-                self.revision, p.active(), p.resources.multiplier as usize, p.effective_cap(),
+                "framegen-vulkan: live revision={} active={} multiplier={} target={} cap={} restart={} replacement={:?}",
+                self.revision, p.active(), p.resources.multiplier as usize, p.resources.target, p.effective_cap(),
                 edit.update.restart, edit.update.replacement);
             self.selected = selected;
         }
         let p = self.runtime.applied();
+        let target = (p.resources.target > 0).then(|| f64::from(p.resources.target));
         let cap = self.auto.step(
             p.effective_cap(),
-            p.resources.multiplier as usize,
+            Output {
+                per_source: if target.is_some() && resample {
+                    1
+                } else {
+                    p.resources.multiplier as usize
+                },
+                target,
+            },
             p.active(),
             || self.link.refresh.hz(),
         );
@@ -437,7 +471,16 @@ impl Live {
         self.latency.source += 1;
         let hold = self.latency.gpu(
             now,
-            if delayed { interval } else { 0 },
+            if delayed {
+                // The slowest source that still meets the target. Without a
+                // target, the cap already is that source.
+                match target.filter(|_| resample) {
+                    None => interval,
+                    Some(_) => interval * p.resources.multiplier as u64,
+                }
+            } else {
+                0
+            },
             self.token.take_returned(),
         );
         self.latency.delayed += u64::from(delay > 0 || hold > release_ns);
@@ -445,6 +488,19 @@ impl Live {
             let next = delayed.then(|| release_ns.saturating_sub(interval));
             self.token.set_acquire(next, hold);
         }
+        self.batch = if let Some(target) = target.filter(|_| resample && p.active()) {
+            // More than the display shows would only wait for it.
+            let target = self.auto.refresh().map_or(target, |hz| hz.min(target));
+            let limits = Limits {
+                target,
+                multiplier: p.resources.multiplier as usize,
+                capacity: p.demand(),
+            };
+            Some(self.grid.source(now, &limits))
+        } else {
+            self.grid = Grid::default();
+            None
+        };
         self.runtime.pacing.observe(
             now,
             if p.active() {
@@ -483,8 +539,9 @@ impl Live {
         source: vk::Image,
         previous: super::Previous,
         fault: Option<super::Interrupt>,
-        caller: Option<&mut super::Caller<'_>>,
+        mut caller: Option<&mut super::Caller<'_>>,
     ) -> Result<usize> {
+        let batch = self.batch.take();
         if self.runtime.active().quarantined {
             self.counts.bypassed += 1;
             return Ok(0);
@@ -522,6 +579,10 @@ impl Live {
                 // SAFETY: the worker and provider have both established idle.
                 unsafe { retired.free(&owner.device) };
                 self.counts.replacements += 1;
+                if let Some(caller) = &mut caller {
+                    // The ring is empty and may have become shorter.
+                    caller.set = 0;
+                }
                 let _ = writeln!(
                     std::io::stderr(),
                     "framegen-vulkan: live committed revision={revision}"
@@ -543,7 +604,7 @@ impl Live {
             self.counts.bypassed += 1;
             return Ok(0);
         }
-        let requested = self.runtime.plan();
+        let requested = batch.map_or_else(|| self.runtime.plan(), |b| b.samples);
         let Some(plan) = self.runtime.admission.streaming_plan(self.now(), requested) else {
             self.counts.bypassed += 1;
             return Ok(0);
@@ -557,6 +618,8 @@ impl Live {
             self.counts.bypassed += 1;
             return Ok(0);
         };
+        // Recovery and warm-up replace the plan.
+        self.batch = batch.filter(|_| plan == requested && count == plan.samples().len());
         if count == 1 && requested.samples().len() > 1 {
             let _ = writeln!(
                 std::io::stderr(),
@@ -571,6 +634,18 @@ impl Live {
             self.counts.generated += count as u64;
         }
         Ok(count)
+    }
+
+    /// What to show of the last source at a target rate. None shows the
+    /// real frame after whatever was generated.
+    pub(in crate::layer::swapchain::direct) fn resampled(&mut self) -> Option<resample::Batch> {
+        let batch = self.batch.take();
+        if batch.is_none() {
+            self.grid.shown();
+        } else {
+            self.runtime.pacing.reset_outputs();
+        }
+        batch
     }
 
     // As in beginDeferredPresentBatch, time the batch against its last

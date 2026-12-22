@@ -209,6 +209,8 @@ impl App {
             "Sends real frames earlier to compensate for GPU queue delay. It can reduce latency or improve some gaps, and can make other gaps less even. Applies while the game is running.",
         );
 
+        self.target(ui, profile);
+
         for (route, label, text) in OUTPUT_ROUTES {
             let mut chosen = profile.output == route;
             if ui.checkbox(&mut chosen, label).changed() {
@@ -218,6 +220,36 @@ impl App {
             }
             hint(ui, text);
         }
+    }
+
+    fn target(&mut self, ui: &mut Ui, profile: &Profile) {
+        let shown_on = profile.target != 0;
+        let mut on = shown_on;
+        let mut typed = None;
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut on, "Target output rate").changed() {
+                let value = if on { config::DEFAULT_TARGET } else { 0 };
+                let result = self.config.set_target(&profile.key, value);
+                self.report(result);
+            }
+            if shown_on {
+                let shown = profile.target.to_string();
+                typed = text_commit(ui, &mut self.target_text, &shown, 56.0, "")
+                    .filter(|text| text.trim() != shown);
+                ui.label("FPS");
+            } else {
+                self.target_text = None;
+            }
+        });
+        if let Some(text) = typed {
+            let result = parse_in_range(&text, "Target output rate", &config::TARGET_RANGE)
+                .and_then(|value| self.config.set_target(&profile.key, value));
+            self.report(result);
+        }
+        hint(
+            ui,
+            "Rust renderer only. Shows evenly spaced frames at this rate from any game frame rate, up to the chosen multiplier. Most frames shown are then generated ones. Needs in-game VSync off. Applies while the game is running.",
+        );
     }
 
     fn use_dll(&mut self, key: &ProfileKey, path: &std::path::Path) {

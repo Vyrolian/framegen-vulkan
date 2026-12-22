@@ -6,7 +6,7 @@
 //! until the worker has submitted the last read and returned its release.
 use super::super::{
     generation::{Caller, Exchange, Finished, Generated, Live, Previous},
-    Bridge, Direct, Factory, Job, Lane, Pool, SLOTS,
+    Bridge, Direct, Factory, Job, Lane, Pool, BATCHES,
 };
 use super::{
     present, wait_until, with_stages, Delivery, Group, Mailbox, Metadata, Result, Slots, Status,
@@ -17,6 +17,7 @@ use crate::{
     release::{self, Kind, GATE},
 };
 use ash::vk::{self, Handle};
+use fgvk_policy::resample;
 use std::{
     io::Write,
     mem,
@@ -31,7 +32,7 @@ mod readiness;
 pub(super) use readiness::Outcome;
 
 type Worker = Mailbox<Task, Reply>;
-type Published = Arc<[AtomicU64; SLOTS]>;
+type Published = Arc<[AtomicU64; BATCHES]>;
 
 pub(super) struct Plan {
     pub count: usize,
@@ -41,10 +42,27 @@ pub(super) struct Plan {
     arrival: Instant,
     capped: bool,
     set: usize,
+    sets: usize,
     replaceable: bool,
     published: Published,
     source: u64,
     finished: Arc<Finished>,
+    /// Outputs at a target rate, instead of `times`.
+    pub resampled: Option<resample::Batch>,
+}
+
+/// The latest batch that finished while the worker showed an earlier one.
+#[derive(Default)]
+pub(super) struct Watched {
+    source: u64,
+    at: u64,
+    /// The batch after it, at the last look that found it unfinished.
+    running: (u64, u64),
+}
+
+/// Host time on the clock of the output policy.
+pub(super) fn nanoseconds(at: Instant) -> u64 {
+    at.saturating_duration_since(release::instant(0)).as_nanos() as u64
 }
 
 struct Packet {
@@ -88,7 +106,7 @@ pub(super) enum Reply {
 
 pub(super) fn start(mixed: bool) -> Result<Worker> {
     let mut retained = None;
-    Mailbox::bounded(if mixed { SLOTS } else { 1 }, move |task: Task| {
+    Mailbox::bounded(if mixed { BATCHES } else { 1 }, move |task: Task| {
         let Some(packet) = task.packet else {
             if let Some(mut group) = task.group {
                 if let Err(error) = group.deliver(None) {
@@ -105,7 +123,7 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
         let group = retained
             .as_mut()
             .expect("first packet supplies the lower swapchain");
-        let Plan { set, count, .. } = packet.plan;
+        let set = packet.plan.set;
         packet.plan.published[set].store(0, Ordering::Release);
         group.direct.resources.epoch = packet.plan.epoch;
         group.len = 1;
@@ -114,15 +132,14 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
         if let Some(trace) = &mut group.direct.trace {
             trace.source_at(packet.arrival_ns, packet.frame);
         }
-        let before = group.direct.copies;
         let result = match group.direct.failure {
             Some(error) => Err(error),
             None if group.direct.owner.health.lost() => Err(Status::ERROR_DEVICE_LOST),
             None => group.deliver(Some(&packet.plan)),
         };
-        let status = match result {
-            Ok(()) => Status::SUCCESS,
-            Err(error) => group.abort(error),
+        let (generated, status) = match result {
+            Ok(count) => (count, Status::SUCCESS),
+            Err(error) => (0, group.abort(error)),
         };
         group.len = 0;
         // Only this worker submits on this pool's compute lane. The real
@@ -134,11 +151,7 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
             .map_or(0, |p| p.1);
         Reply::Done {
             set,
-            generated: if group.direct.copies - before > 1 {
-                count
-            } else {
-                0
-            },
+            generated,
             release,
             status,
         }
@@ -159,7 +172,7 @@ pub(super) struct Producer {
     trace: bool,
     published: Published,
     next: usize,
-    releases: [u64; SLOTS],
+    releases: [u64; BATCHES],
     failure: Option<Status>,
     depth: usize,
     joins: u64,
@@ -187,7 +200,7 @@ impl Producer {
             trace: d.trace.is_some(),
             published: Arc::default(),
             next: 0,
-            releases: [0; SLOTS],
+            releases: [0; BATCHES],
             failure: None,
             depth: 0,
             joins: 0,
@@ -208,7 +221,8 @@ impl Producer {
     pub fn restore(self, d: &mut Direct) {
         let _ = writeln!(
             std::io::stderr(),
-            "framegen-vulkan: mixed render sets={SLOTS} peak_pending={} oldest_joins={}",
+            "framegen-vulkan: mixed render sets={} peak_pending={} oldest_joins={}",
+            self.live.sets(),
             self.depth,
             self.joins
         );
@@ -260,9 +274,12 @@ impl Producer {
         if !self.retainable {
             return self.collect(worker, true, 0);
         }
-        if worker.depth() == SLOTS {
+        // A target set in a running game has no extra application image. More
+        // batches than images would only stall the game's next acquire.
+        let sets = self.live.sets().min(self.sources.len());
+        if worker.depth() == sets {
             self.joins += 1;
-            return self.collect(worker, true, SLOTS - 1);
+            return self.collect(worker, true, sets - 1);
         }
         Status::SUCCESS
     }
@@ -297,9 +314,14 @@ impl Producer {
                 mode,
                 vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX | FIFO_LATEST_READY
             );
+        // A changed mode must reach the driver with this frame's output, and
+        // a target rate can leave a frame without one. Holding outputs for
+        // even motion would slow a game that waits to see them.
+        let paced = metadata.id().is_some_and(|id| self.ids.paces(id));
+        let resample = !synchronous && mode == self.mode && !paced;
         self.mode = mode;
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
-        let turn = self.live.reserve(&self.owner.device, true);
+        let turn = self.live.reserve(&self.owner.device, true, resample);
         let (arrival, deadline) = (turn.arrival, turn.deadline);
         // Recorded before any sleep below. The game may already wait on it.
         if let Some((semaphore, value)) = mark.filter(|_| turn.delayed) {
@@ -325,7 +347,7 @@ impl Producer {
                 )
         });
         let (queue, swapchain) = (call.queue, call.swapchain);
-        let set = self.next;
+        let mut set = self.next;
         let stage = with_stages(call.waits.len(), |masks| {
             let (mut job, bridge) =
                 Direct::reserve_source(&self.owner, &self.pool, &mut self.bridges, &call)?;
@@ -356,6 +378,7 @@ impl Producer {
             if caller.accepted.is_some() {
                 call.consume_waits();
             }
+            set = caller.set;
             let count = run?;
             // The caller may wait on its fence as soon as this call returns,
             // so no later submission may name it. Everything it covers is
@@ -387,7 +410,12 @@ impl Producer {
         };
         call.hand_off();
         let generated = self.live.runtime.active().snapshot(set);
-        let (times, capped) = self.live.targets(deadline, count + 1);
+        let resampled = self.live.resampled();
+        let (times, capped) = if resampled.is_some() {
+            ([arrival; MAX], false)
+        } else {
+            self.live.targets(deadline, count + 1)
+        };
         let plan = Plan {
             epoch: self.live.epoch(),
             count,
@@ -396,15 +424,21 @@ impl Producer {
             arrival,
             capped,
             set,
+            sets: self.live.sets(),
             replaceable,
             published: self.published.clone(),
             source: turn.source,
             finished: self.live.finished(),
+            resampled,
         };
-        let overlap = plan.released() && !synchronous;
+        let overlap = (plan.released() || plan.resampled.is_some()) && !synchronous;
         if overlap {
             // Only accepted provider submissions can become replacement candidates.
-            self.published[set].store(plan.generated.ready().unwrap_or(0), Ordering::Release);
+            let end = match plan.resampled {
+                Some(_) => plan.generated.finished(),
+                None => plan.generated.ready().unwrap_or(0),
+            };
+            self.published[set].store(end, Ordering::Release);
         }
         let frame = if self.trace {
             self.live.frame(swapchain, mode, entered)
@@ -428,7 +462,7 @@ impl Producer {
             return self.fail(error);
         }
         self.retainable = overlap;
-        self.next = (set + 1) % SLOTS;
+        self.next = (set + 1) % self.live.sets();
         self.depth = self.depth.max(worker.depth());
         if let Some(deadline) = deadline {
             wait_until(deadline);

@@ -21,6 +21,8 @@ struct State {
     /// The worker is done with it. Above `driver`, a newer frame replaced
     /// the image before any present.
     settled: u64,
+    /// The newest ID that the application waited for.
+    waited: u64,
     failure: Option<Status>,
 }
 
@@ -48,6 +50,13 @@ impl Delivery {
         state.accepted = state.accepted.max(id);
     }
 
+    /// Whether the application paces itself by waits on its recent IDs. Its
+    /// frame rate then follows the times of our outputs.
+    pub fn paces(&self, id: u64) -> bool {
+        let waited = self.lock().waited;
+        waited > 0 && id.saturating_sub(waited) < 64
+    }
+
     /// The worker presented this ID, or released its image unpresented.
     pub fn settle(&self, id: u64, presented: bool) {
         let mut state = self.lock();
@@ -67,6 +76,9 @@ impl Delivery {
     pub fn wait(&self, id: u64, timeout: u64) -> Answer {
         let started = Instant::now();
         let mut state = self.lock();
+        if timeout > 0 {
+            state.waited = state.waited.max(id);
+        }
         loop {
             // An unknown ID belongs to a later present. Let the driver time out.
             if id <= state.driver || id > state.accepted {
@@ -160,6 +172,19 @@ mod tests {
         assert_eq!(ids.wait(7, u64::MAX), failed);
         // What already completed stays complete.
         assert_eq!(ids.wait(5, 0), Answer::Layer(Status::SUCCESS));
+    }
+
+    #[test]
+    fn only_recent_blocking_waits_pace_the_application() {
+        let ids = Delivery::default();
+        ids.accept(100);
+        ids.settle(100, true);
+        assert!(!ids.paces(100));
+        let _ = ids.wait(100, 0);
+        assert!(!ids.paces(101));
+        let _ = ids.wait(100, 1);
+        assert!(ids.paces(101) && ids.paces(163));
+        assert!(!ids.paces(164));
     }
 
     #[test]

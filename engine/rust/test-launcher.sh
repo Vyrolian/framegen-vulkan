@@ -45,7 +45,7 @@ for log in "$work/native" "$work/attached"; do
     fi
 done
 if grep -E 'Rust queues|attached encoding|Rust delivered' "$work/native"; then exit 1; fi
-grep -F 'Rust profile="attached" active=true multiplier=3 builtin=true fp16=false scale=1 lighter=false' "$work/attached"
+grep -F 'Rust profile="attached" active=true multiplier=3 target=0 builtin=true fp16=false scale=1 lighter=false' "$work/attached"
 grep -F 'replacement waits=9 stale=1' "$work/attached"
 test "$(grep -c 'copies=9 .* retired=9$' "$work/attached")" -eq 2
 test "$(grep -c 'batches=2 generated=4 replacements=0$' "$work/attached")" -eq 2

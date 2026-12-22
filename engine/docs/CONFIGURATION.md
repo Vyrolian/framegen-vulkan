@@ -58,6 +58,8 @@ Typed values apply when you press Enter or leave the field. Sliders apply when y
 
 Expand **Experimental** below **Precision** to find **Pacing correction** (`real_present_lead`). It sends real frames earlier to compensate for GPU queue delay. This can reduce latency but make some gaps less even. Leave it off for most games. Changes apply live to the selected profile.
 
+**Target output rate** (`target_output_fps`) shows a steady number of frames per second from any game frame rate, for example 144 from a game that varies between 60 and 90. The Frame generation setting becomes the upper limit: at `3x`, a 40 FPS game reaches 120. Most frames shown are generated ones, because real frames rarely fall exactly on the even spacing. Set the rate at or below the display's refresh rate and turn in-game VSync off. It adds up to about one output interval of delay to the fixed mode and uses more GPU memory. Only the Rust renderer supports it.
+
 **DMA-BUF output** and **Graphics queue output** choose how finished frames reach the screen (`output_route`). Turning one on turns the other off, and with both off the renderer picks. DMA-BUF needs an NVIDIA GPU, a native Wayland game and in-game VSync off, and otherwise falls back to the graphics queue. Restart the game to apply.
 
 ## Themes
@@ -118,7 +120,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 | Timing | Common settings |
 | --- | --- |
 | Restart | Enabling `frame_generation_provisioned`; `dll`; `optical_flow`; `allow_fp16`; `gpu`; `output_route`; `swapchain_image_count_compatibility`; launcher compatibility settings |
-| Live | `real_present_lead`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode` |
+| Live | `real_present_lead`; `target_output_fps`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 
 Some live changes rebuild resources and may briefly hitch. See [Runtime transitions](RUNTIME-TRANSITIONS.md) for details.

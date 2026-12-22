@@ -46,6 +46,16 @@ impl Slots {
         }
     }
 
+    /// Times that already account for the outputs before them.
+    pub(super) fn exact(times: [Instant; MAX]) -> Self {
+        Self {
+            times,
+            interval: Duration::ZERO,
+            compressed: false,
+            previous_slot: None,
+        }
+    }
+
     // Match nextOutputDeadline and copyTailFloor in deferred_present.hpp.
     // The former compares against the original plan even if the preceding
     // slot was moved. The latter protects the actual scheduled copy slot.

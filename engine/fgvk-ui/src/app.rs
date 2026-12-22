@@ -56,6 +56,7 @@ pub struct App {
     fps_slider: Option<i64>,
     /// Number-box text exists only while the box has focus.
     fps_text: Option<String>,
+    target_text: Option<String>,
     quality: Option<f64>,
     dll_text: Option<String>,
     /// The open file picker's answer: Some(path), or None when it was cancelled.
@@ -100,6 +101,7 @@ impl App {
             fps_memory: FpsMemory::default(),
             fps_slider: None,
             fps_text: None,
+            target_text: None,
             quality: None,
             dll_text: None,
             dll_pick: None,
@@ -122,6 +124,7 @@ impl App {
         self.name_edit.is_some()
             || self.fps_slider.is_some()
             || self.fps_text.is_some()
+            || self.target_text.is_some()
             || self.quality.is_some()
             || self.dll_text.is_some()
     }
@@ -136,6 +139,7 @@ impl App {
     fn clear_profile_drafts(&mut self) {
         self.fps_slider = None;
         self.fps_text = None;
+        self.target_text = None;
         self.quality = None;
         self.dll_text = None;
         // The picker adds to the selected profile, so it closes when that profile goes away.
@@ -620,6 +624,7 @@ mod tests {
             mode: Mode::Fixed(2),
             flow_scale: 0.8,
             base_fps_cap: 0,
+            target: 0,
             performance_mode: false,
             real_present_lead: false,
             output: Output::Auto,

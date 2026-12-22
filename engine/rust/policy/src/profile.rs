@@ -66,6 +66,22 @@ pub struct Resources {
     pub multiplier: Multiplier,
     pub scale: f32,
     pub lighter: bool,
+    /// Outputs per second, or zero for the fixed multiplier. With a target
+    /// the multiplier limits the outputs per source.
+    pub target: u32,
+}
+
+impl Resources {
+    /// Generated images of one batch. With a target, a batch need not
+    /// include its source, so all its outputs can be generated.
+    pub fn capacity(self) -> usize {
+        let multiplier = self.multiplier as usize;
+        if self.target > 0 {
+            multiplier.min(crate::plan::MAX)
+        } else {
+            multiplier - 1
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,6 +114,8 @@ struct Key {
     scale: f32,
     lighter: bool,
     capacity: usize,
+    /// Even output needs room for one more batch.
+    target: bool,
 }
 
 impl<'a> Profile<'a> {
@@ -132,7 +150,7 @@ impl<'a> Profile<'a> {
     }
     pub fn reserved(self) -> usize {
         if self.startup.provisioned {
-            self.resources.multiplier as usize - 1
+            self.resources.capacity()
         } else {
             0
         }
@@ -150,6 +168,7 @@ impl<'a> Profile<'a> {
             capacity,
             scale: self.resources.scale,
             lighter: self.resources.lighter,
+            target: self.resources.target > 0,
         }
     }
     fn active_key(self) -> Key {
@@ -177,6 +196,8 @@ impl<'a> Profile<'a> {
         let old = self.private_key();
         let new = applied.private_key();
         let shape_changed = old.scale != new.scale || old.lighter != new.lighter;
+        // A target of zero and any other one need different images.
+        let shape_changed = shape_changed || old.target != new.target;
         let growth = next.demand() > context.capacity;
         let needs_resources = shape_changed || growth;
         let fits = !growth || context.pool.spare() >= next.demand();
@@ -190,8 +211,13 @@ impl<'a> Profile<'a> {
             applied.resources.lighter = self.resources.lighter;
             deferred = !replace;
         }
+        if old.target != new.target {
+            applied.resources.target = self.resources.target;
+            deferred = !replace;
+        }
         if applied.demand() > context.capacity {
             applied.resources.multiplier = self.resources.multiplier;
+            applied.resources.target = self.resources.target;
             deferred |= !replace;
         }
         if !self.enabled
@@ -202,7 +228,8 @@ impl<'a> Profile<'a> {
             restart = true;
         }
         let enable_changed = self.enabled != applied.enabled;
-        let multiplier_changed = self.resources.multiplier != applied.resources.multiplier;
+        let multiplier_changed = self.resources.multiplier != applied.resources.multiplier
+            || self.resources.target != applied.resources.target;
         let cap_changed = self.effective_cap() != applied.effective_cap();
         let action = if enable_changed || multiplier_changed || cap_changed || replace {
             Action::Live
@@ -289,6 +316,7 @@ pub struct Update<'a> {
 
 impl Profile<'_> {
     pub fn plan(self, capacity: usize) -> Plan {
-        Plan::fixed(self.demand().min(capacity)).expect("validated multiplier fits the inline plan")
+        let fixed = self.demand().min(self.resources.multiplier as usize - 1);
+        Plan::fixed(fixed.min(capacity)).expect("validated multiplier fits the inline plan")
     }
 }

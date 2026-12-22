@@ -21,6 +21,7 @@ const BASE: Profile<'static> = Profile {
         multiplier: Multiplier::Two,
         scale: 1.0,
         lighter: false,
+        target: 0,
     },
     enabled: true,
     base_fps_cap: 60,
@@ -358,4 +359,31 @@ fn transient_reload_strings_can_expire_before_commit() {
         }
     );
     assert_eq!(rt.applied(), GROW);
+}
+
+#[test]
+fn a_target_rate_grows_the_images_and_keeps_the_fixed_plan() {
+    let mut target = BASE;
+    target.resources.target = 144;
+    assert_eq!(target.demand(), BASE.demand() + 1);
+    // Presents that cannot be resampled still show evenly placed outputs.
+    assert_eq!(target.plan(4), BASE.plan(4));
+
+    let context = Context {
+        capacity: BASE.reserved(),
+        ..ROOM
+    };
+    let update = BASE.update(target, context);
+    assert_eq!(update.replacement, Replacement::Private);
+    assert_eq!(update.applied.resources, BASE.resources);
+    let grown = Context {
+        capacity: target.reserved(),
+        ..ROOM
+    };
+    let mut faster = target;
+    faster.resources.target = 165;
+    let update = target.update(faster, grown);
+    assert_eq!(update.replacement, Replacement::None);
+    assert_eq!(update.action, Action::Live);
+    assert_eq!(update.applied.resources.target, 165);
 }

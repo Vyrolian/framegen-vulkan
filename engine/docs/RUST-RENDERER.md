@@ -733,6 +733,35 @@ Follow `UncappedAutoCap` and `Swapchain::prepareSourceCap`. The cap bounds outpu
 
 `fgvk_policy::refresh` holds the rules and `layer/surface/refresh.rs` and `x11.rs` the sources. The refresh reported by an application's own present timing is not used. The X11 query has unit coverage only and has not run against a real X server.
 
+### Output at a target rate
+
+`target_output_fps` replaces the fixed plan with evenly spaced outputs. `policy/src/resample.rs` holds the policy, and only the shared output worker uses it. `Grid` runs on the application's thread and `Display` on the worker.
+
+- Lay points one target interval apart over the arrival times of the game's frames. Each source interval shows the points inside it, each generated at its own position between the two frames. A point within an eighth of a step of the source shows the real frame. Otherwise that frame is not shown.
+- `multiplier` limits the average outputs per source. When the source is too slow for the target, end every interval on its real frame and divide it evenly, as Fixed does. Do the same when a steady source divides into whole steps, so 60 to 120 shows every real frame.
+- After a pause, or a gap far beyond the usual interval, show the real frame at once and start again from it.
+- Cap the source at the lower of the target and the refresh. A lower `base_fps_cap` wins.
+- Show each output a constant delay after its time in the game. That delay must cover a whole source interval and the GPU work, so motion lags a fixed multiplier by about one output interval. Every 16 batches, take back what the slowest of them had to spare. Drop a batch only when it is late by more than it would show and its successor is finished.
+- A batch without a real frame gives its application image back when the worker starts it. The application's ID and timing go to the last output. A batch without outputs completes its ID in the layer.
+- Use the fixed plan, limited to the target, for presents with explicit timing and while the application waits for recent present IDs. Such a game follows our output times, and holding outputs for even motion would slow it further with every frame.
+- A target needs room for `multiplier` generated images in each batch, four batches instead of three, and one more application image. Changing between Fixed and a target rebuilds the private resources. A target set in a running game has no extra application image until its next swapchain, so it keeps three batches at most.
+
+The low-latency release needs the time at which each batch ends. The worker no longer waits for most batches here, because it still shows the one before. While it waits for an output time it therefore watches the next batches finish.
+
+The shared worker holds one lower image at a time, so neither a target nor a higher multiplier needs spare driver images. Both now apply in a running game.
+
+Unit tests simulate steady, uneven, changing and bursty sources, hitches and sources above the target. On the RTX 4060 Laptop GPU, headless Gamescope at 2560×1440 and 240 Hz with a maximum of 4×, single runs of 450 frames measured the following. Spacing is between presents, and latency is from input to the end of the game's GPU work.
+
+| Source | Target | Outputs per second | Spacing, 1st to 99th percentile | Median latency |
+| --- | --- | --- | --- | --- |
+| 76 FPS, paced | 120 | 120.2 | 7.54 to 9.13 ms | not limited by the GPU |
+| 76 FPS, paced | 144 | 144.2 | 6.18 to 7.66 ms | not limited by the GPU |
+| 107 FPS, GPU saturated | 144 | 144.4 | 6.45 to 7.42 ms | 10.8 ms (Fixed 2×: 11.0 ms) |
+| 46 FPS, GPU saturated | 120 | 120.1 | 7.47 to 9.20 ms | 23.8 ms (Fixed 4×: 24.1 ms) |
+| 45 FPS, GPU saturated | 165 | 165.2 | 5.92 to 6.20 ms | 23.9 ms (Fixed 4×: 24.1 ms) |
+
+A saturated source just below the target is the weakest case. At 108 FPS and a target of 120 the median latency was 10.8 ms, but the 95th percentile was 17.4 ms. Lossless Scaling, FIFO and a live change of the target also ran, and validation reported nothing for a target with IDs, waits, replacement and live changes in that client. No game and no real display has run this mode, and the image quality of its timestamps was not measured.
+
 ### Low-latency source cap
 
 Follow `release_gate.hpp` and `low_latency.hpp`. Sleeping in the present call stalls every later submission of a D3D12 queue thread. Hold the application's own wait before its next frame instead.

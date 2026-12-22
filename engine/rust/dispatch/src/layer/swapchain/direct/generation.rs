@@ -44,6 +44,11 @@ impl Setup {
         self.profiles.is_some()
     }
 
+    /// The selected profile asks for a target rate.
+    pub(super) fn target(&self) -> bool {
+        self.profiles.as_ref().is_some_and(Profiles::target)
+    }
+
     pub(super) unsafe fn new(
         instance: &loader::Instance,
         physical: vk::PhysicalDevice,
@@ -177,8 +182,10 @@ pub(super) struct Generator {
     images: Vec<vk::Image>,
     allocations: Vec<vk::DeviceMemory>,
     commands: vk::CommandPool,
-    sources: [Source; super::SLOTS],
+    sources: [Source; super::BATCHES],
     capacity: usize,
+    /// Batches whose images can be waiting for their output times.
+    sets: usize,
     outputs: Outputs,
     timeline: vk::Semaphore,
     inputs: u64,
@@ -198,6 +205,11 @@ pub(super) struct Generated {
 impl Generated {
     pub fn ready(&self) -> Result<u64> {
         self.outputs.ready()
+    }
+
+    /// The end of the batch. One without outputs still ends its history.
+    pub fn finished(&self) -> u64 {
+        self.outputs.source + self.outputs.count.max(1) as u64
     }
 }
 
@@ -247,7 +259,7 @@ impl Generator {
     ) -> Result<()> {
         self.continuous = setup.continuous;
         let d = &factory.device;
-        let capacity = resources.multiplier as usize - 1;
+        let capacity = resources.capacity();
         // SAFETY: all queries and allocations use downstream dispatch. Storage
         // owns every allocation even if a later step fails.
         unsafe {
@@ -305,12 +317,15 @@ impl Generator {
                     .sharing_mode(vk::SharingMode::CONCURRENT)
                     .queue_family_indices(&families);
             }
-            let sets = if factory.sharing.is_some() {
-                super::SLOTS
-            } else {
-                1
+            // Even motion at a target rate holds an output for about one
+            // source interval more than a fixed multiplier does.
+            let sets = match factory.sharing {
+                Some(_) if resources.target > 0 => super::BATCHES,
+                Some(_) => super::SLOTS,
+                None => 1,
             };
             self.capacity = capacity;
+            self.sets = sets;
             for i in 0..2 + capacity * sets {
                 let transfer = if i < 2 {
                     Usage::TRANSFER_DST
@@ -350,7 +365,7 @@ impl Generator {
                 &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
                 None,
             )?;
-            let mut destinations = [vk::Image::null(); 12];
+            let mut destinations = [vk::Image::null(); 4 * super::BATCHES];
             destinations[..capacity * sets].copy_from_slice(&self.images[2..]);
             let fp16 = setup.profiles.as_ref().is_some_and(Profiles::fp16);
             let options = Options {
@@ -641,6 +656,7 @@ impl Exchange {
                 multiplier,
                 scale: 1.,
                 lighter: false,
+                target: 0,
             },
         )
         .map(Box::new)

@@ -350,11 +350,11 @@ elif [[ $# == 1 || $mode == --overlap-lossless ]]; then
                 generated-live)
                     check_count 'live profile probe complete$' 1
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
-                    check_count 'live revision=1 active=true multiplier=2 cap=0 restart=false' 1
+                    check_count 'live revision=1 active=true multiplier=2 target=0 cap=0 restart=false' 1
                     check_count 'live revision=[23] active=false' 2
-                    check_count 'live revision=4 active=true multiplier=3 cap=30 restart=false' 1
-                    check_count 'live revision=5 active=true multiplier=3 cap=20 restart=true' 1
-                    check_count 'live revision=6 active=true multiplier=3 cap=20 restart=false replacement=Private' 1
+                    check_count 'live revision=4 active=true multiplier=3 target=0 cap=30 restart=false' 1
+                    check_count 'live revision=5 active=true multiplier=3 target=0 cap=20 restart=true' 1
+                    check_count 'live revision=6 active=true multiplier=3 target=0 cap=20 restart=false replacement=Private' 1
                     check_count 'live committed revision=6$' 1
                     check_count 'live history=9 bypassed=4 batches=11 generated=20 replacements=1$' 1
                     check_count 'live history=3 bypassed=0 batches=21 generated=42 replacements=0$' 1

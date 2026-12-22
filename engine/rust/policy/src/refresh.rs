@@ -65,6 +65,15 @@ pub struct Cap {
     pub change: RateChange,
 }
 
+/// What bounds the source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Output {
+    /// The least outputs that every source brings.
+    pub per_source: usize,
+    /// Outputs per second, in addition to the refresh.
+    pub target: Option<f64>,
+}
+
 /// The effective source cap and whether the last one was automatic.
 #[derive(Default)]
 pub struct AutoCap {
@@ -79,7 +88,7 @@ impl AutoCap {
     pub fn step(
         &mut self,
         user: u32,
-        multiplier: usize,
+        output: Output,
         eligible: bool,
         refresh: impl FnOnce() -> Option<f64>,
     ) -> Cap {
@@ -88,10 +97,14 @@ impl AutoCap {
         }
         self.presents += 1;
         let user = f64::from(user);
-        let ceiling = self
-            .refresh
-            .filter(|_| eligible && multiplier >= 2)
-            .map(|hz| hz / multiplier as f64)
+        let shown = match (self.refresh, output.target) {
+            (Some(hz), Some(target)) => Some(hz.min(target)),
+            (Some(hz), None) => (output.per_source >= 2).then_some(hz),
+            (None, target) => target,
+        };
+        let ceiling = shown.map(|fps| fps / output.per_source as f64);
+        let ceiling = ceiling
+            .filter(|_| eligible)
             .filter(|&ceiling| user <= 0.0 || user > ceiling);
         let automatic = ceiling.is_some();
         let change = if automatic && self.applied {
@@ -116,6 +129,20 @@ impl AutoCap {
 mod tests {
     use super::*;
 
+    fn fixed(per_source: usize) -> Output {
+        Output {
+            per_source,
+            target: None,
+        }
+    }
+
+    fn target(fps: f64) -> Output {
+        Output {
+            per_source: 1,
+            target: Some(fps),
+        }
+    }
+
     #[test]
     fn sources_reject_unknown_and_implausible_rates() {
         assert_eq!(from_period_ns(0), None);
@@ -136,26 +163,29 @@ mod tests {
     fn a_binding_user_cap_wins_and_a_loose_one_does_not() {
         let mut cap = AutoCap::default();
         let hz = || Some(240.0);
-        assert_eq!(cap.step(0, 2, true, hz).fps, 120.0);
-        assert_eq!(cap.step(60, 2, true, hz).fps, 60.0);
-        assert_eq!(cap.step(120, 2, true, hz).fps, 120.0);
-        assert!(!cap.step(120, 2, true, hz).automatic);
-        assert_eq!(cap.step(200, 2, true, hz).fps, 120.0);
-        assert_eq!(cap.step(0, 4, true, hz).fps, 60.0);
+        assert_eq!(cap.step(0, fixed(2), true, hz).fps, 120.0);
+        assert_eq!(cap.step(60, fixed(2), true, hz).fps, 60.0);
+        assert_eq!(cap.step(120, fixed(2), true, hz).fps, 120.0);
+        assert!(!cap.step(120, fixed(2), true, hz).automatic);
+        assert_eq!(cap.step(200, fixed(2), true, hz).fps, 120.0);
+        assert_eq!(cap.step(0, fixed(4), true, hz).fps, 60.0);
         // Generation off, or no output worker, leaves the user's value.
-        assert_eq!(cap.step(200, 2, false, hz).fps, 200.0);
-        assert_eq!(cap.step(0, 2, false, hz).fps, 0.0);
-        assert_eq!(AutoCap::default().step(0, 2, true, || None).fps, 0.0);
+        assert_eq!(cap.step(200, fixed(2), false, hz).fps, 200.0);
+        assert_eq!(cap.step(0, fixed(2), false, hz).fps, 0.0);
+        assert_eq!(AutoCap::default().step(0, fixed(2), true, || None).fps, 0.0);
     }
 
     #[test]
     fn only_consecutive_automatic_caps_preserve_the_source_phase() {
         let mut cap = AutoCap::default();
         let hz = || Some(240.0);
-        assert_eq!(cap.step(0, 2, true, hz).change, RateChange::Restart);
-        assert_eq!(cap.step(0, 3, true, hz).change, RateChange::PreservePhase);
-        assert_eq!(cap.step(30, 3, true, hz).change, RateChange::Restart);
-        assert_eq!(cap.step(0, 3, true, hz).change, RateChange::Restart);
+        assert_eq!(cap.step(0, fixed(2), true, hz).change, RateChange::Restart);
+        assert_eq!(
+            cap.step(0, fixed(3), true, hz).change,
+            RateChange::PreservePhase
+        );
+        assert_eq!(cap.step(30, fixed(3), true, hz).change, RateChange::Restart);
+        assert_eq!(cap.step(0, fixed(3), true, hz).change, RateChange::Restart);
     }
 
     #[test]
@@ -163,12 +193,30 @@ mod tests {
         let mut cap = AutoCap::default();
         let mut reads = 0;
         for present in 0..481u64 {
-            let _ = cap.step(0, 2, true, || {
+            let _ = cap.step(0, fixed(2), true, || {
                 reads += 1;
                 (present < 480).then_some(240.0)
             });
         }
         assert_eq!(reads, 3);
         assert_eq!(cap.refresh(), None);
+    }
+
+    #[test]
+    fn a_target_caps_the_source_at_the_shown_rate() {
+        let mut cap = AutoCap::default();
+        let hz = || Some(165.0);
+        assert_eq!(cap.step(0, target(144.0), true, hz).fps, 144.0);
+        assert_eq!(cap.step(0, target(240.0), true, hz).fps, 165.0);
+        assert_eq!(cap.step(72, target(144.0), true, hz).fps, 72.0);
+        assert_eq!(cap.step(0, target(144.0), false, hz).fps, 0.0);
+        // A fixed multiplier stays below the target as well.
+        let both = Output {
+            per_source: 2,
+            target: Some(144.0),
+        };
+        assert_eq!(cap.step(0, both, true, hz).fps, 72.0);
+        let unknown = AutoCap::default().step(0, target(144.0), true, || None);
+        assert_eq!(unknown.fps, 144.0);
     }
 }
