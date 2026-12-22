@@ -47,6 +47,9 @@ pub struct Limits {
     pub multiplier: usize,
     /// Generated outputs in one batch.
     pub capacity: usize,
+    /// Every source ends a batch of `multiplier` outputs. Its cap makes that
+    /// the target.
+    pub whole: bool,
 }
 
 pub struct Grid {
@@ -124,6 +127,11 @@ impl Grid {
         let target = (1e9 / limits.target) as u64;
         let recent = self.mean(SHORT).unwrap_or(target);
         let limited = recent / limits.multiplier as u64;
+        if limits.whole {
+            self.locked = true;
+            let usual = self.mean(LONG).unwrap_or(target) / limits.multiplier as u64;
+            return (usual.max(limited).max(target), true);
+        }
         if limited > target {
             self.locked = true;
             return (limited, true);

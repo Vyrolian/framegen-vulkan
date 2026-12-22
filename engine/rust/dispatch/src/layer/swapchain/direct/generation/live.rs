@@ -16,7 +16,7 @@ use ash::vk;
 use fgvk_config::{Entry, Identity};
 use fgvk_policy::{
     latency::{catch_up, Predictor, Release},
-    lowest::Lowest,
+    lowest::{Lowest, LOOSE, STRICT},
     pacing::{CapMode, Observation, Start},
     profile::{Backend, Context, Device, Drain, Handoff, Profile, Runtime, Startup, Support},
     refresh::{AutoCap, Output},
@@ -182,6 +182,14 @@ pub(in crate::layer::swapchain::direct) struct Turn {
 struct Link {
     refresh: Arc<Refresh>,
     reflex: Option<Arc<Reflex>>,
+}
+
+/// A target normally uses whole multiples and a source cap that divides it, so
+/// every real frame is shown. FGVK_TARGET_GRID=1 leaves the source uncapped
+/// and shows only the real frames that meet an even grid.
+fn even_grid() -> bool {
+    static GRID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GRID.get_or_init(|| std::env::var_os("FGVK_TARGET_GRID").is_some_and(|v| v == "1"))
 }
 
 /// The worker already waits for each batch before it spaces the outputs. The
@@ -434,12 +442,15 @@ impl Live {
         }
         let p = self.runtime.applied();
         let target = (p.resources.target > 0).then(|| f64::from(p.resources.target));
-        // A game that waits to see its frames keeps whole multiples.
-        self.fixed = match target.filter(|_| p.active() && !resample) {
+        let free = resample && even_grid();
+        // The source cap divides the target, so every real frame meets the grid.
+        self.fixed = match target.filter(|_| p.active() && !free) {
             Some(target) => {
                 let old = self.lowest.get();
                 let shown = self.auto.refresh().map_or(target, |hz| hz.min(target));
-                let new = self.lowest.source(now, shown);
+                let new = self
+                    .lowest
+                    .source(now, shown, if resample { LOOSE } else { STRICT });
                 if new != old {
                     self.runtime.pacing.reset_outputs();
                     let _ = writeln!(
@@ -457,7 +468,7 @@ impl Live {
         let cap = self.auto.step(
             p.effective_cap(),
             Output {
-                per_source: if target.is_some() && resample {
+                per_source: if target.is_some() && free {
                     1
                 } else {
                     self.fixed
@@ -497,7 +508,7 @@ impl Live {
             if delayed {
                 // The slowest source that still meets the target. Without a
                 // target, the cap already is that source.
-                match target.filter(|_| resample) {
+                match target.filter(|_| free) {
                     None => interval,
                     Some(_) => interval * p.resources.multiplier as u64,
                 }
@@ -516,8 +527,13 @@ impl Live {
             let target = self.auto.refresh().map_or(target, |hz| hz.min(target));
             let limits = Limits {
                 target,
-                multiplier: p.resources.multiplier as usize,
+                multiplier: if free {
+                    p.resources.multiplier as usize
+                } else {
+                    self.fixed
+                },
                 capacity: p.demand(),
+                whole: !free,
             };
             Some(self.grid.source(now, &limits))
         } else {

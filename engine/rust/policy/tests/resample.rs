@@ -96,6 +96,7 @@ fn limits(target: f64, multiplier: usize) -> Limits {
         target,
         multiplier,
         capacity: multiplier.min(4),
+        whole: false,
     }
 }
 
@@ -260,4 +261,54 @@ fn blocked_output_moves_later_slots() {
     };
     assert_eq!(display.times(found, &batch)[0], 28_000_000);
     assert_eq!(display.late_ns(50_000_000, 8_000_000), 14_000_000);
+}
+
+#[test]
+fn a_whole_source_shows_every_real_frame_on_an_even_grid() {
+    // 72 FPS behind a cap at 144, with up to 2 ms of jitter.
+    let mut grid = Grid::default();
+    let mut display = Display::default();
+    let limits = Limits {
+        whole: true,
+        ..limits(144.0, 2)
+    };
+    let (mut last, mut worst) = (0u64, 0u64);
+    for i in 0..2000u64 {
+        let now = 1_000_000_000 + i * 13_888_889 + (i * 7919 % 2_000) * 1_000;
+        let batch = grid.source(now, &limits);
+        assert!(batch.real, "source {i}");
+        if i > 0 {
+            assert_eq!(batch.outputs(), 2, "source {i}");
+        }
+        let ready = Ready {
+            arrival: now,
+            now: now + 4_000_000,
+            finished: Some(now + 4_000_000),
+        };
+        let times = display.times(ready, &batch);
+        for &at in &times[..batch.outputs()] {
+            if i > 200 {
+                worst = worst.max((at - last).abs_diff(6_944_444));
+            }
+            last = at;
+        }
+    }
+    assert!(worst < 400_000, "{worst}");
+}
+
+#[test]
+fn a_whole_source_below_its_cap_keeps_every_real_frame() {
+    let mut grid = Grid::default();
+    let limits = Limits {
+        whole: true,
+        ..limits(240.0, 3)
+    };
+    for i in 0..500u64 {
+        let batch = grid.source(1_000_000_000 + i * 13_500_000, &limits);
+        assert!(batch.real);
+        if i > 40 {
+            assert_eq!(batch.outputs(), 3);
+            assert!(batch.step_ns.abs_diff(4_500_000) < 10_000);
+        }
+    }
 }

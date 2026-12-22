@@ -2,9 +2,8 @@
 // Copyright (C) 2026 Vyrolian
 //! The lowest fixed multiplier that reaches a target rate.
 //!
-//! Some games wait until their frames are shown. Their outputs cannot follow
-//! `resample`, so they get a fixed multiplier and a source cap that together
-//! make the target. A cap hides how fast the game could run. The only way to
+//! The multiplier and a source cap make the target together, so every real
+//! frame is shown. A cap hides how fast the game could run. The only way to
 //! learn that a lower multiplier would do is to try it.
 //!
 //! A game that waits for the very frame it presented slows down with every
@@ -14,6 +13,11 @@ const LEAST: usize = 2;
 /// Outputs per source that the models can make.
 pub const MOST: usize = 5;
 const WINDOW: usize = 16;
+/// How far the outputs may fall below the target. A game that waits for its
+/// frames gets a higher multiplier early.
+pub const STRICT: f64 = 1.05;
+/// Any other game keeps more real frames at the lower multiplier.
+pub const LOOSE: f64 = 1.2;
 /// The slowest intervals of a window say more about loading than about speed.
 const HITCHES: usize = 2;
 /// Longer gaps are pauses.
@@ -83,7 +87,7 @@ impl Lowest {
     }
 
     /// Call once per source while a fixed multiplier serves the target.
-    pub fn source(&mut self, now: u64, target: f64) -> usize {
+    pub fn source(&mut self, now: u64, target: f64, slack: f64) -> usize {
         if self.target != target {
             self.target = target;
             self.patience = PATIENCE;
@@ -116,7 +120,7 @@ impl Lowest {
         // Outputs that one source has to bring at the rate of this window.
         let needed = mean * target / 1e9;
         let rate = self.multiplier as f64 * 1e9 / mean;
-        let short = needed > self.multiplier as f64 * 1.05;
+        let short = needed > self.multiplier as f64 * slack;
         if let Some(raise) = &mut self.raise {
             // At least half of what the outputs alone would add.
             let promised = raise.rate * self.multiplier as f64 / raise.from as f64;
@@ -143,7 +147,7 @@ impl Lowest {
                 if core::mem::take(&mut self.trying) {
                     self.patience = (2 * self.patience).min(LONGEST);
                 }
-                let next = (needed + 0.95) as usize;
+                let next = (needed / slack) as usize + 1;
                 self.raise = Some(Raise {
                     from: self.multiplier,
                     rate,

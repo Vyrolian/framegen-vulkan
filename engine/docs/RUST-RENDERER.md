@@ -764,6 +764,24 @@ Follow `UncappedAutoCap` and `Swapchain::prepareSourceCap`. The cap bounds outpu
 
 `target_output_fps` replaces the fixed plan with evenly spaced outputs. `policy/src/resample.rs` holds the policy, and only the shared output worker uses it. `Grid` runs on the application's thread and `Display` on the worker.
 
+By default the source gets a cap of the target divided by a whole multiplier. Every source then ends on the grid, so every real frame is shown and motion error stays in the generated ones.
+
+- `policy/src/lowest.rs` picks the lowest multiplier. It rises when 14 of 16 source intervals average more than 20% too long (`LOOSE`). A game that waits for recent present IDs or gives explicit times uses 5% (`STRICT`) and the fixed scheduler instead of `Display`.
+- `Limits::whole` makes `Grid` end every batch on its real frame. `Display` still spaces the outputs evenly, so the jitter of the source does not reach the screen. That costs about 1 ms against the fixed scheduler.
+- A source that misses its cap by less than the tolerance divides its own interval. The output then falls below the target instead of losing real frames.
+- `FGVK_TARGET_GRID=1` leaves the source uncapped and shows only the real frames that meet the grid. The rules and tables after the following one describe that mode.
+
+RTX 4060 Laptop GPU, headless Gamescope, a source of 95 FPS without a cap, 400 to 500 frames each. The neighbour column is the 95th percentile of the change between neighbouring gaps at the present call. Latency is the median from arrival to the present of a real frame.
+
+| Target | Mode | Source FPS | Outputs per second | Real frames per second | Neighbour | Latency |
+| --- | --- | --- | --- | --- | --- | --- |
+| 144 | whole | 71.9 | 143.8 | 72 | 0.14 ms | 19.3 ms |
+| 144 | grid | 94.3 | 144.0 | 21 | 0.22 ms | 24.5 ms |
+| 240 | whole | 79.8 | 239.4 | 80 | 0.17 ms | 21.1 ms |
+| 240 | grid | 89.6 | 239.8 | 21 | 0.14 ms | 26.2 ms |
+
+Replayed against the frame times of one Cyberpunk 2077 benchmark (70 to 105 FPS), the multiplier did not change at targets of 120 and 144, and changed 7 times in 64 s at 240. No game has run this mode.
+
 - Lay points one target interval apart over the arrival times of the game's frames. Each source interval shows the points inside it, each generated at its own position between the two frames. A point within an eighth of a step of the source shows the real frame. Otherwise that frame is not shown.
 - Ignore the profile's `multiplier`. The spacing alone decides how many outputs a source gets, so it is never more than the target needs. The models can make at most 5 outputs per source. When the source is too slow even for that, end every interval on its real frame and divide it evenly, as Fixed does. Do the same when a steady source divides into whole steps, so 60 to 120 shows every real frame.
 - After a pause, or a gap far beyond the usual interval, show the real frame at once and start again from it.
@@ -771,7 +789,7 @@ Follow `UncappedAutoCap` and `Swapchain::prepareSourceCap`. The cap bounds outpu
 - Show each output a constant delay after its time in the game. That delay must cover a whole source interval and the GPU work, so motion lags a fixed multiplier by about one output interval. Every 16 batches, take back what the slowest of them had to spare. Drop a batch only when it is late by more than it would show and its successor is finished.
 - A batch without a real frame releases its generated images with its last generated copy. Otherwise the next batch in that set could overwrite an image that is still being read.
 - A batch without a real frame gives its application image back when the worker starts it. The application's ID and timing go to the last output. A batch without outputs completes its ID in the layer.
-- Use whole multiples for presents with explicit timing and while the application waits for recent present IDs. Such a game follows our output times, and holding outputs for even motion would slow it further with every frame. `policy/src/lowest.rs` finds the lowest multiplier that reaches the target. It starts at 2× and rises when 14 of 16 source intervals average more than 5% too long. The cap hides whether the game could run faster, so after 5 seconds it tries one multiplier lower. Each failed try doubles that wait, up to 80 seconds. A game that waits for the very frame it presented slows down with every added output. A raise therefore has to bring at least half of the outputs it promises, or half of what is missing to the target, or it is undone after two windows that fall short.
+- Use the fixed scheduler for presents with explicit timing and while the application waits for recent present IDs. Such a game follows our output times, and holding outputs for even motion would slow it further with every frame. `policy/src/lowest.rs` starts at 2×. The cap hides whether the game could run faster, so after 5 seconds it tries one multiplier lower. Each failed try doubles that wait, up to 80 seconds. A game that waits for the very frame it presented slows down with every added output. A raise therefore has to bring at least half of the outputs it promises, or half of what is missing to the target, or it is undone after two windows that fall short.
 - A target needs room for four generated images in each batch, the most that the models make, four batches instead of three, and one more application image. At 2560×1440 in SDR that is 16 images or about 236 MB, where Fixed 2× needs 3. Changing between Fixed and a target rebuilds the private resources. A target set in a running game has no extra application image until its next swapchain, so it keeps three batches at most.
 
 The low-latency release needs the time at which each batch ends. The worker no longer waits for most batches here, because it still shows the one before. While it waits for an output time it therefore watches the next batches finish.
