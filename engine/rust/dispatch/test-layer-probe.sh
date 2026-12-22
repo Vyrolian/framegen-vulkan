@@ -13,14 +13,14 @@ case "$mode:$#" in
         if [[ $mode == --client-high ]]; then client_format=64; mode=--client; fi
         [[ -x $2 && -f $2 ]] || { echo "framegen-vulkan: expected an executable client" >&2; exit 2; }
         client=$(realpath -- "$2") ;;
-    :0|--wsi:1|--generated:1|--live:1|--replace:1|--passes:1|--modes:1|--recovery:1|--fp16:1|--shared:1|--overlap:1) ;;
+    :0|--wsi:1|--generated:1|--live:1|--replace:1|--vulkan12:1|--passes:1|--modes:1|--recovery:1|--fp16:1|--shared:1|--overlap:1) ;;
     *)
-        echo "usage: $0 [--wsi|--generated|--live|--replace|--passes|--modes|--recovery|--shared|--overlap|--overlap-lossless PATH|--fp16|--lossless PATH|--client PATH|--client-high PATH]" >&2
+        echo "usage: $0 [--wsi|--generated|--live|--replace|--vulkan12|--passes|--modes|--recovery|--shared|--overlap|--overlap-lossless PATH|--fp16|--lossless PATH|--client PATH|--client-high PATH]" >&2
         exit 2 ;;
 esac
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target"
-unset FGVK_RUST_CLIENT FGVK_RUST_TEST_ADAPTER FGVK_RUST_PROBE_GENERATE FGVK_RUST_PROBE_CONFIG FGVK_RUST_PROBE_MODES
+unset FGVK_RUST_PROBE_VULKAN12 FGVK_RUST_CLIENT FGVK_RUST_TEST_ADAPTER FGVK_RUST_PROBE_GENERATE FGVK_RUST_PROBE_CONFIG FGVK_RUST_PROBE_MODES
 if [[ -n $mode && $mode != --wsi ]]; then
     export FGVK_RUST_TEST_ADAPTER="$CARGO_TARGET_DIR/release/examples/libfgvk_backend_probe.so"
     test -f "$FGVK_RUST_TEST_ADAPTER" || {
@@ -142,7 +142,7 @@ for order in "$probe:$validation" "$validation:$probe"; do
     done
 done
 
-if [[ $mode == --client || $mode == --replace || $mode == --modes || $mode == --fp16 || $mode == --lossless ]]; then
+if [[ $mode == --client || $mode == --replace || $mode == --vulkan12 || $mode == --modes || $mode == --fp16 || $mode == --lossless ]]; then
     # Both the checked-in KHR client and the optional multi-queue X11 or
     # xdg-shell test clients use the independent route with oldSwapchain.
     if [[ $mode != --client ]]; then
@@ -172,6 +172,7 @@ if [[ $mode == --client || $mode == --replace || $mode == --modes || $mode == --
                 [[ -n $WAYLAND_DISPLAY && $WAYLAND_DISPLAY != "$2" ]]
                 # Allow Xwayland startup to finish before a native window maps.
                 sleep 0.5
+                if [[ $3 == --vulkan12 ]]; then export FGVK_RUST_PROBE_VULKAN12=1; fi
                 if [[ $3 == --modes ]]; then export FGVK_RUST_PROBE_MODES=1; fi
                 if [[ $3 != --client ]]; then exec "$FGVK_RUST_CLIENT" "$1"; fi
                 exec "$FGVK_RUST_CLIENT" 2
@@ -188,6 +189,7 @@ if [[ $mode == --client || $mode == --replace || $mode == --modes || $mode == --
                 check_count 'client requests no maintenance or timeline extensions$' 1
             fi
             case "$mode" in
+                --vulkan12) check_count 'client requests Vulkan 1[.]2 without synchronization2$' 1 ;;
                 --fp16) check_count 'attached encoding=Sdr8 fp16=true lossless=false ' 2 ;;
                 --lossless)
                     check_count 'attached encoding=Sdr8 fp16=false lossless=true ' 2

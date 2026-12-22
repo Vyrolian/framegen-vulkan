@@ -185,7 +185,7 @@ unsafe extern "system" fn create_instance(
                     !app.p_application_name.is_null()
                         && CStr::from_ptr(app.p_application_name) == c"fgvk-private-probe"
                 });
-            let independent = version >= vk::API_VERSION_1_3
+            let independent = version >= vk::API_VERSION_1_2
                 && !private_probe
                 && std::env::var_os("FGVK_RUST_CLIENT").is_some_and(|path| {
                     std::env::current_exe().is_ok_and(|exe| exe.as_os_str() == path)

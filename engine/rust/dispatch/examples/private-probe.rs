@@ -55,6 +55,7 @@ struct Client {
     queue: vk::Queue,
     family: u32,
     generate: bool,
+    legacy: bool,
     continuous: bool,
     passes: Option<khr::create_renderpass2::Device>,
 }
@@ -83,6 +84,7 @@ impl Client {
         family: u32,
         replacement: bool,
         provision: bool,
+        legacy: bool,
     ) -> Result<Self> {
         let generate = std::env::var("FGVK_RUST_PROBE_GENERATE").as_deref() == Ok("1");
         let render = std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-pass");
@@ -120,7 +122,9 @@ impl Client {
         if !provision {
             info = info.push_next(&mut maintenance);
         }
-        info = info.push_next(&mut sync);
+        if !legacy {
+            info = info.push_next(&mut sync);
+        }
         if replacement {
             info = info.push_next(&mut ids).push_next(&mut waits);
         } else if generate {
@@ -134,6 +138,7 @@ impl Client {
             let device = instance.create_device(physical, &info, None)?;
             Ok(Self {
                 generate,
+                legacy,
                 passes: render.then(|| khr::create_renderpass2::Device::new(instance, &device)),
                 continuous: matches!(
                     std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
@@ -198,7 +203,7 @@ impl Client {
             };
             // SAFETY: one complete acquired image and a primary recording command.
             unsafe {
-                if turn.is_multiple_of(2) {
+                if self.legacy || turn.is_multiple_of(2) {
                     let barrier = vk::ImageMemoryBarrier::default()
                         .old_layout(old)
                         .new_layout(new)
@@ -490,13 +495,21 @@ impl Client {
 fn run(replacement: bool) -> Result<()> {
     let mut script = live::Script::start()?;
     let entry = Entry::linked();
+    let legacy = replacement && std::env::var("FGVK_RUST_PROBE_VULKAN12").as_deref() == Ok("1");
+    if legacy {
+        println!("framegen-vulkan: client requests Vulkan 1.2 without synchronization2");
+    }
     let app = vk::ApplicationInfo::default()
         .application_name(if replacement {
             c"fgvk-replacement"
         } else {
             c"fgvk-private-probe"
         })
-        .api_version(vk::API_VERSION_1_3);
+        .api_version(if legacy {
+            vk::API_VERSION_1_2
+        } else {
+            vk::API_VERSION_1_3
+        });
     let modes = std::env::var("FGVK_RUST_PROBE_MODES").as_deref() == Ok("1");
     let provision = replacement && !modes;
     let mut names = vec![
@@ -583,7 +596,7 @@ fn run(replacement: bool) -> Result<()> {
         {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
-        let client = Client::new(&instance, physical, family, replacement, provision)?;
+        let client = Client::new(&instance, physical, family, replacement, provision, legacy)?;
         let batch = match std::env::var("FGVK_RUST_PROBE_BATCH") {
             Ok(value) => value
                 .parse::<usize>()

@@ -20,6 +20,7 @@ pub struct Commands {
 pub struct Physical {
     pub handle: vk::PhysicalDevice,
     pub vendor: u32,
+    pub api_version: u32,
     pub families: Vec<vk::QueueFamilyProperties>,
     pub extensions: Vec<vk::ExtensionProperties>,
 }
@@ -98,19 +99,20 @@ impl Commands {
             return Err(FAILED);
         }
         families.truncate(count as usize);
-        let vendor = if let Some(query) = self.properties {
+        let (vendor, api_version) = if let Some(query) = self.properties {
             let mut props = vk::PhysicalDeviceProperties2::default();
             // SAFETY: a live physical device and an initialized output header.
             unsafe { query(handle, &mut props) };
-            props.properties.vendor_id
+            (props.properties.vendor_id, props.properties.api_version)
         } else {
-            0
+            (0, 0)
         };
         // SAFETY: device and extension query share the same parent.
         let extensions = unsafe { enumerate(handle, self.extensions)? };
         Ok(Physical {
             handle,
             vendor,
+            api_version,
             families,
             extensions,
         })
@@ -136,9 +138,12 @@ impl Commands {
     }
 
     /// # Safety
-    /// Query only on the independent Vulkan 1.3 path.
+    /// The instance must request at least Vulkan 1.2.
     #[cfg(feature = "layer-probe")]
     pub(crate) unsafe fn attached_supported(&self, device: &Physical, fp16: bool) -> bool {
+        if device.api_version < vk::API_VERSION_1_2 {
+            return false;
+        }
         let Some(query) = self.features else {
             return false;
         };
@@ -270,15 +275,25 @@ mod tests {
         props: *mut vk::PhysicalDeviceProperties2<'_>,
     ) {
         // SAFETY: a valid output was supplied by inspect.
-        unsafe { (*props).properties.vendor_id = 0x1002 };
+        unsafe {
+            (*props).properties.vendor_id = 0x1002;
+            (*props).properties.api_version = vk::API_VERSION_1_2;
+        }
     }
 
     unsafe extern "system" fn features(
         _: vk::PhysicalDevice,
         features: *mut vk::PhysicalDeviceFeatures2<'_>,
     ) {
-        // SAFETY: maintenance_supported supplies this exact output chain.
+        // SAFETY: each query supplies one initialized feature structure.
         unsafe {
+            let head = (*features).p_next.cast::<vk::BaseOutStructure<'_>>();
+            if (*head).s_type == vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES {
+                (*features).features.shader_storage_image_extended_formats = vk::TRUE;
+                (*head.cast::<vk::PhysicalDeviceVulkan12Features<'_>>()).timeline_semaphore =
+                    vk::TRUE;
+                return;
+            }
             (*(*features)
                 .p_next
                 .cast::<vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT<'_>>())
@@ -335,6 +350,25 @@ mod tests {
                 >(create)),
                 _ => None,
             }
+        }
+    }
+
+    #[cfg(feature = "layer-probe")]
+    #[test]
+    fn attached_requires_physical_12_and_checks_fp16_independently() {
+        let parent = Instance {
+            handle: vk::Instance::from_raw(1),
+            get_proc: resolve,
+        };
+        OPTIONAL.set(true);
+        // SAFETY: the fake device exposes timelines and extended storage only.
+        unsafe {
+            let commands = Commands::load(&parent, vk::API_VERSION_1_2).unwrap();
+            let mut physical = commands.inspect(vk::PhysicalDevice::from_raw(7)).unwrap();
+            assert!(commands.attached_supported(&physical, false));
+            assert!(!commands.attached_supported(&physical, true));
+            physical.api_version = vk::API_VERSION_1_1;
+            assert!(!commands.attached_supported(&physical, false));
         }
     }
 
@@ -399,6 +433,10 @@ mod tests {
                 assert_eq!(physical.families.len(), 1);
                 assert_eq!(physical.families[0].queue_count, 4);
                 assert_eq!(physical.extensions[0].spec_version, 7);
+                assert_eq!(
+                    physical.api_version,
+                    if optional { vk::API_VERSION_1_2 } else { 0 }
+                );
                 assert_eq!(physical.vendor, if optional { 0x1002 } else { 0 });
                 assert_eq!(commands.maintenance_supported(&physical), optional);
             }
