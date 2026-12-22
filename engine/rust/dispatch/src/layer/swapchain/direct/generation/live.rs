@@ -400,80 +400,26 @@ impl Live {
         resample: bool,
     ) -> Turn {
         let selected = self.profiles.settings.snapshot(false);
-        let changed = match (&self.selected, &selected) {
-            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-            (None, None) => false,
-            _ => true,
-        };
         let mut now = release::now();
-        if changed {
-            let mut next = selected.as_ref().map_or_else(
-                || Profile {
-                    enabled: false,
-                    ..self.runtime.applied()
-                },
-                |entry| entry.profile(),
-            );
-            if selected.is_some() {
-                // None in the static baseline represents the original path,
-                // even when that path was configured explicitly.
-                next.startup.backend.dll =
-                    (next.startup.backend.dll != self.profiles.dll.as_deref()).then_some("changed");
-                next.device.gpu =
-                    (next.device.gpu != self.profiles.gpu.as_deref()).then_some("changed");
-                apply_quality(&mut next, self.profiles.builtin());
-            }
-            self.revision += 1;
-            let edit = self.runtime.edit(now.ns(), next, self.revision);
-            if let Some(unused) = edit.superseded {
-                // SAFETY: a superseded candidate has never received a source.
-                unsafe { unused.free(device) };
-            }
-            let p = edit.update.applied;
-            let _ = writeln!(std::io::stderr(),
-                "framegen-vulkan: live revision={} active={} multiplier={} target={} cap={} restart={} replacement={:?}",
-                self.revision, p.active(), p.resources.multiplier as usize, p.resources.target, p.effective_cap(),
-                edit.update.restart, edit.update.replacement);
-            self.selected = selected;
-        }
+        self.follow_settings(device, now, selected);
         let p = self.runtime.applied();
         let target = (p.resources.target > 0).then(|| f64::from(p.resources.target));
         let free = resample && even_grid();
         // Without a refresh limit, more than the display shows would wait.
         let shown = target.map(|t| self.auto.refresh().map_or(t, |hz| hz.min(t)));
-        let reflex = self.link.reflex.clone();
         // The game starts its frames on the beat. Without its own start time
         // a source goes by its arrival, which says less about its motion.
         let started = shown
             .filter(|_| resample && !free && p.active())
-            .and(reflex.as_ref())
+            .and(self.link.reflex.as_ref())
             .and_then(|r| r.started());
         let exact = started.is_some();
-        // The source cap divides the target, so every real frame meets the grid.
-        self.fixed = match target.filter(|_| p.active() && !free && !exact) {
-            Some(target) => {
-                let old = self.lowest.get();
-                let shown = self.auto.refresh().map_or(target, |hz| hz.min(target));
-                let new = self
-                    .lowest
-                    .source(now, shown, if resample { LOOSE } else { STRICT });
-                if new != old {
-                    self.runtime.pacing.reset_outputs();
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "framegen-vulkan: target={shown} multiplier={new} previous={old}"
-                    );
-                }
-                new
-            }
-            None => {
-                self.lowest = Lowest::default();
-                if exact {
-                    self.lowest.get()
-                } else {
-                    p.resources.multiplier as usize
-                }
-            }
+        self.fixed = if exact {
+            self.lowest = Lowest::default();
+            self.lowest.get()
+        } else {
+            let target = shown.filter(|_| p.active() && !free);
+            self.multiplier(now, target, resample)
         };
         let cap = self.auto.step(
             p.effective_cap(),
@@ -517,28 +463,22 @@ impl Live {
         let due = Time::from_ns(deadline.return_ns);
         let release = due + delay as u64;
         self.latency.source += 1;
-        let hold = self.latency.gpu(
-            now,
-            if delayed {
-                // The slowest source that still meets the target. Without a
-                // target, the cap already is that source.
-                match target.filter(|_| free) {
-                    None => interval,
-                    Some(_) => interval * p.resources.multiplier as u64,
-                }
-            } else {
-                0
-            },
-            self.token.take_returned(),
-        );
+        // The slowest source that still meets the target. Without a target,
+        // the cap already is that source.
+        let slowest = match target.filter(|_| free) {
+            _ if !delayed => 0,
+            None => interval,
+            Some(_) => interval * p.resources.multiplier as u64,
+        };
+        let hold = self.latency.gpu(now, slowest, self.token.take_returned());
         self.latency.delayed += u64::from(delay > 0 || hold > release);
         if gate {
             let next = delayed.then(|| release - interval);
             self.token.set_acquire(next, hold);
         }
-        self.batch = if let Some(target) = target.filter(|_| resample && p.active()) {
-            let target = shown.unwrap_or(target);
-            let limits = Limits {
+        let limits = shown
+            .filter(|_| resample && p.active())
+            .map(|target| Limits {
                 target,
                 multiplier: if free || exact {
                     p.resources.multiplier as usize
@@ -548,25 +488,8 @@ impl Live {
                 capacity: p.demand(),
                 whole: !free,
                 exact,
-            };
-            let batch = self.grid.source(started.unwrap_or(now), &limits);
-            if let Some(link) = self.link.reflex.as_ref().filter(|_| !free) {
-                let step = (1e9 / target) as u64;
-                let least = (target / cap.fps.max(1.0) + 0.95) as u64;
-                link.follow(self.grid.beat().map(|origin| Pace {
-                    origin,
-                    step_ns: step,
-                    least,
-                }));
-            }
-            Some(batch)
-        } else {
-            self.grid = Grid::default();
-            if let Some(link) = &self.link.reflex {
-                link.follow(None);
-            }
-            None
-        };
+            });
+        self.batch = self.resample(started.unwrap_or(now), limits);
         self.runtime.pacing.observe(
             now.ns(),
             if p.active() {
@@ -584,6 +507,90 @@ impl Live {
             source: self.latency.source,
             delayed,
         }
+    }
+
+    /// Apply a profile that was edited since the last source.
+    fn follow_settings(&mut self, device: &ash::Device, now: Time, selected: Option<Arc<Entry>>) {
+        let changed = match (&self.selected, &selected) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        };
+        if !changed {
+            return;
+        }
+        let mut next = selected.as_ref().map_or_else(
+            || Profile {
+                enabled: false,
+                ..self.runtime.applied()
+            },
+            |entry| entry.profile(),
+        );
+        if selected.is_some() {
+            // None in the static baseline represents the original path,
+            // even when that path was configured explicitly.
+            next.startup.backend.dll =
+                (next.startup.backend.dll != self.profiles.dll.as_deref()).then_some("changed");
+            next.device.gpu =
+                (next.device.gpu != self.profiles.gpu.as_deref()).then_some("changed");
+            apply_quality(&mut next, self.profiles.builtin());
+        }
+        self.revision += 1;
+        let edit = self.runtime.edit(now.ns(), next, self.revision);
+        if let Some(unused) = edit.superseded {
+            // SAFETY: a superseded candidate has never received a source.
+            unsafe { unused.free(device) };
+        }
+        let p = edit.update.applied;
+        let _ = writeln!(std::io::stderr(),
+            "framegen-vulkan: live revision={} active={} multiplier={} target={} cap={} restart={} replacement={:?}",
+            self.revision, p.active(), p.resources.multiplier as usize, p.resources.target, p.effective_cap(),
+            edit.update.restart, edit.update.replacement);
+        self.selected = selected;
+    }
+
+    /// Outputs per source. The source cap divides the target by it, so every
+    /// real frame meets the grid.
+    fn multiplier(&mut self, now: Time, target: Option<f64>, resample: bool) -> usize {
+        let Some(target) = target else {
+            self.lowest = Lowest::default();
+            return self.runtime.applied().resources.multiplier as usize;
+        };
+        let old = self.lowest.get();
+        let demand = if resample { LOOSE } else { STRICT };
+        let new = self.lowest.source(now, target, demand);
+        if new != old {
+            self.runtime.pacing.reset_outputs();
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: target={target} multiplier={new} previous={old}"
+            );
+        }
+        new
+    }
+
+    /// This source's outputs at the target rate. The beat goes back to the
+    /// limiter, so the game can start its next frame on it.
+    fn resample(&mut self, source: Time, limits: Option<Limits>) -> Option<resample::Batch> {
+        let link = self.link.reflex.as_ref();
+        let Some(limits) = limits else {
+            self.grid = Grid::default();
+            if let Some(link) = link {
+                link.follow(None);
+            }
+            return None;
+        };
+        let batch = self.grid.source(source, &limits);
+        if let Some(link) = link.filter(|_| limits.whole) {
+            let step_ns = (1e9 / limits.target) as u64;
+            let least = (limits.target / self.cap.max(1.0) + 0.95) as u64;
+            link.follow(self.grid.beat().map(|origin| Pace {
+                origin,
+                step_ns,
+                least,
+            }));
+        }
+        Some(batch)
     }
 
     // The cap's period in nanoseconds, or zero without a cap.

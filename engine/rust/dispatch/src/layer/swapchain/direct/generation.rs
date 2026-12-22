@@ -20,7 +20,7 @@ pub(super) use caller::Caller;
 mod fault;
 mod live;
 pub(in crate::layer) use live::Profiles;
-pub(super) use live::{Finished, Live};
+pub(super) use live::{Finished, Live, Turn};
 pub(super) mod color;
 use color::Color;
 use std::{io::Write, mem, path::Path, ptr, sync::Arc};
@@ -475,24 +475,86 @@ impl Generator {
         fault: Option<Interrupt>,
         caller: Option<&mut Caller<'_>>,
     ) -> Result<Option<usize>> {
-        let d = &owner.device;
         let mut count = plan.samples().len();
-        let context = self.context.as_mut().ok_or(FAILED)?;
+        let context = self.context.as_ref().ok_or(FAILED)?;
         let (index, signal) = context.source().ok_or(FAILED)?;
+        if owner.sharing.is_some() != caller.is_some() {
+            return Err(FAILED);
+        }
+        let set = caller.as_ref().map_or(0, |c| c.set);
+        let slot = caller.as_ref().map_or(index, |c| c.set);
+        let queue = caller.as_ref().map(|c| c.queue);
+        self.record_source(&owner.device, slot, index, source, extent)?;
+        let status = if fault == Some(Interrupt::SourceAllocation) {
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+        } else {
+            self.submit_source(owner, slot, signal, caller)
+        };
+        if crate::transport::allocation_error(status) {
+            // Neither submit was accepted. Keep the old source cursor.
+            let _ = writeln!(std::io::stderr(), "framegen-vulkan: source allocation failed before submission, presenting real frames");
+            return Ok(None);
+        }
+        status.result()?;
+        self.sources[slot].pending = true;
+        // The rejection probe has a single set. Set 1 is valid in a live ring.
+        let inject = fault == Some(Interrupt::RejectedBatch) && self.inputs == 1;
+        let set = if inject { 1 } else { set as u32 };
+        self.release = match self.schedule(owner, queue, plan, set, fault) {
+            Err(vk::Result::ERROR_INITIALIZATION_FAILED) if inject => {
+                // SAFETY: the source was accepted, and the provider submitted
+                // nothing for this set.
+                let released = unsafe { self.context.as_mut().ok_or(FAILED)?.abandon()? };
+                if released != signal {
+                    return Err(FAILED);
+                }
+                count = 0;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "framegen-vulkan: rejected batch abandoned source={signal}"
+                );
+                released
+            }
+            Err(error)
+                if error != vk::Result::ERROR_DEVICE_LOST
+                    && owner.backend.as_ref().is_some_and(Setup::live) =>
+            {
+                self.abandon(&owner.device, queue, signal)?;
+                return Ok(None);
+            }
+            Ok(_) if inject => return Err(FAILED),
+            other => other?,
+        };
+        self.inputs += 1;
+        self.generated += count as u64;
+        self.outputs = Outputs {
+            source: signal,
+            count,
+        };
+        if count != 0 && self.outputs.ready()? != self.release {
+            return Err(FAILED);
+        }
+        Ok(Some(count))
+    }
+
+    /// Record the copy of the application's image into the exchange.
+    fn record_source(
+        &mut self,
+        d: &ash::Device,
+        slot: usize,
+        index: usize,
+        source: vk::Image,
+        extent: vk::Extent2D,
+    ) -> Result<()> {
+        // The first source also stands in for its missing predecessor.
         let targets = if self.inputs == 0 {
             &self.images[..2]
         } else {
             &self.images[index..=index]
         };
-        let set = caller.as_ref().map_or(0, |c| c.set);
-        let slot = &mut self.sources[caller.as_ref().map_or(index, |c| c.set)];
-        let command = slot.command;
-        if owner.sharing.is_some() != caller.is_some() {
-            return Err(FAILED);
-        }
-        // SAFETY: the command pool matches the selected source family.
-        // Both paths order the copy after application waits, provider release
-        // and previous output reads, including across alternating callers.
+        let slot = &mut self.sources[slot];
+        // SAFETY: the fence proves that the command buffer is unused. Its
+        // pool matches the selected source family, and all images are live.
         unsafe {
             if slot.pending {
                 d.wait_for_fences(&[slot.fence], true, TIMEOUT)?;
@@ -500,131 +562,120 @@ impl Generator {
                 slot.pending = false;
             }
             d.begin_command_buffer(
-                command,
+                slot.command,
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-            copy::source(d, command, source, targets, extent);
-            d.end_command_buffer(command)?;
-            let queue = caller.as_ref().map(|c| c.queue);
-            let status = if fault == Some(Interrupt::SourceAllocation) {
-                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
-            } else if let Some(caller) = caller {
-                let status = caller.source(
-                    d.fp_v1_0().queue_submit,
-                    command,
+            copy::source(d, slot.command, source, targets, extent);
+            d.end_command_buffer(slot.command)
+        }
+    }
+
+    /// Both paths order the copy after application waits, provider release
+    /// and previous output reads, including across alternating callers.
+    fn submit_source(
+        &mut self,
+        owner: &Factory,
+        slot: usize,
+        signal: u64,
+        caller: Option<&mut Caller<'_>>,
+    ) -> vk::Result {
+        let slot = &self.sources[slot];
+        let submit = owner.device.fp_v1_0().queue_submit;
+        if let Some(caller) = caller {
+            // SAFETY: the caller holds access to its queue. The slot was
+            // just recorded, and its fence is unsignaled.
+            let status = unsafe {
+                caller.source(
+                    submit,
+                    slot.command,
                     slot.fence,
                     self.timeline,
                     self.release,
                     signal,
-                );
-                if status == vk::Result::SUCCESS {
-                    self.caller_sources += 1;
-                }
-                status
-            } else {
-                let semaphores = [self.timeline];
-                let waits = [self.release];
-                let signals = [signal];
-                let commands = [command];
-                let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
-                    .wait_semaphore_values(&waits)
-                    .signal_semaphore_values(&signals);
-                let submit = vk::SubmitInfo::default()
-                    .push_next(&mut timeline)
-                    .wait_semaphores(&semaphores)
-                    .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
-                    .command_buffers(&commands)
-                    .signal_semaphores(&semaphores);
-                crate::transport::retry_allocation(|| {
-                    owner.private.submit(
-                        d.fp_v1_0().queue_submit,
-                        &submit,
-                        slot.fence,
-                        crate::private::Tag::default(),
-                    )
-                })
+                )
             };
-            if crate::transport::allocation_error(status) {
-                // Neither submit was accepted. Keep the old source cursor.
-                let _ = writeln!(std::io::stderr(), "framegen-vulkan: source allocation failed before submission, presenting real frames");
-                return Ok(None);
+            if status == vk::Result::SUCCESS {
+                self.caller_sources += 1;
             }
-            status.result()?;
-            slot.pending = true;
-            // The rejection probe has a single set. Set 1 is valid in a live ring.
-            let inject = fault == Some(Interrupt::RejectedBatch) && self.inputs == 1;
-            let set = if inject { 1 } else { set as u32 };
-            let mut submit = |queue| match fault {
+            return status;
+        }
+        let semaphores = [self.timeline];
+        let waits = [self.release];
+        let signals = [signal];
+        let commands = [slot.command];
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&waits)
+            .signal_semaphore_values(&signals);
+        let info = vk::SubmitInfo::default()
+            .push_next(&mut timeline)
+            .wait_semaphores(&semaphores)
+            .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+            .command_buffers(&commands)
+            .signal_semaphores(&semaphores);
+        // SAFETY: as above, on the private queue that this device owns.
+        crate::transport::retry_allocation(|| unsafe {
+            owner
+                .private
+                .submit(submit, &info, slot.fence, crate::private::Tag::default())
+        })
+    }
+
+    /// Submit the generation. The caller's queue is never kept across
+    /// present calls.
+    fn schedule(
+        &mut self,
+        owner: &Factory,
+        queue: Option<vk::Queue>,
+        plan: Plan,
+        set: u32,
+        fault: Option<Interrupt>,
+    ) -> Result<u64> {
+        let context = self.context.as_mut().ok_or(FAILED)?;
+        // SAFETY: the source copy was accepted and signals the value that the
+        // provider waits for. The caller or the lock holds the queue.
+        let mut submit = |queue| unsafe {
+            match fault {
                 Some(Interrupt::ProviderSubmit(ordinal)) => {
                     fault::reject(ordinal, || context.schedule(queue, plan, set))
                 }
                 _ => context.schedule(queue, plan, set),
-            };
-            // Never cache this caller across present calls.
-            let scheduled = match queue {
-                Some(queue) => submit(queue),
-                None => owner.private.schedule(submit),
-            };
-            self.release = match scheduled {
-                Err(vk::Result::ERROR_INITIALIZATION_FAILED) if inject => {
-                    let released = context.abandon()?;
-                    if released != signal {
-                        return Err(FAILED);
-                    }
-                    count = 0;
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "framegen-vulkan: rejected batch abandoned source={signal}"
-                    );
-                    released
+            }
+        };
+        match queue {
+            Some(queue) => submit(queue),
+            None => owner.private.schedule(submit),
+        }
+    }
+
+    /// The source was accepted, but its generation was not. Only the provider
+    /// knows if the prepass or any outputs were submitted afterwards.
+    fn abandon(&mut self, d: &ash::Device, queue: Option<vk::Queue>, signal: u64) -> Result<()> {
+        // SAFETY: the source copy was accepted and signals this value.
+        match unsafe { self.context.as_mut().ok_or(FAILED)?.abandon() } {
+            Ok(value) if value == signal => {
+                self.release = value;
+                self.inputs += 1;
+                let _ = writeln!(std::io::stderr(), "framegen-vulkan: provider rejected before submission, abandoned source={value}");
+            }
+            Ok(_) => return Err(FAILED),
+            Err(vk::Result::ERROR_DEVICE_LOST) => return Err(vk::Result::ERROR_DEVICE_LOST),
+            Err(_) => {
+                self.quarantined = true;
+                // A partial batch has no reliable completion fence. Drain it
+                // while the caller still owns this queue. Private queues
+                // drain on retirement.
+                if let Some(queue) = queue {
+                    // SAFETY: the caller holds access to its live queue.
+                    unsafe { d.queue_wait_idle(queue)? };
                 }
-                Err(error)
-                    if error != vk::Result::ERROR_DEVICE_LOST
-                        && owner.backend.as_ref().is_some_and(Setup::live) =>
-                {
-                    // The source was accepted. Only the provider knows if
-                    // the prepass or any outputs were submitted afterwards.
-                    match context.abandon() {
-                        Ok(value) if value == signal => {
-                            self.release = value;
-                            self.inputs += 1;
-                            let _ = writeln!(std::io::stderr(), "framegen-vulkan: provider rejected before submission, abandoned source={value}");
-                        }
-                        Ok(_) => return Err(FAILED),
-                        Err(vk::Result::ERROR_DEVICE_LOST) => {
-                            return Err(vk::Result::ERROR_DEVICE_LOST)
-                        }
-                        Err(_) => {
-                            self.quarantined = true;
-                            // A partial batch has no reliable completion
-                            // fence. Drain it while the caller still owns
-                            // this queue. Private queues drain on retirement.
-                            if let Some(queue) = queue {
-                                d.queue_wait_idle(queue)?;
-                            }
-                            let _ = writeln!(
-                                std::io::stderr(),
-                                "framegen-vulkan: provider quarantined until swapchain retirement"
-                            );
-                        }
-                    }
-                    return Ok(None);
-                }
-                Ok(_) if inject => return Err(FAILED),
-                other => other?,
-            };
-            self.inputs += 1;
-            self.generated += count as u64;
-            self.outputs = Outputs {
-                source: signal,
-                count,
-            };
-            if count != 0 && self.outputs.ready()? != self.release {
-                return Err(FAILED);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "framegen-vulkan: provider quarantined until swapchain retirement"
+                );
             }
         }
-        Ok(Some(count))
+        Ok(())
     }
 
     pub(super) unsafe fn free(self, d: &ash::Device) {

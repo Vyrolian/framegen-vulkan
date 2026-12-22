@@ -5,7 +5,7 @@
 //! Only the worker touches lower images. One completion reserves one set
 //! until the worker has submitted the last read and returned its release.
 use super::super::{
-    generation::{Caller, Exchange, Finished, Generated, Live, Previous},
+    generation::{Caller, Exchange, Finished, Generated, Live, Previous, Turn},
     Bridge, Direct, Factory, Job, Lane, Pool, BATCHES,
 };
 use super::{
@@ -302,13 +302,7 @@ impl Producer {
         // reads its timing back. IDs have their own registry.
         let synchronous = metadata.timed();
         let mode = metadata.mode().unwrap_or(self.mode);
-        const FIFO_LATEST_READY: vk::PresentModeKHR = vk::PresentModeKHR::from_raw(1_000_361_000);
-        let replaceable = !synchronous
-            && mode == self.mode
-            && matches!(
-                mode,
-                vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX | FIFO_LATEST_READY
-            );
+        let replaceable = !synchronous && mode == self.mode && replaces(mode);
         // A changed mode must reach the driver with this frame's output, and
         // a target rate can leave a frame without one. Holding outputs for
         // even motion would slow a game that waits to see them.
@@ -317,115 +311,15 @@ impl Producer {
         self.mode = mode;
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
         let turn = self.live.reserve(&self.owner.device, true, resample);
-        let (arrival, deadline) = (turn.arrival, turn.deadline);
         // Recorded before any sleep below. The game may already wait on it.
-        if let Some((semaphore, value)) = mark.filter(|_| turn.delayed) {
-            let token = &self.live.token;
-            if token.kinds() & (Kind::Semaphore as u32 | Kind::PresentId as u32) == 0 {
-                GATE.record(
-                    token,
-                    Kind::LastSubmit,
-                    semaphore.as_raw(),
-                    value,
-                    turn.release,
-                    turn.hold,
-                    release::now(),
-                );
-            }
-        }
-        // DXVK gives every present an ID but waits on one only in FIFO modes.
-        let id = metadata.id().filter(|_| {
-            !turn.delayed
-                || !matches!(
-                    mode,
-                    vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
-                )
-        });
+        self.record_mark(mark, &turn);
         let (queue, swapchain) = (call.queue, call.swapchain);
-        let mut set = self.next;
-        let stage = with_stages(call.waits.len(), |masks| {
-            let (mut job, bridge) =
-                Direct::reserve_source(&self.owner, &self.pool, &mut self.bridges, &call)?;
-            let waits = if bridge.is_some() {
-                bridge.as_slice()
-            } else {
-                call.waits
-            };
-            let release = self.pool.submitted(Lane::Compute).ok_or(FAILED)?;
-            let mut caller = Caller {
-                queue: call.queue,
-                waits,
-                reuse: (release.0, self.releases[set]),
-                set,
-                accepted: None,
-            };
-            let run = self.live.run(
-                &self.owner,
-                self.extent,
-                self.sources[job.index() as usize],
-                Previous::Ring {
-                    pending: worker.pending(),
-                    release,
-                },
-                None,
-                Some(&mut caller),
-            );
-            if caller.accepted.is_some() {
-                call.consume_waits();
-            }
-            set = caller.set;
-            let count = run?;
-            // The caller may wait on its fence as soon as this call returns,
-            // so no later submission may name it. Everything it covers is
-            // consumed here, because the presented image belongs to the layer.
-            if let Some(point) = caller.accepted {
-                job.after_source(point);
-                if fence != vk::Fence::null() {
-                    // SAFETY: the caller holds access to its queue. The fence
-                    // follows the source copy that consumed the waits.
-                    crate::transport::retry_allocation(|| unsafe {
-                        (self.owner.device.fp_v1_0().queue_submit)(
-                            call.queue,
-                            0,
-                            std::ptr::null(),
-                            fence,
-                        )
-                    })
-                    .result()?;
-                }
-            } else {
-                // SAFETY: no source submission consumed these binaries.
-                unsafe { job.stage_for_compute(waits, masks, fence) }.result()?;
-            }
-            Ok((job, count))
-        });
-        let (job, count) = match stage {
+        let (job, count, set) = match self.stage(worker.pending(), &call, fence) {
             Ok(staged) => staged,
             Err(error) => return self.fail(error),
         };
         call.hand_off();
-        let generated = self.live.runtime.active().snapshot(set);
-        let resampled = self.live.resampled();
-        let (times, capped) = if resampled.is_some() {
-            ([arrival; MAX], false)
-        } else {
-            self.live.targets(deadline, count + 1)
-        };
-        let plan = Plan {
-            epoch: self.live.epoch(),
-            count,
-            generated,
-            times,
-            arrival,
-            capped,
-            set,
-            sets: self.live.sets(),
-            replaceable,
-            published: self.published.clone(),
-            source: turn.source,
-            finished: self.live.finished(),
-            resampled,
-        };
+        let plan = self.plan(count, set, &turn, replaceable);
         let overlap = (plan.released() || plan.resampled.is_some()) && !synchronous;
         if overlap {
             // Only accepted provider submissions can become replacement candidates.
@@ -440,6 +334,14 @@ impl Producer {
         } else {
             Frame::default()
         };
+        // DXVK gives every present an ID but waits on one only in FIFO modes.
+        let id = metadata.id().filter(|_| {
+            !turn.delayed
+                || !matches!(
+                    mode,
+                    vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
+                )
+        });
         if let Some(id) = metadata.id() {
             self.ids.accept(id);
         }
@@ -459,7 +361,7 @@ impl Producer {
         self.retainable = overlap;
         self.next = (set + 1) % self.live.sets();
         self.depth = self.depth.max(worker.depth());
-        if let Some(deadline) = deadline {
+        if let Some(deadline) = turn.deadline {
             wait_until(deadline);
         }
         let status = if synchronous {
@@ -483,4 +385,121 @@ impl Producer {
         }
         status
     }
+
+    /// The last submission before a present stands for the frame, until the
+    /// application waits on something more exact.
+    fn record_mark(&self, mark: Option<(vk::Semaphore, u64)>, turn: &Turn) {
+        let token = &self.live.token;
+        let exact = Kind::Semaphore as u32 | Kind::PresentId as u32;
+        if let Some((semaphore, value)) =
+            mark.filter(|_| turn.delayed && token.kinds() & exact == 0)
+        {
+            GATE.record(
+                token,
+                Kind::LastSubmit,
+                semaphore.as_raw(),
+                value,
+                turn.release,
+                turn.hold,
+                release::now(),
+            );
+        }
+    }
+
+    /// Submit the source and its generation. Returns the outputs and the set
+    /// that holds them.
+    fn stage(
+        &mut self,
+        pending: bool,
+        call: &present::Managed<'_>,
+        fence: vk::Fence,
+    ) -> Result<(Job, usize, usize)> {
+        with_stages(call.waits.len(), |masks| {
+            let (mut job, bridge) =
+                Direct::reserve_source(&self.owner, &self.pool, &mut self.bridges, call)?;
+            let waits = if bridge.is_some() {
+                bridge.as_slice()
+            } else {
+                call.waits
+            };
+            let release = self.pool.submitted(Lane::Compute).ok_or(FAILED)?;
+            let mut caller = Caller {
+                queue: call.queue,
+                waits,
+                reuse: (release.0, self.releases[self.next]),
+                set: self.next,
+                accepted: None,
+            };
+            let run = self.live.run(
+                &self.owner,
+                self.extent,
+                self.sources[job.index() as usize],
+                Previous::Ring { pending, release },
+                None,
+                Some(&mut caller),
+            );
+            if caller.accepted.is_some() {
+                call.consume_waits();
+            }
+            let count = run?;
+            // The caller may wait on its fence as soon as this call returns,
+            // so no later submission may name it. Everything it covers is
+            // consumed here, because the presented image belongs to the layer.
+            if let Some(point) = caller.accepted {
+                job.after_source(point);
+                if fence != vk::Fence::null() {
+                    // SAFETY: the caller holds access to its queue. The fence
+                    // follows the source copy that consumed the waits.
+                    crate::transport::retry_allocation(|| unsafe {
+                        (self.owner.device.fp_v1_0().queue_submit)(
+                            call.queue,
+                            0,
+                            std::ptr::null(),
+                            fence,
+                        )
+                    })
+                    .result()?;
+                }
+            } else {
+                // SAFETY: no source submission consumed these binaries.
+                unsafe { job.stage_for_compute(waits, masks, fence) }.result()?;
+            }
+            Ok((job, count, caller.set))
+        })
+    }
+
+    /// What the worker needs to show this batch.
+    fn plan(&mut self, count: usize, set: usize, turn: &Turn, replaceable: bool) -> Plan {
+        let generated = self.live.runtime.active().snapshot(set);
+        let resampled = self.live.resampled();
+        let (times, capped) = if resampled.is_some() {
+            ([turn.arrival; MAX], false)
+        } else {
+            self.live.targets(turn.deadline, count + 1)
+        };
+        Plan {
+            epoch: self.live.epoch(),
+            count,
+            generated,
+            times,
+            arrival: turn.arrival,
+            capped,
+            set,
+            sets: self.live.sets(),
+            replaceable,
+            published: self.published.clone(),
+            source: turn.source,
+            finished: self.live.finished(),
+            resampled,
+        }
+    }
+}
+
+/// Modes in which a newer frame may replace one that waits.
+fn replaces(mode: vk::PresentModeKHR) -> bool {
+    const FIFO_LATEST_READY: vk::PresentModeKHR = vk::PresentModeKHR::from_raw(1_000_361_000);
+    matches!(
+        mode,
+        vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX | FIFO_LATEST_READY
+    )
 }

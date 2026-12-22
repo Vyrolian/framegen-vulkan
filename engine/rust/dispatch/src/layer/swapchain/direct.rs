@@ -102,6 +102,65 @@ pub(super) struct Direct {
     failure: Option<Status>,
 }
 
+/// One output's copy into a lower image.
+struct Recording<'a> {
+    device: &'a ash::Device,
+    gpu: Option<&'a gpu::Queries>,
+    transfer: Option<&'a copy::TransferBuffer>,
+    /// The queue family that hands the image to the compositor.
+    foreign: Option<u32>,
+    extent: vk::Extent2D,
+    source: vk::Image,
+    target: vk::Image,
+    slot: usize,
+    generated: bool,
+}
+
+impl Recording<'_> {
+    fn record(
+        &self,
+        command: vk::CommandBuffer,
+        readback: Option<&readback::Readback>,
+    ) -> Result<()> {
+        let d = self.device;
+        // A cached transfer command is submitted again.
+        let flags = if self.transfer.is_some() {
+            vk::CommandBufferUsageFlags::empty()
+        } else {
+            vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
+        };
+        let destination = match (self.foreign, readback) {
+            (Some(family), _) => copy::Destination::Foreign(family),
+            (None, Some(_)) => copy::Destination::Readback,
+            (None, None) => copy::Destination::Present,
+        };
+        // SAFETY: the caller owns this unused command buffer. Both images
+        // stay live until its slot retires.
+        unsafe {
+            d.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default().flags(flags))?;
+            if let Some(gpu) = self.gpu {
+                gpu.begin(d, command, self.slot, self.generated);
+            }
+            copy::transfer(
+                d,
+                command,
+                self.source,
+                self.target,
+                self.extent,
+                destination,
+                copy::Method::output(self.transfer, self.generated),
+            );
+            if let Some(gpu) = self.gpu {
+                gpu.end(d, command, self.slot);
+            }
+            if let Some(readback) = readback {
+                readback.record(d, command, self.target);
+            }
+            d.end_command_buffer(command)
+        }
+    }
+}
+
 fn slot_for(frame: u64) -> usize {
     (frame % SLOTS as u64) as usize
 }
@@ -198,128 +257,116 @@ impl Direct {
         generated: bool,
     ) -> Result<(CopyTarget, bool)> {
         self.recycle()?;
-        let slot = slot_for(self.copies);
+        let number = slot_for(self.copies);
+        self.resources.slots[number].generated = generated;
+        let (index, suboptimal) = self.acquire(acquire, handle, number)?;
         let d = &self.owner.device;
-        let r = &mut self.resources.slots[slot];
-        r.generated = generated;
-        // SAFETY: unused slots start with unsignaled fences. Reuse requires
-        // the recycling above. Lower indices own their presentation waits.
-        unsafe {
-            let mut index = 0;
-            let mixed = self.resources.transfer.is_some();
-            let access = self.pool.swapchain();
-            let begun = std::time::Instant::now();
-            // Poll without a timeout. The application's own commands on this
-            // swapchain wait for each attempt.
-            let status = transfers::poll(
-                || {
-                    if let Some(output) = &self.resources.direct {
-                        return output.acquire(r.acquired, &mut index);
-                    }
-                    if !mixed {
-                        return access.with(|| {
-                            acquire(d.handle(), handle, 0, r.acquired, r.ready, &mut index)
-                        });
-                    }
-                    // As in tryAcquireLowerLocked, without a fence. Rollback
-                    // drains the semaphore at retirement.
-                    let none = vk::Fence::null();
-                    self.owner
-                        .private
-                        .schedule(|_| {
-                            Ok(access.with(|| {
-                                acquire(d.handle(), handle, 0, r.acquired, none, &mut index)
-                            }))
-                        })
-                        .unwrap_or_else(|error| error)
-                },
-                || {
-                    self.resources.stopping.load(Ordering::Acquire)
-                        || !mixed && begun.elapsed().as_nanos() >= u128::from(TIMEOUT)
-                },
-                std::thread::sleep,
-            );
-            if !matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
-                return Err(status);
-            }
-            self.outstanding = Some((slot, index));
-            self.unconsumed = true;
-            if let Some(trace) = &mut self.trace {
-                trace.copy_acquired();
-            }
-            if self.interrupt == Some(Interrupt::Acquired) && self.copies == 3 {
-                return Err(Status::ERROR_OUT_OF_DATE_KHR);
-            }
-            let target = self
-                .resources
-                .targets
-                .get_mut(index as usize)
-                .ok_or(FAILED)?;
-            if target.pending {
+        let target = self
+            .resources
+            .targets
+            .get_mut(index as usize)
+            .ok_or(FAILED)?;
+        if target.pending {
+            // SAFETY: the accepted presentation of this image signals its
+            // fence, and nothing else uses it.
+            unsafe {
                 d.wait_for_fences(&[target.presented], true, TIMEOUT)?;
                 d.reset_fences(&[target.presented])?;
-                target.pending = false;
-                self.completed += 1;
             }
-            let record = |cmd, readback: Option<&readback::Readback>| -> Result<()> {
-                d.begin_command_buffer(
-                    cmd,
-                    &vk::CommandBufferBeginInfo::default().flags(if mixed {
-                        vk::CommandBufferUsageFlags::empty()
-                    } else {
-                        vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
-                    }),
-                )?;
-                if let Some(gpu) = &self.resources.gpu {
-                    gpu.begin(d, cmd, slot, generated);
-                }
-                copy::transfer(
-                    d,
-                    cmd,
-                    source,
-                    target.image,
-                    self.extent,
-                    if self.resources.direct.is_some() {
-                        copy::Destination::Foreign(self.owner.family)
-                    } else if readback.is_some() {
-                        copy::Destination::Readback
-                    } else {
-                        copy::Destination::Present
-                    },
-                    copy::Method::output(self.resources.transfer.as_ref(), generated),
-                );
-                if let Some(gpu) = &self.resources.gpu {
-                    gpu.end(d, cmd, slot);
-                }
-                if let Some(readback) = readback {
-                    readback.record(d, cmd, target.image);
-                }
-                d.end_command_buffer(cmd)?;
-                Ok(())
-            };
-            let command = if mixed {
-                r.transfer_command(
+            target.pending = false;
+            self.completed += 1;
+        }
+        let recording = Recording {
+            device: d,
+            gpu: self.resources.gpu.as_ref(),
+            transfer: self.resources.transfer.as_ref(),
+            foreign: self.resources.direct.is_some().then_some(self.owner.family),
+            extent: self.extent,
+            source,
+            target: target.image,
+            slot: number,
+            generated,
+        };
+        let slot = &mut self.resources.slots[number];
+        let command = if self.resources.transfer.is_some() {
+            // SAFETY: recycle retired the last use of this slot.
+            unsafe {
+                slot.transfer_command(
                     &self.owner,
                     self.resources.epoch,
                     source,
                     target.image,
-                    |cmd| record(cmd, None),
+                    |command| recording.record(command, None),
                 )?
-            } else {
-                record(r.command, r.readback.as_ref())?;
-                r.command
-            };
-            Ok((
-                CopyTarget {
-                    index,
-                    command,
-                    fence: r.copy,
-                    acquired: r.acquired,
-                    copied: target.copied,
-                },
-                status == Status::SUBOPTIMAL_KHR,
-            ))
+            }
+        } else {
+            recording.record(slot.command, slot.readback.as_ref())?;
+            slot.command
+        };
+        let copy = CopyTarget {
+            index,
+            command,
+            fence: slot.copy,
+            acquired: slot.acquired,
+            copied: target.copied,
+        };
+        Ok((copy, suboptimal))
+    }
+
+    /// Poll without a timeout. The application's own commands on this
+    /// swapchain wait for each attempt.
+    fn acquire(
+        &mut self,
+        acquire: vk::PFN_vkAcquireNextImageKHR,
+        handle: vk::SwapchainKHR,
+        number: usize,
+    ) -> Result<(u32, bool)> {
+        let d = &self.owner.device;
+        let slot = &self.resources.slots[number];
+        let mixed = self.resources.transfer.is_some();
+        let access = self.pool.swapchain();
+        // As in tryAcquireLowerLocked, mixed output takes no fence. Rollback
+        // drains the semaphore at retirement.
+        let fence = if mixed { vk::Fence::null() } else { slot.ready };
+        let mut index = 0;
+        // SAFETY: unused slots start with unsignaled fences. Reuse requires
+        // the recycling before this call.
+        let lower = |index: &mut u32| unsafe {
+            access.with(|| acquire(d.handle(), handle, 0, slot.acquired, fence, index))
+        };
+        let begun = std::time::Instant::now();
+        let status = transfers::poll(
+            || {
+                if let Some(output) = &self.resources.direct {
+                    // SAFETY: as above. This semaphore has no pending signal.
+                    return unsafe { output.acquire(slot.acquired, &mut index) };
+                }
+                if !mixed {
+                    return lower(&mut index);
+                }
+                self.owner
+                    .private
+                    .schedule(|_| Ok(lower(&mut index)))
+                    .unwrap_or_else(|error| error)
+            },
+            || {
+                self.resources.stopping.load(Ordering::Acquire)
+                    || !mixed && begun.elapsed().as_nanos() >= u128::from(TIMEOUT)
+            },
+            std::thread::sleep,
+        );
+        if !matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
+            return Err(status);
         }
+        self.outstanding = Some((number, index));
+        self.unconsumed = true;
+        if let Some(trace) = &mut self.trace {
+            trace.copy_acquired();
+        }
+        if self.interrupt == Some(Interrupt::Acquired) && self.copies == 3 {
+            return Err(Status::ERROR_OUT_OF_DATE_KHR);
+        }
+        Ok((index, status == Status::SUBOPTIMAL_KHR))
     }
 
     fn present(&mut self, state: &State, call: present::Managed<'_>) -> Status {

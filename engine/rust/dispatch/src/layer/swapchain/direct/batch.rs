@@ -9,7 +9,7 @@ use super::{
     output::{id::Metadata, Mailbox},
     slots::{Slots, MAX},
     timing::{wait_until, Clock, INTERVAL},
-    Direct, Interrupt, Job, Result, State, FAILED, UNSUPPORTED,
+    Direct, Interrupt, Job, Request, Result, State, FAILED, UNSUPPORTED,
 };
 use crate::{
     layer::{
@@ -19,7 +19,7 @@ use crate::{
     present, release,
 };
 use ash::vk::{self, Result as Status};
-use fgvk_policy::resample::Display;
+use fgvk_policy::resample::{Batch, Display};
 use std::{
     io::Write,
     sync::Arc,
@@ -68,6 +68,22 @@ struct Group {
     /// Output times at a target rate.
     display: Display,
     watched: pipeline::Watched,
+}
+
+/// What one source shows.
+struct Show {
+    generated: usize,
+    /// The real frame follows the generated ones.
+    real: bool,
+    resampled: Option<Batch>,
+    /// None paces by the clock.
+    slots: Option<Slots>,
+}
+
+impl Show {
+    fn outputs(&self, sources: usize) -> usize {
+        self.generated + if self.real { sources } else { 0 }
+    }
 }
 
 impl Group {
@@ -124,132 +140,44 @@ impl Group {
 
     /// Returns the number of generated outputs presented.
     fn deliver(&mut self, frame: Option<&pipeline::Plan>) -> Result<usize> {
-        let d = &mut self.direct;
-        if !self.delayed && d.interrupt == Some(Interrupt::Late) && d.copies > 0 {
-            if let Some(deadline) = self.deadline {
-                wait_until(deadline + Duration::from_nanos(INTERVAL * 2));
-                self.delayed = true;
-            }
-        }
+        self.inject_delay();
         self.operation = "generation";
-        let mut generated = if let Some(plan) = frame {
-            plan.count
-        } else if d.resources.generator.is_some() {
-            let source = self.jobs[0].as_ref().ok_or(FAILED)?.index();
-            d.generate(source, None)?
-        } else {
-            0
+        let mut show = match frame {
+            Some(plan) => match self.prepare(plan)? {
+                Some(show) => show,
+                None => return Ok(0),
+            },
+            None => self.generate()?,
         };
-        let mut resampled = frame.and_then(|plan| plan.resampled);
-        let mut real = resampled.is_none_or(|batch| batch.real);
-        let mut outputs = generated + if real { self.len } else { 0 };
-        let deadline = if outputs == 1 { None } else { self.deadline };
-        let mut slots = if let Some(plan) = frame {
-            self.operation = "readiness";
-            match plan.prepare(
-                &d.owner.device,
-                self.previous_start,
-                &mut self.display,
-                &self.watched,
-            )? {
-                pipeline::Outcome::Show(slots) => Some(slots),
-                pipeline::Outcome::CatchUp(slots) => {
-                    if let Some(trace) = &d.trace {
-                        trace.skipped(generated, Skip::Replaced);
-                    }
-                    (generated, outputs) = (0, 1);
-                    Some(slots)
-                }
-                pipeline::Outcome::RealOnly => {
-                    if let Some(trace) = &d.trace {
-                        trace.skipped(generated, Skip::Readiness);
-                    }
-                    generated = 0;
-                    (real, resampled) = (true, None);
-                    outputs = 1;
-                    Some(Slots::new([Instant::now(); MAX], 1, false, None))
-                }
-                pipeline::Outcome::Replace => {
-                    if let Some(trace) = &d.trace {
-                        trace.skipped(generated, Skip::Replaced);
-                    }
-                    let job = self.jobs[0].take().ok_or(FAILED)?;
-                    // SAFETY: no lower acquire or copy has started. The job
-                    // owns the source dependency and any graphics handoff.
-                    unsafe { job.release(&[], vk::Fence::null()) }.result()?;
-                    self.settle(self.metadata.id(), false);
-                    return Ok(0);
-                }
-            }
-        } else if let Some(Exchange::Live(live)) = &mut d.resources.generator {
-            if generated > 0 {
-                self.operation = "readiness";
-                live.observe_ready(&d.owner.device, deadline.is_some())?;
-            }
-            let (times, capped) = live.targets(deadline, outputs);
-            Some(Slots::new(times, outputs, !capped, self.previous_start))
-        } else {
-            None
-        };
-        if !real {
-            // Generation read its own copy of the source.
-            let job = self.jobs[0].take().ok_or(FAILED)?;
-            // SAFETY: as above. This source has no output of its own.
-            unsafe { job.release(&[], vk::Fence::null()) }.result()?;
+        let generated = show.generated;
+        let outputs = show.outputs(self.len);
+        if !show.real {
+            // Generation read its own copy of the source, which has no output
+            // of its own.
+            self.release_source()?;
             if outputs == 0 {
                 self.settle(self.metadata.id(), false);
             }
         }
         // The output that carries the application's ID and timing.
-        let last = if real {
+        let last = if show.real {
             generated
         } else {
             outputs.saturating_sub(1)
         };
-        let d = &mut self.direct;
-        let mut targets = slots
+        let mut targets = show
+            .slots
             .is_none()
-            .then(|| self.clock.targets(deadline, outputs));
+            .then(|| self.clock.targets(self.spacing(outputs), outputs));
         for index in 0..outputs {
             // A live deadline starts acquisition. Keep the semaphore-backed
             // copy adjacent to its present, including the final real image.
-            if let Some(slots) = slots.as_mut() {
-                self.operation = "recycle";
-                d.recycle()?;
-                let target = slots.target(index, self.previous_start);
-                let target = frame.map_or(target, |p| {
-                    p.clamp(target, if index > 0 { self.previous_start } else { None })
-                });
-                if let Some(trace) = &mut d.trace {
-                    trace.scheduled(target);
-                }
-                if let Some(plan) = frame.filter(|_| resampled.is_some()) {
-                    plan.watch(&d.owner.device, target, &mut self.watched)?;
-                }
-                wait_until(target);
+            if let Some(slots) = &mut show.slots {
+                self.wait_slot(slots, index, frame, show.resampled.is_some())?;
             }
-            if let Some(trace) = &mut d.trace {
-                trace.copy_begin();
-            }
-            let (mut request, suboptimal) = if index < generated {
-                self.operation = "generated-copy";
-                d.copy_generated(
-                    self.acquire,
-                    self.handle,
-                    index,
-                    frame.map(|p| &p.generated),
-                    index + 1 == outputs,
-                )?
-            } else {
-                self.operation = "real-copy";
-                let job = self.jobs[index - generated].take().ok_or(FAILED)?;
-                d.copy_job(self.acquire, self.handle, job, &[])?
-            };
-            if let Some(trace) = &mut d.trace {
-                trace.copy_submitted();
-            }
-            let metadata = self.metadata.output(index, last);
-            request.metadata = metadata;
+            let (mut request, suboptimal) =
+                self.copy_output(frame, index, generated, index + 1 == outputs)?;
+            request.metadata = self.metadata.output(index, last);
             if let Some(targets) = &mut targets {
                 self.clock.dispatch(targets.next().ok_or(FAILED)?);
             } else {
@@ -260,63 +188,234 @@ impl Group {
             } else {
                 "real-present"
             };
-            let trace = d.trace.take();
-            if index == last && !trace.as_ref().is_some_and(|t| t.observes()) {
-                if let Some(sampler) = &mut d.sampler {
-                    sampler.before_present();
-                }
+            if index == last {
+                self.sample();
             }
-            if let Some(mode) = metadata.mode() {
-                self.mode = mode;
-            }
-            let tearing = self.mode == vk::PresentModeKHR::IMMEDIATE;
-            let ordinal = d.copies;
-            let submit = || {
-                let output = d.resources.direct.as_deref();
-                let reply = request.on_private(
-                    &d.owner.private,
-                    &d.pool,
-                    self.present,
-                    output.map(|o| (o, tearing)),
-                );
-                if reply.enqueued() {
-                    self.submitted_ids += u64::from(metadata.identified());
-                    self.submitted_modes += u64::from(metadata.has_mode());
-                }
-                d.record(reply)
-            };
-            let status = match &trace {
-                Some(t) => t.present(
-                    ordinal,
-                    if index < generated { index + 1 } else { 0 },
-                    submit,
-                ),
-                None => submit(),
-            };
-            d.trace = trace;
-            if let (Some(ids), Some(id)) = (&self.ids, metadata.id()) {
-                if matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
-                    ids.settle(id, true);
-                }
-            }
-            if status == Status::SUBOPTIMAL_KHR || (status == Status::SUCCESS && suboptimal) {
-                d.pool.report(Status::SUBOPTIMAL_KHR);
-            } else {
-                status.result()?;
-            }
+            let ordinal = if index < generated { index + 1 } else { 0 };
+            self.present_output(request, suboptimal, ordinal)?;
         }
-        if let Some(Exchange::Live(live)) = &mut d.resources.generator {
+        if let Some(Exchange::Live(live)) = &mut self.direct.resources.generator {
             live.delivered(generated);
         }
         if let (Some(_), Some(at)) = (frame, self.previous_start) {
             let at = release::time(at);
-            match resampled {
+            match show.resampled {
                 Some(batch) if outputs > 0 => self.display.sent(at, batch.step_ns),
                 Some(_) => {}
                 None => self.display.shown(at),
             }
         }
         Ok(generated)
+    }
+
+    fn inject_delay(&mut self) {
+        let d = &self.direct;
+        if !self.delayed && d.interrupt == Some(Interrupt::Late) && d.copies > 0 {
+            if let Some(deadline) = self.deadline {
+                wait_until(deadline + Duration::from_nanos(INTERVAL * 2));
+                self.delayed = true;
+            }
+        }
+    }
+
+    /// One output alone has nothing to space.
+    fn spacing(&self, outputs: usize) -> Option<Instant> {
+        self.deadline.filter(|_| outputs != 1)
+    }
+
+    /// Generate and schedule on this thread.
+    fn generate(&mut self) -> Result<Show> {
+        let d = &mut self.direct;
+        let generated = if d.resources.generator.is_some() {
+            let source = self.jobs[0].as_ref().ok_or(FAILED)?.index();
+            d.generate(source, None)?
+        } else {
+            0
+        };
+        let mut show = Show {
+            generated,
+            real: true,
+            resampled: None,
+            slots: None,
+        };
+        let outputs = show.outputs(self.len);
+        let deadline = self.spacing(outputs);
+        let d = &mut self.direct;
+        if let Some(Exchange::Live(live)) = &mut d.resources.generator {
+            if generated > 0 {
+                self.operation = "readiness";
+                live.observe_ready(&d.owner.device, deadline.is_some())?;
+            }
+            let (times, capped) = live.targets(deadline, outputs);
+            show.slots = Some(Slots::new(times, outputs, !capped, self.previous_start));
+        }
+        Ok(show)
+    }
+
+    /// Schedule a batch that the producer already submitted. None means that
+    /// a newer frame replaces all of it.
+    fn prepare(&mut self, plan: &pipeline::Plan) -> Result<Option<Show>> {
+        self.operation = "readiness";
+        let outcome = plan.prepare(
+            &self.direct.owner.device,
+            self.previous_start,
+            &mut self.display,
+            &self.watched,
+        )?;
+        let skipped = |skip| {
+            if let Some(trace) = &self.direct.trace {
+                trace.skipped(plan.count, skip);
+            }
+        };
+        let real = plan.resampled.is_none_or(|batch| batch.real);
+        Ok(Some(match outcome {
+            pipeline::Outcome::Show(slots) => Show {
+                generated: plan.count,
+                real,
+                resampled: plan.resampled,
+                slots: Some(slots),
+            },
+            pipeline::Outcome::CatchUp(slots) => {
+                skipped(Skip::Replaced);
+                Show {
+                    generated: 0,
+                    real,
+                    resampled: plan.resampled,
+                    slots: Some(slots),
+                }
+            }
+            pipeline::Outcome::RealOnly => {
+                skipped(Skip::Readiness);
+                let slots = Slots::new([Instant::now(); MAX], 1, false, None);
+                Show {
+                    generated: 0,
+                    real: true,
+                    resampled: None,
+                    slots: Some(slots),
+                }
+            }
+            pipeline::Outcome::Replace => {
+                skipped(Skip::Replaced);
+                self.release_source()?;
+                self.settle(self.metadata.id(), false);
+                return Ok(None);
+            }
+        }))
+    }
+
+    /// Give the source back without showing it.
+    fn release_source(&mut self) -> Result<()> {
+        let job = self.jobs[0].take().ok_or(FAILED)?;
+        // SAFETY: no copy of this source has started. The job owns the source
+        // dependency and any graphics handoff.
+        unsafe { job.release(&[], vk::Fence::null()) }.result()
+    }
+
+    fn wait_slot(
+        &mut self,
+        slots: &mut Slots,
+        index: usize,
+        frame: Option<&pipeline::Plan>,
+        resampled: bool,
+    ) -> Result<()> {
+        self.operation = "recycle";
+        let d = &mut self.direct;
+        d.recycle()?;
+        let target = slots.target(index, self.previous_start);
+        let target = frame.map_or(target, |p| {
+            p.clamp(target, if index > 0 { self.previous_start } else { None })
+        });
+        if let Some(trace) = &mut d.trace {
+            trace.scheduled(target);
+        }
+        if let Some(plan) = frame.filter(|_| resampled) {
+            plan.watch(&d.owner.device, target, &mut self.watched)?;
+        }
+        wait_until(target);
+        Ok(())
+    }
+
+    fn copy_output(
+        &mut self,
+        frame: Option<&pipeline::Plan>,
+        index: usize,
+        generated: usize,
+        end: bool,
+    ) -> Result<(Request, bool)> {
+        let d = &mut self.direct;
+        if let Some(trace) = &mut d.trace {
+            trace.copy_begin();
+        }
+        let copied = if index < generated {
+            self.operation = "generated-copy";
+            d.copy_generated(
+                self.acquire,
+                self.handle,
+                index,
+                frame.map(|p| &p.generated),
+                end,
+            )?
+        } else {
+            self.operation = "real-copy";
+            let job = self.jobs[index - generated].take().ok_or(FAILED)?;
+            d.copy_job(self.acquire, self.handle, job, &[])?
+        };
+        if let Some(trace) = &mut d.trace {
+            trace.copy_submitted();
+        }
+        Ok(copied)
+    }
+
+    /// The sampler stands in for a trace that sees the display.
+    fn sample(&mut self) {
+        let d = &mut self.direct;
+        if !d.trace.as_ref().is_some_and(|t| t.observes()) {
+            if let Some(sampler) = &mut d.sampler {
+                sampler.before_present();
+            }
+        }
+    }
+
+    /// `ordinal` counts the generated outputs from one. Zero is the real one.
+    fn present_output(&mut self, request: Request, suboptimal: bool, ordinal: usize) -> Result<()> {
+        let d = &mut self.direct;
+        let metadata = request.metadata;
+        let trace = d.trace.take();
+        if let Some(mode) = metadata.mode() {
+            self.mode = mode;
+        }
+        let tearing = self.mode == vk::PresentModeKHR::IMMEDIATE;
+        let copies = d.copies;
+        let submit = || {
+            let output = d.resources.direct.as_deref();
+            let reply = request.on_private(
+                &d.owner.private,
+                &d.pool,
+                self.present,
+                output.map(|o| (o, tearing)),
+            );
+            if reply.enqueued() {
+                self.submitted_ids += u64::from(metadata.identified());
+                self.submitted_modes += u64::from(metadata.has_mode());
+            }
+            d.record(reply)
+        };
+        let status = match &trace {
+            Some(t) => t.present(copies, ordinal, submit),
+            None => submit(),
+        };
+        d.trace = trace;
+        if let (Some(ids), Some(id)) = (&self.ids, metadata.id()) {
+            if matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
+                ids.settle(id, true);
+            }
+        }
+        if status == Status::SUBOPTIMAL_KHR || (status == Status::SUCCESS && suboptimal) {
+            d.pool.report(Status::SUBOPTIMAL_KHR);
+            Ok(())
+        } else {
+            status.result()
+        }
     }
 
     fn settle(&self, id: Option<u64>, presented: bool) {
