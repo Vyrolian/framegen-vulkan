@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Attached provider. Only the probe loads a local adapter.
+//! Attached provider. Lossless Scaling runs in Rust. Optical flow and the
+//! experimental FP16 conversion still use a local C++ adapter.
 use crate::loader::SetDeviceData;
 use ash::vk::{self, Result as Status};
+use fgvk_backend::{
+    lossless::{self, Model, Quality},
+    Exchange,
+};
 use fgvk_policy::Plan;
 use libloading::Library;
-use std::{ffi::c_void, mem, path::Path, ptr, sync::Arc};
+use std::{ffi::c_void, io::Write, mem, path::Path, ptr, sync::Arc};
+mod native;
+
+pub use fgvk_backend::Encoding;
 
 type Handle = *mut c_void;
 type Open = unsafe extern "C" fn(*const Attach, *const Parameters, *mut Handle) -> Status;
@@ -32,26 +40,6 @@ pub struct Attach {
     pub sets: u32,
     pub flow: f32,
     pub performance: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum Encoding {
-    Sdr8 = 0,
-    SdrHighPrecision = 1,
-    ScRgbLinear = 2,
-    Hdr10Pq = 3,
-}
-
-impl Encoding {
-    pub const fn format(self) -> vk::Format {
-        match self {
-            Self::Sdr8 => vk::Format::R8G8B8A8_UNORM,
-            Self::SdrHighPrecision | Self::ScRgbLinear | Self::Hdr10Pq => {
-                vk::Format::R16G16B16A16_SFLOAT
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +153,27 @@ impl Provider {
         info: &Attach,
         options: Options<'_>,
     ) -> Result<Context, Status> {
+        // SAFETY: both implementations have the same contract.
+        unsafe {
+            match native::open(info, options)? {
+                Some(context) => Ok(Context {
+                    inner: Inner::Native(Box::new(context)),
+                    cursor: Cursor::default(),
+                }),
+                None => self.attach_bridge(info, options),
+            }
+        }
+    }
+
+    /// The C++ adapter, whichever algorithm is selected.
+    ///
+    /// # Safety
+    /// The contract of attach_with.
+    pub unsafe fn attach_bridge(
+        self: &Arc<Self>,
+        info: &Attach,
+        options: Options<'_>,
+    ) -> Result<Context, Status> {
         let parameters = options.parameters()?;
         let mut handle = ptr::null_mut();
         // SAFETY: caller upholds the borrowed resource contract and the DLL
@@ -174,8 +183,7 @@ impl Provider {
             return Err(Status::ERROR_INITIALIZATION_FAILED);
         }
         Ok(Context {
-            provider: self.clone(),
-            handle,
+            inner: Inner::Bridge(self.clone(), handle),
             cursor: Cursor::default(),
         })
     }
@@ -202,14 +210,18 @@ impl Cursor {
     }
 }
 
+enum Inner {
+    Native(Box<fgvk_backend::Context>),
+    Bridge(Arc<Provider>, Handle),
+}
+
 #[must_use = "explicitly close after proving GPU completion"]
 pub struct Context {
-    provider: Arc<Provider>,
-    handle: Handle,
+    inner: Inner,
     cursor: Cursor,
 }
 
-// SAFETY: v2 contexts are transferable under exclusive ownership. Scheduling
+// SAFETY: both kinds of context are transferable under exclusive ownership. Scheduling
 // establishes a new queue scope on the calling thread for each invocation.
 unsafe impl Send for Context {}
 
@@ -235,17 +247,22 @@ impl Context {
             .advance(Some(plan))
             .ok_or(Status::ERROR_UNKNOWN)?;
         let samples = plan.samples();
-        // SAFETY: timestamps are borrowed only during this synchronous call.
+        // SAFETY: the caller's contract covers both. Timestamps are borrowed
+        // only during this synchronous call.
         unsafe {
-            (self.provider.schedule)(
-                self.handle,
-                queue,
-                samples.as_ptr(),
-                samples.len() as u32,
-                set,
-            )
+            match &mut self.inner {
+                Inner::Native(context) => {
+                    let released = context
+                        .schedule(queue, samples, set as usize)
+                        .map_err(native::report)?;
+                    debug_assert_eq!(released, next.released);
+                }
+                Inner::Bridge(provider, handle) => {
+                    (provider.schedule)(*handle, queue, samples.as_ptr(), samples.len() as u32, set)
+                        .result()?
+                }
+            }
         }
-        .result()?;
         self.cursor = next;
         Ok(self.cursor.released)
     }
@@ -255,26 +272,38 @@ impl Context {
     /// refuses a partial batch. Retire on error without further scheduling.
     pub unsafe fn abandon(&mut self) -> Result<u64, Status> {
         let next = self.cursor.advance(None).ok_or(Status::ERROR_UNKNOWN)?;
-        // SAFETY: only the adapter can authorize consuming this source.
-        unsafe { (self.provider.abandon)(self.handle) }.result()?;
+        match &mut self.inner {
+            Inner::Native(context) => drop(context.abandon().map_err(native::report)?),
+            // SAFETY: only the adapter can authorize consuming this source.
+            Inner::Bridge(provider, handle) => unsafe { (provider.abandon)(*handle) }.result()?,
+        }
         self.cursor = next;
         Ok(self.cursor.released)
     }
 
     pub fn ready(&self) -> Result<bool, Status> {
-        // SAFETY: the context cannot be shared across threads or scheduled while borrowed.
-        match unsafe { (self.provider.ready)(self.handle) } {
-            Status::SUCCESS => Ok(true),
-            Status::NOT_READY => Ok(false),
-            error => Err(error),
+        match &self.inner {
+            Inner::Native(context) => context.ready().map_err(native::report),
+            // SAFETY: the context cannot be shared across threads or scheduled while borrowed.
+            Inner::Bridge(provider, handle) => match unsafe { (provider.ready)(*handle) } {
+                Status::SUCCESS => Ok(true),
+                Status::NOT_READY => Ok(false),
+                error => Err(error),
+            },
         }
     }
 
     /// # Safety
     /// Wait for completion of all work using this context first.
     pub unsafe fn close(self) -> Result<(), Status> {
-        // SAFETY: the caller has established completion. Consumes the handle.
-        unsafe { (self.provider.close)(self.handle) }.result()
+        match self.inner {
+            Inner::Native(context) => {
+                drop(context);
+                Ok(())
+            }
+            // SAFETY: the caller has established completion. Consumes the handle.
+            Inner::Bridge(provider, handle) => unsafe { (provider.close)(handle) }.result(),
+        }
     }
 }
 

@@ -62,6 +62,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fgvk-backend"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "libloading",
+]
+
+[[package]]
 name = "fgvk-config"
 version = "0.1.0"
 dependencies = [
@@ -75,6 +83,7 @@ name = "fgvk-dispatch"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "fgvk-backend",
  "fgvk-config",
  "fgvk-policy",
  "libc",

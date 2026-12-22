@@ -1,4 +1,4 @@
 [workspace]
-members = ["policy", "config", "dispatch", "layer"]
-default-members = ["policy", "config", "dispatch"]
+members = ["policy", "config", "backend", "dispatch", "layer"]
+default-members = ["policy", "config", "backend", "dispatch"]
 resolver = "2"
