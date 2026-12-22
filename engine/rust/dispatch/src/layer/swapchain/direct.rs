@@ -130,8 +130,13 @@ impl Factory {
                 Err(std::env::VarError::NotPresent) => None,
                 Err(_) => return Err(UNSUPPORTED),
             };
+            let backend = generation::Setup::new(instance, physical, lower, group_size)?;
+            let group_size = backend
+                .as_ref()
+                .map(|setup| setup.capacity + 1)
+                .or(group_size);
             Ok(Arc::new(Self {
-                backend: generation::Setup::new(instance, physical, lower, group_size)?,
+                backend,
                 group_size,
                 interrupt: Mutex::new(interrupt),
                 device,
@@ -278,7 +283,7 @@ struct Storage {
     targets: Vec<Destination>,
     slots: [CopySlot; SLOTS],
     staged: Vec<vk::Fence>,
-    generator: Option<generation::Generator>,
+    generator: Option<generation::Exchange>,
 }
 
 #[derive(Default)]
@@ -289,6 +294,7 @@ struct CopySlot {
     copy: vk::Fence,
     ready: vk::Fence,
     readback: Option<readback::Readback>,
+    generated: bool,
 }
 
 impl CopySlot {
@@ -424,12 +430,7 @@ impl Storage {
                 allocate_image(factory, &desc, &mut self.sources, &mut self.allocations)?;
             }
             if let Some(setup) = &factory.backend {
-                self.generator.get_or_insert_default().allocate(
-                    factory,
-                    setup,
-                    app,
-                    &mut self.allocations,
-                )?;
+                self.generator = Some(generation::Exchange::create(factory, setup, app, count)?);
             }
         }
         Ok(())
@@ -518,6 +519,7 @@ impl Direct {
                     d,
                     self.drained,
                     self.interrupt == Some(Interrupt::RejectedBatch),
+                    slot.generated,
                 )?;
             }
         }
@@ -538,7 +540,8 @@ impl Direct {
             self.drain_oldest()?;
         }
         let d = &self.owner.device;
-        let r = &self.resources.slots[slot];
+        let r = &mut self.resources.slots[slot];
+        r.generated = generated;
         // SAFETY: unused slots start with unsignaled fences. Reuse requires
         // a drain above. Lower indices own their presentation waits separately.
         unsafe {

@@ -2,6 +2,9 @@
 // Copyright (C) 2026 Vyrolian
 //! Controlled Xlib transfer client for the explicit Rust layer. Run only
 //! inside the separate headless server started by test-layer-probe.sh.
+#[path = "private-probe/live.rs"]
+mod live;
+
 use ash::{
     ext, khr,
     vk::{self, ImageLayout as Layout, Result as Status},
@@ -62,6 +65,12 @@ enum Cycle {
     Ahead,
 }
 
+enum Source<'a> {
+    Fixed(usize),
+    Editing(&'a mut live::Script),
+    Stable,
+}
+
 impl Client {
     unsafe fn new(
         instance: &ash::Instance,
@@ -95,8 +104,10 @@ impl Client {
             let device = instance.create_device(physical, &info, None)?;
             Ok(Self {
                 generate,
-                continuous: std::env::var("FGVK_RUST_PROBE_FAULT").as_deref()
-                    == Ok("generated-stream"),
+                continuous: matches!(
+                    std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
+                    Ok("generated-stream" | "generated-live")
+                ),
                 swaps: khr::swapchain::Device::new(instance, &device),
                 maintenance: ext::swapchain_maintenance1::Device::new(instance, &device),
                 queue: device.get_device_queue(family, 0),
@@ -213,7 +224,7 @@ impl Client {
         &self,
         info: &vk::SwapchainCreateInfoKHR<'_>,
         cycle: Cycle,
-        batch: usize,
+        mut source: Source<'_>,
     ) -> Result<()> {
         let d = &self.device;
         // SAFETY: this process owns all handles. On an error it terminates the
@@ -304,6 +315,9 @@ impl Client {
                 _ => 3,
             };
             for turn in 0..FRAMES {
+                if let Source::Editing(script) = &mut source {
+                    script.before_frame(turn)?;
+                }
                 let (index, rendered) = match ahead.take() {
                     Some(frame) => frame,
                     None => render(turn)?,
@@ -320,19 +334,26 @@ impl Client {
                     .wait_semaphores(slice::from_ref(&rendered))
                     .results(&mut result);
                 group += 1;
-                let boundary = if self.continuous {
-                    turn > 0
-                } else if self.generate {
-                    turn % 2 == 1
-                } else {
-                    group == batch
+                let interval = match &source {
+                    Source::Editing(_) => None,
+                    Source::Stable => Some(1_000_000_000 / live::FINAL_CAP),
+                    Source::Fixed(batch) => {
+                        let boundary = if self.continuous {
+                            turn > 0
+                        } else if self.generate {
+                            turn % 2 == 1
+                        } else {
+                            group == *batch
+                        };
+                        boundary.then_some(*batch as u64 * 1_000_000_000 / 60)
+                    }
                 };
-                if boundary && first.is_none() {
+                if interval.is_some() && first.is_none() {
                     first = Some(Instant::now());
                 }
                 let outcome = self.swaps.queue_present(self.queue, &present);
-                if boundary {
-                    let required = complete * (batch as u64 * 1_000_000_000 / 60);
+                if let Some(interval) = interval {
+                    let required = complete * interval;
                     if first.unwrap().elapsed().as_nanos() < u128::from(required) {
                         eprintln!("framegen-vulkan: early source return at frame {turn}");
                         return Err(INVALID);
@@ -409,6 +430,7 @@ impl Client {
 }
 
 fn run() -> Result<()> {
+    let mut script = live::Script::start()?;
     let entry = Entry::linked();
     let app = vk::ApplicationInfo::default()
         .application_name(c"fgvk-private-probe")
@@ -527,18 +549,24 @@ fn run() -> Result<()> {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
         let checked = info.image_usage(readback);
-        client.cycle(
-            if matches!(cycle, Cycle::Normal | Cycle::Suboptimal)
-                && std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() != Ok("generated-reject")
-            {
-                &info
-            } else {
-                &checked
-            },
-            cycle,
-            batch,
-        )?;
-        client.cycle(&checked, Cycle::Normal, batch)?;
+        if let Some(script) = script.as_mut() {
+            client.cycle(&checked, Cycle::Normal, Source::Editing(script))?;
+            client.cycle(&checked, Cycle::Normal, Source::Stable)?;
+            println!("framegen-vulkan: live profile probe complete");
+        } else {
+            client.cycle(
+                if matches!(cycle, Cycle::Normal | Cycle::Suboptimal)
+                    && std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() != Ok("generated-reject")
+                {
+                    &info
+                } else {
+                    &checked
+                },
+                cycle,
+                Source::Fixed(batch),
+            )?;
+            client.cycle(&checked, Cycle::Normal, Source::Fixed(batch))?;
+        }
         client.device.destroy_device(None);
         surfaces.destroy_surface(surface, None);
         instance.destroy_instance(None);

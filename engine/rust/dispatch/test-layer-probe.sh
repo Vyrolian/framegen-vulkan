@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Vyrolian
-# Opt-in Linux 64-bit hardware test. Only --wsi and --generated create surfaces.
+# Opt-in Linux 64-bit hardware test. Surface tests require an explicit mode.
 set -euo pipefail
-if (( $# > 1 )) || [[ $# == 1 && $1 != --wsi && $1 != --generated ]]; then
-    echo "usage: $0 [--wsi|--generated]" >&2
+if (( $# > 1 )) || [[ $# == 1 && $1 != --wsi && $1 != --generated && $1 != --live ]]; then
+    echo "usage: $0 [--wsi|--generated|--live]" >&2
     exit 2
 fi
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target"
-unset FGVK_RUST_TEST_ADAPTER FGVK_RUST_PROBE_GENERATE
-if [[ ${1:-} == --generated ]]; then
+unset FGVK_RUST_TEST_ADAPTER FGVK_RUST_PROBE_GENERATE FGVK_RUST_PROBE_CONFIG
+if [[ ${1:-} == --generated || ${1:-} == --live ]]; then
     export FGVK_RUST_TEST_ADAPTER="$CARGO_TARGET_DIR/release/examples/libfgvk_backend_probe.so"
     test -f "$FGVK_RUST_TEST_ADAPTER" || {
         echo 'framegen-vulkan: run test-backend-probe.sh first' >&2
@@ -138,10 +138,18 @@ if [[ $# == 1 ]]; then
     ulimit -c 0
     cases=(xcb xlib wayland private acquired copied worker cancelled ahead enqueued suboptimal retry drain batch2 batch3 late batch5 batch-failure)
     if [[ $1 == --generated ]]; then cases=(generated2 generated3 generated4 generated5 generated-failure generated-stream generated-reject); fi
+    if [[ $1 == --live ]]; then
+        cases=(generated-live)
+        unset FGVK_PROFILE FGVK_PROFILE_FALLBACK FGVK_USE_DEFAULT_PROFILE
+    fi
     for order in "$probe:$validation" "$validation:$probe"; do
         for wsi in "${cases[@]}"; do
             case "$wsi" in
                 generated-failure|generated-reject) group=4 ;;
+                generated-live)
+                    group=0
+                    directory=$(mktemp -d "$out/live.XXXXXXXX")
+                    export FGVK_RUST_PROBE_CONFIG="$directory/profile.toml" ;;
                 generated-stream) group=5 ;;
                 generated*) group=${wsi#generated} ;;
                 batch2) group=2 ;;
@@ -181,6 +189,25 @@ if [[ $# == 1 ]]; then
                     exit 1
                 }
             case "$wsi" in
+                generated-live)
+                    check_count 'live profile probe complete$' 1
+                    check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
+                    check_count 'live revision=1 active=true multiplier=2 cap=0 restart=false' 1
+                    check_count 'live revision=[23] active=false' 2
+                    check_count 'live revision=4 active=true multiplier=3 cap=30 restart=false' 1
+                    check_count 'live revision=5 active=true multiplier=3 cap=20 restart=true' 1
+                    check_count 'live revision=6 active=true multiplier=3 cap=20 restart=false replacement=Private' 1
+                    check_count 'live committed revision=6$' 1
+                    check_count 'live history=9 bypassed=4 batches=11 generated=20 replacements=1$' 1
+                    check_count 'live history=3 bypassed=0 batches=21 generated=42 replacements=0$' 1
+                    check_count 'provider inputs=16 generated=18 release=40$' 1
+                    check_count 'provider inputs=4 generated=2 release=9$' 1
+                    check_count 'provider inputs=24 generated=42 release=69$' 1
+                    check_count 'copies=44 timeline=24 retired=44$' 1
+                    check_count 'copies=66 timeline=24 retired=66$' 1
+                    check_count 'lower verified=44 pixels=2534400$' 1
+                    check_count 'lower verified=66 pixels=3801600$' 1
+                    check_count 'private lower image released|provider close failed|replacement retry' 0 ;;
                 generated-reject)
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
                     check_count 'rejected batch abandoned source=3$' 1
@@ -297,7 +324,7 @@ if [[ $# == 1 ]]; then
             fi
             check_count 'probe swapchain destroy' "$created"
             check_chain 1 1
-            grep -E 'framegen-vulkan: (native|managed|private images|lower verified|worker joined|batch size|provider inputs)' "$log"
+            grep -E 'framegen-vulkan: (native|managed|private images|lower verified|worker joined|batch size|provider inputs|live )' "$log"
         done
     done
 fi

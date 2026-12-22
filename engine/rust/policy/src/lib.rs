@@ -78,6 +78,10 @@ impl Ordered {
         }
     }
 
+    pub fn warming_up(&self) -> bool {
+        self.warmup != 0
+    }
+
     /// Report only history actually submitted to the backend.
     pub fn history_submitted(&mut self) {
         self.warmup = self.warmup.saturating_sub(1);

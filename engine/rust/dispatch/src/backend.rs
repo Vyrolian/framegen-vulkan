@@ -159,8 +159,8 @@ impl Context {
         Ok(self.cursor.released)
     }
 
-    pub fn ready(&mut self) -> Result<bool, Status> {
-        // SAFETY: exclusive access to an open context.
+    pub fn ready(&self) -> Result<bool, Status> {
+        // SAFETY: the context cannot be shared across threads or scheduled while borrowed.
         match unsafe { (self.provider.ready)(self.handle) } {
             Status::SUCCESS => Ok(true),
             Status::NOT_READY => Ok(false),

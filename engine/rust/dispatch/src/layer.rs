@@ -100,6 +100,7 @@ macro_rules! proc_address {
 }
 
 mod barrier;
+mod settings;
 mod swapchain;
 
 unsafe extern "system" fn instance_proc(instance: vk::Instance, name: *const c_char) -> Proc {

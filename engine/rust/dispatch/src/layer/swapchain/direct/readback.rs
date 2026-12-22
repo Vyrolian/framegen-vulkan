@@ -14,6 +14,7 @@ pub(super) struct Readback {
     extent: vk::Extent3D,
     bytes: usize,
     bgra: bool,
+    live: bool,
     generation: Option<(usize, bool)>,
 }
 
@@ -30,6 +31,7 @@ impl Readback {
             height,
             depth: 1,
         };
+        self.live = factory.backend.as_ref().is_some_and(|s| s.live());
         self.generation = factory
             .backend
             .as_ref()
@@ -112,8 +114,16 @@ impl Readback {
         }
     }
 
-    pub(super) unsafe fn verify(&self, d: &ash::Device, frame: u64, rejected: bool) -> Result<()> {
-        let (frame, tolerance) = if let Some((size, true)) = self.generation {
+    pub(super) unsafe fn verify(
+        &self,
+        d: &ash::Device,
+        frame: u64,
+        rejected: bool,
+        generated: bool,
+    ) -> Result<()> {
+        let (frame, tolerance) = if self.live {
+            (5, u8::from(generated))
+        } else if let Some((size, true)) = self.generation {
             (5, u8::from(!frame.is_multiple_of(size as u64)))
         } else if let Some((size, false)) = self.generation {
             // Map the fallback real copy and all later outputs past the

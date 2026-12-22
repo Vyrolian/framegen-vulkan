@@ -4,6 +4,7 @@
 //! Fixed diagnostic groups of supplied or generated outputs. The same boxed state
 //! moves between the producer and the sole lower image owner.
 use super::{
+    generation::Exchange,
     output::Mailbox,
     timing::{wait_until, Clock, INTERVAL},
     Direct, Interrupt, Job, Result, State, FAILED, TIMEOUT, UNSUPPORTED,
@@ -79,15 +80,26 @@ impl Group {
         };
         let outputs = self.len + generated;
         let deadline = if outputs == 1 { None } else { self.deadline };
-        let targets = self.clock.targets(deadline, outputs);
-        for (index, target) in targets.enumerate() {
+        let live_targets = match &mut d.resources.generator {
+            Some(Exchange::Live(live)) => Some(live.targets(deadline, outputs)),
+            _ => None,
+        };
+        let mut targets = live_targets
+            .is_none()
+            .then(|| self.clock.targets(deadline, outputs));
+        for index in 0..outputs {
             let (request, suboptimal) = if index < generated {
                 d.copy_generated(self.acquire, self.handle, index)?
             } else {
                 let job = self.jobs[index - generated].take().ok_or(FAILED)?;
                 d.copy_job(self.acquire, self.handle, job, &[])?
             };
-            self.clock.dispatch(target);
+            if let Some(times) = &live_targets {
+                wait_until(times[index]);
+            } else {
+                self.clock
+                    .dispatch(targets.as_mut().and_then(Iterator::next).ok_or(FAILED)?);
+            }
             let reply = request.on_private(&d.owner.private, &d.pool, self.present);
             let status = d.record(reply);
             if status == Status::SUBOPTIMAL_KHR || (status == Status::SUCCESS && suboptimal) {
@@ -95,6 +107,9 @@ impl Group {
             } else {
                 status.result()?;
             }
+        }
+        if let Some(Exchange::Live(live)) = &mut d.resources.generator {
+            live.delivered(generated);
         }
         Ok(())
     }
@@ -182,14 +197,14 @@ impl Scheduled {
     fn send(&mut self) -> Result<()> {
         let worker = self.worker.as_mut().ok_or(FAILED)?;
         let mut group = self.group.take().ok_or(FAILED)?;
-        let outputs = group.len
-            + group
-                .direct
-                .resources
-                .generator
-                .as_ref()
-                .map_or(0, |g| g.count());
-        group.deadline = (outputs == self.size).then(|| group.clock.reserve(self.size));
+        group.deadline = match &mut group.direct.resources.generator {
+            Some(Exchange::Live(live)) => live.reserve(&group.direct.owner.device),
+            Some(Exchange::Scripted(g)) if group.len + g.count() == self.size => {
+                Some(group.clock.reserve(self.size))
+            }
+            None if group.len == self.size => Some(group.clock.reserve(self.size)),
+            _ => None,
+        };
         let deadline = group.deadline;
         worker.submit(group)?;
         if let Some(deadline) = deadline {
@@ -233,7 +248,9 @@ impl Scheduled {
     pub fn finish(mut self) -> Result<Direct> {
         self.join()?;
         let group = self.group.take().ok_or(FAILED)?;
-        group.clock.report(self.size);
+        if !matches!(group.direct.resources.generator, Some(Exchange::Live(_))) {
+            group.clock.report(self.size);
+        }
         Ok(group.direct)
     }
 }

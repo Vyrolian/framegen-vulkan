@@ -8,7 +8,12 @@ use super::{
 };
 use crate::backend::{Attach, Context, Provider};
 use ash::vk::{self, Handle, ImageUsageFlags as Usage};
-use fgvk_policy::Plan;
+use fgvk_policy::{
+    profile::{Multiplier, Resources},
+    Plan,
+};
+mod live;
+use live::{Live, Profiles};
 use std::{io::Write, mem, path::Path, ptr, sync::Arc};
 
 const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
@@ -21,11 +26,16 @@ pub(super) struct Setup {
     format: vk::PFN_vkGetPhysicalDeviceFormatProperties,
     instance_proc: vk::PFN_vkGetInstanceProcAddr,
     device_proc: vk::PFN_vkGetDeviceProcAddr,
-    capacity: usize,
+    pub(super) capacity: usize,
+    profiles: Option<Profiles>,
     pub(super) continuous: bool,
 }
 
 impl Setup {
+    pub(super) fn live(&self) -> bool {
+        self.profiles.is_some()
+    }
+
     pub(super) unsafe fn new(
         instance: &loader::Instance,
         physical: vk::PhysicalDevice,
@@ -35,7 +45,14 @@ impl Setup {
         if std::env::var("FGVK_RUST_PROBE_GENERATE").as_deref() != Ok("1") {
             return Ok(None);
         }
-        let capacity = size.ok_or(UNSUPPORTED)? - 1;
+        let profiles = std::env::var_os("FGVK_RUST_PROBE_CONFIG")
+            .map(|path| Profiles::open(path.into()))
+            .transpose()?;
+        let capacity = match (&profiles, size) {
+            (Some(p), None) => p.startup.reserved(),
+            (None, Some(n)) => n - 1,
+            _ => return Err(UNSUPPORTED),
+        };
         let path = option_env!("FGVK_RUST_TEST_ADAPTER").ok_or(UNSUPPORTED)?;
         // SAFETY: the probe build pins its own v1 library and the parent
         // remains live until all descendants retire.
@@ -67,6 +84,7 @@ impl Setup {
                 instance_proc,
                 device_proc: lower.get_proc,
                 capacity,
+                profiles,
                 continuous: std::env::var("FGVK_RUST_PROBE_FAULT").as_deref()
                     == Ok("generated-stream"),
             }))
@@ -78,6 +96,7 @@ impl Setup {
 pub(super) struct Generator {
     context: Option<Context>,
     images: Vec<vk::Image>,
+    allocations: Vec<vk::DeviceMemory>,
     commands: vk::CommandPool,
     command: vk::CommandBuffer,
     timeline: vk::Semaphore,
@@ -88,16 +107,33 @@ pub(super) struct Generator {
 }
 
 impl Generator {
-    pub(super) fn allocate(
+    fn create(
+        factory: &Factory,
+        setup: &Setup,
+        format: vk::Format,
+        extent: vk::Extent2D,
+        resources: Resources,
+    ) -> Result<Self> {
+        let mut result = Self::default();
+        if let Err(error) = result.allocate(factory, setup, format, extent, resources) {
+            // SAFETY: no source was submitted on this unpublished exchange.
+            unsafe { result.free(&factory.device) };
+            return Err(error);
+        }
+        Ok(result)
+    }
+
+    fn allocate(
         &mut self,
         factory: &Factory,
         setup: &Setup,
-        app: &vk::SwapchainCreateInfoKHR<'_>,
-        allocations: &mut Vec<vk::DeviceMemory>,
+        format: vk::Format,
+        extent: vk::Extent2D,
+        resources: Resources,
     ) -> Result<()> {
         self.continuous = setup.continuous;
         let d = &factory.device;
-        let extent = app.image_extent;
+        let capacity = resources.multiplier as usize - 1;
         // SAFETY: all queries and allocations use downstream dispatch. Storage
         // owns every allocation even if a later step fails.
         unsafe {
@@ -115,7 +151,7 @@ impl Generator {
             {
                 return Err(UNSUPPORTED);
             }
-            for format in [app.image_format, FORMAT] {
+            for format in [format, FORMAT] {
                 let mut props = vk::FormatProperties::default();
                 (setup.format)(setup.physical, format, &mut props);
                 let flags = props.optimal_tiling_features;
@@ -136,7 +172,7 @@ impl Generator {
                 .mip_levels(1)
                 .array_layers(1)
                 .samples(vk::SampleCountFlags::TYPE_1);
-            for i in 0..2 + setup.capacity {
+            for i in 0..2 + capacity {
                 let transfer = if i < 2 {
                     Usage::TRANSFER_DST
                 } else {
@@ -146,7 +182,7 @@ impl Generator {
                     factory,
                     &desc.usage(Usage::SAMPLED | Usage::STORAGE | transfer),
                     &mut self.images,
-                    allocations,
+                    &mut self.allocations,
                 )?;
             }
             self.commands = d.create_command_pool(
@@ -166,7 +202,7 @@ impl Generator {
                 None,
             )?;
             let mut destinations = [vk::Image::null(); 12];
-            destinations[..setup.capacity].copy_from_slice(&self.images[2..]);
+            destinations[..capacity].copy_from_slice(&self.images[2..]);
             self.context = Some(setup.provider.attach(&Attach {
                 size: Attach::SIZE,
                 family: factory.family,
@@ -180,10 +216,10 @@ impl Generator {
                 destinations,
                 timeline: self.timeline,
                 extent,
-                capacity: setup.capacity as u32,
+                capacity: capacity as u32,
                 sets: 1,
-                flow: 1.0,
-                performance: 0,
+                flow: 1.0 / resources.scale,
+                performance: u32::from(resources.lighter),
             })?);
         }
         Ok(())
@@ -202,10 +238,10 @@ impl Generator {
         owner: &Factory,
         extent: vk::Extent2D,
         source: vk::Image,
+        plan: Plan,
         reject: bool,
     ) -> Result<usize> {
         let d = &owner.device;
-        let plan = Plan::fixed(self.count()).map_err(|_| FAILED)?;
         let mut count = plan.samples().len();
         let context = self.context.as_mut().ok_or(FAILED)?;
         let (index, signal) = context.source().ok_or(FAILED)?;
@@ -309,6 +345,64 @@ impl Generator {
             for image in self.images {
                 d.destroy_image(image, None);
             }
+            for memory in self.allocations {
+                d.free_memory(memory, None);
+            }
+        }
+    }
+}
+
+pub(super) enum Exchange {
+    Scripted(Generator),
+    Live(Box<Live>),
+}
+
+impl Exchange {
+    pub(super) fn create(
+        factory: &Factory,
+        setup: &Setup,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+        returned: u32,
+    ) -> Result<Self> {
+        if let Some(profiles) = &setup.profiles {
+            let live = Live::new(factory, setup, profiles, app, returned)?;
+            return Ok(Self::Live(Box::new(live)));
+        }
+        let multiplier = match setup.capacity {
+            1 => Multiplier::Two,
+            2 => Multiplier::Three,
+            3 => Multiplier::Four,
+            4 => Multiplier::Five,
+            _ => return Err(UNSUPPORTED),
+        };
+        Generator::create(
+            factory,
+            setup,
+            app.image_format,
+            app.image_extent,
+            Resources {
+                multiplier,
+                scale: 1.,
+                lighter: false,
+            },
+        )
+        .map(Self::Scripted)
+    }
+
+    fn active(&self) -> &Generator {
+        match self {
+            Self::Scripted(g) => g,
+            Self::Live(live) => live.runtime.active(),
+        }
+    }
+
+    pub(super) unsafe fn free(self, d: &ash::Device) {
+        // SAFETY: every context is either unused or externally drained.
+        unsafe {
+            match self {
+                Self::Scripted(g) => g.free(d),
+                Self::Live(live) => live.free(d),
+            }
         }
     }
 }
@@ -325,12 +419,17 @@ impl Direct {
                     .wait_for_fences(&[previous.copy], true, TIMEOUT)?
             };
         }
-        generator.run(
-            &self.owner,
-            self.extent,
-            self.resources.sources[index as usize],
-            self.interrupt == Some(Interrupt::RejectedBatch),
-        )
+        let source = self.resources.sources[index as usize];
+        match generator {
+            Exchange::Scripted(g) => g.run(
+                &self.owner,
+                self.extent,
+                source,
+                Plan::fixed(g.count()).map_err(|_| FAILED)?,
+                self.interrupt == Some(Interrupt::RejectedBatch),
+            ),
+            Exchange::Live(live) => live.run(&self.owner, self.extent, source),
+        }
     }
 
     pub(super) fn copy_generated(
@@ -339,7 +438,7 @@ impl Direct {
         handle: vk::SwapchainKHR,
         slot: usize,
     ) -> Result<(Request, bool)> {
-        let generator = self.resources.generator.as_ref().ok_or(FAILED)?;
+        let generator = self.resources.generator.as_ref().ok_or(FAILED)?.active();
         let waits = [generator.release, 0];
         let released = generator.timeline;
         let (copy, suboptimal) = self.prepare(acquire, handle, generator.images[slot + 2], true)?;

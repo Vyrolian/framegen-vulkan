@@ -125,6 +125,16 @@ impl<'a, T> Runtime<'a, T> {
     pub fn active(&self) -> &T {
         &self.active
     }
+    pub fn active_mut(&mut self) -> &mut T {
+        &mut self.active
+    }
+
+    /// Transfer both contexts to the owner for explicit retirement.
+    pub fn into_contexts(mut self) -> (T, Option<T>) {
+        let candidate = self.discard_candidate();
+        (self.active, candidate)
+    }
+
     pub fn plan(&self) -> Plan {
         self.applied.plan(self.context.capacity)
     }

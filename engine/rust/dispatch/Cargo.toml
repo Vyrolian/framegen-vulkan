@@ -7,12 +7,13 @@ license = "GPL-3.0-only"
 
 [dependencies]
 fgvk-policy = { path = "../policy", optional = true }
+fgvk-config = { path = "../config", optional = true }
 ash = { version = "0.38", default-features = false, features = ["debug"] }
 libloading = { version = "0.8.9", optional = true }
 
 [features]
 driver-probe = ["ash/linked"]
-layer-probe = ["backend-probe"]
+layer-probe = ["backend-probe", "dep:fgvk-config"]
 backend-probe = ["dep:libloading", "dep:fgvk-policy"]
 
 [[example]]
