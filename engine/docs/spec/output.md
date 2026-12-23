@@ -138,7 +138,7 @@ The worker owns three copy slots, used in turn. Each has a command pool, a binar
 1. **Recycle.** If three copies are in flight, wait up to 2 s for the oldest copy fence and reset it. This happens before the wait for the slot, because these calls would otherwise delay the copy after its slot began.
 2. **Acquire.** Call the lower acquire with a timeout of zero and repeat after 250 µs while it returns `VK_NOT_READY` or `VK_TIMEOUT`, until the swapchain is being stopped. The lock of the lower swapchain is only held for each attempt.
 3. **Image fence.** If this lower image was presented before, wait up to 2 s for its present fence and reset it.
-4. **Copy.** On the compute route, images are copied through a buffer, because a compute queue cannot blit. The command buffer for a pair of source and target image is recorded once per copy slot and used again. A changed epoch drops all of them.
+4. **Copy.** On the compute route, images are copied [through a buffer](swapchain.md#copies). The command buffer for a pair of source and target image is recorded once per copy slot and used again. A changed epoch drops all of them.
 5. **Submit** to the private queue:
 
 | Output | Waits for | Signals |

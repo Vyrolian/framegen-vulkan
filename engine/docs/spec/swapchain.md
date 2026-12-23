@@ -124,6 +124,15 @@ Submissions to the private graphics queue also signal a timeline of their own, t
 
 Before a copy the source goes from `GENERAL` to `TRANSFER_SRC_OPTIMAL` and the target from `UNDEFINED` to `TRANSFER_DST_OPTIMAL`, and afterwards to `GENERAL` and `PRESENT_SRC_KHR`. All barriers use the transfer stage, which the semaphore waits cover.
 
+On a compute queue the detour through a buffer is deliberate. On NVIDIA an image copy or a shader there has to share the GPU with the game's rendering, so its duration depends on the load. The two buffer copies do not. For a 2560×1440 RGBA8 image on an RTX 4060 Laptop, median GPU time in ms:
+
+| Copy on the compute queue | GPU otherwise idle | Graphics queue busy |
+| --- | --- | --- |
+| Image to buffer to image | 0.5 to 1.0, depending on the clock | 0.49 |
+| Image to image | 0.11 | 3.6 |
+| Shader, image to image | 0.11 | 2.7 to 3.2 |
+| Buffer to image alone | 0.25 to 0.5 | 0.25 |
+
 | Copy | Method |
 | --- | --- |
 | Game image to generator | Blit with the nearest filter, since formats can differ |
