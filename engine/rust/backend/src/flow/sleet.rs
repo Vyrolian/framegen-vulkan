@@ -393,7 +393,7 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     let count = c.pass("hud_count", bind, &[], none, extent(1, 1));
     c.graph.passes[count].rewrites = true;
     c.graph.source.push(vec![step, vec![count]]);
-    let step = alternate(|new| {
+    let down = alternate(|new| {
         let bind = Bind {
             sampled: &[luma(new, 3)],
             storage: &[luma(new, 4), luma(new, 5), luma(new, 6)],
@@ -406,20 +406,59 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
             blocks(level(4), 16, 16),
         )
     });
-    c.graph.source.push(vec![step]);
 
     let mut pair: Vec<Batch> = Vec::new();
     net.encode(&mut c, centers)?;
+    // Together with the first layer of the network.
+    c.graph.source[1].push(down);
     net.compare(&mut c, &mut pair)?;
+    // Motion and lighting keep the original pair. Synthesis projects the
+    // cleaned one, which every output shares.
+    let detect = alternate(|new| {
+        let bind = Bind {
+            sampled: &[1 - new, new, since],
+            storage: &[flags, clean[1 - new], clean[new], matte],
+        };
+        c.rewrite("hud_detect_kept", bind, Nearest, none, HUD)
+    });
+    let name = settings.halves("hud_infer", "hud_infer_fp16");
+    let infer = alternate(|new| {
+        let bind = Bind {
+            sampled: &[1 - new, new, flags],
+            storage: &[clean[1 - new], clean[new], matte],
+        };
+        c.rewrite(name, bind, Nearest, none, HUD)
+    });
+    let fill = alternate(|new| {
+        let bind = Bind {
+            sampled: &[1 - new, new, flags, matte],
+            storage: &[clean[1 - new], clean[new], since],
+        };
+        c.rewrite("hud_fill_kept", bind, Nearest, none, HUD)
+    });
+    let structure = c.scratch(extent(288, 3), vk::Format::R32G32B32A32_SFLOAT);
+    let compare = alternate(|new| {
+        let bind = Bind {
+            sampled: &[centers[1 - new], centers[new]],
+            storage: &[structure],
+        };
+        let groups = extent(288, 1);
+        c.pass("compare_structure", bind, &[Edge], none, groups)
+    });
     let brightness = c.scratch(extent(1, 1), VECTOR);
-    let step = alternate(|new| {
+    let light_change = alternate(|new| {
         let bind = Bind {
             sampled: &[luma(new, LEVELS - 1), luma(1 - new, LEVELS - 1)],
             storage: &[brightness],
         };
         c.pass("brightness", bind, &[Nearest], none, extent(1, 1))
     });
-    pair.push(vec![step]);
+    // The network's layers are too small to fill the GPU, and these passes need
+    // no motion. So each of them runs together with one of the layers.
+    let beside = [detect, compare, infer, fill, light_change];
+    for (batch, pass) in pair.iter_mut().zip(beside) {
+        batch.push(pass);
+    }
     // The network says where to look, so two levels of the search are enough.
     for (i, names, prediction) in [
         (
@@ -513,25 +552,14 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     });
     pair.push(vec![step]);
 
-    // Scene classification and interface detection use separate images, so
-    // the GPU may run them together. So may the next two.
     let layers = alternate(|new| {
         let bind = Bind {
-            sampled: &[centers[1 - new], centers[new], dense],
+            sampled: &[centers[1 - new], centers[new], dense, structure],
             storage: &[competing],
         };
-        c.rewrite("choose_layer", bind, Edge, none, extent(1, 1))
+        c.rewrite("choose_layer_measured", bind, Edge, none, extent(1, 1))
     });
-    // Motion and lighting keep the original pair. Synthesis projects the
-    // cleaned one, which every output shares.
-    let detect = alternate(|new| {
-        let bind = Bind {
-            sampled: &[1 - new, new, since],
-            storage: &[flags, clean[1 - new], clean[new], matte],
-        };
-        c.rewrite("hud_detect_kept", bind, Nearest, none, HUD)
-    });
-    pair.push(vec![layers, detect]);
+    pair.push(vec![layers]);
     if !fast {
         let step = alternate(|new| {
             let old = 1 - new;
@@ -564,23 +592,7 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
         };
         c.rewrite(name, bind, Edge, none, blocks(source, 64, 16))
     });
-    let name = settings.halves("hud_infer", "hud_infer_fp16");
-    let infer = alternate(|new| {
-        let bind = Bind {
-            sampled: &[1 - new, new, flags],
-            storage: &[clean[1 - new], clean[new], matte],
-        };
-        c.rewrite(name, bind, Nearest, none, HUD)
-    });
-    pair.push(vec![stroke, infer]);
-    let step = alternate(|new| {
-        let bind = Bind {
-            sampled: &[1 - new, new, flags, matte],
-            storage: &[clean[1 - new], clean[new], since],
-        };
-        c.rewrite("hud_fill_kept", bind, Nearest, none, HUD)
-    });
-    pair.push(vec![step]);
+    pair.push(vec![stroke]);
     c.graph.pair = pair;
 
     // At most one of these two writes the lattice, whichever the scene needs.

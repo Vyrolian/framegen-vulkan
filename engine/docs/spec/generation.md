@@ -121,12 +121,16 @@ The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have w
 | Part | Pass | Reads | Writes |
 | --- | --- | --- | --- |
 | Source | `half_luma` | new | L1, L2, L3, colour corners (449×233), colour centres (L2 size) |
-| | `down_luma3` | L3 | L4, L5, L6 |
 | | `hud_count`, together with `half_luma` | Source count | Source count plus one |
 | | `seed_first`, `seed_residual_fine` | Colour centres | Fine features of the source |
+| | `down_luma3`, together with `seed_first` | L3 | L4, L5, L6 |
 | | `seed_coarse`, `seed_residual1`, `seed_key` | Fine features | Coarse features and keys of the source |
 | Pair | `seed_match`, `seed_mix`, `seed_residual1` to `8`, `seed_correct`, `seed_refine`, two times `seed_residual_fine`, `seed_answer` | Features and keys of both, expected motion of the previous pair, weights | Expected motion and its error for each tile of L2 (112×58) |
-| | `brightness` | L6 of both | Change of brightness, one texel |
+| | `hud_detect_kept`, together with `seed_match` | Both sources, source count | Interface flags, cleaned sources, matte |
+| | `compare_structure`, together with `seed_mix` | Colour centres of both | Changes of fine contrast, 288 groups of patches |
+| | `hud_infer`, together with the first `seed_residual1` | Sources, flags | Cleaned sources, matte |
+| | `hud_fill_kept`, together with `seed_residual2` | Sources, flags, matte | Cleaned sources, source count set to zero |
+| | `brightness`, together with `seed_residual4` | L6 of both | Change of brightness, one texel |
 | | `tile_search_start` | L3 of both, brightness, filtered field of the previous pair, expected motion | Vectors of L3, one per 8×8 texels |
 | | `coarse_scale` | L3 of both, its vectors | Predictions for L2 |
 | | `tile_search` | L2 of both, predictions, filtered field of the previous pair, expected motion | Vectors of L2 |
@@ -135,16 +139,17 @@ The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have w
 | | `half_midpoint_follow` | L1 of both, vectors | Midpoint motion |
 | | `full_fit_follow_sdr8` | L2 of both, midpoint motion, both sources | Patch motion (224×116), competing motion |
 | | `aggregate_motion_trust` | L2 and L1 of both, patch motion, weights | Dense field (896×464) |
-| | `choose_layer` and `hud_detect_kept` | Centres and dense field; both sources, source count | Scene class, camera; interface flags, cleaned sources, matte |
+| | `choose_layer_measured` | Centres, dense field, changes of fine contrast | Scene class, camera |
 | | `estimate`, full model only | Corners, centres, dense field | Camera and competing motion |
-| | `stroke` and `hud_infer` | Sources and dense field; sources and flags | Labels, panels, near objects; cleaned sources, matte |
-| | `hud_fill_kept` | Sources, flags, matte | Cleaned sources, source count set to zero |
+| | `stroke` | Sources and dense field | Labels, panels, near objects |
 | Output | `fit_vertices` | Dense and competing motion, position; expected motion in the fast model with one output | Motion at 321×181 vertices |
 | | `relight` | Sources, dense and competing motion, position | Exposure and fixed marks, in the same image |
 | Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination |
 | | `hud_restore` | Sources, flags, cleaned sources, position | Destination, interface put back |
 
 - The seed network and the search are described [below](#the-seed-network).
+- The layers of the network are small and mostly wait for the one before, so they leave much of the GPU unused. The passes that need no motion run beside them. They must keep their own order, and no pass may write an image that another pass beside it touches.
+- `compare_structure` compares the fine contrast of the sources in 128×72 patches, 32 for each group. `choose_layer` is a single group. It would spend most of its time on these reads, so it only adds up the 288 results, and only if the scene needs them.
 - The cleaned sources are full copies of both sources that differ only in the 32×32 tiles with bit 4 in the interface flags. They belong to the source slots and stay from pair to pair. `hud_detect_kept` always copies the newer source. The older one has its copy from the last pair, so it only gets the original back in the tiles that the flags of the last pair still mark. If the source count is not one, the older source took no part in the last pair and is copied as a whole. The count starts at one, so the first pair copies both.
 - The midpoint uses the synthesis shader `synth_plain_evidence`, any other position `synth_timed`.
 - A generator with one output uses the `_pan` variants of `stroke`, `fit_vertices` and the midpoint synthesis. They have corrections that exist for the midpoint only. With more outputs they are left out, since a corrected midpoint would jump against its neighbours.
@@ -193,7 +198,7 @@ The result is the motion from the new to the old source in source pixels, and th
 
 The image with the result stays for the next pair, which reads it in step 7 before it writes its own. The values of the previous pair are the mean of the four fine cells of the coarse cell, with the motion in coarse cells. They are multiplied by the fourth channel. The image starts out cleared, so all four values are zero for the first pair. A turn usually lasts for several pairs, so the last answer says where to look when the picture itself is unclear. It is only one more input: the network learned with wrong and missing past answers too, and follows the picture when they disagree.
 
-With FP16 the residual layers and the matching multiply 16×16 cooperative matrices. A workgroup of 64 takes 32 cells and stages all features in shared memory. The other layers let one subgroup calculate one group of output channels for 8×4 cells, so all its invocations read the same weights.
+With FP16 the residual layers and the matching multiply 16×16 cooperative matrices. A workgroup takes 32 cells and stages all their features in shared memory. Each of its subgroups calculates 16 output channels for all 32 cells, so every weight is loaded once for them: two subgroups on the fine grid, four on the coarse one. The other layers let one subgroup calculate one group of output channels for 8×4 cells, so all its invocations read the same weights.
 
 #### The tile search
 

@@ -66,6 +66,8 @@ SLEET_SHADERS = (
     ("fit_vertices_seed_fast_pan", "fit_vertices", ("SEED", "SLEET_FAST", "SLEET_PAN_EDGE")),
     ("relight", "relight", ()),
     ("choose_layer", "choose_layer", ()),
+    ("choose_layer_measured", "choose_layer", ("STRUCTURE",)),
+    ("compare_structure", "compare_structure", ()),
     ("half_luma", "half_luma", ()),
     ("down_luma3", "../down_luma3", ()),
     ("seed_first", "seed_first", ()),

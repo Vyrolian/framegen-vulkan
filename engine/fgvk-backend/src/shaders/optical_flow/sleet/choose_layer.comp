@@ -5,6 +5,9 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef STRUCTURE
+#extension GL_EXT_samplerless_texture_functions : require
+#endif
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
 #include "motion_models.glsl"
@@ -16,6 +19,10 @@ layout(binding=33) uniform texture2D lastTexture;
 #define last sampler2D(lastTexture,linearEdge)
 layout(binding=34) uniform texture2D denseMotionTexture;
 #define denseMotion sampler2D(denseMotionTexture,linearEdge)
+
+#ifdef STRUCTURE
+layout(binding=35) uniform texture2D structure;
+#endif
 
 layout(binding=48,rgba16f) uniform image2D outputChoice;
 
@@ -105,46 +112,23 @@ shared float panelWeight[8], fast[8];
 shared vec4 contrastStats[4];
 shared float contrastChange[4];
 shared vec4 correspondence[4];
+#ifndef STRUCTURE
+#include "structure.glsl"
+#endif
 void compareStructure(uint tid){
     vec4 sum=vec4(0.);
     float changeMass=0.;
     vec4 aligned=vec4(0.);
-    for(uint i=tid;i<9216u;i+=128u){
-        ivec2 p=ivec2(i%128u,i/128u)*20+ivec2(4);
-        vec2 lo=vec2(1.),hi=vec2(0.);
-        float stable=0.;
-        float peak=0.;
-        vec4 a,b;
-        for(int j=0;j<4;j++){
-            ivec2 q=p+ivec2(j%2,j/2)*11;
-            // The input textures are sampled color centers, not full-resolution images.
-            vec2 uv=(vec2(q)+.5)/vec2(2560.,1440.);
-            vec2 value=vec2(dot(textureLod(first,uv,0).rgb,vec3(1./3.)),dot(textureLod(last,uv,0).rgb,vec3(1./3.)));
-            a[j]=value.x;b[j]=value.y;
-            lo=min(lo,value);hi=max(hi,value);
-            peak=max(peak,abs(value.x-value.y));
-            stable+=float(abs(value.x-value.y)<.02);
-        }
-        // For each changed patch fit a local brightness offset and
-        // positive contrast scale. A dissolve or a change of focus
-        // can preserve the edge even when every sample changes.
-        a-=dot(a,vec4(.25));b-=dot(b,vec4(.25));
-        float sharedEnergy=sqrt(dot(a,a)*dot(b,b));
-        // A single bright edge can outweigh thousands of displaced
-        // details. Bound the contribution of each patch and roll off
-        // below the same contrast floor as the change detector.
-        float weight=1./(sharedEnergy+.035*.035);
-        vec2 match=vec2(dot(a,b),sharedEnergy)*weight;
-        if(peak>.02)aligned+=vec4(peak*match,match);
-        vec2 energy=hi-lo;
-        vec2 delta=max(vec2(0.),min(vec2(.4),energy)-energy.yx-.035);
-        float change=delta.x-delta.y;
-        // An edge losing contrast during a dissolve need not disappear.
-        // Count how much of the changed edge energy also has a large
-        // change in the underlying samples.
-        changeMass+=abs(change)*float(peak>.19);
-        sum+=vec4(change,abs(change),change*change,stable);
+#ifdef STRUCTURE
+    // compare_structure took the patches in groups of 32.
+    for(uint i=tid;i<288u;i+=128u){
+        sum+=texelFetch(structure,ivec2(i,0),0);
+        aligned+=texelFetch(structure,ivec2(i,1),0);
+        changeMass+=texelFetch(structure,ivec2(i,2),0).x;
     }
+#else
+    for(uint i=tid;i<9216u;i+=128u)comparePatch(i,sum,changeMass,aligned);
+#endif
     aligned=subgroupAdd(aligned);
     if(gl_SubgroupInvocationID==0u)correspondence[gl_SubgroupID]=aligned;
     sum=subgroupAdd(sum);

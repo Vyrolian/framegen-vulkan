@@ -17,18 +17,25 @@ layout(binding=48,rgba16f) uniform writeonly image2D result;
 BUFFER(weights);
 const int WIDE=4*WIDE4;
 #ifdef MATRICES
-// One workgroup takes 32 cells, sixteen for each subgroup. Small groups spread over the whole GPU. All nine taps are
-// staged together, so the group waits for memory only once.
+// One workgroup takes 32 cells, and each subgroup sixteen of the output channels. Every weight is then loaded once for
+// all of the group's cells. Small groups spread over the whole GPU. All nine taps are staged together, so the group
+// waits for memory only once.
+#ifdef FINE
 layout(local_size_x=64) in;
+const int LANES=64;
+#else
+layout(local_size_x=128) in;
+const int LANES=128;
+#endif
 // Eight values of padding spread the rows over the memory banks.
-const int COUNT=32,STEP=COUNT*WIDE4,ROW=WIDE+8;
+const int COUNT=32,TILES=COUNT/16,STEP=COUNT*WIDE4,ROW=WIDE+8;
 shared float16_t cells[9*COUNT*ROW];
 // Where a group of channels lies: n counts them cell by cell.
 int place(int tap,int n){return (tap*COUNT+n/WIDE4)*ROW+n%WIDE4*4;}
 V4 four(int i){return V4(cells[i],cells[i+1],cells[i+2],cells[i+3]);}
 void main(){
-    int lane=int(gl_LocalInvocationIndex),batch=int(gl_SubgroupID)*16*ROW,start=int(gl_WorkGroupID.x)*COUNT;
-    [[unroll]] for(int t=0;t<9;t++)[[unroll]] for(int n=lane;n<STEP;n+=64){
+    int lane=int(gl_LocalInvocationIndex),part=int(gl_SubgroupID),start=int(gl_WorkGroupID.x)*COUNT;
+    [[unroll]] for(int t=0;t<9;t++)[[unroll]] for(int n=lane;n<STEP;n+=LANES){
         int c=start+n/WIDE4;
         ivec2 p=ivec2(c%size.x,c/size.x)+REACH*(ivec2(t%3,t/3)-1);
         // Fetch in any case: branches would keep the fetches from overlapping.
@@ -36,22 +43,22 @@ void main(){
         [[unroll]] for(int k=0;k<4;k++)cells[place(t,n)+k]=v[k];
     }
     barrier();
-    SUMS sum[WIDE4/4];
-    [[unroll]] for(int o=0;o<WIDE4/4;o++)sum[o]=SUMS(0.);
+    SUMS sum[TILES];
+    [[unroll]] for(int b=0;b<TILES;b++)sum[b]=SUMS(0.);
     [[unroll]] for(int i=0;i<9*WIDE4/4;i++){
-        CELLS a;
-        coopMatLoad(a,cells,i/(WIDE4/4)*COUNT*ROW+batch+i%(WIDE4/4)*16,ROW,ROWS);
-        [[unroll]] for(int o=0;o<WIDE4/4;o++){
-            WEIGHTS w;
-            coopMatLoad(w,weights,2*(i*WIDE+o),WIDE/8,ROWS);
-            sum[o]=coopMatMulAdd(a,w,sum[o]);
+        WEIGHTS w;
+        coopMatLoad(w,weights,2*(i*WIDE+part),WIDE/8,ROWS);
+        [[unroll]] for(int b=0;b<TILES;b++){
+            CELLS a;
+            coopMatLoad(a,cells,(i/(WIDE4/4)*COUNT+16*b)*ROW+i%(WIDE4/4)*16,ROW,ROWS);
+            sum[b]=coopMatMulAdd(a,w,sum[b]);
         }
     }
     barrier();
     // The first tap's room is free now. The centre tap holds the features to add to.
-    [[unroll]] for(int o=0;o<WIDE4/4;o++)coopMatStore(sum[o],cells,batch+16*o,ROW,ROWS);
+    [[unroll]] for(int b=0;b<TILES;b++)coopMatStore(sum[b],cells,16*b*ROW+16*part,ROW,ROWS);
     barrier();
-    [[unroll]] for(int n=lane;n<STEP;n+=64){
+    [[unroll]] for(int n=lane;n<STEP;n+=LANES){
         int c=start+n/WIDE4,o=n%WIDE4;
         ivec2 cell=ivec2(c%size.x,c/size.x);
         if(within(cell,size))imageStore(result,cell+ivec2(o*size.x,0),vec4(four(place(4,n))+relu(four(place(0,n))+VECTOR(weights,9*WIDE*WIDE4+o))));

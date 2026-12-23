@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Measure for choose_layer how much fine contrast changed between the two sources. Each group takes 32 patches, so the
+// reads spread over the whole GPU. One group alone would wait for memory most of the time.
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x=32) in;
+layout(binding=16) uniform sampler linearEdge;
+layout(binding=32) uniform texture2D firstTexture;
+#define first sampler2D(firstTexture,linearEdge)
+layout(binding=33) uniform texture2D lastTexture;
+#define last sampler2D(lastTexture,linearEdge)
+layout(binding=48,rgba32f) uniform writeonly image2D structure;
+#include "structure.glsl"
+
+void main(){
+    vec4 sum=vec4(0.),aligned=vec4(0.);
+    float changeMass=0.;
+    comparePatch(gl_GlobalInvocationID.x,sum,changeMass,aligned);
+    sum=subgroupAdd(sum);
+    aligned=subgroupAdd(aligned);
+    changeMass=subgroupAdd(changeMass);
+    if(!subgroupElect())return;
+    int group=int(gl_WorkGroupID.x);
+    imageStore(structure,ivec2(group,0),sum);
+    imageStore(structure,ivec2(group,1),aligned);
+    imageStore(structure,ivec2(group,2),vec4(changeMass));
+}
