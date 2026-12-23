@@ -225,6 +225,10 @@ A camera turn uncovers a strip at one edge of the picture that only one source s
 - In the new source, something else is there if the expected motion of that cell is stranger than 2.
 - In the old source, follow the place to the new one: `from = place`, then three times `from = place - expected(from)`. Something else is there if the motion from `from` to the place is less strange than 1 for the cell at `from`, but the camera's motion is stranger than 2 for it.
 
+#### Between moving and not moving
+
+Where the motion is doubtful, the pixel may be nearer to the truth if nothing moves. The fast synthesis mixes the moving picture with the plain average of both sources at the same place. *Error* is the mean colour difference between the two moved samples, weighted like the samples themselves, and *still* is the difference between the two unmoved ones, both from 0 to 1. The unmoved share is `max(0, error - still - 0.03)` divided by the difference between the two results, and at most 0.65. The 0.03 is about 8 of 255 levels. Without it noise and small changes of light were enough to lay a faint double picture over moving surfaces. Bright or strongly coloured strokes that are the same in both sources can raise the share up to one, so thin letters stay whole. For a position other than the middle the share shrinks with the distance from it, down to zero at either source.
+
 ### The portable model
 
 It works at every size, colour encoding and number of outputs, on every vendor. The motion grid is twice the source size (`FGVK_FLOW_SCALE` selects 1, 2, 4 or 8). L1 to L3 round up, L4 to L6 round down, at least one texel.

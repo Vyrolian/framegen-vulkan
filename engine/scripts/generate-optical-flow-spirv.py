@@ -120,10 +120,13 @@ SLEET_SHADERS = (
     ("aggregate_motion_trust_fp16", "aggregate_motion", ("TRUST", "USE_FP16")),
     ("synth_timed", "synth_forward_guide", ("TIMED",)),
     ("synth_timed_fast", "synth_forward_guide", ("TIMED", "SLEET_FAST")),
+    ("synth_timed_margin_fast", "synth_forward_guide", ("TIMED", "SLEET_FAST", "HOLD_MARGIN")),
     ("synth_plain_evidence", "synth_forward_guide", ("EVIDENCE",)),
     ("synth_plain_evidence_fast", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST")),
+    ("synth_plain_evidence_margin_fast", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "HOLD_MARGIN")),
     ("synth_plain_evidence_pan", "synth_forward_guide", ("EVIDENCE", "SLEET_PAN_LAYERS",)),
     ("synth_plain_evidence_fast_pan", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "SLEET_PAN_EDGE", "SLEET_PAN_LAYERS")),
+    ("synth_plain_evidence_margin_fast_pan", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "SLEET_PAN_EDGE", "SLEET_PAN_LAYERS", "HOLD_MARGIN")),
 )
 
 

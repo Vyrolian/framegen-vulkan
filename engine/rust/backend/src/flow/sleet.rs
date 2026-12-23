@@ -623,11 +623,14 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     c.graph.shared = vec![vec![vec![vertices]], vec![relight]];
 
     let name = if single {
-        c.quick("synth_plain_evidence_pan", "synth_plain_evidence_fast_pan")
+        c.quick(
+            "synth_plain_evidence_pan",
+            "synth_plain_evidence_margin_fast_pan",
+        )
     } else {
-        c.quick("synth_plain_evidence", "synth_plain_evidence_fast")
+        c.quick("synth_plain_evidence", "synth_plain_evidence_margin_fast")
     };
-    let timed = c.quick("synth_timed", "synth_timed_fast");
+    let timed = c.quick("synth_timed", "synth_timed_margin_fast");
     for index in 0..settings.destinations {
         let to = Graph::<Program>::destination(index);
         let mut synthesize = |name, constants| {
