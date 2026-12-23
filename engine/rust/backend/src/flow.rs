@@ -54,6 +54,8 @@ pub enum Model {
     Sleet {
         /// Skips the foreground search that only the full model uses.
         fast: bool,
+        /// A trained network finds the motion first.
+        network: bool,
         support: Support,
     },
     Portable {
@@ -72,6 +74,7 @@ impl Model {
         extent: vk::Extent2D,
         outputs: usize,
         sleet: Option<Support>,
+        network: bool,
         variable: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let sdr = encoding == Encoding::Sdr8;
@@ -79,6 +82,7 @@ impl Model {
         if let Some(support) = sleet.filter(|_| sdr && trained && (1..=4).contains(&outputs)) {
             return Self::Sleet {
                 fast: variable("FGVK_SLEET_FAST").as_deref() != Some("0"),
+                network,
                 support,
             };
         }
@@ -100,9 +104,10 @@ impl Model {
     pub fn describe(self, half: bool, outputs: usize) -> String {
         let precision = if self.half(half) { "fp16" } else { "fp32" };
         match self {
-            Self::Sleet { fast, .. } => format!(
-                "model=sleet precision={precision} grid=896x464 hud=neural capacity={outputs} fast={}",
-                u32::from(fast)
+            Self::Sleet { fast, network, .. } => format!(
+                "model=sleet precision={precision} grid=896x464 hud=neural capacity={outputs} fast={} network={}",
+                u32::from(fast),
+                u32::from(network)
             ),
             Self::Portable { local: true, .. } => format!("model=local24k precision={precision}"),
             Self::Portable { scale, .. } => format!("model=portable precision={precision} scale={scale}"),
@@ -209,7 +214,7 @@ fn table(name: &str, sleet: bool) -> Result<Vec<u32>> {
 
 fn build(settings: &Settings, model: Model) -> Result<Graph<Program>> {
     match model {
-        Model::Sleet { fast, .. } => sleet::build(settings, fast),
+        Model::Sleet { fast, network, .. } => sleet::build(settings, fast, network),
         Model::Portable { local, scale } => portable::build(settings, local, scale),
     }
 }

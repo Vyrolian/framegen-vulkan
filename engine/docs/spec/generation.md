@@ -88,7 +88,8 @@ A model is plain data. Tests check it without a GPU.
 
 ```text
 Lossless Scaling selected                     -> the models of the user's DLL
-else Sleet supported, 8 bit SDR, 2560×1440    -> Sleet, fast unless FGVK_SLEET_FAST=0
+else Sleet supported, 8 bit SDR, 2560×1440    -> Sleet, fast unless FGVK_SLEET_FAST=0,
+                                                 with the seed network if flow_network
 else 8 bit SDR and one output per source      -> portable with the local motion network,
                                                  unless FGVK_LOCAL_FLOW=0
 else                                          -> portable
@@ -118,46 +119,99 @@ In the tables, *new* and *old* are the two sources, L*n* is the pyramid level *n
 
 The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have whole sizes. L1 is 1792×928, L2 896×464, down to L6 at 56×29.
 
+There are two variants. The default one finds the motion with a tile search from L6 down to L2. With `flow_network = true` a trained network looks at the whole picture first, and two levels of the search are enough. It follows fast turns better, costs more, and can add damage of its own. The variants share all other steps. This table is the default one, and [the network variant](#the-network-variant) lists what differs.
+
 | Part | Pass | Reads | Writes |
 | --- | --- | --- | --- |
 | Source | `half_luma` | new | L1, L2, L3, colour corners (449×233), colour centres (L2 size) |
 | | `hud_count`, together with `half_luma` | Source count | Source count plus one |
-| | `seed_first`, `seed_residual_fine` | Colour centres | Fine features of the source |
-| | `down_luma3`, together with `seed_first` | L3 | L4, L5, L6 |
-| | `seed_coarse`, `seed_residual1`, `seed_key` | Fine features | Coarse features and keys of the source |
-| Pair | `seed_match`, `seed_mix`, `seed_residual1` to `8`, `seed_correct`, `seed_refine`, two times `seed_residual_fine`, `seed_answer` | Features and keys of both, expected motion of the previous pair, weights | Expected motion and its error for each tile of L2 (112×58) |
-| | `hud_detect_kept`, together with `seed_match` | Both sources, source count | Interface flags, cleaned sources, matte |
-| | `compare_structure`, together with `seed_mix` | Colour centres of both | Changes of fine contrast, 288 groups of patches |
-| | `hud_infer`, together with the first `seed_residual1` | Sources, flags | Cleaned sources, matte |
-| | `hud_fill_kept`, together with `seed_residual2` | Sources, flags, matte | Cleaned sources, source count set to zero |
-| | `brightness`, together with `seed_residual4` | L6 of both | Change of brightness, one texel |
-| | `tile_search_start` | L3 of both, brightness, filtered field of the previous pair, expected motion | Vectors of L3, one per 8×8 texels |
-| | `coarse_scale` | L3 of both, its vectors | Predictions for L2 |
-| | `tile_search` | L2 of both, predictions, filtered field of the previous pair, expected motion | Vectors of L2 |
+| | `down_luma3` | L3 | L4, L5, L6 |
+| Pair | `coarse_wide_search` | L6 of both | Vectors of L6, one per 8×8 texels; change of brightness, votes for a camera shift |
+| | `hud_detect_kept`, together with `coarse_wide_search` | Both sources, source count | Interface flags, cleaned sources, matte |
+| | `coarse_scale` | L*n* of both, its vectors | Predictions for level *n - 1* |
+| | `half_search`, at L5, L4, L3, L2 | L*n* of both, predictions, filtered field of the previous pair | Vectors of L*n* |
+| | `compare_structure`, together with the first `coarse_scale` | Colour centres of both | Changes of fine contrast, 288 groups of patches |
+| | `hud_infer`, together with the first `half_search` | Sources, flags | Cleaned sources, matte |
+| | `hud_fill_kept`, together with the second `coarse_scale` | Sources, flags, matte | Cleaned sources, source count set to zero |
 | | `coarse_filter` | Vectors of L2 | Filtered field, kept for the next pair |
-| | `fine_search` | L2 of new, filtered field, centres of both, expected motion | Vectors, one per 8×8 texels of L1 |
-| | `half_midpoint_follow` | L1 of both, vectors | Midpoint motion |
-| | `full_fit_follow_sdr8` | L2 of both, midpoint motion, both sources | Patch motion (224×116), competing motion |
+| | `fine_search` | L2 of new, filtered field, centres of both | Vectors, one per 8×8 texels of L1 |
+| | `half_midpoint` | L1 of both, vectors | Midpoint motion |
+| | `full_fit_sdr8` | L2 of both, midpoint motion, both sources | Patch motion (224×116), competing motion |
 | | `aggregate_motion_trust` | L2 and L1 of both, patch motion, weights | Dense field (896×464) |
-| | `choose_layer_measured` | Centres, dense field, changes of fine contrast, expected motion and its error | Scene class, camera |
+| | `choose_layer_measured` | Centres, dense field, changes of fine contrast | Scene class, camera |
 | | `estimate`, full model only | Corners, centres, dense field | Camera and competing motion |
 | | `stroke` | Sources and dense field | Labels, panels, near objects |
-| Output | `fit_vertices` | Dense and competing motion, position; expected motion in the fast model with one output | Motion at 321×181 vertices |
+| Output | `fit_vertices` | Dense and competing motion, position | Motion at 321×181 vertices |
 | | `relight` | Sources, dense and competing motion, position | Exposure and fixed marks, in the same image |
 | Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination |
 | | `hud_restore` | Sources, flags, cleaned sources, position | Destination, interface put back |
 
-- The seed network and the search are described [below](#the-seed-network).
-- The layers of the network are small and mostly wait for the one before, so they leave much of the GPU unused. The passes that need no motion run beside them. They must keep their own order, and no pass may write an image that another pass beside it touches.
+- `coarse_scale` and `half_search` alternate, from L6 down to L2. They are described [below](#the-tile-search).
+- The coarse levels are small and each waits for the one before, so they leave much of the GPU unused. The passes that need no motion run beside them. They must keep their own order, and no pass may write an image that another pass beside it touches.
 - `compare_structure` compares the fine contrast of the sources in 128×72 patches, 32 for each group. `choose_layer` is a single group. It would spend most of its time on these reads, so it only adds up the 288 results, and only if the scene needs them.
-- `choose_layer_measured` also decides whether the pair can be drawn at all. When it cannot, every generated frame repeats the real frame nearest in time. A torn picture is worse than a repeated one. One of the reasons is a lost network: it looks at every second column and row of the network's cells, shifted by one column on every other row it looks at, 56×29 samples. A sample is lost if the logarithm of its expected error is above 1, an error of about 2.7 cells, because `tile_search` looks only about one cell far and would find something that merely looks alike. The pair is lost if more than three quarters of the samples are. As with the other reasons, this counts only if the pair is not a fade and more than 1.8 % of the picture changed strongly.
+- `choose_layer_measured` also decides whether the pair can be drawn at all. When it cannot, every generated frame repeats the real frame nearest in time. A torn picture is worse than a repeated one.
 - The cleaned sources are full copies of both sources that differ only in the 32×32 tiles with bit 4 in the interface flags. They belong to the source slots and stay from pair to pair. `hud_detect_kept` always copies the newer source. The older one has its copy from the last pair, so it only gets the original back in the tiles that the flags of the last pair still mark. If the source count is not one, the older source took no part in the last pair and is copied as a whole. The count starts at one, so the first pair copies both.
 - The midpoint uses the synthesis shader `synth_plain_evidence`, any other position `synth_timed`.
 - A generator with one output uses the `_pan` variants of `stroke`, `fit_vertices` and the midpoint synthesis. They have corrections that exist for the midpoint only. With more outputs they are left out, since a corrected midpoint would jump against its neighbours.
 - The fast model uses the `_fast` variants and leaves out `estimate`.
 - FP16 selects the `_fp16` variants of the searches, the networks and their weights.
 
-#### The seed network
+#### The tile search
+
+It finds the shift from the new source to the old one for each 8×8 texels of a level, from L6 down to L2.
+
+`coarse_wide_search` is the start, at L6:
+
+1. It compares 256 evenly spread texels. The interval between the 64th and 193rd smallest difference includes zero under ordinary motion. The change of brightness is the point of the interval that is closest to zero. Every later step subtracts it from the new source.
+2. It tries all shifts up to 16 texels per axis and compares every second texel of the 24×24 around the tile, so that a tile cannot take a look-alike that its neighbours do not share. The cost is the mean absolute difference, or, if the brightness changed, the root of the mean square after fitting one more offset. Texels outside the picture do not count, and at least a quarter must be left. The first of equal costs in row order wins.
+3. Its 7×4 groups also vote on one shift for the whole picture, because a camera turn can be faster than the search reaches. The candidates are all shifts from 5 to 24 texels sideways, either way, and up to 3 up or down, 280 in all. Every group takes ten of them, correlates the overlap of the two pictures and stores its best one with its score.
+
+`coarse_scale` turns the vectors of a level into predictions for the next finer one. It takes the most central of each 3×3 vectors, scores the four nearest results against the 4×4 texels of the finer tile, and doubles the best. After L6 it also picks the best vote for the camera's shift.
+
+`half_search` scores the shifts around several starts. A window has 16×16 shifts, from -8 to 7, at L5 and L4, and 8×8, from -4 to 3, at L3 and L2. The cost of a shift is the sum of absolute differences over 32 texels of the tile (a checkerboard of 2×2 blocks). If the brightness changed, it is 64 times the root of the mean square after fitting one more offset. Smaller shifts from the start, then row order, break ties. *Near* means inside the window on the short side, 7 texels at L5 and L4 and 3 at L3 and L2.
+
+1. The prediction.
+2. Zero, if the prediction is not near it. It finds a character that the camera follows. It must lower the cost, like the next start, and neither is tried if a start before reached zero.
+3. The vector among the eight neighbours that differs most from the own one, if it is not near it. It finds the background beside such a character.
+4. Only at L5 and while the cost is above 48: the camera's shift, if it is more than 1 away from the result. It must lower the cost.
+5. While the cost is above 48, more starts follow. Each must be more than 1 away from the result and lower the cost by more than an eighth:
+   - the filtered field of the previous pair at the place that the tile came from, then at its own place,
+   - only at L2, the predictions of the tiles three to the left and right and two above and below. Coarser levels would hand a wrong choice down and erase what moves against a turn.
+
+`fine_search` then splits every tile of L2 into 2×2 blocks, and each block chooses between the vectors of the 3×3 tiles around it by the colours of both sources.
+
+#### From the newer source to the middle
+
+The vectors belong to places in the new source, but the picture between the sources needs the motion at its own places. A block at `q` with the half motion `v` is at `q + v` in the middle. So the vector for a place `p` in the middle comes from a block with `v(p - v) = v`. A vector of `fine_search` is a whole motion in texels of L2, which is the same number as half of it in texels of L1.
+
+`half_midpoint` takes one step towards that block for every 8×8 texels of L1: it starts with `v(p - v(p))`. Then it searches around it in steps of 2, 1 and a half texel, comparing three samples of 2×2 texels, whose differences count up to 32 each. Unless they match exactly, one step of least squares over 3×3 samples, at most one texel per axis, gives parts of a texel. `full_fit_sdr8` takes the vector for each 4×4 texels of L2, halves it for the coarser grid, tries its eight neighbours 0.72 texels away and takes two more such steps over 4×4 samples.
+
+#### Between moving and not moving
+
+Where the motion is doubtful, the pixel may be nearer to the truth if nothing moves. The fast synthesis mixes the moving picture with the plain average of both sources at the same place. *Error* is the mean colour difference between the two moved samples, weighted like the samples themselves, and *still* is the difference between the two unmoved ones, both from 0 to 1. The unmoved share is `max(0, error - still)` divided by the difference between the two results, and at most 0.65. Bright or strongly coloured strokes that are the same in both sources can raise the share up to one, so thin letters stay whole. For a position other than the middle the share shrinks with the distance from it, down to zero at either source.
+
+#### The network variant
+
+| Part | Pass | In place of | Difference |
+| --- | --- | --- | --- |
+| Source | `seed_first`, `seed_residual_fine` | | From the colour centres to the fine features of the source. `down_luma3` runs together with `seed_first` |
+| | `seed_coarse`, `seed_residual1`, `seed_key` | | From the fine features to the coarse features and keys of the source |
+| Pair | `seed_match`, `seed_mix`, `seed_residual1` to `8`, `seed_correct`, `seed_refine`, two times `seed_residual_fine`, `seed_answer` | | From the features and keys of both, the expected motion of the previous pair and the weights to the *expected motion* and its error for each tile of L2 (112×58) |
+| | `brightness`, `tile_search_start` at L3 | `coarse_wide_search`, `coarse_scale` and `half_search` down to L3 | Also reads the expected motion |
+| | `tile_search` at L2 | `half_search` | Also reads the expected motion |
+| | `fine_search_seed` | `fine_search` | Also reads the expected motion |
+| | `half_midpoint_follow`, `full_fit_follow_sdr8` | `half_midpoint`, `full_fit_sdr8` | Do not search |
+| | `choose_layer_network` | `choose_layer_measured` | Also reads the expected motion, and finds out if the network is lost |
+| Output | `fit_vertices_seed_fast_pan` | `fit_vertices_fast_pan` | Fast model with one output. Also reads the expected motion |
+| Finish | `synth_…_margin_fast…` | `synth_…_fast…` | Fast model. Asks for a clear gain before it mixes in the unmoved picture |
+
+`hud_detect_kept`, `compare_structure`, `hud_infer`, `hud_fill_kept` and `brightness` run beside the first five passes of the network, from `seed_match` to `seed_residual4`, in this order.
+
+`choose_layer_network` has one more reason to repeat a real frame, a lost network: it looks at every second column and row of the network's cells, shifted by one column on every other row it looks at, 56×29 samples. A sample is lost if the logarithm of its expected error is above 1, an error of about 2.7 cells, because `tile_search` looks only about one cell far and would find something that merely looks alike. The pair is lost if more than three quarters of the samples are. As with the other reasons, this counts only if the pair is not a fade and more than 1.8 % of the picture changed strongly.
+
+The fast synthesis takes the unmoved share as `max(0, error - still - 0.03)`, with the names from [below](#between-moving-and-not-moving). The 0.03 is about 8 of 255 levels. Without it noise and small changes of light can lay a faint double picture over moving surfaces.
+
+##### The seed network
 
 It answers where each part of the new source was in the old one. A tile search only sees what lies in its window, so it loses a camera that turns quickly. The network compares learned features of the *whole* picture instead, so its reach has no limit.
 
@@ -203,11 +257,11 @@ With FP16 the matching, the residual layers, `first`, `coarse`, `mix` and `refin
 
 The order of the additions decides how 16-bit sums are rounded. In calm scenes that changes almost nothing. In very fast turns a different rounding can lead to another vector where the match is unclear, and the next pair builds on it, so two correct implementations may show different pictures there.
 
-#### The tile search
+##### Its search
 
-It finds the exact shift at L3 and then at L2. For a tile, *up* is 2 at L3 and 1 at L2.
+It finds the exact shift at L3 and then at L2, with `tile_search` in place of `half_search`. For a tile, *up* is 2 at L3 and 1 at L2.
 
-1. `brightness` compares 256 evenly spread texels of L6. The interval between the 64th and 193rd smallest difference includes zero under ordinary motion. The change of brightness is the point of the interval that is closest to zero. It is subtracted from the new source.
+1. `brightness` finds the change of brightness as `coarse_wide_search` does.
 2. Every search scores 8×8 shifts around a start, from -4 to 3. The cost of a shift is the sum of absolute differences over 32 texels of the tile (a checkerboard of 2×2 blocks). If the brightness changed, it is 64 times the root of the mean square after fitting one more offset.
 3. Every cost grows by `floor(32 × ln(1 + distance / doubt))`. *Distance* is from the shift to the expected motion, in texels of the level. *Doubt* is the expected error, `max(1, exp(min(e, 5)) × 8 / up)`. So a shift that the network does not expect needs a clearly better match, and the more so the surer the network is. Smaller shifts from the start, then row order, break ties.
 4. Starts, each used only if it lowers the cost and if no earlier one reached zero:
@@ -219,31 +273,25 @@ It finds the exact shift at L3 and then at L2. For a tile, *up* is 2 at L3 and 1
    - the filtered field of the previous pair at the place that the tile came from, then at its own place,
    - only at L2, the predictions of the tiles three to the left and right and two above and below.
 
-`coarse_scale` turns the vectors of L3 into predictions for L2. It takes the most central of each 3×3 vectors, scores the four nearest results against the 4×4 texels of the finer tile, and doubles the best.
+`coarse_scale` turns the vectors of L3 into predictions for L2 as above.
 
 `fine_search` uses the expected motion once more. It splits every tile into 2×2 blocks, and each block chooses between the vectors of the 3×3 tiles around it. The cost is the sum of the absolute colour differences (from 0 to 1) over 8 samples of three channels, once from the new source and once from the old one. So few samples match somewhere by chance. Two rules keep a block from leaving its tile without a reason:
 
 - Every candidate costs `48/255 × ln(1 + distance / doubt)` more, with *distance* and *doubt* as above at L2.
 - The cost of the vector of its own tile, also when a neighbour has the same one, counts half.
 
-#### From the newer source to the middle
+##### Its way to the middle
 
-The vectors belong to places in the new source, but the picture between the sources needs the motion at its own places. A block at `q` with the half motion `v` is at `q + v` in the middle. So the vector for a place `p` in the middle comes from a block with `v(p - v) = v`.
-
-`half_midpoint_follow` looks for it for every 8×8 texels of L1. A vector of `fine_search` is a whole motion in texels of L2, which is the same number as half of it in texels of L1. The pass starts with `v = v(p)` and repeats `next = v(p - v)` four times. The *miss* is the distance from `next` to `v`, so zero is a perfect solution. It keeps the `next` with the smallest miss, the first of equal ones. The start matters where a character covers the background, because both pass the same place in the middle. A character that the camera follows hardly moves, so starting at the place itself finds it. Other starts find the background more often. They give better motion scores but cut holes into the character.
+`half_midpoint_follow` looks for the block with `v(p - v) = v` for longer. It starts with `v = v(p)` and repeats `next = v(p - v)` four times. The *miss* is the distance from `next` to `v`, so zero is a perfect solution. It keeps the `next` with the smallest miss, the first of equal ones. The start matters where a character covers the background, because both pass the same place in the middle. A character that the camera follows hardly moves, so starting at the place itself finds it. Other starts find the background more often. They give better motion scores but cut holes into the character.
 
 Then one step of least squares over 3×3 samples, at most one texel per axis, gives parts of a texel. `full_fit_follow_sdr8` takes the vector for each 4×4 texels of L2, halves it for the coarser grid and takes two more such steps over 4×4 samples. Neither pass searches. The start is usually right, and a search that compares few brightness values led away from it more often than closer.
 
-#### Strips at the edge
+##### Strips at the edge
 
 A camera turn uncovers a strip at one edge of the picture that only one source shows. `fit_vertices` in the fast model with one output extends the camera's motion into it and copies from that source alone. The copy must not contain a followed character, who would appear a second time. So the vertex keeps its own motion if the source shows *something else* at the place to copy from, or one cell to any side of it. *Strange* is the distance between the camera's motion and the expected motion, divided by one cell times `max(1, exp(min(e, 5)))`.
 
 - In the new source, something else is there if the expected motion of that cell is stranger than 2.
 - In the old source, follow the place to the new one: `from = place`, then three times `from = place - expected(from)`. Something else is there if the motion from `from` to the place is less strange than 1 for the cell at `from`, but the camera's motion is stranger than 2 for it.
-
-#### Between moving and not moving
-
-Where the motion is doubtful, the pixel may be nearer to the truth if nothing moves. The fast synthesis mixes the moving picture with the plain average of both sources at the same place. *Error* is the mean colour difference between the two moved samples, weighted like the samples themselves, and *still* is the difference between the two unmoved ones, both from 0 to 1. The unmoved share is `max(0, error - still - 0.03)` divided by the difference between the two results, and at most 0.65. The 0.03 is about 8 of 255 levels. Without it noise and small changes of light were enough to lay a faint double picture over moving surfaces. Bright or strongly coloured strokes that are the same in both sources can raise the share up to one, so thin letters stay whole. For a position other than the middle the share shrinks with the distance from it, down to zero at either source.
 
 ### The portable model
 

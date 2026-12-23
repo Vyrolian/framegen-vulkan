@@ -641,6 +641,7 @@ mod tests {
             dll: None,
             allow_fp16: false,
             optical_flow: true,
+            flow_network: false,
         }
     }
 

@@ -27,6 +27,7 @@ allow_fp16 = false
 real_present_lead = false
 dll = ""
 optical_flow = true
+flow_network = true
 
 [[profile]]
 name = "native"

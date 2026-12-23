@@ -28,6 +28,7 @@ fn legacy_defaults_and_overrides_are_distinct() {
     assert_eq!(entries[0].dll(), Some("/synthetic/example.dll"));
     assert!(fallback.startup.allow_fp16);
     assert!(!fallback.resources.optical_flow);
+    assert!(!fallback.resources.network);
     assert_eq!(
         (
             fallback.reserved(),
@@ -38,7 +39,8 @@ fn legacy_defaults_and_overrides_are_distinct() {
     );
     let game = entries[1].profile();
     assert_eq!(entries[1].dll(), None);
-    assert!(game.resources.optical_flow && game.startup.image_compatibility);
+    assert!(game.resources.optical_flow && game.resources.network);
+    assert!(game.startup.image_compatibility);
     assert!(!game.startup.allow_fp16);
     assert!(game.resources.lighter);
     assert_eq!(game.resources.scale, 0.75);

@@ -92,6 +92,7 @@ fn main() {
             extent,
             outputs,
             sleet.then_some(gpu.sleet),
+            std::env::var("NETWORK").as_deref() == Ok("1"),
             variable,
         );
         let prepared = flow::prepare(&exchange, model, fp16).expect("model");

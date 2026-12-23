@@ -50,7 +50,10 @@ pub struct Attach {
 pub enum Algorithm<'a> {
     OpticalFlow,
     /// The device has been provisioned for the provider’s Sleet path.
-    Sleet(Support),
+    Sleet {
+        support: Support,
+        network: bool,
+    },
     Lossless(&'a Path),
 }
 
@@ -82,7 +85,7 @@ impl Options<'_> {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
         let (algorithm, dll, dll_size) = match self.algorithm {
-            Algorithm::Sleet(_) => (2, ptr::null(), 0),
+            Algorithm::Sleet { .. } => (2, ptr::null(), 0),
             Algorithm::OpticalFlow => (0, ptr::null(), 0),
             Algorithm::Lossless(path) => {
                 let bytes = path.as_os_str().as_encoded_bytes();

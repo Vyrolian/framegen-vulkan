@@ -257,7 +257,10 @@ fn main() {
     let fp16 = rest.get(1).is_some_and(|word| word == "fp16");
     let algorithm = match model.as_str() {
         "flow" => Algorithm::OpticalFlow,
-        "sleet" => Algorithm::Sleet(NVIDIA),
+        "sleet" => Algorithm::Sleet {
+            support: NVIDIA,
+            network: false,
+        },
         dll => Algorithm::Lossless(Path::new(dll)),
     };
     let encoding = match encoding.as_str() {
@@ -277,7 +280,7 @@ fn main() {
         allow_fp16: fp16,
         algorithm,
     };
-    let gpu = Gpu::open(extent, fp16, matches!(algorithm, Algorithm::Sleet(_)));
+    let gpu = Gpu::open(extent, fp16, matches!(algorithm, Algorithm::Sleet { .. }));
     // SAFETY: a single-threaded diagnostic that owns every handle it uses.
     unsafe {
         let provider = Arc::new(Provider::load(Path::new(adapter)).expect("adapter"));

@@ -67,6 +67,7 @@ SLEET_SHADERS = (
     ("relight", "relight", ()),
     ("choose_layer", "choose_layer", ()),
     ("choose_layer_measured", "choose_layer", ("STRUCTURE",)),
+    ("choose_layer_network", "choose_layer", ("NETWORK", "STRUCTURE")),
     ("compare_structure", "compare_structure", ()),
     ("half_luma", "half_luma", ()),
     ("down_luma3", "../down_luma3", ()),

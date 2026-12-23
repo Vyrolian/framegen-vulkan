@@ -22,6 +22,8 @@ layout(binding=34) uniform texture2D denseMotionTexture;
 
 #ifdef STRUCTURE
 layout(binding=35) uniform texture2D structure;
+#endif
+#ifdef NETWORK
 layout(binding=36) uniform texture2D expected;
 // The seed network tells for each of its cells how wrong its motion may be, as the logarithm of the error in cells. The
 // tile search looks about one cell far. Where the error may be several cells, it finds something that merely looks alike.

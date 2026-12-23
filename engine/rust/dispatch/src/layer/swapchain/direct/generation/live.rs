@@ -120,7 +120,10 @@ impl Profiles {
     ) -> Result<crate::backend::Algorithm<'a>> {
         use crate::backend::Algorithm;
         Ok(match (resources.optical_flow, self.sleet) {
-            (true, Some(support)) => Algorithm::Sleet(support),
+            (true, Some(support)) => Algorithm::Sleet {
+                support,
+                network: resources.network,
+            },
             (true, None) => Algorithm::OpticalFlow,
             (false, _) => {
                 let dll = dlls.0.get(resources.dll as usize).ok_or(UNSUPPORTED)?;
@@ -149,8 +152,8 @@ impl Profiles {
         if launcher {
             apply_quality(&mut p, true);
             crate::layer::surface::choose_output(p.startup.output);
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust profile={:?} active={} multiplier={} target={} builtin={} fp16={} scale={} lighter={} output={:?}",
-                selected.name, p.active(), p.resources.multiplier as usize, p.resources.target, p.resources.optical_flow, p.startup.allow_fp16, p.resources.scale, p.resources.lighter, p.startup.output);
+            let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust profile={:?} active={} multiplier={} target={} builtin={} network={} fp16={} scale={} lighter={} output={:?}",
+                selected.name, p.active(), p.resources.multiplier as usize, p.resources.target, p.resources.optical_flow, p.resources.network, p.startup.allow_fp16, p.resources.scale, p.resources.lighter, p.startup.output);
         }
         let dll = selected.dll().map(Arc::from);
         let startup = Profile {
@@ -323,7 +326,7 @@ impl Live {
             Generator::create(factory, setup, color, extent, resources, algorithm)
         };
         let mut generator = build(profile.resources);
-        let model = |r: Resources| (r.optical_flow, r.dll);
+        let model = |r: Resources| (r.optical_flow, r.network, r.dll);
         if generator.is_err() && model(profile.resources) != model(startup.resources) {
             // An edited model must not cost the game its swapchain.
             let _ = writeln!(
@@ -571,9 +574,9 @@ impl Live {
         }
         let p = edit.update.applied;
         let _ = writeln!(std::io::stderr(),
-            "framegen-vulkan: live revision={} active={} multiplier={} target={} cap={} restart={} replacement={:?} builtin={}",
+            "framegen-vulkan: live revision={} active={} multiplier={} target={} cap={} restart={} replacement={:?} builtin={} network={}",
             self.revision, p.active(), p.resources.multiplier as usize, p.resources.target, p.effective_cap(),
-            pending != Pending::default(), edit.update.replacement, next.resources.optical_flow);
+            pending != Pending::default(), edit.update.replacement, next.resources.optical_flow, next.resources.network);
         self.selected = selected;
     }
 
@@ -868,6 +871,7 @@ mod tests {
 
     const RESOURCES: Resources = Resources {
         optical_flow: true,
+        network: false,
         dll: 7,
         multiplier: Multiplier::Four,
         scale: 0.5,
@@ -896,6 +900,7 @@ mod tests {
     fn another_model_brings_its_quality_and_keeps_the_outputs() {
         let model = Resources {
             optical_flow: false,
+            network: false,
             dll: 1,
             multiplier: Multiplier::Two,
             scale: 1.0,

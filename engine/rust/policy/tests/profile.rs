@@ -15,6 +15,7 @@ const BASE: Profile<'static> = Profile {
     device: Device { gpu: None },
     resources: Resources {
         optical_flow: true,
+        network: false,
         dll: 0,
         multiplier: Multiplier::Two,
         scale: 1.0,
@@ -164,6 +165,23 @@ fn the_model_changes_live_together_with_its_quality() {
     // Changing one's mind before the new model runs costs nothing.
     let again = rt.edit(700 * MS, LOSSLESS, 3);
     assert_eq!(again.update.replacement, Replacement::None);
+}
+
+#[test]
+fn the_network_is_another_built_in_model() {
+    let with = |mut profile: Profile<'static>| {
+        profile.resources.network = true;
+        profile
+    };
+    let mut rt = Runtime::new(BASE, CAPACITY, Lease(1));
+    let edit = rt.edit(0, with(BASE), 1);
+    assert_eq!(edit.update.replacement, Replacement::Private);
+    // The old model keeps running until the other one is ready.
+    assert!(!rt.applied().resources.network);
+    // Lossless Scaling does not use it, so it has nothing to rebuild.
+    let mut rt = Runtime::new(LOSSLESS, CAPACITY, Lease(1));
+    let edit = rt.edit(0, with(LOSSLESS), 1);
+    assert_eq!(edit.update.replacement, Replacement::None);
 }
 
 #[test]

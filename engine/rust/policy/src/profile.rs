@@ -59,6 +59,9 @@ pub struct Device<'a> {
 pub struct Resources {
     /// The built-in model, or Lossless Scaling's.
     pub optical_flow: bool,
+    /// A trained network helps the built-in model to find the motion. It has no
+    /// effect on Lossless Scaling.
+    pub network: bool,
     /// Which Lossless.dll. The owner of the paths numbers them, so that this
     /// stays plain data. It has no effect on the built-in model.
     pub dll: u32,
@@ -71,9 +74,23 @@ pub struct Resources {
     pub target: u32,
 }
 
+/// What makes one model another one. Settings that this model does not use are
+/// not part of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Model {
+    Builtin { network: bool },
+    Lossless(u32),
+}
+
 impl Resources {
-    fn dll(self) -> Option<u32> {
-        (!self.optical_flow).then_some(self.dll)
+    fn model(self) -> Model {
+        if self.optical_flow {
+            Model::Builtin {
+                network: self.network,
+            }
+        } else {
+            Model::Lossless(self.dll)
+        }
     }
 
     /// Generated images of one batch. With a target, a batch need not
@@ -114,8 +131,7 @@ pub struct Projection<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Key {
-    /// None is the built-in model.
-    dll: Option<u32>,
+    model: Model,
     scale: f32,
     lighter: bool,
     capacity: usize,
@@ -166,7 +182,7 @@ impl<'a> Profile<'a> {
 
     fn key(self) -> Key {
         Key {
-            dll: self.resources.dll(),
+            model: self.resources.model(),
             capacity: self.reserved(),
             scale: self.resources.scale,
             lighter: self.resources.lighter,
@@ -193,15 +209,16 @@ impl<'a> Profile<'a> {
         let new = applied.key();
         // Images follow the shape. A target of zero and any other one need
         // different ones.
-        let shape_changed = old.dll != new.dll
+        let shape_changed = old.model != new.model
             || old.scale != new.scale
             || old.lighter != new.lighter
             || old.target != new.target;
         let growth = next.demand() > capacity;
         // A field that needs new resources keeps its old value until the
         // replacement is committed.
-        if old.dll != new.dll {
+        if old.model != new.model {
             applied.resources.optical_flow = self.resources.optical_flow;
+            applied.resources.network = self.resources.network;
             applied.resources.dll = self.resources.dll;
         }
         if old.scale != new.scale {

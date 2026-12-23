@@ -80,7 +80,7 @@ pub unsafe fn open(
     }
     let model = match options.algorithm {
         Algorithm::Lossless(dll) => Some(Model::open(dll, options.allow_fp16).map_err(report)?),
-        Algorithm::OpticalFlow | Algorithm::Sleet(_) => None,
+        Algorithm::OpticalFlow | Algorithm::Sleet { .. } => None,
     };
     // SAFETY: the caller supplies matching live handles and resolvers.
     unsafe {
@@ -160,9 +160,10 @@ unsafe fn open_flow(
         exchange.extent,
         exchange.outputs,
         match options.algorithm {
-            Algorithm::Sleet(support) => Some(support),
+            Algorithm::Sleet { support, .. } => Some(support),
             _ => None,
         },
+        matches!(options.algorithm, Algorithm::Sleet { network: true, .. }),
         |name| std::env::var(name).ok(),
     );
     let prepared = match flow::prepare(exchange, model, half) {
