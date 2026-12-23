@@ -154,11 +154,9 @@ impl Plan {
                 None => properties.queue_count.min(2) - 1,
             };
             plan.worker = Some(Queue { family, index });
-            plan.dma_buf = vendor == NVIDIA
+            plan.dma_buf = matches!(vendor, NVIDIA | AMD)
                 && settings.dma_buf
                 && !settings.gamescope
-                && plan.work_family == Some(0)
-                && family == 2
                 && DMA.iter().all(|name| {
                     extensions
                         .iter()

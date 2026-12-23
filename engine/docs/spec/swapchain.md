@@ -71,11 +71,19 @@ The choice, in order, where *copyable* means RGBA8 UNORM or RGBA16 float, a sepa
 5. Copyable, not advertised, and the graphics family can present: `compute-copy-graphics-wsi`.
 6. `graphics-wsi`.
 
-The last two need a private graphics queue. If the game left none free, the swapchain stays native.
+The last two need a private graphics queue. If the game left none free, which is the usual case on AMD with its single graphics queue, a copyable swapchain uses `compute-wsi` where the driver advertises it, even if the profile's `output_route` prefers another output. Only `FGVK_COMPUTE_PRESENT=0` forbids that. Otherwise the swapchain stays native.
 
 ### DMA-BUF route
 
-It qualifies for a 64-bit process outside Gamescope on families 0 and 2, with an RGBA8 sRGB swapchain in IMMEDIATE mode, identity transform and opaque alpha, on a Wayland surface that the driver does not own yet. The device needs the seven extensions of the [device chapter](layer.md#dma-buf-extensions), and the compositor needs `linux-dmabuf` with the modifier `0x0300000000606015`, `linux-drm-syncobj`, `tearing-control` and `presentation-time`.
+It qualifies for a 64-bit process outside Gamescope on NVIDIA or AMD, with a separate compute queue and an RGBA8 sRGB swapchain in IMMEDIATE mode, identity transform and opaque alpha, on a Wayland surface that the driver does not own yet. The device needs the seven extensions of the [device chapter](layer.md#dma-buf-extensions), and the compositor needs `linux-dmabuf` version 3 or later, `linux-drm-syncobj`, `tearing-control` and `presentation-time`.
+
+The images need a layout, called a DRM format modifier, that both sides know. The GPU offers the modifiers of the format that have one memory plane, `TRANSFER_DST`, room for the extent, and export as a DMA-BUF. Layouts with more planes carry compression metadata, which a plain copy does not keep valid for a display. The compositor's `modifier` events say what it imports. From the modifiers in both lists:
+
+1. If `0x0300000000606015` is there, use only that one. It is NVIDIA's uncompressed layout for images of screen size.
+2. Otherwise drop linear (0), unless it is the only one. Every GPU can write it, but displays read it slowly.
+3. Give the rest to `vkCreateImage` as a list. The driver chooses, and `vkGetImageDrmFormatModifierPropertiesEXT` tells which one the compositor must be told.
+
+Without a common modifier the route is not possible, as when the compositor runs on another GPU and does not import linear images. The log line `DMA-BUF output` shows the modifier.
 
 The driver's swapchain is created on a private `wl_surface` without a role, with an extent of 1×1, so that the game's handle and extension commands stay valid. The layer commits its own exported images to the game's surface. A surface has one owner at a time: once the driver has owned it, the DMA-BUF route never takes it back, because both would use its synchronization object.
 

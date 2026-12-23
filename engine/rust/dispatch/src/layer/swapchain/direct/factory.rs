@@ -129,6 +129,8 @@ pub(in crate::layer::swapchain) struct Factory {
     pub(in crate::layer::swapchain) sharing: Option<[u32; 2]>,
     /// Direct output on the real Wayland surface, for this swapchain only.
     pub(in crate::layer::swapchain) transport: Option<Arc<dmabuf::Transport>>,
+    /// The layouts that both sides of the transport support.
+    pub(super) modifiers: Vec<u64>,
     /// Compute presentation that the driver does not advertise.
     pub(in crate::layer::swapchain) unadvertised: bool,
     /// The device can present at absolute times.
@@ -228,6 +230,7 @@ impl Factory {
                 health: Health::default(),
                 sharing: None,
                 transport: None,
+                modifiers: Vec::new(),
                 unadvertised: false,
                 timed: created.timed,
                 dma_buf: queues.dma_buf,

@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Check additions against both WSI and ordinary image creation limits.
 use super::{loader, Result, FAILED, UNSUPPORTED};
-use crate::layer::surface::Timing;
+use crate::layer::{dmabuf::Export, surface::Timing};
 use ash::vk::{self, ImageUsageFlags as Usage, Result as Status};
 use std::{mem, ptr, slice};
 
@@ -47,6 +47,7 @@ pub(super) struct Queries {
     properties: Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
     physical: vk::PhysicalDevice,
     images: Option<vk::PFN_vkGetPhysicalDeviceImageFormatProperties2>,
+    formats: Option<vk::PFN_vkGetPhysicalDeviceFormatProperties2>,
     capabilities: Option<vk::PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>,
     surface: vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
     format: vk::PFN_vkGetPhysicalDeviceImageFormatProperties,
@@ -82,6 +83,13 @@ impl Queries {
                 >((instance.get_proc)(
                     instance.handle,
                     c"vkGetPhysicalDeviceImageFormatProperties2".as_ptr(),
+                )),
+                formats: mem::transmute::<
+                    vk::PFN_vkVoidFunction,
+                    Option<vk::PFN_vkGetPhysicalDeviceFormatProperties2>,
+                >((instance.get_proc)(
+                    instance.handle,
+                    c"vkGetPhysicalDeviceFormatProperties2".as_ptr(),
                 )),
                 capabilities: mem::transmute::<
                     vk::PFN_vkVoidFunction,
@@ -139,15 +147,9 @@ impl Queries {
         props.properties.vendor_id == 0x10de && driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY
     }
 
-    /// The render node that can export output images of this kind. The device
-    /// supports VK_EXT_physical_device_drm and the modifier extension.
-    pub(super) fn export_node(
-        &self,
-        format: vk::Format,
-        extent: vk::Extent2D,
-    ) -> Option<(u32, u32)> {
-        const MEMORY: vk::ExternalMemoryHandleTypeFlags =
-            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    /// How this GPU can export output images of this kind. The device supports
+    /// VK_EXT_physical_device_drm and the modifier extension.
+    pub(super) fn export(&self, format: vk::Format, extent: vk::Extent2D) -> Option<Export> {
         let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
         let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
         // SAFETY: the physical device belongs to the live parent instance.
@@ -155,8 +157,52 @@ impl Queries {
         if drm.has_render != vk::TRUE {
             return None;
         }
+        let node = (
+            drm.render_major.try_into().ok()?,
+            drm.render_minor.try_into().ok()?,
+        );
+        let modifiers = self
+            .modifiers(format)?
+            .iter()
+            // The other planes of a compressed layout need metadata that a
+            // plain copy does not keep valid for a display.
+            .filter(|m| {
+                m.drm_format_modifier_plane_count == 1
+                    && m.drm_format_modifier_tiling_features
+                        .contains(vk::FormatFeatureFlags::TRANSFER_DST)
+            })
+            .map(|m| m.drm_format_modifier)
+            .filter(|&m| self.exportable(format, extent, m))
+            .collect();
+        Some(Export { node, modifiers })
+    }
+
+    fn modifiers(&self, format: vk::Format) -> Option<Vec<vk::DrmFormatModifierPropertiesEXT>> {
+        let query = self.formats?;
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+        let mut props = vk::FormatProperties2::default().push_next(&mut list);
+        // SAFETY: the physical device is live. Without an array the driver
+        // only writes the count.
+        unsafe { query(self.physical, format, &mut props) };
+        let mut found = vec![Default::default(); list.drm_format_modifier_count as usize];
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
+            .drm_format_modifier_properties(&mut found);
+        let mut props = vk::FormatProperties2::default().push_next(&mut list);
+        // SAFETY: as above. The array has room for the stated count.
+        unsafe { query(self.physical, format, &mut props) };
+        let written = list.drm_format_modifier_count as usize;
+        found.truncate(written);
+        Some(found)
+    }
+
+    fn exportable(&self, format: vk::Format, extent: vk::Extent2D, modifier: u64) -> bool {
+        const MEMORY: vk::ExternalMemoryHandleTypeFlags =
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let Some(query) = self.images else {
+            return false;
+        };
         let mut tiling = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-            .drm_format_modifier(crate::layer::dmabuf::MODIFIER)
+            .drm_format_modifier(modifier)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(MEMORY);
         let info = vk::PhysicalDeviceImageFormatInfo2::default()
@@ -168,20 +214,18 @@ impl Queries {
             .usage(Usage::TRANSFER_DST);
         let mut export = vk::ExternalImageFormatProperties::default();
         let mut limits = vk::ImageFormatProperties2::default().push_next(&mut export);
-        // SAFETY: as above, with both chains live for the call.
-        unsafe { self.images?(self.physical, &info, &mut limits) }
-            .result()
-            .ok()?;
+        // SAFETY: the physical device is live, with both chains live for the
+        // call.
+        if unsafe { query(self.physical, &info, &mut limits) } != Status::SUCCESS {
+            return false;
+        }
         let most = limits.image_format_properties.max_extent;
-        let exportable = export
-            .external_memory_properties
-            .external_memory_features
-            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE);
-        let node = (
-            drm.render_major.try_into().ok()?,
-            drm.render_minor.try_into().ok()?,
-        );
-        (exportable && extent.width <= most.width && extent.height <= most.height).then_some(node)
+        extent.width <= most.width
+            && extent.height <= most.height
+            && export
+                .external_memory_properties
+                .external_memory_features
+                .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
     }
 
     pub(super) fn check(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> Result<()> {
@@ -329,6 +373,7 @@ mod tests {
             present,
             properties: None,
             images: None,
+            formats: None,
             capabilities: None,
             surface,
             format,

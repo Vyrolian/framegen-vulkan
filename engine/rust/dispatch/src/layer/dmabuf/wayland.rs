@@ -4,7 +4,7 @@
 //! Protocol objects of one application surface, on a private event queue.
 //! A reader thread keeps the socket moving, because the driver no longer
 //! presents here and the application may not dispatch often.
-use super::{Result, FAILED, MODIFIER};
+use super::{Result, FAILED};
 use ash::vk::{self, Result as Status};
 use std::{
     ffi::c_void,
@@ -63,7 +63,8 @@ pub(super) struct Events {
     sync: Option<WpLinuxDrmSyncobjManagerV1>,
     tearing: Option<WpTearingControlManagerV1>,
     presentation: Option<WpPresentation>,
-    formats: Vec<u32>,
+    /// Each format with a layout that the compositor imports.
+    formats: Vec<(u32, u64)>,
 }
 
 delegate_noop!(Events: ignore WlCompositor);
@@ -139,8 +140,9 @@ impl Dispatch<ZwpLinuxDmabufV1, ()> for Events {
             modifier_lo,
         } = event
         {
-            if (u64::from(modifier_hi) << 32) | u64::from(modifier_lo) == MODIFIER {
-                state.formats.push(format);
+            let modifier = (u64::from(modifier_hi) << 32) | u64::from(modifier_lo);
+            if format == XBGR8888 || format == XRGB8888 {
+                state.formats.push((format, modifier));
             }
         }
     }
@@ -219,7 +221,7 @@ pub(super) struct Wire {
     target: WlSurface,
     dummy: WlSurface,
     globals: Globals,
-    formats: Vec<u32>,
+    formats: Vec<(u32, u64)>,
     owned: Mutex<Option<Owned>>,
     alive: Arc<AtomicBool>,
     stop: OwnedFd,
@@ -320,8 +322,8 @@ impl Wire {
         self.dummy.id().as_ptr().cast()
     }
 
-    pub fn supports(&self, format: vk::Format) -> bool {
-        fourcc(format).is_some_and(|f| self.formats.contains(&f))
+    pub fn supports(&self, format: vk::Format, modifier: u64) -> bool {
+        fourcc(format).is_some_and(|f| self.formats.contains(&(f, modifier)))
     }
 
     pub fn alive(&self) -> bool {
@@ -491,6 +493,7 @@ pub(super) struct Plane {
     pub pitch: u32,
     pub extent: vk::Extent2D,
     pub format: vk::Format,
+    pub modifier: u64,
 }
 
 impl Import {
@@ -498,7 +501,7 @@ impl Import {
     pub fn buffer(&mut self, wire: &Wire, plane: Plane) -> Result<WlBuffer> {
         let format = fourcc(plane.format).ok_or(Status::ERROR_FORMAT_NOT_SUPPORTED)?;
         let params = wire.globals.dmabuf.create_params(&self.queue.handle(), ());
-        let (high, low) = halves(MODIFIER);
+        let (high, low) = halves(plane.modifier);
         params.add(plane.file.as_fd(), 0, plane.offset, plane.pitch, high, low);
         params.create(
             plane.extent.width as i32,

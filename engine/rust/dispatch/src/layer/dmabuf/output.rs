@@ -5,7 +5,7 @@
 use super::{
     drm::Object,
     wayland::{Commit, Import, Plane, Settled},
-    Result, Transport, FAILED, MODIFIER,
+    Result, Transport, FAILED,
 };
 use crate::private::Private;
 use ash::vk::{self, Result as Status};
@@ -29,6 +29,8 @@ pub(in crate::layer) struct Setup<'a> {
     pub format: vk::Format,
     pub extent: vk::Extent2D,
     pub count: usize,
+    /// The driver chooses one of these layouts.
+    pub modifiers: &'a [u64],
 }
 
 /// A timeline in the kernel and at the compositor.
@@ -83,6 +85,7 @@ pub(in crate::layer) struct Output {
     device: ash::Device,
     memory_fd: ash::khr::external_memory_fd::DeviceFn,
     semaphore_fd: ash::khr::external_semaphore_fd::DeviceFn,
+    layout: ash::ext::image_drm_format_modifier::DeviceFn,
     slots: Vec<Slot>,
     /// One copy queue signals every use in order, at the compositor through
     /// `ready` and for the next Vulkan writer through `completed`.
@@ -90,6 +93,7 @@ pub(in crate::layer) struct Output {
     binary: Option<Object>,
     completed: vk::Semaphore,
     settled: Arc<Settled>,
+    modifier: u64,
     state: Mutex<State>,
 }
 
@@ -118,11 +122,13 @@ impl Output {
             device: device.clone(),
             memory_fd: ash::khr::external_memory_fd::DeviceFn::load(load),
             semaphore_fd: ash::khr::external_semaphore_fd::DeviceFn::load(load),
+            layout: ash::ext::image_drm_format_modifier::DeviceFn::load(load),
             slots: Vec::new(),
             ready: None,
             binary: None,
             completed: vk::Semaphore::null(),
             settled: Arc::default(),
+            modifier: 0,
             state: Mutex::new(State {
                 import: transport.wire.import(),
                 uses: vec![Use::default(); setup.count],
@@ -143,10 +149,11 @@ impl Output {
         transport.committing.fetch_add(1, SeqCst);
         let _ = writeln!(
             std::io::stderr(),
-            "framegen-vulkan: DMA-BUF output images={} width={} height={}",
+            "framegen-vulkan: DMA-BUF output images={} width={} height={} modifier={:#018x}",
             setup.count,
             setup.extent.width,
-            setup.extent.height
+            setup.extent.height,
+            output.modifier
         );
         Ok(Arc::new(output))
     }
@@ -164,9 +171,8 @@ impl Output {
             for _ in 0..setup.count {
                 self.slots.push(Slot::default());
                 let slot = self.slots.last_mut().unwrap();
-                let modifiers = [MODIFIER];
                 let mut layout = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
-                    .drm_format_modifiers(&modifiers);
+                    .drm_format_modifiers(setup.modifiers);
                 let mut external =
                     vk::ExternalMemoryImageCreateInfo::default().handle_types(MEMORY);
                 let info = vk::ImageCreateInfo::default()
@@ -211,6 +217,13 @@ impl Output {
                 let get = vk::MemoryGetFdInfoKHR::default()
                     .memory(slot.memory)
                     .handle_type(MEMORY);
+                let mut chosen = vk::ImageDrmFormatModifierPropertiesEXT::default();
+                (self.layout.get_image_drm_format_modifier_properties_ext)(
+                    d.handle(),
+                    slot.image,
+                    &mut chosen,
+                )
+                .result()?;
                 let mut fd = -1;
                 (self.memory_fd.get_memory_fd_khr)(d.handle(), &get, &mut fd).result()?;
                 let plane = Plane {
@@ -219,7 +232,9 @@ impl Output {
                     pitch: u32::try_from(plane.row_pitch).map_err(|_| FAILED)?,
                     extent: setup.extent,
                     format: setup.format,
+                    modifier: chosen.drm_format_modifier,
                 };
+                self.modifier = plane.modifier;
                 let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
                 slot.buffer = Some(state.import.buffer(&self.transport.wire, plane)?);
                 slot.release = Some(Shared::new(&self.transport)?);

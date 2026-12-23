@@ -54,7 +54,7 @@ The layer never uses a queue that the game asked for, apart from the submissions
 
 ### DMA-BUF extensions
 
-`VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_EXT_queue_family_foreign`, `VK_KHR_external_memory_fd`, `VK_KHR_external_semaphore_fd`, `VK_KHR_external_fence_fd` and `VK_EXT_physical_device_drm`. They are added on NVIDIA with families 0 and 2 outside Gamescope, if the device has all of them and the user has not turned direct output off.
+`VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_EXT_queue_family_foreign`, `VK_KHR_external_memory_fd`, `VK_KHR_external_semaphore_fd`, `VK_KHR_external_fence_fd` and `VK_EXT_physical_device_drm`. They are added on NVIDIA and AMD outside Gamescope with a worker in a compute family, if the device has all of them and the user has not turned direct output off.
 
 ## Intercepted commands
 

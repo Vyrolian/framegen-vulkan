@@ -186,6 +186,7 @@ impl Storage {
             format: app.image_format,
             extent: app.image_extent,
             count: lower.len(),
+            modifiers: &factory.modifiers,
         };
         // SAFETY: a transport exists only if the device enabled its extensions.
         // The device outlives this swapchain.

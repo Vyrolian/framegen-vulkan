@@ -117,7 +117,7 @@ impl Factory {
         let possible = self.dma_buf
             && allow.direct
             && !gamescope()
-            && (graphics, compute) == (0, 2)
+            && graphics != compute
             && eligible(app)
             && binding.as_ref().is_some_and(|b| b.available());
         // A surface that the layer already owns stays with it if it can.
@@ -126,9 +126,18 @@ impl Factory {
         } else {
             (support, exception)
         };
-        let route = choose(support, exception, possible, || {
+        let mut route = choose(support, exception, possible, || {
             self.support.presentation(app.surface, graphics) == Some(true)
         });
+        if !self.private_graphics
+            && matches!(route, Route::Graphics | Route::Handoff)
+            && copies
+            && graphics != compute
+            && surface::compute_remains()
+            && self.support.presentation(app.surface, compute) == Some(true)
+        {
+            route = Route::Compute;
+        }
         if route == Route::Direct {
             match self.claim(binding.as_deref(), app) {
                 Ok(factory) => return Ok(Some(factory)),
@@ -176,9 +185,9 @@ impl Factory {
         app: &vk::SwapchainCreateInfoKHR<'_>,
     ) -> Result<Arc<Self>> {
         let binding = binding.ok_or(super::UNSUPPORTED)?;
-        let node = self
+        let export = self
             .support
-            .export_node(app.image_format, app.image_extent)
+            .export(app.image_format, app.image_extent)
             .ok_or(super::UNSUPPORTED)?;
         let (graphics, compute) = (self.family, self.provider_family);
         let private = self
@@ -186,7 +195,7 @@ impl Factory {
             .compute_output(true)
             .ok_or(super::UNSUPPORTED)?;
         // SAFETY: the application's surface stays live during creation.
-        let transport = unsafe { binding.claim(node, app.image_format) }?;
+        let (transport, modifiers) = unsafe { binding.claim(&export, app.image_format) }?;
         let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=dmabuf generation_family={graphics} copy_family={compute} format={:?}", app.image_format);
         Ok(Arc::new(Self {
             private: Arc::new(private),
@@ -194,6 +203,7 @@ impl Factory {
             provider_family: graphics,
             sharing: Some([graphics, compute]),
             transport: Some(transport),
+            modifiers,
             ..self.clone()
         }))
     }

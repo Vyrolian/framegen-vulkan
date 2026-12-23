@@ -15,7 +15,9 @@ use super::{contain, dispatch_key, Alloc, Proc, FAILED, INSTANCES};
 use ash::vk::{self, Handle, Result as Status};
 pub(super) use live::{Frame, Skip};
 use negotiation::capabilities;
-pub(super) use negotiation::{choose_output, compute_output, direct_output, Timing};
+pub(super) use negotiation::{
+    choose_output, compute_output, compute_remains, direct_output, Timing,
+};
 pub(super) use refresh::{Refresh, Sampler};
 use std::{
     collections::HashMap,

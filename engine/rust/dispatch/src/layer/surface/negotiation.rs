@@ -74,6 +74,12 @@ pub(in crate::layer) fn compute_output() -> bool {
     chosen().compute(switch("FGVK_COMPUTE_PRESENT"))
 }
 
+/// The profile may prefer another output, but only the environment forbids this
+/// one. It then remains for a game that leaves no graphics queue free.
+pub(in crate::layer) fn compute_remains() -> bool {
+    switch("FGVK_COMPUTE_PRESENT") != Some(false)
+}
+
 /// Report no presentation timing unless presents can carry a display time.
 ///
 /// # Safety

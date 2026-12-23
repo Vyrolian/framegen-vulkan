@@ -25,9 +25,31 @@ pub(super) use output::{Frame, Output, Setup};
 type Result<T> = std::result::Result<T, Status>;
 const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
 
-/// Uncompressed single-plane NVIDIA block-linear layout. Vulkan and the
-/// compositor must both support it before the layer takes a surface.
-pub(super) const MODIFIER: u64 = 0x0300_0000_0060_6015;
+/// The uncompressed NVIDIA block-linear layout for images of screen size.
+const NVIDIA_BLOCKS: u64 = 0x0300_0000_0060_6015;
+/// Rows of pixels. Every GPU can write them, but displays read them slowly.
+const LINEAR: u64 = 0;
+
+/// The layouts that a driver may choose from, out of those that it exports
+/// and the compositor imports. Empty if they have none in common.
+fn shared(exported: &[u64], imported: impl Fn(u64) -> bool) -> Vec<u64> {
+    let mut both: Vec<_> = exported.iter().copied().filter(|&m| imported(m)).collect();
+    if both.contains(&NVIDIA_BLOCKS) {
+        return vec![NVIDIA_BLOCKS];
+    }
+    if both.iter().any(|&m| m != LINEAR) {
+        both.retain(|&m| m != LINEAR);
+    }
+    both
+}
+
+/// The GPU's side of direct output for one kind of image.
+pub(super) struct Export {
+    /// Major and minor number of the render node.
+    pub node: (u32, u32),
+    /// Layouts with one memory plane that can leave this GPU.
+    pub modifiers: Vec<u64>,
+}
 
 /// The lower instance commands that manage the private Vulkan surface.
 #[derive(Clone, Copy)]
@@ -146,7 +168,11 @@ impl Binding {
     ///
     /// # Safety
     /// The application's display and surface are live, as is the instance.
-    pub unsafe fn claim(&self, node: (u32, u32), format: vk::Format) -> Result<Arc<Transport>> {
+    pub unsafe fn claim(
+        &self,
+        export: &Export,
+        format: vk::Format,
+    ) -> Result<(Arc<Transport>, Vec<u64>)> {
         let mut owner = self.owner();
         let transport = match &*owner {
             Owner::Driver => return Err(Status::ERROR_NATIVE_WINDOW_IN_USE_KHR),
@@ -157,7 +183,7 @@ impl Binding {
             Owner::Layer(transport) => transport.clone(),
             Owner::Unclaimed => {
                 let create = self.surfaces.create.ok_or(FAILED)?;
-                let node = Arc::new(drm::Node::open(node).ok_or(FAILED)?);
+                let node = Arc::new(drm::Node::open(export.node).ok_or(FAILED)?);
                 // SAFETY: both proxies are live, as the caller guarantees.
                 let wire = unsafe { Wire::open(self.display.cast(), self.surface.cast()) }?;
                 let info = vk::WaylandSurfaceCreateInfoKHR::default()
@@ -180,11 +206,11 @@ impl Binding {
                 transport
             }
         };
-        if transport.wire.supports(format) {
-            Ok(transport)
-        } else {
-            Err(Status::ERROR_FORMAT_NOT_SUPPORTED)
+        let modifiers = shared(&export.modifiers, |m| transport.wire.supports(format, m));
+        if modifiers.is_empty() {
+            return Err(Status::ERROR_FORMAT_NOT_SUPPORTED);
         }
+        Ok((transport, modifiers))
     }
 }
 
@@ -218,5 +244,27 @@ impl Outputs {
     pub fn wait(&self, handle: vk::SwapchainKHR, id: u64, timeout: u64) -> Option<Status> {
         let output = self.lock().get(&handle).cloned()?;
         Some(output.wait(id, Duration::from_nanos(timeout)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_layout_is_shared_by_both_sides_and_linear_is_the_last_choice() {
+        const TILED: [u64; 2] = [0x0200_0000_1040_1b04, 0x0200_0000_0000_0a04];
+        let common =
+            |exported: &[u64], imported: &[u64]| shared(exported, |m| imported.contains(&m));
+        let radeon = [TILED[0], TILED[1], LINEAR];
+        assert_eq!(common(&radeon, &radeon), TILED);
+        assert_eq!(common(&radeon, &[LINEAR, TILED[1]]), [TILED[1]]);
+        // A compositor on another GPU.
+        assert_eq!(common(&radeon, &[NVIDIA_BLOCKS, LINEAR]), [LINEAR]);
+        assert!(common(&radeon, &[NVIDIA_BLOCKS]).is_empty());
+        // The choice stays the same however many layouts NVIDIA adds.
+        let nvidia = [NVIDIA_BLOCKS - 1, NVIDIA_BLOCKS, LINEAR];
+        assert_eq!(common(&nvidia, &nvidia), [NVIDIA_BLOCKS]);
+        assert_eq!(common(&nvidia, &nvidia[..1]), nvidia[..1]);
     }
 }

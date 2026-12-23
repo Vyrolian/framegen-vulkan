@@ -138,7 +138,7 @@ fn private_output_skips_flagged_and_full_families() {
 }
 
 #[test]
-fn dma_requires_full_extension_set_and_the_native_nvidia_pair() {
+fn dma_requires_the_full_extension_set_and_a_known_vendor() {
     let names = [
         c"VK_EXT_external_memory_dma_buf",
         c"VK_EXT_image_drm_format_modifier",
@@ -162,13 +162,15 @@ fn dma_requires_full_extension_set_and_the_native_nvidia_pair() {
     let plan = |settings, vendor, names: &[vk::ExtensionProperties]| {
         Plan::select(settings, true, &requests, &families, vendor, names)
     };
-    assert!(plan(ENABLED, 0x10de, &names).dma_buf);
+    for vendor in [0x10de, 0x1002] {
+        assert!(plan(ENABLED, vendor, &names).dma_buf);
+    }
     for i in 0..names.len() {
         let mut partial = names.to_vec();
         let _ = partial.remove(i);
         assert!(!plan(ENABLED, 0x10de, &partial).dma_buf);
     }
-    assert!(!plan(ENABLED, 0x1002, &names).dma_buf);
+    assert!(!plan(ENABLED, 0x8086, &names).dma_buf);
     assert_eq!(plan(ENABLED, 0x8086, &names).worker, None);
     let gamescope = Settings {
         gamescope: true,
