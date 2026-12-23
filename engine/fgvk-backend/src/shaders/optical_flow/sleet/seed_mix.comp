@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Seed network, first look at the matches: features of both ends, the motion between them and how certain it is.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "seed_net.glsl"
+layout(local_size_x=8,local_size_y=4) in;
+layout(binding=32) uniform texture2D newKeys;
+layout(binding=33) uniform texture2D oldKeys;
+layout(binding=34) uniform texture2D body;
+layout(binding=35) uniform texture2D found;
+layout(binding=48,rgba16f) uniform writeonly image2D features;
+TABLE(0,weights);
+void main(){
+    int o=channelsOf(COARSE4);
+    ivec2 cell=cellOf(COARSE4);
+    if(!within(cell,coarseSize))return;
+    const int inputs=COARSE4+2*KEY4+2;
+    vec4 match=texelFetch(found,cell,0);
+    vec2 end=vec2(cell)+match.xy;
+    ivec2 low=ivec2(floor(end));
+    vec2 f=end-vec2(low);
+    vec4 share=vec4((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y);
+    [[unroll]] for(int k=0;k<4;k++){
+        ivec2 p=low+ivec2(k&1,k>>1);
+        share[k]=within(p,coarseSize)?share[k]:0.;
+    }
+    float still=0.;
+    V4 sum=BIAS(weights,inputs*COARSE4,o);
+    [[unroll]] for(int i=0;i<COARSE4;i++)sum+=MATRIX(weights,i*COARSE4+o)*V4(texelFetch(body,cell+ivec2(i*coarseSize.x,0),0));
+    [[unroll]] for(int i=0;i<KEY4;i++){
+        ivec2 slice=ivec2(i*coarseSize.x,0);
+        vec4 own=texelFetch(newKeys,cell+slice,0),there=vec4(0.);
+        still+=dot(own,texelFetch(oldKeys,cell+slice,0));
+        [[unroll]] for(int k=0;k<4;k++)if(share[k]!=0.)there+=share[k]*texelFetch(oldKeys,low+ivec2(k&1,k>>1)+slice,0);
+        sum+=MATRIX(weights,(COARSE4+i)*COARSE4+o)*V4(own)+MATRIX(weights,(COARSE4+KEY4+i)*COARSE4+o)*V4(there);
+    }
+    V4 a=V4(match.xy/16.,match.z,still),b=V4(match.w,vec2(cell)/vec2(coarseSize)-.5,0.);
+    sum+=MATRIX(weights,(inputs-2)*COARSE4+o)*a+MATRIX(weights,(inputs-1)*COARSE4+o)*b;
+    imageStore(features,cell+ivec2(o*coarseSize.x,0),vec4(relu(sum)));
+}

@@ -63,7 +63,7 @@ A model is plain data. Tests check it without a GPU.
 
 **Barriers.** Before each batch of steps, one barrier per image of its passes: from shader write to shader read for sampled images, from read to write for storage images, and from both to both if the pass reads what it writes. All use the compute stage and stay in `GENERAL`. Each command buffer starts with a global barrier from shader write to shader read and write, which orders it after earlier batches on the queue. An output's command buffer also moves its destination from `UNDEFINED` to `GENERAL`, since the old content is not needed.
 
-**Bindings.** One descriptor set per pass, with uniform buffers from binding 0, samplers from 16, sampled images from 32 and storage images from 48. Uniform buffers are dynamic.
+**Bindings.** One descriptor set per pass, with uniform buffers from binding 0, samplers from 16, sampled images from 32, storage images from 48 and read-only storage buffers from 64. Buffers are dynamic. Constants and weights share one mapped buffer, in device-local memory if the device has such memory that the host can write. Shaders read weights all the time, and from host memory every read that misses a cache would cross the bus.
 
 **Samplers.** Linear with a transparent black border, linear with an opaque white border, linear clamped to the edge, nearest clamped to the edge.
 
@@ -114,9 +114,13 @@ The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have w
 | --- | --- | --- | --- |
 | Source | `half_luma` | new | L1, L2, L3, colour corners (449×233), colour centres (L2 size) |
 | | `down_luma3` | L3 | L4, L5, L6 |
-| Pair | `coarse_wide_search` | L6 of both | Vectors of L6, one per 8×8 texels |
-| | `coarse_scale` | L*n* of both, its vectors | Predictions for level *n - 1* |
-| | `half_search`, at L5, L4, L3, L2 | L*n* of both, predictions, the filtered field of the previous pair | Vectors of L*n* |
+| | `seed_first`, `seed_residual_fine` | Colour centres | Fine features of the source |
+| | `seed_coarse`, `seed_residual1`, `seed_key` | Fine features | Coarse features and keys of the source |
+| Pair | `seed_match`, `seed_mix`, `seed_residual1` to `8`, `seed_correct`, `seed_refine`, two times `seed_residual_fine`, `seed_answer` | Features and keys of both, weights | Expected motion and its error for each tile of L2 (112×58) |
+| | `brightness` | L6 of both | Change of brightness, one texel |
+| | `tile_search_start` | L3 of both, brightness, filtered field of the previous pair, expected motion | Vectors of L3, one per 8×8 texels |
+| | `coarse_scale` | L3 of both, its vectors | Predictions for L2 |
+| | `tile_search` | L2 of both, predictions, filtered field of the previous pair, expected motion | Vectors of L2 |
 | | `coarse_filter` | Vectors of L2 | Filtered field, kept for the next pair |
 | | `fine_search` | L2 of new, filtered field, centres of both | Vectors, one per 8×8 texels of L1 |
 | | `half_midpoint` | L1 of both, vectors | Midpoint motion |
@@ -131,11 +135,71 @@ The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have w
 | Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination |
 | | `hud_restore` | Sources, flags, cleaned sources, position | Destination, interface put back |
 
-- `coarse_scale` and `half_search` alternate, from L6 down to L2.
+- The seed network and the search are described [below](#the-seed-network).
 - The midpoint uses the synthesis shader `synth_plain_evidence`, any other position `synth_timed`.
 - A generator with one output uses the `_pan` variants of `stroke`, `fit_vertices` and the midpoint synthesis. They have corrections that exist for the midpoint only. With more outputs they are left out, since a corrected midpoint would jump against its neighbours.
 - The fast model uses the `_fast` variants and leaves out `estimate`.
 - FP16 selects the `_fp16` variants of the searches, the networks and their weights.
+
+#### The seed network
+
+It answers where each part of the new source was in the old one. A tile search only sees what lies in its window, so it loses a camera that turns quickly. The network compares learned features of the *whole* picture instead, so its reach has no limit.
+
+Sizes and layout:
+
+- The *fine* grid has 112×58 cells, exactly the 8×8-texel tiles of L2. The *coarse* grid has 56×29. One fine cell is 22.86×24.83 source pixels.
+- Fine features have 32 channels, coarse ones 64, keys 48. Four channels share a texel of an RGBA16F image, and the groups of four lie side by side, so 32 channels at 112×58 are an image of 896×58.
+- Outside the grid everything is zero. `relu(x)` is `max(x, 0)`. A *residual layer* with reach *k* is `x + relu(conv3×3(x))`, whose taps are *k* cells apart.
+- Weights are 16-bit floats in `sleet/seed.f16`: a text line `name count` for each table, an empty line, then all tables in that order. A layer stores 4×4 matrices, column by column, for each tap and input group all output groups, then the biases. Residual layers store for each tap and input channel a row of outputs, then the biases.
+
+For each source, once:
+
+| Step | Weights | Calculation |
+| --- | --- | --- |
+| 1 | `first` | Average the 896×464 colour centres to 448×232, subtract 0.45. A 4×4 convolution with stride 4, then relu |
+| 2 | `fine` | Residual layer, reach 1. The *fine features* |
+| 3 | `coarse` | A 2×2 convolution with stride 2, then relu |
+| 4 | `body` | Residual layer, reach 1. The *coarse features* |
+| 5 | `key` | A 1×1 convolution to 48 channels, scaled to length one. The *keys* |
+
+For each pair, for every coarse cell of the new source:
+
+| Step | Weights | Calculation |
+| --- | --- | --- |
+| 6 | `sharpness` | The dot product of its key with the keys of all 1,624 old cells. The likelihood of a cell is `exp(sharpness × product)`. Take the best cell and the 5×5 cells around it. The motion is the mean position of those 25, weighted by likelihood, minus the own position. The *mass* is their share of the likelihood of all cells |
+| 7 | `mix` | A 1×1 convolution to 64 channels, then relu. Inputs: coarse features, own key, old key at the end of the motion (bilinear), motion / 16, mass, product with the old cell at the same place, best product, own position from -0.5 to 0.5 |
+| 8 | `spread0` to `3` | Residual layers with reach 1, 2, 4 and 8. They carry motion from places with a clear match to those without |
+| 9 | `correct` | One 1×1 convolution to 32 channels for the fine grid, and one to a correction. The motion grows by 8 times the correction |
+
+For every fine cell, with the values of its coarse cell and twice its motion:
+
+| Step | Weights | Calculation |
+| --- | --- | --- |
+| 10 | `refine` | A 1×1 convolution to 32 channels, then relu. Inputs: new fine features, old fine features at the end of the motion (bilinear), the 32 channels of step 9, motion / 32, cosine between the two features, parity of x and y minus 0.5 |
+| 11 | `refine1`, `refine2` | Residual layers, reach 1 |
+| 12 | `answer` | A 1×1 convolution to three values. The motion grows by 4 times the first two. The third is the natural logarithm of the expected error in cells |
+
+The result is the motion from the new to the old source in source pixels, and that logarithm.
+
+With FP16 the residual layers and the matching multiply 16×16 cooperative matrices. A workgroup of 64 takes 32 cells and stages all features in shared memory. The other layers let one subgroup calculate one group of output channels for 8×4 cells, so all its invocations read the same weights.
+
+#### The tile search
+
+It finds the exact shift at L3 and then at L2. For a tile, *up* is 2 at L3 and 1 at L2.
+
+1. `brightness` compares 256 evenly spread texels of L6. The interval between the 64th and 193rd smallest difference includes zero under ordinary motion. The change of brightness is the point of the interval that is closest to zero. It is subtracted from the new source.
+2. Every search scores 8×8 shifts around a start, from -4 to 3. The cost of a shift is the sum of absolute differences over 32 texels of the tile (a checkerboard of 2×2 blocks). If the brightness changed, it is 64 times the root of the mean square after fitting one more offset.
+3. Every cost grows by `floor(32 × ln(1 + distance / doubt))`. *Distance* is from the shift to the expected motion, in texels of the level. *Doubt* is the expected error, `max(1, exp(min(e, 5)) × 8 / up)`. So a shift that the network does not expect needs a clearly better match, and the more so the surer the network is. Smaller shifts from the start, then row order, break ties.
+4. Starts, each used only if it lowers the cost and if no earlier one reached zero:
+   - the expected motion at L3, the prediction at L2,
+   - zero, if the first start is more than 3 away from it,
+   - the vector among the eight neighbours that differs most from the own one, if by more than 3,
+   - the expected motion, if the result is more than 1 away from it.
+5. While the cost is above 48, more starts follow. Each must lower the cost by more than an eighth:
+   - the filtered field of the previous pair at the place that the tile came from, then at its own place,
+   - only at L2, the predictions of the tiles three to the left and right and two above and below.
+
+`coarse_scale` turns the vectors of L3 into predictions for L2. It takes the most central of each 3×3 vectors, scores the four nearest results against the 4×4 texels of the finer tile, and doubles the best.
 
 ### The portable model
 
@@ -144,7 +208,9 @@ It works at every size, colour encoding and number of outputs, on every vendor. 
 | Part | Pass | Reads | Writes |
 | --- | --- | --- | --- |
 | Source | `half_luma`, `down_luma3` | As above | L1 to L6 |
-| Pair | `coarse_wide_search`, `coarse_scale`, `half_search`, `coarse_filter` | As above, without the previous pair | Filtered field |
+| Pair | `coarse_wide_search` | L6 of both | Vectors of L6, one per 8×8 texels |
+| | `coarse_scale` and `half_search` in turn, from L6 down to L2 | L*n* of both, vectors of the level above | Vectors of L*n* |
+| | `coarse_filter` | Vectors of L2 | Filtered field |
 | | `fine_search` | L2 and sources of both, filtered field | Vectors of L1 |
 | | `half_midpoint` | L1 of both, vectors | Midpoint motion |
 | | `full_fit_sdr8`, or `full_fit` | L2 of both, midpoint motion | Patch motion |

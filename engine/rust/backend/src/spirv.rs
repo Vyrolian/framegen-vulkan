@@ -14,6 +14,8 @@ pub struct Contract {
     pub storage: u32,
     pub uniforms: u32,
     pub samplers: u32,
+    /// Read-only storage buffers.
+    pub buffers: u32,
 }
 
 /// First binding of each kind of descriptor in set zero.
@@ -21,6 +23,7 @@ pub const UNIFORMS: u32 = 0;
 pub const SAMPLERS: u32 = 16;
 pub const SAMPLED: u32 = 32;
 pub const STORAGE: u32 = 48;
+pub const BUFFERS: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -28,6 +31,7 @@ enum Kind {
     Sampler,
     Sampled,
     Storage,
+    Buffer,
     Other,
 }
 
@@ -38,7 +42,12 @@ impl Contract {
             storage,
             uniforms,
             samplers,
+            buffers: 0,
         }
+    }
+
+    pub const fn with_buffers(self, buffers: u32) -> Self {
+        Self { buffers, ..self }
     }
 
     fn bindings(self) -> Bindings {
@@ -47,6 +56,7 @@ impl Contract {
             (SAMPLERS, self.samplers, Kind::Sampler),
             (SAMPLED, self.sampled, Kind::Sampled),
             (STORAGE, self.storage, Kind::Storage),
+            (BUFFERS, self.buffers, Kind::Buffer),
         ]
         .into_iter()
         .flat_map(|(base, count, kind)| (0..count).map(move |i| ((0, base + i), kind)))
@@ -176,6 +186,7 @@ fn interface(code: &[u32]) -> Result<(Info, Bindings)> {
         };
         let kind = match (storage, types.get(&pointer), target) {
             (2, Some(Type::Pointer { .. }), _) => Kind::Uniform,
+            (12, Some(Type::Pointer { .. }), _) => Kind::Buffer,
             (0, _, Some(Type::Sampler)) => Kind::Sampler,
             (0, _, Some(Type::Image { sampled: 1 })) => Kind::Sampled,
             (0, _, Some(Type::Image { sampled: 2 })) => Kind::Storage,

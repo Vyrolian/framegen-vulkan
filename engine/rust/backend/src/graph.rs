@@ -53,16 +53,24 @@ pub enum Constants {
     Output,
     /// This many of Graph::tables, from this one on.
     Tables(usize, usize),
+    /// One of Graph::tables as a storage buffer: matrices load from it, and
+    /// every invocation may read another part of it.
+    Buffer(usize),
 }
 
 impl Constants {
     /// Uniform buffers this binds.
     pub const fn count(self) -> usize {
         match self {
-            Self::None => 0,
+            Self::None | Self::Buffer(_) => 0,
             Self::Fixed | Self::Output => 1,
             Self::Tables(_, count) => count,
         }
+    }
+
+    /// Storage buffers this binds.
+    pub const fn buffers(self) -> usize {
+        matches!(self, Self::Buffer(_)) as usize
     }
 }
 

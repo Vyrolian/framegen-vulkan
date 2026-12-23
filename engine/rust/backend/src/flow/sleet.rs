@@ -8,6 +8,7 @@ use crate::graph::Batch;
 
 const LEVELS: usize = 7;
 const QUARTER: usize = 2;
+const EIGHTH: usize = 3;
 /// Every level of this pyramid has whole dimensions.
 const FLOW: vk::Extent2D = extent(3584, 1856);
 const _: () = assert!(FLOW.width.is_multiple_of(64) && FLOW.height.is_multiple_of(64));
@@ -63,6 +64,249 @@ impl Chain<'_> {
     }
 }
 
+/// Finds where each part of the newer source was in the older one by comparing
+/// learned features of the whole picture. Its reach needs no search window, so
+/// it can follow turns and jumps that the tile search misses.
+struct Seed {
+    /// Features of the fine and coarse grid and the keys, by source slot.
+    fine: [Image; 2],
+    body: [Image; 2],
+    keys: [Image; 2],
+    /// Pixels from the newer to the older source for each quarter level tile,
+    /// and the logarithm of the expected error.
+    motion: Image,
+}
+
+impl Seed {
+    const FINE: vk::Extent2D = extent(112, 58);
+    const COARSE: vk::Extent2D = extent(56, 29);
+    /// Channels of each grid and of the keys, four to a texel. The groups of
+    /// four lie side by side in an image.
+    const FINE4: u32 = 8;
+    const COARSE4: u32 = 16;
+    const KEY4: u32 = 12;
+
+    fn new(c: &mut Chain<'_>, kept: Origin) -> Self {
+        let mut keep =
+            |size, groups| [(); 2].map(|()| c.graph.image(wide(size, groups), HIGH, kept));
+        Self {
+            fine: keep(Self::FINE, Self::FINE4),
+            body: keep(Self::COARSE, Self::COARSE4),
+            keys: keep(Self::COARSE, Self::KEY4),
+            motion: c.scratch(Self::FINE, HIGH),
+        }
+    }
+
+    /// A light layer. Each subgroup computes one of the groups of channels
+    /// for 8×4 cells.
+    fn layer(
+        c: &mut Chain<'_>,
+        names: [&'static str; 2],
+        weights: Constants,
+        bind: Bind<'_>,
+        (size, groups): (vk::Extent2D, u32),
+    ) -> usize {
+        let name = c.settings.halves(names[0], names[1]);
+        let samplers: &[_] = match names[0] {
+            "seed_first" => &[Sampler::Edge],
+            _ => &[],
+        };
+        let size = blocks(size, 8, 4);
+        c.pass(name, bind, samplers, weights, wide(size, groups))
+    }
+
+    /// Adds a 3×3 convolution of the features to them.
+    fn residual(
+        c: &mut Chain<'_>,
+        names: [&'static str; 2],
+        weights: Constants,
+        from: Image,
+        to: Image,
+    ) -> usize {
+        let (size, groups) = match names[0] {
+            "seed_residual_fine" => (Self::FINE, Self::FINE4),
+            _ => (Self::COARSE, Self::COARSE4),
+        };
+        // Matrices take 32 cells at once.
+        let run = if c.settings.half {
+            extent((size.width * size.height).div_ceil(32), 1)
+        } else {
+            wide(blocks(size, 8, 4), groups)
+        };
+        let bind = Bind {
+            sampled: &[from],
+            storage: &[to],
+        };
+        let name = c.settings.halves(names[0], names[1]);
+        c.pass(name, bind, &[], weights, run)
+    }
+
+    fn uniform(c: &mut Chain<'_>, name: &str) -> Result<Constants> {
+        Ok(Constants::Tables(c.graph.table(&table(name, true)?), 1))
+    }
+
+    fn buffer(c: &mut Chain<'_>, name: &str) -> Result<Constants> {
+        Ok(Constants::Buffer(c.graph.table(&table(name, true)?)))
+    }
+
+    /// Everything that depends on one source only.
+    fn encode(&self, c: &mut Chain<'_>, centers: [Image; 2]) -> Result<()> {
+        let first = c.scratch(wide(Self::FINE, Self::FINE4), HIGH);
+        let coarse = c.scratch(wide(Self::COARSE, Self::COARSE4), HIGH);
+        let weights = Self::uniform(c, "seed_weights_first")?;
+        let step = alternate(|new| {
+            let bind = Bind {
+                sampled: &[centers[new]],
+                storage: &[first],
+            };
+            let size = (Self::FINE, Self::FINE4);
+            Self::layer(c, ["seed_first", "seed_first_fp16"], weights, bind, size)
+        });
+        c.graph.source.push(vec![step]);
+        let weights = Self::buffer(c, "seed_weights_fine")?;
+        let names = ["seed_residual_fine", "seed_residual_fine_fp16"];
+        let step = alternate(|new| Self::residual(c, names, weights, first, self.fine[new]));
+        c.graph.source.push(vec![step]);
+        let weights = Self::uniform(c, "seed_weights_coarse")?;
+        let step = alternate(|new| {
+            let bind = Bind {
+                sampled: &[self.fine[new]],
+                storage: &[coarse],
+            };
+            let size = (Self::COARSE, Self::COARSE4);
+            Self::layer(c, ["seed_coarse", "seed_coarse_fp16"], weights, bind, size)
+        });
+        c.graph.source.push(vec![step]);
+        let weights = Self::buffer(c, "seed_weights_body")?;
+        let names = ["seed_residual1", "seed_residual1_fp16"];
+        let step = alternate(|new| Self::residual(c, names, weights, coarse, self.body[new]));
+        c.graph.source.push(vec![step]);
+        let weights = Self::uniform(c, "seed_weights_key")?;
+        let step = alternate(|new| {
+            let bind = Bind {
+                sampled: &[self.body[new]],
+                storage: &[self.keys[new]],
+            };
+            Self::layer(
+                c,
+                ["seed_key", "seed_key_fp16"],
+                weights,
+                bind,
+                (Self::COARSE, 1),
+            )
+        });
+        c.graph.source.push(vec![step]);
+        Ok(())
+    }
+
+    /// Match the two newest sources.
+    fn compare(&self, c: &mut Chain<'_>, pair: &mut Vec<Batch>) -> Result<()> {
+        let [found, corrected] = [(); 2].map(|()| c.scratch(Self::COARSE, HIGH));
+        let state = [(); 2].map(|()| c.scratch(wide(Self::COARSE, Self::COARSE4), HIGH));
+        let detail = c.scratch(wide(Self::COARSE, Self::FINE4), HIGH);
+        let fine = [(); 2].map(|()| c.scratch(wide(Self::FINE, Self::FINE4), HIGH));
+
+        let weights = Self::uniform(c, "seed_weights_sharpness")?;
+        let name = c.settings.halves("seed_match", "seed_match_fp16");
+        let cells = if c.settings.half {
+            extent((Self::COARSE.width * Self::COARSE.height).div_ceil(32), 1)
+        } else {
+            Self::COARSE
+        };
+        let step = alternate(|new| {
+            let bind = Bind {
+                sampled: &[self.keys[new], self.keys[1 - new]],
+                storage: &[found],
+            };
+            c.pass(name, bind, &[], weights, cells)
+        });
+        pair.push(vec![step]);
+        let weights = Self::uniform(c, "seed_weights_mix")?;
+        let step = alternate(|new| {
+            let bind = Bind {
+                sampled: &[self.keys[new], self.keys[1 - new], self.body[new], found],
+                storage: &[state[0]],
+            };
+            let size = (Self::COARSE, Self::COARSE4);
+            Self::layer(c, ["seed_mix", "seed_mix_fp16"], weights, bind, size)
+        });
+        pair.push(vec![step]);
+        // An even number of steps, so the result is back in the first image.
+        for (i, (names, weights)) in [
+            (
+                ["seed_residual1", "seed_residual1_fp16"],
+                "seed_weights_spread0",
+            ),
+            (
+                ["seed_residual2", "seed_residual2_fp16"],
+                "seed_weights_spread1",
+            ),
+            (
+                ["seed_residual4", "seed_residual4_fp16"],
+                "seed_weights_spread2",
+            ),
+            (
+                ["seed_residual8", "seed_residual8_fp16"],
+                "seed_weights_spread3",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let weights = Self::buffer(c, weights)?;
+            let pass = Self::residual(c, names, weights, state[i % 2], state[1 - i % 2]);
+            pair.push(vec![vec![pass]]);
+        }
+        let weights = Self::uniform(c, "seed_weights_correct")?;
+        let bind = Bind {
+            sampled: &[state[0], found],
+            storage: &[detail, corrected],
+        };
+        let size = (Self::COARSE, Self::FINE4 + 1);
+        let pass = Self::layer(
+            c,
+            ["seed_correct", "seed_correct_fp16"],
+            weights,
+            bind,
+            size,
+        );
+        pair.push(vec![vec![pass]]);
+        let weights = Self::uniform(c, "seed_weights_refine")?;
+        let step = alternate(|new| {
+            let bind = Bind {
+                sampled: &[self.fine[new], self.fine[1 - new], detail, corrected],
+                storage: &[fine[0]],
+            };
+            let size = (Self::FINE, Self::FINE4);
+            Self::layer(c, ["seed_refine", "seed_refine_fp16"], weights, bind, size)
+        });
+        pair.push(vec![step]);
+        let names = ["seed_residual_fine", "seed_residual_fine_fp16"];
+        for (i, weights) in ["seed_weights_refine1", "seed_weights_refine2"]
+            .into_iter()
+            .enumerate()
+        {
+            let weights = Self::buffer(c, weights)?;
+            let pass = Self::residual(c, names, weights, fine[i], fine[1 - i]);
+            pair.push(vec![vec![pass]]);
+        }
+        let weights = Self::uniform(c, "seed_weights_answer")?;
+        let bind = Bind {
+            sampled: &[fine[0], corrected],
+            storage: &[self.motion],
+        };
+        let names = ["seed_answer", "seed_answer_fp16"];
+        let pass = Self::layer(c, names, weights, bind, (Self::FINE, 1));
+        pair.push(vec![vec![pass]]);
+        Ok(())
+    }
+}
+
+/// Room for this many images or groups side by side.
+const fn wide(size: vk::Extent2D, count: u32) -> vk::Extent2D {
+    extent(size.width * count, size.height)
+}
+
 pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     let source = settings.extent;
     if (source.width, source.height) != (2560, 1440) || settings.encoding != Encoding::Sdr8 {
@@ -89,12 +333,8 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     let samples = extent(quarter.width / 2 + 1, quarter.height / 2 + 1);
     let corners = [(); 2].map(|()| c.graph.image(samples, LOW, kept));
     let centers = [(); 2].map(|()| c.graph.image(quarter, LOW, kept));
-    let raw: Vec<_> = (QUARTER..LEVELS)
-        .map(|i| c.scratch(tiles(i), VECTOR))
-        .collect();
-    let seed: Vec<_> = (QUARTER..LEVELS - 1)
-        .map(|i| c.scratch(tiles(i), VECTOR))
-        .collect();
+    let raw = [QUARTER, EIGHTH].map(|i| c.scratch(tiles(i), VECTOR));
+    let predicted = c.scratch(tiles(QUARTER), VECTOR);
     // The next pair's search reads this field before the filter replaces it.
     let filtered = c.graph.image(tiles(QUARTER), VECTOR, kept);
     let fine = c.scratch(half_tiles, VECTOR);
@@ -116,6 +356,7 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
         first
     };
     let weights = Constants::Tables(first_table, 2);
+    let net = Seed::new(&mut c, kept);
     let none = Constants::None;
     use Sampler::{Edge, Nearest};
 
@@ -150,52 +391,57 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     c.graph.source.push(vec![step]);
 
     let mut pair: Vec<Batch> = Vec::new();
-    for i in (QUARTER..LEVELS).rev() {
-        let seeded = i + 1 < LEVELS;
+    net.encode(&mut c, centers)?;
+    net.compare(&mut c, &mut pair)?;
+    let brightness = c.scratch(extent(1, 1), VECTOR);
+    let step = alternate(|new| {
+        let bind = Bind {
+            sampled: &[luma(new, LEVELS - 1), luma(1 - new, LEVELS - 1)],
+            storage: &[brightness],
+        };
+        c.pass("brightness", bind, &[Nearest], none, extent(1, 1))
+    });
+    pair.push(vec![step]);
+    // The network says where to look, so two levels of the search are enough.
+    for (i, names, prediction) in [
+        (
+            EIGHTH,
+            ["tile_search_start", "tile_search_start_fp16"],
+            brightness,
+        ),
+        (QUARTER, ["tile_search", "tile_search_fp16"], predicted),
+    ] {
+        let name = settings.halves(names[0], names[1]);
+        let to = raw[i - QUARTER];
         let step = alternate(|new| {
-            let mut sampled = vec![luma(new, i), luma(1 - new, i)];
-            let name = if seeded {
-                sampled.extend([seed[i - QUARTER], filtered]);
-                c.settings.halves("half_search", "half_search_fp16")
-            } else {
-                "coarse_wide_search"
-            };
+            let current = [luma(new, i), luma(1 - new, i)];
+            let sampled = [current[0], current[1], prediction, filtered, net.motion];
             let bind = Bind {
                 sampled: &sampled,
-                storage: &[raw[i - QUARTER]],
+                storage: &[to],
             };
             c.pass(name, bind, &[Nearest], none, tiles(i))
         });
         pair.push(vec![step]);
-        let step = if i == QUARTER {
-            let bind = Bind {
-                sampled: &[raw[0]],
-                storage: &[filtered],
-            };
-            vec![c.pass(
-                "coarse_filter",
-                bind,
-                &[Nearest],
-                none,
-                blocks(tiles(i), 16, 4),
-            )]
-        } else {
-            alternate(|new| {
+        if i == EIGHTH {
+            let step = alternate(|new| {
                 let bind = Bind {
-                    sampled: &[luma(new, i), luma(1 - new, i), raw[i - QUARTER]],
-                    storage: &[seed[i - 1 - QUARTER]],
+                    sampled: &[luma(new, i), luma(1 - new, i), to],
+                    storage: &[predicted],
                 };
-                c.pass(
-                    "coarse_scale",
-                    bind,
-                    &[Nearest],
-                    none,
-                    blocks(tiles(i - 1), 4, 4),
-                )
-            })
-        };
-        pair.push(vec![step]);
+                let groups = blocks(tiles(QUARTER), 4, 4);
+                c.pass("coarse_scale", bind, &[Nearest], none, groups)
+            });
+            pair.push(vec![step]);
+        }
     }
+    let bind = Bind {
+        sampled: &[raw[0]],
+        storage: &[filtered],
+    };
+    let groups = blocks(tiles(QUARTER), 16, 4);
+    let step = vec![c.pass("coarse_filter", bind, &[Nearest], none, groups)];
+    pair.push(vec![step]);
     // One group for each 32-pixel search block. It splits the block where a
     // followed character shares it with the background.
     let name = c.quick("fine_search", "fine_search_fast");

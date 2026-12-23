@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Seed network, the answer: the motion from the newer to the older source in pixels of the 2560x1440 picture, one
+// vector for each 8x8 tile of the 896-wide search level, and the logarithm of its expected error in fine cells.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "seed_net.glsl"
+layout(local_size_x=8,local_size_y=4) in;
+layout(binding=32) uniform texture2D features;
+layout(binding=33) uniform texture2D corrected;
+layout(binding=48,rgba16f) uniform writeonly image2D result;
+TABLE(0,weights);
+void main(){
+    ivec2 cell=ivec2(gl_GlobalInvocationID.xy);
+    if(!within(cell,fineSize))return;
+    V4 answer=BIAS(weights,FINE4,0);
+    [[unroll]] for(int i=0;i<FINE4;i++)answer+=MATRIX(weights,i)*V4(texelFetch(features,cell+ivec2(i*fineSize.x,0),0));
+    vec2 motion=2.*texelFetch(corrected,cell/2,0).xy+4.*vec2(answer.xy);
+    imageStore(result,cell,vec4(motion*vec2(2560./112.,1440./58.),answer.z,0.));
+}

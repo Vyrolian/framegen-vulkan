@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Seed network, matching: compare the key of each cell of the newer source with every cell of the older one. The result
+// is the motion to the mean position around the best cell, the share of all likelihood found there, and the best match.
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "seed_net.glsl"
+layout(binding=32) uniform texture2D newKeys;
+layout(binding=33) uniform texture2D oldKeys;
+layout(binding=48,rgba16f) uniform writeonly image2D found;
+TABLE(0,sharpness);
+const int TOTAL=coarseSize.x*coarseSize.y,KEY=4*KEY4;
+ivec2 at(int cell){return ivec2(cell%coarseSize.x,cell/coarseSize.x);}
+float similar(V4 key[KEY4],ivec2 p){
+    float s=0.;
+    [[unroll]] for(int o=0;o<KEY4;o++)s+=float(dot(key[o],V4(texelFetch(oldKeys,p+ivec2(o*coarseSize.x,0),0))));
+    return s;
+}
+// How far one of the 5x5 cells around the best one moves the mean, and its weight.
+vec3 around(V4 key[KEY4],ivec2 peak,int k,float scale){
+    ivec2 d=ivec2(k%5,k/5)-2;
+    return within(peak+d,coarseSize)?exp(similar(key,peak+d)*scale)*vec3(d,1.):vec3(0.);
+}
+#ifdef MATRICES
+// Each subgroup takes sixteen cells. The older keys pass through shared memory in portions.
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=64) in;
+// Eight values of padding spread the rows of scores over the memory banks.
+const int COUNT=32,PORTION=128,ROW=PORTION+8;
+shared float16_t own[COUNT*KEY],others[PORTION*KEY],scores[COUNT*ROW];
+void main(){
+    int lane=int(gl_LocalInvocationIndex),local=int(gl_SubgroupInvocationID),batch=int(gl_SubgroupID)*16,start=int(gl_WorkGroupID.x)*COUNT;
+    float scale=float(VECTOR(sharpness,0).x);
+    [[unroll]] for(int n=lane;n<COUNT*KEY4;n+=64){
+        int cell=min(start+n/KEY4,TOTAL-1);
+        V4 v=V4(texelFetch(newKeys,at(cell)+ivec2(n%KEY4*coarseSize.x,0),0));
+        [[unroll]] for(int k=0;k<4;k++)own[4*n+k]=v[k];
+    }
+    // Two lanes share the scores of one cell.
+    int row=local%16;
+    float total=0.,best=-2.;
+    int peak=0;
+    [[dont_unroll]] for(int from=0;from<TOTAL;from+=PORTION){
+        [[unroll]] for(int n=lane;n<PORTION*KEY4;n+=64){
+            int cell=from+n/KEY4;
+            V4 v=V4(texelFetch(oldKeys,at(min(cell,TOTAL-1))+ivec2(n%KEY4*coarseSize.x,0),0));
+            [[unroll]] for(int k=0;k<4;k++)others[4*n+k]=v[k];
+        }
+        barrier();
+        [[unroll]] for(int j=0;j<PORTION/16;j++){
+            SUMS sum=SUMS(0.);
+            [[unroll]] for(int i=0;i<KEY4/4;i++){
+                CELLS a;
+                WEIGHTS b;
+                coopMatLoad(a,own,batch*KEY+16*i,KEY,ROWS);
+                coopMatLoad(b,others,16*j*KEY+16*i,KEY,gl_CooperativeMatrixLayoutColumnMajor);
+                sum=coopMatMulAdd(a,b,sum);
+            }
+            coopMatStore(sum,scores,batch*ROW+16*j,ROW,ROWS);
+        }
+        barrier();
+        [[unroll]] for(int j=local/16;j<PORTION;j+=2){
+            float s=float(scores[(batch+row)*ROW+j]);
+            if(from+j<TOTAL){
+                total+=exp(s*scale);
+                if(s>best){best=s;peak=from+j;}
+            }
+        }
+        barrier();
+    }
+    total+=subgroupShuffleXor(total,16u);
+    float other=subgroupShuffleXor(best,16u);
+    int place=subgroupShuffleXor(peak,16u);
+    if(other>best||(other==best&&place<peak)){best=other;peak=place;}
+    V4 key[KEY4];
+    [[unroll]] for(int o=0;o<KEY4;o++){
+        int n=4*((batch+row)*KEY4+o);
+        key[o]=V4(own[n],own[n+1],own[n+2],own[n+3]);
+    }
+    vec3 near=vec3(0.);
+    [[unroll]] for(int k=local/16;k<25;k+=2)near+=around(key,at(peak),k,scale);
+    near+=subgroupShuffleXor(near,16u);
+    int cell=start+batch+row;
+    if(local<16&&cell<TOTAL)imageStore(found,at(cell),vec4(vec2(at(peak)-at(cell))+near.xy/near.z,near.z/total,best));
+}
+#else
+// One subgroup for each cell.
+layout(local_size_x=32) in;
+void main(){
+    int lane=int(gl_SubgroupInvocationID);
+    ivec2 cell=ivec2(gl_WorkGroupID.xy);
+    float scale=float(VECTOR(sharpness,0).x);
+    V4 key[KEY4];
+    [[unroll]] for(int o=0;o<KEY4;o++)key[o]=V4(texelFetch(newKeys,cell+ivec2(o*coarseSize.x,0),0));
+    float total=0.,best=-2.;
+    int peak=0;
+    for(int j=lane;j<TOTAL;j+=32){
+        float s=similar(key,at(j));
+        total+=exp(s*scale);
+        if(s>best){best=s;peak=j;}
+    }
+    total=subgroupAdd(total);
+    float top=subgroupMax(best);
+    peak=subgroupMin(best==top?peak:TOTAL);
+    vec3 near=vec3(0.);
+    if(lane<25)near=around(key,at(peak),lane,scale);
+    near=subgroupAdd(near);
+    if(lane==0)imageStore(found,cell,vec4(vec2(at(peak)-cell)+near.xy/near.z,near.z/total,top));
+}
+#endif

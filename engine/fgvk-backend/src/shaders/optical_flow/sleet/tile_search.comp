@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Find the shift of each 8x8 tile. The seed network says where to look and how far to trust it. START marks the first
+// level, which has only the network. The next one also gets the vectors of the level before it.
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define SearchVec f16vec4
+#else
+#define SearchVec vec4
+#endif
+layout(binding=16) uniform sampler nearestEdge;
+layout(local_size_x=8,local_size_y=4) in;
+layout(binding=32) uniform utexture2D currentTexture;
+#define current usampler2D(currentTexture,nearestEdge)
+layout(binding=33) uniform utexture2D previousTexture;
+#define previous usampler2D(previousTexture,nearestEdge)
+// At START one texel: its third channel is the change of brightness between the sources.
+layout(binding=34) uniform itexture2D predictionTexture;
+#define prediction isampler2D(predictionTexture,nearestEdge)
+// The previous source pair's filtered motion: one vector per 8x8 tile of the 896-wide level, from newest to oldest.
+// Cleared to zero before the first pair.
+layout(binding=35) uniform itexture2D historyTexture;
+#define history isampler2D(historyTexture,nearestEdge)
+// The seed network's motion in pixels of the 2560x1440 picture, one vector for each 8x8 tile of the 896-wide level.
+layout(binding=36) uniform texture2D seedTexture;
+#define learned sampler2D(seedTexture,nearestEdge)
+layout(binding=48,rgba16i) uniform writeonly iimage2D result;
+float attenuation;
+// The network's motion in texels of this level and its expected error there. Every search adds the logarithm of the
+// distance to it, in units of that error, to the match cost: a shift far from it needs a clearly better match.
+const float WEIGHT=1.,FLOOR=1.;
+vec2 expected;
+float doubt;
+uint penalty(ivec2 v){
+    return uint(32.*WEIGHT*log(1.+distance(vec2(v),expected)/doubt));
+}
+shared uint farKey;
+shared ivec2 neighbors[9];
+shared SearchVec source[16];
+shared SearchVec target[14*14];
+// For an exposure change, fit one additional local intensity offset.
+// With D as the sample difference after the shared correction, minimize
+// E[(D-b)^2] + b^2/exposure^2. The minimum is E[D^2] - attenuation*E[D]^2.
+// Use FP32 for the moments even if the cached luma samples are FP16.
+vec2 residualStats(SearchVec a,SearchVec b){
+    vec4 delta=vec4(a-b);
+    return vec2(dot(delta,delta),dot(delta,vec4(1.)));
+}
+uint exposureSearch(ivec2 seed,ivec2 origin){
+    uint key=0xffffffffu;
+    [[unroll]] for(int y=0;y<2;y++){
+        ivec2 offset=origin+ivec2(0,4*y);
+        vec2 sums=vec2(0.);
+        [[unroll]] for(int k=0;k<2;k++){
+            int j=offset.x+offset.y*14+30*k;
+            sums+=residualStats(source[5*k],target[j])
+                 +residualStats(source[5*k+2],target[j+4])
+                 +residualStats(source[5*k+8],target[j+56])
+                 +residualStats(source[5*k+10],target[j+60]);
+        }
+        float mean=sums.y/32.;
+        ivec2 b=offset+4,d=b-8;
+        uint cost=uint(64.*sqrt(max(0.,sums.x/32.-attenuation*mean*mean)))+penalty(seed+d);
+        key=min(key,(cost<<16)|(uint(dot(vec2(d),vec2(d)))<<8)|uint(b.y*16+b.x));
+    }
+    return key;
+}
+// Score the 8x8 window around seed; return the packed best key (cost in the high bits).
+uint searchAround(ivec2 g, ivec2 seed, uint lane, bool firstWindow){
+    vec2 size=vec2(textureSize(current,0));
+    ivec2 q=g*8+seed-3+ivec2(lane%8u,lane/8u);
+    [[unroll]] for(int y=0;y<4;y++){
+        [[unroll]] for(int x=0;x<2;x++){
+            int i=int(lane%8u)+8*x, j=int(lane/8u)+4*y;
+            if(i<14 && j<14)
+                target[j*14+i]=SearchVec(textureGather(previous,vec2(q+ivec2(8*x,4*y))/size));
+        }
+    }
+    barrier();
+    if(firstWindow && lane<9u){
+        ivec2 delta=abs(neighbors[lane]-neighbors[4]);
+        // Break ties in row-major order, as in the serial scan.
+        atomicMax(farKey,uint(max(delta.x,delta.y))*16u+8u-lane);
+    }
+    ivec2 origin=ivec2(gl_LocalInvocationID.xy);
+    uint key;
+    if(attenuation>0.){
+        key=exposureSearch(seed,origin);
+    }else{
+        SearchVec sums[2]=SearchVec[2](SearchVec(0),SearchVec(0));
+        [[unroll]] for(int k=0;k<2;k++){
+            int idx=origin.x+origin.y*14+30*k;
+            SearchVec r=source[5*k],s=source[5*k+2],u=source[5*k+8],v=source[5*k+10];
+            [[unroll]] for(int y=0;y<2;y++){
+                int j=idx+56*y;
+                sums[y]+=abs(r-target[j])+abs(s-target[j+4])+abs(u-target[j+56])+abs(v-target[j+60]);
+            }
+        }
+        key=0xffffffffu;
+        [[unroll]] for(int i=0;i<2;i++){
+            ivec2 b=origin+ivec2(4,4+4*i);
+            ivec2 d=b-8;
+            uint index=uint(b.y*16+b.x);
+            uint cost=uint(dot(vec4(sums[i]),vec4(1)))+penalty(seed+d);
+            key=min(key,(cost<<16)|(uint(dot(vec2(d),vec2(d)))<<8)|index);
+        }
+    }
+    uint result=subgroupMin(key);
+    barrier();
+    return result;
+}
+// The network's vector for a tile of this level, in its texels.
+vec4 network(ivec2 tile,int up){
+    vec4 n=texelFetch(learned,clamp(tile*up+up/2,ivec2(0),textureSize(learned,0)-1),0);
+    return vec4(n.xy*vec2(896.,464.)/vec2(2560.,1440.)/float(up),n.zw);
+}
+void main(){
+    ivec2 g=ivec2(gl_WorkGroupID.xy);
+    // Tiles of the finest level along one of this level's.
+    int up=896/textureSize(current,0).x;
+    vec4 advice=network(g,up);
+    expected=advice.xy;
+    doubt=max(FLOOR,exp(min(advice.z,5.))*8./float(up));
+    ivec4 prior=texelFetch(prediction,clamp(g,ivec2(0),textureSize(prediction,0)-1),0);
+    int exposure=prior.z;
+#ifdef START
+    ivec2 seed=ivec2(round(expected));
+#else
+    ivec2 seed=prior.xy;
+#endif
+    attenuation=1.-1./(1.+float(exposure*exposure));
+    uint lane=gl_LocalInvocationIndex;
+    vec2 size=vec2(textureSize(current,0));
+    if(lane<8){
+        uint k=2*lane+(lane/2)%2;
+        ivec2 pos=g*8+ivec2(1+2*(k%4),1+2*(k/4));
+        source[k]=SearchVec(textureGather(current,vec2(pos)/size))-SearchVec(exposure);
+    }
+    if(lane==0u)farKey=0u;
+    if(lane<9u){
+        ivec2 tile=g+ivec2(lane%3u,lane/3u)-1;
+#ifdef START
+        neighbors[lane]=ivec2(round(network(tile,up).xy));
+#else
+        neighbors[lane]=texelFetch(prediction,clamp(tile,ivec2(0),textureSize(prediction,0)-1),0).xy;
+#endif
+    }
+    uint key=searchAround(g,seed,lane,true);
+    ivec2 v=seed+ivec2((key&255u)%16u,(key&255u)/16u)-8;
+    // Coarse-to-fine hands the dominant (background) vector down, and the window around it cannot reach an object
+    // the camera follows. Also search around zero motion when the prediction's window does not cover it; the
+    // prediction keeps ties.
+    if((key>>16)!=0u && any(greaterThan(abs(seed),ivec2(3)))){
+        uint zero=searchAround(g,ivec2(0),lane,false);
+        if((zero>>16)<(key>>16))
+            v=ivec2((zero&255u)%16u,(zero&255u)/16u)-8;
+        key=min(key,zero);
+    }
+    uint bestKey=key;
+    // The reverse case: a tile beside a followed object can inherit the object's vector and never reach the
+    // background's. Also search around the neighbour prediction farthest from this tile's own; ties keep ours.
+    if((key>>16)!=0u){
+        int spread=int(farKey>>4);
+        ivec2 far=neighbors[8u-(farKey&15u)];
+        // A zero neighbour this far away was already searched above.
+        if(spread>3 && far!=ivec2(0)){
+            uint other=searchAround(g,far,lane,false);
+            if((other>>16)<(key>>16)){
+                v=far+ivec2((other&255u)%16u,(other&255u)/16u)-8;
+                bestKey=other;
+            }
+        }
+    }
+    // The network's own vector, where the prediction or a search has moved away from it.
+    if((bestKey>>16)!=0u){
+        ivec2 offer=ivec2(round(expected));
+        if(any(greaterThan(abs(offer-v),ivec2(1)))){
+            uint other=searchAround(g,offer,lane,false);
+            if((other>>16)<(bestKey>>16)){
+                bestKey=other;
+                v=offer+ivec2((other&255u)%16u,(other&255u)/16u)-8;
+            }
+        }
+    }
+    // Motion usually continues from one source pair to the next. Offer poor matches the vector that ended the
+    // previous pair at the place this tile came from, then the one at the same screen position. The match cost
+    // still decides, so history from another scene cannot replace a better match.
+    if((bestKey>>16)>48u){
+        ivec2 edge=textureSize(history,0)-1, at=g*up+up/2;
+        ivec2 still=texelFetch(history,clamp(at,ivec2(0),edge),0).xy;
+        ivec2 moved=texelFetch(history,clamp(at+ivec2(round(vec2(still)/8.)),ivec2(0),edge),0).xy;
+        for(int i=0;i<2 && (bestKey>>16)>48u;i++){
+            ivec2 offer=ivec2(round(vec2(i==0?moved:still)/float(up)));
+            if(all(lessThanEqual(abs(offer-v),ivec2(1))) || (i==1 && still==moved))continue;
+            uint other=searchAround(g,offer,lane,false);
+            if((other>>16)*8u<(bestKey>>16)*7u){
+                bestKey=other;
+                v=offer+ivec2((other&255u)%16u,(other&255u)/16u)-8;
+            }
+        }
+    }
+#ifndef START
+    // A tile whose whole neighbourhood missed a fast pan has no way back to it. At the finest search level, offer
+    // poor matches the predictions from farther away, and take one only when it is clearly better. The level before
+    // would hand a wrong choice down and erase objects that move against the pan.
+    {
+        const ivec2 remote[4]=ivec2[4](ivec2(-3,0),ivec2(3,0),ivec2(0,-2),ivec2(0,2));
+        ivec2 last=textureSize(prediction,0)-1;
+        for(int i=0;i<4 && (bestKey>>16)>48u;i++){
+            ivec2 offer=texelFetch(prediction,clamp(g+remote[i],ivec2(0),last),0).xy;
+            if(all(lessThanEqual(abs(offer-v),ivec2(1))))continue;
+            uint other=searchAround(g,offer,lane,false);
+            if((other>>16)*8u<(bestKey>>16)*7u){
+                bestKey=other;
+                v=offer+ivec2((other&255u)%16u,(other&255u)/16u)-8;
+            }
+        }
+    }
+#endif
+    if(lane==0) imageStore(result,g,ivec4(v,exposure,0));
+}

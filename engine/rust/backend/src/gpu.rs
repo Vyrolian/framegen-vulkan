@@ -5,7 +5,7 @@
 use crate::{
     cache::Cache,
     graph::{pick, Batch, Constants, Description, Graph, Origin, Pass},
-    spirv::{Contract, SAMPLED, SAMPLERS, STORAGE, UNIFORMS},
+    spirv::{Contract, BUFFERS, SAMPLED, SAMPLERS, STORAGE, UNIFORMS},
     Error, Result,
 };
 use ash::vk;
@@ -45,7 +45,8 @@ struct Block {
     used: u64,
 }
 
-/// Vulkan never asks for a larger uniform offset alignment.
+/// Vulkan never asks for a larger offset alignment of uniform or storage
+/// buffers.
 pub const STRIDE: u64 = 256;
 
 const SMALLEST_BLOCK: u64 = 4 << 20;
@@ -170,15 +171,21 @@ impl Resources {
         unsafe {
             let info = vk::BufferCreateInfo::default()
                 .size(size)
-                .usage(vk::BufferUsageFlags::UNIFORM_BUFFER);
+                .usage(vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER);
             self.uniforms = d.create_buffer(&info, None)?;
             let need = d.get_buffer_memory_requirements(self.uniforms);
             let flags =
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let info = vk::MemoryAllocateInfo::default()
-                .allocation_size(need.size)
-                .memory_type_index(memory_type(memory, need.memory_type_bits, flags)?);
-            self.uniform_memory = d.allocate_memory(&info, None)?;
+            let allocate = |flags| -> Result<vk::DeviceMemory> {
+                let info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(need.size)
+                    .memory_type_index(memory_type(memory, need.memory_type_bits, flags)?);
+                Ok(d.allocate_memory(&info, None)?)
+            };
+            // Shaders read weights all the time. From the host's memory each
+            // read that misses a cache would cross the bus.
+            self.uniform_memory = allocate(flags | vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .or_else(|_| allocate(flags))?;
             d.bind_buffer_memory(self.uniforms, self.uniform_memory, 0)?;
             let flags = vk::MemoryMapFlags::empty();
             let mapped = d
@@ -362,6 +369,7 @@ impl Resources {
                 (SAMPLERS, c.samplers, Type::SAMPLER),
                 (SAMPLED, c.sampled, Type::SAMPLED_IMAGE),
                 (STORAGE, c.storage, Type::STORAGE_IMAGE),
+                (BUFFERS, c.buffers, Type::STORAGE_BUFFER_DYNAMIC),
             ]
             .into_iter()
             .flat_map(|(base, count, kind)| {
@@ -455,6 +463,10 @@ impl Resources {
             (Type::SAMPLER, count(|p| p.samplers.len())),
             (Type::SAMPLED_IMAGE, count(|p| p.sampled.len())),
             (Type::STORAGE_IMAGE, count(|p| p.storage.len())),
+            (
+                Type::STORAGE_BUFFER_DYNAMIC,
+                count(|p| p.constants.buffers()),
+            ),
         ]
         .into_iter()
         .filter(|&(_, count)| count != 0)
@@ -518,6 +530,7 @@ impl Resources {
                     let tables = &self.tables[first..][..count];
                     tables.iter().map(|&(_, size)| size).collect()
                 }
+                Constants::Buffer(table) => vec![self.tables[table].1],
             };
             let buffers: Vec<_> = ranges
                 .into_iter()
@@ -527,11 +540,15 @@ impl Resources {
                     range,
                 })
                 .collect();
-            writes.extend((UNIFORMS..).zip(buffers.chunks(1)).map(|(binding, info)| {
+            let (base, kind) = match pass.constants {
+                Constants::Buffer(_) => (BUFFERS, Type::STORAGE_BUFFER_DYNAMIC),
+                _ => (UNIFORMS, Type::UNIFORM_BUFFER_DYNAMIC),
+            };
+            writes.extend((base..).zip(buffers.chunks(1)).map(|(binding, info)| {
                 vk::WriteDescriptorSet::default()
                     .dst_set(set)
                     .dst_binding(binding)
-                    .descriptor_type(Type::UNIFORM_BUFFER_DYNAMIC)
+                    .descriptor_type(kind)
                     .buffer_info(info)
             }));
             // SAFETY: the set is unused and every referenced object is live.
@@ -659,6 +676,7 @@ impl Resources {
                             let tables = &self.tables[first..][..count];
                             tables.iter().map(|&(offset, _)| offset).collect()
                         }
+                        Constants::Buffer(table) => vec![self.tables[table].0],
                     };
                     let bind = vk::PipelineBindPoint::COMPUTE;
                     d.cmd_bind_descriptor_sets(

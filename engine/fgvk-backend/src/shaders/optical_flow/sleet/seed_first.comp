@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Seed network, first layer: each fine cell sums its 4x4 patches of 2x2 texels.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "seed_net.glsl"
+layout(local_size_x=8,local_size_y=4) in;
+layout(binding=16) uniform sampler linearEdge;
+layout(binding=32) uniform texture2D colourTexture;
+layout(binding=48,rgba16f) uniform writeonly image2D features;
+TABLE(0,weights);
+void main(){
+    int o=channelsOf(FINE4);
+    ivec2 cell=cellOf(FINE4);
+    if(!within(cell,fineSize))return;
+    V4 sum=BIAS(weights,16*FINE4,o);
+    [[unroll]] for(int t=0;t<16;t++){
+        vec2 at=vec2(cell*8+2*ivec2(t&3,t>>2)+1)/vec2(896.,464.);
+        sum+=MATRIX(weights,t*FINE4+o)*V4(vec4(textureLod(sampler2D(colourTexture,linearEdge),at,0.).rgb-.45,0.));
+    }
+    imageStore(features,cell+ivec2(o*fineSize.x,0),vec4(relu(sum)));
+}

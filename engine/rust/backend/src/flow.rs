@@ -192,7 +192,8 @@ fn programs(graph: &Graph<Program>) -> Result<HashMap<Program, (Vec<u32>, Contra
             pass.storage.len() as u32,
             pass.constants.count() as u32,
             pass.samplers.len() as u32,
-        );
+        )
+        .with_buffers(pass.constants.buffers() as u32);
         if let Some((_, known)) = programs.get(&pass.program) {
             debug_assert_eq!(*known, contract, "{:?}", pass.program);
             continue;

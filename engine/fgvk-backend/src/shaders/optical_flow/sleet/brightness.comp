@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Estimate how much brighter the newer source is as a whole, on the lowest frequency image. 256 evenly spread samples
+// give the interval between the two quartiles of the change. It includes zero under ordinary motion, so the estimate
+// is the point of the interval closest to zero.
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=256) in;
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=32) uniform utexture2D currentTexture;
+#define current usampler2D(currentTexture,nearestEdge)
+layout(binding=33) uniform utexture2D previousTexture;
+#define previous usampler2D(previousTexture,nearestEdge)
+layout(binding=48,rgba16i) uniform writeonly iimage2D result;
+shared uint differences[256];
+void main(){
+    uint lane=gl_LocalInvocationIndex;
+    ivec2 p=ivec2((vec2(lane%16u,lane/16u)+.5)/16.*vec2(textureSize(current,0)));
+    int delta=int(texelFetch(current,p,0).r)-int(texelFetch(previous,p,0).r);
+    differences[lane]=0u;
+    barrier();
+    atomicAdd(differences[clamp(delta+128,0,255)],1u);
+    barrier();
+    if(gl_SubgroupID!=0u)return;
+    uint i=gl_SubgroupInvocationID*8u,n=0u;
+    for(uint k=0u;k<8u;k++)n+=differences[i+k];
+    uint count=subgroupExclusiveAdd(n);
+    int lo=0,hi=0;
+    for(uint k=0u;k<8u;k++){
+        uint next=count+differences[i+k];
+        if(count<64u && next>=64u)lo=int(i+k)-128;
+        if(count<193u && next>=193u)hi=int(i+k)-128;
+        count=next;
+    }
+    int change=subgroupAdd(max(lo,0)+min(hi,0));
+    // The third channel, as in the vectors of the search.
+    if(gl_SubgroupInvocationID==0u)imageStore(result,ivec2(0),ivec4(0,0,change,0));
+}
