@@ -5,6 +5,7 @@
 //! batches in flight. The serial probes hand over the whole group.
 use super::super::ids::Delivery;
 use super::{
+    aim::Aim,
     generation::Exchange,
     output::{id::Metadata, Mailbox, TIMING_QUEUE_FULL},
     slots::{Slots, MAX},
@@ -185,13 +186,18 @@ impl Group {
             }
             _ => None,
         };
+        let lead = match (&self.direct.aim, &shown, frame) {
+            (Some(aim), None, Some(plan)) => plan.pace().and_then(|(step, _)| aim.lead(step)),
+            _ => None,
+        };
+        let held = shown.is_some() || lead.is_some();
         for index in 0..outputs {
             // A live deadline starts acquisition. Keep the semaphore-backed
             // copy adjacent to its present, including the final real image.
             let slot = match &mut show.slots {
                 Some(slots) => {
                     let watch = show.resampled.is_some();
-                    Some(self.wait_slot(slots, index, frame, watch, shown.is_some())?)
+                    Some(self.wait_slot(slots, index, frame, watch, held)?)
                 }
                 None => None,
             };
@@ -201,13 +207,18 @@ impl Group {
             let mut target = 0;
             if let Some(aim) = &mut self.direct.aim {
                 let asked = asked.filter(|_| index == 0);
-                let at = shown.as_ref().and_then(|shown| {
-                    target = shown.from_ns(index);
-                    aim.at(target, asked)
+                let timed = match (&shown, lead, slot) {
+                    (Some(shown), ..) => Some((shown.from_ns(index), shown.at_ns(index))),
+                    (None, Some(lead), Some(slot)) => Some(Aim::time(slot + lead)).map(|t| (t, t)),
+                    _ => None,
+                };
+                let at = timed.and_then(|(from, _)| {
+                    target = from;
+                    aim.at(from, asked)
                 });
                 request.metadata.aim(at);
                 if index == 0 {
-                    aim.sent(shown.as_ref());
+                    aim.sent(timed.map(|(_, due)| due));
                 }
             }
             if let Some(trace) = &mut self.direct.trace {

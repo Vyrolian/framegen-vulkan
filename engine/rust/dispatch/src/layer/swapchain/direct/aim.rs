@@ -3,7 +3,8 @@
 //! Show FIFO outputs at chosen refreshes with VK_EXT_present_timing. The
 //! compositor holds each output until its time, so a late wake-up or a slow
 //! copy before that does not move it. Without a fixed refresh, as with VRR,
-//! outputs carry no time and follow the worker's own pacing.
+//! outputs carry no time and follow the worker's own pacing, unless
+//! FGVK_VRR_DISPLAY_TIMES=1 asks for their slot plus one output step.
 use super::{output::id::Timing, vk, Result, Status, Write, FAILED};
 use crate::{
     host::Host,
@@ -55,6 +56,8 @@ pub(super) struct Aim {
     refreshes: Refreshes,
     /// When the first output of the last batch was due on the display.
     first_ns: Option<u64>,
+    /// Outputs carry a time without a fixed refresh too.
+    unfixed: bool,
 }
 
 impl Aim {
@@ -79,6 +82,7 @@ impl Aim {
                 refresh,
                 refreshes: Refreshes::default(),
                 first_ns: None,
+                unfixed: std::env::var_os("FGVK_VRR_DISPLAY_TIMES").is_some_and(|v| v == "1"),
                 domains: mem::transmute::<unsafe extern "system" fn(), GetDomains>(
                     get_proc(device, c"vkGetSwapchainTimeDomainPropertiesEXT".as_ptr())
                         .ok_or(FAILED)?,
@@ -93,7 +97,8 @@ impl Aim {
         };
         let _ = writeln!(
             std::io::stderr(),
-            "framegen-vulkan: commit timing available, FIFO outputs carry their display time"
+            "framegen-vulkan: commit timing available, FIFO outputs carry their display time{}",
+            if aim.unfixed { ", with VRR too" } else { "" }
         );
         Ok(aim)
     }
@@ -145,8 +150,23 @@ impl Aim {
     }
 
     /// The first output of a batch was sent. It is due then, or right away.
-    pub(super) fn sent(&mut self, shown: Option<&Shown>) {
-        self.first_ns = Some(shown.map_or_else(surface::monotonic, |s| s.at_ns(0)));
+    pub(super) fn sent(&mut self, due_ns: Option<u64>) {
+        self.first_ns = Some(due_ns.unwrap_or_else(surface::monotonic));
+    }
+
+    /// How long after its slot an output is due where there is no fixed
+    /// refresh to choose.
+    pub(super) fn lead(&self, step: Duration) -> Option<Duration> {
+        self.unfixed.then_some(step)
+    }
+
+    /// This time on CLOCK_MONOTONIC.
+    pub(super) fn time(at: Instant) -> u64 {
+        let (clock, now) = (surface::monotonic(), Instant::now());
+        match at.checked_duration_since(now) {
+            Some(ahead) => clock + ahead.as_nanos() as u64,
+            None => clock.saturating_sub(now.duration_since(at).as_nanos() as u64),
+        }
     }
 
     /// How far this clock is ahead of CLOCK_MONOTONIC.
