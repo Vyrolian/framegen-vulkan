@@ -5,7 +5,7 @@
 //! copy before that does not move it. Without a fixed refresh, as with VRR,
 //! outputs carry no time and follow the worker's own pacing, unless
 //! FGVK_VRR_DISPLAY_TIMES=1 asks for their slot plus one output step.
-use super::{output::id::Timing, vk, Result, Status, Write, FAILED};
+use super::{output::id::Timing, slots::Slots, vk, Result, Status, Write, FAILED};
 use crate::{
     host::Host,
     layer::surface::{self, Refresh},
@@ -43,6 +43,14 @@ struct Calibration {
 
 type GetDomains =
     unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *mut Domains, *mut u64) -> Status;
+
+/// How the outputs of one batch get their display times.
+pub(super) enum Due {
+    /// Each output has its own refresh.
+    Refreshes(Shown),
+    /// Without a fixed refresh, this long after the output's slot.
+    AfterSlot(Duration),
+}
 
 pub(super) struct Aim {
     device: vk::Device,
@@ -128,8 +136,60 @@ impl Aim {
             .min_by_key(|(d, _)| *d)
     }
 
+    /// Choose the display times of one batch. None leaves its outputs to the
+    /// worker's own pacing. `pace` is the step between two outputs and the
+    /// time that the whole batch covers. An output has that one step for its
+    /// way from its slot to the display. The batch does not come before the
+    /// time that the application asked for.
+    pub(super) fn plan(
+        &mut self,
+        slots: &mut Slots,
+        pace: Option<(Duration, Duration)>,
+        outputs: usize,
+        asked: Option<Timing>,
+    ) -> Option<Due> {
+        let floor = asked.and_then(|asked| self.floor(asked));
+        if let Some(ns) = floor {
+            let ahead = Duration::from_nanos(ns.saturating_sub(surface::monotonic()));
+            let way = pace.map_or(Duration::ZERO, |(step, _)| step);
+            slots.hold(Instant::now() + ahead.saturating_sub(way));
+        }
+        let (step, span) = pace?;
+        match self.assign(slots.last(outputs) + step, span, outputs, floor) {
+            Some(shown) => Some(Due::Refreshes(shown)),
+            None => self.unfixed.then_some(Due::AfterSlot(step)),
+        }
+    }
+
+    /// The time from which one output may be shown, zero for none, and the
+    /// request that carries it. The first output also carries the report that
+    /// the application asked for.
+    pub(super) fn stamp(
+        &mut self,
+        due: Option<&Due>,
+        index: usize,
+        slot: Option<Instant>,
+        asked: Option<Timing>,
+    ) -> (u64, Option<Timing>) {
+        let first = index == 0;
+        let times = match (due, slot) {
+            (Some(Due::Refreshes(shown)), _) => Some((shown.from_ns(index), shown.at_ns(index))),
+            (Some(Due::AfterSlot(way)), Some(slot)) => {
+                let at = Self::time(slot + *way);
+                Some((at, at))
+            }
+            _ => None,
+        };
+        let request = times.and_then(|(from, _)| self.at(from, asked.filter(|_| first)));
+        if first {
+            // Without a time it goes out right away.
+            self.first_ns = Some(times.map_or_else(surface::monotonic, |(_, at)| at));
+        }
+        (times.map_or(0, |(from, _)| from), request)
+    }
+
     /// Refreshes for a batch whose last output is due at this time.
-    pub(super) fn assign(
+    fn assign(
         &mut self,
         due: Instant,
         span: Duration,
@@ -149,19 +209,8 @@ impl Aim {
         )
     }
 
-    /// The first output of a batch was sent. It is due then, or right away.
-    pub(super) fn sent(&mut self, due_ns: Option<u64>) {
-        self.first_ns = Some(due_ns.unwrap_or_else(surface::monotonic));
-    }
-
-    /// How long after its slot an output is due where there is no fixed
-    /// refresh to choose.
-    pub(super) fn lead(&self, step: Duration) -> Option<Duration> {
-        self.unfixed.then_some(step)
-    }
-
     /// This time on CLOCK_MONOTONIC.
-    pub(super) fn time(at: Instant) -> u64 {
+    fn time(at: Instant) -> u64 {
         let (clock, now) = (surface::monotonic(), Instant::now());
         match at.checked_duration_since(now) {
             Some(ahead) => clock + ahead.as_nanos() as u64,
@@ -204,7 +253,7 @@ impl Aim {
 
     /// The time of CLOCK_MONOTONIC before which the application does not want
     /// its frame shown.
-    pub(super) fn floor(&self, asked: Timing) -> Option<u64> {
+    fn floor(&self, asked: Timing) -> Option<u64> {
         if asked.target == 0 {
             return None;
         }
@@ -223,7 +272,7 @@ impl Aim {
 
     /// Show the next present from this time of CLOCK_MONOTONIC on. A report
     /// for the application stays in the clock it chose.
-    pub(super) fn at(&self, target: u64, asked: Option<Timing>) -> Option<Timing> {
+    fn at(&self, target: u64, asked: Option<Timing>) -> Option<Timing> {
         let asked = asked.filter(|asked| asked.stages != 0);
         self.access.with(|| {
             let domain = self.domain(asked.map(|asked| asked.domain))?;
@@ -232,5 +281,132 @@ impl Aim {
             timing.stages = asked.map_or(0, |asked| asked.stages);
             Some(timing)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::slots::MAX;
+    use super::*;
+
+    const STEP: Duration = Duration::from_millis(100);
+    const STEP_NS: u64 = 100 * MS;
+    /// Between two reads of the clock on a busy machine.
+    const SLACK: u64 = 20 * MS;
+    const MS: u64 = 1_000_000;
+    const CLOCK: u64 = 9;
+
+    unsafe extern "system" fn one_domain(
+        _: vk::Device,
+        _: vk::SwapchainKHR,
+        list: *mut Domains,
+        _: *mut u64,
+    ) -> Status {
+        // SAFETY: the caller supplies room for eight entries.
+        unsafe {
+            (*list).count = 1;
+            *(*list).domains = vk::TimeDomainKHR::CLOCK_MONOTONIC;
+            *(*list).ids = CLOCK;
+        }
+        Status::SUCCESS
+    }
+
+    unsafe extern "system" fn no_calibration(
+        _: vk::Device,
+        _: u32,
+        _: *const vk::CalibratedTimestampInfoKHR<'_>,
+        _: *mut u64,
+        _: *mut u64,
+    ) -> Status {
+        Status::ERROR_UNKNOWN
+    }
+
+    fn aim(refresh: Refresh, unfixed: bool) -> Aim {
+        Aim {
+            device: vk::Device::null(),
+            handle: vk::SwapchainKHR::null(),
+            access: Arc::default(),
+            stage: 1,
+            domains: one_domain,
+            calibrate: no_calibration,
+            refresh: Arc::new(refresh),
+            refreshes: Refreshes::default(),
+            first_ns: None,
+            unfixed,
+        }
+    }
+
+    /// A batch whose first slot is a while from now.
+    fn slots() -> (Instant, Slots) {
+        let first = Instant::now() + Duration::from_millis(500);
+        let times = std::array::from_fn::<_, MAX, _>(|i| first + STEP * i as u32);
+        (first, Slots::exact(times))
+    }
+
+    const PACE: Option<(Duration, Duration)> = Some((STEP, Duration::from_millis(200)));
+
+    #[test]
+    fn a_fixed_refresh_gives_each_output_its_own() {
+        let mut aim = aim(Refresh::fixed(7 * MS, STEP_NS as u32), false);
+        let (_, mut slots) = slots();
+        let due = aim.plan(&mut slots, PACE, 2, None);
+        let Some(Due::Refreshes(shown)) = &due else {
+            panic!("no refreshes");
+        };
+        assert_eq!(shown.at_ns(1) - shown.at_ns(0), STEP_NS);
+        for index in 0..2 {
+            let (from, request) = aim.stamp(due.as_ref(), index, None, None);
+            assert_eq!(from, shown.from_ns(index));
+            assert_eq!(request, Some(Timing::absolute(from, CLOCK, 1)));
+            assert_eq!(aim.first_ns, Some(shown.at_ns(0)));
+        }
+    }
+
+    #[test]
+    fn a_variable_refresh_has_times_only_on_request() {
+        let (first, mut slots) = slots();
+        assert!(aim(Refresh::default(), false)
+            .plan(&mut slots, PACE, 2, None)
+            .is_none());
+        let mut aim = aim(Refresh::default(), true);
+        let due = aim.plan(&mut slots, PACE, 2, None);
+        assert!(matches!(due, Some(Due::AfterSlot(way)) if way == STEP));
+        for index in 0..2 {
+            let slot = first + STEP * index as u32;
+            let (from, request) = aim.stamp(due.as_ref(), index, Some(slot), None);
+            assert!(from.abs_diff(Aim::time(slot) + STEP_NS) < SLACK);
+            assert_eq!(request, Some(Timing::absolute(from, CLOCK, 1)));
+        }
+        // Without a pace there is no step to add.
+        assert!(aim.plan(&mut slots, None, 2, None).is_none());
+    }
+
+    #[test]
+    fn an_untimed_first_output_is_due_when_it_is_sent() {
+        let mut aim = aim(Refresh::default(), false);
+        let before = surface::monotonic();
+        assert_eq!(aim.stamp(None, 0, None, None), (0, None));
+        let sent = aim.first_ns.unwrap();
+        assert!((before..=surface::monotonic()).contains(&sent));
+        assert_eq!(aim.stamp(None, 1, None, None), (0, None));
+        assert_eq!(aim.first_ns, Some(sent));
+    }
+
+    #[test]
+    fn the_application_can_hold_a_batch_back() {
+        let (first, mut slots) = slots();
+        let mut aim = aim(Refresh::default(), true);
+        let wanted = Aim::time(first) + 300 * MS;
+        let asked = Timing::absolute(wanted, CLOCK, 1);
+        aim.plan(&mut slots, PACE, 2, Some(asked));
+        // The first slot leaves one step for the way to the display.
+        let held = Aim::time(slots.last(1));
+        assert!(held.abs_diff(wanted - STEP_NS) < SLACK);
+        assert_eq!(slots.floor(0), Some(slots.last(1)));
+        assert_eq!(slots.last(2) - slots.last(1), STEP);
+        // Zero asks for no time.
+        let (_, mut free) = self::slots();
+        aim.plan(&mut free, PACE, 2, Some(Timing::absolute(0, CLOCK, 1)));
+        assert_eq!(free.floor(0), None);
     }
 }

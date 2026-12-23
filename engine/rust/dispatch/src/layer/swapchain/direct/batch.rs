@@ -5,7 +5,6 @@
 //! batches in flight. The serial probes hand over the whole group.
 use super::super::ids::Delivery;
 use super::{
-    aim::Aim,
     generation::Exchange,
     output::{id::Metadata, Mailbox, TIMING_QUEUE_FULL},
     slots::{Slots, MAX},
@@ -15,7 +14,7 @@ use super::{
 use crate::{
     layer::{
         dmabuf,
-        surface::{self, Skip, Trace},
+        surface::{Skip, Trace},
     },
     present, release,
 };
@@ -160,44 +159,24 @@ impl Group {
                 self.settle(self.metadata.id(), false);
             }
         }
-        let last = if show.real {
-            generated
-        } else {
-            outputs.saturating_sub(1)
-        };
         let mut targets = show
             .slots
             .is_none()
             .then(|| self.clock.targets(self.spacing(outputs), outputs));
-        // Every output has the step to the next one as its way to the display.
         let asked = self.metadata.timing();
-        let shown = match (&mut self.direct.aim, &mut show.slots, frame) {
+        let due = match (&mut self.direct.aim, &mut show.slots, frame) {
             (Some(aim), Some(slots), Some(plan)) if outputs > 0 => {
-                let pace = plan.pace();
-                let floor = asked.and_then(|asked| aim.floor(asked));
-                if let Some(ns) = floor {
-                    let ahead = ns.saturating_sub(surface::monotonic());
-                    let way = pace.map_or(Duration::ZERO, |(step, _)| step);
-                    slots.hold(Instant::now() + Duration::from_nanos(ahead).saturating_sub(way));
-                }
-                pace.and_then(|(step, span)| {
-                    aim.assign(slots.last(outputs) + step, span, outputs, floor)
-                })
+                aim.plan(slots, plan.pace(), outputs, asked)
             }
             _ => None,
         };
-        let lead = match (&self.direct.aim, &shown, frame) {
-            (Some(aim), None, Some(plan)) => plan.pace().and_then(|(step, _)| aim.lead(step)),
-            _ => None,
-        };
-        let held = shown.is_some() || lead.is_some();
         for index in 0..outputs {
             // A live deadline starts acquisition. Keep the semaphore-backed
             // copy adjacent to its present, including the final real image.
             let slot = match &mut show.slots {
                 Some(slots) => {
                     let watch = show.resampled.is_some();
-                    Some(self.wait_slot(slots, index, frame, watch, held)?)
+                    Some(self.wait_slot(slots, index, frame, watch, due.is_some())?)
                 }
                 None => None,
             };
@@ -206,20 +185,9 @@ impl Group {
             request.metadata = self.metadata.output(index);
             let mut target = 0;
             if let Some(aim) = &mut self.direct.aim {
-                let asked = asked.filter(|_| index == 0);
-                let timed = match (&shown, lead, slot) {
-                    (Some(shown), ..) => Some((shown.from_ns(index), shown.at_ns(index))),
-                    (None, Some(lead), Some(slot)) => Some(Aim::time(slot + lead)).map(|t| (t, t)),
-                    _ => None,
-                };
-                let at = timed.and_then(|(from, _)| {
-                    target = from;
-                    aim.at(from, asked)
-                });
-                request.metadata.aim(at);
-                if index == 0 {
-                    aim.sent(timed.map(|(_, due)| due));
-                }
+                let (from, timing) = aim.stamp(due.as_ref(), index, slot, asked);
+                target = from;
+                request.metadata.aim(timing);
             }
             if let Some(trace) = &mut self.direct.trace {
                 trace.targeted(target);
@@ -231,29 +199,38 @@ impl Group {
                 // next ones still follow the slot.
                 self.previous_start = slot.max(Some(Instant::now()));
             }
-            self.operation = if index < generated {
-                "generated-present"
-            } else {
+            let real = index >= generated;
+            self.operation = if real {
                 "real-present"
+            } else {
+                "generated-present"
             };
-            if index == last {
+            // The first real output, or the last one where there is none.
+            if index == if show.real { generated } else { outputs - 1 } {
                 self.sample();
             }
-            let ordinal = if index < generated { index + 1 } else { 0 };
+            let ordinal = if real { 0 } else { index + 1 };
             self.present_output(request, suboptimal, ordinal)?;
         }
         if let Some(Exchange::Live(live)) = &mut self.direct.resources.generator {
             live.delivered(generated);
         }
-        if let (Some(_), Some(at)) = (frame, self.previous_start) {
-            let at = release::time(at);
-            match show.resampled {
-                Some(batch) if outputs > 0 => self.display.sent(at, batch.step_ns),
-                Some(_) => {}
-                None => self.display.shown(at),
-            }
+        if frame.is_some() {
+            self.note_display(show.resampled, outputs);
         }
         Ok(generated)
+    }
+
+    /// Where the next batch at a target rate continues.
+    fn note_display(&mut self, resampled: Option<Batch>, outputs: usize) {
+        let Some(at) = self.previous_start.map(release::time) else {
+            return;
+        };
+        match resampled {
+            Some(batch) if outputs > 0 => self.display.sent(at, batch.step_ns),
+            Some(_) => {}
+            None => self.display.shown(at),
+        }
     }
 
     fn inject_delay(&mut self) {

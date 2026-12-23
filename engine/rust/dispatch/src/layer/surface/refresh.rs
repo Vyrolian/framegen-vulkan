@@ -48,6 +48,15 @@ impl Refresh {
         )
     }
 
+    /// A display with a fixed rate.
+    #[cfg(test)]
+    pub(in crate::layer) fn fixed(at_ns: u64, period_ns: u32) -> Self {
+        let refresh = Self::default();
+        refresh.period_ns.store(period_ns, Relaxed);
+        refresh.shown(at_ns);
+        refresh
+    }
+
     pub(super) fn set(&self, hz: f64) {
         self.millihertz.store((hz * 1000.0).round() as u32, Relaxed);
     }
