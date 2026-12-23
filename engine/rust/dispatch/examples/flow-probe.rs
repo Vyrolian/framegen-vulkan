@@ -7,7 +7,8 @@
 //! Each line of LIST names a raw frame, then the times between the previous
 //! frame and this one to generate, none for a frame that starts a scene.
 //! Output n is written to FOLDER/n.raw. REPEAT runs the list that many times
-//! more without reading results, and reports the time for each batch.
+//! more without reading results, and reports the GPU time of the model for each
+//! pair, without the uploads.
 //! FGVK_FLOW_OVERRIDE names a folder with NAME.spv files to use instead of
 //! the embedded shaders.
 #[path = "support/gpu.rs"]
@@ -22,7 +23,7 @@ use fgvk_backend::{
     Encoding, Exchange,
 };
 use gpu::Gpu;
-use std::{fs, io, path::Path, slice, time::Instant};
+use std::{fs, io, path::Path, slice};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -106,21 +107,48 @@ fn main() {
                 .values(slice::from_ref(&value));
             d.wait_semaphores(&wait, 10_000_000_000).unwrap();
         };
+        // Timed rounds need every picture at once. The marks enclose the model
+        // only: one after each upload, one before the next.
+        let pictures: Vec<_> = list
+            .iter()
+            .filter(|_| repeat != 0)
+            .map(|(path, _)| {
+                let buffer = gpu.buffer(bytes);
+                buffer.2.copy_from(fs::read(path).unwrap().as_ptr(), bytes);
+                buffer
+            })
+            .collect();
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(2 * list.len() as u32 + 2);
+        let marks = d.create_query_pool(&info, None).unwrap();
+        let period = f64::from(
+            gpu.instance
+                .get_physical_device_properties(gpu.physical)
+                .limits
+                .timestamp_period,
+        );
+        let mut costs = vec![Vec::new(); list.len()];
         let (mut last, mut frame, mut written) = (0, 0, 0);
         for round in 0..=repeat {
-            let started = Instant::now();
-            for (path, times) in &list {
+            for (n, (path, times)) in list.iter().enumerate() {
                 if round == 0 {
                     let data = fs::read(path).unwrap();
                     assert_eq!(data.len(), bytes, "{path}");
                     upload.2.copy_from(data.as_ptr(), bytes);
                 }
                 let source = sources[frame % 2].0;
+                let from = pictures.get(n).map_or(upload.0, |p| p.0);
                 gpu.copy(timeline, last, true, |c| {
+                    if n == 0 {
+                        d.cmd_reset_query_pool(c, marks, 0, 2 * list.len() as u32 + 2);
+                    }
+                    d.cmd_write_timestamp(c, Stage::BOTTOM_OF_PIPE, marks, 2 * n as u32);
                     let to = [Layout::UNDEFINED, Layout::GENERAL];
                     gpu.transition(c, source, to, [Access::empty(), Access::TRANSFER_WRITE]);
                     let region = [gpu.region(0)];
-                    d.cmd_copy_buffer_to_image(c, upload.0, source, Layout::GENERAL, &region);
+                    d.cmd_copy_buffer_to_image(c, from, source, Layout::GENERAL, &region);
+                    d.cmd_write_timestamp(c, Stage::BOTTOM_OF_PIPE, marks, 2 * n as u32 + 1);
                 });
                 last = context.schedule(gpu.queue, times, 0).expect("schedule");
                 frame += 1;
@@ -155,20 +183,48 @@ fn main() {
                 d.reset_command_pool(gpu.pool, vk::CommandPoolResetFlags::empty())
                     .unwrap();
             }
+            if round != 0 {
+                gpu.copy(timeline, last, false, |c| {
+                    let end = 2 * list.len() as u32;
+                    d.cmd_write_timestamp(c, Stage::BOTTOM_OF_PIPE, marks, end);
+                });
+                d.queue_wait_idle(gpu.queue).unwrap();
+                let mut ticks = vec![0u64; 2 * list.len() + 1];
+                let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+                d.get_query_pool_results(marks, 0, &mut ticks, flags)
+                    .unwrap();
+                d.reset_command_pool(gpu.pool, vk::CommandPoolResetFlags::empty())
+                    .unwrap();
+                for (n, cost) in costs.iter_mut().enumerate() {
+                    cost.push((ticks[2 * n + 2] - ticks[2 * n + 1]) as f64 * period / 1e6);
+                }
+            }
             finish(last);
             if round == repeat && round != 0 {
-                let batch = started.elapsed().as_secs_f64() * 1000.0 / list.len() as f64;
-                println!("batch_ms={batch:.3}");
+                // The median of the rounds for each pair, then their average.
+                let medians: Vec<f64> = list
+                    .iter()
+                    .zip(&mut costs)
+                    .filter(|((_, times), _)| !times.is_empty())
+                    .map(|(_, cost)| {
+                        cost.sort_by(f64::total_cmp);
+                        cost[cost.len() / 2]
+                    })
+                    .collect();
+                let mean = medians.iter().sum::<f64>() / medians.len() as f64;
+                let most = medians.iter().copied().fold(0.0, f64::max);
+                println!("batch_ms={mean:.3} most={most:.3}");
             }
         }
         d.queue_wait_idle(gpu.queue).unwrap();
         drop(context);
+        d.destroy_query_pool(marks, None);
         d.destroy_semaphore(timeline, None);
         for (image, memory) in sources.into_iter().chain(destinations) {
             d.destroy_image(image, None);
             d.free_memory(memory, None);
         }
-        for (buffer, memory, _) in [upload, readback] {
+        for (buffer, memory, _) in pictures.into_iter().chain([upload, readback]) {
             d.destroy_buffer(buffer, None);
             d.free_memory(memory, None);
         }
