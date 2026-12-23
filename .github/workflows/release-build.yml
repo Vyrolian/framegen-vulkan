@@ -280,7 +280,7 @@ jobs:
   publish:
     name: Publish the release zip to GitHub Releases
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [bundle, release-archive]
+    needs: bundle
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
@@ -297,20 +297,13 @@ jobs:
           name: framegen-vulkan-release
           path: release-assets
 
-      - name: Download the reproducible native archive
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: framegen-vulkan-linux
-          path: release-assets
-
       - name: Create the GitHub release
         env:
-          LINUX_ARCHIVE: ${{ needs.release-archive.outputs.archive }}
           RELEASE_ZIP: ${{ needs.bundle.outputs.zip }}
           GH_TOKEN: ${{ github.token }}
         run: |
           cd release-assets
-          sha256sum --check "$RELEASE_ZIP.sha256" "$LINUX_ARCHIVE.sha256"
+          sha256sum --check "$RELEASE_ZIP.sha256"
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "framegen-vulkan $GITHUB_REF_NAME" \
             --notes-file ../engine/RELEASE_NOTES.md \
-            "$RELEASE_ZIP" "$RELEASE_ZIP.sha256" "$LINUX_ARCHIVE" "$LINUX_ARCHIVE.sha256"
+            "$RELEASE_ZIP" "$RELEASE_ZIP.sha256"

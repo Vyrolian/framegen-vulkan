@@ -41,7 +41,7 @@ cd framegen-vulkan-vX.Y.Z/flatpak
 ./install-flatpak
 ```
 
-Each release also has the native package alone as `framegen-vulkan-vX.Y.Z-linux.tar.xz`. You can [build the same file yourself](#reproducible-builds) and compare the two.
+You can [build the native package yourself](#reproducible-builds) and compare it with the `native` folder.
 
 Releases up to v1.1.0 ship separate `-linux.tar.xz` and `-flatpak.tar.xz` archives. The original v1.0.0 archives use `"./Install framegen-vulkan"` and `"./Install framegen-vulkan Flatpak Extensions"`.
 
@@ -124,10 +124,12 @@ Anyone can check that a release was built from the public source and nothing els
 git clone https://github.com/Vyrolian/framegen-vulkan
 cd framegen-vulkan
 engine/scripts/build-release.sh --commit vX.Y.Z my-build
-cat my-build/framegen-vulkan-vX.Y.Z-linux.tar.xz.sha256
+mkdir unpacked
+tar -xJf my-build/framegen-vulkan-vX.Y.Z-linux.tar.xz -C unpacked
+diff -r unpacked framegen-vulkan-vX.Y.Z/native
 ```
 
-The checksum must match `framegen-vulkan-vX.Y.Z-linux.tar.xz.sha256` on the release page. The `native` folder in the release zip has the same content, so its `framegen-vulkan-install-manifest.txt` matches the one in your build too. GitHub Actions does the same check: two machines build every release, and it is published only when both files are identical.
+The last folder is the `native` folder of the extracted release zip. `diff` prints nothing if both are the same. GitHub Actions does the same check: two machines build every release, and it is published only when both files are identical.
 
 This covers the native package from v2.0.0 on. The Flatpak packages are built from the same source, but the Flatpak SDK has no pinned version, so their files can differ. A local `package-local.sh` build uses your own compiler and will not match either.
 
