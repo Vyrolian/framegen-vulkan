@@ -3,35 +3,39 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "seed_net.glsl"
-layout(local_size_x=8,local_size_y=4) in;
+#define GRID fineSize
+// Three times the features and two groups of measures, then two that stay empty.
+#define INPUTS4 (3*FINE4+4)
+#define OUTPUTS4 FINE4
+#define SHARED_SUMS
+#include "seed_dense.glsl"
 layout(binding=32) uniform texture2D newFeatures;
 layout(binding=33) uniform texture2D oldFeatures;
 layout(binding=34) uniform texture2D detail;
 layout(binding=35) uniform texture2D corrected;
-layout(binding=48,rgba16f) uniform writeonly image2D features;
-TABLE(0,weights);
 void main(){
-    const int inputs=3*FINE4+2;
-    int o=channelsOf(FINE4);
-    ivec2 cell=cellOf(FINE4);
-    if(!within(cell,fineSize))return;
     vec2 motion=2.*texelFetch(corrected,cell/2,0).xy,end=vec2(cell)+motion;
     ivec2 low=ivec2(floor(end));
     vec2 f=end-vec2(low);
     vec4 share=vec4((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y);
     [[unroll]] for(int k=0;k<4;k++)share[k]*=float(within(low+ivec2(k&1,k>>1),fineSize));
-    V4 sum=BIAS(weights,inputs*FINE4,o);
-    vec3 dots=vec3(0.);
-    [[unroll]] for(int i=0;i<FINE4;i++){
+    vec4 dots=vec4(0.);
+    [[unroll]] for(int i=part;i<FINE4;i+=PARTS){
         ivec2 slice=ivec2(i*fineSize.x,0);
         vec4 a=texelFetch(newFeatures,cell+slice,0),b=vec4(0.);
         [[unroll]] for(int k=0;k<4;k++)if(share[k]>0.)b+=share[k]*texelFetch(oldFeatures,low+ivec2(k&1,k>>1)+slice,0);
-        dots+=vec3(dot(a,a),dot(b,b),dot(a,b));
-        sum+=MATRIX(weights,i*FINE4+o)*V4(a)+MATRIX(weights,(FINE4+i)*FINE4+o)*V4(b);
+        dots.xyz+=vec3(dot(a,a),dot(b,b),dot(a,b));
+        put(i,V4(a));
+        put(FINE4+i,V4(b));
+        put(2*FINE4+i,V4(texelFetch(detail,cell/2+ivec2(i*coarseSize.x,0),0)));
     }
-    [[unroll]] for(int i=0;i<FINE4;i++)sum+=MATRIX(weights,(2*FINE4+i)*FINE4+o)*V4(texelFetch(detail,cell/2+ivec2(i*coarseSize.x,0),0));
-    float alike=dots.z*inversesqrt(max(dots.x,1.e-12))*inversesqrt(max(dots.y,1.e-12));
-    V4 a=V4(motion/32.,alike,float(cell.x&1)-.5),b=V4(float(cell.y&1)-.5,0.,0.,0.);
-    sum+=MATRIX(weights,(inputs-2)*FINE4+o)*a+MATRIX(weights,(inputs-1)*FINE4+o)*b;
-    imageStore(features,cell+ivec2(o*fineSize.x,0),vec4(relu(sum)));
+    dots=together(dots);
+    if(part==0){
+        float alike=dots.z*inversesqrt(max(dots.x,1.e-12))*inversesqrt(max(dots.y,1.e-12));
+        put(3*FINE4,V4(motion/32.,alike,float(cell.x&1)-.5));
+        put(3*FINE4+1,V4(float(cell.y&1)-.5,0.,0.,0.));
+        put(3*FINE4+2,V4(0.));
+        put(3*FINE4+3,V4(0.));
+    }
+    finish();
 }

@@ -49,7 +49,7 @@ bool within(ivec2 p,ivec2 size){return all(greaterThanEqual(p,ivec2(0)))&&all(le
 // Biases follow the matrices of their layer. A matrix takes the room of four vectors.
 #define BIAS(name,matrices,k) VECTOR(name,4*(matrices)+(k))
 V4 relu(V4 v){return max(v,V4(0));}
-// Most layers give each subgroup one group of output channels for 8x4 cells: its lanes then read the same weights, and
+// Without matrices a layer gives each subgroup one group of output channels for 8x4 cells: its lanes then read the same weights, and
 // the small grids still give the GPU enough work to run side by side.
 ivec2 cellOf(int groups){return ivec2(gl_WorkGroupID.x/groups,gl_WorkGroupID.y)*ivec2(8,4)+ivec2(gl_LocalInvocationID.xy);}
 int channelsOf(int groups){return int(gl_WorkGroupID.x)%groups;}

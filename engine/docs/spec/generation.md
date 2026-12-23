@@ -165,7 +165,7 @@ Sizes and layout:
 - The *fine* grid has 112×58 cells, exactly the 8×8-texel tiles of L2. The *coarse* grid has 56×29. One fine cell is 22.86×24.83 source pixels.
 - Fine features have 32 channels, coarse ones 64, keys 48. Four channels share a texel of an RGBA16F image, and the groups of four lie side by side, so 32 channels at 112×58 are an image of 896×58.
 - Outside the grid everything is zero. `relu(x)` is `max(x, 0)`. A *residual layer* with reach *k* is `x + relu(conv3×3(x))`, whose taps are *k* cells apart.
-- Weights are 16-bit floats in `sleet/seed.f16`: a text line `name count` for each table, an empty line, then all tables in that order. A layer stores 4×4 matrices, column by column, for each tap and input group all output groups, then the biases. Residual layers store for each tap and input channel a row of outputs, then the biases.
+- Weights are 16-bit floats in `sleet/seed.f16`: a text line `name count` for each table, an empty line, then all tables in that order. `first`, `coarse`, `mix`, `refine` and the residual layers store for each input channel a row of outputs, then the biases. Taps count as more input channels, one tap after the other. Rows of zeros fill the inputs of `mix` and `refine` up to a multiple of 16, and `first` has a zero row after the three colours of each tap. `key`, `correct` and `answer` store 4×4 matrices, column by column, for each input group all output groups, then the biases.
 
 For each source, once:
 
@@ -198,7 +198,9 @@ The result is the motion from the new to the old source in source pixels, and th
 
 The image with the result stays for the next pair, which reads it in step 7 before it writes its own. The values of the previous pair are the mean of the four fine cells of the coarse cell, with the motion in coarse cells. They are multiplied by the fourth channel. The image starts out cleared, so all four values are zero for the first pair. A turn usually lasts for several pairs, so the last answer says where to look when the picture itself is unclear. It is only one more input: the network learned with wrong and missing past answers too, and follows the picture when they disagree.
 
-With FP16 the residual layers and the matching multiply 16×16 cooperative matrices. A workgroup takes 32 cells and stages all their features in shared memory. Each of its subgroups calculates 16 output channels for all 32 cells, so every weight is loaded once for them: two subgroups on the fine grid, four on the coarse one. The other layers let one subgroup calculate one group of output channels for 8×4 cells, so all its invocations read the same weights.
+With FP16 the matching, the residual layers, `first`, `coarse`, `mix` and `refine` multiply 16×16 cooperative matrices. In all of these layers a workgroup takes 32 cells and stages all their inputs in shared memory. Each of its subgroups calculates 16 output channels for all 32 cells, so every input and every weight is loaded once for them: two subgroups on the fine grid, four on the coarse one. In the last workgroup, invocations without a cell repeat the last cell and write nothing. Without FP16, and in `correct`, one subgroup calculates one group of output channels for 8×4 cells, so all its invocations read the same weights. `key` and `answer` calculate all channels of a cell in one invocation.
+
+The order of the additions decides how 16-bit sums are rounded. In calm scenes that changes almost nothing. In very fast turns a different rounding can lead to another vector where the match is unclear, and the next pair builds on it, so two correct implementations may show different pictures there.
 
 #### The tile search
 

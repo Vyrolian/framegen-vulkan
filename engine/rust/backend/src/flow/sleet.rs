@@ -111,8 +111,14 @@ impl Seed {
             "seed_first" => &[Sampler::Edge],
             _ => &[],
         };
-        let size = blocks(size, 8, 4);
-        c.pass(name, bind, samplers, weights, wide(size, groups))
+        // Matrices take 32 cells at once.
+        let run = match weights {
+            Constants::Buffer(_) if c.settings.half => {
+                extent((size.width * size.height).div_ceil(32), 1)
+            }
+            _ => wide(blocks(size, 8, 4), groups),
+        };
+        c.pass(name, bind, samplers, weights, run)
     }
 
     /// Adds a 3×3 convolution of the features to them.
@@ -153,7 +159,7 @@ impl Seed {
     fn encode(&self, c: &mut Chain<'_>, centers: [Image; 2]) -> Result<()> {
         let first = c.scratch(wide(Self::FINE, Self::FINE4), HIGH);
         let coarse = c.scratch(wide(Self::COARSE, Self::COARSE4), HIGH);
-        let weights = Self::uniform(c, "seed_weights_first")?;
+        let weights = Self::buffer(c, "seed_weights_first")?;
         let step = alternate(|new| {
             let bind = Bind {
                 sampled: &[centers[new]],
@@ -167,7 +173,7 @@ impl Seed {
         let names = ["seed_residual_fine", "seed_residual_fine_fp16"];
         let step = alternate(|new| Self::residual(c, names, weights, first, self.fine[new]));
         c.graph.source.push(vec![step]);
-        let weights = Self::uniform(c, "seed_weights_coarse")?;
+        let weights = Self::buffer(c, "seed_weights_coarse")?;
         let step = alternate(|new| {
             let bind = Bind {
                 sampled: &[self.fine[new]],
@@ -221,7 +227,7 @@ impl Seed {
             c.pass(name, bind, &[], weights, cells)
         });
         pair.push(vec![step]);
-        let weights = Self::uniform(c, "seed_weights_mix")?;
+        let weights = Self::buffer(c, "seed_weights_mix")?;
         let step = alternate(|new| {
             let bind = Bind {
                 sampled: &[
@@ -277,7 +283,7 @@ impl Seed {
             size,
         );
         pair.push(vec![vec![pass]]);
-        let weights = Self::uniform(c, "seed_weights_refine")?;
+        let weights = Self::buffer(c, "seed_weights_refine")?;
         let step = alternate(|new| {
             let bind = Bind {
                 sampled: &[self.fine[new], self.fine[1 - new], detail, corrected],
