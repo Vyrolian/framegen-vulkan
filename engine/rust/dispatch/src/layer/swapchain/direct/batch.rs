@@ -6,7 +6,7 @@
 use super::super::ids::Delivery;
 use super::{
     generation::Exchange,
-    output::{id::Metadata, Mailbox},
+    output::{id::Metadata, Mailbox, TIMING_QUEUE_FULL},
     slots::{Slots, MAX},
     timing::{wait_until, Clock, INTERVAL},
     Direct, Interrupt, Job, Request, Result, State, FAILED, UNSUPPORTED,
@@ -14,7 +14,7 @@ use super::{
 use crate::{
     layer::{
         dmabuf,
-        surface::{Skip, Trace},
+        surface::{self, Skip, Trace},
     },
     present, release,
 };
@@ -159,7 +159,6 @@ impl Group {
                 self.settle(self.metadata.id(), false);
             }
         }
-        // The output that carries the application's ID and timing.
         let last = if show.real {
             generated
         } else {
@@ -170,10 +169,20 @@ impl Group {
             .is_none()
             .then(|| self.clock.targets(self.spacing(outputs), outputs));
         // Every output has the step to the next one as its way to the display.
-        let shown = match (&mut self.direct.aim, &show.slots, frame) {
-            (Some(aim), Some(slots), Some(plan)) if outputs > 0 => plan
-                .pace()
-                .and_then(|(step, span)| aim.assign(slots.last(outputs) + step, span, outputs)),
+        let asked = self.metadata.timing();
+        let shown = match (&mut self.direct.aim, &mut show.slots, frame) {
+            (Some(aim), Some(slots), Some(plan)) if outputs > 0 => {
+                let pace = plan.pace();
+                let floor = asked.and_then(|asked| aim.floor(asked));
+                if let Some(ns) = floor {
+                    let ahead = ns.saturating_sub(surface::monotonic());
+                    let way = pace.map_or(Duration::ZERO, |(step, _)| step);
+                    slots.hold(Instant::now() + Duration::from_nanos(ahead).saturating_sub(way));
+                }
+                pace.and_then(|(step, span)| {
+                    aim.assign(slots.last(outputs) + step, span, outputs, floor)
+                })
+            }
             _ => None,
         };
         for index in 0..outputs {
@@ -188,11 +197,18 @@ impl Group {
             };
             let (mut request, suboptimal) =
                 self.copy_output(frame, index, generated, index + 1 == outputs)?;
-            request.metadata = self.metadata.output(index, last);
+            request.metadata = self.metadata.output(index);
             let mut target = 0;
-            if let (Some(aim), Some(shown)) = (&self.direct.aim, &shown) {
-                target = shown.from_ns(index);
-                request.metadata.aim(aim.at(target));
+            if let Some(aim) = &mut self.direct.aim {
+                let asked = asked.filter(|_| index == 0);
+                let at = shown.as_ref().and_then(|shown| {
+                    target = shown.from_ns(index);
+                    aim.at(target, asked)
+                });
+                request.metadata.aim(at);
+                if index == 0 {
+                    aim.sent(shown.as_ref());
+                }
             }
             if let Some(trace) = &mut self.direct.trace {
                 trace.targeted(target);
@@ -347,6 +363,7 @@ impl Group {
         let target = frame.map_or(target, |p| {
             p.clamp(target, if index > 0 { self.previous_start } else { None })
         });
+        let target = slots.floor(index).map_or(target, |floor| target.max(floor));
         if let Some(trace) = &mut d.trace {
             trace.scheduled(target);
         }
@@ -435,6 +452,13 @@ impl Group {
                 ids.settle(id, true);
             }
         }
+        if status == TIMING_QUEUE_FULL {
+            // The application does not collect its reports. This output is
+            // lost, as it would be without frame generation.
+            self.settle(metadata.id(), false);
+            return Ok(());
+        }
+        let d = &mut self.direct;
         if status == Status::SUBOPTIMAL_KHR || (status == Status::SUCCESS && suboptimal) {
             d.pool.report(Status::SUBOPTIMAL_KHR);
             Ok(())

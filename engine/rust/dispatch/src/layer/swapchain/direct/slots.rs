@@ -12,6 +12,7 @@ pub(super) struct Slots {
     interval: Duration,
     compressed: bool,
     previous_slot: Option<Instant>,
+    held: bool,
 }
 
 impl Slots {
@@ -43,6 +44,7 @@ impl Slots {
             interval,
             compressed,
             previous_slot: None,
+            held: false,
         }
     }
 
@@ -53,7 +55,22 @@ impl Slots {
             interval: Duration::ZERO,
             compressed: false,
             previous_slot: None,
+            held: false,
         }
+    }
+
+    /// Move all outputs so that the first one is not before this time.
+    pub(super) fn hold(&mut self, floor: Instant) {
+        let late = floor.saturating_duration_since(self.times[0]);
+        for slot in &mut self.times {
+            *slot += late;
+        }
+        self.held = !late.is_zero();
+    }
+
+    /// The application asked for no earlier time than this.
+    pub(super) fn floor(&self, index: usize) -> Option<Instant> {
+        self.held.then(|| self.times[index])
     }
 
     /// When the last of these outputs is due.

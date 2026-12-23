@@ -483,7 +483,10 @@ impl Direct {
             }
         }
         match reply.status() {
-            status @ (Status::SUCCESS | Status::SUBOPTIMAL_KHR) => status,
+            // Only this output is lost to a full queue.
+            status @ (Status::SUCCESS | Status::SUBOPTIMAL_KHR | output::TIMING_QUEUE_FULL) => {
+                status
+            }
             error => self.stop(error),
         }
     }

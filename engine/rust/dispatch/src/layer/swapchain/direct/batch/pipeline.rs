@@ -300,16 +300,13 @@ impl Producer {
             Err(error) => return error,
         };
         let fence = metadata.take_fence();
-        // The driver has to know an explicit target time before the caller
-        // reads its timing back. IDs have their own registry.
-        let synchronous = metadata.timed();
         let mode = metadata.mode().unwrap_or(self.mode);
-        let replaceable = !synchronous && mode == self.mode && replaces(mode);
+        let replaceable = mode == self.mode && replaces(mode);
         // A changed mode must reach the driver with this frame's output, and
         // a target rate can leave a frame without one. Holding outputs for
         // even motion would slow a game that waits to see them.
         let paced = metadata.id().is_some_and(|id| self.ids.paces(id));
-        let resample = !synchronous && mode == self.mode && !paced;
+        let resample = mode == self.mode && !paced;
         self.mode = mode;
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
         let turn = self.live.reserve(&self.owner.device, true, resample);
@@ -322,7 +319,7 @@ impl Producer {
         };
         call.hand_off();
         let plan = self.plan(count, set, &turn, replaceable);
-        let overlap = (plan.released() || plan.resampled.is_some()) && !synchronous;
+        let overlap = plan.released() || plan.resampled.is_some();
         if overlap {
             // Only accepted provider submissions can become replacement candidates.
             let end = match plan.resampled {
@@ -366,11 +363,6 @@ impl Producer {
         if let Some(deadline) = turn.deadline {
             wait_until(deadline);
         }
-        let status = if synchronous {
-            self.collect(worker, true, 0)
-        } else {
-            Status::SUCCESS
-        };
         // Arm last. The application's next submission or ID wait follows.
         let token = &self.live.token;
         match id {
@@ -385,7 +377,7 @@ impl Producer {
             ),
             None => release::arm(token, queue, turn.release, turn.hold),
         }
-        status
+        Status::SUCCESS
     }
 
     /// The last submission before a present stands for the frame, until the

@@ -2,11 +2,9 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! DXVK and VKD3D-Proton ask for optional presentation timing when they create
-//! a swapchain. With VSync they then attach a timing request to every present
-//! and read it back by present ID. Such a present has to reach the driver
-//! before the call returns, so the game would wait for the real output that
-//! frame generation holds back. Report no timing. They pace themselves by
-//! waits on present IDs instead.
+//! a swapchain. It is for display times, which need commit timing in the
+//! compositor. Without that the driver still offers it, with reports only.
+//! Offer all of it or nothing.
 use super::{contain, dispatch_key, mem, vk, Handle, Status, FAILED, INSTANCES};
 use ash::vk::StructureType as Tag;
 use fgvk_policy::profile::Output;
@@ -76,7 +74,7 @@ pub(in crate::layer) fn compute_output() -> bool {
     chosen().compute(switch("FGVK_COMPUTE_PRESENT"))
 }
 
-/// Report no presentation timing.
+/// Report no presentation timing unless presents can carry a display time.
 ///
 /// # Safety
 /// The output chain is valid for vkGetPhysicalDeviceSurfaceCapabilities2KHR.
@@ -88,6 +86,9 @@ unsafe fn withhold(caps: &mut vk::SurfaceCapabilities2KHR<'_>) -> bool {
         while let Some(node) = next.as_mut() {
             if node.s_type == TIMING {
                 let timing = &mut *next.cast::<Timing>();
+                if timing.absolute != vk::FALSE {
+                    return false;
+                }
                 let offered = timing.supported != vk::FALSE;
                 timing.supported = vk::FALSE;
                 timing.absolute = vk::FALSE;
@@ -143,14 +144,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timing_is_withheld_behind_other_nodes() {
-        for offered in [1, 0] {
+    fn timing_needs_display_times_behind_other_nodes() {
+        for (offered, absolute) in [(1, 1), (1, 0), (0, 0)] {
             let mut timing = Timing {
                 s_type: TIMING,
                 p_next: std::ptr::null_mut(),
                 supported: offered,
-                absolute: offered,
-                relative: offered,
+                absolute,
+                relative: absolute,
                 stages: 7 * offered,
             };
             let mut first = vk::SurfacePresentScalingCapabilitiesEXT {
@@ -162,9 +163,13 @@ mod tests {
                 ..Default::default()
             };
             // SAFETY: the chain is live and correctly tagged.
-            assert_eq!(unsafe { withhold(&mut caps) }, offered == 1);
-            assert_eq!([timing.supported, timing.absolute, timing.relative], [0; 3]);
-            assert_eq!(timing.stages, 0);
+            let withheld = unsafe { withhold(&mut caps) };
+            assert_eq!(withheld, offered > absolute);
+            assert_eq!(
+                [timing.supported, timing.absolute, timing.relative],
+                [absolute; 3]
+            );
+            assert_eq!(timing.stages, 7 * absolute);
         }
         let stage = |absolute, stages| {
             let supported = vk::TRUE;

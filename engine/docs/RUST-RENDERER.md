@@ -573,21 +573,13 @@ The test client under headless Gamescope at 2560×1440 and 240 Hz, with Reflex o
 
 With lighter work and a slow stretch in the middle, waiting on the current present, the rate went 80, 40, 80 with the ID on the first output. With it on the real output it went 48, 20, 40 and did not recover within the run. One run each on the RTX 4060 Laptop GPU. About one start in twenty stalls at the second present in this setup, before and after the change, when Gamescope discards the first image before it knows the window.
 
-### Presentation timing is withheld
+### Presentation timing needs commit timing
 
-While a launcher profile applies, `vkGetPhysicalDeviceSurfaceCapabilities2KHR` reports no support for `VK_EXT_present_timing`. This covers every engine, output route and present mode.
+`VK_EXT_present_timing` lets an application say when a frame should be shown. That needs a compositor with commit timing. There, the application gets the extension as the driver offers it, and its display times are followed (see [the application's own display times](#the-applications-own-display-times)).
 
-With VSync on, VKD3D-Proton attaches a timing request to every present. The driver must have such a present before the call returns, so the call blocked until the real output was out. That is the loop of the previous section on the game's present thread, whatever the game waits on. In Cyberpunk 2077 at 2×, turning VSync on in a running session took the game from about 80 to 40 real FPS and from about 30 to 100 ms between simulation and display. Without the feature VKD3D-Proton paces itself by waits on present IDs.
+Without commit timing the driver still offers the extension, with reports only. While a launcher profile applies, `vkGetPhysicalDeviceSurfaceCapabilities2KHR` then reports no support, for every engine, output route and present mode. VKD3D-Proton and DXVK pace themselves by waits on present IDs instead.
 
-The test client as above, with a timing request on each present, in real FPS:
-
-| Waits for | Timing offered | Timing withheld |
-| --- | --- | --- |
-| The current present | 32 | 60 |
-| One present back | 41 | 96 |
-| Two presents back | 41 | 96 |
-
-One run each. A swapchain that requests timing without asking for support still works through the blocking path.
+A present with a timing request does not block the application. It used to wait until the real output was out, which put our own hold into the game's present call. In Cyberpunk 2077 at 2×, turning VSync on in a running session took the game from about 80 to 40 real FPS and from about 30 to 100 ms between simulation and display.
 
 ### FIFO shows every output
 
@@ -601,7 +593,7 @@ One run each on the RTX 4060 Laptop GPU.
 
 ### Commit timing in FIFO
 
-A compositor with `wp_commit_timing_manager_v1` can hold an output until a given time. The driver then reports absolute times in `VkPresentTimingSurfaceCapabilitiesEXT`. In that case, and if the application's device enabled `VK_EXT_present_timing` with `presentAtAbsoluteTime` and `VK_KHR_calibrated_timestamps`, the lower swapchain is created with the timing flag and every FIFO output carries the time at which it should be shown (`swapchain/direct/aim.rs`). VKD3D-Proton enables both, DXVK does not, so this covers D3D12 games. The application still sees no timing support, and its own request on a swapchain that has one stays as it is.
+A compositor with `wp_commit_timing_manager_v1` can hold an output until a given time. The driver then reports absolute times in `VkPresentTimingSurfaceCapabilitiesEXT`. In that case, and if the application's device enabled `VK_EXT_present_timing` with `presentAtAbsoluteTime` and `VK_KHR_calibrated_timestamps`, the lower swapchain is created with the timing flag and every FIFO output carries the time at which it should be shown (`swapchain/direct/aim.rs`). VKD3D-Proton enables both, DXVK does not, so this covers D3D12 games. The application sees the same support.
 
 Times are only used on a display with a fixed refresh. The compositor's `wp_presentation` feedback says when an output was shown and how far refreshes are apart, and one output per source asks for it. `policy/src/vblank.rs` then gives each output its own refresh:
 
@@ -612,6 +604,27 @@ Times are only used on a display with a fixed refresh. The compositor's `wp_pres
 This costs up to one output step plus two refreshes of latency. The worker sends each output as soon as it is finished, and the compositor holds it until its time. Generated outputs are sent once they are ready either way, and the real output gets one output step more notice. The slots stay the basis of the plan, so the next batch does not move. If the compositor needs longer, the output is shown as soon as it can be, as without a time. The pacing log records the time sent as `target_ns`. With VRR the compositor reports no refresh, and outputs carry no time.
 
 The time is converted to the swapchain's own time domain with `vkGetCalibratedTimestampsKHR` for each output. The driver's extension is used instead of the Wayland protocol, because a surface accepts one commit timer only and the driver may already own it. DMA-BUF output is unchanged, as it does not run in FIFO.
+
+#### The application's own display times
+
+VKD3D-Proton asks for a time on every FIFO present, one or more refreshes after the frame before. A sync interval above 1, such as VSync 60 at 240 Hz, is enforced this way.
+
+- The time is a limit: the batch is not shown before it. It is converted to `CLOCK_MONOTONIC` from the time domain the application chose. If it asks for the nearest refresh, up to half a refresh earlier is fine. A relative time counts from the first output of the batch before.
+- If the plan is earlier than the limit, the whole batch moves, and the next ones follow. The outputs keep their distance. Without a fixed refresh the worker waits until then instead.
+- The requested report goes with the present ID, on the first output of the batch, in the application's time domain. The limit applies to the same output, so times derived from reports stay consistent. The real output follows by up to the hold.
+- A full report queue costs that one output and does not stop frame generation.
+
+`client/rx-game.c` in the test bench asks as VKD3D-Proton does. One run each in the hidden KWin at 240 Hz on the RTX 4060 Laptop GPU, 2× unless noted, with no other limit on the source:
+
+| Asked for | Real FPS with timing withheld | Real FPS now | Real FPS without the layer | Outputs evenly apart now |
+| --- | --- | --- | --- | --- |
+| Every 4th refresh, nearest | - | 60.0 | 60.0 | 100% |
+| Every 4th refresh, 0.5 ms early | 119.9 | 61.7 | 61.7 | 94% |
+| Every 4th refresh, nearest, 4× | - | 59.9 | - | 100% |
+| Every 3rd refresh, nearest | - | 80.0 | - | 1 or 2 refreshes |
+| Every refresh, 84 FPS source | - | 84.0 | - | 1 or 2 refreshes |
+
+Not yet tested in a game.
 
 KWin 6.8.4 offers the protocol only with `KWIN_WAYLAND_SUPPORT_COMMIT_TIMING_V1=1` in its environment. The log then says `commit timing available, FIFO outputs carry their display time`.
 

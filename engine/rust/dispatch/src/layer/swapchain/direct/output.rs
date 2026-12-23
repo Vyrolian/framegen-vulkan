@@ -30,7 +30,7 @@ pub(super) enum Reply {
     Rejected { error: Status, drain: Status },
 }
 
-const TIMING_QUEUE_FULL: Status = Status::from_raw(-1_000_208_000);
+pub(super) const TIMING_QUEUE_FULL: Status = Status::from_raw(-1_000_208_000);
 
 impl Reply {
     pub fn enqueued(&self) -> bool {

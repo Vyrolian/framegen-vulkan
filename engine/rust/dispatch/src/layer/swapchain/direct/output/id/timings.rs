@@ -30,11 +30,15 @@ struct Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::layer::swapchain::direct) struct Timing {
     flags: u32,
-    target: u64,
-    domain: u64,
-    stages: u32,
-    target_stage: u32,
+    pub(in crate::layer::swapchain::direct) target: u64,
+    pub(in crate::layer::swapchain::direct) domain: u64,
+    /// The stages to report, or zero.
+    pub(in crate::layer::swapchain::direct) stages: u32,
+    pub(in crate::layer::swapchain::direct) target_stage: u32,
 }
+
+const RELATIVE: u32 = 1;
+const NEAREST: u32 = 2;
 
 impl Timing {
     /// Show an output at this time, without a report.
@@ -49,6 +53,25 @@ impl Timing {
             domain,
             stages: 0,
             target_stage,
+        }
+    }
+
+    /// The target is a distance from the present before.
+    pub(in crate::layer::swapchain::direct) fn relative(&self) -> bool {
+        self.flags & RELATIVE != 0
+    }
+
+    /// Up to half a refresh before the target is fine too.
+    pub(in crate::layer::swapchain::direct) fn nearest(&self) -> bool {
+        self.flags & NEAREST != 0
+    }
+
+    /// Keep the report. Without a target the clock only applies to that.
+    pub(in crate::layer::swapchain::direct) fn report(self) -> Self {
+        Self {
+            flags: 0,
+            target: 0,
+            ..self
         }
     }
 
@@ -105,7 +128,7 @@ mod tests {
     use super::super::Metadata;
     use super::*;
     #[test]
-    fn only_the_real_output_carries_an_owned_timing_request() {
+    fn the_first_output_carries_an_owned_timing_request() {
         let mut item = Item {
             tag: ITEM,
             next: ptr::null(),
@@ -129,8 +152,8 @@ mod tests {
         item.target = 0;
         array.items = &item;
         assert_ne!(saved, read(&array).unwrap());
-        saved.output(0, 1).with_chain(|p| assert!(p.is_null()));
-        saved.output(1, 1).with_chain(|p| {
+        saved.output(1).with_chain(|p| assert!(p.is_null()));
+        saved.output(0).with_chain(|p| {
             // SAFETY: the chain lives during the callback.
             assert_eq!(unsafe { Metadata::read(p, &[], false) }.unwrap(), saved);
         });

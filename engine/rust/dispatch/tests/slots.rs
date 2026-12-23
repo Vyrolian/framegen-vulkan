@@ -101,3 +101,21 @@ fn exact_slots_only_move_after_a_late_output() {
     assert_eq!(slots.target(0, None), at(0));
     assert_eq!(slots.target(1, Some(at(6))), at(14));
 }
+
+#[test]
+fn a_floor_moves_every_output_by_the_same_time() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let plan = [at(10), at(18), at(26), at(34), at(42)];
+    let mut slots = Slots::exact(plan);
+    slots.hold(at(9));
+    assert_eq!((slots.floor(0), slots.target(0, None)), (None, at(10)));
+    let mut slots = Slots::exact(plan);
+    slots.hold(at(15));
+    assert_eq!(slots.last(2), at(23));
+    for (index, planned) in plan.into_iter().enumerate() {
+        let moved = planned + Duration::from_millis(5);
+        assert_eq!(slots.floor(index), Some(moved));
+        assert_eq!(slots.target(index, None), moved);
+    }
+}

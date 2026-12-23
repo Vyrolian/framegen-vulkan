@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Owned single-swapchain metadata. Modes take effect on the first output
-//! and persist. The caller's ID belongs only to the real output.
+//! and persist. The caller's ID and timing belong to the first output.
 mod timings;
 use ash::vk::{self, PresentModeKHR as Mode, Result as Status, StructureType as Tag};
 use std::{
@@ -183,23 +183,25 @@ impl Metadata {
     /// be shown before it starts the next one, as D3D12 games do with VSync.
     /// The real output is held back for even motion, so a wait for that one
     /// would slow the game, which lengthens the hold again. Timing is read
-    /// back by ID and stays with it on the real output.
-    pub(in crate::layer::swapchain::direct) fn output(self, index: usize, real: usize) -> Self {
-        let named = if self.timing.is_some() { real } else { 0 };
+    /// back by ID and stays with it.
+    pub(in crate::layer::swapchain::direct) fn output(self, index: usize) -> Self {
         Self {
-            timing: self.timing.filter(|_| index == real),
+            timing: self.timing.filter(|_| index == 0),
             fence: None,
-            id: self.id.filter(|_| index == named),
+            id: self.id.filter(|_| index == 0),
             mode: self.mode.filter(|_| index == 0),
             id_first: self.id_first,
         }
     }
 
-    /// The application's own request stays as it is.
+    /// What the application asks for this present.
+    pub(in crate::layer::swapchain::direct) fn timing(&self) -> Option<Timing> {
+        self.timing.flatten()
+    }
+
+    /// The plan already accounts for the application's target.
     pub(in crate::layer::swapchain::direct) fn aim(&mut self, at: Option<Timing>) {
-        if let (None, Some(at)) = (self.timing, at) {
-            self.timing = Some(Some(at));
-        }
+        self.timing = at.or(self.timing().map(Timing::report)).map(Some);
     }
 
     /// The chain and its array are valid only during the callback.
@@ -269,7 +271,7 @@ mod tests {
         };
         let mut metadata = read(&node).unwrap();
         metadata
-            .output(1, 1)
+            .output(1)
             .with_chain(|chain| assert!(chain.is_null()));
         assert_eq!(metadata.take_fence(), fences[0]);
         assert_eq!(metadata.take_fence(), vk::Fence::null());
@@ -444,7 +446,7 @@ mod tests {
                 assert_eq!(captured.id_first, id_first);
                 for generated in [0, 1, 4] {
                     for index in 0..=generated {
-                        captured.output(index, generated).with_chain(|chain| {
+                        captured.output(index).with_chain(|chain| {
                             // SAFETY: reconstructed nodes are valid during the callback.
                             let copy =
                                 unsafe { Metadata::read(chain, &[Mode::MAILBOX], true) }.unwrap();

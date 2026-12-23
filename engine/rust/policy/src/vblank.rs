@@ -50,6 +50,11 @@ impl Shown {
         self.last - (self.outputs - 1 - index as i64) * self.spread / self.outputs
     }
 
+    /// The refresh itself.
+    pub fn at_ns(&self, index: usize) -> u64 {
+        self.grid.time(self.refresh(index)).max(0) as u64
+    }
+
     /// Halfway from the refresh before. Compositors show an output at the
     /// first refresh from its time on, and there a small error of either
     /// clock changes nothing.
@@ -74,23 +79,36 @@ impl Refreshes {
     /// usually `span_ns` apart. It gets one of the first two refreshes from
     /// then on: the one that keeps that distance, or else the closer one. A
     /// source can so be early or late by up to a refresh without an effect.
-    pub fn assign(&mut self, grid: Grid, due_ns: u64, span_ns: u64, outputs: usize) -> Shown {
+    ///
+    /// The application may ask that nothing is shown before `floor_ns`. That
+    /// moves the whole batch.
+    pub fn assign(
+        &mut self,
+        grid: Grid,
+        due_ns: u64,
+        span_ns: u64,
+        outputs: usize,
+        floor_ns: Option<u64>,
+    ) -> Shown {
         let period = grid.period_ns;
         let usual = ((span_ns + period / 2) / period) as i64;
         let first = grid.first_from(due_ns);
+        let count = outputs.max(1) as i64;
+        let floor = floor_ns.map(|ns| grid.first_from(ns) + (count - 1) * usual / count);
+        let reach = |last: i64| floor.map_or(last, |floor| last.max(floor));
         let (last, spread) = match self.last_ns.map(|ns| grid.nearest(ns)) {
             Some(before) => {
-                let last = (before + usual).clamp(first, first + 1);
+                let last = reach((before + usual).clamp(first, first + 1));
                 (last, usual.min(last - before).max(0))
             }
-            None => (first, usual),
+            None => (reach(first), usual),
         };
         self.last_ns = Some(grid.time(last).max(0) as u64);
         Shown {
             grid,
             last,
             spread,
-            outputs: outputs.max(1) as i64,
+            outputs: count,
         }
     }
 }
@@ -112,7 +130,7 @@ mod tests {
         for at in due {
             // Another observation moves the grid, but not its refreshes.
             let moved = Grid::new(grid().time(n as i64 * 3) as u64, HZ240).unwrap();
-            let shown = plan.assign(moved, at, span, outputs);
+            let shown = plan.assign(moved, at, span, outputs, None);
             for i in 0..outputs {
                 let from = shown.from_ns(i);
                 all[n] = grid().first_from(from);
@@ -157,6 +175,29 @@ mod tests {
     }
 
     #[test]
+    fn a_floor_moves_the_whole_batch_and_later_ones_follow() {
+        let (span, tick) = (4 * HZ240, |n: u64| START + n * HZ240);
+        let mut plan = Refreshes::default();
+        let shown = plan.assign(grid(), tick(4), span, 2, None);
+        assert_eq!((shown.refresh(0), shown.refresh(1)), (2, 4));
+        // A floor the plan keeps anyway changes nothing.
+        let shown = plan.assign(grid(), tick(8), span, 2, Some(tick(6)));
+        assert_eq!((shown.refresh(0), shown.refresh(1)), (6, 8));
+        let shown = plan.assign(grid(), tick(12), span, 2, Some(tick(13)));
+        assert_eq!((shown.refresh(0), shown.refresh(1)), (13, 15));
+        assert_eq!(shown.at_ns(0), tick(13));
+        // Never earlier than asked, for any number of outputs.
+        for outputs in 1..=5 {
+            for floor in 0..40 {
+                let mut plan = Refreshes::default();
+                let _ = plan.assign(grid(), tick(4), span, outputs, None);
+                let shown = plan.assign(grid(), tick(8), span, outputs, Some(tick(floor)));
+                assert!(shown.refresh(0) >= floor as i64);
+            }
+        }
+    }
+
+    #[test]
     fn four_outputs_take_each_refresh_once() {
         let shown = run((0..100).map(|i| START + 9 + i * 4 * HZ240), 4 * HZ240, 4);
         assert!(shown[..400].windows(2).all(|w| w[1] - w[0] == 1));
@@ -166,14 +207,14 @@ mod tests {
     fn a_hitch_keeps_generated_outputs_next_to_their_source() {
         let mut plan = Refreshes::default();
         let span = 4 * HZ240;
-        let _ = plan.assign(grid(), START + 1, span, 2);
-        let shown = plan.assign(grid(), START + 40 * HZ240 + 1, span, 2);
+        let _ = plan.assign(grid(), START + 1, span, 2, None);
+        let shown = plan.assign(grid(), START + 40 * HZ240 + 1, span, 2, None);
         assert_eq!((shown.refresh(0), shown.refresh(1)), (39, 41));
         // Too many outputs for the display cannot push later ones away.
         let mut plan = Refreshes::default();
         for i in 0..100 {
             let due = START + i * HZ240 / 2;
-            let shown = plan.assign(grid(), due, HZ240 / 2, 4);
+            let shown = plan.assign(grid(), due, HZ240 / 2, 4, None);
             assert!(grid().time(shown.last) as u64 - due < 2 * HZ240);
             assert!((1..4).all(|i| shown.refresh(i) >= shown.refresh(i - 1)));
         }
