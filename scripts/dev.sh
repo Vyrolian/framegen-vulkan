@@ -56,6 +56,7 @@ Subcommands:
   check-device-create-sizes          Verify the C++ and Rust device chain layouts with pinned Vulkan headers.
   check-color-conversion-spirv       Reject stale embedded colour-conversion SPIR-V without invoking glslangValidator.
   check-optical-flow-spirv           Verify the embedded optical-flow SPIR-V.
+  check-channel-swap-spirv           Verify the embedded shader of the X11 output copy.
   check-flow-proofs                  Run the Sleet Z3 models and check every answer. Needs z3, or Z3=/path/to/z3.
   install-hooks                      Enable the commit hook that rejects licensed inputs (Lossless.dll) and binary payloads.
   update-contributors                Update CONTRIBUTORS.md from this branch's history.
@@ -123,6 +124,7 @@ test_scripts() {
     "python3 -B engine/fgvk-backend/tests/test_flow_artifacts.py"
     "python3 engine/scripts/generate-flatpak-vulkan-headers.py --check"
     "python3 engine/scripts/generate-color-conversion-spirv.py --check"
+    "python3 engine/scripts/generate-channel-swap-spirv.py --check"
     "python3 scripts/generate-flatpak-runtimes.py --check"
     "python3 scripts/generate-launcher-exclusions.py --check"
     "python3 scripts/check-markdown-links.py"
@@ -233,6 +235,7 @@ main() {
     check-device-create-sizes) no_arguments "$@"; check_device_create_sizes ;;
     check-color-conversion-spirv) no_arguments "$@"; python3 engine/scripts/generate-color-conversion-spirv.py --check ;;
     check-optical-flow-spirv) no_arguments "$@"; python3 engine/scripts/generate-optical-flow-spirv.py --check ;;
+    check-channel-swap-spirv) no_arguments "$@"; python3 engine/scripts/generate-channel-swap-spirv.py --check ;;
     check-flow-proofs) no_arguments "$@"; python3 scripts/check-flow-proofs.py ;;
     install-hooks) no_arguments "$@"; ./scripts/install-git-hooks.sh ;;
     update-contributors) no_arguments "$@"; python3 scripts/update-contributors.py ;;

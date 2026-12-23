@@ -57,7 +57,7 @@ The game gets as many images as it asked for. With a target rate on the even gri
 | --- | --- | --- | --- |
 | `compute-wsi` | The game's graphics queue | Private compute queue | Private compute queue |
 | `compute-copy-graphics-wsi` | The game's graphics queue | Private compute queue | Private graphics queue |
-| `dmabuf` | The game's graphics queue | Private compute queue | Wayland commit by the layer |
+| `dmabuf` | The game's graphics queue | Private compute queue | Wayland commit or X11 present by the layer |
 | `graphics-wsi` | Private worker or graphics queue | Private graphics queue | Private graphics queue |
 
 The compute routes let an output leave while the graphics queue is busy with the game's next frame. That is why they come first.
@@ -75,9 +75,17 @@ The last two need a private graphics queue. If the game left none free, which is
 
 ### DMA-BUF route
 
-It qualifies for a 64-bit process outside Gamescope on NVIDIA or AMD, with a separate compute queue and an RGBA8 sRGB swapchain in IMMEDIATE mode, identity transform and opaque alpha, on a Wayland surface that the driver does not own yet. The device needs the seven extensions of the [device chapter](layer.md#dma-buf-extensions), and the compositor needs `linux-dmabuf` version 3 or later, `linux-drm-syncobj`, `tearing-control` and `presentation-time`.
+It qualifies for a 64-bit process outside Gamescope on NVIDIA or AMD, with a separate compute queue and an 8-bit UNORM sRGB swapchain in IMMEDIATE mode, identity transform and opaque alpha, on a window that the driver does not own yet. The device needs the seven extensions of the [device chapter](layer.md#dma-buf-extensions). The rest depends on the window:
 
-The images need a layout, called a DRM format modifier, that both sides know. The GPU offers the modifiers of the format that have one memory plane, `TRANSFER_DST`, room for the extent, and export as a DMA-BUF. Layouts with more planes carry compression metadata, which a plain copy does not keep valid for a display. The compositor's `modifier` events say what it imports. From the modifiers in both lists:
+| Window | Swapchain format | When | The desktop needs |
+| --- | --- | --- | --- |
+| Wayland | RGBA8 | Unless the user turned it off | `linux-dmabuf` version 3 or later, `linux-drm-syncobj`, `tearing-control`, `presentation-time` |
+| Wayland | BGRA8 | Only if the user chose it | The same |
+| X11, by XCB or Xlib | BGRA8 | Only if the user chose it | DRI3 1.4 and Present 1.4 with the `SyncObj` and `Async` capabilities, a window and a root window of depth 24 |
+
+The user chooses it with `output_route = "dmabuf"` or a set `FGVK_DMABUF` other than 0. An X11 window of depth 24 has no other pixel order than BGRA. Xwayland has these versions since 24.1. An X server without them keeps Vulkan presentation.
+
+The images need a layout, called a DRM format modifier, that both sides know. The GPU offers the modifiers of the format that have one memory plane, `TRANSFER_DST`, room for the extent, and export as a DMA-BUF. Layouts with more planes carry compression metadata, which a plain copy does not keep valid for a display. The compositor's `modifier` events say what it imports. On X11 the reply to `GetSupportedModifiers` does, with the lists of the window and of the screen. From the modifiers in both lists:
 
 1. If `0x0300000000606015` is there, use only that one. It is NVIDIA's uncompressed layout for images of screen size.
 2. Otherwise drop linear (0), unless it is the only one. Every GPU can write it, but displays read it slowly.
@@ -85,7 +93,9 @@ The images need a layout, called a DRM format modifier, that both sides know. Th
 
 Without a common modifier the route is not possible, as when the compositor runs on another GPU and does not import linear images. The log line `DMA-BUF output` shows the modifier.
 
-The driver's swapchain is created on a private `wl_surface` without a role, with an extent of 1×1, so that the game's handle and extension commands stay valid. The layer commits its own exported images to the game's surface. A surface has one owner at a time: once the driver has owned it, the DMA-BUF route never takes it back, because both would use its synchronization object.
+The driver's swapchain is created on a private `wl_surface` without a role, or on a private X11 window of 1×1 that is never mapped, with an extent of 1×1, so that the game's handle and extension commands stay valid. The Vulkan surface for it is of the same kind as the game's and uses the game's connection. The layer shows its own exported images on the game's window. A window has one owner at a time: once the driver has owned it, the DMA-BUF route never takes it back, because on Wayland both would use its synchronization object.
+
+On X11 the layer opens a connection of its own for the private window, the images, the presents and their events. The game must not receive events or errors for requests that it never made. A thread waits for the events.
 
 A present that selects a FIFO mode cannot be implemented by a plain commit. It returns out of date, and the next swapchain on this surface goes to the driver.
 
@@ -118,6 +128,7 @@ Before a copy the source goes from `GENERAL` to `TRANSFER_SRC_OPTIMAL` and the t
 | --- | --- |
 | Game image to generator | Blit with the nearest filter, since formats can differ |
 | To the lower image on a compute queue | Image to buffer to image, through one device local buffer |
+| Generated image to a BGRA8 image on the DMA-BUF route | A shader reads the image in `GENERAL` and writes its rows to that buffer with red and blue exchanged, then buffer to image |
 | Real frame on the graphics queue | Image copy |
 | Generated image on the graphics queue | Blit |
 

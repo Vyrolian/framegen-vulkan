@@ -4,17 +4,19 @@
 //! Protocol objects of one application surface, on a private event queue.
 //! A reader thread keeps the socket moving, because the driver no longer
 //! presents here and the application may not dispatch often.
-use super::{Result, FAILED};
+use super::{
+    wire::{Feedback, Plane, Settled},
+    Result, FAILED,
+};
 use ash::vk::{self, Result as Status};
 use std::{
     ffi::c_void,
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
     },
     thread::JoinHandle,
-    time::{Duration, Instant},
 };
 use wayland_client::{
     backend::{Backend, ObjectId},
@@ -148,45 +150,6 @@ impl Dispatch<ZwpLinuxDmabufV1, ()> for Events {
     }
 }
 
-/// The newest present ID that the compositor has shown or replaced.
-#[derive(Default)]
-pub(super) struct Settled {
-    latest: Mutex<u64>,
-    changed: Condvar,
-}
-
-impl Settled {
-    fn reach(&self, id: u64) {
-        let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
-        *latest = id.max(*latest);
-        self.changed.notify_all();
-    }
-
-    pub fn wait(&self, id: u64, timeout: Duration, alive: impl Fn() -> bool) -> Status {
-        // Notice a lost connection between two notifications.
-        const SLICE: Duration = Duration::from_millis(50);
-        let started = Instant::now();
-        let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if *latest >= id {
-                return Status::SUCCESS;
-            }
-            if !alive() {
-                return Status::ERROR_OUT_OF_DATE_KHR;
-            }
-            let left = timeout.saturating_sub(started.elapsed());
-            if left.is_zero() {
-                return Status::TIMEOUT;
-            }
-            latest = self
-                .changed
-                .wait_timeout(latest, left.min(SLICE))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-    }
-}
-
 impl Dispatch<WpPresentationFeedback, (Arc<Settled>, u64)> for Events {
     fn event(
         _: &mut Self,
@@ -228,15 +191,20 @@ pub(super) struct Wire {
     reader: Option<JoinHandle<()>>,
 }
 
-/// One attached image with its two synchronization points.
-pub(super) struct Commit<'a> {
-    pub buffer: &'a WlBuffer,
-    pub ready: &'a WpLinuxDrmSyncobjTimelineV1,
-    pub release: &'a WpLinuxDrmSyncobjTimelineV1,
-    pub point: u64,
-    /// Asynchronous page flips, as for VK_PRESENT_MODE_IMMEDIATE_KHR.
-    pub tearing: bool,
-    pub feedback: Option<(Arc<Settled>, u64)>,
+pub(super) struct Timeline(WpLinuxDrmSyncobjTimelineV1);
+
+impl Drop for Timeline {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
+pub(super) struct Buffer(WlBuffer);
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
 }
 
 fn halves(value: u64) -> (u32, u32) {
@@ -355,10 +323,9 @@ impl Wire {
         }
     }
 
-    pub fn timeline(&self, object: &OwnedFd) -> WpLinuxDrmSyncobjTimelineV1 {
-        self.globals
-            .sync
-            .import_timeline(object.as_fd(), &self.queue, ())
+    pub fn timeline(&self, object: &OwnedFd) -> Timeline {
+        let sync = &self.globals.sync;
+        Timeline(sync.import_timeline(object.as_fd(), &self.queue, ()))
     }
 
     pub fn import(&self) -> Import {
@@ -369,12 +336,19 @@ impl Wire {
         }
     }
 
-    pub fn commit(&self, commit: Commit<'_>) -> bool {
+    pub fn commit(
+        &self,
+        Buffer(buffer): &Buffer,
+        [Timeline(ready), Timeline(release)]: [&Timeline; 2],
+        point: u64,
+        tearing: bool,
+        feedback: Option<Feedback>,
+    ) -> bool {
         let mut owned = self.owned();
         let Some(owned) = owned.as_mut() else {
             return false;
         };
-        let hint = if commit.tearing {
+        let hint = if tearing {
             PresentationHint::Async
         } else {
             PresentationHint::Vsync
@@ -383,12 +357,12 @@ impl Wire {
             owned.tearing.set_presentation_hint(hint);
             owned.hint = Some(hint);
         }
-        let (high, low) = halves(commit.point);
-        self.target.attach(Some(commit.buffer), 0, 0);
+        let (high, low) = halves(point);
+        self.target.attach(Some(buffer), 0, 0);
         self.target.damage_buffer(0, 0, i32::MAX, i32::MAX);
-        owned.sync.set_acquire_point(commit.ready, high, low);
-        owned.sync.set_release_point(commit.release, high, low);
-        if let Some(data) = commit.feedback {
+        owned.sync.set_acquire_point(ready, high, low);
+        owned.sync.set_release_point(release, high, low);
+        if let Some(data) = feedback {
             self.globals
                 .presentation
                 .feedback(&self.target, &self.queue, data);
@@ -486,19 +460,9 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for Imported {
     ]);
 }
 
-/// The memory plane of an exported image.
-pub(super) struct Plane {
-    pub file: OwnedFd,
-    pub offset: u32,
-    pub pitch: u32,
-    pub extent: vk::Extent2D,
-    pub format: vk::Format,
-    pub modifier: u64,
-}
-
 impl Import {
     /// The compositor can refuse the buffer without a protocol error.
-    pub fn buffer(&mut self, wire: &Wire, plane: Plane) -> Result<WlBuffer> {
+    pub fn buffer(&mut self, wire: &Wire, plane: Plane) -> Result<Buffer> {
         let format = fourcc(plane.format).ok_or(Status::ERROR_FORMAT_NOT_SUPPORTED)?;
         let params = wire.globals.dmabuf.create_params(&self.queue.handle(), ());
         let (high, low) = halves(plane.modifier);
@@ -512,29 +476,11 @@ impl Import {
         let answered = self.queue.roundtrip(&mut self.state);
         params.destroy();
         answered.map_err(|_| Status::ERROR_SURFACE_LOST_KHR)?;
-        self.state.buffer.take().ok_or(FAILED)
+        self.state.buffer.take().map(Buffer).ok_or(FAILED)
     }
 
     /// Discard the implicit release events, which explicit points replace.
     pub fn discard(&mut self) {
         let _ = self.queue.dispatch_pending(&mut self.state);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_wait_ends_at_a_newer_present_a_lost_connection_or_its_timeout() {
-        let settled = Settled::default();
-        let poll = |id, alive: bool| settled.wait(id, Duration::ZERO, || alive);
-        assert_eq!(poll(3, true), Status::TIMEOUT);
-        assert_eq!(poll(3, false), Status::ERROR_OUT_OF_DATE_KHR);
-        settled.reach(5);
-        settled.reach(4);
-        assert_eq!(poll(3, false), Status::SUCCESS);
-        assert_eq!(poll(5, true), Status::SUCCESS);
-        assert_eq!(poll(6, true), Status::TIMEOUT);
     }
 }

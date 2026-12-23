@@ -10,13 +10,13 @@ mod outputs;
 mod refresh;
 mod trace;
 mod x11;
-use super::dmabuf::{Binding, Surfaces as Private};
+use super::dmabuf::{Binding, Surfaces as Private, Window};
 use super::{contain, dispatch_key, Alloc, Proc, FAILED, INSTANCES};
 use ash::vk::{self, Handle, Result as Status};
 pub(super) use live::{Frame, Skip};
 use negotiation::capabilities;
 pub(super) use negotiation::{
-    choose_output, compute_output, compute_remains, direct_output, Timing,
+    choose_output, compute_output, compute_remains, direct_chosen, direct_output, Timing,
 };
 pub(super) use refresh::{Refresh, Sampler};
 use std::{
@@ -33,7 +33,7 @@ type Surfaces = HashMap<vk::SurfaceKHR, Origin>;
 #[derive(Clone)]
 enum Origin {
     Wayland(Option<Observer>, Arc<Refresh>, Option<Arc<Binding>>),
-    X11(u32),
+    X11(u32, Option<Arc<Binding>>),
 }
 
 #[derive(Clone, Default)]
@@ -75,7 +75,7 @@ impl Origins {
     pub(super) fn refresh(&self, surface: vk::SurfaceKHR) -> Arc<Refresh> {
         match self.origin(surface) {
             Some(Origin::Wayland(_, refresh, _)) => refresh,
-            Some(Origin::X11(window)) => x11::start(window),
+            Some(Origin::X11(window, _)) => x11::start(window),
             None => Default::default(),
         }
     }
@@ -84,31 +84,30 @@ impl Origins {
     pub(super) fn sampler(&self, surface: vk::SurfaceKHR) -> Option<Sampler> {
         match self.origin(surface)? {
             Origin::Wayland(observer, refresh, _) => Some(Sampler::new(observer?, refresh)),
-            Origin::X11(_) => None,
+            Origin::X11(..) => None,
         }
     }
 
-    /// Who may present on this Wayland surface.
+    /// Who may present on this window.
     pub(super) fn binding(&self, surface: vk::SurfaceKHR) -> Option<Arc<Binding>> {
         match self.origin(surface)? {
-            Origin::Wayland(_, _, binding) => binding,
-            Origin::X11(_) => None,
+            Origin::Wayland(_, _, binding) | Origin::X11(_, binding) => binding,
         }
     }
 
-    /// Several Vulkan surfaces can share one wl_surface.
-    fn bind(
-        &self,
-        info: &vk::WaylandSurfaceCreateInfoKHR<'_>,
-        surfaces: Private,
-    ) -> Option<Arc<Binding>> {
+    /// Several Vulkan surfaces can share one window.
+    fn bind(&self, window: Window, surfaces: Private) -> Option<Arc<Binding>> {
         super::LAUNCHER.get()?;
         let set = self.surfaces.as_ref()?.lock().ok()?;
         let shared = set.values().find_map(|origin| match origin {
-            Origin::Wayland(_, _, Some(binding)) if binding.same(info) => Some(binding.clone()),
+            Origin::Wayland(_, _, Some(binding)) | Origin::X11(_, Some(binding))
+                if binding.same(window) =>
+            {
+                Some(binding.clone())
+            }
             _ => None,
         });
-        Some(shared.unwrap_or_else(|| Arc::new(Binding::new(info, surfaces))))
+        Some(shared.unwrap_or_else(|| Arc::new(Binding::new(window, surfaces))))
     }
 
     /// Release what surfaces own before their instance goes away.
@@ -131,7 +130,7 @@ impl Origins {
     pub(super) fn trace(&self, surface: vk::SurfaceKHR) -> Option<Trace> {
         let observer = match self.origin(surface)? {
             Origin::Wayland(observer, ..) => observer,
-            Origin::X11(_) => None,
+            Origin::X11(..) => None,
         };
         self.capture.start(observer)
     }
@@ -200,19 +199,14 @@ macro_rules! create {
                     ) else {
                         return FAILED;
                     };
+                    let create = open;
                     let open = mem::transmute::<unsafe extern "system" fn(), $pfn>(open);
                     let status = open(instance, info, alloc, output);
                     if status == Status::SUCCESS {
                         let describe: fn(&Origins, &$info, Private) -> Origin = $origin;
                         let private = Private {
                             instance,
-                            create: mem::transmute::<
-                                Proc,
-                                Option<vk::PFN_vkCreateWaylandSurfaceKHR>,
-                            >(resolve(
-                                instance,
-                                c"vkCreateWaylandSurfaceKHR".as_ptr(),
-                            )),
+                            create,
                             destroy: mem::transmute::<
                                 unsafe extern "system" fn(),
                                 vk::PFN_vkDestroySurfaceKHR,
@@ -246,7 +240,8 @@ create!(
         let refresh = Arc::<Refresh>::default();
         // SAFETY: the display and surface outlive the Vulkan surface.
         let observer = contain(None, || origins.capture.observe(info, &refresh));
-        Origin::Wayland(observer, refresh, origins.bind(info, private))
+        let window = Window::Wayland(info.display, info.surface);
+        Origin::Wayland(observer, refresh, origins.bind(window, private))
     }
 );
 create!(
@@ -254,7 +249,10 @@ create!(
     vk::XcbSurfaceCreateInfoKHR<'_>,
     vk::PFN_vkCreateXcbSurfaceKHR,
     c"vkCreateXcbSurfaceKHR",
-    |_, info, _| Origin::X11(info.window)
+    |origins, info, private| {
+        let window = Window::Xcb(info.connection, info.window);
+        Origin::X11(info.window, origins.bind(window, private))
+    }
 );
 create!(
     create_xlib,
@@ -263,9 +261,10 @@ create!(
     c"vkCreateXlibSurfaceKHR",
     // An XID has at most 29 significant bits. Window is 64 bits wide on 64-bit
     // systems only.
-    |_, info, _| {
+    |origins, info, private| {
+        let window = Window::Xlib(info.dpy, info.window);
         #[allow(clippy::unnecessary_cast)]
-        Origin::X11(info.window as u32)
+        Origin::X11(info.window as u32, origins.bind(window, private))
     }
 );
 
@@ -313,7 +312,7 @@ mod tests {
         assert!(device.wine_wayland(surface));
         assert!(!second.wine_wayland(surface));
         assert!(!Origins::default().wine_wayland(surface));
-        second.insert(surface, Origin::X11(3)).unwrap();
+        second.insert(surface, Origin::X11(3, None)).unwrap();
         assert!(!second.wine_wayland(surface));
         first.remove(surface);
         assert!(!device.wine_wayland(surface));

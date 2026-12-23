@@ -14,11 +14,15 @@ type Result<T> = std::result::Result<T, vk::Result>;
 enum Object {
     Buffer(vk::Buffer),
     Commands(vk::CommandPool),
+    Descriptors(vk::DescriptorPool),
     Fence(vk::Fence),
     Image(vk::Image),
     Memory(vk::DeviceMemory),
+    Pipeline(vk::Pipeline),
+    PipelineLayout(vk::PipelineLayout),
     Queries(vk::QueryPool),
     Semaphore(vk::Semaphore),
+    SetLayout(vk::DescriptorSetLayout),
 }
 
 /// Every call must name the same live device.
@@ -107,6 +111,72 @@ impl Handles {
         self.keep(created, Object::Queries)
     }
 
+    /// # Safety
+    /// As for vkCreateDescriptorPool.
+    pub unsafe fn descriptors(
+        &mut self,
+        device: &ash::Device,
+        info: &vk::DescriptorPoolCreateInfo<'_>,
+    ) -> Result<vk::DescriptorPool> {
+        // SAFETY: guaranteed by the caller.
+        let created = unsafe { device.create_descriptor_pool(info, None) };
+        self.keep(created, Object::Descriptors)
+    }
+
+    /// # Safety
+    /// As for vkCreateDescriptorSetLayout.
+    pub unsafe fn set_layout(
+        &mut self,
+        device: &ash::Device,
+        info: &vk::DescriptorSetLayoutCreateInfo<'_>,
+    ) -> Result<vk::DescriptorSetLayout> {
+        // SAFETY: guaranteed by the caller.
+        let created = unsafe { device.create_descriptor_set_layout(info, None) };
+        self.keep(created, Object::SetLayout)
+    }
+
+    /// # Safety
+    /// As for vkCreatePipelineLayout.
+    pub unsafe fn pipeline_layout(
+        &mut self,
+        device: &ash::Device,
+        info: &vk::PipelineLayoutCreateInfo<'_>,
+    ) -> Result<vk::PipelineLayout> {
+        // SAFETY: guaranteed by the caller.
+        let created = unsafe { device.create_pipeline_layout(info, None) };
+        self.keep(created, Object::PipelineLayout)
+    }
+
+    /// A compute pipeline from the entry point `main`.
+    ///
+    /// # Safety
+    /// The code is valid SPIR-V for this device and fits the layout.
+    pub unsafe fn compute(
+        &mut self,
+        device: &ash::Device,
+        layout: vk::PipelineLayout,
+        code: &[u32],
+    ) -> Result<vk::Pipeline> {
+        let info = vk::ShaderModuleCreateInfo::default().code(code);
+        // SAFETY: guaranteed by the caller. The pipeline keeps no reference
+        // to the module.
+        let created = unsafe {
+            let module = device.create_shader_module(&info, None)?;
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            let info = vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout);
+            let created = device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+            device.destroy_shader_module(module, None);
+            created
+        };
+        let pipeline = created.map(|made| made[0]).map_err(|(_, error)| error);
+        self.keep(pipeline, Object::Pipeline)
+    }
+
     /// A buffer without memory.
     ///
     /// # Safety
@@ -171,11 +241,19 @@ impl Handles {
                 match object {
                     Object::Buffer(buffer) => device.destroy_buffer(buffer, None),
                     Object::Commands(pool) => device.destroy_command_pool(pool, None),
+                    Object::Descriptors(pool) => device.destroy_descriptor_pool(pool, None),
                     Object::Fence(fence) => device.destroy_fence(fence, None),
                     Object::Image(image) => device.destroy_image(image, None),
                     Object::Memory(memory) => device.free_memory(memory, None),
+                    Object::Pipeline(pipeline) => device.destroy_pipeline(pipeline, None),
+                    Object::PipelineLayout(layout) => {
+                        device.destroy_pipeline_layout(layout, None);
+                    }
                     Object::Queries(pool) => device.destroy_query_pool(pool, None),
                     Object::Semaphore(semaphore) => device.destroy_semaphore(semaphore, None),
+                    Object::SetLayout(layout) => {
+                        device.destroy_descriptor_set_layout(layout, None);
+                    }
                 }
             }
         }

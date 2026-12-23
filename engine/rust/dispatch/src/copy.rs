@@ -5,12 +5,16 @@
 use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
 mod buffer;
+mod swap;
 pub use buffer::TransferBuffer;
+pub use swap::Sources;
 
 pub enum Method<'a> {
     Image,
     Blit,
     Buffered(&'a TransferBuffer),
+    /// Through the same buffer, with red and blue exchanged by its shader.
+    Swapped(&'a TransferBuffer, vk::DescriptorSet),
 }
 
 impl<'a> Method<'a> {
@@ -157,6 +161,8 @@ pub unsafe fn transfer(
             .src_queue_family_index(family)
             .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT);
     }
+    // The shader reads its source in GENERAL.
+    let first = usize::from(matches!(method, Method::Swapped(..)));
     // SAFETY: the caller owns the recording command and both images. The
     // submit waits cover the first transition, including on compute queues.
     unsafe {
@@ -167,7 +173,7 @@ pub unsafe fn transfer(
             vk::DependencyFlags::empty(),
             &[],
             &[],
-            &before,
+            &before[first..],
         );
         match method {
             Method::Buffered(buffer) => {
@@ -175,6 +181,12 @@ pub unsafe fn transfer(
                     .image_subresource(subresource)
                     .image_extent(region.extent);
                 buffer.record(device, command, source, target, copy);
+            }
+            Method::Swapped(buffer, set) => {
+                let copy = vk::BufferImageCopy::default()
+                    .image_subresource(subresource)
+                    .image_extent(region.extent);
+                buffer.record_swapped(device, command, set, target, extent, copy);
             }
             Method::Blit => {
                 blit(device, command, source, target, extent);
@@ -197,7 +209,7 @@ pub unsafe fn transfer(
             vk::DependencyFlags::empty(),
             &[],
             &[],
-            &after,
+            &after[first..],
         );
     }
 }

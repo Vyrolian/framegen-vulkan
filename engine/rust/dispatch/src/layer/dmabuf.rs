@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Direct Wayland output, after dma_output.cpp. The driver's swapchain sits
-//! on a private surface without a role, so its handle and extension commands
-//! stay valid. The layer attaches its own exported images to the real surface.
-//! The two must never both own the surface's synchronization object.
+//! Direct output, after dma_output.cpp. The driver's swapchain sits on a
+//! private surface or window that is never shown, so its handle and extension
+//! commands stay valid. The layer shows its own exported images on the real
+//! one. On Wayland the two must never both own the synchronization object.
 mod drm;
 mod output;
 mod wayland;
+mod wire;
+mod x11;
 use ash::vk::{self, Handle, Result as Status};
 use std::{
     collections::HashMap,
@@ -18,12 +20,97 @@ use std::{
     },
     time::Duration,
 };
-use wayland::Wire;
+use wire::Wire;
 
 pub(super) use output::{Frame, Output, Setup};
 
 type Result<T> = std::result::Result<T, Status>;
 const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
+
+/// Lets `?` turn the errors of an X11 request into a status.
+struct Failure(Status);
+
+impl From<Status> for Failure {
+    fn from(status: Status) -> Self {
+        Self(status)
+    }
+}
+impl From<Failure> for Status {
+    fn from(failure: Failure) -> Self {
+        failure.0
+    }
+}
+
+/// The application's window, as it gave it to Vulkan.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Window {
+    Wayland(*mut vk::wl_display, *mut vk::wl_surface),
+    Xcb(*mut vk::xcb_connection_t, vk::xcb_window_t),
+    Xlib(*mut vk::Display, vk::Window),
+}
+
+impl Window {
+    /// # Safety
+    /// Both proxies of a Wayland surface are live.
+    unsafe fn open(self) -> Result<Wire> {
+        Ok(match self {
+            Self::Wayland(display, surface) => {
+                // SAFETY: guaranteed by the caller.
+                let wire = unsafe { wayland::Wire::open(display.cast(), surface.cast()) }?;
+                Wire::Wayland(Box::new(wire))
+            }
+            Self::Xcb(_, window) => Wire::X11(x11::Wire::open(window)?),
+            // An XID has at most 29 significant bits.
+            #[allow(clippy::unnecessary_cast)]
+            Self::Xlib(_, window) => Wire::X11(x11::Wire::open(window as u32)?),
+        })
+    }
+
+    /// A Vulkan surface of the same kind for the private window.
+    ///
+    /// # Safety
+    /// The application's connection and the instance are live.
+    unsafe fn shadow(self, wire: &Wire, surfaces: &Surfaces) -> Result<vk::SurfaceKHR> {
+        let mut shadow = vk::SurfaceKHR::null();
+        let (instance, none) = (surfaces.instance, std::ptr::null());
+        // SAFETY: the application made its surface with the same command, and
+        // the kind of surface fixes the command's type.
+        unsafe {
+            match (self, wire) {
+                (Self::Wayland(display, _), Wire::Wayland(wire)) => {
+                    let create = std::mem::transmute::<Create, vk::PFN_vkCreateWaylandSurfaceKHR>(
+                        surfaces.create,
+                    );
+                    let info = vk::WaylandSurfaceCreateInfoKHR::default()
+                        .display(display)
+                        .surface(wire.dummy().cast());
+                    create(instance, &info, none, &mut shadow)
+                }
+                (Self::Xcb(connection, _), Wire::X11(wire)) => {
+                    let create = std::mem::transmute::<Create, vk::PFN_vkCreateXcbSurfaceKHR>(
+                        surfaces.create,
+                    );
+                    let info = vk::XcbSurfaceCreateInfoKHR::default()
+                        .connection(connection)
+                        .window(wire.private());
+                    create(instance, &info, none, &mut shadow)
+                }
+                (Self::Xlib(display, _), Wire::X11(wire)) => {
+                    let create = std::mem::transmute::<Create, vk::PFN_vkCreateXlibSurfaceKHR>(
+                        surfaces.create,
+                    );
+                    let info = vk::XlibSurfaceCreateInfoKHR::default()
+                        .dpy(display)
+                        .window(wire.private().into());
+                    create(instance, &info, none, &mut shadow)
+                }
+                _ => FAILED,
+            }
+        }
+        .result()?;
+        Ok(shadow)
+    }
+}
 
 /// The uncompressed NVIDIA block-linear layout for images of screen size.
 const NVIDIA_BLOCKS: u64 = 0x0300_0000_0060_6015;
@@ -51,15 +138,18 @@ pub(super) struct Export {
     pub modifiers: Vec<u64>,
 }
 
+type Create = unsafe extern "system" fn();
+
 /// The lower instance commands that manage the private Vulkan surface.
 #[derive(Clone, Copy)]
 pub(super) struct Surfaces {
     pub instance: vk::Instance,
-    pub create: Option<vk::PFN_vkCreateWaylandSurfaceKHR>,
+    /// The command that made the application's surface.
+    pub create: Create,
     pub destroy: vk::PFN_vkDestroySurfaceKHR,
 }
 
-/// One application wl_surface with the private surface that replaces it.
+/// One application window with the private surface that replaces it.
 pub(super) struct Transport {
     wire: Wire,
     node: Arc<drm::Node>,
@@ -100,32 +190,34 @@ enum Owner {
     Layer(Arc<Transport>),
 }
 
-/// Which transport owns an application's wl_surface.
+/// Which transport owns an application's window.
 pub(super) struct Binding {
-    display: *mut vk::wl_display,
-    surface: *mut vk::wl_surface,
+    window: Window,
     surfaces: Surfaces,
     owner: Mutex<Owner>,
 }
 
-// SAFETY: libwayland synchronizes both proxies. The application keeps them
-// alive for longer than the Vulkan surface that owns this record.
+// SAFETY: libwayland and libxcb synchronize their objects. The application
+// keeps them alive for longer than the Vulkan surface that owns this record.
 unsafe impl Send for Binding {}
 // SAFETY: as above.
 unsafe impl Sync for Binding {}
 
 impl Binding {
-    pub fn new(info: &vk::WaylandSurfaceCreateInfoKHR<'_>, surfaces: Surfaces) -> Self {
+    pub fn new(window: Window, surfaces: Surfaces) -> Self {
         Self {
-            display: info.display,
-            surface: info.surface,
+            window,
             surfaces,
             owner: Mutex::default(),
         }
     }
 
-    pub fn same(&self, info: &vk::WaylandSurfaceCreateInfoKHR<'_>) -> bool {
-        self.display == info.display && self.surface == info.surface
+    pub fn same(&self, window: Window) -> bool {
+        self.window == window
+    }
+
+    pub fn wayland(&self) -> bool {
+        matches!(self.window, Window::Wayland(..))
     }
 
     fn owner(&self) -> std::sync::MutexGuard<'_, Owner> {
@@ -182,18 +274,12 @@ impl Binding {
             }
             Owner::Layer(transport) => transport.clone(),
             Owner::Unclaimed => {
-                let create = self.surfaces.create.ok_or(FAILED)?;
                 let node = Arc::new(drm::Node::open(export.node).ok_or(FAILED)?);
-                // SAFETY: both proxies are live, as the caller guarantees.
-                let wire = unsafe { Wire::open(self.display.cast(), self.surface.cast()) }?;
-                let info = vk::WaylandSurfaceCreateInfoKHR::default()
-                    .display(self.display)
-                    .surface(wire.dummy().cast());
-                let mut shadow = vk::SurfaceKHR::null();
-                // SAFETY: the private surface belongs to the same display and
+                // SAFETY: the window is live, as the caller guarantees.
+                let wire = unsafe { self.window.open() }?;
+                // SAFETY: the private window belongs to the same desktop and
                 // outlives the Vulkan surface, which Transport destroys first.
-                unsafe { create(self.surfaces.instance, &info, std::ptr::null(), &mut shadow) }
-                    .result()?;
+                let shadow = unsafe { self.window.shadow(&wire, &self.surfaces) }?;
                 let transport = Arc::new(Transport {
                     wire,
                     node,

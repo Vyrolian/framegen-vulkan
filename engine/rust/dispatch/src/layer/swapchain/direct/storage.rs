@@ -138,6 +138,7 @@ impl Storage {
                 &factory.memory,
                 app.image_format,
                 app.image_extent,
+                app.image_format == vk::Format::B8G8R8A8_UNORM,
             )?
         };
         let _ = writeln!(
@@ -267,6 +268,10 @@ impl Storage {
                     stats.report();
                 }
                 generator.free(device);
+            }
+            for mut slot in self.slots {
+                // An error only means that a pool keeps its sets until now.
+                let _ = slot.cache.swaps.clear(device);
             }
             self.handles.free(device);
             Arc::into_inner(pool)

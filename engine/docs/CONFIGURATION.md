@@ -60,7 +60,7 @@ Typed values apply when you press Enter or leave the field. Sliders apply when y
 
 **Target output rate** (`target_output_fps`) shows a steady number of frames per second, for example 150 from a game that varies between 60 and 90. Even motion comes first, then as many frames of the game itself as possible. In a game with NVIDIA Reflex on, the renderer starts each frame of the game exactly when it is due for an output, so every frame of the game is shown and generated frames fill the outputs between them. The game waits for that moment, so its own frame rate is a little lower than without a target. In other games the renderer caps the game at the target divided by 2, 3, 4 or 5, whichever it can keep up with, and motion is slightly less even while the game misses that cap. Delay is somewhat higher than with a fixed multiplier. Set the target at or below the display's refresh rate and turn in-game VSync off. It uses more GPU memory.
 
-Expand **Compatibility** below **Precision** for these options. **DMA-BUF output** and **Graphics queue output** choose how finished frames reach the screen (`output_route`). Turning one on turns the other off, and with both off the renderer picks. DMA-BUF needs a native Wayland game with in-game VSync off, on an NVIDIA or AMD GPU that also runs the desktop. Otherwise the game uses the graphics queue, or the compute queue if it leaves no graphics queue free, as on AMD. Restart the game to apply.
+Expand **Compatibility** below **Precision** for these options. **DMA-BUF output** and **Graphics queue output** choose how finished frames reach the screen (`output_route`). Turning one on turns the other off, and with both off the renderer picks. DMA-BUF needs in-game VSync off, on an NVIDIA or AMD GPU that also runs the desktop. It works for native Wayland games and for X11 games under Xwayland 24.1 or later. Otherwise the game uses the graphics queue, or the compute queue if it leaves no graphics queue free, as on AMD. Restart the game to apply.
 
 ## Themes
 
@@ -96,7 +96,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | `flow_scale` | 25–100% motion-estimation resolution; lower saves GPU work at a quality cost. |
 | `performance_mode = true` | Uses the lighter Frame Generation model, which reduces GPU work with potentially more artifacts. |
 | `allow_fp16` (restart) | FP16 for supported Frame Generation models; `false` uses FP32. |
-| `output_route` (restart) | `auto`, `dmabuf` or `graphics`. `dmabuf` sends frames straight to the Wayland compositor where possible, and `graphics` uses only the graphics queue. |
+| `output_route` (restart) | `auto`, `dmabuf` or `graphics`. `dmabuf` sends frames straight to the Wayland compositor or the X server where possible, and `graphics` uses only the graphics queue. |
 | `dll` | Path required by the Lossless backend, only with `optical_flow = false`. |
 | `gpu` (restart) | Optional GPU name, vendor/device ID, or PCI bus ID. Multi-GPU Frame Generation is unsupported. |
 

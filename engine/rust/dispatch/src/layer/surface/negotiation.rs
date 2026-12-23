@@ -69,6 +69,11 @@ pub(in crate::layer) fn direct_output() -> bool {
     cfg!(target_pointer_width = "64") && chosen().direct(switch("FGVK_DMABUF"))
 }
 
+/// The user asked for direct output, beyond where it is the default.
+pub(in crate::layer) fn direct_chosen() -> bool {
+    direct_output() && (chosen() == Output::Dmabuf || switch("FGVK_DMABUF") == Some(true))
+}
+
 /// Vulkan presentation from the compute queue comes before direct output.
 pub(in crate::layer) fn compute_output() -> bool {
     chosen().compute(switch("FGVK_COMPUTE_PRESENT"))

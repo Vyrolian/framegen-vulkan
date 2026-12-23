@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+#version 450
+// Writes an RGBA image as rows of BGRA pixels, the order that X11 displays.
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=0,rgba8) uniform readonly image2D source;
+layout(binding=1,std430) writeonly buffer Rows { uint pixels[]; };
+
+void main(){
+    ivec2 size=imageSize(source),p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,size))) return;
+    pixels[p.y*size.x+p.x]=packUnorm4x8(imageLoad(source,p).bgra);
+}

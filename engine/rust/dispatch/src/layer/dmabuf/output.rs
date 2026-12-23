@@ -4,7 +4,7 @@
 //! A ring of exported images that replaces one swapchain's lower images.
 use super::{
     drm::Object,
-    wayland::{Commit, Import, Plane, Settled},
+    wire::{Buffer, Commit, Import, Plane, Settled, Timeline},
     Result, Transport, FAILED,
 };
 use crate::private::Private;
@@ -16,8 +16,6 @@ use std::{
     sync::{atomic::Ordering::SeqCst, Arc, Mutex, PoisonError},
     time::Duration,
 };
-use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 as Proxy;
 
 const MEMORY: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 const SYNC: vk::ExternalSemaphoreHandleTypeFlags = vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
@@ -33,24 +31,18 @@ pub(in crate::layer) struct Setup<'a> {
     pub modifiers: &'a [u64],
 }
 
-/// A timeline in the kernel and at the compositor.
+/// A timeline in the kernel and at the desktop.
 struct Shared {
     object: Object,
-    proxy: Proxy,
+    name: Timeline,
 }
 
 impl Shared {
     fn new(transport: &Transport) -> Result<Self> {
         let object = Object::new(&transport.node).ok_or(FAILED)?;
         let file = object.export().ok_or(FAILED)?;
-        let proxy = transport.wire.timeline(&file);
-        Ok(Self { object, proxy })
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        self.proxy.destroy();
+        let name = transport.wire.timeline(file)?;
+        Ok(Self { object, name })
     }
 }
 
@@ -59,7 +51,7 @@ struct Slot {
     image: vk::Image,
     memory: vk::DeviceMemory,
     exported: vk::Semaphore,
-    buffer: Option<WlBuffer>,
+    buffer: Option<Buffer>,
     release: Option<Shared>,
 }
 
@@ -94,6 +86,7 @@ pub(in crate::layer) struct Output {
     completed: vk::Semaphore,
     settled: Arc<Settled>,
     modifier: u64,
+    extent: vk::Extent2D,
     state: Mutex<State>,
 }
 
@@ -129,6 +122,7 @@ impl Output {
             completed: vk::Semaphore::null(),
             settled: Arc::default(),
             modifier: 0,
+            extent: setup.extent,
             state: Mutex::new(State {
                 import: transport.wire.import(),
                 uses: vec![Use::default(); setup.count],
@@ -268,6 +262,9 @@ impl Output {
         if !state.committing || !self.transport.wire.alive() {
             return Status::ERROR_SURFACE_LOST_KHR;
         }
+        if !self.transport.wire.fits(self.extent) {
+            return Status::ERROR_OUT_OF_DATE_KHR;
+        }
         let count = self.slots.len();
         for i in (0..count).map(|i| (state.head + i) % count) {
             let Use { point, acquired } = state.uses[i];
@@ -383,8 +380,8 @@ impl Output {
         let committed = attached
             && self.transport.wire.commit(Commit {
                 buffer,
-                ready: &ready.proxy,
-                release: &release.proxy,
+                ready: &ready.name,
+                release: &release.name,
                 point,
                 tearing: frame.tearing,
                 feedback: frame.id.map(|id| (self.settled.clone(), id)),
@@ -445,9 +442,7 @@ impl Drop for Output {
                 let _ = d.wait_semaphores(&wait, u64::MAX);
             }
             for slot in self.slots.drain(..) {
-                if let Some(buffer) = slot.buffer {
-                    buffer.destroy();
-                }
+                drop(slot.buffer);
                 d.destroy_semaphore(slot.exported, None);
                 d.destroy_image(slot.image, None);
                 d.free_memory(slot.memory, None);

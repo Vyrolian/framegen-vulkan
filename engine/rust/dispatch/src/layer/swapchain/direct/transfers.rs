@@ -3,13 +3,15 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Copy commands refer to a particular slot's timestamp pair. Keep a
 //! bounded collection of image pairs in each slot's command pool.
-use super::{vk, CopySlot, Factory, Handle, Result, Status};
+use super::{copy, vk, CopySlot, Factory, Handle, Result, Status};
+use crate::handles::Handles;
 use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct Cache {
     epoch: u64,
     pairs: Vec<(vk::Image, vk::Image, vk::CommandBuffer)>,
+    pub swaps: copy::Sources,
     pub hits: u64,
 }
 
@@ -30,7 +32,8 @@ impl CopySlot {
         epoch: u64,
         source: vk::Image,
         target: vk::Image,
-        record: impl FnOnce(vk::CommandBuffer) -> Result<()>,
+        swap: Option<(&mut Handles, &copy::TransferBuffer)>,
+        record: impl FnOnce(vk::CommandBuffer, Option<vk::DescriptorSet>) -> Result<()>,
     ) -> Result<vk::CommandBuffer> {
         let d = &owner.device;
         let cache = &mut self.cache;
@@ -43,6 +46,7 @@ impl CopySlot {
                 }
                 cache.pairs.clear();
                 d.reset_command_pool(self.commands, vk::CommandPoolResetFlags::empty())?;
+                cache.swaps.clear(d)?;
                 cache.epoch = epoch;
             }
             if let Some(cmd) = cache.lookup(source, target) {
@@ -63,7 +67,11 @@ impl CopySlot {
                 (owner.set_data)(d.handle(), cmd.as_raw() as *mut _).result()?;
                 cmd
             };
-            record(cmd)?;
+            let set = match swap {
+                Some((handles, buffer)) => buffer.swapped(handles, d, &mut cache.swaps, source)?,
+                None => None,
+            };
+            record(cmd, set)?;
             cache.pairs.push((source, target, cmd));
             Ok(cmd)
         }

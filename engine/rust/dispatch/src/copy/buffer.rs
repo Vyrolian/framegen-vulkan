@@ -2,7 +2,10 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! One scratch allocation for all outputs on a swapchain's compute queue.
-use super::{vk, Access, Layout, Stage};
+use super::{
+    swap::{Sources, Swap},
+    vk, Access, Layout, Stage,
+};
 use crate::handles::{memory_type, Handles};
 
 fn bytes(format: vk::Format, extent: vk::Extent2D) -> Option<u64> {
@@ -21,6 +24,8 @@ fn bytes(format: vk::Format, extent: vk::Extent2D) -> Option<u64> {
 pub struct TransferBuffer {
     buffer: vk::Buffer,
     size: vk::DeviceSize,
+    /// Generated images have the other channel order.
+    swap: Option<Swap>,
 }
 
 impl TransferBuffer {
@@ -34,11 +39,16 @@ impl TransferBuffer {
         properties: &vk::PhysicalDeviceMemoryProperties,
         format: vk::Format,
         extent: vk::Extent2D,
+        swapped: bool,
     ) -> Result<Self, vk::Result> {
         let size = bytes(format, extent).ok_or(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)?;
+        let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        if swapped {
+            usage |= vk::BufferUsageFlags::STORAGE_BUFFER;
+        }
         let info = vk::BufferCreateInfo::default()
             .size(size)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: fresh buffer on the same device. The allocation uses the
         // driver's size including padding and a compatible local memory type.
@@ -55,12 +65,98 @@ impl TransferBuffer {
                 .push_next(&mut dedicated);
             let memory = handles.memory(device, &info)?;
             device.bind_buffer_memory(buffer, memory, 0)?;
-            Ok(Self { buffer, size })
+            let swap = if swapped {
+                Some(Swap::create(handles, device)?)
+            } else {
+                None
+            };
+            Ok(Self { buffer, size, swap })
         }
     }
 
     pub fn size(&self) -> vk::DeviceSize {
         self.size
+    }
+
+    /// The set with which the shader reads a generated image, or None if the
+    /// channel orders match.
+    ///
+    /// # Safety
+    /// The image is a live RGBA8 image with storage usage and the extent of
+    /// this buffer. `sources` belongs to one slot of the same device.
+    pub unsafe fn swapped(
+        &self,
+        handles: &mut Handles,
+        device: &ash::Device,
+        sources: &mut Sources,
+        image: vk::Image,
+    ) -> Result<Option<vk::DescriptorSet>, vk::Result> {
+        let Some(swap) = &self.swap else {
+            return Ok(None);
+        };
+        // SAFETY: guaranteed by the caller.
+        unsafe { sources.get(handles, device, swap, image, self.buffer) }.map(Some)
+    }
+
+    pub(super) unsafe fn record_swapped(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        target: vk::Image,
+        extent: vk::Extent2D,
+        region: vk::BufferImageCopy,
+    ) {
+        let Some(swap) = &self.swap else {
+            return;
+        };
+        let depend = |from, to, before, after| {
+            let barrier = vk::BufferMemoryBarrier::default()
+                .src_access_mask(before)
+                .dst_access_mask(after)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(self.buffer)
+                .size(vk::WHOLE_SIZE);
+            // SAFETY: the caller owns the command buffer.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command,
+                    from,
+                    to,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[barrier],
+                    &[],
+                );
+            }
+        };
+        let shader = Stage::COMPUTE_SHADER;
+        depend(
+            Stage::TRANSFER,
+            shader,
+            Access::TRANSFER_READ,
+            Access::SHADER_WRITE,
+        );
+        // SAFETY: as for record. The semaphore wait before this submission
+        // made the generated image visible to every stage.
+        unsafe { swap.record(device, command, set, extent) };
+        depend(
+            shader,
+            Stage::TRANSFER,
+            Access::SHADER_WRITE,
+            Access::TRANSFER_READ,
+        );
+        // SAFETY: as for record.
+        unsafe {
+            device.cmd_copy_buffer_to_image(
+                command,
+                self.buffer,
+                target,
+                Layout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
     }
 
     pub(super) unsafe fn record(

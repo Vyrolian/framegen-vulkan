@@ -298,7 +298,7 @@ const OUTPUT_ROUTES: [(Output, &str, &str); 2] = [
     (
         Output::Dmabuf,
         "DMA-BUF output",
-        "Sends frames straight to the Wayland compositor. Needs a native Wayland game with in-game VSync off, on the NVIDIA or AMD GPU that runs the desktop. Anything else uses another output. Restart the game to apply.",
+        "Sends frames straight to the desktop, for Wayland and X11 games. Needs in-game VSync off, on the NVIDIA or AMD GPU that runs the desktop. Anything else uses another output. Restart the game to apply.",
     ),
     (
         Output::Graphics,

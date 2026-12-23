@@ -124,6 +124,7 @@ impl Recording<'_> {
     fn record(
         &self,
         command: vk::CommandBuffer,
+        swap: Option<vk::DescriptorSet>,
         readback: Option<&readback::Readback>,
     ) -> Result<()> {
         let d = self.device;
@@ -152,7 +153,10 @@ impl Recording<'_> {
                 self.target,
                 self.extent,
                 destination,
-                copy::Method::output(self.transfer, self.generated),
+                match (self.transfer, swap) {
+                    (Some(buffer), Some(set)) => copy::Method::Swapped(buffer, set),
+                    _ => copy::Method::output(self.transfer, self.generated),
+                },
             );
             if let Some(gpu) = self.gpu {
                 gpu.end(d, command, self.slot);
@@ -293,6 +297,8 @@ impl Direct {
         };
         let slot = &mut self.resources.slots[number];
         let command = if self.resources.transfer.is_some() {
+            let swap = self.resources.transfer.as_ref().filter(|_| generated);
+            let swap = swap.map(|buffer| (&mut self.resources.handles, buffer));
             // SAFETY: recycle retired the last use of this slot.
             unsafe {
                 slot.transfer_command(
@@ -300,11 +306,12 @@ impl Direct {
                     self.resources.epoch,
                     source,
                     target.image,
-                    |command| recording.record(command, None),
+                    swap,
+                    |command, set| recording.record(command, set, None),
                 )?
             }
         } else {
-            recording.record(slot.command, slot.readback.as_ref())?;
+            recording.record(slot.command, None, slot.readback.as_ref())?;
             slot.command
         };
         let copy = CopyTarget {

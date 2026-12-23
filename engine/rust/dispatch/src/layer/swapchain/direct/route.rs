@@ -57,10 +57,15 @@ pub(in crate::layer) fn gamescope() -> bool {
     in_gamescope(|key| std::env::var_os(key))
 }
 
-/// Whether a plain Wayland commit can carry this swapchain, as in
-/// dmabufEligible. Generated BGRA output needs a graphics conversion.
-fn eligible(app: &vk::SwapchainCreateInfoKHR<'_>) -> bool {
-    app.image_format == vk::Format::R8G8B8A8_UNORM
+/// Whether a plain commit can carry this swapchain, as in dmabufEligible.
+/// X11, and the pixel order that it needs, are only for users who ask.
+fn eligible(app: &vk::SwapchainCreateInfoKHR<'_>, wayland: bool, chosen: bool) -> bool {
+    let format = match app.image_format {
+        vk::Format::R8G8B8A8_UNORM => wayland,
+        vk::Format::B8G8R8A8_UNORM => chosen,
+        _ => false,
+    };
+    format
         && app.image_color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
         && app.flags.as_raw() & !(PRESENT_ID2 | PRESENT_WAIT2 | MUTABLE) == 0
         && app.image_array_layers == 1
@@ -118,8 +123,9 @@ impl Factory {
             && allow.direct
             && !gamescope()
             && graphics != compute
-            && eligible(app)
-            && binding.as_ref().is_some_and(|b| b.available());
+            && binding.as_ref().is_some_and(|b| {
+                eligible(app, b.wayland(), surface::direct_chosen()) && b.available()
+            });
         // A surface that the layer already owns stays with it if it can.
         let (support, exception) = if active && possible {
             (None, false)
@@ -265,11 +271,11 @@ mod tests {
             .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
             .present_mode(vk::PresentModeKHR::IMMEDIATE);
-        assert!(eligible(&good));
+        assert!(eligible(&good, true, false));
         let flags = |raw| good.flags(vk::SwapchainCreateFlagsKHR::from_raw(raw));
-        assert!(eligible(&flags(PRESENT_ID2 | PRESENT_WAIT2)));
-        assert!(eligible(&flags(MUTABLE)));
-        assert!(!eligible(&flags(super::super::PRESENT_TIMING)));
+        assert!(eligible(&flags(PRESENT_ID2 | PRESENT_WAIT2), true, false));
+        assert!(eligible(&flags(MUTABLE), true, false));
+        assert!(!eligible(&flags(super::super::PRESENT_TIMING), true, false));
         for bad in [
             good.present_mode(vk::PresentModeKHR::FIFO),
             good.present_mode(vk::PresentModeKHR::MAILBOX),
@@ -277,7 +283,33 @@ mod tests {
             good.image_color_space(vk::ColorSpaceKHR::HDR10_ST2084_EXT),
             good.image_format(vk::Format::R8G8B8A8_SRGB),
         ] {
-            assert!(!eligible(&bad));
+            assert!(!eligible(&bad, true, false));
+        }
+    }
+
+    #[test]
+    fn x11_and_its_pixel_order_are_only_for_users_who_ask() {
+        let of = |format| {
+            vk::SwapchainCreateInfoKHR::default()
+                .image_format(format)
+                .image_extent(vk::Extent2D {
+                    width: 1,
+                    height: 1,
+                })
+                .image_array_layers(1)
+                .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
+                .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                .present_mode(vk::PresentModeKHR::IMMEDIATE)
+        };
+        let (rgba, bgra) = (
+            of(vk::Format::R8G8B8A8_UNORM),
+            of(vk::Format::B8G8R8A8_UNORM),
+        );
+        for chosen in [false, true] {
+            assert!(eligible(&rgba, true, chosen));
+            assert!(!eligible(&rgba, false, chosen));
+            assert_eq!(eligible(&bgra, true, chosen), chosen);
+            assert_eq!(eligible(&bgra, false, chosen), chosen);
         }
     }
 }
