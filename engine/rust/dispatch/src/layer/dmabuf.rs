@@ -99,6 +99,8 @@ impl Window {
                     let create = std::mem::transmute::<Create, vk::PFN_vkCreateXlibSurfaceKHR>(
                         surfaces.create,
                     );
+                    // An Xlib window has 64 bits in a 64-bit process and 32 in a 32-bit one.
+                    #[allow(clippy::useless_conversion)]
                     let info = vk::XlibSurfaceCreateInfoKHR::default()
                         .dpy(display)
                         .window(wire.private().into());
