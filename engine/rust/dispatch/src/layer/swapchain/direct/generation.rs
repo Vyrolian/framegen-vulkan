@@ -287,9 +287,10 @@ impl Generator {
         color: Color,
         extent: vk::Extent2D,
         resources: Resources,
+        algorithm: Algorithm<'_>,
     ) -> Result<Self> {
         let mut result = Self::default();
-        if let Err(error) = result.allocate(factory, setup, color, extent, resources) {
+        if let Err(error) = result.allocate(factory, setup, color, extent, resources, algorithm) {
             // SAFETY: no source was submitted on this unpublished exchange.
             unsafe { result.free(&factory.device) };
             return Err(error);
@@ -304,6 +305,7 @@ impl Generator {
         color: Color,
         extent: vk::Extent2D,
         resources: Resources,
+        algorithm: Algorithm<'_>,
     ) -> Result<()> {
         self.continuous = setup.continuous;
         setup.check(factory, color, extent)?;
@@ -320,7 +322,7 @@ impl Generator {
         self.source_commands(factory)?;
         // SAFETY: a live device. The handles keep the timeline.
         self.timeline = unsafe { self.handles.timeline(&factory.device)? };
-        self.context = Some(self.attach(factory, setup, color, extent, resources)?);
+        self.context = Some(self.attach(factory, setup, color, extent, resources, algorithm)?);
         Ok(())
     }
 
@@ -402,6 +404,7 @@ impl Generator {
         color: Color,
         extent: vk::Extent2D,
         resources: Resources,
+        algorithm: Algorithm<'_>,
     ) -> Result<Context> {
         let mut destinations = [vk::Image::null(); 4 * super::BATCHES];
         destinations[..self.capacity * self.sets].copy_from_slice(&self.images[2..]);
@@ -410,10 +413,7 @@ impl Generator {
             encoding: color.encoding,
             shader_float16: fp16,
             allow_fp16: fp16,
-            algorithm: setup
-                .profiles
-                .as_ref()
-                .map_or(Ok(Algorithm::OpticalFlow), Profiles::algorithm)?,
+            algorithm,
         };
         // Only the C++ adapter can submit part of a batch.
         #[cfg(feature = "layer-probe")]
@@ -740,11 +740,14 @@ impl Exchange {
             color,
             app.image_extent,
             Resources {
+                optical_flow: true,
+                dll: 0,
                 multiplier,
                 scale: 1.,
                 lighter: false,
                 target: 0,
             },
+            Algorithm::OpticalFlow,
         )
         .map(Box::new)
         .map(Self::Scripted)

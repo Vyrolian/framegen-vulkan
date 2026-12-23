@@ -15,13 +15,6 @@ pub enum Multiplier {
     Five,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Backend<'a> {
-    pub dll: Option<&'a str>,
-    pub allow_fp16: bool,
-    pub optical_flow: bool,
-}
-
 /// How finished frames reach the window system.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Output {
@@ -46,10 +39,11 @@ impl Output {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Startup<'a> {
+pub struct Startup {
     pub provisioned: bool,
     pub image_compatibility: bool,
-    pub backend: Backend<'a>,
+    /// The device enables its FP16 features at creation.
+    pub allow_fp16: bool,
     /// Fixed for the process. A later edit waits for a restart without
     /// holding back other changes.
     pub output: Output,
@@ -63,6 +57,11 @@ pub struct Device<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Resources {
+    /// The built-in model, or Lossless Scaling's.
+    pub optical_flow: bool,
+    /// Which Lossless.dll. The owner of the paths numbers them, so that this
+    /// stays plain data. It has no effect on the built-in model.
+    pub dll: u32,
     pub multiplier: Multiplier,
     pub scale: f32,
     pub lighter: bool,
@@ -73,6 +72,10 @@ pub struct Resources {
 }
 
 impl Resources {
+    fn dll(self) -> Option<u32> {
+        (!self.optical_flow).then_some(self.dll)
+    }
+
     /// Generated images of one batch. With a target, a batch need not
     /// include its source, so all its outputs can be generated.
     pub fn capacity(self) -> usize {
@@ -87,7 +90,7 @@ impl Resources {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Profile<'a> {
-    pub startup: Startup<'a>,
+    pub startup: Startup,
     pub device: Device<'a>,
     pub resources: Resources,
     pub enabled: bool,
@@ -100,7 +103,7 @@ pub struct Pending {
     pub gpu: bool,
     pub provisioning: bool,
     pub image_compatibility: bool,
-    pub backend: bool,
+    pub fp16: bool,
 }
 
 #[derive(Debug)]
@@ -112,6 +115,8 @@ pub struct Projection<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Key {
+    /// None is the built-in model.
+    dll: Option<u32>,
     scale: f32,
     lighter: bool,
     capacity: usize,
@@ -120,12 +125,12 @@ struct Key {
 }
 
 impl<'a> Profile<'a> {
-    pub fn project(self, startup: Startup<'a>, current: Option<Self>) -> Projection<'a> {
+    pub fn project(self, startup: Startup, current: Option<Self>) -> Projection<'a> {
         let mut runtime = Self { startup, ..self };
         let mut pending = Pending {
             provisioning: startup.provisioned != self.startup.provisioned,
             image_compatibility: startup.image_compatibility != self.startup.image_compatibility,
-            backend: startup.backend != self.startup.backend,
+            fp16: startup.allow_fp16 != self.startup.allow_fp16,
             ..Pending::default()
         };
         if let Some(current) = current {
@@ -162,6 +167,7 @@ impl<'a> Profile<'a> {
 
     fn key(self) -> Key {
         Key {
+            dll: self.resources.dll(),
             capacity: self.reserved(),
             scale: self.resources.scale,
             lighter: self.resources.lighter,
@@ -185,16 +191,21 @@ impl<'a> Profile<'a> {
             base_fps_cap: next.base_fps_cap,
             real_present_lead: next.real_present_lead,
         };
-        let restart = projected.pending != Pending::default();
         let old = self.key();
         let new = applied.key();
         // Images follow the shape. A target of zero and any other one need
         // different ones.
-        let shape_changed =
-            old.scale != new.scale || old.lighter != new.lighter || old.target != new.target;
+        let shape_changed = old.dll != new.dll
+            || old.scale != new.scale
+            || old.lighter != new.lighter
+            || old.target != new.target;
         let growth = next.demand() > capacity;
         // A field that needs new resources keeps its old value until the
-        // replacement is committed, or for good when there is none.
+        // replacement is committed.
+        if old.dll != new.dll {
+            applied.resources.optical_flow = self.resources.optical_flow;
+            applied.resources.dll = self.resources.dll;
+        }
         if old.scale != new.scale {
             applied.resources.scale = self.resources.scale;
         }
@@ -214,12 +225,11 @@ impl<'a> Profile<'a> {
             multiplier_changed: self.resources.multiplier != applied.resources.multiplier
                 || self.resources.target != applied.resources.target,
             cap_changed: self.effective_cap() != applied.effective_cap(),
-            replacement: if (shape_changed || growth) && !restart {
+            replacement: if shape_changed || growth {
                 Replacement::Private
             } else {
                 Replacement::None
             },
-            restart,
         }
     }
 }
@@ -238,8 +248,6 @@ pub struct Update<'a> {
     pub multiplier_changed: bool,
     pub cap_changed: bool,
     pub replacement: Replacement,
-    /// Something in the request waits for the next start of the game.
-    pub restart: bool,
 }
 
 impl Profile<'_> {

@@ -10,7 +10,7 @@ mod watch;
 pub use identify::{Identity, Match, Selection};
 pub use watch::{config_path, Watch};
 
-use fgvk_policy::profile::{Backend, Device, Multiplier, Output, Profile, Resources, Startup};
+use fgvk_policy::profile::{Device, Multiplier, Output, Profile, Resources, Startup};
 use std::{fmt, io};
 use toml_edit::{DocumentMut, Item, TableLike};
 
@@ -47,8 +47,12 @@ impl Entry {
     pub fn profile(&self) -> Profile<'_> {
         let mut profile = self.values;
         profile.device.gpu = self.gpu.as_deref();
-        profile.startup.backend.dll = self.dll.as_deref();
         profile
+    }
+
+    /// The Lossless.dll, whether or not the profile uses it.
+    pub fn dll(&self) -> Option<&str> {
+        self.dll.as_deref()
     }
 }
 
@@ -124,11 +128,7 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
         startup: Startup {
             provisioned: flag("frame_generation_provisioned", true),
             image_compatibility: flag("swapchain_image_count_compatibility", false),
-            backend: Backend {
-                dll: None,
-                allow_fp16: legacy("allow_fp16", false),
-                optical_flow: legacy("optical_flow", true),
-            },
+            allow_fp16: legacy("allow_fp16", false),
             output: match string("output_route").unwrap_or("auto") {
                 "auto" => Output::Auto,
                 "dmabuf" => Output::Dmabuf,
@@ -138,6 +138,8 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
         },
         device: Device { gpu: None },
         resources: Resources {
+            optical_flow: legacy("optical_flow", true),
+            dll: 0,
             // A target finds its own multiplier.
             multiplier: if target > 0 { Multiplier::Five } else { fixed },
             scale,
@@ -205,15 +207,13 @@ impl Config {
             startup: Startup {
                 provisioned: switch("FGVK_FRAME_GENERATION_PROVISIONED", true),
                 image_compatibility: switch("FGVK_SWAPCHAIN_IMAGE_COUNT_COMPATIBILITY", false),
-                backend: Backend {
-                    dll: None,
-                    optical_flow: dll.is_none(),
-                    allow_fp16: get("FGVK_NO_FP16").is_some_and(|s| !s.is_empty() && s != "1"),
-                },
+                allow_fp16: get("FGVK_NO_FP16").is_some_and(|s| !s.is_empty() && s != "1"),
                 output: Output::Auto,
             },
             device: Device { gpu: None },
             resources: Resources {
+                optical_flow: dll.is_none(),
+                dll: 0,
                 multiplier: multiplier(
                     get("FGVK_MULTIPLIER")
                         .as_deref()

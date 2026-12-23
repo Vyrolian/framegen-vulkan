@@ -19,7 +19,7 @@ use fgvk_policy::{
     latency::{catch_up, Predictor, Release},
     lowest::Lowest,
     pacing::{CapMode, Observation, Start},
-    profile::{Backend, Device, Drain, Handoff, Profile, Runtime, Startup},
+    profile::{Device, Drain, Handoff, Pending, Profile, Resources, Runtime},
     refresh::{AutoCap, Output},
     resample::{self, Grid, Limits},
     Plan, Time,
@@ -41,10 +41,41 @@ pub(in crate::layer) struct Profiles {
     launcher: bool,
 }
 
-fn apply_quality(profile: &mut Profile<'_>, builtin: bool) {
-    if builtin {
+/// The built-in model runs at one quality.
+fn apply_quality(profile: &mut Profile<'_>, launcher: bool) {
+    if launcher && profile.resources.optical_flow {
         profile.resources.scale = 1.0;
         profile.resources.lighter = false;
+    }
+}
+
+/// The same outputs from another model at that model's quality.
+fn with_model(resources: Resources, model: Resources) -> Resources {
+    Resources {
+        multiplier: resources.multiplier,
+        target: resources.target,
+        ..model
+    }
+}
+
+/// The paths that the profile has named so far. The policy knows each one by
+/// its number.
+#[derive(Default)]
+struct Dlls(Vec<Arc<str>>);
+
+impl Dlls {
+    fn number(&mut self, path: &str) -> u32 {
+        let known = self.0.iter().position(|p| **p == *path);
+        known.unwrap_or_else(|| {
+            self.0.push(path.into());
+            self.0.len() - 1
+        }) as u32
+    }
+
+    /// Name the profile's DLL, and return whether its model has one to use.
+    fn resolve(&mut self, resources: &mut Resources, path: Option<&str>) -> bool {
+        resources.dll = path.map_or(0, |path| self.number(path));
+        resources.optical_flow || path.is_some()
     }
 }
 
@@ -67,10 +98,6 @@ impl Profiles {
         even_grid() && selected.is_some_and(|entry| entry.profile().resources.target > 0)
     }
 
-    fn builtin(&self) -> bool {
-        self.launcher && self.startup.startup.backend.optical_flow
-    }
-
     pub(in crate::layer) fn requested(independent: bool) -> Result<Option<Self>> {
         let path = std::env::var_os(if independent {
             "FGVK_CONFIG"
@@ -84,20 +111,23 @@ impl Profiles {
     }
 
     pub(in crate::layer) fn fp16(&self) -> bool {
-        self.startup.startup.backend.allow_fp16
+        self.startup.startup.allow_fp16
     }
 
-    pub(super) fn algorithm(&self) -> Result<crate::backend::Algorithm<'_>> {
-        if self.startup.startup.backend.optical_flow {
-            Ok(if self.sleet {
-                crate::backend::Algorithm::Sleet
-            } else {
-                crate::backend::Algorithm::OpticalFlow
-            })
-        } else {
-            let path = self.dll.as_deref().ok_or(UNSUPPORTED)?;
-            Ok(crate::backend::Algorithm::Lossless(Path::new(path)))
-        }
+    fn algorithm<'a>(
+        &self,
+        resources: Resources,
+        dlls: &'a Dlls,
+    ) -> Result<crate::backend::Algorithm<'a>> {
+        use crate::backend::Algorithm;
+        Ok(match (resources.optical_flow, self.sleet) {
+            (true, true) => Algorithm::Sleet,
+            (true, false) => Algorithm::OpticalFlow,
+            (false, _) => {
+                let dll = dlls.0.get(resources.dll as usize).ok_or(UNSUPPORTED)?;
+                Algorithm::Lossless(Path::new(dll.as_ref()))
+            }
+        })
     }
 
     fn open(path: PathBuf) -> Result<Self> {
@@ -112,29 +142,19 @@ impl Profiles {
         let mut p = selected.profile();
         if !p.startup.provisioned
             || p.startup.image_compatibility
-            || (!p.startup.backend.optical_flow && p.startup.backend.dll.is_none())
+            || (!p.resources.optical_flow && selected.dll().is_none())
             || (!launcher && p.device.gpu.is_some())
         {
             return Err(UNSUPPORTED);
         }
         if launcher {
-            let builtin = p.startup.backend.optical_flow;
-            apply_quality(&mut p, builtin);
+            apply_quality(&mut p, true);
             crate::layer::surface::choose_output(p.startup.output);
             let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust profile={:?} active={} multiplier={} target={} builtin={} fp16={} scale={} lighter={} output={:?}",
-                selected.name, p.active(), p.resources.multiplier as usize, p.resources.target, builtin, p.startup.backend.allow_fp16, p.resources.scale, p.resources.lighter, p.startup.output);
+                selected.name, p.active(), p.resources.multiplier as usize, p.resources.target, p.resources.optical_flow, p.startup.allow_fp16, p.resources.scale, p.resources.lighter, p.startup.output);
         }
-        // Own the actual path outside the scalar policy. The policy compares
-        // path changes on reload without borrowing the old configuration.
-        let dll = p.startup.backend.dll.map(Arc::from);
+        let dll = selected.dll().map(Arc::from);
         let startup = Profile {
-            startup: Startup {
-                backend: Backend {
-                    dll: None,
-                    ..p.startup.backend
-                },
-                ..p.startup
-            },
             device: Device { gpu: None },
             ..p
         };
@@ -248,6 +268,7 @@ pub(in crate::layer::swapchain::direct) struct Live {
     pub(in crate::layer::swapchain::direct) runtime: Runtime<'static, Generator>,
     profiles: Profiles,
     selected: Option<Arc<Entry>>,
+    dlls: Dlls,
     color: Color,
     revision: u64,
     counts: Counts,
@@ -277,26 +298,49 @@ impl Live {
         color: Color,
     ) -> Result<Self> {
         let selected = profiles.settings.snapshot(true);
-        let mut profile = profiles.startup;
+        let mut dlls = Dlls::default();
+        let mut startup = profiles.startup;
+        // Checked when the process started.
+        dlls.resolve(&mut startup.resources, profiles.dll.as_deref());
+        let mut profile = startup;
         if let Some(entry) = &selected {
             let runtime = entry
                 .profile()
                 .project(profile.startup, Some(profile))
                 .runtime;
             profile.resources = runtime.resources;
+            if !dlls.resolve(&mut profile.resources, entry.dll()) {
+                profile.resources = with_model(profile.resources, startup.resources);
+            }
             profile.enabled = runtime.enabled;
             profile.base_fps_cap = runtime.base_fps_cap;
             profile.real_present_lead = runtime.real_present_lead;
         } else {
             profile.enabled = false;
         }
-        apply_quality(&mut profile, profiles.builtin());
-        let generator =
-            Generator::create(factory, setup, color, app.image_extent, profile.resources)?;
+        apply_quality(&mut profile, profiles.launcher);
+        let build = |resources| {
+            let algorithm = profiles.algorithm(resources, &dlls)?;
+            let extent = app.image_extent;
+            Generator::create(factory, setup, color, extent, resources, algorithm)
+        };
+        let mut generator = build(profile.resources);
+        let model = |r: Resources| (r.optical_flow, r.dll);
+        if generator.is_err() && model(profile.resources) != model(startup.resources) {
+            // An edited model must not cost the game its swapchain.
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: the selected model does not start, using the one from the start of the game"
+            );
+            profile.resources = with_model(profile.resources, startup.resources);
+            generator = build(profile.resources);
+        }
+        let generator = generator?;
         Ok(Self {
             runtime: Runtime::new(profile, profile.reserved(), generator),
             profiles: profiles.clone(),
             selected,
+            dlls,
             color,
             revision: 0,
             counts: Counts::default(),
@@ -509,14 +553,24 @@ impl Live {
             },
             |entry| entry.profile(),
         );
-        if selected.is_some() {
-            // None in the static baseline represents the original path,
-            // even when that path was configured explicitly.
-            next.startup.backend.dll =
-                (next.startup.backend.dll != self.profiles.dll.as_deref()).then_some("changed");
+        let applied = self.runtime.applied();
+        let mut pending = Pending::default();
+        if let Some(entry) = &selected {
+            // The baseline has no name for the GPU that the game started on.
             next.device.gpu =
                 (next.device.gpu != self.profiles.gpu.as_deref()).then_some("changed");
-            apply_quality(&mut next, self.profiles.builtin());
+            if !self.dlls.resolve(&mut next.resources, entry.dll()) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "framegen-vulkan: the profile has no Lossless.dll, keeping the current model"
+                );
+                next.resources.optical_flow = applied.resources.optical_flow;
+                next.resources.dll = applied.resources.dll;
+            }
+            apply_quality(&mut next, self.profiles.launcher);
+            let projection = next.project(applied.startup, Some(applied));
+            next = projection.runtime;
+            pending = projection.pending;
         }
         self.revision += 1;
         let edit = self.runtime.edit(now.ns(), next, self.revision);
@@ -526,9 +580,9 @@ impl Live {
         }
         let p = edit.update.applied;
         let _ = writeln!(std::io::stderr(),
-            "framegen-vulkan: live revision={} active={} multiplier={} target={} cap={} restart={} replacement={:?}",
+            "framegen-vulkan: live revision={} active={} multiplier={} target={} cap={} restart={} replacement={:?} builtin={}",
             self.revision, p.active(), p.resources.multiplier as usize, p.resources.target, p.effective_cap(),
-            edit.update.restart, edit.update.replacement);
+            pending != Pending::default(), edit.update.replacement, next.resources.optical_flow);
         self.selected = selected;
     }
 
@@ -603,9 +657,13 @@ impl Live {
         }
         let setup = owner.backend.as_ref().ok_or(FAILED)?;
         let color = self.color;
+        let (profiles, dlls) = (&self.profiles, &self.dlls);
         let handoff = self.runtime.poll(
             release::now().ns(),
-            |resources| Generator::create(owner, setup, color, extent, resources),
+            |resources| {
+                let algorithm = profiles.algorithm(resources, dlls)?;
+                Generator::create(owner, setup, color, extent, resources, algorithm)
+            },
             |old| {
                 let signaled = |fence| {
                     // SAFETY: the slot fence remains live until the next copy.
@@ -816,5 +874,55 @@ impl Live {
                 unused.free(d);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fgvk_policy::profile::Multiplier;
+
+    const RESOURCES: Resources = Resources {
+        optical_flow: true,
+        dll: 7,
+        multiplier: Multiplier::Four,
+        scale: 0.5,
+        lighter: true,
+        target: 0,
+    };
+
+    #[test]
+    fn each_path_has_one_number_and_lossless_needs_a_path() {
+        let mut dlls = Dlls::default();
+        let mut lossless = Resources {
+            optical_flow: false,
+            ..RESOURCES
+        };
+        assert!(!dlls.resolve(&mut lossless, None));
+        for (path, number) in [("/a", 0), ("/b", 1), ("/a", 0)] {
+            assert!(dlls.resolve(&mut lossless, Some(path)));
+            assert_eq!(lossless.dll, number);
+            assert_eq!(*dlls.0[number as usize], *path);
+        }
+        let mut flow = RESOURCES;
+        assert!(dlls.resolve(&mut flow, None));
+    }
+
+    #[test]
+    fn another_model_brings_its_quality_and_keeps_the_outputs() {
+        let model = Resources {
+            optical_flow: false,
+            dll: 1,
+            multiplier: Multiplier::Two,
+            scale: 1.0,
+            lighter: false,
+            target: 144,
+        };
+        let expected = Resources {
+            multiplier: Multiplier::Four,
+            target: 0,
+            ..model
+        };
+        assert_eq!(with_model(RESOURCES, model), expected);
     }
 }

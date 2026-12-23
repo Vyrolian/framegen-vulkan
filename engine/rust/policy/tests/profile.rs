@@ -10,14 +10,12 @@ const BASE: Profile<'static> = Profile {
         provisioned: true,
         image_compatibility: false,
         output: Output::Auto,
-        backend: Backend {
-            dll: None,
-            allow_fp16: false,
-            optical_flow: true,
-        },
+        allow_fp16: false,
     },
     device: Device { gpu: None },
     resources: Resources {
+        optical_flow: true,
+        dll: 0,
         multiplier: Multiplier::Two,
         scale: 1.0,
         lighter: false,
@@ -96,14 +94,13 @@ fn projected_updates_match_cpp() {
             d.multiplier_changed as u32,
             d.cap_changed as u32,
             (d.replacement == Replacement::Private) as u32,
-            d.restart as u32,
         ];
-        // Left out: the action, the two reasons for a replacement and the two
-        // recreation flags, which only the C++ renderer has.
+        // Left out: the action, the reasons for a replacement, the pending
+        // restart, which the projection reports, and the recreation flags.
         let expected: Vec<u32> = fields[3..]
             .iter()
             .enumerate()
-            .filter(|(i, _)| ![14, 18, 19, 21, 23].contains(i))
+            .filter(|(i, _)| ![14, 18, 19, 21, 22, 23].contains(i))
             .map(|(_, &v)| v)
             .collect();
         assert_eq!(actual, expected[..], "{row}");
@@ -115,20 +112,88 @@ fn projected_updates_match_cpp() {
 struct Lease(u32);
 
 #[test]
-fn pending_restart_does_not_block_a_live_cap_or_replace_backend_identity() {
+fn pending_restart_does_not_block_live_changes_or_replace_the_startup_choice() {
     let mut next = GROW;
-    next.startup.backend.allow_fp16 = true;
-    next.startup.backend.dll = Some("other");
+    next.startup.allow_fp16 = true;
     next.device.gpu = Some("secondary");
     next.base_fps_cap = 90;
     let projected = next.project(BASE.startup, Some(BASE));
-    assert!(projected.pending.gpu && projected.pending.backend);
+    assert!(projected.pending.gpu && projected.pending.fp16);
     let mut rt = Runtime::new(BASE, CAPACITY, Lease(1));
     let edit = rt.edit(0, projected.runtime, 2);
     assert_eq!(edit.update.replacement, Replacement::Private);
     assert_eq!(rt.applied().base_fps_cap, 90);
-    assert_eq!(rt.applied().startup.backend, BASE.startup.backend);
+    assert_eq!(rt.applied().startup, BASE.startup);
     assert_eq!(rt.applied().device, BASE.device);
+}
+
+const LOSSLESS: Profile<'static> = Profile {
+    resources: Resources {
+        optical_flow: false,
+        scale: 0.5,
+        ..BASE.resources
+    },
+    ..BASE
+};
+
+#[test]
+fn the_model_changes_live_together_with_its_quality() {
+    let mut rt = Runtime::new(BASE, CAPACITY, Lease(1));
+    let edit = rt.edit(0, LOSSLESS, 1);
+    assert_eq!(edit.update.replacement, Replacement::Private);
+    // The old model keeps running with its own settings.
+    assert_eq!(rt.applied().resources, BASE.resources);
+    let build = |r| {
+        assert_eq!(r, LOSSLESS.resources);
+        Ok::<_, ()>(Lease(2))
+    };
+    assert_eq!(
+        rt.poll(500 * MS, build, |_| Drain::BackendBusy),
+        Handoff::NativeWhileDraining
+    );
+    assert_eq!(rt.applied().resources, BASE.resources);
+    assert_eq!(
+        rt.poll(501 * MS, build, |_| Drain::Idle),
+        Handoff::Committed {
+            revision: 1,
+            retired: Lease(1)
+        }
+    );
+    assert_eq!(rt.applied().resources, LOSSLESS.resources);
+    let back = rt.edit(600 * MS, BASE, 2);
+    assert_eq!(back.update.replacement, Replacement::Private);
+    // Changing one's mind before the new model runs costs nothing.
+    let again = rt.edit(700 * MS, LOSSLESS, 3);
+    assert_eq!(again.update.replacement, Replacement::None);
+}
+
+#[test]
+fn a_model_that_cannot_be_built_leaves_the_running_one() {
+    let mut rt = Runtime::new(BASE, CAPACITY, Lease(1));
+    let _ = rt.edit(0, LOSSLESS, 1);
+    assert_eq!(
+        rt.poll(500 * MS, |_| Err("DLL"), |_| panic!()),
+        Handoff::Retry("DLL")
+    );
+    assert_eq!((rt.active(), rt.applied()), (&Lease(1), BASE));
+    assert_eq!(rt.edit(600 * MS, BASE, 2).superseded, None);
+    assert_eq!(
+        rt.poll(9000 * MS, |_| Err("DLL"), |_| panic!()),
+        Handoff::Running
+    );
+}
+
+#[test]
+fn another_dll_matters_only_to_the_model_that_uses_it() {
+    let other = |mut profile: Profile<'static>| {
+        profile.resources.dll += 1;
+        profile
+    };
+    let update = BASE.update(other(BASE), CAPACITY);
+    assert_eq!(update.replacement, Replacement::None);
+    let update = LOSSLESS.update(other(LOSSLESS), CAPACITY);
+    assert_eq!(update.replacement, Replacement::Private);
+    assert_eq!(update.applied.resources, LOSSLESS.resources);
 }
 
 #[test]

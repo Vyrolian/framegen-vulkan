@@ -10,13 +10,13 @@ Saving a clone under a new name changes the runtime profile identity without res
 
 | Boundary | State | Completion |
 | --- | --- | --- |
-| Process start | Frame Generation provisioning, Game Swapchain Images compatibility, layer membership and order, Zink, audio compatibility, and the profile's FP16 precision, backend choice, and DLL path | Start a new game process |
+| Process start | Frame Generation provisioning, Game Swapchain Images compatibility, layer membership and order, Zink, audio compatibility, and the profile's FP16 precision | Start a new game process |
 | Process-wide backend | GPU selection | Construct a new backend, normally by restarting the process |
-| Private FG context | Flow Scale, lighter model, and generated-output capacity | Prepare, drain framegen-vulkan-owned work, and atomically replace |
+| Private FG context | Model choice, DLL path, Flow Scale, lighter model, and generated-output capacity | Prepare, drain framegen-vulkan-owned work, and atomically replace |
 | Live policy | Frame Generation `0x`/active execution state, Fixed policy, caps, pacing correction, and cadence controls | Next successful reload and application present |
 | Dormant value | A setting for an inactive mode or unavailable private resource | Save now; apply when its owning mode or resource becomes active |
 
-The process-wide backend is created lazily when the first active swapchain needs it. The profile's precision, backend choice, and DLL path are captured at process start, even when the backend is dormant. Once built, pending GPU changes are compared with the actual construction baseline.
+The process-wide backend is created lazily when the first active swapchain needs it. The profile's precision is captured at process start, even when the backend is dormant. Once built, pending GPU changes are compared with the actual construction baseline.
 
 ## Update flow
 
@@ -57,10 +57,10 @@ For example, a write that changes Base FPS Cap and Flow Scale applies the cap wh
 | Fixed multiplier | Live within current capacity; otherwise private FG replacement or recreation | Dormant mode values are saved without resetting the active mode. |
 | Base FPS Cap | Live while generation is active; dormant while Off | Resets the real-frame pacer. |
 | Game Swapchain Images compatibility | Restart | Existing contexts retain the process-start WSI image-count policy. |
-| Flow Scale and Lighter FG Model | Private FG replacement | Coalesces for 500 ms, prepares a complete candidate, drains framegen-vulkan-owned work, switches atomically, and warms history. |
+| Model choice, DLL, Flow Scale and Lighter FG Model | Private FG replacement | Coalesces for 500 ms, prepares a complete candidate, drains framegen-vulkan-owned work, switches atomically, and warms history. |
 | Generated-output capacity | Private FG replacement when the current WSI pool fits; otherwise recreation | Keeps the old active policy until enough resources and WSI headroom exist. A compatible maintenance1 context may request one. |
 | Pacing | Natural recreation | Does not change a live swapchain or its transport. |
-| DLL, backend choice, FP16 and GPU | Restart | Existing contexts retain the actual backend baseline. |
+| FP16 and GPU | Restart | Existing contexts retain the actual backend baseline. |
 | Steam overlay removal, WSI compatibility, external layer, Zink, and ALSA | Restart | These affect discovery or application initialization. |
 | Active profile match | Live for compatible fields | Losing the match disables generation immediately; static differences remain pending. |
 

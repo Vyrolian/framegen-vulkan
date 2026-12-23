@@ -126,11 +126,11 @@ pub fn problem(
     get: impl Fn(&str) -> Option<String>,
 ) -> Option<(String, String)> {
     let entry = profile(config, command, get)?;
-    let startup = entry.profile().startup;
-    if !startup.provisioned || startup.backend.optical_flow {
+    let profile = entry.profile();
+    if !profile.startup.provisioned || profile.resources.optical_flow {
         return None;
     }
-    fault(startup.backend.dll).map(|fault| (entry.name.clone(), fault))
+    fault(entry.dll()).map(|fault| (entry.name.clone(), fault))
 }
 
 #[cfg(test)]

@@ -163,7 +163,7 @@ impl App {
         }
         hint(
             ui,
-            "Uses Lossless Scaling for this profile at the next game launch. Needs its lsfg-vk branch, selected in Steam under Properties > Betas.",
+            "Uses Lossless Scaling for this profile. A running game changes over after a moment. Needs its lsfg-vk branch, selected in Steam under Properties > Betas.",
         );
         if let Some((key, receiver)) = self.dll_pick.take() {
             match receiver.try_recv() {
@@ -233,7 +233,7 @@ impl App {
         }
         hint(
             ui,
-            "Only a DLL with the Vulkan models is accepted. Restart the game to apply.",
+            "Only a DLL with the Vulkan models is accepted. A running game changes over after a moment.",
         );
     }
 

@@ -25,9 +25,9 @@ fn legacy_defaults_and_overrides_are_distinct() {
     let entries = cfg.entries();
     assert_eq!(entries.len(), 5);
     let fallback = entries[0].profile();
-    assert_eq!(fallback.startup.backend.dll, Some("/synthetic/example.dll"));
-    assert!(fallback.startup.backend.allow_fp16 && fallback.real_present_lead);
-    assert!(!fallback.startup.backend.optical_flow);
+    assert_eq!(entries[0].dll(), Some("/synthetic/example.dll"));
+    assert!(fallback.startup.allow_fp16 && fallback.real_present_lead);
+    assert!(!fallback.resources.optical_flow);
     assert_eq!(
         (
             fallback.reserved(),
@@ -37,9 +37,9 @@ fn legacy_defaults_and_overrides_are_distinct() {
         (4, 0, 0)
     );
     let game = entries[1].profile();
-    assert_eq!(game.startup.backend.dll, None);
-    assert!(game.startup.backend.optical_flow && game.startup.image_compatibility);
-    assert!(!game.startup.backend.allow_fp16 && !game.real_present_lead);
+    assert_eq!(entries[1].dll(), None);
+    assert!(game.resources.optical_flow && game.startup.image_compatibility);
+    assert!(!game.startup.allow_fp16 && !game.real_present_lead);
     assert!(game.resources.lighter);
     assert_eq!(game.resources.scale, 0.75);
     assert_eq!(game.device.gpu, Some("card"));
@@ -190,8 +190,8 @@ fn environment_profile_is_static_and_skips_launchers() {
         .profile();
     assert_eq!(profile.resources.multiplier, Multiplier::Four);
     assert_eq!(profile.effective_cap(), 50);
-    assert!(profile.resources.lighter && profile.startup.backend.allow_fp16);
-    assert!(!profile.startup.backend.optical_flow);
+    assert!(profile.resources.lighter && profile.startup.allow_fp16);
+    assert!(!profile.resources.optical_flow);
     assert!(w
         .snapshot()
         .select(&Identity {
