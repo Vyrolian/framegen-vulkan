@@ -1,0 +1,78 @@
+# Configuration and live changes
+
+This chapter defines how the renderer finds its profile, which settings it fixes when the process starts, and how an edited profile reaches a running game. Names, defaults and meanings of all settings are in the [configuration reference](../CONFIGURATION-REFERENCE.md). The code is the `fgvk-config` crate, `fgvk_policy::profile`, `layer/settings.rs` and `direct/generation/live.rs`.
+
+## Reading the file
+
+The path is `FGVK_CONFIG`, or `framegen-vulkan/conf.toml` under the first of `XDG_CONFIG_HOME`, `HOME/.config` and `/etc`. Empty variables count as unset. If `FGVK_ENV` is set, even to nothing, one profile is built from environment variables instead and no file is read.
+
+- `version` must be 2. Unknown keys are ignored.
+- `dll`, `optical_flow` and `allow_fp16` fall back to the `[global]` table, then to their defaults.
+- A value of a wrong type is an error for numbers and falls back to the default for switches and strings.
+- Accepted ranges: `multiplier` 2 to 5, `base_fps_cap` 0 to 1000, `target_output_fps` 0 or 30 to 1000, `flow_scale` 0.25 to 1, `pacing` only `none`. Anything else rejects the whole file.
+- With a target rate the multiplier counts as 5, which is the most that the models can make. The renderer uses only what the target needs.
+
+## Choosing the profile
+
+The process is identified once by its executable path, by its process name and, for Wine and Proton, by the first mapped file whose name ends in `.exe`. A process whose executable is in the [launcher exclusions](../../fgvk-common/launcher_exclusions.json) gets no profile. Otherwise the first rule that finds one wins:
+
+1. The name in `FGVK_PROFILE`.
+2. An `active_in` entry that the executable path ends with.
+3. An `active_in` entry that the Windows executable path ends with.
+4. An `active_in` entry equal to the process name.
+5. The name in `FGVK_PROFILE_FALLBACK`, or the default profile if `FGVK_USE_DEFAULT_PROFILE` is 1.
+
+The layer stays native, which means that it forwards everything unchanged, if there is no profile, if the profile is not provisioned or asks for image count compatibility, or if it selects Lossless Scaling without a DLL.
+
+## Fixed at the start
+
+| Setting | Why it cannot change |
+| --- | --- |
+| Provisioning | The private queues and extensions are requested when the device is created |
+| Image count compatibility | It selects the native path |
+| FP16 | The device enables the feature at creation |
+| GPU | The device exists already |
+| Output route | Every swapchain of the process follows the first choice |
+
+An edit to one of the first four is reported as pending in the log. It does not hold back other changes of the same edit.
+
+The built-in models always run at full flow scale and without performance mode, whatever the profile says.
+
+## Live changes
+
+The file's modification time is checked at most every 250 ms, on the presenting thread. A changed file is parsed. If that fails, the old configuration stays, and the same file is tried again after 50 ms. A new swapchain checks at once.
+
+A change is applied at the start of the next present:
+
+1. A profile that no longer exists turns generation off and keeps the rest.
+2. The DLL path gets a number: paths are kept in a list in the order in which they appeared, so that the policy compares numbers only. If the profile asks for Lossless Scaling and has no DLL, the current model stays and the log says so.
+3. The settings of the table above are taken from the start of the process.
+4. The rest is split into what applies at once and what needs a new generator.
+
+### What needs a new generator
+
+A generator is built for a *shape*: the model (built-in, or the number of the DLL), the flow scale, performance mode, and whether there is a target rate. A different shape needs a new one. So does a profile whose generated outputs exceed the images of the running generator.
+
+Until the new generator takes over, the fields that need it keep their old values. Everything else applies at once: on and off, the cap, and a multiplier that fits the images.
+
+An applied change has these effects:
+
+| Change | Effect |
+| --- | --- |
+| Cap, on, or off | The [pacer](rate.md#output-times-of-a-fixed-multiplier) is cleared |
+| Multiplier, cap, or on | [Recovery](lifetime.md#recovery) ends |
+| On | Three sources only feed the history |
+| Off | Warm-up and recovery end |
+
+### Replacing the generator
+
+At most one replacement exists. Every present that generates polls it:
+
+1. **Waiting.** A new shape waits 500 ms, so that a moving slider does not build a generator for each step. An edit back to the running shape drops it. A further edit to the same shape updates it, a different shape starts again.
+2. **Building.** The new generator is built on the presenting thread, next to the old one. If that fails, the old one goes on, and the next try is after 5 s.
+3. **Draining.** From here on frames are shown without generated outputs, until the worker has no outstanding batch, the compute timeline has passed the last release, and the old generator's own work is complete.
+4. **Taking over.** The old generator is freed, the held back fields apply, the epoch counts up, the set index starts at zero, the pacer is cleared and three sources feed the new history.
+
+The worker drops its recorded copy commands when it sees a new epoch.
+
+A new swapchain, for example after a resolution change, uses the latest profile. If its model does not start, the model from the start of the process is used, so that an edit never costs the game its swapchain.

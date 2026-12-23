@@ -1,0 +1,62 @@
+# Failures and lifetime
+
+This chapter defines what happens when something goes wrong, and how a swapchain ends. The rules serve two goals. The game always gets an answer that Vulkan allows, and no object is freed while the GPU may still use it.
+
+## Recovery
+
+The generator can refuse a frame, for example when the driver is out of memory. The game goes on with real frames, and generation is tried again. The code is `fgvk_policy::Ordered` and `Recovery`.
+
+| State | A source gets |
+| --- | --- |
+| Ready | What it asked for |
+| Paused until a time | Nothing, the generator is not called |
+| Probing | Three sources that only feed the history, then one midpoint at a time |
+
+- A refused submission pauses generation. The pauses are 250 ms, 500 ms, 1 s, 2 s, 5 s, 15 s and 30 s. Each starts at the failure. A failure while probing continues with the next pause, and the last one repeats.
+- The first source after the pause starts probing.
+- When the output worker has delivered a batch with generated outputs, probing ends and the state is ready. A real frame or a history submission does not count.
+
+**Warm-up** is a counter. It is set to three when generation starts and after a change of the generator. When probing begins, it is set to three only if it is zero. While it is above zero every plan is replaced by an empty one, which feeds the history. Each accepted history submission counts it down.
+
+If a failed submission left work behind that cannot be tracked, the layer waits for the game's queue to become idle once and does not use this generator again until the swapchain ends.
+
+## Failures
+
+The worker records the first error of a swapchain. It is final: the swapchain never presents again.
+
+- Every image that the game can acquire is still answered: a waiting acquire returns the error.
+- A present after the failure returns it as well, but still takes the image and consumes the game's wait semaphores with an empty submission. The present's fence is signalled.
+- Waits for present IDs return the error.
+- A timeout inside the layer becomes `ERROR_OUT_OF_DATE_KHR`, so that the game makes a new swapchain.
+- After a lost device nothing is submitted any more. All later calls of the device's swapchain commands return `ERROR_DEVICE_LOST`.
+
+**Which error codes the game sees.** Codes that only creation may return become `ERROR_UNKNOWN`. Once a present has consumed the game's semaphores, only codes that say so are allowed: success, suboptimal, out of date, surface lost, full screen exclusivity lost, a full timing queue and device lost. Anything else becomes `ERROR_OUT_OF_DATE_KHR`.
+
+**Panics.** Every entry point catches a panic and returns an error. A poisoned lock counts as an error or is entered anyway where the data stays valid.
+
+**Memory.** A submission or present that reports out of memory was not accepted. It is tried once more with the same handles, and only then counts as failed.
+
+## Waiting for idle
+
+`vkDeviceWaitIdle`, and `vkQueueWaitIdle` on one of the game's queues, first let the worker of every managed swapchain finish what it has. Then the private queues are locked, waited for, and the call goes to the driver. Without this an idle device could still have a present ahead of it.
+
+## Replacing a swapchain
+
+When the game passes an old swapchain to `vkCreateSwapchainKHR`, the layer first joins the old one's worker and marks it as out of date. This happens even if the creation fails, since Vulkan retires the old swapchain in both cases. The lower creation gets the old lower swapchain only if both use the same surface: a driver surface and the DMA-BUF route's own surface do not mix.
+
+## Ending a swapchain
+
+`vkDestroySwapchainKHR` runs in this order:
+
+1. Forget the swapchain in the Reflex, present ID and output tables, which wakes waiting threads.
+2. Set the stop flag. It ends the worker's polling for a lower image.
+3. Let the worker finish its packets, take back the swapchain's state and join the thread.
+4. Wait until the private queues are idle.
+5. Wait for each fence that was submitted: source copies, bridges and lower presents. Idle queues alone do not prove these.
+6. If a lower image was acquired but not presented, consume its acquire signal and give it back with `vkReleaseSwapchainImagesEXT`.
+7. Retire all copy slots. Check that each timeline of the image ring has reached the last submitted value.
+8. Free the generator, the images and all other objects, then destroy the lower swapchain.
+
+Each wait ends after 2 s. If one of them fails, the objects are kept and the lower swapchain is not destroyed: a leak is better than a GPU that reads freed memory. After a lost device the checks are skipped, because nothing runs any more.
+
+The token that connects the swapchain with the game's waits is retired when it is dropped, so a reused semaphore handle never sleeps for an old swapchain.

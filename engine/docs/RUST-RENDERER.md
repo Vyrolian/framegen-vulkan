@@ -1,5 +1,7 @@
 # Rust renderer migration
 
+This is the working record of the port from C++: decisions, evidence and contracts, in the order in which they were made. The [specification](spec/README.md) describes how the renderer works now. Where the two differ, the specification is right.
+
 ## Scope and evidence
 
 Replace the host renderer in independently testable steps. The behavioral baseline is main at a265858b. The C++ layer remains the shipping implementation until the Rust layer qualifies independently. Keep the existing Rust UI, launcher, CLI surface, config format, layer identity, diagnostics and package paths compatible. The experimental workspace under `engine/rust` has a separate lockfile so testing policy cannot change the UI build or the installed layer.

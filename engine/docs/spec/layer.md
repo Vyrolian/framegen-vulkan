@@ -1,0 +1,69 @@
+# Loading and device setup
+
+This chapter defines how the library enters a process and what it changes when the game creates its instance and device. The rule for all of it: if something that the layer needs is missing, change nothing and forward every command. The code is `layer.rs`, `loader.rs`, `extensions.rs`, `physical.rs`, `queues.rs`, `features.rs` and `device.rs`.
+
+## The library
+
+`libfgvk-render.so` is an implicit Vulkan layer. It negotiates interface version 2 with the loader and returns its own `vkGetInstanceProcAddr` and `vkGetDeviceProcAddr`. Commands that the layer does not know go straight to the next layer, so they cost nothing.
+
+The layer keeps one table of instances and one of devices, found by the loader's dispatch pointer. No lock is held while a lower command runs.
+
+## Instance
+
+The layer works for an instance that asks for Vulkan 1.2 or later and for `VK_KHR_surface`, in a process [with a profile](configuration.md#choosing-the-profile). For others, creation is forwarded unchanged.
+
+It adds these extensions to the request, unless the game named them:
+
+- `VK_KHR_get_physical_device_properties2`, `VK_KHR_external_memory_capabilities` and `VK_KHR_external_semaphore_capabilities`,
+- `VK_KHR_get_surface_capabilities2` with the KHR and EXT versions of surface maintenance 1, as far as the loader lists them.
+
+Surface creation for Wayland, XCB and Xlib is watched, to know the window system and the [refresh rate](output.md#what-the-display-reports) of each surface.
+
+**Present timing.** `vkGetPhysicalDeviceSurfaceCapabilities2KHR` hides present timing if the surface cannot present at an absolute time. Without commit timing in the compositor the driver offers reports only, and DXVK and VKD3D-Proton would build on them. Where commit timing exists, everything is passed through.
+
+## Device
+
+The device stays native if one of these is missing:
+
+- the game enables `VK_KHR_swapchain`,
+- the profile's `gpu` is unset or equals the device's name,
+- Vulkan 1.2, timeline semaphores, extended storage image formats, and 16-bit floats if FP16 is on,
+- swapchain maintenance 1, in its KHR or EXT version, with its feature,
+- the external memory, external memory FD, external semaphore, external semaphore FD and timeline semaphore extensions,
+- at least one [private queue](#queues).
+
+The layer adds the extensions above and enables the features in a private copy of the game's creation chain. A feature that the game's chain already names is switched on in the copy, and one that it does not name gets a node of its own. The game's structures are never written. If a node before the one to be changed has an unknown size, it cannot be copied, and the creation fails.
+
+With FP16 and a device that [supports Sleet](generation.md#which-model-runs), cooperative matrices and the Vulkan memory model with device scope are enabled too. This also happens if the game starts with Lossless Scaling, so that it can change to optical flow later.
+
+### Queues
+
+The layer never uses a queue that the game asked for, apart from the submissions inside the game's own present call.
+
+| Queue | Where it comes from |
+| --- | --- |
+| Work | The game's first graphics family that has a request without flags. Presents from another family end frame generation for the device |
+| Private graphics | The next free index in that family |
+| Worker | The first compute family without graphics and with 64-bit timestamps that has a free index. This needs NVIDIA or AMD, 64-bit timestamps on the work queue as well, and a compute or DMA-BUF output that the user has not turned off. Otherwise the graphics index after the private one, if it is free too |
+
+- On NVIDIA the worker gets index 1 of an unused family with two or more queues, else index 0. On AMD it gets index 0. In a family that the game uses it gets the next index. A family is skipped if a request for it has flags.
+- An added queue copies the priority of the game's last queue in that family, and 1.0 in a new family.
+- If neither a private graphics queue nor a worker exists, the device stays native.
+
+**AMD.** A game that asks for every compute queue would leave none for the worker. If the device has exactly one graphics queue with 64-bit timestamps, the layer reports one queue less in the first compute family that has more than one. Device creation works with the real counts.
+
+### DMA-BUF extensions
+
+`VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_EXT_queue_family_foreign`, `VK_KHR_external_memory_fd`, `VK_KHR_external_semaphore_fd`, `VK_KHR_external_fence_fd` and `VK_EXT_physical_device_drm`. They are added on NVIDIA with families 0 and 2 outside Gamescope, if the device has all of them and the user has not turned direct output off.
+
+## Intercepted commands
+
+| Commands | Chapter |
+| --- | --- |
+| Swapchain creation, destruction, images, acquire, release, present | [Swapchains](swapchain.md) |
+| Barriers, events, render passes, framebuffers, image views, command buffer begin and end, host image transitions | [Layouts](swapchain.md#layouts) |
+| `vkQueueSubmit2`, `vkWaitSemaphores`, present waits | [Tokens](waits.md#tokens) |
+| `vkSetLatencySleepModeNV`, `vkLatencySleepNV`, `vkSetLatencyMarkerNV` | [Reflex](waits.md#reflex-limiter) |
+| Other commands that name a swapchain | [Commands that share the swapchain](waits.md#commands-that-share-the-swapchain) |
+| Device and queue idle | [Waiting for idle](lifetime.md#waiting-for-idle) |
+| Queue family queries, surface creation and capabilities | This chapter |

@@ -2,7 +2,7 @@
 
 This map identifies code owners and call boundaries. The behavior contracts remain in [WSI isolation](WSI-ISOLATION.md) for presentation and scheduling, [Runtime transitions](RUNTIME-TRANSITIONS.md) for transport recovery and live transitions, and [Memory management](MEMORY-MANAGEMENT.md).
 
-The [Rust renderer migration](RUST-RENDERER.md) describes the experimental host architecture and its portable comparison tests. The C++ layer below remains the runtime implementation.
+The Rust renderer under `engine/rust` is the product, and the [renderer specification](spec/README.md) describes it completely. The file map below still names the owners in the older C++ layer. The sections on the motion model apply to both, because they share their shaders.
 
 ## Ownership from launch to present
 

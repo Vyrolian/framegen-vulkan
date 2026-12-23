@@ -1,0 +1,290 @@
+# Rate control
+
+This chapter defines how fast the game may run, how many outputs each source brings and at which times between two sources they are generated. All of it is plain arithmetic without clock reads, waits or allocation. The code is the `fgvk-policy` crate, and the caller is `Live::reserve` in [the frame path](frame.md#reserve-a-source).
+
+Read [the conventions](README.md#conventions) first. Divisions truncate, and `a ⊖ b` is a subtraction that stops at zero.
+
+## Source cap
+
+`SourceClock` holds at most one active rate: `hz` and `next`, the earliest return of the next present.
+
+`schedule(now, hz, change)` returns when this present may return, and by how much it is late:
+
+```text
+seconds = 1.0 / hz                      (f64)
+period  = trunc(seconds * 1e9)          (ns)
+if hz is not finite, hz <= 0, period == 0 or period > i64::MAX:
+    forget the active rate; return (at = now, late = 0)
+
+boundary = next                                       if hz equals the active hz
+         = next + trunc((seconds - 1.0/old_hz) * 1e9) if the rate changed and change == PreservePhase
+         = now                                        otherwise
+at   = max(now, boundary)
+next = at + period          (forget the active rate if this overflows)
+return (at, late = now ⊖ boundary)
+```
+
+Consequences that an implementation has to keep:
+
+- The first capped present returns at once.
+- A late present returns at once and starts the next period from its own arrival. Missed time is never caught up with a burst.
+- The phase change is one truncation of the difference of two reciprocals, not the difference of two truncated periods.
+
+## The effective cap
+
+`AutoCap::step` runs once per present and combines three limits: the user's cap, the display and the target rate. Without a cap at the display rate, FIFO would block the output thread, and other modes would replace images nobody saw.
+
+Inputs: `user` (whole FPS, 0 for none), `per_source` (the least outputs that every source brings), `target` (outputs per second, if set), `eligible` (generation is active).
+
+```text
+if refresh is known:   read it again when presents >= 64 and presents % 240 == 0
+if refresh is unknown: read it again when presents < 64 or presents % 8 == 0
+presents += 1
+
+shown = min(refresh, target)     if both are known
+      = target                   if only the target is known
+      = refresh                  if only the refresh is known and per_source >= 2
+      = none                     otherwise
+ceiling   = shown / per_source
+automatic = eligible and ceiling exists and (user <= 0 or user > ceiling)
+cap       = ceiling if automatic, else user
+change    = PreservePhase if this and the previous step are automatic, else Restart
+```
+
+A change between two automatic values keeps the phase, because a restart would grant the game one free frame and deepen the GPU queue.
+
+A refresh rate counts as known only from 20 to 1000 Hz. [Output times](output.md#what-the-display-reports) describes where it comes from.
+
+## Outputs per source
+
+The multiplier is fixed at 2 to 5 without a target. With a target it follows from how the game reports its frames:
+
+| Situation | Outputs per source | Source cap |
+| --- | --- | --- |
+| No target | The profile's multiplier | Display rate ÷ multiplier, or the user's lower cap |
+| Target, and the game uses the Reflex sleep call | As many as [the beat](#grid-of-a-target-rate) needs, 1 to 5 | Target rate, because the game itself is held to the beat |
+| Target, without that call | [The lowest multiplier](#lowest-multiplier-for-a-target) that reaches it, 2 to 5 | Target ÷ multiplier |
+| Target, and `FGVK_TARGET_GRID=1` | As many as the grid needs | Target rate |
+
+In all four rows the target is first limited to the known refresh rate.
+
+### Lowest multiplier for a target
+
+`Lowest` finds the smallest multiplier that still reaches the target, because fewer generated outputs mean more real frames. A cap hides how fast the game could run, so the only way to learn that a lower multiplier would do is to try it.
+
+Constants: multipliers 2 to 5, a window of 16 intervals, `MORE = 0.1` outputs of tolerance, `SHORT = 5` windows, `HITCHES = 2`, `PAUSE = 250 ms`, `PATIENCE = 5 s`, `LONGEST = 80 s`, `PROOF = 4` windows.
+
+State: the current multiplier `m` (starts at 2), when it began (`since`), the window, `settling` (starts true), `patience` (starts at `PATIENCE`), `trying`, an optional `raise`, `short` (consecutive windows that fell short), `refused` (no raise before this time) and `refusal` (how long the next refusal lasts, starts at `PATIENCE`).
+
+Call `source(now, target)` once per source:
+
+1. If the target changed, reset `patience`, `trying`, `raise`, `refused` and `refusal`, and `change` to the same multiplier. `change(m)` sets the multiplier and `since = now`, empties the window, and sets `settling = true` and `short = 0`.
+2. An interval of zero, or longer than `PAUSE`, empties the window and ends the step. So does the first source.
+3. Collect the interval. Continue only when 16 are there, then empty the window. If `settling`, clear it and end the step, since that window still holds frames from before the change.
+4. Sort the window and take the mean of the 14 shortest intervals. The longest two say more about loading than about speed.
+
+```text
+needed = mean * target / 1e9          outputs that one source has to bring
+rate   = m * 1e9 / mean               outputs per second at this multiplier
+short  = needed > m + MORE
+```
+
+5. If a `raise` is being judged, it has to earn at least half of what the added outputs alone would bring:
+
+```text
+promised = raise.rate * m / raise.from
+fails    = short and rate < (raise.rate + min(promised, target)) / 2
+if fails and the window before also failed:
+    refused = now + refusal;  refusal = min(2 * refusal, LONGEST)
+    change(raise.from); end the step
+raise.failed = fails;  raise.windows -= 1
+if raise.windows > 0 or fails: keep at least one window left; end the step
+forget the raise;  refusal = PATIENCE
+```
+
+6. Count consecutive short windows in `short` (reset by a window that is not short).
+7. In a short window, raise the multiplier if a `trying` step is under way or five windows in a row were short, `m < 5` and `now >= refused`. If a try was under way, end it and double `patience` up to `LONGEST`. The new multiplier is the first above `m` with `needed <= multiplier + MORE`, or 5. Remember `raise = (from m, rate, windows = PROOF, failed = false)`.
+8. In a window that is not short, a try under way has succeeded: clear `trying` and reset `patience`. If `m > 2` and `m` has lasted at least `patience`, change to `m - 1` and set `trying`.
+
+Why a raise has to prove itself: a game that waits for the very frame it presented slows down with every output in between. There a higher multiplier costs game frames and adds few outputs.
+
+## Fixed plans
+
+A plan is an ascending list of at most four sample times between 0 and 1, where 0 is the previous source and 1 is the current one. For `n` generated outputs the samples are `(i + 1) / (n + 1)` as `f32`, for `i` from 0 to `n - 1`.
+
+A fixed multiplier `m` asks for `m - 1` samples, limited by the capacity of the running generator.
+
+## Grid of a target rate
+
+`resample::Grid` decides which outputs one source interval brings when a target rate is set. It keeps the last 33 arrival times and answers with a `Batch`:
+
+| Field | Meaning |
+| --- | --- |
+| `samples` | The generated outputs, as times between the previous source and this one |
+| `real` | The source itself is shown after them |
+| `step` | The distance between neighbouring outputs, also across batches |
+| `span` | The length of this source interval |
+| `early` | How far the first output lies behind the earliest one that this interval could have shown. Signed |
+| `restart` | Unrelated to the outputs before it |
+| `exact` | The source time is when the frame started, not when it arrived |
+
+`mean(n)` is the average over the last `min(n, available)` intervals. `target_step = trunc(1e9 / target)`.
+
+### Restart
+
+A source restarts the grid if the target or the exact mode changed, if its interval is zero, or if its interval is longer than `longest`:
+
+```text
+longest = clamp(3 * mean(8), 50 ms, 250 ms)    with more than 8 arrivals
+        = 250 ms                               otherwise
+```
+
+A restart forgets all arrivals but this one and all state below, and shows the real frame alone with `step = span = target_step`.
+
+### Whole multiples
+
+This is the normal mode of a target without the Reflex sleep call. Every source ends on its real frame, and a slower source gets one more output whenever a step is missing. `M` is the multiplier from `Lowest`, `carry` starts at zero.
+
+```text
+most    = min(M + 1, min(capacity, 4) + 1)
+capped  = M * target_step
+usual   = mean(32), or capped if unknown
+held    = |usual - capped| < capped / 100           the cap holds the source
+slowest = usual / M if held, else mean(8) / most
+step    = max(target_step, slowest)
+
+due     = elapsed + carry_before
+outputs = clamp((due + step/2) / step, 1, most)
+carry   = clamp(due - outputs * step, -step/2, step/2)
+if held: carry -= carry / 8                         settle where jitter cannot add an output
+samples = i / outputs for i in 1 .. outputs-1
+real    = true
+early   = 0 if held, else step/2 - carry_before
+exact   = false
+```
+
+All of these are signed integers. `due` can be negative only through `carry`, and its division truncates toward zero.
+
+A cap always holds a little below its rate. Following the measured interval instead of the nominal one keeps the display from running out of images again and again.
+
+### Even grid
+
+This mode lays evenly spaced points over the game's own time. It is used when the game uses the Reflex sleep call (`exact`), and with `FGVK_TARGET_GRID=1`. `last` is the time of the last output relative to the latest source, so it is zero or negative before a step.
+
+First choose the step and whether sources divide into it evenly:
+
+```text
+limited = mean(8) / M_max                             M_max is the profile's 5
+if limited > target_step:  locked = true; return (limited, even)
+if exact:                  return (target_step, not even)
+
+mean   = mean(32)
+whole  = max(1, (mean + target_step/2) / target_step)
+error  = mean / (whole * target_step) - 1.0           (f64)
+steady = steady + 1 if |elapsed - whole*target_step| <= target_step/4, else 0
+slack  = 2 if locked, else 1
+locked = -0.0025*slack <= error <= 0.005*slack  and  steady >= (1 if locked, else 16)
+return (mean / whole, even) if locked, else (target_step, not even)
+```
+
+Then place the points:
+
+```text
+near   = step / 8
+first  = last + step
+points = 0                                   if span + near < first
+       = (span + near - first) / step + 1    otherwise
+end    = first + step * (points - 1)
+meets  = points > 0 and |span - end| <= near      a point stands for the source
+```
+
+If the interval divides evenly, or it has more points than the generator can fill, end on the source and divide what is left:
+
+```text
+left  = span - last
+parts = clamp((left + step/2) / step, 1, capacity + 1)
+add points at last + left * i / parts for i in 1 .. parts-1
+real = true;  early = 0;  last = 0;  met stays as it is
+```
+
+Otherwise use the grid's own points:
+
+```text
+add points at first + step * i for i in 0 .. points-1, without the last one if meets
+real  = meets
+met   = met + 1 if meets, else 0
+early = clamp(first, 0, step)   unless exact and met >= 16, then 0
+last  = (end if points > 0, else last) - span
+```
+
+A point is added only if it lies more than `near` after the previous source, which was already on screen, and only up to the capacity. Its sample is `point / span`.
+
+If the outputs of a batch were not shown as planned (recovery, warm-up, a refused submission), set `last = 0`: the source was shown instead.
+
+### The beat
+
+The beat moves the start of the game's next frame onto the grid. What a frame shows is as old as its start, so a frame that starts on a beat can be shown on one without any motion error.
+
+After each source of a target rate in whole or exact mode, publish to the Reflex link:
+
+```text
+origin = latest source + last            the last output on the grid
+step   = trunc(1e9 / target)
+least  = trunc(target / max(cap, 1) + 0.95)       beats from one frame to the next
+```
+
+`Beat::start(now)` answers when a frame that could start now has to start:
+
+```text
+due = max(now - step/16,  last_start + max(least, 1)*step - step/2)
+at  = the first moment >= due that is a whole number of steps from origin
+if at > now + 250 ms:  forget last_start; return now
+last_start = at;  return max(at, now)
+```
+
+A wake shortly after a beat still belongs to it, hence the sixteenth of a step. Taking the first possible beat every time shows the most frames, because starting later never lets a following frame start earlier. [Waits](waits.md#the-beat-of-a-target-rate) describes how the game is held.
+
+## Usual source interval
+
+`Pacer` learns the usual interval from blocks of eight arrivals, while generation is active:
+
+- An inactive source clears it. The first active source only sets the reference time.
+- An interval of zero, or longer than 250 ms, clears everything but the reference time.
+- After eight intervals take their mean. If a period is known and the mean exceeds it by more than `period / 16`, the block is slow. If a mean is remembered from the slow block before, the period becomes the smaller of the two. Either way remember the new mean. After a block that is not slow, its mean becomes the period at once and a remembered one is dropped.
+
+The mean is right for games that present in bursts, where the median would be the short interval inside a burst.
+
+## Output times of a fixed multiplier
+
+Without a target rate the producer computes the output times right after it submitted the generation. `count` is the number of outputs including the real one, `now` is that moment. One output alone is due at once.
+
+**Inside the cap.** Used when the present arrived before its cap deadline. `hz = cap * count`.
+
+```text
+needs 1 <= hz <= 1000, 2 <= count <= 5, an active cap
+interval = trunc(1e9 / hz);  span = interval * (count - 1)
+source   = trunc(1e9 / cap)
+needs span < source
+
+first = deadline - span
+if the last capped batch had the same hz:
+    next = its last time + interval
+    if next > deadline - source: first = max(first, next)
+first = max(first, now)
+needs first < deadline + interval
+needs first later than the last time of the last capped batch, whatever its rate
+```
+
+The result is `count` times, `interval` apart, and its last time is remembered. If a condition fails, the remembered batch is forgotten and the outputs are spread instead.
+
+**Spread.** Forget the remembered batch. Divide the longer of the learned period and the cap interval:
+
+```text
+interval = max(cap_interval, period) / count
+needs 1 ms <= interval <= 1 s
+times    = now + interval * i
+```
+
+If this fails too, for example before the first period is known, all outputs are due at once.
+
+The remembered batch is also forgotten when the cap goes from none to any rate, when it changes with `Restart`, when there is no cap, and when the multiplier changes. Losing an active cap clears the whole pacer.

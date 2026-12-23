@@ -1,0 +1,136 @@
+# The frame path
+
+This chapter follows one frame of the game from its `vkQueuePresentKHR` to the moment its outputs are in the hands of the output worker. The code is `direct/batch/pipeline.rs` (`Producer`), `direct/generation/live.rs` (`Live`), `direct/generation.rs` (`Generator`) and `direct/generation/caller.rs`.
+
+Two threads take part:
+
+| Thread | Owns | Never does |
+| --- | --- | --- |
+| **Presenting thread**: the game's own, inside `vkQueuePresentKHR` | The live profile, the generator with its history, rate control, source images | Touch a lower swapchain image |
+| **Output worker**: one per swapchain, named `fgvk-present` | The lower swapchain, output copies, output times | Touch the generator, or the game's queue |
+
+They exchange messages through two bounded channels. A packet moves the ownership of one source and one set of generated images to the worker. The reply moves the set back.
+
+This describes the compute and DMA-BUF [routes](swapchain.md#output-routes). [The graphics route](#the-graphics-route) differs and has its own section.
+
+## Sets
+
+The generator owns several sets of output images, so that the next frame can be generated while the worker still shows the last one.
+
+| Case | Sets |
+| --- | --- |
+| Compute or DMA-BUF route | 3 |
+| The same with a target rate and `FGVK_TARGET_GRID=1` | 4 |
+| Graphics route | 1 |
+
+A set holds `capacity` images: the multiplier minus one, or 4 with a target rate, where a batch need not include its source. Sets are used in turn. The producer remembers for each set the compute timeline value after which its images are free again (`releases[set]`, zero at first).
+
+## Admission
+
+Before it handles a present, the producer collects replies:
+
+1. Take all finished replies without waiting. Each one stores the set's release value and reports the delivery, or the failure, of its batch.
+2. If nothing is outstanding, go on.
+3. If the last batch was not `retainable`, wait for all replies. A batch is retainable if it has a [target rate batch](rate.md#grid-of-a-target-rate), or generated outputs that are spread rather than placed inside a cap.
+4. Otherwise allow as many outstanding batches as there are sets, but not more than the game has images. If that many are outstanding, wait until one is done.
+
+The first error that a reply reports is final. Every later present returns it, and [failure handling](lifetime.md#failures) returns the game's image.
+
+## One present, step by step
+
+The order matters, and each step names the reason where it is not obvious.
+
+1. **Check the queue.** A present on a queue that the layer did not see at device creation ends with `ERROR_OUT_OF_DATE_KHR`, so the game makes a new swapchain.
+2. **Take the submission mark** of this thread and queue. It is the timeline value that the last submission before the present signals. See [waits](waits.md#tokens).
+3. **Read the present's extension chain** into plain values: present ID, present mode, timing request and fence. The chain is only valid during the call. The fence is taken out here and signalled in step 7.
+4. **Note the present mode.** A changed mode must reach the driver with this very frame, so a frame that changes it is neither resampled to a target rate nor replaceable by a later one.
+5. **[Reserve the source](#reserve-a-source)**: apply profile edits, compute the caps and decide the outputs.
+6. **Record the submission mark** as a token, before any sleep of this call. The game may already wait on it from another thread.
+7. **[Submit the source and its generation](#submit-the-source).** From here on the game's image and its wait semaphores are consumed.
+8. **Compute the output times**, or take the batch of the target rate.
+9. **Publish the end of the batch** for the worker, if the batch is spread or belongs to a target rate: store the generator's timeline value in `published[set]`. The worker reads it to learn that a newer batch exists and when it finishes.
+10. **Accept the present ID**, so a wait for it is held until the worker has presented it.
+11. **Send the packet** to the worker and wake it.
+12. **Wait until the cap deadline**, if the present has to hold the game itself.
+13. **Arm the release token**, last. The game's next submission or its wait for this present ID follows. If the present has an ID that the game may wait for, record that ID. Otherwise arm the thread for the next signal-only submission.
+
+An ID counts as one that the game may wait for unless the release controller is on and the mode is IMMEDIATE or MAILBOX: DXVK gives every present an ID but waits on one only in the FIFO modes.
+
+The call returns `SUCCESS`, or the error that a step reported. A suboptimal lower swapchain is reported with the next image that the game acquires.
+
+## Reserve a source
+
+`Live::reserve` runs once per present and returns a `Turn`: the arrival, an optional deadline for this present, the release point and GPU hold for the game's next frame, a source number, and whether the release controller is on.
+
+1. Apply an edited profile, see [live profiles](configuration.md#live-changes).
+2. Read the target. `shown` is the target limited to the known refresh rate.
+3. `started` is the time at which this frame began, if a [beat](waits.md#the-beat-of-a-target-rate) held it. It exists only with a target rate, an active profile, an unchanged present mode and the game's Reflex sleep call. `exact` means that it exists.
+4. Choose the outputs per source. With `exact` the search for the lowest multiplier is reset. Without a target it is the profile's multiplier.
+5. Run the [effective cap](rate.md#the-effective-cap) and log a change.
+6. Tell the [Reflex limiter](waits.md#reflex-limiter) about it, with 1.08 times the cap if `exact`: the driver must wake the game before the beat. It answers whether the game runs with low latency mode.
+7. `interval = trunc(1e9 / cap)`, or zero. Run the [source cap](rate.md#source-cap) with the arrival as `now`.
+8. If the game's own waits hold it (the token is [active](waits.md#when-the-game-is-held-by-its-own-wait)), the present does not hold it as well. Only a present more than three intervals early sleeps here, until three intervals before its deadline.
+9. `delayed` is true if there is a cap, generation is active, the Reflex limiter does not hold the game and the source is not `exact`. Then the [release controller](waits.md#release-controller) moves the release point later.
+10. Decide the [target rate batch](rate.md#grid-of-a-target-rate) from `started`, or from the arrival.
+11. Report the arrival to the [usual source interval](rate.md#usual-source-interval).
+
+The present waits for its deadline only if there is a cap, the token is not active, the source is not `exact`, and the deadline is still ahead.
+
+## Submit the source
+
+All submissions of this section go to the game's own queue, inside its present call. That keeps the order of the game's work without any extra semaphore and leaves the private queue to the worker.
+
+**The source image.** The game draws into images that the layer owns. A job for the presented image comes from the image ring. If the present has no wait semaphores, the layer first submits an empty batch that signals a binary semaphore of its own (the *bridge*), so that everything after it can wait on the game's earlier work. Each source image has one bridge, with a fence that is waited for before it is used again.
+
+**The source copy.** One command buffer copies the game's image into the generator's input image, with a blit that converts to the generator's format. The generator has two input images and alternates between them. The very first source is copied into both, so it stands in for its missing predecessor.
+
+The submission waits on:
+
+| Semaphore | Value | Why |
+| --- | --- | --- |
+| The game's wait semaphores, or the bridge | binary | The image must be finished |
+| The generator's timeline | The generator's last release | The previous generation still reads the older input |
+| The pool's compute timeline | `releases[set]` | The worker must have finished reading this set's images |
+
+Values of zero are left out. All waits block all commands. It signals the generator's timeline with the next source value, and a fence that protects the command buffer. If the driver reports out of memory, the submission is tried once more. If it fails again, nothing was accepted, and the frame is shown without generated outputs.
+
+**The generation.** The generator then submits its own work on the same queue. For a source value `s` and `n` outputs, output `i` signals the timeline value `s + 1 + i`, so each output can be copied as soon as it is ready. A source that only feeds the history signals `s + 1`.
+
+**The game's present fence.** If the present carried a fence, an empty submission signals it now. Everything that it covers has been consumed, because the presented image belongs to the layer.
+
+### Which samples are generated
+
+1. If the generator is quarantined after a partly failed submission, generate nothing.
+2. Poll the [replacement](configuration.md#replacing-the-generator) of the generator. While the old one drains, generate nothing.
+3. If the profile is inactive, generate nothing.
+4. The request is the target rate batch's samples, or a [fixed plan](rate.md#fixed-plans).
+5. The [recovery state](lifetime.md#recovery) may replace the request: with nothing at all, with an empty plan that only feeds the history, or with one midpoint.
+6. Submit. A refused submission enters recovery, and the frame is shown alone.
+7. The target rate batch stays valid only if the generator accepted exactly its samples. Otherwise the source is shown after whatever was generated, and the grid continues from the source.
+
+A source with an empty plan counts as history. A new generator needs three of them before it may generate, because its flow uses the previous frames.
+
+## The packet
+
+| Field | Meaning |
+| --- | --- |
+| Job | The source image and the obligation to give it back |
+| Count, images, timeline values | The generated outputs of this batch |
+| Times, `capped` | Output times of a fixed multiplier, and whether they were placed inside a cap |
+| Batch | The target rate batch, which replaces the times |
+| Set, number of sets, `published` | Where the next batch announces itself |
+| `replaceable` | A newer frame may replace this one: the mode is IMMEDIATE, MAILBOX or FIFO_LATEST_READY and did not change with this frame |
+| `fifo` | The mode is FIFO or FIFO_RELAXED, where every output is shown |
+| Arrival, source number, epoch | For lateness, for the GPU predictor, and to drop cached copy commands after a replacement |
+| Metadata | Present ID, mode and timing request |
+
+[The output chapter](output.md) continues from here.
+
+## The graphics route
+
+Without a second queue family for output, one private graphics queue does all the work: the source copy, the generation and the output copies. The presenting thread hands the complete state to the worker for each frame and takes it back before the next one, so generation and output never overlap.
+
+- The present waits until the worker has returned from the previous frame.
+- It submits the game's waits to the private queue, reserves the source, sends everything to the worker, and waits for the cap deadline. If the present carries an ID or a timing request, it also waits until the worker has presented all outputs, so the driver knows the ID before the game can wait for it.
+- The worker submits the source copy and the generation itself. For an uncapped source with a known usual interval it waits up to that interval, at most 50 ms, for the last generated image before it computes the output times.
+- There is no release token, no release controller, no target rate grid and no display time planning on this route.

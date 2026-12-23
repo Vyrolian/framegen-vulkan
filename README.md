@@ -155,7 +155,7 @@ For HDR in Proton on Wayland, add `PROTON_ENABLE_WAYLAND=1 DXVK_HDR=1` to the ga
 - [Configuration](engine/docs/CONFIGURATION.md) and [all settings](engine/docs/CONFIGURATION-REFERENCE.md)
 - [Troubleshooting](engine/docs/TROUBLESHOOTING.md) and [collecting diagnostics](engine/docs/COLLECT_DIAGNOSTICS.md)
 - [Building from source](engine/docs/BUILDING-FROM-SOURCE.md) for SteamOS, 32-bit layers, Flatpak and Arch packages
-- [Renderer architecture](engine/docs/RENDERER-ARCHITECTURE.md)
+- [Renderer specification](engine/docs/spec/README.md) and [code map](engine/docs/RENDERER-ARCHITECTURE.md)
 
 ## Credits
 

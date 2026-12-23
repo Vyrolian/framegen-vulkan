@@ -1,0 +1,129 @@
+# Swapchains
+
+This chapter defines what the layer does between the game and the driver's swapchain: which swapchains it manages, the images that the game draws into, the three routes to the display, and how the application's commands are translated.
+
+The code is `layer/swapchain.rs`, `direct/{factory, route, support, storage}.rs`, `images.rs`, `transport.rs`, `wsi.rs`, `private.rs`, `copy.rs`, `layout.rs` and `layer/barrier`.
+
+## Two swapchains
+
+The game never touches the driver's images. Its swapchain handle is the driver's, but `vkGetSwapchainImagesKHR` returns images that the layer allocated. The game acquires, draws into and presents those. The output worker acquires the driver's images on its own schedule and copies finished outputs into them.
+
+This separation is what lets one game frame become several presents without holding the game's thread, and lets the game continue with its next frame while the last one is still waiting for its slot.
+
+## Which swapchains are managed
+
+A swapchain that does not meet all of these stays *native*: the layer creates it unchanged and forwards every command.
+
+| Property | Accepted |
+| --- | --- |
+| Colour | See [colour](#colour) |
+| Images | 2 to 8 requested, one layer, exclusive sharing |
+| Usage | Colour attachment, transfer source, transfer destination. At least one of the first and the last |
+| Flags | Present ID 2 (0x40), present wait 2 (0x80), present timing (0x200) |
+| Creation chain | The latency node of `VK_NV_low_latency2` and one list of present modes that contains the swapchain's mode |
+| Transfer usage | The surface and the format support the usages that the layer adds. If transfer destination has to be added, the mode is FIFO, FIFO_RELAXED, IMMEDIATE or MAILBOX |
+| Presenting queue | The game has not presented from another queue family on this device before |
+
+### Colour
+
+| Format | Colour space | Handled as |
+| --- | --- | --- |
+| RGBA8 or BGRA8, UNORM or sRGB | sRGB, or pass-through | SDR with 8 bits |
+| 10 bit RGB, 16 bit float | sRGB | SDR with high precision |
+| 10 bit RGB | HDR10 ST 2084 | HDR10 with PQ |
+| 16 bit float | Extended sRGB linear | scRGB, linear |
+| 10 bit RGB, 16 bit float | Pass-through under Wine on Wayland | As HDR10, as scRGB |
+
+Wine presents HDR as pass-through on native Wayland. The layer remembers for each surface whether it is a Wayland surface, because the same process can also create X11 surfaces.
+
+## Creating the lower swapchain
+
+1. Drain the old swapchain, if the game passed one. See [replacing a swapchain](lifetime.md#replacing-a-swapchain).
+2. Check the table above.
+3. Choose a [route](#output-routes).
+4. Change a copy of the request: add transfer destination usage, share the images between the graphics and compute family on the compute route, and add the present timing flag if [display times](output.md#when-it-is-used) are possible.
+5. Call the driver. If it refuses the timing flag, try again without it. If the DMA-BUF route fails for any reason but a lost device, or if an unadvertised compute route fails with an initialization, format or feature error, try again with the next route. The game's old swapchain is only passed to the first try, because the call retires it.
+6. Allocate the game's images and everything else of the swapchain. If that fails, destroy the lower swapchain and return the error, or try the next route.
+
+The lower swapchain keeps the game's image count, extent, format, mode and colour space.
+
+The game gets as many images as it asked for. With a target rate on the even grid (`FGVK_TARGET_GRID=1`) it gets one more, up to eight, because a real frame then keeps its image longer.
+
+## Output routes
+
+| Route | Generation | Copies | Presents from |
+| --- | --- | --- | --- |
+| `compute-wsi` | The game's graphics queue | Private compute queue | Private compute queue |
+| `compute-copy-graphics-wsi` | The game's graphics queue | Private compute queue | Private graphics queue |
+| `dmabuf` | The game's graphics queue | Private compute queue | Wayland commit by the layer |
+| `graphics-wsi` | Private worker or graphics queue | Private graphics queue | Private graphics queue |
+
+The compute routes let an output leave while the graphics queue is busy with the game's next frame. That is why they come first.
+
+The choice, in order, where *copyable* means RGBA8 UNORM or RGBA16 float, a separate compute queue exists, and the user has not turned compute output off:
+
+1. If this surface already belongs to the DMA-BUF route and still qualifies, stay with it.
+2. Copyable and the driver advertises presentation from the compute family: `compute-wsi`.
+3. Copyable, not advertised, but a 64-bit process on NVIDIA's proprietary driver with graphics family 0 and compute family 2, on a Wayland surface or Gamescope's WSI layer: `compute-wsi` anyway. This violates `VUID-vkQueuePresentKHR-pSwapchains-01292` and is logged. It works on this driver and avoids the graphics queue.
+4. The DMA-BUF route qualifies: `dmabuf`.
+5. Copyable, not advertised, and the graphics family can present: `compute-copy-graphics-wsi`.
+6. `graphics-wsi`.
+
+The last two need a private graphics queue. If the game left none free, the swapchain stays native.
+
+### DMA-BUF route
+
+It qualifies for a 64-bit process outside Gamescope on families 0 and 2, with an RGBA8 sRGB swapchain in IMMEDIATE mode, identity transform and opaque alpha, on a Wayland surface that the driver does not own yet. The device needs the seven extensions of the [device chapter](layer.md#dma-buf-extensions), and the compositor needs `linux-dmabuf` with the modifier `0x0300000000606015`, `linux-drm-syncobj`, `tearing-control` and `presentation-time`.
+
+The driver's swapchain is created on a private `wl_surface` without a role, with an extent of 1×1, so that the game's handle and extension commands stay valid. The layer commits its own exported images to the game's surface. A surface has one owner at a time: once the driver has owned it, the DMA-BUF route never takes it back, because both would use its synchronization object.
+
+A present that selects a FIFO mode cannot be implemented by a plain commit. It returns out of date, and the next swapchain on this surface goes to the driver.
+
+## The game's images
+
+The image ring gives images to the game and takes them back. Each image is free, being signalled, acquired or pending.
+
+**Acquire.** Hold the call if a [release point](waits.md#when-the-game-is-held-by-its-own-wait) is set. Take the image that has been free the longest, waiting up to the game's timeout. Without one the result is `VK_NOT_READY` for a timeout of zero, else `VK_TIMEOUT`. An image is free as soon as its last use was *submitted*, so its reuse has to wait on the GPU for that use:
+
+- If the last use and all earlier work of the private graphics queue have already finished, and only a semaphore was asked for, give the semaphore a signalled payload from the CPU (a temporary `SYNC_FD` import of -1). No submission is needed. The first import that the driver refuses turns this off for the device, and `FGVK_HOST_ACQUIRE=0` does so from the start.
+- Otherwise submit an empty batch to the private graphics queue that waits for the image's last release value and signals the game's semaphore and fence.
+
+**Release values.** The ring has one timeline semaphore for the private graphics queue and one for the compute queue. Every use of an image ends with a signal of the next value on the queue that used it. The image remembers the timeline and the value.
+
+**Present** moves the image to pending and returns a job. Only the job can give it back, either with the copy that reads it or with an empty submission. A job that is dropped without either reports an error, since nothing proves that the game's semaphores were consumed.
+
+**Notices.** A suboptimal lower swapchain is reported with the next successful acquire, once. An error is reported by every later acquire, also one that comes from the acquire's own submission.
+
+## Private queues
+
+All submissions and presents of the layer's own queues go through one mutex per device, which covers both queues, and also their idle waits. The swapchain lock is taken inside it, and nothing is taken inside that one.
+
+Submissions to the private graphics queue also signal a timeline of their own, the *tail*. The acquire above uses it to see whether the queue has finished. Compute submissions never signal it.
+
+## Copies
+
+Before a copy the source goes from `GENERAL` to `TRANSFER_SRC_OPTIMAL` and the target from `UNDEFINED` to `TRANSFER_DST_OPTIMAL`, and afterwards to `GENERAL` and `PRESENT_SRC_KHR`. All barriers use the transfer stage, which the semaphore waits cover.
+
+| Copy | Method |
+| --- | --- |
+| Game image to generator | Blit with the nearest filter, since formats can differ |
+| To the lower image on a compute queue | Image to buffer to image, through one device local buffer |
+| Real frame on the graphics queue | Image copy |
+| Generated image on the graphics queue | Blit |
+
+The generator has private input and output images. Sharing them with the game would tie the game's images to the history.
+
+## Layouts
+
+The game moves its images to `PRESENT_SRC_KHR` before it presents, but that layout is only valid for swapchain images. The layer therefore replaces it with `GENERAL` for the images that it allocated, everywhere the game can name it:
+
+- in `vkCmdPipelineBarrier`, `vkCmdWaitEvents`, their second versions, `vkCmdSetEvent2` and `vkTransitionImageLayout`,
+- in render passes, whose attachment descriptions name layouts before the images are known. The layer remembers views, framebuffers and render passes, and begins a variant with replaced layouts when an attachment is one of its images.
+
+The commands are forwarded unchanged when no managed image exists or none is named. An error that a recording command cannot return is kept until `vkEndCommandBuffer`.
+
+An image view that inherits its usage gets the usage that the game asked for, since the layer's image has more.
+
+## Presenting
+
+`vkQueuePresentKHR` goes to the managed path if it names exactly one managed swapchain. A present of several swapchains with a managed one among them is refused with `ERROR_UNKNOWN`, and its fences are signalled. All others are forwarded unchanged.

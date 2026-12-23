@@ -1,0 +1,250 @@
+# Output
+
+This chapter follows a packet from the output worker's queue to the display. It defines when each output is due, how the worker copies and presents it, and how an output gets a display time where the compositor supports that. The code is `direct/batch.rs` (`Group`), `direct/batch/pipeline/readiness.rs`, `direct/slots.rs`, `direct/aim.rs`, `direct.rs`, `fgvk_policy::resample::Display` and `fgvk_policy::vblank`.
+
+Everything here runs on the output worker, one packet at a time and in order. The worker asks the kernel for a scheduler slice of 100 µs, so that a wake-up on a busy system is not queued behind another thread's slice. Its priority and policy stay as they are. `FGVK_WAKE_SLICE=0` skips this.
+
+## Overview of one packet
+
+1. [Wait for the generated images](#readiness) and decide: show the batch, show only the real frame, or give the frame up for a newer one.
+2. If the real frame is not shown, give its image back to the game now.
+3. If the swapchain has [display times](#display-times), plan them for the whole batch.
+4. For each output, in order:
+   1. Retire the oldest copy slot if all three are in use.
+   2. Compute the output's [slot](#slots) and wait for it. An output with a display time is not waited for: it is sent as soon as it is finished.
+   3. Acquire a lower image, copy the output into it and submit the copy.
+   4. Attach the metadata of this output and present.
+5. Report what was shown to the [target rate plan](#output-times-of-a-target-rate), and reply to the producer.
+
+The wait comes before the acquire. The copy is submitted right before its present, so nothing but the present follows a late wake-up.
+
+## Readiness
+
+`now` is the current time, `arrival` the time of the game's present. The *interval* of a packet is the distance of its first two output times. A packet is *released* if it has generated outputs, was not placed inside a cap and its interval is not zero.
+
+### Waiting for the GPU
+
+The worker waits for the timeline value of the batch's last output. How long depends on the mode:
+
+- **FIFO and FIFO_RELAXED**: up to 2 s. Every output is shown, however late, so only a stuck GPU ends this wait.
+- **Other modes**: until `arrival + budget`, at most 50 ms from now. If that ends without a result, once more for `extension`, within the same 50 ms.
+
+If the value had not been reached when the wait began, and was reached during it, the end of the wait is reported as the batch end of this source to the [GPU predictor](waits.md#gpu-predictor).
+
+### A fixed multiplier
+
+With generated outputs and an interval above zero, let `period = interval * outputs`:
+
+| Packet | `budget` | `extension` |
+| --- | --- | --- |
+| Released | `3 * period` | `period` |
+| Inside a cap | `period` | none |
+
+- Not finished in time: show the real frame alone, now.
+- Finished, the packet is released and *replaceable*, and the next batch has finished as well: replace this frame. Give the source image back, settle its present ID, and present nothing.
+- Otherwise move all output times later by `max(now - first time, 0)` and build the slots.
+
+The next batch has finished if `published[(set + 1) % sets]` is greater than this batch's last value and the timeline has reached it.
+
+### A target rate
+
+Let `span` be the length of the source interval.
+
+- Wait with `budget = 3 * span` and `extension = span`. Not finished in time: show the real frame alone, now.
+- If the batch is not a restart, is late by more than `span`, is replaceable, and the next batch has finished: replace it. Late means `now ⊖ (last slot + step)`.
+- If the mode is not FIFO, the batch has generated outputs and its real frame and is not a restart, and the next batch has finished: *catch up*. Skip the generated outputs, show the real frame alone, and use the smaller of `step` and `span / outputs` as the step.
+- The output times come from the next section.
+
+## Output times of a target rate
+
+`Display` keeps the outputs of a target rate on one even row of slots, `step` apart. It adds just enough delay for the least favourable batch, and removes what a whole window did not need.
+
+State: `slot` (the last output's time, none at first), `spare` (the least slack in this window), `seen` (batches in this window), `calm` (0 to 3), `excess` (delay still to be removed), `work` (time from arrival to finished images).
+
+```text
+work     = finished ⊖ arrival     finished is the batch end if the worker saw it, else now
+if the end was not seen and an earlier work is known: work = min(work, earlier)
+finished = arrival + work
+
+planned = slot + step            if there is a slot and the batch is no restart
+        = now, with all state reset   otherwise
+remember work
+if planned < now: excess = 0
+
+spare = min(spare, planned ⊖ (finished + early))      early is signed, see the grid
+seen += 1
+if seen >= 16 << calm:
+    excess = spare ⊖ step/8;  forget spare;  seen = 0
+    calm   = min(calm + 1, 3) if exact, else 0
+
+next = planned
+for each output of the batch:
+    cut     = min(max(excess / 12, step / 32), excess)
+    excess -= cut
+    time    = max(next ⊖ cut, now)
+    next    = time + step
+slot = the last output's time
+```
+
+Further events:
+
+- **Catch up**: set `seen = 12`, `calm = 0` and forget `spare`, so that a new measurement is complete after four batches.
+- **After the batch** with outputs: if the last output really left more than `step / 2` after its slot, the slot becomes that time.
+- **The real frame was shown without its plan**: reset everything and set the slot to the time when it left.
+
+The longer window of an `exact` source keeps the delay that an occasional long interval needs. Finding it again would cost an uneven output each time.
+
+## Slots
+
+Target rate times are used as they are. The times of a fixed multiplier go through two corrections. `last` is when the previous batch's last output left, and `n` the number of outputs.
+
+**When the batch is built.** Only for a released batch with a known `last` and an interval above zero:
+
+```text
+start       = max(times[0], last + interval/4)
+shortfall   = interval ⊖ (start - last)
+compression = shortfall / n
+compressed  = compression > 0
+times[i]   += (start - times[0]) + compression * (n - 1 - i)
+```
+
+A batch that arrives early is pressed together so that its first output keeps a distance to the one before, and its real frame does not move.
+
+**When output `i > 0` is due.** `last` is now when output `i - 1` left:
+
+```text
+at = times[i]
+if compressed: at = max(at, last + interval/4)
+else:
+    step = times[i] - times[i-1]
+    if last > times[i-1] + step/2: at = max(at, last + step)
+    scheduled = the due time returned for output i-1
+    base = last if last > scheduled + interval/2, else scheduled
+    at   = max(at, base + interval)
+```
+
+An output that left late moves its successors, so that the display never gets two in quick succession.
+
+**Limit.** The outputs of a released batch are never due later than `latest = arrival + 3 * interval * outputs + interval/8`, or for `i > 0` than `max(latest, last + interval/4)`.
+
+**The game's own floor.** If the game asked for a later first output, see [times that the game asks for](#times-that-the-game-asks-for), no output is due before its shifted time.
+
+While the worker waits for a slot at a target rate, it also watches the timeline for the ends of this and the following batches and reports them to the predictor. It stops 0.5 ms before the slot. An end that it did not see itself is dated by the look at the timeline only if the look before was less than 2 ms ago.
+
+## Copy and present
+
+The worker owns three copy slots, used in turn. Each has a command pool, a binary semaphore for the acquire, and a fence for the copy. Each lower image has a binary semaphore that its copy signals, and a fence that its present signals (`VK_EXT_swapchain_maintenance1`).
+
+1. **Recycle.** If three copies are in flight, wait up to 2 s for the oldest copy fence and reset it. This happens before the wait for the slot, because these calls would otherwise delay the copy after its slot began.
+2. **Acquire.** Call the lower acquire with a timeout of zero and repeat after 250 µs while it returns `VK_NOT_READY` or `VK_TIMEOUT`, until the swapchain is being stopped. The lock of the lower swapchain is only held for each attempt.
+3. **Image fence.** If this lower image was presented before, wait up to 2 s for its present fence and reset it.
+4. **Copy.** On the compute route, images are copied through a buffer, because a compute queue cannot blit. The command buffer for a pair of source and target image is recorded once per copy slot and used again. A changed epoch drops all of them.
+5. **Submit** to the private queue:
+
+| Output | Waits for | Signals |
+| --- | --- | --- |
+| Generated | Its own value of the generator's timeline, and the acquire | The image's copy semaphore, the copy fence. The last output of a batch without its real frame also signals the next value of the pool's compute timeline |
+| Real | The source's timeline value, and the acquire | The copy semaphore, the copy fence, and the next value of the pool's compute timeline |
+
+   The compute timeline value releases the source image to the game and the batch's images to the generator.
+6. **Present** with the copy semaphore, the image's present fence, and the output's metadata. The private queue's lock is taken first, then the swapchain's.
+
+Submissions and presents that fail with out of memory are tried once more. If a present is refused twice, an empty submission consumes its semaphore and signals its fence, so nothing is left pending.
+
+### What an output carries
+
+| Metadata | Output |
+| --- | --- |
+| Present mode of the game | First |
+| Present ID | First, see [present IDs](waits.md#present-ids) |
+| Timing report that the game asked for | First |
+| Display time of the layer | Every output that has one |
+
+Elements of the present's chain that the layer does not know are skipped and logged once. They describe the game's own image, such as its changed regions, and would be wrong for the images shown here.
+
+### Results
+
+`SUCCESS`, `SUBOPTIMAL_KHR`, `ERROR_OUT_OF_DATE_KHR`, `ERROR_SURFACE_LOST_KHR`, the full timing queue error and lost full screen exclusivity all consumed the semaphore, so the image counts as presented. A full timing queue means that the game does not collect its reports: only this output is lost, and the worker goes on. Suboptimal is reported to the game with its next acquired image. Every other error ends the swapchain, see [failures](lifetime.md#failures).
+
+## Display times
+
+With `VK_EXT_present_timing` and a compositor that has commit timing, a present can say when it may be shown. The compositor then holds each output until its time, so a late wake-up or a slow copy before that does not move it.
+
+### When it is used
+
+All of these must hold:
+
+- The device has the extension with its features, and presents at absolute times.
+- The surface reports `presentTimingSupported` and `presentAtAbsoluteTimeSupported`, and one of the stages *first pixel out* (4) or *first pixel visible* (8). The first of the two that exists is used.
+- The lower swapchain was created with the present timing flag (0x200). If the driver refuses that with `ERROR_INITIALIZATION_FAILED`, the layer creates it again without the flag.
+- It is not the DMA-BUF route.
+- The mode of the packet is FIFO or FIFO_RELAXED, and the packet's step is above zero.
+
+Without any of these, outputs are sent at their slots.
+
+### What the display reports
+
+The worker asks the compositor for `wp_presentation` feedback right before the present of a batch's real frame, or of its last output if it shows no real frame. It does so for every batch if display times are used, otherwise every 8 presents until a rate is known and then every 240. If a [trace](diagnostics.md#trace) already asks for every output, its answers are used instead.
+
+- The reported refresh period is stored. A period of zero means a variable or unknown refresh. The current mode of the fastest output is then read once, on a connection of its own, as the highest rate the display can reach.
+- The reported time is stored as the *observed refresh* if the feedback has the vsync flag and the compositor's clock is `CLOCK_MONOTONIC`. Otherwise it is cleared.
+
+A fixed refresh grid exists while both the observed refresh and the period are not zero. With VRR there is none.
+
+X11 windows have no feedback. Their refresh rate is read once with RandR, from the monitor under most of the window, or the primary one if there is none. Under Xwayland the Wayland output with the same name gives the exact rate.
+
+### Planning a batch
+
+The grid has a refresh at `at + k * period` for every whole `k`. `first(t)` is the first refresh from `t` on, and `nearest(t)` the closest one.
+
+`due` is the slot of the batch's last output plus one `step`, which is the time an output has for its way from its slot to the display. `span = step * outputs`.
+
+```text
+usual = (span + period/2) / period            refreshes from one batch to the next
+f     = first(due)
+floor = first(game's floor) + (outputs - 1) * usual / outputs      if the game set one
+
+if the last batch was planned:
+    before = nearest(the time of its last refresh)
+    last   = max(clamp(before + usual, f, f + 1), floor)
+    spread = max(min(usual, last - before), 0)
+else:
+    last   = max(f, floor)
+    spread = usual
+
+refresh of output i = last - (outputs - 1 - i) * spread / outputs
+```
+
+The last output gets one of the first two refreshes from its due time on: the one that keeps the distance to the batch before, or else the closer one. A source can so be early or late by up to a refresh without an effect. Rounding every output by itself would move some of them by one refresh.
+
+The time that a present carries is its refresh minus half a period. A compositor shows an output at the first refresh from its time on, and there a small error of either clock changes nothing.
+
+Without a grid the plan is forgotten and outputs carry no time. They leave at their slots. `FGVK_VRR_DISPLAY_TIMES=1` gives them their slot plus one step as their time instead.
+
+### Clocks
+
+A display time is given in a time domain of the swapchain. The layer asks for the domains with every use, since they can change with the display, and takes the first available of `CLOCK_MONOTONIC`, the stage's local clock and the swapchain's local clock. If the game asked for a report with this present, the domain that the game chose is used, because the report comes back in it. For a domain other than `CLOCK_MONOTONIC`, a calibrated pair of timestamps gives the offset.
+
+If a step of this fails, the output is presented without a time.
+
+### Times that the game asks for
+
+The game can attach its own target time to a present. It then applies to the first output of the batch, and the whole batch moves with it:
+
+```text
+floor = asked time converted to CLOCK_MONOTONIC
+      = display time of the previous batch's first output + asked distance     for a relative target
+floor = floor - period/2      if the game allows the nearest refresh and a grid exists
+```
+
+A target of zero is none. The slots move so that the first output is due no earlier than `floor` minus one step, and the refresh plan respects the floor as shown above. The report that the game asked for stays attached to the first output. On its other outputs the layer asks for no report.
+
+## Direct output
+
+On the [DMA-BUF route](swapchain.md#dma-buf-route) the worker's steps are the same, with these differences:
+
+- **Acquire** takes the first image, from the one after the last acquired, that is not in use. A used image is free when the compositor's release point and the writer's completion point have both been reached. The acquire semaphore gets an already signalled payload.
+- **Copy** ends with a queue family release to the foreign family.
+- **Present** submits a wait for the copy, which signals an exportable semaphore, a completion timeline and the present fence. The exported fence becomes the acquire point of a kernel timeline that is shared with the compositor. The image is then attached and committed to the game's own `wl_surface`, with an acquire and a release point, full damage, and a tearing hint if the mode is IMMEDIATE.
+- **Present waits** are completed by the presentation feedback of the commit that carried the ID, both when it was shown and when it was replaced.
+- There are no display times.

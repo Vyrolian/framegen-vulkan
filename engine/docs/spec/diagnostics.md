@@ -1,0 +1,33 @@
+# Diagnostics
+
+This chapter defines what the renderer reports about itself. None of it may change the timing of a frame: a report that would have to wait is dropped. The code is `layer/surface/trace.rs` and `layer/surface/live.rs`. How to collect and read captures is in the [diagnostics guide](../COLLECT_DIAGNOSTICS.md).
+
+## Log lines
+
+Everything goes to standard error with the prefix `framegen-vulkan:`. At the start of each swapchain the log names the output route with its queue families and format, and the model with its precision. Afterwards it names each change: a new cap, a profile edit, a replaced generator, a failure. Nothing is logged per frame.
+
+Traces and live readings exist only in the shipped library. The probe builds that the tests use leave them out.
+
+## Trace
+
+`FGVK_PACING_PROFILE` with a value other than empty and `0` writes one line per event to a new file, `~/fgvk-logs/fgvk-rust-pacing-<pid>-<time>.log`. `FGVK_PACING_PROFILE_LOG` names another absolute path, or `stderr`. The folder must belong to the user and be closed to others. An existing file is never opened.
+
+The output worker puts records into a queue of 2048, and a thread of its own writes them. If the queue is full the record is dropped and counted. The file ends after two million records.
+
+| Event | Fields |
+| --- | --- |
+| `source` | Source number, Reflex frame ID |
+| `simulation` | Reflex frame ID, when the game marked its simulation start |
+| `output` | Arrival of the source, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for |
+| `presented` | Time on screen, clock, refresh period, flags, sequence number |
+| `discarded` | The compositor never showed it |
+| `copy-gpu`, `calibration` | With `FGVK_PACING_PROFILE_GPU_SPLIT`: GPU ticks of each copy, and pairs of GPU and host time |
+| `surface-end` | Feedback that was still missing at the end |
+
+`context` counts swapchains in the process. `source` and `ordinal` name the output, `generated` tells its kind. All times are `CLOCK_MONOTONIC` in nanoseconds, zero if unknown.
+
+`presented` and `discarded` need `FGVK_PACING_PROFILE_WAYLAND` as well. The trace then asks for feedback with every present.
+
+## Live readings
+
+With `FGVK_LIVE_READINGS=1` the renderer keeps a small file in the user's runtime folder that the settings window reads. It has the counts of the current window and the mean latency of real and generated outputs, over the last five seconds and over the session: from the start of the simulation, and from the arrival of the present, to the screen. A process that stops presenting marks its file as idle.
