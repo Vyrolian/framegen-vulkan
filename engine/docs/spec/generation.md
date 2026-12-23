@@ -114,6 +114,7 @@ The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have w
 | --- | --- | --- | --- |
 | Source | `half_luma` | new | L1, L2, L3, colour corners (449×233), colour centres (L2 size) |
 | | `down_luma3` | L3 | L4, L5, L6 |
+| | `hud_count`, together with `half_luma` | Source count | Source count plus one |
 | | `seed_first`, `seed_residual_fine` | Colour centres | Fine features of the source |
 | | `seed_coarse`, `seed_residual1`, `seed_key` | Fine features | Coarse features and keys of the source |
 | Pair | `seed_match`, `seed_mix`, `seed_residual1` to `8`, `seed_correct`, `seed_refine`, two times `seed_residual_fine`, `seed_answer` | Features and keys of both, weights | Expected motion and its error for each tile of L2 (112×58) |
@@ -126,16 +127,17 @@ The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have w
 | | `half_midpoint` | L1 of both, vectors | Midpoint motion |
 | | `full_fit_sdr8` | L2 of both, midpoint motion, both sources | Patch motion (224×116), competing motion |
 | | `aggregate_motion_trust` | L2 and L1 of both, patch motion, weights | Dense field (896×464) |
-| | `choose_layer` and `hud_detect` | Centres and dense field; both sources | Scene class, camera; interface flags, cleaned sources, matte |
+| | `choose_layer` and `hud_detect_kept` | Centres and dense field; both sources, source count | Scene class, camera; interface flags, cleaned sources, matte |
 | | `estimate`, full model only | Corners, centres, dense field | Camera and competing motion |
 | | `stroke` and `hud_infer` | Sources and dense field; sources and flags | Labels, panels, near objects; cleaned sources, matte |
-| | `hud_fill` | Sources, flags, matte | Cleaned sources |
+| | `hud_fill_kept` | Sources, flags, matte | Cleaned sources, source count set to zero |
 | Output | `fit_vertices` | Dense and competing motion, position | Motion at 321×181 vertices |
 | | `relight` | Sources, dense and competing motion, position | Exposure and fixed marks, in the same image |
 | Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination |
 | | `hud_restore` | Sources, flags, cleaned sources, position | Destination, interface put back |
 
 - The seed network and the search are described [below](#the-seed-network).
+- The cleaned sources are full copies of both sources that differ only in the 32×32 tiles with bit 4 in the interface flags. They belong to the source slots and stay from pair to pair. `hud_detect_kept` always copies the newer source. The older one has its copy from the last pair, so it only gets the original back in the tiles that the flags of the last pair still mark. If the source count is not one, the older source took no part in the last pair and is copied as a whole. The count starts at one, so the first pair copies both.
 - The midpoint uses the synthesis shader `synth_plain_evidence`, any other position `synth_timed`.
 - A generator with one output uses the `_pan` variants of `stroke`, `fit_vertices` and the midpoint synthesis. They have corrections that exist for the midpoint only. With more outputs they are left out, since a corrected midpoint would jump against its neighbours.
 - The fast model uses the `_fast` variants and leaves out `estimate`.

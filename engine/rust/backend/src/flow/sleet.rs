@@ -345,9 +345,15 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     // Two planes of 321×181 vertices, or for exposure changes one of them
     // and an 82×92 surface lattice.
     let light = c.scratch(extent(2 * 321, 181), vk::Format::R32G32B32A32_SFLOAT);
-    let flags = c.scratch(HUD, vk::Format::R32_UINT);
-    let matte = c.scratch(extent(1280, 720), LOW);
-    let clean = [(); 2].map(|()| c.scratch(source, LOW));
+    let flags = c.graph.image(HUD, vk::Format::R32_UINT, kept);
+    let matte = c.graph.image(extent(1280, 720), LOW, kept);
+    // The sources without the interface, by slot. The older one keeps its
+    // copy from the last pair, so only the newer one is copied as a whole.
+    // Until both took part in a pair, more than one source came since.
+    let clean = [(); 2].map(|()| c.graph.image(source, LOW, kept));
+    let since = c
+        .graph
+        .image(extent(1, 1), vk::Format::R32_UINT, Origin::Cleared(1));
     let first_table = {
         let motion = settings.halves("motion_weights_fp32", "motion_weights_fp16");
         let confidence = settings.halves("confidence_weights_fp32", "confidence_weights_fp16");
@@ -374,7 +380,13 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
         };
         c.pass("half_luma", bind, &[Edge], none, blocks(quarter, 16, 8))
     });
-    c.graph.source.push(vec![step]);
+    let bind = Bind {
+        sampled: &[],
+        storage: &[since],
+    };
+    let count = c.pass("hud_count", bind, &[], none, extent(1, 1));
+    c.graph.passes[count].rewrites = true;
+    c.graph.source.push(vec![step, vec![count]]);
     let step = alternate(|new| {
         let bind = Bind {
             sampled: &[luma(new, 3)],
@@ -502,10 +514,10 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     // cleaned one, which every output shares.
     let detect = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new],
-            storage: &[flags, clean[0], clean[1], matte],
+            sampled: &[1 - new, new, since],
+            storage: &[flags, clean[1 - new], clean[new], matte],
         };
-        c.pass("hud_detect", bind, &[Nearest], none, HUD)
+        c.rewrite("hud_detect_kept", bind, Nearest, none, HUD)
     });
     pair.push(vec![layers, detect]);
     if !fast {
@@ -544,7 +556,7 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     let infer = alternate(|new| {
         let bind = Bind {
             sampled: &[1 - new, new, flags],
-            storage: &[clean[0], clean[1], matte],
+            storage: &[clean[1 - new], clean[new], matte],
         };
         c.rewrite(name, bind, Nearest, none, HUD)
     });
@@ -552,9 +564,9 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     let step = alternate(|new| {
         let bind = Bind {
             sampled: &[1 - new, new, flags, matte],
-            storage: &clean,
+            storage: &[clean[1 - new], clean[new], since],
         };
-        c.rewrite("hud_fill", bind, Nearest, none, HUD)
+        c.rewrite("hud_fill_kept", bind, Nearest, none, HUD)
     });
     pair.push(vec![step]);
     c.graph.pair = pair;
@@ -604,16 +616,18 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     for index in 0..settings.destinations {
         let to = Graph::<Program>::destination(index);
         let mut synthesize = |name, constants| {
-            let bind = Bind {
-                sampled: &[clean[0], clean[1], dense, competing, light],
-                storage: &[to],
-            };
-            vec![c.pass(name, bind, &BOTH, constants, blocks(source, 64, 16))]
+            alternate(|new| {
+                let bind = Bind {
+                    sampled: &[clean[1 - new], clean[new], dense, competing, light],
+                    storage: &[to],
+                };
+                c.pass(name, bind, &BOTH, constants, blocks(source, 64, 16))
+            })
         };
         let [halfway, between] = [synthesize(name, none), synthesize(timed, time)];
         let restore = alternate(|new| {
             let bind = Bind {
-                sampled: &[1 - new, new, flags, clean[0], clean[1]],
+                sampled: &[1 - new, new, flags, clean[1 - new], clean[new]],
                 storage: &[to],
             };
             c.rewrite("hud_restore", bind, Nearest, time, HUD)

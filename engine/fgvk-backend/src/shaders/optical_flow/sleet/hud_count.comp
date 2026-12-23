@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Count the sources since the last pair. hud_detect must know whether the older source took part in that pair.
+#version 450
+layout(local_size_x=1) in;
+layout(binding=48,r32ui) uniform uimage2D sourcesSince;
+void main(){imageStore(sourcesSince,ivec2(0),imageLoad(sourcesSince,ivec2(0))+1u);}

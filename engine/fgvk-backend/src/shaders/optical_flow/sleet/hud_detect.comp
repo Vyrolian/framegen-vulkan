@@ -4,7 +4,14 @@
 #extension GL_GOOGLE_include_directive : require
 #define DETECT
 #include "hud_inputs.glsl"
+#ifdef KEPT
+// The cleaned images stay from one pair to the next. The older source has its copy already, if the last pair had it as
+// the newer one: then only the tiles that this pair cleaned need the original back.
+layout(binding=34) uniform utexture2D sourcesSince;
+layout(binding=48,r32ui) uniform uimage2D tiles;
+#else
 layout(binding=48,r32ui) uniform writeonly uimage2D tiles;
+#endif
 layout(binding=49,rgba8) uniform writeonly image2D cleanA;
 layout(binding=50,rgba8) uniform writeonly image2D cleanB;
 layout(binding=51,rgba8) uniform writeonly image2D matte;
@@ -26,13 +33,18 @@ float edge(vec3 a,vec3 b){
 void main(){
     vec3 a[4],b[4];
     float motion=0.,still=0.;
+    bool copyOld=true;
+#ifdef KEPT
+    copyOld=texelFetch(usampler2D(sourcesSince,pointSampler),ivec2(0),0).r!=1u
+        || (imageLoad(tiles,ivec2(gl_WorkGroupID.xy)).r&4u)!=0u;
+#endif
     // Initialize every projected source pixel while its colour is
     // already resident. Inference overwrites only supported HUD tiles.
     for(int k=0;k<4;k++){
         ivec2 p=quadOrigin()+corner(k);
         a[k]=readSource(0,p);
         b[k]=readSource(1,p);
-        imageStore(cleanA,p,vec4(a[k],0.));
+        if(copyOld)imageStore(cleanA,p,vec4(a[k],0.));
         imageStore(cleanB,p,vec4(b[k],1.));
         float d=maximum(abs(a[k]-b[k]));
         motion+=smoothstep(.02,.15,d);

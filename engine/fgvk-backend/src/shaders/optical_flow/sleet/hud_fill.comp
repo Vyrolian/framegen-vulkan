@@ -5,10 +5,17 @@
 layout(binding=35) uniform texture2D matte;
 layout(binding=48,rgba8) uniform image2D cleanA;
 layout(binding=49,rgba8) uniform image2D cleanB;
+#ifdef KEPT
+layout(binding=50,r32ui) uniform writeonly uimage2D sourcesSince;
+#endif
 
 // Two extra rows and columns on each side cover the background ring.
 shared vec4 left[400],right[400];
 void main(){
+#ifdef KEPT
+    // Both cleaned images are complete now.
+    if(gl_GlobalInvocationID.xy==uvec2(0))imageStore(sourcesSince,ivec2(0),uvec4(0));
+#endif
     if(!selected())return;
     ivec2 origin=ivec2(gl_WorkGroupID.xy)*16;
     for(int j=int(gl_LocalInvocationIndex);j<400;j+=256){
