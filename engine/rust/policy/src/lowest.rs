@@ -15,33 +15,12 @@ const LEAST: usize = 2;
 /// Outputs per source that the models can make.
 pub const MOST: usize = 5;
 const WINDOW: usize = 16;
-/// When the outputs count as too few.
-#[derive(Clone, Copy)]
-pub struct Demand {
-    /// Outputs that a source at each multiplier may lack.
-    slack: f64,
-    more: f64,
-    /// Windows in a row that must fall short.
-    windows: u8,
-}
-impl Demand {
-    fn most(&self, multiplier: usize) -> f64 {
-        multiplier as f64 * self.slack + self.more
-    }
-}
-/// A game that waits for its frames gets a higher multiplier early.
-pub const STRICT: Demand = Demand {
-    slack: 1.05,
-    more: 0.0,
-    windows: 1,
-};
-/// Any other game gets one more output for some sources until the next
-/// multiplier is due. A hitch must not cap it lower for seconds.
-pub const LOOSE: Demand = Demand {
-    slack: 1.0,
-    more: 0.1,
-    windows: 5,
-};
+/// Outputs that a source may need beyond the multiplier. Until the next
+/// multiplier is due, some sources get one more.
+const MORE: f64 = 0.1;
+/// Windows in a row that must fall short. A hitch must not cap the game lower
+/// for seconds.
+const SHORT: u8 = 5;
 /// The slowest intervals of a window say more about loading than about speed.
 const HITCHES: usize = 2;
 /// Longer gaps are pauses.
@@ -115,7 +94,7 @@ impl Lowest {
     }
 
     /// Call once per source while a fixed multiplier serves the target.
-    pub fn source(&mut self, now: Time, target: f64, demand: Demand) -> usize {
+    pub fn source(&mut self, now: Time, target: f64) -> usize {
         if self.target != target {
             self.target = target;
             self.patience = PATIENCE;
@@ -145,7 +124,7 @@ impl Lowest {
         // Outputs that one source has to bring at the rate of this window.
         let needed = mean * target / 1e9;
         let rate = self.multiplier as f64 * 1e9 / mean;
-        let short = needed > demand.most(self.multiplier);
+        let short = needed > self.multiplier as f64 + MORE;
         if let Some(raise) = &mut self.raise {
             // At least half of what the outputs alone would add.
             let promised = raise.rate * self.multiplier as f64 / raise.from as f64;
@@ -174,12 +153,12 @@ impl Lowest {
         };
         if short {
             // A try that fails ends at once.
-            let proved = self.trying || self.short >= demand.windows;
+            let proved = self.trying || self.short >= SHORT;
             if proved && self.multiplier < MOST && now >= self.refused {
                 if core::mem::take(&mut self.trying) {
                     self.patience = (2 * self.patience).min(LONGEST);
                 }
-                let next = (self.multiplier + 1..MOST).find(|&m| needed <= demand.most(m));
+                let next = (self.multiplier + 1..MOST).find(|&m| needed <= m as f64 + MORE);
                 self.raise = Some(Raise {
                     from: self.multiplier,
                     rate,

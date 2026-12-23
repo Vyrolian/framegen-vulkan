@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 use fgvk_policy::{
-    lowest::{Lowest, LOOSE, MOST, STRICT},
+    lowest::{Lowest, MOST},
     Time,
 };
 
@@ -14,7 +14,7 @@ fn play(speed: impl Fn(f64) -> f64, target: f64, seconds: f64) -> Vec<(f64, usiz
     let (mut now, mut seen) = (SECOND, Vec::new());
     while now < (1.0 + seconds) * SECOND {
         let at = now / SECOND - 1.0;
-        let multiplier = lowest.source(Time::from_ns(now as u64), target, STRICT);
+        let multiplier = lowest.source(Time::from_ns(now as u64), target);
         seen.push((at, multiplier));
         now += SECOND / speed(at).min(target / multiplier as f64);
     }
@@ -44,13 +44,15 @@ fn a_slow_game_gets_the_first_multiplier_that_reaches_the_target() {
         (15.0, 240.0, MOST),
     ] {
         let seen = play(|_| speed, target, 300.0);
-        // Within a second, and again after every try of a lower one.
+        // After one window to settle and five that fall short, and again
+        // after every try of a lower one.
+        let raised = 7.0 * 16.0 / speed;
         assert_eq!(
-            seen.iter().find(|s| s.0 >= 2.5).unwrap().1,
+            seen.iter().find(|s| s.0 >= raised).unwrap().1,
             least,
             "{speed}"
         );
-        assert!(share(&seen, 2.5, least) > 0.94, "{speed}");
+        assert!(share(&seen, raised, least) > 0.94, "{speed}");
         assert!(seen.iter().all(|s| s.1 <= least), "{speed}");
     }
 }
@@ -69,8 +71,8 @@ fn failed_tries_become_rare() {
 
 #[test]
 fn a_game_that_becomes_faster_gets_a_lower_multiplier() {
-    let seen = play(|at| if at < 4.0 { 31.0 } else { 90.0 }, 120.0, 40.0);
-    assert_eq!(seen.iter().find(|s| s.0 > 3.0).unwrap().1, 4);
+    let seen = play(|at| if at < 8.0 { 31.0 } else { 90.0 }, 120.0, 40.0);
+    assert_eq!(seen.iter().find(|s| s.0 > 7.0).unwrap().1, 4);
     assert_eq!(share(&seen, 25.0, 2), 1.0);
 }
 
@@ -86,7 +88,7 @@ fn hitches_and_pauses_do_not_raise_it() {
             f if f % 40 == 0 => 120_000_000,
             _ => 16_700_000,
         };
-        assert_eq!(lowest.source(Time::from_ns(now), 120.0, STRICT), 2);
+        assert_eq!(lowest.source(Time::from_ns(now), 120.0), 2);
     }
 }
 
@@ -97,7 +99,7 @@ fn a_game_that_only_slows_down_keeps_the_least_multiplier() {
     let (mut now, mut interval) = (SECOND, 28e6);
     let mut seen = Vec::new();
     while now < 301.0 * SECOND {
-        let multiplier = lowest.source(Time::from_ns(now as u64), 120.0, STRICT);
+        let multiplier = lowest.source(Time::from_ns(now as u64), 120.0);
         seen.push((now / SECOND - 1.0, multiplier));
         // It takes a while to settle at the new speed.
         interval += (14e6 * multiplier as f64 - interval) / 8.0;
@@ -113,7 +115,7 @@ fn a_raise_has_time_to_settle() {
     let mut lowest = Lowest::default();
     let (mut now, mut interval, mut raised) = (SECOND, 13.5e6, None);
     for _ in 0..250 {
-        let multiplier = lowest.source(Time::from_ns(now as u64), 165.0, STRICT);
+        let multiplier = lowest.source(Time::from_ns(now as u64), 165.0);
         if multiplier == 3 && raised.is_none() {
             raised = Some(now);
             interval = 23e6;
@@ -123,37 +125,33 @@ fn a_raise_has_time_to_settle() {
         now += interval;
         assert_eq!(multiplier, if raised.is_some() { 3 } else { 2 });
     }
-    assert!(raised.unwrap() < 2.0 * SECOND);
+    assert!(raised.unwrap() < 2.5 * SECOND);
 }
 
-/// Pacing comes first: a source that cannot hold a cap gets the next one. A
-/// loose target only waits until that is certain.
+/// Pacing comes first: a source that cannot hold a cap gets the next one, but
+/// only once that is certain.
 #[test]
-fn a_loose_target_holds_a_cap_that_it_almost_meets() {
-    for (name, demand, fps, usual) in [
-        ("strict", STRICT, 74.0, 4),
-        ("loose", LOOSE, 74.0, 4),
-        ("loose", LOOSE, 78.0, 3),
-    ] {
+fn a_cap_that_is_almost_met_holds() {
+    for (fps, usual) in [(74.0, 4), (78.0, 3)] {
         let mut lowest = Lowest::default();
         let (mut now, mut seen) = (SECOND, Vec::new());
         while now < 121.0 * SECOND {
-            let multiplier = lowest.source(Time::from_ns(now as u64), 240.0, demand);
+            let multiplier = lowest.source(Time::from_ns(now as u64), 240.0);
             seen.push((now / SECOND - 1.0, multiplier));
             now += SECOND / f64::min(fps, 240.0 / multiplier as f64);
         }
         let part = share(&seen, 6.0, usual);
-        assert!(part > 0.8, "{name} {fps}: {part}");
+        assert!(part > 0.8, "{fps}: {part}");
     }
 }
 
 /// Loading in an open world: up to a second at 30 FPS.
 #[test]
-fn a_hitch_does_not_raise_a_loose_target() {
+fn a_long_hitch_does_not_raise_it() {
     let mut lowest = Lowest::default();
     let mut now = SECOND;
     while now < 61.0 * SECOND {
-        assert_eq!(lowest.source(Time::from_ns(now as u64), 120.0, LOOSE), 2);
+        assert_eq!(lowest.source(Time::from_ns(now as u64), 120.0), 2);
         let hitch = now % (7.0 * SECOND) < SECOND;
         now += SECOND / if hitch { 30.0 } else { 60.0 };
     }

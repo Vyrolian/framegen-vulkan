@@ -303,10 +303,8 @@ impl Producer {
         let mode = metadata.mode().unwrap_or(self.mode);
         let replaceable = mode == self.mode && replaces(mode);
         // A changed mode must reach the driver with this frame's output, and
-        // a target rate can leave a frame without one. Holding outputs for
-        // even motion would slow a game that waits to see them.
-        let paced = metadata.id().is_some_and(|id| self.ids.paces(id));
-        let resample = mode == self.mode && !paced;
+        // a target rate can leave a frame without one.
+        let resample = mode == self.mode;
         self.mode = mode;
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
         let turn = self.live.reserve(&self.owner.device, true, resample);

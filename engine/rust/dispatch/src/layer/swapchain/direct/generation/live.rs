@@ -17,7 +17,7 @@ use fgvk_config::{Entry, Identity};
 use fgvk_policy::{
     beat::Pace,
     latency::{catch_up, Predictor, Release},
-    lowest::{Lowest, LOOSE, STRICT},
+    lowest::Lowest,
     pacing::{CapMode, Observation, Start},
     profile::{Backend, Context, Device, Drain, Handoff, Profile, Runtime, Startup, Support},
     refresh::{AutoCap, Output},
@@ -419,7 +419,7 @@ impl Live {
             self.lowest.get()
         } else {
             let target = shown.filter(|_| p.active() && !free);
-            self.multiplier(now, target, resample)
+            self.multiplier(now, target)
         };
         let cap = self.auto.step(
             p.effective_cap(),
@@ -551,14 +551,13 @@ impl Live {
 
     /// Outputs per source. The source cap divides the target by it, so every
     /// real frame meets the grid.
-    fn multiplier(&mut self, now: Time, target: Option<f64>, resample: bool) -> usize {
+    fn multiplier(&mut self, now: Time, target: Option<f64>) -> usize {
         let Some(target) = target else {
             self.lowest = Lowest::default();
             return self.runtime.applied().resources.multiplier as usize;
         };
         let old = self.lowest.get();
-        let demand = if resample { LOOSE } else { STRICT };
-        let new = self.lowest.source(now, target, demand);
+        let new = self.lowest.source(now, target);
         if new != old {
             self.runtime.pacing.reset_outputs();
             let _ = writeln!(
