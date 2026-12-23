@@ -275,6 +275,7 @@ void main(){
     ivec2 own=clamp(ivec2(floor(p/parentStride)),ivec2(0),textureSize(coarseMotion,0)-1);
     vec2 winner=parentScale*texelFetch(coarseMotion,own,0).xy;
     float best=patchError(p,winner);
+#ifndef FOLLOW
     // Search both axes together at whole-texel offsets, then let refinePatch handle subpixel motion.
     // A zero error cannot be beaten by a strict comparison.
     if(best!=0.){
@@ -287,6 +288,7 @@ void main(){
             if(error<best){best=error;winner=trial;}
         }
     }
+#endif
 #ifndef SLEET_FAST
     vec2 blocked;
     winner=selectTrack(own,origin,p,winner,best,blocked);

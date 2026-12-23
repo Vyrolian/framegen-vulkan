@@ -35,6 +35,22 @@ vec2 prediction(vec2 p){
     return vec2(texelFetch(coarse,block,0).xy);
 }
 
+#ifdef FOLLOW
+// The vectors belong to places in the newer source. The block at p-v passes p halfway only if its own vector is v.
+// Follow the vectors towards such a block and keep the one that misses p by the least.
+vec2 follow(vec2 p){
+    vec2 v=prediction(p),best=v;
+    float least=1e6;
+    for(int i=0;i<4;i++){
+        vec2 next=prediction(p-v);
+        float miss=distance(next,v);
+        if(miss<least){least=miss;best=next;}
+        v=next;
+    }
+    return best;
+}
+#endif
+
 // Differentiate the bilinear interpolant in texel coordinates.
 vec3 sampleGradient(uvec4 values, vec2 position){
     vec4 q=vec4(values);
@@ -197,6 +213,10 @@ void main(){
     {
         // fine_search already chose between the neighbouring blocks' vectors with a colour cost both ways; trying
         // them again here with this small luma cost put the background's vector back on a turning head.
+#ifdef FOLLOW
+        // The start is good. A search with this small luma cost would more often lead away from it than closer.
+        shift=subpixel(p,follow(p));
+#else
         shift=prediction(p-prediction(p));
         float best=cost(p,shift);
         for(float step=2.;step>=.5;step*=.5){
@@ -210,6 +230,7 @@ void main(){
             }
         }
         if(best>0.) shift=subpixel(p,shift);
+#endif
     }
 #ifndef SLEET_FAST
     // Compact hard patches before the wider search. Alternating the source

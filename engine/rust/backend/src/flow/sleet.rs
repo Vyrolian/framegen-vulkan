@@ -477,7 +477,7 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
         c.pass(name, bind, &[Nearest], none, blocks(half_tiles, 2, 2))
     });
     pair.push(vec![step]);
-    let name = c.quick("half_midpoint", "half_midpoint_fast");
+    let name = c.quick("half_midpoint_follow", "half_midpoint_follow_fast");
     let step = alternate(|new| {
         let bind = Bind {
             sampled: &[luma(new, 1), luma(1 - new, 1), fine],
@@ -486,7 +486,7 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
         c.pass(name, bind, &[Nearest], none, blocks(half_tiles, 16, 8))
     });
     pair.push(vec![step]);
-    let name = c.quick("full_fit_sdr8", "full_fit_sdr8_fast");
+    let name = c.quick("full_fit_follow_sdr8", "full_fit_follow_sdr8_fast");
     let step = alternate(|new| {
         let old = 1 - new;
         let bind = Bind {

@@ -124,8 +124,8 @@ The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have w
 | | `tile_search` | L2 of both, predictions, filtered field of the previous pair, expected motion | Vectors of L2 |
 | | `coarse_filter` | Vectors of L2 | Filtered field, kept for the next pair |
 | | `fine_search` | L2 of new, filtered field, centres of both, expected motion | Vectors, one per 8×8 texels of L1 |
-| | `half_midpoint` | L1 of both, vectors | Midpoint motion |
-| | `full_fit_sdr8` | L2 of both, midpoint motion, both sources | Patch motion (224×116), competing motion |
+| | `half_midpoint_follow` | L1 of both, vectors | Midpoint motion |
+| | `full_fit_follow_sdr8` | L2 of both, midpoint motion, both sources | Patch motion (224×116), competing motion |
 | | `aggregate_motion_trust` | L2 and L1 of both, patch motion, weights | Dense field (896×464) |
 | | `choose_layer` and `hud_detect_kept` | Centres and dense field; both sources, source count | Scene class, camera; interface flags, cleaned sources, matte |
 | | `estimate`, full model only | Corners, centres, dense field | Camera and competing motion |
@@ -203,19 +203,27 @@ It finds the exact shift at L3 and then at L2. For a tile, *up* is 2 at L3 and 1
    - the filtered field of the previous pair at the place that the tile came from, then at its own place,
    - only at L2, the predictions of the tiles three to the left and right and two above and below.
 
+`coarse_scale` turns the vectors of L3 into predictions for L2. It takes the most central of each 3×3 vectors, scores the four nearest results against the 4×4 texels of the finer tile, and doubles the best.
+
 `fine_search` uses the expected motion once more. It splits every tile into 2×2 blocks, and each block chooses between the vectors of the 3×3 tiles around it. The cost is the sum of the absolute colour differences (from 0 to 1) over 8 samples of three channels, once from the new source and once from the old one. So few samples match somewhere by chance. Two rules keep a block from leaving its tile without a reason:
 
 - Every candidate costs `48/255 × ln(1 + distance / doubt)` more, with *distance* and *doubt* as above at L2.
 - The cost of the vector of its own tile, also when a neighbour has the same one, counts half.
 
+#### From the newer source to the middle
+
+The vectors belong to places in the new source, but the picture between the sources needs the motion at its own places. A block at `q` with the half motion `v` is at `q + v` in the middle. So the vector for a place `p` in the middle comes from a block with `v(p - v) = v`.
+
+`half_midpoint_follow` looks for it for every 8×8 texels of L1. A vector of `fine_search` is a whole motion in texels of L2, which is the same number as half of it in texels of L1. The pass starts with `v = v(p)` and repeats `next = v(p - v)` four times. The *miss* is the distance from `next` to `v`, so zero is a perfect solution. It keeps the `next` with the smallest miss, the first of equal ones. The start matters where a character covers the background, because both pass the same place in the middle. A character that the camera follows hardly moves, so starting at the place itself finds it. Other starts find the background more often. They give better motion scores but cut holes into the character.
+
+Then one step of least squares over 3×3 samples, at most one texel per axis, gives parts of a texel. `full_fit_follow_sdr8` takes the vector for each 4×4 texels of L2, halves it for the coarser grid and takes two more such steps over 4×4 samples. Neither pass searches. The start is usually right, and a search that compares few brightness values led away from it more often than closer.
+
 #### Strips at the edge
 
-A camera turn uncovers a strip at one edge of the picture that only one source shows. `fit_vertices` in the fast model with one output extends the camera's motion into it and copies from that source alone. The copy must not contain a followed character, or she would appear a second time. So the vertex keeps its own motion if the source shows *something else* at the place to copy from, or one cell to any side of it. *Strange* is the distance between the camera's motion and the expected motion, divided by one cell times `max(1, exp(min(e, 5)))`.
+A camera turn uncovers a strip at one edge of the picture that only one source shows. `fit_vertices` in the fast model with one output extends the camera's motion into it and copies from that source alone. The copy must not contain a followed character, who would appear a second time. So the vertex keeps its own motion if the source shows *something else* at the place to copy from, or one cell to any side of it. *Strange* is the distance between the camera's motion and the expected motion, divided by one cell times `max(1, exp(min(e, 5)))`.
 
 - In the new source, something else is there if the expected motion of that cell is stranger than 2.
 - In the old source, follow the place to the new one: `from = place`, then three times `from = place - expected(from)`. Something else is there if the motion from `from` to the place is less strange than 1 for the cell at `from`, but the camera's motion is stranger than 2 for it.
-
-`coarse_scale` turns the vectors of L3 into predictions for L2. It takes the most central of each 3×3 vectors, scores the four nearest results against the 4×4 texels of the finer tile, and doubles the best.
 
 ### The portable model
 
