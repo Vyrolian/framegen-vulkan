@@ -5,6 +5,7 @@ use ash::vk::{
     self, AccessFlags as Access, ImageLayout as Layout, ImageUsageFlags as Usage,
     MemoryPropertyFlags as Memory, PipelineStageFlags as Stage,
 };
+use fgvk_backend::flow::{Lanes, Support, LANES};
 
 /// Not every probe uses all of it.
 #[allow(dead_code)]
@@ -18,11 +19,13 @@ pub struct Gpu {
     pub queue: vk::Queue,
     pub pool: vk::CommandPool,
     pub extent: vk::Extent2D,
+    /// What Sleet gets here. NO_MATRICES leaves the matrices out.
+    pub sleet: Support,
 }
 
 impl Gpu {
     /// The first device with one compute queue, and what the models need.
-    pub fn open(extent: vk::Extent2D, fp16: bool, matrices: bool) -> Self {
+    pub fn open(extent: vk::Extent2D, fp16: bool, sleet: bool) -> Self {
         let entry = ash::Entry::linked();
         // SAFETY: new objects, used by a single-threaded diagnostic only.
         unsafe {
@@ -49,7 +52,27 @@ impl Gpu {
                 .vulkan_memory_model_device_scope(true);
             let mut matrix =
                 vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
-            let names = [ash::khr::cooperative_matrix::NAME.as_ptr()];
+            let mut range = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut range);
+            instance.get_physical_device_properties2(physical, &mut properties);
+            let native = [range.min_subgroup_size, range.max_subgroup_size] == [LANES; 2];
+            let name = ash::khr::cooperative_matrix::NAME;
+            let known = instance
+                .enumerate_device_extension_properties(physical)
+                .unwrap()
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(name));
+            let support = Support {
+                lanes: if native {
+                    Lanes::Native
+                } else {
+                    Lanes::Required
+                },
+                matrices: known && std::env::var_os("NO_MATRICES").is_none(),
+            };
+            let mut control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
+                .subgroup_size_control(true);
+            let names = [name.as_ptr()];
             let mut info = vk::DeviceCreateInfo::default()
                 .enabled_features(&features)
                 .queue_create_infos(&queues)
@@ -57,7 +80,10 @@ impl Gpu {
             if fp16 {
                 info = info.push_next(&mut half);
             }
-            if fp16 && matrices {
+            if sleet && !native {
+                info = info.push_next(&mut control);
+            }
+            if fp16 && sleet && support.matrices {
                 info = info
                     .push_next(&mut memory)
                     .push_next(&mut matrix)
@@ -71,6 +97,7 @@ impl Gpu {
                 queue: device.get_device_queue(family, 0),
                 pool: device.create_command_pool(&info, None).unwrap(),
                 extent,
+                sleet: support,
                 device,
                 physical,
                 instance,

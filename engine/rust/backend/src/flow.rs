@@ -27,12 +27,34 @@ enum Program {
     LinearToPq,
 }
 
+/// Sleet's shaders count on 32 invocations in each subgroup.
+pub const LANES: u32 = 32;
+
+/// How a device comes to that size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lanes {
+    /// Its subgroups always have it.
+    Native,
+    /// Each pipeline asks for it. The device needs subgroupSizeControl.
+    Required,
+}
+
+/// What a device that can run Sleet offers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Support {
+    pub lanes: Lanes,
+    /// Cooperative matrices of 16×16×16 with 16-bit floats. The 16-bit
+    /// variants need them. Without them Sleet runs in full precision.
+    pub matrices: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
     /// Needs a device that passed the Sleet checks, 8-bit SDR and 2560×1440.
     Sleet {
         /// Skips the foreground search that only the full model uses.
         fast: bool,
+        support: Support,
     },
     Portable {
         /// The motion model trained for one 8-bit output halfway.
@@ -49,14 +71,15 @@ impl Model {
         encoding: Encoding,
         extent: vk::Extent2D,
         outputs: usize,
-        sleet: bool,
+        sleet: Option<Support>,
         variable: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let sdr = encoding == Encoding::Sdr8;
         let trained = (extent.width, extent.height) == (2560, 1440);
-        if sleet && sdr && trained && (1..=4).contains(&outputs) {
+        if let Some(support) = sleet.filter(|_| sdr && trained && (1..=4).contains(&outputs)) {
             return Self::Sleet {
                 fast: variable("FGVK_SLEET_FAST").as_deref() != Some("0"),
+                support,
             };
         }
         let scale = variable("FGVK_FLOW_SCALE").and_then(|v| v.parse().ok());
@@ -66,10 +89,18 @@ impl Model {
         }
     }
 
-    pub fn describe(self, half: bool, outputs: usize) -> String {
-        let precision = if half { "fp16" } else { "fp32" };
+    /// Whether to use the 16-bit variants on a device that allows them.
+    fn half(self, allowed: bool) -> bool {
         match self {
-            Self::Sleet { fast } => format!(
+            Self::Sleet { support, .. } => allowed && support.matrices,
+            Self::Portable { .. } => allowed,
+        }
+    }
+
+    pub fn describe(self, half: bool, outputs: usize) -> String {
+        let precision = if self.half(half) { "fp16" } else { "fp32" };
+        match self {
+            Self::Sleet { fast, .. } => format!(
                 "model=sleet precision={precision} grid=896x464 hud=neural capacity={outputs} fast={}",
                 u32::from(fast)
             ),
@@ -178,7 +209,7 @@ fn table(name: &str, sleet: bool) -> Result<Vec<u32>> {
 
 fn build(settings: &Settings, model: Model) -> Result<Graph<Program>> {
     match model {
-        Model::Sleet { fast } => sleet::build(settings, fast),
+        Model::Sleet { fast, .. } => sleet::build(settings, fast),
         Model::Portable { local, scale } => portable::build(settings, local, scale),
     }
 }
@@ -215,6 +246,7 @@ fn programs(graph: &Graph<Program>) -> Result<HashMap<Program, (Vec<u32>, Contra
 pub struct Prepared {
     graph: Graph<Program>,
     programs: HashMap<Program, (Vec<u32>, Contract)>,
+    lanes: Option<u32>,
 }
 
 /// Needs no device. Fails if the model does not support these images or this
@@ -224,14 +256,28 @@ pub fn prepare(exchange: &Exchange<'_>, model: Model, half: bool) -> Result<Prep
         &Settings {
             extent: exchange.extent,
             encoding: exchange.encoding,
-            half,
+            half: model.half(half),
             destinations: exchange.destinations.len(),
             outputs: exchange.outputs.max(1),
         },
         model,
     )?;
     let programs = programs(&graph)?;
-    Ok(Prepared { graph, programs })
+    let required = matches!(
+        model,
+        Model::Sleet {
+            support: Support {
+                lanes: Lanes::Required,
+                ..
+            },
+            ..
+        }
+    );
+    Ok(Prepared {
+        graph,
+        programs,
+        lanes: required.then_some(LANES),
+    })
 }
 
 impl Prepared {
@@ -257,6 +303,7 @@ impl Prepared {
                     code: code.into(),
                     second: None,
                     contract,
+                    lanes: self.lanes,
                 })
             })
         }

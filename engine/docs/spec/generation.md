@@ -94,7 +94,15 @@ else 8 bit SDR and one output per source      -> portable with the local motion 
 else                                          -> portable
 ```
 
-**Sleet is supported** on an NVIDIA device with Vulkan 1.3 and a subgroup size of 32, whose compute stage supports basic, arithmetic, shuffle and relative shuffle operations. With FP16 it also needs a cooperative matrix of 16×16×16 with 16-bit floats throughout, in subgroup scope.
+**Sleet is supported** on a device of any vendor with Vulkan 1.3 whose compute stage supports basic, arithmetic, shuffle and relative shuffle operations in subgroups of 32. The shaders count on exactly 32 invocations:
+
+| Subgroup sizes of the device | What Sleet does |
+| --- | --- |
+| Only 32, as on NVIDIA | Nothing more is needed |
+| A range that contains 32, as on AMD (32 to 64) | Enables `subgroupSizeControl` when the game creates its device, and creates each of its pipelines with a required subgroup size of 32. The device must allow this for compute and at least 8 subgroups in a workgroup |
+| Any other | Not supported |
+
+The 16-bit variants also need cooperative matrices of 16×16×16 with 16-bit floats throughout, in subgroup scope, and the Vulkan memory model with device scope. On a device without them Sleet runs in full precision even if the profile allows FP16.
 
 "One output per source" means the generator's capacity, not the current multiplier: a generator built for more outputs keeps its model when the multiplier is lowered.
 

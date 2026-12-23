@@ -51,7 +51,7 @@ pub(crate) struct Attached {
     #[cfg(feature = "layer-probe")]
     pub fp16: bool,
     pub native_fallback: bool,
-    pub matrices: bool,
+    pub sleet: Option<crate::backend::Support>,
 }
 
 pub struct Created {
@@ -265,7 +265,7 @@ impl Setup<'_> {
                 .chain(
                     attached
                         .as_ref()
-                        .is_some_and(|a| a.matrices)
+                        .is_some_and(|a| a.sleet.is_some_and(|s| s.matrices))
                         .then_some(ash::khr::cooperative_matrix::NAME),
                 );
             if let Err(error) = names.append(additions) {
@@ -317,7 +317,7 @@ impl Setup<'_> {
                             return features::with_extended_storage(
                                 &prepared,
                                 _route.fp16,
-                                _route.matrices,
+                                _route.sleet,
                                 create,
                             );
                             #[cfg(not(feature = "layer-probe"))]

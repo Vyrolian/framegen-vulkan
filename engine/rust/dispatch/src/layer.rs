@@ -469,9 +469,9 @@ unsafe extern "system" fn create_device(
                 return Status::ERROR_FEATURE_NOT_PRESENT;
             }
             // A game that starts with Lossless Scaling can change to it later.
-            let sleet = launcher
-                && state.version >= vk::API_VERSION_1_3
-                && state.commands.sleet_supported(&state.lower, &caps, fp16);
+            let sleet = (launcher && state.version >= vk::API_VERSION_1_3)
+                .then(|| state.commands.sleet_support(&state.lower, &caps, fp16))
+                .flatten();
             if let Some(profile) = profiles.as_mut() {
                 profile.sleet = sleet;
             }
@@ -490,7 +490,7 @@ unsafe extern "system" fn create_device(
                     }
                     publish_device(&state, physical, created, profiles, native_wsi)
                 },
-                managed.then_some(crate::device::Attached { fp16, matrices: sleet && fp16, native_fallback: launcher }),
+                managed.then_some(crate::device::Attached { fp16, sleet, native_fallback: launcher }),
             )
         }
     })

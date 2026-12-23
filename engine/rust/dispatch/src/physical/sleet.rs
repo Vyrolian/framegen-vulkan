@@ -3,14 +3,35 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Device-side contract of the prebuilt Sleet provider.
 use super::{vk, Commands, Instance, Physical};
+use crate::backend::{Lanes, Support};
 use ash::vk::{ShaderStageFlags as Stages, SubgroupFeatureFlags as Ops};
+use fgvk_backend::flow::LANES;
 
-fn group_ok(group: &vk::PhysicalDeviceSubgroupProperties<'_>) -> bool {
-    group.subgroup_size == 32
-        && group.supported_stages.contains(Stages::COMPUTE)
-        && group
-            .supported_operations
-            .contains(Ops::BASIC | Ops::ARITHMETIC | Ops::SHUFFLE | Ops::SHUFFLE_RELATIVE)
+/// How compute pipelines get subgroups of 32 with every operation in use.
+/// `control` is the device's subgroupSizeControl feature.
+fn lanes(
+    group: &vk::PhysicalDeviceSubgroupProperties<'_>,
+    sizes: &vk::PhysicalDeviceSubgroupSizeControlProperties<'_>,
+    control: bool,
+) -> Option<Lanes> {
+    let operations = Ops::BASIC | Ops::ARITHMETIC | Ops::SHUFFLE | Ops::SHUFFLE_RELATIVE;
+    let range = sizes.min_subgroup_size..=sizes.max_subgroup_size;
+    if !group.supported_stages.contains(Stages::COMPUTE)
+        || !group.supported_operations.contains(operations)
+        || !range.contains(&LANES)
+    {
+        None
+    } else if range == (LANES..=LANES) {
+        Some(Lanes::Native)
+    } else {
+        // The largest work groups have 256 invocations.
+        (control
+            && sizes
+                .required_subgroup_size_stages
+                .contains(Stages::COMPUTE)
+            && sizes.max_compute_workgroup_subgroups >= 256 / LANES)
+            .then_some(Lanes::Required)
+    }
 }
 
 fn shape_ok(shape: &vk::CooperativeMatrixPropertiesKHR<'_>) -> bool {
@@ -22,35 +43,58 @@ fn shape_ok(shape: &vk::CooperativeMatrixPropertiesKHR<'_>) -> bool {
 }
 
 impl Commands {
+    /// None if the device cannot run Sleet.
+    ///
     /// # Safety
     /// The instance must own this device and request Vulkan 1.3. The caller
     /// checked shaderFloat16 support when the profile requests half precision.
-    pub(crate) unsafe fn sleet_supported(
+    pub(crate) unsafe fn sleet_support(
         &self,
         instance: &Instance,
         caps: &Physical,
         half: bool,
-    ) -> bool {
-        if caps.vendor != 0x10de || caps.api_version < vk::API_VERSION_1_3 {
-            return false;
+    ) -> Option<Support> {
+        if caps.api_version < vk::API_VERSION_1_3 {
+            return None;
         }
         let (Some(props), Some(features)) = (self.properties, self.features) else {
-            return false;
+            return None;
         };
         let mut group = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut sizes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
         // SAFETY: all chains belong to the physical device's instance and are
         // valid until the corresponding synchronous query returns.
         unsafe {
             props(
                 caps.handle,
-                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut group),
+                &mut vk::PhysicalDeviceProperties2::default()
+                    .push_next(&mut group)
+                    .push_next(&mut sizes),
             );
-            if !group_ok(&group) {
-                return false;
-            }
-            if !half {
-                return true;
-            }
+            features(
+                caps.handle,
+                &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut control),
+            );
+            let lanes = lanes(&group, &sizes, control.subgroup_size_control == vk::TRUE)?;
+            let matrices = half && self.matrices(instance, caps, props, features);
+            Some(Support { lanes, matrices })
+        }
+    }
+
+    /// Whether the device has the matrices of Sleet's 16-bit variants.
+    ///
+    /// # Safety
+    /// As for sleet_support.
+    unsafe fn matrices(
+        &self,
+        instance: &Instance,
+        caps: &Physical,
+        props: vk::PFN_vkGetPhysicalDeviceProperties2,
+        features: vk::PFN_vkGetPhysicalDeviceFeatures2,
+    ) -> bool {
+        // SAFETY: as in the caller.
+        unsafe {
             if !crate::extensions::has(&caps.extensions, ash::khr::cooperative_matrix::NAME) {
                 return false;
             }
@@ -105,17 +149,29 @@ mod tests {
     #[test]
     fn subgroup_and_matrix_must_match_the_provider() {
         let mut group = vk::PhysicalDeviceSubgroupProperties::default()
-            .subgroup_size(32)
             .supported_stages(Stages::COMPUTE)
             .supported_operations(
                 Ops::BASIC | Ops::ARITHMETIC | Ops::SHUFFLE | Ops::SHUFFLE_RELATIVE,
             );
-        assert!(group_ok(&group));
-        group.subgroup_size = 64;
-        assert!(!group_ok(&group));
-        group.subgroup_size = 32;
+        let sizes = |min, max| {
+            vk::PhysicalDeviceSubgroupSizeControlProperties::default()
+                .min_subgroup_size(min)
+                .max_subgroup_size(max)
+                .max_compute_workgroup_subgroups(8)
+                .required_subgroup_size_stages(Stages::COMPUTE)
+        };
+        // NVIDIA, AMD and Intel.
+        assert_eq!(lanes(&group, &sizes(32, 32), false), Some(Lanes::Native));
+        assert_eq!(lanes(&group, &sizes(32, 64), true), Some(Lanes::Required));
+        assert_eq!(lanes(&group, &sizes(8, 32), true), Some(Lanes::Required));
+        assert_eq!(lanes(&group, &sizes(32, 64), false), None);
+        assert_eq!(lanes(&group, &sizes(4, 16), true), None);
+        let fixed = sizes(32, 64).required_subgroup_size_stages(Stages::FRAGMENT);
+        assert_eq!(lanes(&group, &fixed, true), None);
+        let few = sizes(32, 64).max_compute_workgroup_subgroups(4);
+        assert_eq!(lanes(&group, &few, true), None);
         group.supported_operations &= !Ops::SHUFFLE_RELATIVE;
-        assert!(!group_ok(&group));
+        assert_eq!(lanes(&group, &sizes(32, 32), true), None);
         let f = vk::ComponentTypeKHR::FLOAT16;
         let shape = vk::CooperativeMatrixPropertiesKHR::default()
             .m_size(16)

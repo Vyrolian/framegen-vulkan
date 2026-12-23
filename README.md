@@ -19,8 +19,8 @@ framegen-vulkan (`fgvk`) is a Vulkan layer that brings frame generation to Linux
 ### Requirements
 
 - Linux on x86_64 with a Vulkan 1.2 driver.
-- For generated frames, a driver with `VK_EXT_swapchain_maintenance1` and a compute queue that can present. All testing was on NVIDIA.
-- AMD is untested. Its driver usually offers a single graphics queue, which the game takes. The renderer therefore keeps one compute queue for itself and works through that alone, for games with an RGBA swapchain. Other games run normally without generated frames. On Intel, games always run without generated frames.
+- For generated frames, a driver with `VK_EXT_swapchain_maintenance1` and a compute queue that can present. Games were tested on NVIDIA only.
+- On AMD only test programs ran so far, on a Radeon 780M. The AMD driver usually offers a single graphics queue, which the game takes. The renderer therefore keeps one compute queue for itself and works through that alone, for games with an RGBA swapchain. Other games run normally without generated frames. On Intel, games always run without generated frames.
 - Optional, only for Lossless Scaling frame generation: a purchased copy of Lossless Scaling installed through Steam, on the `lsfg-vk` branch (right-click it in Steam > **Properties** > **Betas**). That branch has the Vulkan models `fgvk` needs, the default branch only DirectX ones. `fgvk` reads `Lossless.dll` from that installation at runtime; enable it with **Use Lossless Scaling** in the settings window. [Lossless Scaling on Steam](https://store.steampowered.com/app/993090/Lossless_Scaling/)
 
 ### Install a release

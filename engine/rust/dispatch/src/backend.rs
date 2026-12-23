@@ -15,7 +15,10 @@ use libloading::Library;
 use std::{ffi::c_void, io::Write, mem, path::Path, ptr, sync::Arc};
 mod native;
 
-pub use fgvk_backend::Encoding;
+pub use fgvk_backend::{
+    flow::{Lanes, Support},
+    Encoding,
+};
 
 type Handle = *mut c_void;
 type Open = unsafe extern "C" fn(*const Attach, *const Parameters, *mut Handle) -> Status;
@@ -47,7 +50,7 @@ pub struct Attach {
 pub enum Algorithm<'a> {
     OpticalFlow,
     /// The device has been provisioned for the provider’s Sleet path.
-    Sleet,
+    Sleet(Support),
     Lossless(&'a Path),
 }
 
@@ -79,7 +82,7 @@ impl Options<'_> {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
         let (algorithm, dll, dll_size) = match self.algorithm {
-            Algorithm::Sleet => (2, ptr::null(), 0),
+            Algorithm::Sleet(_) => (2, ptr::null(), 0),
             Algorithm::OpticalFlow => (0, ptr::null(), 0),
             Algorithm::Lossless(path) => {
                 let bytes = path.as_os_str().as_encoded_bytes();

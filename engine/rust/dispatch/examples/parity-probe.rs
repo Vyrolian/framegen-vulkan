@@ -16,7 +16,9 @@ use ash::vk::{
     self, AccessFlags as Access, ImageLayout as Layout, ImageUsageFlags as Usage,
     PipelineStageFlags as Stage,
 };
-use fgvk_dispatch::backend::{Algorithm, Attach, Context, Encoding, Options, Provider};
+use fgvk_dispatch::backend::{
+    Algorithm, Attach, Context, Encoding, Lanes, Options, Provider, Support,
+};
 use fgvk_policy::Plan;
 use gpu::Gpu;
 use std::{
@@ -222,6 +224,12 @@ fn run(
 }
 
 /// Largest and mean channel difference, in raw units.
+/// The legacy backend runs Sleet on NVIDIA only.
+const NVIDIA: Support = Support {
+    lanes: Lanes::Native,
+    matrices: true,
+};
+
 fn difference(a: &[u8], b: &[u8], wide: bool) -> (u32, f64) {
     let values = |v: &[u8]| -> Vec<u32> {
         if wide {
@@ -249,7 +257,7 @@ fn main() {
     let fp16 = rest.get(1).is_some_and(|word| word == "fp16");
     let algorithm = match model.as_str() {
         "flow" => Algorithm::OpticalFlow,
-        "sleet" => Algorithm::Sleet,
+        "sleet" => Algorithm::Sleet(NVIDIA),
         dll => Algorithm::Lossless(Path::new(dll)),
     };
     let encoding = match encoding.as_str() {
@@ -269,7 +277,7 @@ fn main() {
         allow_fp16: fp16,
         algorithm,
     };
-    let gpu = Gpu::open(extent, fp16, algorithm == Algorithm::Sleet);
+    let gpu = Gpu::open(extent, fp16, matches!(algorithm, Algorithm::Sleet(_)));
     // SAFETY: a single-threaded diagnostic that owns every handle it uses.
     unsafe {
         let provider = Arc::new(Provider::load(Path::new(adapter)).expect("adapter"));

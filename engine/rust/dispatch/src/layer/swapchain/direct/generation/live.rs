@@ -32,7 +32,7 @@ use std::{
 
 #[derive(Clone)]
 pub(in crate::layer) struct Profiles {
-    pub(in crate::layer) sleet: bool,
+    pub(in crate::layer) sleet: Option<crate::backend::Support>,
     pub(in crate::layer) startup: Profile<'static>,
     settings: Arc<Settings>,
     dll: Option<Arc<str>>,
@@ -120,8 +120,8 @@ impl Profiles {
     ) -> Result<crate::backend::Algorithm<'a>> {
         use crate::backend::Algorithm;
         Ok(match (resources.optical_flow, self.sleet) {
-            (true, true) => Algorithm::Sleet,
-            (true, false) => Algorithm::OpticalFlow,
+            (true, Some(support)) => Algorithm::Sleet(support),
+            (true, None) => Algorithm::OpticalFlow,
             (false, _) => {
                 let dll = dlls.0.get(resources.dll as usize).ok_or(UNSUPPORTED)?;
                 Algorithm::Lossless(Path::new(dll.as_ref()))
@@ -159,7 +159,7 @@ impl Profiles {
         };
         Ok(Self {
             startup,
-            sleet: false,
+            sleet: None,
             gpu: p.device.gpu.map(Arc::from),
             launcher,
             settings,

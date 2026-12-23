@@ -53,6 +53,15 @@ fn every_portable_graph_is_ordered_and_matches_its_shaders() {
     }
 }
 
+const NATIVE: Support = Support {
+    lanes: Lanes::Native,
+    matrices: true,
+};
+const REQUIRED: Support = Support {
+    lanes: Lanes::Required,
+    matrices: false,
+};
+
 /// The shaders in this tree may belong to an older Sleet than the graph.
 fn sleet_is_current() -> bool {
     SLEET.iter().any(|(name, _)| *name == "hud_infer")
@@ -70,7 +79,13 @@ fn every_sleet_graph_is_ordered_and_matches_its_shaders() {
                     half,
                     ..settings(2560, 1440, Encoding::Sdr8, outputs)
                 };
-                check(&settings, Model::Sleet { fast });
+                check(
+                    &settings,
+                    Model::Sleet {
+                        fast,
+                        support: NATIVE,
+                    },
+                );
             }
         }
     }
@@ -83,7 +98,14 @@ fn sleet_refuses_other_images() {
         (2560, 1440, Encoding::Hdr10Pq),
     ] {
         let settings = settings(width, height, encoding, 1);
-        assert!(build(&settings, Model::Sleet { fast: true }).is_err());
+        assert!(build(
+            &settings,
+            Model::Sleet {
+                fast: true,
+                support: NATIVE
+            }
+        )
+        .is_err());
     }
 }
 
@@ -95,21 +117,42 @@ fn the_model_follows_the_images_and_the_overrides() {
             found.map(|(_, value)| value.to_string())
         })
     };
+    let [native, required] = [NATIVE, REQUIRED].map(Some);
     let sdr = Encoding::Sdr8;
     let portable = |local, scale| Model::Portable { local, scale };
-    assert_eq!(select(sdr, 2560, 1, true, &[]), Model::Sleet { fast: true });
     assert_eq!(
-        select(sdr, 2560, 4, true, &[("FGVK_SLEET_FAST", "0")]),
-        Model::Sleet { fast: false }
+        select(sdr, 2560, 1, native, &[]),
+        Model::Sleet {
+            fast: true,
+            support: NATIVE
+        }
     );
-    assert_eq!(select(sdr, 2560, 1, false, &[]), portable(true, 2));
-    assert_eq!(select(sdr, 1920, 1, true, &[]), portable(true, 2));
-    assert_eq!(select(sdr, 1920, 2, true, &[]), portable(false, 2));
+    assert_eq!(
+        select(sdr, 2560, 4, required, &[("FGVK_SLEET_FAST", "0")]),
+        Model::Sleet {
+            fast: false,
+            support: REQUIRED
+        }
+    );
+    assert_eq!(select(sdr, 2560, 1, None, &[]), portable(true, 2));
+    assert_eq!(select(sdr, 1920, 1, native, &[]), portable(true, 2));
+    assert_eq!(select(sdr, 1920, 2, native, &[]), portable(false, 2));
     let off = &[("FGVK_LOCAL_FLOW", "0"), ("FGVK_FLOW_SCALE", "4")];
-    assert_eq!(select(sdr, 1920, 1, true, off), portable(false, 4));
+    assert_eq!(select(sdr, 1920, 1, native, off), portable(false, 4));
     let odd = &[("FGVK_FLOW_SCALE", "3")];
     assert_eq!(
-        select(Encoding::Hdr10Pq, 2560, 1, true, odd),
+        select(Encoding::Hdr10Pq, 2560, 1, native, odd),
         portable(false, 2)
     );
+}
+
+#[test]
+fn sleet_without_matrices_uses_full_precision() {
+    let sleet = |support| Model::Sleet {
+        fast: true,
+        support,
+    };
+    assert!(sleet(NATIVE).half(true) && !sleet(NATIVE).half(false));
+    assert!(!sleet(REQUIRED).half(true));
+    assert!(sleet(REQUIRED).describe(true, 1).contains("fp32"));
 }

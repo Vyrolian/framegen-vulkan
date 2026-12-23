@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Edit a private copy of the shortest necessary prefix of a device chain.
+use crate::backend::{Lanes, Support};
 use crate::device_sizes;
 use ash::vk::{self, Result as Status, StructureType as Tag};
 use std::{
@@ -17,6 +18,8 @@ type Matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR<'static>;
 type Half = vk::PhysicalDeviceShaderFloat16Int8Features<'static>;
 type Timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>;
 type Core = vk::PhysicalDeviceVulkan12Features<'static>;
+type Core13 = vk::PhysicalDeviceVulkan13Features<'static>;
+type Sizes = vk::PhysicalDeviceSubgroupSizeControlFeatures<'static>;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Features {
@@ -74,7 +77,7 @@ pub(crate) unsafe fn prepare(
 ) -> Status {
     // SAFETY: the original chain remains valid through the callback.
     unsafe {
-        prepare_chain(head, required, None, false, |chain, enabled, _| {
+        prepare_chain(head, required, None, None, |chain, enabled, _| {
             lower(chain, enabled)
         })
     }
@@ -90,7 +93,7 @@ pub(crate) unsafe fn prepare(
 pub(crate) unsafe fn with_extended_storage(
     info: *const vk::DeviceCreateInfo<'_>,
     fp16: bool,
-    matrices: bool,
+    sleet: Option<Support>,
     lower: impl FnOnce(*const vk::DeviceCreateInfo<'_>) -> Status,
 ) -> Status {
     if info.is_null() {
@@ -104,7 +107,7 @@ pub(crate) unsafe fn with_extended_storage(
             request.p_next,
             Features::default(),
             Some(fp16),
-            matrices,
+            sleet,
             |chain, _, features2| {
                 request.p_next = chain;
                 if features2 {
@@ -133,9 +136,11 @@ unsafe fn prepare_chain(
     head: *const c_void,
     required: Features,
     attached: Option<bool>,
-    matrices: bool,
+    sleet: Option<Support>,
     lower: impl FnOnce(*const c_void, Features, bool) -> Status,
 ) -> Status {
+    let matrices = sleet.is_some_and(|s| s.matrices);
+    let lanes = sleet.is_some_and(|s| s.lanes == Lanes::Required);
     let mut timeline_bit = Bit::default();
     let mut maintenance_bit = Bit::default();
     let mut storage_bit = Bit::default();
@@ -143,6 +148,7 @@ unsafe fn prepare_chain(
     let mut model = Bit::default();
     let mut scope = Bit::default();
     let mut matrix = Bit::default();
+    let mut control = Bit::default();
     let mut length = Some(0usize);
     let mut copy_length = 0;
     let mut node = head.cast::<Header>();
@@ -200,6 +206,20 @@ unsafe fn prepare_chain(
                     }
                     Tag::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR => {
                         edit(&mut matrix, offset_of!(Matrix, cooperative_matrix))
+                    }
+                    _ => true,
+                };
+                if !valid {
+                    return Status::ERROR_INITIALIZATION_FAILED;
+                }
+            }
+            if lanes {
+                let valid = match tag {
+                    Tag::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
+                        edit(&mut control, offset_of!(Core13, subgroup_size_control))
+                    }
+                    Tag::PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES => {
+                        edit(&mut control, offset_of!(Sizes, subgroup_size_control))
                     }
                     _ => true,
                 };
@@ -285,6 +305,7 @@ unsafe fn prepare_chain(
                 model.edit,
                 scope.edit,
                 matrix.edit,
+                control.edit,
             ]
             .into_iter()
             .flatten()
@@ -323,6 +344,11 @@ unsafe fn prepare_chain(
         cooperative.p_next = chain.cast_mut();
         chain = ptr::from_ref(&cooperative).cast();
     }
+    let mut sizes = Sizes::default().subgroup_size_control(true);
+    if lanes && !control.seen {
+        sizes.p_next = chain.cast_mut();
+        chain = ptr::from_ref(&sizes).cast();
+    }
     let enabled = Features {
         timeline: timeline_bit.enabled || required.timeline,
         maintenance: maintenance_bit.enabled || required.maintenance,
@@ -334,6 +360,69 @@ unsafe fn prepare_chain(
 mod tests {
     use super::*;
 
+    fn support(lanes: Lanes, matrices: bool) -> Option<Support> {
+        Some(Support { lanes, matrices })
+    }
+
+    #[test]
+    fn subgroup_size_control_is_enabled_only_where_it_is_needed() {
+        let mut core = Core13::default().maintenance4(true);
+        let mut sizes = Sizes::default().compute_full_subgroups(true);
+        // SAFETY: all nodes remain live and each callback reads the expected type.
+        unsafe {
+            for (input, lanes, enabled) in [
+                (ptr::null(), Lanes::Required, true),
+                (
+                    ptr::from_mut(&mut core).cast_const().cast::<Header>(),
+                    Lanes::Required,
+                    true,
+                ),
+                (
+                    ptr::from_mut(&mut sizes).cast_const().cast(),
+                    Lanes::Required,
+                    true,
+                ),
+                (
+                    ptr::from_mut(&mut sizes).cast_const().cast(),
+                    Lanes::Native,
+                    false,
+                ),
+            ] {
+                let request = vk::DeviceCreateInfo {
+                    p_next: input.cast(),
+                    ..Default::default()
+                };
+                let result =
+                    with_extended_storage(&request, false, support(lanes, false), |copy| {
+                        let node = (*copy).p_next.cast::<Header>();
+                        if !input.is_null() {
+                            assert_eq!((*node).s_type, (*input).s_type);
+                        }
+                        if (*node).s_type == Tag::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES {
+                            let features = &*node.cast::<Core13>();
+                            assert_eq!(
+                                (features.subgroup_size_control, features.maintenance4),
+                                (1, 1)
+                            );
+                        } else {
+                            let features = &*node.cast::<Sizes>();
+                            assert_eq!(features.subgroup_size_control, u32::from(enabled));
+                            assert_eq!(
+                                features.compute_full_subgroups,
+                                u32::from(!input.is_null())
+                            );
+                        }
+                        Status::SUCCESS
+                    });
+                assert_eq!(result, Status::SUCCESS);
+            }
+        }
+        assert_eq!(
+            (core.subgroup_size_control, sizes.subgroup_size_control),
+            (0, 0)
+        );
+    }
+
     #[test]
     fn matrix_edits_preserve_app_features_and_promoted_nodes() {
         let mut core = Core::default().timeline_semaphore(true);
@@ -343,7 +432,7 @@ mod tests {
             .push_next(&mut matrix);
         // SAFETY: both nodes remain live, and the callback examines only the private copy.
         let result = unsafe {
-            with_extended_storage(&request, true, true, |copy| {
+            with_extended_storage(&request, true, support(Lanes::Native, true), |copy| {
                 let m = &*(*copy).p_next.cast::<Matrix>();
                 assert_eq!(
                     m.s_type,
@@ -406,7 +495,7 @@ mod tests {
                     p_next: input.cast(),
                     ..Default::default()
                 };
-                let result = with_extended_storage(&request, true, false, |prepared| {
+                let result = with_extended_storage(&request, true, None, |prepared| {
                     let node = (*prepared).p_next.cast::<Header>();
                     assert_ne!(node, input);
                     assert!((*node).p_next.is_null());
@@ -448,7 +537,7 @@ mod tests {
             };
             // SAFETY: both possible feature pointers and the tail live through the call.
             let result = unsafe {
-                with_extended_storage(&request, false, false, |copy| {
+                with_extended_storage(&request, false, None, |copy| {
                     assert_ne!(copy, ptr::from_ref(&request));
                     assert_eq!((*copy).p_next, request.p_next);
                     let enabled = (*copy).p_enabled_features;
@@ -482,7 +571,7 @@ mod tests {
         };
         // SAFETY: all tagged structures are live, and only the callback reads the copy.
         let result = unsafe {
-            with_extended_storage(&request, false, false, |copy| {
+            with_extended_storage(&request, false, None, |copy| {
                 assert!((*copy).p_enabled_features.is_null());
                 assert_ne!((*copy).p_next, request.p_next);
                 let prefix = &*(*copy).p_next.cast::<Timeline>();
@@ -523,7 +612,7 @@ mod tests {
             };
             // SAFETY: the unknown node exposes only the common header.
             let result = unsafe {
-                with_extended_storage(&request, false, false, |copy| {
+                with_extended_storage(&request, false, None, |copy| {
                     assert!(enabled);
                     assert_eq!((*copy).p_next, request.p_next);
                     assert!((*copy).p_enabled_features.is_null());
@@ -563,7 +652,7 @@ mod tests {
         ] {
             // SAFETY: both malformed combinations use readable, acyclic chains.
             let result = unsafe {
-                with_extended_storage(&request, false, false, |_| panic!("unexpected creation"))
+                with_extended_storage(&request, false, None, |_| panic!("unexpected creation"))
             };
             assert_eq!(result, Status::ERROR_INITIALIZATION_FAILED);
         }

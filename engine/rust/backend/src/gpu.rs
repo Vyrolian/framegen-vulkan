@@ -27,6 +27,9 @@ pub struct Shader {
     /// Writes the outputs that `code` leaves out, with the same bindings.
     pub second: Option<Arc<[u32]>>,
     pub contract: Contract,
+    /// Ask for this subgroup size. The device must have subgroupSizeControl
+    /// and support the size for compute.
+    pub lanes: Option<u32>,
 }
 
 #[derive(Default)]
@@ -401,13 +404,14 @@ impl Resources {
         let slots: Vec<_> = self.pipelines.iter_mut().map(Mutex::new).collect();
         let work = || -> Result<()> {
             while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let lanes = shaders[i].lanes;
                 let mut slot = slots[i].lock().expect("one thread takes each pipeline");
                 // SAFETY: the layout is live. Creating pipelines needs no
                 // external synchronization, and self owns each result.
                 unsafe {
-                    slot.main = Self::compile(&d, cache, &shaders[i].code, slot.layout)?;
+                    slot.main = Self::compile(&d, cache, &shaders[i].code, slot.layout, lanes)?;
                     if let Some(code) = &shaders[i].second {
-                        slot.second = Some(Self::compile(&d, cache, code, slot.layout)?);
+                        slot.second = Some(Self::compile(&d, cache, code, slot.layout, lanes)?);
                     }
                 }
             }
@@ -431,15 +435,21 @@ impl Resources {
         cache: vk::PipelineCache,
         code: &[u32],
         layout: vk::PipelineLayout,
+        lanes: Option<u32>,
     ) -> Result<vk::Pipeline> {
         // SAFETY: the module is needed only until the pipeline exists.
         unsafe {
             let info = vk::ShaderModuleCreateInfo::default().code(code);
             let module = d.create_shader_module(&info, None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
+            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(lanes.unwrap_or(0));
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main");
+            if lanes.is_some() {
+                stage = stage.push_next(&mut size);
+            }
             let info = vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
                 .layout(layout);

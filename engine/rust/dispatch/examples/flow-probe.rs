@@ -86,7 +86,13 @@ fn main() {
             cache: None,
         };
         let variable = |name: &str| std::env::var(name).ok();
-        let model = Model::select(encoding, extent, outputs, sleet, variable);
+        let model = Model::select(
+            encoding,
+            extent,
+            outputs,
+            sleet.then_some(gpu.sleet),
+            variable,
+        );
         let prepared = flow::prepare(&exchange, model, fp16).expect("model");
         let mut context = prepared.open(&exchange).expect("context");
         eprintln!(
