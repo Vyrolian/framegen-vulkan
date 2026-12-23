@@ -4,6 +4,16 @@
 use fgvk_policy::*;
 mod common;
 
+const FULL: usize = 4;
+
+/// The empty plan submits history only. None is a bypassed source.
+fn warm_up(state: &mut Ordered, now: u64, request: Plan) {
+    for _ in 0..3 {
+        assert_eq!(state.streaming_plan(now, request), Some(Plan::default()));
+        state.history_submitted();
+    }
+}
+
 #[test]
 fn cpp_policy_parity() {
     let output = common::reference("reference").output().unwrap();
@@ -11,7 +21,7 @@ fn cpp_policy_parity() {
     let rows = String::from_utf8(output.stdout).unwrap();
     let mut recovery = Ordered::default();
     let mut now = 0;
-    let mut counts = [0; 3];
+    let mut counts = [0; 2];
     for row in rows.lines() {
         let (case, data) = row.split_once(' ').unwrap();
         let fields: Vec<i64> = data
@@ -19,7 +29,7 @@ fn cpp_policy_parity() {
             .map(|s| s.parse().unwrap())
             .collect();
         match (case, fields.as_slice()) {
-            ("plan", &[count, explicit, admitted, ref expected @ ..]) => {
+            ("plan", &[count, explicit, ref expected @ ..]) => {
                 counts[0] += 1;
                 let plan = if explicit == 1 {
                     Plan::explicit(&[0.03, 0.2, 0.76, 0.91][..count as usize])
@@ -27,122 +37,92 @@ fn cpp_policy_parity() {
                     Plan::fixed(count as usize)
                 }
                 .unwrap();
-                let actual = plan.admit(admitted as usize).unwrap();
                 assert!(
-                    actual
-                        .samples()
+                    plan.samples()
                         .iter()
                         .map(|t| i64::from(t.to_bits()))
                         .eq(expected.iter().copied()),
                     "{row}"
                 );
             }
-            (
-                "pool",
-                &[minimum, returned, count, configured, elapsed, early, poll, timeout, probe],
-            ) => {
-                counts[1] += 1;
-                let pool = Pool {
-                    minimum: minimum as u32,
-                    returned: returned as u32,
-                };
-                let request = Plan::fixed(count as usize).unwrap();
-                let budget = u64::try_from(configured).ok();
-                let mut state = Ordered::default();
-                assert_eq!(state.can_prepare(pool, request), early == 1, "{row}");
-                match state.begin(0, request, pool, budget) {
-                    Decision::Acquire(token) => {
-                        assert_eq!(poll, 1, "{row}");
-                        assert_eq!(token.timeout_ns(), 0, "{row}");
-                    }
-                    Decision::Deliver(batch) => {
-                        assert_eq!(poll, 0, "{row}");
-                        let (_, limit) = batch
-                            .schedule(Wait::Application(()), |_| Ok::<_, ()>(()))
-                            .unwrap();
-                        let expected = u64::try_from(timeout).ok();
-                        assert_eq!(
-                            limit.next_timeout_ns(elapsed as u64, false),
-                            expected,
-                            "{row}"
-                        );
-                        assert_eq!(
-                            limit.next_timeout_ns(elapsed as u64, true),
-                            expected.map(|_| 0),
-                            "{row}"
-                        );
-                    }
-                    _ => panic!("{row}"),
-                }
-                state.transport_failed(0);
-                warmup(&mut state, 250_000_000, request, pool);
-                let Decision::Acquire(token) = state.begin(250_000_000, request, pool, budget)
-                else {
-                    panic!("{row}")
-                };
-                assert_eq!(token.timeout_ns(), probe as u64, "{row}");
-                assert_eq!(token.request().samples(), &[0.5]);
-            }
             ("retry", &[delay, bypass, warm, pending]) => {
-                let request = Plan::fixed(4).unwrap();
-                let pool = Pool {
-                    minimum: 2,
-                    returned: 8,
-                };
-                if counts[2] == 0 || counts[2] == 9 {
-                    recovery.transport_failed(now);
-                }
-                counts[2] += 1;
-                now += delay as u64;
-                assert_eq!(bypass, 1);
-                assert!(
-                    matches!(
-                        recovery.begin(now - 1, request, pool, None),
-                        Decision::Native
-                    ),
-                    "{row}"
-                );
-                assert_eq!(warm, 1);
-                warmup(&mut recovery, now, request, pool);
-                assert_eq!(pending, 1);
-                let Decision::Acquire(token) = recovery.begin(now, request, pool, None) else {
-                    panic!("{row}")
-                };
-                if counts[2] == 9 {
-                    let Admitted::Generate(batch) = token
-                        .acquire(|_, _| Ok::<_, ()>(Attempt::Acquired(1)))
-                        .unwrap()
-                    else {
-                        panic!()
-                    };
-                    let (_, images) = batch
-                        .schedule(Wait::PostCopy(()), |_| Ok::<_, ()>(()))
-                        .unwrap();
-                    assert!(images.into_images().eq([1]));
+                let request = Plan::fixed(FULL).unwrap();
+                // Every other attempt fails its probe. The tenth follows a
+                // probe that succeeded, so it starts from the first delay.
+                if counts[1] == 9 {
                     recovery.transport_succeeded();
-                    assert!(matches!(
-                        recovery.begin(now, request, pool, None),
-                        Decision::Deliver(_)
-                    ));
-                } else {
-                    let result = token
-                        .acquire(|_, _| Ok::<Attempt<()>, ()>(Attempt::Unavailable { at_ns: now }))
-                        .unwrap();
-                    assert!(matches!(result, Admitted::Native));
+                    assert_eq!(recovery.streaming_plan(now, request), Some(request));
                 }
+                recovery.transport_failed(now);
+                counts[1] += 1;
+                now += delay as u64;
+                assert_eq!((bypass, warm, pending), (1, 1, 1), "{row}");
+                assert_eq!(recovery.streaming_plan(now - 1, request), None, "{row}");
+                warm_up(&mut recovery, now, request);
+                let probe = recovery.streaming_plan(now, request).unwrap();
+                assert_eq!(probe.samples(), &[0.5], "{row}");
             }
             _ => panic!("unexpected reference output {row}"),
         }
     }
-    assert_eq!(counts, [30, 3960, 10]);
+    assert_eq!(counts, [10, 10]);
 }
 
-fn warmup(state: &mut Ordered, now: u64, request: Plan, pool: Pool) {
+#[test]
+fn timestamps_are_validated() {
+    for sample in [
+        0.0,
+        -0.0,
+        -0.1,
+        1.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        assert_eq!(Plan::explicit(&[sample]), Err(PlanError::InvalidTimestamp));
+    }
+    for pair in [[0.4, 0.4], [0.7, 0.6]] {
+        assert_eq!(Plan::explicit(&pair), Err(PlanError::InvalidTimestamp));
+    }
+    assert_eq!(Plan::fixed(usize::MAX), Err(PlanError::Capacity));
+    assert_eq!(Plan::explicit(&[0.1; 5]), Err(PlanError::Capacity));
+}
+
+#[test]
+fn retry_deadlines_are_inclusive_and_restart_at_probe_completion() {
+    let full = Plan::fixed(FULL).unwrap();
+    let mut state = Ordered::default();
+    let mut failure = 4;
+    state.transport_failed(failure);
+    for ms in [250, 500, 1000, 2000, 5000, 15000, 30000, 30000] {
+        let deadline = failure + ms * 1_000_000;
+        assert_eq!(state.streaming_plan(deadline - 1, full), None);
+        warm_up(&mut state, deadline, full);
+        // A request for nothing leaves the probe pending.
+        assert_eq!(
+            state.streaming_plan(deadline, Plan::default()),
+            Some(Plan::default())
+        );
+        let probe = state.streaming_plan(deadline, full).unwrap();
+        assert_eq!(probe.samples(), &[0.5]);
+        failure = deadline + 55;
+        state.transport_failed(failure);
+    }
+}
+
+#[test]
+fn warmup_counts_completed_history_and_restarts_only_on_interruption() {
+    let full = Plan::fixed(FULL).unwrap();
+    let mut state = Ordered::default();
+    state.request_warmup(false);
+    state.history_submitted();
+    state.request_warmup(true);
     for _ in 0..3 {
-        assert!(matches!(
-            state.begin(now, request, pool, None),
-            Decision::History
-        ));
+        state.request_warmup(false);
+        for _ in 0..2 {
+            assert_eq!(state.streaming_plan(0, full), Some(Plan::default()));
+        }
         state.history_submitted();
     }
+    assert_eq!(state.streaming_plan(0, full), Some(full));
 }

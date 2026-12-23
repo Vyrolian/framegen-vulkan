@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 mod common;
-use fgvk_policy::{profile::*, Decision, Pool};
+use fgvk_policy::{profile::*, Plan};
 
 const MS: u64 = 1_000_000;
 const BASE: Profile<'static> = Profile {
@@ -27,22 +27,8 @@ const BASE: Profile<'static> = Profile {
     base_fps_cap: 60,
     real_present_lead: false,
 };
-const ROOM: Context = Context {
-    capacity: 1,
-    pool: Pool {
-        minimum: 2,
-        returned: 6,
-    },
-    support: Support::Ready,
-    retirement_enabled: true,
-};
-const SMALL: Context = Context {
-    pool: Pool {
-        minimum: 2,
-        returned: 3,
-    },
-    ..ROOM
-};
+/// Generated images of BASE.
+const CAPACITY: usize = 1;
 const GROW: Profile<'static> = Profile {
     resources: Resources {
         multiplier: Multiplier::Five,
@@ -57,11 +43,17 @@ fn projected_updates_match_cpp() {
     assert!(output.status.success());
     let data = String::from_utf8(output.stdout).unwrap();
     assert_eq!(data.lines().count(), 16384);
+    let mut rows = 0;
     for row in data.lines() {
         let fields: Vec<u32> = row.split_whitespace().map(|v| v.parse().unwrap()).collect();
         let base = fields[0];
         let bits = fields[1];
-        let scenario = fields[2];
+        // The C++ outputs share the images of the lower swapchain. Compare the
+        // case where they all fit.
+        if fields[2] != 3 {
+            continue;
+        }
+        rows += 1;
         let mut current = BASE;
         current.enabled = base & 1 != 0;
         current.resources.lighter = base & 2 != 0;
@@ -83,26 +75,8 @@ fn projected_updates_match_cpp() {
         ][(bits >> 8) as usize];
         let projection = next.project(current.startup, Some(current));
         let pending = projection.pending;
-        let context = match scenario {
-            0 => Context {
-                support: Support::Missing,
-                ..SMALL
-            },
-            1 => Context {
-                support: Support::Retained,
-                ..SMALL
-            },
-            2 => SMALL,
-            _ => ROOM,
-        };
-        let d = current.update(projection.runtime, context);
+        let d = current.update(projection.runtime, CAPACITY);
         let p = d.applied;
-        let action = match d.action {
-            Action::Unchanged => 0,
-            Action::Live => 1,
-            Action::Recreate => 2,
-            Action::Restart => 3,
-        };
         let actual = [
             pending.gpu as u32,
             pending.provisioning as u32,
@@ -118,19 +92,23 @@ fn projected_updates_match_cpp() {
             p.effective_cap(),
             p.demand() as u32,
             p.reserved() as u32,
-            action,
             d.enable_changed as u32,
             d.multiplier_changed as u32,
             d.cap_changed as u32,
-            d.shape_changed as u32,
-            d.growth as u32,
             (d.replacement == Replacement::Private) as u32,
-            d.deferred as u32,
             d.restart as u32,
-            (d.replacement == Replacement::Guarded) as u32,
         ];
-        assert_eq!(actual, &fields[3..], "{row}");
+        // Left out: the action, the two reasons for a replacement and the two
+        // recreation flags, which only the C++ renderer has.
+        let expected: Vec<u32> = fields[3..]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ![14, 18, 19, 21, 23].contains(i))
+            .map(|(_, &v)| v)
+            .collect();
+        assert_eq!(actual, expected[..], "{row}");
     }
+    assert_eq!(rows, 4096);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -145,18 +123,17 @@ fn pending_restart_does_not_block_a_live_cap_or_replace_backend_identity() {
     next.base_fps_cap = 90;
     let projected = next.project(BASE.startup, Some(BASE));
     assert!(projected.pending.gpu && projected.pending.backend);
-    let mut rt = Runtime::new(BASE, ROOM, true, Lease(1));
+    let mut rt = Runtime::new(BASE, CAPACITY, Lease(1));
     let edit = rt.edit(0, projected.runtime, 2);
     assert_eq!(edit.update.replacement, Replacement::Private);
     assert_eq!(rt.applied().base_fps_cap, 90);
     assert_eq!(rt.applied().startup.backend, BASE.startup.backend);
     assert_eq!(rt.applied().device, BASE.device);
-    assert_eq!(next.for_existing_backend(BASE.device).device, BASE.device);
 }
 
 #[test]
 fn replacement_keeps_new_live_edits_and_requires_both_completion_proofs() {
-    let mut rt = Runtime::new(BASE, ROOM, true, Lease(1));
+    let mut rt = Runtime::new(BASE, CAPACITY, Lease(1));
     assert!(rt.edit(0, GROW, 2).superseded.is_none());
     let newer = Profile {
         base_fps_cap: 85,
@@ -199,21 +176,15 @@ fn replacement_keeps_new_live_edits_and_requires_both_completion_proofs() {
     let plan = rt.plan();
     assert_eq!(plan.samples().len(), 4);
     for _ in 0..3 {
-        assert!(matches!(
-            rt.admission.begin(0, plan, ROOM.pool, None),
-            Decision::History
-        ));
+        assert_eq!(rt.admission.streaming_plan(0, plan), Some(Plan::default()));
         rt.admission.history_submitted();
     }
-    assert!(matches!(
-        rt.admission.begin(1, plan, ROOM.pool, None),
-        Decision::Deliver(_)
-    ));
+    assert_eq!(rt.admission.streaming_plan(1, plan), Some(plan));
 }
 
 #[test]
 fn retry_and_reversion_return_only_prepared_candidates() {
-    let mut rt = Runtime::new(BASE, ROOM, true, Lease(1));
+    let mut rt = Runtime::new(BASE, CAPACITY, Lease(1));
     let _ = rt.edit(0, GROW, 2);
     assert_eq!(
         rt.poll(500 * MS, |_| Err("allocation"), |_| panic!()),
@@ -235,8 +206,41 @@ fn retry_and_reversion_return_only_prepared_candidates() {
 }
 
 #[test]
-fn oversize_edit_cancels_candidate_and_waits_for_protected_present() {
-    let mut rt = Runtime::new(BASE, SMALL, true, Lease(1));
+fn live_changes_clear_recovery_and_disabling_stops_it() {
+    let mut rt = Runtime::new(BASE, CAPACITY, Lease(1));
+    rt.admission.transport_failed(0);
+    let _ = rt.edit(
+        1,
+        Profile {
+            base_fps_cap: 70,
+            ..BASE
+        },
+        1,
+    );
+    // Only the warm-up of the new swapchain is left.
+    let plan = rt.plan();
+    for _ in 0..3 {
+        assert_eq!(rt.admission.streaming_plan(2, plan), Some(Plan::default()));
+        rt.admission.history_submitted();
+    }
+    assert_eq!(rt.admission.streaming_plan(2, plan), Some(plan));
+    rt.admission.transport_failed(3);
+    let _ = rt.edit(
+        4,
+        Profile {
+            enabled: false,
+            ..BASE
+        },
+        2,
+    );
+    assert_eq!(rt.plan().samples(), &[]);
+    let _ = rt.edit(5, BASE, 3);
+    assert_eq!(rt.admission.streaming_plan(6, plan), Some(Plan::default()));
+}
+
+#[test]
+fn a_new_shape_replaces_the_candidate_and_restarts_the_quiet_time() {
+    let mut rt = Runtime::new(BASE, CAPACITY, Lease(1));
     let lighter = Profile {
         resources: Resources {
             lighter: true,
@@ -248,100 +252,25 @@ fn oversize_edit_cancels_candidate_and_waits_for_protected_present() {
     let _ = rt.poll(500 * MS, |_| Ok::<_, ()>(Lease(2)), |_| Drain::BackendBusy);
     let edit = rt.edit(600 * MS, GROW, 2);
     assert_eq!(edit.superseded, Some(Lease(2)));
-    assert_eq!(edit.update.replacement, Replacement::Guarded);
-    let _ = rt.edit(950 * MS, GROW, 3);
-    assert_eq!(rt.presented(1100 * MS - 1, Present::ProtectedSuccess), None);
-    assert_eq!(rt.presented(1100 * MS, Present::Unprotected), None);
-    assert_eq!(rt.presented(1100 * MS, Present::Failed), None);
+    assert_eq!(edit.update.replacement, Replacement::Private);
+    let build = |_| Ok::<_, ()>(Lease(3));
     assert_eq!(
-        rt.presented(1100 * MS, Present::ProtectedSuboptimal),
-        Some(Recreation::Resources { revision: 2 })
-    );
-    let _ = rt.edit(1200 * MS, GROW, 4);
-    assert_eq!(rt.presented(2000 * MS, Present::ProtectedSuccess), None);
-    let _ = rt.edit(
-        2100 * MS,
-        Profile {
-            resources: Resources {
-                lighter: true,
-                ..GROW.resources
-            },
-            ..GROW
-        },
-        5,
+        rt.poll(1100 * MS - 1, build, |_| Drain::Idle),
+        Handoff::Running
     );
     assert_eq!(
-        rt.presented(2600 * MS, Present::ProtectedSuccess),
-        Some(Recreation::Resources { revision: 5 })
+        rt.poll(1100 * MS, build, |_| Drain::Idle),
+        Handoff::Committed {
+            revision: 2,
+            retired: Lease(1)
+        }
     );
-}
-
-#[test]
-fn disabled_context_has_one_enable_request_for_its_lifetime() {
-    let mut rt = Runtime::new(
-        Profile {
-            enabled: false,
-            ..BASE
-        },
-        Context {
-            support: Support::CreatedOff,
-            ..ROOM
-        },
-        true,
-        (),
-    );
-    let off = rt.applied();
-    let edit = rt.edit(0, BASE, 1);
-    assert!(!edit.update.applied.enabled);
-    assert_eq!(rt.plan().samples(), &[]);
-    let _ = rt.edit(100 * MS, off, 2);
-    assert_eq!(rt.presented(500 * MS, Present::ProtectedSuccess), None);
-    let _ = rt.edit(600 * MS, BASE, 3);
-    assert_eq!(rt.presented(1100 * MS, Present::Unprotected), None);
-    assert_eq!(
-        rt.presented(1100 * MS, Present::ProtectedSuccess),
-        Some(Recreation::Enable)
-    );
-    let _ = rt.edit(1200 * MS, off, 4);
-    let _ = rt.edit(1300 * MS, BASE, 5);
-    assert_eq!(rt.presented(1800 * MS, Present::ProtectedSuccess), None);
-}
-
-#[test]
-fn cap_only_change_clears_recovery_without_arming_recreation() {
-    let mut rt = Runtime::new(BASE, ROOM, true, Lease(1));
-    rt.admission.transport_failed(0);
-    let _ = rt.edit(
-        1,
-        Profile {
-            base_fps_cap: 70,
-            ..BASE
-        },
-        1,
-    );
-    assert!(matches!(
-        rt.admission.begin(2, rt.plan(), ROOM.pool, None),
-        Decision::History
-    ));
-    rt.admission.transport_failed(3);
-    assert!(!rt.admission.take_recreation());
-    let _ = rt.edit(
-        4,
-        Profile {
-            enabled: false,
-            ..BASE
-        },
-        2,
-    );
-    assert_eq!(rt.plan().samples(), &[]);
-    let _ = rt.edit(5, BASE, 3);
-    rt.admission.transport_failed(6);
-    assert!(rt.admission.take_recreation());
+    assert_eq!(rt.applied(), GROW);
 }
 
 #[test]
 fn transient_reload_strings_can_expire_before_commit() {
-    let mut rt: Runtime<'static, _> = Runtime::new(BASE, ROOM, true, Lease(1));
+    let mut rt: Runtime<'static, _> = Runtime::new(BASE, CAPACITY, Lease(1));
     {
         let temporary = String::from("other gpu");
         let mut requested = GROW;
@@ -369,21 +298,13 @@ fn a_target_rate_grows_the_images_and_keeps_the_fixed_plan() {
     // Presents that cannot be resampled still show evenly placed outputs.
     assert_eq!(target.plan(4), BASE.plan(4));
 
-    let context = Context {
-        capacity: BASE.reserved(),
-        ..ROOM
-    };
-    let update = BASE.update(target, context);
+    let update = BASE.update(target, BASE.reserved());
     assert_eq!(update.replacement, Replacement::Private);
     assert_eq!(update.applied.resources, BASE.resources);
-    let grown = Context {
-        capacity: target.reserved(),
-        ..ROOM
-    };
     let mut faster = target;
     faster.resources.target = 165;
-    let update = target.update(faster, grown);
+    let update = target.update(faster, target.reserved());
     assert_eq!(update.replacement, Replacement::None);
-    assert_eq!(update.action, Action::Live);
+    assert!(update.multiplier_changed);
     assert_eq!(update.applied.resources.target, 165);
 }

@@ -2,10 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 use fgvk_config::{config_path, Config, Identity, Match, Watch};
-use fgvk_policy::{
-    profile::{Context, Multiplier, Output, Replacement, Runtime, Support},
-    Pool,
-};
+use fgvk_policy::profile::{Multiplier, Output, Replacement, Runtime};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -268,20 +265,7 @@ fn failed_reload_preserves_snapshot_and_same_stamp_is_retryable() {
     let mut w = Watch::open(env(&[("FGVK_CONFIG", path.to_str().unwrap())])).unwrap();
     let initial = w.snapshot().entries()[1].clone();
     let start = initial.profile();
-    let mut rt = Runtime::new(
-        start,
-        Context {
-            support: Support::Ready,
-            capacity: 2,
-            pool: Pool {
-                minimum: 3,
-                returned: 7,
-            },
-            retirement_enabled: true,
-        },
-        true,
-        (),
-    );
+    let mut rt = Runtime::new(start, 2, ());
     assert!(!w.poll(0, false).unwrap());
     write("version=2\n[[profile]", 20);
     assert!(!w.poll(249_999_999, false).unwrap());

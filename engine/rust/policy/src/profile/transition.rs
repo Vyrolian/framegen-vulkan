@@ -1,54 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-use super::{Context, Key, Profile, Replacement, Resources, Support, Update};
+use super::{Key, Profile, Replacement, Resources, Update};
 use crate::{pacing::Pacer, Ordered, Plan};
 
 const QUIET_NS: u64 = 500_000_000;
 const RETRY_NS: u64 = 5_000_000_000;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Recreation {
-    Enable,
-    Resources { revision: u64 },
-}
-
-/// The transport must establish retirement protection on this present.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Present {
-    Failed,
-    Unprotected,
-    ProtectedSuccess,
-    ProtectedSuboptimal,
-}
-
-#[derive(Default)]
-enum Signal {
-    #[default]
-    Idle,
-    Armed(u64),
-    Spent,
-}
-
-impl Signal {
-    fn arm(now: u64) -> Self {
-        Self::Armed(now.saturating_add(QUIET_NS))
-    }
-    fn fire(&mut self, now: u64) -> bool {
-        if matches!(*self, Self::Armed(at) if now >= at) {
-            *self = Self::Spent;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-struct Request {
-    key: Key,
-    revision: u64,
-    signal: Signal,
-}
 
 enum Stage<T> {
     Waiting(u64),
@@ -90,30 +47,24 @@ pub enum Drain {
 /// Construction is synchronous. The borrow prevents a reload during prepare.
 pub struct Runtime<'a, T> {
     applied: Profile<'a>,
-    context: Context,
-    ordered: bool,
+    capacity: usize,
     active: T,
     candidate: Option<Candidate<T>>,
-    request: Option<Request>,
-    enable: Signal,
     pub pacing: Pacer,
     pub admission: Ordered,
 }
 
 impl<'a, T> Runtime<'a, T> {
-    pub fn new(profile: Profile<'a>, context: Context, ordered: bool, active: T) -> Self {
+    pub fn new(profile: Profile<'a>, capacity: usize, active: T) -> Self {
         let mut admission = Ordered::default();
-        if profile.active() && context.support == Support::Ready {
+        if profile.active() {
             admission.request_warmup(true);
         }
         Self {
             applied: profile,
-            context,
-            ordered,
+            capacity,
             active,
             candidate: None,
-            request: None,
-            enable: Signal::Idle,
             pacing: Pacer::default(),
             admission,
         }
@@ -136,35 +87,7 @@ impl<'a, T> Runtime<'a, T> {
     }
 
     pub fn plan(&self) -> Plan {
-        self.applied.plan(self.context.capacity)
-    }
-
-    /// Call only for a swapchain known to have been created disabled.
-    fn request_enable(&mut self, now_ns: u64, wanted: bool) {
-        match (&self.enable, wanted) {
-            (Signal::Idle, true) => self.enable = Signal::arm(now_ns),
-            (Signal::Armed(_), false) => self.enable = Signal::Idle,
-            _ => {}
-        }
-    }
-
-    pub fn presented(&mut self, now_ns: u64, result: Present) -> Option<Recreation> {
-        if !matches!(
-            result,
-            Present::ProtectedSuccess | Present::ProtectedSuboptimal
-        ) {
-            return None;
-        }
-        if self.enable.fire(now_ns) {
-            return Some(Recreation::Enable);
-        }
-        let request = self.request.as_mut()?;
-        request
-            .signal
-            .fire(now_ns)
-            .then_some(Recreation::Resources {
-                revision: request.revision,
-            })
+        self.applied.plan(self.capacity)
     }
 
     fn discard_candidate(&mut self) -> Option<T> {
@@ -175,15 +98,10 @@ impl<'a, T> Runtime<'a, T> {
     }
 
     pub fn edit(&mut self, now_ns: u64, next: Profile<'_>, revision: u64) -> Edit<'a, T> {
-        let mut next = next;
-        if self.context.support == Support::CreatedOff {
-            self.request_enable(now_ns, next.active());
-            next.enabled = false;
-        }
-        let update = self.applied.update(next, self.context);
+        let update = self.applied.update(next, self.capacity);
         let mut superseded = None;
         if update.replacement == Replacement::Private {
-            let key = next.private_key();
+            let key = next.key();
             match &mut self.candidate {
                 Some(old) if old.key == key => {
                     old.revision = revision;
@@ -203,36 +121,20 @@ impl<'a, T> Runtime<'a, T> {
             superseded = self.discard_candidate();
         }
 
-        let key = next.active_key();
-        if update.replacement != Replacement::Guarded || key == self.applied.active_key() {
-            self.request = None;
-        } else if self.request.as_ref().map(|old| old.key) != Some(key) {
-            self.request = Some(Request {
-                key,
-                revision,
-                signal: Signal::arm(now_ns),
-            });
-        }
-
         let enabling = !self.applied.active() && update.applied.active();
         let disabling = self.applied.active() && !update.applied.active();
         self.applied = update.applied;
-        if self.context.support == Support::Ready {
-            if update.cap_changed || enabling || disabling {
-                self.pacing = Pacer::default();
-            }
-            if update.multiplier_changed || update.cap_changed || enabling {
-                self.admission.reset_recovery();
-            }
-            if disabling {
-                self.admission.disable();
-            }
-            if enabling {
-                self.admission.request_warmup(true);
-            }
-            if self.ordered && self.applied.active() && (enabling || update.multiplier_changed) {
-                self.admission.arm_recreation();
-            }
+        if update.cap_changed || enabling || disabling {
+            self.pacing = Pacer::default();
+        }
+        if update.multiplier_changed || update.cap_changed || enabling {
+            self.admission.reset_recovery();
+        }
+        if disabling {
+            self.admission.disable();
+        }
+        if enabling {
+            self.admission.request_warmup(true);
         }
         Edit { update, superseded }
     }
@@ -274,7 +176,7 @@ impl<'a, T> Runtime<'a, T> {
         };
         let retired = core::mem::replace(&mut self.active, value);
         self.applied.resources = resources;
-        self.context.capacity = key.capacity;
+        self.capacity = key.capacity;
         self.admission.reset_recovery();
         self.admission.request_warmup(true);
         self.pacing = Pacer::default();

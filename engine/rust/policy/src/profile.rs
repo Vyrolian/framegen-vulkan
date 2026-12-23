@@ -4,8 +4,8 @@
 //! Policy projection after the configuration owner validates and matches a
 //! profile. Names, paths and GPU identifiers borrow the owner's snapshots.
 mod transition;
-use crate::{Plan, Pool};
-pub use transition::{Drain, Edit, Handoff, Present, Recreation, Runtime};
+use crate::Plan;
+pub use transition::{Drain, Edit, Handoff, Runtime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Multiplier {
@@ -135,10 +135,6 @@ impl<'a> Profile<'a> {
         Projection { runtime, pending }
     }
 
-    pub fn for_existing_backend(self, device: Device<'a>) -> Self {
-        Self { device, ..self }
-    }
-
     pub fn active(self) -> bool {
         self.startup.provisioned && self.enabled
     }
@@ -164,24 +160,20 @@ impl<'a> Profile<'a> {
         }
     }
 
-    fn key(self, capacity: usize) -> Key {
+    fn key(self) -> Key {
         Key {
-            capacity,
+            capacity: self.reserved(),
             scale: self.resources.scale,
             lighter: self.resources.lighter,
             target: self.resources.target > 0,
         }
     }
-    fn active_key(self) -> Key {
-        self.key(self.demand())
-    }
-    fn private_key(self) -> Key {
-        self.key(self.reserved())
-    }
 
     /// Inputs are the current swapchain profile and the process-projected
-    /// request. Keep pending resource changes separate from live fields.
-    pub fn update(self, next: Profile<'_>, context: Context) -> Update<'a> {
+    /// request, and the generated images that the active resources hold. The
+    /// output worker takes one lower image at a time, so growth never depends
+    /// on the lower swapchain. Keep pending resource changes separate from live fields.
+    pub fn update(self, next: Profile<'_>, capacity: usize) -> Update<'a> {
         let projected = next.project(self.startup, Some(self));
         // Only the startup snapshot is retained. A temporary parsed reload
         // may be dropped immediately after this edit, even during a handoff.
@@ -193,126 +185,61 @@ impl<'a> Profile<'a> {
             base_fps_cap: next.base_fps_cap,
             real_present_lead: next.real_present_lead,
         };
-        let mut restart = projected.pending != Pending::default();
-        let old = self.private_key();
-        let new = applied.private_key();
-        let shape_changed = old.scale != new.scale || old.lighter != new.lighter;
-        // A target of zero and any other one need different images.
-        let shape_changed = shape_changed || old.target != new.target;
-        let growth = next.demand() > context.capacity;
-        let needs_resources = shape_changed || growth;
-        let fits = !growth || context.pool.spare() >= next.demand();
-        let replace = needs_resources && !restart && fits && context.support == Support::Ready;
-        let mut deferred = false;
+        let restart = projected.pending != Pending::default();
+        let old = self.key();
+        let new = applied.key();
+        // Images follow the shape. A target of zero and any other one need
+        // different ones.
+        let shape_changed =
+            old.scale != new.scale || old.lighter != new.lighter || old.target != new.target;
+        let growth = next.demand() > capacity;
+        // A field that needs new resources keeps its old value until the
+        // replacement is committed, or for good when there is none.
         if old.scale != new.scale {
             applied.resources.scale = self.resources.scale;
-            deferred = !replace;
         }
         if old.lighter != new.lighter {
             applied.resources.lighter = self.resources.lighter;
-            deferred = !replace;
         }
         if old.target != new.target {
             applied.resources.target = self.resources.target;
-            deferred = !replace;
         }
-        if applied.demand() > context.capacity {
+        if applied.demand() > capacity {
             applied.resources.multiplier = self.resources.multiplier;
             applied.resources.target = self.resources.target;
-            deferred |= !replace;
         }
-        if !self.enabled
-            && next.enabled
-            && matches!(context.support, Support::Missing | Support::CreatedOff)
-        {
-            applied.enabled = false;
-            restart = true;
-        }
-        let enable_changed = self.enabled != applied.enabled;
-        let multiplier_changed = self.resources.multiplier != applied.resources.multiplier
-            || self.resources.target != applied.resources.target;
-        let cap_changed = self.effective_cap() != applied.effective_cap();
-        let action = if enable_changed || multiplier_changed || cap_changed || replace {
-            Action::Live
-        } else if restart {
-            Action::Restart
-        } else if deferred {
-            Action::Recreate
-        } else {
-            Action::Unchanged
-        };
-        let replacement = if replace {
-            Replacement::Private
-        } else if needs_resources
-            && !restart
-            && context.support == Support::Ready
-            && context.retirement_enabled
-        {
-            Replacement::Guarded
-        } else {
-            Replacement::None
-        };
         Update {
             applied,
-            action,
-            enable_changed,
-            multiplier_changed,
-            cap_changed,
-            shape_changed,
-            growth,
-            replacement,
+            enable_changed: self.enabled != applied.enabled,
+            multiplier_changed: self.resources.multiplier != applied.resources.multiplier
+                || self.resources.target != applied.resources.target,
+            cap_changed: self.effective_cap() != applied.effective_cap(),
+            replacement: if (shape_changed || growth) && !restart {
+                Replacement::Private
+            } else {
+                Replacement::None
+            },
             restart,
-            deferred,
         }
     }
-}
-
-/// Resources can exist on a path that cannot rebuild a private context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Support {
-    /// No internal application images were allocated at creation.
-    CreatedOff,
-    Missing,
-    Retained,
-    Ready,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Context {
-    pub capacity: usize,
-    pub pool: Pool,
-    pub support: Support,
-    pub retirement_enabled: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    Unchanged,
-    Live,
-    Restart,
-    Recreate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Replacement {
     None,
     Private,
-    Guarded,
 }
 
 #[derive(Debug)]
 #[must_use]
 pub struct Update<'a> {
     pub applied: Profile<'a>,
-    pub action: Action,
     pub enable_changed: bool,
     pub multiplier_changed: bool,
     pub cap_changed: bool,
-    pub shape_changed: bool,
-    pub growth: bool,
     pub replacement: Replacement,
+    /// Something in the request waits for the next start of the game.
     pub restart: bool,
-    pub deferred: bool,
 }
 
 impl Profile<'_> {

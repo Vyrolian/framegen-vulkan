@@ -721,11 +721,10 @@ impl Exchange {
         factory: &Factory,
         setup: &Setup,
         app: &vk::SwapchainCreateInfoKHR<'_>,
-        returned: u32,
         color: Color,
     ) -> Result<Self> {
         if let Some(profiles) = &setup.profiles {
-            let live = Live::new(factory, setup, profiles, app, returned, color)?;
+            let live = Live::new(factory, setup, profiles, app, color)?;
             return Ok(Self::Live(Box::new(live)));
         }
         let multiplier = match setup.capacity {

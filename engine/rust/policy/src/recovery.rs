@@ -19,18 +19,8 @@ enum Phase {
 }
 
 #[derive(Default)]
-enum Recreation {
-    #[default]
-    Idle,
-    Armed,
-    Failed,
-    Spent,
-}
-
-#[derive(Default)]
 pub(crate) struct Recovery {
     phase: Phase,
-    recreation: Recreation,
 }
 
 pub(crate) enum Mode {
@@ -63,39 +53,15 @@ impl Recovery {
             until_ns: now_ns.saturating_add(RETRY_MS[index] * 1_000_000),
             next_delay: (index + 1).min(RETRY_MS.len() - 1),
         };
-        if matches!(self.recreation, Recreation::Armed) {
-            self.recreation = Recreation::Failed;
-        }
     }
 
     pub fn success(&mut self) {
         if matches!(self.phase, Phase::Probe { .. }) {
             self.phase = Phase::Ready;
         }
-        if matches!(self.recreation, Recreation::Armed) {
-            self.recreation = Recreation::Idle;
-        }
     }
 
     pub fn reset(&mut self) {
         self.phase = Phase::Ready;
-        if !matches!(self.recreation, Recreation::Spent) {
-            self.recreation = Recreation::Idle;
-        }
-    }
-
-    pub fn arm(&mut self) {
-        if !matches!(self.recreation, Recreation::Spent) {
-            self.recreation = Recreation::Armed;
-        }
-    }
-
-    pub fn take_recreation(&mut self) -> bool {
-        if matches!(self.recreation, Recreation::Failed) {
-            self.recreation = Recreation::Spent;
-            true
-        } else {
-            false
-        }
     }
 }

@@ -27,68 +27,35 @@ Ignore the former `batch_hold` key in existing profiles. Use the previous defaul
 
 ## Step 1 contract
 
-Reference owners are `generated_frame_plan.hpp`, `swapchain/image_admission.hpp`, `ordered_acquire_recovery.hpp`, `inline_generation.hpp` and the call sites in `swapchain/present/{admission,delivery,generated_frames,real_frames}.cpp`. Scope starts after generation readiness. The transport must establish prior slot completion before any acquisition. Real-only decisions here describe generated work only. Preserve real presentation and distinguish a native bypass from submitting history.
+The reference owners are `generated_frame_plan.hpp` and `ordered_acquire_recovery.hpp`. Scope starts after generation readiness. The C++ image admission and its ordered timeline are not part of the Rust renderer. Its output worker acquires one lower image at a time, directly before the copy into it, so a batch of any size needs no spare lower images.
 
-### Plans and acquisition
+### Plans
 
-- Accept zero to four generated samples. Fixed requests use single-precision i / (count + 1) for i from 1 through count. Explicit samples must be finite, strictly increasing and interior to (0, 1). Reject excess admission. Full admission keeps exact bits. Partial admission redistributes evenly, including an empty result. For example, admitting two of four gives thirds.
-- Fixed uses the configured workload without a refresh-rate reduction. Preparing before the cap requires positive full configured capacity, enough images beyond the application minimum and no current pressure. Test headroom without unsigned subtraction wrapping.
-- If headroom is insufficient, preacquire in order with zero wait until full or unavailable. Success and suboptimal each transfer one image. Timeout and not-ready stop the batch and mark pressure even on partial admission. A full opportunistic batch clears pressure. Other errors propagate with every image already acquired. Ordinary pressure never starts transport backoff.
-- Otherwise acquire during delivery. Exact fit caps the shared batch budget at 50 ms. Spare capacity preserves the optional configured budget. Subtract cumulative wait before each attempt. Exhaustion stops the batch even when configured zero. Without a budget use a 100 ms safety limit per attempt. A stalled path polls only while budget remains.
-- A pending probe replaces a positive request with one midpoint after warm-up, even with insufficient headroom. Apply the exact-fit cap to that single image. The current Fixed caller provides no refresh estimate, so absent a budget the probe polls. An unavailable probe returns to native drain immediately.
-- A scheduled batch owns any preacquired images. Scheduling failure returns those images for retirement. Attached failure waits on post-copy, detached failure on application waits. A decision can transfer its images only once. The policy never closes, presents or destroys handles itself.
+- Accept zero to four generated samples. Fixed requests use single-precision i / (count + 1) for i from 1 through count. Explicit samples must be finite, strictly increasing and interior to (0, 1).
+- Fixed uses the configured workload without a refresh-rate reduction.
+- A pending probe replaces a positive request with one midpoint after warm-up.
 
 ### Ordered recovery
 
 - Only observed timeout, exhausted deadline or failed probe starts a drain. Back off for 250, 500, 1000, 2000, 5000, 15000, then 30000 ms, repeating the last delay. Before the deadline bypass without touching history. At equality request warm-up once and retain a pending probe.
 - Warm-up requires three successful history submissions. Repeated readiness requests preserve partial progress. A new interruption restarts it. Empty work and warm-up cannot consume the probe. Acquiring a probe alone does not establish delivery success. Successful probe transport clears the failure series.
-- A transition can arm one recreation request. Success before a failure disarms it. A failure while armed permits one signal for the lifetime of this swapchain. Resetting recovery discards pending retries and permissions but never replenishes a spent signal.
-- Test the state machine with injected time, including exact deadlines, failed probes, a reset after signaling and a fresh failure after recovery. Compare decisions against the reference helpers. The comparison covers policy only, excludes diagnostic counters and makes no claim about real driver execution.
+- Test the state machine with injected time, including exact deadlines, failed probes and a fresh failure after recovery. Compare decisions against the reference helpers. The comparison covers policy only, excludes diagnostic counters and makes no claim about real driver execution.
 
 ### Integration boundary
 
-The transport creates one `Ordered` per swapchain. Call `begin` once for each eligible ordered present. A native decision does no backend work. A history decision advances warm-up only after successful submission. An acquire decision exclusively borrows policy until the caller resolves or abandons it. The transport supplies all driver calls and observed completion times. Pass non-copyable lease and wait types at integration. A returned error carries prior leases for explicit retirement. Dropping a token or a result is never proof of retirement.
+The transport creates one `Ordered` per swapchain and calls `streaming_plan` once for each source. None bypasses generation without any backend work. An empty plan submits history only, and `history_submitted` advances the warm-up after that submission succeeded. Report only generated transport outcomes to recovery, as `transport_failed` and `transport_succeeded`.
 
-Resolve a batch once through `schedule`. Supply the actual remaining wait from the transport. On success the destination contains either the preacquired leases or the remaining-wait policy for delivery. Report only generated transport outcomes to recovery. No production call sites are switched yet.
-
-The gate builds a test-only C++ executable directly against the checked-out headers. It emits 30 timestamp cases, 3,960 pool and budget cases and ten retry transitions. Separate Rust tests cover ownership, error routes and pressure. Compile-fail examples check duplicate acquisition and scheduling. When changing the C++ baseline, review its changes before treating a passing comparison as compatibility evidence.
-
-## Step 2 contract for the ordered timeline
-
-The reference is `swapchain/ordered_present_timeline.hpp` and its replay cases in `tests/presentation_policy_tests.cpp`. Keep the deadline sequence separate from readiness estimation. Losing timing feedback resets the estimator without moving an already promised output. Treat source pacing as a separate producer of an optional submission deadline.
-
-### Inputs and ownership
-
-- One swapchain owns one sequence. Accept monotonic times in nanoseconds, output and refresh rates, a batch size including the real frame, generation state and an optional source deadline. Reject non-finite rates, rates outside 1 through 1000 Hz and counts outside 1 through 5 without mutating state.
-- A source serial starts a batch once. Retain at most 16 batches of five outputs. Register only submitted outputs, after backpressure. Match legacy feedback by wrapping 32-bit ID and desired time. Match staged feedback by 64-bit serial. Separate the two record types so a legacy acknowledgement cannot retire a staged output.
-- Legacy latch feedback retires an ordered prefix even if readiness data is absent. Staged acknowledgements retire individual outputs, including dropped outputs, once. Expire missing staged acknowledgements on ring reuse. Never treat a drop as a zero-duration readiness sample.
-
-### Deadlines and feedback
-
-- Truncate periods to whole nanoseconds. Space outputs by the slower of the output and display rates. With generation off use zero lead. Without observed batches reserve the longer of two refresh periods and a full batch. With observations use the maximum of the last four valid readiness samples and a queue reserve of one refresh when at most a batch is pending, three otherwise. Start unknown work at four refreshes. Cap observed readiness and reserves at 100 ms.
-- Normally choose the later of the previous target plus one interval and now plus lead. Keep the next future slot when measured work fits and at most one batch is queued. Record only the lead actually granted for feedback. Submit one refresh before the nominal lead, clamped to the source deadline and never earlier than now. The source deadline cannot pull the display target forward.
-- Each batch supplies at most one readiness sample. Staged timing uses queue completion minus that output's submission time, bounded by receipt. Legacy timing uses earliest latch minus margin relative to the first target, adding actual lead and half the margin capped to one refresh before halving. Subtract queued spacing that was not already reserved. Reject impossible clocks and samples over 100 ms.
-- A clock reversal invalidates readiness. A gap over one second discards pending observations and retains the previous estimate for one generated restart. Native warm-up cannot consume that restart allowance. Growing the admitted batch beyond the previous high-water mark triggers fresh estimation. Alternating smaller and larger batches within that limit must not repeatedly prime it.
-
-### Acceptance
-
-Replay both implementations with integer timestamps from the same synthetic trace. Compare every submission and presentation timestamp, including the first valid call after invalid inputs. Include a wrapping legacy ID, a duplicate staged acknowledgement, a dropped first output, a full ring of missing feedback, rate changes, a pause followed by history, generation toggles and a feedback disconnect. Validate deadline arithmetic without sleeping. Measure actual worker timing separately.
+The gate builds a test-only C++ executable directly against the checked-out headers. It emits ten timestamp cases and ten retry transitions.
 
 ### Absolute source cap
 
-Keep the application-side clock separate from the compositor timeline. Its reference is `RealFramePacer::schedule` and `lastLateness` in `swapchain/real_frame_pacer.hpp`. Supply the returned absolute deadline to the ordered timeline when the cap owns source return. Never sleep inside the policy.
+The reference is `RealFramePacer::schedule` and `lastLateness` in `swapchain/real_frame_pacer.hpp`. Never sleep inside the policy.
 
 - The initial capped frame returns immediately. Early calls return the reserved boundary and advance by a single truncated period. A call at or past the boundary reports the positive excess as lateness, returns immediately and reserves the next period from the arrival. No catch-up burst follows a stall.
 - A normal rate change starts a new episode. A phase-preserving rate change shifts the pending boundary by the signed difference in reciprocal rates, truncated to nanoseconds once. Avoid subtracting separately rounded periods. Disable the cap for nonpositive or nonfinite rates and clear the pending boundary. Invalid clock arithmetic must not wrap.
 - Replay the full deadline and lateness pair through startup, early and late arrivals, stalls, phase adjustments in both directions, disabling and reactivation. The adaptive cadence estimator, detached output chaining and cap ownership transitions are separate work. This clock supplies deadlines only.
 
-### Implemented boundary and test coverage
-
-`fgvk_policy::timeline::Timeline` owns the ordered sequence and a bounded estimator. An immutable `Slot` carries its own deadlines and readiness allowance. Submission consumes the slot. Start each observed source before scheduling its outputs, and report actual submission after backpressure. Invalidate readiness on a clock change and disconnect on feedback loss. A slot from a previous source or invalidated clock cannot register feedback after the boundary, even if the same serial returns. This extra guard is tested independently of the C++ caller's normal event ordering.
-
-`fgvk_policy::source::SourceClock` returns the cap deadline and lateness. A transport must decide whether this clock owns the current return deadline. A cap with no representable positive nanosecond period disables the clock. The observed timeline rejects timestamps without room for the 100 ms observation bound at the end of the unsigned clock range.
-
-The portable gate replays 9,358 additional comparisons through the C++ timing helpers and Rust. These cover 3,278 scheduling attempts with bursts, stalls, feedback changes and invalid inputs, 5,600 outputs paced by application completion and 240 cap calls paired with 240 ordered submissions. The replay writes its input trace in Cargo's test scratch directory. A mismatch reports the event and byte offset. This verifies deterministic arithmetic only. Actual compositor timing and worker costs still require runtime integration and measurement.
+`fgvk_policy::source::SourceClock` returns the cap deadline and lateness. A transport must decide whether this clock owns the current return deadline. A cap with no representable positive nanosecond period disables the clock.
 
 ## Step 2 contract for source cadence and output pacing
 
@@ -124,19 +91,19 @@ This boundary starts with a matched, validated profile. The parser, game matchin
 
 - Preserve the save independently of what can apply now. Project provisioning, image-count compatibility and backend identity from startup. Keep the current GPU selection during live edits and reuse the backend's GPU on swapchain recreation.
 - Represent only validated multipliers 2 through 5. Reserve multiplier minus one outputs while provisioned. Active demand and effective cap are both zero when generation is off. Compare the model and scale directly for resource equality. Only one pacing enum value exists in this baseline.
-- Classify pending process and swapchain changes independently of live changes. Merge unrelated edits, including pacing correction, without resetting unrelated state. An effective model or scale change, or capacity growth, can prepare privately when the backend, images, format and pool permit. Lower headroom is returned images beyond the application minimum. Existing capacity always fits. Keep incompatible fields at applied values. Enabling without resources is deferred.
-- Match the call site for resets. A changed effective cap or enable switch resets the pacer. Multiplier or effective cap changes clear transient acquisition pressure and recovery. Enabling starts three history submissions and disabling cancels warm-up. On ordered transport only enabling or an active multiplier change arms the one-shot transport permission. This last rule follows `Swapchain::updateProfile`, which is narrower than the general recovery description for cap-only changes.
+- Classify pending process and swapchain changes independently of live changes. Merge unrelated edits, including pacing correction, without resetting unrelated state. An effective model or scale change, or capacity growth, prepares privately. Existing capacity always fits, and growth never depends on the lower swapchain. Keep incompatible fields at applied values.
+- Match the call site for resets. A changed effective cap or enable switch resets the pacer. Multiplier or effective cap changes clear recovery. Enabling starts three history submissions and disabling cancels warm-up.
 
-### Private replacement and recreation
+### Private replacement
 
-- Coalesce each distinct private shape for 500 ms using reserved capacity. Equivalent requests retain their deadline and any prepared candidate, and use the latest revision. Cancel superseded work, including a reversion or a request that outgrows the pool. Return superseded leases to the owner. Preparation failure keeps the active resources and retries after five seconds.
+- Coalesce each distinct private shape for 500 ms using reserved capacity. Equivalent requests retain their deadline and any prepared candidate, and use the latest revision. Cancel superseded work, including a reversion. Return superseded leases to the owner. Preparation failure keeps the active resources and retries after five seconds.
 - Keep the candidate while the old backend or any application-device render slot remains busy. Switch only after both are idle. Apply just the committed resource fields to the latest live profile. Reset scheduling and recovery and warm three history submissions on commit. The transport must provide real completion evidence and retire replaced leases.
-- For growth requiring game-owned recreation use active demand in the key. Only a compatible context with retirement enabled may arm a resource request. After 500 ms, one successful or suboptimal retirement-protected lower present may consume it. A repeated key preserves the original revision and cannot signal twice. A distinct key starts a new quiet period. Reversion cancels it. A swapchain created disabled has a separate live-enable request, cancellable before signaling and spent permanently once signaled.
-- Compare the projection, applied fields and decision flags to the C++ helpers across mixed edits. Exercise replacement, cancellation, retry, delayed completion, reversion and both recreation permissions with injected time and non-copyable test leases.
+- The renderer never asks the application to recreate its swapchain for a profile change. Resources are allocated for the reserved capacity even while generation is off, so enabling it is always live.
+- Compare the projection, applied fields and decision flags to the C++ helpers across mixed edits. Exercise replacement, cancellation, retry, delayed completion and reversion with injected time and non-copyable test leases.
 
 ### Implemented profile boundary
 
-`fgvk_policy::profile::Runtime` owns the applied profile, private leases, ordered recovery and real pacer. The configuration owner projects each request onto the process baseline before calling `edit`. The swapchain borrows startup strings only. A temporary reload can expire while the candidate is being prepared. The transport supplies a non-copyable resource lease, build callback, drain evidence and retirement-protected presentation results. Neither a clock nor a Rust destructor establishes GPU completion.
+`fgvk_policy::profile::Runtime` owns the applied profile, private leases, ordered recovery and real pacer. The configuration owner projects each request onto the process baseline before calling `edit`. The swapchain borrows startup strings only. A temporary reload can expire while the candidate is being prepared. The transport supplies a non-copyable resource lease, build callback and drain evidence. Neither a clock nor a Rust destructor establishes GPU completion.
 
 The comparison covers 16,384 combinations of projection, resource availability, capacity and simultaneous edits. Independent tests exercise the transport contract with synthetic leases. They do not establish real Vulkan retirement safety.
 

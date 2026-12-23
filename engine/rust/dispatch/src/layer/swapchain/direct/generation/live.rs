@@ -19,10 +19,10 @@ use fgvk_policy::{
     latency::{catch_up, Predictor, Release},
     lowest::Lowest,
     pacing::{CapMode, Observation, Start},
-    profile::{Backend, Context, Device, Drain, Handoff, Profile, Runtime, Startup, Support},
+    profile::{Backend, Device, Drain, Handoff, Profile, Runtime, Startup},
     refresh::{AutoCap, Output},
     resample::{self, Grid, Limits},
-    Plan, Pool, Time,
+    Plan, Time,
 };
 use std::{
     io::Write,
@@ -30,8 +30,6 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Instant,
 };
-
-const MAX_GENERATED: u32 = 4;
 
 #[derive(Clone)]
 pub(in crate::layer) struct Profiles {
@@ -276,7 +274,6 @@ impl Live {
         setup: &Setup,
         profiles: &Profiles,
         app: &vk::SwapchainCreateInfoKHR<'_>,
-        returned: u32,
         color: Color,
     ) -> Result<Self> {
         let selected = profiles.settings.snapshot(true);
@@ -294,24 +291,10 @@ impl Live {
             profile.enabled = false;
         }
         apply_quality(&mut profile, profiles.builtin());
-        let context = Context {
-            capacity: profile.reserved(),
-            pool: Pool {
-                minimum: app.min_image_count,
-                // The shared worker holds one lower image at a time, however
-                // many outputs a source has.
-                returned: match factory.sharing {
-                    Some(_) => returned.max(app.min_image_count + MAX_GENERATED),
-                    None => returned,
-                },
-            },
-            support: Support::Ready,
-            retirement_enabled: false,
-        };
         let generator =
             Generator::create(factory, setup, color, app.image_extent, profile.resources)?;
         Ok(Self {
-            runtime: Runtime::new(profile, context, false, generator),
+            runtime: Runtime::new(profile, profile.reserved(), generator),
             profiles: profiles.clone(),
             selected,
             color,

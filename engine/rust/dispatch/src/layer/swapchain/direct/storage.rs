@@ -103,9 +103,7 @@ impl Storage {
         }
         // Every allocation is recorded at once, including those of a partial
         // setup. On error the factory calls free before rollback.
-        let lower = self.lower_images(factory, state, handle, app)?;
-        let count = lower.len() as u32;
-        for image in lower {
+        for image in self.lower_images(factory, state, handle, app)? {
             // SAFETY: a live device. The handles keep both objects.
             let (copied, presented) =
                 unsafe { (self.handles.semaphore(device)?, self.handles.fence(device)?) };
@@ -121,9 +119,7 @@ impl Storage {
             self.overlap = setup.measure.then(generation::Overlap::default);
             let color =
                 generation::color::Color::classify(app, state.origins.wine_wayland(app.surface))?;
-            self.generator = Some(generation::Exchange::create(
-                factory, setup, app, count, color,
-            )?);
+            self.generator = Some(generation::Exchange::create(factory, setup, app, color)?);
         }
         Ok(())
     }

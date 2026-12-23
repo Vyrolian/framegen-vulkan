@@ -8,7 +8,6 @@ pub(crate) const MAX: usize = 4;
 pub enum PlanError {
     Capacity,
     InvalidTimestamp,
-    ExcessAdmission,
 }
 
 /// Value data only. Copying timestamps transfers no image ownership.
@@ -60,14 +59,6 @@ impl Plan {
 
     pub(crate) fn len(self) -> usize {
         self.count.into()
-    }
-
-    pub fn admit(self, count: usize) -> Result<Self, PlanError> {
-        match count.cmp(&self.len()) {
-            core::cmp::Ordering::Greater => Err(PlanError::ExcessAdmission),
-            core::cmp::Ordering::Equal => Ok(self),
-            core::cmp::Ordering::Less => Ok(Self::even(count)),
-        }
     }
 
     pub(crate) fn midpoint() -> Self {
