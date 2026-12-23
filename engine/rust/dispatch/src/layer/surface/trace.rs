@@ -140,6 +140,8 @@ pub(super) struct Tag {
 #[derive(Default, Clone, Copy)]
 struct CopyTimes {
     scheduled: u64,
+    /// The time sent to the compositor, or zero.
+    target: u64,
     begin: u64,
     acquired: u64,
     submitted: u64,
@@ -197,8 +199,8 @@ impl Record {
         } = tag;
         write!(file,"framegen-vulkan: Rust pacing context={context} source={source} ordinal={ordinal} generated={generated} ")?;
         match self {
-            Self::Output(_, arrival, CopyTimes {scheduled, begin, acquired, submitted}, start, end, result, requested) =>
-                writeln!(file,"event=output arrival_ns={arrival} scheduled_ns={scheduled} copy_begin_ns={begin} copy_acquire_return_ns={acquired} copy_submit_return_ns={submitted} started_ns={start} finished_ns={end} result={result} feedback={}",u8::from(requested)),
+            Self::Output(_, arrival, CopyTimes {scheduled, target, begin, acquired, submitted}, start, end, result, requested) =>
+                writeln!(file,"event=output arrival_ns={arrival} scheduled_ns={scheduled} target_ns={target} copy_begin_ns={begin} copy_acquire_return_ns={acquired} copy_submit_return_ns={submitted} started_ns={start} finished_ns={end} result={result} feedback={}",u8::from(requested)),
             Self::Presented(_, time, clock, refresh, flags, sequence) =>
                 writeln!(file,"event=presented presented_ns={time} clock_id={clock} refresh_ns={refresh} flags={flags} sequence={sequence}"),
             Self::Discarded(_) => writeln!(file,"event=discarded"),
@@ -361,6 +363,10 @@ impl Trace {
             Some(ahead) => host + ahead.as_nanos() as u64,
             None => host.saturating_sub(instant.duration_since(at).as_nanos() as u64),
         };
+    }
+
+    pub(in crate::layer) fn targeted(&mut self, ns: u64) {
+        self.copy.target = ns;
     }
 
     pub(in crate::layer) fn copy_begin(&mut self) {

@@ -179,19 +179,30 @@ impl Group {
         for index in 0..outputs {
             // A live deadline starts acquisition. Keep the semaphore-backed
             // copy adjacent to its present, including the final real image.
-            if let Some(slots) = &mut show.slots {
-                self.wait_slot(slots, index, frame, show.resampled.is_some())?;
-            }
+            let slot = match &mut show.slots {
+                Some(slots) => {
+                    let watch = show.resampled.is_some();
+                    Some(self.wait_slot(slots, index, frame, watch, shown.is_some())?)
+                }
+                None => None,
+            };
             let (mut request, suboptimal) =
                 self.copy_output(frame, index, generated, index + 1 == outputs)?;
             request.metadata = self.metadata.output(index, last);
+            let mut target = 0;
             if let (Some(aim), Some(shown)) = (&self.direct.aim, &shown) {
-                request.metadata.aim(aim.at(shown.from_ns(index)));
+                target = shown.from_ns(index);
+                request.metadata.aim(aim.at(target));
+            }
+            if let Some(trace) = &mut self.direct.trace {
+                trace.targeted(target);
             }
             if let Some(targets) = &mut targets {
                 self.clock.dispatch(targets.next().ok_or(FAILED)?);
             } else {
-                self.previous_start = Some(Instant::now());
+                // The compositor holds an output sent ahead of its slot. The
+                // next ones still follow the slot.
+                self.previous_start = slot.max(Some(Instant::now()));
             }
             self.operation = if index < generated {
                 "generated-present"
@@ -327,7 +338,8 @@ impl Group {
         index: usize,
         frame: Option<&pipeline::Plan>,
         resampled: bool,
-    ) -> Result<()> {
+        held: bool,
+    ) -> Result<Instant> {
         self.operation = "recycle";
         let d = &mut self.direct;
         d.recycle()?;
@@ -338,11 +350,14 @@ impl Group {
         if let Some(trace) = &mut d.trace {
             trace.scheduled(target);
         }
-        if let Some(plan) = frame.filter(|_| resampled) {
-            plan.watch(&d.owner.device, target, &mut self.watched)?;
+        // An output with a display time is sent once it is finished.
+        if !held {
+            if let Some(plan) = frame.filter(|_| resampled) {
+                plan.watch(&d.owner.device, target, &mut self.watched)?;
+            }
+            wait_until(target);
         }
-        wait_until(target);
-        Ok(())
+        Ok(target)
     }
 
     fn copy_output(

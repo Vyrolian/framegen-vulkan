@@ -609,7 +609,7 @@ Times are only used on a display with a fixed refresh. The compositor's `wp_pres
 - The generated outputs are spread evenly over the refreshes before it. If that is not possible, the shorter gap is the one before the real output.
 - The time sent is half a refresh before the chosen one. Compositors show an output at the first refresh from its time on, so small clock errors change nothing there.
 
-This costs up to one output step plus two refreshes of latency. The worker still sends each output at its slot. If the compositor needs longer, the output is shown as soon as it can be, as without a time. With VRR the compositor reports no refresh, and outputs carry no time.
+This costs up to one output step plus two refreshes of latency. The worker sends each output as soon as it is finished, and the compositor holds it until its time. Generated outputs are sent once they are ready either way, and the real output gets one output step more notice. The slots stay the basis of the plan, so the next batch does not move. If the compositor needs longer, the output is shown as soon as it can be, as without a time. The pacing log records the time sent as `target_ns`. With VRR the compositor reports no refresh, and outputs carry no time.
 
 The time is converted to the swapchain's own time domain with `vkGetCalibratedTimestampsKHR` for each output. The driver's extension is used instead of the Wayland protocol, because a surface accepts one commit timer only and the driver may already own it. DMA-BUF output is unchanged, as it does not run in FIFO.
 
@@ -617,15 +617,17 @@ KWin 6.8.4 offers the protocol only with `KWIN_WAYLAND_SUPPORT_COMMIT_TIMING_V1=
 
 The test client in FIFO under headless KWin at 240 Hz, one run each on the RTX 4060 Laptop GPU, with 3 to 4 ms of random unevenness in the source:
 
-| Run | Times | Distance between outputs, in refreshes | Distance between real outputs, in refreshes | Send to screen, median |
-| --- | --- | --- | --- | --- |
-| 60 FPS, 2x | Off | 2 in 86% | 4 in 74% | 3.6 ms |
-| 60 FPS, 2x | Unaligned, before | 2 in 83% | 4 in 67% | 10.1 ms |
-| 60 FPS, 2x | Whole refreshes | 2 in 99.6% | 4 in 99% | 11.7 ms |
-| 84 FPS, 2x | Unaligned, before | 1 or 2 | 2, 3 or 4 | 8.0 ms |
-| 84 FPS, 2x | Whole refreshes | 1 or 2 | 2 or 3 | 12.6 ms |
-| 60 FPS, 4x | Whole refreshes | 1 in 99.6% | 4 in 99% | 12.2 ms |
-| Target 120 | Whole refreshes | 2 in 100% | 4 in 97% | 10.5 ms |
+| Run | Times | Distance between outputs, in refreshes | Distance between real outputs, in refreshes |
+| --- | --- | --- | --- |
+| 60 FPS, 2x | Off | 2 in 86% | 4 in 74% |
+| 60 FPS, 2x | Unaligned, before | 2 in 83% | 4 in 67% |
+| 60 FPS, 2x | Whole refreshes | 2 in 99.8% | 4 in 99.6% |
+| 84 FPS, 2x | Unaligned, before | 1 or 2 | 2, 3 or 4 |
+| 84 FPS, 2x | Whole refreshes | 1 or 2 | 2 or 3 |
+| 60 FPS, 4x | Whole refreshes | 1 in 100% | 4 in 100% |
+| Target 120 | Whole refreshes | 2 in 100% | 4 in 95% |
+
+Every output was shown at the refresh it was given, except at 4x, where all of them came one refresh later. 240 outputs per second leave no free refresh to catch up in. The first version for whole refreshes still sent each output at its slot. In a Cyberpunk benchmark with VSync 60 at 240 Hz with VRR off, 96.7% of its outputs were two refreshes apart, against 87% before, with none lost and a midpoint error of 166, 1964 and 2444 µs against 197, 2296 and 2637 µs. Sending early is not yet tested on a real display.
 
 84 FPS cannot be even at 240 Hz. A batch is 2.86 refreshes long, so the middle between two real outputs is often half a refresh off.
 
