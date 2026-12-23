@@ -23,7 +23,6 @@ const BASE: Profile<'static> = Profile {
     },
     enabled: true,
     base_fps_cap: 60,
-    real_present_lead: false,
 };
 /// Generated images of BASE.
 const CAPACITY: usize = 1;
@@ -219,7 +218,7 @@ fn replacement_keeps_new_live_edits_and_requires_both_completion_proofs() {
         Handoff::NativeWhileDraining
     );
     let newest = Profile {
-        real_present_lead: true,
+        base_fps_cap: 90,
         ..newer
     };
     assert!(rt.edit(501 * MS, newest, 4).superseded.is_none());

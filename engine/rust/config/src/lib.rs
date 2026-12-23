@@ -149,7 +149,6 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
         enabled: flag("frame_generation_enabled", true),
         base_fps_cap: u32::try_from(integer("base_fps_cap", 0)?)
             .map_err(|_| Error::Invalid("base_fps_cap"))?,
-        real_present_lead: legacy("real_present_lead", false),
     };
     Ok(Entry {
         name: string("name").unwrap_or("unnamed").to_owned(),
@@ -235,7 +234,6 @@ impl Config {
                 .unwrap_or("0")
                 .parse()
                 .map_err(|_| Error::Invalid("FGVK_BASE_FPS_CAP"))?,
-            real_present_lead: false,
         };
         let entry = Entry {
             name: "(environment)".into(),

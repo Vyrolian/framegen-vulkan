@@ -3,10 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! One source clock and one sequence of absolute worker targets per swapchain.
 use super::slots::MAX;
-use fgvk_policy::{
-    pacing::{CapMode, Pacer},
-    source::RateChange,
-};
+use fgvk_policy::{pacing::Pacer, source::RateChange};
 use std::{
     io::Write,
     thread,
@@ -37,13 +34,7 @@ impl Schedule {
     fn plan(&mut self, ready: u64, deadline: Option<u64>, count: usize) -> [u64; MAX] {
         let mut times = [0; MAX];
         if let Some(deadline) = deadline {
-            if let Some(batch) = self.pacer.capped(
-                ready,
-                deadline,
-                OUTPUT_HZ as f64,
-                count,
-                CapMode::DetachedFixed,
-            ) {
+            if let Some(batch) = self.pacer.capped(ready, deadline, OUTPUT_HZ as f64, count) {
                 self.planned += 1;
                 for (slot, target) in times[..count].iter_mut().zip(batch.targets()) {
                     *slot = target;

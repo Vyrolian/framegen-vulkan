@@ -59,29 +59,24 @@ The reference is `RealFramePacer::schedule` and `lastLateness` in `swapchain/rea
 
 ## Step 2 contract for source cadence and output pacing
 
-The remaining `RealFramePacer` behavior belongs to one per-swapchain pacer. Keep the cap clock, measured cadence and retained output phase separate. The transport supplies all timestamps and observed waits, including synchronous fallback completion. No policy method may query the clock. Use nanoseconds throughout. The reference call sites are `present.cpp`, `present/delivery.cpp` and `present/retirement.cpp`.
+One pacer per swapchain keeps the cap clock, the usual source interval and the last capped batch. The caller supplies all timestamps. No policy method queries the clock or waits. The Rust worker always releases the source before it shows the outputs, so the C++ paths for synchronous delivery, readiness budgets, chained batches and cap ownership have no counterpart.
 
 ### Source observations
 
-- Learn from application arrivals only. Distinguish inactive, direct Fixed and release-gated observation. Dropping observation clears cadence and any retained ready phase. Changing observation mode starts a new measurement. Consume output, acquire and real-ID completion waits once per interval. A completion wait makes a detached interval completion-paced. An unpaced miss retains the most recent paced delivery mode.
-- Collect eight intervals at a time. Direct pacing uses the midpoint of the two middle samples. A fully detached window may adjust in either direction. A mixed or synchronous window can only shorten an existing estimate. Establish the wait-excluded work baseline only from a stable window with positive work and a measured wait in every interval.
-- An interval of zero, reversed time or a gap over 250 ms invalidates the partial window. It also clears a released estimate. Direct work beyond two learned periods interrupts pacing for that interval. Eight consecutive slow intervals release the old synchronous estimate and cap ownership.
-- For faster direct work use a margin of one eighth of an output slot, clamping the multiplier to 2 through 5. Two consecutive faster intervals release the synchronous estimate. Detached pacing retunes in place and requires four intervals for modest changes above three quarters of the period. A measured acquire join hiding faster work can suppress the phase hold for sixteen batches while preserving spacing. A detached game slower than its nonbinding cap can reclaim ownership after eight slow intervals without cap batches.
-- Released producers may arrive in bursts. Use the full eight-sample mean. If the new mean exceeds the learned period by more than one sixteenth, wait for a second consecutive slower block before adopting the smaller of those two means. A cap supplies a minimum period during warm-up. Uncapped released output requires a qualified, uninterrupted measurement.
+- Learn from application arrivals only, and only while generation is active. An inactive source clears the measurement.
+- Collect eight intervals at a time and use their full mean, because sources may arrive in bursts. If the mean exceeds the learned period by more than one sixteenth, wait for a second consecutive slower block, then adopt the smaller of the two means. Anything else is adopted at once.
+- An interval of zero, reversed time or a gap over 250 ms clears the measurement.
 
 ### Batch scheduling
 
-- An accepted batch stores its first timestamp, uniform interval and bounded count. Derive each output by index. Reject output rates outside 1 through 1000 Hz. A readiness or released batch has 2 through 5 outputs. A cap-driven target clock may also have one. An unsuccessful schedule clears the retained output phase.
-- Readiness budget is the remainder of the measured period after elapsed time and the synchronous output span, capped at 50 ms. Detached delivery needs no synchronous span. Refuse readiness pacing on interruptions, unqualified work, backwards time or cap ownership except for a previously detached producer continuing detached delivery.
-- Detached batches can inherit the last output's phase. Limit a positive sub-slot hold to the interval minus its integer quarter. A full missed slot suppresses holds for sixteen further batches. Just-in-time delivery takes no hold and preserves the suppression counter. Count changes start a fresh phase. Shift the retained tail by actual readiness displacement, then rebase only for overshoot beyond half a measured slot.
-- Cap-paced outputs must span less than one source period. Honor the prior phase at equal rates across changing target counts. A detached Fixed batch may rephase at readiness up to, but excluding, one slot beyond the source deadline. Never compress overdue slots. Cold Fixed cap ownership starts immediately. After qualification it takes eight consecutive cap batches to win ownership. Rate changes clear cap ownership and ordinary restarts clear output phase.
-- Compare learned period, readiness budget, absolute deadline, lateness and every scheduled output against the C++ pacer. Include startup, jitter, stalls, mode switches, measured waits, lost readiness, count changes, release gating, completion shifts and rate changes. Use independent examples with integer clocks for the qualifying windows and the exact hold and deadline boundaries.
+- A batch has two to five outputs at one interval, and the last one belongs to the real frame.
+- `spread` divides the longer of the learned period and the cap interval evenly from the moment the batch is ready. It needs an output interval between 1 ms and 1 s.
+- `capped` places outputs inside the cap interval, with the last one at the cap deadline. A batch continues one step after the previous capped one at the same rate, but starts no earlier than it is ready. A start one step or more after the deadline is refused, and the batch is spread instead. Output rates outside 1 to 1000 Hz, or a span that does not fit the source interval, are refused too.
+- An unsuccessful or a spread batch forgets the capped one before it. So does a new cap, unless the change preserves the phase.
 
 ### Implemented cadence boundary
 
-`fgvk_policy::pacing::Pacer` owns a `SourceClock`, the measurement window and exactly one output phase. The transport calls `cap` for the application boundary, records waits before `observe`, and chooses `capped`, `released` or `ready` according to its established pacing owner. It must report actual paced delivery through `output_wait`, including an unpaced miss, and feed completion shifts through `complete`. An `OutputBatch` exposes exactly the admitted target sequence, including the final real frame.
-
-The pacer comparison runs 9,600 synthetic application presents through both implementations across six delivery paths and four configured multipliers. It checks the cap return time, lateness, learned period, synchronous and detached readiness budgets, acceptance, output interval and all output targets on every turn. The Rust implementation also rejects timestamp overflow. The test-only C++ reader takes integer observations from Cargo's `pacer.trace` file and never sleeps.
+`fgvk_policy::pacing::Pacer` is the implementation. The parity test replays 3,200 synthetic application presents through it and the C++ pacer, for both ways to place outputs, and compares the cap return time, lateness, learned period and every output target. The Rust implementation also rejects timestamp overflow.
 
 ## Step 3 contract for live profile changes
 

@@ -18,7 +18,6 @@ use fgvk_policy::{
     beat::Pace,
     latency::{catch_up, Predictor, Release},
     lowest::Lowest,
-    pacing::{CapMode, Observation, Start},
     profile::{Device, Drain, Handoff, Pending, Profile, Resources, Runtime},
     refresh::{AutoCap, Output},
     resample::{self, Grid, Limits},
@@ -314,7 +313,6 @@ impl Live {
             }
             profile.enabled = runtime.enabled;
             profile.base_fps_cap = runtime.base_fps_cap;
-            profile.real_present_lead = runtime.real_present_lead;
         } else {
             profile.enabled = false;
         }
@@ -517,14 +515,7 @@ impl Live {
                 exact,
             });
         self.batch = self.resample(started.unwrap_or(now), limits);
-        self.runtime.pacing.observe(
-            now.ns(),
-            if p.active() {
-                Observation::Released
-            } else {
-                Observation::Inactive
-            },
-        );
+        self.runtime.pacing.observe(now.ns(), p.active());
         Turn {
             arrival: release::instant(now),
             deadline: (interval > 0 && !gated && !exact && due > now)
@@ -820,16 +811,10 @@ impl Live {
         // Only a present ahead of its deadline spaces its outputs inside the
         // cap interval. A slower source keeps its learned cadence.
         let plan = deadline.and_then(|at| {
-            pacer.capped(
-                now,
-                release::time(at).ns(),
-                cap * outputs as f64,
-                outputs,
-                CapMode::DetachedFixed,
-            )
+            pacer.capped(now, release::time(at).ns(), cap * outputs as f64, outputs)
         });
         let capped = plan.is_some();
-        let plan = plan.or_else(|| pacer.released(now, period, outputs, Start::JustInTime));
+        let plan = plan.or_else(|| pacer.spread(now, period, outputs));
         if let Some(batch) = plan {
             for (slot, target) in targets.iter_mut().zip(batch.targets()) {
                 *slot = release::instant(Time::from_ns(target));
@@ -849,7 +834,6 @@ impl Live {
                 );
             }
             self.runtime.admission.transport_succeeded();
-            self.runtime.pacing.complete(release::now().ns(), 0);
         }
     }
 

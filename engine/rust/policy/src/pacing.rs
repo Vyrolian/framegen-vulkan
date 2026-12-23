@@ -1,40 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Application cadence, output ownership and retained batch phase.
-//! The transport supplies monotonic nanoseconds and performs actual waits.
-mod cadence;
+//! The source cap, the usual source interval, and output times for a fixed
+//! multiplier. The caller supplies monotonic nanoseconds and performs all
+//! waits.
 use crate::source::{Deadline, RateChange, SourceClock};
-use cadence::{Cadence, WINDOW};
 
 const MAX_OUTPUTS: usize = crate::plan::MAX + 1;
+/// Intervals in one measurement.
+const WINDOW: usize = 8;
+/// A longer interval is a pause.
+const PAUSE: u64 = 250_000_000;
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Observation {
-    Inactive,
-    Direct { outputs: usize },
-    Released,
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Start {
-    Chained,
-    JustInTime,
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Delivery {
-    Synchronous,
-    Detached(Start),
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum CapMode {
-    Fixed,
-    DetachedFixed,
-    Target,
-}
-
+/// Evenly spaced output times. The last one belongs to the real frame.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use]
 pub struct OutputBatch {
@@ -53,43 +31,72 @@ impl OutputBatch {
         })
     }
 
-    pub fn interval_ns(&self) -> u64 {
-        self.interval
-    }
-
-    pub fn targets(&self) -> impl ExactSizeIterator<Item = u64> + DoubleEndedIterator + '_ {
-        (0..self.count).map(|i| self.first + self.interval * i as u64)
-    }
-
-    pub fn real_ns(&self) -> u64 {
+    fn last(&self) -> u64 {
         self.first + self.interval * (self.count - 1) as u64
     }
+
+    pub fn targets(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        (0..self.count).map(|i| self.first + self.interval * i as u64)
+    }
 }
 
+/// The usual source interval, from blocks of eight arrivals. The mean of a
+/// block is right for a source that presents in bursts, unlike the median.
 #[derive(Default)]
-struct Retained {
+struct Cadence {
+    at: Option<u64>,
+    intervals: [u64; WINDOW],
     count: usize,
-    tail: u64,
-    hold: u64,
-    suppress: usize,
+    /// Zero until the first full block.
+    period: u64,
+    /// The mean of a slower block that waits for a second one.
+    slower: Option<u64>,
 }
 
-#[derive(Default)]
-enum Phase {
-    #[default]
-    Idle,
-    Detached(Retained),
-    Capped {
-        hz: f64,
-        tail: u64,
-    },
+impl Cadence {
+    fn observe(&mut self, now: u64) {
+        let Some(previous) = self.at.replace(now) else {
+            return;
+        };
+        let elapsed = now.saturating_sub(previous);
+        if !(1..=PAUSE).contains(&elapsed) {
+            *self = Self {
+                at: self.at,
+                ..Self::default()
+            };
+            return;
+        }
+        self.intervals[self.count] = elapsed;
+        self.count += 1;
+        if self.count < WINDOW {
+            return;
+        }
+        self.count = 0;
+        let mean = self.intervals.iter().sum::<u64>() / WINDOW as u64;
+        if self.period > 0 && mean > self.period + self.period / 16 {
+            // One slow block can be a hitch. Two in a row are a new rate.
+            if let Some(earlier) = self.slower.replace(mean) {
+                self.period = earlier.min(mean);
+            }
+        } else {
+            self.period = mean;
+            self.slower = None;
+        }
+    }
+}
+
+/// The last batch that was spaced inside the cap.
+#[derive(Clone, Copy)]
+struct Tail {
+    hz: f64,
+    at: u64,
 }
 
 #[derive(Default)]
 pub struct Pacer {
     clock: SourceClock,
     cadence: Cadence,
-    phase: Phase,
+    tail: Option<Tail>,
 }
 
 fn period(hz: f64) -> u64 {
@@ -97,8 +104,9 @@ fn period(hz: f64) -> u64 {
 }
 
 impl Pacer {
+    /// The next batch does not continue the one before.
     pub fn reset_outputs(&mut self) {
-        self.phase = Phase::Idle;
+        self.tail = None;
     }
 
     pub fn cap(&mut self, now_ns: u64, hz: f64, change: RateChange) -> Deadline {
@@ -106,173 +114,59 @@ impl Pacer {
         let deadline = self.clock.schedule(now_ns, hz, change);
         match self.clock.rate() {
             None if old.is_some() => *self = Self::default(),
-            None if !matches!(self.phase, Phase::Detached(_)) => self.reset_outputs(),
-            Some(rate) if old != Some(rate) => {
-                self.cadence.cap = Default::default();
-                if old.is_none() || change == RateChange::Restart {
-                    self.reset_outputs();
-                }
+            None => self.reset_outputs(),
+            rate if old.is_none() || old != rate && change == RateChange::Restart => {
+                self.reset_outputs()
             }
             _ => {}
         }
         deadline
     }
 
-    pub fn observe(&mut self, now_ns: u64, observation: Observation) {
-        self.cadence.observe(
-            now_ns,
-            observation,
-            self.clock.rate().map(period),
-            &mut self.phase,
-        );
+    /// Call once per source. An inactive source has no cadence.
+    pub fn observe(&mut self, now_ns: u64, active: bool) {
+        if active {
+            self.cadence.observe(now_ns);
+        } else {
+            self.cadence = Cadence::default();
+        }
     }
 
     pub fn learned_period_ns(&self) -> Option<u64> {
         (self.cadence.period > 0).then_some(self.cadence.period)
     }
 
-    /// None denotes an unpaced turn. Keep evidence of the last paced route.
-    pub fn output_wait(&mut self, ns: u64, paced: Option<Delivery>) {
-        self.cadence.waits.total = ns;
-        let detached = matches!(paced, Some(Delivery::Detached(_)));
-        if !detached && matches!(self.phase, Phase::Detached(_)) {
-            self.reset_outputs();
-        }
-        if paced.is_some() {
-            self.cadence.detached = detached;
-        }
-    }
-
-    pub fn acquire_wait(&mut self, ns: u64) {
-        let w = &mut self.cadence.waits;
-        w.total = w.total.saturating_add(ns);
-        w.acquire = w.acquire.saturating_add(ns);
-    }
-
-    pub fn completion_wait(&mut self, ns: u64) {
-        let w = &mut self.cadence.waits;
-        w.total = w.total.saturating_add(ns);
-        w.completion = ns > 0;
-    }
-
-    pub fn readiness_ns(&self, now_ns: u64, count: usize, delivery: Delivery) -> u64 {
-        let c = &self.cadence;
-        let Some(elapsed) = c.at.and_then(|at| now_ns.checked_sub(at)) else {
-            return 0;
-        };
-        let synchronous = delivery == Delivery::Synchronous;
-        if c.interrupted
-            || !(1..=MAX_OUTPUTS).contains(&count)
-            || (c.cap.owns && (synchronous || !c.detached))
-        {
-            return 0;
-        }
-        let span = if synchronous {
-            c.period / count as u64 * (count - 1) as u64
-        } else {
-            0
-        };
-        (c.period - span).saturating_sub(elapsed).min(50_000_000)
-    }
-
-    pub fn ready(&mut self, now_ns: u64, count: usize, delivery: Delivery) -> Option<OutputBatch> {
-        let period = if self.readiness_ns(now_ns, count, delivery) > 0 {
-            self.cadence.period
-        } else {
-            0
-        };
-        self.space(now_ns, period, count, delivery)
-    }
-
-    pub fn released(
+    /// Divide the usual source interval evenly from now on. The cap's
+    /// interval is the least it can be.
+    pub fn spread(
         &mut self,
         now_ns: u64,
         cap_interval_ns: u64,
         count: usize,
-        start: Start,
     ) -> Option<OutputBatch> {
-        let period = if self.cadence.qualified && !self.cadence.interrupted {
-            cap_interval_ns.max(self.cadence.period)
-        } else {
-            cap_interval_ns
-        };
-        self.space(now_ns, period, count, Delivery::Detached(start))
-    }
-
-    fn space(
-        &mut self,
-        now: u64,
-        period: u64,
-        count: usize,
-        delivery: Delivery,
-    ) -> Option<OutputBatch> {
-        let previous = core::mem::take(&mut self.phase);
+        self.reset_outputs();
         if !(2..=MAX_OUTPUTS).contains(&count) {
             return None;
         }
-        let interval = period / count as u64;
+        let interval = cap_interval_ns.max(self.cadence.period) / count as u64;
         if !(1_000_000..=1_000_000_000).contains(&interval) {
             return None;
         }
-        let Delivery::Detached(start) = delivery else {
-            return OutputBatch::new(now, interval, count);
-        };
-        let mut hold = 0;
-        let mut suppress = 0;
-        if let Phase::Detached(p) = previous {
-            if count == p.count {
-                suppress = p.suppress;
-                if start == Start::Chained {
-                    if suppress > 0 {
-                        suppress -= 1;
-                    } else {
-                        let ahead = p.tail.checked_add(interval)?.saturating_sub(now);
-                        if ahead >= interval {
-                            suppress = 2 * WINDOW;
-                        } else {
-                            hold = ahead.min(interval - interval / 4);
-                        }
-                    }
-                }
-            }
-        }
-        let batch = OutputBatch::new(now.checked_add(hold)?, interval, count)?;
-        self.phase = Phase::Detached(Retained {
-            count,
-            tail: batch.real_ns(),
-            hold,
-            suppress,
-        });
-        Some(batch)
+        OutputBatch::new(now_ns, interval, count)
     }
 
-    /// The worker reports zero shift for just-in-time delivery.
-    pub fn complete(&mut self, last_ns: u64, shift_ns: i64) {
-        match &mut self.phase {
-            Phase::Idle => {}
-            Phase::Capped { tail, .. } => *tail = tail.saturating_add_signed(shift_ns),
-            Phase::Detached(p) => {
-                p.tail = p.tail.saturating_add_signed(shift_ns);
-                if last_ns.saturating_sub(p.tail) > self.cadence.period / (2 * p.count) as u64 {
-                    p.tail = last_ns;
-                }
-            }
-        }
-    }
-
+    /// Outputs at `hz` inside the cap's interval. The last one is due at the
+    /// deadline, or continues the batch before. None is a batch that is
+    /// ready one output too late for that.
     pub fn capped(
         &mut self,
         ready_ns: u64,
         deadline_ns: u64,
         hz: f64,
         count: usize,
-        mode: CapMode,
     ) -> Option<OutputBatch> {
-        let previous = core::mem::take(&mut self.phase);
-        if !(1.0..=1000.0).contains(&hz)
-            || !(1..=MAX_OUTPUTS).contains(&count)
-            || (count == 1 && mode != CapMode::Target)
-        {
+        let previous = self.tail.take();
+        if !(1.0..=1000.0).contains(&hz) || !(2..=MAX_OUTPUTS).contains(&count) {
             return None;
         }
         let source = period(self.clock.rate()?);
@@ -282,38 +176,29 @@ impl Pacer {
             return None;
         }
         // A synthetic test clock can start at zero, before a nominal first
-        // slot. A detached Fixed batch may still rephase at readiness.
-        let latest = i128::from(deadline_ns) - i128::from(span);
-        let mut first = latest;
-        let detached = mode == CapMode::DetachedFixed;
-        if let Phase::Capped { hz: old, tail } = previous {
-            let next = i128::from(tail) + i128::from(interval);
-            if hz == old && next > i128::from(deadline_ns) - i128::from(source) {
-                first = if detached {
-                    next.max(latest)
-                } else {
-                    next.min(latest)
-                };
+        // slot.
+        let deadline = i128::from(deadline_ns);
+        let interval_ns = i128::from(interval);
+        let mut first = deadline - i128::from(span);
+        if let Some(tail) = previous.filter(|tail| tail.hz == hz) {
+            let next = i128::from(tail.at) + interval_ns;
+            if next > deadline - i128::from(source) {
+                first = first.max(next);
             }
         }
-        if detached {
-            first = first.max(i128::from(ready_ns));
-            if first >= i128::from(deadline_ns) + i128::from(interval) {
-                return None;
-            }
+        let first = first.max(i128::from(ready_ns));
+        if first >= deadline + interval_ns {
+            return None;
         }
         let first = u64::try_from(first).ok()?;
-        if first < ready_ns || matches!(previous,Phase::Capped{tail,..} if first <= tail) {
+        if previous.is_some_and(|tail| first <= tail.at) {
             return None;
         }
         let batch = OutputBatch::new(first, interval, count)?;
-        self.phase = Phase::Capped {
+        self.tail = Some(Tail {
             hz,
-            tail: batch.real_ns(),
-        };
-        if mode != CapMode::Target {
-            self.cadence.used_cap();
-        }
+            at: batch.last(),
+        });
         Some(batch)
     }
 }
