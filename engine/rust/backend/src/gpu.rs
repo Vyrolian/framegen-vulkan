@@ -76,6 +76,10 @@ struct Bound {
     constants: Constants,
     barriers: Vec<vk::ImageMemoryBarrier<'static>>,
     groups: vk::Extent2D,
+    /// Where the uniform buffer holds the group count instead.
+    indirect: Option<u64>,
+    /// Writes such group counts.
+    commands: bool,
 }
 
 pub struct Resources {
@@ -118,6 +122,7 @@ pub fn barrier(
 }
 
 const COMPUTE: vk::PipelineStageFlags = vk::PipelineStageFlags::COMPUTE_SHADER;
+const COMMAND: usize = size_of::<vk::DispatchIndirectCommand>();
 
 fn memory_type(
     memory: &vk::PhysicalDeviceMemoryProperties,
@@ -172,9 +177,11 @@ impl Resources {
         let d = &self.device;
         // SAFETY: each handle is stored before the next fallible step.
         unsafe {
-            let info = vk::BufferCreateInfo::default()
-                .size(size)
-                .usage(vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER);
+            let info = vk::BufferCreateInfo::default().size(size).usage(
+                vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER,
+            );
             self.uniforms = d.create_buffer(&info, None)?;
             let need = d.get_buffer_memory_requirements(self.uniforms);
             let flags =
@@ -500,6 +507,11 @@ impl Resources {
                 .set_layouts(&layouts);
             d.allocate_descriptor_sets(&info)?
         };
+        let written = |table| {
+            passes
+                .iter()
+                .any(|p| p.indirect.is_some_and(|i| i.0 == table))
+        };
         for (pass, set) in passes.iter().zip(sets) {
             let view = |&image: &usize| vk::DescriptorImageInfo {
                 image_view: self.views[image],
@@ -583,6 +595,10 @@ impl Resources {
                 constants: pass.constants,
                 barriers,
                 groups: pass.groups,
+                indirect: pass.indirect.map(|(table, command)| {
+                    u64::from(self.tables[table].0) + (command * COMMAND) as u64
+                }),
+                commands: matches!(pass.constants, Constants::Buffer(table) if written(table)),
             });
         }
         Ok(())
@@ -675,7 +691,21 @@ impl Resources {
             // SAFETY: recording is the caller's contract. Sets, pipelines and
             // images all live as long as self.
             unsafe {
-                d.cmd_pipeline_barrier(command, COMPUTE, COMPUTE, none, &[], &[], &barriers);
+                // The last pair may still read the commands that this one writes.
+                let [mut from, mut to] = [COMPUTE; 2];
+                let mut memory = Vec::new();
+                if passes.iter().any(|p| p.commands) {
+                    from |= vk::PipelineStageFlags::DRAW_INDIRECT;
+                }
+                if passes.iter().any(|p| p.indirect.is_some()) {
+                    to |= vk::PipelineStageFlags::DRAW_INDIRECT;
+                    memory.push(
+                        vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ),
+                    );
+                }
+                d.cmd_pipeline_barrier(command, from, to, none, &memory, &[], &barriers);
                 for pass in passes {
                     let pipeline = &self.pipelines[pass.program];
                     let offsets: Vec<_> = match pass.constants {
@@ -701,7 +731,11 @@ impl Resources {
                     // barrier, so nothing separates the two dispatches.
                     for handle in [pipeline.main].into_iter().chain(pipeline.second) {
                         d.cmd_bind_pipeline(command, bind, handle);
-                        d.cmd_dispatch(command, pass.groups.width, pass.groups.height, 1);
+                        if let Some(offset) = pass.indirect {
+                            d.cmd_dispatch_indirect(command, self.uniforms, offset);
+                        } else {
+                            d.cmd_dispatch(command, pass.groups.width, pass.groups.height, 1);
+                        }
                     }
                 }
             }

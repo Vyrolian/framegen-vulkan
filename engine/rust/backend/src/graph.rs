@@ -54,7 +54,8 @@ pub enum Constants {
     /// This many of Graph::tables, from this one on.
     Tables(usize, usize),
     /// One of Graph::tables as a storage buffer: matrices load from it, and
-    /// every invocation may read another part of it.
+    /// every invocation may read another part of it. Or the pass writes the
+    /// commands of later passes there.
     Buffer(usize),
 }
 
@@ -85,6 +86,9 @@ pub struct Pass<P> {
     pub samplers: Vec<Sampler>,
     pub constants: Constants,
     pub groups: vk::Extent2D,
+    /// One of Graph::tables and a command in it that an earlier pass writes. It
+    /// replaces `groups`, and may be zero to start nothing.
+    pub indirect: Option<(usize, usize)>,
 }
 
 /// Index into Graph::passes for each phase. Shorter lists repeat.
@@ -253,6 +257,13 @@ pub(crate) mod tests {
                 run(&graph.shared, frame);
                 run(finish, frame);
             }
+        }
+        // A command is written before the passes that follow it.
+        for (table, command) in graph.passes.iter().filter_map(|p| p.indirect) {
+            assert!(graph.tables[table].len() >= 3 * (command + 1));
+            let steps = graph.pair.iter().chain(&graph.shared).flatten();
+            let mut writes = steps.flatten().map(|&p| graph.passes[p].constants);
+            assert!(writes.any(|c| c == Constants::Buffer(table)));
         }
         let used: BTreeSet<_> = graph
             .passes

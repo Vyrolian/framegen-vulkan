@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
+#include "draw_parts.glsl"
+// Decides which variants of the synthesis have workgroups to draw. A variant
+// without any is not started at all.
+layout(local_size_x=1) in;
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=32) uniform texture2D competingMotion;
+layout(std430,binding=64) writeonly buffer Commands { uint groups[]; };
+
+void command(int index,bool used){
+    groups[3*index]=used?40u:0u;
+    groups[3*index+1]=90u;
+    groups[3*index+2]=1u;
+}
+void main(){
+    ivec2 last=textureSize(sampler2D(competingMotion,nearestEdge),0)-1;
+    vec4 scene=texelFetch(sampler2D(competingMotion,nearestEdge),last,0);
+    vec4 left=texelFetch(sampler2D(competingMotion,nearestEdge),leftPanel,0);
+    vec4 right=texelFetch(sampler2D(competingMotion,nearestEdge),rightPanel,0);
+    bool plain=plainMotion(scene,left,right);
+    bool ordinary=plain && scene.x==MOTION,turn=plain && isPan(scene);
+    bool panels=hasPanel(left) || hasPanel(right);
+    command(0,ordinary);
+    command(1,turn);
+    // Everything else, with a variant for turns and without one.
+    command(2,panels || !(ordinary || turn));
+    command(3,panels || !ordinary);
+}

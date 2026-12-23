@@ -56,12 +56,12 @@ The initial commands move the generator's own images to `GENERAL`, clear those t
 A model is plain data. Tests check it without a GPU.
 
 - An *image* has a size, a format and an origin: given by the caller, scratch, black, or cleared once and then kept between batches.
-- A *pass* is one dispatch: its shader, sampled images, storage images, samplers, constants and group count, and whether it reads what it writes.
+- A *pass* is one dispatch: its shader, sampled images, storage images, samplers, constants and group count, and whether it reads what it writes. Instead of a fixed group count it can name one that an earlier pass writes on the GPU. A count of zero starts nothing.
 - A *step* is the list of passes that take turns by phase.
 - A *batch of steps* runs together behind one barrier. No member writes an image that another one touches.
 - The graph has four parts: *source* (each source, history or not), *pair* (once if there are outputs), *shared* (once for each output) and *finish* (for each output, into its destination). *Midpoint* replaces finish for the position 0.5, if the model has it.
 
-**Barriers.** Before each batch of steps, one barrier per image of its passes: from shader write to shader read for sampled images, from read to write for storage images, and from both to both if the pass reads what it writes. All use the compute stage and stay in `GENERAL`. Each command buffer starts with a global barrier from shader write to shader read and write, which orders it after earlier batches on the queue. An output's command buffer also moves its destination from `UNDEFINED` to `GENERAL`, since the old content is not needed.
+**Barriers.** Before each batch of steps, one barrier per image of its passes: from shader write to shader read for sampled images, from read to write for storage images, and from both to both if the pass reads what it writes. All use the compute stage and stay in `GENERAL`. A pass with a group count from the GPU also waits for that write, from shader write to indirect command read, and the pass that writes the counts waits until the last batch has read them. Each command buffer starts with a global barrier from shader write to shader read and write, which orders it after earlier batches on the queue. An output's command buffer also moves its destination from `UNDEFINED` to `GENERAL`, since the old content is not needed.
 
 **Bindings.** One descriptor set per pass, with uniform buffers from binding 0, samplers from 16, sampled images from 32, storage images from 48 and read-only storage buffers from 64. Buffers are dynamic. Constants and weights share one mapped buffer, in device-local memory if the device has such memory that the host can write. Shaders read weights all the time, and from host memory every read that misses a cache would cross the bus.
 
@@ -142,6 +142,7 @@ There are two variants. The default one finds the motion with a tile search from
 | | `estimate`, full model only | Corners, centres, dense field | Camera and competing motion |
 | | `stroke` | Sources and dense field | Labels, panels, near objects |
 | Output | `fit_vertices` | Dense and competing motion, position | Motion at 321×181 vertices |
+| | `synth_select`, together with `fit_vertices`, fast model only | Scene class, side panels | Group counts for the parts of the synthesis |
 | | `relight` | Sources, dense and competing motion, position | Exposure and fixed marks, in the same image |
 | Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination |
 | | `hud_restore` | Sources, flags, cleaned sources, position | Destination, interface put back |
@@ -151,7 +152,16 @@ There are two variants. The default one finds the motion with a tile search from
 - `compare_structure` compares the fine contrast of the sources in 128×72 patches, 32 for each group. `choose_layer` is a single group. It would spend most of its time on these reads, so it only adds up the 288 results, and only if the scene needs them.
 - `choose_layer_measured` also decides whether the pair can be drawn at all. When it cannot, every generated frame repeats the real frame nearest in time. A torn picture is worse than a repeated one.
 - The cleaned sources are full copies of both sources that differ only in the 32×32 tiles with bit 4 in the interface flags. They belong to the source slots and stay from pair to pair. `hud_detect_kept` always copies the newer source. The older one has its copy from the last pair, so it only gets the original back in the tiles that the flags of the last pair still mark. If the source count is not one, the older source took no part in the last pair and is copied as a whole. The count starts at one, so the first pair copies both.
-- The midpoint uses the synthesis shader `synth_plain_evidence`, any other position `synth_timed`.
+- The full model uses the synthesis shader `synth_plain_evidence` for the midpoint and `synth_timed` for any other position.
+- The fast model draws the same picture with up to three variants of that shader, one after the other. All branches of a shader share one set of registers, so the rare ones made the usual picture almost twice as expensive. Each variant contains only what its own workgroups of 64×16 pixels need, and leaves the others alone:
+
+| Workgroup | Midpoint, one output | Midpoint, more outputs | Other positions |
+| --- | --- | --- | --- |
+| *Plain* (no change of light, no whole-screen transition, no panel surface, no side panel over it) and an ordinary scene | `synth_plain_ordinary` | `synth_plain_ordinary` | `synth_timed_ordinary` |
+| Plain and a camera turn | `synth_plain_turn` | `synth_plain_other` | `synth_timed_other` |
+| All others | `synth_plain_rest` | `synth_plain_other` | `synth_timed_other` |
+
+- `synth_select` looks at the whole picture. It sets the group count of a variant to 40×90 if the picture can have workgroups for it, and to zero otherwise. With a side panel both the variant of the scene and the last one run.
 - A generator with one output uses the `_pan` variants of `stroke`, `fit_vertices` and the midpoint synthesis. They have corrections that exist for the midpoint only. With more outputs they are left out, since a corrected midpoint would jump against its neighbours.
 - The fast model uses the `_fast` variants and leaves out `estimate`.
 - FP16 selects the `_fp16` variants of the searches, the networks and their weights.
@@ -203,7 +213,7 @@ Where the motion is doubtful, the pixel may be nearer to the truth if nothing mo
 | | `half_midpoint_follow`, `full_fit_follow_sdr8` | `half_midpoint`, `full_fit_sdr8` | Do not search |
 | | `choose_layer_network` | `choose_layer_measured` | Also reads the expected motion, and finds out if the network is lost |
 | Output | `fit_vertices_seed_fast_pan` | `fit_vertices_fast_pan` | Fast model with one output. Also reads the expected motion |
-| Finish | `synth_…_margin_fast…` | `synth_…_fast…` | Fast model. Asks for a clear gain before it mixes in the unmoved picture |
+| Finish | `synth_…_margin` | `synth_…` | Fast model. Asks for a clear gain before it mixes in the unmoved picture |
 
 `hud_detect_kept`, `compare_structure`, `hud_infer`, `hud_fill_kept` and `brightness` run beside the first five passes of the network, from `seed_match` to `seed_residual4`, in this order.
 

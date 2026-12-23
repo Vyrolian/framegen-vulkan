@@ -130,6 +130,19 @@ SLEET_SHADERS = (
     ("synth_plain_evidence_pan", "synth_forward_guide", ("EVIDENCE", "SLEET_PAN_LAYERS",)),
     ("synth_plain_evidence_fast_pan", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "SLEET_PAN_EDGE", "SLEET_PAN_LAYERS")),
     ("synth_plain_evidence_margin_fast_pan", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "SLEET_PAN_EDGE", "SLEET_PAN_LAYERS", "HOLD_MARGIN")),
+    ("synth_select", "synth_select", ()),
+    ("synth_plain_ordinary", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "PART=ORDINARY")),
+    ("synth_plain_turn", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "SLEET_PAN_EDGE", "SLEET_PAN_LAYERS", "PART=TURN")),
+    ("synth_plain_rest", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "SLEET_PAN_EDGE", "SLEET_PAN_LAYERS", "PART=REST")),
+    ("synth_plain_other", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "PART=REST_AND_TURN")),
+    ("synth_timed_ordinary", "synth_forward_guide", ("TIMED", "SLEET_FAST", "PART=ORDINARY")),
+    ("synth_timed_other", "synth_forward_guide", ("TIMED", "SLEET_FAST", "PART=REST_AND_TURN")),
+    ("synth_plain_ordinary_margin", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "HOLD_MARGIN", "PART=ORDINARY")),
+    ("synth_plain_turn_margin", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "SLEET_PAN_EDGE", "SLEET_PAN_LAYERS", "HOLD_MARGIN", "PART=TURN")),
+    ("synth_plain_rest_margin", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "SLEET_PAN_EDGE", "SLEET_PAN_LAYERS", "HOLD_MARGIN", "PART=REST")),
+    ("synth_plain_other_margin", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "HOLD_MARGIN", "PART=REST_AND_TURN")),
+    ("synth_timed_ordinary_margin", "synth_forward_guide", ("TIMED", "SLEET_FAST", "HOLD_MARGIN", "PART=ORDINARY")),
+    ("synth_timed_other_margin", "synth_forward_guide", ("TIMED", "SLEET_FAST", "HOLD_MARGIN", "PART=REST_AND_TURN")),
 )
 
 

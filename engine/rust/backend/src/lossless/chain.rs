@@ -74,6 +74,7 @@ impl Chain {
             samplers: samplers.to_vec(),
             constants,
             groups,
+            indirect: None,
         })
     }
 
@@ -96,6 +97,7 @@ impl Chain {
                 samplers: vec![Sampler::Black],
                 constants: Constants::Fixed,
                 groups: groups(flow, 64),
+                indirect: None,
             })
         });
         self.graph.source.push(vec![step.to_vec()]);
@@ -169,6 +171,7 @@ impl Chain {
                 samplers: vec![Sampler::Black],
                 constants: Constants::Fixed,
                 groups: groups(extent, 32),
+                indirect: None,
             })],
         ];
         self.graph.source.extend(steps.map(|step| vec![step]));
@@ -307,6 +310,7 @@ fn convert(graph: &mut Graph<Program>, program: Program, from: Image, to: Image)
         samplers: vec![Sampler::Edge],
         constants: Constants::None,
         groups,
+        indirect: None,
     })
 }
 
@@ -367,6 +371,7 @@ pub fn build(settings: &Settings) -> Graph<Program> {
                 samplers: vec![Sampler::Black, Sampler::Edge],
                 constants: Constants::Output,
                 groups: groups(extent, 16),
+                indirect: None,
             })
         });
         vec![step.to_vec()]

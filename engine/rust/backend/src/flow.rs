@@ -172,6 +172,7 @@ fn add(
         samplers: samplers.to_vec(),
         constants,
         groups,
+        indirect: None,
     })
 }
 

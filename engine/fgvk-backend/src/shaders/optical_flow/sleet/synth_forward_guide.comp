@@ -7,6 +7,13 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
+#ifdef PART
+#define ORDINARY 1
+#define TURN 2
+#define REST 3
+#define REST_AND_TURN 4
+#include "draw_parts.glsl"
+#endif
 layout(binding=16) uniform sampler nearestEdge;
 layout(binding=17) uniform sampler linearEdge;
 layout(local_size_x=32,local_size_y=8) in;
@@ -887,6 +894,21 @@ void main(){
     ivec2 here=ivec2((tid&1)+2*((tid/4)%4)+8*(tid/32%4),(tid/2)%2+(tid/16%2)*2+tid/128*4)*2;
     ivec2 p=origin+here;
     vec4 scene=texelFetch(competingMotion,ivec2(extent)-1,0);
+#ifdef PART
+    // Only the workgroups of this variant, see draw_parts.glsl.
+    {
+        vec4 left=texelFetch(competingMotion,leftPanel,0);
+        vec4 right=texelFetch(competingMotion,rightPanel,0);
+        bool plain=plainMotion(scene,left,right) && !panelCovers(origin,left,right);
+        bool ordinary=plain && scene.x==MOTION,turn=plain && isPan(scene);
+#if PART==ORDINARY || PART==TURN
+        if(PART==ORDINARY?ordinary:turn)resolveFast(p,PanelEdge(vec4(0.),false,0.,false),origin,here,scene);
+        return;
+#else
+        if(ordinary || (PART==REST && turn))return;
+#endif
+    }
+#endif
     // Resolve the whole frame before any panel or motion projection.
     if(isScreenTransition(scene)){
         resolveScreen(p,scene.z);

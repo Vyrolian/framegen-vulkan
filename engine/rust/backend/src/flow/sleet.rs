@@ -682,38 +682,70 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
     });
     c.graph.passes[relight[0]].rewrites = true;
     c.graph.passes[relight[1]].rewrites = true;
-    c.graph.shared = vec![vec![vec![vertices]], vec![relight]];
+    let mut first = vec![vec![vertices]];
+    // Group counts for the variants of the synthesis, three words for each.
+    let commands = fast.then(|| {
+        let table = c.graph.table(&[0; 4 * 3]);
+        let bind = Bind {
+            sampled: &[competing],
+            storage: &[],
+        };
+        let write = Constants::Buffer(table);
+        let select = c.pass("synth_select", bind, &[Nearest], write, extent(1, 1));
+        first.push(vec![select]);
+        table
+    });
+    c.graph.shared = vec![first, vec![relight]];
 
-    let [name, timed] = match (network, single) {
-        (true, true) => [
-            "synth_plain_evidence_margin_fast_pan",
-            "synth_timed_margin_fast",
+    // The variants of the synthesis and their commands, see draw_parts.glsl.
+    // The full model has one shader for all pictures.
+    let middle: &[(_, usize)] = match (fast, network, single) {
+        (false, _, true) => &[("synth_plain_evidence_pan", 0)],
+        (false, _, false) => &[("synth_plain_evidence", 0)],
+        (true, true, true) => &[
+            ("synth_plain_ordinary_margin", 0),
+            ("synth_plain_turn_margin", 1),
+            ("synth_plain_rest_margin", 2),
         ],
-        (true, false) => [
-            "synth_plain_evidence_margin_fast",
-            "synth_timed_margin_fast",
+        (true, true, false) => &[
+            ("synth_plain_ordinary_margin", 0),
+            ("synth_plain_other_margin", 3),
         ],
-        (false, true) => ["synth_plain_evidence_fast_pan", "synth_timed_fast"],
-        (false, false) => ["synth_plain_evidence_fast", "synth_timed_fast"],
+        (true, false, true) => &[
+            ("synth_plain_ordinary", 0),
+            ("synth_plain_turn", 1),
+            ("synth_plain_rest", 2),
+        ],
+        (true, false, false) => &[("synth_plain_ordinary", 0), ("synth_plain_other", 3)],
     };
-    let name = if single {
-        c.quick("synth_plain_evidence_pan", name)
-    } else {
-        c.quick("synth_plain_evidence", name)
+    let timed: &[(_, usize)] = match (fast, network) {
+        (false, _) => &[("synth_timed", 0)],
+        (true, true) => &[
+            ("synth_timed_ordinary_margin", 0),
+            ("synth_timed_other_margin", 3),
+        ],
+        (true, false) => &[("synth_timed_ordinary", 0), ("synth_timed_other", 3)],
     };
-    let timed = c.quick("synth_timed", timed);
     for index in 0..settings.destinations {
         let to = Graph::<Program>::destination(index);
-        let mut synthesize = |name, constants| {
-            alternate(|new| {
-                let bind = Bind {
-                    sampled: &[clean[1 - new], clean[new], dense, competing, light],
-                    storage: &[to],
-                };
-                c.pass(name, bind, &BOTH, constants, blocks(source, 64, 16))
-            })
+        let mut synthesize = |variants: &[(&'static str, usize)], constants| -> Vec<Batch> {
+            let steps = variants.iter().enumerate().map(|(i, &(name, command))| {
+                vec![alternate(|new| {
+                    let bind = Bind {
+                        sampled: &[clean[1 - new], clean[new], dense, competing, light],
+                        storage: &[to],
+                    };
+                    let pass = c.pass(name, bind, &BOTH, constants, blocks(source, 64, 16));
+                    let pass = &mut c.graph.passes[pass];
+                    // A later one adds to the picture of the ones before.
+                    pass.rewrites = i > 0;
+                    pass.indirect = commands.map(|table| (table, command));
+                    c.graph.passes.len() - 1
+                })]
+            });
+            steps.collect()
         };
-        let [halfway, between] = [synthesize(name, none), synthesize(timed, time)];
+        let [mut halfway, mut between] = [synthesize(middle, none), synthesize(timed, time)];
         let restore = alternate(|new| {
             let bind = Bind {
                 sampled: &[1 - new, new, flags, clean[1 - new], clean[new]],
@@ -721,10 +753,10 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
             };
             c.rewrite("hud_restore", bind, Nearest, time, HUD)
         });
-        c.graph
-            .midpoint
-            .push(vec![vec![halfway], vec![restore.clone()]]);
-        c.graph.finish.push(vec![vec![between], vec![restore]]);
+        halfway.push(vec![restore.clone()]);
+        between.push(vec![restore]);
+        c.graph.midpoint.push(halfway);
+        c.graph.finish.push(between);
     }
     Ok(c.graph)
 }
