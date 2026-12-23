@@ -3,8 +3,8 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! The images, copy slots and generator of one managed swapchain.
 use super::{
-    copy, dmabuf, generation, gpu, readback, transfers, vk, Arc, AtomicBool, Factory, Handle, Pool,
-    Result, State, Status, Write, FAILED, SLOTS, UNSUPPORTED,
+    copy, dmabuf, generation, gpu, readback, support, transfers, vk, Arc, AtomicBool, Factory,
+    Handle, Pool, Result, State, Status, Write, FAILED, SLOTS, UNSUPPORTED,
 };
 use crate::handles::Handles;
 use std::ptr;
@@ -203,7 +203,13 @@ impl Storage {
         app: &vk::SwapchainCreateInfoKHR<'_>,
     ) -> Result<()> {
         let device = &factory.device;
+        // The application may view the images in every format of its list.
+        // SAFETY: the creation chain lives until the swapchain is published.
+        let formats = unsafe { support::view_formats(app) };
+        let flags = support::image_flags(app);
+        let mut list = vk::ImageFormatListCreateInfo::default().view_formats(formats);
         let desc = vk::ImageCreateInfo::default()
+            .flags(flags)
             .image_type(vk::ImageType::TYPE_2D)
             .format(app.image_format)
             .extent(vk::Extent3D {
@@ -221,6 +227,11 @@ impl Storage {
                 .sharing_mode(vk::SharingMode::CONCURRENT)
                 .queue_family_indices(families),
             None => desc,
+        };
+        let desc = if flags.is_empty() {
+            desc
+        } else {
+            desc.push_next(&mut list)
         };
         let count = factory.source_count(app);
         if factory.independent {

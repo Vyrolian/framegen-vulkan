@@ -19,8 +19,8 @@ A swapchain that does not meet all of these stays *native*: the layer creates it
 | Colour | See [colour](#colour) |
 | Images | 2 to 8 requested, one layer, exclusive sharing |
 | Usage | Colour attachment, transfer source, transfer destination. At least one of the first and the last |
-| Flags | Present ID 2 (0x40), present wait 2 (0x80), present timing (0x200) |
-| Creation chain | The latency node of `VK_NV_low_latency2` and one list of present modes that contains the swapchain's mode |
+| Flags | Present ID 2 (0x40), present wait 2 (0x80), present timing (0x200), mutable format (0x4) with a list of view formats that is not empty |
+| Creation chain | The latency node of `VK_NV_low_latency2`, one list of view formats (`VkImageFormatListCreateInfo`) and one list of present modes that contains the swapchain's mode |
 | Transfer usage | The surface and the format support the usages that the layer adds. If transfer destination has to be added, the mode is FIFO, FIFO_RELAXED, IMMEDIATE or MAILBOX |
 | Presenting queue | The game has not presented from another queue family on this device before |
 
@@ -46,6 +46,8 @@ Wine presents HDR as pass-through on native Wayland. The layer remembers for eac
 6. Allocate the game's images and everything else of the swapchain. If that fails, destroy the lower swapchain and return the error, or try the next route.
 
 The lower swapchain keeps the game's image count, extent, format, mode and colour space.
+
+Images of a swapchain with mutable format can be viewed in other formats, for example as UNORM and as sRGB. DXVK does so for D3D11 games. The game's images then have the flags `MUTABLE_FORMAT` and `EXTENDED_USAGE` and the game's list of view formats, which is what the driver gives its own swapchain images. The support queries for the added transfer usage use the same flags.
 
 The game gets as many images as it asked for. With a target rate on the even grid (`FGVK_TARGET_GRID=1`) it gets one more, up to eight, because a real frame then keeps its image longer.
 

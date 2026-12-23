@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-use super::{dmabuf, vk, Arc, Factory, Result, State, Status, PRESENT_ID2, PRESENT_WAIT2};
+use super::{dmabuf, vk, Arc, Factory, Result, State, Status, MUTABLE, PRESENT_ID2, PRESENT_WAIT2};
 use crate::layer::surface;
 use std::{ffi::OsString, io::Write};
 
@@ -62,7 +62,7 @@ pub(in crate::layer) fn gamescope() -> bool {
 fn eligible(app: &vk::SwapchainCreateInfoKHR<'_>) -> bool {
     app.image_format == vk::Format::R8G8B8A8_UNORM
         && app.image_color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
-        && app.flags.as_raw() & !(PRESENT_ID2 | PRESENT_WAIT2) == 0
+        && app.flags.as_raw() & !(PRESENT_ID2 | PRESENT_WAIT2 | MUTABLE) == 0
         && app.image_array_layers == 1
         && app.image_extent.width != 0
         && app.image_extent.height != 0
@@ -258,6 +258,7 @@ mod tests {
         assert!(eligible(&good));
         let flags = |raw| good.flags(vk::SwapchainCreateFlagsKHR::from_raw(raw));
         assert!(eligible(&flags(PRESENT_ID2 | PRESENT_WAIT2)));
+        assert!(eligible(&flags(MUTABLE)));
         assert!(!eligible(&flags(super::super::PRESENT_TIMING)));
         for bad in [
             good.present_mode(vk::PresentModeKHR::FIFO),

@@ -5,7 +5,7 @@
 use super::{
     aim, dmabuf, generation, gpu, output, present, slots, support, vk, Arc, AtomicBool, Direct,
     Interrupt, Ordering, Pool, Private, Profiles, Result, Route, Scheduled, State, Status, Storage,
-    Worker, Write, FAILED, PRESENT_ID2, PRESENT_TIMING, PRESENT_WAIT2, UNSUPPORTED,
+    Worker, Write, FAILED, MUTABLE, PRESENT_ID2, PRESENT_TIMING, PRESENT_WAIT2, UNSUPPORTED,
 };
 use crate::{
     device::Created, layout::Layouts, loader, private::Timeline, registry::Registry,
@@ -270,7 +270,7 @@ impl Factory {
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::COLOR_ATTACHMENT;
         let flags = if self.independent {
-            PRESENT_ID2 | PRESENT_WAIT2 | PRESENT_TIMING
+            PRESENT_ID2 | PRESENT_WAIT2 | PRESENT_TIMING | MUTABLE
         } else {
             0
         };
@@ -296,6 +296,11 @@ impl Factory {
             || (!self.independent && !app.p_next.is_null())
             || !(2..=8).contains(&app.min_image_count)
         {
+            return Err(UNSUPPORTED);
+        }
+        // The application's images need the same formats as the driver's.
+        // SAFETY: the original creation chain is live.
+        if app.flags.as_raw() & MUTABLE != 0 && unsafe { support::view_formats(app) }.is_empty() {
             return Err(UNSUPPORTED);
         }
         if self.group_size.is_some_and(|count| {

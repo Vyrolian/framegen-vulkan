@@ -54,6 +54,7 @@ type Result<T> = std::result::Result<T, Status>;
 const UNSUPPORTED: Status = Status::ERROR_FEATURE_NOT_PRESENT;
 // VK_KHR_present_id2 and VK_KHR_present_wait2 postdate ash 0.38.
 const PRESENT_ID2: u32 = 0x40;
+const MUTABLE: u32 = vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT.as_raw();
 const PRESENT_WAIT2: u32 = 0x80;
 pub(super) const PRESENT_TIMING: u32 = 0x200;
 /// Copies in flight.

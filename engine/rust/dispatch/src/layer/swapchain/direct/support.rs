@@ -5,7 +5,41 @@
 use super::{loader, Result, FAILED, UNSUPPORTED};
 use crate::layer::surface::Timing;
 use ash::vk::{self, ImageUsageFlags as Usage, Result as Status};
-use std::{mem, ptr};
+use std::{mem, ptr, slice};
+
+/// The formats in which the application may view its images.
+///
+/// # Safety
+/// The creation chain and its arrays must remain readable.
+pub(super) unsafe fn view_formats<'a>(app: &'a vk::SwapchainCreateInfoKHR<'_>) -> &'a [vk::Format] {
+    let mut next = app.p_next.cast::<vk::BaseInStructure<'_>>();
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        while let Some(header) = next.as_ref() {
+            if header.s_type == vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO {
+                let list = &*next.cast::<vk::ImageFormatListCreateInfo<'_>>();
+                if list.view_format_count == 0 || list.p_view_formats.is_null() {
+                    return &[];
+                }
+                return slice::from_raw_parts(list.p_view_formats, list.view_format_count as usize);
+            }
+            next = header.p_next;
+        }
+    }
+    &[]
+}
+
+/// The images of a swapchain with mutable format have both flags.
+pub(super) fn image_flags(app: &vk::SwapchainCreateInfoKHR<'_>) -> vk::ImageCreateFlags {
+    if app
+        .flags
+        .contains(vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT)
+    {
+        vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
+    } else {
+        vk::ImageCreateFlags::empty()
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Queries {
@@ -151,8 +185,8 @@ impl Queries {
     }
 
     pub(super) fn check(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> Result<()> {
-        // The supported flags imply no VkImageCreateFlags. The original
-        // usage is already a valid application request on this surface.
+        // The original usage is already a valid application request on this
+        // surface.
         let usage = app.image_usage;
         if !usage.contains(Usage::TRANSFER_DST) {
             if !matches!(
@@ -183,6 +217,7 @@ impl Queries {
                 app.image_extent,
                 app.image_array_layers,
                 usage | addition,
+                image_flags(app),
             )?;
         }
         Ok(())
@@ -194,9 +229,10 @@ impl Queries {
         extent: vk::Extent2D,
         layers: u32,
         usage: Usage,
+        flags: vk::ImageCreateFlags,
     ) -> Result<()> {
         let mut limits = vk::ImageFormatProperties::default();
-        // SAFETY: the caller supplies a 2D optimal image with no creation flags.
+        // SAFETY: the caller describes a 2D optimal image.
         unsafe {
             (self.format)(
                 self.physical,
@@ -204,7 +240,7 @@ impl Queries {
                 vk::ImageType::TYPE_2D,
                 vk::ImageTiling::OPTIMAL,
                 usage,
-                vk::ImageCreateFlags::empty(),
+                flags,
                 &mut limits,
             )
         }
@@ -307,6 +343,31 @@ mod tests {
         assert_eq!(check(1), Some(true));
         assert_eq!(check(2), None);
         assert!(!queries.proprietary_nvidia());
+    }
+
+    #[test]
+    fn mutable_swapchains_pass_on_their_flags_and_formats() {
+        let formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB];
+        let mut latency = vk::SwapchainLatencyCreateInfoNV::default();
+        let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+        let app = vk::SwapchainCreateInfoKHR::default();
+        // SAFETY: all nodes and arrays live through each read.
+        unsafe {
+            assert_eq!(view_formats(&app), []);
+            assert_eq!(image_flags(&app), vk::ImageCreateFlags::empty());
+            let app = app
+                .flags(vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT)
+                .push_next(&mut list)
+                .push_next(&mut latency);
+            assert_eq!(view_formats(&app), formats);
+            assert_eq!(
+                image_flags(&app),
+                vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
+            );
+            let mut empty = vk::ImageFormatListCreateInfo::default();
+            let app = vk::SwapchainCreateInfoKHR::default().push_next(&mut empty);
+            assert_eq!(view_formats(&app), []);
+        }
     }
 
     #[test]

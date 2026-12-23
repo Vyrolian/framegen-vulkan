@@ -30,6 +30,7 @@ pub(in crate::layer::swapchain::direct) unsafe fn declared_modes(
     let mut modes = Vec::new();
     let mut next = app.p_next.cast::<vk::BaseInStructure<'_>>();
     let mut latency = false;
+    let mut formats = false;
     // SAFETY: the original chain remains live through lower creation.
     unsafe {
         while let Some(header) = next.as_ref() {
@@ -38,6 +39,11 @@ pub(in crate::layer::swapchain::direct) unsafe fn declared_modes(
             match header.s_type {
                 Tag::SWAPCHAIN_LATENCY_CREATE_INFO_NV if !latency => {
                     latency = true;
+                    continue;
+                }
+                // Storage gives the same list to the application's images.
+                Tag::IMAGE_FORMAT_LIST_CREATE_INFO if !formats => {
+                    formats = true;
                     continue;
                 }
                 Tag::SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT if modes.is_empty() => {}
@@ -258,6 +264,24 @@ mod tests {
             // SAFETY: both latency nodes remain readable.
             assert_eq!(unsafe { declared_modes(&app) }, Err(UNSUPPORTED));
         }
+    }
+
+    #[test]
+    fn one_view_format_list_is_accepted_next_to_the_modes() {
+        let modes = [Mode::FIFO];
+        let formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB];
+        let mut list = vk::SwapchainPresentModesCreateInfoEXT::default().present_modes(&modes);
+        let mut views = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+        let mut second = views;
+        let app = vk::SwapchainCreateInfoKHR::default()
+            .present_mode(Mode::FIFO)
+            .push_next(&mut views)
+            .push_next(&mut list);
+        // SAFETY: all nodes live through capture.
+        assert_eq!(unsafe { declared_modes(&app) }.unwrap(), modes);
+        let app = app.push_next(&mut second);
+        // SAFETY: both format lists remain readable.
+        assert_eq!(unsafe { declared_modes(&app) }, Err(UNSUPPORTED));
     }
 
     #[test]

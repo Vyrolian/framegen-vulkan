@@ -167,6 +167,7 @@ impl Setup {
                 extent,
                 1,
                 Usage::SAMPLED | Usage::STORAGE | transfer,
+                vk::ImageCreateFlags::empty(),
             )?;
         }
         Ok(())
