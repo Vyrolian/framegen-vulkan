@@ -17,6 +17,18 @@ layout(binding=33) uniform itexture2D coarseTexture;
 #define coarse isampler2D(coarseTexture,nearestEdge)
 layout(binding=34) uniform texture2D lastColor;
 layout(binding=35) uniform texture2D firstColor;
+#ifdef SEED
+// The seed network's motion in pixels of the 2560x1440 picture and the logarithm of its expected error in tiles, one
+// vector for each large block. The bare colour match of a small block would often prefer a wrong neighbour to it.
+layout(binding=36) uniform texture2D seedTexture;
+// The cost of a candidate in levels of 255 for each sample. It grows as in tile_search.
+const float WEIGHT=1.;
+float penalty(ivec2 g,ivec2 v){
+    vec4 n=texelFetch(sampler2D(seedTexture,nearestEdge),g,0);
+    vec2 expected=n.xy*vec2(896.,464.)/vec2(2560.,1440.);
+    return WEIGHT*log(1.+distance(vec2(v),expected)/max(1.,exp(min(n.z,5.))*8.));
+}
+#endif
 layout(binding=48,rgba16i) uniform writeonly iimage2D result;
 
 // The patch is the block itself, 4x4 quarter texels: a ring around it cost twice the samples for no visible gain.
@@ -179,6 +191,12 @@ void main(){
         if(!repeated[c]){
             float total=0.;
             for(int t=0;t<patchTexels;t++) total+=terms[c][block][t];
+#ifdef SEED
+            // Eight samples of three channels, in both directions.
+            total+=48./255.*penalty(g,candidates[c]);
+            // Few samples match somewhere by chance. A small block must halve the cost to leave its large one.
+            if(candidates[c]==candidates[4])total*=.5;
+#endif
             uint cost=uint(min(total*64.,1048575.));
             ivec2 o=offsetOf(c);
             uint ring=uint(max(abs(o.x),abs(o.y)));

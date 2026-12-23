@@ -117,13 +117,13 @@ The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have w
 | | `hud_count`, together with `half_luma` | Source count | Source count plus one |
 | | `seed_first`, `seed_residual_fine` | Colour centres | Fine features of the source |
 | | `seed_coarse`, `seed_residual1`, `seed_key` | Fine features | Coarse features and keys of the source |
-| Pair | `seed_match`, `seed_mix`, `seed_residual1` to `8`, `seed_correct`, `seed_refine`, two times `seed_residual_fine`, `seed_answer` | Features and keys of both, weights | Expected motion and its error for each tile of L2 (112×58) |
+| Pair | `seed_match`, `seed_mix`, `seed_residual1` to `8`, `seed_correct`, `seed_refine`, two times `seed_residual_fine`, `seed_answer` | Features and keys of both, expected motion of the previous pair, weights | Expected motion and its error for each tile of L2 (112×58) |
 | | `brightness` | L6 of both | Change of brightness, one texel |
 | | `tile_search_start` | L3 of both, brightness, filtered field of the previous pair, expected motion | Vectors of L3, one per 8×8 texels |
 | | `coarse_scale` | L3 of both, its vectors | Predictions for L2 |
 | | `tile_search` | L2 of both, predictions, filtered field of the previous pair, expected motion | Vectors of L2 |
 | | `coarse_filter` | Vectors of L2 | Filtered field, kept for the next pair |
-| | `fine_search` | L2 of new, filtered field, centres of both | Vectors, one per 8×8 texels of L1 |
+| | `fine_search` | L2 of new, filtered field, centres of both, expected motion | Vectors, one per 8×8 texels of L1 |
 | | `half_midpoint` | L1 of both, vectors | Midpoint motion |
 | | `full_fit_sdr8` | L2 of both, midpoint motion, both sources | Patch motion (224×116), competing motion |
 | | `aggregate_motion_trust` | L2 and L1 of both, patch motion, weights | Dense field (896×464) |
@@ -131,7 +131,7 @@ The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have w
 | | `estimate`, full model only | Corners, centres, dense field | Camera and competing motion |
 | | `stroke` and `hud_infer` | Sources and dense field; sources and flags | Labels, panels, near objects; cleaned sources, matte |
 | | `hud_fill_kept` | Sources, flags, matte | Cleaned sources, source count set to zero |
-| Output | `fit_vertices` | Dense and competing motion, position | Motion at 321×181 vertices |
+| Output | `fit_vertices` | Dense and competing motion, position; expected motion in the fast model with one output | Motion at 321×181 vertices |
 | | `relight` | Sources, dense and competing motion, position | Exposure and fixed marks, in the same image |
 | Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination |
 | | `hud_restore` | Sources, flags, cleaned sources, position | Destination, interface put back |
@@ -169,7 +169,7 @@ For each pair, for every coarse cell of the new source:
 | Step | Weights | Calculation |
 | --- | --- | --- |
 | 6 | `sharpness` | The dot product of its key with the keys of all 1,624 old cells. The likelihood of a cell is `exp(sharpness × product)`. Take the best cell and the 5×5 cells around it. The motion is the mean position of those 25, weighted by likelihood, minus the own position. The *mass* is their share of the likelihood of all cells |
-| 7 | `mix` | A 1×1 convolution to 64 channels, then relu. Inputs: coarse features, own key, old key at the end of the motion (bilinear), motion / 16, mass, product with the old cell at the same place, best product, own position from -0.5 to 0.5 |
+| 7 | `mix` | A 1×1 convolution to 64 channels, then relu. Inputs: coarse features, own key, old key at the end of the motion (bilinear), motion / 16, mass, product with the old cell at the same place, best product, own position from -0.5 to 0.5, and four values of the previous pair: its motion / 16, `exp(-e)` with its error *e* limited to -4 to 5, and the product with the old key at the end of that motion |
 | 8 | `spread0` to `3` | Residual layers with reach 1, 2, 4 and 8. They carry motion from places with a clear match to those without |
 | 9 | `correct` | One 1×1 convolution to 32 channels for the fine grid, and one to a correction. The motion grows by 8 times the correction |
 
@@ -181,7 +181,9 @@ For every fine cell, with the values of its coarse cell and twice its motion:
 | 11 | `refine1`, `refine2` | Residual layers, reach 1 |
 | 12 | `answer` | A 1×1 convolution to three values. The motion grows by 4 times the first two. The third is the natural logarithm of the expected error in cells |
 
-The result is the motion from the new to the old source in source pixels, and that logarithm.
+The result is the motion from the new to the old source in source pixels, and that logarithm. The fourth channel is one.
+
+The image with the result stays for the next pair, which reads it in step 7 before it writes its own. The values of the previous pair are the mean of the four fine cells of the coarse cell, with the motion in coarse cells. They are multiplied by the fourth channel. The image starts out cleared, so all four values are zero for the first pair. A turn usually lasts for several pairs, so the last answer says where to look when the picture itself is unclear. It is only one more input: the network learned with wrong and missing past answers too, and follows the picture when they disagree.
 
 With FP16 the residual layers and the matching multiply 16×16 cooperative matrices. A workgroup of 64 takes 32 cells and stages all features in shared memory. The other layers let one subgroup calculate one group of output channels for 8×4 cells, so all its invocations read the same weights.
 
@@ -200,6 +202,18 @@ It finds the exact shift at L3 and then at L2. For a tile, *up* is 2 at L3 and 1
 5. While the cost is above 48, more starts follow. Each must lower the cost by more than an eighth:
    - the filtered field of the previous pair at the place that the tile came from, then at its own place,
    - only at L2, the predictions of the tiles three to the left and right and two above and below.
+
+`fine_search` uses the expected motion once more. It splits every tile into 2×2 blocks, and each block chooses between the vectors of the 3×3 tiles around it. The cost is the sum of the absolute colour differences (from 0 to 1) over 8 samples of three channels, once from the new source and once from the old one. So few samples match somewhere by chance. Two rules keep a block from leaving its tile without a reason:
+
+- Every candidate costs `48/255 × ln(1 + distance / doubt)` more, with *distance* and *doubt* as above at L2.
+- The cost of the vector of its own tile, also when a neighbour has the same one, counts half.
+
+#### Strips at the edge
+
+A camera turn uncovers a strip at one edge of the picture that only one source shows. `fit_vertices` in the fast model with one output extends the camera's motion into it and copies from that source alone. The copy must not contain a followed character, or she would appear a second time. So the vertex keeps its own motion if the source shows *something else* at the place to copy from, or one cell to any side of it. *Strange* is the distance between the camera's motion and the expected motion, divided by one cell times `max(1, exp(min(e, 5)))`.
+
+- In the new source, something else is there if the expected motion of that cell is stranger than 2.
+- In the old source, follow the place to the new one: `from = place`, then three times `from = place - expected(from)`. Something else is there if the motion from `from` to the place is less strange than 1 for the cell at `from`, but the camera's motion is stranger than 2 for it.
 
 `coarse_scale` turns the vectors of L3 into predictions for L2. It takes the most central of each 3×3 vectors, scores the four nearest results against the 4×4 texels of the finer tile, and doubles the best.
 

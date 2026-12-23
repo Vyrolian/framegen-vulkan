@@ -73,7 +73,7 @@ struct Seed {
     body: [Image; 2],
     keys: [Image; 2],
     /// Pixels from the newer to the older source for each quarter level tile,
-    /// and the logarithm of the expected error.
+    /// and the logarithm of the expected error. Kept for the next pair.
     motion: Image,
 }
 
@@ -93,7 +93,7 @@ impl Seed {
             fine: keep(Self::FINE, Self::FINE4),
             body: keep(Self::COARSE, Self::COARSE4),
             keys: keep(Self::COARSE, Self::KEY4),
-            motion: c.scratch(Self::FINE, HIGH),
+            motion: c.graph.image(Self::FINE, HIGH, kept),
         }
     }
 
@@ -224,7 +224,13 @@ impl Seed {
         let weights = Self::uniform(c, "seed_weights_mix")?;
         let step = alternate(|new| {
             let bind = Bind {
-                sampled: &[self.keys[new], self.keys[1 - new], self.body[new], found],
+                sampled: &[
+                    self.keys[new],
+                    self.keys[1 - new],
+                    self.body[new],
+                    found,
+                    self.motion,
+                ],
                 storage: &[state[0]],
             };
             let size = (Self::COARSE, Self::COARSE4);
@@ -456,10 +462,16 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     pair.push(vec![step]);
     // One group for each 32-pixel search block. It splits the block where a
     // followed character shares it with the background.
-    let name = c.quick("fine_search", "fine_search_fast");
+    let name = c.quick("fine_search_seed", "fine_search_seed_fast");
     let step = alternate(|new| {
         let bind = Bind {
-            sampled: &[luma(new, QUARTER), filtered, centers[new], centers[1 - new]],
+            sampled: &[
+                luma(new, QUARTER),
+                filtered,
+                centers[new],
+                centers[1 - new],
+                net.motion,
+            ],
             storage: &[fine],
         };
         c.pass(name, bind, &[Nearest], none, blocks(half_tiles, 2, 2))
@@ -573,13 +585,16 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
 
     // At most one of these two writes the lattice, whichever the scene needs.
     let time = Constants::Output;
-    let name = match (fast, single) {
-        (true, true) => "fit_vertices_fast_pan",
-        (true, false) => "fit_vertices_fast",
-        (false, _) => "fit_vertices",
+    let (name, sampled): (_, &[_]) = match (fast, single) {
+        (true, true) => (
+            "fit_vertices_seed_fast_pan",
+            &[dense, competing, net.motion],
+        ),
+        (true, false) => ("fit_vertices_fast", &[dense, competing]),
+        (false, _) => ("fit_vertices", &[dense, competing]),
     };
     let bind = Bind {
-        sampled: &[dense, competing],
+        sampled,
         storage: &[light],
     };
     let vertices = c.pass(

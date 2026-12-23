@@ -116,6 +116,29 @@ vec3 residualField(vec2 pos){
     return vec3(velocity*strength,strength);
 }
 
+#ifdef SEED
+// The seed network's motion from the newer to the older source in pixels, and the logarithm of its expected error in
+// its cells.
+layout(binding=34) uniform texture2D seedTexture;
+const float cell=outputSize.x/112.;
+vec3 seedAt(vec2 at){
+    return texelFetch(sampler2D(seedTexture,linearEdge),clamp(ivec2(at/outputSize*vec2(112.,58.)),ivec2(0),ivec2(111,57)),0).xyz;
+}
+// How far a motion is from the one that the network expects, in multiples of the error that it expects.
+float strange(vec2 motion,vec3 expected){
+    return distance(motion,expected.xy)/(cell*max(1.,exp(min(expected.z,5.))));
+}
+// Whether something else is at the place where a surface with this motion would be in one source.
+bool covered(vec2 at,vec2 motion,bool newer){
+    if(newer)return strange(motion,seedAt(at))>2.;
+    // Follow the place in the older source to the newer one. Another motion that leads there covers it.
+    vec2 from=at;
+    for(int i=0;i<3;i++)from=at-seedAt(from).xy;
+    vec3 claim=seedAt(from);
+    return strange(at-from,claim)<1. && strange(motion,claim)>2.;
+}
+#endif
+
 #ifdef SLEET_PAN_EDGE
 vec4 panAt(vec2 loc){
     vec2 at=clamp(loc*extent*pixel/8.,vec2(.5),extent/8.-.5);
@@ -169,6 +192,12 @@ void recoverPanEdge(vec2 loc,bool turn,inout vec4 node,inout float fade){
             vec2 src=loc+(side==0.?corrected:-corrected);
             if(all(lessThan(abs(src-halfSize),halfSize)) && panAt(src).z<.1)cam=corrected;
         }
+#ifdef SEED
+        // A followed character would leave a copy of itself in the strip. Its outline shares cells with the
+        // background, so look one cell around the place too.
+        for(int i=0;i<9;i++)
+            if(covered(loc+(side==0.?cam:-cam)+cell*vec2(i%3-1,i/3-1),2.*cam,side!=0.))return;
+#endif
         node=vec4(cam,side,1.);
         // Negative fade marks a single visible source.
         fade=-1.;

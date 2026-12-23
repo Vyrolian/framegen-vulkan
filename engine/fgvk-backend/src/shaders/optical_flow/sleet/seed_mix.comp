@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Seed network, first look at the matches: features of both ends, the motion between them and how certain it is.
+// Seed network, first look at the matches: features of both ends, the motion between them, how certain it is, and the
+// answer to the previous pair at the same place.
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "seed_net.glsl"
@@ -8,33 +9,45 @@ layout(binding=32) uniform texture2D newKeys;
 layout(binding=33) uniform texture2D oldKeys;
 layout(binding=34) uniform texture2D body;
 layout(binding=35) uniform texture2D found;
+layout(binding=36) uniform texture2D previous;
 layout(binding=48,rgba16f) uniform writeonly image2D features;
 TABLE(0,weights);
 void main(){
     int o=channelsOf(COARSE4);
     ivec2 cell=cellOf(COARSE4);
     if(!within(cell,coarseSize))return;
-    const int inputs=COARSE4+2*KEY4+2;
+    const int inputs=COARSE4+2*KEY4+3;
     vec4 match=texelFetch(found,cell,0);
-    vec2 end=vec2(cell)+match.xy;
-    ivec2 low=ivec2(floor(end));
-    vec2 f=end-vec2(low);
-    vec4 share=vec4((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y);
-    [[unroll]] for(int k=0;k<4;k++){
-        ivec2 p=low+ivec2(k&1,k>>1);
-        share[k]=within(p,coarseSize)?share[k]:0.;
+    // The mean of the four fine cells: the motion in coarse cells, the logarithm of the error, and whether it exists.
+    vec4 past=vec4(0.);
+    [[unroll]] for(int k=0;k<4;k++)past+=.25*texelFetch(previous,2*cell+ivec2(k&1,k>>1),0);
+    past.xy*=vec2(coarseSize)/vec2(2560.,1440.);
+    ivec2 low[2];
+    vec4 share[2];
+    [[unroll]] for(int e=0;e<2;e++){
+        vec2 end=vec2(cell)+(e==0?match.xy:past.xy);
+        low[e]=ivec2(floor(end));
+        vec2 f=end-vec2(low[e]);
+        share[e]=vec4((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y);
+        [[unroll]] for(int k=0;k<4;k++)share[e][k]*=float(within(low[e]+ivec2(k&1,k>>1),coarseSize));
     }
-    float still=0.;
+    float still=0.,again=0.;
     V4 sum=BIAS(weights,inputs*COARSE4,o);
     [[unroll]] for(int i=0;i<COARSE4;i++)sum+=MATRIX(weights,i*COARSE4+o)*V4(texelFetch(body,cell+ivec2(i*coarseSize.x,0),0));
     [[unroll]] for(int i=0;i<KEY4;i++){
         ivec2 slice=ivec2(i*coarseSize.x,0);
-        vec4 own=texelFetch(newKeys,cell+slice,0),there=vec4(0.);
+        vec4 own=texelFetch(newKeys,cell+slice,0),there=vec4(0.),then=vec4(0.);
         still+=dot(own,texelFetch(oldKeys,cell+slice,0));
-        [[unroll]] for(int k=0;k<4;k++)if(share[k]!=0.)there+=share[k]*texelFetch(oldKeys,low+ivec2(k&1,k>>1)+slice,0);
+        [[unroll]] for(int k=0;k<4;k++){
+            ivec2 o=ivec2(k&1,k>>1)+slice;
+            if(share[0][k]!=0.)there+=share[0][k]*texelFetch(oldKeys,low[0]+o,0);
+            if(share[1][k]!=0.)then+=share[1][k]*texelFetch(oldKeys,low[1]+o,0);
+        }
+        again+=dot(own,then);
         sum+=MATRIX(weights,(COARSE4+i)*COARSE4+o)*V4(own)+MATRIX(weights,(COARSE4+KEY4+i)*COARSE4+o)*V4(there);
     }
-    V4 a=V4(match.xy/16.,match.z,still),b=V4(match.w,vec2(cell)/vec2(coarseSize)-.5,0.);
-    sum+=MATRIX(weights,(inputs-2)*COARSE4+o)*a+MATRIX(weights,(inputs-1)*COARSE4+o)*b;
+    V4 a=V4(match.xy/16.,match.z,still),b=V4(match.w,vec2(cell)/vec2(coarseSize)-.5,past.x/16.*past.w);
+    V4 c=V4(vec3(past.y/16.,exp(-clamp(past.z,-4.,5.)),again)*past.w,0.);
+    sum+=MATRIX(weights,(inputs-3)*COARSE4+o)*a+MATRIX(weights,(inputs-2)*COARSE4+o)*b+MATRIX(weights,(inputs-1)*COARSE4+o)*c;
     imageStore(features,cell+ivec2(o*coarseSize.x,0),vec4(relu(sum)));
 }

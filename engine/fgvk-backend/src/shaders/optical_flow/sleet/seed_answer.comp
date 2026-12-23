@@ -15,5 +15,6 @@ void main(){
     V4 answer=BIAS(weights,FINE4,0);
     [[unroll]] for(int i=0;i<FINE4;i++)answer+=MATRIX(weights,i)*V4(texelFetch(features,cell+ivec2(i*fineSize.x,0),0));
     vec2 motion=2.*texelFetch(corrected,cell/2,0).xy+4.*vec2(answer.xy);
-    imageStore(result,cell,vec4(motion*vec2(2560./112.,1440./58.),answer.z,0.));
+    // The next pair reads this too. One marks an answer: the image starts out cleared.
+    imageStore(result,cell,vec4(motion*vec2(2560./112.,1440./58.),answer.z,1.));
 }
