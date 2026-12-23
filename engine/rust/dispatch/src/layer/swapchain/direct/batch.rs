@@ -169,19 +169,24 @@ impl Group {
             .slots
             .is_none()
             .then(|| self.clock.targets(self.spacing(outputs), outputs));
+        // Every output has the step to the next one as its way to the display.
+        let shown = match (&mut self.direct.aim, &show.slots, frame) {
+            (Some(aim), Some(slots), Some(plan)) if outputs > 0 => plan
+                .pace()
+                .and_then(|(step, span)| aim.assign(slots.last(outputs) + step, span, outputs)),
+            _ => None,
+        };
         for index in 0..outputs {
             // A live deadline starts acquisition. Keep the semaphore-backed
             // copy adjacent to its present, including the final real image.
-            let mut shown = None;
             if let Some(slots) = &mut show.slots {
-                let sent = self.wait_slot(slots, index, frame, show.resampled.is_some())?;
-                shown = frame.and_then(|plan| plan.shown(sent));
+                self.wait_slot(slots, index, frame, show.resampled.is_some())?;
             }
             let (mut request, suboptimal) =
                 self.copy_output(frame, index, generated, index + 1 == outputs)?;
             request.metadata = self.metadata.output(index, last);
-            if let (Some(aim), Some(at)) = (&self.direct.aim, shown) {
-                request.metadata.aim(aim.at(at));
+            if let (Some(aim), Some(shown)) = (&self.direct.aim, &shown) {
+                request.metadata.aim(aim.at(shown.from_ns(index)));
             }
             if let Some(targets) = &mut targets {
                 self.clock.dispatch(targets.next().ok_or(FAILED)?);
@@ -322,7 +327,7 @@ impl Group {
         index: usize,
         frame: Option<&pipeline::Plan>,
         resampled: bool,
-    ) -> Result<Instant> {
+    ) -> Result<()> {
         self.operation = "recycle";
         let d = &mut self.direct;
         d.recycle()?;
@@ -337,7 +342,7 @@ impl Group {
             plan.watch(&d.owner.device, target, &mut self.watched)?;
         }
         wait_until(target);
-        Ok(target)
+        Ok(())
     }
 
     fn copy_output(
@@ -376,7 +381,7 @@ impl Group {
         let d = &mut self.direct;
         if !d.trace.as_ref().is_some_and(|t| t.observes()) {
             if let Some(sampler) = &mut d.sampler {
-                sampler.before_present();
+                sampler.before_present(d.aim.is_some());
             }
         }
     }

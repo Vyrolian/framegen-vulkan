@@ -603,13 +603,33 @@ One run each on the RTX 4060 Laptop GPU.
 
 A compositor with `wp_commit_timing_manager_v1` can hold an output until a given time. The driver then reports absolute times in `VkPresentTimingSurfaceCapabilitiesEXT`. In that case, and if the application's device enabled `VK_EXT_present_timing` with `presentAtAbsoluteTime` and `VK_KHR_calibrated_timestamps`, the lower swapchain is created with the timing flag and every FIFO output carries the time at which it should be shown (`swapchain/direct/aim.rs`). VKD3D-Proton enables both, DXVK does not, so this covers D3D12 games. The application still sees no timing support, and its own request on a swapchain that has one stays as it is.
 
-The time is the output's scheduled slot plus the step to the next output. Generated and real outputs get the same allowance for their way to the display, so a late wake-up or a slow copy inside that step does not move them. It costs up to one output step of latency. The worker still sends each output at its slot. If the compositor needs longer than one step, the output is shown as soon as it can be, as without a time.
+Times are only used on a display with a fixed refresh. The compositor's `wp_presentation` feedback says when an output was shown and how far refreshes are apart, and one output per source asks for it. `policy/src/vblank.rs` then gives each output its own refresh:
+
+- The last output of a batch is due at its slot plus one output step. It gets one of the first two refreshes from then on: the one that keeps the usual distance to the batch before it, in whole refreshes, or else the closer one. A source can be early or late by up to about one refresh without moving an output.
+- The generated outputs are spread evenly over the refreshes before it. If that is not possible, the shorter gap is the one before the real output.
+- The time sent is half a refresh before the chosen one. Compositors show an output at the first refresh from its time on, so small clock errors change nothing there.
+
+This costs up to one output step plus two refreshes of latency. The worker still sends each output at its slot. If the compositor needs longer, the output is shown as soon as it can be, as without a time. With VRR the compositor reports no refresh, and outputs carry no time.
 
 The time is converted to the swapchain's own time domain with `vkGetCalibratedTimestampsKHR` for each output. The driver's extension is used instead of the Wayland protocol, because a surface accepts one commit timer only and the driver may already own it. DMA-BUF output is unchanged, as it does not run in FIFO.
 
 KWin 6.8.4 offers the protocol only with `KWIN_WAYLAND_SUPPORT_COMMIT_TIMING_V1=1` in its environment. The log then says `commit timing available, FIFO outputs carry their display time`.
 
-The test client in FIFO under headless KWin at 60 Hz, one run each on the RTX 4060 Laptop GPU:
+The test client in FIFO under headless KWin at 240 Hz, one run each on the RTX 4060 Laptop GPU, with 3 to 4 ms of random unevenness in the source:
+
+| Run | Times | Distance between outputs, in refreshes | Distance between real outputs, in refreshes | Send to screen, median |
+| --- | --- | --- | --- | --- |
+| 60 FPS, 2x | Off | 2 in 86% | 4 in 74% | 3.6 ms |
+| 60 FPS, 2x | Unaligned, before | 2 in 83% | 4 in 67% | 10.1 ms |
+| 60 FPS, 2x | Whole refreshes | 2 in 99.6% | 4 in 99% | 11.7 ms |
+| 84 FPS, 2x | Unaligned, before | 1 or 2 | 2, 3 or 4 | 8.0 ms |
+| 84 FPS, 2x | Whole refreshes | 1 or 2 | 2 or 3 | 12.6 ms |
+| 60 FPS, 4x | Whole refreshes | 1 in 99.6% | 4 in 99% | 12.2 ms |
+| Target 120 | Whole refreshes | 2 in 100% | 4 in 97% | 10.5 ms |
+
+84 FPS cannot be even at 240 Hz. A batch is 2.86 refreshes long, so the middle between two real outputs is often half a refresh off.
+
+The rest of this section describes the unaligned times used before, which were the slot plus one output step. The test client in FIFO under headless KWin at 60 Hz, one run each on the RTX 4060 Laptop GPU:
 
 | Run | Timing | Midpoint error median, p95, p99 | Send to screen, median |
 | --- | --- | --- | --- |
@@ -636,7 +656,9 @@ Cyberpunk 2077 benchmark on the real 240 Hz display, one run each, FIFO on Umbri
 
 The driver passes each time to `wp_commit_timer_v1.set_timestamp` unchanged, next to the FIFO barrier. The rest happens in KWin:
 
-- **Lost outputs.** KWin clears the FIFO barrier when it has painted an output, not when the display has shown it. Without VRR it lets two painted frames wait for the display, and `DrmCommitThread::optimizeCommits` merges them if the first one missed its refresh. The first is then never shown. In the logs all but one of the lost outputs had their refresh directly before that of the output after them, which fits. With VRR only one frame may wait, and none was lost. `KWIN_DRM_DISABLE_TRIPLE_BUFFERING=1` sets the same limit without VRR, not tested. KWin loses plain FIFO outputs in the same way, and in both modes it lost 15 to 20% of them in the first 30 seconds of a session at up to about 225 outputs per second. `VKD3D_DISABLE_EXTENSIONS=VK_EXT_present_timing` turns the times off for one launch.
+- **Lost outputs.** KWin clears the FIFO barrier when it has painted an output, not when the display has shown it. Without VRR it lets two painted frames wait for the display, and `DrmCommitThread::optimizeCommits` merges them if the first one missed its refresh. The first is then never shown. In the logs all but one of the lost outputs had their refresh directly before that of the output after them, which fits. With VRR only one frame may wait, and none was lost. KWin loses plain FIFO outputs in the same way, and in both modes it lost 15 to 20% of them in the first 30 seconds of a session at up to about 225 outputs per second. `VKD3D_DISABLE_EXTENSIONS=VK_EXT_present_timing` turns the times off for one launch.
+- **When it loses them.** It paints an output about 4.5 to 8 ms ahead of its refresh and hands the one before it to the display 1.5 to 3.5 ms ahead of that one's refresh. So only outputs on neighbouring refreshes can meet, which needs more than half the refresh rate. A Cyberpunk benchmark with 120 outputs per second at 240 Hz lost 1 of 7680. Whole refreshes keep 120 outputs two refreshes apart. Not yet confirmed on a real display. With VSync off and without tearing, a newer output replaces one that still waits, so losses near the refresh rate are expected there.
+- **Accuracy.** With a fixed refresh, KWin showed 91 to 95% of the outputs in three benchmarks at the first refresh from their time on and nearly all others one later.
 - **Early outputs with VRR.** KWin starts to paint ahead of the time by its estimate of the paint duration plus its margins, and flips as soon as it is done. The outputs appeared about 1.5 ms early, by an amount that varies with the paint duration. Without a time KWin showed them about 1.1 ms after they were sent.
 
 The times added about 0.7 ms of latency without VRR and 4 ms with it. Without VRR they did not change the midpoint error, and with VRR it was higher with them. Plain FIFO with VRR on KWin matched Umbriel.

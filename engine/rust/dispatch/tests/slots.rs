@@ -14,6 +14,7 @@ fn early_slots_share_the_window_and_late_slots_keep_their_spacing() {
     let ms = Duration::from_millis;
     let plan = |first: u64| std::array::from_fn(|i| last + ms(first + i as u64 * 8));
     let mut early = Slots::new(plan(2), 3, true, Some(last));
+    assert_eq!(early.last(3), last + ms(18));
     assert_eq!(
         std::array::from_fn(|i| early.target(i, None)),
         [last + ms(6), last + ms(12), last + ms(18)]

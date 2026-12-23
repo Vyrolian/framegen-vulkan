@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! Show FIFO outputs at chosen times with VK_EXT_present_timing. The
+//! Show FIFO outputs at chosen refreshes with VK_EXT_present_timing. The
 //! compositor holds each output until its time, so a late wake-up or a slow
-//! copy before that does not move it.
+//! copy before that does not move it. Without a fixed refresh, as with VRR,
+//! outputs carry no time and follow the worker's own pacing.
 use super::{output::id::Timing, vk, Result, Status, Write, FAILED};
-use crate::{host::Host, layer::surface};
-use std::{ffi::c_void, mem, ptr, sync::Arc, time::Instant};
+use crate::{
+    host::Host,
+    layer::surface::{self, Refresh},
+};
+use fgvk_policy::vblank::{Refreshes, Shown};
+use std::{
+    ffi::c_void,
+    mem, ptr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const DOMAINS: vk::StructureType = vk::StructureType::from_raw(1_000_208_002);
 const CALIBRATION: vk::StructureType = vk::StructureType::from_raw(1_000_208_009);
@@ -41,6 +51,8 @@ pub(super) struct Aim {
     stage: u32,
     domains: GetDomains,
     calibrate: vk::PFN_vkGetCalibratedTimestampsKHR,
+    refresh: Arc<Refresh>,
+    refreshes: Refreshes,
 }
 
 impl Aim {
@@ -53,6 +65,7 @@ impl Aim {
         handle: vk::SwapchainKHR,
         access: Arc<Host>,
         stage: u32,
+        refresh: Arc<Refresh>,
     ) -> Result<Self> {
         // SAFETY: the exact command names fix the signatures.
         let aim = unsafe {
@@ -61,6 +74,8 @@ impl Aim {
                 handle,
                 access,
                 stage,
+                refresh,
+                refreshes: Refreshes::default(),
                 domains: mem::transmute::<unsafe extern "system" fn(), GetDomains>(
                     get_proc(device, c"vkGetSwapchainTimeDomainPropertiesEXT".as_ptr())
                         .ok_or(FAILED)?,
@@ -103,13 +118,25 @@ impl Aim {
             .min_by_key(|(d, _)| *d)
     }
 
-    /// Show the next present at this time.
-    pub(super) fn at(&self, shown: Instant) -> Option<Timing> {
+    /// Refreshes for a batch whose last output is due at this time.
+    pub(super) fn assign(&mut self, due: Instant, span: Duration, outputs: usize) -> Option<Shown> {
+        let Some(grid) = self.refresh.grid() else {
+            self.refreshes.reset();
+            return None;
+        };
+        // An Instant is a time of this clock, but does not reveal it.
+        let ahead = due.saturating_duration_since(Instant::now());
+        let due = surface::monotonic() + ahead.as_nanos() as u64;
+        Some(
+            self.refreshes
+                .assign(grid, due, span.as_nanos() as u64, outputs),
+        )
+    }
+
+    /// Show the next present from this time of CLOCK_MONOTONIC on.
+    pub(super) fn at(&self, mut target: u64) -> Option<Timing> {
         self.access.with(|| {
             let (domain, id) = self.domain()?;
-            // An Instant is a time of this clock, but does not reveal it.
-            let ahead = shown.saturating_duration_since(Instant::now());
-            let mut target = surface::monotonic() + ahead.as_nanos() as u64;
             if domain != vk::TimeDomainKHR::CLOCK_MONOTONIC.as_raw() {
                 let node = Calibration {
                     s_type: CALIBRATION,

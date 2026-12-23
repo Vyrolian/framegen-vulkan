@@ -197,6 +197,11 @@ impl Dispatch<WpPresentationFeedback, Request> for State {
                     .saturating_mul(1_000_000_000)
                     .saturating_add(tv_nsec.into());
                 state.refresh.presented(refresh);
+                let fixed = flags
+                    .into_result()
+                    .is_ok_and(|f| f.contains(wp_presentation_feedback::Kind::Vsync))
+                    && state.clock == Some(libc::CLOCK_MONOTONIC as u32);
+                state.refresh.shown(if fixed { ns } else { 0 });
                 if let (Some(live), Some(tag)) = (&state.live, request.tag) {
                     live.send(Event::Presented {
                         tag,

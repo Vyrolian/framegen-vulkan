@@ -53,15 +53,13 @@ impl Plan {
         !self.capped && self.count > 0 && !self.interval().is_zero()
     }
 
-    /// When FIFO shows the output that is sent at this time. Every output has
-    /// the step to the next one as its way to the display, so all are equally
-    /// far apart whatever happens on that way.
-    pub(in super::super) fn shown(&self, sent: Instant) -> Option<Instant> {
-        let step = match &self.resampled {
-            Some(batch) => Duration::from_nanos(batch.step_ns),
-            None => self.interval(),
+    /// The step between outputs and the usual length of a batch, in FIFO.
+    pub(in super::super) fn pace(&self) -> Option<(Duration, Duration)> {
+        let (step, outputs) = match &self.resampled {
+            Some(batch) => (Duration::from_nanos(batch.step_ns), batch.outputs()),
+            None => (self.interval(), self.count + 1),
         };
-        (self.fifo && !step.is_zero()).then(|| sent + step)
+        (self.fifo && !step.is_zero()).then(|| (step, step * outputs as u32))
     }
 
     fn budget(&self) -> Duration {

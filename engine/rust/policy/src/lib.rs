@@ -18,6 +18,7 @@ mod schedule;
 pub mod source;
 pub mod time;
 pub mod timeline;
+pub mod vblank;
 
 pub use plan::{Plan, PlanError};
 use recovery::{Mode, Recovery};

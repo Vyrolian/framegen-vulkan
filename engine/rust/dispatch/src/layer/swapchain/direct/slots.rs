@@ -56,6 +56,11 @@ impl Slots {
         }
     }
 
+    /// When the last of these outputs is due.
+    pub(super) fn last(&self, count: usize) -> Instant {
+        self.times[count - 1]
+    }
+
     // Match nextOutputDeadline and copyTailFloor in deferred_present.hpp.
     // The former compares against the original plan even if the preceding
     // slot was moved. The latter protects the actual scheduled copy slot.

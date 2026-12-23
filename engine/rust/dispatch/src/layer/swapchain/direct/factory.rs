@@ -422,8 +422,9 @@ impl Factory {
         let aim = stage.and_then(|stage| {
             let device = self.device.handle();
             let access = pool.swapchain().clone();
+            let refresh = state.origins.refresh(app.surface);
             // SAFETY: creation succeeded with the timing flag.
-            unsafe { aim::Aim::new(self.get_proc, device, handle, access, stage) }.ok()
+            unsafe { aim::Aim::new(self.get_proc, device, handle, access, stage, refresh) }.ok()
         });
         let direct = Direct {
             trace,
