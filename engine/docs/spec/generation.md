@@ -139,7 +139,7 @@ The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have w
 | | `half_midpoint_follow` | L1 of both, vectors | Midpoint motion |
 | | `full_fit_follow_sdr8` | L2 of both, midpoint motion, both sources | Patch motion (224×116), competing motion |
 | | `aggregate_motion_trust` | L2 and L1 of both, patch motion, weights | Dense field (896×464) |
-| | `choose_layer_measured` | Centres, dense field, changes of fine contrast | Scene class, camera |
+| | `choose_layer_measured` | Centres, dense field, changes of fine contrast, expected motion and its error | Scene class, camera |
 | | `estimate`, full model only | Corners, centres, dense field | Camera and competing motion |
 | | `stroke` | Sources and dense field | Labels, panels, near objects |
 | Output | `fit_vertices` | Dense and competing motion, position; expected motion in the fast model with one output | Motion at 321×181 vertices |
@@ -150,6 +150,7 @@ The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have w
 - The seed network and the search are described [below](#the-seed-network).
 - The layers of the network are small and mostly wait for the one before, so they leave much of the GPU unused. The passes that need no motion run beside them. They must keep their own order, and no pass may write an image that another pass beside it touches.
 - `compare_structure` compares the fine contrast of the sources in 128×72 patches, 32 for each group. `choose_layer` is a single group. It would spend most of its time on these reads, so it only adds up the 288 results, and only if the scene needs them.
+- `choose_layer_measured` also decides whether the pair can be drawn at all. When it cannot, every generated frame repeats the real frame nearest in time. A torn picture is worse than a repeated one. One of the reasons is a lost network: it looks at every second column and row of the network's cells, shifted by one column on every other row it looks at, 56×29 samples. A sample is lost if the logarithm of its expected error is above 1, an error of about 2.7 cells, because `tile_search` looks only about one cell far and would find something that merely looks alike. The pair is lost if more than three quarters of the samples are. As with the other reasons, this counts only if the pair is not a fade and more than 1.8 % of the picture changed strongly.
 - The cleaned sources are full copies of both sources that differ only in the 32×32 tiles with bit 4 in the interface flags. They belong to the source slots and stay from pair to pair. `hud_detect_kept` always copies the newer source. The older one has its copy from the last pair, so it only gets the original back in the tiles that the flags of the last pair still mark. If the source count is not one, the older source took no part in the last pair and is copied as a whole. The count starts at one, so the first pair copies both.
 - The midpoint uses the synthesis shader `synth_plain_evidence`, any other position `synth_timed`.
 - A generator with one output uses the `_pan` variants of `stroke`, `fit_vertices` and the midpoint synthesis. They have corrections that exist for the midpoint only. With more outputs they are left out, since a corrected midpoint would jump against its neighbours.

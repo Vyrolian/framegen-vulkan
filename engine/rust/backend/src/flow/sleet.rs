@@ -560,7 +560,7 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
 
     let layers = alternate(|new| {
         let bind = Bind {
-            sampled: &[centers[1 - new], centers[new], dense, structure],
+            sampled: &[centers[1 - new], centers[new], dense, structure, net.motion],
             storage: &[competing],
         };
         c.rewrite("choose_layer_measured", bind, Edge, none, extent(1, 1))
