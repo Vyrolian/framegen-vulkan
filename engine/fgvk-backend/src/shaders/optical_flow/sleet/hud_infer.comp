@@ -41,8 +41,9 @@ void predict(ivec2 q,V4 v0,V4 v1,V4 v2,V4 v3,V4 v4,V4 v5,V4 v6,V4 v7){
 }
 #include "hud_layers.glsl"
 
-// Require nearby strokes to avoid classifying isolated edges as text.
+// Require nearby strokes to avoid classifying isolated edges as text, unless the tile has shown one for several pairs.
 bool supported(ivec2 tile){
+    if((flags(tile)&8u)!=0u)return true;
     int strong=0,colour=0;
     for(int y=-1;y<=1;y++)for(int x=-2;x<=2;x++){
         ivec2 q=tile+ivec2(x,y);

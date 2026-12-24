@@ -2,6 +2,11 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
+## Unreleased
+
+- **Steadier frames in BGRA and HDR10 games:** the Rust renderer sent only two image formats over its faster output, RGBA8 and 16-bit float. All others, among them OpenGL games through Zink such as Minecraft, and HDR10, shared a queue with the game's own drawing, so a frame could be late by up to 2 ms when the GPU was busy. All formats now use the faster output.
+- **Crosshairs:** a lone, thin crosshair could vanish from generated frames in fast turns, most of all when the game draws it as the inverse of the scene. The optical flow now remembers strokes that stay in place while the scene moves. In a Minecraft recording 49 of 55 generated frames keep the crosshair (19 before). Ordinary scenes cost the same, very fast turns up to 0.1 ms more on an RTX 4060 Laptop GPU.
+
 ## 2.2.0
 
 - **Cheaper optical flow outside 1440p:** 2.1.0 stretched every other resolution to 2560×1440 and back. The optical flow now draws at the game's own size. At 2× a real frame needs about 0.7 ms of GPU time at 1080p SDR on an RTX 4060 Laptop GPU (1.2 in 2.1.0) and 1.9 ms at 4K SDR (2.1). On a Radeon 780M it is 2.2 ms at 1080p (4.1) and 5.2 ms at 4K (5.9). The pictures are about as good as before. In very fast camera turns at 1080p, the strip that the turn uncovers at the edge of the screen can wobble a little more.

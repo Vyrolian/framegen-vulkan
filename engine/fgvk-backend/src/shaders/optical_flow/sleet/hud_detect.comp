@@ -73,5 +73,16 @@ void main(){
     bool stems=detail<3. && peak>22. && e.z>.50*e.w && e.z>1.5;
     found=(found || stems) && sum.z>22. && sum.w<24.;
     uint bits=(strong?1u:0u)|(colour?2u:0u)|(found?4u:0u);
+#ifdef KEPT
+    // A lone stroke such as a crosshair has no neighbours to confirm it, but it stays where it is while the scene moves.
+    // Count the pairs that show it. Its colour can depend on the scene behind it, so the shared edges need not be equal.
+    uint seen=imageLoad(tiles,ivec2(gl_WorkGroupID.xy)).r>>4;
+    if(sum.z>22.){
+        bool stays=e.x>8. && (found || (peak>=6. && e.x>.2*e.y));
+        seen=stays?min(seen+2u,12u):max(seen,1u)-1u;
+        if(seen>=6u)bits|=12u;
+    }
+    bits|=seen<<4;
+#endif
     imageStore(tiles,ivec2(gl_WorkGroupID.xy),uvec4(bits));
 }
