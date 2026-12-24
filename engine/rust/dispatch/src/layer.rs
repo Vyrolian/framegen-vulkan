@@ -282,8 +282,7 @@ unsafe extern "system" fn create_instance(
                     !app.p_application_name.is_null()
                         && CStr::from_ptr(app.p_application_name) == c"fgvk-private-probe"
                 });
-            let independent = version >= vk::API_VERSION_1_2
-                && !private_probe
+            let independent = !private_probe
                 && (launcher
                     || std::env::var_os("FGVK_RUST_CLIENT").is_some_and(|path| {
                         std::env::current_exe().is_ok_and(|exe| exe.as_os_str() == path)
@@ -317,10 +316,12 @@ unsafe extern "system" fn create_instance(
             let independent = independent && (!launcher || profiles.is_some());
             let requested = requested.filter(|_| independent);
             // The built-in model needs Vulkan 1.3 from the device. The game
-            // may ask for less, so ask for it in the game's place.
+            // may ask for less or say nothing, which means 1.0. So ask for it
+            // in the game's place.
             let mut request = *info;
             let mut application = (*info).p_application_info.as_ref().copied();
-            if let Some(app) = application.as_mut().filter(|_| independent) {
+            if independent {
+                let app = application.get_or_insert_default();
                 app.api_version = version.max(vk::API_VERSION_1_3);
                 version = app.api_version;
                 request.p_application_info = app;

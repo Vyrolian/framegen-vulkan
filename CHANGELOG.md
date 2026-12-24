@@ -4,6 +4,7 @@ Each release of framegen-vulkan, newest first. The full notes of each release ar
 
 ## Unreleased
 
+- **Older Vulkan games:** a native game that asks for Vulkan 1.0 or 1.1 got no generated frames at all. Only 1.2 and later worked. Now every version does, on a GPU and driver with Vulkan 1.3.
 - **FPS cap in native Vulkan games with NVIDIA Reflex:** games such as Path of Exile 2 were held twice, by Reflex and by the renderer. The renderer's wait came after the game had read its input. In a test program that works like such a game, a frame now goes to the screen 23 instead of 64 ms after it starts at a cap of 30, and 13 instead of 27 ms at 65. D3D12 games such as Cyberpunk 2077 were not affected.
 - **Missing generated frames at a full GPU:** a native Vulkan game that handed over a frame early while the GPU was full lost the generated frame, and could then stay in a rhythm where every second real frame had none. In a test program 12 to 75 % of the real frames had no generated one, depending on the load, and now all have. In Path of Exile 2 it was about a quarter in one session. In such moments a frame reaches the screen up to 9 ms later than before, because the generated one is shown first. Games with room on the GPU, D3D12 games and VSync are unchanged.
 - **Reflex after a change of the window:** the renderer forgot the Reflex setting when a game recreated its swapchain, for example right after starting. In Path of Exile 2 that cost about 4 ms without a cap.
