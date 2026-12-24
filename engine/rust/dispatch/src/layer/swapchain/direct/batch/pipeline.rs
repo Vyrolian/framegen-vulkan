@@ -141,11 +141,7 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
         group.len = 0;
         // Only this worker submits on this pool's compute lane. The release of
         // the last output covers all preceding generated reads on that queue.
-        let release = group
-            .direct
-            .pool
-            .submitted(Lane::Compute)
-            .map_or(0, |p| p.1);
+        let release = group.direct.pool.submitted(Lane::Copy).map_or(0, |p| p.1);
         Reply::Done {
             set,
             generated,
@@ -414,7 +410,7 @@ impl Producer {
             } else {
                 call.waits
             };
-            let release = self.pool.submitted(Lane::Compute).ok_or(FAILED)?;
+            let release = self.pool.submitted(Lane::Copy).ok_or(FAILED)?;
             let mut caller = Caller {
                 queue: call.queue,
                 waits,

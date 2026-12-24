@@ -77,9 +77,12 @@ impl Support {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lane {
+    /// The private graphics queue.
     Private,
+    /// The caller's queue.
     Call,
-    Compute,
+    /// The private queue that copies and presents, of either kind.
+    Copy,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -313,7 +316,7 @@ impl Pending {
     /// use fgvk_dispatch::images::{Lane, Pending};
     /// fn duplicate(image: Pending) {
     ///     image.submit(Lane::Private, |_| ash::vk::Result::SUCCESS);
-    ///     image.submit(Lane::Compute, |_| ash::vk::Result::SUCCESS);
+    ///     image.submit(Lane::Copy, |_| ash::vk::Result::SUCCESS);
     /// }
     /// ```
     pub fn submit(mut self, lane: Lane, signal: impl FnOnce(Stamp) -> Status) -> Status {

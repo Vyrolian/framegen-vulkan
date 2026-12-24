@@ -200,6 +200,14 @@ enum Owner {
     Layer(Arc<Transport>),
 }
 
+/// A window that one swapchain presents on.
+#[derive(Clone)]
+pub(super) struct Claim {
+    pub transport: Arc<Transport>,
+    /// The layouts that both sides support.
+    pub modifiers: Vec<u64>,
+}
+
 /// Which transport owns an application's window.
 pub(super) struct Binding {
     window: Window,
@@ -270,11 +278,7 @@ impl Binding {
     ///
     /// # Safety
     /// The application's display and surface are live, as is the instance.
-    pub unsafe fn claim(
-        &self,
-        export: &Export,
-        format: vk::Format,
-    ) -> Result<(Arc<Transport>, Vec<u64>)> {
+    pub unsafe fn claim(&self, export: &Export, format: vk::Format) -> Result<Claim> {
         let mut owner = self.owner();
         let transport = match &*owner {
             Owner::Driver => return Err(Status::ERROR_NATIVE_WINDOW_IN_USE_KHR),
@@ -306,7 +310,10 @@ impl Binding {
         if modifiers.is_empty() {
             return Err(Status::ERROR_FORMAT_NOT_SUPPORTED);
         }
-        Ok((transport, modifiers))
+        Ok(Claim {
+            transport,
+            modifiers,
+        })
     }
 }
 

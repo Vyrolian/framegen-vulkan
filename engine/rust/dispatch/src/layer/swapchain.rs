@@ -340,7 +340,7 @@ impl Attempt {
         app: &vk::SwapchainCreateInfoKHR<'a>,
         factory: Option<&'a Factory>,
     ) -> vk::SwapchainCreateInfoKHR<'a> {
-        let direct = factory.and_then(|f| f.transport.as_ref());
+        let direct = factory.and_then(Factory::transport);
         let mut lower = *app;
         // The old swapchain must belong to the same Vulkan surface.
         lower.old_swapchain = if state.outputs.contains(self.old) == direct.is_some() {
@@ -466,7 +466,7 @@ unsafe extern "system" fn create(
                     }
                     _ => None,
                 };
-                let direct = factory.as_ref().is_some_and(|f| f.transport.is_some());
+                let direct = factory.as_ref().is_some_and(|f| f.transport().is_some());
                 let unadvertised = factory.as_ref().is_some_and(|f| f.unadvertised);
                 // The driver must find the surface free. Leave an unclaimed
                 // one open until it accepts the swapchain.

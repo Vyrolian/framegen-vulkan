@@ -82,7 +82,7 @@ fn cpp_gate_and_ring() {
                 }
                 3 => {
                     if let Some(image) = pending[i as usize].take() {
-                        let lane = [Lane::Private, Lane::Call, Lane::Compute][lane as usize];
+                        let lane = [Lane::Private, Lane::Call, Lane::Copy][lane as usize];
                         assert_eq!(image.submit(lane, |_| Status::SUCCESS), Status::SUCCESS);
                         1
                     } else {
@@ -129,7 +129,7 @@ fn release_is_atomic_and_keeps_the_submitted_dependency() {
     );
     assert_eq!(ring.acquire(0, false, |_| panic!()), Err(Status::NOT_READY));
     assert_eq!(
-        pending.submit(Lane::Compute, |_| Status::SUCCESS),
+        pending.submit(Lane::Copy, |_| Status::SUCCESS),
         Status::SUCCESS
     );
     for _ in 0..3 {
@@ -146,7 +146,7 @@ fn release_is_atomic_and_keeps_the_submitted_dependency() {
         assert_eq!(
             stamp,
             Some(Stamp {
-                lane: Lane::Compute,
+                lane: Lane::Copy,
                 value: 1
             })
         );
@@ -234,7 +234,7 @@ fn failed_or_abandoned_submission_wakes_waiters_without_advancing() {
 #[test]
 fn concurrent_submits_use_independent_queues_and_publish_only_after_success() {
     let ring = Ring::new(3).unwrap();
-    let pending = [Lane::Call, Lane::Private, Lane::Compute]
+    let pending = [Lane::Call, Lane::Private, Lane::Copy]
         .map(|lane| (ring.present(take(&ring)).unwrap(), lane));
     let barrier = std::sync::Barrier::new(3);
     thread::scope(|scope| {

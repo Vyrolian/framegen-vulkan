@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-use super::{dmabuf, vk, Arc, Factory, Result, State, Status, MUTABLE, PRESENT_ID2, PRESENT_WAIT2};
+use super::{
+    dmabuf, factory::Families, vk, Arc, Factory, Private, Result, State, Status, MUTABLE,
+    PRESENT_ID2, PRESENT_WAIT2,
+};
 use crate::layer::surface;
 use std::{ffi::OsString, io::Write};
 
 #[derive(PartialEq, Debug)]
 enum Route {
-    Graphics,
-    Compute,
-    Nvidia,
+    /// `advertised` is false on NVIDIA, whose driver only does not say so.
+    Compute {
+        advertised: bool,
+    },
     Direct,
+    Graphics,
+    /// The driver keeps the swapchain, without generated frames.
+    Native,
 }
 
 /// Routes left to try. Creation drops one after the driver or the
@@ -30,12 +37,23 @@ impl Allow {
     }
 }
 
-fn choose(support: Option<bool>, exception: bool, direct: bool) -> Route {
+/// The first route that is possible. `remains` says whether compute output,
+/// which the user did not want, can still save a game that leaves no graphics
+/// queue free.
+fn choose(
+    support: Option<bool>,
+    exception: bool,
+    direct: bool,
+    graphics: bool,
+    remains: impl FnOnce() -> bool,
+) -> Route {
     match support {
-        Some(true) => Route::Compute,
-        Some(false) if exception => Route::Nvidia,
+        Some(true) => Route::Compute { advertised: true },
+        Some(false) if exception => Route::Compute { advertised: false },
         _ if direct => Route::Direct,
-        _ => Route::Graphics,
+        _ if graphics => Route::Graphics,
+        _ if remains() => Route::Compute { advertised: true },
+        _ => Route::Native,
     }
 }
 
@@ -96,47 +114,12 @@ impl Factory {
         if crate::layer::LAUNCHER.get().is_none() {
             return Ok(Some(self.clone()));
         }
-        let (graphics, compute) = (self.family, self.provider_family);
-        let copies = crate::copy::buffered(app.image_format);
-        let support = if copies && graphics != compute && allow.compute {
-            self.support.presentation(app.surface, compute)
-        } else {
-            None
-        };
-        let exception = support == Some(false)
-            && (graphics, compute) == (0, 2)
-            && nvidia_surface(state.origins.wayland(app.surface), |key| {
-                std::env::var_os(key)
-            })
-            && self.support.proprietary_nvidia();
+        let (graphics, compute) = (self.graphics, self.compute);
+        let format = app.image_format;
         let binding = state.origins.binding(app.surface);
-        let active = binding.as_ref().is_some_and(|b| b.active());
-        let possible = self.dma_buf
-            && allow.direct
-            && !gamescope()
-            && graphics != compute
-            && binding
-                .as_ref()
-                .is_some_and(|b| eligible(app, b.wayland()) && b.available());
-        // A surface that the layer already owns stays with it if it can.
-        let (support, exception) = if active && possible {
-            (None, false)
-        } else {
-            (support, exception)
-        };
-        let mut route = choose(support, exception, possible);
-        if !self.private_graphics
-            && route == Route::Graphics
-            && copies
-            && graphics != compute
-            && surface::compute_remains()
-            && self.support.presentation(app.surface, compute) == Some(true)
-        {
-            route = Route::Compute;
-        }
-        if route == Route::Direct {
-            match self.claim(binding.as_deref(), app) {
-                Ok(factory) => return Ok(Some(factory)),
+        let factory = match self.route(state, app, allow, binding.as_deref()) {
+            Route::Direct => match self.claim(binding.as_deref(), app) {
+                Ok(factory) => factory,
                 Err(error @ Status::ERROR_NATIVE_WINDOW_IN_USE_KHR) => return Err(error),
                 Err(error) => {
                     let _ = writeln!(std::io::stderr(), "framegen-vulkan: DMA-BUF unavailable ({error:?}), using Vulkan presentation");
@@ -146,60 +129,91 @@ impl Factory {
                     };
                     return self.for_surface(state, app, allow);
                 }
+            },
+            Route::Compute { advertised } => {
+                let private = self.private.compute_output().ok_or(super::UNSUPPORTED)?;
+                if !advertised {
+                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: NVIDIA compute presentation without advertised support (VUID-vkQueuePresentKHR-pSwapchains-01292), set FGVK_COMPUTE_PRESENT=0 to disable");
+                }
+                let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=compute-wsi generation_family={graphics} copy_family={compute} present_family={compute} format={format:?}");
+                Self {
+                    unadvertised: !advertised,
+                    ..self.output(private, compute)
+                }
             }
-        }
-        if !self.private_graphics && route == Route::Graphics {
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust native swapchain, no free graphics queue and no compute output for format={:?}", app.image_format);
-            return Ok(None);
-        }
-        // The game's queue generates on every route. A worker that shares the
-        // GPU with a busy game finishes too late.
-        let output = |private, family| {
-            Arc::new(Self {
-                private: Arc::new(private),
-                family,
-                provider_family: graphics,
-                sharing: Some([graphics, family]),
-                unadvertised: route == Route::Nvidia,
-                ..(**self).clone()
-            })
+            Route::Graphics => {
+                let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=graphics-wsi generation_family={graphics} copy_family={graphics} present_family={graphics} format={format:?}");
+                self.output(self.private.graphics_output(), graphics)
+            }
+            Route::Native => {
+                let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust native swapchain, no free graphics queue and no compute output for format={format:?}");
+                return Ok(None);
+            }
         };
-        if route == Route::Graphics {
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=graphics-wsi generation_family={graphics} copy_family={graphics} present_family={graphics} format={:?}", app.image_format);
-            return Ok(Some(output(self.private.graphics_output(), graphics)));
+        Ok(Some(Arc::new(factory)))
+    }
+
+    fn route(
+        &self,
+        state: &State,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+        allow: Allow,
+        binding: Option<&dmabuf::Binding>,
+    ) -> Route {
+        let separate = self.graphics != self.compute;
+        let copyable = separate && crate::copy::buffered(app.image_format);
+        let supported = || self.support.presentation(app.surface, self.compute);
+        let direct = self.dma_buf
+            && allow.direct
+            && !gamescope()
+            && separate
+            && binding.is_some_and(|b| eligible(app, b.wayland()) && b.available());
+        // A surface that the layer already owns stays with it if it can.
+        let keep = direct && binding.is_some_and(dmabuf::Binding::active);
+        let support = if copyable && allow.compute && !keep {
+            supported()
+        } else {
+            None
+        };
+        let exception = support == Some(false)
+            && (self.graphics, self.compute) == (0, 2)
+            && nvidia_surface(state.origins.wayland(app.surface), |key| {
+                std::env::var_os(key)
+            })
+            && self.support.proprietary_nvidia();
+        choose(support, exception, direct, self.private_graphics, || {
+            copyable && surface::compute_remains() && supported() == Some(true)
+        })
+    }
+
+    /// The game's queue generates on every route. A worker that shares the
+    /// GPU with a busy game finishes too late.
+    fn output(&self, private: Private, copy: u32) -> Self {
+        Self {
+            private: Arc::new(private),
+            families: Families::new(self.graphics, copy, true),
+            ..self.clone()
         }
-        let private = self.private.compute_output().ok_or(super::UNSUPPORTED)?;
-        if route == Route::Nvidia {
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: NVIDIA compute presentation without advertised support (VUID-vkQueuePresentKHR-pSwapchains-01292), set FGVK_COMPUTE_PRESENT=0 to disable");
-        }
-        let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=compute-wsi generation_family={graphics} copy_family={compute} present_family={compute} format={:?}", app.image_format);
-        Ok(Some(output(private, compute)))
     }
 
     fn claim(
         &self,
         binding: Option<&dmabuf::Binding>,
         app: &vk::SwapchainCreateInfoKHR<'_>,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<Self> {
         let binding = binding.ok_or(super::UNSUPPORTED)?;
         let export = self
             .support
             .export(app.image_format, app.image_extent)
             .ok_or(super::UNSUPPORTED)?;
-        let (graphics, compute) = (self.family, self.provider_family);
         let private = self.private.compute_output().ok_or(super::UNSUPPORTED)?;
         // SAFETY: the application's surface stays live during creation.
-        let (transport, modifiers) = unsafe { binding.claim(&export, app.image_format) }?;
-        let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=dmabuf generation_family={graphics} copy_family={compute} format={:?}", app.image_format);
-        Ok(Arc::new(Self {
-            private: Arc::new(private),
-            family: compute,
-            provider_family: graphics,
-            sharing: Some([graphics, compute]),
-            transport: Some(transport),
-            modifiers,
-            ..self.clone()
-        }))
+        let claim = unsafe { binding.claim(&export, app.image_format) }?;
+        let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=dmabuf generation_family={} copy_family={} format={:?}", self.graphics, self.compute, app.image_format);
+        Ok(Self {
+            claim: Some(claim),
+            ..self.output(private, self.compute)
+        })
     }
 }
 
@@ -226,20 +240,44 @@ mod tests {
         assert!(!allowed(true, &[("STEAM_GAMESCOPE_HDR_SUPPORTED", "1")]));
     }
 
+    fn chosen(support: Option<bool>, exception: bool, direct: bool, graphics: bool) -> Route {
+        choose(support, exception, direct, graphics, || false)
+    }
+
+    const ADVERTISED: Route = Route::Compute { advertised: true };
+    const NVIDIA: Route = Route::Compute { advertised: false };
+
     #[test]
     fn a_failed_query_cannot_trigger_the_driver_exception() {
-        assert_eq!(choose(None, true, false), Route::Graphics);
-        assert_eq!(choose(Some(false), true, false), Route::Nvidia);
-        assert_eq!(choose(Some(true), false, false), Route::Compute);
-        assert_eq!(choose(Some(false), false, false), Route::Graphics);
+        assert_eq!(chosen(None, true, false, true), Route::Graphics);
+        assert_eq!(chosen(Some(false), true, false, true), NVIDIA);
+        assert_eq!(chosen(Some(true), false, false, true), ADVERTISED);
+        assert_eq!(chosen(Some(false), false, false, true), Route::Graphics);
     }
 
     #[test]
     fn direct_output_follows_compute_and_precedes_graphics() {
-        assert_eq!(choose(Some(true), false, true), Route::Compute);
-        assert_eq!(choose(Some(false), true, true), Route::Nvidia);
-        assert_eq!(choose(Some(false), false, true), Route::Direct);
-        assert_eq!(choose(None, false, true), Route::Direct);
+        assert_eq!(chosen(Some(true), false, true, true), ADVERTISED);
+        assert_eq!(chosen(Some(false), true, true, true), NVIDIA);
+        assert_eq!(chosen(Some(false), false, true, true), Route::Direct);
+        assert_eq!(chosen(None, false, true, false), Route::Direct);
+    }
+
+    #[test]
+    fn without_a_graphics_queue_compute_remains_or_the_driver_presents() {
+        assert_eq!(chosen(None, false, false, false), Route::Native);
+        assert_eq!(choose(None, false, false, false, || true), ADVERTISED);
+        let unasked = || panic!("a query that the choice does not need");
+        assert_eq!(choose(None, false, false, true, unasked), Route::Graphics);
+    }
+
+    #[test]
+    fn copies_leave_the_generating_queue_only_with_two_families() {
+        let of = |generate, copy, caller| Families::new(generate, copy, caller);
+        assert_eq!(of(0, 2, true).distinct(), Some(&[0, 2]));
+        assert_eq!(of(0, 0, true).distinct(), None);
+        // The game's images are read where it draws them.
+        assert_eq!([of(0, 2, true).source(), of(2, 0, false).source()], [0, 0]);
     }
 
     #[test]

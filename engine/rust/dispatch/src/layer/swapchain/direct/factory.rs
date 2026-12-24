@@ -147,14 +147,47 @@ fn probe_group() -> Result<Option<usize>> {
     }
 }
 
+/// The queue families that make one swapchain's outputs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Families {
+    /// The one that generates, then the one that copies and presents.
+    pair: [u32; 2],
+    /// The game's own queue generates, in its present calls. Without a
+    /// launcher, in a test, a private one does.
+    pub(super) caller: bool,
+}
+
+impl Families {
+    pub(super) fn new(generate: u32, copy: u32, caller: bool) -> Self {
+        let pair = [generate, copy];
+        Self { pair, caller }
+    }
+
+    pub(super) fn generate(&self) -> u32 {
+        self.pair[0]
+    }
+
+    pub(super) fn copy(&self) -> u32 {
+        self.pair[1]
+    }
+
+    /// The family that reads the game's images for the generator.
+    pub(super) fn source(&self) -> u32 {
+        self.pair[usize::from(!self.caller)]
+    }
+
+    /// Both, if an image is used on two.
+    pub(super) fn distinct(&self) -> Option<&[u32; 2]> {
+        Some(&self.pair).filter(|[a, b]| a != b)
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::layer::swapchain) struct Factory {
     pub(in crate::layer::swapchain) health: Health,
-    pub(in crate::layer::swapchain) sharing: Option<[u32; 2]>,
-    /// Direct output on the real Wayland surface, for this swapchain only.
-    pub(in crate::layer::swapchain) transport: Option<Arc<dmabuf::Transport>>,
-    /// The layouts that both sides of the transport support.
-    pub(super) modifiers: Vec<u64>,
+    pub(super) families: Families,
+    /// The window that the layer presents on by itself, for this swapchain only.
+    pub(super) claim: Option<dmabuf::Claim>,
     /// Compute presentation that the driver does not advertise.
     pub(in crate::layer::swapchain) unadvertised: bool,
     /// The device can present at absolute times.
@@ -172,8 +205,10 @@ pub(in crate::layer::swapchain) struct Factory {
     /// The application presents from another queue family. Shared by all
     /// swapchains of the device, whose later ones stay native.
     pub(super) foreign: Arc<AtomicBool>,
-    pub(super) family: u32,
-    pub(super) provider_family: u32,
+    /// The family of the game's work queue.
+    pub(super) graphics: u32,
+    /// The family of the private worker, or `graphics` without one.
+    pub(super) compute: u32,
     pub(super) private_graphics: bool,
     pub(super) set_data: loader::SetDeviceData,
     pub(in crate::layer::swapchain) private: Arc<Private>,
@@ -248,13 +283,13 @@ impl Factory {
                 .as_ref()
                 .map(|setup| setup.capacity + 1)
                 .or(group_size);
+            let compute = worker.unwrap_or(present).location.family;
             Ok(Arc::new(Self {
                 backend,
                 group_size,
                 health: Health::default(),
-                sharing: None,
-                transport: None,
-                modifiers: Vec::new(),
+                families: Families::new(compute, family, false),
+                claim: None,
                 unadvertised: false,
                 timed: created.timed,
                 dma_buf: queues.dma_buf,
@@ -272,8 +307,8 @@ impl Factory {
                     .map(|q| q.handle)
                     .collect(),
                 foreign: Arc::default(),
-                family,
-                provider_family: worker.unwrap_or(present).location.family,
+                graphics: family,
+                compute,
                 private_graphics: queues.graphics.is_some(),
                 set_data: lower.set_data,
                 private,
@@ -362,7 +397,7 @@ impl Factory {
 
     /// The stage for presents at absolute times, if this surface has them.
     pub(in crate::layer::swapchain) fn timed_stage(&self, surface: vk::SurfaceKHR) -> Option<u32> {
-        (self.timed && self.transport.is_none())
+        (self.timed && self.claim.is_none())
             .then(|| self.support.timed_stage(surface))
             .flatten()
     }
@@ -370,13 +405,17 @@ impl Factory {
     /// The families of a batch whose copies run on a compute queue. Such
     /// copies only move bytes.
     pub(in crate::layer::swapchain) fn split(&self) -> Option<&[u32; 2]> {
-        self.sharing.as_ref().filter(|[a, b]| a != b)
+        self.families.distinct().filter(|_| self.families.caller)
+    }
+
+    pub(in crate::layer::swapchain) fn transport(&self) -> Option<&Arc<dmabuf::Transport>> {
+        self.claim.as_ref().map(|claim| &claim.transport)
     }
 
     /// A real frame keeps its image until it is shown. At a target rate that
     /// takes longer, and the application would wait for an image.
     pub(super) fn source_count(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> u32 {
-        let target = self.sharing.is_some() && self.backend.as_ref().is_some_and(|b| b.target());
+        let target = self.families.caller && self.backend.as_ref().is_some_and(|b| b.target());
         if target {
             (app.min_image_count + 1).min(8)
         } else {
@@ -417,7 +456,7 @@ impl Factory {
             let images = wsi::Images::new(&pool, resources.sources.clone().into_boxed_slice())?;
             let schedule = self
                 .group_size
-                .map(|size| Scheduled::new(size, self.sharing.is_some()))
+                .map(|size| Scheduled::new(size, self.families.caller))
                 .transpose()?;
             let worker = if self.deferred && schedule.is_none() {
                 let queue = self.private.clone();
@@ -451,7 +490,7 @@ impl Factory {
         if let Some(generation::Exchange::Live(live)) = &mut resources.generator {
             live.attach(state.origins.refresh(app.surface), reflex);
         }
-        if self.sharing.is_some() {
+        if self.families.caller {
             if let (Some(clock), Some(trace)) = (self.clock, trace.as_ref()) {
                 // SAFETY: the device and timestamp-capable mixed family are live.
                 resources.gpu = unsafe {
@@ -460,7 +499,7 @@ impl Factory {
             }
         }
         let refresh = || state.origins.refresh(app.surface);
-        let direct = self.transport.as_ref().filter(|t| t.timed());
+        let direct = self.transport().filter(|t| t.timed());
         let direct = direct.map(|_| aim::Aim::direct(refresh()));
         let aim = stage.and_then(|stage| {
             let device = self.device.handle();

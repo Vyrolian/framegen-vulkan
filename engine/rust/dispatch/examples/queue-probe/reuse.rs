@@ -22,7 +22,7 @@ const EXTENT: vk::Extent3D = vk::Extent3D {
     depth: 1,
 };
 const BYTES: usize = (SIZE * SIZE * 4) as usize;
-const LANES: [Lane; 3] = [Lane::Private, Lane::Compute, Lane::Call];
+const LANES: [Lane; 3] = [Lane::Private, Lane::Copy, Lane::Call];
 type Result<T> = std::result::Result<T, Status>;
 
 // Retain even partially constructed resources until the device has drained.
@@ -170,7 +170,7 @@ impl Scratch<'_> {
     fn record(&mut self, source: vk::Image, expected: [u8; 4], lane: Lane) -> Result<CopyTarget> {
         let image = self.image()?;
         let buffer = self.readback(expected)?;
-        let command = self.command(lane == Lane::Compute)?;
+        let command = self.command(lane == Lane::Copy)?;
         let region = vk::BufferImageCopy::default()
             .image_extent(EXTENT)
             .image_subresource(
@@ -190,7 +190,7 @@ impl Scratch<'_> {
                 width: SIZE,
                 height: SIZE,
             };
-            let method = if lane == Lane::Compute {
+            let method = if lane == Lane::Copy {
                 if self.transfer.is_none() {
                     self.transfer = Some(copy::TransferBuffer::create(
                         &mut self.handles,

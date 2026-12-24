@@ -547,7 +547,7 @@ impl Scheduled {
             .direct
             .clone()
             .map(|output| (output, direct.modes.clone()));
-        let shared = direct.owner.sharing.is_some();
+        let shared = direct.owner.families.caller;
         let ids = shared.then(|| state.ids.track(handle));
         if let Some(ids) = &ids {
             let producer = Producer::take(&mut direct, mode, ids.clone());

@@ -171,7 +171,7 @@ impl Direct {
             self.owner.private.submitted().is_some()
         );
         let mut value = 0;
-        for lane in [Lane::Private, Lane::Compute] {
+        for lane in [Lane::Private, Lane::Copy] {
             if let Some((timeline, submitted)) = self.pool.submitted(lane) {
                 // SAFETY: the pool owns this live timeline of the device.
                 let reached = unsafe { self.owner.device.get_semaphore_counter_value(timeline)? };

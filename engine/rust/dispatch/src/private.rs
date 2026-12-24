@@ -79,12 +79,14 @@ impl Tail {
 #[must_use = "retire the private timeline after the device has finished using it"]
 pub struct Private {
     device: vk::Device,
-    wsi: vk::Queue,
+    present: vk::Queue,
     graphics: vk::Queue,
-    compute: Option<vk::Queue>,
+    /// Copies outputs in place of the graphics queue.
+    copy: Option<vk::Queue>,
+    /// Prepares the generator.
     #[cfg(feature = "layer-probe")]
     provider: vk::Queue,
-    // Graphics tail only. Compute copies have a separate release timeline.
+    // Graphics tail only. The copy queue has a separate release timeline.
     tail: Arc<Tail>,
     host_disabled: Arc<AtomicBool>,
     lock: Arc<Mutex<Option<Box<History>>>>,
@@ -110,9 +112,9 @@ impl Private {
         let history = profile && tail.handle().is_some();
         Self {
             device,
-            wsi: present,
+            present,
             graphics: present,
-            compute,
+            copy: compute,
             #[cfg(feature = "layer-probe")]
             provider: compute.unwrap_or(present),
             tail,
@@ -125,10 +127,10 @@ impl Private {
     // graphics. Both views serialize the same two queues, including idle.
     #[cfg(feature = "layer-probe")]
     pub(crate) fn compute_output(&self) -> Option<Self> {
-        Some(self.output(self.compute?))
+        Some(self.output(self.copy?))
     }
 
-    /// The private graphics queue copies in the compute queue's place.
+    /// The graphics queue copies in the compute queue's place.
     #[cfg(feature = "layer-probe")]
     pub(crate) fn graphics_output(&self) -> Self {
         self.output(self.graphics)
@@ -138,9 +140,9 @@ impl Private {
     fn output(&self, queue: vk::Queue) -> Self {
         Self {
             device: self.device,
-            wsi: queue,
+            present: queue,
             graphics: self.graphics,
-            compute: Some(queue),
+            copy: Some(queue),
             provider: self.graphics,
             tail: self.tail.clone(),
             host_disabled: self.host_disabled.clone(),
@@ -158,8 +160,8 @@ impl Private {
         self.device
     }
 
-    pub(crate) fn has_compute(&self) -> bool {
-        self.compute.is_some()
+    pub(crate) fn copies(&self) -> bool {
+        self.copy.is_some()
     }
 
     pub(crate) fn host_available(&self) -> bool {
@@ -179,27 +181,46 @@ impl Private {
         submit(self.provider)
     }
 
-    /// The request must be valid for the chosen private queue. A compute
-    /// copy has its own release timeline. A queued acquire needs no tail.
-    pub(crate) unsafe fn untailed(
+    /// # Safety
+    /// The request must be valid for the copy queue. Its release timeline is
+    /// separate, so the tail does not advance.
+    pub(crate) unsafe fn submit_copy(
         &self,
-        compute: bool,
         lower: vk::PFN_vkQueueSubmit,
         info: &vk::SubmitInfo<'_>,
         fence: vk::Fence,
     ) -> Status {
-        let queue = if compute {
-            let Some(queue) = self.compute else {
-                return Status::ERROR_INITIALIZATION_FAILED;
-            };
-            queue
-        } else {
-            self.graphics
+        let Some(queue) = self.copy else {
+            return Status::ERROR_INITIALIZATION_FAILED;
         };
+        // SAFETY: forwarded from the caller.
+        unsafe { self.forward(queue, lower, info, fence) }
+    }
+
+    /// # Safety
+    /// The request must be valid for the graphics queue. A queued acquire
+    /// needs no tail.
+    pub(crate) unsafe fn submit_acquire(
+        &self,
+        lower: vk::PFN_vkQueueSubmit,
+        info: &vk::SubmitInfo<'_>,
+        fence: vk::Fence,
+    ) -> Status {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.forward(self.graphics, lower, info, fence) }
+    }
+
+    unsafe fn forward(
+        &self,
+        queue: vk::Queue,
+        lower: vk::PFN_vkQueueSubmit,
+        info: &vk::SubmitInfo<'_>,
+        fence: vk::Fence,
+    ) -> Status {
         let Ok(_guard) = self.lock.lock() else {
             return Status::ERROR_UNKNOWN;
         };
-        // SAFETY: the same mutex covers both queues and the input lives through the call.
+        // SAFETY: the same mutex covers all queues and the input lives through the call.
         unsafe { lower(queue, 1, info, fence) }
     }
 
@@ -217,7 +238,7 @@ impl Private {
             return Status::ERROR_UNKNOWN;
         };
         // SAFETY: this mutex also serializes submit and idle on this queue.
-        swapchain.with(|| unsafe { lower(self.wsi, info) })
+        swapchain.with(|| unsafe { lower(self.present, info) })
     }
 
     /// Latest successful signal submission. Completion needs a driver query.
@@ -350,7 +371,7 @@ impl Private {
             };
             for queue in [
                 Some(self.graphics),
-                self.compute.filter(|&q| q != self.graphics),
+                self.copy.filter(|&q| q != self.graphics),
             ]
             .into_iter()
             .flatten()
@@ -542,7 +563,7 @@ mod tests {
                 (&next, graphics_submit),
             ] {
                 assert_eq!(
-                    view.untailed(true, copy, &vk::SubmitInfo::default(), vk::Fence::null()),
+                    view.submit_copy(copy, &vk::SubmitInfo::default(), vk::Fence::null()),
                     Status::SUCCESS
                 );
                 assert_eq!(view.submitted(), Some((vk::Semaphore::from_raw(1), 0)));
@@ -579,12 +600,12 @@ mod tests {
                 original.compute_output().unwrap(),
                 original.graphics_output(),
             ] {
-                let on_compute = view.wsi == compute;
+                let on_compute = view.present == compute;
                 let copy = if on_compute { copy } else { graphics_submit };
                 assert!(Arc::ptr_eq(&original.lock, &view.lock));
                 assert_eq!(view.schedule(Ok), Ok(graphics));
                 assert_eq!(
-                    view.untailed(true, copy, &vk::SubmitInfo::default(), vk::Fence::null()),
+                    view.submit_copy(copy, &vk::SubmitInfo::default(), vk::Fence::null()),
                     Status::SUCCESS
                 );
                 assert_eq!(

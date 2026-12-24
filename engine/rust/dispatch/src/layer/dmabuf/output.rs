@@ -348,7 +348,7 @@ impl Output {
             .signal_semaphores(&signals);
         // SAFETY: the same private queue as both copies, under its lock.
         let submitted =
-            unsafe { queue.untailed(true, self.device.fp_v1_0().queue_submit, &info, frame.fence) };
+            unsafe { queue.submit_copy(self.device.fp_v1_0().queue_submit, &info, frame.fence) };
         if submitted != Status::SUCCESS {
             return submitted;
         }

@@ -214,7 +214,7 @@ fn copy_signals_the_selected_lane_and_reacquire_waits_for_exactly_that_stamp() {
     for (lane, queue, release) in [
         (Lane::Call, 2, 103),
         (Lane::Private, 1, 102),
-        (Lane::Compute, 3, 104),
+        (Lane::Copy, 3, 104),
     ] {
         let owner = private();
         let images = pool(&owner, false).unwrap();

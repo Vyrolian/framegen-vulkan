@@ -70,7 +70,7 @@ impl CopySlot {
         unsafe {
             self.commands = handles.commands(
                 device,
-                &vk::CommandPoolCreateInfo::default().queue_family_index(factory.family),
+                &vk::CommandPoolCreateInfo::default().queue_family_index(factory.families.copy()),
             )?;
             self.command = device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
@@ -175,7 +175,7 @@ impl Storage {
         if lower.len() != count as usize || lower.contains(&vk::Image::null()) {
             return Err(FAILED);
         }
-        let Some(transport) = &factory.transport else {
+        let Some(claim) = &factory.claim else {
             return Ok(lower);
         };
         // The driver's images only back its handle. Present these.
@@ -186,11 +186,11 @@ impl Storage {
             format: app.image_format,
             extent: app.image_extent,
             count: lower.len(),
-            modifiers: &factory.modifiers,
+            modifiers: &claim.modifiers,
         };
         // SAFETY: a transport exists only if the device enabled its extensions.
         // The device outlives this swapchain.
-        let output = unsafe { dmabuf::Output::create(transport, &setup)? };
+        let output = unsafe { dmabuf::Output::create(&claim.transport, &setup)? };
         let images = output.images().collect();
         state.outputs.insert(handle, output.clone());
         self.direct = Some(output);

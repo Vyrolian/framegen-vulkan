@@ -92,7 +92,7 @@ impl Pool {
         for (lane, enabled) in [
             (Lane::Private, true),
             (Lane::Call, caller.is_some()),
-            (Lane::Compute, pool.private.has_compute()),
+            (Lane::Copy, pool.private.copies()),
         ] {
             if !enabled {
                 continue;
@@ -225,7 +225,7 @@ impl Pool {
             // this index back. Queue order covers preceding private work.
             let result = unsafe {
                 self.private
-                    .untailed(false, self.commands.submit, &info, fence)
+                    .submit_acquire(self.commands.submit, &info, fence)
             };
             if result == Status::SUCCESS {
                 self.queued.fetch_add(1, Relaxed);
@@ -460,7 +460,7 @@ impl Job {
                         },
                     ),
                     Lane::Call => submit(pool.caller.unwrap(), 1, &request, fence),
-                    Lane::Compute => pool.private.untailed(true, submit, &request, fence),
+                    Lane::Copy => pool.private.submit_copy(submit, &request, fence),
                 }
             };
             if target.is_none() && fence != vk::Fence::null() {

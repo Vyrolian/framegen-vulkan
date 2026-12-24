@@ -284,7 +284,11 @@ impl Direct {
             device: d,
             gpu: self.resources.gpu.as_ref(),
             transfer: self.resources.transfer.as_ref(),
-            foreign: self.resources.direct.is_some().then_some(self.owner.family),
+            foreign: self
+                .resources
+                .direct
+                .is_some()
+                .then_some(self.owner.families.copy()),
             extent: self.extent,
             source,
             target: target.image,
@@ -409,8 +413,8 @@ impl Direct {
     }
 
     fn copy_lane(&self) -> Lane {
-        if self.owner.sharing.is_some() {
-            Lane::Compute
+        if self.owner.families.caller {
+            Lane::Copy
         } else {
             Lane::Private
         }

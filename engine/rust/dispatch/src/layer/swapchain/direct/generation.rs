@@ -147,7 +147,7 @@ impl Setup {
             props
         };
         if !families
-            .get(factory.provider_family as usize)
+            .get(factory.families.generate() as usize)
             .is_some_and(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
         {
             return Err(UNSUPPORTED);
@@ -325,10 +325,10 @@ impl Generator {
         // An uncapped source on an even grid holds an output for about
         // one source interval more. Elsewhere, a deeper queue only adds
         // delay after a hitch.
-        self.sets = match factory.sharing {
-            Some(_) if resources.target > 0 && live::even_grid() => super::BATCHES,
-            Some(_) => super::SLOTS,
-            None => 1,
+        self.sets = match factory.families.caller {
+            true if resources.target > 0 && live::even_grid() => super::BATCHES,
+            true => super::SLOTS,
+            false => 1,
         };
         self.capacity = resources.capacity();
         let (format, flags) = crate::copy::exchange(color.format, color.encoding.format());
@@ -356,7 +356,6 @@ impl Generator {
         extent: vk::Extent2D,
         sets: usize,
     ) -> Result<()> {
-        let families = [factory.family, factory.provider_family];
         let mut desc = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(vk::ImageType::TYPE_2D)
@@ -369,10 +368,10 @@ impl Generator {
             .mip_levels(1)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1);
-        if families[0] != families[1] {
+        if let Some(families) = factory.families.distinct() {
             desc = desc
                 .sharing_mode(vk::SharingMode::CONCURRENT)
-                .queue_family_indices(&families);
+                .queue_family_indices(families);
         }
         for i in 0..2 + self.capacity * sets {
             let transfer = if i < 2 {
@@ -404,7 +403,7 @@ impl Generator {
         factory
             .support
             .check_image(format, extent, 1, usage, none)?;
-        let families = [factory.family, factory.provider_family];
+        let families = factory.split().ok_or(FAILED)?;
         let desc = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
@@ -418,10 +417,9 @@ impl Generator {
             .samples(vk::SampleCountFlags::TYPE_1)
             .usage(usage)
             .sharing_mode(vk::SharingMode::CONCURRENT)
-            .queue_family_indices(&families);
+            .queue_family_indices(families);
         for _ in 0..self.capacity * self.sets {
-            // SAFETY: checked above. A shared factory has two families, and
-            // the handles keep every image.
+            // SAFETY: checked above. The handles keep every image.
             let image = unsafe {
                 self.handles
                     .image(&factory.device, &factory.memory, &desc)?
@@ -433,9 +431,7 @@ impl Generator {
 
     fn source_commands(&mut self, factory: &Factory) -> Result<()> {
         let d = &factory.device;
-        let family = factory
-            .sharing
-            .map_or(factory.family, |[graphics, _]| graphics);
+        let family = factory.families.source();
         let count = if self.sets == 1 { 2 } else { self.sets as u32 };
         // SAFETY: a live device and its own pool. The handles keep the pool
         // and the fences.
@@ -499,7 +495,7 @@ impl Generator {
         let context = factory.private.schedule(|queue| {
             let request = Attach {
                 size: Attach::SIZE,
-                family: factory.provider_family,
+                family: factory.families.generate(),
                 queue,
                 instance: setup.instance,
                 physical: setup.physical,
@@ -526,8 +522,8 @@ impl Generator {
             color.encoding,
             fp16,
             matches!(options.algorithm, Algorithm::Lossless(_)),
-            if factory.sharing.is_some() { "caller" } else { "private" },
-            factory.private.has_compute()
+            if factory.families.caller { "caller" } else { "private" },
+            factory.private.copies()
         );
         Ok(context)
     }
@@ -552,7 +548,7 @@ impl Generator {
         let mut count = plan.samples().len();
         let context = self.context.as_ref().ok_or(FAILED)?;
         let (index, signal) = context.source().ok_or(FAILED)?;
-        if owner.sharing.is_some() != caller.is_some() {
+        if owner.families.caller != caller.is_some() {
             return Err(FAILED);
         }
         let set = caller.as_ref().map_or(0, |c| c.set);
@@ -928,7 +924,7 @@ impl Direct {
         let (copy, suboptimal) = self.prepare(acquire, handle, batch.images[slot], true)?;
         let semaphores = [released, copy.acquired];
         let commands = [copy.command];
-        let compute = self.copy_lane() == super::Lane::Compute;
+        let separate = self.copy_lane() == super::Lane::Copy;
         let send = |release: Option<(vk::Semaphore, u64)>| {
             let (handle, value) = release.unwrap_or_default();
             let (signals, values) = ([copy.copied, handle], [0, value]);
@@ -946,13 +942,9 @@ impl Direct {
             // Only a subsequent real copy can consume the pending source job.
             crate::transport::retry_allocation(|| unsafe {
                 let lower = self.owner.device.fp_v1_0().queue_submit;
-                if compute {
-                    // The copy fence covers the generated read. Never
-                    // advance the private graphics tail on compute.
-                    return self
-                        .owner
-                        .private
-                        .untailed(true, lower, &submit, copy.fence);
+                if separate {
+                    // The copy fence covers the generated read.
+                    return self.owner.private.submit_copy(lower, &submit, copy.fence);
                 }
                 self.owner.private.submit(
                     lower,
@@ -969,8 +961,8 @@ impl Direct {
         // A real copy releases every generated image read before it. Without
         // one the last generated copy has to, or the next batch in this set
         // would overwrite an image that is still being read.
-        if ends && compute {
-            self.pool.order(super::Lane::Compute, |handle, value| {
+        if ends && separate {
+            self.pool.order(super::Lane::Copy, |handle, value| {
                 send(Some((handle, value)))
             })
         } else {
