@@ -111,6 +111,7 @@ pub unsafe fn open(
             sources: info.sources,
             destinations: &info.destinations[..images],
             outputs: info.capacity as usize,
+            converted: options.converted,
             timeline: info.timeline,
             extent: info.extent,
             encoding: options.encoding,

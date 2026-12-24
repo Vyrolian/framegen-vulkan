@@ -84,6 +84,10 @@ pub struct Exchange<'a> {
     /// `outputs` images for each independent set.
     pub destinations: &'a [vk::Image],
     pub outputs: usize,
+    /// Images of another format, one per destination or none. Each output is
+    /// converted into its image and that one is left in GENERAL. Then all sets
+    /// may name the same destinations, and the family needs graphics support.
+    pub converted: &'a [vk::Image],
     /// A timeline at zero, shared with the caller's source copies.
     pub timeline: vk::Semaphore,
     pub extent: vk::Extent2D,

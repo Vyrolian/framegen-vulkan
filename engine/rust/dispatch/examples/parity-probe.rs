@@ -275,6 +275,7 @@ fn main() {
         shader_float16: fp16,
         allow_fp16: fp16,
         algorithm,
+        converted: &[],
     };
     let gpu = Gpu::open(
         extent,

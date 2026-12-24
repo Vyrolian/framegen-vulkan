@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 //! Sends every value of every swapchain format through the generator's image
-//! and out again, on the graphics queue and on a compute queue, and compares
-//! the bytes. `plain` leaves sRGB images to the converting blits.
+//! and out again, by a blit on the graphics queue and as the plain copy on a
+//! compute queue after the generator's conversion, and compares the bytes. `plain` leaves sRGB images to the converting blits.
 use ash::vk::{
     self, AccessFlags as Access, Format, ImageLayout as Layout, ImageUsageFlags as Usage,
     PipelineStageFlags as Stage,
 };
 use fgvk_dispatch::{
-    copy::{self, Destination, Method, Sources, TransferBuffer},
+    copy::{self, Destination, Method, TransferBuffer},
     handles::{memory_type, Handles},
 };
 
@@ -184,19 +184,23 @@ impl Gpu {
                 copy::source(d, c, game, &[middle], EXTENT);
             });
             let transfer = TransferBuffer::create(&mut h, d, &self.memory, format, EXTENT).unwrap();
-            let mut sources = Sources::default();
-            let set = transfer.swapped(&mut h, d, &mut sources, middle).unwrap();
+            let finished = if copy::converts(format) {
+                let image = self.image(&mut h, (format, empty), both);
+                self.run(&mut h, 0, |c| copy::source(d, c, middle, &[image], EXTENT));
+                image
+            } else {
+                middle
+            };
             let result = [0, 1].map(|lane| {
                 let screen = self.image(&mut h, (format, empty), both);
                 let (back, seen) = self.host(&mut h, input.len());
-                let method = match (lane, set) {
-                    (0, _) => Method::Blit,
-                    (_, Some(set)) => Method::Swapped(&transfer, set),
-                    _ => Method::Buffered(&transfer),
+                let (from, method) = match lane {
+                    0 => (middle, Method::Blit),
+                    _ => (finished, Method::Buffered(&transfer)),
                 };
                 self.run(&mut h, lane, |c| {
                     let to = Destination::Readback;
-                    copy::transfer(d, c, middle, screen, EXTENT, to, method);
+                    copy::transfer(d, c, from, screen, EXTENT, to, method);
                     let ready = Layout::TRANSFER_SRC_OPTIMAL;
                     d.cmd_copy_image_to_buffer(c, screen, ready, back, &region);
                 });
@@ -206,7 +210,6 @@ impl Gpu {
                     (n + usize::from(e != 0), most.max(e))
                 })
             });
-            sources.clear(d).unwrap();
             h.free(d);
             result
         }

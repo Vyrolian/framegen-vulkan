@@ -81,6 +81,7 @@ fn main() {
             sources: sources.map(|s| s.0),
             destinations: &images,
             outputs,
+            converted: &[],
             timeline,
             extent,
             encoding,

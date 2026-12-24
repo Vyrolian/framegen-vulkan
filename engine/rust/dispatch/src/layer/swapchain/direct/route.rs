@@ -101,10 +101,7 @@ impl Factory {
             return Ok(Some(self.clone()));
         }
         let (graphics, compute) = (self.family, self.provider_family);
-        let copies = matches!(
-            app.image_format,
-            vk::Format::R8G8B8A8_UNORM | vk::Format::R16G16B16A16_SFLOAT
-        );
+        let copies = crate::copy::buffered(app.image_format);
         let support = if copies && graphics != compute && allow.compute {
             self.support.presentation(app.surface, compute)
         } else {
@@ -137,7 +134,7 @@ impl Factory {
         });
         if !self.private_graphics
             && matches!(route, Route::Graphics | Route::Handoff)
-            && crate::copy::buffered(app.image_format)
+            && copies
             && graphics != compute
             && surface::compute_remains()
             && self.support.presentation(app.surface, compute) == Some(true)

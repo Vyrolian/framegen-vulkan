@@ -62,7 +62,7 @@ The game gets as many images as it asked for. With a target rate on the even gri
 
 The compute routes let an output leave while the graphics queue is busy with the game's next frame. That is why they come first.
 
-The choice, in order, where *copyable* means RGBA8 UNORM or RGBA16 float, a separate compute queue exists, and the user has not turned compute output off:
+The choice, in order, where *copyable* means that a separate compute queue exists and the user has not turned compute output off. The format does not matter:
 
 1. If this surface already belongs to the DMA-BUF route and still qualifies, stay with it.
 2. Copyable and the driver advertises presentation from the compute family: `compute-wsi`.
@@ -137,19 +137,15 @@ On a compute queue the detour through a buffer is deliberate. On NVIDIA an image
 | --- | --- |
 | Game image to generator | Blit with the nearest filter, since formats can differ |
 | To the lower image on a compute queue | Image to buffer to image, through one device local buffer |
-| Generated image to a BGRA8 or 10-bit image on a compute queue | A shader reads the image in `GENERAL` and writes its rows to that buffer in the bit order of the target, then buffer to image |
+| Generated image of a BGRA8 or 10-bit swapchain, before a copy on a compute queue | Blit on the generator's graphics queue |
 | Real frame on the graphics queue | Image copy |
 | Generated image on the graphics queue | Blit |
 
-A compute queue cannot blit, and a buffer copy keeps the bits as they are. The shader therefore packs each pixel into the 32 bits that the target format has. It clamps every channel to 0 to 1 first and rounds to the nearest step:
+A compute queue cannot blit, and a buffer copy keeps the bits as they are. If the swapchain is BGRA8 or 10-bit, the bits of a generated image therefore have to change before that copy. On the compute routes and with DMA-BUF this is the last step of the generation, on the graphics queue that it runs on: a blit with the nearest filter from the generator's image into an image of the swapchain's format, which the output worker then copies like a real frame. The blit is finished before the output is due, so the timed copy is the same for all formats. A shader on the compute queue at the time of the copy would have to wait for the game's rendering, as the table above shows.
 
-| Target | Bits from the lowest | Generated image read as |
-| --- | --- | --- |
-| `B8G8R8A8`, UNORM or sRGB | Blue, green, red, alpha with 8 bits each | `R8G8B8A8_UNORM` |
-| `A2R10G10B10_UNORM_PACK32` | Blue, green, red with 10 bits each, alpha with 2 | `R16G16B16A16_SFLOAT` |
-| `A2B10G10R10_UNORM_PACK32` | Red, green, blue with 10 bits each, alpha with 2 | `R16G16B16A16_SFLOAT` |
+The generator's own outputs are only needed until the blit. All sets share one of them for each output, and each set has converted images of its own. The converted image is left in `GENERAL`, and the generator's timeline value for the output is signalled after the blit.
 
-RGBA8 and RGBA16 float targets have the bits of the generated image already and need no shader.
+RGBA8 and RGBA16 float targets have the bits of the generated image already and need no blit.
 
 The generator has private input and output images. Sharing them with the game would tie the game's images to the history.
 

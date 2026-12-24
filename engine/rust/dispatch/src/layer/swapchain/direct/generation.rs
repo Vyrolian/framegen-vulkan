@@ -237,6 +237,8 @@ pub(super) struct Generator {
     context: Option<Context>,
     handles: Handles,
     images: Vec<vk::Image>,
+    /// The outputs in the display's format, if the generator writes another.
+    converted: Vec<vk::Image>,
     sources: [Source; super::BATCHES],
     capacity: usize,
     /// Batches whose images can be waiting for their output times.
@@ -279,8 +281,12 @@ pub(super) enum Previous {
 impl Generator {
     pub(super) fn snapshot(&self, set: usize) -> Generated {
         let mut images = [vk::Image::null(); 4];
-        let start = 2 + set * self.capacity;
-        images[..self.capacity].copy_from_slice(&self.images[start..start + self.capacity]);
+        let outputs = match self.converted.as_slice() {
+            [] => &self.images[2..],
+            converted => converted,
+        };
+        let start = set * self.capacity;
+        images[..self.capacity].copy_from_slice(&outputs[start..start + self.capacity]);
         Generated {
             timeline: self.timeline,
             outputs: self.outputs,
@@ -326,7 +332,14 @@ impl Generator {
         };
         self.capacity = resources.capacity();
         let (format, flags) = crate::copy::exchange(color.format, color.encoding.format());
-        self.exchange_images(factory, format, flags, extent)?;
+        // Copies on a compute queue only move bytes, so there the generator's
+        // queue converts first. One set of raw outputs is then enough.
+        let convert = factory.sharing.is_some() && crate::copy::converts(color.format);
+        let sets = if convert { 1 } else { self.sets };
+        self.exchange_images(factory, format, flags, extent, sets)?;
+        if convert {
+            self.converted_images(factory, color.format, extent)?;
+        }
         self.source_commands(factory)?;
         // SAFETY: a live device. The handles keep the timeline.
         self.timeline = unsafe { self.handles.timeline(&factory.device)? };
@@ -341,6 +354,7 @@ impl Generator {
         format: vk::Format,
         flags: vk::ImageCreateFlags,
         extent: vk::Extent2D,
+        sets: usize,
     ) -> Result<()> {
         let families = [factory.family, factory.provider_family];
         let mut desc = vk::ImageCreateInfo::default()
@@ -360,7 +374,7 @@ impl Generator {
                 .sharing_mode(vk::SharingMode::CONCURRENT)
                 .queue_family_indices(&families);
         }
-        for i in 0..2 + self.capacity * self.sets {
+        for i in 0..2 + self.capacity * sets {
             let transfer = if i < 2 {
                 Usage::TRANSFER_DST
             } else {
@@ -374,6 +388,45 @@ impl Generator {
                     .image(&factory.device, &factory.memory, &desc)?
             };
             self.images.push(image);
+        }
+        Ok(())
+    }
+
+    /// Every output of every set, as the screen's images store it.
+    fn converted_images(
+        &mut self,
+        factory: &Factory,
+        format: vk::Format,
+        extent: vk::Extent2D,
+    ) -> Result<()> {
+        let usage = Usage::TRANSFER_DST | Usage::TRANSFER_SRC;
+        let none = vk::ImageCreateFlags::empty();
+        factory
+            .support
+            .check_image(format, extent, 1, usage, none)?;
+        let families = [factory.family, factory.provider_family];
+        let desc = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::CONCURRENT)
+            .queue_family_indices(&families);
+        for _ in 0..self.capacity * self.sets {
+            // SAFETY: checked above. A shared factory has two families, and
+            // the handles keep every image.
+            let image = unsafe {
+                self.handles
+                    .image(&factory.device, &factory.memory, &desc)?
+            };
+            self.converted.push(image);
         }
         Ok(())
     }
@@ -417,13 +470,21 @@ impl Generator {
         algorithm: Algorithm<'_>,
     ) -> Result<Context> {
         let mut destinations = [vk::Image::null(); 4 * super::BATCHES];
-        destinations[..self.capacity * self.sets].copy_from_slice(&self.images[2..]);
+        // Converted outputs share one set of destinations.
+        let written = self.images[2..].iter().cycle();
+        for (slot, &image) in destinations[..self.capacity * self.sets]
+            .iter_mut()
+            .zip(written)
+        {
+            *slot = image;
+        }
         let fp16 = setup.profiles.as_ref().is_some_and(Profiles::fp16);
         let options = Options {
             encoding: color.encoding,
             shader_float16: fp16,
             allow_fp16: fp16,
             algorithm,
+            converted: &self.converted,
         };
         // Only the C++ adapter can submit part of a batch.
         #[cfg(feature = "layer-probe")]

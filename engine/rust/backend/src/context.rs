@@ -72,6 +72,9 @@ impl Context {
         if outputs == 0 || destinations == 0 || !destinations.is_multiple_of(outputs) {
             return Err(Error::new("destinations do not form whole output sets"));
         }
+        if !exchange.converted.is_empty() && exchange.converted.len() != destinations {
+            return Err(Error::new("not every output has an image to convert into"));
+        }
         let d = exchange.device;
         // SAFETY: the caller lends live handles. The context owns everything
         // it creates, so an early return releases it.
@@ -175,6 +178,9 @@ impl Context {
                             for batches in [&graph.shared, finish] {
                                 resources.record(command, batches, phase, output);
                             }
+                            if let Some(&target) = exchange.converted.get(index) {
+                                self.convert(command, image, target, exchange.extent);
+                            }
                         })
                     })
                     .collect()
@@ -209,6 +215,88 @@ impl Context {
                 images,
             );
         }
+    }
+
+    /// Blit a finished output into the format of the display. The caller's copy
+    /// to the screen then moves plain bytes on any queue.
+    unsafe fn convert(
+        &self,
+        command: vk::CommandBuffer,
+        image: vk::Image,
+        target: vk::Image,
+        extent: vk::Extent2D,
+    ) {
+        use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+        let depend = |from, to, images: &[vk::ImageMemoryBarrier<'_>]| {
+            let none = vk::DependencyFlags::empty();
+            // SAFETY: the caller is recording this command buffer.
+            unsafe {
+                self.device
+                    .cmd_pipeline_barrier(command, from, to, none, &[], &[], images);
+            }
+        };
+        depend(
+            Stage::COMPUTE_SHADER | Stage::TRANSFER,
+            Stage::TRANSFER,
+            &[
+                barrier(
+                    image,
+                    [Layout::GENERAL, Layout::TRANSFER_SRC_OPTIMAL],
+                    [Access::SHADER_WRITE, Access::TRANSFER_READ],
+                ),
+                barrier(
+                    target,
+                    [Layout::UNDEFINED, Layout::TRANSFER_DST_OPTIMAL],
+                    [Access::empty(), Access::TRANSFER_WRITE],
+                ),
+            ],
+        );
+        let layers = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .layer_count(1);
+        let corners = [
+            vk::Offset3D::default(),
+            vk::Offset3D {
+                x: extent.width as i32,
+                y: extent.height as i32,
+                z: 1,
+            },
+        ];
+        let region = vk::ImageBlit::default()
+            .src_subresource(layers)
+            .src_offsets(corners)
+            .dst_subresource(layers)
+            .dst_offsets(corners);
+        // SAFETY: as above. The images have these layouts and this extent.
+        unsafe {
+            self.device.cmd_blit_image(
+                command,
+                image,
+                Layout::TRANSFER_SRC_OPTIMAL,
+                target,
+                Layout::TRANSFER_DST_OPTIMAL,
+                &[region],
+                vk::Filter::NEAREST,
+            );
+        }
+        // The next batch discards and overwrites the output after this read.
+        // The timeline signal hands the target to its reader.
+        depend(
+            Stage::TRANSFER,
+            Stage::COMPUTE_SHADER,
+            &[
+                barrier(
+                    image,
+                    [Layout::TRANSFER_SRC_OPTIMAL, Layout::GENERAL],
+                    [Access::empty(), Access::empty()],
+                ),
+                barrier(
+                    target,
+                    [Layout::TRANSFER_DST_OPTIMAL, Layout::GENERAL],
+                    [Access::TRANSFER_WRITE, Access::empty()],
+                ),
+            ],
+        );
     }
 
     fn wait(&self, value: u64, budget: Duration) -> Result<bool> {

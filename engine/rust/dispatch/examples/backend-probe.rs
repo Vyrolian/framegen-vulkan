@@ -516,6 +516,7 @@ fn main() -> Result<(), Status> {
         shader_float16: fp16,
         allow_fp16: fp16,
         algorithm,
+        converted: &[],
     };
     // SAFETY: isolated harness supplies its own freshly linked v2 adapter.
     let provider =

@@ -62,6 +62,8 @@ pub struct Options<'a> {
     pub shader_float16: bool,
     pub allow_fp16: bool,
     pub algorithm: Algorithm<'a>,
+    /// See `Exchange::converted`. The C++ adapter cannot do this.
+    pub converted: &'a [vk::Image],
 }
 
 #[repr(C)]
@@ -154,6 +156,7 @@ impl Provider {
             algorithm: Algorithm::OpticalFlow {
                 support: Support::PLAIN,
             },
+            converted: &[],
         };
         // SAFETY: the controlled SDR diagnostic requires no optional features.
         unsafe { self.attach_with(info, options) }
@@ -192,6 +195,9 @@ impl Provider {
     ) -> Result<Context, Status> {
         let bridge = self.bridge.as_ref();
         let bridge = bridge.ok_or(Status::ERROR_FEATURE_NOT_PRESENT)?;
+        if !options.converted.is_empty() {
+            return Err(Status::ERROR_FEATURE_NOT_PRESENT);
+        }
         let parameters = options.parameters()?;
         let mut handle = ptr::null_mut();
         // SAFETY: caller upholds the borrowed resource contract and the DLL
@@ -340,6 +346,7 @@ mod tests {
         algorithm: Algorithm::OpticalFlow {
             support: Support::PLAIN,
         },
+        converted: &[],
     };
 
     #[test]

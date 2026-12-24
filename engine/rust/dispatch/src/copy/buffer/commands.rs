@@ -233,7 +233,6 @@ fn generated_and_real_follow_the_same_buffer_barriers_and_transfers() {
     let buffer = TransferBuffer {
         buffer: vk::Buffer::from_raw(19),
         size: 14_745_600,
-        swap: None,
     };
     for (generated, src, dst) in [(true, 1, 3), (true, 2, 4), (false, 5, 6)] {
         // SAFETY: the matching fake images cover the buffer's extent.

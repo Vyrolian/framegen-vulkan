@@ -268,10 +268,6 @@ impl Storage {
                 }
                 generator.free(device);
             }
-            for mut slot in self.slots {
-                // An error only means that a pool keeps its sets until now.
-                let _ = slot.cache.swaps.clear(device);
-            }
             self.handles.free(device);
             Arc::into_inner(pool)
                 .expect("exclusive retired pool")
