@@ -49,6 +49,30 @@ fn device_loss_survives_replacement_but_not_device_recreation() {
     assert!(!Health::default().lost());
 }
 
+/// Whether the application's own images can stand in for the driver's: it can
+/// fill them, and needs nothing that an ordinary image does not offer.
+fn drawable(usage: vk::ImageUsageFlags) -> bool {
+    use vk::ImageUsageFlags as Usage;
+    let fill = Usage::COLOR_ATTACHMENT | Usage::TRANSFER_DST | Usage::STORAGE;
+    let read = Usage::TRANSFER_SRC | Usage::SAMPLED | Usage::INPUT_ATTACHMENT;
+    usage.intersects(fill) && (fill | read).contains(usage)
+}
+
+#[cfg(test)]
+#[test]
+fn a_game_may_read_the_images_it_draws() {
+    use vk::ImageUsageFlags as Usage;
+    // Path of Exile 2 asks for these.
+    assert!(drawable(
+        Usage::TRANSFER_SRC | Usage::SAMPLED | Usage::COLOR_ATTACHMENT
+    ));
+    assert!(drawable(Usage::TRANSFER_DST) && drawable(Usage::STORAGE | Usage::SAMPLED));
+    assert!(!drawable(Usage::SAMPLED | Usage::TRANSFER_SRC));
+    assert!(!drawable(
+        Usage::COLOR_ATTACHMENT | Usage::DEPTH_STENCIL_ATTACHMENT
+    ));
+}
+
 /// # Safety
 /// The physical device must belong to this live instance.
 unsafe fn memory_properties(
@@ -269,9 +293,6 @@ impl Factory {
         state: &State,
         app: &vk::SwapchainCreateInfoKHR<'_>,
     ) -> Result<Vec<vk::PresentModeKHR>> {
-        let usage = vk::ImageUsageFlags::TRANSFER_DST
-            | vk::ImageUsageFlags::TRANSFER_SRC
-            | vk::ImageUsageFlags::COLOR_ATTACHMENT;
         let flags = if self.independent {
             PRESENT_ID2 | PRESENT_WAIT2 | PRESENT_TIMING | MUTABLE
         } else {
@@ -292,10 +313,7 @@ impl Factory {
         if app.image_array_layers != 1
             || app.flags.as_raw() & !flags != 0
             || app.image_sharing_mode != vk::SharingMode::EXCLUSIVE
-            || !app.image_usage.intersects(
-                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            )
-            || !(app.image_usage & !usage).is_empty()
+            || !drawable(app.image_usage)
             || (!self.independent && !app.p_next.is_null())
             || !(2..=8).contains(&app.min_image_count)
         {
