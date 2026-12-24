@@ -2,6 +2,20 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
+## 2.1.0
+
+- **Cheaper optical flow:** ordinary scenes at 2560×1440 SDR need about 0.25 ms less GPU time for each real frame than in 2.0.0, at 2× on an RTX 4060 Laptop GPU: 1.26 to 1.00 ms in the Cyberpunk 2077 benchmark, 1.68 to 1.50 ms in a fast camera turn. The pictures are the same except for at most 7 pixels of a frame by one brightness level.
+- **One optical flow for everything:** the better model of 2.0.0 ran only at 2560×1440 without HDR. It now runs at every resolution and in HDR10, scRGB and 10-bit SDR, and the older, simpler models are gone. In recorded camera turns the generated frames are closer to the real ones than before. In very fast flicks at 1080p they can be less exact. On an RTX 4060 Laptop GPU a real frame needs about 1.6 ms for 1440p HDR10 (2.1 before), 2.1 ms for 4K SDR (4.0 before), 2.6 ms for 4K HDR10 (4.3 before) and 1.2 ms for 1080p SDR (1.0 before) of GPU time at 2×. GPUs without subgroups of 32, such as AMD cards before the RX 5000 series, can only use Lossless Scaling.
+- **Optical flow beyond NVIDIA:** the same model now runs on AMD too, as accurately as on the RTX 4060 in tests on a Radeon 780M. It needs Vulkan 1.3. At 1080p on that chip it takes longer than the old model, 4.2 instead of 2.1 ms.
+- **D3D11 games without generated frames:** newer DXVK versions create a swapchain with a mutable format, which 2.0.0 refused. Those games, Genshin Impact among them, ran without frame generation.
+- **Path of Exile 2 without generated frames:** in Vulkan mode the game also reads the images it shows, and 2.0.0 refused such games. They now get generated frames.
+- **Dark tones in games with an sRGB swapchain**, Path of Exile 2 among them: generated frames now keep every colour value. In 2.0.0 they were rounded, by up to 7 of 255 steps in dark areas.
+- **HDR and more games on AMD:** with a single graphics queue, only two image formats got generated frames. Now all supported ones do, HDR10 and scRGB included.
+- **Switch the model in a running game:** a change between optical flow and Lossless Scaling, or of the `Lossless.dll` path, no longer needs a restart. FP16 still does.
+- **DMA-BUF output:** it now also works on AMD and for X11 windows. X11 needs Xwayland 24.1 or later and uses it only when it is chosen in **Compatibility**. In-game VSync has to be off.
+- **Higher multiplier while playing:** with graphics queue output, raising the multiplier in a running game sometimes did nothing until a restart or a resolution change. It now applies right away.
+- **Tested hardware:** games on one NVIDIA RTX 4060 Laptop GPU, test programs on a Radeon 780M. Intel gets no generated frames, HDR on a real display is untested, and AMD Anti-Lag support is not in the Rust renderer yet.
+
 ## 2.0.0
 
 - **New renderer in Rust:** it replaces the C++ renderer for 64-bit games, 32-bit games and Flatpak apps. The launch option, profiles and install location stay the same. The C++ code remains in the source tree but is no longer shipped.

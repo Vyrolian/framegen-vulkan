@@ -1,34 +1,35 @@
-## What's new in framegen-vulkan v2.0.0
+## What's new in framegen-vulkan v2.1.0
 
-- **New renderer in Rust:** it replaces the C++ renderer for 64-bit games, 32-bit games and Flatpak apps. The launch option, profiles and install location stay the same. The C++ code remains in the source tree but is no longer shipped.
-- **Target FPS:** set the frame rate you want, and the renderer generates only as many frames as it needs to hold it. Even pacing comes first, then as many real frames as possible. With NVIDIA Reflex on in the game, each real frame starts when it is due on screen.
-- **New optical flow at 1440p:** on supported NVIDIA cards, 2560×1440 SDR games use a new model with neural HUD separation, from 2× to 5×. `FGVK_SLEET_FAST=0` selects its slower full quality.
-- **Lossless Scaling:** select its `lsfg-vk` branch in Steam (**Properties** > **Betas**). It has the Vulkan models, the default branch only DirectX ones. The settings window refuses a DLL that is missing or lacks them, and `fgvk` shows an error window instead of starting a game with one.
-- **VSync:** no generated frame is skipped. A D3D12 game no longer loses speed because it waits for the real frame that frame generation holds back. On a compositor with commit timing and a fixed refresh rate, each frame of a D3D12 game is also assigned to its own screen refresh, and the display times that the game asks for are followed, such as VSync at a fraction of the refresh rate.
-- **Output route:** the **Compatibility** section, formerly Experimental, can force DMA-BUF or graphics queue output.
-- **Reproducible builds:** two machines build every native package, and a release needs both files to be identical. [Build it yourself](https://github.com/Vyrolian/framegen-vulkan/blob/v2.0.0/README.md#reproducible-builds) and compare the checksum.
-- **Removed:** Batch hold and Pacing correction. Old profiles still load and ignore them.
-- **Licence:** the Rust renderer is GPL version 3 only. The rest stays version 3 or later.
+- **Cheaper optical flow:** ordinary scenes at 2560×1440 SDR need about 0.25 ms less GPU time for each real frame than in 2.0.0, at 2× on an RTX 4060 Laptop GPU: 1.26 to 1.00 ms in the Cyberpunk 2077 benchmark, 1.68 to 1.50 ms in a fast camera turn. The pictures are the same except for at most 7 pixels of a frame by one brightness level.
+- **One optical flow for everything:** the better model of 2.0.0 ran only at 2560×1440 without HDR. It now runs at every resolution and in HDR10, scRGB and 10-bit SDR, and the older, simpler models are gone. In recorded camera turns the generated frames are closer to the real ones than before. In very fast flicks at 1080p they can be less exact. On an RTX 4060 Laptop GPU a real frame needs about 1.6 ms for 1440p HDR10 (2.1 before), 2.1 ms for 4K SDR (4.0 before), 2.6 ms for 4K HDR10 (4.3 before) and 1.2 ms for 1080p SDR (1.0 before) of GPU time at 2×. GPUs without subgroups of 32, such as AMD cards before the RX 5000 series, can only use Lossless Scaling.
+- **Optical flow beyond NVIDIA:** the same model now runs on AMD too, as accurately as on the RTX 4060 in tests on a Radeon 780M. It needs Vulkan 1.3. At 1080p on that chip it takes longer than the old model, 4.2 instead of 2.1 ms.
+- **D3D11 games without generated frames:** newer DXVK versions create a swapchain with a mutable format, which 2.0.0 refused. Those games, Genshin Impact among them, ran without frame generation.
+- **Path of Exile 2 without generated frames:** in Vulkan mode the game also reads the images it shows, and 2.0.0 refused such games. They now get generated frames.
+- **Dark tones in games with an sRGB swapchain**, Path of Exile 2 among them: generated frames now keep every colour value. In 2.0.0 they were rounded, by up to 7 of 255 steps in dark areas.
+- **HDR and more games on AMD:** with a single graphics queue, only two image formats got generated frames. Now all supported ones do, HDR10 and scRGB included.
+- **Switch the model in a running game:** a change between optical flow and Lossless Scaling, or of the `Lossless.dll` path, no longer needs a restart. FP16 still does.
+- **DMA-BUF output:** it now also works on AMD and for X11 windows. X11 needs Xwayland 24.1 or later and uses it only when it is chosen in **Compatibility**. In-game VSync has to be off.
+- **Higher multiplier while playing:** with graphics queue output, raising the multiplier in a running game sometimes did nothing until a restart or a resolution change. It now applies right away.
 
 ### Tested hardware
 
-All testing was on one NVIDIA RTX 4060 Laptop GPU. AMD is untested and may run some games without generated frames, and the AMD Anti-Lag support from 1.6.0 is not in the Rust renderer yet. On Intel, games run without generated frames. HDR on a real display is also untested. The settings window's **Capture analyzer** cannot read the new renderer's pacing logs yet. If 2.0.0 is worse for you, install v1.6.0 over it and please open an issue.
+Games were tested on one NVIDIA RTX 4060 Laptop GPU only. On AMD, only test programs ran, on a Radeon 780M, and no game. The AMD Anti-Lag support from 1.6.0 is not in the Rust renderer yet. DMA-BUF output on AMD and X11 has not been tried in a game. The swapchain fixes for D3D11 games and Path of Exile 2 were checked with test programs that create the same kinds of swapchain. On Intel, games run without generated frames. HDR on a real display is untested. The settings window's **Capture analyzer** cannot read the renderer's pacing logs yet.
 
 ### Install
 
-Download `framegen-vulkan-v2.0.0.zip` from this release and extract it.
+Download `framegen-vulkan-v2.1.0.zip` from this release and extract it.
 
 For native Steam and other Linux apps, install or upgrade from the `native` folder:
 
 ```bash
-cd framegen-vulkan-v2.0.0/native
+cd framegen-vulkan-v2.1.0/native
 ./install
 ```
 
-For Flatpak apps, run the extension installer from the `flatpak` folder, then configure each app using the [Flatpak setup guide](https://github.com/Vyrolian/framegen-vulkan/blob/v2.0.0/engine/docs/FLATPAK-GUIDE.md):
+For Flatpak apps, run the extension installer from the `flatpak` folder, then configure each app using the [Flatpak setup guide](https://github.com/Vyrolian/framegen-vulkan/blob/v2.1.0/engine/docs/FLATPAK-GUIDE.md):
 
 ```bash
-cd framegen-vulkan-v2.0.0/flatpak
+cd framegen-vulkan-v2.1.0/flatpak
 ./install-flatpak
 ```
 
@@ -48,4 +49,4 @@ Flatpak: to uninstall the extension for runtime 26.08, close the apps using it a
 flatpak uninstall --user org.freedesktop.Platform.VulkanLayer.fgvkrender//26.08
 ```
 
-Repeat for each installed runtime branch. App overrides and profiles remain. [Flatpak removal and override cleanup](https://github.com/Vyrolian/framegen-vulkan/blob/v2.0.0/engine/docs/FLATPAK-GUIDE.md#uninstall-the-flatpak-extension)
+Repeat for each installed runtime branch. App overrides and profiles remain. [Flatpak removal and override cleanup](https://github.com/Vyrolian/framegen-vulkan/blob/v2.1.0/engine/docs/FLATPAK-GUIDE.md#uninstall-the-flatpak-extension)
