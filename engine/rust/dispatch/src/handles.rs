@@ -145,14 +145,27 @@ impl Handles {
     ) -> Result<vk::Image> {
         // SAFETY: guaranteed by the caller.
         let image = self.keep(unsafe { device.create_image(info, None) }, Object::Image)?;
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+        let of = vk::ImageMemoryRequirementsInfo2::default().image(image);
         // SAFETY: the image was just created on this device.
-        let needs = unsafe { device.get_image_memory_requirements(image) };
+        unsafe { device.get_image_memory_requirements2(&of, &mut needs) };
+        let needs = needs.memory_requirements;
         let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         let index = memory_type(memory, needs.memory_type_bits, local)
             .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(needs.size)
             .memory_type_index(index);
+        // Only memory that names its image can hold it compressed on NVIDIA.
+        let wanted = dedicated.prefers_dedicated_allocation == vk::TRUE
+            || dedicated.requires_dedicated_allocation == vk::TRUE;
+        let mut only = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let info = if wanted {
+            info.push_next(&mut only)
+        } else {
+            info
+        };
         // SAFETY: a size and type that the driver allows for this image.
         let allocation = unsafe { self.memory(device, &info)? };
         // SAFETY: both are new, and the allocation is only for this image.

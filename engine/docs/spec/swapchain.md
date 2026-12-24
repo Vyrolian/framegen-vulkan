@@ -49,6 +49,8 @@ The lower swapchain keeps the game's image count, extent, format, mode and colou
 
 Images of a swapchain with mutable format can be viewed in other formats, for example as UNORM and as sRGB. DXVK does so for D3D11 games. The game's images then have the flags `MUTABLE_FORMAT` and `EXTENDED_USAGE` and the game's list of view formats, which is what the driver gives its own swapchain images. The support queries for the added transfer usage use the same flags.
 
+Every image that the layer allocates on the swapchain's device has memory of its own. If `VkMemoryDedicatedRequirements` says that the driver prefers or requires a dedicated allocation, the allocation names the image (`VkMemoryDedicatedAllocateInfo`). NVIDIA prefers it for images of 1280×720 and more that are drawn into, and only then clears them as fast as its own swapchain images.
+
 The game gets as many images as it asked for. With a target rate on the even grid (`FGVK_TARGET_GRID=1`) it gets one more, up to eight, because a real frame then keeps its image longer.
 
 ## Output routes
