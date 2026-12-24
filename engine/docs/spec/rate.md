@@ -258,7 +258,7 @@ The mean is right for games that present in bursts, where the median would be th
 
 Without a target rate the producer computes the output times right after it submitted the generation. `count` is the number of outputs including the real one, `now` is that moment. One output alone is due at once.
 
-**Inside the cap.** Used when the present arrived before its cap deadline. `hz = cap * count`.
+**Inside the cap.** Used when the present arrived before its cap deadline and is not [behind other batches](frame.md#early-behind-other-batches). `hz = cap * count`.
 
 ```text
 needs 1 <= hz <= 1000, 2 <= count <= 5, an active cap

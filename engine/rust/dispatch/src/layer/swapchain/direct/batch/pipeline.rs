@@ -169,7 +169,8 @@ pub(super) struct Producer {
     failure: Option<Status>,
     depth: usize,
     joins: u64,
-    retainable: bool,
+    /// Batches that may be unfinished when the next one is admitted.
+    ahead: usize,
     ids: Arc<Delivery>,
     pub stopping: Arc<AtomicBool>,
 }
@@ -197,7 +198,7 @@ impl Producer {
             failure: None,
             depth: 0,
             joins: 0,
-            retainable: false,
+            ahead: 0,
             ids,
             stopping: d.resources.stopping.clone(),
         }
@@ -264,15 +265,13 @@ impl Producer {
         if result != Status::NOT_READY {
             return result;
         }
-        if !self.retainable {
-            return self.collect(worker, true, 0);
-        }
         // A target set in a running game has no extra application image. More
         // batches than images would only stall the game's next acquire.
         let sets = self.live.sets().min(self.sources.len());
-        if worker.depth() == sets {
-            self.joins += 1;
-            return self.collect(worker, true, sets - 1);
+        let ahead = self.ahead.min(sets.saturating_sub(1));
+        if worker.depth() > ahead {
+            self.joins += u64::from(self.ahead > 0);
+            return self.collect(worker, true, ahead);
         }
         Status::SUCCESS
     }
@@ -312,7 +311,9 @@ impl Producer {
             Err(error) => return self.fail(error),
         };
         call.hand_off();
-        let plan = self.plan(count, set, &turn, replaceable);
+        let behind = turn.deadline.is_some() && behind(worker.depth(), mode);
+        let within = turn.deadline.filter(|_| !behind);
+        let plan = self.plan(count, set, &turn, within, replaceable);
         let overlap = plan.released() || plan.resampled.is_some();
         if overlap {
             // Only accepted provider submissions can become replacement candidates.
@@ -351,7 +352,7 @@ impl Producer {
         }) {
             return self.fail(error);
         }
-        self.retainable = overlap;
+        self.ahead = ahead(overlap, behind);
         self.next = (set + 1) % self.live.sets();
         self.depth = self.depth.max(worker.depth());
         if let Some(deadline) = turn.deadline {
@@ -456,14 +457,22 @@ impl Producer {
         })
     }
 
-    /// What the worker needs to show this batch.
-    fn plan(&mut self, count: usize, set: usize, turn: &Turn, replaceable: bool) -> Plan {
+    /// What the worker needs to show this batch. `within` is the deadline of
+    /// a batch that has to fit into the cap's interval.
+    fn plan(
+        &mut self,
+        count: usize,
+        set: usize,
+        turn: &Turn,
+        within: Option<Instant>,
+        replaceable: bool,
+    ) -> Plan {
         let generated = self.live.runtime.active().snapshot(set);
         let resampled = self.live.resampled();
         let (times, capped) = if resampled.is_some() {
             ([turn.arrival; MAX], false)
         } else {
-            self.live.targets(turn.deadline, count + 1)
+            self.live.targets(within, count + 1)
         };
         Plan {
             epoch: self.live.epoch(),
@@ -484,6 +493,25 @@ impl Producer {
     }
 }
 
+/// Whether an early present comes too soon for the cap's interval. Behind
+/// unfinished batches this one cannot finish within it. It would lose its
+/// generated outputs, and the next present would wait for all of it. VSync
+/// shows every output.
+fn behind(outstanding: usize, mode: vk::PresentModeKHR) -> bool {
+    outstanding > 0 && !ordered(mode)
+}
+
+/// How many batches the next present may leave unfinished. One keeps the GPU
+/// busy. A game that presents early would fill the whole queue, and every
+/// batch in it is latency.
+fn ahead(overlap: bool, behind: bool) -> usize {
+    match (overlap, behind) {
+        (false, _) => 0,
+        (true, true) => 1,
+        (true, false) => usize::MAX,
+    }
+}
+
 /// Modes that show every image in order.
 fn ordered(mode: vk::PresentModeKHR) -> bool {
     matches!(
@@ -499,4 +527,24 @@ fn replaces(mode: vk::PresentModeKHR) -> bool {
         mode,
         vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX | FIFO_LATEST_READY
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_early_present_at_a_full_gpu_keeps_its_generated_outputs() {
+        let immediate = vk::PresentModeKHR::IMMEDIATE;
+        // With room on the GPU it goes inside the cap's interval as before.
+        assert!(!behind(0, immediate));
+        assert!(behind(1, immediate) && behind(2, vk::PresentModeKHR::MAILBOX));
+        assert!(!behind(1, vk::PresentModeKHR::FIFO));
+        assert!(!behind(1, vk::PresentModeKHR::FIFO_RELAXED));
+        // The next present waits for the queue, but not for all of it.
+        assert_eq!(ahead(true, true), 1);
+        assert_eq!(ahead(true, false), usize::MAX);
+        assert_eq!(ahead(false, true), 0);
+        assert_eq!(ahead(false, false), 0);
+    }
 }

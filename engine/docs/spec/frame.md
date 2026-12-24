@@ -31,8 +31,11 @@ Before it handles a present, the producer collects replies:
 
 1. Take all finished replies without waiting. Each one stores the set's release value and reports the delivery, or the failure, of its batch.
 2. If nothing is outstanding, go on.
-3. If the last batch was not `retainable`, wait for all replies. A batch is retainable if it has a [target rate batch](rate.md#grid-of-a-target-rate), or generated outputs that are spread rather than placed inside a cap.
-4. Otherwise allow as many outstanding batches as there are sets, but not more than the game has images. If that many are outstanding, wait until one is done.
+3. The last batch decides how many batches may stay outstanding, `ahead`:
+   - 0 if it was not `retainable`. A batch is retainable if it has a [target rate batch](rate.md#grid-of-a-target-rate), or generated outputs that are spread rather than placed inside a cap.
+   - 1 if it was [behind](#early-behind-other-batches).
+   - Otherwise one less than there are sets, or than the game has images if those are fewer. This also limits the two cases above.
+4. If more than `ahead` are outstanding, wait until only `ahead` are left.
 
 The first error that a reply reports is final. Every later present returns it, and [failure handling](lifetime.md#failures) returns the game's image.
 
@@ -47,7 +50,7 @@ The order matters, and each step names the reason where it is not obvious.
 5. **[Reserve the source](#reserve-a-source)**: apply profile edits, compute the caps and decide the outputs.
 6. **Record the submission mark** as a token, before any sleep of this call. The game may already wait on it from another thread.
 7. **[Submit the source and its generation](#submit-the-source).** From here on the game's image and its wait semaphores are consumed.
-8. **Compute the output times**, or take the batch of the target rate.
+8. **Compute the output times**, or take the batch of the target rate. A present that is [early behind other batches](#early-behind-other-batches) does not count as ahead of its deadline here.
 9. **Publish the end of the batch** for the worker, if the batch is spread or belongs to a target rate: store the generator's timeline value in `published[set]`. The worker reads it to learn that a newer batch exists and when it finishes.
 10. **Accept the present ID**, so a wait for it is held until the worker has presented it.
 11. **Send the packet** to the worker and wake it.
@@ -75,6 +78,16 @@ The call returns `SUCCESS`, or the error that a step reported. A suboptimal lowe
 11. Report the arrival to the [usual source interval](rate.md#usual-source-interval).
 
 The present waits for its deadline only if there is a cap, the game is not held elsewhere (step 8), the source is not `exact`, and the deadline is still ahead.
+
+## Early behind other batches
+
+A present is `behind` if it has to wait for its cap deadline, at least one batch is still outstanding when it is sent, and the present mode is not FIFO or FIFO relaxed.
+
+This happens when the GPU is full and a game hands over a frame early. The GPU still works on the frames before it, so this one cannot finish within the cap's interval. [Inside the cap](rate.md#output-times-of-a-fixed-multiplier) its [time budget](output.md#a-fixed-multiplier) would be that one interval. It would lose its generated outputs, and because such a batch is not retainable, the next present would have to wait until all of it was shown. The game would then hand over the next two frames together, and the second one would be early again. Without this rule, a full GPU can stay in that rhythm, in which every second real frame has no generated one.
+
+So a batch that is `behind` is spread, like the batch of a present that is not early. The present still waits for its deadline: the cap holds as before. The next present may leave one batch outstanding. None would let the GPU run dry, and more would only add latency, because a game that is this fast fills every place in the queue.
+
+In FIFO nothing is lost this way, since the worker [waits for every batch](output.md#waiting-for-the-gpu). There the rule would only let the queue grow.
 
 ## Submit the source
 
