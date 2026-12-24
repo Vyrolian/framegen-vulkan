@@ -239,7 +239,7 @@ A motion is taken over if both its ends are at least 8 units inside the picture 
 
 *A step of least squares* uses the slopes between the four texels around each sample, first those of `a` times `2t` plus those of `b` times `2(1 - t)`. It adds 0.0005 to both squares on the diagonal, turns texels of L1 into units, and moves by two units at most.
 
-The pass does nothing where the synthesis does not use the vertices: in whole-screen transitions and with a panel surface.
+The pass does nothing where the synthesis does not use its result: with a change of light, with one zoom, slide or shift of the whole picture, in the other whole-screen transitions, and with a panel surface.
 
 #### Between moving and not moving
 
