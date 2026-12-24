@@ -303,7 +303,7 @@ const OUTPUT_ROUTES: [(Output, &str, &str); 2] = [
     (
         Output::Graphics,
         "Graphics queue output",
-        "Copies and presents frames on the graphics queue. Try it if a game has problems with the default output. Restart the game to apply.",
+        "Copies and presents frames on the graphics queue, where they are also generated. Try it if a game has problems with the default output. Restart the game to apply.",
     ),
 ];
 

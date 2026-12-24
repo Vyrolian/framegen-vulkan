@@ -4,7 +4,10 @@ Each release of framegen-vulkan, newest first. The full notes of each release ar
 
 ## Unreleased
 
-- **Steadier frames in BGRA and HDR10 games:** the Rust renderer sent only two image formats over its faster output, RGBA8 and 16-bit float. All others, among them OpenGL games through Zink such as Minecraft, and HDR10, shared a queue with the game's own drawing, so a frame could be late by up to 2 ms when the GPU was busy. All formats now use the faster output.
+- **Steadier frames in BGRA and HDR10 games:** the Rust renderer sent only two image formats over its faster output, RGBA8 and 16-bit float. All others, among them OpenGL games through Zink such as Minecraft, and HDR10, used an older path that generates on a separate compute queue. With a busy GPU those frames were ready up to 2 ms late. All formats now use the faster output.
+- **32-bit games on NVIDIA:** they now use the faster output too, and DMA-BUF where it is needed. Both were limited to 64-bit games.
+- **Better fallback:** if the faster output is not possible, the renderer now tries DMA-BUF, on Wayland and X11, and then the graphics queue alone. Before, the last fallback generated on a separate compute queue. With a busy GPU its frames were 1 to 2 ms late, and with a full one 7 to 10 ms. On the graphics queue it is 0.1 to 1.2 ms.
+- **DMA-BUF output on Wayland:** a game could rarely freeze while starting with it.
 - **Crosshairs:** a lone, thin crosshair could vanish from generated frames in fast turns, most of all when the game draws it as the inverse of the scene. The optical flow now remembers strokes that stay in place while the scene moves. In a Minecraft recording 49 of 55 generated frames keep the crosshair (19 before). Ordinary scenes cost the same, very fast turns up to 0.1 ms more on an RTX 4060 Laptop GPU.
 
 ## 2.2.0

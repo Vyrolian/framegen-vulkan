@@ -124,18 +124,28 @@ impl Private {
     // One surface can support compute presentation while another needs
     // graphics. Both views serialize the same two queues, including idle.
     #[cfg(feature = "layer-probe")]
-    pub(crate) fn compute_output(&self, compute_wsi: bool) -> Option<Self> {
-        let compute = self.compute?;
-        Some(Self {
+    pub(crate) fn compute_output(&self) -> Option<Self> {
+        Some(self.output(self.compute?))
+    }
+
+    /// The private graphics queue copies in the compute queue's place.
+    #[cfg(feature = "layer-probe")]
+    pub(crate) fn graphics_output(&self) -> Self {
+        self.output(self.graphics)
+    }
+
+    #[cfg(feature = "layer-probe")]
+    fn output(&self, queue: vk::Queue) -> Self {
+        Self {
             device: self.device,
-            wsi: if compute_wsi { compute } else { self.graphics },
+            wsi: queue,
             graphics: self.graphics,
-            compute: Some(compute),
+            compute: Some(queue),
             provider: self.graphics,
             tail: self.tail.clone(),
             host_disabled: self.host_disabled.clone(),
             lock: self.lock.clone(),
-        })
+        }
     }
 
     #[cfg(feature = "layer-probe")]
@@ -521,13 +531,16 @@ mod tests {
                 None,
                 false,
             );
-            let first = device.compute_output(true).unwrap();
-            let next = device.compute_output(false).unwrap();
+            let first = device.compute_output().unwrap();
+            let next = device.graphics_output();
             device.enable_tail(&timeline);
             first.enable_tail(&timeline);
             next.enable_tail(&timeline);
             assert_eq!(CREATED.load(Relaxed), 1);
-            for view in [&first, &next] {
+            for (view, copy) in [
+                (&first, copy as vk::PFN_vkQueueSubmit),
+                (&next, graphics_submit),
+            ] {
                 assert_eq!(
                     view.untailed(true, copy, &vk::SubmitInfo::default(), vk::Fence::null()),
                     Status::SUCCESS
@@ -555,15 +568,19 @@ mod tests {
     }
 
     #[test]
-    fn both_output_routes_submit_copies_on_compute_and_share_synchronization() {
+    fn an_output_copies_and_presents_on_one_queue_and_shares_synchronization() {
         let graphics = vk::Queue::from_raw(1);
         let compute = vk::Queue::from_raw(2);
         // SAFETY: all calls use local fakes with opaque handles and no GPU resources.
         unsafe {
             let original =
                 Private::create(vk::Device::null(), graphics, Some(compute), None, false);
-            for compute_wsi in [true, false] {
-                let view = original.compute_output(compute_wsi).unwrap();
+            for view in [
+                original.compute_output().unwrap(),
+                original.graphics_output(),
+            ] {
+                let on_compute = view.wsi == compute;
+                let copy = if on_compute { copy } else { graphics_submit };
                 assert!(Arc::ptr_eq(&original.lock, &view.lock));
                 assert_eq!(view.schedule(Ok), Ok(graphics));
                 assert_eq!(
@@ -572,7 +589,7 @@ mod tests {
                 );
                 assert_eq!(
                     view.present(present, &vk::PresentInfoKHR::default(), &Host::default()),
-                    if compute_wsi {
+                    if on_compute {
                         Status::SUCCESS
                     } else {
                         Status::SUBOPTIMAL_KHR

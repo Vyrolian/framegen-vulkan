@@ -334,7 +334,7 @@ impl Generator {
         let (format, flags) = crate::copy::exchange(color.format, color.encoding.format());
         // Copies on a compute queue only move bytes, so there the generator's
         // queue converts first. One set of raw outputs is then enough.
-        let convert = factory.sharing.is_some() && crate::copy::converts(color.format);
+        let convert = factory.split().is_some() && crate::copy::converts(color.format);
         let sets = if convert { 1 } else { self.sets };
         self.exchange_images(factory, format, flags, extent, sets)?;
         if convert {

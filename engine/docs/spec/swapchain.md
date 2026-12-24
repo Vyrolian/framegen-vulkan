@@ -56,40 +56,49 @@ The game gets as many images as it asked for. With a target rate on the even gri
 | Route | Generation | Copies | Presents from |
 | --- | --- | --- | --- |
 | `compute-wsi` | The game's graphics queue | Private compute queue | Private compute queue |
-| `compute-copy-graphics-wsi` | The game's graphics queue | Private compute queue | Private graphics queue |
 | `dmabuf` | The game's graphics queue | Private compute queue | Wayland commit or X11 present by the layer |
-| `graphics-wsi` | Private worker or graphics queue | Private graphics queue | Private graphics queue |
+| `graphics-wsi` | The game's graphics queue | Private graphics queue | Private graphics queue |
 
-The compute routes let an output leave while the graphics queue is busy with the game's next frame. That is why they come first.
+Generation always runs on the game's graphics queue, right behind the frame that it needs. On a compute queue it would share the GPU with the game's next frame and finish late: on an RTX 4060 Laptop GPU by 1 to 2 ms with a GPU that is about 60% busy, and by 7 to 10 ms with a full one.
+
+The compute route lets an output leave while the graphics queue is busy with the game's next frame. That is why it comes first. `graphics-wsi` is close to it. Its copies take 0.04 instead of 0.5 ms, but with a busy GPU they can wait up to about 1 ms for the game. It uses the same worker, timelines and image sets as the compute route, with the private graphics queue in the compute queue's place. Only one queue family takes part, so nothing is shared between families, and the copies need no buffer and no conversion before them.
+
+| Sent to copy finished in ms, typical / worst 1% | `graphics-wsi` generated | real | `compute-wsi` generated | real |
+| --- | --- | --- | --- | --- |
+| GPU about 60% busy | 0.10 / 0.29 | 0.11 / 1.21 | 0.50 / 0.72 | 0.79 / 1.07 |
+| About 85% busy | 0.11 / 0.26 | 0.78 / 1.34 | 0.50 / 0.75 | 0.94 / 1.23 |
+| Full | 0.59 / 1.16 | 0.63 / 1.32 | 0.73 / 1.01 | 0.84 / 1.06 |
+
+These are test programs at 2560×1440 on that GPU, whose load is made of clears. Games can differ.
 
 The choice, in order, where *copyable* means that a separate compute queue exists and the user has not turned compute output off. The format does not matter:
 
 1. If this surface already belongs to the DMA-BUF route and still qualifies, stay with it.
 2. Copyable and the driver advertises presentation from the compute family: `compute-wsi`.
-3. Copyable, not advertised, but a 64-bit process on NVIDIA's proprietary driver with graphics family 0 and compute family 2, on a Wayland surface or Gamescope's WSI layer: `compute-wsi` anyway. This violates `VUID-vkQueuePresentKHR-pSwapchains-01292` and is logged. It works on this driver and avoids the graphics queue.
+3. Copyable, not advertised, but a process on NVIDIA's proprietary driver with graphics family 0 and compute family 2, on a Wayland surface or Gamescope's WSI layer: `compute-wsi` anyway. This violates `VUID-vkQueuePresentKHR-pSwapchains-01292` and is logged. It works on this driver, in 64-bit and 32-bit processes, and avoids the graphics queue.
 4. The DMA-BUF route qualifies: `dmabuf`.
-5. Copyable, not advertised, and the graphics family can present: `compute-copy-graphics-wsi`.
-6. `graphics-wsi`.
+5. `graphics-wsi`.
 
-The last two need a private graphics queue. If the game left none free, which is the usual case on AMD with its single graphics queue, a swapchain of any accepted format uses `compute-wsi` where the driver advertises it, even if the profile's `output_route` prefers another output. Only `FGVK_COMPUTE_PRESENT=0` forbids that. Otherwise the swapchain stays native.
+The last one needs a private graphics queue. If the game left none free, which is the usual case on AMD with its single graphics queue, a swapchain of any accepted format uses `compute-wsi` where the driver advertises it, even if the profile's `output_route` prefers another output. Only `FGVK_COMPUTE_PRESENT=0` forbids that. Otherwise the swapchain stays native.
 
 ### DMA-BUF route
 
-It qualifies for a 64-bit process outside Gamescope on NVIDIA or AMD, with a separate compute queue and an 8-bit UNORM sRGB swapchain in IMMEDIATE mode, identity transform and opaque alpha, on a window that the driver does not own yet. The device needs the seven extensions of the [device chapter](layer.md#dma-buf-extensions). The rest depends on the window:
+It qualifies outside Gamescope on NVIDIA or AMD, unless the user turned it off, with a separate compute queue and an 8-bit UNORM sRGB swapchain in IMMEDIATE mode, identity transform and opaque alpha, on a window that the driver does not own yet. The device needs the seven extensions of the [device chapter](layer.md#dma-buf-extensions). The rest depends on the window:
 
-| Window | Swapchain format | When | The desktop needs |
-| --- | --- | --- | --- |
-| Wayland | RGBA8 | Unless the user turned it off | `linux-dmabuf` version 3 or later, `linux-drm-syncobj`, `tearing-control`, `presentation-time` |
-| Wayland | BGRA8 | Only if the user chose it | The same |
-| X11, by XCB or Xlib | BGRA8 | Only if the user chose it | DRI3 1.4 and Present 1.4 with the `SyncObj` and `Async` capabilities, a window and a root window of depth 24 |
+| Window | Swapchain format | The desktop needs |
+| --- | --- | --- |
+| Wayland | RGBA8 or BGRA8 | `linux-dmabuf` version 3 or later, `linux-drm-syncobj`, `tearing-control`, `presentation-time` |
+| X11, by XCB or Xlib | BGRA8 | DRI3 1.4 and Present 1.4 with the `SyncObj` and `Async` capabilities, a window and a root window of depth 24 |
 
-The user chooses it with `output_route = "dmabuf"` or a set `FGVK_DMABUF` other than 0. An X11 window of depth 24 has no other pixel order than BGRA. Xwayland has these versions since 24.1. An X server without them keeps Vulkan presentation.
+With `output_route = "dmabuf"` it comes first, because the compute route is then off. `FGVK_DMABUF` set to 0 turns it off. An X11 window of depth 24 has no other pixel order than BGRA. Xwayland has these versions since 24.1. An X server without them keeps Vulkan presentation.
 
 The images need a layout, called a DRM format modifier, that both sides know. The GPU offers the modifiers of the format that have one memory plane, `TRANSFER_DST`, room for the extent, and export as a DMA-BUF. Layouts with more planes carry compression metadata, which a plain copy does not keep valid for a display. The compositor's `modifier` events say what it imports. On X11 the reply to `GetSupportedModifiers` does, with the lists of the window and of the screen. From the modifiers in both lists:
 
 1. If `0x0300000000606015` is there, use only that one. It is NVIDIA's uncompressed layout for images of screen size.
 2. Otherwise drop linear (0), unless it is the only one. Every GPU can write it, but displays read it slowly.
 3. Give the rest to `vkCreateImage` as a list. The driver chooses, and `vkGetImageDrmFormatModifierPropertiesEXT` tells which one the compositor must be told.
+
+An image is announced to a Wayland compositor with `create`, which it answers with `created` or `failed`. One thread of the layer reads the connection, and it hands the answer to the thread that waits. No other thread of the layer may read or wait for events on this connection: it could miss an event that the reader has just taken, and would then wait forever.
 
 Without a common modifier the route is not possible, as when the compositor runs on another GPU and does not import linear images. The log line `DMA-BUF output` shows the modifier.
 
@@ -138,10 +147,10 @@ On a compute queue the detour through a buffer is deliberate. On NVIDIA an image
 | Game image to generator | Blit with the nearest filter, since formats can differ |
 | To the lower image on a compute queue | Image to buffer to image, through one device local buffer |
 | Generated image of a BGRA8 or 10-bit swapchain, before a copy on a compute queue | Blit on the generator's graphics queue |
-| Real frame on the graphics queue | Image copy |
-| Generated image on the graphics queue | Blit |
+| Real frame on the private graphics queue | Image copy |
+| Generated image on the private graphics queue | Blit, which also converts the format |
 
-A compute queue cannot blit, and a buffer copy keeps the bits as they are. If the swapchain is BGRA8 or 10-bit, the bits of a generated image therefore have to change before that copy. On the compute routes and with DMA-BUF this is the last step of the generation, on the graphics queue that it runs on: a blit with the nearest filter from the generator's image into an image of the swapchain's format, which the output worker then copies like a real frame. The blit is finished before the output is due, so the timed copy is the same for all formats. A shader on the compute queue at the time of the copy would have to wait for the game's rendering, as the table above shows.
+A compute queue cannot blit, and a buffer copy keeps the bits as they are. If the swapchain is BGRA8 or 10-bit, the bits of a generated image therefore have to change before that copy. On the compute route and with DMA-BUF this is the last step of the generation, on the graphics queue that it runs on: a blit with the nearest filter from the generator's image into an image of the swapchain's format, which the output worker then copies like a real frame. The blit is finished before the output is due, so the timed copy is the same for all formats. A shader on the compute queue at the time of the copy would have to wait for the game's rendering, as the table above shows.
 
 The generator's own outputs are only needed until the blit. All sets share one of them for each output, and each set has converted images of its own. The converted image is left in `GENERAL`, and the generator's timeline value for the output is signalled after the blit.
 

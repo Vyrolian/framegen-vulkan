@@ -367,6 +367,12 @@ impl Factory {
             .flatten()
     }
 
+    /// The families of a batch whose copies run on a compute queue. Such
+    /// copies only move bytes.
+    pub(in crate::layer::swapchain) fn split(&self) -> Option<&[u32; 2]> {
+        self.sharing.as_ref().filter(|[a, b]| a != b)
+    }
+
     /// A real frame keeps its image until it is shown. At a target rate that
     /// takes longer, and the application would wait for an image.
     pub(super) fn source_count(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> u32 {

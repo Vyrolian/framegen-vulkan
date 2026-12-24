@@ -64,14 +64,9 @@ fn switch(name: &str) -> Option<bool> {
     std::env::var_os(name).map(|value| value != "0")
 }
 
-/// The user has not turned direct output off. Published builds are 64-bit.
+/// The user has not turned direct output off.
 pub(in crate::layer) fn direct_output() -> bool {
-    cfg!(target_pointer_width = "64") && chosen().direct(switch("FGVK_DMABUF"))
-}
-
-/// The user asked for direct output, beyond where it is the default.
-pub(in crate::layer) fn direct_chosen() -> bool {
-    direct_output() && (chosen() == Output::Dmabuf || switch("FGVK_DMABUF") == Some(true))
+    chosen().direct(switch("FGVK_DMABUF"))
 }
 
 /// Vulkan presentation from the compute queue comes before direct output.

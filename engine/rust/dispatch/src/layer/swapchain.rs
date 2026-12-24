@@ -358,7 +358,7 @@ impl Attempt {
                 width: 1,
                 height: 1,
             };
-        } else if let Some(families) = &factory.sharing {
+        } else if let Some(families) = factory.split() {
             lower = lower
                 .image_sharing_mode(vk::SharingMode::CONCURRENT)
                 .queue_family_indices(families);

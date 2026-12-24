@@ -95,7 +95,7 @@ impl Storage {
         app: &vk::SwapchainCreateInfoKHR<'_>,
     ) -> Result<()> {
         let device = &factory.device;
-        if factory.sharing.is_some() {
+        if factory.split().is_some() {
             self.transfer = Some(self.transfer(factory, app)?);
         }
         for slot in &mut self.slots {
@@ -223,7 +223,7 @@ impl Storage {
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(app.image_usage | vk::ImageUsageFlags::TRANSFER_SRC);
-        let desc = match &factory.sharing {
+        let desc = match factory.split() {
             Some(families) => desc
                 .sharing_mode(vk::SharingMode::CONCURRENT)
                 .queue_family_indices(families),

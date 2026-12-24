@@ -409,7 +409,7 @@ impl Direct {
     }
 
     fn copy_lane(&self) -> Lane {
-        if self.resources.transfer.is_some() {
+        if self.owner.sharing.is_some() {
             Lane::Compute
         } else {
             Lane::Private
