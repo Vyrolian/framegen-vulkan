@@ -478,7 +478,10 @@ impl Live {
             });
         let interval = self.interval();
         let deadline = self.runtime.pacing.cap(now.ns(), cap.fps, cap.change);
-        let gated = gate && self.token.active();
+        // The driver holds a game that sleeps. Its present must not hold it
+        // again: the frame would wait there with its input already read.
+        let sleeping = reflex && self.link.reflex.as_ref().is_some_and(|r| r.sleeping());
+        let gated = gate && (sleeping || self.token.active());
         if gated {
             // The release wait holds at most three intervals.
             if let Some(wake) = catch_up(now.ns(), deadline.return_ns, interval) {

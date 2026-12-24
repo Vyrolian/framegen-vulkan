@@ -2,6 +2,11 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
+## Unreleased
+
+- **FPS cap in native Vulkan games with NVIDIA Reflex:** games such as Path of Exile 2 were held twice, by Reflex and by the renderer. The renderer's wait came after the game had read its input. In a test program that works like such a game, a frame now goes to the screen 23 instead of 64 ms after it starts at a cap of 30, and 13 instead of 27 ms at 65. D3D12 games such as Cyberpunk 2077 were not affected.
+- **Reflex after a change of the window:** the renderer forgot the Reflex setting when a game recreated its swapchain, for example right after starting. In Path of Exile 2 that cost about 4 ms without a cap.
+
 ## 2.3.0
 
 - **Clearer moving text, thin objects and interface:** the optical flow now checks each fitted motion in finer pictures and takes over a better one from its neighbours. In 441 of 473 recorded test frames the generated picture looks closer to the real one, measured as LPIPS, in one nearly still picture clearly worse. At 1440p and 2× it costs 0.07 to 0.13 ms for each real frame on an RTX 4060 Laptop GPU, and 0.3 to 0.7 ms on a Radeon 780M. Large tears in fast turns remain. Besides the test programs it has run in one short session of Genshin Impact so far, at 2× and 4×.

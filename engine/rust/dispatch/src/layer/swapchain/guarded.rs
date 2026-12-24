@@ -175,6 +175,7 @@ unsafe extern "system" fn sleep(
             let Some(lower) = state.guarded.sleep else {
                 return FAILED;
             };
+            state.reflex.adopt(swapchain);
             let status = state
                 .device(device)
                 .exclusive(swapchain, || lower(device, swapchain, info));

@@ -977,6 +977,7 @@ The tests replay more than 20,000 controller and predictor steps through C++ and
 - When a cap applies, raise the application's minimum interval in `vkSetLatencySleepModeNV` to the cap interval, so that the driver holds the game before it samples input. Send it again only when the interval changes. A null request clears it.
 - If the application enabled `VK_NV_low_latency2`, mark the private presentation queue as an out-of-band present queue. `FGVK_REFLEX_OUT_OF_BAND=off` disables this.
 - Pass all markers and the sleep call through unchanged.
+- Keep the mode when the game replaces its swapchain, as the driver does, and do not hold the present of a game that sleeps. Both concern native Vulkan games such as Path of Exile 2. A D3D12 game waits on a token that already keeps its present free. The test client with frames started on their own thread, 2560×1440, 2× and tearing, median from simulation start to the lower present of the real frame, before and after: 197.1 and 57.5 ms at a cap of 10, 63.5 and 23.0 at 30, 26.6 and 12.8 at 65, 11.0 and 8.7 at 120. The real gap changes by 0.3 to 0.6 ms instead of 0.03 to 0.08, because the driver's sleep is less even than our own hold.
 
 C++ also wraps every lower present in an out-of-band marker pair with the application's frame ID. Rust does not. The headless client measured each part with real Reflex calls at 2560×1440, 2× and a saturated GPU, in two alternating runs each:
 

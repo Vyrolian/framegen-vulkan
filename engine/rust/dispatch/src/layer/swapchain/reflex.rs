@@ -16,7 +16,7 @@ use fgvk_policy::{
 use std::{
     io::Write,
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
         Arc, Mutex, MutexGuard, PoisonError,
     },
 };
@@ -28,9 +28,21 @@ struct Request {
     interval_us: u32,
 }
 
+impl From<&vk::LatencySleepModeInfoNV<'_>> for Request {
+    fn from(info: &vk::LatencySleepModeInfoNV<'_>) -> Self {
+        Self {
+            low_latency: info.low_latency_mode,
+            boost: info.low_latency_boost,
+            interval_us: info.minimum_interval_us,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     request: Option<Request>,
+    /// The application set a mode here, or its first sleep has passed.
+    settled: bool,
     generating: bool,
     cap: f64,
     forwarded_us: u32,
@@ -67,6 +79,10 @@ struct Markers {
 
 const FRAMES: usize = 16;
 
+/// A game that presents more often than this without a sleep has stopped
+/// sleeping. The same number as for the tokens of its other waits.
+const UNSLEPT: u32 = 6;
+
 /// Starts of the game's frames, held to the beat of a target rate.
 #[derive(Default)]
 struct Starts {
@@ -89,6 +105,8 @@ pub(super) struct Reflex {
     state: Mutex<State>,
     markers: Mutex<Markers>,
     starts: Mutex<Starts>,
+    /// Presents since the game's last sleep.
+    unslept: AtomicU32,
 }
 
 impl Reflex {
@@ -176,6 +194,7 @@ impl Reflex {
     /// `info` is null or a valid sleep mode whose chain is live.
     unsafe fn request(&self, info: *const vk::LatencySleepModeInfoNV<'_>) -> Status {
         let mut state = self.lock();
+        state.settled = true;
         // SAFETY: the caller supplies a live info or null.
         let Some(app) = (unsafe { info.as_ref() }) else {
             // A null request turns the driver's low latency mode off.
@@ -197,11 +216,7 @@ impl Reflex {
         // SAFETY: a copy of the live request, with its original chain.
         let status = unsafe { self.send(&sent) };
         if status == Status::SUCCESS {
-            state.request = Some(Request {
-                low_latency: app.low_latency_mode,
-                boost: app.low_latency_boost,
-                interval_us: app.minimum_interval_us,
-            });
+            state.request = Some(app.into());
             self.accepted(
                 &mut state,
                 app.minimum_interval_us,
@@ -221,6 +236,7 @@ impl Reflex {
             return false;
         };
         let on = request.low_latency != vk::FALSE;
+        self.unslept.fetch_add(1, Relaxed);
         let interval = reflex_interval_us(request.interval_us, on, generating, cap);
         if interval != state.forwarded_us {
             let info = vk::LatencySleepModeInfoNV {
@@ -237,6 +253,12 @@ impl Reflex {
         on
     }
 
+    /// Whether the game still sleeps before its frames. With low latency mode
+    /// on, the driver then holds it to the cap, and its present must not.
+    pub(super) fn sleeping(&self) -> bool {
+        self.unslept.load(Relaxed) <= UNSLEPT
+    }
+
     fn accepted(&self, state: &mut State, app: u32, sent: u32) {
         if std::mem::replace(&mut state.forwarded_us, sent) != sent {
             let _ = writeln!(
@@ -251,6 +273,8 @@ impl Reflex {
 #[derive(Default)]
 pub(super) struct Swapchains {
     all: Mutex<Vec<Arc<Reflex>>>,
+    /// The mode that the application set last, on any swapchain.
+    last: Mutex<Option<Request>>,
     /// A Reflex sleep that no wait has consumed yet. Most waits need no lock.
     asleep: AtomicBool,
 }
@@ -264,10 +288,45 @@ impl Swapchains {
         self.lock().iter().find(|l| l.handle == handle).cloned()
     }
 
+    fn last(&self) -> MutexGuard<'_, Option<Request>> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Call before the application's sleep reaches the driver. NVIDIA's driver
+    /// keeps the sleep mode when a swapchain is replaced, so a game need not
+    /// set it again. A swapchain on which the game sleeps without having set
+    /// a mode there has the last one that the game set.
+    pub(super) fn adopt(&self, handle: vk::SwapchainKHR) {
+        let Some(limit) = self.find(handle) else {
+            return;
+        };
+        if std::mem::replace(&mut limit.lock().settled, true) {
+            return;
+        }
+        let Some(last) = *self.last() else {
+            return;
+        };
+        let info = vk::LatencySleepModeInfoNV {
+            low_latency_mode: last.low_latency,
+            low_latency_boost: last.boost,
+            minimum_interval_us: last.interval_us,
+            ..Default::default()
+        };
+        // SAFETY: a live info without a chain, on a swapchain that the
+        // application is using.
+        let status = unsafe { limit.request(&info) };
+        let _ = writeln!(
+            std::io::stderr(),
+            "framegen-vulkan: reflex mode kept from the swapchain before: low_latency={} result={status:?}",
+            last.low_latency
+        );
+    }
+
     /// The application asked the driver for its sleep before a frame.
     pub(super) fn sleep(&self, handle: vk::SwapchainKHR, semaphore: vk::Semaphore, value: u64) {
         if let Some(limit) = self.find(handle) {
             limit.starts().sleep = Some((semaphore, value));
+            limit.unslept.store(0, Relaxed);
             self.asleep.store(true, Relaxed);
         }
     }
@@ -303,6 +362,7 @@ impl Swapchains {
             state: Mutex::default(),
             markers: Mutex::default(),
             starts: Mutex::default(),
+            unslept: AtomicU32::new(UNSLEPT + 1),
         });
         let mut all = self.lock();
         all.retain(|l| l.handle != handle);
@@ -331,8 +391,12 @@ impl Swapchains {
         info: *const vk::LatencySleepModeInfoNV<'_>,
     ) -> Option<Status> {
         let limit = self.find(handle)?;
-        // SAFETY: forwarded from the caller.
-        Some(unsafe { limit.request(info) })
+        // SAFETY: forwarded from the caller, null or live.
+        let (status, mode) = unsafe { (limit.request(info), info.as_ref().map(Request::from)) };
+        if status == Status::SUCCESS {
+            *self.last() = mode;
+        }
+        Some(status)
     }
 }
 
@@ -385,6 +449,73 @@ mod tests {
             SENT.take(),
             [Some((1, 10_000)), Some((1, 20_000)), Some((1, 0)), None]
         );
+    }
+
+    #[test]
+    fn a_new_swapchain_keeps_the_mode_that_the_game_set_before() {
+        let chains = Swapchains::default();
+        let create = |id| {
+            let handle = vk::SwapchainKHR::from_raw(id);
+            let limit = chains.track(vk::Device::null(), handle, Some(driver), &Arc::default());
+            (handle, limit.unwrap())
+        };
+        let mode = |on| vk::LatencySleepModeInfoNV::default().low_latency_mode(on);
+        // SAFETY: live arguments, and the driver is the function above.
+        let set = |handle, info: &_| unsafe { chains.request(handle, info) };
+        // Nothing was ever set, so nothing is sent.
+        let (first, limit) = create(1);
+        chains.adopt(first);
+        assert!(!limit.observe(true, 100.0) && SENT.take().is_empty());
+        assert_eq!(set(first, &mode(true)), Some(Status::SUCCESS));
+        assert!(limit.observe(true, 100.0));
+        SENT.take();
+        // The old one is gone before the new one exists, as in Path of Exile 2.
+        chains.forget(first);
+        let (second, limit) = create(2);
+        assert!(!limit.observe(true, 100.0));
+        chains.adopt(second);
+        chains.adopt(second);
+        assert!(limit.observe(true, 100.0));
+        assert_eq!(SENT.take(), [Some((1, 10_000))]);
+        // The game's own choice comes first, also when it is off.
+        let (third, limit) = create(3);
+        assert_eq!(set(third, &mode(false)), Some(Status::SUCCESS));
+        chains.adopt(third);
+        assert!(!limit.observe(true, 100.0));
+        SENT.take();
+        // Off stays off, and after a null request nothing is known.
+        let (fourth, limit) = create(4);
+        chains.adopt(fourth);
+        assert!(!limit.observe(true, 100.0));
+        assert_eq!(SENT.take(), [Some((0, 0))]);
+        // SAFETY: as above.
+        unsafe { chains.request(fourth, std::ptr::null()) };
+        SENT.take();
+        let (fifth, _limit) = create(5);
+        chains.adopt(fifth);
+        assert!(SENT.take().is_empty());
+    }
+
+    #[test]
+    fn only_a_game_that_sleeps_is_held_by_the_driver() {
+        let chains = Swapchains::default();
+        let handle = vk::SwapchainKHR::from_raw(1);
+        let limit = chains
+            .track(vk::Device::null(), handle, Some(driver), &Arc::default())
+            .unwrap();
+        let on = vk::LatencySleepModeInfoNV::default().low_latency_mode(true);
+        // SAFETY: live arguments, and the driver is the function above.
+        unsafe { chains.request(handle, &on) };
+        // The mode alone holds nothing.
+        assert!(limit.observe(true, 100.0) && !limit.sleeping());
+        chains.sleep(handle, vk::Semaphore::from_raw(5), 1);
+        for _ in 0..UNSLEPT {
+            assert!(limit.observe(true, 100.0) && limit.sleeping());
+        }
+        assert!(limit.observe(true, 100.0) && !limit.sleeping());
+        chains.sleep(handle, vk::Semaphore::from_raw(5), 2);
+        assert!(limit.sleeping());
+        SENT.take();
     }
 
     #[test]
