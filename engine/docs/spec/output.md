@@ -177,7 +177,7 @@ All of these must hold:
 - The device has the extension with its features, and presents at absolute times.
 - The surface reports `presentTimingSupported` and `presentAtAbsoluteTimeSupported`, and one of the stages *first pixel out* (4) or *first pixel visible* (8). The first of the two that exists is used.
 - The lower swapchain was created with the present timing flag (0x200). If the driver refuses that with `ERROR_INITIALIZATION_FAILED`, the layer creates it again without the flag.
-- It is not the DMA-BUF route.
+- It is not the DMA-BUF route, which has [its own way](#direct-output).
 - The mode of the packet is FIFO or FIFO_RELAXED, and the packet's step is above zero.
 
 Without any of these, outputs are sent at their slots.
@@ -247,10 +247,23 @@ On the [DMA-BUF route](swapchain.md#dma-buf-route) the worker's steps are the sa
 - **Copy** ends with a queue family release to the foreign family.
 - **Present** submits a wait for the copy, which signals an exportable semaphore, a completion timeline and the present fence. The exported fence becomes the acquire point of a kernel timeline that is shared with the compositor. The image is then attached and committed to the game's own `wl_surface`, with an acquire and a release point, full damage, and a tearing hint if the mode is IMMEDIATE.
 - **Present waits** are completed by the presentation feedback of the commit that carried the ID, both when it was shown and when it was replaced.
-- There are no display times.
+- **Order.** The mode of the present decides how an image follows the one before it, see below.
+- **Display times** need `commit-timing-v1` and `CLOCK_MONOTONIC` as the compositor's presentation clock. The [plan](#planning-a-batch) is the same. The commit carries the planned time itself, so there are no time domains.
+
+| Mode | Tearing hint | Order |
+| --- | --- | --- |
+| IMMEDIATE | `async` | None. A newer image replaces one that waits |
+| MAILBOX | `vsync` | None, as above |
+| FIFO, compositor with `fifo-v1` | `vsync` | Each commit has `wait_barrier` and `set_barrier`, so the compositor queues them and gives each a refresh of its own. If the plan has a time, `set_timestamp` carries it. The number of images limits the queue |
+| FIFO without `fifo-v1` | `vsync` | Each commit asks for a frame callback on the game's surface. Until it arrives, acquiring the next image answers *not ready*, and the worker tries again every 250 µs. At most one image waits for the display |
+
+The gate sits in the acquire because the worker already waits there for a free image and stops there when the swapchain retires. A present after FIFO in another mode can wait for one last callback.
+
+The layer creates its `fifo-v1` and `commit-timing-v1` objects together with the synchronization object, and destroys them with it. A surface can have only one of each. The driver's are on the private surface.
 
 On X11 the image is a pixmap from `PixmapFromBuffers` with depth 24 and 32 bits per pixel, and both timelines are imported with `ImportSyncobj`:
 
-- **Present** is one `PixmapSynced` request with a serial number that counts up, no regions, offsets or target CRTC, zeros for the target, divisor and remainder, and the acquire and release point. The options are `Async`, and `AsyncMayTear` if the server has it. Nothing waits for a reply. An error comes as an event and ends the output as a lost surface.
+- **Present** is one `PixmapSynced` request with a serial number that counts up, no regions, offsets or target CRTC, zeros for the target, divisor and remainder, and the acquire and release point. In IMMEDIATE mode the options are `Async`, and `AsyncMayTear` if the server has it, otherwise none. Nothing waits for a reply. An error comes as an event and ends the output as a lost surface.
 - **Present waits** are completed by the `CompleteNotify` event of a pixmap, whatever its mode. An event also completes every earlier present of the window. Its time is not used, because on Xwayland it is not the time of a scanout.
+- **FIFO.** Without options and with a target of zero, the server shows an image at the next refresh and drops an earlier one that waits for the same. Acquiring is therefore *not ready* until the `CompleteNotify` event of the last FIFO present. There are no display times.
 - **Size.** A Wayland surface takes its size from the image, but an X11 window does not. `ConfigureNotify` events of Present report the window's size. While it differs from the swapchain's extent, acquiring is out of date, as with the driver.

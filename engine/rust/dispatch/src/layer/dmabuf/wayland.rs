@@ -5,7 +5,7 @@
 //! A reader thread keeps the socket moving, because the driver no longer
 //! presents here and the application may not dispatch often.
 use super::{
-    wire::{Feedback, Plane, Settled},
+    wire::{Feedback, Plane, Settled, Show},
     Result, FAILED,
 };
 use ash::vk::{self, Result as Status};
@@ -24,11 +24,19 @@ use wayland_client::{
     backend::{Backend, ObjectId},
     delegate_noop, event_created_child,
     protocol::{
-        wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_registry, wl_surface::WlSurface,
+        wl_buffer::WlBuffer,
+        wl_callback::{self, WlCallback},
+        wl_compositor::WlCompositor,
+        wl_registry,
+        wl_surface::WlSurface,
     },
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
 use wayland_protocols::wp::{
+    commit_timing::v1::client::{
+        wp_commit_timer_v1::WpCommitTimerV1, wp_commit_timing_manager_v1::WpCommitTimingManagerV1,
+    },
+    fifo::v1::client::{wp_fifo_manager_v1::WpFifoManagerV1, wp_fifo_v1::WpFifoV1},
     linux_dmabuf::zv1::client::{
         zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
         zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
@@ -39,7 +47,7 @@ use wayland_protocols::wp::{
         wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
     },
     presentation_time::client::{
-        wp_presentation::WpPresentation,
+        wp_presentation::{self, WpPresentation},
         wp_presentation_feedback::{self, WpPresentationFeedback},
     },
     tearing_control::v1::client::{
@@ -51,6 +59,8 @@ use wayland_protocols::wp::{
 // Opaque formats, because the swapchain requires opaque composition.
 const XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+
+const NANOS: u64 = 1_000_000_000;
 
 fn fourcc(format: vk::Format) -> Option<u32> {
     match format {
@@ -67,18 +77,25 @@ pub(super) struct Events {
     sync: Option<WpLinuxDrmSyncobjManagerV1>,
     tearing: Option<WpTearingControlManagerV1>,
     presentation: Option<WpPresentation>,
+    fifo: Option<WpFifoManagerV1>,
+    timing: Option<WpCommitTimingManagerV1>,
+    /// The clock of display times.
+    clock: Option<u32>,
     /// Each format with a layout that the compositor imports.
     formats: Vec<(u32, u64)>,
 }
 
 delegate_noop!(Events: ignore WlCompositor);
 delegate_noop!(Events: ignore WlSurface);
-delegate_noop!(Events: ignore WpPresentation);
 delegate_noop!(Events: WpLinuxDrmSyncobjManagerV1);
 delegate_noop!(Events: WpLinuxDrmSyncobjSurfaceV1);
 delegate_noop!(Events: WpLinuxDrmSyncobjTimelineV1);
 delegate_noop!(Events: WpTearingControlManagerV1);
 delegate_noop!(Events: WpTearingControlV1);
+delegate_noop!(Events: WpFifoManagerV1);
+delegate_noop!(Events: WpFifoV1);
+delegate_noop!(Events: WpCommitTimingManagerV1);
+delegate_noop!(Events: WpCommitTimerV1);
 // Explicit points replace the implicit release events.
 delegate_noop!(Events: ignore WlBuffer);
 
@@ -126,8 +143,46 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Events {
                     .presentation
                     .get_or_insert_with(|| registry.bind(name, 1, q, ()));
             }
+            "wp_fifo_manager_v1" => {
+                state
+                    .fifo
+                    .get_or_insert_with(|| registry.bind(name, 1, q, ()));
+            }
+            "wp_commit_timing_manager_v1" => {
+                state
+                    .timing
+                    .get_or_insert_with(|| registry.bind(name, 1, q, ()));
+            }
             _ => {}
         }
+    }
+}
+
+impl Dispatch<WpPresentation, ()> for Events {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.clock = Some(clk_id);
+        }
+    }
+}
+
+impl Dispatch<WlCallback, Arc<AtomicBool>> for Events {
+    fn event(
+        _: &mut Self,
+        _: &WlCallback,
+        _: wl_callback::Event,
+        queued: &Arc<AtomicBool>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        queued.store(false, SeqCst);
     }
 }
 
@@ -192,6 +247,8 @@ impl Dispatch<WpPresentationFeedback, (Arc<Settled>, u64)> for Events {
 struct Owned {
     sync: WpLinuxDrmSyncobjSurfaceV1,
     tearing: WpTearingControlV1,
+    fifo: Option<WpFifoV1>,
+    timer: Option<WpCommitTimerV1>,
     hint: Option<PresentationHint>,
 }
 
@@ -200,6 +257,8 @@ struct Globals {
     sync: WpLinuxDrmSyncobjManagerV1,
     tearing: WpTearingControlManagerV1,
     presentation: WpPresentation,
+    fifo: Option<WpFifoManagerV1>,
+    timing: Option<WpCommitTimingManagerV1>,
 }
 
 pub(super) struct Wire {
@@ -210,6 +269,8 @@ pub(super) struct Wire {
     globals: Globals,
     formats: Vec<(u32, u64)>,
     owned: Mutex<Option<Owned>>,
+    /// Without fifo-v1, the frame callback of the last ordered image is due.
+    queued: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     stop: OwnedFd,
     reader: Option<JoinHandle<()>>,
@@ -284,6 +345,15 @@ impl Wire {
         let (running, wake) = (alive.clone(), stop.try_clone().map_err(|_| FAILED)?);
         let dummy = compositor.create_surface(&handle, ());
         let formats = std::mem::take(&mut events.formats);
+        let (fifo, timing) = (events.fifo.take(), events.timing.take());
+        // The layer's display times are of this clock.
+        let timing = timing.filter(|manager| {
+            let known = events.clock == Some(libc::CLOCK_MONOTONIC as u32);
+            if !known {
+                manager.destroy();
+            }
+            known
+        });
         let reader = std::thread::Builder::new()
             .name("fgvk-wayland".into())
             .spawn(move || {
@@ -301,9 +371,12 @@ impl Wire {
                 sync,
                 tearing,
                 presentation,
+                fifo,
+                timing,
             },
             formats,
             owned: Mutex::default(),
+            queued: Arc::default(),
             alive,
             stop,
             reader: Some(reader),
@@ -322,6 +395,14 @@ impl Wire {
         self.alive.load(SeqCst) && self.connection.backend().last_error().is_none()
     }
 
+    pub fn queued(&self) -> bool {
+        self.queued.load(SeqCst)
+    }
+
+    pub fn timed(&self) -> bool {
+        self.globals.timing.is_some()
+    }
+
     fn owned(&self) -> std::sync::MutexGuard<'_, Option<Owned>> {
         self.owned.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -335,6 +416,10 @@ impl Wire {
                 .globals
                 .tearing
                 .get_tearing_control(&self.target, &self.queue, ()),
+            fifo: (self.globals.fifo.as_ref())
+                .map(|fifo| fifo.get_fifo(&self.target, &self.queue, ())),
+            timer: (self.globals.timing.as_ref())
+                .map(|timing| timing.get_timer(&self.target, &self.queue, ())),
             hint: None,
         });
     }
@@ -343,6 +428,12 @@ impl Wire {
         if let Some(owned) = self.owned().take() {
             owned.sync.destroy();
             owned.tearing.destroy();
+            if let Some(fifo) = owned.fifo {
+                fifo.destroy();
+            }
+            if let Some(timer) = owned.timer {
+                timer.destroy();
+            }
             let _ = self.connection.flush();
         }
     }
@@ -384,14 +475,14 @@ impl Wire {
         Buffer(buffer): &Buffer,
         [Timeline(ready), Timeline(release)]: [&Timeline; 2],
         point: u64,
-        tearing: bool,
+        show: Show,
         feedback: Option<Feedback>,
     ) -> bool {
         let mut owned = self.owned();
         let Some(owned) = owned.as_mut() else {
             return false;
         };
-        let hint = if tearing {
+        let hint = if show == Show::Tearing {
             PresentationHint::Async
         } else {
             PresentationHint::Vsync
@@ -410,11 +501,31 @@ impl Wire {
                 .presentation
                 .feedback(&self.target, &self.queue, data);
         }
+        if let Show::Ordered(from) = show {
+            self.order(owned, from);
+        }
         self.target.commit();
         // A full socket is not an error. The reader or the next commit
         // flushes the rest.
         let _ = self.connection.flush();
         self.alive()
+    }
+}
+
+impl Wire {
+    /// Give the next commit a refresh of its own, as FIFO requires.
+    fn order(&self, owned: &Owned, from: u64) {
+        if let Some(fifo) = &owned.fifo {
+            fifo.wait_barrier();
+            fifo.set_barrier();
+        } else {
+            self.queued.store(true, SeqCst);
+            self.target.frame(&self.queue, self.queued.clone());
+        }
+        if let (Some(timer), true) = (&owned.timer, from != 0) {
+            let (high, low) = halves(from / NANOS);
+            timer.set_timestamp(high, low, (from % NANOS) as u32);
+        }
     }
 }
 
@@ -431,6 +542,12 @@ impl Drop for Wire {
         self.globals.sync.destroy();
         self.globals.tearing.destroy();
         self.globals.presentation.destroy();
+        if let Some(fifo) = &self.globals.fifo {
+            fifo.destroy();
+        }
+        if let Some(timing) = &self.globals.timing {
+            timing.destroy();
+        }
         let _ = self.connection.flush();
     }
 }

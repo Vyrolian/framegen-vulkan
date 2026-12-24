@@ -459,13 +459,17 @@ impl Factory {
                 };
             }
         }
+        let refresh = || state.origins.refresh(app.surface);
+        let direct = self.transport.as_ref().filter(|t| t.timed());
+        let direct = direct.map(|_| aim::Aim::direct(refresh()));
         let aim = stage.and_then(|stage| {
             let device = self.device.handle();
             let access = pool.swapchain().clone();
-            let refresh = state.origins.refresh(app.surface);
+            let refresh = refresh();
             // SAFETY: creation succeeded with the timing flag.
             unsafe { aim::Aim::new(self.get_proc, device, handle, access, stage, refresh) }.ok()
         });
+        let aim = aim.or(direct);
         let direct = Direct {
             trace,
             aim,

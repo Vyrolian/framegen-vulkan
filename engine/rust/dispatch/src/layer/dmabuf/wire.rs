@@ -79,14 +79,25 @@ pub(super) enum Buffer {
     X11(x11::Object),
 }
 
+/// How an image follows the one before it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::layer) enum Show {
+    /// Asynchronous page flips, as for VK_PRESENT_MODE_IMMEDIATE_KHR.
+    Tearing,
+    /// At a refresh, in place of any image that still waits.
+    Newest,
+    /// At a refresh of its own, not before this time of CLOCK_MONOTONIC.
+    /// Zero is no time.
+    Ordered(u64),
+}
+
 /// One attached image with its two synchronization points.
 pub(super) struct Commit<'a> {
     pub buffer: &'a Buffer,
     pub ready: &'a Timeline,
     pub release: &'a Timeline,
     pub point: u64,
-    /// Asynchronous page flips, as for VK_PRESENT_MODE_IMMEDIATE_KHR.
-    pub tearing: bool,
+    pub show: Show,
     pub feedback: Option<Feedback>,
 }
 
@@ -111,6 +122,23 @@ impl Wire {
         match self {
             Self::Wayland(wire) => wire.alive(),
             Self::X11(wire) => wire.alive(),
+        }
+    }
+
+    /// The last ordered image has not been shown, and the desktop would drop
+    /// it for the next one.
+    pub fn queued(&self) -> bool {
+        match self {
+            Self::Wayland(wire) => wire.queued(),
+            Self::X11(wire) => wire.queued(),
+        }
+    }
+
+    /// The desktop holds an ordered image until its time.
+    pub fn timed(&self) -> bool {
+        match self {
+            Self::Wayland(wire) => wire.timed(),
+            Self::X11(_) => false,
         }
     }
 
@@ -145,7 +173,7 @@ impl Wire {
     pub fn commit(&self, commit: Commit<'_>) -> bool {
         let Commit {
             point,
-            tearing,
+            show,
             feedback,
             ..
         } = commit;
@@ -155,13 +183,13 @@ impl Wire {
                 Buffer::Wayland(buffer),
                 Timeline::Wayland(ready),
                 Timeline::Wayland(release),
-            ) => wire.commit(buffer, [ready, release], point, tearing, feedback),
+            ) => wire.commit(buffer, [ready, release], point, show, feedback),
             (
                 Self::X11(wire),
                 Buffer::X11(buffer),
                 Timeline::X11(ready),
                 Timeline::X11(release),
-            ) => wire.commit(buffer, [ready, release], point, tearing, feedback),
+            ) => wire.commit(buffer, [ready, release], point, show, feedback),
             _ => false,
         }
     }

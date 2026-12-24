@@ -175,15 +175,15 @@ impl Request {
         queue: &Private,
         releases: &Pool,
         present: vk::PFN_vkQueuePresentKHR,
-        direct: Option<(&dmabuf::Output, bool)>,
+        direct: Option<(&dmabuf::Output, dmabuf::Show)>,
     ) -> Reply {
-        if let Some((output, tearing)) = direct {
+        if let Some((output, show)) = direct {
             let frame = dmabuf::Frame {
                 index: self.index,
                 copied: self.copied,
                 fence: self.fence,
                 id: self.metadata.id(),
-                tearing,
+                show,
             };
             // SAFETY: the copy into this acquired image signals the wait on
             // the same private queue.

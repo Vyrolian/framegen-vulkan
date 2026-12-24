@@ -67,7 +67,10 @@ fn eligible(app: &vk::SwapchainCreateInfoKHR<'_>, wayland: bool) -> bool {
         && app.image_sharing_mode == vk::SharingMode::EXCLUSIVE
         && app.pre_transform == vk::SurfaceTransformFlagsKHR::IDENTITY
         && app.composite_alpha == vk::CompositeAlphaFlagsKHR::OPAQUE
-        && app.present_mode == vk::PresentModeKHR::IMMEDIATE
+        && matches!(
+            app.present_mode,
+            vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::FIFO
+        )
 }
 
 fn nvidia_surface(wayland: bool, env: impl Fn(&str) -> Option<OsString>) -> bool {
@@ -240,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_cannot_replace_fifo_alpha_or_timing() {
+    fn a_commit_cannot_replace_late_tearing_alpha_or_timing() {
         let good = vk::SwapchainCreateInfoKHR::default()
             .image_format(vk::Format::R8G8B8A8_UNORM)
             .image_extent(vk::Extent2D {
@@ -257,7 +260,7 @@ mod tests {
         assert!(eligible(&flags(MUTABLE), true));
         assert!(!eligible(&flags(super::super::PRESENT_TIMING), true));
         for bad in [
-            good.present_mode(vk::PresentModeKHR::FIFO),
+            good.present_mode(vk::PresentModeKHR::FIFO_RELAXED),
             good.present_mode(vk::PresentModeKHR::MAILBOX),
             good.composite_alpha(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED),
             good.image_color_space(vk::ColorSpaceKHR::HDR10_ST2084_EXT),

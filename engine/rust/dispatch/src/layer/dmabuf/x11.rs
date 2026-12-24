@@ -4,7 +4,7 @@
 //! of our own. The application must not see events or errors of requests that
 //! it never made.
 use super::{
-    wire::{Feedback, Plane},
+    wire::{Feedback, Plane, Show},
     Result, FAILED,
 };
 use ash::vk::{self, Result as Status};
@@ -47,18 +47,29 @@ impl From<ReplyError> for super::Failure {
     }
 }
 
-/// Presents whose completion the application can wait for, oldest first.
+/// Presents that something waits for.
 #[derive(Default)]
-struct Pending(VecDeque<(u32, Feedback)>);
+struct Pending {
+    /// For the application, oldest first.
+    feedback: VecDeque<(u32, Feedback)>,
+    /// The last ordered one, for the next.
+    ordered: Option<u32>,
+}
+
+/// Serials wrap around.
+fn covers(serial: u32, earlier: u32) -> bool {
+    serial.wrapping_sub(earlier) <= u32::MAX / 2
+}
 
 impl Pending {
     /// A completion also covers every earlier present of the window.
     fn complete(&mut self, serial: u32) {
-        while let Some((oldest, _)) = self.0.front() {
-            if serial.wrapping_sub(*oldest) > u32::MAX / 2 {
+        self.ordered = self.ordered.filter(|&last| !covers(serial, last));
+        while let Some((oldest, _)) = self.feedback.front() {
+            if !covers(serial, *oldest) {
                 return;
             }
-            if let Some((_, (settled, id))) = self.0.pop_front() {
+            if let Some((_, (settled, id))) = self.feedback.pop_front() {
                 settled.reach(id);
             }
         }
@@ -264,6 +275,12 @@ impl Wire {
         self.link.alive.load(SeqCst)
     }
 
+    /// Without a target, the server shows an image at the next refresh and
+    /// drops an earlier one that waits for the same.
+    pub fn queued(&self) -> bool {
+        self.link.pending().ordered.is_some()
+    }
+
     pub fn deactivate(&self) {
         let c = &self.link.connection;
         let none = present::EventMask::NO_EVENT;
@@ -319,12 +336,18 @@ impl Wire {
         buffer: &Object,
         [ready, release]: [&Object; 2],
         point: u64,
-        tearing: bool,
+        show: Show,
         feedback: Option<Feedback>,
     ) -> bool {
         let serial = self.serial.fetch_add(1, SeqCst);
-        if let Some(feedback) = feedback {
-            self.link.pending().0.push_back((serial, feedback));
+        {
+            let mut pending = self.link.pending();
+            if let Some(feedback) = feedback {
+                pending.feedback.push_back((serial, feedback));
+            }
+            if matches!(show, Show::Ordered(_)) {
+                pending.ordered = Some(serial);
+            }
         }
         let c = &self.link.connection;
         // An error arrives at the reader, so nothing here waits for a reply.
@@ -341,7 +364,11 @@ impl Wire {
             release.id,
             point,
             point,
-            if tearing { self.options } else { 0 },
+            if show == Show::Tearing {
+                self.options
+            } else {
+                0
+            },
             0,
             0,
             0,
@@ -387,7 +414,7 @@ mod tests {
         let settled = Arc::<Settled>::default();
         let mut pending = Pending::default();
         for (serial, id) in [(u32::MAX - 1, 10), (u32::MAX, 11), (0, 12), (1, 13)] {
-            pending.0.push_back((serial, (settled.clone(), id)));
+            pending.feedback.push_back((serial, (settled.clone(), id)));
         }
         let shown = |id| settled.wait(id, Duration::ZERO, || true) == Status::SUCCESS;
         assert!(!shown(10));
@@ -395,8 +422,20 @@ mod tests {
         assert!(shown(11) && !shown(12));
         // A late event of an older present changes nothing.
         pending.complete(u32::MAX - 1);
-        assert_eq!(pending.0.len(), 2);
+        assert_eq!(pending.feedback.len(), 2);
         pending.complete(1);
-        assert!(shown(13) && pending.0.is_empty());
+        assert!(shown(13) && pending.feedback.is_empty());
+    }
+
+    #[test]
+    fn an_ordered_present_holds_the_next_one_until_its_own_completion() {
+        let mut pending = Pending {
+            ordered: Some(0),
+            ..Pending::default()
+        };
+        pending.complete(u32::MAX);
+        assert_eq!(pending.ordered, Some(0));
+        pending.complete(0);
+        assert_eq!(pending.ordered, None);
     }
 }

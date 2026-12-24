@@ -4,7 +4,7 @@
 //! A ring of exported images that replaces one swapchain's lower images.
 use super::{
     drm::Object,
-    wire::{Buffer, Commit, Plane, Settled, Timeline},
+    wire::{Buffer, Commit, Plane, Settled, Show, Timeline},
     Result, Transport, FAILED,
 };
 use crate::private::Private;
@@ -95,7 +95,7 @@ pub(in crate::layer) struct Frame {
     pub copied: vk::Semaphore,
     pub fence: vk::Fence,
     pub id: Option<u64>,
-    pub tearing: bool,
+    pub show: Show,
 }
 
 impl Output {
@@ -262,6 +262,9 @@ impl Output {
         if !self.transport.wire.fits(self.extent) {
             return Status::ERROR_OUT_OF_DATE_KHR;
         }
+        if self.transport.wire.queued() {
+            return Status::NOT_READY;
+        }
         let count = self.slots.len();
         for i in (0..count).map(|i| (state.head + i) % count) {
             let Use { point, acquired } = state.uses[i];
@@ -379,7 +382,7 @@ impl Output {
                 ready: &ready.name,
                 release: &release.name,
                 point,
-                tearing: frame.tearing,
+                show: frame.show,
                 feedback: frame.id.map(|id| (self.settled.clone(), id)),
             });
         if !committed {

@@ -210,7 +210,7 @@ impl Group {
                 self.sample();
             }
             let ordinal = if real { 0 } else { index + 1 };
-            self.present_output(request, suboptimal, ordinal)?;
+            self.present_output(request, suboptimal, ordinal, target)?;
         }
         if let Some(Exchange::Live(live)) = &mut self.direct.resources.generator {
             live.delivered(generated);
@@ -407,14 +407,25 @@ impl Group {
     }
 
     /// `ordinal` counts the generated outputs from one. Zero is the real one.
-    fn present_output(&mut self, request: Request, suboptimal: bool, ordinal: usize) -> Result<()> {
+    /// `from` is the display time of the output, or zero.
+    fn present_output(
+        &mut self,
+        request: Request,
+        suboptimal: bool,
+        ordinal: usize,
+        from: u64,
+    ) -> Result<()> {
         let d = &mut self.direct;
         let metadata = request.metadata;
         let trace = d.trace.take();
         if let Some(mode) = metadata.mode() {
             self.mode = mode;
         }
-        let tearing = self.mode == vk::PresentModeKHR::IMMEDIATE;
+        let show = match self.mode {
+            vk::PresentModeKHR::IMMEDIATE => dmabuf::Show::Tearing,
+            vk::PresentModeKHR::FIFO => dmabuf::Show::Ordered(from),
+            _ => dmabuf::Show::Newest,
+        };
         let copies = d.copies;
         let submit = || {
             let output = d.resources.direct.as_deref();
@@ -422,7 +433,7 @@ impl Group {
                 &d.owner.private,
                 &d.pool,
                 self.present,
-                output.map(|o| (o, tearing)),
+                output.map(|o| (o, show)),
             );
             if reply.enqueued() {
                 self.submitted_ids += u64::from(metadata.identified());
@@ -621,8 +632,8 @@ impl Scheduled {
         Ok(())
     }
 
-    /// A Wayland commit cannot queue images as FIFO modes require. Ask for a
-    /// new swapchain, which the driver then presents.
+    /// The layer's own commits have no other modes. Ask for a new swapchain,
+    /// which the driver then presents.
     fn refuses(&self, call: &present::Managed<'_>) -> bool {
         let Some((output, modes)) = &self.direct else {
             return false;
@@ -634,7 +645,9 @@ impl Scheduled {
         let refused = mode.is_some_and(|mode| {
             !matches!(
                 mode,
-                vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
+                vk::PresentModeKHR::IMMEDIATE
+                    | vk::PresentModeKHR::MAILBOX
+                    | vk::PresentModeKHR::FIFO
             )
         });
         if refused {

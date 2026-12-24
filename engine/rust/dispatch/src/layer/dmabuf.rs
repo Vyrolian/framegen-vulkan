@@ -23,6 +23,7 @@ use std::{
 use wire::Wire;
 
 pub(super) use output::{Frame, Output, Setup};
+pub(super) use wire::Show;
 
 type Result<T> = std::result::Result<T, Status>;
 const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
@@ -116,18 +117,20 @@ impl Window {
 
 /// The uncompressed NVIDIA block-linear layout for images of screen size.
 const NVIDIA_BLOCKS: u64 = 0x0300_0000_0060_6015;
-/// Rows of pixels. Every GPU can write them, but displays read them slowly.
+/// Rows of pixels, all that a compositor on another GPU can import. It reads
+/// them so slowly that it drops images, while the driver makes a copy for it.
 const LINEAR: u64 = 0;
 
 /// The layouts that a driver may choose from, out of those that it exports
-/// and the compositor imports. Empty if they have none in common.
+/// and the compositor imports. Empty if they have only linear in common.
 fn shared(exported: &[u64], imported: impl Fn(u64) -> bool) -> Vec<u64> {
-    let mut both: Vec<_> = exported.iter().copied().filter(|&m| imported(m)).collect();
+    let both: Vec<_> = exported
+        .iter()
+        .copied()
+        .filter(|&m| m != LINEAR && imported(m))
+        .collect();
     if both.contains(&NVIDIA_BLOCKS) {
         return vec![NVIDIA_BLOCKS];
-    }
-    if both.iter().any(|&m| m != LINEAR) {
-        both.retain(|&m| m != LINEAR);
     }
     both
 }
@@ -166,7 +169,12 @@ impl Transport {
         self.shadow
     }
 
-    /// The application wants a mode that a plain commit cannot implement.
+    /// The desktop can hold an image until its time.
+    pub fn timed(&self) -> bool {
+        self.wire.timed()
+    }
+
+    /// The application wants a mode that a commit cannot implement.
     /// Its next swapchain on this surface returns to the driver.
     pub fn decline(&self) {
         self.declined.store(true, SeqCst);
@@ -340,7 +348,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_layout_is_shared_by_both_sides_and_linear_is_the_last_choice() {
+    fn a_layout_is_shared_by_both_sides_and_is_never_linear() {
         const TILED: [u64; 2] = [0x0200_0000_1040_1b04, 0x0200_0000_0000_0a04];
         let common =
             |exported: &[u64], imported: &[u64]| shared(exported, |m| imported.contains(&m));
@@ -348,8 +356,7 @@ mod tests {
         assert_eq!(common(&radeon, &radeon), TILED);
         assert_eq!(common(&radeon, &[LINEAR, TILED[1]]), [TILED[1]]);
         // A compositor on another GPU.
-        assert_eq!(common(&radeon, &[NVIDIA_BLOCKS, LINEAR]), [LINEAR]);
-        assert!(common(&radeon, &[NVIDIA_BLOCKS]).is_empty());
+        assert!(common(&radeon, &[NVIDIA_BLOCKS, LINEAR]).is_empty());
         // The choice stays the same however many layouts NVIDIA adds.
         let nvidia = [NVIDIA_BLOCKS - 1, NVIDIA_BLOCKS, LINEAR];
         assert_eq!(common(&nvidia, &nvidia), [NVIDIA_BLOCKS]);

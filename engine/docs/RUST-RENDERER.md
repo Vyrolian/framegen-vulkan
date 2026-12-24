@@ -571,7 +571,7 @@ Times are only used on a display with a fixed refresh. The compositor's `wp_pres
 
 This costs up to one output step plus two refreshes of latency. The worker sends each output as soon as it is finished, and the compositor holds it until its time. Generated outputs are sent once they are ready either way, and the real output gets one output step more notice. The slots stay the basis of the plan, so the next batch does not move. If the compositor needs longer, the output is shown as soon as it can be, as without a time. The pacing log records the time sent as `target_ns`. With VRR the compositor reports no refresh, and outputs carry no time. `FGVK_VRR_DISPLAY_TIMES=1` gives them one for a comparison: the slot of the output plus one output step, sent once it is finished. One Cyberpunk 2077 benchmark each way with VRR on KWin 6.8.4, at 2x and about 84 real FPS, was worse with times: midpoint error median/p95/p99 85/521/782 µs against 68/314/616 µs, and simulation to screen median/p95 33.8/41.8 ms against 30.5/37.6 ms. Neither lost an output. The option stays off by default.
 
-The time is converted to the swapchain's own time domain with `vkGetCalibratedTimestampsKHR` for each output. The driver's extension is used instead of the Wayland protocol, because a surface accepts one commit timer only and the driver may already own it. DMA-BUF output is unchanged, as it does not run in FIFO.
+The time is converted to the swapchain's own time domain with `vkGetCalibratedTimestampsKHR` for each output. The driver's extension is used instead of the Wayland protocol, because a surface accepts one commit timer only and the driver may already own it. DMA-BUF output uses the Wayland protocol instead, as the driver does not own that surface.
 
 #### The application's own display times
 
@@ -1039,7 +1039,7 @@ Checks ran in a private headless KWin at 2560×1440 and 60 Hz on the RTX 4060 La
 - With GPU memory exhausted by another process, creation failed with `VK_ERROR_OUT_OF_DEVICE_MEMORY` and retried through Vulkan presentation. C++ did the same.
 - At a saturated GPU both renderers ran at 24.2 FPS with a median 43.7 ms from input to GPU completion. At the 30 FPS cap the medians were 11.1 ms in Rust and 10.9 to 11.1 ms in C++.
 
-Not ported: `FGVK_DMABUF_COMMIT_LEAD_US`, and BGRA output, which needs the graphics conversion. Not tested: a real display, direct scanout, a game, and compositors other than KWin.
+Later added: BGRA output, AMD, X11, 32-bit processes and FIFO, see the [specification](spec/swapchain.md#dma-buf-route). Not ported: `FGVK_DMABUF_COMMIT_LEAD_US`. Not tested: a real display, direct scanout, a game, and compositors other than KWin.
 
 ### Audit against the Vulkan specification
 

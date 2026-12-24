@@ -83,11 +83,11 @@ The last one needs a private graphics queue. If the game left none free, which i
 
 ### DMA-BUF route
 
-It qualifies outside Gamescope on NVIDIA or AMD, unless the user turned it off, with a separate compute queue and an 8-bit UNORM sRGB swapchain in IMMEDIATE mode, identity transform and opaque alpha, on a window that the driver does not own yet. The device needs the seven extensions of the [device chapter](layer.md#dma-buf-extensions). The rest depends on the window:
+It qualifies outside Gamescope on NVIDIA or AMD, unless the user turned it off, with a separate compute queue and an 8-bit UNORM sRGB swapchain in IMMEDIATE or FIFO mode, without the present timing flag, with identity transform and opaque alpha, on a window that the driver does not own yet. The device needs the seven extensions of the [device chapter](layer.md#dma-buf-extensions). The rest depends on the window:
 
 | Window | Swapchain format | The desktop needs |
 | --- | --- | --- |
-| Wayland | RGBA8 or BGRA8 | `linux-dmabuf` version 3 or later, `linux-drm-syncobj`, `tearing-control`, `presentation-time` |
+| Wayland | RGBA8 or BGRA8 | `linux-dmabuf` version 3 or later, `linux-drm-syncobj`, `tearing-control`, `presentation-time`. Used if present: `fifo-v1`, `commit-timing-v1` |
 | X11, by XCB or Xlib | BGRA8 | DRI3 1.4 and Present 1.4 with the `SyncObj` and `Async` capabilities, a window and a root window of depth 24 |
 
 With `output_route = "dmabuf"` it comes first, because the compute route is then off. `FGVK_DMABUF` set to 0 turns it off. An X11 window of depth 24 has no other pixel order than BGRA. Xwayland has these versions since 24.1. An X server without them keeps Vulkan presentation.
@@ -95,18 +95,18 @@ With `output_route = "dmabuf"` it comes first, because the compute route is then
 The images need a layout, called a DRM format modifier, that both sides know. The GPU offers the modifiers of the format that have one memory plane, `TRANSFER_DST`, room for the extent, and export as a DMA-BUF. Layouts with more planes carry compression metadata, which a plain copy does not keep valid for a display. The compositor's `modifier` events say what it imports. On X11 the reply to `GetSupportedModifiers` does, with the lists of the window and of the screen. From the modifiers in both lists:
 
 1. If `0x0300000000606015` is there, use only that one. It is NVIDIA's uncompressed layout for images of screen size.
-2. Otherwise drop linear (0), unless it is the only one. Every GPU can write it, but displays read it slowly.
+2. Otherwise drop linear (0).
 3. Give the rest to `vkCreateImage` as a list. The driver chooses, and `vkGetImageDrmFormatModifierPropertiesEXT` tells which one the compositor must be told.
 
 An image is announced to a Wayland compositor with `create`, which it answers with `created` or `failed`. One thread of the layer reads the connection, and it hands the answer to the thread that waits. No other thread of the layer may read or wait for events on this connection: it could miss an event that the reader has just taken, and would then wait forever.
 
-Without a common modifier the route is not possible, as when the compositor runs on another GPU and does not import linear images. The log line `DMA-BUF output` shows the modifier.
+If nothing is left, the route is not possible, as when the compositor draws on another GPU. It could import linear images, but would read them across the bus. For a 1440p image that took Umbriel about 17 ms, and it dropped half of the images, with VSync on and off. The driver makes a copy that suits the other GPU and lost none. The log line `DMA-BUF output` shows the modifier.
 
 The driver's swapchain is created on a private `wl_surface` without a role, or on a private X11 window of 1×1 that is never mapped, with an extent of 1×1, so that the game's handle and extension commands stay valid. The Vulkan surface for it is of the same kind as the game's and uses the game's connection. The layer shows its own exported images on the game's window. A window has one owner at a time: once the driver has owned it, the DMA-BUF route never takes it back, because on Wayland both would use its synchronization object.
 
 On X11 the layer opens a connection of its own for the private window, the images, the presents and their events. The game must not receive events or errors for requests that it never made. A thread waits for the events.
 
-A present that selects a FIFO mode cannot be implemented by a plain commit. It returns out of date, and the next swapchain on this surface goes to the driver.
+A present can switch between IMMEDIATE, MAILBOX and FIFO, see [Direct output](output.md#direct-output). One that selects any other mode, such as FIFO_RELAXED, returns out of date, and the next swapchain on this surface goes to the driver.
 
 ## The game's images
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! Show FIFO outputs at chosen refreshes with VK_EXT_present_timing. The
+//! Show FIFO outputs at chosen refreshes with VK_EXT_present_timing, or on the
+//! DMA-BUF route with the same Wayland protocol that drivers use for it. The
 //! compositor holds each output until its time, so a late wake-up or a slow
 //! copy before that does not move it. Without a fixed refresh, as with VRR,
 //! outputs carry no time and follow the worker's own pacing, unless
@@ -52,7 +53,8 @@ pub(super) enum Due {
     AfterSlot(Duration),
 }
 
-pub(super) struct Aim {
+/// The clocks of a driver's swapchain.
+struct Clocks {
     device: vk::Device,
     handle: vk::SwapchainKHR,
     access: Arc<Host>,
@@ -60,6 +62,11 @@ pub(super) struct Aim {
     stage: u32,
     domains: GetDomains,
     calibrate: vk::PFN_vkGetCalibratedTimestampsKHR,
+}
+
+pub(super) struct Aim {
+    /// None where the layer commits by itself, with times of CLOCK_MONOTONIC.
+    clocks: Option<Clocks>,
     refresh: Arc<Refresh>,
     refreshes: Refreshes,
     /// When the first output of the last batch was due on the display.
@@ -68,49 +75,7 @@ pub(super) struct Aim {
     unfixed: bool,
 }
 
-impl Aim {
-    /// # Safety
-    /// The device enabled VK_EXT_present_timing with absolute times, and the
-    /// live swapchain was created for them.
-    pub(super) unsafe fn new(
-        get_proc: vk::PFN_vkGetDeviceProcAddr,
-        device: vk::Device,
-        handle: vk::SwapchainKHR,
-        access: Arc<Host>,
-        stage: u32,
-        refresh: Arc<Refresh>,
-    ) -> Result<Self> {
-        // SAFETY: the exact command names fix the signatures.
-        let aim = unsafe {
-            Self {
-                device,
-                handle,
-                access,
-                stage,
-                refresh,
-                refreshes: Refreshes::default(),
-                first_ns: None,
-                unfixed: std::env::var_os("FGVK_VRR_DISPLAY_TIMES").is_some_and(|v| v == "1"),
-                domains: mem::transmute::<unsafe extern "system" fn(), GetDomains>(
-                    get_proc(device, c"vkGetSwapchainTimeDomainPropertiesEXT".as_ptr())
-                        .ok_or(FAILED)?,
-                ),
-                calibrate: mem::transmute::<
-                    unsafe extern "system" fn(),
-                    vk::PFN_vkGetCalibratedTimestampsKHR,
-                >(
-                    get_proc(device, c"vkGetCalibratedTimestampsKHR".as_ptr()).ok_or(FAILED)?,
-                ),
-            }
-        };
-        let _ = writeln!(
-            std::io::stderr(),
-            "framegen-vulkan: commit timing available, FIFO outputs carry their display time{}",
-            if aim.unfixed { ", with VRR too" } else { "" }
-        );
-        Ok(aim)
-    }
-
+impl Clocks {
     /// A clock of this swapchain: the one with this ID, or else the best one.
     /// They can change with the display.
     fn domain(&self, id: Option<u64>) -> Option<(i32, u64)> {
@@ -134,6 +99,95 @@ impl Aim {
             .filter(|(d, _)| [monotonic, STAGE_LOCAL, SWAPCHAIN_LOCAL].contains(d))
             .filter(|(_, known)| id.is_none_or(|id| id == *known))
             .min_by_key(|(d, _)| *d)
+    }
+
+    /// How far this clock is ahead of CLOCK_MONOTONIC.
+    fn ahead(&self, (domain, id): (i32, u64), stage: u32) -> Option<u64> {
+        if domain == vk::TimeDomainKHR::CLOCK_MONOTONIC.as_raw() {
+            return Some(0);
+        }
+        let node = Calibration {
+            s_type: CALIBRATION,
+            p_next: ptr::null(),
+            swapchain: self.handle,
+            stage,
+            domain: id,
+        };
+        let mut clocks = [
+            vk::CalibratedTimestampInfoKHR::default()
+                .time_domain(vk::TimeDomainKHR::CLOCK_MONOTONIC),
+            vk::CalibratedTimestampInfoKHR::default()
+                .time_domain(vk::TimeDomainKHR::from_raw(domain)),
+        ];
+        clocks[1].p_next = ptr::from_ref(&node).cast();
+        let (mut now, mut deviation) = ([0_u64; 2], 0);
+        // SAFETY: two clocks, two results, and the node is live.
+        let status = unsafe {
+            (self.calibrate)(
+                self.device,
+                2,
+                clocks.as_ptr(),
+                now.as_mut_ptr(),
+                &mut deviation,
+            )
+        };
+        (status == Status::SUCCESS).then(|| now[1].wrapping_sub(now[0]))
+    }
+}
+
+impl Aim {
+    /// # Safety
+    /// The device enabled VK_EXT_present_timing with absolute times, and the
+    /// live swapchain was created for them.
+    pub(super) unsafe fn new(
+        get_proc: vk::PFN_vkGetDeviceProcAddr,
+        device: vk::Device,
+        handle: vk::SwapchainKHR,
+        access: Arc<Host>,
+        stage: u32,
+        refresh: Arc<Refresh>,
+    ) -> Result<Self> {
+        // SAFETY: the exact command names fix the signatures.
+        let clocks = unsafe {
+            Clocks {
+                device,
+                handle,
+                access,
+                stage,
+                domains: mem::transmute::<unsafe extern "system" fn(), GetDomains>(
+                    get_proc(device, c"vkGetSwapchainTimeDomainPropertiesEXT".as_ptr())
+                        .ok_or(FAILED)?,
+                ),
+                calibrate: mem::transmute::<
+                    unsafe extern "system" fn(),
+                    vk::PFN_vkGetCalibratedTimestampsKHR,
+                >(
+                    get_proc(device, c"vkGetCalibratedTimestampsKHR".as_ptr()).ok_or(FAILED)?,
+                ),
+            }
+        };
+        Ok(Self::over(Some(clocks), refresh))
+    }
+
+    /// The layer's own commits carry their display time.
+    pub(super) fn direct(refresh: Arc<Refresh>) -> Self {
+        Self::over(None, refresh)
+    }
+
+    fn over(clocks: Option<Clocks>, refresh: Arc<Refresh>) -> Self {
+        let aim = Self {
+            clocks,
+            refresh,
+            refreshes: Refreshes::default(),
+            first_ns: None,
+            unfixed: std::env::var_os("FGVK_VRR_DISPLAY_TIMES").is_some_and(|v| v == "1"),
+        };
+        let _ = writeln!(
+            std::io::stderr(),
+            "framegen-vulkan: commit timing available, FIFO outputs carry their display time{}",
+            if aim.unfixed { ", with VRR too" } else { "" }
+        );
+        aim
     }
 
     /// Choose the display times of one batch. None leaves its outputs to the
@@ -218,39 +272,6 @@ impl Aim {
         }
     }
 
-    /// How far this clock is ahead of CLOCK_MONOTONIC.
-    fn ahead(&self, (domain, id): (i32, u64), stage: u32) -> Option<u64> {
-        if domain == vk::TimeDomainKHR::CLOCK_MONOTONIC.as_raw() {
-            return Some(0);
-        }
-        let node = Calibration {
-            s_type: CALIBRATION,
-            p_next: ptr::null(),
-            swapchain: self.handle,
-            stage,
-            domain: id,
-        };
-        let mut clocks = [
-            vk::CalibratedTimestampInfoKHR::default()
-                .time_domain(vk::TimeDomainKHR::CLOCK_MONOTONIC),
-            vk::CalibratedTimestampInfoKHR::default()
-                .time_domain(vk::TimeDomainKHR::from_raw(domain)),
-        ];
-        clocks[1].p_next = ptr::from_ref(&node).cast();
-        let (mut now, mut deviation) = ([0_u64; 2], 0);
-        // SAFETY: two clocks, two results, and the node is live.
-        let status = unsafe {
-            (self.calibrate)(
-                self.device,
-                2,
-                clocks.as_ptr(),
-                now.as_mut_ptr(),
-                &mut deviation,
-            )
-        };
-        (status == Status::SUCCESS).then(|| now[1].wrapping_sub(now[0]))
-    }
-
     /// The time of CLOCK_MONOTONIC before which the application does not want
     /// its frame shown.
     fn floor(&self, asked: Timing) -> Option<u64> {
@@ -260,9 +281,10 @@ impl Aim {
         let at = if asked.relative() {
             self.first_ns? + asked.target
         } else {
-            self.access.with(|| {
-                let domain = self.domain(Some(asked.domain))?;
-                let ahead = self.ahead(domain, asked.target_stage)?;
+            let clocks = self.clocks.as_ref()?;
+            clocks.access.with(|| {
+                let domain = clocks.domain(Some(asked.domain))?;
+                let ahead = clocks.ahead(domain, asked.target_stage)?;
                 Some(asked.target.wrapping_sub(ahead))
             })?
         };
@@ -274,10 +296,11 @@ impl Aim {
     /// for the application stays in the clock it chose.
     fn at(&self, target: u64, asked: Option<Timing>) -> Option<Timing> {
         let asked = asked.filter(|asked| asked.stages != 0);
-        self.access.with(|| {
-            let domain = self.domain(asked.map(|asked| asked.domain))?;
-            let target = target.wrapping_add(self.ahead(domain, self.stage)?);
-            let mut timing = Timing::absolute(target, domain.1, self.stage);
+        let clocks = self.clocks.as_ref()?;
+        clocks.access.with(|| {
+            let domain = clocks.domain(asked.map(|asked| asked.domain))?;
+            let target = target.wrapping_add(clocks.ahead(domain, clocks.stage)?);
+            let mut timing = Timing::absolute(target, domain.1, clocks.stage);
             timing.stages = asked.map_or(0, |asked| asked.stages);
             Some(timing)
         })
@@ -323,12 +346,14 @@ mod tests {
 
     fn aim(refresh: Refresh, unfixed: bool) -> Aim {
         Aim {
-            device: vk::Device::null(),
-            handle: vk::SwapchainKHR::null(),
-            access: Arc::default(),
-            stage: 1,
-            domains: one_domain,
-            calibrate: no_calibration,
+            clocks: Some(Clocks {
+                device: vk::Device::null(),
+                handle: vk::SwapchainKHR::null(),
+                access: Arc::default(),
+                stage: 1,
+                domains: one_domain,
+                calibrate: no_calibration,
+            }),
             refresh: Arc::new(refresh),
             refreshes: Refreshes::default(),
             first_ns: None,
@@ -359,6 +384,21 @@ mod tests {
             assert_eq!(from, shown.from_ns(index));
             assert_eq!(request, Some(Timing::absolute(from, CLOCK, 1)));
             assert_eq!(aim.first_ns, Some(shown.at_ns(0)));
+        }
+    }
+
+    #[test]
+    fn a_commit_of_the_layer_has_the_same_time_and_no_request() {
+        let mut aim = aim(Refresh::fixed(7 * MS, STEP_NS as u32), false);
+        aim.clocks = None;
+        let (_, mut slots) = slots();
+        let due = aim.plan(&mut slots, PACE, 2, None);
+        let Some(Due::Refreshes(shown)) = &due else {
+            panic!("no refreshes");
+        };
+        for index in 0..2 {
+            let expected = (shown.from_ns(index), None);
+            assert_eq!(aim.stamp(due.as_ref(), index, None, None), expected);
         }
     }
 
