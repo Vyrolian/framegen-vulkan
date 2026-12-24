@@ -74,7 +74,7 @@ The call returns `SUCCESS`, or the error that a step reported. A suboptimal lowe
 6. Tell the [Reflex limiter](waits.md#reflex-limiter) about it, with 1.08 times the cap if `exact`: the driver must wake the game before the beat. It answers whether the game runs with low latency mode.
 7. `interval = trunc(1e9 / cap)`, or zero. Run the [source cap](rate.md#source-cap) with the arrival as `now`.
 8. The game is held elsewhere if its own waits hold it (the token is [active](waits.md#when-the-game-is-held-by-its-own-wait)), or if low latency mode is on and it is [sleeping](waits.md#reflex-limiter). Then the present does not hold it as well. Only a present more than three intervals early sleeps here, until three intervals before its deadline.
-9. `delayed` is true if there is a cap, generation is active, the Reflex limiter does not hold the game and the source is not `exact`. Then the [release controller](waits.md#release-controller) moves the release point later.
+9. `delayed` is true if there is a cap, generation is active, the game is not [sleeping](waits.md#reflex-limiter) with low latency mode on, and the source is not `exact`. Then the [release controller](waits.md#release-controller) moves the release point later.
 10. Decide the [target rate batch](rate.md#grid-of-a-target-rate) from `started`, or from the arrival.
 11. Report the arrival to the [usual source interval](rate.md#usual-source-interval).
 

@@ -492,8 +492,9 @@ impl Live {
         }
         // A present after its deadline has a negative lead.
         let lead = deadline.return_ns as i64 - now.ns() as i64 - deadline.late_ns as i64;
-        // The driver's limiter replaces this one. Never hold a game twice.
-        let delayed = gate && interval > 0 && p.active() && !reflex && !exact;
+        // The driver's limiter replaces this one, but only while the game
+        // sleeps in it. Never hold a game twice, and never not at all.
+        let delayed = gate && interval > 0 && p.active() && !sleeping && !exact;
         let delay = self.latency.release.update(delayed, lead, interval as i64);
         let due = Time::from_ns(deadline.return_ns);
         let release = due + delay as u64;
