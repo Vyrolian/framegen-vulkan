@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! Generated frames are RGBA, but X11 shows BGRA. A copy cannot reorder
-//! channels and a compute queue cannot blit, so a shader writes the rows that
-//! the buffer copy would have written.
+//! Generated frames are RGBA with 8 bits or as half floats. A copy cannot turn
+//! them into BGRA or 10-bit pixels and a compute queue cannot blit, so a shader
+//! writes the rows that the buffer copy would have written.
 use crate::handles::Handles;
 use ash::vk;
 
@@ -16,7 +16,38 @@ const SETS: u32 = 16;
 /// The shader's workgroup, in pixels each way.
 const GROUP: u32 = 16;
 
+/// The bit order of a swapchain that the generator cannot write itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Packing {
+    Bgra8 = 0,
+    /// Red in the highest bits.
+    Rgb10 = 1,
+    /// Blue in the highest bits.
+    Bgr10 = 2,
+}
+
+impl Packing {
+    pub fn of(format: vk::Format) -> Option<Self> {
+        match format {
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => Some(Self::Bgra8),
+            vk::Format::A2R10G10B10_UNORM_PACK32 => Some(Self::Rgb10),
+            vk::Format::A2B10G10R10_UNORM_PACK32 => Some(Self::Bgr10),
+            _ => None,
+        }
+    }
+
+    /// How the shader reads the generated image. An sRGB one is read as it is
+    /// stored, without a conversion.
+    fn view(self) -> vk::Format {
+        match self {
+            Self::Bgra8 => vk::Format::R8G8B8A8_UNORM,
+            Self::Rgb10 | Self::Bgr10 => vk::Format::R16G16B16A16_SFLOAT,
+        }
+    }
+}
+
 pub struct Swap {
+    view: vk::Format,
     set: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -27,7 +58,11 @@ impl Swap {
     ///
     /// # Safety
     /// The device is live and has a compute queue.
-    pub unsafe fn create(handles: &mut Handles, device: &ash::Device) -> Result<Self> {
+    pub unsafe fn create(
+        handles: &mut Handles,
+        device: &ash::Device,
+        packing: Packing,
+    ) -> Result<Self> {
         let binding = |index, kind| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(index)
@@ -36,7 +71,7 @@ impl Swap {
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
         };
         let bindings = [
-            binding(0, vk::DescriptorType::STORAGE_IMAGE),
+            binding(0, vk::DescriptorType::SAMPLED_IMAGE),
             binding(1, vk::DescriptorType::STORAGE_BUFFER),
         ];
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
@@ -47,8 +82,9 @@ impl Swap {
             let sets = [set];
             let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
             let layout = handles.pipeline_layout(device, &info)?;
-            let pipeline = handles.compute(device, layout, &shader::CODE)?;
+            let pipeline = handles.compute(device, layout, &shader::CODE, packing as u32)?;
             Ok(Self {
+                view: packing.view(),
                 set,
                 layout,
                 pipeline,
@@ -85,8 +121,8 @@ pub struct Sources {
 
 impl Sources {
     /// # Safety
-    /// The image is a live RGBA8 image with storage usage, and the buffer has
-    /// four bytes for each of its pixels.
+    /// The image is a live generated image with sampled usage, and the buffer
+    /// has four bytes for each of its pixels.
     pub(super) unsafe fn get(
         &mut self,
         handles: &mut Handles,
@@ -107,7 +143,7 @@ impl Sources {
                     descriptor_count: SETS,
                 };
                 let sizes = [
-                    size(vk::DescriptorType::STORAGE_IMAGE),
+                    size(vk::DescriptorType::SAMPLED_IMAGE),
                     size(vk::DescriptorType::STORAGE_BUFFER),
                 ];
                 let info = vk::DescriptorPoolCreateInfo::default()
@@ -123,7 +159,7 @@ impl Sources {
             let info = vk::ImageViewCreateInfo::default()
                 .image(image)
                 .view_type(vk::ImageViewType::TYPE_2D)
-                .format(vk::Format::R8G8B8A8_UNORM)
+                .format(swap.view)
                 .subresource_range(
                     vk::ImageSubresourceRange::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -146,7 +182,7 @@ impl Sources {
             };
             device.update_descriptor_sets(
                 &[
-                    write(0, vk::DescriptorType::STORAGE_IMAGE).image_info(&images),
+                    write(0, vk::DescriptorType::SAMPLED_IMAGE).image_info(&images),
                     write(1, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffers),
                 ],
                 &[],

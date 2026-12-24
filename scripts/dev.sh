@@ -56,7 +56,7 @@ Subcommands:
   check-device-create-sizes          Verify the C++ and Rust device chain layouts with pinned Vulkan headers.
   check-color-conversion-spirv       Reject stale embedded colour-conversion SPIR-V without invoking glslangValidator.
   check-optical-flow-spirv           Verify the embedded optical-flow SPIR-V.
-  check-channel-swap-spirv           Verify the embedded shader of the X11 output copy.
+  check-channel-swap-spirv           Verify the embedded shader of the compute output copy.
   check-flow-proofs                  Run the Sleet Z3 models and check every answer. Needs z3, or Z3=/path/to/z3.
   install-hooks                      Enable the commit hook that rejects licensed inputs (Lossless.dll) and binary payloads.
   update-contributors                Update CONTRIBUTORS.md from this branch's history.

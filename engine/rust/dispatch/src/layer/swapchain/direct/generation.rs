@@ -147,13 +147,14 @@ impl Setup {
         {
             return Err(UNSUPPORTED);
         }
-        let exchange = color.encoding.format();
-        for format in [color.format, exchange] {
+        let plain = color.encoding.format();
+        let (exchange, flags) = crate::copy::exchange(color.format, plain);
+        for format in [color.format, exchange, plain] {
             let mut props = vk::FormatProperties::default();
             // SAFETY: as above.
             unsafe { (self.format)(self.physical, format, &mut props) };
             let mut required = vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST;
-            if format == exchange {
+            if format == plain {
                 required |=
                     vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE;
             }
@@ -167,7 +168,7 @@ impl Setup {
                 extent,
                 1,
                 Usage::SAMPLED | Usage::STORAGE | transfer,
-                vk::ImageCreateFlags::empty(),
+                flags,
             )?;
         }
         Ok(())
@@ -319,7 +320,8 @@ impl Generator {
             None => 1,
         };
         self.capacity = resources.capacity();
-        self.exchange_images(factory, color.encoding.format(), extent)?;
+        let (format, flags) = crate::copy::exchange(color.format, color.encoding.format());
+        self.exchange_images(factory, format, flags, extent)?;
         self.source_commands(factory)?;
         // SAFETY: a live device. The handles keep the timeline.
         self.timeline = unsafe { self.handles.timeline(&factory.device)? };
@@ -332,10 +334,12 @@ impl Generator {
         &mut self,
         factory: &Factory,
         format: vk::Format,
+        flags: vk::ImageCreateFlags,
         extent: vk::Extent2D,
     ) -> Result<()> {
         let families = [factory.family, factory.provider_family];
         let mut desc = vk::ImageCreateInfo::default()
+            .flags(flags)
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(vk::Extent3D {

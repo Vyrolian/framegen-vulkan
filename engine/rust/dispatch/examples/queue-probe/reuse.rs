@@ -198,7 +198,6 @@ impl Scratch<'_> {
                         &self.properties,
                         vk::Format::R8G8B8A8_UNORM,
                         extent,
-                        false,
                     )?);
                 }
                 copy::Method::Buffered(self.transfer.as_ref().unwrap())

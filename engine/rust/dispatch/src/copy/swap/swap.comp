@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 #version 450
-// Writes an RGBA image as rows of BGRA pixels, the order that X11 displays.
+#extension GL_EXT_samplerless_texture_functions : require
+// Writes a generated image as rows of pixels in the bit order of the display.
+layout(constant_id=0) const uint PACKING=0u;
 layout(local_size_x=16,local_size_y=16) in;
-layout(binding=0,rgba8) uniform readonly image2D source;
+layout(binding=0) uniform texture2D source;
 layout(binding=1,std430) writeonly buffer Rows { uint pixels[]; };
 
 void main(){
-    ivec2 size=imageSize(source),p=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=textureSize(source,0),p=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(p,size))) return;
-    pixels[p.y*size.x+p.x]=packUnorm4x8(imageLoad(source,p).bgra);
+    vec4 color=clamp(texelFetch(source,p,0),0.,1.);
+    uint row;
+    if(PACKING==0u) row=packUnorm4x8(color.bgra);
+    else {
+        uvec4 c=uvec4(round(color*vec4(1023.,1023.,1023.,3.)));
+        if(PACKING==1u) c.rgb=c.bgr;
+        row=c.r|c.g<<10|c.b<<20|c.a<<30;
+    }
+    pixels[p.y*size.x+p.x]=row;
 }

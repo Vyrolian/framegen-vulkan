@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! One scratch allocation for all outputs on a swapchain's compute queue.
 use super::{
-    swap::{Sources, Swap},
+    swap::{Packing, Sources, Swap},
     vk, Access, Layout, Stage,
 };
 use crate::handles::{memory_type, Handles};
@@ -11,7 +11,9 @@ use crate::handles::{memory_type, Handles};
 fn bytes(format: vk::Format, extent: vk::Extent2D) -> Option<u64> {
     let pixel = match format {
         vk::Format::R8G8B8A8_UNORM
+        | vk::Format::R8G8B8A8_SRGB
         | vk::Format::B8G8R8A8_UNORM
+        | vk::Format::B8G8R8A8_SRGB
         | vk::Format::A2R10G10B10_UNORM_PACK32
         | vk::Format::A2B10G10R10_UNORM_PACK32 => 4,
         vk::Format::R16G16B16A16_SFLOAT => 8,
@@ -21,10 +23,19 @@ fn bytes(format: vk::Format, extent: vk::Extent2D) -> Option<u64> {
     pixels.checked_mul(pixel).filter(|&n| n != 0)
 }
 
+/// Whether a compute queue can fill images of this format.
+pub fn buffered(format: vk::Format) -> bool {
+    let one = vk::Extent2D {
+        width: 1,
+        height: 1,
+    };
+    bytes(format, one).is_some()
+}
+
 pub struct TransferBuffer {
     buffer: vk::Buffer,
     size: vk::DeviceSize,
-    /// Generated images have the other channel order.
+    /// Generated images have another bit order.
     swap: Option<Swap>,
 }
 
@@ -39,11 +50,11 @@ impl TransferBuffer {
         properties: &vk::PhysicalDeviceMemoryProperties,
         format: vk::Format,
         extent: vk::Extent2D,
-        swapped: bool,
     ) -> Result<Self, vk::Result> {
+        let packing = Packing::of(format);
         let size = bytes(format, extent).ok_or(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)?;
         let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-        if swapped {
+        if packing.is_some() {
             usage |= vk::BufferUsageFlags::STORAGE_BUFFER;
         }
         let info = vk::BufferCreateInfo::default()
@@ -65,10 +76,9 @@ impl TransferBuffer {
                 .push_next(&mut dedicated);
             let memory = handles.memory(device, &info)?;
             device.bind_buffer_memory(buffer, memory, 0)?;
-            let swap = if swapped {
-                Some(Swap::create(handles, device)?)
-            } else {
-                None
+            let swap = match packing {
+                Some(packing) => Some(Swap::create(handles, device, packing)?),
+                None => None,
             };
             Ok(Self { buffer, size, swap })
         }
@@ -79,10 +89,10 @@ impl TransferBuffer {
     }
 
     /// The set with which the shader reads a generated image, or None if the
-    /// channel orders match.
+    /// bit orders match.
     ///
     /// # Safety
-    /// The image is a live RGBA8 image with storage usage and the extent of
+    /// The image is a live generated image with sampled usage and the extent of
     /// this buffer. `sources` belongs to one slot of the same device.
     pub unsafe fn swapped(
         &self,
@@ -226,7 +236,9 @@ mod tests {
         };
         for format in [
             vk::Format::R8G8B8A8_UNORM,
+            vk::Format::R8G8B8A8_SRGB,
             vk::Format::B8G8R8A8_UNORM,
+            vk::Format::B8G8R8A8_SRGB,
             vk::Format::A2R10G10B10_UNORM_PACK32,
             vk::Format::A2B10G10R10_UNORM_PACK32,
         ] {
@@ -235,6 +247,7 @@ mod tests {
         let hdr = vk::Format::R16G16B16A16_SFLOAT;
         assert_eq!(bytes(hdr, qhd), Some(29_491_200));
         assert_eq!(bytes(vk::Format::UNDEFINED, qhd), None);
+        assert!(buffered(hdr) && !buffered(vk::Format::R5G6B5_UNORM_PACK16));
         assert_eq!(bytes(hdr, vk::Extent2D::default()), None);
         assert_eq!(
             bytes(

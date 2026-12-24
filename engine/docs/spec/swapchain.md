@@ -71,7 +71,7 @@ The choice, in order, where *copyable* means RGBA8 UNORM or RGBA16 float, a sepa
 5. Copyable, not advertised, and the graphics family can present: `compute-copy-graphics-wsi`.
 6. `graphics-wsi`.
 
-The last two need a private graphics queue. If the game left none free, which is the usual case on AMD with its single graphics queue, a copyable swapchain uses `compute-wsi` where the driver advertises it, even if the profile's `output_route` prefers another output. Only `FGVK_COMPUTE_PRESENT=0` forbids that. Otherwise the swapchain stays native.
+The last two need a private graphics queue. If the game left none free, which is the usual case on AMD with its single graphics queue, a swapchain of any accepted format uses `compute-wsi` where the driver advertises it, even if the profile's `output_route` prefers another output. Only `FGVK_COMPUTE_PRESENT=0` forbids that. Otherwise the swapchain stays native.
 
 ### DMA-BUF route
 
@@ -137,11 +137,23 @@ On a compute queue the detour through a buffer is deliberate. On NVIDIA an image
 | --- | --- |
 | Game image to generator | Blit with the nearest filter, since formats can differ |
 | To the lower image on a compute queue | Image to buffer to image, through one device local buffer |
-| Generated image to a BGRA8 image on the DMA-BUF route | A shader reads the image in `GENERAL` and writes its rows to that buffer with red and blue exchanged, then buffer to image |
+| Generated image to a BGRA8 or 10-bit image on a compute queue | A shader reads the image in `GENERAL` and writes its rows to that buffer in the bit order of the target, then buffer to image |
 | Real frame on the graphics queue | Image copy |
 | Generated image on the graphics queue | Blit |
 
+A compute queue cannot blit, and a buffer copy keeps the bits as they are. The shader therefore packs each pixel into the 32 bits that the target format has. It clamps every channel to 0 to 1 first and rounds to the nearest step:
+
+| Target | Bits from the lowest | Generated image read as |
+| --- | --- | --- |
+| `B8G8R8A8`, UNORM or sRGB | Blue, green, red, alpha with 8 bits each | `R8G8B8A8_UNORM` |
+| `A2R10G10B10_UNORM_PACK32` | Blue, green, red with 10 bits each, alpha with 2 | `R16G16B16A16_SFLOAT` |
+| `A2B10G10R10_UNORM_PACK32` | Red, green, blue with 10 bits each, alpha with 2 | `R16G16B16A16_SFLOAT` |
+
+RGBA8 and RGBA16 float targets have the bits of the generated image already and need no shader.
+
 The generator has private input and output images. Sharing them with the game would tie the game's images to the history.
+
+**sRGB swapchains.** A blit between an sRGB and a UNORM image converts to linear light, which in 8 bits merges most dark tones. The generator also expects the stored values, as it gets them from a UNORM swapchain. For an 8-bit sRGB swapchain its images are therefore created as `R8G8B8A8_SRGB` with the flags `MUTABLE_FORMAT` and `EXTENDED_USAGE`, and all shaders view them as `R8G8B8A8_UNORM`. A blit with sRGB on both sides returns every one of the 256 values unchanged.
 
 ## Layouts
 

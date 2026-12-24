@@ -138,7 +138,6 @@ impl Storage {
                 &factory.memory,
                 app.image_format,
                 app.image_extent,
-                app.image_format == vk::Format::B8G8R8A8_UNORM,
             )?
         };
         let _ = writeln!(

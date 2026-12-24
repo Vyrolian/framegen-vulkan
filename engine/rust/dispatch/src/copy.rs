@@ -6,14 +6,14 @@ use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageF
 
 mod buffer;
 mod swap;
-pub use buffer::TransferBuffer;
+pub use buffer::{buffered, TransferBuffer};
 pub use swap::Sources;
 
 pub enum Method<'a> {
     Image,
     Blit,
     Buffered(&'a TransferBuffer),
-    /// Through the same buffer, with red and blue exchanged by its shader.
+    /// Through the same buffer, with the pixels packed by its shader.
     Swapped(&'a TransferBuffer, vk::DescriptorSet),
 }
 
@@ -24,6 +24,20 @@ impl<'a> Method<'a> {
             None if generated => Self::Blit,
             None => Self::Image,
         }
+    }
+}
+
+/// The format and flags of the generator's images for an application's format.
+/// The generator views them as `plain`. Blits convert between sRGB and other
+/// images, which would round dark tones to 8-bit linear light. An sRGB image
+/// on both sides keeps the stored values.
+pub fn exchange(application: vk::Format, plain: vk::Format) -> (vk::Format, vk::ImageCreateFlags) {
+    match application {
+        vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB => (
+            vk::Format::R8G8B8A8_SRGB,
+            vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
+        ),
+        _ => (plain, vk::ImageCreateFlags::empty()),
     }
 }
 
@@ -254,8 +268,8 @@ unsafe fn blit(
 /// # Safety
 /// Record on graphics with one or two distinct, writable history images.
 /// All images support a full-extent blit and the source starts in GENERAL.
-#[cfg(any(feature = "layer-probe", test))]
-pub(crate) unsafe fn source(
+#[cfg(any(feature = "layer-probe", feature = "driver-probe", test))]
+pub unsafe fn source(
     device: &ash::Device,
     command: vk::CommandBuffer,
     source: vk::Image,

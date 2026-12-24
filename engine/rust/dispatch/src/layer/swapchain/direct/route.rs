@@ -137,7 +137,7 @@ impl Factory {
         });
         if !self.private_graphics
             && matches!(route, Route::Graphics | Route::Handoff)
-            && copies
+            && crate::copy::buffered(app.image_format)
             && graphics != compute
             && surface::compute_remains()
             && self.support.presentation(app.surface, compute) == Some(true)

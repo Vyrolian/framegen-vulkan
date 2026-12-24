@@ -147,7 +147,8 @@ impl Handles {
         self.keep(created, Object::PipelineLayout)
     }
 
-    /// A compute pipeline from the entry point `main`.
+    /// A compute pipeline from the entry point `main`. `constant` is its
+    /// specialization constant 0.
     ///
     /// # Safety
     /// The code is valid SPIR-V for this device and fits the layout.
@@ -156,8 +157,14 @@ impl Handles {
         device: &ash::Device,
         layout: vk::PipelineLayout,
         code: &[u32],
+        constant: u32,
     ) -> Result<vk::Pipeline> {
         let info = vk::ShaderModuleCreateInfo::default().code(code);
+        let entries = [vk::SpecializationMapEntry::default().size(size_of::<u32>())];
+        let data = constant.to_ne_bytes();
+        let constants = vk::SpecializationInfo::default()
+            .map_entries(&entries)
+            .data(&data);
         // SAFETY: guaranteed by the caller. The pipeline keeps no reference
         // to the module.
         let created = unsafe {
@@ -165,6 +172,7 @@ impl Handles {
             let stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
+                .specialization_info(&constants)
                 .name(c"main");
             let info = vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
