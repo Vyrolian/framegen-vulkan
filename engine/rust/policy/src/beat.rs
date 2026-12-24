@@ -66,3 +66,6 @@ impl Beat {
         at.max(now)
     }
 }
+
+#[cfg(kani)]
+mod proofs;

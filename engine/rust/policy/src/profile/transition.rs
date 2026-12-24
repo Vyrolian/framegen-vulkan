@@ -183,3 +183,6 @@ impl<'a, T> Runtime<'a, T> {
         Handoff::Committed { revision, retired }
     }
 }
+
+#[cfg(kani)]
+mod proofs;

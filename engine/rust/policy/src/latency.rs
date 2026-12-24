@@ -169,8 +169,14 @@ pub fn reflex_interval_us(requested: u32, low_latency: bool, generating: bool, c
     if !low_latency || !generating || cap <= 0.0 || cap.is_nan() {
         return requested;
     }
-    // Saturating conversion of the rounded-up interval, without libm.
-    let us = 1e6 / cap;
-    let whole = us as u32;
-    requested.max(whole.saturating_add(u32::from(f64::from(whole) < us)))
+    requested.max(rounded_up(1e6 / cap))
 }
+
+/// Saturating, and without libm.
+fn rounded_up(us: f64) -> u32 {
+    let whole = us as u32;
+    whole.saturating_add(u32::from(f64::from(whole) < us))
+}
+
+#[cfg(kani)]
+mod proofs;

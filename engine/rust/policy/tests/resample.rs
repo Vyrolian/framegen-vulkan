@@ -441,3 +441,35 @@ fn a_shorter_step_does_not_hide_spare_time() {
     assert!(delay(0) < 3_000_000, "{}", delay(0));
     assert_eq!(delay(-1_000_000), 1_000_000);
 }
+
+/// Outputs with a display time leave early, so the worker plans the next batch
+/// while the last slot still lies ahead. A stall leaves more delay there than
+/// one step can take back.
+#[test]
+fn a_long_stall_never_puts_an_output_before_the_last_one() {
+    const STEP: u64 = 4_166_667;
+    let batch = Batch {
+        real: true,
+        step_ns: STEP,
+        span_ns: STEP,
+        ..Batch::default()
+    };
+    let mut display = Display::default();
+    let (mut last, mut first, mut delay) = (None, 0, 0);
+    for i in 0..400 {
+        let arrival = 1_000_000_000 + i * STEP;
+        // The first batch is finished 100 ms late.
+        let now = at(arrival + if i == 0 { 100_000_000 } else { 1_000_000 });
+        let ready = Ready {
+            arrival: at(arrival),
+            now,
+            finished: Some(now),
+        };
+        let time = display.times(ready, &batch)[0];
+        assert!(time >= now && last.is_none_or(|last| time >= last), "{i}");
+        last = Some(time);
+        delay = time.since(at(arrival));
+        first = first.max(delay);
+    }
+    assert!(first >= 100_000_000 && delay < 3 * STEP, "{first} {delay}");
+}

@@ -91,6 +91,25 @@ impl Default for Grid {
     }
 }
 
+/// Between outputs at the target rate.
+fn shortest(limits: &Limits) -> u64 {
+    (1e9 / limits.target) as u64
+}
+
+/// Whole steps in `room`.
+fn steps(room: i64, step: i64) -> i64 {
+    room / step
+}
+
+/// Where `at` lies between two sources.
+fn part(at: i64, span: i64) -> f32 {
+    (at as f64 / span as f64) as f32
+}
+
+fn planned(samples: &[f32]) -> Plan {
+    Plan::explicit(samples).unwrap_or_default()
+}
+
 impl Grid {
     fn latest(&self) -> Option<Time> {
         let newest = self.count.checked_sub(1)?;
@@ -140,7 +159,7 @@ impl Grid {
 
     /// Output spacing, and whether sources divide into it evenly.
     fn spacing(&mut self, elapsed: u64, limits: &Limits) -> (u64, bool) {
-        let target = (1e9 / limits.target) as u64;
+        let target = shortest(limits);
         let recent = self.mean(SHORT).unwrap_or(target);
         let limited = recent / limits.multiplier as u64;
         if limited > target {
@@ -198,7 +217,7 @@ impl Grid {
             *sample = (i + 1) as f32 / outputs as f32;
         }
         Batch {
-            samples: Plan::explicit(&samples[..outputs as usize - 1]).unwrap_or_default(),
+            samples: planned(&samples[..outputs as usize - 1]),
             real: true,
             step_ns: step as u64,
             span_ns: elapsed,
@@ -215,7 +234,7 @@ impl Grid {
     }
 
     pub fn source(&mut self, now: Time, limits: &Limits) -> Batch {
-        let target = (1e9 / limits.target) as u64;
+        let target = shortest(limits);
         if self.target != limits.target || self.exact != limits.exact {
             (self.target, self.exact) = (limits.target, limits.exact);
             return self.restart(now, target);
@@ -242,7 +261,7 @@ impl Grid {
         let points = if span + near < first {
             0
         } else {
-            (span + near - first) as usize / step as usize + 1
+            steps(span + near - first, step as i64) as usize + 1
         };
         let end = first + step as i64 * (points as i64 - 1);
         let meets = points > 0 && (span - end).abs() <= near;
@@ -258,14 +277,14 @@ impl Grid {
         let mut add = |at: i64| {
             // The previous source was already on screen by then.
             if at > near && count < capacity {
-                samples[count] = (at as f64 / span as f64) as f32;
+                samples[count] = part(at, span);
                 count += 1;
             }
         };
         if even || points - usize::from(meets) > capacity {
             // End on the source and divide what is left evenly.
             let left = span - self.last;
-            let parts = ((left + step as i64 / 2) / step as i64).clamp(1, capacity as i64 + 1);
+            let parts = steps(left + step as i64 / 2, step as i64).clamp(1, capacity as i64 + 1);
             (1..parts).for_each(|i| add(self.last + left * i / parts));
             batch.real = true;
             self.last = 0;
@@ -279,7 +298,7 @@ impl Grid {
             }
             self.last = if points > 0 { end } else { self.last } - span;
         }
-        batch.samples = Plan::explicit(&samples[..count]).unwrap_or_default();
+        batch.samples = planned(&samples[..count]);
         batch
     }
 }
@@ -352,11 +371,17 @@ impl Display {
             };
         }
         let mut next = planned;
+        // Outputs with a display time leave early, so the last one can still
+        // lie ahead. A long cut must not put the next one before it. The rest
+        // of such a cut is left for the following ones.
+        let mut least = planned - step;
         for time in &mut times[..batch.outputs()] {
             // A hitch can leave much of it. Take that back sooner.
             let cut = (self.excess / 12).max(step / 32).min(self.excess);
-            self.excess -= cut;
-            *time = (next - cut).max(ready);
+            let due = (next - cut).max(ready);
+            *time = due.max(least);
+            self.excess -= cut - time.since(due);
+            least = *time;
             next = *time + step;
         }
         if batch.outputs() > 0 {
@@ -394,3 +419,6 @@ impl Display {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs;

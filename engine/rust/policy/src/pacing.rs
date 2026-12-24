@@ -202,3 +202,6 @@ impl Pacer {
         Some(batch)
     }
 }
+
+#[cfg(kani)]
+mod proofs;

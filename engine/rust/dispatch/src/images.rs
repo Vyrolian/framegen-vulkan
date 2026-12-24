@@ -4,14 +4,25 @@
 //! Application-visible swapchain images. A free index may still have a GPU
 //! dependency. Only the signaling transport can satisfy that dependency.
 use ash::vk::{self, Result as Status};
+#[cfg(kani)]
+use model::{Condvar, Mutex, VecDeque};
+#[cfg(not(kani))]
 use std::{
     collections::VecDeque,
+    sync::{Condvar, Mutex},
+};
+use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Condvar, Mutex,
+        Arc,
     },
     time::Duration,
 };
+
+#[cfg(kani)]
+mod model;
+#[cfg(kani)]
+mod proofs;
 
 const MAX: usize = 8;
 const INVALID: Status = Status::ERROR_VALIDATION_FAILED_EXT;
@@ -106,7 +117,10 @@ enum Phase {
 }
 
 struct State {
+    #[cfg(not(kani))]
     free: VecDeque<u32>,
+    #[cfg(kani)]
+    free: VecDeque,
     phase: [Phase; MAX],
     stamp: [Option<Stamp>; MAX],
     error: Option<Status>,

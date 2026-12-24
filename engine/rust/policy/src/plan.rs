@@ -65,3 +65,6 @@ impl Plan {
         Self::even(1)
     }
 }
+
+#[cfg(kani)]
+mod proofs;

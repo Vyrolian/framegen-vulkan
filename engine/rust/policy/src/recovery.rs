@@ -65,3 +65,6 @@ impl Recovery {
         self.phase = Phase::Ready;
     }
 }
+
+#[cfg(kani)]
+mod proofs;

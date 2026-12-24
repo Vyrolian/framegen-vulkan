@@ -105,3 +105,101 @@ impl Slots {
         at
     }
 }
+
+// In this file because a test includes it by its path.
+#[cfg(kani)]
+mod proofs {
+    //! Run by `scripts/dev.sh check-rust-proofs`.
+    use super::*;
+
+    /// A length up to four seconds, without the division of `from_nanos`.
+    fn any_length() -> Duration {
+        let (secs, nanos): (u64, u32) = (kani::any(), kani::any());
+        kani::assume(secs < 4 && nanos < 1_000_000_000);
+        Duration::new(secs, nanos)
+    }
+
+    fn origin() -> Instant {
+        // SAFETY: zero seconds and nanoseconds are a moment on Linux.
+        unsafe { std::mem::zeroed::<Instant>() }
+    }
+
+    fn any_moment() -> Instant {
+        origin() + any_length()
+    }
+
+    /// What `target` relies on for neighbouring slots.
+    fn apart(slots: &Slots, i: usize) -> bool {
+        let next = slots.times[i];
+        let least = if slots.compressed {
+            slots.interval / 4
+        } else {
+            slots.interval
+        };
+        next >= slots.times[i - 1] + least
+    }
+
+    /// A batch starts after the output before it, and never earlier than
+    /// planned.
+    fn room_between_outputs(count: usize) {
+        let (interval, first) = (any_length(), any_moment());
+        let mut times = [first; MAX];
+        for i in 1..count {
+            times[i] = times[i - 1] + interval;
+        }
+        let before = kani::any::<bool>().then(any_moment);
+        let just_in_time = kani::any();
+        let slots = Slots::new(times, count, just_in_time, before);
+        assert!(slots.times[0] >= first);
+        if just_in_time && count > 1 && !interval.is_zero() {
+            assert!(before.is_none_or(|b| slots.times[0] >= b + interval / 4));
+        }
+        for i in 1..count {
+            assert!(apart(&slots, i));
+        }
+    }
+
+    macro_rules! plans {
+        ($($name:ident $count:literal)*) => {$(
+            #[kani::proof]
+            #[kani::unwind(6)]
+            #[kani::solver(kissat)]
+            fn $name() {
+                room_between_outputs($count);
+            }
+        )*};
+    }
+    plans! {
+        a_plan_of_one_leaves_room 1
+        a_plan_of_two_leaves_room 2
+        a_plan_of_three_leaves_room 3
+        a_plan_of_four_leaves_room 4
+        a_plan_of_five_leaves_room 5
+    }
+
+    /// However late the output before really left, the next one follows at
+    /// least a quarter of the spacing later.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(kissat)]
+    fn an_output_follows_the_one_before_it() {
+        let i: usize = kani::any();
+        kani::assume(i >= 1 && i < MAX);
+        let mut slots = Slots {
+            times: [origin(); MAX],
+            interval: any_length(),
+            compressed: kani::any(),
+            previous_slot: None,
+            held: kani::any(),
+        };
+        (slots.times[i - 1], slots.times[i]) = (any_moment(), any_moment());
+        kani::assume(apart(&slots, i));
+        // Where `target` put the one before, and when that one left.
+        let (planned, left) = (any_moment(), any_moment());
+        kani::assume(planned >= slots.times[i - 1] && left >= planned);
+        slots.previous_slot = Some(planned);
+        let at = slots.target(i, Some(left));
+        assert!(at >= left + slots.interval / 4);
+        assert!(at >= slots.times[i] && slots.previous_slot == Some(at));
+    }
+}

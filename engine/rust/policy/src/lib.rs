@@ -11,6 +11,8 @@ pub mod lowest;
 pub mod pacing;
 mod plan;
 pub mod profile;
+#[cfg(kani)]
+mod proofs;
 mod recovery;
 pub mod refresh;
 pub mod resample;

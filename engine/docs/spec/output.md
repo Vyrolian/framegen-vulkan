@@ -77,14 +77,19 @@ if seen >= 16 << calm:
     excess = spare ⊖ step/8;  forget spare;  seen = 0
     calm   = min(calm + 1, 3) if exact, else 0
 
-next = planned
+next  = planned
+least = planned ⊖ step                       the last output, or earlier than now
 for each output of the batch:
     cut     = min(max(excess / 12, step / 32), excess)
-    excess -= cut
-    time    = max(next ⊖ cut, now)
+    due     = max(next ⊖ cut, now)
+    time    = max(due, least)
+    excess -= cut - (time - due)
+    least   = time
     next    = time + step
 slot = the last output's time
 ```
+
+No output is due before the one ahead of it. Without `least` that could happen: outputs with a display time leave early, so the last slot can lie after `now`, and after a long stall a cut can be longer than a step. The part of such a cut that is not possible stays in `excess`.
 
 Further events:
 

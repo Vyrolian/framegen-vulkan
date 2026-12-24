@@ -80,6 +80,27 @@ impl Default for Lowest {
     }
 }
 
+/// The outputs that one source has to bring at the rate of this window, and
+/// the output rate.
+fn measured(mean: f64, target: f64, multiplier: usize) -> (f64, f64) {
+    (mean * target / 1e9, multiplier as f64 * 1e9 / mean)
+}
+
+impl Raise {
+    /// It should bring at least half of what the outputs alone would add.
+    fn disappoints(&self, multiplier: usize, target: f64, rate: f64) -> bool {
+        let promised = self.rate * multiplier as f64 / self.from as f64;
+        rate < (self.rate + promised.min(target)) / 2.0
+    }
+}
+
+/// The mean without the slowest.
+fn usual(intervals: &mut [u64; WINDOW]) -> f64 {
+    intervals.sort_unstable();
+    let usual = &intervals[..WINDOW - HITCHES];
+    usual.iter().sum::<u64>() as f64 / usual.len() as f64
+}
+
 impl Lowest {
     pub fn get(&self) -> usize {
         self.multiplier
@@ -118,17 +139,11 @@ impl Lowest {
         if core::mem::take(&mut self.settling) {
             return self.multiplier;
         }
-        self.intervals.sort_unstable();
-        let usual = &self.intervals[..WINDOW - HITCHES];
-        let mean = usual.iter().sum::<u64>() as f64 / usual.len() as f64;
-        // Outputs that one source has to bring at the rate of this window.
-        let needed = mean * target / 1e9;
-        let rate = self.multiplier as f64 * 1e9 / mean;
+        let mean = usual(&mut self.intervals);
+        let (needed, rate) = measured(mean, target, self.multiplier);
         let short = needed > self.multiplier as f64 + MORE;
         if let Some(raise) = &mut self.raise {
-            // At least half of what the outputs alone would add.
-            let promised = raise.rate * self.multiplier as f64 / raise.from as f64;
-            let fails = short && rate < (raise.rate + promised.min(target)) / 2.0;
+            let fails = short && raise.disappoints(self.multiplier, target, rate);
             if fails && raise.failed {
                 let from = raise.from;
                 self.raise = None;
@@ -179,3 +194,6 @@ impl Lowest {
         self.multiplier
     }
 }
+
+#[cfg(kani)]
+mod proofs;

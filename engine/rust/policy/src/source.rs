@@ -60,3 +60,6 @@ impl SourceClock {
         }
     }
 }
+
+#[cfg(kani)]
+pub(crate) mod proofs;

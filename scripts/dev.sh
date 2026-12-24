@@ -56,12 +56,22 @@ Subcommands:
   check-device-create-sizes          Verify the C++ and Rust device chain layouts with pinned Vulkan headers.
   check-color-conversion-spirv       Reject stale embedded colour-conversion SPIR-V without invoking glslangValidator.
   check-optical-flow-spirv           Verify the embedded optical-flow SPIR-V.
-  check-flow-proofs                  Run the Sleet Z3 models and check every answer. Needs z3, or Z3=/path/to/z3.
+  check-flow-proofs                  Check the bounds of the Sleet networks, then run the Z3 models and check every answer. Needs z3, or Z3=/path/to/z3.
+  check-rust-proofs                  Run the Kani proofs of the Rust renderer, about 15 minutes. Needs cargo-kani.
   install-hooks                      Enable the commit hook that rejects licensed inputs (Lossless.dll) and binary payloads.
   update-contributors                Update CONTRIBUTORS.md from this branch's history.
   check-contributors                 Check that CONTRIBUTORS.md matches this branch's history.
   check-links                        Check every relative Markdown link and #anchor in the tracked Markdown files.
 EOF
+}
+
+# The slowest proofs need several minutes and about 1 GiB of memory each.
+check_rust_proofs() {
+  command -v cargo-kani >/dev/null || die "cargo-kani not found; cargo install --locked kani-verifier && cargo kani setup"
+  local kani=(cargo kani --lib -Z stubbing -Z unstable-options --output-format terse --harness-timeout 60m)
+  cd engine/rust
+  "${kani[@]}" -p fgvk-policy --jobs "${FGVK_JOBS:-4}"
+  "${kani[@]}" -p fgvk-dispatch --features layer-probe --jobs "${FGVK_JOBS:-4}"
 }
 
 no_arguments() {
@@ -233,7 +243,8 @@ main() {
     check-device-create-sizes) no_arguments "$@"; check_device_create_sizes ;;
     check-color-conversion-spirv) no_arguments "$@"; python3 engine/scripts/generate-color-conversion-spirv.py --check ;;
     check-optical-flow-spirv) no_arguments "$@"; python3 engine/scripts/generate-optical-flow-spirv.py --check ;;
-    check-flow-proofs) no_arguments "$@"; python3 scripts/check-flow-proofs.py ;;
+    check-flow-proofs) no_arguments "$@"; python3 scripts/check-flow-bounds.py; python3 scripts/check-flow-proofs.py ;;
+    check-rust-proofs) no_arguments "$@"; check_rust_proofs ;;
     install-hooks) no_arguments "$@"; ./scripts/install-git-hooks.sh ;;
     update-contributors) no_arguments "$@"; python3 scripts/update-contributors.py ;;
     check-contributors) no_arguments "$@"; python3 scripts/update-contributors.py --check ;;
