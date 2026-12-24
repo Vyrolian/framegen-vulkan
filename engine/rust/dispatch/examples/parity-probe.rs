@@ -257,10 +257,7 @@ fn main() {
     let fp16 = rest.get(1).is_some_and(|word| word == "fp16");
     let algorithm = match model.as_str() {
         "flow" => Algorithm::OpticalFlow,
-        "sleet" => Algorithm::Sleet {
-            support: NVIDIA,
-            network: false,
-        },
+        "sleet" => Algorithm::Sleet { support: NVIDIA },
         dll => Algorithm::Lossless(Path::new(dll)),
     };
     let encoding = match encoding.as_str() {

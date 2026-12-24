@@ -86,12 +86,7 @@ void resolveFast(ivec2 p,PanelEdge edge,ivec2 origin,ivec2 here,vec4 scene){
         // Move towards screen space only by the improvement it offers
         // over the weighted projection error. Keep at least 35% of the
         // moving image on ambiguous edges. Fade at timed endpoints.
-#ifdef HOLD_MARGIN
-        // Noise and small changes of light must not win against the moving image. Demand 0.03, about 8 of 255 levels.
-        float gain=max(0.,disagreement/mass-rgbDistance(a,b)-.03);
-#else
         float gain=max(0.,disagreement/mass-rgbDistance(a,b));
-#endif
         float hold=min(.65,gain/max(.0001,rgbDistance(color,mid)));
         // Keep bright strokes that agree at the same screen position
         // even if the neural matte missed a thin piece of the glyph.

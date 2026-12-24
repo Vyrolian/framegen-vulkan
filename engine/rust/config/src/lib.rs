@@ -139,7 +139,6 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
         device: Device { gpu: None },
         resources: Resources {
             optical_flow: legacy("optical_flow", true),
-            network: flag("flow_network", false),
             dll: 0,
             // A target finds its own multiplier.
             multiplier: if target > 0 { Multiplier::Five } else { fixed },
@@ -213,7 +212,6 @@ impl Config {
             device: Device { gpu: None },
             resources: Resources {
                 optical_flow: dll.is_none(),
-                network: false,
                 dll: 0,
                 multiplier: multiplier(
                     get("FGVK_MULTIPLIER")

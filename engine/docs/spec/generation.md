@@ -88,8 +88,7 @@ A model is plain data. Tests check it without a GPU.
 
 ```text
 Lossless Scaling selected                     -> the models of the user's DLL
-else Sleet supported, 8 bit SDR, 2560×1440    -> Sleet, fast unless FGVK_SLEET_FAST=0,
-                                                 with the seed network if flow_network
+else Sleet supported, 8 bit SDR, 2560×1440    -> Sleet, fast unless FGVK_SLEET_FAST=0
 else 8 bit SDR and one output per source      -> portable with the local motion network,
                                                  unless FGVK_LOCAL_FLOW=0
 else                                          -> portable
@@ -119,7 +118,7 @@ In the tables, *new* and *old* are the two sources, L*n* is the pyramid level *n
 
 The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have whole sizes. L1 is 1792×928, L2 896×464, down to L6 at 56×29.
 
-There are two variants. The default one finds the motion with a tile search from L6 down to L2. With `flow_network = true` a trained network looks at the whole picture first, and two levels of the search are enough. It follows fast turns better, costs more, and can add damage of its own. The variants share all other steps. This table is the default one, and [the network variant](#the-network-variant) lists what differs.
+The motion comes from a tile search that goes from L6 down to L2.
 
 | Part | Pass | Reads | Writes |
 | --- | --- | --- | --- |
@@ -199,109 +198,6 @@ The vectors belong to places in the new source, but the picture between the sour
 #### Between moving and not moving
 
 Where the motion is doubtful, the pixel may be nearer to the truth if nothing moves. The fast synthesis mixes the moving picture with the plain average of both sources at the same place. *Error* is the mean colour difference between the two moved samples, weighted like the samples themselves, and *still* is the difference between the two unmoved ones, both from 0 to 1. The unmoved share is `max(0, error - still)` divided by the difference between the two results, and at most 0.65. Bright or strongly coloured strokes that are the same in both sources can raise the share up to one, so thin letters stay whole. For a position other than the middle the share shrinks with the distance from it, down to zero at either source.
-
-#### The network variant
-
-| Part | Pass | In place of | Difference |
-| --- | --- | --- | --- |
-| Source | `seed_first`, `seed_residual_fine` | | From the colour centres to the fine features of the source. `down_luma3` runs together with `seed_first` |
-| | `seed_coarse`, `seed_residual1`, `seed_key` | | From the fine features to the coarse features and keys of the source |
-| Pair | `seed_match`, `seed_mix`, `seed_residual1` to `8`, `seed_correct`, `seed_refine`, two times `seed_residual_fine`, `seed_answer` | | From the features and keys of both, the expected motion of the previous pair and the weights to the *expected motion* and its error for each tile of L2 (112×58) |
-| | `brightness`, `tile_search_start` at L3 | `coarse_wide_search`, `coarse_scale` and `half_search` down to L3 | Also reads the expected motion |
-| | `tile_search` at L2 | `half_search` | Also reads the expected motion |
-| | `fine_search_seed` | `fine_search` | Also reads the expected motion |
-| | `half_midpoint_follow`, `full_fit_follow_sdr8` | `half_midpoint`, `full_fit_sdr8` | Do not search |
-| | `choose_layer_network` | `choose_layer_measured` | Also reads the expected motion, and finds out if the network is lost |
-| Output | `fit_vertices_seed_fast_pan` | `fit_vertices_fast_pan` | Fast model with one output. Also reads the expected motion |
-| Finish | `synth_…_margin` | `synth_…` | Fast model. Asks for a clear gain before it mixes in the unmoved picture |
-
-`hud_detect_kept`, `compare_structure`, `hud_infer`, `hud_fill_kept` and `brightness` run beside the first five passes of the network, from `seed_match` to `seed_residual4`, in this order.
-
-`choose_layer_network` has one more reason to repeat a real frame, a lost network: it looks at every second column and row of the network's cells, shifted by one column on every other row it looks at, 56×29 samples. A sample is lost if the logarithm of its expected error is above 1, an error of about 2.7 cells, because `tile_search` looks only about one cell far and would find something that merely looks alike. The pair is lost if more than three quarters of the samples are. As with the other reasons, this counts only if the pair is not a fade and more than 1.8 % of the picture changed strongly.
-
-The fast synthesis takes the unmoved share as `max(0, error - still - 0.03)`, with the names from [below](#between-moving-and-not-moving). The 0.03 is about 8 of 255 levels. Without it noise and small changes of light can lay a faint double picture over moving surfaces.
-
-##### The seed network
-
-It answers where each part of the new source was in the old one. A tile search only sees what lies in its window, so it loses a camera that turns quickly. The network compares learned features of the *whole* picture instead, so its reach has no limit.
-
-Sizes and layout:
-
-- The *fine* grid has 112×58 cells, exactly the 8×8-texel tiles of L2. The *coarse* grid has 56×29. One fine cell is 22.86×24.83 source pixels.
-- Fine features have 32 channels, coarse ones 64, keys 48. Four channels share a texel of an RGBA16F image, and the groups of four lie side by side, so 32 channels at 112×58 are an image of 896×58.
-- Outside the grid everything is zero. `relu(x)` is `max(x, 0)`. A *residual layer* with reach *k* is `x + relu(conv3×3(x))`, whose taps are *k* cells apart.
-- Weights are 16-bit floats in `sleet/seed.f16`: a text line `name count` for each table, an empty line, then all tables in that order. `first`, `coarse`, `mix`, `refine` and the residual layers store for each input channel a row of outputs, then the biases. Taps count as more input channels, one tap after the other. Rows of zeros fill the inputs of `mix` and `refine` up to a multiple of 16, and `first` has a zero row after the three colours of each tap. `key`, `correct` and `answer` store 4×4 matrices, column by column, for each input group all output groups, then the biases.
-
-For each source, once:
-
-| Step | Weights | Calculation |
-| --- | --- | --- |
-| 1 | `first` | Average the 896×464 colour centres to 448×232, subtract 0.45. A 4×4 convolution with stride 4, then relu |
-| 2 | `fine` | Residual layer, reach 1. The *fine features* |
-| 3 | `coarse` | A 2×2 convolution with stride 2, then relu |
-| 4 | `body` | Residual layer, reach 1. The *coarse features* |
-| 5 | `key` | A 1×1 convolution to 48 channels, scaled to length one. The *keys* |
-
-For each pair, for every coarse cell of the new source:
-
-| Step | Weights | Calculation |
-| --- | --- | --- |
-| 6 | `sharpness` | The dot product of its key with the keys of all 1,624 old cells. The likelihood of a cell is `exp(sharpness × product)`. Take the best cell and the 5×5 cells around it. The motion is the mean position of those 25, weighted by likelihood, minus the own position. The *mass* is their share of the likelihood of all cells |
-| 7 | `mix` | A 1×1 convolution to 64 channels, then relu. Inputs: coarse features, own key, old key at the end of the motion (bilinear), motion / 16, mass, product with the old cell at the same place, best product, own position from -0.5 to 0.5, and four values of the previous pair: its motion / 16, `exp(-e)` with its error *e* limited to -4 to 5, and the product with the old key at the end of that motion |
-| 8 | `spread0` to `3` | Residual layers with reach 1, 2, 4 and 8. They carry motion from places with a clear match to those without |
-| 9 | `correct` | One 1×1 convolution to 32 channels for the fine grid, and one to a correction. The motion grows by 8 times the correction |
-
-For every fine cell, with the values of its coarse cell and twice its motion:
-
-| Step | Weights | Calculation |
-| --- | --- | --- |
-| 10 | `refine` | A 1×1 convolution to 32 channels, then relu. Inputs: new fine features, old fine features at the end of the motion (bilinear), the 32 channels of step 9, motion / 32, cosine between the two features, parity of x and y minus 0.5 |
-| 11 | `refine1`, `refine2` | Residual layers, reach 1 |
-| 12 | `answer` | A 1×1 convolution to three values. The motion grows by 4 times the first two. The third is the natural logarithm of the expected error in cells |
-
-The result is the motion from the new to the old source in source pixels, and that logarithm. The fourth channel is one.
-
-The image with the result stays for the next pair, which reads it in step 7 before it writes its own. The values of the previous pair are the mean of the four fine cells of the coarse cell, with the motion in coarse cells. They are multiplied by the fourth channel. The image starts out cleared, so all four values are zero for the first pair. A turn usually lasts for several pairs, so the last answer says where to look when the picture itself is unclear. It is only one more input: the network learned with wrong and missing past answers too, and follows the picture when they disagree.
-
-With FP16 the matching, the residual layers, `first`, `coarse`, `mix` and `refine` multiply 16×16 cooperative matrices. In all of these layers a workgroup takes 32 cells and stages all their inputs in shared memory. Each of its subgroups calculates 16 output channels for all 32 cells, so every input and every weight is loaded once for them: two subgroups on the fine grid, four on the coarse one. In the last workgroup, invocations without a cell repeat the last cell and write nothing. Without FP16, and in `correct`, one subgroup calculates one group of output channels for 8×4 cells, so all its invocations read the same weights. `key` and `answer` calculate all channels of a cell in one invocation.
-
-The order of the additions decides how 16-bit sums are rounded. In calm scenes that changes almost nothing. In very fast turns a different rounding can lead to another vector where the match is unclear, and the next pair builds on it, so two correct implementations may show different pictures there.
-
-##### Its search
-
-It finds the exact shift at L3 and then at L2, with `tile_search` in place of `half_search`. For a tile, *up* is 2 at L3 and 1 at L2.
-
-1. `brightness` finds the change of brightness as `coarse_wide_search` does.
-2. Every search scores 8×8 shifts around a start, from -4 to 3. The cost of a shift is the sum of absolute differences over 32 texels of the tile (a checkerboard of 2×2 blocks). If the brightness changed, it is 64 times the root of the mean square after fitting one more offset.
-3. Every cost grows by `floor(32 × ln(1 + distance / doubt))`. *Distance* is from the shift to the expected motion, in texels of the level. *Doubt* is the expected error, `max(1, exp(min(e, 5)) × 8 / up)`. So a shift that the network does not expect needs a clearly better match, and the more so the surer the network is. Smaller shifts from the start, then row order, break ties.
-4. Starts, each used only if it lowers the cost and if no earlier one reached zero:
-   - the expected motion at L3, the prediction at L2,
-   - zero, if the first start is more than 3 away from it,
-   - the vector among the eight neighbours that differs most from the own one, if by more than 3,
-   - the expected motion, if the result is more than 1 away from it.
-5. While the cost is above 48, more starts follow. Each must lower the cost by more than an eighth:
-   - the filtered field of the previous pair at the place that the tile came from, then at its own place,
-   - only at L2, the predictions of the tiles three to the left and right and two above and below.
-
-`coarse_scale` turns the vectors of L3 into predictions for L2 as above.
-
-`fine_search` uses the expected motion once more. It splits every tile into 2×2 blocks, and each block chooses between the vectors of the 3×3 tiles around it. The cost is the sum of the absolute colour differences (from 0 to 1) over 8 samples of three channels, once from the new source and once from the old one. So few samples match somewhere by chance. Two rules keep a block from leaving its tile without a reason:
-
-- Every candidate costs `48/255 × ln(1 + distance / doubt)` more, with *distance* and *doubt* as above at L2.
-- The cost of the vector of its own tile, also when a neighbour has the same one, counts half.
-
-##### Its way to the middle
-
-`half_midpoint_follow` looks for the block with `v(p - v) = v` for longer. It starts with `v = v(p)` and repeats `next = v(p - v)` four times. The *miss* is the distance from `next` to `v`, so zero is a perfect solution. It keeps the `next` with the smallest miss, the first of equal ones. The start matters where a character covers the background, because both pass the same place in the middle. A character that the camera follows hardly moves, so starting at the place itself finds it. Other starts find the background more often. They give better motion scores but cut holes into the character.
-
-Then one step of least squares over 3×3 samples, at most one texel per axis, gives parts of a texel. `full_fit_follow_sdr8` takes the vector for each 4×4 texels of L2, halves it for the coarser grid and takes two more such steps over 4×4 samples. Neither pass searches. The start is usually right, and a search that compares few brightness values led away from it more often than closer.
-
-##### Strips at the edge
-
-A camera turn uncovers a strip at one edge of the picture that only one source shows. `fit_vertices` in the fast model with one output extends the camera's motion into it and copies from that source alone. The copy must not contain a followed character, who would appear a second time. So the vertex keeps its own motion if the source shows *something else* at the place to copy from, or one cell to any side of it. *Strange* is the distance between the camera's motion and the expected motion, divided by one cell times `max(1, exp(min(e, 5)))`.
-
-- In the new source, something else is there if the expected motion of that cell is stranger than 2.
-- In the old source, follow the place to the new one: `from = place`, then three times `from = place - expected(from)`. Something else is there if the motion from `from` to the place is less strange than 1 for the cell at `from`, but the camera's motion is stranger than 2 for it.
 
 ### The portable model
 

@@ -742,7 +742,6 @@ impl Exchange {
             app.image_extent,
             Resources {
                 optical_flow: true,
-                network: false,
                 dll: 0,
                 multiplier,
                 scale: 1.,

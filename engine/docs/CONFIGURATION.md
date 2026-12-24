@@ -31,7 +31,7 @@ The Lossless backend (`optical_flow = false`) requires Lossless Scaling's `Lossl
 
 The built-in optical-flow interpolator is the default. It uses the same Frame generation multiplier, runs without `Lossless.dll`, and fixes Flow Scale at 100%. Check **Use Lossless Scaling** to select it for the current profile. A running game changes over about half a second after the save, with a short hitch while the other model is built. If that model cannot be built, the game keeps the current one. The profile keeps its Flow scale, Performance mode and Lossless.dll path when you switch back to the built-in interpolator.
 
-At 2560×1440 SDR8, the built-in interpolator uses Sleet on NVIDIA, AMD and other devices with Vulkan 1.3 that can run compute shaders in subgroups of 32 for 2× through 5×. Fast mode is the default. It keeps neural HUD separation and simplifies motion tracking and reconstruction to reduce GPU time. Fast camera turns can leave trails around characters, moving labels and translucent details. Set `FGVK_SLEET_FAST=0` before launching the game to select full quality, and unset it to return to Fast. Check for `model=sleet` and `fast=1` or `fast=0` in the renderer log. `network=1` there means that **New optical flow (experimental)** is on. The setting has no effect on other interpolators.
+At 2560×1440 SDR8, the built-in interpolator uses Sleet on NVIDIA, AMD and other devices with Vulkan 1.3 that can run compute shaders in subgroups of 32 for 2× through 5×. Fast mode is the default. It keeps neural HUD separation and simplifies motion tracking and reconstruction to reduce GPU time. Fast camera turns can leave trails around characters, moving labels and translucent details. Set `FGVK_SLEET_FAST=0` before launching the game to select full quality, and unset it to return to Fast. Check for `model=sleet` and `fast=1` or `fast=0` in the renderer log. The setting has no effect on other interpolators.
 
 Outside Sleet, starting a game at 2× with 8-bit SDR uses the built-in Local 24k neural motion model. It follows the profile's **FP16** setting and falls back to FP32 when needed. Higher multipliers, high-precision SDR and HDR keep the previous motion estimator. To compare the previous estimator at 2×, set `FGVK_LOCAL_FLOW=0` before launching the game. Restart after changing this variable or switching from a higher multiplier to 2× for comparison.
 
@@ -51,7 +51,6 @@ The window has these controls:
 | FPS limit | Optional real-FPS cap, stored as `base_fps_cap`. Turn it off to remove the manual cap. |
 | Performance mode | `performance_mode` for the selected profile, shown while Use Lossless Scaling is checked. |
 | Use Lossless Scaling | `optical_flow = false` for the selected profile. Applies to a running game. |
-| New optical flow (experimental) | `flow_network` for the selected profile, shown while Use Lossless Scaling is off. A trained network finds the motion of Sleet first. It follows fast camera turns better, but costs more GPU time and can add new glitches. Applies to a running game. |
 | FP16 | `allow_fp16` for the selected profile. Off uses FP32. When enabled, the renderer checks whether the game's GPU supports FP16. Speed depends on the model and GPU. Restart the game to apply. |
 | Lossless.dll | The selected profile's `dll` path. Browse opens the desktop file picker. Auto-locate searches Steam libraries, including those in `libraryfolders.vdf`. The window saves only a DLL with the Vulkan models. |
 
@@ -120,7 +119,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 | Timing | Common settings |
 | --- | --- |
 | Restart | Enabling `frame_generation_provisioned`; `allow_fp16`; `gpu`; `output_route`; `swapchain_image_count_compatibility`; launcher compatibility settings |
-| Live | `target_output_fps`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode`; `optical_flow`; `flow_network`; `dll` |
+| Live | `target_output_fps`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode`; `optical_flow`; `dll` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 
 Some live changes rebuild resources and may briefly hitch. See [Runtime transitions](RUNTIME-TRANSITIONS.md) for details.

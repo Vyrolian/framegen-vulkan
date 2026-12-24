@@ -163,8 +163,6 @@ pub struct Profile {
     pub dll: Option<String>,
     pub allow_fp16: bool,
     pub optical_flow: bool,
-    /// Which built-in optical flow: the default one, or the one with a network.
-    pub flow_network: bool,
 }
 
 /// Typed snapshot of the parts of the file the window edits.
@@ -433,12 +431,6 @@ impl Config {
         })
     }
 
-    pub fn set_flow_network(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
-        self.edit_profile(key, |table| {
-            set_value(table, "flow_network", Value::from(value));
-        })
-    }
-
     pub fn set_output(&mut self, key: &ProfileKey, value: Output) -> Result<(), String> {
         self.edit_profile(key, |table| {
             set_value(table, "output_route", Value::from(value.setting()));
@@ -607,10 +599,6 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
             .map(str::to_owned),
         allow_fp16: profile_bool("allow_fp16", DEFAULT_ALLOW_FP16),
         optical_flow: profile_bool("optical_flow", DEFAULT_OPTICAL_FLOW),
-        flow_network: table
-            .get("flow_network")
-            .and_then(Item::as_bool)
-            .unwrap_or(false),
     }
 }
 
@@ -1083,14 +1071,6 @@ mod tests {
             ready(&config).profiles[0].optical_flow,
             "missing key means the built-in optical flow"
         );
-        assert!(!ready(&config).profiles[0].flow_network);
-        for network in [true, false, true] {
-            config
-                .set_flow_network(&key(0, "Alpha"), network)
-                .expect("save the built-in model");
-            let profile = &ready(&config).profiles[0];
-            assert!(profile.optical_flow && profile.flow_network == network);
-        }
 
         for enabled in [false, true, false] {
             config

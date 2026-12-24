@@ -59,9 +59,6 @@ pub struct Device<'a> {
 pub struct Resources {
     /// The built-in model, or Lossless Scaling's.
     pub optical_flow: bool,
-    /// A trained network helps the built-in model to find the motion. It has no
-    /// effect on Lossless Scaling.
-    pub network: bool,
     /// Which Lossless.dll. The owner of the paths numbers them, so that this
     /// stays plain data. It has no effect on the built-in model.
     pub dll: u32,
@@ -78,16 +75,14 @@ pub struct Resources {
 /// not part of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Model {
-    Builtin { network: bool },
+    Builtin,
     Lossless(u32),
 }
 
 impl Resources {
     fn model(self) -> Model {
         if self.optical_flow {
-            Model::Builtin {
-                network: self.network,
-            }
+            Model::Builtin
         } else {
             Model::Lossless(self.dll)
         }
@@ -218,7 +213,6 @@ impl<'a> Profile<'a> {
         // replacement is committed.
         if old.model != new.model {
             applied.resources.optical_flow = self.resources.optical_flow;
-            applied.resources.network = self.resources.network;
             applied.resources.dll = self.resources.dll;
         }
         if old.scale != new.scale {

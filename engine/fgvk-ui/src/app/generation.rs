@@ -175,18 +175,6 @@ impl App {
         if !lossless {
             self.quality = None;
             self.dll_text = None;
-            let mut network = profile.flow_network;
-            if ui
-                .checkbox(&mut network, "New optical flow (experimental)")
-                .changed()
-            {
-                let result = self.config.set_flow_network(&profile.key, network);
-                self.report(result);
-            }
-            hint(
-                ui,
-                "Follows fast camera turns better, but costs more GPU time and can add new glitches. Only at 2560×1440 without HDR. A running game changes over after a moment.",
-            );
             return;
         }
         ui.label("Flow scale");

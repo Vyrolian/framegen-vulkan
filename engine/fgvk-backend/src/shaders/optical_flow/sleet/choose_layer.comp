@@ -23,27 +23,6 @@ layout(binding=34) uniform texture2D denseMotionTexture;
 #ifdef STRUCTURE
 layout(binding=35) uniform texture2D structure;
 #endif
-#ifdef NETWORK
-layout(binding=36) uniform texture2D expected;
-// The seed network tells for each of its cells how wrong its motion may be, as the logarithm of the error in cells. The
-// tile search looks about one cell far. Where the error may be several cells, it finds something that merely looks alike.
-shared uint lostCells[4];
-void countLost(){
-    ivec2 grid=textureSize(expected,0)/2;
-    uint count=0u;
-    [[unroll]] for(int i=int(gl_LocalInvocationIndex);i<56*29;i+=128){
-        ivec2 c=2*ivec2(i%grid.x,i/grid.x)+ivec2((i/grid.x)&1,0);
-        count+=uint(texelFetch(expected,c,0).z>1.);
-    }
-    count=subgroupAdd(count);
-    if(gl_SubgroupInvocationID==0u)lostCells[gl_SubgroupID]=count;
-}
-// With more than three quarters of the picture lost, no motion can be drawn.
-bool lost(){return 4u*(lostCells[0]+lostCells[1]+lostCells[2]+lostCells[3])>3u*56u*29u;}
-#else
-void countLost(){}
-bool lost(){return false;}
-#endif
 
 layout(binding=48,rgba16f) uniform image2D outputChoice;
 
@@ -479,7 +458,7 @@ vec4 chooseScene(ivec2 size,vec2 dominant,vec2 adjusted,Contrast contrast,
         unsupported=false;
     bool missingLight=2.*transport>adjusted.x;
     bool appearance=adjusted.y>.5 && adjusted.x>changeFloor && missingLight;
-    bool cut=!fade && matches.z>.018 && (unsupported || appearance || lost());
+    bool cut=!fade && matches.z>.018 && (unsupported || appearance);
     // Flat regions can produce long, arbitrary matches during a logo fade.
     // If even one code value of mean change is missing, stay in screen space.
     if(pan && errors.y<1./255.)fade=true;
@@ -607,7 +586,6 @@ void main(){
     }
     uint count=subgroupAdd(uint(seen));
     if(gl_SubgroupInvocationID==0u)activePan[gl_SubgroupID]=count;
-    countLost();
     barrier();
     classifyTransition(size);
 }

@@ -52,7 +52,6 @@ pub enum Algorithm<'a> {
     /// The device has been provisioned for the provider’s Sleet path.
     Sleet {
         support: Support,
-        network: bool,
     },
     Lossless(&'a Path),
 }

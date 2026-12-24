@@ -73,7 +73,7 @@ fn every_sleet_graph_is_ordered_and_matches_its_shaders() {
         return;
     }
     for half in [false, true] {
-        for (fast, network) in [(false, false), (true, false), (false, true), (true, true)] {
+        for fast in [false, true] {
             for outputs in 1..=4 {
                 let settings = Settings {
                     half,
@@ -83,7 +83,6 @@ fn every_sleet_graph_is_ordered_and_matches_its_shaders() {
                     &settings,
                     Model::Sleet {
                         fast,
-                        network,
                         support: NATIVE,
                     },
                 );
@@ -103,7 +102,6 @@ fn sleet_refuses_other_images() {
             &settings,
             Model::Sleet {
                 fast: true,
-                network: false,
                 support: NATIVE
             }
         )
@@ -114,17 +112,10 @@ fn sleet_refuses_other_images() {
 #[test]
 fn the_model_follows_the_images_and_the_overrides() {
     let select = |encoding, width, outputs, sleet, set: &'static [(&str, &str)]| {
-        Model::select(
-            encoding,
-            extent(width, 1440),
-            outputs,
-            sleet,
-            false,
-            |name| {
-                let found = set.iter().find(|(known, _)| *known == name);
-                found.map(|(_, value)| value.to_string())
-            },
-        )
+        Model::select(encoding, extent(width, 1440), outputs, sleet, |name| {
+            let found = set.iter().find(|(known, _)| *known == name);
+            found.map(|(_, value)| value.to_string())
+        })
     };
     let [native, required] = [NATIVE, REQUIRED].map(Some);
     let sdr = Encoding::Sdr8;
@@ -133,7 +124,6 @@ fn the_model_follows_the_images_and_the_overrides() {
         select(sdr, 2560, 1, native, &[]),
         Model::Sleet {
             fast: true,
-            network: false,
             support: NATIVE
         }
     );
@@ -141,7 +131,6 @@ fn the_model_follows_the_images_and_the_overrides() {
         select(sdr, 2560, 4, required, &[("FGVK_SLEET_FAST", "0")]),
         Model::Sleet {
             fast: false,
-            network: false,
             support: REQUIRED
         }
     );
@@ -161,7 +150,6 @@ fn the_model_follows_the_images_and_the_overrides() {
 fn sleet_without_matrices_uses_full_precision() {
     let sleet = |support| Model::Sleet {
         fast: true,
-        network: false,
         support,
     };
     assert!(sleet(NATIVE).half(true) && !sleet(NATIVE).half(false));

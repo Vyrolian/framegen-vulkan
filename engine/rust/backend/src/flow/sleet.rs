@@ -8,7 +8,6 @@ use crate::graph::Batch;
 
 const LEVELS: usize = 7;
 const QUARTER: usize = 2;
-const EIGHTH: usize = 3;
 /// Every level of this pyramid has whole dimensions.
 const FLOW: vk::Extent2D = extent(3584, 1856);
 const _: () = assert!(FLOW.width.is_multiple_of(64) && FLOW.height.is_multiple_of(64));
@@ -17,13 +16,12 @@ const HUD: vk::Extent2D = extent(2560 / 32, 1440 / 32);
 /// One fitted patch covers 4×4 cells of the quarter level.
 const STRIDE: u32 = 4;
 
-struct Chain<'a> {
+struct Chain {
     graph: Graph<Program>,
-    settings: &'a Settings,
     fast: bool,
 }
 
-impl Chain<'_> {
+impl Chain {
     /// The fast model's own variant of a shader.
     fn quick(&self, full: &'static str, fast: &'static str) -> &'static str {
         if self.fast {
@@ -64,272 +62,13 @@ impl Chain<'_> {
     }
 }
 
-/// Finds where each part of the newer source was in the older one by comparing
-/// learned features of the whole picture. Its reach needs no search window, so
-/// it can follow turns and jumps that the tile search misses.
-struct Seed {
-    /// Features of the fine and coarse grid and the keys, by source slot.
-    fine: [Image; 2],
-    body: [Image; 2],
-    keys: [Image; 2],
-    /// Pixels from the newer to the older source for each quarter level tile,
-    /// and the logarithm of the expected error. Kept for the next pair.
-    motion: Image,
-}
-
-impl Seed {
-    const FINE: vk::Extent2D = extent(112, 58);
-    const COARSE: vk::Extent2D = extent(56, 29);
-    /// Channels of each grid and of the keys, four to a texel. The groups of
-    /// four lie side by side in an image.
-    const FINE4: u32 = 8;
-    const COARSE4: u32 = 16;
-    const KEY4: u32 = 12;
-
-    fn new(c: &mut Chain<'_>, kept: Origin) -> Self {
-        let mut keep =
-            |size, groups| [(); 2].map(|()| c.graph.image(wide(size, groups), HIGH, kept));
-        Self {
-            fine: keep(Self::FINE, Self::FINE4),
-            body: keep(Self::COARSE, Self::COARSE4),
-            keys: keep(Self::COARSE, Self::KEY4),
-            motion: c.graph.image(Self::FINE, HIGH, kept),
-        }
-    }
-
-    /// A light layer. Each subgroup computes one of the groups of channels
-    /// for 8×4 cells.
-    fn layer(
-        c: &mut Chain<'_>,
-        names: [&'static str; 2],
-        weights: Constants,
-        bind: Bind<'_>,
-        (size, groups): (vk::Extent2D, u32),
-    ) -> usize {
-        let name = c.settings.halves(names[0], names[1]);
-        let samplers: &[_] = match names[0] {
-            "seed_first" => &[Sampler::Edge],
-            _ => &[],
-        };
-        // Matrices take 32 cells at once.
-        let run = match weights {
-            Constants::Buffer(_) if c.settings.half => {
-                extent((size.width * size.height).div_ceil(32), 1)
-            }
-            _ => wide(blocks(size, 8, 4), groups),
-        };
-        c.pass(name, bind, samplers, weights, run)
-    }
-
-    /// Adds a 3×3 convolution of the features to them.
-    fn residual(
-        c: &mut Chain<'_>,
-        names: [&'static str; 2],
-        weights: Constants,
-        from: Image,
-        to: Image,
-    ) -> usize {
-        let (size, groups) = match names[0] {
-            "seed_residual_fine" => (Self::FINE, Self::FINE4),
-            _ => (Self::COARSE, Self::COARSE4),
-        };
-        // Matrices take 32 cells at once.
-        let run = if c.settings.half {
-            extent((size.width * size.height).div_ceil(32), 1)
-        } else {
-            wide(blocks(size, 8, 4), groups)
-        };
-        let bind = Bind {
-            sampled: &[from],
-            storage: &[to],
-        };
-        let name = c.settings.halves(names[0], names[1]);
-        c.pass(name, bind, &[], weights, run)
-    }
-
-    fn uniform(c: &mut Chain<'_>, name: &str) -> Result<Constants> {
-        Ok(Constants::Tables(c.graph.table(&table(name, true)?), 1))
-    }
-
-    fn buffer(c: &mut Chain<'_>, name: &str) -> Result<Constants> {
-        Ok(Constants::Buffer(c.graph.table(&table(name, true)?)))
-    }
-
-    /// Everything that depends on one source only.
-    fn encode(&self, c: &mut Chain<'_>, centers: [Image; 2]) -> Result<()> {
-        let first = c.scratch(wide(Self::FINE, Self::FINE4), HIGH);
-        let coarse = c.scratch(wide(Self::COARSE, Self::COARSE4), HIGH);
-        let weights = Self::buffer(c, "seed_weights_first")?;
-        let step = alternate(|new| {
-            let bind = Bind {
-                sampled: &[centers[new]],
-                storage: &[first],
-            };
-            let size = (Self::FINE, Self::FINE4);
-            Self::layer(c, ["seed_first", "seed_first_fp16"], weights, bind, size)
-        });
-        c.graph.source.push(vec![step]);
-        let weights = Self::buffer(c, "seed_weights_fine")?;
-        let names = ["seed_residual_fine", "seed_residual_fine_fp16"];
-        let step = alternate(|new| Self::residual(c, names, weights, first, self.fine[new]));
-        c.graph.source.push(vec![step]);
-        let weights = Self::buffer(c, "seed_weights_coarse")?;
-        let step = alternate(|new| {
-            let bind = Bind {
-                sampled: &[self.fine[new]],
-                storage: &[coarse],
-            };
-            let size = (Self::COARSE, Self::COARSE4);
-            Self::layer(c, ["seed_coarse", "seed_coarse_fp16"], weights, bind, size)
-        });
-        c.graph.source.push(vec![step]);
-        let weights = Self::buffer(c, "seed_weights_body")?;
-        let names = ["seed_residual1", "seed_residual1_fp16"];
-        let step = alternate(|new| Self::residual(c, names, weights, coarse, self.body[new]));
-        c.graph.source.push(vec![step]);
-        let weights = Self::uniform(c, "seed_weights_key")?;
-        let step = alternate(|new| {
-            let bind = Bind {
-                sampled: &[self.body[new]],
-                storage: &[self.keys[new]],
-            };
-            Self::layer(
-                c,
-                ["seed_key", "seed_key_fp16"],
-                weights,
-                bind,
-                (Self::COARSE, 1),
-            )
-        });
-        c.graph.source.push(vec![step]);
-        Ok(())
-    }
-
-    /// Match the two newest sources.
-    fn compare(&self, c: &mut Chain<'_>, pair: &mut Vec<Batch>) -> Result<()> {
-        let [found, corrected] = [(); 2].map(|()| c.scratch(Self::COARSE, HIGH));
-        let state = [(); 2].map(|()| c.scratch(wide(Self::COARSE, Self::COARSE4), HIGH));
-        let detail = c.scratch(wide(Self::COARSE, Self::FINE4), HIGH);
-        let fine = [(); 2].map(|()| c.scratch(wide(Self::FINE, Self::FINE4), HIGH));
-
-        let weights = Self::uniform(c, "seed_weights_sharpness")?;
-        let name = c.settings.halves("seed_match", "seed_match_fp16");
-        let cells = if c.settings.half {
-            extent((Self::COARSE.width * Self::COARSE.height).div_ceil(32), 1)
-        } else {
-            Self::COARSE
-        };
-        let step = alternate(|new| {
-            let bind = Bind {
-                sampled: &[self.keys[new], self.keys[1 - new]],
-                storage: &[found],
-            };
-            c.pass(name, bind, &[], weights, cells)
-        });
-        pair.push(vec![step]);
-        let weights = Self::buffer(c, "seed_weights_mix")?;
-        let step = alternate(|new| {
-            let bind = Bind {
-                sampled: &[
-                    self.keys[new],
-                    self.keys[1 - new],
-                    self.body[new],
-                    found,
-                    self.motion,
-                ],
-                storage: &[state[0]],
-            };
-            let size = (Self::COARSE, Self::COARSE4);
-            Self::layer(c, ["seed_mix", "seed_mix_fp16"], weights, bind, size)
-        });
-        pair.push(vec![step]);
-        // An even number of steps, so the result is back in the first image.
-        for (i, (names, weights)) in [
-            (
-                ["seed_residual1", "seed_residual1_fp16"],
-                "seed_weights_spread0",
-            ),
-            (
-                ["seed_residual2", "seed_residual2_fp16"],
-                "seed_weights_spread1",
-            ),
-            (
-                ["seed_residual4", "seed_residual4_fp16"],
-                "seed_weights_spread2",
-            ),
-            (
-                ["seed_residual8", "seed_residual8_fp16"],
-                "seed_weights_spread3",
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let weights = Self::buffer(c, weights)?;
-            let pass = Self::residual(c, names, weights, state[i % 2], state[1 - i % 2]);
-            pair.push(vec![vec![pass]]);
-        }
-        let weights = Self::uniform(c, "seed_weights_correct")?;
-        let bind = Bind {
-            sampled: &[state[0], found],
-            storage: &[detail, corrected],
-        };
-        let size = (Self::COARSE, Self::FINE4 + 1);
-        let pass = Self::layer(
-            c,
-            ["seed_correct", "seed_correct_fp16"],
-            weights,
-            bind,
-            size,
-        );
-        pair.push(vec![vec![pass]]);
-        let weights = Self::buffer(c, "seed_weights_refine")?;
-        let step = alternate(|new| {
-            let bind = Bind {
-                sampled: &[self.fine[new], self.fine[1 - new], detail, corrected],
-                storage: &[fine[0]],
-            };
-            let size = (Self::FINE, Self::FINE4);
-            Self::layer(c, ["seed_refine", "seed_refine_fp16"], weights, bind, size)
-        });
-        pair.push(vec![step]);
-        let names = ["seed_residual_fine", "seed_residual_fine_fp16"];
-        for (i, weights) in ["seed_weights_refine1", "seed_weights_refine2"]
-            .into_iter()
-            .enumerate()
-        {
-            let weights = Self::buffer(c, weights)?;
-            let pass = Self::residual(c, names, weights, fine[i], fine[1 - i]);
-            pair.push(vec![vec![pass]]);
-        }
-        let weights = Self::uniform(c, "seed_weights_answer")?;
-        let bind = Bind {
-            sampled: &[fine[0], corrected],
-            storage: &[self.motion],
-        };
-        let names = ["seed_answer", "seed_answer_fp16"];
-        let pass = Self::layer(c, names, weights, bind, (Self::FINE, 1));
-        pair.push(vec![vec![pass]]);
-        Ok(())
-    }
-}
-
-/// Room for this many images or groups side by side.
-const fn wide(size: vk::Extent2D, count: u32) -> vk::Extent2D {
-    extent(size.width * count, size.height)
-}
-
-/// With `network`, a trained network first finds the motion over the whole
-/// picture, and two levels of the tile search are enough. Without it, the tile
-/// search starts at the coarsest level.
-pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Program>> {
+pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     let source = settings.extent;
     if (source.width, source.height) != (2560, 1440) || settings.encoding != Encoding::Sdr8 {
         return Err(Error::new("Sleet supports 2560×1440 in 8-bit SDR only"));
     }
     let mut c = Chain {
         graph: Graph::new(source, settings.encoding.format(), settings.destinations),
-        settings,
         fast,
     };
     let level = |level: usize| extent(FLOW.width >> level, FLOW.height >> level);
@@ -348,7 +87,7 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
     let samples = extent(quarter.width / 2 + 1, quarter.height / 2 + 1);
     let corners = [(); 2].map(|()| c.graph.image(samples, LOW, kept));
     let centers = [(); 2].map(|()| c.graph.image(quarter, LOW, kept));
-    let top = if network { EIGHTH } else { LEVELS - 1 };
+    let top = LEVELS - 1;
     let raw: Vec<_> = (QUARTER..=top)
         .map(|i| c.scratch(tiles(i), VECTOR))
         .collect();
@@ -382,7 +121,6 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
         first
     };
     let weights = Constants::Tables(first_table, 2);
-    let net = network.then(|| Seed::new(&mut c, kept));
     let none = Constants::None;
     use Sampler::{Edge, Nearest};
 
@@ -421,17 +159,8 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
         )
     });
 
+    c.graph.source.push(vec![down]);
     let mut pair: Vec<Batch> = Vec::new();
-    if let Some(net) = &net {
-        net.encode(&mut c, centers)?;
-        // Together with the first layer of the network.
-        c.graph.source[1].push(down);
-        net.compare(&mut c, &mut pair)?;
-    } else {
-        c.graph.source.push(vec![down]);
-    }
-    // The network's motion, for the passes that read it as their last image.
-    let expected = net.as_ref().map(|net| net.motion);
     // Motion and lighting keep the original pair. Synthesis projects the
     // cleaned one, which every output shares.
     let detect = alternate(|new| {
@@ -465,38 +194,19 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
         let groups = extent(288, 1);
         c.pass("compare_structure", bind, &[Edge], none, groups)
     });
-    let mut beside = vec![detect, compare, infer, fill];
-    let brightness = network.then(|| {
-        let brightness = c.scratch(extent(1, 1), VECTOR);
-        beside.push(alternate(|new| {
-            let bind = Bind {
-                sampled: &[luma(new, LEVELS - 1), luma(1 - new, LEVELS - 1)],
-                storage: &[brightness],
-            };
-            c.pass("brightness", bind, &[Nearest], none, extent(1, 1))
-        }));
-        brightness
-    });
     for i in (QUARTER..=top).rev() {
-        let [name, half] = match (network, i == top) {
-            (true, true) => ["tile_search_start", "tile_search_start_fp16"],
-            (true, false) => ["tile_search", "tile_search_fp16"],
-            (false, true) => ["coarse_wide_search"; 2],
-            (false, false) => ["half_search", "half_search_fp16"],
-        };
-        let name = settings.halves(name, half);
-        let to = raw[i - QUARTER];
-        let start = if i == top {
-            brightness
+        let name = if i == top {
+            "coarse_wide_search"
         } else {
-            Some(predicted[i - QUARTER])
+            settings.halves("half_search", "half_search_fp16")
         };
+        let to = raw[i - QUARTER];
+        let start = (i < top).then(|| predicted[i - QUARTER]);
         let step = alternate(|new| {
             let mut sampled = vec![luma(new, i), luma(1 - new, i)];
             if let Some(start) = start {
                 sampled.extend([start, filtered]);
             }
-            sampled.extend(expected);
             let bind = Bind {
                 sampled: &sampled,
                 storage: &[to],
@@ -516,10 +226,9 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
             pair.push(vec![step]);
         }
     }
-    // The first steps of a pair, the network's layers or the coarse levels of
-    // the search, are too small to fill the GPU. The passes beside them need no
-    // motion, so each runs together with one of these steps.
-    for (batch, pass) in pair.iter_mut().zip(beside) {
+    // The coarse levels of the search are too small to fill the GPU. The passes
+    // beside them need no motion, so each runs together with one of these steps.
+    for (batch, pass) in pair.iter_mut().zip([detect, compare, infer, fill]) {
         batch.push(pass);
     }
     let bind = Bind {
@@ -531,26 +240,16 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
     pair.push(vec![step]);
     // One group for each 32-pixel search block. It splits the block where a
     // followed character shares it with the background.
-    let name = if network {
-        c.quick("fine_search_seed", "fine_search_seed_fast")
-    } else {
-        c.quick("fine_search", "fine_search_fast")
-    };
+    let name = c.quick("fine_search", "fine_search_fast");
     let step = alternate(|new| {
-        let mut sampled = vec![luma(new, QUARTER), filtered, centers[new], centers[1 - new]];
-        sampled.extend(expected);
         let bind = Bind {
-            sampled: &sampled,
+            sampled: &[luma(new, QUARTER), filtered, centers[new], centers[1 - new]],
             storage: &[fine],
         };
         c.pass(name, bind, &[Nearest], none, blocks(half_tiles, 2, 2))
     });
     pair.push(vec![step]);
-    let name = if network {
-        c.quick("half_midpoint_follow", "half_midpoint_follow_fast")
-    } else {
-        c.quick("half_midpoint", "half_midpoint_fast")
-    };
+    let name = c.quick("half_midpoint", "half_midpoint_fast");
     let step = alternate(|new| {
         let bind = Bind {
             sampled: &[luma(new, 1), luma(1 - new, 1), fine],
@@ -559,11 +258,7 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
         c.pass(name, bind, &[Nearest], none, blocks(half_tiles, 16, 8))
     });
     pair.push(vec![step]);
-    let name = if network {
-        c.quick("full_fit_follow_sdr8", "full_fit_follow_sdr8_fast")
-    } else {
-        c.quick("full_fit_sdr8", "full_fit_sdr8_fast")
-    };
+    let name = c.quick("full_fit_sdr8", "full_fit_sdr8_fast");
     let step = alternate(|new| {
         let old = 1 - new;
         let bind = Bind {
@@ -590,19 +285,12 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
     });
     pair.push(vec![step]);
 
-    let name = if network {
-        "choose_layer_network"
-    } else {
-        "choose_layer_measured"
-    };
     let layers = alternate(|new| {
-        let mut sampled = vec![centers[1 - new], centers[new], dense, structure];
-        sampled.extend(expected);
         let bind = Bind {
-            sampled: &sampled,
+            sampled: &[centers[1 - new], centers[new], dense, structure],
             storage: &[competing],
         };
-        c.rewrite(name, bind, Edge, none, extent(1, 1))
+        c.rewrite("choose_layer_measured", bind, Edge, none, extent(1, 1))
     });
     pair.push(vec![layers]);
     if !fast {
@@ -642,21 +330,13 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
 
     // At most one of these two writes the lattice, whichever the scene needs.
     let time = Constants::Output;
-    let mut sampled = vec![dense, competing];
     let name = match (fast, single) {
-        (true, true) => {
-            sampled.extend(expected);
-            if network {
-                "fit_vertices_seed_fast_pan"
-            } else {
-                "fit_vertices_fast_pan"
-            }
-        }
+        (true, true) => "fit_vertices_fast_pan",
         (true, false) => "fit_vertices_fast",
         (false, _) => "fit_vertices",
     };
     let bind = Bind {
-        sampled: &sampled,
+        sampled: &[dense, competing],
         storage: &[light],
     };
     let vertices = c.pass(
@@ -699,32 +379,20 @@ pub fn build(settings: &Settings, fast: bool, network: bool) -> Result<Graph<Pro
 
     // The variants of the synthesis and their commands, see draw_parts.glsl.
     // The full model has one shader for all pictures.
-    let middle: &[(_, usize)] = match (fast, network, single) {
-        (false, _, true) => &[("synth_plain_evidence_pan", 0)],
-        (false, _, false) => &[("synth_plain_evidence", 0)],
-        (true, true, true) => &[
-            ("synth_plain_ordinary_margin", 0),
-            ("synth_plain_turn_margin", 1),
-            ("synth_plain_rest_margin", 2),
-        ],
-        (true, true, false) => &[
-            ("synth_plain_ordinary_margin", 0),
-            ("synth_plain_other_margin", 3),
-        ],
-        (true, false, true) => &[
+    let middle: &[(_, usize)] = match (fast, single) {
+        (false, true) => &[("synth_plain_evidence_pan", 0)],
+        (false, false) => &[("synth_plain_evidence", 0)],
+        (true, true) => &[
             ("synth_plain_ordinary", 0),
             ("synth_plain_turn", 1),
             ("synth_plain_rest", 2),
         ],
-        (true, false, false) => &[("synth_plain_ordinary", 0), ("synth_plain_other", 3)],
+        (true, false) => &[("synth_plain_ordinary", 0), ("synth_plain_other", 3)],
     };
-    let timed: &[(_, usize)] = match (fast, network) {
-        (false, _) => &[("synth_timed", 0)],
-        (true, true) => &[
-            ("synth_timed_ordinary_margin", 0),
-            ("synth_timed_other_margin", 3),
-        ],
-        (true, false) => &[("synth_timed_ordinary", 0), ("synth_timed_other", 3)],
+    let timed: &[(_, usize)] = if fast {
+        &[("synth_timed_ordinary", 0), ("synth_timed_other", 3)]
+    } else {
+        &[("synth_timed", 0)]
     };
     for index in 0..settings.destinations {
         let to = Graph::<Program>::destination(index);

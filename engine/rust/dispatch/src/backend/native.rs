@@ -163,7 +163,6 @@ unsafe fn open_flow(
             Algorithm::Sleet { support, .. } => Some(support),
             _ => None,
         },
-        matches!(options.algorithm, Algorithm::Sleet { network: true, .. }),
         |name| std::env::var(name).ok(),
     );
     let prepared = match flow::prepare(exchange, model, half) {
