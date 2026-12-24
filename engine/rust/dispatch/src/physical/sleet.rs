@@ -24,7 +24,8 @@ fn lanes(
     } else if range == (LANES..=LANES) {
         Some(Lanes::Native)
     } else {
-        // The largest work groups have 256 invocations.
+        // The largest workgroups that the model cannot do without have 256
+        // invocations.
         (control
             && sizes
                 .required_subgroup_size_stages
@@ -32,6 +33,19 @@ fn lanes(
             && sizes.max_compute_workgroup_subgroups >= 256 / LANES)
             .then_some(Lanes::Required)
     }
+}
+
+/// Whether the check of the fitted motion can run, with 512 invocations in a
+/// workgroup. Every device allows the 8 KB that they share.
+fn wide(
+    limits: &vk::PhysicalDeviceLimits,
+    sizes: &vk::PhysicalDeviceSubgroupSizeControlProperties<'_>,
+    lanes: Lanes,
+) -> bool {
+    limits.max_compute_work_group_invocations >= 512
+        && limits.max_compute_work_group_size[0] >= 32
+        && limits.max_compute_work_group_size[1] >= 16
+        && (lanes == Lanes::Native || sizes.max_compute_workgroup_subgroups >= 512 / LANES)
 }
 
 fn shape_ok(shape: &vk::CooperativeMatrixPropertiesKHR<'_>) -> bool {
@@ -66,19 +80,23 @@ impl Commands {
         // SAFETY: all chains belong to the physical device's instance and are
         // valid until the corresponding synchronous query returns.
         unsafe {
-            props(
-                caps.handle,
-                &mut vk::PhysicalDeviceProperties2::default()
-                    .push_next(&mut group)
-                    .push_next(&mut sizes),
-            );
+            let mut all = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut group)
+                .push_next(&mut sizes);
+            props(caps.handle, &mut all);
+            let limits = all.properties.limits;
             features(
                 caps.handle,
                 &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut control),
             );
             let lanes = lanes(&group, &sizes, control.subgroup_size_control == vk::TRUE)?;
             let matrices = half && self.matrices(instance, caps, props, features);
-            Some(Support { lanes, matrices })
+            let wide = wide(&limits, &sizes, lanes);
+            Some(Support {
+                lanes,
+                matrices,
+                wide,
+            })
         }
     }
 
@@ -146,6 +164,30 @@ impl Commands {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_check_needs_large_workgroups() {
+        let limits = |invocations, x, y| vk::PhysicalDeviceLimits {
+            max_compute_work_group_invocations: invocations,
+            max_compute_work_group_size: [x, y, 64],
+            ..Default::default()
+        };
+        let sizes = |most| {
+            vk::PhysicalDeviceSubgroupSizeControlProperties::default()
+                .max_compute_workgroup_subgroups(most)
+        };
+        assert!(wide(&limits(1024, 1024, 1024), &sizes(16), Lanes::Required));
+        assert!(!wide(
+            &limits(1024, 1024, 1024),
+            &sizes(15),
+            Lanes::Required
+        ));
+        // The size is not requested there, so its limit does not apply.
+        assert!(wide(&limits(512, 32, 16), &sizes(0), Lanes::Native));
+        assert!(!wide(&limits(511, 1024, 1024), &sizes(16), Lanes::Native));
+        assert!(!wide(&limits(1024, 31, 1024), &sizes(16), Lanes::Native));
+        assert!(!wide(&limits(1024, 1024, 15), &sizes(16), Lanes::Native));
+    }
+
     #[test]
     fn subgroup_and_matrix_must_match_the_provider() {
         let mut group = vk::PhysicalDeviceSubgroupProperties::default()

@@ -65,12 +65,15 @@ void fitPanLayers(){
                 if(fitted>cost){trial=v;cost=fitted;}
             }
             vec2 fg=bestMotion(trial,cost,best);
+            // The last winner brings its own costs along.
+            vec4 fitted=vec4(0.);
             for(int j=0;j<2;j++){
                 trial=fg+d*(j==0?1.:.4);
-                vec2 fit=evaluateSlow(p,trial);
-                fg=bestMotion(trial,lane<25?rankSlow(fit)-.005*length(trial):-10.,best);
+                fitted=vec4(trial,evaluateSlow(p,trial));
+                fitted=bestMotion(fitted,lane<25?rankSlow(fitted.zw)-.005*length(trial):-10.,best);
+                fg=fitted.xy;
             }
-            vec2 fit=evaluateSlow(p,fg);
+            vec2 fit=fitted.zw;
             float confidence=smoothstep(.012,.13,fit.x)*(1.-smoothstep(.20,.98,fit.y));
             outSlow=vec4(fg*confidence,confidence,fit.x);
         }

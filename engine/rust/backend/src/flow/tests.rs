@@ -20,20 +20,27 @@ fn settings(width: u32, height: u32, encoding: Encoding, outputs: usize) -> Sett
     }
 }
 
-fn check(settings: &Settings, fast: bool) {
-    let graph = sleet::build(settings, fast).unwrap();
+fn check(settings: &Settings, fast: bool, wide: bool) {
+    let graph = sleet::build(settings, fast, wide).unwrap();
     crate::graph::tests::check(&graph);
     programs(&graph).unwrap();
     assert_eq!(graph.finish.len(), settings.destinations);
+    // The full model keeps other values where the check leaves its own.
+    for name in ["check_vertices", "vertex_detail"] {
+        let used = graph.passes.iter().any(|pass| pass.program == name);
+        assert_eq!(used, fast && wide, "{name}");
+    }
 }
 
 const NATIVE: Support = Support {
     lanes: Lanes::Native,
     matrices: true,
+    wide: true,
 };
 const REQUIRED: Support = Support {
     lanes: Lanes::Required,
     matrices: false,
+    wide: false,
 };
 
 #[test]
@@ -47,7 +54,9 @@ fn every_graph_is_ordered_and_matches_its_shaders() {
                             half,
                             ..settings(width, height, encoding, outputs)
                         };
-                        check(&settings, fast);
+                        for wide in [false, true] {
+                            check(&settings, fast, wide);
+                        }
                     }
                 }
             }

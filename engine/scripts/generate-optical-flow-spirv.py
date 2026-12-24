@@ -64,6 +64,8 @@ SLEET_SHADERS = (
     ("fit_vertices_fast", "fit_vertices", ("SLEET_FAST",)),
     ("fit_vertices_fast_pan", "fit_vertices", ("SLEET_FAST", "SLEET_PAN_EDGE")),
     ("relight", "relight", ()),
+    ("check_vertices", "check_vertices", ()),
+    ("vertex_detail", "vertex_detail", ()),
     ("choose_layer", "choose_layer", ()),
     ("choose_layer_measured", "choose_layer", ("STRUCTURE",)),
     ("compare_structure", "compare_structure", ()),

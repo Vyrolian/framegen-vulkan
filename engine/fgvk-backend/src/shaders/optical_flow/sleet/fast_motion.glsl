@@ -37,12 +37,14 @@ void resolveFast(PanelEdge edge,ivec2 origin,vec4 scene){
 #endif
     ivec2 corner=ivec2(middle)/8;
     vec4 nodes[4];
-    vec4 fade;
+    vec4 fade,match;
     [[unroll]] for(int j=0;j<4;j++){
         ivec2 site=corner+ivec2(j%2,j/2);
         vec4 v=texelFetch(relightField,site,0);
         nodes[j]=vec4(v.xy*pixel,v.z,.05+v.w*v.w);
-        fade[j]=texelFetch(relightField,site+secondGrid,0).x;
+        vec4 second=texelFetch(relightField,site+secondGrid,0);
+        fade[j]=second.x;
+        match[j]=second.y;
     }
 #if defined(SLEET_PAN_LAYERS) && defined(SLEET_PAN_EDGE)
     // The two-layer blend compares both sources. A strip recovered from the row's motion has only one.
@@ -75,7 +77,7 @@ void resolveFast(PanelEdge edge,ivec2 origin,vec4 scene){
             float anchor=fade[j];
 #endif
             vec2 d=abs(h-vec2(j%2,j/2));
-            float weight=(1.-d.x)*(1.-d.y)*v.w/(.07+error);
+            float weight=(1.-d.x)*(1.-d.y)*v.w*(.2+match[j])/(.07+error);
             float t=borderVisibility(v.z,any(greaterThan(abs(l-.5),vec2(.5))),
                                          any(greaterThan(abs(r-.5),vec2(.5))));
             color+=mix(mix(u,w,t),mid,anchor)*weight;
@@ -96,14 +98,20 @@ void resolveFast(PanelEdge edge,ivec2 origin,vec4 scene){
         // moving image on ambiguous edges. Fade at timed endpoints.
         float gain=max(0.,disagreement/mass-rgbDistance(a,b));
         float hold=min(.65,gain/max(.0001,rgbDistance(color,mid)));
+        // Where the pictures match along the motion, it explains what
+        // changes. Then only pixels that stay the same can stand still.
+        float explained=mix(mix(match.x,match.y,h.x),mix(match.z,match.w,h.x),h.y);
+        float same=1.-smoothstep(.002,.013,rgbDistance(a,b));
+        hold*=1.-explained*(1.-same);
         // Keep bright strokes that agree at the same screen position
         // even if the neural matte missed a thin piece of the glyph.
+        // The letters of a moving text overlap too, but by chance.
         vec3 sharedTone=min(a,b);
         float peak=max(max(sharedTone.r,sharedTone.g),sharedTone.b);
         float floorRGB=min(min(sharedTone.r,sharedTone.g),sharedTone.b);
         float stroke=max(smoothstep(.74,.92,floorRGB),
                          smoothstep(.24,.45,peak-floorRGB)*smoothstep(.43,.75,peak));
-        hold=max(hold,stroke*(1.-smoothstep(.002,.013,rgbDistance(a,b))));
+        hold=max(hold,stroke*same*smoothstep(0.,.2,1.-explained));
         color=mix(color,mid,TO_FIRST(TO_LAST(hold)));
 #ifdef SLEET_PAN_EDGE
         if(coverage>0. || under.x+under.z!=0.){

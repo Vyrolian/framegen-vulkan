@@ -35,6 +35,9 @@ pub struct Support {
     /// Cooperative matrices of 16×16×16 with 16-bit floats. The 16-bit
     /// variants need them. Without them Sleet runs in full precision.
     pub matrices: bool,
+    /// Workgroups of 512 invocations. Only the check of the fitted motion
+    /// needs them. Without them Sleet leaves it out.
+    pub wide: bool,
 }
 
 impl Support {
@@ -43,6 +46,7 @@ impl Support {
     pub const PLAIN: Self = Self {
         lanes: Lanes::Native,
         matrices: false,
+        wide: false,
     };
 }
 
@@ -181,6 +185,7 @@ pub fn prepare(exchange: &Exchange<'_>, model: Model, half: bool) -> Result<Prep
             outputs: exchange.outputs.max(1),
         },
         model.fast,
+        model.support.wide,
     )?;
     let programs = programs(&graph)?;
     // The numbers of transfer.glsl.

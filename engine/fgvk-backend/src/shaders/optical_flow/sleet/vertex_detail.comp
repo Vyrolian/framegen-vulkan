@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// How much detail a new picture has around each vertex, as check_vertices
+// measures it. That pass asks here before it compares two places.
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x=16,local_size_y=8) in;
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=32) uniform texture2D lumaTexture;
+layout(binding=48,r32f) uniform writeonly image2D detail;
+#define luma sampler2D(lumaTexture,nearestEdge)
+#include "vertex_samples.glsl"
+
+void main(){
+    ivec2 site=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(site,imageSize(detail))))return;
+    float sum=0.,squares=0.;
+    [[unroll]] for(int k=0;k<samples;k++){
+        float x=LOOK(luma,vec2(site*8)+place(k)).z;
+        sum+=x;squares+=x*x;
+    }
+    imageStore(detail,site,vec4(max(0.,squares-sum*sum/float(samples))));
+}

@@ -10,7 +10,7 @@ use crate::{
 };
 use ash::vk;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::Hash,
     panic::resume_unwind,
     path::Path,
@@ -88,6 +88,8 @@ pub struct Resources {
     device: ash::Device,
     images: Vec<(vk::Image, Description)>,
     views: Vec<vk::ImageView>,
+    /// Second views for the passes that read fractions, by image.
+    fractions: HashMap<usize, vk::ImageView>,
     blocks: Vec<Block>,
     pipelines: Vec<Pipeline>,
     samplers: [vk::Sampler; 4],
@@ -147,6 +149,7 @@ impl Resources {
             device: device.clone(),
             images: Vec::new(),
             views: Vec::new(),
+            fractions: HashMap::new(),
             blocks: Vec::new(),
             pipelines: Vec::new(),
             samplers: Default::default(),
@@ -229,12 +232,18 @@ impl Resources {
         // SAFETY: forwarded from the caller for all steps.
         unsafe {
             self.samplers()?;
+            let read = graph.passes.iter().filter(|pass| pass.fractions);
+            let fractions: HashSet<_> = read
+                .flat_map(|pass| &pass.sampled)
+                .copied()
+                .filter(|&image| graph.images[image].format == vk::Format::R8_UINT)
+                .collect();
             for (index, &description) in graph.images.iter().enumerate() {
                 let image = match description.origin {
                     Origin::Borrowed => *borrowed
                         .get(index)
                         .ok_or_else(|| Error::new("the exchange lacks an image"))?,
-                    _ => self.image(memory, &description)?,
+                    _ => self.image(memory, &description, fractions.contains(&index))?,
                 };
                 self.images.push((image, description));
                 let info = vk::ImageViewCreateInfo::default()
@@ -243,6 +252,13 @@ impl Resources {
                     .format(description.format)
                     .subresource_range(RANGE);
                 self.views.push(self.device.create_image_view(&info, None)?);
+                if fractions.contains(&index) {
+                    let mut sampled =
+                        vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
+                    let info = info.format(vk::Format::R8_UNORM).push_next(&mut sampled);
+                    let view = self.device.create_image_view(&info, None)?;
+                    self.fractions.insert(index, view);
+                }
             }
             let mut programs = HashMap::new();
             let mut shaders = Vec::new();
@@ -307,6 +323,7 @@ impl Resources {
         &mut self,
         memory: &vk::PhysicalDeviceMemoryProperties,
         description: &Description,
+        fractions: bool,
     ) -> Result<vk::Image> {
         let d = &self.device;
         use vk::ImageUsageFlags as Usage;
@@ -316,7 +333,9 @@ impl Resources {
                 Origin::Black => Usage::TRANSFER_DST,
                 Origin::Cleared(_) => Usage::STORAGE | Usage::TRANSFER_DST,
             };
-        let info = vk::ImageCreateInfo::default()
+        let formats = [vk::Format::R8_UINT, vk::Format::R8_UNORM];
+        let mut formats = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+        let mut info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(description.format)
             .extent(description.extent.into())
@@ -324,6 +343,11 @@ impl Resources {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .usage(usage);
+        if fractions {
+            info = info
+                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+                .push_next(&mut formats);
+        }
         // SAFETY: the image is destroyed here unless its binding succeeds,
         // after which self owns it.
         unsafe {
@@ -557,7 +581,18 @@ impl Resources {
                 (
                     SAMPLED,
                     Type::SAMPLED_IMAGE,
-                    pass.sampled.iter().map(view).collect(),
+                    pass.sampled
+                        .iter()
+                        .map(|image| {
+                            let mut info = view(image);
+                            if pass.fractions {
+                                if let Some(&second) = self.fractions.get(image) {
+                                    info.image_view = second;
+                                }
+                            }
+                            info
+                        })
+                        .collect(),
                 ),
                 (
                     STORAGE,
@@ -790,7 +825,7 @@ impl Drop for Resources {
             for sampler in self.samplers {
                 d.destroy_sampler(sampler, None);
             }
-            for &view in &self.views {
+            for &view in self.views.iter().chain(self.fractions.values()) {
                 d.destroy_image_view(view, None);
             }
             for &(image, description) in &self.images {

@@ -83,6 +83,8 @@ pub struct Pass<P> {
     pub storage: Vec<Image>,
     /// Also reads its storage images, or keeps some of their content.
     pub rewrites: bool,
+    /// Reads R8_UINT images as fractions of 255, which the samplers can filter.
+    pub fractions: bool,
     pub samplers: Vec<Sampler>,
     pub constants: Constants,
     pub groups: vk::Extent2D,

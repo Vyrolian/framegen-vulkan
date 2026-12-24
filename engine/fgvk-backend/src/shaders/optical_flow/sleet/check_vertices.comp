@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Settle the motion of each vertex in the largest small copies of the pictures.
+// The search and the fits before look at larger areas, where a letter, a thin
+// line or a spark is too faint to be followed.
+//
+// Every vertex takes the motion with the least energy: how badly the pictures
+// match along it, plus how far it is from the motions next to it. It only tries
+// motions that other vertices have, so a good one spreads from where the
+// pictures show it clearly to places where they cannot. What the fit found out
+// about a motion, zw, goes with it.
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
+// Motions can only spread within a workgroup, so it is as large as GPUs allow.
+layout(local_size_x=32,local_size_y=16) in;
+layout(binding=0) uniform Constants { layout(offset=28) float timestamp; };
+layout(binding=16) uniform sampler nearestEdge;
+layout(binding=17) uniform sampler linearEdge;
+layout(binding=32) uniform texture2D firstTexture;
+layout(binding=33) uniform texture2D lastTexture;
+layout(binding=34) uniform texture2D denseMotionTexture;
+layout(binding=35) uniform texture2D competingMotionTexture;
+layout(binding=36) uniform utexture2D tilesTexture;
+// How much detail each picture has around a vertex, see vertex_detail.comp.
+layout(binding=37) uniform texture2D firstDetailTexture;
+layout(binding=38) uniform texture2D lastDetailTexture;
+layout(binding=48,rgba32f) uniform image2D result;
+#define first sampler2D(firstTexture,linearEdge)
+#define last sampler2D(lastTexture,linearEdge)
+#define denseMotion sampler2D(denseMotionTexture,linearEdge)
+#define tiles usampler2D(tilesTexture,nearestEdge)
+#define competingMotion sampler2D(competingMotionTexture,linearEdge)
+
+#include "vertex_samples.glsl"
+
+// The squared difference that grain and rounding cause where there is no detail.
+const float grain=.002;
+// The squared detail from which on a match means more than a guess. A smooth
+// place matches after any motion, so its match counts as neither good nor bad.
+// Otherwise the ground would spread over somebody who stands in front of it.
+const float vague=.02;
+// The squared detail that is half a proof that something stays in place.
+const float proof=.5;
+// Motions that are further apart than this belong to different surfaces.
+const float apart=16.;
+// No motion can save more energy than there is. Less than this is left alone.
+const float settled=.05;
+// Between two vertices there can be more detail than at the nearest one. With
+// this factor the guess is hardly ever too low.
+const float headroom=2.;
+
+vec2 toFirst(vec2 f){return f*(2.*timestamp);}
+vec2 toLast(vec2 f){return f*(2.*(1.-timestamp));}
+
+struct Match{
+    // The squared difference of both pictures along a motion, and their
+    // squared detail. Without any detail there is nothing to compare.
+    float gap;
+    float detail;
+};
+// What a step of least squares needs to know, gathered on the way.
+struct Pull{vec3 h;vec2 g;};
+Match compare(vec2 q,vec2 f,const bool pulled,out Pull pull){
+    float a=0.,b=0.,aa=0.,bb=0.,ab=0.;
+    vec2 from=q+toFirst(f),to=q-toLast(f);
+    pull=Pull(vec3(.0005,.0005,0.),vec2(0.));
+    [[unroll]] for(int k=0;k<samples;k++){
+        vec3 x,y;
+        if(pulled){
+            x=LOOK(first,from+place(k));
+            y=LOOK(last,to+place(k));
+        }else{
+            x=vec3(0.,0.,textureLod(first,(from+place(k))*pixel,0.).r);
+            y=vec3(0.,0.,textureLod(last,(to+place(k))*pixel,0.).r);
+        }
+        a+=x.z;b+=y.z;aa+=x.z*x.z;bb+=y.z*y.z;ab+=x.z*y.z;
+        // Only after the sums: the other way round takes a fifth longer.
+        if(pulled){
+            vec2 slope=toFirst(x.xy)+toLast(y.xy);
+            pull.h+=vec3(slope*slope,slope.x*slope.y);
+            pull.g+=slope*(x.z-y.z);
+        }
+    }
+    const float n=float(samples);
+    float detail=max(0.,aa-a*a/n)+max(0.,bb-b*b/n);
+    // An even difference in brightness counts like that of one sample. It can
+    // come from a light, or from what is behind a thin line.
+    float even=(a-b)*(a-b)/n;
+    return Match(max(0.,aa+bb-2.*ab-even+even/n),detail);
+}
+// One step of least squares towards the same place in both pictures.
+vec2 follow(vec2 f,Pull pull){
+    vec3 h=pull.h;vec2 g=pull.g;
+    vec2 move=vec2(h.y*g.x-h.z*g.y,h.x*g.y-h.z*g.x)/(h.x*h.y-h.z*h.z)*size/grid;
+    return f-move/max(1.,.5*length(move));
+}
+
+bool inside(vec2 p){return all(lessThan(abs(p-size*.5),size*.5-8.));}
+bool inside(vec2 q,vec2 f){return inside(q+toFirst(f)) && inside(q-toLast(f));}
+
+const ivec2 group=ivec2(gl_WorkGroupSize.xy);
+const int lanes=group.x*group.y;
+const ivec2 ways[4]=ivec2[4](ivec2(1,0),ivec2(-1,0),ivec2(0,1),ivec2(0,-1));
+bool within(ivec2 p){return all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,group));}
+int laneAt(ivec2 p){return p.x+group.x*p.y;}
+
+// Every lane settles one vertex. The others only need to see its motion.
+shared vec4 motions[lanes];
+shared uint unsettled;
+
+// The motions next to a vertex. The dense motion stands in for a vertex of
+// another workgroup.
+vec4 besideX,besideY;
+bool still(vec2 f){return dot(f,f)<.25;}
+float roughness(vec2 f){
+    vec4 x=f.x-besideX,y=f.y-besideY;
+    return .25*dot(min(vec4(1.),sqrt(x*x+y*y)/apart),vec4(1.));
+}
+// The interface is a layer of its own, which stays in place whatever the scene
+// around it does. Only detail can prove that: a smooth place looks the same
+// after any motion.
+// The longer something has stood still here while the scene moved, the less
+// detail it takes to prove that it still does.
+// The tiles have 32x32 pixels at every picture size, positions count in units.
+layout(constant_id=1) const int WIDTH=2560;
+layout(constant_id=2) const int HEIGHT=1440;
+float need=proof;
+float needAt(vec2 q){
+    uint seen=0u;
+    vec2 tilesPerUnit=vec2(WIDTH,HEIGHT)/(size*32.);
+    for(int k=0;k<4;k++)seen=max(seen,texelFetch(tiles,ivec2(clamp(q+vec2(k%2,k/2)*12.-6.,vec2(0.),size-1.)*tilesPerUnit),0).r>>4);
+    return mix(proof,vague,float(seen)/12.);
+}
+// How well the pictures match, 0 to 1, for the synthesis.
+float agreement(Match m){return 1.-min(1.,m.gap/(m.detail+grain));}
+float energy(float d,bool still,Match m){
+    return min(1.,(m.gap+.5*vague)/(m.detail+vague))+(still?d*need/(m.detail+need):d);
+}
+float energy(vec2 f,Match m){return energy(roughness(f),still(f),m);}
+
+// The vertex of this lane: its place, its motion with what goes with it, how
+// well that one matches, and its energy.
+vec2 q;
+vec4 node;
+Match match;
+float best;
+Pull pull;
+
+// About the most detail a motion can lead to.
+float detailAt(texture2D map,vec2 p){return texelFetch(sampler2D(map,nearestEdge),ivec2(p/8.+.5),0).r;}
+float mostDetail(vec2 f){return headroom*(detailAt(firstDetailTexture,q+toFirst(f))+detailAt(lastDetailTexture,q-toLast(f)));}
+
+// Take over a motion if it has less energy. Most motions cannot, and that is
+// known before the pictures are read: nothing has less energy than its distance
+// to the motions around, except what stands still, and a perfect match counts
+// little where there is no detail.
+void consider(vec4 f,const bool pulled){
+    bool rests=still(f.xy);
+    float d=roughness(f.xy);
+    if(!inside(q,f.xy) || (!rests && d>=best))return;
+    if(energy(d,rests,Match(0.,mostDetail(f.xy)))>=best)return;
+    Pull p;
+    Match m=compare(q,f.xy,pulled,p);
+    float e=energy(d,rests,m);
+    if(e<best){best=e;match=m;node=f;if(pulled)pull=p;}
+}
+
+void main(){
+    vec4 scene=texelFetch(competingMotion,textureSize(competingMotion,0)-1,0);
+    if(!needsMotionField(scene))return;
+    if(usesPanelSurface(scene,texelFetch(competingMotion,leftPanel,0),texelFetch(competingMotion,rightPanel,0)))return;
+    // 8x4 neighbours work side by side: they read the same part of the pictures.
+    int index=int(gl_LocalInvocationIndex);
+    ivec2 at=ivec2(index/32%4,index/128)*ivec2(8,4)+ivec2(index%8,index/8%4);
+    ivec2 site=ivec2(gl_WorkGroupID.xy)*group+at;
+    int lane=laneAt(at);
+    if(lane==0)unsettled=0u;
+    q=vec2(site*8);
+    node=imageLoad(result,site);
+    vec2 before=node.xy;
+    vec4 second=vec4(0.);
+    motions[lane]=node;
+    barrier();
+    bool mine=site.x<=320 && site.y<=180;
+    if(mine){
+        second=imageLoad(result,site+secondGrid);
+        // The motion of a single source has nothing to be compared with.
+        bool paired=second.x>=0. && inside(q,node.xy);
+        match=compare(q,node.xy,true,pull);
+        if(!paired)match=Match(0.,0.);
+        // The synthesis asks how well the pictures match. 0 is unknown.
+        second.y=paired?agreement(match):0.;
+        [[unroll]] for(int k=0;k<4;k++){
+            ivec2 p=at+ways[k];
+            vec2 f=within(p)?motions[laneAt(p)].xy:2.*textureLod(denseMotion,vec2(site+ways[k])*8.*pixel,0).xy;
+            besideX[k]=f.x;besideY[k]=f.y;
+        }
+        need=needAt(q);
+        mine=energy(node.xy,match)>settled;
+        if(mine)atomicOr(unsettled,1u);
+        else imageStore(result,site+secondGrid,second);
+    }
+    barrier();
+    if(unsettled==0u)return;
+    // First stand still, then take over motions from afar and from close by.
+    // Before and after, move by parts of a pixel.
+    if(mine){
+        best=energy(node.xy,match);
+        if(!still(node.xy))consider(vec4(0.,0.,node.zw),true);
+        consider(vec4(follow(node.xy,pull),node.zw),false);
+    }
+    barrier();
+    if(mine)motions[lane]=node;
+    barrier();
+    [[dont_unroll]] for(int reach=16;reach>0;reach/=2){
+        if(mine){
+            [[unroll]] for(int k=0;k<4;k++){
+                ivec2 p=at+ways[k];
+                if(within(p)){vec2 f=motions[laneAt(p)].xy;besideX[k]=f.x;besideY[k]=f.y;}
+            }
+            best=energy(node.xy,match);
+            // Motions less than half a pixel apart are compared only once.
+            vec4 f[4];
+            bool fresh[4];
+            [[unroll]] for(int k=0;k<4;k++){
+                ivec2 p=at+ways[k]*reach;
+                fresh[k]=within(p);
+                f[k]=fresh[k]?motions[laneAt(p)]:vec4(0.);
+                fresh[k]=fresh[k] && !still(f[k].xy-node.xy);
+                [[unroll]] for(int j=0;j<k;j++)fresh[k]=fresh[k] && !(fresh[j] && still(f[k].xy-f[j].xy));
+            }
+            [[unroll]] for(int k=0;k<4;k++)if(fresh[k])consider(f[k],false);
+            if(reach==1){
+                compare(q,node.xy,true,pull);
+                consider(vec4(follow(node.xy,pull),node.zw),false);
+            }
+        }
+        // Nobody looks at the last ones.
+        if(reach==1)break;
+        barrier();
+        if(mine)motions[lane]=node;
+        barrier();
+    }
+    if(!mine)return;
+    // Still the motion of a single source: leave everything as it is.
+    if(node.xy!=before || (second.x>=0. && inside(q,node.xy))){
+        second.x=max(0.,second.x);
+        second.y=agreement(match);
+        imageStore(result,site,node);
+    }
+    imageStore(result,site+secondGrid,second);
+}

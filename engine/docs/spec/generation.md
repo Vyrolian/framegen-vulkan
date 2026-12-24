@@ -60,6 +60,7 @@ A model is plain data. Tests check it without a GPU.
 - A *step* is the list of passes that take turns by phase.
 - A *batch of steps* runs together behind one barrier. No member writes an image that another one touches.
 - The graph has four parts: *source* (each source, history or not), *pair* (once if there are outputs), *shared* (once for each output) and *finish* (for each output, into its destination). *Midpoint* replaces finish for the position 0.5, if the model has it.
+- A pass can ask for *fractions*. The R8 whole-number images that it samples then have a second view, R8_UNORM and for sampling only, so that the samplers can filter them. These images are created with `MUTABLE_FORMAT` and the list of both formats, all others without.
 
 **Barriers.** Before each batch of steps, one barrier per image of its passes: from shader write to shader read for sampled images, from read to write for storage images, and from both to both if the pass reads what it writes. All use the compute stage and stay in `GENERAL`. A pass with a group count from the GPU also waits for that write, from shader write to indirect command read, and the pass that writes the counts waits until the last batch has read them. Each command buffer starts with a global barrier from shader write to shader read and write, which orders it after earlier batches on the queue. An output's command buffer also moves its destination from `UNDEFINED` to `GENERAL`, since the old content is not needed.
 
@@ -95,6 +96,8 @@ Sleet is the only built-in model. It takes every size, every encoding and one to
 | Only 32, as on NVIDIA | Nothing more is needed |
 | A range that contains 32, as on AMD (32 to 64) | Enables `subgroupSizeControl` when the game creates its device, and creates each of its pipelines with a required subgroup size of 32. The device must allow this for compute and at least 8 subgroups in a workgroup |
 | Any other | Not supported |
+
+`check_vertices` needs more than that: 512 invocations in a workgroup of 32×16, and where the subgroup size is requested, 16 subgroups in a workgroup. On a device without them Sleet leaves out this pass and `vertex_detail`. The slot for the match then stays zero, and the synthesis draws as if nothing were known about it.
 
 The 16-bit variants also need cooperative matrices of 16×16×16 with 16-bit floats throughout, in subgroup scope, and the Vulkan memory model with device scope. On a device without them Sleet runs in full precision even if the profile allows FP16.
 
@@ -136,6 +139,7 @@ The motion comes from a tile search that goes from L6 down to L2.
 | Source | `half_luma` | new | L1, L2, L3, colour corners (449×233), colour centres (L2 size) |
 | | `hud_count`, together with `half_luma` | Source count | Source count plus one |
 | | `down_luma3` | L3 | L4, L5, L6 |
+| | `vertex_detail`, together with `down_luma3`, fast model only | L1 | Detail around each of the 321×181 vertices, R32 float |
 | Pair | `coarse_wide_search` | L6 of both | Vectors of L6, one per 8×8 texels; change of brightness, votes for a camera shift |
 | | `hud_detect_kept`, together with `coarse_wide_search` | Both sources, source count | Interface flags, cleaned sources, matte |
 | | `coarse_scale` | L*n* of both, its vectors | Predictions for level *n - 1* |
@@ -154,6 +158,7 @@ The motion comes from a tile search that goes from L6 down to L2.
 | Output | `fit_vertices` | Dense and competing motion, position | Motion at 321×181 vertices |
 | | `synth_select`, together with `fit_vertices`, fast model only | Scene class, side panels | Group counts for the parts of the synthesis |
 | | `relight` | Sources, dense and competing motion, position | Exposure and fixed marks, in the same image |
+| | `check_vertices`, fast model only | L1 and detail of both, dense and competing motion, interface flags, position | The same image: better motion, and how well it matches |
 | Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination |
 | | `hud_restore` | Sources, flags, cleaned sources, position | The same, interface put back |
 
@@ -207,9 +212,38 @@ The vectors belong to places in the new source, but the picture between the sour
 
 `half_midpoint` takes one step towards that block for every 8×8 texels of L1: it starts with `v(p - v(p))`. Then it searches around it in steps of 2, 1 and a half texel, comparing three samples of 2×2 texels, whose differences count up to 32 each. Unless they match exactly, one step of least squares over 3×3 samples, at most one texel per axis, gives parts of a texel. `full_fit_sdr8` takes the vector for each 4×4 texels of L2, halves it for the coarser grid, tries its eight neighbours 0.72 texels away and takes two more such steps over 4×4 samples.
 
+#### Checking the motion of the vertices
+
+The search and the fits compare areas in which a letter, a thin line or a spark is too faint to be followed. `check_vertices` compares the largest small copies of the pictures, L1, and lets every vertex take over a motion that explains the pictures better. It invents none: apart from standing still and parts of a pixel, it only tries motions that other vertices have.
+
+Vertex (*x*, *y*) of the 321×181 is at `q = (8x, 8y)` units. Its motion `f` is half of the whole one: at the position `t` the vertex comes from `q + 2t·f` in the first source and from `q - 2(1 - t)·f` in the last. The image has 642×181 texels. The left half holds the motion in *xy* and two values of the fit in *zw*, which stay with a motion wherever it goes. In the right half *x* is the share of the vertex that does not move, negative if the motion belongs to one source only, and *y* is the match from 0 to 1, which only this pass writes. The full model keeps other values there, so it has no such pass.
+
+**Comparing.** Eight samples, `k` from 0 to 7, are at `4·(2(k mod 2) + (⌊k/2⌋ mod 2), ⌊k/2⌋) - 6` units around the place, which is every second one of 4×4. They are read with the linear filter, from 0 to 1. With the samples `a` and `b` of both sources:
+
+- *detail* = Σa² - (Σa)²/8 + Σb² - (Σb)²/8, each half at least zero.
+- *gap* = Σ(a - b)² - e + e/8 with `e = (Σa - Σb)²/8`, at least zero. An even difference in brightness so counts like that of one sample.
+
+**The energy** of a motion is `(gap + 0.01) / (detail + 0.02)`, at most 1, plus its *distance*: the mean over the four vertices next to it of `min(1, |f - f'| / 16)`. Without detail the first part is one half for every motion, so it says nothing, and the motions around decide. The motions around are those of the last round. For a vertex of another workgroup it is twice the dense motion at its place.
+
+*Standing still* means less than half a unit. The interface does so whatever the scene around it does, so there the distance counts only `n / (detail + n)`. `n` is 0.5 where nothing is known, and falls to 0.02 with the counter of the interface flags at 12, in a straight line. The counter is the highest one of the four tiles at ±6 units.
+
+**The order.** Each workgroup settles 32×16 vertices by itself.
+
+1. Compare the motion of the fit, and store its match `1 - min(1, gap / (detail + 0.002))`. It is zero if the motion belongs to one source only, or if one end is less than 8 units from the edge of the picture. Such a motion counts as one without detail from here on.
+2. A vertex with an energy of 0.05 or less is done, since no motion could save more than that. If all are, the workgroup ends.
+3. Try to stand still, then a step of least squares from the best motion so far.
+4. Five rounds with a reach of 16, 8, 4, 2 and 1 vertices: try the motions of the four vertices at that distance to the right, left, below and above, as the last round left them, if they are in the workgroup and at least half a unit away from the own one and from those already taken from this list. After the four of the last round comes one more step of least squares.
+5. A vertex whose motion changed, or whose motion has both ends inside, stores it with its match. A share below zero becomes zero.
+
+A motion is taken over if both its ends are at least 8 units inside the picture and its energy is lower. Most cannot win, so two bounds come before the comparison: the distance alone, unless it stands still, and the energy of a perfect match with twice the detail that `vertex_detail` stored for the nearest vertex of either end. Between two vertices there can be more detail than at both, which is why it counts twice.
+
+*A step of least squares* uses the slopes between the four texels around each sample, first those of `a` times `2t` plus those of `b` times `2(1 - t)`. It adds 0.0005 to both squares on the diagonal, turns texels of L1 into units, and moves by two units at most.
+
+The pass does nothing where the synthesis does not use the vertices: in whole-screen transitions and with a panel surface.
+
 #### Between moving and not moving
 
-Where the motion is doubtful, the pixel may be nearer to the truth if nothing moves. The fast synthesis mixes the moving picture with the plain average of both sources at the same place. *Error* is the mean colour difference between the two moved samples, weighted like the samples themselves, and *still* is the difference between the two unmoved ones, both from 0 to 1. The unmoved share is `max(0, error - still)` divided by the difference between the two results, and at most 0.65. Bright or strongly coloured strokes that are the same in both sources can raise the share up to one, so thin letters stay whole. For a position other than the middle the share shrinks with the distance from it, down to zero at either source.
+Where the motion is doubtful, the pixel may be nearer to the truth if nothing moves. The fast synthesis mixes the moving picture with the plain average of both sources at the same place. *Error* is the mean colour difference between the two moved samples, weighted like the samples themselves, and *still* is the difference between the two unmoved ones, both from 0 to 1. The unmoved share is `max(0, error - still)` divided by the difference between the two results, and at most 0.65. Where the vertices know that the pictures match along the motion, it explains what changes, and only pixels that are the same in both sources can still stand still: with the match `m` between the vertices and `s` from 1 for equal colours to 0 for a difference of 0.013, the share is multiplied by `1 - m·(1 - s)`. The weight of each of the four vertices also has the factor `0.2 + m`. Bright or strongly coloured strokes that are the same in both sources can raise the share up to one, so thin letters stay whole. Letters of a moving text overlap by chance too, so this ends where the match comes near one, from 0.8 on. For a position other than the middle the share shrinks with the distance from it, down to zero at either source.
 
 ## The Lossless Scaling model
 

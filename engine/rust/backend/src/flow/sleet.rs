@@ -72,6 +72,7 @@ impl Chain {
             sampled: bind.sampled.to_vec(),
             storage: bind.storage.to_vec(),
             rewrites: false,
+            fractions: false,
             samplers: samplers.to_vec(),
             constants,
             groups,
@@ -98,7 +99,8 @@ impl Chain {
     }
 }
 
-pub fn build(settings: &Settings, fast: bool) -> Result<Graph<&'static str>> {
+/// `wide`: the device has workgroups of 512 invocations.
+pub fn build(settings: &Settings, fast: bool, wide: bool) -> Result<Graph<&'static str>> {
     let source = settings.extent;
     // Interface detection works on 32×32 blocks of the pictures.
     let hud = blocks(source, 32, 32);
@@ -201,7 +203,26 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<&'static str>> {
         )
     });
 
-    c.graph.source.push(vec![down]);
+    let mut levels = vec![down];
+    // The full model keeps other values where this check leaves its own.
+    let details = (fast && wide).then(|| {
+        let details = [(); 2].map(|()| {
+            c.graph
+                .image(extent(321, 181), vk::Format::R32_SFLOAT, kept)
+        });
+        let detail = alternate(|new| {
+            let bind = Bind {
+                sampled: &[luma(new, 1)],
+                storage: &[details[new]],
+            };
+            let pass = c.pass("vertex_detail", bind, &[Nearest], none, extent(21, 23));
+            c.graph.passes[pass].fractions = true;
+            pass
+        });
+        levels.push(detail);
+        details
+    });
+    c.graph.source.push(levels);
     let mut pair: Vec<Batch> = Vec::new();
     // Motion and lighting keep the original pair. Synthesis projects the
     // cleaned one, which every output shares.
@@ -418,6 +439,28 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<&'static str>> {
         table
     });
     c.graph.shared = vec![first, vec![relight]];
+    if let Some(details) = details {
+        let check = alternate(|new| {
+            let bind = Bind {
+                sampled: &[
+                    luma(1 - new, 1),
+                    luma(new, 1),
+                    dense,
+                    competing,
+                    flags,
+                    details[1 - new],
+                    details[new],
+                ],
+                storage: &[light],
+            };
+            let index = c.pass("check_vertices", bind, &BOTH, time, extent(11, 12));
+            let pass = &mut c.graph.passes[index];
+            pass.rewrites = true;
+            pass.fractions = true;
+            index
+        });
+        c.graph.shared.push(vec![check]);
+    }
 
     // The variants of the synthesis and their commands, see draw_parts.glsl.
     // The full model has one shader for all pictures.

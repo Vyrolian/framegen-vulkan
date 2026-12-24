@@ -228,6 +228,8 @@ fn run(
 const NVIDIA: Support = Support {
     lanes: Lanes::Native,
     matrices: true,
+    // The legacy backend has no check of the fitted motion.
+    wide: false,
 };
 
 fn difference(a: &[u8], b: &[u8], wide: bool) -> (u32, f64) {

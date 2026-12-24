@@ -44,11 +44,12 @@ float compareMotion(vec2 mid,vec2 v,vec2 cam){
 }
 // A subgroup evaluates one 16x16 tile. Keep the lowest lane on tied
 // scores, including the case where every candidate is rejected.
-vec2 bestMotion(vec2 flow,float score,out float peak){
+vec4 bestMotion(vec4 flow,float score,out float peak){
     peak=subgroupMax(score);
     int id=subgroupMin(score==peak?int(gl_SubgroupInvocationID):32);
     return subgroupShuffle(flow,uint(id));
 }
+vec2 bestMotion(vec2 flow,float score,out float peak){return bestMotion(vec4(flow,0.,0.),score,peak).xy;}
 
 vec2 denseSeed(vec2 pos){
     ivec2 site=clamp(ivec2(pos*vec2(896,464)/vec2(2560,1440)),ivec2(0),ivec2(895,463));

@@ -361,7 +361,11 @@ mod tests {
     use super::*;
 
     fn support(lanes: Lanes, matrices: bool) -> Option<Support> {
-        Some(Support { lanes, matrices })
+        Some(Support {
+            lanes,
+            matrices,
+            wide: true,
+        })
     }
 
     #[test]

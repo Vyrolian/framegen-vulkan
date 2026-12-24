@@ -69,6 +69,7 @@ impl Gpu {
                     Lanes::Required
                 },
                 matrices: known && std::env::var_os("NO_MATRICES").is_none(),
+                wide: std::env::var_os("NO_WIDE").is_none(),
             };
             let mut control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
                 .subgroup_size_control(true);
