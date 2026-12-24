@@ -79,8 +79,8 @@ pub unsafe fn open(
         return Err(Status::ERROR_INITIALIZATION_FAILED);
     }
     let model = match options.algorithm {
-        Algorithm::Lossless(dll) => Some(Model::open(dll, options.allow_fp16).map_err(report)?),
-        Algorithm::OpticalFlow | Algorithm::Sleet { .. } => None,
+        Algorithm::Lossless(dll) => Ok(Model::open(dll, options.allow_fp16).map_err(report)?),
+        Algorithm::OpticalFlow { support } => Err(support),
     };
     // SAFETY: the caller supplies matching live handles and resolvers.
     unsafe {
@@ -117,8 +117,9 @@ pub unsafe fn open(
             cache: cache.as_deref(),
         };
         let started = std::time::Instant::now();
-        let Some(model) = model else {
-            return open_flow(&exchange, options);
+        let model = match model {
+            Ok(model) => model,
+            Err(support) => return open_flow(&exchange, support, options.allow_fp16),
         };
         let quality = Quality {
             inverse_scale: info.flow,
@@ -151,20 +152,11 @@ pub unsafe fn open(
 /// The contract of flow::Prepared::open.
 unsafe fn open_flow(
     exchange: &Exchange<'_>,
-    options: Options<'_>,
+    support: Support,
+    half: bool,
 ) -> Result<Option<fgvk_backend::Context>, Status> {
     let started = std::time::Instant::now();
-    let half = options.allow_fp16;
-    let model = flow::Model::select(
-        exchange.encoding,
-        exchange.extent,
-        exchange.outputs,
-        match options.algorithm {
-            Algorithm::Sleet { support, .. } => Some(support),
-            _ => None,
-        },
-        |name| std::env::var(name).ok(),
-    );
+    let model = flow::Model::select(support, |name| std::env::var(name).ok());
     let prepared = match flow::prepare(exchange, model, half) {
         Ok(prepared) => prepared,
         Err(error) => {

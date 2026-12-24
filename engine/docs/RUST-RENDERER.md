@@ -503,10 +503,10 @@ On the RTX 4060 Laptop GPU with the local DLL, 20 of 21 outputs were identical i
 
 `flow-probe` (feature `flow-probe`) generates frames from a list of raw frames and times without the C++ adapter. `FGVK_FLOW_OVERRIDE` names a folder with compiled shaders to try in place of the embedded ones. Only this probe's build reads it.
 
-`parity-probe` accepts `flow` or `sleet` instead of a DLL, a number of outputs and `fp16`. `PICTURES` names a file of raw frames. On the RTX 4060 Laptop GPU every output was identical to C++ in 48 configurations:
+`parity-probe` accepts `sleet` instead of a DLL, a number of outputs and `fp16`. `PICTURES` names a file of raw frames. On the RTX 4060 Laptop GPU every output was identical to C++ in 48 configurations:
 
 - Sleet in Fast and Quality mode, FP32 and FP16, with one, two and four outputs, on two parts of a recorded 2560×1440 game clip with fast camera turns.
-- The local model at 1280×720 and 2560×1440, and the portable model in all four encodings, with one to four outputs, motion scales 1, 2, 4 and 8, and sizes from 200×150 to 2560×1440.
+- The local and portable models, which the Rust renderer had until 2.1.0: the local model at 1280×720 and 2560×1440, and the portable model in all four encodings, with one to four outputs, motion scales 1, 2, 4 and 8, and sizes from 200×150 to 2560×1440.
 
 Four of these also ran under core and synchronization validation without a message. In runs without other load, batch times were within 1% of C++, for example 2.70 ms for both with Sleet Fast FP16 at 2× including the copies. Starting Sleet at 2× in the layer took 276 ms without the cache file and 18 to 25 ms with it. The first start of a new game, with an empty driver cache, went from 1.06 s to 0.06 s. No game, AMD GPU, HDR display or Flatpak was tested.
 

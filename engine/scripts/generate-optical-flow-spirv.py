@@ -47,6 +47,13 @@ SHADERS = (
 
 
 SLEET_SHADERS = (
+    ("canvas_in", "canvas_in", ()),
+    ("canvas_in_linear", "canvas_in", ("LINEAR",)),
+    ("canvas_in_pq", "canvas_in", ("PQ",)),
+    ("canvas_out", "canvas_out", ()),
+    ("canvas_out_high_precision", "canvas_out", ("HIGH_PRECISION",)),
+    ("canvas_out_linear", "canvas_out", ("LINEAR", "HIGH_PRECISION")),
+    ("canvas_out_pq", "canvas_out", ("PQ", "HIGH_PRECISION")),
     ("hud_detect", "hud_detect", ()),
     ("hud_infer", "hud_infer", ()),
     ("hud_infer_fp16", "hud_infer", ("USE_FP16",)),

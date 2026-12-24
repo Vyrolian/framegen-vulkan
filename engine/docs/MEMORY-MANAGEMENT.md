@@ -38,6 +38,8 @@ The compute queue reuses one transfer buffer per internal swapchain. It stores f
 
 Transfer-only images, including Native Resolution scratch images, omit image views because Vulkan does not permit them for transfer-only usage. Sampled, storage and attachment images retain their views; import/export ownership is unchanged.
 
+Outside 2560×1440 SDR8 Sleet draws the sources on a canvas. Two source canvases and a generated one, each 2560×1440 RGBA8, add 44,236,800 bytes per context before device alignment.
+
 Sleet's neural HUD passes use four pooled scratch images per context. Two 2560×1440 RGBA8 backgrounds, a 1280×720 RGBA8 mask and an 80×45 R32_UINT tile map total 33,192,000 bytes before device alignment. All output timestamps share them. Detection initializes every tile on each source pair. Inference replaces only tiles with supporting HUD evidence. Fill updates the backgrounds in place, and restoration updates each synthesized output in place. Both passes use compute read/write dependencies and read only their own pixels from the images they modify.
 
 ### Internal image pooling

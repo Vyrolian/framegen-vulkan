@@ -16,9 +16,70 @@ const HUD: vk::Extent2D = extent(2560 / 32, 1440 / 32);
 /// One fitted patch covers 4×4 cells of the quarter level.
 const STRIDE: u32 = 4;
 
+/// The size of the pictures that every shader and all weights were made for.
+const CANVAS: vk::Extent2D = extent(2560, 1440);
+
 struct Chain {
-    graph: Graph<Program>,
+    graph: Graph<&'static str>,
     fast: bool,
+}
+
+/// Stands between the model and sources of another size or encoding.
+struct Canvas {
+    /// The sources drawn on the canvas, by slot.
+    sources: [Image; 2],
+    generated: Image,
+}
+
+impl Canvas {
+    fn new(c: &mut Chain, encoding: Encoding, kept: Origin) -> Self {
+        let sources = [(); 2].map(|()| c.graph.image(CANVAS, LOW, kept));
+        let name = match encoding {
+            Encoding::Sdr8 | Encoding::SdrHighPrecision => "canvas_in",
+            Encoding::ScRgbLinear => "canvas_in_linear",
+            Encoding::Hdr10Pq => "canvas_in_pq",
+        };
+        let draw = alternate(|new| {
+            let bind = Bind {
+                sampled: &[new],
+                storage: &[sources[new]],
+            };
+            let groups = blocks(CANVAS, 8, 8);
+            c.pass(name, bind, &[Sampler::Edge], Constants::None, groups)
+        });
+        c.graph.source.push(vec![draw]);
+        Self {
+            sources,
+            generated: c.scratch(CANVAS, LOW),
+        }
+    }
+
+    /// Brings the generated canvas to the destination, with the detail that
+    /// the canvas lost.
+    fn finish(&self, c: &mut Chain, settings: &Settings, motion: Image, to: Image) -> Step {
+        let name = match settings.encoding {
+            Encoding::Sdr8 => "canvas_out",
+            Encoding::SdrHighPrecision => "canvas_out_high_precision",
+            Encoding::ScRgbLinear => "canvas_out_linear",
+            Encoding::Hdr10Pq => "canvas_out_pq",
+        };
+        let groups = blocks(settings.extent, 8, 8);
+        alternate(|new| {
+            let old = 1 - new;
+            let bind = Bind {
+                sampled: &[
+                    old,
+                    new,
+                    self.sources[old],
+                    self.sources[new],
+                    self.generated,
+                    motion,
+                ],
+                storage: &[to],
+            };
+            c.pass(name, bind, &[Sampler::Edge], Constants::Output, groups)
+        })
+    }
 }
 
 impl Chain {
@@ -39,8 +100,17 @@ impl Chain {
         constants: Constants,
         groups: vk::Extent2D,
     ) -> usize {
-        let program = Program::Sleet(name);
-        add(&mut self.graph, program, bind, samplers, constants, groups)
+        let program = name;
+        self.graph.pass(Pass {
+            program,
+            sampled: bind.sampled.to_vec(),
+            storage: bind.storage.to_vec(),
+            rewrites: false,
+            samplers: samplers.to_vec(),
+            constants,
+            groups,
+            indirect: None,
+        })
     }
 
     /// Reads and updates its storage images.
@@ -62,13 +132,14 @@ impl Chain {
     }
 }
 
-pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
-    let source = settings.extent;
-    if (source.width, source.height) != (2560, 1440) || settings.encoding != Encoding::Sdr8 {
-        return Err(Error::new("Sleet supports 2560×1440 in 8-bit SDR only"));
-    }
+pub fn build(settings: &Settings, fast: bool) -> Result<Graph<&'static str>> {
+    let source = CANVAS;
     let mut c = Chain {
-        graph: Graph::new(source, settings.encoding.format(), settings.destinations),
+        graph: Graph::new(
+            settings.extent,
+            settings.encoding.format(),
+            settings.destinations,
+        ),
         fast,
     };
     let level = |level: usize| extent(FLOW.width >> level, FLOW.height >> level);
@@ -79,6 +150,10 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
 
     // The slot of the previous source keeps its own batch's results.
     let kept = Origin::Cleared(0);
+    // Every pass works on the canvas. Sources that match it are used directly.
+    let direct = settings.extent == CANVAS && settings.encoding == Encoding::Sdr8;
+    let canvas = (!direct).then(|| Canvas::new(&mut c, settings.encoding, kept));
+    let pictures = canvas.as_ref().map_or([0, 1], |canvas| canvas.sources);
     let luma = [(); 2].map(|()| -> Vec<Image> {
         let levels = (1..LEVELS).map(|i| c.graph.image(level(i), BYTE, kept));
         levels.collect()
@@ -116,8 +191,8 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     let first_table = {
         let motion = settings.halves("motion_weights_fp32", "motion_weights_fp16");
         let confidence = settings.halves("confidence_weights_fp32", "confidence_weights_fp16");
-        let first = c.graph.table(&table(motion, true)?);
-        c.graph.table(&table(confidence, true)?);
+        let first = c.graph.table(&table(motion)?);
+        c.graph.table(&table(confidence)?);
         first
     };
     let weights = Constants::Tables(first_table, 2);
@@ -133,7 +208,7 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
             centers[new],
         ];
         let bind = Bind {
-            sampled: &[new],
+            sampled: &[pictures[new]],
             storage: &storage,
         };
         c.pass("half_luma", bind, &[Edge], none, blocks(quarter, 16, 8))
@@ -165,7 +240,7 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     // cleaned one, which every output shares.
     let detect = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new, since],
+            sampled: &[pictures[1 - new], pictures[new], since],
             storage: &[flags, clean[1 - new], clean[new], matte],
         };
         c.rewrite("hud_detect_kept", bind, Nearest, none, HUD)
@@ -173,14 +248,14 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     let name = settings.halves("hud_infer", "hud_infer_fp16");
     let infer = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new, flags],
+            sampled: &[pictures[1 - new], pictures[new], flags],
             storage: &[clean[1 - new], clean[new], matte],
         };
         c.rewrite(name, bind, Nearest, none, HUD)
     });
     let fill = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new, flags, matte],
+            sampled: &[pictures[1 - new], pictures[new], flags, matte],
             storage: &[clean[1 - new], clean[new], since],
         };
         c.rewrite("hud_fill_kept", bind, Nearest, none, HUD)
@@ -262,7 +337,13 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     let step = alternate(|new| {
         let old = 1 - new;
         let bind = Bind {
-            sampled: &[luma(old, QUARTER), luma(new, QUARTER), midpoint, old, new],
+            sampled: &[
+                luma(old, QUARTER),
+                luma(new, QUARTER),
+                midpoint,
+                pictures[old],
+                pictures[new],
+            ],
             storage: &[patch_motion, competing],
         };
         c.pass(name, bind, &[Nearest], none, blocks(patches, 16, 8))
@@ -320,7 +401,7 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     };
     let stroke = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new, dense],
+            sampled: &[pictures[1 - new], pictures[new], dense],
             storage: &[competing],
         };
         c.rewrite(name, bind, Edge, none, blocks(source, 64, 16))
@@ -348,7 +429,7 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
     );
     let relight = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new, dense, competing],
+            sampled: &[pictures[1 - new], pictures[new], dense, competing],
             storage: &[light],
         };
         // 21×23 tiles of overlay vertices, then four scene vertices each.
@@ -395,7 +476,10 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
         &[("synth_timed", 0)]
     };
     for index in 0..settings.destinations {
-        let to = Graph::<Program>::destination(index);
+        let destination = Graph::<&'static str>::destination(index);
+        let to = canvas
+            .as_ref()
+            .map_or(destination, |canvas| canvas.generated);
         let mut synthesize = |variants: &[(&'static str, usize)], constants| -> Vec<Batch> {
             let steps = variants.iter().enumerate().map(|(i, &(name, command))| {
                 vec![alternate(|new| {
@@ -416,13 +500,24 @@ pub fn build(settings: &Settings, fast: bool) -> Result<Graph<Program>> {
         let [mut halfway, mut between] = [synthesize(middle, none), synthesize(timed, time)];
         let restore = alternate(|new| {
             let bind = Bind {
-                sampled: &[1 - new, new, flags, clean[1 - new], clean[new]],
+                sampled: &[
+                    pictures[1 - new],
+                    pictures[new],
+                    flags,
+                    clean[1 - new],
+                    clean[new],
+                ],
                 storage: &[to],
             };
             c.rewrite("hud_restore", bind, Nearest, time, HUD)
         });
         halfway.push(vec![restore.clone()]);
         between.push(vec![restore]);
+        if let Some(canvas) = &canvas {
+            let last = canvas.finish(&mut c, settings, light, destination);
+            halfway.push(vec![last.clone()]);
+            between.push(vec![last]);
+        }
         c.graph.midpoint.push(halfway);
         c.graph.finish.push(between);
     }

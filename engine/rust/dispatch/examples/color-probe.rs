@@ -70,6 +70,7 @@ impl Gpu {
             .usage(usage)
             .sharing_mode(vk::SharingMode::CONCURRENT)
             .queue_family_indices(&self.families);
+        // SAFETY: this thread owns the device and every object, and waits for all work.
         unsafe { h.image(&self.device, &self.memory, &info) }.unwrap()
     }
 
@@ -79,6 +80,7 @@ impl Gpu {
             .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::CONCURRENT)
             .queue_family_indices(&self.families);
+        // SAFETY: this thread owns the device and every object, and waits for all work.
         unsafe {
             let buffer = h.buffer(&self.device, &info).unwrap();
             let needs = self.device.get_buffer_memory_requirements(buffer);
@@ -101,6 +103,7 @@ impl Gpu {
 
     unsafe fn run(&self, h: &mut Handles, lane: usize, record: impl FnOnce(vk::CommandBuffer)) {
         let d = &self.device;
+        // SAFETY: this thread owns the device and every object, and waits for all work.
         unsafe {
             let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.families[lane]);
             let info = vk::CommandBufferAllocateInfo::default()
@@ -167,6 +170,7 @@ impl Gpu {
             copy::exchange(format, own)
         };
         let both = Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
+        // SAFETY: this thread owns the device and every object, and waits for all work.
         unsafe {
             let game = self.image(&mut h, (format, empty), both);
             let middle = self.image(&mut h, between, both | Usage::SAMPLED | Usage::STORAGE);

@@ -10,7 +10,7 @@ The layer keeps one table of instances and one of devices, found by the loader's
 
 ## Instance
 
-The layer works for an instance that asks for Vulkan 1.2 or later and for `VK_KHR_surface`, in a process [with a profile](configuration.md#choosing-the-profile). For others, creation is forwarded unchanged.
+The layer works for an instance that asks for Vulkan 1.2 or later and for `VK_KHR_surface`, in a process [with a profile](configuration.md#choosing-the-profile). If the instance asks for Vulkan 1.2, the layer asks for 1.3 in its place, because the built-in model needs that of the device. For others, creation is forwarded unchanged.
 
 It adds these extensions to the request, unless the game named them:
 

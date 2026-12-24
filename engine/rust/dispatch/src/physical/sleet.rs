@@ -43,7 +43,7 @@ fn shape_ok(shape: &vk::CooperativeMatrixPropertiesKHR<'_>) -> bool {
 }
 
 impl Commands {
-    /// None if the device cannot run Sleet.
+    /// None if the device cannot run the built-in model.
     ///
     /// # Safety
     /// The instance must own this device and request Vulkan 1.3. The caller

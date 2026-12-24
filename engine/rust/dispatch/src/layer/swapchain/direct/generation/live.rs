@@ -32,6 +32,7 @@ use std::{
 
 #[derive(Clone)]
 pub(in crate::layer) struct Profiles {
+    /// None if the device cannot run the built-in model.
     pub(in crate::layer) sleet: Option<crate::backend::Support>,
     pub(in crate::layer) startup: Profile<'static>,
     settings: Arc<Settings>,
@@ -97,6 +98,12 @@ impl Profiles {
         even_grid() && selected.is_some_and(|entry| entry.profile().resources.target > 0)
     }
 
+    pub(super) fn startable(&self) -> bool {
+        let selected = self.settings.snapshot(true);
+        self.sleet.is_some()
+            || !selected.is_some_and(|entry| entry.profile().resources.optical_flow)
+    }
+
     pub(in crate::layer) fn requested(independent: bool) -> Result<Option<Self>> {
         let path = std::env::var_os(if independent {
             "FGVK_CONFIG"
@@ -120,8 +127,8 @@ impl Profiles {
     ) -> Result<crate::backend::Algorithm<'a>> {
         use crate::backend::Algorithm;
         Ok(match (resources.optical_flow, self.sleet) {
-            (true, Some(support)) => Algorithm::Sleet { support },
-            (true, None) => Algorithm::OpticalFlow,
+            (true, Some(support)) => Algorithm::OpticalFlow { support },
+            (true, None) => return Err(UNSUPPORTED),
             (false, _) => {
                 let dll = dlls.0.get(resources.dll as usize).ok_or(UNSUPPORTED)?;
                 Algorithm::Lossless(Path::new(dll.as_ref()))

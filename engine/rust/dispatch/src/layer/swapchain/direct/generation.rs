@@ -25,7 +25,7 @@ pub(super) mod color;
 use color::Color;
 use std::{io::Write, mem, path::Path, ptr, sync::Arc};
 
-use crate::backend::{Algorithm, Options};
+use crate::backend::{Algorithm, Options, Support};
 
 #[derive(Clone)]
 pub(super) struct Setup {
@@ -50,6 +50,11 @@ impl Setup {
     /// The selected profile asks for a target rate.
     pub(super) fn target(&self) -> bool {
         self.profiles.as_ref().is_some_and(Profiles::target)
+    }
+
+    /// The device can run the selected model.
+    pub(super) fn startable(&self) -> bool {
+        self.profiles.as_ref().is_none_or(Profiles::startable)
     }
 
     pub(super) unsafe fn new(
@@ -752,7 +757,9 @@ impl Exchange {
                 lighter: false,
                 target: 0,
             },
-            Algorithm::OpticalFlow,
+            Algorithm::OpticalFlow {
+                support: Support::PLAIN,
+            },
         )
         .map(Box::new)
         .map(Self::Scripted)

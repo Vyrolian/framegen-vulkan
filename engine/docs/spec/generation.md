@@ -71,14 +71,8 @@ A model is plain data. Tests check it without a GPU.
 
 | Word | Value |
 | --- | --- |
-| 4 | 2 for scRGB and HDR10, else 0 |
-| 5 | 1 for scRGB and HDR10, else 0 |
-| 6 | One divided by the flow scale. 1.0 for the built-in models |
 | 7 | The position in time, a float |
-| 8 | 0.5 |
 | others | 0 |
-
-**HDR10.** The models work in linear light. A pass converts each new source from PQ to linear, and a last pass converts the output back.
 
 **Memory.** Images are placed in shared blocks. A new block has four times the size of the image that needs it, at least 4 MiB and at most 32 MiB. A larger image gets a block of its own size.
 
@@ -87,12 +81,12 @@ A model is plain data. Tests check it without a GPU.
 ## Which model runs
 
 ```text
-Lossless Scaling selected                     -> the models of the user's DLL
-else Sleet supported, 8 bit SDR, 2560×1440    -> Sleet, fast unless FGVK_SLEET_FAST=0
-else 8 bit SDR and one output per source      -> portable with the local motion network,
-                                                 unless FGVK_LOCAL_FLOW=0
-else                                          -> portable
+Lossless Scaling selected  -> the models of the user's DLL
+else Sleet supported       -> Sleet, fast unless FGVK_SLEET_FAST=0
+else                       -> no generated frames
 ```
+
+Sleet is the only built-in model. It takes every size, every encoding and one to four outputs. If the device cannot run it, the game gets a native swapchain and the log says why. The same happens to a live change to it: the running model stays.
 
 **Sleet is supported** on a device of any vendor with Vulkan 1.3 whose compute stage supports basic, arithmetic, shuffle and relative shuffle operations in subgroups of 32. The shaders count on exactly 32 invocations:
 
@@ -104,19 +98,37 @@ else                                          -> portable
 
 The 16-bit variants also need cooperative matrices of 16×16×16 with 16-bit floats throughout, in subgroup scope, and the Vulkan memory model with device scope. On a device without them Sleet runs in full precision even if the profile allows FP16.
 
-"One output per source" means the generator's capacity, not the current multiplier: a generator built for more outputs keeps its model when the multiplier is lowered.
+## Sleet, the built-in model
 
-## The built-in models
-
-Both models follow the same plan. Brightness pyramids of the two sources are compared from coarse to fine. That gives one motion for each 8×8 block. Small patches refine it to parts of a pixel. A small network or a filter then turns the patch motions into a dense field. Synthesis reads both sources along the field and blends them. The user interface is found separately, because it must stay in place while the scene moves behind it.
+Brightness pyramids of the two sources are compared from coarse to fine. That gives one motion for each 8×8 block. Small patches refine it to parts of a pixel. A small network or a filter then turns the patch motions into a dense field. Synthesis reads both sources along the field and blends them. The user interface is found separately, because it must stay in place while the scene moves behind it.
 
 Motion is found once for each pair of sources, symmetrically around the middle. All outputs share it.
 
-In the tables, *new* and *old* are the two sources, L*n* is the pyramid level *n*, and `/n` divides a size by *n* and rounds up. Pairs of names in one row run together.
+In the tables, *new* and *old* are the two sources or their canvases, L*n* is the pyramid level *n*, and `/n` divides a size by *n* and rounds up. Pairs of names in one row run together.
 
-### Sleet
+### The canvas
 
-The motion grid is 3584×1856 for a 2560×1440 source, so that all levels have whole sizes. L1 is 1792×928, L2 896×464, down to L6 at 56×29.
+The shaders and all weights were made for pictures of 2560×1440 in 8 bit SDR. A source like that is used directly. Any other source is first drawn on a *canvas* of this size and format, the whole model works on the canvases, and a last pass brings the generated canvas back.
+
+| Part | Pass | Reads | Writes |
+| --- | --- | --- | --- |
+| Source, before all others | `canvas_in`, `_linear` for scRGB, `_pq` for HDR10 | new | Canvas of its slot, kept for the next pair |
+| Finish, after all others | `canvas_out`, `_high_precision`, `_linear`, `_pq` | Both sources, both canvases, generated canvas, motion of the vertices, position | Destination |
+
+`canvas_in` stretches the source to the canvas, also if the shape differs. If a side of the source is longer than that of the canvas, it averages four samples spread over the texels that the pixel covers. SDR values are used as they are. HDR light has no upper end, so with `n` in nits a channel becomes `sign(n)·(|n| / (|n| + 200))^(1/2.2)`, limited to 0 to 1. This gives dark and ordinary tones most of the 256 steps, and the motion search sees about what an SDR picture would show.
+
+`canvas_out` must not lose the size, the precision or the range of the game's picture. For every pixel of the destination, `aim` is the colour of the generated canvas. The pass looks where that colour came from:
+
+1. The places to look at are the pixel itself in both sources, with a share of 0.25, and the places where the four motion vertices around it lead in both sources, with their bilinear shares. Each gives three candidates: the old source, the new one, and the mix of both by the position in time. A candidate is a colour on the canvas and the colour in the source at the same place.
+2. Its weight is `share / (e + 0.00003)`, where `e` is the squared distance of its canvas colour from `aim`. `native` and `drawn` are the weighted means of the source colours and of the canvas colours. Means are taken of differences from one sample, so that a still picture comes back bit for bit.
+3. `rest = aim - drawn` is what no candidate explains. Below a length of 0.03 it is only the blur of the canvas and is dropped. From there to 0.08 it fades in and is added to `native` on the canvas scale, because the model changed the colour on purpose.
+4. If even the best candidate with a share above 0.05 is far off, the colour was filled in by the model. From `e` = 0.01 to 0.06 the result changes over from `native` to `aim`.
+
+So nearly every pixel is made of the game's own pixels at full size and precision, and the canvas only decides which ones.
+
+### The passes
+
+The motion grid is 3584×1856 for the 2560×1440 canvas, so that all levels have whole sizes. L1 is 1792×928, L2 896×464, down to L6 at 56×29.
 
 The motion comes from a tile search that goes from L6 down to L2.
 
@@ -143,8 +155,8 @@ The motion comes from a tile search that goes from L6 down to L2.
 | Output | `fit_vertices` | Dense and competing motion, position | Motion at 321×181 vertices |
 | | `synth_select`, together with `fit_vertices`, fast model only | Scene class, side panels | Group counts for the parts of the synthesis |
 | | `relight` | Sources, dense and competing motion, position | Exposure and fixed marks, in the same image |
-| Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination |
-| | `hud_restore` | Sources, flags, cleaned sources, position | Destination, interface put back |
+| Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination or generated canvas |
+| | `hud_restore` | Sources, flags, cleaned sources, position | The same, interface put back |
 
 - `coarse_scale` and `half_search` alternate, from L6 down to L2. They are described [below](#the-tile-search).
 - The coarse levels are small and each waits for the one before, so they leave much of the GPU unused. The passes that need no motion run beside them. They must keep their own order, and no pass may write an image that another pass beside it touches.
@@ -198,30 +210,6 @@ The vectors belong to places in the new source, but the picture between the sour
 #### Between moving and not moving
 
 Where the motion is doubtful, the pixel may be nearer to the truth if nothing moves. The fast synthesis mixes the moving picture with the plain average of both sources at the same place. *Error* is the mean colour difference between the two moved samples, weighted like the samples themselves, and *still* is the difference between the two unmoved ones, both from 0 to 1. The unmoved share is `max(0, error - still)` divided by the difference between the two results, and at most 0.65. Bright or strongly coloured strokes that are the same in both sources can raise the share up to one, so thin letters stay whole. For a position other than the middle the share shrinks with the distance from it, down to zero at either source.
-
-### The portable model
-
-It works at every size, colour encoding and number of outputs, on every vendor. The motion grid is twice the source size (`FGVK_FLOW_SCALE` selects 1, 2, 4 or 8). L1 to L3 round up, L4 to L6 round down, at least one texel.
-
-| Part | Pass | Reads | Writes |
-| --- | --- | --- | --- |
-| Source | `half_luma`, `down_luma3` | As above | L1 to L6 |
-| Pair | `coarse_wide_search` | L6 of both | Vectors of L6, one per 8×8 texels |
-| | `coarse_scale` and `half_search` in turn, from L6 down to L2 | L*n* of both, vectors of the level above | Vectors of L*n* |
-| | `coarse_filter` | Vectors of L2 | Filtered field |
-| | `fine_search` | L2 and sources of both, filtered field | Vectors of L1 |
-| | `half_midpoint` | L1 of both, vectors | Midpoint motion |
-| | `full_fit_sdr8`, or `full_fit` | L2 of both, midpoint motion | Patch motion |
-| | `support` (SDR, no local network) | Patch motion, L2 of old | Guide |
-| | `source_patch` (not 8 bit SDR) | L2 of both, midpoint motion | Guide |
-| | `local_flow` with the local network | L2 and L1 of both, patch motion, weights | Dense field |
-| | `aggregate_motion_trust`, or `aggregate_motion` | The same, guide | Dense field, competing motion |
-| | `hud_work`, `hud_near`, `hud_gate`, `hud_distance_rows`, `hud_distance_cols` | Interface counters | Distance of each pixel and tile to the interface |
-| Finish | `synth_plain…` or `local_evidence` | Sources, motion, guide, distances | Destination, updated interface counters |
-| | `synth_hud…` or `local_hud` | The same, near distances | Destination around the interface |
-
-- Patches are 4×4 cells of L2 apart for 8 bit SDR and 3×3 for the other encodings, whose guide was made for more overlap.
-- The interface counters count for each pixel how long it stood still. Only the first output of a set updates them.
 
 ## The Lossless Scaling model
 

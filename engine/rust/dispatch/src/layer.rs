@@ -19,7 +19,6 @@ type Alloc<'a> = *const vk::AllocationCallbacks<'a>;
 struct Instance {
     lower: loader::Instance,
     origins: surface::Origins,
-    version: u32,
     private_probe: bool,
     independent: bool,
     profiles: Option<swapchain::Profiles>,
@@ -267,7 +266,7 @@ unsafe extern "system" fn create_instance(
         // SAFETY: the loader supplies a live create description, names and
         // application metadata, a writable link cursor and the output slot.
         unsafe {
-            let version = (*info)
+            let mut version = (*info)
                 .p_application_info
                 .as_ref()
                 .map_or(0, |app| app.api_version);
@@ -317,6 +316,15 @@ unsafe extern "system" fn create_instance(
             };
             let independent = independent && (!launcher || profiles.is_some());
             let requested = requested.filter(|_| independent);
+            // The built-in model needs Vulkan 1.3 from the device. The game
+            // may ask for less, so ask for it in the game's place.
+            let mut request = *info;
+            let mut application = (*info).p_application_info.as_ref().copied();
+            if let Some(app) = application.as_mut().filter(|_| independent) {
+                app.api_version = version.max(vk::API_VERSION_1_3);
+                version = app.api_version;
+                request.p_application_info = app;
+            }
             // Global enumeration is not a command on the next layer's
             // partially initialized instance. Borrow the loader directly and
             // keep its handle alive throughout synchronous creation.
@@ -334,7 +342,7 @@ unsafe extern "system" fn create_instance(
                     .map(|symbol| *symbol)
             });
             crate::extensions::create_instance(
-                info,
+                &request,
                 alloc,
                 output,
                 !launcher || independent,
@@ -363,7 +371,6 @@ unsafe extern "system" fn create_instance(
                         Instance {
                             lower,
                             origins: surface::Origins::new(independent),
-                            version,
                             private_probe,
                             independent,
                             profiles,
@@ -469,7 +476,7 @@ unsafe extern "system" fn create_device(
                 return Status::ERROR_FEATURE_NOT_PRESENT;
             }
             // A game that starts with Lossless Scaling can change to it later.
-            let sleet = (launcher && state.version >= vk::API_VERSION_1_3)
+            let sleet = managed
                 .then(|| state.commands.sleet_support(&state.lower, &caps, fp16))
                 .flatten();
             if let Some(profile) = profiles.as_mut() {

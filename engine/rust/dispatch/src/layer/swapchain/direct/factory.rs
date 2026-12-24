@@ -301,6 +301,14 @@ impl Factory {
         if self.foreign.load(Ordering::Acquire) {
             return Err(UNSUPPORTED);
         }
+        if !self
+            .backend
+            .as_ref()
+            .is_none_or(generation::Setup::startable)
+        {
+            let _ = writeln!(std::io::stderr(), "framegen-vulkan: this GPU or its driver cannot run the built-in optical flow, which needs Vulkan 1.3 and subgroups of 32. Select Lossless Scaling and restart the game");
+            return Err(UNSUPPORTED);
+        }
         if self.independent {
             generation::color::Color::classify(app, state.origins.wine_wayland(app.surface))?;
         } else if !matches!(

@@ -5,7 +5,7 @@ use ash::vk::{
     self, AccessFlags as Access, ImageLayout as Layout, ImageUsageFlags as Usage,
     MemoryPropertyFlags as Memory, PipelineStageFlags as Stage, Result as Status,
 };
-use fgvk_dispatch::backend::{Algorithm, Attach, Encoding, Options, Provider};
+use fgvk_dispatch::backend::{Algorithm, Attach, Encoding, Options, Provider, Support};
 use fgvk_policy::Plan;
 use std::{
     ffi::{c_char, CStr},
@@ -499,7 +499,9 @@ fn main() -> Result<(), Status> {
         ("lossless" | "lossless-fp16", None) | (_, Some(_)) => {
             return Err(Status::ERROR_INITIALIZATION_FAILED)
         }
-        _ => Algorithm::OpticalFlow,
+        _ => Algorithm::OpticalFlow {
+            support: Support::PLAIN,
+        },
     };
     let encoding = match case {
         "sdr" | "sdr-fp16" | "lossless" | "lossless-fp16" => Encoding::Sdr8,

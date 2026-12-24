@@ -20,37 +20,11 @@ fn settings(width: u32, height: u32, encoding: Encoding, outputs: usize) -> Sett
     }
 }
 
-fn check(settings: &Settings, model: Model) {
-    let graph = build(settings, model).unwrap();
+fn check(settings: &Settings, fast: bool) {
+    let graph = sleet::build(settings, fast).unwrap();
     crate::graph::tests::check(&graph);
     programs(&graph).unwrap();
     assert_eq!(graph.finish.len(), settings.destinations);
-}
-
-#[test]
-fn every_portable_graph_is_ordered_and_matches_its_shaders() {
-    for half in [false, true] {
-        for encoding in ENCODINGS {
-            for (width, height) in [(2560, 1440), (1366, 768), (641, 359), (1, 1)] {
-                for (outputs, scale) in [(1, 2), (3, 2), (4, 1), (2, 8)] {
-                    let settings = Settings {
-                        half,
-                        ..settings(width, height, encoding, outputs)
-                    };
-                    check(
-                        &settings,
-                        Model::Portable {
-                            local: false,
-                            scale,
-                        },
-                    );
-                    if encoding == Encoding::Sdr8 && outputs == 1 {
-                        check(&settings, Model::Portable { local: true, scale });
-                    }
-                }
-            }
-        }
-    }
 }
 
 const NATIVE: Support = Support {
@@ -62,97 +36,58 @@ const REQUIRED: Support = Support {
     matrices: false,
 };
 
-/// The shaders in this tree may belong to an older Sleet than the graph.
-fn sleet_is_current() -> bool {
-    SLEET.iter().any(|(name, _)| *name == "hud_infer")
-}
-
 #[test]
-fn every_sleet_graph_is_ordered_and_matches_its_shaders() {
-    if !sleet_is_current() {
-        return;
-    }
+fn every_graph_is_ordered_and_matches_its_shaders() {
     for half in [false, true] {
         for fast in [false, true] {
             for outputs in 1..=4 {
-                let settings = Settings {
-                    half,
-                    ..settings(2560, 1440, Encoding::Sdr8, outputs)
-                };
-                check(
-                    &settings,
-                    Model::Sleet {
-                        fast,
-                        support: NATIVE,
-                    },
-                );
+                for encoding in ENCODINGS {
+                    for (width, height) in [(2560, 1440), (3840, 2160), (641, 359), (1, 1)] {
+                        let settings = Settings {
+                            half,
+                            ..settings(width, height, encoding, outputs)
+                        };
+                        check(&settings, fast);
+                    }
+                }
             }
         }
     }
 }
 
+/// Such pictures already are what the model works on.
 #[test]
-fn sleet_refuses_other_images() {
-    for (width, height, encoding) in [
-        (1920, 1080, Encoding::Sdr8),
-        (2560, 1440, Encoding::Hdr10Pq),
-    ] {
-        let settings = settings(width, height, encoding, 1);
-        assert!(build(
-            &settings,
-            Model::Sleet {
-                fast: true,
-                support: NATIVE
-            }
-        )
-        .is_err());
-    }
+fn only_other_sizes_and_encodings_go_through_the_canvas() {
+    let drawn = |width, height, encoding| {
+        let graph = sleet::build(&settings(width, height, encoding, 1), true).unwrap();
+        let mut names = graph.passes.iter().map(|pass| pass.program);
+        names.any(|name| name.starts_with("canvas"))
+    };
+    assert!(!drawn(2560, 1440, Encoding::Sdr8));
+    assert!(drawn(1920, 1080, Encoding::Sdr8));
+    assert!(drawn(2560, 1440, Encoding::SdrHighPrecision));
+    assert!(drawn(2560, 1440, Encoding::Hdr10Pq));
 }
 
 #[test]
-fn the_model_follows_the_images_and_the_overrides() {
-    let select = |encoding, width, outputs, sleet, set: &'static [(&str, &str)]| {
-        Model::select(encoding, extent(width, 1440), outputs, sleet, |name| {
-            let found = set.iter().find(|(known, _)| *known == name);
-            found.map(|(_, value)| value.to_string())
+fn the_full_model_is_a_diagnostic_choice() {
+    let select = |value: Option<&'static str>| {
+        Model::select(NATIVE, |name| {
+            assert_eq!(name, "FGVK_SLEET_FAST");
+            value.map(str::to_owned)
         })
     };
-    let [native, required] = [NATIVE, REQUIRED].map(Some);
-    let sdr = Encoding::Sdr8;
-    let portable = |local, scale| Model::Portable { local, scale };
-    assert_eq!(
-        select(sdr, 2560, 1, native, &[]),
-        Model::Sleet {
-            fast: true,
-            support: NATIVE
-        }
-    );
-    assert_eq!(
-        select(sdr, 2560, 4, required, &[("FGVK_SLEET_FAST", "0")]),
-        Model::Sleet {
-            fast: false,
-            support: REQUIRED
-        }
-    );
-    assert_eq!(select(sdr, 2560, 1, None, &[]), portable(true, 2));
-    assert_eq!(select(sdr, 1920, 1, native, &[]), portable(true, 2));
-    assert_eq!(select(sdr, 1920, 2, native, &[]), portable(false, 2));
-    let off = &[("FGVK_LOCAL_FLOW", "0"), ("FGVK_FLOW_SCALE", "4")];
-    assert_eq!(select(sdr, 1920, 1, native, off), portable(false, 4));
-    let odd = &[("FGVK_FLOW_SCALE", "3")];
-    assert_eq!(
-        select(Encoding::Hdr10Pq, 2560, 1, native, odd),
-        portable(false, 2)
-    );
+    assert!(select(None).fast && select(Some("1")).fast);
+    assert!(!select(Some("0")).fast);
 }
 
 #[test]
-fn sleet_without_matrices_uses_full_precision() {
-    let sleet = |support| Model::Sleet {
+fn a_device_without_matrices_uses_full_precision() {
+    let model = |support| Model {
         fast: true,
         support,
     };
-    assert!(sleet(NATIVE).half(true) && !sleet(NATIVE).half(false));
-    assert!(!sleet(REQUIRED).half(true));
-    assert!(sleet(REQUIRED).describe(true, 1).contains("fp32"));
+    assert!(model(NATIVE).half(true) && !model(NATIVE).half(false));
+    assert!(!model(REQUIRED).half(true));
+    assert!(model(REQUIRED).describe(true, 1).contains("fp32"));
 }

@@ -48,9 +48,8 @@ pub struct Attach {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algorithm<'a> {
-    OpticalFlow,
-    /// The device has been provisioned for the provider’s Sleet path.
-    Sleet {
+    /// The device has been provisioned with what the support says.
+    OpticalFlow {
         support: Support,
     },
     Lossless(&'a Path),
@@ -84,8 +83,7 @@ impl Options<'_> {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
         let (algorithm, dll, dll_size) = match self.algorithm {
-            Algorithm::Sleet { .. } => (2, ptr::null(), 0),
-            Algorithm::OpticalFlow => (0, ptr::null(), 0),
+            Algorithm::OpticalFlow { .. } => (2, ptr::null(), 0),
             Algorithm::Lossless(path) => {
                 let bytes = path.as_os_str().as_encoded_bytes();
                 if bytes.is_empty() || bytes.contains(&0) {
@@ -153,7 +151,9 @@ impl Provider {
             encoding: Encoding::Sdr8,
             shader_float16: false,
             allow_fp16: false,
-            algorithm: Algorithm::OpticalFlow,
+            algorithm: Algorithm::OpticalFlow {
+                support: Support::PLAIN,
+            },
         };
         // SAFETY: the controlled SDR diagnostic requires no optional features.
         unsafe { self.attach_with(info, options) }
@@ -337,7 +337,9 @@ mod tests {
         encoding: Encoding::Sdr8,
         shader_float16: false,
         allow_fp16: false,
-        algorithm: Algorithm::OpticalFlow,
+        algorithm: Algorithm::OpticalFlow {
+            support: Support::PLAIN,
+        },
     };
 
     #[test]
@@ -363,7 +365,7 @@ mod tests {
                 }
                 .parameters()
                 .unwrap();
-                assert_eq!((p.encoding, p.algorithm), (tag, 0));
+                assert_eq!((p.encoding, p.algorithm), (tag, 2));
                 assert_eq!(
                     (p.shader_float16, p.allow_fp16),
                     (shader_float16.into(), allow_fp16.into())

@@ -6,7 +6,7 @@
 //! parity-probe ADAPTER MODEL WIDTH HEIGHT ENCODING SCALE quality|performance
 //!     [attach.capacity as usizePUTS [fp16]]
 //!
-//! MODEL is the path of a Lossless.dll, `flow` or `sleet`. PICTURES may name
+//! MODEL is the path of a Lossless.dll or `sleet`. PICTURES may name
 //! a file of raw frames in the chosen size and format, and SKIP how many of
 //! them to leave out. Otherwise a drawn scene moves.
 #[path = "support/gpu.rs"]
@@ -256,8 +256,7 @@ fn main() {
     let outputs = rest.first().map_or(4, |n| n.parse().unwrap());
     let fp16 = rest.get(1).is_some_and(|word| word == "fp16");
     let algorithm = match model.as_str() {
-        "flow" => Algorithm::OpticalFlow,
-        "sleet" => Algorithm::Sleet { support: NVIDIA },
+        "sleet" => Algorithm::OpticalFlow { support: NVIDIA },
         dll => Algorithm::Lossless(Path::new(dll)),
     };
     let encoding = match encoding.as_str() {
@@ -277,7 +276,11 @@ fn main() {
         allow_fp16: fp16,
         algorithm,
     };
-    let gpu = Gpu::open(extent, fp16, matches!(algorithm, Algorithm::Sleet { .. }));
+    let gpu = Gpu::open(
+        extent,
+        fp16,
+        matches!(algorithm, Algorithm::OpticalFlow { .. }),
+    );
     // SAFETY: a single-threaded diagnostic that owns every handle it uses.
     unsafe {
         let provider = Arc::new(Provider::load(Path::new(adapter)).expect("adapter"));
