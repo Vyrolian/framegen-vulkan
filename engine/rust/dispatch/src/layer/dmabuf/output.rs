@@ -4,7 +4,7 @@
 //! A ring of exported images that replaces one swapchain's lower images.
 use super::{
     drm::Object,
-    wire::{Buffer, Commit, Import, Plane, Settled, Timeline},
+    wire::{Buffer, Commit, Plane, Settled, Timeline},
     Result, Transport, FAILED,
 };
 use crate::private::Private;
@@ -63,7 +63,6 @@ struct Use {
 }
 
 struct State {
-    import: Import,
     uses: Vec<Use>,
     head: usize,
     point: u64,
@@ -124,7 +123,6 @@ impl Output {
             modifier: 0,
             extent: setup.extent,
             state: Mutex::new(State {
-                import: transport.wire.import(),
                 uses: vec![Use::default(); setup.count],
                 head: 0,
                 point: 0,
@@ -229,8 +227,7 @@ impl Output {
                     modifier: chosen.drm_format_modifier,
                 };
                 self.modifier = plane.modifier;
-                let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-                slot.buffer = Some(state.import.buffer(&self.transport.wire, plane)?);
+                slot.buffer = Some(self.transport.wire.buffer(plane)?);
                 slot.release = Some(Shared::new(&self.transport)?);
                 let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SYNC);
                 let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
@@ -376,7 +373,6 @@ impl Output {
                 let file = unsafe { OwnedFd::from_raw_fd(fd) };
                 binary.import(&file) && ready.object.append(point, binary)
             };
-        state.import.discard();
         let committed = attached
             && self.transport.wire.commit(Commit {
                 buffer,

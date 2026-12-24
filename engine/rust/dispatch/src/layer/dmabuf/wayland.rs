@@ -14,9 +14,11 @@ use std::{
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
+        mpsc::{channel, RecvTimeoutError, Sender},
         Arc, Mutex, PoisonError,
     },
     thread::JoinHandle,
+    time::Duration,
 };
 use wayland_client::{
     backend::{Backend, ObjectId},
@@ -77,6 +79,8 @@ delegate_noop!(Events: WpLinuxDrmSyncobjSurfaceV1);
 delegate_noop!(Events: WpLinuxDrmSyncobjTimelineV1);
 delegate_noop!(Events: WpTearingControlManagerV1);
 delegate_noop!(Events: WpTearingControlV1);
+// Explicit points replace the implicit release events.
+delegate_noop!(Events: ignore WlBuffer);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Events {
     fn event(
@@ -148,6 +152,26 @@ impl Dispatch<ZwpLinuxDmabufV1, ()> for Events {
             }
         }
     }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, Sender<Option<WlBuffer>>> for Events {
+    fn event(
+        _: &mut Self,
+        _: &ZwpLinuxBufferParamsV1,
+        event: zwp_linux_buffer_params_v1::Event,
+        answer: &Sender<Option<WlBuffer>>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let _ = answer.send(match event {
+            zwp_linux_buffer_params_v1::Event::Created { buffer } => Some(buffer),
+            _ => None,
+        });
+    }
+
+    event_created_child!(Events, ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (WlBuffer, ()),
+    ]);
 }
 
 impl Dispatch<WpPresentationFeedback, (Arc<Settled>, u64)> for Events {
@@ -328,12 +352,31 @@ impl Wire {
         Timeline(sync.import_timeline(object.as_fd(), &self.queue, ()))
     }
 
-    pub fn import(&self) -> Import {
-        let queue = self.connection.new_event_queue();
-        Import {
-            queue,
-            state: Imported::default(),
-        }
+    /// The compositor can refuse the image without a protocol error.
+    pub fn buffer(&self, plane: Plane) -> Result<Buffer> {
+        let format = fourcc(plane.format).ok_or(Status::ERROR_FORMAT_NOT_SUPPORTED)?;
+        let (answer, answered) = channel();
+        let params = self.globals.dmabuf.create_params(&self.queue, answer);
+        let (high, low) = halves(plane.modifier);
+        params.add(plane.file.as_fd(), 0, plane.offset, plane.pitch, high, low);
+        params.create(
+            plane.extent.width as i32,
+            plane.extent.height as i32,
+            format,
+            zwp_linux_buffer_params_v1::Flags::empty(),
+        );
+        let _ = self.connection.flush();
+        // Only the reader may read the socket. A second one can miss an event
+        // that the first just took, and then waits forever.
+        let result = loop {
+            match answered.recv_timeout(Duration::from_millis(50)) {
+                Ok(buffer) => break buffer.map(Buffer).ok_or(FAILED),
+                Err(RecvTimeoutError::Timeout) if self.alive() => {}
+                Err(_) => break Err(Status::ERROR_SURFACE_LOST_KHR),
+            }
+        };
+        params.destroy();
+        result
     }
 
     pub fn commit(
@@ -425,62 +468,5 @@ fn read(queue: &mut EventQueue<Events>, events: &mut Events, stop: &OwnedFd) {
                 if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(_) => return,
         }
-    }
-}
-
-/// Buffers of one swapchain. Their queue lives as long as they do.
-pub(super) struct Import {
-    queue: EventQueue<Imported>,
-    state: Imported,
-}
-
-#[derive(Default)]
-struct Imported {
-    buffer: Option<WlBuffer>,
-}
-
-delegate_noop!(Imported: ignore WlBuffer);
-
-impl Dispatch<ZwpLinuxBufferParamsV1, ()> for Imported {
-    fn event(
-        state: &mut Self,
-        _: &ZwpLinuxBufferParamsV1,
-        event: zwp_linux_buffer_params_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let zwp_linux_buffer_params_v1::Event::Created { buffer } = event {
-            state.buffer = Some(buffer);
-        }
-    }
-
-    event_created_child!(Imported, ZwpLinuxBufferParamsV1, [
-        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (WlBuffer, ()),
-    ]);
-}
-
-impl Import {
-    /// The compositor can refuse the buffer without a protocol error.
-    pub fn buffer(&mut self, wire: &Wire, plane: Plane) -> Result<Buffer> {
-        let format = fourcc(plane.format).ok_or(Status::ERROR_FORMAT_NOT_SUPPORTED)?;
-        let params = wire.globals.dmabuf.create_params(&self.queue.handle(), ());
-        let (high, low) = halves(plane.modifier);
-        params.add(plane.file.as_fd(), 0, plane.offset, plane.pitch, high, low);
-        params.create(
-            plane.extent.width as i32,
-            plane.extent.height as i32,
-            format,
-            zwp_linux_buffer_params_v1::Flags::empty(),
-        );
-        let answered = self.queue.roundtrip(&mut self.state);
-        params.destroy();
-        answered.map_err(|_| Status::ERROR_SURFACE_LOST_KHR)?;
-        self.state.buffer.take().map(Buffer).ok_or(FAILED)
-    }
-
-    /// Discard the implicit release events, which explicit points replace.
-    pub fn discard(&mut self) {
-        let _ = self.queue.dispatch_pending(&mut self.state);
     }
 }

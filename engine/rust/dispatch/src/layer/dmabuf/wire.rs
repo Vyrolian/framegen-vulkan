@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 //! What direct output needs from a window, on Wayland and on X11.
-use super::{wayland, x11, Result, FAILED};
+use super::{wayland, x11, Result};
 use ash::vk::{self, Result as Status};
 use std::{
     os::fd::OwnedFd,
@@ -79,12 +79,6 @@ pub(super) enum Buffer {
     X11(x11::Object),
 }
 
-/// Makes the buffers of one swapchain.
-pub(super) enum Import {
-    Wayland(wayland::Import),
-    X11,
-}
-
 /// One attached image with its two synchronization points.
 pub(super) struct Commit<'a> {
     pub buffer: &'a Buffer,
@@ -140,11 +134,12 @@ impl Wire {
         })
     }
 
-    pub fn import(&self) -> Import {
-        match self {
-            Self::Wayland(wire) => Import::Wayland(wire.import()),
-            Self::X11(_) => Import::X11,
-        }
+    /// The desktop can refuse the image.
+    pub fn buffer(&self, plane: Plane) -> Result<Buffer> {
+        Ok(match self {
+            Self::Wayland(wire) => Buffer::Wayland(wire.buffer(plane)?),
+            Self::X11(wire) => Buffer::X11(wire.buffer(plane)?),
+        })
     }
 
     pub fn commit(&self, commit: Commit<'_>) -> bool {
@@ -168,25 +163,6 @@ impl Wire {
                 Timeline::X11(release),
             ) => wire.commit(buffer, [ready, release], point, tearing, feedback),
             _ => false,
-        }
-    }
-}
-
-impl Import {
-    /// The desktop can refuse the image.
-    pub fn buffer(&mut self, wire: &Wire, plane: Plane) -> Result<Buffer> {
-        match (self, wire) {
-            (Self::Wayland(import), Wire::Wayland(wire)) => {
-                import.buffer(wire, plane).map(Buffer::Wayland)
-            }
-            (Self::X11, Wire::X11(wire)) => Ok(Buffer::X11(wire.buffer(plane)?)),
-            _ => Err(FAILED),
-        }
-    }
-
-    pub fn discard(&mut self) {
-        if let Self::Wayland(import) = self {
-            import.discard();
         }
     }
 }
