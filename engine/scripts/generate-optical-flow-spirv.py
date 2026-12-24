@@ -47,13 +47,6 @@ SHADERS = (
 
 
 SLEET_SHADERS = (
-    ("canvas_in", "canvas_in", ()),
-    ("canvas_in_linear", "canvas_in", ("LINEAR",)),
-    ("canvas_in_pq", "canvas_in", ("PQ",)),
-    ("canvas_out", "canvas_out", ()),
-    ("canvas_out_high_precision", "canvas_out", ("HIGH_PRECISION",)),
-    ("canvas_out_linear", "canvas_out", ("LINEAR", "HIGH_PRECISION")),
-    ("canvas_out_pq", "canvas_out", ("PQ", "HIGH_PRECISION")),
     ("hud_detect", "hud_detect", ()),
     ("hud_infer", "hud_infer", ()),
     ("hud_infer_fp16", "hud_infer", ("USE_FP16",)),
@@ -102,6 +95,16 @@ SLEET_SHADERS = (
     ("synth_plain_other", "synth_forward_guide", ("EVIDENCE", "SLEET_FAST", "PART=REST_AND_TURN")),
     ("synth_timed_ordinary", "synth_forward_guide", ("TIMED", "SLEET_FAST", "PART=ORDINARY")),
     ("synth_timed_other", "synth_forward_guide", ("TIMED", "SLEET_FAST", "PART=REST_AND_TURN")),
+)
+# The passes that write pictures, for pictures of more than 8 bits.
+SLEET_SHADERS += tuple(
+    (f"{name}_high", source, (*defines, "HIGH_PRECISION"))
+    for name, source, defines in SLEET_SHADERS
+    if name in (
+        "hud_detect_kept", "hud_infer", "hud_infer_fp16", "hud_fill_kept", "hud_restore",
+        "synth_plain_evidence", "synth_plain_evidence_pan", "synth_plain_ordinary", "synth_plain_turn",
+        "synth_plain_rest", "synth_plain_other", "synth_timed", "synth_timed_ordinary", "synth_timed_other",
+    )
 )
 
 

@@ -8,6 +8,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
+#include "transfer.glsl"
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=0) uniform Constants { layout(offset=28) float timestamp; };
 layout(binding=16) uniform sampler nearestEdge;
@@ -31,9 +32,9 @@ float motionSupport(vec2 uv,vec2 flow){
     vec2 sum=vec2(0.),sq=vec2(0.);
     for(int k=int(gl_SubgroupInvocationID);k<49;k+=32){
         vec2 p=uv+vec2(k%7-3,k/7-3)*6.*pixel;
-        vec3 a=textureLod(first,p+TO_FIRST(flow),0).rgb;
-        vec3 b=textureLod(last,p-TO_LAST(flow),0).rgb;
-        vec3 atRest=textureLod(first,p,0).rgb-textureLod(last,p,0).rgb;
+        vec3 a=LOOK(first,p+TO_FIRST(flow));
+        vec3 b=LOOK(last,p-TO_LAST(flow));
+        vec3 atRest=LOOK(first,p)-LOOK(last,p);
         vec2 r=vec2(dot(atRest,vec3(1./3.)),dot(a-b,vec3(1./3.)));
         sum+=r;
         sq+=r*r;
@@ -57,8 +58,8 @@ vec2 refineLight(vec2 uv,vec2 flow,float stepSize){
         vec2 a=q+TO_FIRST(flow*pixel), b=q-TO_LAST(flow*pixel);
         vec2 dx=vec2(stepSize*pixel.x,0.),dy=vec2(0.,stepSize*pixel.y);
         vec3 l=vec3(1./3.);
-        vec3 u=vec3(dot(textureLod(first,a,0).rgb,l),dot(textureLod(first,a+dx,0).rgb,l),dot(textureLod(first,a+dy,0).rgb,l));
-        vec3 v=vec3(dot(textureLod(last,b,0).rgb,l),dot(textureLod(last,b+dx,0).rgb,l),dot(textureLod(last,b+dy,0).rgb,l));
+        vec3 u=vec3(dot(LOOK(first,a),l),dot(LOOK(first,a+dx),l),dot(LOOK(first,a+dy),l));
+        vec3 v=vec3(dot(LOOK(last,b),l),dot(LOOK(last,b+dx),l),dot(LOOK(last,b+dy),l));
         vec3 term=vec3(TO_FIRST((u.yz-u.x))+TO_LAST((v.yz-v.x)),u.x-v.x);
         mean+=term;
         moment+=outerProduct(term,term);
@@ -115,8 +116,8 @@ vec2 sampleCell(ivec2 site){
     vec2 y=vec2(0.);
     [[unroll]] for(int i=0;i<4;i++){
         vec2 q=p+(vec2(i%2,i/2)-.5)*5.*pixel;
-        y+=vec2(dot(textureLod(first,q,0).rgb,vec3(1./12.)),
-                dot(textureLod(last,q,0).rgb,vec3(1./12.)));
+        y+=vec2(dot(LOOK(first,q),vec3(1./12.)),
+                dot(LOOK(last,q),vec3(1./12.)));
     }
     return y;
 }
@@ -161,7 +162,7 @@ void surface(int index,vec4 left,vec4 right){
     vec2 reach=min(vec2(a.x,b.x)-lo,hi-vec2(a.x,b.x));
     float ok=float(min(reach.x,reach.y)>=.5 && min(a.y,b.y)>=.5 && max(a.y,b.y)<1439.5);
     float base=ok*exp2(-2.*dot(d,d))/(1.+max(0.,raw.z)*75.);
-    vec3 ca0=textureLod(first,a*pixel,0).rgb,cb0=textureLod(last,b*pixel,0).rgb;
+    vec3 ca0=LOOK(first,a*pixel),cb0=LOOK(last,b*pixel);
     float err=dot(abs(ca0-cb0),vec3(1./3.));
     base/=1.+err*err*900.;
 
@@ -169,8 +170,8 @@ void surface(int index,vec4 left,vec4 right){
     // contrast around both matches along each sample's radial direction.
     // Retain evidence shared by both views and penalize mismatch.
     vec2 h=normalize(d)*7.;
-    vec3 va=textureLod(first,(a+h)*pixel,0).rgb-ca0;
-    vec3 vb=textureLod(last,(b+h)*pixel,0).rgb-cb0;
+    vec3 va=LOOK(first,(a+h)*pixel)-ca0;
+    vec3 vb=LOOK(last,(b+h)*pixel)-cb0;
     float agree=max(0.,dot(va,vb)/3.);
     base*=.001+agree/(agree+.0025+dot(va-vb,va-vb));
     // Fit displacement plus a local Jacobian. Reweight inconsistent
@@ -204,8 +205,8 @@ void surface(int index,vec4 left,vec4 right){
         flow=refineLight(center*pixel,flow,1.);
     }
     vec2 loc=center+d*24.;
-    vec3 ca=textureLod(first,(loc+TO_FIRST(flow))*pixel,0).rgb;
-    vec3 cb=textureLod(last,(loc-TO_LAST(flow))*pixel,0).rgb;
+    vec3 ca=LOOK(first,(loc+TO_FIRST(flow))*pixel);
+    vec3 cb=LOOK(last,(loc-TO_LAST(flow))*pixel);
     float error=subgroupAdd(min(.18,dot(abs(ca-cb),vec3(1./3.))))/32.;
     float quality=(1.-smoothstep(.013,.072,error))*smoothstep(-24.,24.,min(room.x,room.y));
     // Check shared structure again at the fitted knot. Removing the
@@ -228,7 +229,7 @@ vec4 screenMoment(ivec2 cell){
     vec3 axisX=vec3(0.),axisY=vec3(0.);
     for(int k=0;k<16;k++){
         vec2 uv=vec2(8*cell+2*ivec2(k%4,k/4)+1)*pixel;
-        vec3 a=textureLod(first,uv,0).rgb,b=textureLod(last,uv,0).rgb;
+        vec3 a=LOOK(first,uv),b=LOOK(last,uv);
         axisX+=(k%4<2?-1.:1.)*(a+b);
         axisY+=(k<8?-1.:1.)*(a+b);
         ma+=a;

@@ -15,8 +15,9 @@ struct BlendContext {
 
 // Geometry is constant across the lane's four pixels. Evaluate this
 // part of the first affine transform once, before the pixel loop.
-BlendContext blendContext(ivec2 here,float hud,float labelWeight,float covered,bool pan){
-    int site=(here.x+4)/8+9*((here.y+4)/8);
+BlendContext blendContext(vec2 local,float hud,float labelWeight,float covered,bool pan){
+    ivec2 node0=ivec2(local+3.)/8;
+    int site=node0.x+9*node0.y;
     vec4 node=nodes[site];
     vec2 vPrimary=node.xy,vSecondary=alternateOffset[site];
     vec3 gaps=vec3(length(vPrimary*outputSize),length(vSecondary*outputSize),length((vPrimary-vSecondary)*outputSize));

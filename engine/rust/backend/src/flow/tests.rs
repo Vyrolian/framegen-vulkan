@@ -55,20 +55,6 @@ fn every_graph_is_ordered_and_matches_its_shaders() {
     }
 }
 
-/// Such pictures already are what the model works on.
-#[test]
-fn only_other_sizes_and_encodings_go_through_the_canvas() {
-    let drawn = |width, height, encoding| {
-        let graph = sleet::build(&settings(width, height, encoding, 1), true).unwrap();
-        let mut names = graph.passes.iter().map(|pass| pass.program);
-        names.any(|name| name.starts_with("canvas"))
-    };
-    assert!(!drawn(2560, 1440, Encoding::Sdr8));
-    assert!(drawn(1920, 1080, Encoding::Sdr8));
-    assert!(drawn(2560, 1440, Encoding::SdrHighPrecision));
-    assert!(drawn(2560, 1440, Encoding::Hdr10Pq));
-}
-
 #[test]
 fn the_full_model_is_a_diagnostic_choice() {
     let select = |value: Option<&'static str>| {

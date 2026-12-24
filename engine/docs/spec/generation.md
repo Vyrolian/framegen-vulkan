@@ -104,31 +104,30 @@ Brightness pyramids of the two sources are compared from coarse to fine. That gi
 
 Motion is found once for each pair of sources, symmetrically around the middle. All outputs share it.
 
-In the tables, *new* and *old* are the two sources or their canvases, L*n* is the pyramid level *n*, and `/n` divides a size by *n* and rounds up. Pairs of names in one row run together.
+In the tables, *new* and *old* are the two sources, L*n* is the pyramid level *n*, and `/n` divides a size by *n* and rounds up. Pairs of names in one row run together.
 
-### The canvas
+### Size and range
 
-The shaders and all weights were made for pictures of 2560×1440 in 8 bit SDR. A source like that is used directly. Any other source is first drawn on a *canvas* of this size and format, the whole model works on the canvases, and a last pass brings the generated canvas back.
+The model works at every size and in every encoding on the game's own pictures. Nothing is stretched to another size first. Three specialization constants tell the shaders what the pictures are, so each pipeline is compiled for them and the default costs nothing:
 
-| Part | Pass | Reads | Writes |
-| --- | --- | --- | --- |
-| Source, before all others | `canvas_in`, `_linear` for scRGB, `_pq` for HDR10 | new | Canvas of its slot, kept for the next pair |
-| Finish, after all others | `canvas_out`, `_high_precision`, `_linear`, `_pq` | Both sources, both canvases, generated canvas, motion of the vertices, position | Destination |
+| Constant | Meaning | Default |
+| --- | --- | --- |
+| 1, 2 | Width and height of the pictures in pixels | 2560, 1440 |
+| 3 | The curve: 0 for SDR, 1 for scRGB, 2 for HDR10 | 0 |
 
-`canvas_in` stretches the source to the canvas, also if the shape differs. If a side of the source is longer than that of the canvas, it averages four samples spread over the texels that the pixel covers. SDR values are used as they are. HDR light has no upper end, so with `n` in nits a channel becomes `sign(n)·(|n| / (|n| + 200))^(1/2.2)`, limited to 0 to 1. This gives dark and ordinary tones most of the 256 steps, and the motion search sees about what an SDR picture would show.
+**Units.** The model was made on pictures of 2560×1440. All motion, grids, thresholds and trained weights therefore count in *units* of such a picture: the picture is always 2560 units wide and 1440 high, and one unit is 0.75 pixels at 1920×1080 and 1.5 at 3840×2160. If the shape differs, a unit is not square. Pixel `q` has its centre at `(q + 0.5) · (2560, 1440) / (width, height)`. Passes that sample the pictures with a filter only use units. Three kinds of passes need the pixels themselves:
 
-`canvas_out` must not lose the size, the precision or the range of the game's picture. For every pixel of the destination, `aim` is the colour of the generated canvas. The pass looks where that colour came from:
+- *The interface passes* work on tiles of 32×32 pixels at every size, `/32` of the picture in each direction, because their network looks at strokes that are a few pixels wide. Tiles and blocks of 2×2 can hang over the edge. Reads are limited to the picture, and writes outside it have no effect.
+- *`full_fit_sdr8`* takes its colour samples from single pixels.
+- *The synthesis* always runs 40×90 workgroups of 64×16 units, since the grids that a workgroup shares have fixed distances in units. Each draws the pixels whose centres lie inside its area. The first one along an axis with `start` units is `(2 · start · width + 2559) / 5120` in whole numbers, and the same with 1439 and 2880 for the height. They are drawn in blocks of 2×2, one per invocation, in rows from the first pixel on. A smaller picture leaves invocations idle, and a larger one takes several rounds. At 2560×1440 there is exactly one block for each invocation, in the order that suits the full model's 4×4 cells. What the four pixels of a block share, such as the four motion vertices around them, is looked up at the block's centre. A block can reach past those vertices by half a pixel, where the weights are limited to 0 and 1.
 
-1. The places to look at are the pixel itself in both sources, with a share of 0.25, and the places where the four motion vertices around it lead in both sources, with their bilinear shares. Each gives three candidates: the old source, the new one, and the mix of both by the position in time. A candidate is a colour on the canvas and the colour in the source at the same place.
-2. Its weight is `share / (e + 0.00003)`, where `e` is the squared distance of its canvas colour from `aim`. `native` and `drawn` are the weighted means of the source colours and of the canvas colours. Means are taken of differences from one sample, so that a still picture comes back bit for bit.
-3. `rest = aim - drawn` is what no candidate explains. Below a length of 0.03 it is only the blur of the canvas and is dropped. From there to 0.08 it fades in and is added to `native` on the canvas scale, because the model changed the colour on purpose.
-4. If even the best candidate with a share above 0.05 is far off, the colour was filled in by the model. From `e` = 0.01 to 0.06 the result changes over from `native` to `aim`.
+**Pictures of more than 8 bits.** The cleaned sources then have 16-bit floats instead of RGBA8, and the passes that write them or the output use their `_high` variant. Some GPUs cut a value off when they store it with 16 bits, so these variants first round it to the nearest value that 16 bits can hold. A still picture then comes back exactly in 10-bit SDR.
 
-So nearly every pixel is made of the game's own pixels at full size and precision, and the canvas only decides which ones.
+**HDR.** Light has no upper end there, and the thresholds were chosen for SDR. Every pass sends a colour that it reads from a source through a curve: with `n` in nits a channel becomes `sign(n)·(|n| / (|n| + 200))^(1/2.2)`. Dark and ordinary tones then look as in SDR, 200 nits come out at 0.73 and 1000 nits at 0.92. The cleaned sources hold such values. The synthesis and `hud_restore` turn what they write back into the encoding of the game. An unchanged HDR10 colour comes back as the same step of 10 bits up to about 3000 nits, and within three steps above that.
 
 ### The passes
 
-The motion grid is 3584×1856 for the 2560×1440 canvas, so that all levels have whole sizes. L1 is 1792×928, L2 896×464, down to L6 at 56×29.
+The motion grid is 3584×1856 for every picture, so that all levels have whole sizes. L1 is 1792×928, L2 896×464, down to L6 at 56×29.
 
 The motion comes from a tile search that goes from L6 down to L2.
 
@@ -155,7 +154,7 @@ The motion comes from a tile search that goes from L6 down to L2.
 | Output | `fit_vertices` | Dense and competing motion, position | Motion at 321×181 vertices |
 | | `synth_select`, together with `fit_vertices`, fast model only | Scene class, side panels | Group counts for the parts of the synthesis |
 | | `relight` | Sources, dense and competing motion, position | Exposure and fixed marks, in the same image |
-| Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination or generated canvas |
+| Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination |
 | | `hud_restore` | Sources, flags, cleaned sources, position | The same, interface put back |
 
 - `coarse_scale` and `half_search` alternate, from L6 down to L2. They are described [below](#the-tile-search).
@@ -164,7 +163,7 @@ The motion comes from a tile search that goes from L6 down to L2.
 - `choose_layer_measured` also decides whether the pair can be drawn at all. When it cannot, every generated frame repeats the real frame nearest in time. A torn picture is worse than a repeated one.
 - The cleaned sources are full copies of both sources that differ only in the 32×32 tiles with bit 4 in the interface flags. They belong to the source slots and stay from pair to pair. `hud_detect_kept` always copies the newer source. The older one has its copy from the last pair, so it only gets the original back in the tiles that the flags of the last pair still mark. If the source count is not one, the older source took no part in the last pair and is copied as a whole. The count starts at one, so the first pair copies both.
 - The full model uses the synthesis shader `synth_plain_evidence` for the midpoint and `synth_timed` for any other position.
-- The fast model draws the same picture with up to three variants of that shader, one after the other. All branches of a shader share one set of registers, so the rare ones made the usual picture almost twice as expensive. Each variant contains only what its own workgroups of 64×16 pixels need, and leaves the others alone:
+- The fast model draws the same picture with up to three variants of that shader, one after the other. All branches of a shader share one set of registers, so the rare ones made the usual picture almost twice as expensive. Each variant contains only what its own workgroups of 64×16 units need, and leaves the others alone:
 
 | Workgroup | Midpoint, one output | Midpoint, more outputs | Other positions |
 | --- | --- | --- | --- |

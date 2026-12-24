@@ -7,6 +7,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
+#include "picture.glsl"
+#include "draw_blocks.glsl"
 #ifdef PART
 #define ORDINARY 1
 #define TURN 2
@@ -27,7 +29,8 @@ layout(binding=35) uniform texture2D competingMotionTexture;
 #define competingMotion sampler2D(competingMotionTexture,linearEdge)
 layout(binding=36) uniform texture2D relightTexture;
 #define relightField sampler2D(relightTexture,nearestEdge)
-layout(binding=48,rgba8) uniform writeonly image2D result;
+layout(binding=48,PICTURE) uniform writeonly image2D result;
+void draw(ivec2 q,vec3 c){imageStore(result,q,vec4(stored(fromCurve(c)),1.));}
 #include "reconstruction.glsl"
 
 // The coarse map pools four adjacent 8x8 cells per horizontal run.
@@ -117,9 +120,9 @@ vec4 neighborAgreement(vec2 uv,float low,float high){
 }
 
 // Choose a nearby parallax fit only where adjacent cells agree.
-vec3 localSurface(ivec2 p,vec2 camera,float barrierLayer){
+vec3 localSurface(vec2 camera,float barrierLayer){
     vec3 surface=vec3(0.);
-    vec2 probeCenter=vec2(p)+1.;
+    vec2 probeCenter=middle;
 #ifdef TIMED
     probeCenter+=(2.*timestamp-1.)*.5*camera;
 #endif
@@ -150,8 +153,8 @@ vec3 localSurface(ivec2 p,vec2 camera,float barrierLayer){
 
 // Signed strengths for direct occlusion, contrast-checked occlusion
 // and a missed thin stroke. All three expose the same endpoint.
-vec3 labelOcclusion(ivec2 p,vec2 backdrop,vec2 rigidShift,float confidence){
-    vec2 pos=vec2(p)+1.;
+vec3 labelOcclusion(vec2 backdrop,vec2 rigidShift,float confidence){
+    vec2 pos=middle;
 
     vec2 start=pos*pixel+TO_FIRST(backdrop),end=pos*pixel-TO_LAST(backdrop);
     vec2 occlusion=vec2(0.);
@@ -707,22 +710,25 @@ struct PanelEdge {
     bool overlaps;
 };
 
-float panelDistance(int x,bool left){
-    return left?float(x)+.5:2559.5-float(x);
+float panelDistance(vec2 at,bool left){
+    return left?at.x:outputSize.x-at.x;
 }
 
 #ifndef SLEET_FAST
-void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
-    ivec2 p=origin+here;
+void resolveMotion(ivec2 origin,vec4 scene,PanelEdge edge){
     bool pan=isPan(scene);
-    bool sweep=pan && edge.fit.w<.5;
-    loadMotion(origin,pan,sweep);
+    bool load=pan && edge.fit.w<.5;
+    loadMotion(origin,pan,load);
+  for(int round=0;round<ROUNDS;round++){
+    if(!openBlock(round))continue;
+    bool sweep=load;
+    vec2 local=middle-vec2(origin);
 #ifdef SLEET_PAN_LAYERS
     // Finish the original reconstruction before evaluating the network.
     // Holding the pan features across this loop spills registers on Ada.
     vec3 colors[4];
 #endif
-    vec2 point=(vec2(p)+1.)*pixel;
+    vec2 point=middle*pixel;
     vec2 fieldPoint=point;
 #ifdef TIMED
     // Trace the requested position back to the shared midpoint field. The
@@ -733,9 +739,9 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
     float speed0=2.*length(textureLod(denseMotion,fieldPoint,0).xy);
     vec3 surface=vec3(0.);
     vec4 environment=vec4(0.);
-    if(pan)environment=sceneAt(vec2(p)+1.);
+    if(pan)environment=sceneAt(middle);
     float barrierLayer=max(environment.z,environment.w);
-    float covered=pan?foregroundAt(vec2(p)+1.):0.;
+    float covered=pan?foregroundAt(middle):0.;
     // A crossing background surface inside the coarse footprint can
     // still follow the pan. Check local speed before preserving detail.
     float obstruction=0.;
@@ -744,7 +750,7 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
 #endif
     if(pan && length(environment.xy)>12.){
         covered*=max(smoothstep(.01,.13,environment.w),1.-smoothstep(.45,.87,speed0/length(environment.xy)));
-        vec2 loc=vec2(p)+1.;
+        vec2 loc=middle;
         vec2 l=loc+TO_FIRST(environment.xy),r=loc-TO_LAST(environment.xy);
         obstruction=abs(foregroundAt(l)-foregroundAt(r));
 #ifndef TIMED
@@ -755,48 +761,49 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
 #endif
     }
     if(pan && barrierLayer<.25 && length(environment.xy)>56. && speed0>30.){
-        surface=localSurface(p,environment.xy,barrierLayer);
+        surface=localSurface(environment.xy,barrierLayer);
     }
-    vec4 rigid=label[here.x/32];
-    if(pan)rigid.x+=rigid.w*(float(here.x%32)-15.);
+    vec4 rigid=label[int(local.x)/32];
+    if(pan)rigid.x+=rigid.w*(mod(local.x,32.)-16.);
     vec2 rigidShift=rigid.xy*pixel;
     // Two other places could sample this stroke through the camera field.
     // If only one source is obstructed, the other reveals the background.
     vec2 backdrop=environment.xy*pixel;
     vec3 under=vec3(0.);
-    if(pan && rigid.z>0.)under=labelOcclusion(p,backdrop,rigidShift,rigid.z);
-    if(rigid.z>0.)rigid.z*=labelCoverage((vec2(p)+1.)*pixel,rigidShift,pan);
+    if(pan && rigid.z>0.)under=labelOcclusion(backdrop,rigidShift,rigid.z);
+    if(rigid.z>0.)rigid.z*=labelCoverage(middle*pixel,rigidShift,pan);
     vec2 light=vec2(0.);
     if(scene.x==SWEEP){
-        vec2 tile=clamp((vec2(p)+1.)/16.,vec2(.5),vec2(159.5,89.5));
+        vec2 tile=clamp(middle/16.,vec2(.5),vec2(159.5,89.5));
         light=textureLod(competingMotion,(vec2(localOrigin)+tile)/extent,0).xy;
     }
     float island=0.;
     if(pan){
-        vec2 z=(vec2(here)+1.)/16.;
+        vec2 z=local/16.;
         int i=int(z.x);
         island=smoothstep(1.25,4.,mix(mix(cluster[i],cluster[i+1],fract(z.x)),mix(cluster[i+5],cluster[i+6],fract(z.x)),z.y));
     }
     // The four pixels share the same four lattice points. All source
     // weights are nonnegative. At zero mass there is no camera fill,
     // uncovered color, or home support for the stationary lock.
-    int cell=here.x/4+17*(here.y/4);
+    ivec2 corner=ivec2(local)/4;
+    int cell=corner.x+17*corner.y;
     if(sweep)
         sweep=rayMass[cell]+rayMass[cell+1]+rayMass[cell+17]+rayMass[cell+18]>0.;
-    vec2 center=vec2(p)+1.;
+    vec2 center=middle;
     vec2 marks=hudAt(center)+hudAt(center-vec2(0.,8.))+hudAt(center+vec2(0.,8.));
     float hud=min(1.,marks.x);
-    vec4 background=hudBackgroundAt((vec2(here)+1.)*.125);
+    vec4 background=hudBackgroundAt(local*.125);
     ScreenSupport view=ScreenSupport(background,hud,scene,speed0,rigid.z,covered,obstruction,light);
-    BlendContext blend=blendContext(here,hud,rigid.z,covered,pan);
+    BlendContext blend=blendContext(local,hud,rigid.z,covered,pan);
     // Keep a single loop body live and reuse its registers across the four pixels.
     [[dont_unroll]] for(int i4=0;i4<4;i4++){
-        int x=i4&1,y=i4>>1;
-        ivec2 q=p+ivec2(x,y);
-        vec2 uv=(vec2(q)+.5)*pixel;
+        ivec2 q=blockPixel(i4);
+        if(skipPixel(q))continue;
+        vec2 at=place(q),uv=at*pixel;
         vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb,mid=TEMPORAL(a,b);
-        vec2 st=(vec2(here+ivec2(x,y))+.5)*.125;
-        vec2 phase=fract(st*2.);
+        vec2 st=(at-vec2(origin))*.125;
+        vec2 phase=clamp(st*2.-vec2(corner),0.,1.);
         Projection projection=projectMotion(st,uv,a,b,mid,environment.xy,pan);
         float alpha;
         vec3 ink=projectLabel(uv,rigidShift,rigid.z,pan,alpha);
@@ -839,7 +846,7 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
             world=mix(world,projection.color,reject*interior*speed*(1.-smoothstep(.0,.2,back.home)));
         }
 #endif
-        vec3 c=resolveStationary(vec2(q)+.5,a,b,world,projection,back,view,objectTrack.w);
+        vec3 c=resolveStationary(at,a,b,world,projection,back,view,objectTrack.w);
         // Restore the mark at its screen position. A dark shadow
         // needs a nearby matching stroke as well as local agreement.
         if(marks.y>.001){
@@ -854,7 +861,7 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
         }
         if(!pan){
             c=recoverCrossing(uv,a,b,mid,c);
-            vec2 z=fract((vec2(q)+.5)/64.);
+            vec2 z=fract(at/64.);
             vec4 farMotion=mix(mix(backdropGrid[0],backdropGrid[1],z.x),
                                mix(backdropGrid[2],backdropGrid[3],z.x),z.y);
             if(farMotion.w>.001)c=recoverBackdrop(uv,c,a,b,farMotion);
@@ -865,22 +872,25 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
     }
     // Each lane owns all four colours. No workgroup exchange is needed.
     PanLayers layers;
-    if(pan)layers=selectPanLayers(vec2(p)+1.);
+    if(pan)layers=selectPanLayers(middle);
     [[dont_unroll]] for(int i4=0;i4<4;i4++){
-        ivec2 q=p+ivec2(i4&1,i4>>1);
+        ivec2 q=blockPixel(i4);
+        if(skipPixel(q))continue;
         vec3 c=colors[i4];
+        vec2 at=place(q);
         if(pan){
-            vec2 uv=(vec2(q)+.5)*pixel;
+            vec2 uv=at*pixel;
             vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb;
             c=blendPanLayers(uv,layers,c,a,b,rigid.z);
         }
 #endif
         if(edge.overlaps){
-            float across=panelDistance(q.x,edge.left);
+            float across=panelDistance(at,edge.left);
             if(across<edge.width)c=panelColor(q,edge.fit,across,edge.left?1.:-1.);
         }
-        imageStore(result,q,vec4(c,1.));
+        draw(q,c);
     }
+  }
 }
 #else
 #include "fast_motion.glsl"
@@ -889,10 +899,6 @@ void resolveMotion(ivec2 origin,ivec2 here,vec4 scene,PanelEdge edge){
 void main(){
     ivec2 origin=ivec2(gl_WorkGroupID.xy)*ivec2(64,16);
     int tid=int(gl_LocalInvocationIndex);
-    // Consecutive sets of four lanes cover one 4x4 recovery cell.
-    // Each subgroup still covers 16x8 pixels, with two per axis per lane.
-    ivec2 here=ivec2((tid&1)+2*((tid/4)%4)+8*(tid/32%4),(tid/2)%2+(tid/16%2)*2+tid/128*4)*2;
-    ivec2 p=origin+here;
     vec4 scene=texelFetch(competingMotion,ivec2(extent)-1,0);
 #ifdef PART
     // Only the workgroups of this variant, see draw_parts.glsl.
@@ -902,7 +908,7 @@ void main(){
         bool plain=plainMotion(scene,left,right) && !panelCovers(origin,left,right);
         bool ordinary=plain && scene.x==MOTION,turn=plain && isPan(scene);
 #if PART==ORDINARY || PART==TURN
-        if(PART==ORDINARY?ordinary:turn)resolveFast(p,PanelEdge(vec4(0.),false,0.,false),origin,here,scene);
+        if(PART==ORDINARY?ordinary:turn)resolveFast(PanelEdge(vec4(0.),false,0.,false),origin,scene);
         return;
 #else
         if(ordinary || (PART==REST && turn))return;
@@ -911,25 +917,25 @@ void main(){
 #endif
     // Resolve the whole frame before any panel or motion projection.
     if(isScreenTransition(scene)){
-        resolveScreen(p,scene.z);
+        resolveScreen(scene.z);
         return;
     }
     vec4 lp=texelFetch(competingMotion,leftPanel,0);
     vec4 rp=texelFetch(competingMotion,rightPanel,0);
     if(usesPanelSurface(scene,lp,rp)){
-        resolvePanelSurface(p,origin,tid,lp,rp);
+        resolvePanelSurface(origin,tid,lp,rp);
         return;
     }
     // A coherent translation remains visible through an appearance
     // change. Use its shared displacement for both sources.
     if(isTranslation(scene)){
         vec2 shift=scene.yz*pixel;
-        for(int i=0;i<4;i++){
-            ivec2 q=p+ivec2(i%2,i/2);
-            vec2 uv=(vec2(q)+.5)*pixel;
+        EACH_BLOCK EACH_PIXEL{
+            ivec2 q=target;
+            vec2 uv=place(q)*pixel;
             vec3 a=textureLod(first,uv+TO_FIRST(shift),0).rgb;
             vec3 b=textureLod(last,uv-TO_LAST(shift),0).rgb;
-            imageStore(result,q,vec4(TEMPORAL(a,b),1.));
+            draw(q,TEMPORAL(a,b));
         }
         return;
     }
@@ -939,10 +945,10 @@ void main(){
     float farEdge=max(panel.y,panel.z);
     bool partial=panel.w>.5 && nearSide<farEdge;
     if(partial && (nearSide+64<=farEdge || usesSlide(scene) || scene.x==ZOOM || scene.y!=0.)){
-        for(int i=0;i<4;i++){
-            ivec2 q=p+ivec2(i%2,i/2);
-            float across=panelDistance(q.x,leftSide);
-            imageStore(result,q,vec4(panelColor(q,panel,across,leftSide?1.:-1.),1.));
+        EACH_BLOCK EACH_PIXEL{
+            ivec2 q=target;
+            float across=panelDistance(place(q),leftSide);
+            draw(q,panelColor(q,panel,across,leftSide?1.:-1.));
         }
         return;
     }
@@ -950,33 +956,31 @@ void main(){
         vec3 move=fitLayer(origin);
         // Both the scene flag and the shared vote are workgroup uniform.
         if(scene.x==SLIDE || move.z>=10.){
-            float support=movingSupport(p,move);
-            for(int i=0;i<4;i++){
-                ivec2 q=p+ivec2(i%2,i/2);
-                imageStore(result,q,vec4(resolveLayer(q,move,support),1.));
+            EACH_BLOCK{
+                float support=movingSupport(move);
+                EACH_PIXEL draw(target,resolveLayer(target,move,support));
             }
             return;
         }
     }
     if(scene.x==ZOOM){
-        vec3 slide=panelSlide(p);
-        for(int i=0;i<4;i++){
-            ivec2 q=p+ivec2(i%2,i/2);
-            imageStore(result,q,vec4(resolveZoom(q,scene.w,slide),1.));
+        EACH_BLOCK{
+            vec3 slide=panelSlide();
+            EACH_PIXEL draw(target,resolveZoom(target,scene.w,slide));
         }
         return;
     }
     if(scene.y==FADE){
-        resolveScreen(p,DISSOLVE);
+        resolveScreen(DISSOLVE);
         return;
     }
     if(scene.y==EXPOSURE){
-        resolveExposure(p,here,origin,tid);
+        resolveExposure(origin,tid);
         return;
     }
 #ifdef SLEET_FAST
-    resolveFast(p,PanelEdge(panel,leftSide,farEdge,partial),origin,here,scene);
+    resolveFast(PanelEdge(panel,leftSide,farEdge,partial),origin,scene);
 #else
-    resolveMotion(origin,here,scene,PanelEdge(panel,leftSide,farEdge,partial));
+    resolveMotion(origin,scene,PanelEdge(panel,leftSide,farEdge,partial));
 #endif
 }

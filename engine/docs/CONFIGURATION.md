@@ -33,7 +33,7 @@ The built-in optical-flow interpolator is the default. It uses the same Frame ge
 
 There is one built-in model, Sleet. It runs at every resolution, in SDR and HDR, from 2× through 5×, on NVIDIA, AMD and other devices with Vulkan 1.3 that can run compute shaders in subgroups of 32. On other GPUs, such as AMD cards before the RX 5000 series, the game runs without generated frames and the log says so. Lossless Scaling may still work there.
 
-Sleet works on a picture of 2560×1440. Other resolutions and HDR are converted for it, and the generated frame is put together from the game's own pixels at full size and precision. Fast mode is the default. It keeps neural HUD separation and simplifies motion tracking and reconstruction to reduce GPU time. Fast camera turns can leave trails around characters, moving labels and translucent details. Set `FGVK_SLEET_FAST=0` before launching the game to select full quality, and unset it to return to Fast. Check for `model=sleet` and `fast=1` or `fast=0` in the renderer log. The setting has no effect on Lossless Scaling.
+Sleet works at every resolution and in HDR, directly on the game's own pictures. Fast mode is the default. It keeps neural HUD separation and simplifies motion tracking and reconstruction to reduce GPU time. Fast camera turns can leave trails around characters, moving labels and translucent details. Set `FGVK_SLEET_FAST=0` before launching the game to select full quality, and unset it to return to Fast. Check for `model=sleet` and `fast=1` or `fast=0` in the renderer log. The setting has no effect on Lossless Scaling.
 
 ## Settings window
 

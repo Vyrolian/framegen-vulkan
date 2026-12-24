@@ -17,8 +17,8 @@ BLOCK encode(V4 v){return uvec2(packHalf2x16(v.xy),packHalf2x16(v.zw));}
 V4 decode(BLOCK v){return vec4(unpackHalf2x16(v.x),unpackHalf2x16(v.y));}
 #endif
 #include "hud_inputs.glsl"
-layout(binding=48,rgba8) uniform writeonly image2D cleanA;
-layout(binding=49,rgba8) uniform writeonly image2D cleanB;
+layout(binding=48,PICTURE) uniform writeonly image2D cleanA;
+layout(binding=49,PICTURE) uniform writeonly image2D cleanB;
 layout(binding=50,rgba8) uniform writeonly image2D matte;
 
 shared BLOCK h0[400][4],h1[324][4];
@@ -35,8 +35,8 @@ void predict(ivec2 q,V4 v0,V4 v1,V4 v2,V4 v3,V4 v4,V4 v5,V4 v6,V4 v7){
         vec3 a=readSource(0,p),b=readSource(1,p);
         vec3 x=clamp(a+.35*occ[k]*vec3(v0[k],v1[k],v2[k]),0.,1.);
         vec3 y=clamp(b+.35*occ[k]*vec3(v3[k],v4[k],v5[k]),0.,1.);
-        imageStore(cleanA,p,vec4(mix(a,x,w[k]),0.));
-        imageStore(cleanB,p,vec4(mix(b,y,w[k]),1.));
+        imageStore(cleanA,p,vec4(stored(mix(a,x,w[k])),0.));
+        imageStore(cleanB,p,vec4(stored(mix(b,y,w[k])),1.));
     }
 }
 #include "hud_layers.glsl"
@@ -46,7 +46,7 @@ bool supported(ivec2 tile){
     int strong=0,colour=0;
     for(int y=-1;y<=1;y++)for(int x=-2;x<=2;x++){
         ivec2 q=tile+ivec2(x,y);
-        if(any(lessThan(q,ivec2(0)))||any(greaterThanEqual(q,ivec2(80,45))))continue;
+        if(any(lessThan(q,ivec2(0)))||any(greaterThanEqual(q,(ivec2(WIDTH,HEIGHT)+31)/32)))continue;
         uint e=flags(q);
         strong+=int(e&1u);
         colour+=int((e>>1)&1u);

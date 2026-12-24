@@ -34,6 +34,7 @@ fn shader(model: &Model, program: Program, quality: Quality) -> Result<Shader> {
         second: None,
         contract: spirv::Contract::new(1, 1, 0, 1),
         lanes: None,
+        constants: None,
     };
     let id = match program {
         Program::PqToLinear => return Ok(embedded(&shaders::HDR10_PQ_TO_SC_RGB)),
@@ -66,6 +67,7 @@ fn shader(model: &Model, program: Program, quality: Quality) -> Result<Shader> {
         second,
         contract: model::contract(id, quality.performance),
         lanes: None,
+        constants: None,
     })
 }
 

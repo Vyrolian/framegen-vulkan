@@ -2,53 +2,61 @@
 
 // Project the four fitted motions separately. Interpolating displacements
 // first can sample a third surface between a moving subject and the camera.
-void resolveFast(ivec2 p,PanelEdge edge,ivec2 origin,ivec2 here,vec4 scene){
+void resolveFast(PanelEdge edge,ivec2 origin,vec4 scene){
+#ifdef SLEET_PAN_EDGE
+    if(scene.x==PAN){
+        loadLabels(origin,true);
+        barrier();
+    }
+#endif
+  EACH_BLOCK{
 #ifdef SLEET_PAN_EDGE
     vec2 backdrop=vec2(0.),rigidShift=vec2(0.);
     vec3 under=vec3(0.);
     float coverage=0.;
     if(scene.x==PAN){
-        loadLabels(origin,true);
-        barrier();
-        vec4 rigid=label[here.x/32];
+        vec2 local=middle-vec2(origin);
+        vec4 rigid=label[int(local.x)/32];
         // Without the full foreground mask, repeated glyphs in a
         // translated image can impersonate a second motion. Require
         // a wide baseline and a clearly separated, moving label.
-        vec2 camera=sceneAt(vec2(p)+1.).xy;
+        vec2 camera=sceneAt(middle).xy;
         float travel=length(camera),speed=length(rigid.xy);
         if(rigid.z>0. && travel>84. && speed>25. && speed<.77*travel){
-            rigid.x+=rigid.w*(float(here.x%32)-15.);
+            rigid.x+=rigid.w*(mod(local.x,32.)-16.);
             rigidShift=rigid.xy*pixel;
             backdrop=camera*pixel;
-            under=labelOcclusion(p,backdrop,rigidShift,rigid.z);
-            coverage=rigid.z*labelCoverage((vec2(p)+1.)*pixel,rigidShift,true);
+            under=labelOcclusion(backdrop,rigidShift,rigid.z);
+            coverage=rigid.z*labelCoverage(middle*pixel,rigidShift,true);
         }
     }
 #endif
 #ifdef SLEET_PAN_LAYERS
     PanLayers layers;
-    if(isPan(scene))layers=selectPanLayers(vec2(p)+1.);
+    if(isPan(scene))layers=selectPanLayers(middle);
 #endif
+    ivec2 corner=ivec2(middle)/8;
     vec4 nodes[4];
     vec4 fade;
     [[unroll]] for(int j=0;j<4;j++){
-        ivec2 site=p/8+ivec2(j%2,j/2);
+        ivec2 site=corner+ivec2(j%2,j/2);
         vec4 v=texelFetch(relightField,site,0);
         nodes[j]=vec4(v.xy*pixel,v.z,.05+v.w*v.w);
         fade[j]=texelFetch(relightField,site+secondGrid,0).x;
     }
 #if defined(SLEET_PAN_LAYERS) && defined(SLEET_PAN_EDGE)
     // The two-layer blend compares both sources. A strip recovered from the row's motion has only one.
-    bool oneSource=isPan(scene) && sceneAt(vec2(p)+1.).w>.5 && any(lessThan(fade,vec4(0.)));
+    bool oneSource=isPan(scene) && sceneAt(middle).w>.5 && any(lessThan(fade,vec4(0.)));
 #else
     const bool oneSource=false;
 #endif
     // Each 2x2 block shares its vertices. Reuse the registers across
     // pixels while keeping the four pairs of texture reads independent.
     [[dont_unroll]] for(int k=0;k<4;k++){
-        ivec2 q=p+ivec2(k%2,k/2);
-        vec2 uv=(vec2(q)+.5)*pixel;
-        vec2 h=fract((vec2(q)+.5)*.125);
+        ivec2 q=blockPixel(k);
+        if(skipPixel(q))continue;
+        vec2 at=place(q),uv=at*pixel;
+        vec2 h=clamp(at*.125-vec2(corner),0.,1.);
         vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb;
         vec3 mid=TEMPORAL(a,b);
         vec3 color=vec3(0.);
@@ -108,9 +116,10 @@ void resolveFast(ivec2 p,PanelEdge edge,ivec2 origin,ivec2 here,vec4 scene){
         if(isPan(scene) && !oneSource)color=blendPanLayers(uv,layers,color,a,b,coverage);
 #endif
         if(edge.overlaps){
-            float across=panelDistance(q.x,edge.left);
+            float across=panelDistance(at,edge.left);
             if(across<edge.width)color=panelColor(q,edge.fit,across,edge.left?1.:-1.);
         }
-        imageStore(result,q,vec4(color,1.));
+        draw(q,color);
     }
+  }
 }

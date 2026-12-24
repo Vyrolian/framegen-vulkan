@@ -8,6 +8,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
+#include "transfer.glsl"
 layout(binding=16) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=32) uniform texture2D firstTexture;
@@ -19,8 +20,10 @@ layout(binding=34) uniform texture2D denseMotionTexture;
 
 layout(binding=48,rgba16f) uniform image2D outputChoice;
 
-vec3 readA(vec2 p){return textureLod(first,p/vec2(textureSize(first,0)),0).rgb;}
-vec3 readC(vec2 p){return textureLod(last,p/vec2(textureSize(last,0)),0).rgb;}
+// Positions count in units of a 2560x1440 picture at every size, see picture.glsl.
+const vec2 units=vec2(2560.,1440.);
+vec3 readA(vec2 p){return LOOK(first,p/units);}
+vec3 readC(vec2 p){return LOOK(last,p/units);}
 
 // A 32x16 label uses two 32-lane subgroups. Compact the first 24
 // observations in lane order. Each subgroup owns one count and one
@@ -91,7 +94,7 @@ void layers(bool pan){
     int id=int(gl_SubgroupID*4u+gl_SubgroupInvocationID/8u);
     ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(8,2)+ivec2(id%8,id/8);
     ivec2 start=tile*8+ivec2(lane%2*4,lane/2*2);
-    vec2 resolution=vec2(textureSize(first,0));
+    vec2 resolution=units;
     vec4 evidence=vec4(0.);
     vec2 match=vec2(0.),power=vec2(0.);
     vec4 tint=vec4(0.);
@@ -107,13 +110,13 @@ void layers(bool pan){
         // entire 2x2 gather lies in a flat part of the mark.
         float corePeak=min4(min(a+max(u,vec4(0.)),b+max(v,vec4(0.))));
         if(corePeak>.83 && min4(tintFloor)>.48 && max4(abs(a-b))<.022){
-            vec3 x=textureLod(first,uv,0).rgb,y=textureLod(last,uv,0).rgb;
+            vec3 x=LOOK(first,uv),y=LOOK(last,uv);
             if(rgbDistance(x,y)<.014){
                 float edges=0.;
                 for(int j=0;j<4;j++){
                     vec2 off=vec2((j&1)*2-1,(j>>1)*2-1)*3./resolution;
-                    vec3 l=textureLod(first,uv+off,0).rgb;
-                    vec3 r=textureLod(last,uv+off,0).rgb;
+                    vec3 l=LOOK(first,uv+off);
+                    vec3 r=LOOK(last,uv+off);
                     edges+=step(.27,min(rgbDistance(x,l),rgbDistance(y,r)));
                 }
                 if(edges>=3.)dots+=1.;
@@ -229,8 +232,8 @@ void surroundingLight(){
     float k=float(lane%8)*20.-70.;
     float edge=lane%16<8?60.:-60.;
     vec2 p=vec2(tile*16+8)+(lane<16?vec2(k,edge):vec2(edge,k));
-    vec2 uv=p/vec2(textureSize(first,0));
-    vec2 g=vec2(textureLod(first,uv,0).g,textureLod(last,uv,0).g);
+    vec2 uv=p/units;
+    vec2 g=vec2(LOOK(first,uv).g,LOOK(last,uv).g);
     vec2 mean=subgroupAdd(g)/32.;
     vec2 dev=sqrt(max(vec2(0.),subgroupAdd(g*g)/32.-mean*mean));
     if(lane==0)imageStore(outputChoice,localOrigin+tile,vec4(mean+.55*dev,dev));
@@ -242,7 +245,7 @@ void zoomLayers(float scale){
     int lane=int(gl_SubgroupInvocationID);
     ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
     vec2 center=vec2(tile*16+8);
-    vec2 inv=1./vec2(textureSize(first,0));
+    vec2 inv=1./units;
     vec2 vertical=vec2(0.,lane-16),horizontal=vertical.yx;
     vec4 verticalStats=vec4(0.),horizontalStats=vec4(0.);
     for(int i=0;i<24;i++){
@@ -262,11 +265,11 @@ void zoomLayers(float scale){
     vec3 zoomStats=vec3(0.);
     if(lane<24){
         vec2 p=center+vec2(lane%6*5-12,lane/6*6-9);
-        vec2 middle=.5*vec2(textureSize(first,0));
+        vec2 middle=.5*units;
         vec4 a=textureGather(first,p*inv,1),b;
         for(int i=0;i<4;i++){
             vec2 q=p+vec2(i==1 || i==2 ? .5 : -.5,i<2 ? .5 : -.5);
-            b[i]=textureLod(last,(middle+(q-middle)*(1.-scale)/(1.+scale))*inv,0).g;
+            b[i]=LOOK(last,(middle+(q-middle)*(1.-scale)/(1.+scale))*inv).g;
         }
         a-=a.yzwx;b-=b.yzwx;
         zoomStats=vec3(dot(a,b),dot(a,a),dot(b,b));
@@ -290,7 +293,7 @@ void localLayer(){
     int lane=int(gl_SubgroupInvocationID);
     ivec2 tile=ivec2(gl_WorkGroupID.xy)*ivec2(4,1)+ivec2(gl_SubgroupID,0);
     vec2 p=vec2(tile*16+8);
-    vec2 inv=1./vec2(textureSize(first,0));
+    vec2 inv=1./units;
     vec2 delta=vec2(lane%8,lane/8)-vec2(3.5,1.5);
     vec2 v=round(textureLod(denseMotion,(p+delta*vec2(12.,20.))*inv,0.).xy*4.);
     if(lane==0)v=vec2(0.);
@@ -605,7 +608,7 @@ void cameraField(ivec2 size){
     if(lane<25 && length(motion)>12.){
         ivec2 q=clamp(mid+offset*2,ivec2(0),size-1);
         vec2 uv=(vec2(q)+.5)/vec2(size);
-        still=float(rgbDistance(textureLod(first,uv,0).rgb,textureLod(last,uv,0).rgb)<.006);
+        still=float(rgbDistance(LOOK(first,uv),LOOK(last,uv))<.006);
     }
     float fixedArea=subgroupAdd(still);
     float mark=length(motion)>68.?fixedMarks((vec2(mid)+.5)/vec2(size)*vec2(2560.,1440.),motion,lane):0.;

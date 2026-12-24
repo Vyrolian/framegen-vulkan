@@ -3,6 +3,8 @@
 // Produce the half, quarter and eighth luma resolutions together while each RGB footprint is resident.
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#include "transfer.glsl"
 layout(binding=16) uniform sampler linearEdge;
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=32) uniform texture2D sourceTexture;
@@ -18,12 +20,13 @@ void main(){
     ivec2 local=ivec2(int(gl_SubgroupInvocationID)%16,int(gl_SubgroupID)*2+int(gl_SubgroupInvocationID)/16);
     ivec2 g=ivec2(gl_WorkGroupID.xy)*ivec2(16,8)+local;
     ivec2 size=imageSize(fine);
-    imageStore(centers,g,textureLod(sourceRgb,(vec2(g)+.5)/vec2(imageSize(middle)),0.));
+    vec4 center=textureLod(sourceRgb,(vec2(g)+.5)/vec2(imageSize(middle)),0.);
+    imageStore(centers,g,vec4(toCurve(center.rgb),center.a));
     uint sum=0;
     vec3 anchor=vec3(0.);
     for(int j=0;j<2;j++) for(int i=0;i<2;i++){
         ivec2 q=g*2+ivec2(i,j);
-        vec3 color=textureLod(sourceRgb,(vec2(q)+.5)/vec2(size),0.).rgb;
+        vec3 color=LOOK(sourceRgb,(vec2(q)+.5)/vec2(size));
         if(i==0 && j==0)anchor=color;
         uint luma=uint(clamp(dot(color,vec3(.2126,.7152,.0722)),0.,1.)*255.);
         if(all(lessThan(q,size))) imageStore(fine,q,uvec4(luma));
@@ -34,7 +37,7 @@ void main(){
     vec3 diagonal=subgroupShuffleXor(anchor,17u);
     ivec2 end=imageSize(middle)-1;
     if(all(lessThanEqual(g,end)) && ((g.x&1)==0 || g.x==end.x) && ((g.y&1)==0 || g.y==end.y)){
-        if(any(equal(g,end)))diagonal=textureLod(sourceRgb,(vec2(min(g*2+2,size-1))+.5)/vec2(size),0.).rgb;
+        if(any(equal(g,end)))diagonal=LOOK(sourceRgb,(vec2(min(g*2+2,size-1))+.5)/vec2(size));
         imageStore(corners,(g+1)/2,vec4(anchor,float(dot(abs(anchor-diagonal),vec3(1./3.))>.039)));
     }
     sum+=subgroupShuffleXor(sum,1u);

@@ -5,9 +5,9 @@
 
 // Propagate supported translations through gaps between letters.
 // Use an observed displacement so distinct layers stay separate.
-vec3 panelSlide(ivec2 p){
-    ivec2 tile=p/16;
-    vec2 pos=(vec2(p)+1.)/16.-.5;
+vec3 panelSlide(){
+    ivec2 tile=ivec2(middle)/16;
+    vec2 pos=middle/16.-.5;
     vec2 shift=vec2(0.);
     float peak=0.,mass=0.;
     vec3 offers[9];
@@ -26,7 +26,7 @@ vec3 panelSlide(ivec2 p){
     return vec3(shift*pixel,smoothstep(.23,1.15,mass));
 }
 vec3 resolveZoom(ivec2 q,float scale,vec3 slide){
-    vec2 uv=(vec2(q)+.5)*pixel;
+    vec2 uv=place(q)*pixel;
     vec2 delta=(uv-.5)*scale;
 #ifdef TIMED
     delta/=1.+(1.-2.*timestamp)*scale;
@@ -83,9 +83,9 @@ vec3 fitLayer(ivec2 origin){
     return vec3(.5*v*pixel,.25*float(consensus>>9));
 }
 // Shared structural evidence carries the spaces between moving glyphs.
-float movingSupport(ivec2 p,vec3 slide){
+float movingSupport(vec3 slide){
     if(slide.z<10.)return 0.;
-    vec2 center=vec2(p)+1.;
+    vec2 center=middle;
 #ifdef TIMED
     center+=(2.*timestamp-1.)*slide.xy*outputSize;
 #endif
@@ -103,7 +103,7 @@ float movingSupport(ivec2 p,vec3 slide){
     return smoothstep(.1,.8,sum);
 }
 vec3 resolveLayer(ivec2 q,vec3 slide,float support){
-    vec2 uv=(vec2(q)+.5)*pixel;
+    vec2 uv=place(q)*pixel;
     vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb;
     float diff=rgbDistance(a,b);
     // Without a correspondence, keep discontinuous content on one side.
@@ -148,7 +148,7 @@ vec3 resolveLayer(ivec2 q,vec3 slide,float support){
 // translates while opacity changes. Immediately beyond its edge, only
 // the unobscured source can show the background.
 vec3 panelColor(ivec2 q,vec4 panel,float x,float direction){
-    vec2 uv=(vec2(q)+.5)*pixel;
+    vec2 uv=place(q)*pixel;
     float d=TEMPORAL(panel.y,panel.z);
     if(x>=d){
         vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb;
@@ -178,8 +178,8 @@ vec3 overlayAt(vec2 local){
                mix(overlayMotion[j+9],overlayMotion[j+10],f.x),f.y);
 }
 
-vec3 exposureColor(ivec2 pos,ivec2 local){
-    vec2 xy=(vec2(local)+.5)/vec2(32.,16.);
+vec3 exposureColor(ivec2 pos,vec2 at,vec2 local){
+    vec2 xy=local/vec2(32.,16.);
     vec2 f=fract(xy);
     int index=int(xy.x);
     vec3 wx=vec3(.5*(1.-f.x)*(1.-f.x),.75-(f.x-.5)*(f.x-.5),.5*f.x*f.x);
@@ -187,11 +187,11 @@ vec3 exposureColor(ivec2 pos,ivec2 local){
     vec3 estimate=vec3(0.);
     [[unroll]] for(int i=0;i<9;i++)estimate+=wx[i%3]*wy[i/3]*surfaceFlow[index+i%3+4*(i/3)];
     vec2 flow=estimate.xy;
-    vec2 uv=(vec2(pos)+.5)*pixel;
+    vec2 uv=at*pixel;
     vec3 a=textureLod(first,uv+TO_FIRST(flow*pixel),0).rgb;
     vec3 b=textureLod(last,uv-TO_LAST(flow*pixel),0).rgb;
     vec3 neutral=TEMPORAL(texelFetch(first,pos,0).rgb,texelFetch(last,pos,0).rgb);
-    vec3 overlay=overlayAt(vec2(local)+.5);
+    vec3 overlay=overlayAt(local);
     vec3 moving=mix(neutral,TEMPORAL(a,b),smoothstep(.2,.6,estimate.z));
     if(overlay.z<=0.)return moving;
     vec2 delta=overlay.xy*pixel/overlay.z;
@@ -246,8 +246,8 @@ vec4 stationaryAt(vec2 pos){
 // Both endpoints of an exposed pixel must refer to the world. Near
 // a moving boundary only the unobstructed view can supply its color.
 vec3 sceneColor(ivec2 q,vec4 lp,vec4 rp){
-    vec2 pos=vec2(q)+.5;
-    vec2 v=motionAt(vec2(q%ivec2(64,32))+.5);
+    vec2 pos=place(q);
+    vec2 v=motionAt(mod(pos,vec2(64.,32.)));
     vec2 a=pos+TO_FIRST(v),b=pos-TO_LAST(v);
     vec2 leftEdge=lp.w>.5?lp.yz:vec2(0.);
     vec2 rightEdge=rp.w>.5?vec2(2560.)-rp.yz:vec2(2560.);
@@ -336,8 +336,8 @@ void loadScreenStats(ivec2 origin,int tid){
     barrier();
 }
 
-float screenConfidence(ivec2 q,vec3 a,vec3 b){
-    vec2 site=(vec2(q%ivec2(64,16))+.5)*.125;
+float screenConfidence(vec2 within,vec3 a,vec3 b){
+    vec2 site=within*.125;
     vec2 f=fract(site);
     int i=int(site.x)+9*int(site.y);
     vec4 m=mix(mix(screenStats[i],screenStats[i+1],f.x),
@@ -351,10 +351,10 @@ float screenConfidence(ivec2 q,vec3 a,vec3 b){
     return smoothstep(.90,.96,fit)*smoothstep(.025,.125,detail)*(1.-smoothstep(.01,.08,local));
 }
 
-void writeRegistered(ivec2 q,vec3 moving){
+void writeRegistered(ivec2 q,vec2 local,vec3 moving){
     vec3 a=texelFetch(first,q,0).rgb,b=texelFetch(last,q,0).rgb;
-    float fixedWeight=screenConfidence(q,a,b);
-    imageStore(result,q,vec4(mix(moving,TEMPORAL(a,b),fixedWeight),1.));
+    float fixedWeight=screenConfidence(local,a,b);
+    draw(q,mix(moving,TEMPORAL(a,b),fixedWeight));
 }
 
 vec3 dissolveAt(ivec2 q){
@@ -362,7 +362,7 @@ vec3 dissolveAt(ivec2 q){
     return TEMPORAL(a,b);
 }
 
-void resolvePanelSurface(ivec2 p,ivec2 origin,int tid,vec4 lp,vec4 rp){
+void resolvePanelSurface(ivec2 origin,int tid,vec4 lp,vec4 rp){
     // A 5 x 4 control patch needs a two-knot halo on all sides.
     if(tid<72){
         ivec2 at=origin/32+ivec2(tid%9,tid/9)-3;
@@ -371,18 +371,18 @@ void resolvePanelSurface(ivec2 p,ivec2 origin,int tid,vec4 lp,vec4 rp){
     barrier();
     if(tid<20)control[tid]=regularize(tid);
     barrier();
-    for(int i=0;i<4;i++){
-        ivec2 q=p+ivec2(i%2,i/2);
-        float x=float(q.x)+.5;
+    EACH_BLOCK EACH_PIXEL{
+        ivec2 q=target;
+        float x=place(q).x;
         vec3 rgb;
         if(lp.w>.5 && x<TEMPORAL(lp.y,lp.z))rgb=panelColor(q,lp,x,1.);
         else if(rp.w>.5 && 2560.-x<TEMPORAL(rp.y,rp.z))rgb=panelColor(q,rp,2560.-x,-1.);
         else rgb=sceneColor(q,lp,rp);
-        imageStore(result,q,vec4(rgb,1.));
+        draw(q,rgb);
     }
 }
 
-void resolveExposure(ivec2 p,ivec2 here,ivec2 origin,int tid){
+void resolveExposure(ivec2 origin,int tid){
     loadScreenStats(origin,tid);
     // A 64x16 tile uses a 9x3 overlay grid and a 4x3 scene grid.
     if(tid<27){
@@ -394,24 +394,25 @@ void resolveExposure(ivec2 p,ivec2 here,ivec2 origin,int tid){
         surfaceFlow[tid]=texelFetch(relightField,secondGrid+site,0).xyz;
     }
     barrier();
-    for(int i=0;i<4;i++){
-        ivec2 d=ivec2(i%2,i/2);
-        writeRegistered(p+d,exposureColor(p+d,here+d));
+    EACH_BLOCK EACH_PIXEL{
+        ivec2 q=target;
+        vec2 at=place(q),local=at-vec2(origin);
+        writeRegistered(q,local,exposureColor(q,at,local));
     }
 }
 
-void resolveScreen(ivec2 p,float transition){
+void resolveScreen(float transition){
     // A cut can fall anywhere between the inputs, so the nearer one is the
     // likelier match. A tie keeps the first.
     bool showLast=transition==REVEAL_LAST;
 #ifdef TIMED
     showLast=showLast || (transition==HOLD_NEAREST && timestamp>.5);
 #endif
-    for(int i=0;i<4;i++){
-        ivec2 q=p+ivec2(i%2,i/2);
+    EACH_BLOCK EACH_PIXEL{
+        ivec2 q=target;
         vec3 c;
         if(transition==DISSOLVE)c=dissolveAt(q);
         else c=showLast?texelFetch(last,q,0).rgb:texelFetch(first,q,0).rgb;
-        imageStore(result,q,vec4(c,1.));
+        draw(q,c);
     }
 }

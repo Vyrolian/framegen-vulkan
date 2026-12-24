@@ -7,6 +7,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
+#include "picture.glsl"
 layout(binding=16) uniform sampler nearestEdge;
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=32) uniform utexture2D firstTexture;
@@ -68,9 +69,9 @@ void collectBounds(){
         vec2 jitter=vec2(hash>>16u,hash&65535u)/65536.;
         vec2 sampleAt=(vec2(i%2u,i/2u)+jitter)/vec2(2.,2.);
         vec2 uv=(vec2(index)+sampleAt)/vec2(grid);
-        ivec2 texel=min(ivec2(uv*vec2(2560.,1440.)),ivec2(2559,1439));
-        vec3 a=texelFetch(sampler2D(sourceA,nearestEdge),texel,0).rgb;
-        vec3 b=texelFetch(sampler2D(sourceB,nearestEdge),texel,0).rgb;
+        ivec2 texel=min(ivec2(uv*vec2(WIDTH,HEIGHT)),ivec2(WIDTH,HEIGHT)-1);
+        vec3 a=toCurve(texelFetch(sampler2D(sourceA,nearestEdge),texel,0).rgb);
+        vec3 b=toCurve(texelFetch(sampler2D(sourceB,nearestEdge),texel,0).rgb);
         peak=max(peak,responseBounds(a,b,15u,16u));
         peak=max(peak,responseBounds(a,b,1u,3u));
         if(subgroupMax(peak.y)>2.*changeFloor)break;

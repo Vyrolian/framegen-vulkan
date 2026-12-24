@@ -166,6 +166,8 @@ pub struct Prepared {
     graph: Graph<&'static str>,
     programs: HashMap<&'static str, (Vec<u32>, Contract)>,
     lanes: Option<u32>,
+    /// The size of the pictures and the curve they need, see picture.glsl.
+    constants: [u32; 3],
 }
 
 /// Needs no device. Fails if this build lacks a shader of the model.
@@ -181,10 +183,17 @@ pub fn prepare(exchange: &Exchange<'_>, model: Model, half: bool) -> Result<Prep
         model.fast,
     )?;
     let programs = programs(&graph)?;
+    // The numbers of transfer.glsl.
+    let curve = match exchange.encoding {
+        Encoding::Sdr8 | Encoding::SdrHighPrecision => 0,
+        Encoding::ScRgbLinear => 1,
+        Encoding::Hdr10Pq => 2,
+    };
     Ok(Prepared {
         graph,
         programs,
         lanes: (model.support.lanes == Lanes::Required).then_some(LANES),
+        constants: [exchange.extent.width, exchange.extent.height, curve],
     })
 }
 
@@ -207,6 +216,7 @@ impl Prepared {
                     second: None,
                     contract,
                     lanes: self.lanes,
+                    constants: Some(self.constants),
                 })
             })
         }

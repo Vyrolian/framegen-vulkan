@@ -5,7 +5,7 @@
 layout(binding=0) uniform Constants {layout(offset=28) float timestamp;};
 layout(binding=35) uniform texture2D cleanA;
 layout(binding=36) uniform texture2D cleanB;
-layout(binding=48,rgba8) uniform image2D result;
+layout(binding=48,PICTURE) uniform image2D result;
 
 void main(){
     if(!selected())return;
@@ -14,7 +14,7 @@ void main(){
         vec4 a=texelFetch(sampler2D(cleanA,pointSampler),p,0);
         vec3 b=texelFetch(sampler2D(cleanB,pointSampler),p,0).rgb;
         vec3 original=mix(readSource(0,p),readSource(1,p),timestamp);
-        vec3 motion=imageLoad(result,p).rgb-mix(a.rgb,b,timestamp);
-        imageStore(result,p,vec4(original+(1.-a.a)*motion,1.));
+        vec3 motion=toCurve(imageLoad(result,p).rgb)-mix(a.rgb,b,timestamp);
+        imageStore(result,p,vec4(stored(fromCurve(original+(1.-a.a)*motion)),1.));
     }
 }

@@ -30,6 +30,8 @@ pub struct Shader {
     /// Ask for this subgroup size. The device must have subgroupSizeControl
     /// and support the size for compute.
     pub lanes: Option<u32>,
+    /// Specialization constants from number 1 on.
+    pub constants: Option<[u32; 3]>,
 }
 
 #[derive(Default)]
@@ -411,14 +413,24 @@ impl Resources {
         let slots: Vec<_> = self.pipelines.iter_mut().map(Mutex::new).collect();
         let work = || -> Result<()> {
             while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                let lanes = shaders[i].lanes;
+                let Shader {
+                    lanes, constants, ..
+                } = shaders[i];
                 let mut slot = slots[i].lock().expect("one thread takes each pipeline");
                 // SAFETY: the layout is live. Creating pipelines needs no
                 // external synchronization, and self owns each result.
                 unsafe {
-                    slot.main = Self::compile(&d, cache, &shaders[i].code, slot.layout, lanes)?;
+                    slot.main =
+                        Self::compile(&d, cache, &shaders[i].code, slot.layout, lanes, constants)?;
                     if let Some(code) = &shaders[i].second {
-                        slot.second = Some(Self::compile(&d, cache, code, slot.layout, lanes)?);
+                        slot.second = Some(Self::compile(
+                            &d,
+                            cache,
+                            code,
+                            slot.layout,
+                            lanes,
+                            constants,
+                        )?);
                     }
                 }
             }
@@ -443,19 +455,37 @@ impl Resources {
         code: &[u32],
         layout: vk::PipelineLayout,
         lanes: Option<u32>,
+        constants: Option<[u32; 3]>,
     ) -> Result<vk::Pipeline> {
+        let data: Vec<_> = constants
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        let entries = [1, 2, 3].map(|id| {
+            vk::SpecializationMapEntry::default()
+                .constant_id(id)
+                .offset(4 * (id - 1))
+                .size(size_of::<u32>())
+        });
+        let specialized = vk::SpecializationInfo::default()
+            .map_entries(&entries)
+            .data(&data);
         // SAFETY: the module is needed only until the pipeline exists.
         unsafe {
             let info = vk::ShaderModuleCreateInfo::default().code(code);
             let module = d.create_shader_module(&info, None)?;
-            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
                 .required_subgroup_size(lanes.unwrap_or(0));
             let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main");
             if lanes.is_some() {
-                stage = stage.push_next(&mut size);
+                stage = stage.push_next(&mut subgroup);
+            }
+            if constants.is_some() {
+                stage = stage.specialization_info(&specialized);
             }
             let info = vk::ComputePipelineCreateInfo::default()
                 .stage(stage)

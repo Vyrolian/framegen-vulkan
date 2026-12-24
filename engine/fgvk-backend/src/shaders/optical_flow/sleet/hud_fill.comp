@@ -3,8 +3,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "hud_inputs.glsl"
 layout(binding=35) uniform texture2D matte;
-layout(binding=48,rgba8) uniform image2D cleanA;
-layout(binding=49,rgba8) uniform image2D cleanB;
+layout(binding=48,PICTURE) uniform image2D cleanA;
+layout(binding=49,PICTURE) uniform image2D cleanB;
 #ifdef KEPT
 layout(binding=50,r32ui) uniform writeonly uimage2D sourcesSince;
 #endif
@@ -19,7 +19,7 @@ void main(){
     if(!selected())return;
     ivec2 origin=ivec2(gl_WorkGroupID.xy)*16;
     for(int j=int(gl_LocalInvocationIndex);j<400;j+=256){
-        ivec2 q=clamp(origin+ivec2(j%20,j/20)-2,ivec2(0),ivec2(1279,719));
+        ivec2 q=clamp(origin+ivec2(j%20,j/20)-2,ivec2(0),(ivec2(WIDTH,HEIGHT)+1)/2-1);
         vec4 a=texelFetch(sampler2D(matte,pointSampler),q,0);
         vec4 good=1.-smoothstep(vec4(.03),vec4(.16),a);
         vec3 x=vec3(0),y=x;
@@ -64,7 +64,7 @@ void main(){
         float fit=1.-smoothstep(.01,.045,dot(residual,residual));
         a=mix(a,coverage,.68*fit*smoothstep(.012,.09,e)*smoothstep(.18,.62,a));
         a+=(1.-a)*agree*clamp((a-.36)/.3,0.,1.);
-        imageStore(cleanA,p,vec4(first,a*support));
-        imageStore(cleanB,p,vec4(last,1.));
+        imageStore(cleanA,p,vec4(stored(first),a*support));
+        imageStore(cleanB,p,vec4(stored(last),1.));
     }
 }
