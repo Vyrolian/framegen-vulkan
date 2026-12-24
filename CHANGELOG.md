@@ -2,11 +2,17 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
+## 2.2.0
+
+- **Cheaper optical flow outside 1440p:** 2.1.0 stretched every other resolution to 2560×1440 and back. The optical flow now draws at the game's own size. At 2× a real frame needs about 0.7 ms of GPU time at 1080p SDR on an RTX 4060 Laptop GPU (1.2 in 2.1.0) and 1.9 ms at 4K SDR (2.1). On a Radeon 780M it is 2.2 ms at 1080p (4.1) and 5.2 ms at 4K (5.9). The pictures are about as good as before. In very fast camera turns at 1080p, the strip that the turn uncovers at the edge of the screen can wobble a little more.
+- **HDR:** the optical flow now also works on the full-size HDR picture. At 1440p that costs about the same as before. At 4K it costs more than in 2.1.0: 3.2 instead of 2.5 ms on the RTX 4060 Laptop GPU and 10.8 instead of 7.8 ms on the Radeon 780M.
+- **Nothing changes at 1440p SDR:** the generated frames are the same, bit for bit.
+
 ## 2.1.0
 
 - **Cheaper optical flow:** ordinary scenes at 2560×1440 SDR need about 0.25 ms less GPU time for each real frame than in 2.0.0, at 2× on an RTX 4060 Laptop GPU: 1.26 to 1.00 ms in the Cyberpunk 2077 benchmark, 1.68 to 1.50 ms in a fast camera turn. The pictures are the same except for at most 7 pixels of a frame by one brightness level.
-- **One optical flow for everything:** the better model of 2.0.0 ran only at 2560×1440 without HDR. It now runs at every resolution and in HDR10, scRGB and 10-bit SDR, and the older, simpler models are gone. In recorded camera turns the generated frames are closer to the real ones than before. In very fast flicks at 1080p they can be less exact. On an RTX 4060 Laptop GPU a real frame needs about 0.7 ms for 1080p SDR (1.0 before), 1.5 ms for 1440p HDR10 (2.1 before), 1.9 ms for 4K SDR (4.0 before) and 2.9 ms for 4K HDR10 (4.3 before) of GPU time at 2×. GPUs without subgroups of 32, such as AMD cards before the RX 5000 series, can only use Lossless Scaling.
-- **Optical flow beyond NVIDIA:** the same model now runs on AMD too, as accurately as on the RTX 4060 in tests on a Radeon 780M. It needs Vulkan 1.3. At 1080p on that chip it takes about as long as the old model, 2.2 instead of 2.1 ms.
+- **One optical flow for everything:** the better model of 2.0.0 ran only at 2560×1440 without HDR. It now runs at every resolution and in HDR10, scRGB and 10-bit SDR, and the older, simpler models are gone. In recorded camera turns the generated frames are closer to the real ones than before. In very fast flicks at 1080p they can be less exact. On an RTX 4060 Laptop GPU a real frame needs about 1.6 ms for 1440p HDR10 (2.1 before), 2.1 ms for 4K SDR (4.0 before), 2.6 ms for 4K HDR10 (4.3 before) and 1.2 ms for 1080p SDR (1.0 before) of GPU time at 2×. GPUs without subgroups of 32, such as AMD cards before the RX 5000 series, can only use Lossless Scaling.
+- **Optical flow beyond NVIDIA:** the same model now runs on AMD too, as accurately as on the RTX 4060 in tests on a Radeon 780M. It needs Vulkan 1.3. At 1080p on that chip it takes longer than the old model, 4.2 instead of 2.1 ms.
 - **D3D11 games without generated frames:** newer DXVK versions create a swapchain with a mutable format, which 2.0.0 refused. Those games, Genshin Impact among them, ran without frame generation.
 - **Path of Exile 2 without generated frames:** in Vulkan mode the game also reads the images it shows, and 2.0.0 refused such games. They now get generated frames.
 - **Dark tones in games with an sRGB swapchain**, Path of Exile 2 among them: generated frames now keep every colour value. In 2.0.0 they were rounded, by up to 7 of 255 steps in dark areas.
