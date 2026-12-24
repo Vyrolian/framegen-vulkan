@@ -53,6 +53,13 @@ pub fn sleep_until(at: Time) {
     }
 }
 
+/// Where to hold an application that waits on no token. `FGVK_HOLD=acquire`
+/// leaves it to the next acquire, which can come after the input of its frame.
+pub fn holds_in_present() -> bool {
+    static PRESENT: OnceLock<bool> = OnceLock::new();
+    *PRESENT.get_or_init(|| std::env::var_os("FGVK_HOLD").is_none_or(|v| v != "acquire"))
+}
+
 /// End of a caller's timeout. Very long timeouts are unbounded.
 pub fn limit(started: Time, timeout: u64) -> Time {
     if timeout >= HOUR {
@@ -109,6 +116,18 @@ impl Owner {
         }
         let hold = Time::from_ns(self.acquire_hold.load(Relaxed));
         Some(at.max(hold).min(now + MAX_DELAY))
+    }
+
+    /// Hold an application that waits on no token at the end of its present,
+    /// before it reads input for the next frame. The acquire after it then
+    /// has nothing left to wait for.
+    pub fn hold(&self) {
+        let started = now();
+        if let Some(at) = self.acquire_release(started) {
+            sleep_until(at);
+            self.acquire_returned(at > started);
+            self.set_acquire(None, Time::ZERO);
+        }
     }
 
     pub fn acquire_returned(&self, held: bool) {
@@ -605,6 +624,39 @@ mod tests {
         assert_eq!(owner.acquire_release(at(24)), Some(at(25)));
         owner.kinds.store(Kind::LastSubmit as u32, Relaxed);
         assert_eq!(owner.acquire_release(at(24)), None);
+    }
+
+    #[test]
+    fn a_held_present_leaves_nothing_for_the_acquire() {
+        let owner = Owner::default();
+        owner.hold();
+        assert_eq!(owner.take_returned(), None);
+        let point = now() + 3_000_000;
+        owner.set_acquire(Some(at(1)), point);
+        owner.hold();
+        assert!(now() >= point);
+        assert!(owner.take_returned().unwrap() >= point);
+        assert_eq!(owner.kinds(), ACQUIRE);
+        assert_eq!(owner.acquire_release(at(0)), None);
+        // A point in the past does not count as a hold.
+        let late = Owner::default();
+        late.set_acquire(Some(at(1)), at(0));
+        late.hold();
+        assert_eq!(late.kinds(), 0);
+        assert!(late.take_returned().is_some());
+    }
+
+    #[test]
+    fn an_application_with_its_own_wait_is_not_held_in_the_present() {
+        for kind in [Kind::Semaphore, Kind::PresentId, Kind::LastSubmit] {
+            let owner = Owner::default();
+            owner.kinds.store(kind as u32, Relaxed);
+            owner.set_acquire(Some(now() + 200_000_000), at(0));
+            let started = now();
+            owner.hold();
+            assert!(now().since(started) < 100_000_000);
+            assert_eq!(owner.take_returned(), None);
+        }
     }
 
     #[test]

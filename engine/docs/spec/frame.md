@@ -55,7 +55,8 @@ The order matters, and each step names the reason where it is not obvious.
 10. **Accept the present ID**, so a wait for it is held until the worker has presented it.
 11. **Send the packet** to the worker and wake it.
 12. **Wait until the cap deadline**, if the present has to hold the game itself.
-13. **Arm the release token**, last. The game's next submission or its wait for this present ID follows. If the present has an ID that the game may wait for, record that ID. Otherwise arm the thread for the next signal-only submission.
+13. **Arm the release token**, after everything that this call submits. The game's next submission or its wait for this present ID follows. If the present has an ID that the game may wait for, record that ID. Otherwise arm the thread for the next signal-only submission.
+14. **Hold a game that waits on nothing**, until its [release point](waits.md#when-the-game-is-held-by-its-own-wait). The token of step 13 is already registered, so that a wait from another thread is still found.
 
 An ID counts as one that the game may wait for unless the release controller is on and the mode is IMMEDIATE or MAILBOX: DXVK gives every present an ID but waits on one only in the FIFO modes.
 

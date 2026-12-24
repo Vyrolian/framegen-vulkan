@@ -112,7 +112,7 @@ A present can switch between IMMEDIATE, MAILBOX and FIFO, see [Direct output](ou
 
 The image ring gives images to the game and takes them back. Each image is free, being signalled, acquired or pending.
 
-**Acquire.** Hold the call if a [release point](waits.md#when-the-game-is-held-by-its-own-wait) is set. Take the image that has been free the longest, waiting up to the game's timeout. Without one the result is `VK_NOT_READY` for a timeout of zero, else `VK_TIMEOUT`. An image is free as soon as its last use was *submitted*, so its reuse has to wait on the GPU for that use:
+**Acquire.** Hold the call if a [release point](waits.md#when-the-game-is-held-by-its-own-wait) is still set, which the present before it normally has waited for. Take the image that has been free the longest, waiting up to the game's timeout. Without one the result is `VK_NOT_READY` for a timeout of zero, else `VK_TIMEOUT`. An image is free as soon as its last use was *submitted*, so its reuse has to wait on the GPU for that use:
 
 - If the last use and all earlier work of the private graphics queue have already finished, and only a semaphore was asked for, give the semaphore a signalled payload from the CPU (a temporary `SYNC_FD` import of -1). No submission is needed. The first import that the driver refuses turns this off for the device, and `FGVK_HOST_ACQUIRE=0` does so from the start.
 - Otherwise submit an empty batch to the private graphics queue that waits for the image's last release value and signals the game's semaphore and fence.

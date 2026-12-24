@@ -372,6 +372,9 @@ impl Producer {
             ),
             None => release::arm(token, queue, turn.release, turn.hold),
         }
+        if release::holds_in_present() {
+            token.hold();
+        }
         Status::SUCCESS
     }
 

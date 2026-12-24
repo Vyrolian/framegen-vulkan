@@ -2,11 +2,13 @@
 
 A cap has to hold the game somewhere. This chapter defines where, for how long, and which waits of the game the layer touches. The code is `dispatch/src/release.rs`, `layer/swapchain/reflex.rs`, `layer/swapchain/ids.rs` and `fgvk_policy::{latency, beat}`.
 
-## Why the present call is the wrong place
+## Why the present call is the wrong place for most games
 
 Without a layer, a D3D12 game's present returns at once and the game then waits for its frame latency object, which vkd3d-proton implements with a timeline semaphore or a present ID. Input is sampled after that wait. If the layer holds the present call instead, the game's queue thread stalls, and every later submission of the game stalls with it: input is sampled, and then waits behind the cap.
 
 So the cap moves to the wait that starts the next frame. The present only registers what that wait will look like.
+
+A native game without such a wait is the exception. Nothing tells the layer when it starts a frame, and it may read its input right after the present returns. The end of the present is then the last moment at which a wait does not make that input older, see [games that wait on nothing](#when-the-game-is-held-by-its-own-wait).
 
 ## Tokens
 
@@ -36,13 +38,19 @@ If the point lies after the end of the game's own timeout, keep the tokens, slee
 
 A swapchain's token owner is **active** if the game has consumed at least two tokens since it last stopped waiting, and at most six are outstanding. Then the present does not wait for the cap deadline, see [step 8](frame.md#reserve-a-source).
 
-**Games that wait on nothing** are held in `vkAcquireNextImageKHR`. The present sets an acquire release point, one interval before the next release, and the GPU hold. A blocking acquire then returns no earlier than:
+**Games that wait on nothing** are held at the end of `vkQueuePresentKHR`. The present sets a release point for them, one interval before the next release, and the GPU hold. As its last step it sleeps until:
 
 ```text
 min(max(point, hold), now + 250 ms)
 ```
 
-This applies only while the release controller is on and as long as the game has never consumed a token.
+It then notes the time of return for the [GPU predictor](#gpu-predictor) and clears the point. This applies only while the release controller is on and as long as the game has never consumed a token.
+
+The place matters. Many native games present, read their input, and only then acquire the next image. A wait in the acquire would hold a frame whose input has already been read, and that input would be older by the whole wait. A game that acquires first and reads its input afterwards gets the same latency from both places.
+
+The price is that a stall of the game's CPU shows more. A game that is held in the acquire has already prepared its next frame, and that reserve hides a part of the stall. It is the same trade as with NVIDIA Reflex, and Smooth Motion waits at this place too.
+
+If a present ends early with an error, the point stays set, and the next blocking acquire waits for it in the same way. `FGVK_HOLD=acquire` turns off the wait in the present, so that all of these games are held in `vkAcquireNextImageKHR`.
 
 ## Release controller
 
