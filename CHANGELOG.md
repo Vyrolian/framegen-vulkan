@@ -2,16 +2,17 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
-## Unreleased
+## 2.3.0
 
+- **Clearer moving text, thin objects and interface:** the optical flow now checks each fitted motion in finer pictures and takes over a better one from its neighbours. In 441 of 473 recorded test frames the generated picture looks closer to the real one, measured as LPIPS, in one nearly still picture clearly worse. At 1440p and 2× it costs 0.07 to 0.13 ms for each real frame on an RTX 4060 Laptop GPU, and 0.3 to 0.7 ms on a Radeon 780M. Large tears in fast turns remain. Besides the test programs it has run in one short session of Genshin Impact so far, at 2× and 4×.
+- **Crosshairs:** a lone, thin crosshair could vanish from generated frames in fast turns, most of all when the game draws it as the inverse of the scene. The optical flow now remembers strokes that stay in place while the scene moves. In a Minecraft recording 49 of 55 generated frames keep the crosshair (19 before). Ordinary scenes cost the same, very fast turns up to 0.1 ms more on an RTX 4060 Laptop GPU.
 - **Steadier frames in BGRA and HDR10 games:** the Rust renderer sent only two image formats over its faster output, RGBA8 and 16-bit float. All others, among them OpenGL games through Zink such as Minecraft, and HDR10, used an older path that generates on a separate compute queue. With a busy GPU those frames were ready up to 2 ms late. All formats now use the faster output.
 - **32-bit games on NVIDIA:** they now use the faster output too, and DMA-BUF where it is needed. Both were limited to 64-bit games.
 - **Better fallback:** if the faster output is not possible, the renderer now tries DMA-BUF, on Wayland and X11, and then the graphics queue alone. Before, the last fallback generated on a separate compute queue. With a busy GPU its frames were 1 to 2 ms late, and with a full one 7 to 10 ms. On the graphics queue it is 0.1 to 1.2 ms.
 - **DMA-BUF with VSync:** DMA-BUF output now also works with in-game VSync on, on Wayland and X11. Before, those games went back to the driver. It uses commit timing where the desktop has it, and it does not need the `fifo-v1` protocol.
 - **Laptops with two GPUs:** if the desktop draws on another GPU than the game, DMA-BUF output lost about half of the frames. Those games now go back to the driver, which loses none.
 - **DMA-BUF output on Wayland:** a game could rarely freeze while starting with it.
-- **Crosshairs:** a lone, thin crosshair could vanish from generated frames in fast turns, most of all when the game draws it as the inverse of the scene. The optical flow now remembers strokes that stay in place while the scene moves. In a Minecraft recording 49 of 55 generated frames keep the crosshair (19 before). Ordinary scenes cost the same, very fast turns up to 0.1 ms more on an RTX 4060 Laptop GPU.
-- **Clearer moving text, thin objects and interface:** the optical flow now checks each fitted motion in finer pictures and takes over a better one from its neighbours. In 441 of 473 recorded test frames the generated picture looks closer to the real one, measured as LPIPS, in one nearly still picture clearly worse. At 1440p and 2× it costs 0.07 to 0.13 ms for each real frame on an RTX 4060 Laptop GPU, and 0.3 to 0.7 ms on a Radeon 780M. Large tears in fast turns remain. Besides the test programs it has run in one short session of Genshin Impact so far, at 2× and 4×.
+- **Target output rate with VSync:** after a long stall of the GPU, a frame could be planned ahead of the one before it. A formal proof found this, it was never seen in a game.
 
 ## 2.2.0
 
