@@ -162,6 +162,25 @@ except (OSError, ValueError) as error:
 PYTHON
 }
 
+# The absolute directories below which the loader looks for vulkan/implicit_layer.d,
+# in its search order.
+fgvk_manifest_bases() {
+    local -a bases=() roots=()
+    local base
+    bases=("${XDG_CONFIG_HOME:-$HOME/.config}")
+    IFS=: read -r -a roots <<< "${XDG_CONFIG_DIRS:-/etc/xdg}"
+    bases+=("${roots[@]}")
+    bases+=("/etc")
+    bases+=("${XDG_DATA_HOME:-$HOME/.local/share}")
+    IFS=: read -r -a roots <<< "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    bases+=("${roots[@]}")
+    for base in "${bases[@]}"; do
+        if [[ "$base" == /* ]]; then
+            printf '%s\n' "$base"
+        fi
+    done
+}
+
 # Gamescope's WSI layer is an implicit layer that the loader finds in the standard
 # XDG and system manifest directories. VK_IMPLICIT_LAYER_PATH replaces those
 # directories, so the launcher links the matching manifests into one directory
@@ -172,20 +191,11 @@ PYTHON
 # A manifest without a VK_LAYER_ name is skipped, so a later copy of the same filename
 # can still be found. Relative and empty XDG entries are ignored.
 fgvk_gamescope_wsi_manifests() {
-    local -a bases=() roots=()
+    local -a bases=()
     local base manifest name
     local -A seen=()
-    bases=("${XDG_CONFIG_HOME:-$HOME/.config}")
-    IFS=: read -r -a roots <<< "${XDG_CONFIG_DIRS:-/etc/xdg}"
-    bases+=("${roots[@]}")
-    bases+=("/etc")
-    bases+=("${XDG_DATA_HOME:-$HOME/.local/share}")
-    IFS=: read -r -a roots <<< "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-    bases+=("${roots[@]}")
+    mapfile -t bases < <(fgvk_manifest_bases)
     for base in "${bases[@]}"; do
-        if [[ "$base" != /* ]]; then
-            continue
-        fi
         for manifest in "$base"/vulkan/implicit_layer.d/VkLayer_FROG_gamescope_wsi*.json; do
             if [[ ! -f "$manifest" || ! -r "$manifest" ]]; then
                 continue
@@ -581,6 +591,50 @@ fgvk_configure_gamescope() {
     echo "framegen-vulkan: gamescope WSI layer kept: $directory -> ${found[*]}" >&2
 }
 
+# The NVIDIA driver brings a presentation layer of its own, an implicit layer that a
+# variable in its manifest switches on. If that variable is set, the layer is kept. A
+# link to the manifest goes into a directory of its own, because the system directory
+# holds other layers too. framegen-vulkan is named in VK_INSTANCE_LAYERS: the loader
+# puts explicit layers below implicit ones, and only below that layer does it see
+# every image. FGVK_WATCH=1 makes it record them and change nothing.
+fgvk_configure_nvidia_present() {
+    local directory="$fgvk_data_home/framegen-vulkan/nvidia-present/implicit_layer.d"
+    local base manifest="" content="" name value
+    local switch='"enable_environment"[[:space:]]*:[[:space:]]*\{[[:space:]]*"([A-Za-z_][A-Za-z0-9_]*)"[[:space:]]*:[[:space:]]*"([^"]+)"'
+    while IFS= read -r base; do
+        manifest="$base/vulkan/implicit_layer.d/nvidia_layers.json"
+        [[ -f "$manifest" && -r "$manifest" ]] && break
+        manifest=""
+    done < <(fgvk_manifest_bases)
+    [[ -n "$manifest" ]] || return 0
+    IFS= read -r -d '' -n 65536 content 2> /dev/null < "$manifest" || true
+    # Only what belongs to this layer, up to the name of the next one.
+    [[ "$content" == *'"VK_LAYER_NV_present"'* ]] || return 0
+    content="${content#*'"VK_LAYER_NV_present"'}"
+    content="${content%%'"name"'*}"
+    [[ "$content" =~ $switch ]] || return 0
+    name="${BASH_REMATCH[1]}"
+    value="${BASH_REMATCH[2]}"
+    [[ "${!name-}" == "$value" ]] || return 0
+    if [[ -n "${FLATPAK_ID:-}" || "$fgvk_flatpak_launch" == 1 ]]; then
+        echo "framegen-vulkan: NVIDIA's presentation layer is unavailable for Flatpak; continuing without it." >&2
+        return 0
+    fi
+    if [[ "$directory" != /* || "$directory" == *:* ]] ||
+            ! mkdir -p -m 700 -- "$directory" 2> /dev/null ||
+            ! ln -sfn -- "$manifest" "$directory/nvidia_layers.json" 2> /dev/null; then
+        echo "framegen-vulkan: cannot link $manifest into $directory; continuing without NVIDIA's presentation layer." >&2
+        return 0
+    fi
+    fgvk_implicit_layer_path="$fgvk_implicit_layer_path:$directory"
+    [[ "${DISABLE_FGVK:-0}" != 1 ]] || return 0
+    if [[ ":${VK_INSTANCE_LAYERS:-}:" != *":$fgvk_renderer_layer:"* ]]; then
+        export VK_INSTANCE_LAYERS="$fgvk_renderer_layer${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
+    fi
+    export FGVK_WATCH=1
+    echo "framegen-vulkan: NVIDIA's presentation layer is on, framegen-vulkan only records." >&2
+}
+
 fgvk_filter_steam_overlay() {
     local preload_list retained_preloads preload_entry removed=0
     local -a preload_entries
@@ -711,6 +765,8 @@ fgvk_remove_layers VK_LAYER_VKBASALT_post_processing VK_LAYER_MANGOHUD_overlay_x
 fgvk_configure_steam_layers
 fgvk_configure_mangohud
 fgvk_configure_gamescope
+unset FGVK_WATCH
+fgvk_configure_nvidia_present
 export VK_IMPLICIT_LAYER_PATH="$fgvk_implicit_layer_path"
 unset VK_ADD_IMPLICIT_LAYER_PATH
 if [[ "${fgvk_settings[disable_steam_overlay]:-1}" == 1 ]]; then

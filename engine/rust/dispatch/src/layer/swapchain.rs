@@ -6,6 +6,7 @@ mod direct;
 mod guarded;
 mod ids;
 mod reflex;
+mod watch;
 use super::{dispatch_key, Alloc, Proc, DEVICES, FAILED};
 use crate::{
     contain,
@@ -28,6 +29,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     sync::Arc,
 };
+pub(super) use watch::wanted as watching;
 
 pub(super) fn wrap(name: &[u8], lower: Proc) -> Proc {
     lower?;
@@ -95,6 +97,7 @@ pub(super) struct State {
     sleep_mode: Option<vk::PFN_vkSetLatencySleepModeNV>,
     reflex: reflex::Swapchains,
     guarded: guarded::Commands,
+    watched: watch::Swapchains,
     enumerated: AtomicU64,
     acquired: AtomicU64,
     presented: AtomicU64,
@@ -196,6 +199,7 @@ impl State {
                 ),
                 reflex: reflex::Swapchains::default(),
                 guarded: guarded::Commands::load(resolve),
+                watched: Default::default(),
                 enumerated: AtomicU64::new(0),
                 acquired: AtomicU64::new(0),
                 presented: AtomicU64::new(0),
@@ -515,6 +519,10 @@ unsafe extern "system" fn create(
                     if let Some(binding) = binding.as_ref().filter(|_| !direct) {
                         let _ = binding.release();
                     }
+                    if watch::wanted() {
+                        let trace = state.origins.trace(app.surface);
+                        state.watched.open(handle, app.present_mode, trace);
+                    }
                     break;
                 };
                 (state.destroy)(device, handle, alloc);
@@ -541,6 +549,7 @@ unsafe extern "system" fn destroy(
         let _ = with_state(device.as_raw(), |state| {
             state.reflex.forget(swapchain);
             state.ids.forget(swapchain);
+            state.watched.close(swapchain);
             let _transport = state.outputs.remove(swapchain);
             if let Some(removed) = state.live.remove(swapchain) {
                 if let Removed::Managed { context, .. } = removed {
@@ -642,6 +651,10 @@ unsafe extern "system" fn queue_present(
     // SAFETY: the application holds queue access and owns the present arrays.
     unsafe {
         with_state(queue.as_raw(), |state| {
+            if watch::wanted() {
+                let call = || (state.lower.present)(queue, info);
+                return record(&state.presented, state.watched.present(info, call));
+            }
             record(
                 &state.presented,
                 present::dispatch(queue, info, &state.lower, &state.live, |context, call| {

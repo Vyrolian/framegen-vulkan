@@ -72,7 +72,7 @@ A swapchain's token owner is **active** if the game has consumed at least two to
 
 The place matters. Many native games present, read their input, and only then acquire the next image. A wait in the acquire would hold a frame whose input has already been read, and that input would be older by the whole wait. A game that acquires first and reads its input afterwards gets the same latency from both places.
 
-The price is that a stall of the game's CPU shows more. A game that is held in the acquire has already prepared its next frame, and that reserve hides a part of the stall. It is the same trade as with NVIDIA Reflex, and Smooth Motion waits at this place too.
+The price is that a stall of the game's CPU shows more. A game that is held in the acquire has already prepared its next frame, and that reserve hides a part of the stall. It is the same trade as with NVIDIA Reflex.
 
 If a present ends early with an error, the point stays set, and the next blocking acquire waits for it. That wait takes the release point once, when it begins, does not listen to batch ends, and does not note that it was refused if the game asks without a timeout. `FGVK_HOLD=acquire` turns off the wait in the present, so that all of these games are held in `vkAcquireNextImageKHR`.
 

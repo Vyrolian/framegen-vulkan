@@ -174,7 +174,10 @@ unsafe extern "system" fn device_proc(device: vk::Device, name: *const c_char) -
                 unsafe {
                     let state = DEVICES.get(dispatch_key(device.as_raw()))?;
                     let lower = (state.created.device.get_proc)(device, name);
-                    if LAUNCHER.get().is_some() && state.created.queues.is_none() {
+                    if LAUNCHER.get().is_some()
+                        && state.created.queues.is_none()
+                        && !swapchain::watching()
+                    {
                         return lower;
                     }
                     let lower = barrier::wrap(command, lower);
@@ -436,6 +439,10 @@ unsafe extern "system" fn create_device(
                 };
                 if !names.has(c"VK_KHR_swapchain") {
                     return native(false);
+                }
+                if swapchain::watching() {
+                    log!("framegen-vulkan: Rust recorder, the presents are only watched");
+                    return native(true);
                 }
             }
             let caps = match state.commands.inspect(physical) {

@@ -19,7 +19,7 @@ It adds these extensions to the request, unless the game named them:
 
 Surface creation for Wayland, XCB and Xlib is watched, to know the window system and the [refresh rate](output.md#what-the-display-reports) of each surface.
 
-**Present timing.** `vkGetPhysicalDeviceSurfaceCapabilities2KHR` hides present timing if the surface cannot present at an absolute time. Without commit timing in the compositor the driver offers reports only, and DXVK and VKD3D-Proton would build on them. Where commit timing exists, everything is passed through.
+**Present timing.** `vkGetPhysicalDeviceSurfaceCapabilities2KHR` hides present timing if the surface cannot present at an absolute time. Without commit timing in the compositor the driver offers reports only, and DXVK and VKD3D-Proton would build on them. Where commit timing exists, everything is passed through. The same holds while the layer [only watches](diagnostics.md#only-watching).
 
 ## Device
 
@@ -27,6 +27,7 @@ The device stays native if one of these is missing:
 
 - the game enables `VK_KHR_swapchain`,
 - the profile's `gpu` is unset or equals the device's name,
+- the layer is not there to [only watch](diagnostics.md#only-watching),
 - Vulkan 1.2, timeline semaphores, extended storage image formats, and 16-bit floats if FP16 is on,
 - swapchain maintenance 1, in its KHR or EXT version, with its feature,
 - the external memory, external memory FD, external semaphore, external semaphore FD and timeline semaphore extensions,

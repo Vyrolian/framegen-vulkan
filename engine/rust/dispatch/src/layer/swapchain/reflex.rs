@@ -68,9 +68,29 @@ pub(super) unsafe fn mark_queue(lower: vk::PFN_vkQueueNotifyOutOfBandNV, queue: 
 /// The frame that the application's next present belongs to, from its own
 /// markers.
 #[derive(Default)]
-struct Markers {
+pub(super) struct Markers {
     out_of_band: u64,
     start: Option<u64>,
+}
+
+impl Markers {
+    pub(super) fn note(&mut self, marker: vk::LatencyMarkerNV, id: u64) {
+        match marker {
+            vk::LatencyMarkerNV::OUT_OF_BAND_PRESENT_START => self.out_of_band = id,
+            vk::LatencyMarkerNV::OUT_OF_BAND_PRESENT_END => self.out_of_band = 0,
+            vk::LatencyMarkerNV::PRESENT_START => self.start = Some(id),
+            _ => {}
+        }
+    }
+
+    /// As ReflexPresentAttribution. Call once per present. Zero means that
+    /// no marker named the frame.
+    pub(super) fn frame(&mut self) -> u64 {
+        if self.out_of_band != 0 {
+            return self.out_of_band;
+        }
+        self.start.take().unwrap_or(0)
+    }
 }
 
 const FRAMES: usize = 16;
@@ -168,22 +188,13 @@ impl Reflex {
 
     fn marker(&self, marker: vk::LatencyMarkerNV, id: u64) {
         let mut markers = self.markers.lock().unwrap_or_else(PoisonError::into_inner);
-        match marker {
-            vk::LatencyMarkerNV::OUT_OF_BAND_PRESENT_START => markers.out_of_band = id,
-            vk::LatencyMarkerNV::OUT_OF_BAND_PRESENT_END => markers.out_of_band = 0,
-            vk::LatencyMarkerNV::PRESENT_START => markers.start = Some(id),
-            _ => {}
-        }
+        markers.note(marker, id);
     }
 
-    /// As ReflexPresentAttribution. Call once per application present. Zero
-    /// means that no marker named the frame.
+    /// The frame of the application's present. Call once for each.
     pub(super) fn frame(&self) -> u64 {
         let mut markers = self.markers.lock().unwrap_or_else(PoisonError::into_inner);
-        if markers.out_of_band != 0 {
-            return markers.out_of_band;
-        }
-        markers.start.take().unwrap_or(0)
+        markers.frame()
     }
 
     /// # Safety

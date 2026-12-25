@@ -128,7 +128,10 @@ pub(super) unsafe extern "system" fn capabilities(
                 vk::PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR,
             >(lower);
             let status = lower(physical, info, caps);
-            if status == Status::SUCCESS && withhold(&mut *caps) {
+            if status == Status::SUCCESS
+                && !super::super::swapchain::watching()
+                && withhold(&mut *caps)
+            {
                 static REPORTED: Once = Once::new();
                 REPORTED.call_once(|| {
                     log!("framegen-vulkan: optional present timing withheld from the game");

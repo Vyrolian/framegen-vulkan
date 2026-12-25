@@ -62,7 +62,6 @@ htmlcov/
 
 # Local frame-generation comparison recordings
 /mako-profile/
-/smooth-motion-profile/
 
 # framegen-vulkan (packaging)
 /engine/build/

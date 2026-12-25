@@ -157,6 +157,7 @@ unsafe extern "system" fn marker(
                 state.origins.simulation(swapchain, id);
             }
             state.reflex.marker(swapchain, marker, id);
+            state.watched.marker(swapchain, marker, id);
             state
                 .device(device)
                 .exclusive(swapchain, || lower(device, swapchain, info));

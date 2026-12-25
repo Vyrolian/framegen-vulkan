@@ -155,7 +155,7 @@ if [[ $mode == --client || $mode == --replace || $mode == --vulkan12 || $mode ==
         log="$out/${order%%:*}-${1#--}.log"
         env -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u VK_ADD_LAYER_PATH \
             timeout -k 4s 60s gamescope --backend headless -W 1280 -H 720 -r 120 --expose-wayland -- \
-            env -u FGVK_RUST_PROBE_PRIVATE -u ALTERNATE -u SINGLE -u NVPRESENT_ENABLE_SMOOTH_MOTION \
+            env -u FGVK_RUST_PROBE_PRIVATE -u ALTERNATE -u SINGLE \
             -u FGVK_RUST_PROBE_FAULT -u FGVK_RUST_PROBE_BATCH -u FGVK_RUST_PROBE_WORKER \
             DISABLE_GAMESCOPE_WSI=1 VK_LOADER_LAYERS_DISABLE='~implicit~' VK_ADD_LAYER_PATH="$out" \
             VK_LOADER_DEBUG=layer VK_INSTANCE_LAYERS="$order" VK_LAYER_VALIDATE_SYNC=1 \

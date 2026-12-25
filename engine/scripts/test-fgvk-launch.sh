@@ -934,6 +934,57 @@ done
 check_launch CHECK_STATUS=3 DISABLE_FGVK=1 "$check_helper" touch "$test_root/started"
 [[ -e "$test_root/started" && ! -e "$test_root/asked" ]] || fail "a disabled launch was checked"
 
+# NVIDIA's presentation layer: with its own variable set, the driver's manifest is
+# linked into a directory of its own, and framegen-vulkan becomes an explicit layer
+# below it that only records.
+present_root="$test_root/nvidia-present"
+present_dir="$test_data_home/framegen-vulkan/nvidia-present/implicit_layer.d"
+present_stderr="$test_root/nvidia-present.stderr"
+present_manifest="$present_root/system/vulkan/implicit_layer.d/nvidia_layers.json"
+present_expect() {
+    local label="$1" expected="$2" notice="$3" output
+    shift 3
+    output="$(env -u FLATPAK_ID -u ENABLE_FGVK -u DISABLE_FGVK -u MANGOHUD -u VK_LAYER_PATH \
+        -u VK_INSTANCE_LAYERS -u ENABLE_VK_LAYER_VALVE_steam_overlay_1 \
+        FGVK_WATCH=1 TEST_PRESENT_SWITCH=1 TEST_OTHER_SWITCH=1 \
+        XDG_CONFIG_HOME="$present_root/empty" XDG_CONFIG_DIRS="$present_root/empty" \
+        XDG_DATA_HOME="$test_data_home" XDG_DATA_DIRS="$present_root/none:$present_root/system" \
+        "$@" 2> "$present_stderr")" || fail "$label: launch failed: $(cat "$present_stderr")"
+    [[ "$output" == "$expected" ]] || fail "$label: environment changed:\n$output"
+    [[ "$(cat "$present_stderr")" == $notice ]] || fail "$label: notice changed:\n$(cat "$present_stderr")"
+}
+present_layers() {
+    local layer separator=""
+    printf '{ "layers": [' > "$present_manifest"
+    for layer in "$@"; do
+        printf '%s{\n"name": "%s"%s }' "$separator" "${layer%%=*}" \
+            "$([[ "$layer" != *=* ]] || printf ',\n"enable_environment": {\n "%s": "1"\n}' "${layer#*=}")" >> "$present_manifest"
+        separator=", "
+    done
+    printf '] }\n' >> "$present_manifest"
+}
+present_probe=(bash -c 'printf "%s|" "$VK_IMPLICIT_LAYER_PATH" "${VK_INSTANCE_LAYERS:-unset}" "${ENABLE_FGVK:-unset}" "${FGVK_WATCH:-unset}"')
+present_off="$expected_layer_path|unset|1|unset|"
+mkdir -p "$(dirname -- "$present_manifest")" "$present_root/empty" "$present_root/bin"
+present_expect "no NVIDIA driver" "$present_off" "" "$launcher" "${present_probe[@]}"
+present_layers VK_LAYER_NV_optimus=TEST_OTHER_SWITCH
+present_expect "old NVIDIA driver" "$present_off" "" "$launcher" "${present_probe[@]}"
+present_layers VK_LAYER_NV_present VK_LAYER_NV_optimus=TEST_OTHER_SWITCH
+present_expect "presentation layer without a switch" "$present_off" "" "$launcher" "${present_probe[@]}"
+present_layers VK_LAYER_NV_optimus=TEST_OTHER_SWITCH VK_LAYER_NV_present=TEST_PRESENT_SWITCH
+present_expect "switch not set" "$present_off" "" env -u TEST_PRESENT_SWITCH "$launcher" "${present_probe[@]}"
+present_expect "switch off" "$present_off" "" TEST_PRESENT_SWITCH=0 "$launcher" "${present_probe[@]}"
+printf '#!/bin/sh\nshift\nexec "$@"\n' > "$present_root/bin/flatpak"
+chmod +x "$present_root/bin/flatpak"
+present_expect "Flatpak" "$present_off" "*unavailable for Flatpak*" "$launcher" "$present_root/bin/flatpak" run "${present_probe[@]}"
+[[ ! -e "$present_dir" ]] || fail "a launch without NVIDIA's presentation layer made a link"
+present_recorded="*framegen-vulkan only records."
+present_expect "presentation layer" "$expected_layer_path:$present_dir|VK_LAYER_FGVK_render|unset|1|" "$present_recorded" "$launcher" "${present_probe[@]}"
+[[ "$(readlink -- "$present_dir/nvidia_layers.json")" == "$present_manifest" ]] || fail "the manifest of NVIDIA's presentation layer was not linked"
+present_expect "presentation layer with another layer" "$expected_layer_path:$present_dir|VK_LAYER_FGVK_render:VK_LAYER_existing|unset|1|" \
+    "$present_recorded" VK_INSTANCE_LAYERS=VK_LAYER_existing "$launcher" "${present_probe[@]}"
+present_expect "presentation layer alone" "$expected_layer_path:$present_dir|unset|1|unset|" "" DISABLE_FGVK=1 "$launcher" "${present_probe[@]}"
+
 set +e
 no_command_output="$({ "$launcher"; } 2>&1)"
 no_command_status=$?

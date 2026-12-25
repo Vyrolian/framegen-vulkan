@@ -28,6 +28,14 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 
 `presented` and `discarded` need `FGVK_PACING_PROFILE_WAYLAND` as well. The trace then asks for feedback with every present.
 
+## Only watching
+
+`FGVK_WATCH=1` makes the layer a mere observer of the presents that reach it. It then generates nothing. The device stays [native](layer.md#device), without private queues, so that a layer above finds the queues as the driver offers them. Every call goes on unchanged, and present timing is not hidden. Only the trace and the live readings follow the presents of each swapchain.
+
+`generated` is set for a present with `VkSetPresentConfigNV` and without a present ID. It belongs to the next present without that mark, which has the same `source` number. The Reflex frame ID comes from the markers that are set around each present, or from the present ID if there are none.
+
+`arrival` is the first present call of a source, because this layer cannot see when the game presented. Slot, display time and copy times stay zero.
+
 ## Live readings
 
 With `FGVK_LIVE_READINGS=1` the renderer keeps a small file in the user's runtime folder that the settings window reads. It has the counts of the current window and the mean latency of real and generated outputs, over the last five seconds and over the session: from the start of the simulation, and from the arrival of the present, to the screen. A process that stops presenting marks its file as idle.
