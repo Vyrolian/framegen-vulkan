@@ -32,6 +32,26 @@ pub(in crate::layer) struct Frame {
     pub swapchain: vk::SwapchainKHR,
     pub multiplier: usize,
     pub mode: vk::PresentModeKHR,
+    pub wait: Wait,
+}
+
+/// What the layer's own wait knew about a source. All zero without one, and
+/// each time is zero if unknown.
+#[derive(Clone, Copy, Default)]
+pub(in crate::layer) struct Wait {
+    /// The hand-over, without the time in which the driver blocked it.
+    pub ready: u64,
+    /// The first submission of work, and the latest one that found the GPU idle.
+    pub first: u64,
+    pub dry: u64,
+    /// When the game went on, and the release that was predicted for it.
+    pub returned: u64,
+    pub release: u64,
+    /// Whether the layer held it until then.
+    pub held: bool,
+    /// The newest finished batch: how many sources before this one, and its end.
+    pub behind: u64,
+    pub end: u64,
 }
 
 /// Why generated outputs were not presented.

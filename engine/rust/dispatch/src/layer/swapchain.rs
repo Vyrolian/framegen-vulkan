@@ -849,10 +849,15 @@ unsafe extern "system" fn sleep_mode(
     swapchain: vk::SwapchainKHR,
     info: *const vk::LatencySleepModeInfoNV<'_>,
 ) -> Status {
+    // Null turns the mode off.
+    let info = if reflex::refused() {
+        std::ptr::null()
+    } else {
+        info
+    };
     // SAFETY: the caller's info is null or live for the call.
     unsafe {
         with_state(device.as_raw(), |state| {
-            // Null turns the mode off.
             let mode = info.as_ref().map_or((false, false, 0), |i| {
                 let on = |flag| flag != vk::FALSE;
                 (

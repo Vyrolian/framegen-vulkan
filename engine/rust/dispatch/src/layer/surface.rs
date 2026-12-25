@@ -13,7 +13,7 @@ mod x11;
 use super::dmabuf::{Binding, Surfaces as Private, Window};
 use super::{contain, dispatch_key, Alloc, Proc, FAILED, INSTANCES};
 use ash::vk::{self, Handle, Result as Status};
-pub(super) use live::{Frame, Skip};
+pub(super) use live::{Frame, Skip, Wait};
 use negotiation::capabilities;
 pub(super) use negotiation::{
     choose_output, compute_output, compute_remains, direct_output, Timing,

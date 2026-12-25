@@ -9,7 +9,7 @@ use crate::{
     hold::Point,
     layer::{
         settings::Settings,
-        surface::{Frame, Refresh},
+        surface::{Frame, Refresh, Wait},
         swapchain::reflex::Reflex,
     },
     release::{self, Token},
@@ -246,6 +246,8 @@ struct Latency {
     /// Counts presents. Names each one's batch to the predictor.
     source: u64,
     previous: Time,
+    /// The latest arrival, for the trace.
+    wait: Wait,
     gated: u64,
     delayed: u64,
 }
@@ -255,6 +257,7 @@ impl Latency {
     fn arrived(&mut self, token: &Token, arrival: Time, handed: Handed, interval: u64) {
         let previous = std::mem::replace(&mut self.previous, arrival);
         let returned = token.take_returned();
+        self.wait = Wait::default();
         if interval == 0 {
             token.gpu.stop();
             return;
@@ -274,6 +277,20 @@ impl Latency {
             dry: work.and_then(|w| w.dry).map_or(0, signed),
             after: returned.and_then(|r| Some(r.prediction?.after(signed(r.at)))),
             held: returned.is_some_and(|r| r.held),
+        };
+        let time = |ns: i64| ns.max(0) as u64;
+        let (last, end) = token.gpu.last().unwrap_or((self.source, 0));
+        self.wait = Wait {
+            ready: time(ready),
+            first: time(arrival.first),
+            dry: time(arrival.dry),
+            returned: returned.map_or(0, |r| r.at.ns()),
+            release: returned
+                .and_then(|r| r.prediction)
+                .map_or(0, |p| time(p.release)),
+            held: arrival.held,
+            behind: self.source.saturating_sub(last),
+            end: time(end),
         };
         token.gpu.arrival(arrival, interval);
     }
@@ -390,6 +407,7 @@ impl Live {
             swapchain,
             multiplier: if applied.active() { self.fixed } else { 0 },
             mode,
+            wait: self.latency.wait,
         }
     }
 

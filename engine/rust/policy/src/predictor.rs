@@ -190,6 +190,11 @@ impl Predictor {
         }
     }
 
+    /// The newest source whose batch has finished, and when.
+    pub fn last(&self) -> Option<(u64, i64)> {
+        self.last
+    }
+
     fn find(&self, source: u64) -> Option<Arrival> {
         self.seen
             .iter()

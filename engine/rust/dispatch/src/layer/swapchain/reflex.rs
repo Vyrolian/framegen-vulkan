@@ -15,7 +15,7 @@ use fgvk_policy::{
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-    Arc, Mutex, MutexGuard, PoisonError,
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError,
 };
 
 #[derive(Clone, Copy)]
@@ -271,6 +271,12 @@ impl Reflex {
             log!("framegen-vulkan: reflex frame limit: app_interval_us={app} applied_interval_us={sent}");
         }
     }
+}
+
+/// FGVK_REFLEX=0 keeps low latency mode off, whoever asks for it.
+pub(super) fn refused() -> bool {
+    static REFUSED: OnceLock<bool> = OnceLock::new();
+    *REFUSED.get_or_init(|| std::env::var_os("FGVK_REFLEX").is_some_and(|v| v == "0"))
 }
 
 /// Managed swapchains of one device whose application enabled Reflex.

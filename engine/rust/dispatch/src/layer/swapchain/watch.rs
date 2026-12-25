@@ -148,6 +148,7 @@ impl Output {
                 swapchain: watched.handle,
                 multiplier: 0,
                 mode: watched.mode,
+                ..Frame::default()
             };
             self.trace.source_at(entered, frame);
         }

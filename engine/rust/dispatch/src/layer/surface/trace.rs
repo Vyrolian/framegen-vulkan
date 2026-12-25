@@ -18,7 +18,7 @@ use std::{
     time::Instant,
 };
 
-use super::live::{self, Event, Frame, Live, Skip};
+use super::live::{self, Event, Frame, Live, Skip, Wait};
 
 mod wayland;
 pub(super) use wayland::Observer;
@@ -182,6 +182,7 @@ enum Record {
     },
     /// The Reflex frame that a source belongs to.
     Source(Tag, u64),
+    Wait(Tag, Wait),
     Simulation {
         id: u64,
         at: u64,
@@ -201,6 +202,8 @@ impl Record {
                 "framegen-vulkan: Rust pacing context={context} ordinal={ordinal} event=copy-gpu begin_ticks={begin} end_ticks={end} period_ns={period}"),
             Self::Source(Tag { context, source, .. }, id) => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} source={source} event=source reflex_id={id}"),
+            Self::Wait(Tag { context, source, .. }, Wait { ready, first, dry, returned, release, held, behind, end }) => return writeln!(file,
+                "framegen-vulkan: Rust pacing context={context} source={source} event=wait ready_ns={ready} first_ns={first} dry_ns={dry} returned_ns={returned} release_ns={release} held={} behind={behind} end_ns={end}", u8::from(held)),
             Self::Simulation { id, at } => return writeln!(file,
                 "framegen-vulkan: Rust pacing event=simulation reflex_id={id} monotonic_ns={at}"),
             Self::Reflex((on, boost, interval), at) => return writeln!(file,
@@ -435,6 +438,9 @@ impl Trace {
         }
         if frame.reflex != 0 {
             self.record(Record::Source(self.tag(0, 0), frame.reflex));
+        }
+        if frame.wait.ready != 0 {
+            self.record(Record::Wait(self.tag(0, 0), frame.wait));
         }
     }
 

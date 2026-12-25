@@ -90,6 +90,11 @@ impl Hold {
         }
     }
 
+    /// The newest batch whose end is known.
+    pub fn last(&self) -> Option<(u64, i64)> {
+        self.lock().predictor.as_ref()?.last()
+    }
+
     /// From now on only deadlines count, also for a thread that sleeps.
     pub fn stop(&self) {
         self.lock().predictor = None;

@@ -19,6 +19,7 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 | `source` | Source number, Reflex frame ID |
 | `simulation` | Reflex frame ID, when the game marked its simulation start |
 | `reflex` | Low latency, boost and shortest frame in microseconds, as they were asked for. Only when they change |
+| `wait` | What the layer's own wait knew when the source arrived, see below |
 | `sleep` | Start of each `vkLatencySleepNV` call |
 | `output` | Arrival of the source, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for |
 | `presented` | Time on screen, clock, refresh period, flags, sequence number |
@@ -30,11 +31,15 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 
 `presented` and `discarded` need `FGVK_PACING_PROFILE_WAYLAND` as well. The trace then asks for feedback with every present.
 
+`wait` is written while the layer holds the game itself ([waits](waits.md)). `ready_ns` is the hand-over without the time in which the driver blocked it. `first_ns` is the first submission of work for the source and `dry_ns` the latest one that found the GPU idle. `returned_ns` is when the game went on after its wait, `release_ns` the release that was predicted for that moment, and `held` tells whether the layer held it until then. `end_ns` is the end of the newest finished batch, which belongs to the source `behind` places before this one.
+
 ## Only watching
 
 `FGVK_WATCH=1` makes the layer a mere observer of the presents that reach it. It then generates nothing. The device stays [native](layer.md#device), without private queues, so that a layer above finds the queues as the driver offers them. Every call goes on unchanged, and present timing is not hidden. Only the trace and the live readings follow the presents of each swapchain.
 
 `generated` is set for a present with `VkSetPresentConfigNV` and without a present ID. It belongs to the next present without that mark, which has the same `source` number. The Reflex frame ID comes from the markers that are set around each present, or from the present ID if there are none.
+
+`FGVK_REFLEX=0` keeps low latency mode off, for a comparison without it. The layer passes every request on as "off", and a sleep returns at once.
 
 `arrival` is the first present call of a source, because this layer cannot see when the game presented. Slot, display time and copy times stay zero.
 
