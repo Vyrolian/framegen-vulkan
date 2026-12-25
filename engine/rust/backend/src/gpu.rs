@@ -520,14 +520,16 @@ impl Resources {
         }
     }
 
-    unsafe fn bind<P: Eq + Hash>(
+    /// One descriptor set for each pass.
+    ///
+    /// # Safety
+    /// The pipelines are live.
+    unsafe fn sets<P: Eq + Hash>(
         &mut self,
         passes: &[Pass<P>],
         programs: &HashMap<P, usize>,
-        constants: u64,
-    ) -> Result<()> {
-        use vk::{AccessFlags as Access, DescriptorType as Type};
-        let d = &self.device;
+    ) -> Result<Vec<vk::DescriptorSet>> {
+        use vk::DescriptorType as Type;
         let count = |f: fn(&Pass<P>) -> usize| passes.iter().map(f).sum::<usize>() as u32;
         let sizes: Vec<_> = [
             (Type::UNIFORM_BUFFER_DYNAMIC, count(|p| p.constants.count())),
@@ -554,111 +556,117 @@ impl Resources {
             .map(|pass| self.pipelines[programs[&pass.program]].set_layout)
             .collect();
         // SAFETY: the pool holds exactly these sets and self owns it.
-        let sets = unsafe {
-            self.descriptors = d.create_descriptor_pool(&info, None)?;
+        unsafe {
+            self.descriptors = self.device.create_descriptor_pool(&info, None)?;
             let info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(self.descriptors)
                 .set_layouts(&layouts);
-            d.allocate_descriptor_sets(&info)?
+            Ok(self.device.allocate_descriptor_sets(&info)?)
+        }
+    }
+
+    /// Put everything that a pass uses into its set. `constants` is the size
+    /// of a fixed block.
+    ///
+    /// # Safety
+    /// The set is unused, and every object that the pass names is live.
+    unsafe fn describe<P>(&self, pass: &Pass<P>, set: vk::DescriptorSet, constants: u64) {
+        use vk::DescriptorType as Type;
+        let view = |image: usize, second: bool| {
+            let second = self.fractions.get(&image).filter(|_| second);
+            vk::DescriptorImageInfo {
+                image_view: second.copied().unwrap_or(self.views[image]),
+                image_layout: vk::ImageLayout::GENERAL,
+                ..Default::default()
+            }
         };
+        let samplers = pass.samplers.iter().map(|&s| vk::DescriptorImageInfo {
+            sampler: self.samplers[s as usize],
+            ..Default::default()
+        });
+        let sampled = pass.sampled.iter().map(|&i| view(i, pass.fractions));
+        let storage = pass.storage.iter().map(|&i| view(i, false));
+        let images: [(u32, Type, Vec<_>); 3] = [
+            (SAMPLERS, Type::SAMPLER, samplers.collect()),
+            (SAMPLED, Type::SAMPLED_IMAGE, sampled.collect()),
+            (STORAGE, Type::STORAGE_IMAGE, storage.collect()),
+        ];
+        let buffer = |range| vk::DescriptorBufferInfo {
+            buffer: self.uniforms,
+            offset: 0,
+            range,
+        };
+        let buffers: Vec<_> = match pass.constants {
+            Constants::None => Vec::new(),
+            Constants::Fixed | Constants::Output => vec![buffer(constants)],
+            Constants::Tables(first, count) => {
+                let tables = &self.tables[first..][..count];
+                tables.iter().map(|&(_, size)| buffer(size)).collect()
+            }
+            Constants::Buffer(table) => vec![buffer(self.tables[table].1)],
+        };
+        let (base, kind) = match pass.constants {
+            Constants::Buffer(_) => (BUFFERS, Type::STORAGE_BUFFER_DYNAMIC),
+            _ => (UNIFORMS, Type::UNIFORM_BUFFER_DYNAMIC),
+        };
+        let write = |(binding, kind)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(binding)
+                .descriptor_type(kind)
+        };
+        let mut writes = Vec::new();
+        for (base, kind, infos) in &images {
+            let infos = (*base..).zip(infos.chunks(1));
+            writes.extend(infos.map(|(binding, info)| write((binding, *kind)).image_info(info)));
+        }
+        let infos = (base..).zip(buffers.chunks(1));
+        writes.extend(infos.map(|(binding, info)| write((binding, kind)).buffer_info(info)));
+        // SAFETY: promised by the caller.
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    /// What has to be finished before a pass may start.
+    fn barriers<P>(&self, pass: &Pass<P>) -> Vec<vk::ImageMemoryBarrier<'static>> {
+        use vk::AccessFlags as Access;
+        let access = |images: &[usize], from, to| -> Vec<_> {
+            let general = [vk::ImageLayout::GENERAL; 2];
+            images
+                .iter()
+                .map(|&i| barrier(self.images[i].0, general, [from, to]))
+                .collect()
+        };
+        let mut barriers = access(&pass.sampled, Access::SHADER_WRITE, Access::SHADER_READ);
+        let [from, to] = if pass.rewrites {
+            [Access::SHADER_READ | Access::SHADER_WRITE; 2]
+        } else {
+            [Access::SHADER_READ, Access::SHADER_WRITE]
+        };
+        barriers.extend(access(&pass.storage, from, to));
+        barriers
+    }
+
+    unsafe fn bind<P: Eq + Hash>(
+        &mut self,
+        passes: &[Pass<P>],
+        programs: &HashMap<P, usize>,
+        constants: u64,
+    ) -> Result<()> {
+        // SAFETY: self owns the pipelines.
+        let sets = unsafe { self.sets(passes, programs)? };
         let written = |table| {
             passes
                 .iter()
                 .any(|p| p.indirect.is_some_and(|i| i.0 == table))
         };
         for (pass, set) in passes.iter().zip(sets) {
-            let view = |&image: &usize| vk::DescriptorImageInfo {
-                image_view: self.views[image],
-                image_layout: vk::ImageLayout::GENERAL,
-                ..Default::default()
-            };
-            let samplers = pass.samplers.iter().map(|&s| vk::DescriptorImageInfo {
-                sampler: self.samplers[s as usize],
-                ..Default::default()
-            });
-            let groups: [(u32, Type, Vec<_>); 3] = [
-                (SAMPLERS, Type::SAMPLER, samplers.collect()),
-                (
-                    SAMPLED,
-                    Type::SAMPLED_IMAGE,
-                    pass.sampled
-                        .iter()
-                        .map(|image| {
-                            let mut info = view(image);
-                            if pass.fractions {
-                                if let Some(&second) = self.fractions.get(image) {
-                                    info.image_view = second;
-                                }
-                            }
-                            info
-                        })
-                        .collect(),
-                ),
-                (
-                    STORAGE,
-                    Type::STORAGE_IMAGE,
-                    pass.storage.iter().map(view).collect(),
-                ),
-            ];
-            let mut writes = Vec::new();
-            for (base, kind, infos) in &groups {
-                writes.extend((*base..).zip(infos.chunks(1)).map(|(binding, info)| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(binding)
-                        .descriptor_type(*kind)
-                        .image_info(info)
-                }));
-            }
-            let ranges: Vec<_> = match pass.constants {
-                Constants::None => Vec::new(),
-                Constants::Fixed | Constants::Output => vec![constants],
-                Constants::Tables(first, count) => {
-                    let tables = &self.tables[first..][..count];
-                    tables.iter().map(|&(_, size)| size).collect()
-                }
-                Constants::Buffer(table) => vec![self.tables[table].1],
-            };
-            let buffers: Vec<_> = ranges
-                .into_iter()
-                .map(|range| vk::DescriptorBufferInfo {
-                    buffer: self.uniforms,
-                    offset: 0,
-                    range,
-                })
-                .collect();
-            let (base, kind) = match pass.constants {
-                Constants::Buffer(_) => (BUFFERS, Type::STORAGE_BUFFER_DYNAMIC),
-                _ => (UNIFORMS, Type::UNIFORM_BUFFER_DYNAMIC),
-            };
-            writes.extend((base..).zip(buffers.chunks(1)).map(|(binding, info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(binding)
-                    .descriptor_type(kind)
-                    .buffer_info(info)
-            }));
-            // SAFETY: the set is unused and every referenced object is live.
-            unsafe { d.update_descriptor_sets(&writes, &[]) };
-            let general = [vk::ImageLayout::GENERAL; 2];
-            let access = |images: &[usize], from, to| -> Vec<_> {
-                images
-                    .iter()
-                    .map(|&i| barrier(self.images[i].0, general, [from, to]))
-                    .collect()
-            };
-            let mut barriers = access(&pass.sampled, Access::SHADER_WRITE, Access::SHADER_READ);
-            let [from, to] = if pass.rewrites {
-                [Access::SHADER_READ | Access::SHADER_WRITE; 2]
-            } else {
-                [Access::SHADER_READ, Access::SHADER_WRITE]
-            };
-            barriers.extend(access(&pass.storage, from, to));
+            // SAFETY: the set is new and self owns every object.
+            unsafe { self.describe(pass, set, constants) };
             self.passes.push(Bound {
                 program: programs[&pass.program],
                 set,
                 constants: pass.constants,
-                barriers,
+                barriers: self.barriers(pass),
                 groups: pass.groups,
                 indirect: pass.indirect.map(|(table, command)| {
                     u64::from(self.tables[table].0) + (command * COMMAND) as u64
