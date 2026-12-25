@@ -40,10 +40,6 @@ name = "backend-probe"
 required-features = ["driver-probe", "backend-probe"]
 
 [[example]]
-name = "parity-probe"
-required-features = ["driver-probe", "backend-probe"]
-
-[[example]]
 name = "color-probe"
 required-features = ["driver-probe", "backend-probe"]
 

@@ -64,7 +64,7 @@ htmlcov/
 /mako-profile/
 /smooth-motion-profile/
 
-# framegen-vulkan (CMake and packaging)
+# framegen-vulkan (packaging)
 /engine/build/
 /engine/build-*/
 /engine/out/

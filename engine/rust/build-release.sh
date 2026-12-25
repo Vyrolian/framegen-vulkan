@@ -30,7 +30,7 @@ if commit=$(git -C "$engine" log -1 --format=%H -- . 2>/dev/null) && [[ -n $comm
     fi
 fi
 export FGVK_BUILD_FINGERPRINT=$fingerprint
-unset FGVK_FLOW_SHADERS FGVK_LAYER_NAME FGVK_RUST_TEST_ADAPTER
+unset FGVK_FLOW_SHADERS FGVK_LAYER_NAME
 
 # No path of this computer may reach the binaries.
 separator=$'\x1f'

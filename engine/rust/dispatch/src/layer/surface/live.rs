@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Readings for the settings window's Live panel, in the snapshot format of
-//! present_records.cpp and live_readings.hpp. One private file per process is
-//! replaced once a second. Presenting threads only enqueue small records.
+//! docs/spec/diagnostics.md. One private file per process is replaced once a
+//! second. Presenting threads only enqueue small records.
 use super::trace::{now, Tag};
 use ash::vk::{self, Handle};
 use std::{
@@ -551,7 +551,6 @@ mod tests {
         out.replace(".0000", "")
     }
 
-    // The cases of liveLatencyResetsAtModeBoundary in pacing_profile_tests.cpp.
     #[test]
     fn latency_matches_the_reference_and_resets_at_a_mode_boundary() {
         let mut latency = Latency::default();

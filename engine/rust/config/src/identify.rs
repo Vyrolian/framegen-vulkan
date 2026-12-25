@@ -66,10 +66,9 @@ impl Identity {
     pub fn excluded(&self) -> bool {
         static EXCLUDED: OnceLock<Vec<String>> = OnceLock::new();
         let excluded = EXCLUDED.get_or_init(|| {
-            let registry: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-                "../../../fgvk-common/launcher_exclusions.json"
-            ))
-            .expect("checked launcher registry");
+            let registry: Vec<serde_json::Value> =
+                serde_json::from_str(include_str!("../launcher_exclusions.json"))
+                    .expect("checked launcher registry");
             registry
                 .iter()
                 .flat_map(|item| {

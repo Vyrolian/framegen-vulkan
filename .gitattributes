@@ -1,7 +1,6 @@
 * text=auto eol=lf
 
 *.cpp diff=cpp
-*.hpp diff=cpp
 *.c diff=cpp
 *.h diff=cpp
 *.md diff=markdown
@@ -19,3 +18,6 @@
 *.tar binary
 *.xz binary
 *.zip binary
+
+# Generated
+engine/rust/backend/shaders/sleet/spirv.txt -diff linguist-generated

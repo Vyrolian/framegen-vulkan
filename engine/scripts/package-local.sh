@@ -144,7 +144,7 @@ mkdir -p "$(dirname "$output_path")"
 
 renderer_target_dir="$build_work_root/renderer-target"
 # Packaging needs no C++ compiler, but the renderer and launcher tests do. They
-# are a separate step: scripts/dev.sh test-all.
+# are a separate step: scripts/dev.sh test.
 # A Vulkan layer is loaded into the game's process, so 32-bit games need their own copy. Local
 # 64-bit-only builds skip it to shorten the edit/test cycle.
 CARGO_TARGET_DIR="$renderer_target_dir" "$repo_root/rust/build-release.sh" "$install_dir" 64 lib relative

@@ -81,10 +81,6 @@ jobs:
           rustup default "$FGVK_RELEASE_RUST"
           sudo apt-get update
           sudo apt-get install -y gcc-multilib
-          # Some tests compare single functions with the legacy C++ headers.
-          headers="$RUNNER_TEMP/fgvk-vulkan-headers"
-          git clone --depth=1 --branch "$(cat engine/vulkan-headers-revision.txt)" https://github.com/KhronosGroup/Vulkan-Headers "$headers"
-          echo "FGVK_VULKAN_HEADERS_INCLUDE_DIR=$headers/include" >> "$GITHUB_ENV"
 
       - name: Check formatting and lints
         working-directory: engine/rust

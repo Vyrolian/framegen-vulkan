@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-mod common;
 use fgvk_policy::{profile::*, Plan};
 
+/// What the C++ renderer answered, recorded before its removal at 817e76db.
+/// Its outputs shared the images of the lower swapchain. These are the cases
+/// where they all fit: the start, the change, and then the values in the order
+/// of `actual` below.
+const RECORDED: &str = include_str!("golden/profile.txt");
 const MS: u64 = 1_000_000;
 const BASE: Profile<'static> = Profile {
     startup: Startup {
@@ -35,22 +39,12 @@ const GROW: Profile<'static> = Profile {
 };
 
 #[test]
-fn projected_updates_match_cpp() {
-    let output = common::reference("profile").output().unwrap();
-    assert!(output.status.success());
-    let data = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(data.lines().count(), 16384);
-    let mut rows = 0;
-    for row in data.lines() {
+fn projected_updates_match_the_recorded_answers() {
+    assert_eq!(RECORDED.lines().count(), 4096);
+    for row in RECORDED.lines() {
         let fields: Vec<u32> = row.split_whitespace().map(|v| v.parse().unwrap()).collect();
         let base = fields[0];
         let bits = fields[1];
-        // The C++ outputs share the images of the lower swapchain. Compare the
-        // case where they all fit.
-        if fields[2] != 3 {
-            continue;
-        }
-        rows += 1;
         let mut current = BASE;
         current.enabled = base & 1 != 0;
         current.resources.lighter = base & 2 != 0;
@@ -94,17 +88,8 @@ fn projected_updates_match_cpp() {
             d.cap_changed as u32,
             (d.replacement == Replacement::Private) as u32,
         ];
-        // Left out: the action, the reasons for a replacement, the pending
-        // restart, which the projection reports, and the recreation flags.
-        let expected: Vec<u32> = fields[3..]
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| ![14, 18, 19, 21, 22, 23].contains(i))
-            .map(|(_, &v)| v)
-            .collect();
-        assert_eq!(actual, expected[..], "{row}");
+        assert_eq!(actual, fields[2..], "{row}");
     }
-    assert_eq!(rows, 4096);
 }
 
 #[derive(Debug, PartialEq, Eq)]

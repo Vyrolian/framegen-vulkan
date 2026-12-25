@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Direct output, after dma_output.cpp. The driver's swapchain sits on a
+//! Direct output. The driver's swapchain sits on a
 //! private surface or window that is never shown, so its handle and extension
 //! commands stay valid. The layer shows its own exported images on the real
 //! one. On Wayland the two must never both own the synchronization object.

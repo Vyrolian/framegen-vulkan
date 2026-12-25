@@ -1,6 +1,6 @@
 # Rust renderer migration
 
-This is the working record of the port from C++: decisions, evidence and contracts, in the order in which they were made. The [specification](spec/README.md) describes how the renderer works now. Where the two differ, the specification is right.
+This is the working record of the port from C++: decisions, evidence and contracts, in the order in which they were made. The [specification](spec/README.md) describes how the renderer works now. Where the two differ, the specification is right. The C++ renderer, its backend behind the adapter and the comparison programs named here were removed on 25 December 2026. They are in the Git history up to commit `817e76db`.
 
 ## Scope and evidence
 

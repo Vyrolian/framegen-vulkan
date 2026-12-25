@@ -4,8 +4,8 @@
 //! nanoseconds, so the compiler refuses to add two moments, to pass a length
 //! or an ID as a moment, and the reverse.
 //!
-//! The policies that are compared with the C++ renderer value by value keep
-//! its plain numbers. `ns` and `from_ns` mark that border.
+//! The policies with recorded answers in tests/golden keep plain numbers. `ns`
+//! and `from_ns` mark that border.
 use core::ops::{Add, Sub};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

@@ -1,5 +1,8 @@
 # Renderer memory management
 
+> [!NOTE]
+> This guide describes the older renderer in C++, which was removed on 25 December 2026. The [renderer specification](spec/README.md) describes the current one, and where the two differ, the specification is right. The files and tests named here are in the Git history up to commit `817e76db`.
+
 framegen-vulkan allocates private Vulkan resources when a swapchain or processing context is constructed, reuses them during presentation, and releases them after the owning GPU work completes. Live resource changes can temporarily keep both the active and replacement contexts allocated. Frame Generation `0x` retains startup-provisioned resources for live reactivation, while disabling Frame Generation provisioning before launch omits LSFG interop and backend ownership. Once created, the layer deliberately retains its private backend Vulkan device until process exit.
 
 This guide owns the allocation and ownership overview. [Runtime transitions](RUNTIME-TRANSITIONS.md) owns replacement decisions, [lifecycle](LIFECYCLE.md#destruction-and-retirement) owns swapchain retirement. Those policies remain authoritative for their thresholds and compatibility rules.
@@ -11,7 +14,7 @@ This guide owns the allocation and ownership overview. [Runtime transitions](RUN
 | Application device and lower WSI swapchain images | The application and Vulkan WSI own their creation/destruction contract. framegen-vulkan may defer lower-swapchain destruction under the retirement policy; these image allocations are not part of its private memory. |
 | Exported real-frame and generated-output images, shared synchronization, and presentation resources | One `Swapchain` in `fgvk-render/src/swapchain/`; a private replacement may retire a subset before the game recreates its swapchain. |
 | Generated output ring: three sets of backend destination images at the swapchain extent, one set per render slot | The swapchain allocates one image per provisioned output in each set. For compute output with BGRA8 UNORM on X11 or Gamescope, or with packed HDR10, each slot also allocates one conversion image per generated pass on first use. At 2560×1440 the three slots together use about 42.2 MiB per pass before alignment, up to 168.8 MiB at 5×. The worker reads the converted image when present and otherwise reads the slot destination. The slot fence protects reuse until the final copy or skip completes. |
-| Internal application images (F5): private application-rendered images, dedicated device-local allocations, and copy/synchronization objects | One `InternalSwapchainImages` per eligible swapchain, owned by the instance registry and released with its swapchain (see [Internal application images](RENDERER-ARCHITECTURE.md#internal-application-images-f5)). The ring uses the application's requested minimum with a floor of two and a limit of eight. Each image adds one device-local allocation. |
+| Internal application images (F5): private application-rendered images, dedicated device-local allocations, and copy/synchronization objects | One `InternalSwapchainImages` per eligible swapchain, owned by the instance registry and released with its swapchain (see Internal application images). The ring uses the application's requested minimum with a floor of two and a limit of eight. Each image adds one device-local allocation. |
 | Imported exchange images, model intermediates, constant buffers, and backend command resources | A backend `ContextImpl` in `fgvk-backend/src/context_impl.hpp`; closed through `backend::Instance` after its work completes, or retained for later retirement. |
 | Internal model-image blocks | One `vk::ImageMemoryPool` per backend context, shared by the LSFG shader chains that explicitly request pooled images. Bound images also retain their block owner. |
 | Backend Vulkan device and shader registry | The lazily constructed process-wide backend instance. The layer enables the device-retention exception described below. |
@@ -137,8 +140,8 @@ For allocator or resource-lifetime code changes, run the full Renderer tests and
 
 | Responsibility | Source of truth |
 | --- | --- |
-| Image pool and cursor | [`image_memory_pool.hpp`](../fgvk-common/include/fgvk-common/vulkan/image_memory_pool.hpp), [`image_memory_pool.cpp`](../fgvk-common/src/vulkan/image_memory_pool.cpp) |
-| Allocation, memory-type selection, and handle ownership | [`image.cpp`](../fgvk-common/src/vulkan/image.cpp), [`buffer.cpp`](../fgvk-common/src/vulkan/buffer.cpp), [`vulkan.cpp`](../fgvk-common/src/vulkan/vulkan.cpp), [`pointers.hpp`](../fgvk-common/include/fgvk-common/helpers/pointers.hpp) |
-| Swapchain resource groups and replacement | [`swapchain.hpp`](../fgvk-render/src/swapchain/swapchain.hpp), [`resources.cpp`](../fgvk-render/src/swapchain/resources.cpp), [`create.cpp`](../fgvk-render/src/swapchain/create.cpp) |
-| Backend construction, pools, and deferred context close | [`fgvk.cpp`](../fgvk-backend/src/fgvk.cpp), [`context.cpp`](../fgvk-backend/src/context.cpp), [`utils.hpp`](../fgvk-backend/src/helpers/utils.hpp), [`shaderchains/`](../fgvk-backend/src/shaderchains/) |
+| Image pool and cursor | `image_memory_pool.hpp`, `image_memory_pool.cpp` |
+| Allocation, memory-type selection, and handle ownership | `image.cpp`, `buffer.cpp`, `vulkan.cpp`, `pointers.hpp` |
+| Swapchain resource groups and replacement | `swapchain.hpp`, `resources.cpp`, `create.cpp` |
+| Backend construction, pools, and deferred context close | `fgvk.cpp`, `context.cpp`, `utils.hpp`, `shaderchains/` |
 Extend these owners when changing memory behavior. Keep the allocator, failure cleanup, focused tests, and owning boundary guide aligned; do not add a second allocator or treat a policy estimate as completion or allocation proof.

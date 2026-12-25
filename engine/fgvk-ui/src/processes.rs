@@ -1,7 +1,6 @@
 //! Lists the running programs of the user who started the launcher, for the "Pick running" window.
 //!
-//! Identity follows the layer's matcher in `engine/fgvk-common/src/configuration/detection.cpp`
-//! (`identifyProcess` and `isExcludedLauncher`), so a suggested entry is one the layer can match.
+//! Identity follows the layer's matcher in `engine/rust/config/src/identify.rs`, so a suggested entry is one the layer can match.
 //! Everything here is read-only. No process is signalled or modified, and an unreadable or
 //! vanished process is skipped rather than reported.
 
@@ -17,7 +16,7 @@ use std::sync::OnceLock;
 const READ_LIMIT: u64 = 4 * 1024 * 1024;
 const LAUNCHER_REGISTRY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../fgvk-common/launcher_exclusions.json"
+    "/../rust/config/launcher_exclusions.json"
 ));
 const VULKAN_LIBRARY: &str = "libvulkan.so";
 
@@ -219,12 +218,12 @@ fn parse_pid(name: &OsStr) -> Option<u32> {
     text.parse().ok()
 }
 
-/// The layer's Wine test. It is case-sensitive, as in `detection.cpp`.
+/// The layer's Wine test. It is case-sensitive, as in `identify.rs`.
 fn is_wine_path(path: &str) -> bool {
     path.contains("wine") || path.contains("proton")
 }
 
-/// The first `.exe` path in a maps file, extracted as `detection.cpp` does it. The path starts at
+/// The first `.exe` path in a maps file, extracted as `identify.rs` does it. The path starts at
 /// the first `/` on the line, or after the last space when the line has no `/`. The match ignores
 /// ASCII case.
 fn first_windows_exe(maps: &str) -> Option<String> {

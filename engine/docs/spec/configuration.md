@@ -14,7 +14,7 @@ The path is `FGVK_CONFIG`, or `framegen-vulkan/conf.toml` under the first of `XD
 
 ## Choosing the profile
 
-The process is identified once by its executable path, by its process name and, for Wine and Proton, by the first mapped file whose name ends in `.exe`. A process whose executable is in the [launcher exclusions](../../fgvk-common/launcher_exclusions.json) gets no profile. Otherwise the first rule that finds one wins:
+The process is identified once by its executable path, by its process name and, for Wine and Proton, by the first mapped file whose name ends in `.exe`. A process whose executable is in the [launcher exclusions](../../rust/config/launcher_exclusions.json) gets no profile. Otherwise the first rule that finds one wins:
 
 1. The name in `FGVK_PROFILE`.
 2. An `active_in` entry that the executable path ends with.

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-mod common;
 #[path = "../src/layer/swapchain/direct/slots.rs"]
 mod slots;
 
 use slots::{Slots, MAX};
 use std::time::{Duration, Instant};
+
+/// What the C++ renderer answered, recorded before its removal at 817e76db.
+const RECORDED: &str = include_str!("golden/slots.txt");
 
 #[test]
 fn early_slots_share_the_window_and_late_slots_keep_their_spacing() {
@@ -59,11 +61,10 @@ fn cap_grid_does_not_take_the_just_in_time_guard() {
 }
 
 #[test]
-fn ordinary_delivery_matches_cpp_deadlines_and_copy_floor() {
+fn ordinary_delivery_matches_the_recorded_deadlines_and_copy_floor() {
     let t = Instant::now();
-    let reference = common::reference("slots");
-    assert_eq!(reference.lines().count(), 512);
-    for row in reference.lines() {
+    assert_eq!(RECORDED.lines().count(), 512);
+    for row in RECORDED.lines() {
         let mut times = row
             .split_whitespace()
             .map(|s| Duration::from_nanos(s.parse().unwrap()));

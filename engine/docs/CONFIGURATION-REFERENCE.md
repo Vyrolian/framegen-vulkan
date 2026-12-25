@@ -24,7 +24,7 @@ allow_fp16 = false
 
 ### Launcher exclusions
 
-Known launchers and helpers stay inactive while their child games can match. The [shared registry](../fgvk-common/launcher_exclusions.json) owns the exact exclusions; generic `Launcher.exe` is not globally excluded. If only a launcher is detected, wait for gameplay and match the game executable instead. Maintainers can find registry changes in [the compatibility ledger](../../CLEANUPS.md).
+Known launchers and helpers stay inactive while their child games can match. The [shared registry](../rust/config/launcher_exclusions.json) owns the exact exclusions; generic `Launcher.exe` is not globally excluded. If only a launcher is detected, wait for gameplay and match the game executable instead. Maintainers can find registry changes in [the compatibility ledger](../../CLEANUPS.md).
 
 ## Global settings
 
@@ -48,7 +48,7 @@ If an older file has `dll`, `optical_flow` or `allow_fp16` under `[global]`, tho
 | `output_route` | `auto` | How finished frames reach the window system. `auto` tries the compute queue, then DMA-BUF, then the graphics queue. `dmabuf` skips the compute queue. `graphics` skips both. The Compatibility section has a checkbox for each of the last two. Requires restart. `FGVK_COMPUTE_PRESENT` and `FGVK_DMABUF` override it. See [Wayland output selection](#wayland-output-selection). |
 | `dll` | Unset | Absolute path to `Lossless.dll`. Required for Lossless Scaling. Applies to a running game. |
 | `optical_flow` | `true` | Built-in optical flow with fixed 100% Flow Scale. `false` selects Lossless Scaling and uses the profile's Lossless settings. Applies to a running game. |
-| `allow_fp16` | `false` | Defaults to FP32. Set `true` to request FP16 for the optical-flow coarse search and compatible LSFG models. The renderer uses FP32 when the GPU lacks the feature or the `Lossless.dll` has no FP16 models. Requires restart. [Experimental source builds](BUILDING-FROM-SOURCE.md#experimental-forced-lsfg-fp16) have separate limits. |
+| `allow_fp16` | `false` | Defaults to FP32. Set `true` to request FP16 for the optical-flow coarse search and compatible LSFG models. The renderer uses FP32 when the GPU lacks the feature or the `Lossless.dll` has no FP16 models. Requires restart. |
 | `base_fps_cap` | `0` | Real-frame cap; `0` disables it. With Frame Generation on, the minimum frame interval a Reflex-enabled game requests is raised to this cap's interval, so the game holds the cap itself. With Frame Generation on, an AMD anti-lag `maxFPS` the game sets is limited to this cap, rounded up. |
 
 HDR10/PQ swapchains (`A2B10G10R10_UNORM_PACK32` or `A2R10G10B10_UNORM_PACK32` with `HDR10_ST2084_EXT`) and linear scRGB swapchains (`R16G16B16A16_SFLOAT` with `EXTENDED_SRGB_LINEAR_EXT`) get frame generation in linear light, with no setting to choose it. Other HDR colour spaces (HLG, Dolby Vision, extended sRGB nonlinear) pass through without frame generation. Under Wine on native Wayland, the same two HDR pairs arrive as `PASS_THROUGH` and get frame generation too.

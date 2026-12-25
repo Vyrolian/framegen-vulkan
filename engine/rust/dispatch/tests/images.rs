@@ -4,12 +4,13 @@
 use ash::vk::{self, Result as Status};
 use fgvk_dispatch::images::{Lane, Pending, Ring, Stamp, Support};
 use std::{sync::Arc, thread};
-mod common;
+
+/// What the C++ renderer answered, recorded before its removal at 817e76db.
+const RECORDED: &str = include_str!("golden/images.txt");
 
 #[test]
-fn cpp_gate_and_ring() {
-    let outcomes = common::reference("images");
-    let mut rows = outcomes.lines();
+fn gate_and_ring_match_the_recorded_answers() {
+    let mut rows = RECORDED.lines();
     for mask in 0..4096 {
         let app = vk::SwapchainCreateInfoKHR::default()
             .image_extent(vk::Extent2D {

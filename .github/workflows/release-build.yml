@@ -48,12 +48,9 @@ jobs:
           source engine/release-toolchain.env
           rustup toolchain install "$FGVK_RELEASE_RUST" --profile minimal
           rustup default "$FGVK_RELEASE_RUST"
-          headers="$RUNNER_TEMP/fgvk-vulkan-headers"
-          git clone --depth=1 --branch "$(cat engine/vulkan-headers-revision.txt)" https://github.com/KhronosGroup/Vulkan-Headers "$headers"
-          echo "FGVK_VULKAN_HEADERS_INCLUDE_DIR=$headers/include" >> "$GITHUB_ENV"
 
       - name: Run repository gates
-        run: scripts/dev.sh test-all
+        run: scripts/dev.sh test
 
   # Two separate machines build the same commit. The release needs equal bytes.
   native:

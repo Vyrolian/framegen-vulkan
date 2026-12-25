@@ -14,52 +14,31 @@ Once cloned, run build and packaging commands from `engine/` unless a section sa
 >
 > The installer restores the original SteamOS read-only state, initializes the official Arch and Holo keyrings, and reinstalls the native build packages without `--needed`. Some SteamOS images preserve Pacman's installed-package records while removing development files or the local keyring. The script prompts before the Pacman transaction and does not build or deploy framegen-vulkan.
 
-SteamOS image updates can also leave X11, XCB, Wayland, and Vulkan loader packages registered with Pacman while their development headers or metadata are absent. The installer restores these alongside the compiler, 32-bit headers, shader tools, and Flatpak development tools; its `--check` mode reports missing commands and headers without changing the host.
+SteamOS image updates can also leave X11, XCB and Wayland packages registered with Pacman while their development files are absent. The installer restores these with the compiler, the 32-bit C library, the shader tools and the Flatpak tools. Its `--check` mode reports missing commands and headers without changing the host. Rust comes from [rustup](https://rustup.rs/).
 
 Already writable roots remain writable. Initially read-only roots are restored after the package transaction, including when it fails. SteamOS 3.9 provides `steamos-readonly` through its `steamos-alias` package, forwarding to `holo-readonly`; the installer accepts the command's `disabled` result with exit status 1.
 
 ## Prerequisites
 
-Install:
+[The README](../../README.md#build-dependencies) lists what a build needs, with the package names of each distribution: Rust 1.95 or newer, a C compiler for linking, binutils, Python 3, Git, tar and xz. No C++ compiler, CMake or Vulkan SDK is needed.
 
-- Build tools such as `git` and `curl`
-- A C++ compiler that supports C++20 or later
-- CMake 3.15 or newer for the commands below, which use [`cmake --install`](https://cmake.org/cmake/help/v3.15/release/3.15.html#command-line); the optional forced-FP16 build requires 3.22.1 or newer
-- Ninja (recommended; other CMake generators may work)
-- Vulkan headers and loader development files
-- X11 and XCB headers (`libx11`, `libxcb`, and `xorgproto` on Arch/SteamOS)
-- Python 3 when building the registered tests
-- A multilib C++ toolchain when building the 32-bit Vulkan layer
-- A current stable Rust toolchain with `cargo` for the `engine/fgvk-ui` settings window and `fgvk <command>` entry point (`scripts/dev.sh fgvk-ui` builds it, `scripts/dev.sh test-fgvk-ui` tests it); the packagers need it too
+A few tasks need more:
 
-For optional [Wayland DMA-BUF output](WSI-ISOLATION.md#wayland-dma-buf-output) on 64-bit builds, install a C compiler, pkg-config, wayland-scanner, wayland-client 1.20 or newer, libdrm 2.4.110 or newer and wayland-protocols with stable linux-dmabuf-v1, staging linux-drm-syncobj-v1 and staging tearing-control-v1. CMake generates private protocol bindings in the build tree. Check for `Wayland DMA-BUF output enabled` at configure time. Missing protocol dependencies, a 32-bit target or `-DFGVK_WAYLAND_DMABUF=OFF` retain the Vulkan WSI path.
+| Task | Also needs |
+| --- | --- |
+| Flatpak extensions | `flatpak` and `flatpak-builder` |
+| Arch package | `makepkg` and `fakeroot` |
+| Reproducible release archive | Podman or Docker |
+| Changing a shader | `glslangValidator` and `spirv-val` |
+| `scripts/dev.sh check-device-create-sizes` | A C++ compiler for 32 and 64 bits, and the [Vulkan headers](#vulkan-headers) |
+| `scripts/dev.sh test-scripts` | A C++ compiler, for the library that the launcher test preloads |
 
-Package names vary by distribution. These commands cover common Debian/Ubuntu and Arch installations:
-
-```bash
-# On Debian/Ubuntu, use:
-sudo apt-get install -y \
-    git curl python3 \
-    llvm clang clang-tools clang-tidy \
-    cmake ninja-build pkg-config g++-multilib \
-    libvulkan-dev libx11-dev libxcb1-dev \
-    mesa-common-dev
-
-# On writable Arch Linux, use (SteamOS users should run the installer above):
-sudo pacman -S --needed \
-    git curl python \
-    llvm clang ccache lib32-glibc \
-    cmake ninja \
-    vulkan-headers vulkan-icd-loader libx11 libxcb xorgproto
-```
-
-The packages contain the Rust renderer from `engine/rust`, built by [`build-release.sh`](../rust/build-release.sh) for each architecture into `lib` and `lib32` with architecture-tagged manifests. [The README](../../README.md#build-dependencies) lists what a package build needs. The C++ renderer in `fgvk-render`, `fgvk-backend`, `fgvk-common` and `fgvk-cli` is legacy: it is no longer packaged, and the prerequisites below that name C++, CMake or Vulkan headers apply only to it.
+A package contains the renderer from `engine/rust`, built by [`build-release.sh`](../rust/build-release.sh) for each architecture into `lib` and `lib32`, and the settings window from `engine/fgvk-ui`.
 
 ## Choose the right build path
 
 | Need | Entry point | Result |
 | --- | --- | --- |
-| Incremental native Renderer work on SteamOS | `engine/scripts/build-steamos-dev.sh` | Reuses a development tree and builds the 64-bit layer and CLI; no distributable archive |
 | Standalone Renderer archive | `engine/scripts/package-local.sh` | Tests and packages the host Renderer payload; does not publish |
 | Complete local Renderer release-shaped set | `engine/scripts/package-local-release.sh` | Builds the host archive, Flatpak archive, verified Arch package, and `SHA256SUMS` natively without changing release pins or publishing; Linux only |
 | Complete local release candidate | `engine/scripts/package-local-release.sh`, then `scripts/check-release-candidate.sh` with the host and Flatpak archives from `engine/out/` | Builds once from a clean pushed commit and checks the existing complete archives without a CI rebuild or installation |
@@ -67,7 +46,7 @@ The packages contain the Rust renderer from `engine/rust`, built by [`build-rele
 
 `package-local-release.sh` writes under `engine/out/` and synchronizes a disposable Arch recipe. The complete local archives serve as release candidates. Publication separately applies version and pin commits and rebuilds public assets.
 
-Packaging is native and Linux only: it compiles against the pinned Vulkan-Headers revision (see [Vulkan-Headers](#vulkan-headers)), and the packaging scripts exit with status 2 on other hosts. Flatpak packaging needs `flatpak` and `flatpak-builder` on the host, and Arch package verification needs `makepkg` and `fakeroot`; when one is missing, the script stops with an install hint.
+Packaging is native and Linux only: the packaging scripts exit with status 2 on other hosts. Flatpak packaging needs `flatpak` and `flatpak-builder` on the host, and Arch package verification needs `makepkg` and `fakeroot`; when one is missing, the script stops with an install hint.
 
 The [`release-build`](../../.github/workflows/release-build.yml) GitHub Actions workflow builds and publishes releases. A manual run builds and checks everything without publishing. A pushed `vX.Y.Z` tag that matches `engine/VERSION` also publishes. Two machines build the native archive, and the workflow stops unless both files are identical. The Flatpak build has no network inside its sandbox: `package-flatpaks.sh` fetches the crates pinned in `Cargo.lock` first.
 
@@ -75,67 +54,19 @@ The [`release-build`](../../.github/workflows/release-build.yml) GitHub Actions 
 
 `engine/scripts/build-release.sh [--commit REF] [OUTPUT_DIRECTORY]` builds the native archive of a commit in a container with the toolchain pinned in [`engine/release-toolchain.env`](../release-toolchain.env). It uses Podman, or Docker when Podman is missing, and `FGVK_CONTAINER` chooses one. The same commit gives the same bytes on every computer. To check a release, compare the printed SHA-256 with the `.sha256` file on its page. The command ignores uncommitted changes.
 
-`package-local.sh` builds the working tree with the compilers of this computer instead. It does not run the renderer and launcher tests, which need a C++ compiler and Vulkan headers: `scripts/dev.sh test-all` does. Two such builds of one clean commit match when the compiler, binutils, Rust and xz are the same, wherever the checkout is. The binaries need the glibc of this computer or newer, and `package-local.sh` warns when that is newer than Ubuntu 22.04's 2.35. An archive from a changed tree carries `.dirty.` and a digest in its build fingerprint.
+`package-local.sh` builds the working tree with the compilers of this computer instead. It does not run the renderer and launcher tests: `scripts/dev.sh test` does. Two such builds of one clean commit match when the compiler, binutils, Rust and xz are the same, wherever the checkout is. The binaries need the glibc of this computer or newer, and `package-local.sh` warns when that is newer than Ubuntu 22.04's 2.35. An archive from a changed tree carries `.dirty.` and a digest in its build fingerprint.
 
-`engine/scripts/publish-package.sh` and complete tester packages from `package-local-release.sh` build the host and Flatpak archives on the local host, with the pinned Vulkan headers and `flatpak-builder` for each declared runtime. To match the release baseline, build on Ubuntu 22.04 with Clang 14. `package-local.sh` warns when `fgvk` needs a newer glibc.
+`engine/scripts/publish-package.sh` and complete tester packages from `package-local-release.sh` build the host and Flatpak archives on the local host, with `flatpak-builder` for each declared runtime. To match the release baseline, use the [reproducible archive](#reproducible-release-archive). `package-local.sh` warns when `fgvk` needs a newer glibc.
 
-## Package dependency pins
+## Vulkan headers
 
-### Vulkan-Headers
+The build does not use them. The Rust crate `ash` declares Vulkan, at the version pinned in `Cargo.lock`. [`engine/vulkan-headers-revision.txt`](../vulkan-headers-revision.txt) names the official headers that `scripts/dev.sh check-device-create-sizes` compares the sizes of the device creation structures with. The script reads them from `engine/build/vulkan-headers/<revision>/`, or from the include folder that `FGVK_VULKAN_HEADERS_INCLUDE_DIR` names.
 
-Native and Flatpak archive builds and `scripts/build-steamos-dev.sh` enable `FGVK_REQUIRE_NATIVE_PACKAGE_HEADERS=ON` for both applicable architectures; the option retains its historical name for compatibility. CMake compiles the actual presentation-filter header and rejects headers older than the pinned revision or missing `VK_KHR_present_id2` or `VK_EXT_present_timing`, including when automated tests are disabled. The timing-node ABI checks therefore compile against the official `VkPresentTimingsInfoEXT` declaration. This prevents SDK selection from silently removing presentation compatibility. It is a build-time requirement, not a higher Vulkan driver/API requirement. Manual CMake builds retain their default host-header compatibility unless this option is enabled. Flatpak builds use the shared pinned headers with each runtime's existing compiler and libraries and still need runtime-specific evidence.
+The `api_version` of the layer manifests describes the API that the layer supports. It does not follow the headers.
 
-[`engine/vulkan-headers-revision.txt`](../vulkan-headers-revision.txt) is the single owner of the native and Flatpak Vulkan-Headers build pin and minimum header version. It contains one upstream SDK branch (`vulkan-sdk-X.Y.Z`) or release tag (`vX.Y.Z`). The packager, fast SteamOS development builder, and main Renderer CI builds fetch that ref, and CMake derives its minimum version from the same file; native `package-local.sh` builds fetch it once into `engine/build/vulkan-headers/<revision>/` and compile against it, unless `FGVK_VULKAN_HEADERS_INCLUDE_DIR` names another include directory containing `vulkan/vulkan_core.h`.
-
-The fast builder caches a release tag under `engine/build/cache/vulkan-headers/`, resolves a movable SDK branch on each run, and logs the selected commit. `scripts/generate-flatpak-vulkan-headers.py` derives the shared Flatpak module from the pin; regenerate after pin changes, then run its read-only `--check` gate. Every generated Flatpak manifest includes that generated module before its two Renderer builds. The headers are removed during Flatpak cleanup and are not a runtime dependency. An SDK branch can advance, so retain the resolved header commit with the build evidence.
-
-The sanitizer CI job also fetches this pin and compiles its policy tests against the same headers; manual portable-policy runs can still exercise distribution headers for compatibility coverage. To update the baseline, change this file and qualify the resulting packages under the tester/release build-alignment requirements above.
-
-The Vulkan layer manifests' `api_version` describes the layer's supported API and is maintained separately; it must not automatically follow header updates.
+## Package contents
 
 Distributable archives and Flatpak extensions include the project license, third-party notices, and asset-provenance record. Packaging fails if those files or another required payload entry is missing.
-
-## Fast SteamOS development build
-
-For native Steam-game iteration, use the persistent incremental build instead of the release packager:
-
-```bash
-./scripts/build-steamos-dev.sh
-```
-
-This native host build uses the shared Vulkan-Headers pin and package presentation check while retaining its incremental CMake tree. Its first run needs network access to cache the pinned headers; later runs reuse a pinned release tag offline. It still needs the host C++ toolchain and X11/XCB development headers. Use `package-local.sh` (or the `release-build` workflow) when the output itself must match the release toolchain and packaging checks.
-
-It builds both 64-bit Renderer roles and the CLI, retaining `build/steamos-dev` between runs. To retain a second tree for genuine 32-bit games, run:
-
-```bash
-./scripts/build-steamos-dev.sh --with-32-bit
-```
-
-The 32-bit tree defaults to `build/steamos-dev-32`. This development path skips Flatpak extensions, tests, archives, and hardware QA. It uses `ccache` under `build/cache/ccache` when available.
-
-### Experimental forced LSFG FP16
-
-For visual testing of an FP32-only LSFG model, build a separate native candidate with the existing FP16 setting controlling conversion:
-
-```bash
-./scripts/build-steamos-dev.sh --experimental-lsfg-fp16 --with-32-bit \
-    --build-dir build/lsfg-fp16-experimental \
-    --build-32-dir build/lsfg-fp16-experimental-32 --jobs 4
-```
-
-This build requires CMake 3.22.1 or newer. `scripts/prepare-lsfg-fp16-tools.sh` downloads checksum-pinned official SPIRV-Tools `33e02568181e3312f49a3cf33df470bf96ef293a` and its matching SPIRV-Headers `2a611a970fdbc41ac2e3e328802aed9985352dca` into `build/cache/lsfg-fp16-tools/`. The optimizer is linked statically for each architecture, with no additional runtime library or executable requirement. Direct CMake builds can use `-DFGVK_EXPERIMENTAL_LSFG_FP16=ON -DFGVK_LSFG_FP16_TOOLS_SOURCE=PATH` with the prepared source directory. Ordinary development and release builds leave conversion disabled by default; the build fingerprint identifies experimental binaries explicitly.
-
-The existing FP16 setting controls conversion. With FP16 on, native FP16 takes priority. For a supported FP32-only model the renderer converts the native FP32 or translated DirectX graph once and caches it in memory. With FP16 off, the ordinary FP32 path remains selected. Conversion requires valid SPIR-V, preserved descriptor contracts and actual half arithmetic. It cannot manufacture support for an unknown model layout or an unsupported GPU. Shader inputs, converted modules and model resources stay in process memory.
-
-DirectX models need a matching-architecture `libvkd3d-shader.so.1` at runtime for either precision. The loader checks `FGVK_VKD3D_SHADER_PATH`, Steam runtimes beside the Lossless Scaling install and the system library path. A 32-bit process needs the 32-bit translator even if the 64-bit CLI can inspect the DLL.
-
-DirectX minimum precision such as `min16float` allows the driver to execute at higher precision. A translator can emit FP32 Vulkan code for those instructions. The experimental converter then selects eligible operations from the translated code. It cannot guarantee the original per-instruction precision choices.
-
-The converter separates successive values in private registers reused by translated DirectX shaders. This lets feature arithmetic use FP16 while sampling coordinates, bit patterns, image preparation and final colour reconstruction retain FP32 precision. The `converted_stages` log counts stages containing half arithmetic, including both modes when the renderer loads the full graph. The count alone cannot predict a speedup.
-
-Forced conversion remains unqualified for game image quality and reports `experimental_fp16=forced; quality=unqualified`. Earlier blanket conversion failed moving-edge checks; precision protection corrected the tested procedural failures. Compare brightness, motion edges, ghosting, flicker, and fine detail against FP32 and real-frame passthrough in actual games. Compilation, procedural checks, and Vulkan validation do not establish game quality. Building does not update installed components; use the deployment workflow only when requested.
-
-The forced path keeps shared mipmap preparation (logical stage 255) and final image reconstruction (logical stage 256) at their original FP32 precision and converts eligible feature arithmetic to FP16. Sampling coordinates, LODs, offsets, and bit-pattern calculations retain FP32, including dependencies passed through shader memory; rounding them before expanding back to FP32 corrupts motion estimates. Protection is conservative across writes to one variable and stops at sampled feature values, so some feature stages remain entirely FP32. The tested beta graph contains 28 stages with actual half arithmetic; this is reported from each converted graph rather than assumed from its size. This mixed precision avoids the observed beta brightness loss and procedural motion errors without modifying a DLL's native FP16 model. Compare generated-frame brightness and motion with FP32 as well as real-frame passthrough; do not hide a conversion error with a brightness multiplier.
 
 ## Flatpak extension builds
 
@@ -146,7 +77,7 @@ cd engine
 ./scripts/package-flatpaks.sh
 ```
 
-The script verifies both Renderer roles for 64-bit and 32-bit processes on every supported runtime and writes the archive under `engine/out/`.
+The script verifies the renderer for 64-bit and 32-bit processes on every supported runtime and writes the archive under `engine/out/`.
 
 [`runtime-versions.json`](../dist/flatpak/fgvk-render/runtime-versions.json) owns the ordered Freedesktop branches and LLVM SDK versions; the adjacent `org.freedesktop.Platform.VulkanLayer.fgvkrender.yml.in` owns the common manifest. After adding or retiring a branch, run from the monorepo root:
 
@@ -157,9 +88,9 @@ scripts/dev.sh check-flatpak-runtimes
 
 The subcommands run `python3 scripts/generate-flatpak-runtimes.py` and its `--check` mode.
 
-Generation updates Renderer manifests and the shell matrix, and removes retired generated manifests. Never edit generated outputs independently. Packaging and Renderer CTest reject stale outputs without rewriting them.
+Generation updates Renderer manifests and the shell matrix, and removes retired generated manifests. Never edit generated outputs independently. Packaging and `scripts/dev.sh test-scripts` reject stale outputs without rewriting them.
 
-The same catalogue drives the bundles and extension refresh. When it changes, build a complete current-source Flatpak archive; older archives may lack new branches. Installed components share no source-checkout dependency. Builds use the shared [Vulkan-Headers pin](#vulkan-headers) with each runtime SDK's compiler and libraries.
+The same catalogue drives the bundles and extension refresh. When it changes, build a complete current-source Flatpak archive; older archives may lack new branches. Installed components share no source-checkout dependency. Builds use the compiler and libraries of each runtime SDK.
 
 ## SteamOS Flatpak development cache
 
@@ -177,65 +108,13 @@ For only the Flatpak cache and staging area, run:
 
 Neither script deletes anything. Remove the folders by hand if you need the space; later builds download what they need again.
 
-Set `FGVK_BUILD_JOBS=4` to limit parallelism on a memory-constrained Deck, or `FGVK_BUILD_DIR=/path/to/build` to relocate the incremental development tree.
+Set `FGVK_BUILD_JOBS=4` to limit parallelism on a memory-constrained Deck.
 
 ## Build and install framegen-vulkan
 
-1. **Clone the repository**
+[The README](../../README.md#build-and-install) has the commands. To build a specific release, check out its tag first with `git checkout tags/vX.Y.Z`.
 
-Clone the framegen-vulkan repository using its Git URL in `FGVK_REPOSITORY_URL`, then enter `engine/`:
-
-```bash
-git clone "$FGVK_REPOSITORY_URL" framegen-vulkan
-cd framegen-vulkan/engine
-```
-
-To build a specific Renderer release, check out its tag:
-
-```bash
-git checkout tags/vX.Y.Z
-```
-
-2. **Configure with CMake**
-
-```bash
-cmake -B build -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX=/usr/local \
-    -DCMAKE_CXX_COMPILER=clang++
-```
-
-Useful CMake options:
-
-- `CMAKE_BUILD_TYPE`: Set to `Release` for optimized builds or `Debug` for debugging builds.
-- `CMAKE_INSTALL_PREFIX`: Specify the installation directory (default is `/usr/local`).
-- `FGVK_BUILD_VK_LAYER`: Set to `On` to build the Vulkan layer (default is `On`).
-- `FGVK_BUILD_CLI`: Set to `On` to build the command-line interface (default is `On`).
-- `FGVK_INSTALL_DEVELOP`: Set to `On` to install development files like headers and libraries (default is `Off`).
-- `FGVK_REQUIRE_NATIVE_PACKAGE_HEADERS`: Require the shared native/Flatpak Vulkan header baseline (default is `Off` for direct CMake builds; all package builds set it to `On`).
-- `FGVK_VULKAN_HEADERS_INCLUDE_DIR`: Prefer an explicit Vulkan-Headers `include/` directory for compilation and the required-header check; the fast SteamOS builder sets this to its cache of the shared pin.
-- `FGVK_LAYER_LIBRARY_PATH`: Override the frame-generation role library path stored in its manifest.
-- `FGVK_LAYER_MANIFEST_SUFFIX`: Add a suffix to the installed manifest filename when packaging multiple architectures.
-
-For a non-system prefix, set the path relative to its installed manifest, for example `../../../lib/libfgvk-render.so`.
-
-3. **Build**
-
-```bash
-cmake --build build
-```
-
-The default build produces the single framegen-vulkan Vulkan layer library, `libfgvk-render.so`.
-
-The default and Vulkan-layer builds check `fgvk-render/src/**/*.cpp` against the explicit production source lists in `fgvk-render/CMakeLists.txt`. When adding or moving an implementation file, assign it to its owning target there. The inventory check runs on incremental builds too, so an unlisted new file fails the build instead of silently disappearing from the host, 32-bit, Flatpak, and Arch artifacts. CTest runs the same check as `renderer-source-inventory` in the portable policy set.
-
-4. **Install**
-
-```bash
-sudo cmake --install build
-```
-
-Start a native game with `fgvk <command>`. The helper selects the install prefix's private manifests, activates framegen-vulkan for that child, excludes competing frame generation layers, and defaults to SDR. Read [WSI isolation](WSI-ISOLATION.md) and [Optional graphics integrations](LAYER-CHAINING.md) before changing manifests or launch variables.
+Start a native game with `fgvk <command>`. The helper selects the private manifests of its installation, activates framegen-vulkan for that child, excludes competing frame generation layers, and defaults to SDR. Read [Loading and device setup](spec/layer.md) and [Optional graphics integrations](LAYER-CHAINING.md) before changing manifests or launch variables.
 
 ## Arch package maintenance
 
@@ -268,7 +147,7 @@ The publisher pins the verified host archive in `engine/renderer-release.json`, 
 
 The verifier checks every ELF's architecture and direct `DT_NEEDED` dependencies against `.PKGINFO`; a new shared-library dependency requires a reviewed package dependency and soname mapping. Dynamically opened libraries still need Arch launch testing.
 
-For a packaging-only fix, leave `pkgver` and `sha256sums` unchanged and increment `pkgrel`. Run `scripts/dev.sh check-arch-package` from the repository root before committing. `check-release-pin.sh` also runs in portable Renderer CTest and fails when `pkgver`, the source URL, or `sha256sums` drifts from `engine/renderer-release.json`.
+For a packaging-only fix, leave `pkgver` and `sha256sums` unchanged and increment `pkgrel`. Run `scripts/dev.sh check-arch-package` from the repository root before committing. `check-release-pin.sh` also runs in `scripts/dev.sh test-scripts` and fails when `pkgver`, the source URL, or `sha256sums` drifts from `engine/renderer-release.json`.
 
 ### AUR publication
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Opens the Rust backend on the handles the adapter interface describes.
+//! Opens the backend on the handles that the layer hands over.
 use super::*;
 use std::{ffi::OsString, path::PathBuf};
 
@@ -35,7 +35,7 @@ unsafe fn split_outputs(info: &Attach) -> bool {
     }
 }
 
-/// The C++ renderer keeps its own file, since each one replaces it whole.
+/// Renderers before 2.0.0 used the name without `rust` for their own format.
 fn cache_file(variable: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let folder = |name| {
         let path = PathBuf::from(variable(name)?);
@@ -62,16 +62,12 @@ fn the_cache_file_needs_an_absolute_folder() {
     assert_eq!(find(&[("HOME", "relative")]), None);
 }
 
-/// None leaves the request to the legacy C++ backend, which only diagnostics
-/// load. Anywhere else it is an error.
-pub unsafe fn open(
-    info: &Attach,
-    options: Options<'_>,
-) -> Result<Option<fgvk_backend::Context>, Status> {
-    options.parameters()?;
+/// # Safety
+/// The contract of `attach`.
+pub unsafe fn open(info: &Attach, options: Options<'_>) -> Result<fgvk_backend::Context, Status> {
+    options.check()?;
     let images = (info.capacity * info.sets) as usize;
-    if info.size != Attach::SIZE
-        || !(1..=4).contains(&info.capacity)
+    if !(1..=4).contains(&info.capacity)
         || !(1..=4).contains(&info.sets)
         || info.extent.width == 0
         || info.extent.height == 0
@@ -145,7 +141,7 @@ pub unsafe fn open(
                 "framegen-vulkan: this Lossless.dll has no FP16 models, using FP32"
             );
         }
-        Ok(Some(context))
+        Ok(context)
     }
 }
 
@@ -155,7 +151,7 @@ unsafe fn open_flow(
     exchange: &Exchange<'_>,
     support: Support,
     half: bool,
-) -> Result<Option<fgvk_backend::Context>, Status> {
+) -> Result<fgvk_backend::Context, Status> {
     let started = std::time::Instant::now();
     let model = flow::Model::select(support, |name| std::env::var(name).ok());
     let prepared = match flow::prepare(exchange, model, half) {
@@ -165,7 +161,7 @@ unsafe fn open_flow(
                 std::io::stderr(),
                 "framegen-vulkan: no native optical flow ({error})"
             );
-            return Ok(None);
+            return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
     };
     // SAFETY: forwarded from the caller.
@@ -176,5 +172,5 @@ unsafe fn open_flow(
         model.describe(half, exchange.outputs),
         started.elapsed().as_millis()
     );
-    Ok(Some(context))
+    Ok(context)
 }

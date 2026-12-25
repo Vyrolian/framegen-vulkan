@@ -75,7 +75,7 @@ enum Interrupt {
     Late,
     RejectedBatch,
     SourceAllocation,
-    ProviderSubmit(u32),
+    ProviderSubmit,
 }
 
 pub(super) struct Direct {

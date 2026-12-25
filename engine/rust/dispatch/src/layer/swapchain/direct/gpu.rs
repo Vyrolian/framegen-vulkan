@@ -137,7 +137,8 @@ impl Queries {
         // SAFETY: the previous copy in this slot has retired before reuse.
         unsafe {
             device.cmd_reset_query_pool(cmd, self.pool, first, 2);
-            // Match resources.cpp (generated) and image_copy.cpp (real).
+            // A generated copy counts from the start of its commands, a real
+            // one from the start of its transfer.
             let stage = if generated {
                 vk::PipelineStageFlags::TOP_OF_PIPE
             } else {

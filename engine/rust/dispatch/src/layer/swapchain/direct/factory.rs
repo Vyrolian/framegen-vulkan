@@ -119,8 +119,7 @@ fn probe_fault() -> Option<Interrupt> {
     Some(match std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() {
         Ok("acquired") => Interrupt::Acquired,
         Ok("late") => Interrupt::Late,
-        Ok("generated-backend") => Interrupt::ProviderSubmit(1),
-        Ok("generated-partial") => Interrupt::ProviderSubmit(2),
+        Ok("generated-backend") => Interrupt::ProviderSubmit,
         Ok("generated-recovery") => Interrupt::SourceAllocation,
         Ok("generated-reject") => Interrupt::RejectedBatch,
         Ok("copied" | "batch-failure" | "generated-failure") => Interrupt::Copied,

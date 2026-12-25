@@ -250,7 +250,6 @@ fn generated_and_real_follow_the_same_buffer_barriers_and_transfers() {
                 Method::output(Some(&buffer), generated),
             );
         }
-        // swapchain/image_copy.cpp: copyCommandFor and recordGeneratedTransfer.
         assert_eq!(
             EVENTS.take(),
             [

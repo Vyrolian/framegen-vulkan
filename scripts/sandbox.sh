@@ -18,11 +18,17 @@ source "$root/engine/scripts/own-folder.sh"
 own_folder_make work "${TMPDIR:-/tmp}" fgvk-sandbox
 trap 'own_folder_remove "$work"' EXIT
 
-git clone --quiet --no-hardlinks "$root" "$work/repo"
-# The files as they are now, with changes that are not committed yet.
+# The history, and then the files as they are now: with changes that are not
+# committed yet, and without files that were removed.
+git clone --quiet --no-hardlinks --no-checkout "$root" "$work/repo"
+git -C "$work/repo" reset --quiet
 git -C "$root" ls-files -z --cached --others --exclude-standard -- . ':!Testing' ':!vkd3d-proton' |
     (cd "$root" && xargs -0 sh -c 'for name; do [ ! -e "$name" ] || printf "%s\0" "$name"; done' sh) |
     tar -C "$root" --no-recursion --null --files-from=- -cf - | tar -C "$work/repo" -xf -
+# The same files are tracked as in the checkout.
+git -C "$work/repo" add --update
+git -C "$root" diff --cached --name-only --diff-filter=ACMR -z |
+    git -C "$work/repo" add --pathspec-from-file=- --pathspec-file-nul
 
 arguments=(--unshare-all --die-with-parent --new-session --clearenv
     --setenv PATH /usr/bin --setenv HOME /home/sandbox --setenv LANG C.UTF-8 --setenv TERM dumb

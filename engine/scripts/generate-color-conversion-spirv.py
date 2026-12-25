@@ -14,22 +14,13 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
-SHADER_DIR = ROOT / "fgvk-backend/src/shaders"
-OUTPUT = SHADER_DIR / "color_conversion_spirv.hpp"
-RUST_OUTPUT = ROOT / "rust/backend/src/lossless/shaders.rs"
+SHADER_DIR = ROOT / "rust/backend/shaders/color"
+OUTPUT = ROOT / "rust/backend/src/lossless/shaders.rs"
 HASH_MANIFEST = SHADER_DIR / "color_conversion_spirv.hashes"
 SHADERS = (
     ("hdr10_pq_to_scrgb.comp", "hdr10PqToScRgbSpirv"),
     ("scrgb_to_hdr10_pq.comp", "scRgbToHdr10PqSpirv"),
 )
-
-
-def format_bytes(data: bytes) -> str:
-    rows = []
-    for offset in range(0, len(data), 12):
-        values = ", ".join(f"0x{value:02x}" for value in data[offset:offset + 12])
-        rows.append(f"      {values},")
-    return "\n".join(rows)
 
 
 def rust_name(symbol: str) -> str:
@@ -65,20 +56,14 @@ def source_hashes() -> list[tuple[str, str]]:
     ]
 
 
-def embedded_payloads(header: str) -> dict[str, bytes]:
+def embedded_payloads(module: str) -> dict[str, bytes]:
     payloads = {}
     for _filename, symbol in SHADERS:
-        match = re.search(
-            rf"\b{re.escape(symbol)}\s*=\s*\{{(.*?)\n\s*\}};",
-            header,
-            flags=re.DOTALL,
-        )
+        match = re.search(rf"^pub static {rust_name(symbol)}: \[u32; \d+\] = \[(.*?)^\];", module, re.DOTALL | re.MULTILINE)
         if match is None:
             raise SystemExit(f"Embedded SPIR-V array is missing: {symbol}")
-        values = re.findall(r"0x([0-9a-fA-F]{2})", match.group(1))
-        if not values:
-            raise SystemExit(f"Embedded SPIR-V array is empty: {symbol}")
-        payloads[symbol] = bytes(int(value, 16) for value in values)
+        words = [int(word, 16) for word in re.findall(r"0x([0-9a-f]{8})", match.group(1))]
+        payloads[symbol] = struct.pack(f"<{len(words)}I", *words)
     return payloads
 
 
@@ -104,106 +89,43 @@ def recorded_payload_hashes() -> dict[str, tuple[str, str, str]]:
 
 
 def check_source_hashes() -> None:
-    header = OUTPUT.read_text(encoding="utf-8")
-    recorded = dict(
-        re.findall(
-            r"^// (\S+) sha256:\n// ([0-9a-f]{64})$",
-            header,
-            flags=re.MULTILINE,
-        )
-    )
-    expected = dict(source_hashes())
-    payloads = embedded_payloads(header)
-    expected_records = {
-        filename: (
-            symbol,
-            expected[filename],
-            hashlib.sha256(payloads[symbol]).hexdigest(),
-        )
-        for filename, symbol in SHADERS
+    module = OUTPUT.read_text(encoding="utf-8")
+    payloads = embedded_payloads(module)
+    recorded = recorded_payload_hashes()
+    symbols = dict(SHADERS)
+    expected = {
+        filename: (symbols[filename], digest, hashlib.sha256(payloads[symbols[filename]]).hexdigest())
+        for filename, digest in source_hashes()
     }
-    manifest_records = recorded_payload_hashes()
-    if recorded != expected or manifest_records != expected_records:
-        mismatches = [
-            filename
-            for filename in sorted(
-                set(recorded)
-                | set(expected)
-                | set(manifest_records)
-                | set(expected_records)
-            )
-            if (
-                recorded.get(filename) != expected.get(filename)
-                or manifest_records.get(filename) != expected_records.get(filename)
-            )
-        ]
+    if recorded != expected or module != rust_module([(symbol, payloads[symbol]) for _filename, symbol in SHADERS]):
+        stale = [name for name in sorted({*recorded, *expected}) if recorded.get(name) != expected.get(name)]
         raise SystemExit(
-            "Embedded colour-conversion SPIR-V is stale for: "
-            + ", ".join(mismatches)
-            + ". Run engine/scripts/generate-color-conversion-spirv.py "
-            "with glslangValidator available."
-        )
-    # The Rust copy holds the same payloads, so the header decides it fully.
-    if RUST_OUTPUT.read_text(encoding="utf-8") != rust_module(
-        [(symbol, payloads[symbol]) for _filename, symbol in SHADERS]
-    ):
-        raise SystemExit(
-            "The Rust colour-conversion SPIR-V differs from the C++ header. "
-            "Run engine/scripts/generate-color-conversion-spirv.py."
+            f"Embedded colour-conversion SPIR-V is stale: {', '.join(stale) or OUTPUT.name}. "
+            "Run engine/scripts/generate-color-conversion-spirv.py with glslangValidator available."
         )
     print("Embedded colour-conversion SPIR-V source and payload hashes are current.")
 
 
 def generate() -> None:
-    hashes = source_hashes()
     arrays: list[tuple[str, bytes]] = []
+    records = []
     with nullcontext(tempfile.mkdtemp(prefix="fgvk-spirv-")) as temp_dir:
-        for filename, symbol in SHADERS:
-            source = SHADER_DIR / filename
+        for (filename, digest), (_filename, symbol) in zip(source_hashes(), SHADERS):
             binary = Path(temp_dir) / f"{filename}.spv"
             subprocess.run(
-                ["glslangValidator", "-V", "--quiet", "-o", str(binary), str(source)],
+                ["glslangValidator", "-V", "--quiet", "-o", str(binary), str(SHADER_DIR / filename)],
                 check=True,
             )
-            arrays.append((symbol, binary.read_bytes()))
-
-    lines = [
-        "/* SPDX-License-Identifier: GPL-3.0-or-later */",
-        "",
-        "// Generated from the adjacent GLSL sources with glslangValidator -V.",
-    ]
-    for filename, digest in hashes:
-        lines.extend((f"// {filename} sha256:", f"// {digest}"))
-    lines.extend((
-        "#pragma once",
-        "",
-        "#include <cstdint>",
-        "#include <vector>",
-        "",
-        "namespace fgvk::backend::embedded {",
-    ))
-    for symbol, data in arrays:
-        lines.extend((
-            f"    inline const std::vector<uint8_t> {symbol} = {{",
-            format_bytes(data),
-            "    };",
-        ))
-    lines.extend(("}", ""))
-    OUTPUT.write_text("\n".join(lines), encoding="utf-8")
-    RUST_OUTPUT.write_text(rust_module(arrays), encoding="utf-8")
-    sources = dict(hashes)
-    payloads = dict(arrays)
-    manifest_lines = [
+            data = binary.read_bytes()
+            arrays.append((symbol, data))
+            records.append(f"{filename} {symbol} {digest} {hashlib.sha256(data).hexdigest()}")
+    OUTPUT.write_text(rust_module(arrays), encoding="utf-8")
+    HASH_MANIFEST.write_text("\n".join((
         "# Generated by generate-color-conversion-spirv.py; do not edit.",
         "# source symbol source-sha256 payload-sha256",
-        *(
-            f"{filename} {symbol} {sources[filename]} "
-            f"{hashlib.sha256(payloads[symbol]).hexdigest()}"
-            for filename, symbol in SHADERS
-        ),
+        *records,
         "",
-    ]
-    HASH_MANIFEST.write_text("\n".join(manifest_lines), encoding="utf-8")
+    )), encoding="utf-8")
 
 
 def main() -> None:

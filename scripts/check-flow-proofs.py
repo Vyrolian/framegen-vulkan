@@ -12,7 +12,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-TESTS = Path(__file__).resolve().parent.parent / "engine/fgvk-backend/tests"
+MODELS = Path(__file__).resolve().parent.parent / "engine/rust/backend/shaders/proofs"
 
 
 def expected(source):
@@ -40,9 +40,9 @@ def main():
     z3 = os.environ.get("Z3") or shutil.which("z3")
     if not z3:
         sys.exit("check-flow-proofs: z3 not found, no proof was checked. Install z3 or set Z3=/path/to/z3.")
-    paths = sorted(TESTS.glob("sleet_*.smt2"))
+    paths = sorted(MODELS.glob("sleet_*.smt2"))
     if not paths:
-        sys.exit(f"check-flow-proofs: no models in {TESTS}")
+        sys.exit(f"check-flow-proofs: no models in {MODELS}")
     with ThreadPoolExecutor() as pool:
         results = list(pool.map(lambda path: check(z3, path), paths))
     for name, passed, want, got in results:

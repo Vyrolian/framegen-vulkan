@@ -20,14 +20,7 @@ case "$mode:$#" in
 esac
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target"
-unset FGVK_RUST_PROBE_VULKAN12 FGVK_RUST_CLIENT FGVK_RUST_TEST_ADAPTER FGVK_RUST_PROBE_GENERATE FGVK_RUST_PROBE_CONFIG FGVK_RUST_PROBE_MODES
-if [[ -n $mode && $mode != --wsi ]]; then
-    export FGVK_RUST_TEST_ADAPTER="$CARGO_TARGET_DIR/release/examples/libfgvk_backend_probe.so"
-    test -f "$FGVK_RUST_TEST_ADAPTER" || {
-        echo 'framegen-vulkan: run test-backend-probe.sh first' >&2
-        exit 1
-    }
-fi
+unset FGVK_RUST_PROBE_VULKAN12 FGVK_RUST_CLIENT FGVK_RUST_PROBE_GENERATE FGVK_RUST_PROBE_CONFIG FGVK_RUST_PROBE_MODES
 build=(cargo build --offline --locked --release -p fgvk-dispatch)
 "${build[@]}" --features layer-probe --example probe-layer
 "${build[@]}" --features driver-probe --example queue-probe
@@ -179,7 +172,7 @@ if [[ $mode == --client || $mode == --replace || $mode == --vulkan12 || $mode ==
             ' client "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "$mode" >"$log" 2>&1 || { tail -40 "$log" >&2; exit 1; }
         check_chain 1 1
         check_count 'old swapchain drained$' 1
-        check_count 'retirement failed|provider close failed|lower verification failed|lower verified=' 0
+        check_count 'retirement failed|lower verification failed|lower verified=' 0
         if [[ $mode != --client ]]; then
             if [[ $mode == --modes ]]; then
                 check_count 'switching from FIFO to (FIFO_RELAXED|IMMEDIATE|MAILBOX) minimum=' 1
@@ -225,7 +218,7 @@ elif [[ $# == 1 || $mode == --overlap-lossless ]]; then
     cases=(xcb xlib wayland private acquired copied worker cancelled ahead enqueued suboptimal retry drain batch2 batch3 late batch5 batch-failure)
     if [[ $1 == --recovery || $1 == --shared ]]; then
         cases=("generated-${1#--}")
-        if [[ $1 == --recovery ]]; then cases+=(generated-backend generated-partial); fi
+        if [[ $1 == --recovery ]]; then cases+=(generated-backend); fi
         unset FGVK_PROFILE FGVK_PROFILE_FALLBACK FGVK_USE_DEFAULT_PROFILE
     fi
     if [[ $mode == --overlap-lossless ]]; then
@@ -247,7 +240,7 @@ elif [[ $# == 1 || $mode == --overlap-lossless ]]; then
                     group=0
                     directory=$(mktemp -d "$out/live.XXXXXXXX")
                     export FGVK_RUST_PROBE_CONFIG="$directory/profile.toml" ;;
-                generated-recovery|generated-shared|generated-backend|generated-partial)
+                generated-recovery|generated-shared|generated-backend)
                     group=0
                     directory=$(mktemp -d "$out/stream.XXXXXXXX")
                     export FGVK_RUST_PROBE_CONFIG="$directory/profile.toml"
@@ -300,21 +293,13 @@ elif [[ $# == 1 || $mode == --overlap-lossless ]]; then
                     exit 1
                 }
             case "$wsi" in
-                generated-recovery|generated-shared|generated-backend|generated-partial)
+                generated-recovery|generated-shared|generated-backend)
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
-                    check_count 'private lower image released|provider close failed|replacement retry|private retirement failed' 0
+                    check_count 'private lower image released|replacement retry|private retirement failed' 0
                     if [[ $wsi == generated-shared ]]; then
                         check_count 'attached encoding=.*separate_queue=false$' 2
                         check_count 'copies=66 timeline=24 retired=66$' 2
                         check_count 'lower verified=66 pixels=3801600$' 2
-                    elif [[ $wsi == generated-partial ]]; then
-                        check_count 'provider quarantined until swapchain retirement$' 1
-                        check_count 'recovery midpoint|abandoned source=|still busy' 0
-                        check_count 'live history=3 bypassed=19 batches=2 generated=4 replacements=0$' 1
-                        check_count 'copies=28 timeline=24 retired=28$' 1
-                        check_count 'lower verified=28 pixels=1612800$' 1
-                        check_count 'copies=66 timeline=24 retired=66$' 1
-                        check_count 'lower verified=66 pixels=3801600$' 1
                     else
                         if [[ $wsi == generated-backend ]]; then
                             check_count 'provider rejected before submission, abandoned source=13$' 1
@@ -346,7 +331,7 @@ elif [[ $# == 1 || $mode == --overlap-lossless ]]; then
                     check_count 'live history=3 bypassed=0 batches=21 generated=84 replacements=0$' 2
                     check_count 'first copies completed before batch end=' 2
                     check_count 'copies queued before batch completion=' 2
-                    check_count 'lower verified=|provider close failed' 0 ;;
+                    check_count 'lower verified=' 0 ;;
                 generated-live)
                     check_count 'live profile probe complete$' 1
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
@@ -365,7 +350,7 @@ elif [[ $# == 1 || $mode == --overlap-lossless ]]; then
                     check_count 'copies=66 timeline=24 retired=66$' 1
                     check_count 'lower verified=44 pixels=2534400$' 1
                     check_count 'lower verified=66 pixels=3801600$' 1
-                    check_count 'private lower image released|provider close failed|replacement retry' 0 ;;
+                    check_count 'private lower image released|replacement retry' 0 ;;
                 generated-reject)
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
                     check_count 'rejected batch abandoned source=3$' 1
@@ -375,7 +360,7 @@ elif [[ $# == 1 || $mode == --overlap-lossless ]]; then
                     check_count 'provider inputs=24 generated=36 release=72$' 1
                     check_count 'copies=60 timeline=24 retired=60$' 1
                     check_count 'lower verified=60 pixels=3456000$' 1
-                    check_count 'private lower image released|provider close failed' 0 ;;
+                    check_count 'private lower image released' 0 ;;
                 generated-failure)
                     check_count 'managed enumerated=[1-9][0-9]* acquired=28 presented=26$' 1
                     check_count 'client private frames=2 released=1' 1
@@ -386,8 +371,7 @@ elif [[ $# == 1 || $mode == --overlap-lossless ]]; then
                     check_count 'deferred failure reached acquire$' 1
                     check_count 'provider inputs=24 generated=36 release=72$' 1
                     check_count 'copies=60 timeline=24 retired=60$' 1
-                    check_count 'lower verified=60 pixels=3456000$' 1
-                    check_count 'provider close failed' 0 ;;
+                    check_count 'lower verified=60 pixels=3456000$' 1 ;;
                 generated*)
                     if [[ $wsi == generated-pass ]]; then
                         check_count 'render passes legacy=8 core=8 khr=8 imageless=12$' 2
@@ -408,7 +392,7 @@ elif [[ $# == 1 || $mode == --overlap-lossless ]]; then
                     check_count "copy slots=3 reused=$((count - 3)) tail=3$" 2
                     check_count "provider inputs=24 generated=$((count - 24)) release=$((count + history))$" 2
                     check_count "lower verified=$count pixels=$((count * pixels))$" 1
-                    check_count 'private lower image released|provider close failed' 0 ;;
+                    check_count 'private lower image released' 0 ;;
                 private|worker|suboptimal|retry|batch2|batch3|late|batch5)
                     check_count 'managed enumerated=[1-9][0-9]* acquired=50 presented=48$' 1
                     check_count 'copies=24 timeline=24 retired=24$' 2

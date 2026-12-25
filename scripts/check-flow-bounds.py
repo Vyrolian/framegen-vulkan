@@ -13,7 +13,7 @@ import struct
 import sys
 from pathlib import Path
 
-SLEET = Path(__file__).resolve().parent.parent / "engine/fgvk-backend/src/shaders/optical_flow/sleet"
+SLEET = Path(__file__).resolve().parent.parent / "engine/rust/backend/shaders/sleet"
 LARGEST = 65504.0
 # Half the width of a 16K picture. No displacement inside one is longer than its diagonal, about 1.15 times that.
 REACH = 1.15 * 7680

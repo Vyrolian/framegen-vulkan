@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-mod common;
-
 use fgvk_policy::{pacing::Pacer, source::RateChange};
-use std::{fmt::Write, fs, path::Path};
+use std::fmt::Write;
 
+/// What the C++ renderer answered, recorded before its removal at 817e76db.
+const RECORDED: &str = include_str!("golden/pacer.txt");
 const MS: u64 = 1_000_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Route {
     /// Generation is off for this source.
     Skip,
@@ -16,6 +16,7 @@ enum Route {
     Capped,
 }
 
+#[derive(Debug)]
 struct Frame {
     now: u64,
     count: usize,
@@ -27,16 +28,9 @@ struct Frame {
 }
 
 impl Frame {
-    fn compare_row(&self, p: &mut Pacer, reset: bool, input: &mut String) -> String {
+    fn play(&self, p: &mut Pacer) -> String {
         let f = self;
-        let (reset, preserve) = (u8::from(reset), u8::from(f.preserve));
-        let (now, route, count, cap) = (f.now, f.route as u8, f.count, f.cap);
-        writeln!(
-            input,
-            "{reset} {now} {route} {count} {cap} {preserve} {} {}",
-            f.prep, f.cap_period
-        )
-        .unwrap();
+        let (now, count, cap) = (f.now, f.count, f.cap);
         let change = if f.preserve {
             RateChange::PreservePhase
         } else {
@@ -63,9 +57,10 @@ impl Frame {
 }
 
 #[test]
-fn replay_cadence_and_batch_transitions() {
-    let mut input = String::new();
-    let mut results = Vec::new();
+fn cadence_and_batch_transitions_match_the_recorded_answers() {
+    assert_eq!(RECORDED.lines().count(), 3200);
+    let mut rows = RECORDED.lines();
+    let mut batches = 0;
     for outputs in 2..=5 {
         for route in [Route::Spread, Route::Capped] {
             let mut p = Pacer::default();
@@ -120,30 +115,15 @@ fn replay_cadence_and_batch_transitions() {
                         20 * MS
                     },
                 };
-                results.push(frame.compare_row(&mut p, index == 0, &mut input));
+                let actual = frame.play(&mut p);
+                batches += usize::from(actual.split(' ').count() > 3);
+                assert_eq!(
+                    actual,
+                    rows.next().unwrap(),
+                    "{outputs} outputs, frame {index}: {frame:?}"
+                );
             }
         }
     }
-    let trace = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pacer.trace");
-    fs::write(&trace, &input).unwrap();
-    let output = common::reference("pacer")
-        .stdin(fs::File::open(&trace).unwrap())
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let rows = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(rows.lines().count(), 3200);
-    let batches = results.iter().filter(|r| r.split(' ').count() > 3).count();
     assert!(batches > 2000, "only {batches} rows have outputs");
-    assert_eq!(results.len(), 3200);
-    let expected = rows.lines().zip(input.lines()).enumerate();
-    for (actual, (i, (expected, frame))) in results.iter().zip(expected) {
-        assert_eq!(
-            actual,
-            expected,
-            "{} row {}: {frame}",
-            trace.display(),
-            i + 1
-        );
-    }
 }

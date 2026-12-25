@@ -6,14 +6,14 @@ Re-read current owning scripts on each run; environment overrides and layouts ca
 
 | Storage | Reason to retain |
 | --- | --- |
-| `engine/build/cache/` | Flatpak data, `vulkan-headers`, `ccache`, and `lsfg-fp16-tools`; preserve the whole cache |
+| `engine/build/cache/` | Flatpak data; preserve the whole cache |
 | `FGVK_BUILD_CACHE_ROOT` and `FGVK_FLATPAK_CACHE_ROOT` override paths | Relocated dependencies; resolve relative bases from the owning scripts |
 | `.flatpak-builder` directories, Flatpak installations, SDKs, runtimes, and downloads | Warm build environment, including `engine/.flatpak-builder` |
 | Host compilers, multilib, shader tools, Vulkan headers, Node/npm/Python and shared environments | Regular build and release tooling; distinguish these from task-private experiment environments |
 | Regular build/test `node_modules`, pnpm/npm stores, shared virtual environments, compiler/download caches, third-party sources and SDKs | Reusable dependencies; dependencies private to a completed disposable experiment are eligible with that environment |
 | Actively used candidates and dependency overrides | Local candidate archives named by an override variable, for example, can point inside `engine/out`; inspect consumers before deletion |
 
-Owners: `engine/docs/BUILDING-FROM-SOURCE.md`, `engine/scripts/package-local.sh`, `engine/scripts/package-flatpaks.sh`, `engine/scripts/build-steamos-dev.sh`, and `DEVELOPING.md`. Inspect only relevant environment variables; do not dump the environment or secret-bearing config.
+Owners: `engine/docs/BUILDING-FROM-SOURCE.md`, `engine/scripts/package-local.sh`, `engine/scripts/package-flatpaks.sh`, and `DEVELOPING.md`. Inspect only relevant environment variables; do not dump the environment or secret-bearing config.
 
 **Never use `engine/scripts/prune-build-cache.sh --confirm` or `engine/scripts/prune-steamos-flatpak-cache.sh --confirm` for this workflow. Both delete caches the user wants to keep.** Their default read-only reports do not implement this retention policy.
 
@@ -21,13 +21,13 @@ Owners: `engine/docs/BUILDING-FROM-SOURCE.md`, `engine/scripts/package-local.sh`
 
 | Area | Potentially disposable material | Required distinction |
 | --- | --- | --- |
-| Renderer | Incremental CMake trees, `engine/build/work`, binaries, packages and staging in `engine/out`, reviewed `engine/build-*` trees | Enumerate around caches; inspect nested dependencies and active candidate references |
+| Renderer | `target` folders, `engine/build/work`, binaries, packages and staging in `engine/out`, reviewed `engine/build-*` trees | Enumerate around caches; inspect nested dependencies and active candidate references |
 | Obsolete bundled-vkBasalt leftovers | `share/framegen-vulkan/vkbasalt-shaders` and `~/.config/framegen-vulkan/vkbasalt/` | Obsolete and safe to delete: framegen-vulkan no longer bundles vkBasalt. The config directory is user data, so delete it by hand |
 | Other/experimental sibling repositories | Verified builds, packages, coverage, logs, temporary captures, abandoned task-private environments | Discover every checkout; retain source, Git history, regular build/test environments, and build caches |
 | fgvk Gym | Completed run logs, QA images, obsolete extracted candidates, dated reports in `out`, and one-off test environments | Keep tools such as `out/renderer-comparison/tools`, SDK/runtime caches, workloads, and emulator environments when reused by the regular QA workflow. Include recent completed results and disposable experiment environments too, but disclose the loss of historical evidence and preserve active investigations |
 | Codex | framegen-vulkan archived threads, unused images/charts/attachments, completed disposable worktrees | Follow the Codex procedure; establish ownership and lack of remaining consumers |
 
-Prioritize generated test storage: CTest `Testing` output, sanitizer/test build trees, coverage and test reports, Gym comparison images, logs and captures, completed-run temporary fixtures, `__pycache__`, `.pytest_cache`, and verified framegen-vulkan-owned pytest temporary directories. Include completed, failed, and abandoned runs once they are no longer in use. Preserve tracked test cases and fixtures, curated baselines, and reusable test tools; distinguish those from disposable generated binaries and run data. Check tracked paths before proposing deletion. Ignore rules also protect licensed inputs, private evidence, and environments; ignored does not mean disposable.
+Prioritize generated test storage: test build trees, coverage and test reports, Gym comparison images, logs and captures, completed-run temporary fixtures, `__pycache__`, `.pytest_cache`, and verified framegen-vulkan-owned pytest temporary directories. Include completed, failed, and abandoned runs once they are no longer in use. Preserve tracked test cases and fixtures, curated baselines, and reusable test tools; distinguish those from disposable generated binaries and run data. Check tracked paths before proposing deletion. Ignore rules also protect licensed inputs, private evidence, and environments; ignored does not mean disposable.
 
 ## Temporary experiment environments
 

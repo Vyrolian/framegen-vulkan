@@ -1,5 +1,8 @@
 # Runtime configuration transitions
 
+> [!NOTE]
+> This guide describes the older renderer in C++, which was removed on 25 December 2026. The [renderer specification](spec/README.md) describes the current one, and where the two differ, the specification is right. The files and tests named here are in the Git history up to commit `817e76db`.
+
 This guide defines how a saved profile becomes running Renderer state. The [configuration reference](CONFIGURATION-REFERENCE.md) defines fields, and [WSI isolation](WSI-ISOLATION.md) owns pacing and process-start discovery. [Memory management](MEMORY-MANAGEMENT.md) explains allocation ownership, replacement peaks, and accounting.
 
 ## Lifetime boundaries

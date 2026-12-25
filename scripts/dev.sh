@@ -27,33 +27,23 @@ Builds and tests use every core. FGVK_JOBS=<n> sets the count, for example FGVK_
 
 Subcommands:
   help                               List these subcommands.
-  build                              Configure and build framegen-vulkan in release mode.
-  build-engine                       Same as build.
   fgvk-ui                            Build the fgvk settings window and entry point in release mode.
-  test                               Protected inputs, release candidate, fgvk-ui and the full Renderer CTest suite.
-  test-all                           Protected inputs, release candidate, fgvk-ui, the renderer and the scripts. Builds no C++ renderer.
+  test                               Everything below up to test-scripts.
   test-protected-inputs              Reject licensed inputs and binary payloads in Git.
   test-release-candidate             Verify the local release-candidate checker with complete and incomplete ZIP fixtures.
   test-fgvk-ui                       Run the fgvk crate tests: argument routing, config, launcher state and the process picker.
-  test-rust-renderer                 Test the Rust renderer and C++ reference with Vulkan headers and no device.
+  test-rust-renderer                 Test the renderer. Needs no graphics card.
   test-scripts                       Test the launch, install and packaging scripts and check generated files.
-  test-engine                        Build and run the full framegen-vulkan CTest suite.
-  test-engine-portable               Run the portable Renderer policy tests with Vulkan headers and no Vulkan device.
-  test-engine-sanitized              Run the portable Renderer policy tests under ASan and UBSan.
   package-engine                     Build a native archive with the toolchain of this computer.
   package-release                    Build the reproducible release archive in the pinned container.
   package-flatpaks                   Build the framegen-vulkan Flatpak extension archives.
   package-renderer-local-release     Build the complete release-shaped artifact set without publishing.
   check-release-candidate <archive>  Check built complete archives against the pushed source commit (host, optional Flatpak).
-  check-launcher-exclusions          Check the launcher exclusion bindings without rewriting them.
-  generate-launcher-exclusions       Generate the launcher exclusion bindings from the shared registry.
   check-flatpak-runtimes             Check the generated Flatpak runtime manifests without rewriting them.
   generate-flatpak-runtimes          Generate the Flatpak runtime manifests from the shared catalogue.
-  check-flatpak-headers              Reject a stale Flatpak Vulkan-Headers module without rewriting it.
-  generate-flatpak-headers           Generate the Flatpak Vulkan-Headers module from the shared pin.
   sync-arch-package                  Sync the Arch package recipe to the checksum-pinned release.
   check-arch-package                 Check the Arch release pin and the Arch package contract.
-  check-device-create-sizes          Verify the C++ and Rust device chain layouts with pinned Vulkan headers.
+  check-device-create-sizes          Verify the sizes of the device creation structures with the pinned Vulkan headers and a C++ compiler.
   check-color-conversion-spirv       Reject stale embedded colour-conversion SPIR-V without invoking glslangValidator.
   check-optical-flow-spirv           Verify the embedded optical-flow SPIR-V.
   check-flow-proofs                  Check the bounds of the Sleet networks, then run the Z3 models and check every answer. Needs z3, or Z3=/path/to/z3.
@@ -108,12 +98,6 @@ resolve_jobs() {
   fi
 }
 
-build_engine() {
-  resolve_jobs
-  cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release
-  cmake --build engine/build --parallel "$jobs"
-}
-
 fgvk_ui() {
   resolve_jobs
   cargo build --release --locked --manifest-path engine/fgvk-ui/Cargo.toml --jobs "$jobs"
@@ -131,7 +115,6 @@ check_device_create_sizes() {
   fi
   [[ -f "$headers/registry/vk.xml" ]] || die "need the pinned Vulkan-Headers checkout at $headers including registry/vk.xml"
   python3 engine/scripts/generate-device-create-sizes.py "$headers" --check
-  python3 engine/scripts/generate-device-create-sizes.py "$headers" --rust --check
 }
 
 test_rust_renderer() {
@@ -149,12 +132,15 @@ test_scripts() {
     "bash engine/scripts/test-fgvk-installer.sh"
     "bash engine/scripts/test-fgvk-flatpak-installer.sh"
     "python3 engine/scripts/test-install-steamos-build-tools.py"
-    "python3 engine/scripts/test-flatpak-vulkan-headers.py"
-    "python3 -B engine/fgvk-backend/tests/test_flow_artifacts.py"
-    "python3 engine/scripts/generate-flatpak-vulkan-headers.py --check"
+    "python3 engine/scripts/test-flatpak-manifests.py"
+    "python3 -B engine/scripts/test_flow_artifacts.py"
+    "python3 -B engine/scripts/test_analyze_hitches.py"
+    "python3 -B engine/scripts/test_analyze_onscreen.py"
+    "python3 -B engine/scripts/test_analyze_wayland_onscreen.py"
+    "python3 -B engine/scripts/test_pacing_profile_report.py"
     "python3 engine/scripts/generate-color-conversion-spirv.py --check"
+    "python3 engine/scripts/generate-optical-flow-spirv.py --check"
     "python3 scripts/generate-flatpak-runtimes.py --check"
-    "python3 scripts/generate-launcher-exclusions.py --check"
     "python3 scripts/check-markdown-links.py"
     "python3 scripts/check-deletes.py --test"
     "python3 scripts/check-deletes.py"
@@ -168,23 +154,6 @@ test_scripts() {
     $command || { printf 'framegen-vulkan dev: failed: %s\n' "$command" >&2; failed=1; }
   done
   return "$failed"
-}
-
-test_engine() {
-  build_engine
-  ctest --test-dir engine/build --output-on-failure -j "$jobs"
-}
-
-# The portable policy script calls cmake --build without a job count; CMAKE_BUILD_PARALLEL_LEVEL
-# gives that step every core without changing the script.
-test_engine_portable() {
-  resolve_jobs
-  (cd engine && CMAKE_BUILD_PARALLEL_LEVEL="$jobs" ./scripts/test-adaptive-scheduler.sh)
-}
-
-test_engine_sanitized() {
-  resolve_jobs
-  (cd engine && CMAKE_BUILD_PARALLEL_LEVEL="$jobs" FGVK_ENABLE_SANITIZERS=ON ./scripts/test-adaptive-scheduler.sh)
 }
 
 test_protected_inputs() {
@@ -208,17 +177,8 @@ main() {
 
   case "$subcommand" in
     help) no_arguments "$@"; usage ;;
-    build) no_arguments "$@"; build_engine ;;
-    build-engine) no_arguments "$@"; build_engine ;;
     fgvk-ui) no_arguments "$@"; fgvk_ui ;;
     test)
-      no_arguments "$@"
-      test_protected_inputs
-      test_release_candidate
-      test_fgvk_ui
-      test_engine
-      ;;
-    test-all)
       no_arguments "$@"
       test_protected_inputs
       test_release_candidate
@@ -231,9 +191,6 @@ main() {
     test-fgvk-ui) no_arguments "$@"; test_fgvk_ui ;;
     test-rust-renderer) no_arguments "$@"; test_rust_renderer ;;
     test-scripts) no_arguments "$@"; test_scripts ;;
-    test-engine) no_arguments "$@"; test_engine ;;
-    test-engine-portable) no_arguments "$@"; test_engine_portable ;;
-    test-engine-sanitized) no_arguments "$@"; test_engine_sanitized ;;
     package-engine) no_arguments "$@"; ./engine/scripts/package-local.sh ;;
     package-release) no_arguments "$@"; ./engine/scripts/build-release.sh ;;
     package-flatpaks) no_arguments "$@"; ./engine/scripts/package-flatpaks.sh ;;
@@ -251,12 +208,8 @@ main() {
       done
       ./scripts/check-release-candidate.sh "${candidate_arguments[@]}"
       ;;
-    check-launcher-exclusions) no_arguments "$@"; python3 scripts/generate-launcher-exclusions.py --check ;;
-    generate-launcher-exclusions) no_arguments "$@"; python3 scripts/generate-launcher-exclusions.py ;;
     check-flatpak-runtimes) no_arguments "$@"; python3 scripts/generate-flatpak-runtimes.py --check ;;
     generate-flatpak-runtimes) no_arguments "$@"; python3 scripts/generate-flatpak-runtimes.py ;;
-    check-flatpak-headers) no_arguments "$@"; python3 engine/scripts/generate-flatpak-vulkan-headers.py --check ;;
-    generate-flatpak-headers) no_arguments "$@"; python3 engine/scripts/generate-flatpak-vulkan-headers.py ;;
     sync-arch-package)
       no_arguments "$@"
       python3 engine/dist/arch/sync-release-pin.py engine/renderer-release.json engine/dist/arch/PKGBUILD

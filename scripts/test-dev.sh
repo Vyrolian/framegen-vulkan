@@ -82,8 +82,8 @@ if ((last_status != 2)); then
   fail "package-engine must reject unexpected arguments"
 fi
 
-# An invalid FGVK_JOBS must stop before cmake configures anything.
-run_capture env FGVK_JOBS=0 "$dev" build-engine
+# An invalid FGVK_JOBS must stop before anything is built.
+run_capture env FGVK_JOBS=0 "$dev" fgvk-ui
 if ((last_status != 2)) || [[ "$last_output" != *FGVK_JOBS* ]]; then
   fail "FGVK_JOBS=0 must exit 2 with a message naming FGVK_JOBS, got status $last_status"
 fi

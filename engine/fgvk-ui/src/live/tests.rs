@@ -3,7 +3,7 @@ use std::process;
 use std::time::UNIX_EPOCH;
 
 /// The layer's own fixture lines, which the golden record test also reads.
-const GOLDEN: &str = include_str!("../../../fgvk-render/tests/fixtures/pacing-record-golden.txt");
+const GOLDEN: &str = include_str!("../../tests/fixtures/pacing-record-golden.txt");
 
 /// The first golden line for `operation`, with the placeholder pid replaced by a number.
 fn golden(operation: &str) -> String {

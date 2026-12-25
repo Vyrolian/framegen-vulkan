@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! Serial offscreen exchange with the separately built attached adapter.
+//! Serial offscreen exchange with the attached backend.
+//!
+//! backend-probe [CASE [DLL]]
 use ash::vk::{
     self, AccessFlags as Access, ImageLayout as Layout, ImageUsageFlags as Usage,
     MemoryPropertyFlags as Memory, PipelineStageFlags as Stage, Result as Status,
 };
-use fgvk_dispatch::backend::{Algorithm, Attach, Encoding, Options, Provider, Support};
+use fgvk_dispatch::backend::{self, Algorithm, Attach, Encoding, Options, Support};
 use fgvk_policy::Plan;
 use std::{
     ffi::{c_char, CStr},
@@ -490,7 +492,6 @@ impl Exchange<'_> {
 
 fn main() -> Result<(), Status> {
     let mut args = std::env::args_os().skip(1);
-    let path = args.next().expect("absolute adapter path");
     let case = args.next().unwrap_or_else(|| "sdr".into());
     let case = case.to_str().expect("probe case");
     let file = args.next();
@@ -518,9 +519,6 @@ fn main() -> Result<(), Status> {
         algorithm,
         converted: &[],
     };
-    // SAFETY: isolated harness supplies its own freshly linked v2 adapter.
-    let provider =
-        std::sync::Arc::new(unsafe { Provider::load(Path::new(&path)).expect("load adapter") });
     let entry = ash::Entry::linked();
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
     // SAFETY: single-threaded diagnostic owns the instance, device and all
@@ -662,7 +660,6 @@ fn main() -> Result<(), Status> {
             handle
         };
         let mut attach = Attach {
-            size: 0,
             family,
             queue,
             instance: instance.handle(),
@@ -683,35 +680,34 @@ fn main() -> Result<(), Status> {
             flow: 1.0,
             performance: 0,
         };
+        attach.sets = 0;
         assert!(matches!(
-            provider.attach_with(&attach, options),
+            backend::attach(&attach, options),
             Err(Status::ERROR_INITIALIZATION_FAILED)
         ));
-        attach.size = Attach::SIZE;
+        attach.sets = SETS as u32;
         DEVICE_PROC.set(attach.device_proc).unwrap();
         attach.device_proc = inject_pool_failure;
         assert!(matches!(
-            provider.attach_with(&attach, options),
+            backend::attach(&attach, options),
             Err(Status::ERROR_OUT_OF_DEVICE_MEMORY)
         ));
         assert_eq!(INJECTED.load(Ordering::Relaxed), 1);
         attach.device_proc = instance.fp_v1_0().get_device_proc_addr;
         if case == "sdr" {
-            // A regular adapter file cannot be a parent directory. Exercise
-            // an unavailable DLL without depending on any licensed content.
-            let absent = Path::new(&path).join("missing.dll");
+            // An unavailable DLL. A device cannot be a parent directory.
             let missing = Options {
-                algorithm: Algorithm::Lossless(&absent),
+                algorithm: Algorithm::Lossless(Path::new("/dev/null/missing.dll")),
                 ..options
             };
             assert!(matches!(
-                provider.attach_with(&attach, missing),
+                backend::attach(&attach, missing),
                 Err(Status::ERROR_UNKNOWN)
             ));
             println!("framegen-vulkan: missing DLL rejected");
         }
         let run = |exchange: &mut Exchange<'_>, attach: &Attach| -> Result<usize, Status> {
-            let mut context = provider.attach_with(attach, options)?;
+            let mut context = backend::attach(attach, options)?;
             let mut outputs = 0;
             for (i, count) in [1, 2, 3, 4, 4, 4].into_iter().enumerate() {
                 let color = color(encoding, i);
@@ -746,7 +742,7 @@ fn main() -> Result<(), Status> {
                 }
             }
             assert_eq!(context.source().unwrap(), (1, 38));
-            context.close()?;
+            context.close();
             Ok(outputs)
         };
         let mut outputs = run(&mut exchange, &attach)?;

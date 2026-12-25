@@ -147,7 +147,6 @@ impl Client {
                         | "generated-overlap-dll"
                         | "generated-live"
                         | "generated-backend"
-                        | "generated-partial"
                         | "generated-recovery"
                         | "generated-shared")
                 ),
@@ -658,10 +657,7 @@ fn run(replacement: bool) -> Result<()> {
             }
         } else if matches!(
             std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
-            Ok("generated-recovery"
-                | "generated-shared"
-                | "generated-backend"
-                | "generated-partial")
+            Ok("generated-recovery" | "generated-shared" | "generated-backend")
         ) {
             for _ in 0..2 {
                 client.cycle(&checked, Cycle::Normal, Source::Stable)?;

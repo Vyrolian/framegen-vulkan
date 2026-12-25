@@ -3,14 +3,9 @@
 # Copyright (C) 2026 Vyrolian
 set -euo pipefail
 usage() {
-    echo "usage: $0 ENGINE_SOURCE ENGINE_BUILD VULKAN_INCLUDE [--extended] [--lossless PATH] [--lossless-fp16 PATH]" >&2
+    echo "usage: $0 [--extended] [--lossless PATH] [--lossless-fp16 PATH]" >&2
     exit 2
 }
-(( $# >= 3 )) || usage
-source_dir=$1
-build_dir=$2
-headers=$3
-shift 3
 cases=(sdr)
 dll_fp16=
 dll=
@@ -32,9 +27,6 @@ while (( $# )); do
 done
 here=$(cd "$(dirname "$0")" && pwd)
 out="$here/../target/release/examples"
-mkdir -p "$out"
-bridge="$out/libfgvk_backend_probe.so"
-"$here/build-adapter.sh" "$source_dir" "$build_dir" "$headers" "$bridge"
 CARGO_TARGET_DIR="$here/../target" cargo build --manifest-path "$here/Cargo.toml" \
     --release --offline --locked --features driver-probe,backend-probe --example backend-probe
 unset VK_LAYER_PATH VK_ADD_LAYER_PATH VK_LOADER_LAYERS_ENABLE
@@ -45,7 +37,7 @@ run_probe() {
     if [[ $1 == sdr ]]; then
         log="$out/backend-probe.log"
     fi
-    timeout 60s "$out/backend-probe" "$bridge" "$@" >"$log" 2>&1 || {
+    timeout 60s "$out/backend-probe" "$@" >"$log" 2>&1 || {
         tail -30 "$log" >&2
         exit 1
     }

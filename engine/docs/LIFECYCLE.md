@@ -1,5 +1,8 @@
 # framegen-vulkan lifecycle
 
+> [!NOTE]
+> This guide describes the older renderer in C++, which was removed on 25 December 2026. The [renderer specification](spec/README.md) describes the current one, and where the two differ, the specification is right. The files and tests named here are in the Git history up to commit `817e76db`.
+
 This guide explains how framegen-vulkan discovers its environment, creates and replaces resources, applies settings, paces frames, recovers from pressure, and shuts down. It is a conceptual inventory of lifecycle-affecting probes and policies rather than a source-file map. The exact setting contract remains in the [configuration reference](CONFIGURATION-REFERENCE.md), [Runtime configuration transitions](RUNTIME-TRANSITIONS.md), and [WSI isolation](WSI-ISOLATION.md). [Memory management](MEMORY-MANAGEMENT.md) covers allocation, pooling, accounting, and cleanup ownership.
 
 ## Safety model

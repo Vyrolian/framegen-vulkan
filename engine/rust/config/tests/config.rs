@@ -317,3 +317,37 @@ fn a_target_rate_is_optional_and_bounded() {
         );
     }
 }
+
+/// The layer and the settings window embed this list without checking it.
+#[test]
+fn the_launcher_exclusions_are_exact_and_unique() {
+    let text = include_str!("../launcher_exclusions.json");
+    let entries: Vec<serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_str(text).unwrap();
+    assert!(!entries.is_empty());
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &entries {
+        let keys: Vec<_> = entry.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["executables", "launcher", "reason"]);
+        for key in ["launcher", "reason"] {
+            assert!(!entry[key].as_str().unwrap().trim().is_empty(), "{key}");
+        }
+        let launcher = entry["launcher"].as_str().unwrap().to_ascii_lowercase();
+        assert!(seen.insert(launcher.clone()), "{launcher} twice");
+        let names = entry["executables"].as_array().unwrap();
+        assert!(!names.is_empty(), "{launcher}");
+        for name in names {
+            let name = name.as_str().unwrap().to_ascii_lowercase();
+            let stem = name.strip_suffix(".exe").expect("a name that ends in .exe");
+            assert!(
+                !stem.is_empty()
+                    && !stem.starts_with(['.', '-'])
+                    && stem
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
+                "{name} is not a plain file name"
+            );
+            assert!(seen.insert(name.clone()), "{name} twice");
+        }
+    }
+}

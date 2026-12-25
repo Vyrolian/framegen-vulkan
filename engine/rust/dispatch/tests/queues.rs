@@ -7,7 +7,9 @@ use ash::vk::{
 };
 use fgvk_dispatch::queues::{route, ApplicationFamily, Plan, Queue, Route, Settings};
 use std::{ptr, slice};
-mod common;
+
+/// What the C++ renderer answered, recorded before its removal at 817e76db.
+const RECORDED: &str = include_str!("golden/queues.txt");
 
 const ENABLED: Settings = Settings {
     provisioned: true,
@@ -244,16 +246,18 @@ fn amd_advertising_uses_only_the_returned_prefix() {
 }
 
 #[test]
-fn cpp_family_routes_and_support_queries() {
-    let rows = common::reference("queues");
-    assert_eq!(rows.lines().count(), 1728);
-    for row in rows.lines() {
+fn family_routes_and_support_queries_match_the_recorded_answers() {
+    assert_eq!(RECORDED.lines().count(), 1728);
+    for (i, row) in RECORDED.lines().enumerate() {
         let [flags, mask, worker, states, expected, queries]: [u32; 6] = row
             .split_whitespace()
             .map(|v| v.parse().unwrap())
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
+        // The file has every combination, in order.
+        assert!(mask < 8 && worker < 2 && states < 27, "{row}");
+        assert_eq!(((flags * 8 + mask) * 2 + worker) * 27 + states, i as u32);
         let application = [1, 2].map(|family| ApplicationFamily {
             family,
             flags: Flags::from_raw((flags >> (family - 1)) & 1),

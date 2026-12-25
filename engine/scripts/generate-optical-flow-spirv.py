@@ -12,42 +12,10 @@ import tempfile
 
 from sleet_hud import hud_layers
 
-DIRECTORY = Path(__file__).resolve().parents[1] / "fgvk-backend/src/shaders/optical_flow"
+DIRECTORY = Path(__file__).resolve().parents[1] / "rust/backend/shaders/sleet"
+# engine/rust/backend/build.rs reads this file.
+OUTPUT = DIRECTORY / "spirv.txt"
 SHADERS = (
-    ("half_luma", "half_luma", ()),
-    ("down_luma3", "down_luma3", ()),
-    ("half_search", "half_search", ()),
-    ("half_search_fp16", "half_search", ("USE_FP16",)),
-    ("coarse_wide_search", "half_search", ("WIDE",)),
-    ("coarse_filter", "coarse_filter", ()),
-    ("fine_search", "fine_search", ()),
-    ("coarse_scale", "coarse_scale", ()),
-    ("half_midpoint", "half_midpoint", ()),
-    ("full_fit", "full_fit", ()),
-    ("full_fit_sdr8", "full_fit", ("SDR8",)),
-    ("source_patch", "source_patch", ()),
-    ("support", "support", ()),
-    ("aggregate_motion", "aggregate_motion", ()),
-    ("aggregate_motion_trust", "aggregate_motion", ("TRUST",)),
-    ("local_flow", "local_flow", ()),
-    ("local_flow_fp16", "local_flow", ("USE_FP16",)),
-    ("hud_work", "hud_work", ()),
-    ("hud_near", "hud_near", ()),
-    ("hud_gate", "hud_gate", ()),
-    ("hud_distance_rows", "hud_distance_rows", ()),
-    ("hud_distance_cols", "hud_distance_cols", ()),
-    ("synth_plain_evidence", "synth_forward_guide", ("EVIDENCE",)),
-    ("synth_plain_evidence_high_precision", "synth_forward_guide", ("EVIDENCE", "HIGH_PRECISION")),
-    ("synth_plain", "synth_forward_guide", ()),
-    ("synth_plain_high_precision", "synth_forward_guide", ("HIGH_PRECISION",)),
-    ("synth_hud", "synth_forward_guide", ("HUD",)),
-    ("synth_hud_high_precision", "synth_forward_guide", ("HUD", "HIGH_PRECISION")),
-    ("local_evidence", "synth_forward_guide", ("EVIDENCE", "LOCAL_FLOW")),
-    ("local_hud", "synth_forward_guide", ("HUD", "LOCAL_FLOW")),
-)
-
-
-SLEET_SHADERS = (
     ("hud_detect", "hud_detect", ()),
     ("hud_infer", "hud_infer", ()),
     ("hud_infer_fp16", "hud_infer", ("USE_FP16",)),
@@ -71,11 +39,11 @@ SLEET_SHADERS = (
     ("choose_layer_measured", "choose_layer", ("STRUCTURE",)),
     ("compare_structure", "compare_structure", ()),
     ("half_luma", "half_luma", ()),
-    ("down_luma3", "../down_luma3", ()),
+    ("down_luma3", "down_luma3", ()),
     ("half_search", "half_search", ()),
     ("half_search_fp16", "half_search", ("USE_FP16",)),
     ("coarse_wide_search", "half_search", ("WIDE",)),
-    ("coarse_filter", "../coarse_filter", ()),
+    ("coarse_filter", "coarse_filter", ()),
     ("fine_search", "fine_search", ()),
     ("fine_search_fast", "fine_search", ("SLEET_FAST",)),
     ("coarse_scale", "coarse_scale", ()),
@@ -100,9 +68,9 @@ SLEET_SHADERS = (
     ("synth_timed_other", "synth_forward_guide", ("TIMED", "SLEET_FAST", "PART=REST_AND_TURN")),
 )
 # The passes that write pictures, for pictures of more than 8 bits.
-SLEET_SHADERS += tuple(
+SHADERS += tuple(
     (f"{name}_high", source, (*defines, "HIGH_PRECISION"))
-    for name, source, defines in SLEET_SHADERS
+    for name, source, defines in SHADERS
     if name in (
         "hud_detect_kept", "hud_infer", "hud_infer_fp16", "hud_fill_kept", "hud_restore",
         "synth_plain_evidence", "synth_plain_evidence_pan", "synth_plain_ordinary", "synth_plain_turn",
@@ -120,9 +88,9 @@ def source_digest(source, defines):
     return digest.hexdigest()
 
 
-def network_weights(values, sleet, network, precision):
+def network_weights(values, network, precision):
     """Read the three padded 32x32 matrices of one checkpoint network."""
-    if sleet and network == "motion" and precision == 16:
+    if network == "motion" and precision == 16:
         # Five transposed 16x16 tiles for subgroup cooperative matrices.
         return [values[32 * (row + j) + col + i]
                 for row, col in ((0, 0), (0, 16), (32, 0), (64, 0), (80, 0))
@@ -131,9 +99,7 @@ def network_weights(values, sleet, network, precision):
     # Each std140 vector computes four output rows. Sleet uses two
     # 16-wide hidden layers. Drop padding, including the eight unused
     # candidate offsets inside the confidence input.
-    if not sleet:
-        layers = [(32, range(32))] * 3
-    elif network == "motion":
+    if network == "motion":
         layers = [(16, range(32)), (16, range(16)), (32, range(16))]
     else:
         layers = [(16, (*range(20), *range(28, 32))), (16, range(16)), (4, range(16))]
@@ -142,35 +108,40 @@ def network_weights(values, sleet, network, precision):
             for row in range(0, outputs, 4) for col in inputs for lane in range(4)]
 
 
-def local_weights(source, sleet=False):
+def entry(name, note, data):
+    """One named list of 32-bit words. The note is a comment above it."""
+    words = struct.unpack(f"<{len(data) // 4}I", data)
+    rows = (" ".join(f"{word:08x}" for word in words[at:at + 8]) for at in range(0, len(words), 8))
+    return "\n".join((f"# {note}", f"[{name}]", *rows, ""))
+
+
+def weight_entries():
     """Pack each 3-layer network into its own std140 block."""
-    data = source.read_bytes()
+    data = (DIRECTORY / "sleet.f32").read_bytes()
     values = struct.unpack("<6144f", data)
-    lines = [f"// {'Sleet' if sleet else 'Local 24k'} checkpoint {hashlib.sha256(data).hexdigest()}"]
+    note = f"checkpoint {hashlib.sha256(data).hexdigest()}"
+    entries = []
     for network, name in enumerate(("motion", "confidence")):
         weights = values[3072 * network:3072 * (network + 1)]
         for precision, fmt in ((16, "e"), (32, "f")):
-            packed = network_weights(weights, sleet, name, precision)
-            block = struct.pack(f"<{len(packed)}{fmt}", *packed)
-            words = struct.unpack(f"<{len(block) // 4}I", block)
-            lines.append(f"inline constexpr uint32_t {name}_weights_fp{precision}[] = {{")
-            for offset in range(0, len(words), 8):
-                lines.append("    " + ", ".join(f"0x{word:08x}" for word in words[offset:offset+8]) + ",")
-            lines.append("};")
-    return "\n".join(lines)
+            packed = network_weights(weights, name, precision)
+            entries.append(entry(f"{name}_weights_fp{precision}", note, struct.pack(f"<{len(packed)}{fmt}", *packed)))
+    return "".join(entries)
 
 
-def generate(directory, shaders, namespace, weights):
-    lines = [
-        "/* SPDX-License-Identifier: GPL-3.0-or-later */",
-        "// Generated by generate-optical-flow-spirv.py.",
-        "#pragma once", "", "#include <cstdint>", "",
-        f"namespace fgvk::backend::{namespace} {{",
-    ]
+HEADER = """# SPDX-License-Identifier: GPL-3.0-or-later
+# Generated by engine/scripts/generate-optical-flow-spirv.py. Do not edit.
+# Each entry has a name and its 32-bit words in hexadecimal. The comment above a
+# shader has the SHA-256 of its source and of its words.
+"""
+
+
+def generate():
+    entries = []
     with nullcontext(tempfile.mkdtemp()) as temporary:
         binary = Path(temporary) / "shader.spv"
-        for name, filename, defines in shaders:
-            source = directory / f"{filename}.comp"
+        for name, filename, defines in SHADERS:
+            source = DIRECTORY / f"{filename}.comp"
             target = "vulkan1.3" if name == "aggregate_motion_trust_fp16" else "vulkan1.2"
             subprocess.run([
                 "glslangValidator", "-V", "--target-env", target, "-Os", "--quiet",
@@ -178,44 +149,34 @@ def generate(directory, shaders, namespace, weights):
             ], check=True)
             subprocess.run(["spirv-val", "--target-env", target, str(binary)], check=True)
             data = binary.read_bytes()
-            words = struct.unpack(f"<{len(data) // 4}I", data)
-            lines.append(f"// {name} {source_digest(source, defines)} {hashlib.sha256(data).hexdigest()}")
-            lines.append(f"inline constexpr uint32_t {name}[] = {{")
-            for offset in range(0, len(words), 8):
-                lines.append("    " + ", ".join(f"0x{word:08x}" for word in words[offset:offset+8]) + ",")
-            lines.append("};")
-    (directory / "spirv.hpp").write_text("\n".join([*lines, weights, "}", ""]))
+            entries.append(entry(name, f"{source_digest(source, defines)} {hashlib.sha256(data).hexdigest()}", data))
+    OUTPUT.write_text(HEADER + "".join(entries) + weight_entries())
 
 
-def check(directory, shaders, namespace, weights):
-    header = (directory / "spirv.hpp").read_text()
-    if not header.endswith(weights + "\n}\n"):
-        raise SystemExit(f"Stale {namespace} weights. Run {Path(__file__).name}.")
-    for name, filename, defines in shaders:
-        match = re.search(
-            rf"^// {name} (\w+) (\w+)\ninline constexpr uint32_t {name}\[\] = \{{(.*?)\n\}};",
-            header, re.MULTILINE | re.DOTALL,
-        )
-        source = directory / f"{filename}.comp"
-        if match and match[1] == source_digest(source, defines):
-            words = re.findall(r"0x([a-f0-9]{8})", match[3])
-            data = struct.pack(f"<{len(words)}I", *(int(word, 16) for word in words))
-            if hashlib.sha256(data).hexdigest() == match[2]:
+def check():
+    text = OUTPUT.read_text()
+    for name, filename, defines in SHADERS:
+        match = re.search(rf"^# (\w+) (\w+)\n\[{name}\]\n([0-9a-f \n]*)", text, re.MULTILINE)
+        if match and match[1] == source_digest(DIRECTORY / f"{filename}.comp", defines):
+            words = [int(word, 16) for word in match[3].split()]
+            if hashlib.sha256(struct.pack(f"<{len(words)}I", *words)).hexdigest() == match[2]:
                 continue
-        raise SystemExit(f"Stale {namespace} shader {name}. Run {Path(__file__).name}.")
+        raise SystemExit(f"Stale shader {name}. Run {Path(__file__).name}.")
+    names = re.findall(r"^\[(\w+)\]$", text, re.MULTILINE)
+    if not text.startswith(HEADER) or not text.endswith(weight_entries()) or len(names) != len(SHADERS) + 4:
+        raise SystemExit(f"Stale weights or entries. Run {Path(__file__).name}.")
     print("Embedded optical-flow SPIR-V source and payload hashes are current.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
-    action = check if parser.parse_args().check else generate
-    action(DIRECTORY, SHADERS, "optical_flow", local_weights(DIRECTORY / "local24k.f32"))
-    sleet = DIRECTORY / "sleet"
-    layers = sleet / "hud_layers.glsl"
-    network = hud_layers(sleet / "hud.f32")
-    if action is generate:
+    layers = DIRECTORY / "hud_layers.glsl"
+    network = hud_layers(DIRECTORY / "hud.f32")
+    if parser.parse_args().check:
+        if layers.read_text() != network:
+            raise SystemExit(f"Stale HUD layers. Run {Path(__file__).name}.")
+        check()
+    else:
         layers.write_text(network)
-    elif not layers.exists() or layers.read_text() != network:
-        raise SystemExit(f"Stale HUD layers. Run {Path(__file__).name}.")
-    action(sleet, SLEET_SHADERS, "sleet", local_weights(sleet / "sleet.f32", True))
+        generate()

@@ -14,7 +14,7 @@ use std::{
 
 static LOWER: OnceLock<(vk::PFN_vkGetDeviceProcAddr, vk::PFN_vkQueueSubmit)> = OnceLock::new();
 thread_local! {
-    static REMAINING: Cell<u32> = const {Cell::new(0)};
+    static ARMED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) unsafe fn install(device: &loader::Device) -> Result<vk::PFN_vkGetDeviceProcAddr> {
@@ -44,10 +44,11 @@ unsafe extern "system" fn resolve(
     }
 }
 
-pub(super) fn reject<T>(ordinal: u32, schedule: impl FnOnce() -> T) -> T {
-    REMAINING.set(ordinal);
+/// The first submission of this call fails.
+pub(super) fn reject<T>(schedule: impl FnOnce() -> T) -> T {
+    ARMED.set(true);
     let result = schedule();
-    REMAINING.set(0);
+    ARMED.set(false);
     result
 }
 
@@ -57,12 +58,8 @@ unsafe extern "system" fn submit(
     infos: *const vk::SubmitInfo<'_>,
     fence: vk::Fence,
 ) -> vk::Result {
-    let left = REMAINING.get();
-    if left != 0 {
-        REMAINING.set(left - 1);
-        if left == 1 {
-            return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
-        }
+    if ARMED.replace(false) {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     }
     let Some((_, lower)) = LOWER.get() else {
         return FAILED;

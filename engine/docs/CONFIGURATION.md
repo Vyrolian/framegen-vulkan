@@ -76,7 +76,7 @@ Each `[[profile]]` has a unique `name`. `active_in` lists executable names, proc
 
 ### Launcher exclusions
 
-Known launchers and helpers stay inactive while their child games can match. The [shared registry](../fgvk-common/launcher_exclusions.json) owns the exact exclusions; the generic `Launcher.exe` name is not excluded globally. If only a launcher is detected, wait for gameplay and try again.
+Known launchers and helpers stay inactive while their child games can match. The [shared registry](../rust/config/launcher_exclusions.json) owns the exact exclusions; the generic `Launcher.exe` name is not excluded globally. If only a launcher is detected, wait for gameplay and try again.
 
 ## Frame Generation
 
@@ -153,7 +153,7 @@ log_gpu_cost = 0
 - `log_wayland`: compositor presentation feedback; exports `FGVK_PACING_PROFILE_WAYLAND=1`.
 - `log_gpu_cost`: frame-generation GPU time, which does not change pacing; exports `FGVK_PACING_PROFILE_GPU_SPLIT=1` and `FGVK_PACING_PROFILE=1`.
 
-**Live readings** work with the Rust renderer. **Capture analyzer** reads only pacing logs of the legacy C++ renderer, not those of the 2.0.0 packages.
+**Live readings** work with the Rust renderer. **Capture analyzer** reads only pacing logs from before 2.0.0, when the renderer was written in C++.
 
 Enable **Live readings** under **Live** before starting a game to see FPS, skipped frames, presentation modes, and latency as feedback becomes available. On native Wayland the window shows latency averages for the session and the last five seconds, starting at the game's simulation marker when available or its Vulkan present call otherwise. Both reset on a frame-generation mode change. See [Collect diagnostics](COLLECT_DIAGNOSTICS.md#lightweight-minecraft-pacing-capture) for how those timings are measured.
 

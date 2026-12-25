@@ -13,8 +13,7 @@ Usage: scripts/install-steamos-build-tools.sh --check|--install
 Run as your normal SteamOS user. Installation prompts for sudo and Pacman
 confirmation, preserves the original read-only state, and does not build,
 deploy, or install framegen-vulkan.
-The fast SteamOS builder fetches framegen-vulkan's pinned Vulkan headers into its own
-repository-local cache; the system headers serve manual builds and other tools.
+Rust is not part of it: install it from https://rustup.rs.
 EOF
 }
 
@@ -41,11 +40,10 @@ fi
 
 check_prerequisites() {
     local missing=0 command_name header
-    local commands=(git curl python3 gcc g++ clang++ cmake ninja pkg-config ccache glslangValidator spirv-val flatpak flatpak-builder)
+    local commands=(git curl python3 gcc g++ pkg-config glslangValidator spirv-val flatpak flatpak-builder)
     local headers=(
         /usr/include/gnu/stubs-64.h
         /usr/include/gnu/stubs-32.h
-        /usr/include/vulkan/vulkan.h
         /usr/include/X11/X.h
         /usr/include/X11/Xlib.h
         /usr/include/xcb/xcb.h
@@ -126,8 +124,8 @@ sudo pacman-key --init
 sudo pacman-key --populate archlinux holo
 sudo pacman -S \
     glibc linux-api-headers lib32-glibc \
-    git curl python gcc lib32-gcc-libs clang cmake ninja pkgconf ccache \
-    glslang spirv-tools vulkan-headers vulkan-icd-loader \
+    git curl python gcc lib32-gcc-libs pkgconf \
+    glslang spirv-tools \
     libx11 libxcb xorgproto libxau libxdmcp wayland libglvnd \
     flatpak flatpak-builder
 

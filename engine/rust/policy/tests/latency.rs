@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 use fgvk_policy::latency::*;
-use std::{fmt::Write as _, io::Write as _, process::Stdio};
-mod common;
+
+/// What the C++ renderer answered, recorded before its removal at 817e76db.
+const RECORDED: &str = include_str!("golden/latency.txt");
 
 struct Random(u64);
 impl Random {
@@ -16,12 +17,11 @@ impl Random {
 }
 
 #[test]
-fn cpp_release_controller_parity() {
-    // Longer than every batch here. With a shorter one the C++ version
-    // limits its correction too early.
+fn the_release_controller_matches_the_recorded_answers() {
+    // Longer than every batch here. With a shorter one the recorded
+    // version limits its correction too early.
     const FRAME: i64 = 16_666_667;
     let mut random = Random(0x5eed_1234_9876);
-    let mut input = String::new();
     let mut actual = Vec::new();
     let mut release = Release::default();
     let mut predictor = Predictor::new(FRAME);
@@ -31,48 +31,23 @@ fn cpp_release_controller_parity() {
         let on = random.below(400) != 0;
         let lead = random.below(40_000_000) - 8_000_000;
         let interval = if random.below(300) == 0 { 0 } else { FRAME };
-        writeln!(input, "r {} {lead} {interval} 0 0", u8::from(on)).unwrap();
         actual.push(release.update(on, lead, interval));
 
         let released = arrived + random.below(2_000_000);
         arrived = released + 2_000_000 + random.below(5_000_000);
         let held = random.below(5) != 0;
-        writeln!(
-            input,
-            "a {source} {released} {arrived} {FRAME} {}",
-            u8::from(held)
-        )
-        .unwrap();
         predictor.arrival(source, released, arrived, 0, FRAME, held);
-        actual.push(0);
         // Batch ends lag by a few sources and sometimes skip some.
         end = end.max(arrived) + 6_000_000 + random.below(4_000_000);
         if source > 3 && random.below(6) != 0 {
             reported = source - random.below(3) as u64;
-            writeln!(input, "e {reported} {end} {FRAME} 0 0").unwrap();
             predictor.batch_end(reported, end, FRAME);
-            actual.push(0);
         }
         for ahead in [1, 2, 9] {
-            writeln!(input, "p {} 0 0 0 0", reported + ahead).unwrap();
             actual.push(predictor.release(reported + ahead).unwrap_or(-1));
         }
     }
-    let mut child = common::reference("latency")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()).unwrap());
-    let output = child.wait_with_output().unwrap();
-    writer.join().unwrap();
-    assert!(output.status.success());
-    let expected: Vec<i64> = String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| l.parse().unwrap())
-        .collect();
+    let expected: Vec<i64> = RECORDED.lines().map(|l| l.parse().unwrap()).collect();
     assert_eq!(expected.len(), actual.len());
     for (row, (e, a)) in expected.iter().zip(&actual).enumerate() {
         assert_eq!(e, a, "row {row}");

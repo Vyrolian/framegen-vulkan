@@ -78,9 +78,8 @@ impl Slots {
         self.times[count - 1]
     }
 
-    // Match nextOutputDeadline and copyTailFloor in deferred_present.hpp.
-    // The former compares against the original plan even if the preceding
-    // slot was moved. The latter protects the actual scheduled copy slot.
+    // The deadline compares against the original plan even if the preceding
+    // slot was moved. The floor protects the actual scheduled copy slot.
     pub(super) fn target(&mut self, index: usize, previous: Option<Instant>) -> Instant {
         let mut at = self.times[index];
         if let Some(last) = previous.filter(|_| index > 0) {

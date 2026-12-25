@@ -7,7 +7,7 @@ use super::{
     UNSUPPORTED,
 };
 use crate::{
-    backend::{Attach, Context, Provider},
+    backend::{self, Attach, Context},
     handles::Handles,
 };
 use ash::vk::{self, Handle, ImageUsageFlags as Usage};
@@ -23,13 +23,12 @@ pub(in crate::layer) use live::Profiles;
 pub(super) use live::{Finished, Live, Turn};
 pub(super) mod color;
 use color::Color;
-use std::{io::Write, mem, path::Path, ptr, sync::Arc};
+use std::{io::Write, mem, ptr};
 
 use crate::backend::{Algorithm, Options, Support};
 
 #[derive(Clone)]
 pub(super) struct Setup {
-    provider: Arc<Provider>,
     physical: vk::PhysicalDevice,
     instance: vk::Instance,
     families: vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties,
@@ -73,18 +72,8 @@ impl Setup {
             (None, Some(n)) => n - 1,
             _ => return Err(UNSUPPORTED),
         };
-        // Only the probe compares with the legacy C++ backend.
-        let adapter = match crate::layer::LAUNCHER.get() {
-            Some(_) => None,
-            None => Some(option_env!("FGVK_RUST_TEST_ADAPTER").ok_or(UNSUPPORTED)?),
-        };
-        // SAFETY: the probe build pins its own v2 library and the parent
-        // remains live until all descendants retire.
+        // SAFETY: the parent remains live until all descendants retire.
         unsafe {
-            let provider = match adapter {
-                Some(path) => Provider::load(Path::new(path)).map_err(|_| FAILED)?,
-                None => Provider::default(),
-            };
             let instance_proc = instance.get_proc;
             let instance = instance.handle;
             // Resolve only these two physical queries. Global loader commands
@@ -97,7 +86,6 @@ impl Setup {
             let format = instance_proc(instance, c"vkGetPhysicalDeviceFormatProperties".as_ptr())
                 .ok_or(FAILED)?;
             Ok(Some(Self {
-                provider: Arc::new(provider),
                 physical,
                 instance,
                 families: mem::transmute::<
@@ -110,10 +98,8 @@ impl Setup {
                 >(format),
                 instance_proc,
                 device_proc: if !independent
-                    && matches!(
-                        std::env::var("FGVK_RUST_PROBE_FAULT").as_deref(),
-                        Ok("generated-backend" | "generated-partial")
-                    ) {
+                    && std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-backend")
+                {
                     fault::install(lower)?
                 } else {
                     lower.get_proc
@@ -482,19 +468,8 @@ impl Generator {
             algorithm,
             converted: &self.converted,
         };
-        // Only the C++ adapter can submit part of a batch.
-        #[cfg(feature = "layer-probe")]
-        let bridge = std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-partial");
-        #[cfg(not(feature = "layer-probe"))]
-        let bridge = false;
-        let attach = if bridge {
-            Provider::attach_bridge
-        } else {
-            Provider::attach_with
-        };
         let context = factory.private.schedule(|queue| {
             let request = Attach {
-                size: Attach::SIZE,
                 family: factory.families.generate(),
                 queue,
                 instance: setup.instance,
@@ -514,7 +489,7 @@ impl Generator {
             };
             // SAFETY: every handle belongs to this live device, and the
             // exchange keeps its images longer than the context.
-            unsafe { attach(&setup.provider, &request, options) }
+            unsafe { backend::attach(&request, options) }
         })?;
         let _ = writeln!(
             std::io::stderr(),
@@ -706,8 +681,8 @@ impl Generator {
         // provider waits for. The caller or the lock holds the queue.
         let mut submit = |queue| unsafe {
             match fault {
-                Some(Interrupt::ProviderSubmit(ordinal)) => {
-                    fault::reject(ordinal, || context.schedule(queue, plan, set))
+                Some(Interrupt::ProviderSubmit) => {
+                    fault::reject(|| context.schedule(queue, plan, set))
                 }
                 _ => context.schedule(queue, plan, set),
             }
@@ -752,12 +727,7 @@ impl Generator {
         // SAFETY: only after device drain, loss or unpublished setup.
         unsafe {
             if let Some(context) = self.context {
-                if let Err(error) = context.close() {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "framegen-vulkan: provider close failed {error:?}"
-                    );
-                }
+                context.close();
                 let _ = writeln!(
                     std::io::stderr(),
                     "framegen-vulkan: provider inputs={} generated={} release={}",
@@ -877,7 +847,7 @@ impl Direct {
             Exchange::Live(live) => {
                 let fault = if matches!(
                     self.interrupt,
-                    Some(Interrupt::SourceAllocation | Interrupt::ProviderSubmit(_))
+                    Some(Interrupt::SourceAllocation | Interrupt::ProviderSubmit)
                 ) && self.copies >= 9
                 {
                     self.interrupt.take()

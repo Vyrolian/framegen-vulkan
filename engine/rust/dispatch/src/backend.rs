@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Attached provider. Lossless Scaling and optical flow run in Rust.
-//! Diagnostics can load the legacy C++ backend to compare both.
+//! Attached provider for Lossless Scaling and optical flow.
 use crate::loader::SetDeviceData;
 use ash::vk::{self, Result as Status};
 use fgvk_backend::{
@@ -11,8 +10,7 @@ use fgvk_backend::{
     Exchange,
 };
 use fgvk_policy::Plan;
-use libloading::Library;
-use std::{ffi::c_void, io::Write, mem, path::Path, ptr, sync::Arc};
+use std::{io::Write, mem, path::Path, ptr};
 mod native;
 
 pub use fgvk_backend::{
@@ -20,14 +18,7 @@ pub use fgvk_backend::{
     Encoding,
 };
 
-type Handle = *mut c_void;
-type Open = unsafe extern "C" fn(*const Attach, *const Parameters, *mut Handle) -> Status;
-type Schedule = unsafe extern "C" fn(Handle, vk::Queue, *const f32, u32, u32) -> Status;
-type Operation = unsafe extern "C" fn(Handle) -> Status;
-
-#[repr(C)]
 pub struct Attach {
-    pub size: u32,
     pub family: u32,
     pub queue: vk::Queue,
     pub instance: vk::Instance,
@@ -62,155 +53,38 @@ pub struct Options<'a> {
     pub shader_float16: bool,
     pub allow_fp16: bool,
     pub algorithm: Algorithm<'a>,
-    /// See `Exchange::converted`. The C++ adapter cannot do this.
+    /// See `Exchange::converted`.
     pub converted: &'a [vk::Image],
 }
 
-#[repr(C)]
-struct Parameters {
-    size: u32,
-    encoding: u32,
-    shader_float16: u32,
-    allow_fp16: u32,
-    algorithm: u32,
-    dll: *const u8,
-    dll_size: usize,
-}
-
 impl Options<'_> {
-    // The byte range is borrowed for the synchronous open call only. Preserve
-    // Linux filenames byte for byte and reject interior NULs before any I/O.
-    fn parameters(self) -> Result<Parameters, Status> {
+    /// Reject what no provider can open before any I/O.
+    fn check(&self) -> Result<(), Status> {
         if self.allow_fp16 && !self.shader_float16 {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
-        let (algorithm, dll, dll_size) = match self.algorithm {
-            Algorithm::OpticalFlow { .. } => (2, ptr::null(), 0),
-            Algorithm::Lossless(path) => {
-                let bytes = path.as_os_str().as_encoded_bytes();
-                if bytes.is_empty() || bytes.contains(&0) {
-                    return Err(Status::ERROR_INITIALIZATION_FAILED);
-                }
-                (1, bytes.as_ptr(), bytes.len())
-            }
-        };
-        Ok(Parameters {
-            size: mem::size_of::<Parameters>() as u32,
-            encoding: self.encoding as u32,
-            shader_float16: self.shader_float16.into(),
-            allow_fp16: self.allow_fp16.into(),
-            algorithm,
-            dll,
-            dll_size,
-        })
-    }
-}
-
-/// The legacy C++ backend behind its v2 ABI.
-struct Bridge {
-    open: Open,
-    schedule: Schedule,
-    abandon: Operation,
-    ready: Operation,
-    close: Operation,
-    _library: Library,
-}
-
-#[derive(Default)]
-pub struct Provider {
-    /// Only diagnostics set one.
-    bridge: Option<Arc<Bridge>>,
-}
-
-impl Provider {
-    /// # Safety
-    /// The absolute path must name a trusted adapter implementing the v2 ABI.
-    pub unsafe fn load(path: &Path) -> Result<Self, libloading::Error> {
-        assert!(path.is_absolute());
-        // SAFETY: the caller certifies the adapter and signatures. Resolve every
-        // entry point before creating any live contexts.
-        unsafe {
-            let library = Library::new(path)?;
-            let bridge = Bridge {
-                open: *library.get(b"fgvk_attach_v2")?,
-                schedule: *library.get(b"fgvk_schedule_v2")?,
-                abandon: *library.get(b"fgvk_abandon_v2")?,
-                ready: *library.get(b"fgvk_ready_v2")?,
-                close: *library.get(b"fgvk_close_v2")?,
-                _library: library,
-            };
-            Ok(Self {
-                bridge: Some(Arc::new(bridge)),
-            })
-        }
-    }
-
-    /// # Safety
-    /// Supply matching device handles, resolvers, synchronized queue and family, SDR exchange
-    /// images and a zero timeline. Keep all alive through close after idle.
-    pub unsafe fn attach(self: &Arc<Self>, info: &Attach) -> Result<Context, Status> {
-        let options = Options {
-            encoding: Encoding::Sdr8,
-            shader_float16: false,
-            allow_fp16: false,
-            algorithm: Algorithm::OpticalFlow {
-                support: Support::PLAIN,
-            },
-            converted: &[],
-        };
-        // SAFETY: the controlled SDR diagnostic requires no optional features.
-        unsafe { self.attach_with(info, options) }
-    }
-
-    /// # Safety
-    /// Supply matching device handles, resolvers, synchronized queue and family, exchange images
-    /// in `options.encoding.format()` and a zero timeline. Set shader_float16
-    /// only if enabled at device creation. Keep resources live through close
-    /// after GPU completion. Any DLL path is needed only during this call.
-    pub unsafe fn attach_with(
-        self: &Arc<Self>,
-        info: &Attach,
-        options: Options<'_>,
-    ) -> Result<Context, Status> {
-        // SAFETY: both implementations have the same contract.
-        unsafe {
-            match native::open(info, options)? {
-                Some(context) => Ok(Context {
-                    inner: Inner::Native(Box::new(context)),
-                    cursor: Cursor::default(),
-                }),
-                None => self.attach_bridge(info, options),
+        if let Algorithm::Lossless(path) = self.algorithm {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            if bytes.is_empty() || bytes.contains(&0) {
+                return Err(Status::ERROR_INITIALIZATION_FAILED);
             }
         }
+        Ok(())
     }
+}
 
-    /// The C++ adapter, whichever algorithm is selected.
-    ///
-    /// # Safety
-    /// The contract of attach_with.
-    pub unsafe fn attach_bridge(
-        self: &Arc<Self>,
-        info: &Attach,
-        options: Options<'_>,
-    ) -> Result<Context, Status> {
-        let bridge = self.bridge.as_ref();
-        let bridge = bridge.ok_or(Status::ERROR_FEATURE_NOT_PRESENT)?;
-        if !options.converted.is_empty() {
-            return Err(Status::ERROR_FEATURE_NOT_PRESENT);
-        }
-        let parameters = options.parameters()?;
-        let mut handle = ptr::null_mut();
-        // SAFETY: caller upholds the borrowed resource contract and the DLL
-        // byte range remains live until the adapter has copied it.
-        unsafe { (bridge.open)(info, &parameters, &mut handle) }.result()?;
-        if handle.is_null() {
-            return Err(Status::ERROR_INITIALIZATION_FAILED);
-        }
-        Ok(Context {
-            inner: Inner::Bridge(bridge.clone(), handle),
-            cursor: Cursor::default(),
-        })
-    }
+/// # Safety
+/// Supply matching device handles, resolvers, synchronized queue and family, exchange images
+/// in `options.encoding.format()` and a zero timeline. Set shader_float16
+/// only if enabled at device creation. Keep resources live through close
+/// after GPU completion. Any DLL path is needed only during this call.
+pub unsafe fn attach(info: &Attach, options: Options<'_>) -> Result<Context, Status> {
+    // SAFETY: forwarded from the caller.
+    let provider = unsafe { native::open(info, options) }?;
+    Ok(Context {
+        provider: Box::new(provider),
+        cursor: Cursor::default(),
+    })
 }
 
 #[derive(Default)]
@@ -234,18 +108,13 @@ impl Cursor {
     }
 }
 
-enum Inner {
-    Native(Box<fgvk_backend::Context>),
-    Bridge(Arc<Bridge>, Handle),
-}
-
 #[must_use = "explicitly close after proving GPU completion"]
 pub struct Context {
-    inner: Inner,
+    provider: Box<fgvk_backend::Context>,
     cursor: Cursor,
 }
 
-// SAFETY: both kinds of context are transferable under exclusive ownership. Scheduling
+// SAFETY: the context is transferable under exclusive ownership. Scheduling
 // establishes a new queue scope on the calling thread for each invocation.
 unsafe impl Send for Context {}
 
@@ -271,22 +140,10 @@ impl Context {
             .advance(Some(plan))
             .ok_or(Status::ERROR_UNKNOWN)?;
         let samples = plan.samples();
-        // SAFETY: the caller's contract covers both. Timestamps are borrowed
-        // only during this synchronous call.
-        unsafe {
-            match &mut self.inner {
-                Inner::Native(context) => {
-                    let released = context
-                        .schedule(queue, samples, set as usize)
-                        .map_err(native::report)?;
-                    debug_assert_eq!(released, next.released);
-                }
-                Inner::Bridge(provider, handle) => {
-                    (provider.schedule)(*handle, queue, samples.as_ptr(), samples.len() as u32, set)
-                        .result()?
-                }
-            }
-        }
+        // SAFETY: forwarded from the caller.
+        let released = unsafe { self.provider.schedule(queue, samples, set as usize) }
+            .map_err(native::report)?;
+        debug_assert_eq!(released, next.released);
         self.cursor = next;
         Ok(self.cursor.released)
     }
@@ -296,43 +153,18 @@ impl Context {
     /// refuses a partial batch. Retire on error without further scheduling.
     pub unsafe fn abandon(&mut self) -> Result<u64, Status> {
         let next = self.cursor.advance(None).ok_or(Status::ERROR_UNKNOWN)?;
-        match &mut self.inner {
-            Inner::Native(context) => drop(context.abandon().map_err(native::report)?),
-            // SAFETY: only the adapter can authorize consuming this source.
-            Inner::Bridge(provider, handle) => unsafe { (provider.abandon)(*handle) }.result()?,
-        }
+        self.provider.abandon().map_err(native::report)?;
         self.cursor = next;
         Ok(self.cursor.released)
     }
 
     pub fn ready(&self) -> Result<bool, Status> {
-        match &self.inner {
-            Inner::Native(context) => context.ready().map_err(native::report),
-            // SAFETY: the context cannot be shared across threads or scheduled while borrowed.
-            Inner::Bridge(provider, handle) => match unsafe { (provider.ready)(*handle) } {
-                Status::SUCCESS => Ok(true),
-                Status::NOT_READY => Ok(false),
-                error => Err(error),
-            },
-        }
+        self.provider.ready().map_err(native::report)
     }
 
     /// # Safety
     /// Wait for completion of all work using this context first.
-    pub unsafe fn close(self) -> Result<(), Status> {
-        match self.inner {
-            Inner::Native(context) => {
-                drop(context);
-                Ok(())
-            }
-            // SAFETY: the caller has established completion. Consumes the handle.
-            Inner::Bridge(provider, handle) => unsafe { (provider.close)(handle) }.result(),
-        }
-    }
-}
-
-impl Attach {
-    pub const SIZE: u32 = mem::size_of::<Self>() as u32;
+    pub unsafe fn close(self) {}
 }
 
 #[cfg(test)]
@@ -350,69 +182,52 @@ mod tests {
     };
 
     #[test]
-    fn color_tags_and_formats_are_independent_of_shader_precision() {
-        for (encoding, tag) in [
-            (Encoding::Sdr8, 0),
-            (Encoding::SdrHighPrecision, 1),
-            (Encoding::ScRgbLinear, 2),
-            (Encoding::Hdr10Pq, 3),
+    fn color_formats_are_independent_of_shader_precision() {
+        for encoding in [
+            Encoding::Sdr8,
+            Encoding::SdrHighPrecision,
+            Encoding::ScRgbLinear,
+            Encoding::Hdr10Pq,
         ] {
-            let format = if tag == 0 {
+            let format = if encoding == Encoding::Sdr8 {
                 vk::Format::R8G8B8A8_UNORM
             } else {
                 vk::Format::R16G16B16A16_SFLOAT
             };
             assert_eq!(encoding.format(), format);
             for (shader_float16, allow_fp16) in [(false, false), (true, false), (true, true)] {
-                let p = Options {
+                let options = Options {
                     encoding,
                     shader_float16,
                     allow_fp16,
                     ..CONTROL
-                }
-                .parameters()
-                .unwrap();
-                assert_eq!((p.encoding, p.algorithm), (tag, 2));
-                assert_eq!(
-                    (p.shader_float16, p.allow_fp16),
-                    (shader_float16.into(), allow_fp16.into())
-                );
-                assert!(p.dll.is_null() && p.dll_size == 0);
+                };
+                assert_eq!(options.check(), Ok(()));
             }
         }
-        assert!(matches!(
-            Options {
-                allow_fp16: true,
-                ..CONTROL
-            }
-            .parameters(),
-            Err(Status::ERROR_FEATURE_NOT_PRESENT)
-        ));
+        let unsupported = Options {
+            allow_fp16: true,
+            ..CONTROL
+        };
+        assert_eq!(unsupported.check(), Err(Status::ERROR_FEATURE_NOT_PRESENT));
     }
 
     #[test]
-    fn explicit_lossless_path_is_a_byte_range_and_cannot_select_builtin() {
+    fn a_lossless_path_may_have_any_bytes_except_nul() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
         for invalid in ["", "truncated\0name"] {
             let options = Options {
                 algorithm: Algorithm::Lossless(Path::new(invalid)),
                 ..CONTROL
             };
-            assert!(matches!(
-                options.parameters(),
-                Err(Status::ERROR_INITIALIZATION_FAILED)
-            ));
+            assert_eq!(options.check(), Err(Status::ERROR_INITIALIZATION_FAILED));
         }
-        let bytes = b"/game/\xff/selected.dll";
-        let path = Path::new(OsStr::from_bytes(bytes));
-        let p = Options {
+        let path = Path::new(OsStr::from_bytes(b"/game/\xff/selected.dll"));
+        let options = Options {
             algorithm: Algorithm::Lossless(path),
             ..CONTROL
-        }
-        .parameters()
-        .unwrap();
-        assert_eq!(p.algorithm, 1);
-        assert_eq!((p.dll, p.dll_size), (bytes.as_ptr(), bytes.len()));
+        };
+        assert_eq!(options.check(), Ok(()));
     }
 
     #[test]
