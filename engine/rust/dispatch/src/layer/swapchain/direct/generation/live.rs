@@ -9,7 +9,7 @@ use crate::{
     hold::Point,
     layer::{
         settings::Settings,
-        surface::{Frame, Refresh, Wait},
+        surface::{Frame, Refresh, Trace, Wait},
         swapchain::reflex::Reflex,
     },
     release::{self, Token},
@@ -401,13 +401,14 @@ impl Live {
         entered: u64,
     ) -> Frame {
         let applied = self.runtime.applied();
+        let clock = Trace::arrival_time().saturating_sub(release::now().ns());
         Frame {
             entered,
             reflex: self.link.reflex.as_ref().map_or(0, |r| r.frame()),
             swapchain,
             multiplier: if applied.active() { self.fixed } else { 0 },
             mode,
-            wait: self.latency.wait,
+            wait: self.latency.wait.moved(clock),
         }
     }
 

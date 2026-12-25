@@ -54,6 +54,25 @@ pub(in crate::layer) struct Wait {
     pub end: u64,
 }
 
+impl Wait {
+    /// The layer counts from its own start, the trace on CLOCK_MONOTONIC.
+    pub fn moved(mut self, by: u64) -> Self {
+        for at in [
+            &mut self.ready,
+            &mut self.first,
+            &mut self.dry,
+            &mut self.returned,
+            &mut self.release,
+            &mut self.end,
+        ] {
+            if *at != 0 {
+                *at += by;
+            }
+        }
+        self
+    }
+}
+
 /// Why generated outputs were not presented.
 #[derive(Clone, Copy)]
 pub(in crate::layer) enum Skip {
