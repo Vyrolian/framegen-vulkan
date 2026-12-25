@@ -5,7 +5,7 @@
 //! Only the worker touches lower images. One completion reserves one set
 //! until the worker has submitted the last read and returned its release.
 use super::super::{
-    generation::{Caller, Exchange, Finished, Generated, Live, Previous, Turn},
+    generation::{Caller, Exchange, Generated, Handed, Live, Previous, Turn},
     Bridge, Direct, Factory, Job, Lane, Pool, BATCHES,
 };
 use super::{
@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     layer::surface::{Frame, Trace},
-    release::{self, Kind, GATE},
+    release::{self, Kind, Owner, GATE},
 };
 use ash::vk::{self, Handle};
 use fgvk_policy::{resample, Time};
@@ -48,7 +48,8 @@ pub(super) struct Plan {
     fifo: bool,
     published: Published,
     source: u64,
-    finished: Arc<Finished>,
+    /// Learns when the batches finish.
+    token: Arc<Owner>,
     /// Outputs at a target rate, instead of `times`.
     pub resampled: Option<resample::Batch>,
 }
@@ -288,6 +289,7 @@ impl Producer {
         }
         // Taken before any work of this present submits.
         let (mark, blocked) = release::enter_present(call.queue);
+        let work = self.owner.feed.take(call.queue);
         // SAFETY: read the original singleton chain only during this call.
         let mut metadata = match unsafe { Metadata::read(call.chain, &self.modes, self.id2) } {
             Ok(value) if !value.timed() || self.timing => value,
@@ -304,7 +306,8 @@ impl Producer {
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
         let turn = self
             .live
-            .reserve(&self.owner.device, true, resample, blocked);
+            .reserve(&self.owner.device, true, resample, Handed { blocked, work });
+        self.owner.feed.follow(call.queue, turn.delayed);
         // Recorded before any sleep below. The game may already wait on it.
         self.record_mark(mark, &turn);
         let (queue, swapchain) = (call.queue, call.swapchain);
@@ -369,10 +372,9 @@ impl Producer {
                 swapchain.as_raw(),
                 id,
                 turn.release,
-                turn.hold,
                 release::now(),
             ),
-            None => release::arm(token, queue, turn.release, turn.hold),
+            None => release::arm(token, queue, turn.release),
         }
         if release::holds_in_present() {
             token.hold();
@@ -394,7 +396,6 @@ impl Producer {
                 semaphore.as_raw(),
                 value,
                 turn.release,
-                turn.hold,
                 release::now(),
             );
         }
@@ -491,8 +492,8 @@ impl Producer {
             replaceable,
             fifo: ordered(self.mode),
             published: self.published.clone(),
-            source: turn.source,
-            finished: self.live.finished(),
+            source: turn.release.source,
+            token: self.live.token.clone(),
             resampled,
         }
     }

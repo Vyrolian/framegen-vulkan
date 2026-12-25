@@ -8,7 +8,7 @@ use super::{
     Worker, Write, FAILED, MUTABLE, PRESENT_ID2, PRESENT_TIMING, PRESENT_WAIT2, UNSUPPORTED,
 };
 use crate::{
-    device::Created, layout::Layouts, loader, private::Timeline, registry::Registry,
+    device::Created, feed::Feed, layout::Layouts, loader, private::Timeline, registry::Registry,
     transport::Commands, wsi,
 };
 use std::{mem, ptr, sync::Mutex};
@@ -197,6 +197,8 @@ pub(in crate::layer::swapchain) struct Factory {
     pub(super) interrupt: Arc<Mutex<Option<Interrupt>>>,
     pub(super) device: ash::Device,
     pub(super) host: Option<support::Host>,
+    /// Follows the game's submissions.
+    pub(in crate::layer::swapchain) feed: Arc<Feed>,
     pub(super) clock: Option<gpu::Clock>,
     pub(super) support: support::Queries,
     pub(super) memory: vk::PhysicalDeviceMemoryProperties,
@@ -283,6 +285,13 @@ impl Factory {
                 .map(|setup| setup.capacity + 1)
                 .or(group_size);
             let compute = worker.unwrap_or(present).location.family;
+            // Setup enabled timelines on this device.
+            let feed = Arc::new(Feed::new(
+                device.handle(),
+                device.fp_v1_0().create_semaphore,
+                device.fp_v1_0().destroy_semaphore,
+                device.fp_v1_2().get_semaphore_counter_value,
+            ));
             Ok(Arc::new(Self {
                 backend,
                 group_size,
@@ -294,6 +303,7 @@ impl Factory {
                 dma_buf: queues.dma_buf,
                 get_proc: lower.get_proc,
                 host: support::Host::load(instance, physical, lower),
+                feed,
                 clock: gpu::Clock::load(instance, physical, lower),
                 interrupt: Arc::new(Mutex::new(interrupt)),
                 device,

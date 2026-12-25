@@ -10,6 +10,7 @@ use super::{dispatch_key, Alloc, Proc, DEVICES, FAILED};
 use crate::{
     contain,
     device::Created,
+    feed::Feed,
     present,
     private::Idle,
     registry::{Entry, Registry, Removed},
@@ -103,6 +104,10 @@ pub(super) struct State {
 impl State {
     fn lost(&self) -> bool {
         self.factory.as_ref().is_some_and(|f| f.health.lost())
+    }
+
+    fn feed(&self) -> Option<&Feed> {
+        Some(&self.factory.as_ref()?.feed)
     }
 
     fn observe(&self, result: Status) -> Status {
@@ -215,7 +220,10 @@ impl State {
         if let Some(factory) = &self.factory {
             // SAFETY: invoked once by device destruction after all swapchains
             // and their submissions have retired, before the lower destroy.
-            unsafe { factory.private.retire_tails() };
+            unsafe {
+                factory.private.retire_tails();
+                factory.feed.retire();
+            }
         }
     }
 
@@ -663,6 +671,16 @@ unsafe extern "system" fn queue_present(
     }
 }
 
+/// The batches of a submission. None for a call that only carries a fence.
+///
+/// # Safety
+/// The array must be readable unless one of the two is zero.
+unsafe fn readable<'a, T>(batches: *const T, count: u32) -> Option<&'a [T]> {
+    // SAFETY: guaranteed by the caller.
+    (count != 0 && !batches.is_null())
+        .then(|| unsafe { std::slice::from_raw_parts(batches, count as usize) })
+}
+
 unsafe extern "system" fn submit(
     queue: vk::Queue,
     count: u32,
@@ -672,8 +690,12 @@ unsafe extern "system" fn submit(
     // SAFETY: the application holds queue access and owns the arrays.
     unsafe {
         with_state(queue.as_raw(), |state| {
+            let lower = state.lower.submit;
             let started = release::now();
-            let status = (state.lower.submit)(queue, count, submits, fence);
+            let status = match state.feed().zip(readable(submits, count)) {
+                Some((feed, all)) => feed.submit(lower, started, queue, all, fence),
+                None => lower(queue, count, submits, fence),
+            };
             release::submitted(queue, release::now().since(started));
             status
         })
@@ -692,14 +714,13 @@ unsafe extern "system" fn submit2(
             let Some(lower) = state.submit2 else {
                 return FAILED;
             };
-            let all = if count == 0 || submits.is_null() {
-                &[]
-            } else {
-                std::slice::from_raw_parts(submits, count as usize)
-            };
-            release::observe_submit(&GATE, queue, all, fence);
+            let all = readable(submits, count);
+            release::observe_submit(&GATE, queue, all.unwrap_or_default(), fence);
             let started = release::now();
-            let status = lower(queue, count, submits, fence);
+            let status = match state.feed().zip(all) {
+                Some((feed, all)) => feed.submit2(lower, started, queue, all, fence),
+                None => lower(queue, count, submits, fence),
+            };
             release::submitted(queue, release::now().since(started));
             status
         })

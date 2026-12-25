@@ -8,12 +8,13 @@
 //! A present registers a token. The application's own successful wait on that
 //! token sleeps until the release point. An application that never waits on
 //! one keeps the ordinary present hold.
+use crate::hold::{Hold, Point, Returned};
 use ash::vk::{self, Handle};
 use fgvk_policy::Time;
 use std::{
     cell::RefCell,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*},
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
     },
     time::{Duration, Instant},
@@ -23,8 +24,6 @@ const ACTIVATION: u32 = 2;
 /// D3D12 queues three frames by default. Allow for scheduling jitter.
 const OUTSTANDING: u32 = 6;
 const CAPACITY: usize = 32;
-/// Bounds teardown and stale handle reuse.
-const MAX_DELAY: u64 = 250_000_000;
 const MAX_AGE: u64 = 1_000_000_000;
 const HOUR: u64 = 3_600_000_000_000;
 
@@ -83,9 +82,15 @@ pub struct Owner {
     run: AtomicU32,
     outstanding: AtomicU32,
     kinds: AtomicU32,
-    acquire: AtomicU64,
-    acquire_hold: AtomicU64,
-    returned: AtomicU64,
+    /// Where an application that waits on no token goes on.
+    acquire: Mutex<Option<Point>>,
+    /// The latest release that returned to the application.
+    returned: Mutex<Option<Returned>>,
+    pub gpu: Hold,
+}
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Owner {
@@ -101,21 +106,18 @@ impl Owner {
         self.kinds.load(Relaxed)
     }
 
-    /// Release point for an application that waits on no token.
-    /// The GPU hold only moves it later.
-    pub fn set_acquire(&self, at: Option<Time>, hold: Time) {
-        self.acquire.store(at.unwrap_or_default().ns(), Relaxed);
-        self.acquire_hold.store(hold.ns(), Relaxed);
+    /// The next frame of an application that waits on no token.
+    pub fn set_acquire(&self, point: Option<Point>) {
+        *lock(&self.acquire) = point;
+    }
+
+    fn acquire_point(&self) -> Option<Point> {
+        let tokens = Kind::Semaphore as u32 | Kind::PresentId as u32 | Kind::LastSubmit as u32;
+        lock(&self.acquire).filter(|_| self.kinds() & tokens == 0)
     }
 
     pub fn acquire_release(&self, now: Time) -> Option<Time> {
-        let tokens = Kind::Semaphore as u32 | Kind::PresentId as u32 | Kind::LastSubmit as u32;
-        let at = Time::from_ns(self.acquire.load(Relaxed));
-        if at == Time::ZERO || self.kinds() & tokens != 0 {
-            return None;
-        }
-        let hold = Time::from_ns(self.acquire_hold.load(Relaxed));
-        Some(at.max(hold).min(now + MAX_DELAY))
+        self.acquire_point().map(|point| self.gpu.at(point, now))
     }
 
     /// Hold an application that waits on no token at the end of its present,
@@ -123,23 +125,34 @@ impl Owner {
     /// has nothing left to wait for.
     pub fn hold(&self) {
         let started = now();
-        if let Some(at) = self.acquire_release(started) {
-            sleep_until(at);
-            self.acquire_returned(at > started);
-            self.set_acquire(None, Time::ZERO);
+        if let Some(point) = self.acquire_point() {
+            let held = self.gpu.at(point, started) > started;
+            let returned = self.gpu.sleep(point, Time::NEVER);
+            self.acquired(held, returned);
+            self.set_acquire(None);
         }
     }
 
     pub fn acquire_returned(&self, held: bool) {
+        if let Some(point) = self.acquire_point() {
+            self.acquired(held, self.gpu.returned(point, held));
+        }
+    }
+
+    fn acquired(&self, held: bool, returned: Returned) {
         if held {
             self.kinds.fetch_or(ACQUIRE, Relaxed);
         }
-        self.returned.store(now().ns(), Relaxed);
+        self.went_on(returned);
     }
 
-    /// When the latest release returned to the application, taken once.
-    pub fn take_returned(&self) -> Option<Time> {
-        Some(Time::from_ns(self.returned.swap(0, Relaxed))).filter(|&at| at != Time::ZERO)
+    fn went_on(&self, returned: Returned) {
+        *lock(&self.returned) = Some(returned);
+    }
+
+    /// The latest release that returned to the application, taken once.
+    pub fn take_returned(&self) -> Option<Returned> {
+        lock(&self.returned).take()
     }
 
     fn settle(&self) {
@@ -164,6 +177,7 @@ impl std::ops::Deref for Token {
 impl Drop for Token {
     fn drop(&mut self) {
         self.0.retired.store(true, Relaxed);
+        self.0.gpu.stop();
         GATE.forget(&self.0);
     }
 }
@@ -172,20 +186,15 @@ struct Entry {
     kind: Kind,
     key: u64,
     value: u64,
-    deadline: Time,
+    point: Point,
     registered: Time,
-    hold: Time,
     owner: Weak<Owner>,
 }
 
-impl Entry {
-    fn point(&self, now: Time) -> Time {
-        self.deadline.max(self.hold).min(now + MAX_DELAY)
-    }
-}
-
 pub struct Release {
+    /// From what was known when the wait began.
     pub at: Time,
+    point: Point,
     /// None keeps the token: the caller's timeout ends first.
     pub owner: Option<Arc<Owner>>,
 }
@@ -194,11 +203,11 @@ impl Release {
     /// Hold the calling thread, then return the wait's own result. A point
     /// past the caller's timeout reports the timeout instead.
     pub fn finish(self, limit: Time, status: vk::Result) -> vk::Result {
-        sleep_until(self.at.min(limit));
         let Some(owner) = self.owner else {
+            sleep_until(self.at.min(limit));
             return vk::Result::TIMEOUT;
         };
-        owner.returned.store(now().ns(), Relaxed);
+        owner.went_on(owner.gpu.sleep(self.point, limit));
         status
     }
 }
@@ -226,15 +235,13 @@ impl Gate {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
         owner: &Arc<Owner>,
         kind: Kind,
         key: u64,
         value: u64,
-        deadline: Time,
-        hold: Time,
+        point: Point,
         now: Time,
     ) {
         let mut entries = self.lock();
@@ -273,9 +280,8 @@ impl Gate {
                 kind,
                 key,
                 value,
-                deadline,
+                point,
                 registered: now,
-                hold,
                 owner: Arc::downgrade(owner),
             });
             owner.outstanding.fetch_add(1, Relaxed);
@@ -290,7 +296,7 @@ impl Gate {
         matches: impl Fn(&Entry) -> bool,
     ) -> Option<Release> {
         let mut entries = self.lock();
-        let mut latest: Option<(Time, Arc<Owner>)> = None;
+        let mut latest: Option<(Time, Point, Arc<Owner>)> = None;
         for entry in entries.iter() {
             if !matches(entry) || now.since(entry.registered) > MAX_AGE {
                 continue;
@@ -301,14 +307,15 @@ impl Gate {
             if owner.retired.load(Relaxed) {
                 continue;
             }
-            let at = entry.point(now);
-            if latest.as_ref().is_none_or(|(old, _)| at > *old) {
-                latest = Some((at, owner));
+            let at = owner.gpu.at(entry.point, now);
+            if latest.as_ref().is_none_or(|(old, ..)| at > *old) {
+                latest = Some((at, entry.point, owner));
             }
         }
-        if let Some((at, _)) = latest.as_ref().filter(|(at, _)| *at > limit) {
+        if let Some(&(at, point, _)) = latest.as_ref().filter(|(at, ..)| *at > limit) {
             return Some(Release {
-                at: *at,
+                at,
+                point,
                 owner: None,
             });
         }
@@ -324,8 +331,9 @@ impl Gate {
             false
         });
         self.count.store(entries.len(), Release);
-        latest.map(|(at, owner)| Release {
+        latest.map(|(at, point, owner)| Release {
             at,
+            point,
             owner: Some(owner),
         })
     }
@@ -383,8 +391,7 @@ struct Mark {
 struct Armed {
     owner: Arc<Owner>,
     queue: vk::Queue,
-    deadline: Time,
-    hold: Time,
+    point: Point,
 }
 
 #[derive(Default)]
@@ -424,13 +431,12 @@ fn with_thread<R>(call: impl FnOnce(&mut Thread) -> R) -> Option<R> {
 }
 
 /// Only the submission right after a present can carry its token.
-pub fn arm(owner: &Arc<Owner>, queue: vk::Queue, deadline: Time, hold: Time) {
+pub fn arm(owner: &Arc<Owner>, queue: vk::Queue, point: Point) {
     with_thread(|t| {
         t.armed = Some(Armed {
             owner: owner.clone(),
             queue,
-            deadline,
-            hold,
+            point,
         })
     });
 }
@@ -508,8 +514,7 @@ pub unsafe fn observe_submit(
             Kind::Semaphore,
             semaphore.as_raw(),
             value,
-            armed.deadline,
-            armed.hold,
+            armed.point,
             now(),
         );
     }
@@ -518,10 +523,17 @@ pub unsafe fn observe_submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hold::{tests::busy, MAX_DELAY};
 
     const MS: u64 = 1_000_000;
     fn at(ns: u64) -> Time {
         Time::from_ns(ns)
+    }
+    fn point(deadline: Time) -> Point {
+        Point {
+            deadline,
+            source: 1,
+        }
     }
     fn semaphore(raw: u64) -> vk::Semaphore {
         vk::Semaphore::from_raw(raw)
@@ -530,8 +542,14 @@ mod tests {
         gate.semaphores([(semaphore(7), value)].into_iter(), at(now), limit)
     }
     fn token(gate: &Gate, owner: &Arc<Owner>, value: u64, deadline: u64, now: u64) {
-        let deadline = at(deadline);
-        gate.record(owner, Kind::Semaphore, 7, value, deadline, at(0), at(now));
+        gate.record(
+            owner,
+            Kind::Semaphore,
+            7,
+            value,
+            point(at(deadline)),
+            at(now),
+        );
     }
 
     #[test]
@@ -554,7 +572,8 @@ mod tests {
     #[test]
     fn a_short_timeout_keeps_the_token_and_its_gpu_hold() {
         let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
-        gate.record(&owner, Kind::LastSubmit, 7, 1, at(MS), at(7 * MS), at(0));
+        busy(&owner.gpu, 1, at(7 * MS));
+        gate.record(&owner, Kind::LastSubmit, 7, 1, point(at(MS)), at(0));
         let first = wait(&gate, 1, 2 * MS, at(3 * MS)).unwrap();
         assert!(first.owner.is_none());
         assert_eq!(first.at, at(7 * MS));
@@ -586,13 +605,13 @@ mod tests {
         let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
         let chain = vk::SwapchainKHR::from_raw(3);
         for (id, deadline) in [(1, 10), (2, 20), (3, 30)] {
-            gate.record(&owner, Kind::PresentId, 3, id, at(deadline), at(0), at(0));
+            gate.record(&owner, Kind::PresentId, 3, id, point(at(deadline)), at(0));
         }
         assert_eq!(
             gate.present(chain, 2, at(0), Time::NEVER).unwrap().at,
             at(20)
         );
-        gate.record(&owner, Kind::PresentId, 3, 1, at(40), at(0), at(0));
+        gate.record(&owner, Kind::PresentId, 3, 1, point(at(40)), at(0));
         assert_eq!(gate.lock().len(), 1);
         assert_eq!(owner.outstanding.load(Relaxed), 1);
     }
@@ -611,19 +630,19 @@ mod tests {
         let submit = |queue, submits: &[vk::SubmitInfo2<'_>]| unsafe {
             observe_submit(&gate, queue, submits, vk::Fence::null())
         };
-        arm(&owner, queue, at(10), at(0));
+        arm(&owner, queue, point(at(10)));
         submit(queue, &work);
         submit(queue, &plain);
         assert!(gate.is_empty());
-        arm(&owner, queue, at(10), at(0));
+        arm(&owner, queue, point(at(10)));
         submit(vk::Queue::from_raw(2), &plain);
         submit(queue, &plain);
         assert!(gate.is_empty());
-        arm(&owner, queue, at(10), at(0));
+        arm(&owner, queue, point(at(10)));
         submit(queue, &plain);
         assert_eq!(wait(&gate, 4, 0, Time::NEVER).unwrap().at, at(10));
         // The mark is per queue, taken once, and entering a present disarms.
-        arm(&owner, queue, at(10), at(0));
+        arm(&owner, queue, point(at(10)));
         submitted(queue, 5);
         submitted(queue, 6);
         submitted(vk::Queue::from_raw(3), 7);
@@ -643,7 +662,8 @@ mod tests {
     fn acquire_fallback_stops_once_any_token_is_used() {
         let owner = Owner::default();
         assert_eq!(owner.acquire_release(at(0)), None);
-        owner.set_acquire(Some(at(10)), at(25));
+        busy(&owner.gpu, 1, at(25));
+        owner.set_acquire(Some(point(at(10))));
         assert_eq!(owner.acquire_release(at(20)), Some(at(25)));
         assert_eq!(owner.acquire_release(at(24)), Some(at(25)));
         owner.kinds.store(Kind::LastSubmit as u32, Relaxed);
@@ -655,16 +675,17 @@ mod tests {
         let owner = Owner::default();
         owner.hold();
         assert_eq!(owner.take_returned(), None);
-        let point = now() + 3_000_000;
-        owner.set_acquire(Some(at(1)), point);
+        let end = now() + 3 * MS;
+        busy(&owner.gpu, 1, end);
+        owner.set_acquire(Some(point(at(1))));
         owner.hold();
-        assert!(now() >= point);
-        assert!(owner.take_returned().unwrap() >= point);
+        let returned = owner.take_returned().unwrap();
+        assert!(now() >= end && returned.at >= end && returned.held);
         assert_eq!(owner.kinds(), ACQUIRE);
         assert_eq!(owner.acquire_release(at(0)), None);
         // A point in the past does not count as a hold.
         let late = Owner::default();
-        late.set_acquire(Some(at(1)), at(0));
+        late.set_acquire(Some(point(at(1))));
         late.hold();
         assert_eq!(late.kinds(), 0);
         assert!(late.take_returned().is_some());
@@ -675,7 +696,7 @@ mod tests {
         for kind in [Kind::Semaphore, Kind::PresentId, Kind::LastSubmit] {
             let owner = Owner::default();
             owner.kinds.store(kind as u32, Relaxed);
-            owner.set_acquire(Some(now() + 200_000_000), at(0));
+            owner.set_acquire(Some(point(now() + 200 * MS)));
             let started = now();
             owner.hold();
             assert!(now().since(started) < 100_000_000);

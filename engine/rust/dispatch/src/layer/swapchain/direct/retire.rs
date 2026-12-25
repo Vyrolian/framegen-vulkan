@@ -36,6 +36,7 @@ impl Direct {
         self.join()?;
         self.report_worker();
         let owner = self.owner.clone();
+        owner.feed.pause();
         let d = &owner.device;
         // SAFETY: the mapping is unpublished and the worker joined.
         let idle = unsafe { owner.private.private_idle(d.fp_v1_0().queue_wait_idle) };

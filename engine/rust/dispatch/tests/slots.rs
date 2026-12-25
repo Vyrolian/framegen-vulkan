@@ -53,6 +53,19 @@ fn ordinary_copy_slots_rephase_only_beyond_half_an_interval() {
 }
 
 #[test]
+fn a_limit_pulls_late_slots_in_but_keeps_them_apart() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let plan = std::array::from_fn(|i| at(i as u64 * 8));
+    let mut slots = Slots::new(plan, 3, true, None).within(Some(at(12)));
+    assert_eq!(slots.target(0, None), t);
+    assert_eq!(slots.target(1, Some(t)), at(8));
+    assert_eq!(slots.target(2, Some(at(8))), at(12));
+    // An output that left late still gets its quarter of the spacing.
+    assert_eq!(slots.target(2, Some(at(15))), at(17));
+}
+
+#[test]
 fn cap_grid_does_not_take_the_just_in_time_guard() {
     let t = Instant::now();
     let plan = std::array::from_fn(|i| t + Duration::from_millis(i as u64 * 8));

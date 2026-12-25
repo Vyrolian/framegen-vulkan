@@ -63,7 +63,7 @@ The layer never uses a queue that the game asked for, apart from the submissions
 | Swapchain creation, destruction, images, acquire, release, present | [Swapchains](swapchain.md) |
 | Barriers, events, render passes, framebuffers, image views, command buffer begin and end, host image transitions | [Layouts](swapchain.md#layouts) |
 | `vkQueueSubmit2`, `vkWaitSemaphores`, present waits | [Tokens](waits.md#tokens) |
-| `vkQueueSubmit`, and `vkQueueSubmit2` again | [Time blocked by the driver](waits.md#gpu-predictor) |
+| `vkQueueSubmit`, and `vkQueueSubmit2` again | [Time blocked by the driver, and one more batch](waits.md#gpu-predictor) |
 | `vkSetLatencySleepModeNV`, `vkLatencySleepNV`, `vkSetLatencyMarkerNV` | [Reflex](waits.md#reflex-limiter) |
 | Other commands that name a swapchain | [Commands that share the swapchain](waits.md#commands-that-share-the-swapchain) |
 | Device and queue idle | [Waiting for idle](lifetime.md#waiting-for-idle) |

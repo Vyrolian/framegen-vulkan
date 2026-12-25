@@ -10,7 +10,11 @@ pub mod device;
 mod device_sizes;
 pub mod extensions;
 mod features;
+#[cfg(feature = "layer-probe")]
+mod feed;
 pub mod handles;
+#[cfg(feature = "layer-probe")]
+mod hold;
 pub mod host;
 pub mod images;
 #[cfg(feature = "layer-probe")]

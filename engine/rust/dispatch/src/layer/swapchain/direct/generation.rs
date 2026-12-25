@@ -20,7 +20,7 @@ pub(super) use caller::Caller;
 mod fault;
 mod live;
 pub(in crate::layer) use live::Profiles;
-pub(super) use live::{Finished, Live, Turn};
+pub(super) use live::{Handed, Live, Turn};
 pub(super) mod color;
 use color::Color;
 use std::{io::Write, mem, ptr};
@@ -248,6 +248,11 @@ pub(super) struct Generated {
 impl Generated {
     pub fn ready(&self) -> Result<u64> {
         self.outputs.ready()
+    }
+
+    /// The real frame is drawn and copied. Nothing of it can be shown before.
+    pub fn drawn(&self) -> u64 {
+        self.outputs.source
     }
 
     /// The end of the batch. One without outputs still ends its history.

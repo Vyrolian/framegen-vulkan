@@ -15,34 +15,39 @@ pub(in super::super) enum Outcome {
     Replace,
 }
 
+/// For the generated outputs, once the real frame is drawn.
 const MAX_WAIT: Duration = Duration::from_millis(50);
-/// FIFO shows every output, however late. Only a stuck GPU ends this wait.
+/// For the real frame, and in FIFO for every output, however late. Only a
+/// stuck GPU ends this wait.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Leaves the exact output time to the ordinary wait.
 const EARLY: Duration = Duration::from_micros(500);
 /// Longest look away, in nanoseconds, that still dates the end of a batch.
 const BLIND: u64 = 2_000_000;
 
+/// What the GPU finishes of a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Drawn,
+    Generated,
+}
+
+/// How a batch finished.
+#[derive(Default)]
+struct Finish {
+    /// While the worker waited for it.
+    seen: bool,
+    /// When its real frame was drawn, if the worker had to wait for that.
+    drawn: Option<Instant>,
+}
+
+/// Whether the batch finishes in time. Nothing of it can be shown before its
+/// real frame is drawn, so the generated outputs are late only from then on.
 fn observe(
-    deadline: Instant,
-    extension: Duration,
-    mut clock: impl FnMut() -> Instant,
-    mut wait: impl FnMut(Duration) -> Result<()>,
+    patience: Duration,
+    mut wait: impl FnMut(Step, Duration) -> Result<bool>,
 ) -> Result<bool> {
-    let start = clock();
-    let budget = deadline.saturating_duration_since(start).min(MAX_WAIT);
-    let mut result = wait(budget);
-    if result == Err(Status::TIMEOUT) && !extension.is_zero() {
-        let left = MAX_WAIT.saturating_sub(clock().duration_since(start));
-        if !left.is_zero() {
-            result = wait(extension.min(left));
-        }
-    }
-    match result {
-        Ok(()) => Ok(true),
-        Err(Status::TIMEOUT) => Ok(false),
-        Err(error) => Err(error),
-    }
+    Ok(wait(Step::Drawn, PATIENCE)? && wait(Step::Generated, patience)?)
 }
 
 impl Plan {
@@ -66,14 +71,6 @@ impl Plan {
         self.interval() * (self.count as u32 + 1)
     }
 
-    pub(in super::super) fn clamp(&self, target: Instant, previous: Option<Instant>) -> Instant {
-        if !self.released() {
-            return target;
-        }
-        let latest = self.arrival + self.budget() * 3 + self.interval() / 8;
-        target.min(previous.map_or(latest, |p| latest.max(p + self.interval() / 4)))
-    }
-
     pub(in super::super) fn prepare(
         &self,
         device: &ash::Device,
@@ -87,12 +84,13 @@ impl Plan {
         let mut times = self.times;
         let outputs = self.count + 1;
         let released = self.released();
+        let mut drawn = None;
         if self.count > 0 && !self.interval().is_zero() {
             let period = self.budget();
-            let budget = if released { period * 3 } else { period };
-            let extension = if released { period } else { Duration::ZERO };
-            if self.wait(device, budget, extension)?.is_none() {
-                return Ok(Outcome::RealOnly);
+            let patience = if released { period * 4 } else { period };
+            match self.wait(device, patience)? {
+                Some(finish) => drawn = finish.drawn,
+                None => return Ok(Outcome::RealOnly),
             }
             if released && self.superseded(device)? {
                 return Ok(Outcome::Replace);
@@ -103,47 +101,55 @@ impl Plan {
                 *target += shift;
             }
         }
-        Ok(Outcome::Show(Slots::new(
-            times, outputs, released, previous,
-        )))
+        let since = drawn.unwrap_or(self.arrival);
+        let limit = released.then(|| since + self.budget() * 3 + self.interval() / 8);
+        let slots = Slots::new(times, outputs, released, previous);
+        Ok(Outcome::Show(slots.within(limit)))
     }
 
-    /// Whether the worker saw the batch finish, or None if it did not
-    /// finish in time.
-    fn wait(
-        &self,
-        device: &ash::Device,
-        budget: Duration,
-        extension: Duration,
-    ) -> Result<Option<bool>> {
-        let ready = self.generated.ready()?;
-        let wait = vk::SemaphoreWaitInfo::default()
-            .semaphores(std::slice::from_ref(&self.generated.timeline))
-            .values(std::slice::from_ref(&ready));
+    /// None if the batch did not finish in time.
+    fn wait(&self, device: &ash::Device, patience: Duration) -> Result<Option<Finish>> {
+        let (drawn, ready) = (self.generated.drawn(), self.generated.ready()?);
         // SAFETY: the exchange owns this live timeline.
-        let running =
-            unsafe { device.get_semaphore_counter_value(self.generated.timeline)? } < ready;
-        // SAFETY: submitted by the caller before publication. No exchange can
-        // retire while a packet is outstanding.
-        let finish =
-            |time: Duration| unsafe { device.wait_semaphores(&wait, time.as_nanos() as u64) };
-        let complete = if self.fifo {
-            match finish(PATIENCE) {
-                Ok(()) => true,
-                Err(Status::TIMEOUT) => false,
+        let reached = unsafe { device.get_semaphore_counter_value(self.generated.timeline)? };
+        let mut finish = Finish {
+            seen: reached < ready,
+            drawn: None,
+        };
+        let patience = if self.fifo {
+            PATIENCE
+        } else {
+            patience.min(MAX_WAIT)
+        };
+        let complete = observe(patience, |step, time| {
+            let value = match step {
+                Step::Drawn => drawn,
+                Step::Generated => ready,
+            };
+            if reached >= value {
+                return Ok(true);
+            }
+            let wait = vk::SemaphoreWaitInfo::default()
+                .semaphores(std::slice::from_ref(&self.generated.timeline))
+                .values(std::slice::from_ref(&value));
+            // SAFETY: submitted by the caller before publication. No exchange
+            // can retire while a packet is outstanding.
+            match unsafe { device.wait_semaphores(&wait, time.as_nanos() as u64) } {
+                Ok(()) => {}
+                Err(Status::TIMEOUT) => return Ok(false),
                 Err(error) => return Err(error),
             }
-        } else {
-            observe(self.arrival + budget, extension, Instant::now, finish)?
-        };
-        if complete && running {
-            self.finished.set(self.source, release::now());
+            if step == Step::Drawn {
+                finish.drawn = Some(Instant::now());
+            }
+            Ok(true)
+        })?;
+        if complete && finish.seen {
+            self.token.gpu.batch_end(self.source, release::now());
         }
-        Ok(complete.then_some(running))
+        Ok(complete.then_some(finish))
     }
 
-    /// One check at batch start. A later source cannot replace a partially
-    /// displayed batch. The worker consumes in order.
     fn superseded(&self, device: &ash::Device) -> Result<bool> {
         Ok(self.replaceable && self.followed(device)?)
     }
@@ -212,7 +218,7 @@ impl Plan {
             let (last, seen) = watched.running;
             if !done || last == source && at.since(seen) < BLIND {
                 (watched.source, watched.at) = (source, at);
-                self.finished.set(source, at);
+                self.token.gpu.batch_end(source, at);
             }
         }
         Ok(())
@@ -228,9 +234,9 @@ impl Plan {
         let span = Duration::from_nanos(batch.span_ns);
         let mut finished = (watched.source == self.source).then_some(watched.at);
         if self.count > 0 {
-            match self.wait(device, span * 3, span)? {
-                Some(true) => finished = Some(release::now()),
-                Some(false) => {}
+            match self.wait(device, span * 4)? {
+                Some(finish) if finish.seen => finished = Some(release::now()),
+                Some(_) => {}
                 None => return Ok(Outcome::RealOnly),
             }
             // Queued batches are normal here. Drop one only when it is late
@@ -278,46 +284,29 @@ impl Plan {
 mod tests {
     use super::*;
 
+    /// Drawn and generated after so many milliseconds.
+    fn finishes(gpu: [u64; 2], patience: u64) -> bool {
+        let mut now = Duration::ZERO;
+        observe(Duration::from_millis(patience), |step, time| {
+            let end = Duration::from_millis(gpu[step as usize]);
+            let done = end <= now + time;
+            now = now.max(end.min(now + time));
+            Ok(done)
+        })
+        .unwrap()
+    }
+
     #[test]
-    fn released_readiness_spends_remaining_budget_then_one_bounded_extension() {
-        let start = Instant::now();
-        let ms = Duration::from_millis;
-        for (elapsed, expected) in [(0, 12), (45, 5), (50, 0)] {
-            let mut times = [start, start + ms(elapsed)].into_iter();
-            let mut budgets = vec![];
-            let ready = observe(
-                start + ms(36),
-                ms(12),
-                || times.next().unwrap(),
-                |budget| {
-                    budgets.push(budget);
-                    Err(Status::TIMEOUT)
-                },
-            )
-            .unwrap();
-            assert!(!ready);
-            assert_eq!(budgets[0], ms(36));
-            assert_eq!(budgets.get(1).copied().unwrap_or_default(), ms(expected));
-        }
-        let mut calls = 0;
-        assert!(observe(
-            start,
-            ms(12),
-            || start,
-            |budget| {
-                calls += 1;
-                if budget.is_zero() {
-                    Err(Status::TIMEOUT)
-                } else {
-                    Ok(())
-                }
-            }
-        )
-        .unwrap());
-        assert_eq!(calls, 2);
-        assert_eq!(
-            observe(start, ms(12), || start, |_| Err(Status::ERROR_DEVICE_LOST)),
-            Err(Status::ERROR_DEVICE_LOST)
-        );
+    fn a_slow_real_frame_does_not_make_the_generated_one_late() {
+        assert!(finishes([5, 6], 33));
+        // The game's own frame takes longer than all the patience.
+        assert!(finishes([200, 201], 33));
+        assert!(finishes([200, 233], 33));
+        assert!(!finishes([200, 234], 33));
+        assert!(!finishes([5, 39], 33));
+        // The GPU is stuck.
+        assert!(!finishes([2001, 2002], 33));
+        let lost = observe(PATIENCE, |_, _| Err(Status::ERROR_DEVICE_LOST));
+        assert_eq!(lost, Err(Status::ERROR_DEVICE_LOST));
     }
 }

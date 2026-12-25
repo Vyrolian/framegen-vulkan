@@ -13,6 +13,8 @@ pub(super) struct Slots {
     compressed: bool,
     previous_slot: Option<Instant>,
     held: bool,
+    /// No output is due later, if it keeps a distance to the one before.
+    limit: Option<Instant>,
 }
 
 impl Slots {
@@ -45,7 +47,12 @@ impl Slots {
             compressed,
             previous_slot: None,
             held: false,
+            limit: None,
         }
+    }
+
+    pub(super) fn within(self, limit: Option<Instant>) -> Self {
+        Self { limit, ..self }
     }
 
     /// Times that already account for the outputs before them.
@@ -56,6 +63,7 @@ impl Slots {
             compressed: false,
             previous_slot: None,
             held: false,
+            limit: None,
         }
     }
 
@@ -82,7 +90,8 @@ impl Slots {
     // slot was moved. The floor protects the actual scheduled copy slot.
     pub(super) fn target(&mut self, index: usize, previous: Option<Instant>) -> Instant {
         let mut at = self.times[index];
-        if let Some(last) = previous.filter(|_| index > 0) {
+        let previous = previous.filter(|_| index > 0);
+        if let Some(last) = previous {
             if self.compressed {
                 at = at.max(last + self.interval / 4);
             } else {
@@ -101,7 +110,9 @@ impl Slots {
             }
         }
         self.previous_slot = Some(at);
-        at
+        self.limit.map_or(at, |limit| {
+            at.min(previous.map_or(limit, |last| limit.max(last + self.interval / 4)))
+        })
     }
 }
 
@@ -176,8 +187,8 @@ mod proofs {
         a_plan_of_five_leaves_room 5
     }
 
-    /// However late the output before really left, the next one follows at
-    /// least a quarter of the spacing later.
+    /// Whenever the output before really left, the next one follows at least
+    /// a quarter of the spacing later. A limit takes nothing of that away.
     #[kani::proof]
     #[kani::unwind(6)]
     #[kani::solver(kissat)]
@@ -190,15 +201,20 @@ mod proofs {
             compressed: kani::any(),
             previous_slot: None,
             held: kani::any(),
+            limit: kani::any::<bool>().then(any_moment),
         };
         (slots.times[i - 1], slots.times[i]) = (any_moment(), any_moment());
         kani::assume(apart(&slots, i));
         // Where `target` put the one before, and when that one left.
         let (planned, left) = (any_moment(), any_moment());
-        kani::assume(planned >= slots.times[i - 1] && left >= planned);
+        kani::assume(planned >= slots.times[i - 1]);
         slots.previous_slot = Some(planned);
         let at = slots.target(i, Some(left));
-        assert!(at >= left + slots.interval / 4);
-        assert!(at >= slots.times[i] && slots.previous_slot == Some(at));
+        let least = left + slots.interval / 4;
+        assert!(at >= least);
+        match slots.limit {
+            Some(limit) => assert!(at <= limit.max(least)),
+            None => assert!(at >= slots.times[i] && slots.previous_slot == Some(at)),
+        }
     }
 }

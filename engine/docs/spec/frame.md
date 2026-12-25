@@ -64,7 +64,7 @@ The call returns `SUCCESS`, or the error that a step reported. A suboptimal lowe
 
 ## Reserve a source
 
-`Live::reserve` runs once per present and returns a `Turn`: the arrival, an optional deadline for this present, the release point and GPU hold for the game's next frame, a source number, and whether the release controller is on.
+`Live::reserve` runs once per present and returns a `Turn`: the arrival, an optional deadline for this present, the [point](waits.md#tokens) for the game's next frame, and whether the release controller is on.
 
 1. Apply an edited profile, see [live profiles](configuration.md#live-changes).
 2. Read the target. `shown` is the target limited to the known refresh rate.

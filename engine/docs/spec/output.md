@@ -24,21 +24,23 @@ The wait comes before the acquire. The copy is submitted right before its presen
 
 ### Waiting for the GPU
 
-The worker waits for the timeline value of the batch's last output. How long depends on the mode:
+The worker waits for two timeline values of the batch, one after the other:
 
-- **FIFO and FIFO_RELAXED**: up to 2 s. Every output is shown, however late, so only a stuck GPU ends this wait.
-- **Other modes**: until `arrival + budget`, at most 50 ms from now. If that ends without a result, once more for `extension`, within the same 50 ms.
+1. **The source value**, for up to 2 s. From then on the real frame is drawn and copied. Until then nothing of the batch can be shown, neither the generated outputs nor the real frame alone, so however long the game's own work takes, it does not make the generated outputs late. Only a stuck GPU ends this wait.
+2. **The value of the last output.** In FIFO and FIFO_RELAXED for up to 2 s, because every output is shown there, however late. In the other modes for the batch's `patience`, at most 50 ms.
 
-If the value had not been reached when the wait began, and was reached during it, the end of the wait is reported as the batch end of this source to the [GPU predictor](waits.md#gpu-predictor).
+`drawn` is the time at which the first wait returned, if the source value had not been reached before. If either wait ends without its value, the batch was not finished in time.
+
+If the value of the last output had not been reached when the wait began, and was reached during it, the end of the wait is reported as the batch end of this source to the [GPU predictor](waits.md#gpu-predictor).
 
 ### A fixed multiplier
 
 With generated outputs and an interval above zero, let `period = interval * outputs`:
 
-| Packet | `budget` | `extension` |
-| --- | --- | --- |
-| Released | `3 * period` | `period` |
-| Inside a cap | `period` | none |
+| Packet | `patience` |
+| --- | --- |
+| Released | `4 * period` |
+| Inside a cap | `period` |
 
 - Not finished in time: show the real frame alone, now.
 - Finished, the packet is released and *replaceable*, and the next batch has finished as well: replace this frame. Give the source image back, settle its present ID, and present nothing.
@@ -50,7 +52,7 @@ The next batch has finished if `published[(set + 1) % sets]` is greater than thi
 
 Let `span` be the length of the source interval.
 
-- Wait with `budget = 3 * span` and `extension = span`. Not finished in time: show the real frame alone, now.
+- Wait with `patience = 4 * span`. Not finished in time: show the real frame alone, now.
 - If the batch is not a restart, is late by more than `span`, is replaceable, and the next batch has finished: replace it. Late means `now ⊖ (last slot + step)`.
 - If the mode is not FIFO, the batch has generated outputs and its real frame and is not a restart, and the next batch has finished: *catch up*. Skip the generated outputs, show the real frame alone, and use the smaller of `step` and `span / outputs` as the step.
 - The output times come from the next section.
@@ -130,11 +132,13 @@ else:
 
 An output that left late moves its successors, so that the display never gets two in quick succession.
 
-**Limit.** The outputs of a released batch are never due later than `latest = arrival + 3 * interval * outputs + interval/8`, or for `i > 0` than `max(latest, last + interval/4)`.
+**Limit.** The outputs of a released batch are never due later than `latest = since + 3 * interval * outputs + interval/8`, or for `i > 0` than `max(latest, last + interval/4)`. `since` is `drawn`, or the arrival if the worker did not have to wait for the real frame. The time that a full GPU queue takes is not the outputs' delay, so it does not press them together. The rules above still use the time without this limit as the due time of output `i-1`.
 
 **The game's own floor.** If the game asked for a later first output, see [times that the game asks for](#times-that-the-game-asks-for), no output is due before its shifted time.
 
-While the worker waits for a slot at a target rate, it also watches the timeline for the ends of this and the following batches and reports them to the predictor. It stops 0.5 ms before the slot. An end that it did not see itself is dated by the look at the timeline only if the look before was less than 2 ms ago.
+### Watching for the ends
+
+While the worker waits for a slot at a target rate, it also watches the timeline for the ends of this and the following batches and reports them to the [GPU predictor](waits.md#gpu-predictor). It stops 0.5 ms before the slot. An end that it did not see itself is dated by the look at the timeline only if the look before was less than 2 ms ago.
 
 ## Copy and present
 

@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+//! Holds the game until its next frame should start. The thread that presents
+//! tells when work arrived, the output worker tells when it finished, and a
+//! thread of the game sleeps here in between. Every batch that finishes while
+//! it sleeps corrects the time at which it wakes up.
+use crate::release::now;
+use fgvk_policy::{
+    predictor::{Arrival, Prediction, Predictor},
+    Time,
+};
+use std::{
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+/// Bounds teardown and stale handle reuse.
+pub const MAX_DELAY: u64 = 250_000_000;
+
+/// The start of the game's next frame after a present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Point {
+    /// Not before this, for the cap.
+    pub deadline: Time,
+    /// The present. The GPU's work can hold the source after it for longer.
+    pub source: u64,
+}
+
+/// How the game went on after a wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Returned {
+    pub at: Time,
+    /// What the hold knew then. None without a prediction.
+    pub prediction: Option<Prediction>,
+    /// The game slept until the predicted release, not until the deadline or
+    /// not at all.
+    pub held: bool,
+}
+
+#[derive(Default)]
+struct State {
+    /// None while the release controller is off.
+    predictor: Option<Predictor>,
+    /// The shortest time between two sources, in ns.
+    frame: i64,
+}
+
+impl State {
+    fn predict(&self, point: Point) -> Option<Prediction> {
+        self.predictor.as_ref()?.release(point.source + 1)
+    }
+
+    /// The deadline, or the predicted release if that is later.
+    fn at(&self, point: Point) -> Time {
+        let release = self.predict(point).map_or(0, |p| p.release.max(0));
+        point.deadline.max(Time::from_ns(release as u64))
+    }
+}
+
+#[derive(Default)]
+pub struct Hold {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Hold {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The game presented a source. `frame` is the shortest time between two.
+    pub fn arrival(&self, arrival: Arrival, frame: u64) {
+        let mut state = self.lock();
+        state.frame = frame as i64;
+        let frame = state.frame;
+        state
+            .predictor
+            .get_or_insert_with(|| Predictor::new(frame))
+            .arrival(arrival, frame);
+    }
+
+    /// The batch of this source finished.
+    pub fn batch_end(&self, source: u64, at: Time) {
+        let mut state = self.lock();
+        let frame = state.frame;
+        if let Some(predictor) = &mut state.predictor {
+            predictor.batch_end(source, at.ns() as i64, frame);
+            drop(state);
+            self.changed.notify_all();
+        }
+    }
+
+    /// From now on only deadlines count, also for a thread that sleeps.
+    pub fn stop(&self) {
+        self.lock().predictor = None;
+        self.changed.notify_all();
+    }
+
+    /// When a wait that begins now would end, from what is known now.
+    pub fn at(&self, point: Point, now: Time) -> Time {
+        self.lock().at(point).min(now + MAX_DELAY)
+    }
+
+    /// The game goes on now, after a wait of its own.
+    pub fn returned(&self, point: Point, held: bool) -> Returned {
+        let prediction = self.lock().predict(point);
+        Returned {
+            at: now(),
+            prediction,
+            held: held && prediction.is_some_and(|p| p.release > point.deadline.ns() as i64),
+        }
+    }
+
+    /// Sleep until the point, at most until `limit`.
+    pub fn sleep(&self, point: Point, limit: Time) -> Returned {
+        let limit = limit.min(now() + MAX_DELAY);
+        let mut held = false;
+        let mut state = self.lock();
+        loop {
+            let (now, at) = (now(), state.at(point).min(limit));
+            if at <= now {
+                return Returned {
+                    at: now,
+                    prediction: state.predict(point),
+                    held,
+                };
+            }
+            held = at > point.deadline;
+            let left = Duration::from_nanos(at.since(now));
+            let woken = self.changed.wait_timeout(state, left);
+            state = woken.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    const MS: u64 = 1_000_000;
+
+    /// A hold whose GPU is busy until `end` with the work of `source`.
+    pub fn busy(hold: &Hold, source: u64, end: Time) {
+        let arrival = Arrival {
+            source,
+            ready: 0,
+            first: 0,
+            dry: 0,
+            after: None,
+            held: false,
+        };
+        hold.arrival(arrival, 10 * MS);
+        hold.batch_end(source, end);
+    }
+
+    fn point(deadline: Time, source: u64) -> Point {
+        Point { deadline, source }
+    }
+
+    #[test]
+    fn the_later_of_the_deadline_and_the_prediction_counts() {
+        let hold = Hold::default();
+        let start = now();
+        let (early, late) = (start + 2 * MS, start + 6 * MS);
+        // Without a prediction only the deadline.
+        assert_eq!(hold.at(point(early, 1), start), early);
+        busy(&hold, 1, late);
+        assert_eq!(hold.at(point(early, 1), start), late);
+        assert_eq!(hold.at(point(late + 1, 1), start), late + 1);
+        // One source further ahead takes one more batch.
+        assert_eq!(hold.at(point(early, 2), start), late + 10 * MS);
+        let returned = hold.sleep(point(early, 1), Time::NEVER);
+        assert!(returned.at >= late && returned.held);
+        assert_eq!(returned.prediction.unwrap().release, late.ns() as i64);
+        // Nothing left to sleep for.
+        assert!(!hold.sleep(point(early, 1), Time::NEVER).held);
+        // The deadline decided.
+        let deadline = now() + 2 * MS;
+        let returned = hold.sleep(point(deadline, 1), Time::NEVER);
+        assert!(returned.at >= deadline && !returned.held);
+    }
+
+    #[test]
+    fn a_batch_that_finishes_wakes_the_game_earlier_or_later() {
+        for (first, second) in [(200, 5), (5, 40)] {
+            let hold = Hold::default();
+            let start = now();
+            busy(&hold, 1, start + first * MS);
+            std::thread::scope(|threads| {
+                let game = threads.spawn(|| hold.sleep(point(start, 2), Time::NEVER));
+                std::thread::sleep(Duration::from_millis(2));
+                hold.batch_end(2, start + second * MS);
+                let returned = game.join().unwrap();
+                assert!(returned.held && returned.at >= start + second * MS);
+                assert!(returned.at < start + (second + 100) * MS);
+            });
+        }
+    }
+
+    #[test]
+    fn every_sleep_ends() {
+        let hold = Hold::default();
+        let far = now() + 3_600_000 * MS;
+        busy(&hold, 1, far);
+        let started = Instant::now();
+        let limit = now() + 3 * MS;
+        assert!(hold.sleep(point(Time::ZERO, 1), limit).at >= limit);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        // Long predictions end on their own.
+        hold.sleep(point(Time::ZERO, 1), Time::NEVER);
+        assert!((250..400).contains(&started.elapsed().as_millis()));
+        // The end of the swapchain wakes the game.
+        std::thread::scope(|threads| {
+            let game = threads.spawn(|| hold.sleep(point(Time::ZERO, 1), Time::NEVER));
+            std::thread::sleep(Duration::from_millis(5));
+            hold.stop();
+            assert_eq!(game.join().unwrap().prediction, None);
+        });
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+}

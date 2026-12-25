@@ -1,6 +1,6 @@
 # Waits and latency
 
-A cap has to hold the game somewhere. This chapter defines where, for how long, and which waits of the game the layer touches. The code is `dispatch/src/release.rs`, `layer/swapchain/reflex.rs`, `layer/swapchain/ids.rs` and `fgvk_policy::{holder, latency, beat}`.
+A cap has to hold the game somewhere. This chapter defines where, for how long, and which waits of the game the layer touches. The code is `dispatch/src/release.rs`, `hold.rs`, `feed.rs`, `layer/swapchain/reflex.rs`, `layer/swapchain/ids.rs` and `fgvk_policy::{holder, latency, predictor, beat}`.
 
 ## Why the present call is the wrong place for most games
 
@@ -25,7 +25,7 @@ Only `Present` makes the present itself wait for the deadline. The release contr
 
 ## Tokens
 
-A token connects a present with the game's later wait. It has a kind, a key (the semaphore or swapchain handle), a value, a deadline, a GPU hold and the owning swapchain. There are three kinds:
+A token connects a present with the game's later wait. It has a kind, a key (the semaphore or swapchain handle), a value, a *point* and the owning swapchain. The point is the deadline together with the number of the present. There are three kinds:
 
 | Kind | Registered when | Matched by |
 | --- | --- | --- |
@@ -42,22 +42,33 @@ All tokens of the process live in one list under a mutex, with an atomic count s
 **Matching.** After the game's wait succeeded in the driver, look at all matching tokens and take the latest release point:
 
 ```text
-point = min(max(deadline, hold), now + 250 ms)
+release(present) = min(max(deadline, hold(present + 1)), start of the wait + 250 ms)
 ```
 
-If the point lies after the end of the game's own timeout, keep the tokens, sleep until the timeout and return `VK_TIMEOUT`. Otherwise remove all matching tokens, add one to the owner's run for each, sleep until the point, note the time of return and give the game the driver's result. A timeout of an hour or more counts as endless. A `vkWaitSemaphores` for any of several semaphores proves nothing about each of them and is never held.
+`hold(n)` is what the [GPU predictor](#gpu-predictor) says at that moment about source `n`, or zero if it says nothing.
+
+If the release lies after the end of the game's own timeout, keep the tokens, sleep until the timeout and return `VK_TIMEOUT`. Otherwise remove all matching tokens, add one to the owner's run for each, [sleep](#the-sleep) until the release of the latest one, and give the game the driver's result. A timeout of an hour or more counts as endless. A `vkWaitSemaphores` for any of several semaphores proves nothing about each of them and is never held.
+
+### The sleep
+
+The prediction gets better while the game sleeps, because the GPU goes on. So the sleep listens: every batch end that the output worker reports wakes it, and it takes the release point again.
+
+```text
+held = false
+repeat:
+    at = min(release(present), end of the game's timeout)
+    if at <= now: stop
+    held = at > deadline
+    sleep until at, or until a batch end is reported
+```
+
+It then notes for the [predictor](#what-it-is-told): the time at which the game goes on, the prediction of that moment, and `held`. `held` is true if the game last slept for the hold, not for the deadline and not at all. The end of the swapchain, or a predictor that stops, wakes a sleeping game in the same way, and then only the deadline counts.
 
 ## When the game is held by its own wait
 
 A swapchain's token owner is **active** if the game has consumed at least two tokens since it last stopped waiting, and at most six are outstanding. Then the present does not wait for the cap deadline, see [step 8](frame.md#reserve-a-source).
 
-**Games that wait on nothing** are held at the end of `vkQueuePresentKHR`. The present sets a release point for them, one interval before the next release, and the GPU hold. As its last step it sleeps until:
-
-```text
-min(max(point, hold), now + 250 ms)
-```
-
-It then notes the time of return for the [GPU predictor](#gpu-predictor) and clears the point. This applies only while the release controller is on and as long as the game has never consumed a token.
+**Games that wait on nothing** are held at the end of `vkQueuePresentKHR`. The present sets a point for them, whose deadline is one interval before the next release. As its last step it [sleeps](#the-sleep) for that point and clears it. This applies only while the release controller is on and as long as the game has never consumed a token.
 
 The place matters. Many native games present, read their input, and only then acquire the next image. A wait in the acquire would hold a frame whose input has already been read, and that input would be older by the whole wait. A game that acquires first and reads its input afterwards gets the same latency from both places.
 
@@ -83,53 +94,125 @@ All signed. A larger gain than 1/8 oscillates with a queue of three frames.
 
 ## GPU predictor
 
-If the GPU is the limit, the game should arrive when the GPU gets free, not when the cap allows it. `Predictor` estimates that moment from the end of each batch. It is created with the first capped frame and dropped when the controller is off.
+If the GPU is the limit, a frame should start so late that its work arrives just when the GPU gets free. Earlier, the work waits in a queue and the input of the frame gets old. Later, the GPU has nothing to do and the frame rate falls. `Predictor` estimates the best moment from the end of each batch. It starts with the first present for which the release controller is on, and is forgotten when the controller is off.
 
-The output worker reports when a batch finished: when its wait for the generated images had to block, the return of that wait is the end of the batch. State: `period` (starts at the cap interval), `gpu_dev`, `cpu`, `cpu_dev`, `bias` (all start at zero), the last batch end, and the last eight arrivals.
+Three threads share it under one mutex (`Hold`): the thread that presents reports each arrival, the output worker reports each batch end, and the thread of the game that waits asks for the hold.
 
-`frame = max(period, interval)` is how long a frame really takes. At the GPU's limit that is longer than the cap's interval.
+### What it is told
 
-`bound(v) = clamp(v, 1 ms, 3 * frame)`, with the period before the change
+**A batch end.** When the output worker's wait for the generated images had to block, the return of that wait is the end of the batch. At a target rate it also [watches](output.md#watching-for-the-ends) between two outputs. A batch whose end nobody saw is left out.
 
-**A batch end** of source `n` at time `end`, newer than the last one `(m, at)`:
+**An arrival,** at every present on the mixed output:
+
+| Value | Meaning |
+| --- | --- |
+| `ready` | The time of the present, minus the time that the driver blocked the game's submissions for it |
+| `first` | When the first work of this source was submitted. Without followed submissions, `ready` |
+| `dry` | When the latest later submission came that found the work before it finished, or zero |
+| `after` | The time at which the game went on after its [sleep](#the-sleep), minus the `end` of the prediction of that moment. None if there was no prediction, or if the game did not go on between the previous arrival and this one |
+| `held` | From the sleep. False if `after` is none |
+
+**`ready`.** The blocked time is what the presenting thread spent inside the driver's `vkQueueSubmit` and `vkQueueSubmit2` for the presenting queue since its last present there, at most the time since the arrival before. A driver whose queue is full blocks a submission until the GPU gets further. Such a frame was ready early and only looks late. If the time counted as lateness, the game would be released earlier for every such frame, which fills the queue even more: the delay then grows and does not come back while the load lasts. With room in the queue a submission takes a small part of a millisecond and changes next to nothing. Games that submit from another thread than the one that presents have no blocked time.
+
+**`first` and `dry`** come from the `Feed` of the device. While the release controller is on, every submission of the game to the presenting queue that contains command buffers gets one more batch at its end, in the same call, for `vkQueueSubmit` and `vkQueueSubmit2` alike. The batch has no commands and no waits. It signals the next value of a timeline semaphore that belongs to the layer. A call with more than eight batches of the game is forwarded as it is, and ours follows in a second call without the fence. A failed call ends this until the next present. The first submission with work after a present sets `first`. Each later one asks the timeline for its value before it submits: if it has reached the latest value submitted, the GPU had finished everything before, and `dry` becomes the current time. The present takes both and clears them. The game's own semaphores cannot serve for this: a game may destroy one as soon as its last use finished, and need not signal any. On an RTX 4060 Laptop GPU the extra batch and the question cost 0.6 to 0.9 µs of CPU time per submission and no measurable GPU time.
+
+A device has two such timelines, for the first two queues that present. The end of a swapchain stops the extra batches, and the next present of another one turns them on again. Before the device is destroyed, the layer looks at each timeline until its last value has arrived, every 0.1 ms and at most 1000 times. The game may know from a semaphore of its last batch that its own work finished, while ours comes right after that.
+
+A frame can be handed over long after the batch before ended without any harm, because games submit most of their work earlier. In Cyberpunk 2077 the first submission comes about 5 ms before the present. So only `first` and `dry` tell whether the GPU stood still:
 
 ```text
-sample = bound((end - at) / (n - m))
-if the arrival of source n is known and not after at:        only a saturated GPU shows its period
-    gpu_dev += (|sample - period| - gpu_dev) / 16
-    period   = bound(period + (sample - period) / 8)
+starved(end) = first > end or dry > end          end: when the batch of the source before finished
+```
+
+### What it learns
+
+State: the [length of a batch](#the-length-of-a-batch), `usual` (none at first), `margin`, `spread` (both zero), the last batch end, and the last eight arrivals. `longest = 3 * max(period, interval)`, where `period` is the guessed length at that moment. A frame at the GPU's limit takes longer than the cap's interval, and a game can wait for a present that is several frames older, as Cyberpunk 2077 does. The offsets have to reach that far. All divisions round towards zero.
+
+**A batch end** of source `n` at time `end`, newer than the last one `(m, at)`. Nobody sees every end, and those in between count as evenly spread:
+
+```text
+each      = (end - at) / (n - m)
+before(s) = at + (s - m - 1) * each               when the batch before source s ended
+gap       = clamp(each, 1 ms, longest)
+if the arrival of n is known and not starved(before(n)):
+    learn the length gap                          a busy GPU shows how long a batch takes
+else:                                             the gap contains time without work
+    least = clamp(end - ready of n, 1 ms, longest), if known and n = m + 1, otherwise 1 ms
+    bound = clamp(period, min(least, gap), gap)
+    if bound != period: learn the length bound
+resolve all known arrivals s in m + 2 .. n with before(s)
 remember (n, end)
-if the arrival of source n + 1 is known: resolve it
+if the arrival of source n + 1 is known: resolve it with end
 ```
 
-**An arrival** of source `n` at time `at`, where the game was released at `released` since the arrival before, and the driver blocked its submissions for `blocked`:
+After the GPU stood still, the batch took no longer than the gap, and no less than the part of it after the present. So such a gap only corrects a guess that cannot be right.
+
+**An arrival** of source `n` is stored. If the last batch end is that of source `n - 1`, it is resolved with it.
+
+**Resolving** compares an arrival with the `end` of the batch before it, only if `after` is known:
 
 ```text
-at       = max(at - blocked, 0)
-sample   = max(at - released, 0)
-cpu_dev += (|sample - cpu| - cpu_dev) / 16
-cpu     += (sample - cpu) / 8
-remember at as the arrival, and whether a prediction had released it
-if the last batch end is source n - 1: resolve it
+right   = clamp(clamp(after, -longest, longest) + clamp(end - ready, -longest, longest), -longest, longest)
+step    = max(spread, 0.02 ms) / 2
+spread += (|right - usual| - spread) / 16         usual = right the first time
+usual   = clamp(usual + (right - usual) / 16, -longest, longest)
+if not starved(end):  margin += step / 5
+else if held:         margin -= step - step / 5
+margin  = clamp(margin, -longest, period)
 ```
 
-**Resolving** compares a batch end with the arrival after it, only if a prediction released that frame:
+`right` is the offset from the predicted end with which this source would have arrived exactly at the end of the batch before. It contains what the game needs from its release to its present, for a game that waits for an older present also the frames between, and the error of the predicted end. The offset in force has no part in it: a later release moves `after` and `ready` by the same time. So `usual` is a plain average of a value that it does not influence, and cannot oscillate however long the game's own chain of frames is. One case is different. If the game waits for the GPU between its release and its present, a later release does not move `ready`, and `right` rises with the offset. That ends by itself as soon as the hold decides again when the frame arrives.
+
+### The length of a batch
+
+A load that moves needs the latest length. One that only jitters from frame to frame needs an average, because the latest length is then wrong twice, by its own deviation and by that of the next batch. So both are kept, with the average error of each. All start at the cap interval, the errors at zero.
 
 ```text
-bias = clamp(bias + (end - arrival - gpu_dev) / 8, -3 * interval, 3 * frame)
+learn length:
+    latest_error  += (|length - latest|  - latest_error)  / 16
+    average_error += (|length - average| - average_error) / 16
+    latest   = length
+    average += (length - average) / 16
+
+period = latest if latest_error < average_error, otherwise average
 ```
 
-`blocked` is the time that the presenting thread spent inside the driver's `vkQueueSubmit` and `vkQueueSubmit2` for the presenting queue since its last present there, at most the time since the arrival before. A driver whose queue is full blocks a submission until the GPU gets further. Such a frame was ready early and only looks late. If the time counted as lateness, `bias` would release the game earlier for every such frame, which fills the queue even more: the delay then grows and does not come back while the load lasts. With room in the queue a submission takes a small part of a millisecond and changes next to nothing. `cpu` leaves the time out too, because it would otherwise grow with every blocked frame. The latest release can lie inside the blocked time, and the sample is then zero. Games that submit from another thread than the one that presents have `blocked = 0`.
+The errors are those that the two would have made as a guess for this batch, so the better one is used without any assumption about the kind of load.
 
-A game does not always wait for its latest present. Cyberpunk 2077 without Reflex waits for one that is two presents older. The hold of that present then decides when a frame two later arrives, and the bias settles at two frames more. So its upper limit has to follow the real length of a frame, not the cap: with a cap of 120, three intervals are 25 ms, less than two frames below 80 FPS. The game would be released too early, and frames would queue up.
+### Where it settles
 
-**The hold** for the next source `n`, given the last batch end `(m, end)`, if `m + 4 >= n`:
+Let `X` be the offset that a source needs at most so that the GPU does not stand still for it, and `o = usual + margin` the one used. A frame that is `o - X` too late costs the GPU that much time, a frame that is `X - o` too early waits that long. If a millisecond of idle GPU counts `W` times as much as a millisecond of waiting, the expected cost is
 
 ```text
-hold = end + max(n - (m + 1), 0) * period - cpu - 2 * cpu_dev + bias
+W * E[max(o - X, 0)] + E[max(X - o, 0)]
 ```
 
-A hold only ever moves the release later than the deadline. The arrival and the return time must bracket: a return is used only if it lies after the previous arrival and not after this one.
+Its derivative by `o` is `W * P(X < o) - P(X > o)`. It is zero where the share of sources that find the GPU idle is
+
+```text
+P(X < o) = 1 / (1 + W)
+```
+
+This holds for any continuous distribution of `X` that does not depend on `o`, so no assumption about the noise is needed, and no typical size of it. The rule for `margin` moves up by `step * p` when the GPU had work and down by `step * (1 - p)` when it stood still, with `p = 1/5`. The step is fixed before the source is looked at, so the average movement is zero exactly at the share `p`. That is `W = 4`.
+
+Over `N` held sources in a row with the same `step`, and away from the limits, the margin moves by exactly `step * (p * N - idle)`, where `idle` counts the sources that found the GPU idle. The margin stays within a range of `R = longest + period`, so
+
+```text
+|idle / N - p| <= R / (step * N)
+```
+
+That bound needs no assumption about the load, but it needs a constant step. If the load repeats in a pattern that changes the spread with it, the share can settle elsewhere: the highest found in a search over such patterns was 0.24 instead of 0.20. When the game goes on later than the hold for reasons of its own, an earlier release would not have helped, so such a source never moves the margin down. It can move it up until the hold is what decides again.
+
+### The hold
+
+For source `n`, given the last batch end `(m, end)`, if `m + 1 - 4 <= n < m + 1 + 4`:
+
+```text
+predicted end = end + (n - (m + 1)) * period
+hold          = predicted end + usual + margin          usual = 0 as long as it is none
+```
+
+Otherwise there is none. A game that waits for an older present asks for a source whose batch before can have finished already. The predicted end is then earlier than `end`, and `usual` contains the frames between. A hold only ever moves the release later than the deadline, and no release lies more than 250 ms after the start of the wait.
 
 ## Reflex limiter
 

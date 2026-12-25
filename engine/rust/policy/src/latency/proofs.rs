@@ -27,59 +27,6 @@ fn a_release_never_holds_longer_than_three_frames() {
         .is_none_or(|p| (-3 * FRAME..=FAR).contains(&p)));
 }
 
-fn any_predictor() -> Predictor {
-    let mut arrivals = [None; 8];
-    for slot in &mut arrivals {
-        if kani::any() {
-            *slot = Some(Arrival {
-                source: any_up_to(1 << 60),
-                at: any_between(0, FAR),
-                held: kani::any(),
-            });
-        }
-    }
-    Predictor {
-        period: any_between(1, FAR),
-        gpu_deviation: any_between(0, FAR),
-        cpu: any_between(-FAR, FAR),
-        cpu_deviation: any_between(0, 2 * FAR),
-        bias: any_between(-3 * FRAME, 3 * FAR),
-        last: kani::any::<bool>().then(|| (any_up_to(1 << 60), any_between(0, FAR))),
-        arrivals,
-        next: any_up_to(7) as usize,
-    }
-}
-
-fn fine(p: &Predictor) -> bool {
-    (1..=FAR).contains(&p.period)
-        && (0..=FAR).contains(&p.gpu_deviation)
-        && (-FAR..=FAR).contains(&p.cpu)
-        && (0..=2 * FAR).contains(&p.cpu_deviation)
-        && (-3 * FRAME..=3 * FAR).contains(&p.bias)
-        && p.next < 8
-}
-
-/// No history overflows the estimates or leaves their ranges.
-#[kani::proof]
-#[kani::unwind(9)]
-#[kani::solver(kissat)]
-fn a_prediction_stays_in_range() {
-    let mut p = any_predictor();
-    let source = any_up_to(1 << 60);
-    let frame = any_between(-FRAME, FRAME);
-    match kani::any::<u8>() % 3 {
-        0 => p.batch_end(source, any_between(0, FAR), frame),
-        1 => {
-            let (released, at) = (any_between(0, FAR), any_between(0, FAR));
-            p.arrival(source, released, at, kani::any(), frame, kani::any())
-        }
-        _ => {
-            let _ = p.release(source);
-        }
-    }
-    assert!(fine(&p));
-}
-
 #[kani::proof]
 fn a_catch_up_wakes_between_now_and_the_deadline() {
     let (now, deadline) = (any_time().ns(), any_time().ns());

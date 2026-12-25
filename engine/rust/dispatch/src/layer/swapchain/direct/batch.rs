@@ -5,7 +5,7 @@
 //! batches in flight. The serial probes hand over the whole group.
 use super::super::ids::Delivery;
 use super::{
-    generation::Exchange,
+    generation::{Exchange, Handed},
     output::{id::Metadata, Mailbox, TIMING_QUEUE_FULL},
     slots::{Slots, MAX},
     timing::{wait_until, Clock, INTERVAL},
@@ -348,9 +348,6 @@ impl Group {
         let d = &mut self.direct;
         d.recycle()?;
         let target = slots.target(index, self.previous_start);
-        let target = frame.map_or(target, |p| {
-            p.clamp(target, if index > 0 { self.previous_start } else { None })
-        });
         let target = slots.floor(index).map_or(target, |floor| target.max(floor));
         if let Some(trace) = &mut d.trace {
             trace.scheduled(target);
@@ -615,7 +612,7 @@ impl Scheduled {
         let mut group = self.group.take().ok_or(FAILED)?;
         group.deadline = match &mut group.direct.resources.generator {
             Some(Exchange::Live(live)) => {
-                live.reserve(&group.direct.owner.device, false, false, 0)
+                live.reserve(&group.direct.owner.device, false, false, Handed::default())
                     .deadline
             }
             Some(Exchange::Scripted(g)) if group.len + g.count() == self.size => {

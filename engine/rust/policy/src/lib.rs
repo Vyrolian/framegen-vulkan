@@ -11,6 +11,7 @@ pub mod latency;
 pub mod lowest;
 pub mod pacing;
 mod plan;
+pub mod predictor;
 pub mod profile;
 #[cfg(kani)]
 mod proofs;

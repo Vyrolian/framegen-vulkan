@@ -5,6 +5,8 @@
 //! On mixed output only snapshots of submitted work cross to the worker.
 use super::{Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
 use crate::{
+    feed::Work,
+    hold::Point,
     layer::{
         settings::Settings,
         surface::{Frame, Refresh},
@@ -17,8 +19,9 @@ use fgvk_config::{Entry, Identity};
 use fgvk_policy::{
     beat::Pace,
     holder::Holder,
-    latency::{catch_up, Predictor, Release},
+    latency::{catch_up, Release},
     lowest::Lowest,
+    predictor::Arrival,
     profile::{Device, Drain, Handoff, Pending, Profile, Resources, Runtime},
     refresh::{AutoCap, Output},
     resample::{self, Grid, Limits},
@@ -28,7 +31,7 @@ use fgvk_policy::{
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     time::Instant,
 };
 
@@ -187,6 +190,15 @@ struct Counts {
     delivered: u64,
 }
 
+/// How the game handed a source over.
+#[derive(Clone, Copy, Default)]
+pub(in crate::layer::swapchain::direct) struct Handed {
+    /// How long the driver blocked its submissions, in ns.
+    pub blocked: u64,
+    /// When its work came, where the submissions are followed.
+    pub work: Option<Work>,
+}
+
 /// How one source meets its cap.
 #[derive(Clone, Copy)]
 pub(in crate::layer::swapchain::direct) struct Turn {
@@ -195,11 +207,7 @@ pub(in crate::layer::swapchain::direct) struct Turn {
     /// application's own release wait, or there is no cap.
     pub deadline: Option<Instant>,
     /// Where the application may start its next frame.
-    pub release: Time,
-    /// No earlier than the predicted end of the GPU's queued work, or zero.
-    pub hold: Time,
-    /// Counts presents. Names this one's batch to the predictor.
-    pub source: u64,
+    pub release: Point,
     /// The release controller is on, so an unawaited present ID is ignored.
     pub delayed: bool,
 }
@@ -230,60 +238,41 @@ pub(super) fn even_grid() -> bool {
     *GRID.get_or_init(|| std::env::var_os("FGVK_TARGET_GRID").is_some_and(|v| v == "1"))
 }
 
-/// The worker already waits for each batch before it spaces the outputs. The
-/// return of a wait that had to block marks the end of the batch.
-#[derive(Default)]
-pub(in crate::layer::swapchain::direct) struct Finished(Mutex<Option<(u64, Time)>>);
-
-impl Finished {
-    pub(in crate::layer::swapchain::direct) fn set(&self, source: u64, at: Time) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((source, at));
-    }
-    fn take(&self) -> Option<(u64, Time)> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
-    }
-}
-
-impl Latency {
-    /// The predicted GPU release of the next source, or zero. The game's
-    /// submissions for this one were `blocked` in the driver for that long.
-    fn gpu(&mut self, arrival: Time, blocked: u64, interval: u64, returned: Option<Time>) -> Time {
-        let armed = std::mem::take(&mut self.armed);
-        let previous = std::mem::replace(&mut self.previous, arrival);
-        let finished = self.finished.take();
-        if interval == 0 {
-            self.predictor = None;
-            return Time::ZERO;
-        }
-        let frame = interval as i64;
-        let predictor = self.predictor.get_or_insert_with(|| Predictor::new(frame));
-        // The release of this frame lies between the two arrivals.
-        if let Some(at) = returned.filter(|&at| at > previous && at <= arrival) {
-            // Another thread may have presented the source before.
-            let blocked = blocked.min(arrival.since(previous));
-            let (at, arrival) = (at.ns() as i64, arrival.ns() as i64);
-            predictor.arrival(self.source, at, arrival, blocked, frame, armed);
-        }
-        if let Some((source, at)) = finished {
-            predictor.batch_end(source, at.ns() as i64, frame);
-        }
-        let release = predictor.release(self.source + 1);
-        self.armed = release.is_some();
-        release.map_or(Time::ZERO, |at| Time::from_ns(at.max(0) as u64))
-    }
-}
-
 #[derive(Default)]
 struct Latency {
     release: Release,
-    predictor: Option<Predictor>,
-    /// The latest batch that the output worker watched finish.
-    finished: Arc<Finished>,
+    /// Counts presents. Names each one's batch to the predictor.
     source: u64,
     previous: Time,
-    armed: bool,
     gated: u64,
     delayed: u64,
+}
+
+impl Latency {
+    /// Tell the predictor about this source. An interval of zero stops it.
+    fn arrived(&mut self, token: &Token, arrival: Time, handed: Handed, interval: u64) {
+        let previous = std::mem::replace(&mut self.previous, arrival);
+        let returned = token.take_returned();
+        if interval == 0 {
+            token.gpu.stop();
+            return;
+        }
+        let signed = |at: Time| at.ns() as i64;
+        // Another thread may have presented the source before.
+        let ready = signed(arrival) - handed.blocked.min(arrival.since(previous)) as i64;
+        let work = handed.work;
+        // The release of this frame lies between the two arrivals.
+        let returned = returned.filter(|r| r.at > previous && r.at <= arrival);
+        let arrival = Arrival {
+            source: self.source,
+            ready,
+            first: work.map_or(ready, |w| signed(w.first)),
+            dry: work.and_then(|w| w.dry).map_or(0, signed),
+            after: returned.and_then(|r| Some(signed(r.at) - r.prediction?.end)),
+            held: returned.is_some_and(|r| r.held),
+        };
+        token.gpu.arrival(arrival, interval);
+    }
 }
 
 pub(in crate::layer::swapchain::direct) struct Live {
@@ -412,10 +401,6 @@ impl Live {
         self.counts.replacements
     }
 
-    pub(in crate::layer::swapchain::direct) fn finished(&self) -> Arc<Finished> {
-        self.latency.finished.clone()
-    }
-
     fn log_cap(&mut self, automatic: bool) {
         let hz = self.auto.refresh().unwrap_or(0.0);
         let fps = if automatic { self.cap } else { 0.0 };
@@ -446,7 +431,7 @@ impl Live {
         device: &ash::Device,
         gate: bool,
         resample: bool,
-        blocked: u64,
+        handed: Handed,
     ) -> Turn {
         let selected = self.profiles.settings.snapshot(false);
         let mut now = release::now();
@@ -481,12 +466,17 @@ impl Live {
             None => interval,
             Some(_) => interval * p.resources.multiplier as u64,
         };
-        let returned = self.token.take_returned();
-        let hold = self.latency.gpu(now, blocked, slowest, returned);
-        self.latency.delayed += u64::from(delay > 0 || hold > release);
+        self.latency.arrived(&self.token, now, handed, slowest);
+        let point = Point {
+            deadline: release,
+            source: self.latency.source,
+        };
+        self.latency.delayed += u64::from(delay > 0 || self.token.gpu.at(point, now) > release);
         if gate {
-            let next = delayed.then(|| release - interval);
-            self.token.set_acquire(next, hold);
+            self.token.set_acquire(delayed.then(|| Point {
+                deadline: release - interval,
+                ..point
+            }));
         }
         let limits = self.limits(&goal, resample);
         self.batch = self.resample(goal.started.unwrap_or(now), limits);
@@ -495,9 +485,7 @@ impl Live {
             arrival: release::instant(now),
             deadline: (interval > 0 && !(gate && holder.elsewhere()) && due > now)
                 .then(|| release::instant(due)),
-            release,
-            hold,
-            source: self.latency.source,
+            release: point,
             delayed,
         }
     }

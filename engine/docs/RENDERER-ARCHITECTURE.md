@@ -30,7 +30,7 @@ The settings window and the `fgvk` command are the separate crate `engine/fgvk-u
 | Making the generated frames | `dispatch/src/layer/swapchain/direct/generation.rs`, `backend/src/context.rs` | [Making generated frames](spec/generation.md) |
 | Replacing a generator while the game runs | `dispatch/src/layer/swapchain/direct/generation/live.rs` | [Replacing the generator](spec/configuration.md#replacing-the-generator) |
 | Caps, output times and target rates | `policy/src/pacing.rs`, `resample.rs`, `lowest.rs`, `refresh.rs` | [Rate control](spec/rate.md) |
-| Holding the game | `policy/src/holder.rs`, `latency.rs`, `dispatch/src/release.rs`, `dispatch/src/layer/swapchain/reflex.rs` | [Waits and latency](spec/waits.md) |
+| Holding the game | `policy/src/holder.rs`, `latency.rs`, `predictor.rs`, `dispatch/src/release.rs`, `feed.rs`, `dispatch/src/layer/swapchain/reflex.rs` | [Waits and latency](spec/waits.md) |
 | The output worker | `dispatch/src/layer/swapchain/direct/batch.rs`, `slots.rs`, `output.rs` | [Output](spec/output.md) |
 | Display times | `dispatch/src/layer/swapchain/direct/aim.rs`, `policy/src/vblank.rs` | [Display times](spec/output.md#display-times) |
 | Direct output with DMA-BUF | `dispatch/src/layer/dmabuf.rs` and `dmabuf/` | [Direct output](spec/output.md#direct-output) |
