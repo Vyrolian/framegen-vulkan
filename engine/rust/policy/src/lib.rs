@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod beat;
+pub mod holder;
 pub mod latency;
 pub mod lowest;
 pub mod pacing;

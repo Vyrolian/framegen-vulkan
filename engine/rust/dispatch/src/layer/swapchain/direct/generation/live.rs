@@ -16,11 +16,13 @@ use ash::vk;
 use fgvk_config::{Entry, Identity};
 use fgvk_policy::{
     beat::Pace,
+    holder::Holder,
     latency::{catch_up, Predictor, Release},
     lowest::Lowest,
     profile::{Device, Drain, Handoff, Pending, Profile, Resources, Runtime},
     refresh::{AutoCap, Output},
     resample::{self, Grid, Limits},
+    source::RateChange,
     Plan, Time,
 };
 use std::{
@@ -200,6 +202,17 @@ pub(in crate::layer::swapchain::direct) struct Turn {
     pub source: u64,
     /// The release controller is on, so an unawaited present ID is ignored.
     pub delayed: bool,
+}
+
+/// What a target rate asks of one source.
+struct Goal {
+    target: Option<f64>,
+    /// The target, but no more than the display shows.
+    shown: Option<f64>,
+    /// `Grid` chooses the outputs instead of a fixed multiplier.
+    free: bool,
+    /// When this frame started, if the beat held it.
+    started: Option<Time>,
 }
 
 /// Which surface and driver limiter this swapchain's cap follows.
@@ -435,53 +448,13 @@ impl Live {
         let mut now = release::now();
         self.follow_settings(device, now, selected);
         let p = self.runtime.applied();
-        let target = (p.resources.target > 0).then(|| f64::from(p.resources.target));
-        let free = resample && even_grid();
-        // Without a refresh limit, more than the display shows would wait.
-        let shown = target.map(|t| self.auto.refresh().map_or(t, |hz| hz.min(t)));
-        // The game starts its frames on the beat. Without its own start time
-        // a source goes by its arrival, which says less about its motion.
-        let started = shown
-            .filter(|_| resample && !free && p.active())
-            .and(self.link.reflex.as_ref())
-            .and_then(|r| r.started());
-        let exact = started.is_some();
-        self.fixed = if exact {
-            self.lowest = Lowest::default();
-            self.lowest.get()
-        } else {
-            let target = shown.filter(|_| p.active() && !free);
-            self.multiplier(now, target)
-        };
-        let cap = self.auto.step(
-            p.effective_cap(),
-            Output {
-                per_source: if target.is_some() && (free || exact) {
-                    1
-                } else {
-                    self.fixed
-                },
-                target,
-            },
-            p.active(),
-            || self.link.refresh.hz(),
-        );
-        self.cap = cap.fps;
-        self.log_cap(cap.automatic);
-        let reflex = self
-            .link
-            .reflex
-            .as_ref()
-            // The driver must wake the game before the beat.
-            .is_some_and(|limit| {
-                limit.observe(p.active(), cap.fps * if exact { 1.08 } else { 1.0 })
-            });
+        let goal = self.goal(resample);
+        let change = self.limit(now, &goal);
+        let waits = self.token.active();
+        let holder = self.holder(goal.started.is_some(), waits);
         let interval = self.interval();
-        let deadline = self.runtime.pacing.cap(now.ns(), cap.fps, cap.change);
-        // The driver holds a game that sleeps. Its present must not hold it
-        // again: the frame would wait there with its input already read.
-        let sleeping = reflex && self.link.reflex.as_ref().is_some_and(|r| r.sleeping());
-        let gated = gate && (sleeping || self.token.active());
+        let deadline = self.runtime.pacing.cap(now.ns(), self.cap, change);
+        let gated = gate && (holder == Holder::Driver || waits);
         if gated {
             // The release wait holds at most three intervals.
             if let Some(wake) = catch_up(now.ns(), deadline.return_ns, interval) {
@@ -492,16 +465,14 @@ impl Live {
         }
         // A present after its deadline has a negative lead.
         let lead = deadline.return_ns as i64 - now.ns() as i64 - deadline.late_ns as i64;
-        // The driver's limiter replaces this one, but only while the game
-        // sleeps in it. Never hold a game twice, and never not at all.
-        let delayed = gate && interval > 0 && p.active() && !sleeping && !exact;
+        let delayed = gate && holder.layer() && interval > 0 && p.active();
         let delay = self.latency.release.update(delayed, lead, interval as i64);
         let due = Time::from_ns(deadline.return_ns);
         let release = due + delay as u64;
         self.latency.source += 1;
         // The slowest source that still meets the target. Without a target,
         // the cap already is that source.
-        let slowest = match target.filter(|_| free) {
+        let slowest = match goal.target.filter(|_| goal.free) {
             _ if !delayed => 0,
             None => interval,
             Some(_) => interval * p.resources.multiplier as u64,
@@ -512,30 +483,94 @@ impl Live {
             let next = delayed.then(|| release - interval);
             self.token.set_acquire(next, hold);
         }
-        let limits = shown
-            .filter(|_| resample && p.active())
-            .map(|target| Limits {
-                target,
-                multiplier: if free || exact {
-                    p.resources.multiplier as usize
-                } else {
-                    self.fixed
-                },
-                capacity: p.demand(),
-                whole: !free,
-                exact,
-            });
-        self.batch = self.resample(started.unwrap_or(now), limits);
+        let limits = self.limits(&goal, resample);
+        self.batch = self.resample(goal.started.unwrap_or(now), limits);
         self.runtime.pacing.observe(now.ns(), p.active());
         Turn {
             arrival: release::instant(now),
-            deadline: (interval > 0 && !gated && !exact && due > now)
+            deadline: (interval > 0 && !(gate && holder.elsewhere()) && due > now)
                 .then(|| release::instant(due)),
             release,
             hold,
             source: self.latency.source,
             delayed,
         }
+    }
+
+    fn goal(&self, resample: bool) -> Goal {
+        let p = self.runtime.applied();
+        let target = (p.resources.target > 0).then(|| f64::from(p.resources.target));
+        let free = resample && even_grid();
+        // Without a refresh limit, more than the display shows would wait.
+        let shown = target.map(|t| self.auto.refresh().map_or(t, |hz| hz.min(t)));
+        // The game starts its frames on the beat. Without its own start time
+        // a source goes by its arrival, which says less about its motion.
+        let started = shown
+            .filter(|_| resample && !free && p.active())
+            .and(self.link.reflex.as_ref())
+            .and_then(|r| r.started());
+        Goal {
+            target,
+            shown,
+            free,
+            started,
+        }
+    }
+
+    /// The multiplier and the cap of this source.
+    fn limit(&mut self, now: Time, goal: &Goal) -> RateChange {
+        let p = self.runtime.applied();
+        let exact = goal.started.is_some();
+        self.fixed = if exact {
+            self.lowest = Lowest::default();
+            self.lowest.get()
+        } else {
+            let target = goal.shown.filter(|_| p.active() && !goal.free);
+            self.multiplier(now, target)
+        };
+        let cap = self.auto.step(
+            p.effective_cap(),
+            Output {
+                per_source: if goal.target.is_some() && (goal.free || exact) {
+                    1
+                } else {
+                    self.fixed
+                },
+                target: goal.target,
+            },
+            p.active(),
+            || self.link.refresh.hz(),
+        );
+        self.cap = cap.fps;
+        self.log_cap(cap.automatic);
+        cap.change
+    }
+
+    /// Gives the driver's limiter the cap, and finds who holds the game to it.
+    fn holder(&self, beat: bool, waits: bool) -> Holder {
+        let sleeps = self.link.reflex.as_ref().is_some_and(|reflex| {
+            // The driver must wake the game before the beat.
+            let cap = self.cap * if beat { 1.08 } else { 1.0 };
+            reflex.observe(self.runtime.applied().active(), cap) && reflex.sleeping()
+        });
+        Holder::find(sleeps, beat, waits)
+    }
+
+    fn limits(&self, goal: &Goal, resample: bool) -> Option<Limits> {
+        let p = self.runtime.applied();
+        let exact = goal.started.is_some();
+        let target = goal.shown.filter(|_| resample && p.active())?;
+        Some(Limits {
+            target,
+            multiplier: if goal.free || exact {
+                p.resources.multiplier as usize
+            } else {
+                self.fixed
+            },
+            capacity: p.demand(),
+            whole: !goal.free,
+            exact,
+        })
     }
 
     /// Apply a profile that was edited since the last source.

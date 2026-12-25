@@ -1,6 +1,6 @@
 # Waits and latency
 
-A cap has to hold the game somewhere. This chapter defines where, for how long, and which waits of the game the layer touches. The code is `dispatch/src/release.rs`, `layer/swapchain/reflex.rs`, `layer/swapchain/ids.rs` and `fgvk_policy::{latency, beat}`.
+A cap has to hold the game somewhere. This chapter defines where, for how long, and which waits of the game the layer touches. The code is `dispatch/src/release.rs`, `layer/swapchain/reflex.rs`, `layer/swapchain/ids.rs` and `fgvk_policy::{holder, latency, beat}`.
 
 ## Why the present call is the wrong place for most games
 
@@ -9,6 +9,19 @@ Without a layer, a D3D12 game's present returns at once and the game then waits 
 So the cap moves to the wait that starts the next frame. The present only registers what that wait will look like.
 
 A native game without such a wait is the exception. Nothing tells the layer when it starts a frame, and it may read its input right after the present returns. The end of the present is then the last moment at which a wait does not make that input older, see [games that wait on nothing](#when-the-game-is-held-by-its-own-wait).
+
+## Who holds the game
+
+Exactly one place holds a game. With two, a frame would wait with its input already read. With none, frames queue up at a full GPU. `Holder::find` decides it once per present, and the first row that applies wins:
+
+| Holder | When | Where the game waits | Release controller |
+| --- | --- | --- | --- |
+| `Driver` | Low latency mode is on and the game is [sleeping](#reflex-limiter) | In its Reflex sleep, held by the driver | off |
+| `Beat` | A [beat](#the-beat-of-a-target-rate) held the start of this frame | In its Reflex sleep, held by the layer | off |
+| `Wait` | The game's token is [active](#when-the-game-is-held-by-its-own-wait) | In its own wait, held by the layer | on |
+| `Present` | None of these | At the end of its present, or in the present until the cap's deadline | on |
+
+Only `Present` makes the present itself wait for the deadline. The release controller also needs a cap and active generation.
 
 ## Tokens
 
