@@ -146,11 +146,15 @@ impl Owner {
         self.went_on(returned);
     }
 
-    fn went_on(&self, returned: Returned) {
-        *lock(&self.returned) = Some(returned);
+    fn went_on(&self, mut returned: Returned) {
+        let mut latest = lock(&self.returned);
+        // The one before can be the one of the next source to be presented.
+        returned.held |= latest.is_some_and(|r| r.held);
+        *latest = Some(returned);
     }
 
-    /// The latest release that returned to the application, taken once.
+    /// The latest release that returned to the application, taken once. It
+    /// counts as held if any since the last call was.
     pub fn take_returned(&self) -> Option<Returned> {
         lock(&self.returned).take()
     }
@@ -683,6 +687,10 @@ mod tests {
         assert!(now() >= end && returned.at >= end && returned.held);
         assert_eq!(owner.kinds(), ACQUIRE);
         assert_eq!(owner.acquire_release(at(0)), None);
+        // A second release before the next present does not hide it.
+        owner.went_on(returned);
+        owner.went_on(owner.gpu.returned(point(at(1)), false));
+        assert!(owner.take_returned().unwrap().held);
         // A point in the past does not count as a hold.
         let late = Owner::default();
         late.set_acquire(Some(point(at(1))));

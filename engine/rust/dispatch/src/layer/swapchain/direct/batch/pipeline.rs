@@ -281,6 +281,7 @@ impl Producer {
         group: &mut Option<Box<Group>>,
         call: present::Managed<'_>,
         entered: u64,
+        at: Time,
     ) -> Status {
         if !self.owner.queues.contains(&call.queue) {
             return UNSUPPORTED;
@@ -302,9 +303,12 @@ impl Producer {
         let resample = mode == self.mode;
         self.mode = mode;
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
-        let turn = self
-            .live
-            .reserve(&self.owner.device, true, resample, Handed { blocked, work });
+        let turn = self.live.reserve(
+            &self.owner.device,
+            true,
+            resample,
+            Handed { at, blocked, work },
+        );
         self.owner.feed.follow(call.queue, turn.delayed);
         // Recorded before any sleep below. The game may already wait on it.
         self.record_mark(mark, &turn);

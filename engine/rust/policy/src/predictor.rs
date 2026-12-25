@@ -19,11 +19,13 @@ pub struct Arrival {
     /// The latest submission of further work at which the GPU had already
     /// finished the work before it, or zero.
     pub dry: i64,
-    /// When the game went on after its wait, from the end that the prediction
-    /// of that moment assumed. None when it did not wait for one.
+    /// When the game last went on after a wait before the hand-over, from the
+    /// end that the prediction of that moment assumed. That can have been for
+    /// a later source. None when it did not wait for one.
     pub after: Option<i64>,
-    /// The game slept until the predicted release, so the prediction chose
-    /// when it went on. How late its thread woke up does not matter.
+    /// Since the source before, the game slept until a predicted release, so
+    /// the prediction chose when it went on. How late its thread woke up does
+    /// not matter.
     pub held: bool,
 }
 
@@ -91,6 +93,8 @@ pub struct Predictor {
     margin: i64,
     /// How far single sources are from the usual offset, on average.
     spread: i64,
+    /// How many sources those two know, at most 16.
+    known: i64,
     last: Option<(u64, i64)>,
     /// The latest sources.
     seen: [Option<Arrival>; 8],
@@ -111,6 +115,7 @@ impl Predictor {
             usual: None,
             margin: 0,
             spread: 0,
+            known: 0,
             last: None,
             seen: [None; 8],
             next: 0,
@@ -139,18 +144,25 @@ impl Predictor {
         let longest = self.longest(frame);
         let bound = |v: i64| v.clamp(-longest, longest);
         // The offset that would have been right for this source: the one that
-        // the game really went on with, and what was left at its arrival. The
-        // offset in force has no part in it, so learning it cannot oscillate.
+        // the game really went on with, and what was left at its arrival. If
+        // that one was for a source L later, the average answers to its own
+        // changes L sources late. A 16th is stable for that up to L = 24.
         let right = bound(bound(after) + bound(end - seen.ready));
         let usual = self.usual.unwrap_or(right);
         // Settles where one source in SHARE finds the GPU idle. The step must
         // not depend on this source, or the share would.
         let step = self.spread.max(Self::LEAST_SPREAD) / 2;
-        self.spread += ((right - usual).abs() - self.spread) / 16;
-        self.usual = Some(bound(usual + (right - usual) / 16));
+        // The first sources count alike, so that the start is short.
+        self.known = (self.known + 1).min(16);
+        self.spread += ((right - usual).abs() - self.spread) / self.known;
+        self.usual = Some(bound(usual + (right - usual) / self.known));
+        // A game that prepares several frames at once can go on for this
+        // source before it hands over the one before.
+        let mut near = self.seen.iter().flatten();
+        let held = seen.held || near.any(|s| s.held && s.source + 1 == seen.source);
         if !seen.starved(end) {
             self.margin += step / Self::SHARE;
-        } else if seen.held {
+        } else if held {
             // Otherwise an earlier release would not have helped.
             self.margin -= step - step / Self::SHARE;
         }

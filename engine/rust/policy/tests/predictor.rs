@@ -13,6 +13,8 @@ type Load = fn(usize) -> i64;
 /// one is finished and released. Times are in nanoseconds.
 struct Game {
     lag: usize,
+    /// From the start of a frame to the earliest start of the next one.
+    own: i64,
     /// From the start of a frame to its hand-over.
     cpu: Load,
     /// The GPU's work on a frame.
@@ -32,6 +34,7 @@ struct Game {
 
 const PLAIN: Game = Game {
     lag: 0,
+    own: MS,
     cpu: |_| 6 * MS,
     gpu: |_| 12 * MS,
     early: &[],
@@ -93,6 +96,27 @@ fn wait(game: &Game, predictor: &mut Predictor, ends: &mut Ends, own: i64, prese
     }
 }
 
+/// Start the next frame, unless the game comes to its wait only after `until`.
+fn start(
+    game: &Game,
+    predictor: &mut Predictor,
+    ends: &mut Ends,
+    starts: &mut Vec<Start>,
+    until: i64,
+) -> bool {
+    let k = starts.len();
+    let after = starts[k - 1].0 + game.own;
+    let awaited = k.checked_sub(1 + game.lag);
+    let finished = awaited.map_or(Some(0), |i| ends.at.get(i).copied());
+    let Some(own) = finished.map(|end| after.max(end)).filter(|&t| t <= until) else {
+        return false;
+    };
+    starts.push(awaited.map_or((own, None, false), |i| {
+        wait(game, predictor, ends, own, i as u64)
+    }));
+    true
+}
+
 fn play(game: &Game, frames: usize, skip: usize) -> Result {
     let mut predictor = Predictor::new(FRAME);
     let mut ends = Ends {
@@ -104,21 +128,10 @@ fn play(game: &Game, frames: usize, skip: usize) -> Result {
     let mut free = 0;
     let (mut idle, mut delay, mut longest) = (0, 0, 0);
     for n in 0..frames {
-        let mut start = |predictor: &mut Predictor, ends: &mut Ends, k: usize| {
-            let after = starts[k - 1].0 + MS;
-            let awaited = k.checked_sub(1 + game.lag);
-            starts.push(awaited.map_or((after, None, false), |i| {
-                wait(game, predictor, ends, after.max(ends.at[i]), i as u64)
-            }));
-        };
-        // A game that waits for an older present starts the next frame before
-        // it hands this one over.
-        if n > 0 && game.lag == 0 {
-            start(&mut predictor, &mut ends, n);
-        } else if game.lag > 0 {
-            start(&mut predictor, &mut ends, n + 1);
+        if starts.len() == n {
+            start(game, &mut predictor, &mut ends, &mut starts, i64::MAX);
         }
-        let (began, after, held) = starts[n];
+        let began = starts[n].0;
         let ready = (began + (game.cpu)(n)).max(hands.last().map_or(0, |h| h + 1));
         let work = (game.gpu)(n);
         let (mut left, mut first, mut dry) = (work, i64::MAX, 0);
@@ -139,6 +152,9 @@ fn play(game: &Game, frames: usize, skip: usize) -> Result {
             left -= part;
         }
         let at = ready.max(free.saturating_sub(game.room));
+        // A game that waits for an older present starts the next frames before
+        // it hands this one over.
+        while start(game, &mut predictor, &mut ends, &mut starts, at) {}
         submit(at, left, &mut free);
         if !game.signals {
             (first, dry) = (ready, 0);
@@ -148,6 +164,13 @@ fn play(game: &Game, frames: usize, skip: usize) -> Result {
             delay += end - began;
             longest = longest.max(end - began);
         }
+        // The renderer cannot know which start belongs to this source. It
+        // takes what it saw between the two presents.
+        let before = hands.last().map_or(0, |&h| h);
+        let between = |s: &&Start| s.0 > before && s.0 <= at;
+        let latest = starts.iter().rev().find(between);
+        let after = latest.and_then(|s| s.1);
+        let held = starts.iter().filter(between).any(|s| s.2);
         predictor.arrival(
             Arrival {
                 source: n as u64,
@@ -243,6 +266,31 @@ fn a_game_that_the_driver_blocks_does_not_start_earlier_and_earlier() {
     let result = play(&game, 1500, 900);
     assert!(result.frame < 15_100, "{result:?}");
     assert!(result.longest < 37_000, "{result:?}");
+}
+
+#[test]
+fn a_long_batch_every_few_frames_does_not_stop_the_game() {
+    for (every, long) in [(3, 5), (4, 4), (4, 8), (5, 8)] {
+        for lag in 3..=4 {
+            for own in 11..=13 {
+                let gpu: Load = match (every, long) {
+                    (3, _) => |n| if n % 3 == 0 { 18 * MS } else { 12 * MS },
+                    (4, 4) => |n| if n % 4 == 0 { 17 * MS } else { 13 * MS },
+                    (4, _) => |n| if n % 4 == 0 { 20 * MS } else { 12 * MS },
+                    _ => |n| if n % 5 == 0 { 20 * MS } else { 12 * MS },
+                };
+                let game = Game {
+                    lag,
+                    own: own * MS,
+                    cpu: |_| 26 * MS,
+                    gpu,
+                    ..PLAIN
+                };
+                let result = play(&game, 1500, 900);
+                assert!(result.idle < 1000, "{every} {long} {lag} {own}: {result:?}");
+            }
+        }
+    }
 }
 
 /// Between 0 and `range`, the same for the same frame.
@@ -451,6 +499,60 @@ fn an_idle_gpu_moves_the_release_forward_only_if_the_release_caused_it() {
         let next = p.release(2).unwrap();
         assert_eq!((next.release - next.end).signum(), moves, "{arrival:?}");
     }
+}
+
+#[test]
+fn a_hold_counts_for_the_source_that_comes_next_too() {
+    let end = 1_000 * MS;
+    // Whether the two sources before one that finds the GPU idle were held.
+    for (held, moves) in [([false, false], 0), ([false, true], -1), ([true, false], 0)] {
+        let mut p = Predictor::new(FRAME);
+        p.batch_end(1, end - 2 * FRAME, FRAME);
+        let source = |source, held, after| Arrival {
+            source,
+            ready: end,
+            first: end + MS,
+            dry: 0,
+            after,
+            held,
+        };
+        p.arrival(source(2, held[0], None), FRAME);
+        p.batch_end(2, end - FRAME, FRAME);
+        p.arrival(source(3, held[1], None), FRAME);
+        p.batch_end(3, end, FRAME);
+        p.arrival(source(4, false, Some(0)), FRAME);
+        let next = p.release(4).unwrap();
+        assert_eq!((next.release - next.end).signum(), moves, "{held:?}");
+    }
+}
+
+#[test]
+fn a_wrong_first_source_is_soon_forgotten() {
+    let mut p = Predictor::new(FRAME);
+    let mut end = 1_000 * MS;
+    p.batch_end(1, end, FRAME);
+    for source in 2..12 {
+        // Only the first one comes 10 ms before the GPU is free.
+        let early = if source == 2 { 10 * MS } else { 0 };
+        p.arrival(
+            Arrival {
+                source,
+                ready: end - early,
+                first: end - early,
+                dry: 0,
+                after: Some(0),
+                held: true,
+            },
+            FRAME,
+        );
+        end += FRAME;
+        p.batch_end(source, end, FRAME);
+    }
+    // An average of ten leaves 1 ms, and a sixteenth for each leaves 5. The
+    // margin has risen by 3, because the GPU always had work.
+    let next = p.release(12).unwrap();
+    let left = next.release - next.end;
+    assert!((0..5 * MS).contains(&left), "{left}");
 }
 
 #[test]

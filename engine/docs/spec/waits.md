@@ -42,10 +42,10 @@ All tokens of the process live in one list under a mutex, with an atomic count s
 **Matching.** After the game's wait succeeded in the driver, look at all matching tokens and take the latest release point:
 
 ```text
-release(present) = min(max(deadline, hold(present + 1)), start of the wait + 250 ms)
+release(present) = min(max(deadline, hold(present + 1)), start + 250 ms)
 ```
 
-`hold(n)` is what the [GPU predictor](#gpu-predictor) says at that moment about source `n`, or zero if it says nothing.
+`start` is when the layer's part begins, after the game's own wait returned from the driver. `hold(n)` is what the [GPU predictor](#gpu-predictor) says at that moment about source `n`, or zero if it says nothing.
 
 If the release lies after the end of the game's own timeout, keep the tokens, sleep until the timeout and return `VK_TIMEOUT`. Otherwise remove all matching tokens, add one to the owner's run for each, [sleep](#the-sleep) until the release of the latest one, and give the game the driver's result. A timeout of an hour or more counts as endless. A `vkWaitSemaphores` for any of several semaphores proves nothing about each of them and is never held.
 
@@ -74,7 +74,7 @@ The place matters. Many native games present, read their input, and only then ac
 
 The price is that a stall of the game's CPU shows more. A game that is held in the acquire has already prepared its next frame, and that reserve hides a part of the stall. It is the same trade as with NVIDIA Reflex, and Smooth Motion waits at this place too.
 
-If a present ends early with an error, the point stays set, and the next blocking acquire waits for it in the same way. `FGVK_HOLD=acquire` turns off the wait in the present, so that all of these games are held in `vkAcquireNextImageKHR`.
+If a present ends early with an error, the point stays set, and the next blocking acquire waits for it. That wait takes the release point once, when it begins, and does not listen to batch ends. `FGVK_HOLD=acquire` turns off the wait in the present, so that all of these games are held in `vkAcquireNextImageKHR`.
 
 ## Release controller
 
@@ -106,17 +106,17 @@ Three threads share it under one mutex (`Hold`): the thread that presents report
 
 | Value | Meaning |
 | --- | --- |
-| `ready` | The time of the present, minus the time that the driver blocked the game's submissions for it |
+| `ready` | When the game called present, before any wait of the layer in it, minus the time that the driver blocked the game's submissions for it |
 | `first` | When the first work of this source was submitted. Without followed submissions, `ready` |
 | `dry` | When the latest later submission came that found the work before it finished, or zero |
-| `after` | The time at which the game went on after its [sleep](#the-sleep), minus the `end` of the prediction of that moment. None if there was no prediction, or if the game did not go on between the previous arrival and this one |
-| `held` | From the sleep. False if `after` is none |
+| `after` | The time at which the game last went on after its [sleep](#the-sleep), minus the `end` of the prediction of that moment. None if there was no prediction, or if the game did not go on between the previous arrival and this one |
+| `held` | True if any sleep that ended since the previous arrival was held. False if `after` is none |
 
-**`ready`.** The blocked time is what the presenting thread spent inside the driver's `vkQueueSubmit` and `vkQueueSubmit2` for the presenting queue since its last present there, at most the time since the arrival before. A driver whose queue is full blocks a submission until the GPU gets further. Such a frame was ready early and only looks late. If the time counted as lateness, the game would be released earlier for every such frame, which fills the queue even more: the delay then grows and does not come back while the load lasts. With room in the queue a submission takes a small part of a millisecond and changes next to nothing. Games that submit from another thread than the one that presents have no blocked time.
+**`ready`.** The blocked time is what the presenting thread spent inside the driver's `vkQueueSubmit` and `vkQueueSubmit2` for the presenting queue since its last present there, at most the time between the last arrival and this present. A driver whose queue is full blocks a submission until the GPU gets further. Such a frame was ready early and only looks late. If the time counted as lateness, the game would be released earlier for every such frame, which fills the queue even more: the delay then grows and does not come back while the load lasts. With room in the queue a submission takes a small part of a millisecond and changes next to nothing. Games that submit from another thread than the one that presents have no blocked time. The layer's own waits, for a batch in front of this one or after a change of the cap, must not count either, for the same reason.
 
 **`first` and `dry`** come from the `Feed` of the device. While the release controller is on, every submission of the game to the presenting queue that contains command buffers gets one more batch at its end, in the same call, for `vkQueueSubmit` and `vkQueueSubmit2` alike. The batch has no commands and no waits. It signals the next value of a timeline semaphore that belongs to the layer. A call with more than eight batches of the game is forwarded as it is, and ours follows in a second call without the fence. A failed call ends this until the next present. The first submission with work after a present sets `first`. Each later one asks the timeline for its value before it submits: if it has reached the latest value submitted, the GPU had finished everything before, and `dry` becomes the current time. The present takes both and clears them. The game's own semaphores cannot serve for this: a game may destroy one as soon as its last use finished, and need not signal any. On an RTX 4060 Laptop GPU the extra batch and the question cost 0.6 to 0.9 µs of CPU time per submission and no measurable GPU time.
 
-A device has two such timelines, for the first two queues that present. The end of a swapchain stops the extra batches, and the next present of another one turns them on again. Before the device is destroyed, the layer looks at each timeline until its last value has arrived, every 0.1 ms and at most 1000 times. The game may know from a semaphore of its last batch that its own work finished, while ours comes right after that.
+A device has two such timelines, for the first two queues that present while the release controller is on. The end of a swapchain stops the extra batches, and the next present of another one turns them on again. Before the device is destroyed, the layer looks at each timeline until its last value has arrived, every 0.1 ms and at most 1000 times. The game may know from a semaphore of its last batch that its own work finished, while ours comes right after that.
 
 A frame can be handed over long after the batch before ended without any harm, because games submit most of their work earlier. In Cyberpunk 2077 the first submission comes about 5 ms before the present. So only `first` and `dry` tell whether the GPU stood still:
 
@@ -126,7 +126,7 @@ starved(end) = first > end or dry > end          end: when the batch of the sour
 
 ### What it learns
 
-State: the [length of a batch](#the-length-of-a-batch), `usual` (none at first), `margin`, `spread` (both zero), the last batch end, and the last eight arrivals. `longest = 3 * max(period, interval)`, where `period` is the guessed length at that moment. A frame at the GPU's limit takes longer than the cap's interval, and a game can wait for a present that is several frames older, as Cyberpunk 2077 does. The offsets have to reach that far. All divisions round towards zero.
+State: the [length of a batch](#the-length-of-a-batch), `usual` (none at first), `margin`, `spread` (both zero), how many sources were resolved, the last batch end, and the last eight arrivals. `longest = 3 * max(period, interval)`, where `period` is the guessed length at that moment and `interval` that of the cap, with `FGVK_TARGET_GRID=1` times the multiplier. A frame at the GPU's limit takes longer than the cap's interval, and a game can wait for a present that is several frames older, as Cyberpunk 2077 does. The offsets have to reach that far. All divisions round towards zero.
 
 **A batch end** of source `n` at time `end`, newer than the last one `(m, at)`. Nobody sees every end, and those in between count as evenly spread:
 
@@ -140,7 +140,7 @@ else:                                             the gap contains time without 
     least = clamp(end - ready of n, 1 ms, longest), if known and n = m + 1, otherwise 1 ms
     bound = clamp(period, min(least, gap), gap)
     if bound != period: learn the length bound
-resolve all known arrivals s in m + 2 .. n with before(s)
+resolve all known arrivals s in m + 2 .. n with before(s), the oldest first
 remember (n, end)
 if the arrival of source n + 1 is known: resolve it with end
 ```
@@ -154,14 +154,22 @@ After the GPU stood still, the batch took no longer than the gap, and no less th
 ```text
 right   = clamp(clamp(after, -longest, longest) + clamp(end - ready, -longest, longest), -longest, longest)
 step    = max(spread, 0.02 ms) / 2
-spread += (|right - usual| - spread) / 16         usual = right the first time
-usual   = clamp(usual + (right - usual) / 16, -longest, longest)
+k       = min(number of sources resolved so far with this one, 16)
+spread += (|right - usual| - spread) / k          usual = right the first time
+usual   = clamp(usual + (right - usual) / k, -longest, longest)
 if not starved(end):  margin += step / 5
-else if held:         margin -= step - step / 5
+else if held, or the arrival of the source before was held:
+                      margin -= step - step / 5
 margin  = clamp(margin, -longest, period)
 ```
 
-`right` is the offset from the predicted end with which this source would have arrived exactly at the end of the batch before. It contains what the game needs from its release to its present, for a game that waits for an older present also the frames between, and the error of the predicted end. The offset in force has no part in it: a later release moves `after` and `ready` by the same time. So `usual` is a plain average of a value that it does not influence, and cannot oscillate however long the game's own chain of frames is. One case is different. If the game waits for the GPU between its release and its present, a later release does not move `ready`, and `right` rises with the offset. That ends by itself as soon as the hold decides again when the frame arrives.
+`right` is the offset from the predicted end with which this source would have arrived exactly at the end of the batch before. It contains what the game needs from its release to its present, for a game that waits for an older present also the frames between, and the error of the predicted end.
+
+Nobody knows which release belongs to which source. A game that takes longer than one frame time from its start to its present has started later frames in the meantime, so `after` is then about a frame that is presented `L` sources later. In a replay of the recorded stage times of Cyberpunk 2077 that was so for 5427 of 5430 sources. If source `n` really needed the offset `X`, `right` is therefore `X + o[n + L] - o[n]`, with `o` the offset in force. Only for `L = 0` does the offset in force have no part in it. Otherwise `usual` is an average that reacts to its own changes `L` sources later. Without noise such a loop is stable for a gain below `2 sin(π / (2 (2 L + 1)))`, for 1/16 up to `L = 24`, and does not overshoot up to `L = 5`.
+
+If the game waits for the GPU between its release and its present, a later release does not move `ready`, and `right` rises with the offset. That ends by itself as soon as the hold decides again when the frame arrives.
+
+For the same reason `held` looks at more than the latest release. If a long batch comes every few frames, the source that finds the GPU idle can always be one that was held, while the release after it was not. Judged by that one alone, the margin would rise for every other source and never fall, until the GPU stands still for most of a frame.
 
 ### The length of a batch
 
@@ -201,7 +209,7 @@ Over `N` held sources in a row with the same `step`, and away from the limits, t
 |idle / N - p| <= R / (step * N)
 ```
 
-That bound needs no assumption about the load, but it needs a constant step. If the load repeats in a pattern that changes the spread with it, the share can settle elsewhere: the highest found in a search over such patterns was 0.24 instead of 0.20. When the game goes on later than the hold for reasons of its own, an earlier release would not have helped, so such a source never moves the margin down. It can move it up until the hold is what decides again.
+That bound needs no assumption about the load, but it needs a constant step. If the load repeats in a pattern that changes the spread with it, the share can settle elsewhere: a search over such patterns in a simulation found up to 0.37 instead of 0.20. With usual loads it stayed between 0.14 and 0.24. When the game goes on later than the hold for reasons of its own, an earlier release would not have helped, so such a source moves the margin down only if the source before it was held. It can move it up until the hold is what decides again.
 
 ### The hold
 
@@ -212,7 +220,7 @@ predicted end = end + (n - (m + 1)) * period
 hold          = predicted end + usual + margin          usual = 0 as long as it is none
 ```
 
-Otherwise there is none. A game that waits for an older present asks for a source whose batch before can have finished already. The predicted end is then earlier than `end`, and `usual` contains the frames between. A hold only ever moves the release later than the deadline, and no release lies more than 250 ms after the start of the wait.
+Otherwise there is none. A game that waits for an older present asks for a source whose batch before can have finished already. The predicted end is then earlier than `end`, and `usual` contains the frames between. A hold only ever moves the release later than the deadline, and no release lies more than 250 ms after the layer's part of the wait began.
 
 ## Reflex limiter
 

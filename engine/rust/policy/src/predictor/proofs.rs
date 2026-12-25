@@ -40,6 +40,7 @@ fn any_predictor(far: i64) -> Predictor {
         usual: kani::any::<bool>().then(|| any_between(-3 * far, 3 * far)),
         margin: any_between(-3 * far, far),
         spread: any_between(0, 6 * far),
+        known: any_between(0, 16),
         last: kani::any::<bool>().then(|| (any_up_to(1 << 60), any_between(0, far))),
         seen,
         next: any_up_to(7) as usize,
@@ -54,6 +55,7 @@ fn fine(p: &Predictor, far: i64) -> bool {
         && p.usual.is_none_or(|u| (-3 * far..=3 * far).contains(&u))
         && (-3 * far..=far).contains(&p.margin)
         && (0..=6 * far).contains(&p.spread)
+        && (0..=16).contains(&p.known)
         && p.next < 8
 }
 
@@ -115,8 +117,9 @@ fn a_full_driver_never_makes_the_next_release_earlier() {
     let (mut counted, mut left_out) = (Predictor::new(period), Predictor::new(period));
     let usual = kani::any::<bool>().then(|| any_between(-longest, longest));
     let (margin, spread) = (any_between(-longest, period), any_between(0, 2 * longest));
+    let known = any_between(0, 16);
     for p in [&mut counted, &mut left_out] {
-        (p.usual, p.margin, p.spread) = (usual, margin, spread);
+        (p.usual, p.margin, p.spread, p.known) = (usual, margin, spread, known);
     }
     let (end, blocked) = (any_between(0, SECOND), any_between(0, SECOND));
     let mut seen = any_arrival(2 * SECOND);
@@ -128,9 +131,8 @@ fn a_full_driver_never_makes_the_next_release_earlier() {
 }
 
 /// How far the margin moves for a source is fixed before the source is looked
-/// at. One that found the GPU idle moves it down by four times as much as one
-/// that did not moves it up. With an unchanged step the margin then settles
-/// where one held source in five finds the GPU idle.
+/// at. One that found the GPU idle moves it down by at least four times as
+/// much as one that did not moves it up.
 #[kani::proof]
 #[kani::unwind(9)]
 #[kani::solver(kissat)]
@@ -161,7 +163,7 @@ fn an_idle_gpu_weighs_four_times_a_busy_one() {
     }
 }
 
-/// A hold is asked for on every wait. It lies at most eight batches and the
+/// A hold is asked for on every wait. It lies at most four batches and the
 /// offsets from the newest end, whatever source it is for.
 #[kani::proof]
 #[kani::unwind(9)]

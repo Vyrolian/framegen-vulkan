@@ -651,6 +651,7 @@ impl Scheduled {
     pub fn present(&mut self, call: present::Managed<'_>) -> Status {
         // Before any wait of this call, where the panel's latency starts.
         let entered = if self.trace { Trace::arrival_time() } else { 0 };
+        let at = release::now();
         let refused = self.refuses(&call);
         if let Some(producer) = &mut self.producer {
             let Some(worker) = self.worker.as_mut() else {
@@ -667,7 +668,7 @@ impl Scheduled {
                 }
                 return self.group.as_mut().unwrap().direct.reject(call, status);
             }
-            return producer.present(worker, &mut self.group, call, entered);
+            return producer.present(worker, &mut self.group, call, entered, at);
         }
         let mut previous = self.resolve(true);
         let Some(group) = self.group.as_mut() else {

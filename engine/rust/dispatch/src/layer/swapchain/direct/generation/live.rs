@@ -192,6 +192,8 @@ struct Counts {
 /// How the game handed a source over.
 #[derive(Clone, Copy, Default)]
 pub(in crate::layer::swapchain::direct) struct Handed {
+    /// When its present began, before any wait of the layer.
+    pub at: Time,
     /// How long the driver blocked its submissions, in ns.
     pub blocked: u64,
     /// When its work came, where the submissions are followed.
@@ -258,9 +260,11 @@ impl Latency {
         }
         let signed = |at: Time| at.ns() as i64;
         // Another thread may have presented the source before.
-        let ready = signed(arrival) - handed.blocked.min(arrival.since(previous)) as i64;
+        let blocked = handed.blocked.min(handed.at.since(previous));
+        let ready = signed(handed.at) - blocked as i64;
         let work = handed.work;
-        // The release of this frame lies between the two arrivals.
+        // A game that prepares several frames at once went on for a later
+        // source by now. Its own release can lie before the previous arrival.
         let returned = returned.filter(|r| r.at > previous && r.at <= arrival);
         let arrival = Arrival {
             source: self.source,
