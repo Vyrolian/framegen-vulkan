@@ -287,7 +287,7 @@ impl Producer {
             return UNSUPPORTED;
         }
         // Taken before any work of this present submits.
-        let mark = release::enter_present(call.queue);
+        let (mark, blocked) = release::enter_present(call.queue);
         // SAFETY: read the original singleton chain only during this call.
         let mut metadata = match unsafe { Metadata::read(call.chain, &self.modes, self.id2) } {
             Ok(value) if !value.timed() || self.timing => value,
@@ -302,7 +302,9 @@ impl Producer {
         let resample = mode == self.mode;
         self.mode = mode;
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
-        let turn = self.live.reserve(&self.owner.device, true, resample);
+        let turn = self
+            .live
+            .reserve(&self.owner.device, true, resample, blocked);
         // Recorded before any sleep below. The game may already wait on it.
         self.record_mark(mark, &turn);
         let (queue, swapchain) = (call.queue, call.swapchain);

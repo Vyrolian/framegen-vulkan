@@ -245,8 +245,9 @@ impl Finished {
 }
 
 impl Latency {
-    /// The predicted GPU release of the next source, or zero.
-    fn gpu(&mut self, arrival: Time, interval: u64, returned: Option<Time>) -> Time {
+    /// The predicted GPU release of the next source, or zero. The game's
+    /// submissions for this one were `blocked` in the driver for that long.
+    fn gpu(&mut self, arrival: Time, blocked: u64, interval: u64, returned: Option<Time>) -> Time {
         let armed = std::mem::take(&mut self.armed);
         let previous = std::mem::replace(&mut self.previous, arrival);
         let finished = self.finished.take();
@@ -258,8 +259,10 @@ impl Latency {
         let predictor = self.predictor.get_or_insert_with(|| Predictor::new(frame));
         // The release of this frame lies between the two arrivals.
         if let Some(at) = returned.filter(|&at| at > previous && at <= arrival) {
+            // Another thread may have presented the source before.
+            let blocked = blocked.min(arrival.since(previous));
             let (at, arrival) = (at.ns() as i64, arrival.ns() as i64);
-            predictor.arrival(self.source, at, arrival, frame, armed);
+            predictor.arrival(self.source, at, arrival, blocked, frame, armed);
         }
         if let Some((source, at)) = finished {
             predictor.batch_end(source, at.ns() as i64, frame);
@@ -443,6 +446,7 @@ impl Live {
         device: &ash::Device,
         gate: bool,
         resample: bool,
+        blocked: u64,
     ) -> Turn {
         let selected = self.profiles.settings.snapshot(false);
         let mut now = release::now();
@@ -477,7 +481,8 @@ impl Live {
             None => interval,
             Some(_) => interval * p.resources.multiplier as u64,
         };
-        let hold = self.latency.gpu(now, slowest, self.token.take_returned());
+        let returned = self.token.take_returned();
+        let hold = self.latency.gpu(now, blocked, slowest, returned);
         self.latency.delayed += u64::from(delay > 0 || hold > release);
         if gate {
             let next = delayed.then(|| release - interval);

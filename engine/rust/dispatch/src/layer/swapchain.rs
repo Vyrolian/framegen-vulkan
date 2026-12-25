@@ -680,7 +680,10 @@ unsafe extern "system" fn submit2(
                 std::slice::from_raw_parts(submits, count as usize)
             };
             release::observe_submit(&GATE, queue, all, fence);
-            lower(queue, count, submits, fence)
+            let started = release::now();
+            let status = lower(queue, count, submits, fence);
+            release::submitted(queue, release::now().since(started));
+            status
         })
     }
 }

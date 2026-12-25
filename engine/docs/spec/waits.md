@@ -102,13 +102,14 @@ remember (n, end)
 if the arrival of source n + 1 is known: resolve it
 ```
 
-**An arrival** of source `n` at time `at`, where the game was released at `released` since the arrival before:
+**An arrival** of source `n` at time `at`, where the game was released at `released` since the arrival before, and the driver blocked its submissions for `blocked`:
 
 ```text
-sample   = at - released
+at       = max(at - blocked, 0)
+sample   = max(at - released, 0)
 cpu_dev += (|sample - cpu| - cpu_dev) / 16
 cpu     += (sample - cpu) / 8
-remember the arrival, and whether a prediction had released it
+remember at as the arrival, and whether a prediction had released it
 if the last batch end is source n - 1: resolve it
 ```
 
@@ -117,6 +118,8 @@ if the last batch end is source n - 1: resolve it
 ```text
 bias = clamp(bias + (end - arrival - gpu_dev) / 8, -3 * interval, 3 * frame)
 ```
+
+`blocked` is the time that the presenting thread spent inside the driver's `vkQueueSubmit2` for the presenting queue since its last present there, at most the time since the arrival before. A driver whose queue is full blocks a submission until the GPU gets further. Such a frame was ready early and only looks late. If the time counted as lateness, `bias` would release the game earlier for every such frame, which fills the queue even more: the delay then grows and does not come back while the load lasts. With room in the queue a submission takes a small part of a millisecond and changes next to nothing. `cpu` leaves the time out too, because it would otherwise grow with every blocked frame. The latest release can lie inside the blocked time, and the sample is then zero. Games that submit with the old `vkQueueSubmit`, or from another thread than the one that presents, have `blocked = 0`.
 
 A game does not always wait for its latest present. Cyberpunk 2077 without Reflex waits for one that is two presents older. The hold of that present then decides when a frame two later arrives, and the bias settles at two frames more. So its upper limit has to follow the real length of a frame, not the cap: with a cap of 120, three intervals are 25 ms, less than two frames below 80 FPS. The game would be released too early, and frames would queue up.
 

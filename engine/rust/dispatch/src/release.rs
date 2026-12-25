@@ -370,11 +370,14 @@ impl Gate {
     }
 }
 
-/// The timeline signal of a thread's last submission to a queue.
+/// What a thread submitted to a queue since its last present there.
 #[derive(Clone, Copy, Default)]
 struct Mark {
     queue: vk::Queue,
+    /// The timeline signal of the last submission.
     signal: Option<(vk::Semaphore, u64)>,
+    /// How long all of them took in the driver, in ns.
+    blocked: u64,
 }
 
 struct Armed {
@@ -415,16 +418,26 @@ pub fn arm(owner: &Arc<Owner>, queue: vk::Queue, deadline: Time, hold: Time) {
     });
 }
 
-/// A present takes the mark on entry, so none carries an earlier frame's.
-pub fn enter_present(queue: vk::Queue) -> Option<(vk::Semaphore, u64)> {
+/// A present takes the mark on entry, so none carries an earlier frame's. The
+/// time is how long this thread's submissions to the queue took since its last
+/// present, in ns.
+pub fn enter_present(queue: vk::Queue) -> (Option<(vk::Semaphore, u64)>, u64) {
     with_thread(|t| {
         t.armed = None;
-        t.marks
-            .iter_mut()
-            .find(|m| m.queue == queue)
-            .and_then(|m| m.signal.take())
+        let mark = t.marks.iter_mut().find(|m| m.queue == queue)?;
+        Some((mark.signal.take(), std::mem::take(&mut mark.blocked)))
     })
     .flatten()
+    .unwrap_or_default()
+}
+
+/// Call after each submission that `observe_submit` saw, with its duration.
+pub fn submitted(queue: vk::Queue, took_ns: u64) {
+    with_thread(|t| {
+        if let Some(mark) = t.marks.iter_mut().find(|m| m.queue == queue) {
+            mark.blocked += took_ns;
+        }
+    });
 }
 
 fn timeline(infos: &[vk::SemaphoreSubmitInfo<'_>]) -> Option<(vk::Semaphore, u64)> {
@@ -467,10 +480,12 @@ pub unsafe fn observe_submit(
                     t.next = (index + 1) % t.marks.len();
                     index
                 });
-            t.marks[index] = Mark {
-                queue,
-                signal: timeline(signals(last)),
-            };
+            let mark = &mut t.marks[index];
+            if mark.queue != queue {
+                *mark = Mark::default();
+                mark.queue = queue;
+            }
+            mark.signal = timeline(signals(last));
         }
         t.armed.take()
     })
@@ -609,8 +624,11 @@ mod tests {
         assert_eq!(wait(&gate, 4, 0, Time::NEVER).unwrap().at, at(10));
         // The mark is per queue, taken once, and entering a present disarms.
         arm(&owner, queue, at(10), at(0));
-        assert_eq!(enter_present(queue), Some((semaphore(7), 4)));
-        assert_eq!(enter_present(queue), None);
+        submitted(queue, 5);
+        submitted(queue, 6);
+        submitted(vk::Queue::from_raw(3), 7);
+        assert_eq!(enter_present(queue), (Some((semaphore(7), 4)), 11));
+        assert_eq!(enter_present(queue), (None, 0));
         submit(queue, &plain);
         assert!(gate.is_empty());
     }

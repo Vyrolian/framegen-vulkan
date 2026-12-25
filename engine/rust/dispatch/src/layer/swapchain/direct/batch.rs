@@ -615,7 +615,7 @@ impl Scheduled {
         let mut group = self.group.take().ok_or(FAILED)?;
         group.deadline = match &mut group.direct.resources.generator {
             Some(Exchange::Live(live)) => {
-                live.reserve(&group.direct.owner.device, false, false)
+                live.reserve(&group.direct.owner.device, false, false, 0)
                     .deadline
             }
             Some(Exchange::Scripted(g)) if group.len + g.count() == self.size => {

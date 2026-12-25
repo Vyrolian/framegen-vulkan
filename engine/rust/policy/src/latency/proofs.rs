@@ -71,7 +71,7 @@ fn a_prediction_stays_in_range() {
         0 => p.batch_end(source, any_between(0, FAR), frame),
         1 => {
             let (released, at) = (any_between(0, FAR), any_between(0, FAR));
-            p.arrival(source, released, at, frame, kani::any())
+            p.arrival(source, released, at, kani::any(), frame, kani::any())
         }
         _ => {
             let _ = p.release(source);

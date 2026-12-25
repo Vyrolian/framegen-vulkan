@@ -43,6 +43,7 @@ impl Release {
 #[derive(Clone, Copy)]
 struct Arrival {
     source: u64,
+    /// The hand-over, without the time that the driver blocked the game.
     at: i64,
     held: bool,
 }
@@ -119,18 +120,24 @@ impl Predictor {
         }
     }
 
+    /// A driver with a full queue blocks the game's submits until the GPU gets
+    /// further. `blocked_ns` is that time for this frame. It says that the
+    /// frame was early, not late.
     pub fn arrival(
         &mut self,
         source: u64,
         released_ns: i64,
         at_ns: i64,
+        blocked_ns: u64,
         frame_ns: i64,
         held: bool,
     ) {
         if frame_ns <= 0 {
             return;
         }
-        let sample = at_ns - released_ns;
+        let at_ns = at_ns.saturating_sub_unsigned(blocked_ns).max(0);
+        // The latest release can lie inside the blocked time.
+        let sample = at_ns.max(released_ns) - released_ns;
         self.cpu_deviation += ((sample - self.cpu).abs() - self.cpu_deviation) / 16;
         self.cpu += (sample - self.cpu) / 8;
         for slot in &mut self.arrivals {
