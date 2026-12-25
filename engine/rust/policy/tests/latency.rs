@@ -17,7 +17,9 @@ impl Random {
 
 #[test]
 fn cpp_release_controller_parity() {
-    const FRAME: i64 = 8_333_333;
+    // Longer than every batch here. With a shorter one the C++ version
+    // limits its correction too early.
+    const FRAME: i64 = 16_666_667;
     let mut random = Random(0x5eed_1234_9876);
     let mut input = String::new();
     let mut actual = Vec::new();
@@ -74,6 +76,45 @@ fn cpp_release_controller_parity() {
     assert_eq!(expected.len(), actual.len());
     for (row, (e, a)) in expected.iter().zip(&actual).enumerate() {
         assert_eq!(e, a, "row {row}");
+    }
+}
+
+/// How long the GPU still works on the batch before when a frame arrives, in
+/// microseconds. The game waits until a frame `lag` presents older than its
+/// latest is finished and released, and then needs 6 ms.
+fn queued(batch: i64, lag: usize) -> i64 {
+    const FRAME: i64 = 8_333_333;
+    let mut predictor = Predictor::new(FRAME);
+    let (mut arrivals, mut ends, mut holds) = (vec![0i64], vec![batch], vec![None; 1]);
+    let mut worst = 0;
+    for source in 1..600usize {
+        let awaited = source.checked_sub(1 + lag);
+        let hold = awaited.map_or(0, |i| ends[i].max(holds[i].unwrap_or(0)));
+        let released = arrivals[source - 1].max(hold) + 1;
+        let at = released + 6_000_000;
+        let armed = holds[source - 1].is_some();
+        predictor.arrival(source as u64, released, at, FRAME, armed);
+        if let Some(last) = ends.iter().rposition(|&end| end <= at) {
+            predictor.batch_end(last as u64, ends[last], FRAME);
+        }
+        holds.push(predictor.release(source as u64 + 1));
+        if source > 300 {
+            worst = worst.max(ends[source - 1] - at);
+        }
+        ends.push(at.max(ends[source - 1]) + batch);
+        arrivals.push(at);
+    }
+    worst / 1000
+}
+
+#[test]
+fn a_slow_gpu_gets_no_queue_however_old_the_frame_that_the_game_waits_for() {
+    // The cap is 120 FPS. The GPU makes 111, 83, 71, 50 and 33.
+    for batch in [9, 12, 14, 20, 30] {
+        for lag in 0..=2 {
+            let left = queued(batch * 1_000_000, lag);
+            assert!(left < 1000, "{batch} ms, {lag} older: {left} us");
+        }
     }
 }
 

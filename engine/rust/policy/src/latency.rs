@@ -86,10 +86,14 @@ impl Predictor {
 
     // Only a frame released by a prediction moves the bias. Otherwise the
     // error would not depend on it, and it would run to its clamp.
+    //
+    // A game can wait for a frame that is up to three presents old. The bias
+    // then holds the time of those frames, as long as they really take. At
+    // the GPU's limit that is longer than the cap's interval.
     fn resolve(&mut self, end: i64, arrival: Arrival, frame: i64) {
         if arrival.held {
             self.bias += (end - arrival.at - self.gpu_deviation) / 8;
-            self.bias = self.bias.clamp(-3 * frame, 3 * frame);
+            self.bias = self.bias.clamp(-3 * frame, 3 * self.period.max(frame));
         }
     }
 
@@ -98,7 +102,9 @@ impl Predictor {
             return;
         }
         if let Some((last, at)) = self.last {
-            let bound = |v: i64| v.max(MS).min(3 * frame_ns);
+            // A pause cannot move the period arbitrarily.
+            let longest = 3 * self.period.max(frame_ns);
+            let bound = |v: i64| v.max(MS).min(longest);
             let interval = bound((end_ns - at) / (source - last) as i64);
             // Only saturated frames measure the batch period, so the
             // prediction never measures its own hold.

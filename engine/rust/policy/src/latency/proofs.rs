@@ -39,11 +39,11 @@ fn any_predictor() -> Predictor {
         }
     }
     Predictor {
-        period: any_between(1, 3 * FRAME),
-        gpu_deviation: any_between(0, 3 * FRAME),
+        period: any_between(1, FAR),
+        gpu_deviation: any_between(0, FAR),
         cpu: any_between(-FAR, FAR),
         cpu_deviation: any_between(0, 2 * FAR),
-        bias: any_between(-3 * FRAME, 3 * FRAME),
+        bias: any_between(-3 * FRAME, 3 * FAR),
         last: kani::any::<bool>().then(|| (any_up_to(1 << 60), any_between(0, FAR))),
         arrivals,
         next: any_up_to(7) as usize,
@@ -51,11 +51,11 @@ fn any_predictor() -> Predictor {
 }
 
 fn fine(p: &Predictor) -> bool {
-    (1..=3 * FRAME).contains(&p.period)
-        && (0..=3 * FRAME).contains(&p.gpu_deviation)
+    (1..=FAR).contains(&p.period)
+        && (0..=FAR).contains(&p.gpu_deviation)
         && (-FAR..=FAR).contains(&p.cpu)
         && (0..=2 * FAR).contains(&p.cpu_deviation)
-        && (-3 * FRAME..=3 * FRAME).contains(&p.bias)
+        && (-3 * FRAME..=3 * FAR).contains(&p.bias)
         && p.next < 8
 }
 

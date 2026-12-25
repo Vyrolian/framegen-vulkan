@@ -87,7 +87,9 @@ If the GPU is the limit, the game should arrive when the GPU gets free, not when
 
 The output worker reports when a batch finished: when its wait for the generated images had to block, the return of that wait is the end of the batch. State: `period` (starts at the cap interval), `gpu_dev`, `cpu`, `cpu_dev`, `bias` (all start at zero), the last batch end, and the last eight arrivals.
 
-`bound(v) = clamp(v, 1 ms, 3 * interval)`
+`frame = max(period, interval)` is how long a frame really takes. At the GPU's limit that is longer than the cap's interval.
+
+`bound(v) = clamp(v, 1 ms, 3 * frame)`, with the period before the change
 
 **A batch end** of source `n` at time `end`, newer than the last one `(m, at)`:
 
@@ -113,8 +115,10 @@ if the last batch end is source n - 1: resolve it
 **Resolving** compares a batch end with the arrival after it, only if a prediction released that frame:
 
 ```text
-bias = clamp(bias + (end - arrival - gpu_dev) / 8, -3 * interval, 3 * interval)
+bias = clamp(bias + (end - arrival - gpu_dev) / 8, -3 * interval, 3 * frame)
 ```
+
+A game does not always wait for its latest present. Cyberpunk 2077 without Reflex waits for one that is two presents older. The hold of that present then decides when a frame two later arrives, and the bias settles at two frames more. So its upper limit has to follow the real length of a frame, not the cap: with a cap of 120, three intervals are 25 ms, less than two frames below 80 FPS. The game would be released too early, and frames would queue up.
 
 **The hold** for the next source `n`, given the last batch end `(m, end)`, if `m + 4 >= n`:
 

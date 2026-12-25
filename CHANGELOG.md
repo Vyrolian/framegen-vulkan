@@ -2,6 +2,10 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
+## Unreleased
+
+- **Less input lag without Reflex when the GPU is much slower than the FPS limit:** games that wait for an older frame themselves, such as Cyberpunk 2077, were released too early below about two thirds of the limit, and frames queued up. The limit is the FPS cap, or the refresh rate divided by the multiplier. In a test program on an RTX 4060 Laptop GPU with a limit of 120, a frame goes to the screen 27 instead of 32 ms after it starts at 65 FPS, and 32 instead of 43 ms at 54 FPS. This costs about 1 % FPS. With Reflex nothing changes.
+
 ## 2.4.0
 
 - **Less input lag in native Vulkan games without Reflex:** the renderer now waits before the game reads its input, not after. This works on Wayland and X11, and for games that do not wait for anything themselves. In a test program on an RTX 4060 Laptop GPU a frame goes to the screen 35 instead of 52 ms after it starts at about 50 FPS with a full GPU, 19 instead of 26 ms at about 95, and 11 instead of 15 ms at a limit of 120 with an idle GPU. Stutters caused by the CPU show more than before, as they do with Reflex. It needs an FPS cap or a known refresh rate. `FGVK_HOLD=acquire` brings the old behaviour back. D3D games and games that Reflex holds are not affected.

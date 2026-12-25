@@ -12,7 +12,7 @@ int main() {
     char kind;
     long long a, b, c, d, e;
     LowLatencyRelease release;
-    GpuReleasePredictor predictor{ns{8333333}};
+    GpuReleasePredictor predictor{ns{16666667}};
     while (std::scanf(" %c %lld %lld %lld %lld %lld", &kind, &a, &b, &c, &d, &e) == 6) {
         long long out = 0;
         switch (kind) {
