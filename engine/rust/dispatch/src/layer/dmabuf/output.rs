@@ -10,7 +10,6 @@ use super::{
 use crate::private::Private;
 use ash::vk::{self, Result as Status};
 use std::{
-    io::Write,
     os::fd::{FromRawFd, OwnedFd},
     ptr, slice,
     sync::{atomic::Ordering::SeqCst, Arc, Mutex, PoisonError},
@@ -139,8 +138,7 @@ impl Output {
         transport.wire.activate();
         output.state().committing = true;
         transport.committing.fetch_add(1, SeqCst);
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: DMA-BUF output images={} width={} height={} modifier={:#018x}",
             setup.count,
             setup.extent.width,
@@ -422,8 +420,7 @@ impl Drop for Output {
         self.stop();
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         if state.point != 0 {
-            let _ = writeln!(
-                std::io::stderr(),
+            log!(
                 "framegen-vulkan: DMA-BUF commits={} reused={} unavailable={}",
                 state.point,
                 state.reused,

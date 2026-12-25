@@ -23,7 +23,7 @@ pub(in crate::layer) use live::Profiles;
 pub(super) use live::{Handed, Live, Turn};
 pub(super) mod color;
 use color::Color;
-use std::{io::Write, mem, ptr};
+use std::{mem, ptr};
 
 use crate::backend::{Algorithm, Options, Support};
 
@@ -182,13 +182,11 @@ pub(super) struct Overlap {
 
 impl Overlap {
     pub(super) fn report(self) {
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: copies queued before batch completion={}",
             self.queued
         );
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: first copies completed before batch end={} timeouts={}",
             self.completed,
             self.timeouts
@@ -496,15 +494,12 @@ impl Generator {
             // exchange keeps its images longer than the context.
             unsafe { backend::attach(&request, options) }
         })?;
-        let _ = writeln!(
-            std::io::stderr(),
-            "framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={}",
+        log!("framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={}",
             color.encoding,
             fp16,
             matches!(options.algorithm, Algorithm::Lossless(_)),
             if factory.families.caller { "caller" } else { "private" },
-            factory.private.copies()
-        );
+            factory.private.copies());
         Ok(context)
     }
 
@@ -542,7 +537,7 @@ impl Generator {
         };
         if crate::transport::allocation_error(status) {
             // Neither submit was accepted. Keep the old source cursor.
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: source allocation failed before submission, presenting real frames");
+            log!("framegen-vulkan: source allocation failed before submission, presenting real frames");
             return Ok(None);
         }
         status.result()?;
@@ -559,10 +554,7 @@ impl Generator {
                     return Err(FAILED);
                 }
                 count = 0;
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "framegen-vulkan: rejected batch abandoned source={signal}"
-                );
+                log!("framegen-vulkan: rejected batch abandoned source={signal}");
                 released
             }
             Err(error)
@@ -706,7 +698,7 @@ impl Generator {
             Ok(value) if value == signal => {
                 self.release = value;
                 self.inputs += 1;
-                let _ = writeln!(std::io::stderr(), "framegen-vulkan: provider rejected before submission, abandoned source={value}");
+                log!("framegen-vulkan: provider rejected before submission, abandoned source={value}");
             }
             Ok(_) => return Err(FAILED),
             Err(vk::Result::ERROR_DEVICE_LOST) => return Err(vk::Result::ERROR_DEVICE_LOST),
@@ -719,10 +711,7 @@ impl Generator {
                     // SAFETY: the caller holds access to its live queue.
                     unsafe { d.queue_wait_idle(queue)? };
                 }
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "framegen-vulkan: provider quarantined until swapchain retirement"
-                );
+                log!("framegen-vulkan: provider quarantined until swapchain retirement");
             }
         }
         Ok(())
@@ -733,8 +722,7 @@ impl Generator {
         unsafe {
             if let Some(context) = self.context {
                 context.close();
-                let _ = writeln!(
-                    std::io::stderr(),
+                log!(
                     "framegen-vulkan: provider inputs={} generated={} release={}",
                     self.inputs,
                     self.generated,
@@ -742,8 +730,7 @@ impl Generator {
                 );
             }
             if self.caller_sources != 0 {
-                let _ = writeln!(
-                    std::io::stderr(),
+                log!(
                     "framegen-vulkan: caller source copies={}",
                     self.caller_sources
                 );

@@ -7,7 +7,6 @@
 //! Nothing here frees on drop. Only the owner can know that the GPU is done,
 //! and after a failed wait it has to leak instead.
 use ash::vk;
-use std::io::Write;
 
 type Result<T> = std::result::Result<T, vk::Result>;
 
@@ -198,8 +197,7 @@ impl Handles {
 impl Drop for Handles {
     fn drop(&mut self) {
         if !self.0.is_empty() {
-            let _ = writeln!(
-                std::io::stderr(),
+            log!(
                 "framegen-vulkan: leaked {} Vulkan objects that the GPU may still use",
                 self.0.len()
             );

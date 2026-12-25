@@ -8,10 +8,7 @@
 use super::{contain, dispatch_key, mem, vk, Handle, Status, FAILED, INSTANCES};
 use ash::vk::StructureType as Tag;
 use fgvk_policy::profile::Output;
-use std::{
-    io::Write,
-    sync::{Once, OnceLock},
-};
+use std::sync::{Once, OnceLock};
 
 const TIMING: Tag = Tag::from_raw(1_000_208_008);
 
@@ -134,10 +131,7 @@ pub(super) unsafe extern "system" fn capabilities(
             if status == Status::SUCCESS && withhold(&mut *caps) {
                 static REPORTED: Once = Once::new();
                 REPORTED.call_once(|| {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "framegen-vulkan: optional present timing withheld from the game"
-                    );
+                    log!("framegen-vulkan: optional present timing withheld from the game");
                 });
             }
             status

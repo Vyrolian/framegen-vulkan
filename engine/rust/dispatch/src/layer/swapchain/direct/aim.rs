@@ -7,7 +7,7 @@
 //! outputs carry no time and follow the worker's own pacing, unless
 //! FGVK_VRR_DISPLAY_TIMES=1 asks for their slot plus one output step.
 mod clocks;
-use super::{output::id::Timing, slots::Slots, vk, Result, Status, Write, FAILED};
+use super::{output::id::Timing, slots::Slots, vk, Result, Status, FAILED};
 use crate::{
     host::Host,
     layer::surface::{self, Refresh},
@@ -86,8 +86,7 @@ impl Aim {
             first_ns: None,
             unfixed: std::env::var_os("FGVK_VRR_DISPLAY_TIMES").is_some_and(|v| v == "1"),
         };
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: commit timing available, FIFO outputs carry their display time{}",
             if aim.unfixed { ", with VRR too" } else { "" }
         );

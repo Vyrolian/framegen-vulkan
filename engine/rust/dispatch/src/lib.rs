@@ -2,22 +2,27 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Layer ABI helpers. No linked Vulkan loader or global layer state.
+
+/// One line in the game's log. Unlike `eprintln`, a closed one is no error.
+macro_rules! log {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
+
 pub mod acquire;
-#[cfg(feature = "backend-probe")]
 pub mod backend;
 pub mod copy;
 pub mod device;
 mod device_sizes;
 pub mod extensions;
 mod features;
-#[cfg(feature = "layer-probe")]
 mod feed;
 pub mod handles;
-#[cfg(feature = "layer-probe")]
 mod hold;
 pub mod host;
 pub mod images;
-#[cfg(feature = "layer-probe")]
 pub mod layer;
 pub mod layout;
 pub mod loader;
@@ -26,7 +31,6 @@ pub mod present;
 pub mod private;
 pub mod queues;
 pub mod registry;
-#[cfg(feature = "layer-probe")]
 mod release;
 pub mod transport;
 pub mod wsi;

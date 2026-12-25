@@ -256,7 +256,6 @@ unsafe fn blit(
 /// # Safety
 /// Record on graphics with one or two distinct, writable history images.
 /// All images support a full-extent blit and the source starts in GENERAL.
-#[cfg(any(feature = "layer-probe", feature = "driver-probe", test))]
 pub unsafe fn source(
     device: &ash::Device,
     command: vk::CommandBuffer,

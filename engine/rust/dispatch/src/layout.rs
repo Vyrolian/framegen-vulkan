@@ -92,7 +92,6 @@ impl Layouts {
         self.active.load(Acquire)
     }
 
-    #[cfg(feature = "layer-probe")]
     pub(crate) fn usage(&self, image: vk::Image) -> Result<Option<vk::ImageUsageFlags>, Status> {
         if !self.active() {
             return Ok(None);

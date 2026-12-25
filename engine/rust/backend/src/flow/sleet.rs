@@ -5,6 +5,7 @@
 //! camera motion, and a separate model that finds and restores the interface.
 use super::*;
 use crate::graph::Batch;
+use Sampler::{Edge, Nearest};
 
 const LEVELS: usize = 7;
 const QUARTER: usize = 2;
@@ -17,14 +18,34 @@ const STRIDE: u32 = 4;
 /// What the synthesis counts in, whatever the size of the pictures is.
 const UNITS: vk::Extent2D = extent(2560, 1440);
 
-struct Chain {
+/// The graph under construction, and what its passes depend on.
+struct Chain<'a> {
     graph: Graph<&'static str>,
+    settings: &'a Settings,
     fast: bool,
     /// The pictures have more than 8 bits.
     high: bool,
+    /// One output for each pair. It is always the midpoint. More outputs must
+    /// agree with each other, so all of them leave the midpoint corrections
+    /// out.
+    single: bool,
 }
 
-impl Chain {
+impl<'a> Chain<'a> {
+    fn new(settings: &'a Settings, fast: bool) -> Self {
+        Self {
+            graph: Graph::new(
+                settings.extent,
+                settings.encoding.format(),
+                settings.destinations,
+            ),
+            settings,
+            fast,
+            high: settings.encoding != Encoding::Sdr8,
+            single: settings.outputs == 1,
+        }
+    }
+
     /// The fast model's own variant of a shader.
     fn quick(&self, full: &'static str, fast: &'static str) -> &'static str {
         if self.fast {
@@ -66,9 +87,8 @@ impl Chain {
         constants: Constants,
         groups: vk::Extent2D,
     ) -> usize {
-        let program = name;
         self.graph.pass(Pass {
-            program,
+            program: name,
             sampled: bind.sampled.to_vec(),
             storage: bind.storage.to_vec(),
             rewrites: false,
@@ -97,340 +117,391 @@ impl Chain {
     fn scratch(&mut self, extent: vk::Extent2D, format: vk::Format) -> Image {
         self.graph.image(extent, format, Origin::Scratch)
     }
+
+    /// The slot of the previous source keeps its own batch's results.
+    fn kept(&mut self, extent: vk::Extent2D, format: vk::Format) -> Image {
+        self.graph.image(extent, format, Origin::Cleared(0))
+    }
+
+    fn kept_twice(&mut self, extent: vk::Extent2D, format: vk::Format) -> [Image; 2] {
+        [(); 2].map(|()| self.kept(extent, format))
+    }
+
+    /// Interface detection works on 32×32 blocks of the pictures.
+    fn hud(&self) -> vk::Extent2D {
+        blocks(self.settings.extent, 32, 32)
+    }
+}
+
+const TOP: usize = LEVELS - 1;
+
+const fn level(level: usize) -> vk::Extent2D {
+    extent(FLOW.width >> level, FLOW.height >> level)
+}
+
+/// Blocks of 8×8 in a level.
+fn tiles(i: usize) -> vk::Extent2D {
+    blocks(level(i), 8, 8)
+}
+
+/// What the passes hand to each other. Pairs belong to the two sources.
+struct Images {
+    luma: [Vec<Image>; 2],
+    corners: [Image; 2],
+    centers: [Image; 2],
+    /// The search's results and starts, from the quarter level on.
+    raw: Vec<Image>,
+    predicted: Vec<Image>,
+    /// The next pair's search reads this field before the filter replaces it.
+    filtered: Image,
+    fine: Image,
+    midpoint: Image,
+    patch_motion: Image,
+    dense: Image,
+    competing: Image,
+    /// Two planes of 321×181 vertices, or for exposure changes one of them
+    /// and an 82×92 surface lattice.
+    light: Image,
+    flags: Image,
+    matte: Image,
+    /// The sources without the interface. The older one keeps its copy from
+    /// the last pair, so only the newer one is copied as a whole.
+    clean: [Image; 2],
+    /// Until both sources took part in a pair, more than one came since.
+    since: Image,
+    /// Only for the check of the fitted motion.
+    details: Option<[Image; 2]>,
+    structure: Image,
+}
+
+impl Images {
+    /// `checked`: the fitted motion gets checked.
+    fn new(c: &mut Chain<'_>, checked: bool) -> Self {
+        let source = c.settings.extent;
+        let quarter = level(QUARTER);
+        let picture = if c.high { HIGH } else { LOW };
+        Self {
+            luma: [(); 2].map(|()| (1..LEVELS).map(|i| c.kept(level(i), BYTE)).collect()),
+            corners: c.kept_twice(extent(quarter.width / 2 + 1, quarter.height / 2 + 1), LOW),
+            centers: c.kept_twice(quarter, LOW),
+            raw: (QUARTER..=TOP)
+                .map(|i| c.scratch(tiles(i), VECTOR))
+                .collect(),
+            predicted: (QUARTER..TOP)
+                .map(|i| c.scratch(tiles(i), VECTOR))
+                .collect(),
+            filtered: c.kept(tiles(QUARTER), VECTOR),
+            fine: c.scratch(tiles(1), VECTOR),
+            midpoint: c.scratch(tiles(1), HIGH),
+            patch_motion: c.scratch(blocks(quarter, STRIDE, STRIDE), HIGH),
+            dense: c.scratch(quarter, HIGH),
+            competing: c.scratch(quarter, HIGH),
+            light: c.scratch(extent(2 * 321, 181), vk::Format::R32G32B32A32_SFLOAT),
+            flags: c.kept(c.hud(), vk::Format::R32_UINT),
+            matte: c.kept(blocks(source, 2, 2), LOW),
+            clean: c.kept_twice(source, picture),
+            since: c
+                .graph
+                .image(extent(1, 1), vk::Format::R32_UINT, Origin::Cleared(1)),
+            details: checked.then(|| c.kept_twice(extent(321, 181), vk::Format::R32_SFLOAT)),
+            structure: c.scratch(extent(288, 3), vk::Format::R32G32B32A32_SFLOAT),
+        }
+    }
+
+    fn luma(&self, slot: usize, level: usize) -> Image {
+        self.luma[slot][level - 1]
+    }
 }
 
 /// `wide`: the device has workgroups of 512 invocations.
 pub fn build(settings: &Settings, fast: bool, wide: bool) -> Result<Graph<&'static str>> {
-    let source = settings.extent;
-    // Interface detection works on 32×32 blocks of the pictures.
-    let hud = blocks(source, 32, 32);
-    let high = settings.encoding != Encoding::Sdr8;
-    let picture = if high { HIGH } else { LOW };
-    let mut c = Chain {
-        graph: Graph::new(
-            settings.extent,
-            settings.encoding.format(),
-            settings.destinations,
-        ),
-        fast,
-        high,
-    };
-    let level = |level: usize| extent(FLOW.width >> level, FLOW.height >> level);
-    let tiles = |i: usize| blocks(level(i), 8, 8);
-    let quarter = level(QUARTER);
-    let half_tiles = tiles(1);
-    let patches = blocks(quarter, STRIDE, STRIDE);
+    let mut c = Chain::new(settings, fast);
+    // The full model keeps other values where this check leaves its own.
+    let i = Images::new(&mut c, fast && wide);
+    let motion = settings.halves("motion_weights_fp32", "motion_weights_fp16");
+    let confidence = settings.halves("confidence_weights_fp32", "confidence_weights_fp16");
+    let weights = Constants::Tables(c.graph.table(&table(motion)?), 2);
+    c.graph.table(&table(confidence)?);
 
-    // The slot of the previous source keeps its own batch's results.
-    let kept = Origin::Cleared(0);
-    let luma = [(); 2].map(|()| -> Vec<Image> {
-        let levels = (1..LEVELS).map(|i| c.graph.image(level(i), BYTE, kept));
-        levels.collect()
-    });
-    let luma = |slot: usize, level: usize| luma[slot][level - 1];
-    let samples = extent(quarter.width / 2 + 1, quarter.height / 2 + 1);
-    let corners = [(); 2].map(|()| c.graph.image(samples, LOW, kept));
-    let centers = [(); 2].map(|()| c.graph.image(quarter, LOW, kept));
-    let top = LEVELS - 1;
-    let raw: Vec<_> = (QUARTER..=top)
-        .map(|i| c.scratch(tiles(i), VECTOR))
-        .collect();
-    let predicted: Vec<_> = (QUARTER..top)
-        .map(|i| c.scratch(tiles(i), VECTOR))
-        .collect();
-    // The next pair's search reads this field before the filter replaces it.
-    let filtered = c.graph.image(tiles(QUARTER), VECTOR, kept);
-    let fine = c.scratch(half_tiles, VECTOR);
-    let midpoint = c.scratch(half_tiles, HIGH);
-    let patch_motion = c.scratch(patches, HIGH);
-    let dense = c.scratch(quarter, HIGH);
-    let competing = c.scratch(quarter, HIGH);
-    // Two planes of 321×181 vertices, or for exposure changes one of them
-    // and an 82×92 surface lattice.
-    let light = c.scratch(extent(2 * 321, 181), vk::Format::R32G32B32A32_SFLOAT);
-    let flags = c.graph.image(hud, vk::Format::R32_UINT, kept);
-    let matte = c.graph.image(blocks(source, 2, 2), LOW, kept);
-    // The sources without the interface, by slot. The older one keeps its
-    // copy from the last pair, so only the newer one is copied as a whole.
-    // Until both took part in a pair, more than one source came since.
-    let clean = [(); 2].map(|()| c.graph.image(source, picture, kept));
-    let since = c
-        .graph
-        .image(extent(1, 1), vk::Format::R32_UINT, Origin::Cleared(1));
-    let first_table = {
-        let motion = settings.halves("motion_weights_fp32", "motion_weights_fp16");
-        let confidence = settings.halves("confidence_weights_fp32", "confidence_weights_fp16");
-        let first = c.graph.table(&table(motion)?);
-        c.graph.table(&table(confidence)?);
-        first
-    };
-    let weights = Constants::Tables(first_table, 2);
+    read_source(&mut c, &i);
+    let beside = find_interface(&mut c, &i);
+    search(&mut c, &i);
+    // The coarse levels of the search are too small to fill the GPU. The
+    // passes beside them need no motion, so each runs together with one of
+    // these steps.
+    for (batch, pass) in c.graph.pair.iter_mut().zip(beside) {
+        batch.push(pass);
+    }
+    refine(&mut c, &i, weights);
+    let commands = fit(&mut c, &i);
+    for index in 0..settings.destinations {
+        synthesize(&mut c, &i, index, commands);
+    }
+    Ok(c.graph)
+}
+
+/// The pyramid and the colors of each new source.
+fn read_source(c: &mut Chain<'_>, i: &Images) {
     let none = Constants::None;
-    use Sampler::{Edge, Nearest};
-
     let step = alternate(|new| {
         let storage = [
-            luma(new, 1),
-            luma(new, 2),
-            luma(new, 3),
-            corners[new],
-            centers[new],
+            i.luma(new, 1),
+            i.luma(new, 2),
+            i.luma(new, 3),
+            i.corners[new],
+            i.centers[new],
         ];
         let bind = Bind {
             sampled: &[new],
             storage: &storage,
         };
-        c.pass("half_luma", bind, &[Edge], none, blocks(quarter, 16, 8))
+        let groups = blocks(level(QUARTER), 16, 8);
+        c.pass("half_luma", bind, &[Edge], none, groups)
     });
     let bind = Bind {
         sampled: &[],
-        storage: &[since],
+        storage: &[i.since],
     };
     let count = c.pass("hud_count", bind, &[], none, extent(1, 1));
     c.graph.passes[count].rewrites = true;
     c.graph.source.push(vec![step, vec![count]]);
     let down = alternate(|new| {
         let bind = Bind {
-            sampled: &[luma(new, 3)],
-            storage: &[luma(new, 4), luma(new, 5), luma(new, 6)],
+            sampled: &[i.luma(new, 3)],
+            storage: &[i.luma(new, 4), i.luma(new, 5), i.luma(new, 6)],
         };
-        c.pass(
-            "down_luma3",
-            bind,
-            &[Nearest],
-            none,
-            blocks(level(4), 16, 16),
-        )
+        let groups = blocks(level(4), 16, 16);
+        c.pass("down_luma3", bind, &[Nearest], none, groups)
     });
-
     let mut levels = vec![down];
-    // The full model keeps other values where this check leaves its own.
-    let details = (fast && wide).then(|| {
-        let details = [(); 2].map(|()| {
-            c.graph
-                .image(extent(321, 181), vk::Format::R32_SFLOAT, kept)
-        });
-        let detail = alternate(|new| {
+    if let Some(details) = i.details {
+        levels.push(alternate(|new| {
             let bind = Bind {
-                sampled: &[luma(new, 1)],
+                sampled: &[i.luma(new, 1)],
                 storage: &[details[new]],
             };
             let pass = c.pass("vertex_detail", bind, &[Nearest], none, extent(21, 23));
             c.graph.passes[pass].fractions = true;
             pass
-        });
-        levels.push(detail);
-        details
-    });
+        }));
+    }
     c.graph.source.push(levels);
-    let mut pair: Vec<Batch> = Vec::new();
-    // Motion and lighting keep the original pair. Synthesis projects the
-    // cleaned one, which every output shares.
+}
+
+/// Four steps that need no motion, in their order. The motion and the
+/// lighting use the original pair. The synthesis projects the cleaned one,
+/// which every output shares.
+fn find_interface(c: &mut Chain<'_>, i: &Images) -> [Step; 4] {
+    let (none, hud) = (Constants::None, c.hud());
     let detect = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new, since],
-            storage: &[flags, clean[1 - new], clean[new], matte],
+            sampled: &[1 - new, new, i.since],
+            storage: &[i.flags, i.clean[1 - new], i.clean[new], i.matte],
         };
         c.rewrite(c.picture("hud_detect_kept"), bind, Nearest, none, hud)
     });
-    let name = c.picture(settings.halves("hud_infer", "hud_infer_fp16"));
+    let name = c.picture(c.settings.halves("hud_infer", "hud_infer_fp16"));
     let infer = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new, flags],
-            storage: &[clean[1 - new], clean[new], matte],
+            sampled: &[1 - new, new, i.flags],
+            storage: &[i.clean[1 - new], i.clean[new], i.matte],
         };
         c.rewrite(name, bind, Nearest, none, hud)
     });
     let fill = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new, flags, matte],
-            storage: &[clean[1 - new], clean[new], since],
+            sampled: &[1 - new, new, i.flags, i.matte],
+            storage: &[i.clean[1 - new], i.clean[new], i.since],
         };
         c.rewrite(c.picture("hud_fill_kept"), bind, Nearest, none, hud)
     });
-    let structure = c.scratch(extent(288, 3), vk::Format::R32G32B32A32_SFLOAT);
     let compare = alternate(|new| {
         let bind = Bind {
-            sampled: &[centers[1 - new], centers[new]],
-            storage: &[structure],
+            sampled: &[i.centers[1 - new], i.centers[new]],
+            storage: &[i.structure],
         };
-        let groups = extent(288, 1);
-        c.pass("compare_structure", bind, &[Edge], none, groups)
+        c.pass("compare_structure", bind, &[Edge], none, extent(288, 1))
     });
-    for i in (QUARTER..=top).rev() {
-        let name = if i == top {
+    [detect, compare, infer, fill]
+}
+
+/// Search from the coarsest level down to the quarter one. Each level starts
+/// where the one above it ended.
+fn search(c: &mut Chain<'_>, i: &Images) {
+    let none = Constants::None;
+    for l in (QUARTER..=TOP).rev() {
+        let name = if l == TOP {
             "coarse_wide_search"
         } else {
-            settings.halves("half_search", "half_search_fp16")
+            c.settings.halves("half_search", "half_search_fp16")
         };
-        let to = raw[i - QUARTER];
-        let start = (i < top).then(|| predicted[i - QUARTER]);
+        let to = i.raw[l - QUARTER];
         let step = alternate(|new| {
-            let mut sampled = vec![luma(new, i), luma(1 - new, i)];
-            if let Some(start) = start {
-                sampled.extend([start, filtered]);
+            let mut sampled = vec![i.luma(new, l), i.luma(1 - new, l)];
+            if l < TOP {
+                sampled.extend([i.predicted[l - QUARTER], i.filtered]);
             }
             let bind = Bind {
                 sampled: &sampled,
                 storage: &[to],
             };
-            c.pass(name, bind, &[Nearest], none, tiles(i))
+            c.pass(name, bind, &[Nearest], none, tiles(l))
         });
-        pair.push(vec![step]);
-        if i > QUARTER {
+        c.graph.pair.push(vec![step]);
+        if l > QUARTER {
             let step = alternate(|new| {
                 let bind = Bind {
-                    sampled: &[luma(new, i), luma(1 - new, i), to],
-                    storage: &[predicted[i - 1 - QUARTER]],
+                    sampled: &[i.luma(new, l), i.luma(1 - new, l), to],
+                    storage: &[i.predicted[l - 1 - QUARTER]],
                 };
-                let groups = blocks(tiles(i - 1), 4, 4);
+                let groups = blocks(tiles(l - 1), 4, 4);
                 c.pass("coarse_scale", bind, &[Nearest], none, groups)
             });
-            pair.push(vec![step]);
+            c.graph.pair.push(vec![step]);
         }
     }
-    // The coarse levels of the search are too small to fill the GPU. The passes
-    // beside them need no motion, so each runs together with one of these steps.
-    for (batch, pass) in pair.iter_mut().zip([detect, compare, infer, fill]) {
-        batch.push(pass);
-    }
+}
+
+/// From the search's blocks to one vector for each cell of the quarter level,
+/// with a second one where two layers meet.
+fn refine(c: &mut Chain<'_>, i: &Images, weights: Constants) {
+    let none = Constants::None;
+    let quarter = level(QUARTER);
+    let luma = |new: usize, level: usize| [i.luma(1 - new, level), i.luma(new, level)];
+
     let bind = Bind {
-        sampled: &[raw[0]],
-        storage: &[filtered],
+        sampled: &[i.raw[0]],
+        storage: &[i.filtered],
     };
     let groups = blocks(tiles(QUARTER), 16, 4);
     let step = vec![c.pass("coarse_filter", bind, &[Nearest], none, groups)];
-    pair.push(vec![step]);
+    c.graph.pair.push(vec![step]);
+
     // One group for each 32-pixel search block. It splits the block where a
     // followed character shares it with the background.
     let name = c.quick("fine_search", "fine_search_fast");
     let step = alternate(|new| {
+        let [_, latest] = luma(new, QUARTER);
         let bind = Bind {
-            sampled: &[luma(new, QUARTER), filtered, centers[new], centers[1 - new]],
-            storage: &[fine],
+            sampled: &[latest, i.filtered, i.centers[new], i.centers[1 - new]],
+            storage: &[i.fine],
         };
-        c.pass(name, bind, &[Nearest], none, blocks(half_tiles, 2, 2))
+        c.pass(name, bind, &[Nearest], none, blocks(tiles(1), 2, 2))
     });
-    pair.push(vec![step]);
+    c.graph.pair.push(vec![step]);
+
     let name = c.quick("half_midpoint", "half_midpoint_fast");
     let step = alternate(|new| {
+        let [old, latest] = luma(new, 1);
         let bind = Bind {
-            sampled: &[luma(new, 1), luma(1 - new, 1), fine],
-            storage: &[midpoint],
+            sampled: &[latest, old, i.fine],
+            storage: &[i.midpoint],
         };
-        c.pass(name, bind, &[Nearest], none, blocks(half_tiles, 16, 8))
+        c.pass(name, bind, &[Nearest], none, blocks(tiles(1), 16, 8))
     });
-    pair.push(vec![step]);
+    c.graph.pair.push(vec![step]);
+
     let name = c.quick("full_fit_sdr8", "full_fit_sdr8_fast");
     let step = alternate(|new| {
-        let old = 1 - new;
+        let [old, latest] = luma(new, QUARTER);
         let bind = Bind {
-            sampled: &[luma(old, QUARTER), luma(new, QUARTER), midpoint, old, new],
-            storage: &[patch_motion, competing],
+            sampled: &[old, latest, i.midpoint, 1 - new, new],
+            storage: &[i.patch_motion, i.competing],
         };
-        c.pass(name, bind, &[Nearest], none, blocks(patches, 16, 8))
+        let groups = blocks(blocks(quarter, STRIDE, STRIDE), 16, 8);
+        c.pass(name, bind, &[Nearest], none, groups)
     });
-    pair.push(vec![step]);
-    let name = settings.halves("aggregate_motion_trust", "aggregate_motion_trust_fp16");
+    c.graph.pair.push(vec![step]);
+
+    let name = c
+        .settings
+        .halves("aggregate_motion_trust", "aggregate_motion_trust_fp16");
     let step = alternate(|new| {
-        let old = 1 - new;
+        let ([old, latest], [old_half, latest_half]) = (luma(new, QUARTER), luma(new, 1));
         let bind = Bind {
-            sampled: &[
-                luma(old, QUARTER),
-                luma(new, QUARTER),
-                patch_motion,
-                luma(old, 1),
-                luma(new, 1),
-            ],
-            storage: &[dense],
+            sampled: &[old, latest, i.patch_motion, old_half, latest_half],
+            storage: &[i.dense],
         };
         c.pass(name, bind, &BOTH, weights, blocks(quarter, 64, 8))
     });
-    pair.push(vec![step]);
+    c.graph.pair.push(vec![step]);
 
-    let layers = alternate(|new| {
+    let step = alternate(|new| {
         let bind = Bind {
-            sampled: &[centers[1 - new], centers[new], dense, structure],
-            storage: &[competing],
+            sampled: &[i.centers[1 - new], i.centers[new], i.dense, i.structure],
+            storage: &[i.competing],
         };
         c.rewrite("choose_layer_measured", bind, Edge, none, extent(1, 1))
     });
-    pair.push(vec![layers]);
-    if !fast {
+    c.graph.pair.push(vec![step]);
+
+    if !c.fast {
         let step = alternate(|new| {
             let old = 1 - new;
+            let sampled = [
+                i.corners[old],
+                i.corners[new],
+                i.dense,
+                i.centers[old],
+                i.centers[new],
+            ];
             let bind = Bind {
-                sampled: &[
-                    corners[old],
-                    corners[new],
-                    dense,
-                    centers[old],
-                    centers[new],
-                ],
-                storage: &[competing],
+                sampled: &sampled,
+                storage: &[i.competing],
             };
             c.rewrite("estimate", bind, Edge, none, blocks(quarter, 32, 8))
         });
-        pair.push(vec![step]);
+        c.graph.pair.push(vec![step]);
     }
-    // One output per pair is always the midpoint. More outputs must agree
-    // with each other, so all of them leave the midpoint corrections out.
-    let single = settings.outputs == 1;
-    let name = if single {
+
+    let name = if c.single {
         c.quick("stroke_pan", "stroke_fast_pan")
     } else {
         c.quick("stroke", "stroke_fast")
     };
-    let stroke = alternate(|new| {
+    let step = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new, dense],
-            storage: &[competing],
+            sampled: &[1 - new, new, i.dense],
+            storage: &[i.competing],
         };
         c.rewrite(name, bind, Edge, none, blocks(UNITS, 64, 16))
     });
-    pair.push(vec![stroke]);
-    c.graph.pair = pair;
+    c.graph.pair.push(vec![step]);
+}
 
-    // At most one of these two writes the lattice, whichever the scene needs.
+/// Lay a lattice of vertices over the motion at the time of an output. The
+/// fast model also returns the table with the group counts for the variants
+/// of its synthesis, three words for each.
+fn fit(c: &mut Chain<'_>, i: &Images) -> Option<usize> {
     let time = Constants::Output;
-    let name = match (fast, single) {
+    // At most one of these two writes the lattice, whichever the scene needs.
+    let name = match (c.fast, c.single) {
         (true, true) => "fit_vertices_fast_pan",
         (true, false) => "fit_vertices_fast",
         (false, _) => "fit_vertices",
     };
     let bind = Bind {
-        sampled: &[dense, competing],
-        storage: &[light],
+        sampled: &[i.dense, i.competing],
+        storage: &[i.light],
     };
-    let vertices = c.pass(
-        name,
-        bind,
-        &[Edge],
-        time,
-        extent((321 * 181u32).div_ceil(128), 1),
-    );
+    let groups = extent((321 * 181u32).div_ceil(128), 1);
+    let vertices = c.pass(name, bind, &[Edge], time, groups);
     let relight = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new, dense, competing],
-            storage: &[light],
+            sampled: &[1 - new, new, i.dense, i.competing],
+            storage: &[i.light],
         };
         // 21×23 tiles of overlay vertices, then four scene vertices each.
-        c.pass(
-            "relight",
-            bind,
-            &BOTH,
-            time,
-            extent(21 * 23 + 82 * 92 / 4, 1),
-        )
+        let groups = extent(21 * 23 + 82 * 92 / 4, 1);
+        let pass = c.pass("relight", bind, &BOTH, time, groups);
+        c.graph.passes[pass].rewrites = true;
+        pass
     });
-    c.graph.passes[relight[0]].rewrites = true;
-    c.graph.passes[relight[1]].rewrites = true;
     let mut first = vec![vec![vertices]];
-    // Group counts for the variants of the synthesis, three words for each.
-    let commands = fast.then(|| {
+    let commands = c.fast.then(|| {
         let table = c.graph.table(&[0; 4 * 3]);
         let bind = Bind {
-            sampled: &[competing],
+            sampled: &[i.competing],
             storage: &[],
         };
         let write = Constants::Buffer(table);
@@ -439,19 +510,21 @@ pub fn build(settings: &Settings, fast: bool, wide: bool) -> Result<Graph<&'stat
         table
     });
     c.graph.shared = vec![first, vec![relight]];
-    if let Some(details) = details {
+    if let Some(details) = i.details {
         let check = alternate(|new| {
+            let old = 1 - new;
+            let sampled = [
+                i.luma(old, 1),
+                i.luma(new, 1),
+                i.dense,
+                i.competing,
+                i.flags,
+                details[old],
+                details[new],
+            ];
             let bind = Bind {
-                sampled: &[
-                    luma(1 - new, 1),
-                    luma(new, 1),
-                    dense,
-                    competing,
-                    flags,
-                    details[1 - new],
-                    details[new],
-                ],
-                storage: &[light],
+                sampled: &sampled,
+                storage: &[i.light],
             };
             let index = c.pass("check_vertices", bind, &BOTH, time, extent(11, 12));
             let pass = &mut c.graph.passes[index];
@@ -461,10 +534,16 @@ pub fn build(settings: &Settings, fast: bool, wide: bool) -> Result<Graph<&'stat
         });
         c.graph.shared.push(vec![check]);
     }
+    commands
+}
 
-    // The variants of the synthesis and their commands, see draw_parts.glsl.
+/// A shader of the synthesis and its command, see draw_parts.glsl.
+type Variant = (&'static str, usize);
+
+/// Draw one output, halfway or at any other time, and put the interface back.
+fn synthesize(c: &mut Chain<'_>, i: &Images, index: usize, commands: Option<usize>) {
     // The full model has one shader for all pictures.
-    let middle: &[(_, usize)] = match (fast, single) {
+    let middle: &[Variant] = match (c.fast, c.single) {
         (false, true) => &[("synth_plain_evidence_pan", 0)],
         (false, false) => &[("synth_plain_evidence", 0)],
         (true, true) => &[
@@ -474,43 +553,48 @@ pub fn build(settings: &Settings, fast: bool, wide: bool) -> Result<Graph<&'stat
         ],
         (true, false) => &[("synth_plain_ordinary", 0), ("synth_plain_other", 3)],
     };
-    let timed: &[(_, usize)] = if fast {
+    let timed: &[Variant] = if c.fast {
         &[("synth_timed_ordinary", 0), ("synth_timed_other", 3)]
     } else {
         &[("synth_timed", 0)]
     };
-    for index in 0..settings.destinations {
-        let to = Graph::<&'static str>::destination(index);
-        let mut synthesize = |variants: &[(&'static str, usize)], constants| -> Vec<Batch> {
-            let steps = variants.iter().enumerate().map(|(i, &(name, command))| {
-                vec![alternate(|new| {
-                    let bind = Bind {
-                        sampled: &[clean[1 - new], clean[new], dense, competing, light],
-                        storage: &[to],
-                    };
-                    let name = c.picture(name);
-                    let pass = c.pass(name, bind, &BOTH, constants, blocks(UNITS, 64, 16));
-                    let pass = &mut c.graph.passes[pass];
-                    // A later one adds to the picture of the ones before.
-                    pass.rewrites = i > 0;
-                    pass.indirect = commands.map(|table| (table, command));
-                    c.graph.passes.len() - 1
-                })]
-            });
-            steps.collect()
-        };
-        let [mut halfway, mut between] = [synthesize(middle, none), synthesize(timed, time)];
-        let restore = alternate(|new| {
-            let bind = Bind {
-                sampled: &[1 - new, new, flags, clean[1 - new], clean[new]],
-                storage: &[to],
-            };
-            c.rewrite(c.picture("hud_restore"), bind, Nearest, time, hud)
+    let time = Constants::Output;
+    let to = Graph::<&'static str>::destination(index);
+    let mut draw = |variants: &[Variant], constants| -> Vec<Batch> {
+        let steps = variants.iter().enumerate().map(|(n, &(name, command))| {
+            let name = c.picture(name);
+            vec![alternate(|new| {
+                let bind = Bind {
+                    sampled: &[
+                        i.clean[1 - new],
+                        i.clean[new],
+                        i.dense,
+                        i.competing,
+                        i.light,
+                    ],
+                    storage: &[to],
+                };
+                let index = c.pass(name, bind, &BOTH, constants, blocks(UNITS, 64, 16));
+                let pass = &mut c.graph.passes[index];
+                // A later one adds to the picture of the ones before.
+                pass.rewrites = n > 0;
+                pass.indirect = commands.map(|table| (table, command));
+                index
+            })]
         });
-        halfway.push(vec![restore.clone()]);
-        between.push(vec![restore]);
-        c.graph.midpoint.push(halfway);
-        c.graph.finish.push(between);
-    }
-    Ok(c.graph)
+        steps.collect()
+    };
+    let [mut halfway, mut between] = [draw(middle, Constants::None), draw(timed, time)];
+    let hud = c.hud();
+    let restore = alternate(|new| {
+        let bind = Bind {
+            sampled: &[1 - new, new, i.flags, i.clean[1 - new], i.clean[new]],
+            storage: &[to],
+        };
+        c.rewrite(c.picture("hud_restore"), bind, Nearest, time, hud)
+    });
+    halfway.push(vec![restore.clone()]);
+    between.push(vec![restore]);
+    c.graph.midpoint.push(halfway);
+    c.graph.finish.push(between);
 }

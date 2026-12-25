@@ -7,7 +7,6 @@ mod timings;
 use ash::vk::{self, PresentModeKHR as Mode, Result as Status, StructureType as Tag};
 use std::{
     ffi::c_void,
-    io::Write,
     ptr, slice,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
@@ -87,10 +86,7 @@ pub(in crate::layer::swapchain::direct) struct Metadata {
 fn ignored(tag: Tag) {
     static REPORTED: AtomicBool = AtomicBool::new(false);
     if !REPORTED.swap(true, Relaxed) {
-        let _ = writeln!(
-            std::io::stderr(),
-            "framegen-vulkan: ignoring presentation extension {tag:?}"
-        );
+        log!("framegen-vulkan: ignoring presentation extension {tag:?}");
     }
 }
 

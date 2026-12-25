@@ -95,7 +95,6 @@ pub(crate) fn has(properties: &[vk::ExtensionProperties], name: &CStr) -> bool {
 }
 
 impl SurfaceSupport {
-    #[cfg(feature = "layer-probe")]
     pub(crate) fn requested(names: &Names<'_>) -> Option<Self> {
         if !names.has(SURFACE) {
             return None;
@@ -249,7 +248,6 @@ mod tests {
             .collect()
     }
 
-    #[cfg(feature = "layer-probe")]
     #[test]
     fn distinguish_no_surface_from_a_surface_needing_provisioning() {
         // SAFETY: the original list is empty, appended names are static.

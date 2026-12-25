@@ -10,7 +10,7 @@ name = "fgvk_rust"
 crate-type = ["cdylib"]
 
 [dependencies]
-fgvk-dispatch = { path = "../dispatch", features = ["layer-probe"] }
+fgvk-dispatch = { path = "../dispatch" }
 ash = { version = "0.38", default-features = false, features = ["debug"] }
 
 [lints]

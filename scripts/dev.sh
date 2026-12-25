@@ -64,7 +64,7 @@ check_rust_proofs() {
   local kani=(cargo kani --lib -Z stubbing -Z unstable-options --output-format terse --harness-timeout 60m)
   cd engine/rust
   "${kani[@]}" -p fgvk-policy --jobs "${FGVK_JOBS:-4}"
-  "${kani[@]}" -p fgvk-dispatch --features layer-probe --jobs "${FGVK_JOBS:-4}"
+  "${kani[@]}" -p fgvk-dispatch --jobs "${FGVK_JOBS:-4}"
 }
 
 check_deletes() {
@@ -119,7 +119,7 @@ check_device_create_sizes() {
 
 test_rust_renderer() {
   resolve_jobs
-  cargo test --locked --manifest-path engine/rust/Cargo.toml --features fgvk-dispatch/layer-probe --jobs "$jobs"
+  cargo test --locked --manifest-path engine/rust/Cargo.toml --jobs "$jobs"
 }
 
 # Each runs on its own, so one failure does not hide the others.

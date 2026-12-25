@@ -86,11 +86,11 @@ jobs:
         working-directory: engine/rust
         run: |
           cargo fmt --all --check
-          cargo clippy --locked --all-targets --target "${{ matrix.target }}" --features fgvk-dispatch/layer-probe -- -D warnings
+          cargo clippy --locked --all-targets --target "${{ matrix.target }}" -- -D warnings
 
       - name: Run the renderer tests
         working-directory: engine/rust
-        run: cargo test --locked --target "${{ matrix.target }}" --features fgvk-dispatch/layer-probe
+        run: cargo test --locked --target "${{ matrix.target }}"
 
   scripts:
     name: Launch, install and packaging scripts

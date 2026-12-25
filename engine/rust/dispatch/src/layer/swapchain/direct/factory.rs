@@ -5,7 +5,7 @@
 use super::{
     aim, dmabuf, generation, gpu, output, present, slots, support, vk, Arc, AtomicBool, Direct,
     Interrupt, Ordering, Pool, Private, Profiles, Result, Route, Scheduled, State, Status, Storage,
-    Worker, Write, FAILED, MUTABLE, PRESENT_ID2, PRESENT_TIMING, PRESENT_WAIT2, UNSUPPORTED,
+    Worker, FAILED, MUTABLE, PRESENT_ID2, PRESENT_TIMING, PRESENT_WAIT2, UNSUPPORTED,
 };
 use crate::{
     device::Created, feed::Feed, layout::Layouts, loader, private::Timeline, registry::Registry,
@@ -350,7 +350,7 @@ impl Factory {
             .as_ref()
             .is_none_or(generation::Setup::startable)
         {
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: this GPU or its driver cannot run the built-in optical flow, which needs Vulkan 1.3 and subgroups of 32. Select Lossless Scaling and restart the game");
+            log!("framegen-vulkan: this GPU or its driver cannot run the built-in optical flow, which needs Vulkan 1.3 and subgroups of 32. Select Lossless Scaling and restart the game");
             return Err(UNSUPPORTED);
         }
         if self.independent {
@@ -396,10 +396,7 @@ impl Factory {
     pub(super) fn foreign(&self, call: &present::Managed<'_>) -> bool {
         let foreign = self.independent && !self.queues.contains(&call.queue);
         if foreign && !self.foreign.swap(true, Ordering::AcqRel) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: the application presents from another queue family, continuing without frame generation"
-            );
+            log!("framegen-vulkan: the application presents from another queue family, continuing without frame generation");
         }
         foreign
     }

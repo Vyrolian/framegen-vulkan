@@ -8,7 +8,6 @@ use crate::{
 use ash::vk::{self, Handle, PFN_vkVoidFunction as Proc, Result as Status};
 use std::{
     ffi::{c_char, CStr},
-    io::Write,
     mem,
     sync::{Arc, Mutex},
 };
@@ -272,7 +271,7 @@ unsafe extern "system" fn create_instance(
                 .map_or(0, |app| app.api_version);
             let launcher = LAUNCHER.get().is_some();
             if let Some(identity) = LAUNCHER.get() {
-                let _ = writeln!(std::io::stderr(), "{identity}");
+                log!("{identity}");
             }
             let private_probe = !launcher
                 && version >= vk::API_VERSION_1_3
@@ -303,10 +302,7 @@ unsafe extern "system" fn create_instance(
                 match swapchain::Profiles::system() {
                     Ok(p) => Some(p),
                     Err(error) => {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "framegen-vulkan: Rust native, no usable profile ({error:?})"
-                        );
+                        log!("framegen-vulkan: Rust native, no usable profile ({error:?})");
                         None
                     }
                 }
@@ -364,8 +360,7 @@ unsafe extern "system" fn create_instance(
                     };
                     let key = dispatch_key(lower.handle.as_raw());
                     if LAUNCHER.get().is_none() {
-                        let _ =
-                            writeln!(std::io::stderr(), "framegen-vulkan: probe instance create");
+                        log!("framegen-vulkan: probe instance create");
                     }
                     INSTANCES.publish(
                         key,
@@ -394,7 +389,7 @@ unsafe extern "system" fn destroy_instance(instance: vk::Instance, alloc: Alloc<
                 state.origins.clear();
                 (state.destroy)(instance, alloc);
                 if LAUNCHER.get().is_none() {
-                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe instance destroy");
+                    log!("framegen-vulkan: probe instance destroy");
                 }
             }
         }
@@ -454,10 +449,7 @@ unsafe extern "system" fn create_device(
                     .as_ref()
                     .is_some_and(|p| p.matches(caps.name.as_deref()))
                 {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "framegen-vulkan: Rust native, GPU mismatch"
-                    );
+                    log!("framegen-vulkan: Rust native, GPU mismatch");
                     return native(true);
                 }
                 state.profiles.clone()
@@ -494,7 +486,7 @@ unsafe extern "system" fn create_device(
                 |created| {
                     let native_wsi = launcher && created.queues.is_none();
                     if native_wsi {
-                        let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust native, required queues or extensions unavailable");
+                        log!("framegen-vulkan: Rust native, required queues or extensions unavailable");
                     }
                     publish_device(&state, physical, created, profiles, native_wsi)
                 },
@@ -569,8 +561,7 @@ fn publish_device(
                 return error;
             }
         }
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: {} queues application={} graphics={} worker={}/{} timeline=true",
             if LAUNCHER.get().is_some() {
                 "Rust"
@@ -587,7 +578,7 @@ fn publish_device(
         );
     }
     if LAUNCHER.get().is_none() {
-        let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device create");
+        log!("framegen-vulkan: probe device create");
     }
     // SAFETY: all live handles are from this newly created device.
     let key = unsafe { dispatch_key(lower.handle.as_raw()) };
@@ -641,7 +632,7 @@ unsafe extern "system" fn destroy_device(device: vk::Device, alloc: Alloc<'_>) {
             // SAFETY: only the caller owning the device can retire it.
             unsafe { (state.destroy)(device, alloc) };
             if LAUNCHER.get().is_none() {
-                let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe device destroy");
+                log!("framegen-vulkan: probe device destroy");
             }
         }
     });

@@ -6,7 +6,7 @@ use super::{
     PRESENT_ID2, PRESENT_WAIT2,
 };
 use crate::layer::surface;
-use std::{ffi::OsString, io::Write};
+use std::ffi::OsString;
 
 #[derive(PartialEq, Debug)]
 enum Route {
@@ -122,7 +122,7 @@ impl Factory {
                 Ok(factory) => factory,
                 Err(error @ Status::ERROR_NATIVE_WINDOW_IN_USE_KHR) => return Err(error),
                 Err(error) => {
-                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: DMA-BUF unavailable ({error:?}), using Vulkan presentation");
+                    log!("framegen-vulkan: DMA-BUF unavailable ({error:?}), using Vulkan presentation");
                     let allow = Allow {
                         direct: false,
                         ..allow
@@ -133,20 +133,20 @@ impl Factory {
             Route::Compute { advertised } => {
                 let private = self.private.compute_output().ok_or(super::UNSUPPORTED)?;
                 if !advertised {
-                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: NVIDIA compute presentation without advertised support (VUID-vkQueuePresentKHR-pSwapchains-01292), set FGVK_COMPUTE_PRESENT=0 to disable");
+                    log!("framegen-vulkan: NVIDIA compute presentation without advertised support (VUID-vkQueuePresentKHR-pSwapchains-01292), set FGVK_COMPUTE_PRESENT=0 to disable");
                 }
-                let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=compute-wsi generation_family={graphics} copy_family={compute} present_family={compute} format={format:?}");
+                log!("framegen-vulkan: Rust output route=compute-wsi generation_family={graphics} copy_family={compute} present_family={compute} format={format:?}");
                 Self {
                     unadvertised: !advertised,
                     ..self.output(private, compute)
                 }
             }
             Route::Graphics => {
-                let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=graphics-wsi generation_family={graphics} copy_family={graphics} present_family={graphics} format={format:?}");
+                log!("framegen-vulkan: Rust output route=graphics-wsi generation_family={graphics} copy_family={graphics} present_family={graphics} format={format:?}");
                 self.output(self.private.graphics_output(), graphics)
             }
             Route::Native => {
-                let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust native swapchain, no free graphics queue and no compute output for format={format:?}");
+                log!("framegen-vulkan: Rust native swapchain, no free graphics queue and no compute output for format={format:?}");
                 return Ok(None);
             }
         };
@@ -209,7 +209,7 @@ impl Factory {
         let private = self.private.compute_output().ok_or(super::UNSUPPORTED)?;
         // SAFETY: the application's surface stays live during creation.
         let claim = unsafe { binding.claim(&export, app.image_format) }?;
-        let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust output route=dmabuf generation_family={} copy_family={} format={:?}", self.graphics, self.compute, app.image_format);
+        log!("framegen-vulkan: Rust output route=dmabuf generation_family={} copy_family={} format={:?}", self.graphics, self.compute, app.image_format);
         Ok(Self {
             claim: Some(claim),
             ..self.output(private, self.compute)

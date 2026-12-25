@@ -9,7 +9,6 @@ use std::{ffi::CStr, mem, ptr};
 const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
 const OOM: Status = Status::ERROR_OUT_OF_HOST_MEMORY;
 
-#[cfg(feature = "layer-probe")]
 mod sleet;
 
 pub struct Commands {
@@ -147,7 +146,6 @@ impl Commands {
     ///
     /// # Safety
     /// Same contract as vkGetPhysicalDeviceQueueFamilyProperties.
-    #[cfg(feature = "layer-probe")]
     pub(crate) unsafe fn advertise(
         &self,
         settings: Settings,
@@ -168,7 +166,6 @@ impl Commands {
 
     /// # Safety
     /// Same contract as vkGetPhysicalDeviceQueueFamilyProperties2.
-    #[cfg(feature = "layer-probe")]
     pub(crate) unsafe fn advertise2(
         &self,
         settings: Settings,
@@ -190,12 +187,10 @@ impl Commands {
         }
     }
 
-    #[cfg(feature = "layer-probe")]
     pub(crate) fn has_families2(&self) -> bool {
         self.families2.is_some()
     }
 
-    #[cfg(feature = "layer-probe")]
     unsafe fn vendor(&self, handle: vk::PhysicalDevice) -> u32 {
         self.properties.map_or(0, |query| {
             let mut props = vk::PhysicalDeviceProperties2::default();
@@ -226,7 +221,6 @@ impl Commands {
 
     /// # Safety
     /// The instance must request at least Vulkan 1.2.
-    #[cfg(feature = "layer-probe")]
     pub(crate) unsafe fn attached_supported(&self, device: &Physical, fp16: bool) -> bool {
         if device.api_version < vk::API_VERSION_1_2 {
             return false;
@@ -388,7 +382,6 @@ mod tests {
         };
     }
 
-    #[cfg(feature = "layer-probe")]
     unsafe extern "system" fn amd_families(
         _: vk::PhysicalDevice,
         count: *mut u32,
@@ -412,7 +405,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "layer-probe")]
     unsafe extern "system" fn amd_families2(
         device: vk::PhysicalDevice,
         count: *mut u32,
@@ -430,7 +422,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "layer-probe")]
     #[test]
     fn the_application_sees_one_amd_compute_queue_less() {
         let commands = Commands {
@@ -517,7 +508,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "layer-probe")]
     #[test]
     fn attached_requires_physical_12_and_checks_fp16_independently() {
         let parent = Instance {

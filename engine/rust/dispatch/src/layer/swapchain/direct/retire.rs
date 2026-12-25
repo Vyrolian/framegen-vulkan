@@ -4,8 +4,7 @@
 //! Proves that nothing uses a retired swapchain, then frees it. A failed
 //! proof keeps every object, because the GPU may still use them.
 use super::{
-    slice, vk, CopySlot, Direct, Lane, Result, State, Status, Write, FAILED, SLOTS, TIMEOUT,
-    UNSUPPORTED,
+    slice, vk, CopySlot, Direct, Lane, Result, State, Status, FAILED, SLOTS, TIMEOUT, UNSUPPORTED,
 };
 
 impl Direct {
@@ -57,8 +56,7 @@ impl Direct {
 
     fn report_worker(&self) {
         if self.handoffs > 0 {
-            let _ = writeln!(
-                std::io::stderr(),
+            log!(
                 "framegen-vulkan: worker joined handoffs={} queue_drains={} device_drains={}",
                 self.handoffs,
                 self.queue_drains,
@@ -67,8 +65,7 @@ impl Direct {
         }
         if self.resources.transfer.is_some() {
             let hits: u64 = self.resources.slots.iter().map(|s| s.cache.hits).sum();
-            let _ = writeln!(
-                std::io::stderr(),
+            log!(
                 "framegen-vulkan: cached compute transfers={hits} total={}",
                 self.copies
             );
@@ -94,7 +91,7 @@ impl Direct {
         }
         if let Some(fence) = self.drain_fence {
             wait(fence)?;
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: rejected wait drained");
+            log!("framegen-vulkan: rejected wait drained");
         }
         Ok(())
     }
@@ -128,10 +125,7 @@ impl Direct {
                 release(d.handle(), &info).result()?;
             }
         }
-        let _ = writeln!(
-            std::io::stderr(),
-            "framegen-vulkan: private lower image released"
-        );
+        log!("framegen-vulkan: private lower image released");
         Ok(())
     }
 
@@ -141,22 +135,17 @@ impl Direct {
             if let Err(error) = self.drain_oldest() {
                 // Private work has completed. Keep the failed verification
                 // visible through teardown.
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "framegen-vulkan: lower verification failed {error:?}"
-                );
+                log!("framegen-vulkan: lower verification failed {error:?}");
                 break;
             }
         }
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: copy slots={SLOTS} reused={reused} tail={}",
             self.drained - reused
         );
         if self.resources.slots[0].readback.is_some() {
             let pixels = u64::from(self.extent.width) * u64::from(self.extent.height);
-            let _ = writeln!(
-                std::io::stderr(),
+            log!(
                 "framegen-vulkan: lower verified={} pixels={}",
                 self.drained,
                 self.drained * pixels
@@ -166,8 +155,7 @@ impl Direct {
 
     fn check_timelines(&self) -> Result<()> {
         let (host, queued) = self.pool.acquire_counts();
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: virtual acquire host={host} queued={queued} tail={}",
             self.owner.private.submitted().is_some()
         );
@@ -184,8 +172,7 @@ impl Direct {
                 }
             }
         }
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: private images={} lower={} copies={} timeline={value} retired={}",
             self.resources.sources.len(),
             self.resources.targets.len(),

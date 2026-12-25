@@ -22,7 +22,7 @@ cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target"
 unset FGVK_RUST_PROBE_VULKAN12 FGVK_RUST_CLIENT FGVK_RUST_PROBE_GENERATE FGVK_RUST_PROBE_CONFIG FGVK_RUST_PROBE_MODES
 build=(cargo build --offline --locked --release -p fgvk-dispatch)
-"${build[@]}" --features layer-probe --example probe-layer
+"${build[@]}" --example probe-layer
 "${build[@]}" --features driver-probe --example queue-probe
 out="$CARGO_TARGET_DIR/release/examples"
 probe=VK_LAYER_FGVK_rust_probe

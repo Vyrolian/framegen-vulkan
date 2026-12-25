@@ -6,7 +6,7 @@
 use super::{Factory, Result, FAILED, UNSUPPORTED};
 use crate::handles::{memory_types, Handles};
 use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
-use std::{io::Write, slice};
+use std::slice;
 
 #[derive(Default)]
 pub(super) struct Readback {
@@ -169,10 +169,7 @@ impl Readback {
             mismatch
         };
         if let Some(index) = mismatch {
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: lower mismatch frame={frame} pixel={index}"
-            );
+            log!("framegen-vulkan: lower mismatch frame={frame} pixel={index}");
             return Err(FAILED);
         }
         Ok(())

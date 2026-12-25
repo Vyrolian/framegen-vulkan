@@ -4,7 +4,7 @@
 //! The images, copy slots and generator of one managed swapchain.
 use super::{
     copy, dmabuf, generation, gpu, readback, support, transfers, vk, Arc, AtomicBool, Factory,
-    Handle, Pool, Result, State, Status, Write, FAILED, SLOTS, UNSUPPORTED,
+    Handle, Pool, Result, State, Status, FAILED, SLOTS, UNSUPPORTED,
 };
 use crate::handles::Handles;
 use std::ptr;
@@ -140,8 +140,7 @@ impl Storage {
                 app.image_extent,
             )?
         };
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: compute output transfer format={:?} width={} height={} bytes={}",
             app.image_format,
             app.image_extent.width,

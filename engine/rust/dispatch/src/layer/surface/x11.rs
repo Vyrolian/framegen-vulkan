@@ -5,7 +5,7 @@
 //! its own thread, because every round trip can block.
 use super::{outputs, Refresh};
 use fgvk_policy::refresh;
-use std::{error::Error, io::Write, sync::Arc};
+use std::{error::Error, sync::Arc};
 use x11rb::protocol::{
     randr::{ConnectionExt as _, ModeFlag},
     xproto::ConnectionExt as _,
@@ -16,20 +16,12 @@ type Failure = Box<dyn Error>;
 pub(super) fn start(window: u32) -> Arc<Refresh> {
     let cell = Arc::<Refresh>::default();
     let output = cell.clone();
-    outputs::detached(move || {
-        let _ = match query(window) {
-            Ok((hz, source)) => {
-                output.set(hz);
-                writeln!(
-                    std::io::stderr(),
-                    "framegen-vulkan: x11 refresh: hz={hz} source={source}"
-                )
-            }
-            Err(e) => writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: x11 refresh: hz=0 reason={e}"
-            ),
-        };
+    outputs::detached(move || match query(window) {
+        Ok((hz, source)) => {
+            output.set(hz);
+            log!("framegen-vulkan: x11 refresh: hz={hz} source={source}");
+        }
+        Err(e) => log!("framegen-vulkan: x11 refresh: hz=0 reason={e}"),
     });
     cell
 }

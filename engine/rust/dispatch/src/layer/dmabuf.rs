@@ -13,7 +13,6 @@ mod x11;
 use ash::vk::{self, Handle, Result as Status};
 use std::{
     collections::HashMap,
-    io::Write,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc, Mutex, PoisonError,
@@ -265,10 +264,7 @@ impl Binding {
                 return Err(Status::ERROR_NATIVE_WINDOW_IN_USE_KHR);
             }
             transport.wire.deactivate();
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: DMA-BUF surface returned to Vulkan presentation"
-            );
+            log!("framegen-vulkan: DMA-BUF surface returned to Vulkan presentation");
         }
         *owner = Owner::Driver;
         Ok(())

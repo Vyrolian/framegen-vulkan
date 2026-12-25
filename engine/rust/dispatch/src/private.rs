@@ -84,7 +84,6 @@ pub struct Private {
     /// Copies outputs in place of the graphics queue.
     copy: Option<vk::Queue>,
     /// Prepares the generator.
-    #[cfg(feature = "layer-probe")]
     provider: vk::Queue,
     // Graphics tail only. The copy queue has a separate release timeline.
     tail: Arc<Tail>,
@@ -115,7 +114,6 @@ impl Private {
             present,
             graphics: present,
             copy: compute,
-            #[cfg(feature = "layer-probe")]
             provider: compute.unwrap_or(present),
             tail,
             host_disabled: Arc::new(AtomicBool::new(false)),
@@ -125,18 +123,15 @@ impl Private {
 
     // One surface can support compute presentation while another needs
     // graphics. Both views serialize the same two queues, including idle.
-    #[cfg(feature = "layer-probe")]
     pub(crate) fn compute_output(&self) -> Option<Self> {
         Some(self.output(self.copy?))
     }
 
     /// The graphics queue copies in the compute queue's place.
-    #[cfg(feature = "layer-probe")]
     pub(crate) fn graphics_output(&self) -> Self {
         self.output(self.graphics)
     }
 
-    #[cfg(feature = "layer-probe")]
     fn output(&self, queue: vk::Queue) -> Self {
         Self {
             device: self.device,
@@ -150,7 +145,6 @@ impl Private {
         }
     }
 
-    #[cfg(feature = "layer-probe")]
     pub(crate) unsafe fn enable_tail(&self, functions: &Timeline) {
         // SAFETY: called before publishing any pool on this queue.
         unsafe { self.tail.enable(self.device, functions) }
@@ -172,7 +166,6 @@ impl Private {
         self.host_disabled.store(true, Ordering::Release);
     }
 
-    #[cfg(feature = "layer-probe")]
     pub(crate) fn schedule<T>(
         &self,
         submit: impl FnOnce(vk::Queue) -> Result<T, Status>,
@@ -477,7 +470,7 @@ impl<T> Idle<'_, T> {
     }
 }
 
-#[cfg(all(test, feature = "layer-probe"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use ash::vk::Handle;

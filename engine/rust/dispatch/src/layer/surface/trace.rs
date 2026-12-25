@@ -62,10 +62,7 @@ impl Capture {
             .get_or_init(|| match Sink::open() {
                 Ok(sink) => Some(Arc::new(sink)),
                 Err(e) => {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "framegen-vulkan: Rust pacing capture unavailable: {e}"
-                    );
+                    log!("framegen-vulkan: Rust pacing capture unavailable: {e}");
                     None
                 }
             })
@@ -283,8 +280,7 @@ impl Sink {
                 }
                 file.flush()
             })?;
-        let _ = writeln!(
-            io::stderr(),
+        log!(
             "framegen-vulkan: Rust pacing capture path={}",
             path.display()
         );
@@ -304,8 +300,7 @@ impl Drop for Sink {
     fn drop(&mut self) {
         self.tx.take();
         let ok = matches!(self.writer.take().unwrap().join(), Ok(Ok(())));
-        let _ = writeln!(
-            io::stderr(),
+        log!(
             "framegen-vulkan: Rust pacing writer ok={ok} dropped={}",
             self.dropped.load(Relaxed)
         );

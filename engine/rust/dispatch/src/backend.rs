@@ -10,7 +10,7 @@ use fgvk_backend::{
     Exchange,
 };
 use fgvk_policy::Plan;
-use std::{io::Write, mem, path::Path, ptr};
+use std::{mem, path::Path, ptr};
 mod native;
 
 pub use fgvk_backend::{

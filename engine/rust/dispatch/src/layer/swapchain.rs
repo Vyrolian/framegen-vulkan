@@ -24,7 +24,6 @@ use fgvk_policy::Time;
 use ids::Answer;
 use std::{
     ffi::CStr,
-    io::Write,
     mem,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     sync::Arc,
@@ -228,8 +227,7 @@ impl State {
     }
 
     pub(super) fn summary(&self) {
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: {} enumerated={} acquired={} presented={}",
             if self.factory.is_some() {
                 "managed"
@@ -374,10 +372,7 @@ impl Attempt {
         }
         if !app.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
             lower.image_usage |= vk::ImageUsageFlags::TRANSFER_DST;
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: added lower transfer destination"
-            );
+            log!("framegen-vulkan: added lower transfer destination");
         }
         lower
     }
@@ -388,8 +383,7 @@ impl Attempt {
         self.old = vk::SwapchainKHR::null();
         if direct && error != Status::ERROR_DEVICE_LOST {
             self.allow.direct = false;
-            let _ = writeln!(
-                std::io::stderr(),
+            log!(
                 "framegen-vulkan: DMA-BUF output failed ({error:?}), retrying Vulkan presentation"
             );
             return true;
@@ -402,10 +396,7 @@ impl Attempt {
         );
         if unadvertised && self.allow.compute && rejected {
             self.allow.compute = false;
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: NVIDIA compute swapchain rejected ({error:?}), trying other output"
-            );
+            log!("framegen-vulkan: NVIDIA compute swapchain rejected ({error:?}), trying other output");
             return true;
         }
         false
@@ -432,7 +423,7 @@ unsafe extern "system" fn create(
                     if let Err(error) = context.with(Route::supersede).unwrap_or(Err(FAILED)) {
                         return creation_error(error);
                     }
-                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: old swapchain drained");
+                    log!("framegen-vulkan: old swapchain drained");
                 }
             }
             // A worker may have reported loss while draining the old chain.
@@ -449,7 +440,7 @@ unsafe extern "system" fn create(
                 Err(error @ Status::ERROR_FEATURE_NOT_PRESENT)
                     if super::LAUNCHER.get().is_some() =>
                 {
-                    let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust native swapchain ({error:?}) format={:?} usage={:?} flags={:?} images={}", app.image_format, app.image_usage, app.flags, app.min_image_count);
+                    log!("framegen-vulkan: Rust native swapchain ({error:?}) format={:?} usage={:?} flags={:?} images={}", app.image_format, app.image_usage, app.flags, app.min_image_count);
                     Ok(None)
                 }
                 other => other,
@@ -533,7 +524,7 @@ unsafe extern "system" fn create(
                 }
             }
             if super::LAUNCHER.get().is_none() {
-                let _ = writeln!(std::io::stderr(), "framegen-vulkan: probe swapchain create");
+                log!("framegen-vulkan: probe swapchain create");
             }
             Status::SUCCESS
         })
@@ -554,18 +545,12 @@ unsafe extern "system" fn destroy(
             if let Some(removed) = state.live.remove(swapchain) {
                 if let Removed::Managed { context, .. } = removed {
                     if let Err(error) = context.retire(state, swapchain) {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "framegen-vulkan: private retirement failed {error:?}"
-                        );
+                        log!("framegen-vulkan: private retirement failed {error:?}");
                         return error;
                     }
                 }
                 if super::LAUNCHER.get().is_none() {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "framegen-vulkan: probe swapchain destroy"
-                    );
+                    log!("framegen-vulkan: probe swapchain destroy");
                 }
             }
             (state.destroy)(device, swapchain, alloc);

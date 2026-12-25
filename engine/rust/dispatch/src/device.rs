@@ -48,7 +48,6 @@ impl Created {
 }
 
 pub(crate) struct Attached {
-    #[cfg(feature = "layer-probe")]
     pub fp16: bool,
     pub native_fallback: bool,
     pub sleet: Option<crate::backend::Support>,
@@ -312,16 +311,13 @@ impl Setup<'_> {
                                 })
                             })
                         };
-                        if let Some(_route) = attached.filter(|_| presentation) {
-                            #[cfg(feature = "layer-probe")]
+                        if let Some(route) = attached.filter(|_| presentation) {
                             return features::with_extended_storage(
                                 &prepared,
-                                _route.fp16,
-                                _route.sleet,
+                                route.fp16,
+                                route.sleet,
                                 create,
                             );
-                            #[cfg(not(feature = "layer-probe"))]
-                            return FAILED;
                         }
                         create(&prepared)
                     })

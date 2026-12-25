@@ -10,7 +10,6 @@ use super::{Interrupt, Result, FAILED};
 use crate::transport::{allocation_error, retry_allocation};
 use ash::vk::{self, Result as Status};
 use std::{
-    io::Write,
     slice,
     sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError},
     thread::{Builder, JoinHandle},
@@ -78,10 +77,7 @@ impl Request {
             })
         });
         if attempt == 2 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: retried lower presentation"
-            );
+            log!("framegen-vulkan: retried lower presentation");
         }
         match reply {
             Reply::Called(error) if allocation_error(error) => Reply::Rejected {
@@ -116,10 +112,7 @@ impl Request {
             Some(Interrupt::Suboptimal) => Status::SUBOPTIMAL_KHR,
             _ => return Reply::Called(actual),
         };
-        let _ = writeln!(
-            std::io::stderr(),
-            "framegen-vulkan: before injected feedback lower={actual:?} injected={injected:?}"
-        );
+        log!("framegen-vulkan: before injected feedback lower={actual:?} injected={injected:?}");
         Reply::Called(injected)
     }
 }

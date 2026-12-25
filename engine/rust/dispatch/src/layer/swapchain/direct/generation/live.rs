@@ -29,7 +29,6 @@ use fgvk_policy::{
     Plan, Time,
 };
 use std::{
-    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -161,7 +160,7 @@ impl Profiles {
         if launcher {
             apply_quality(&mut p, true);
             crate::layer::surface::choose_output(p.startup.output);
-            let _ = writeln!(std::io::stderr(), "framegen-vulkan: Rust profile={:?} active={} multiplier={} target={} builtin={} fp16={} scale={} lighter={} output={:?}",
+            log!("framegen-vulkan: Rust profile={:?} active={} multiplier={} target={} builtin={} fp16={} scale={} lighter={} output={:?}",
                 selected.name, p.active(), p.resources.multiplier as usize, p.resources.target, p.resources.optical_flow, p.startup.allow_fp16, p.resources.scale, p.resources.lighter, p.startup.output);
         }
         let dll = selected.dll().map(Arc::from);
@@ -338,10 +337,7 @@ impl Live {
         let model = |r: Resources| (r.optical_flow, r.dll);
         if generator.is_err() && model(profile.resources) != model(startup.resources) {
             // An edited model must not cost the game its swapchain.
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: the selected model does not start, using the one from the start of the game"
-            );
+            log!("framegen-vulkan: the selected model does not start, using the one from the start of the game");
             profile.resources = with_model(profile.resources, startup.resources);
             generator = build(profile.resources);
         }
@@ -405,16 +401,12 @@ impl Live {
         let hz = self.auto.refresh().unwrap_or(0.0);
         let fps = if automatic { self.cap } else { 0.0 };
         if (hz - self.logged.0).abs() > 0.5 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: uncapped auto cap refresh: hz={hz}"
-            );
+            log!("framegen-vulkan: uncapped auto cap refresh: hz={hz}");
             self.logged.0 = hz;
         }
         if (fps - self.logged.1).abs() > 0.01 {
             if automatic {
-                let _ = writeln!(
-                    std::io::stderr(),
+                log!(
                     "framegen-vulkan: uncapped auto cap: fps={fps} configured={} reason=refresh",
                     self.runtime.applied().effective_cap()
                 );
@@ -590,10 +582,7 @@ impl Live {
             next.device.gpu =
                 (next.device.gpu != self.profiles.gpu.as_deref()).then_some("changed");
             if !self.dlls.resolve(&mut next.resources, entry.dll()) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "framegen-vulkan: the profile has no Lossless.dll, keeping the current model"
-                );
+                log!("framegen-vulkan: the profile has no Lossless.dll, keeping the current model");
                 next.resources.optical_flow = applied.resources.optical_flow;
                 next.resources.dll = applied.resources.dll;
             }
@@ -609,8 +598,7 @@ impl Live {
             unsafe { unused.free(device) };
         }
         let p = edit.update.applied;
-        let _ = writeln!(std::io::stderr(),
-            "framegen-vulkan: live revision={} active={} multiplier={} target={} cap={} restart={} replacement={:?} builtin={}",
+        log!("framegen-vulkan: live revision={} active={} multiplier={} target={} cap={} restart={} replacement={:?} builtin={}",
             self.revision, p.active(), p.resources.multiplier as usize, p.resources.target, p.effective_cap(),
             pending != Pending::default(), edit.update.replacement, next.resources.optical_flow);
         self.selected = selected;
@@ -627,10 +615,7 @@ impl Live {
         let new = self.lowest.source(now, target);
         if new != old {
             self.runtime.pacing.reset_outputs();
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: target={target} multiplier={new} previous={old}"
-            );
+            log!("framegen-vulkan: target={target} multiplier={new} previous={old}");
         }
         new
     }
@@ -729,20 +714,14 @@ impl Live {
                     // The ring is empty and may have become shorter.
                     caller.set = 0;
                 }
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "framegen-vulkan: live committed revision={revision}"
-                );
+                log!("framegen-vulkan: live committed revision={revision}");
             }
             Handoff::NativeWhileDraining => {
                 self.counts.bypassed += 1;
                 return Ok(0);
             }
             Handoff::Retry(error) => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "framegen-vulkan: live replacement retry {error:?}"
-                );
+                log!("framegen-vulkan: live replacement retry {error:?}");
             }
             Handoff::Running => {}
         }
@@ -777,10 +756,7 @@ impl Live {
         // Recovery and warm-up replace the plan.
         self.batch = batch.filter(|_| plan == requested && count == plan.samples().len());
         if count == 1 && requested.samples().len() > 1 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: recovery midpoint submitted"
-            );
+            log!("framegen-vulkan: recovery midpoint submitted");
         }
         if count == 0 {
             self.runtime.admission.history_submitted();
@@ -866,8 +842,7 @@ impl Live {
         if generated > 0 {
             self.counts.delivered += 1;
             if self.profiles.launcher && matches!(self.counts.delivered, 1 | 60 | 300) {
-                let _ = writeln!(
-                    std::io::stderr(),
+                log!(
                     "framegen-vulkan: Rust delivered generated batches={}",
                     self.counts.delivered
                 );
@@ -878,12 +853,15 @@ impl Live {
 
     pub(super) unsafe fn free(self, d: &ash::Device) {
         let c = self.counts;
-        let _ =
-            writeln!(std::io::stderr(),
+        log!(
             "framegen-vulkan: live history={} bypassed={} batches={} generated={} replacements={}",
-            c.history, c.bypassed, c.batches, c.generated, c.replacements);
-        let _ = writeln!(
-            std::io::stderr(),
+            c.history,
+            c.bypassed,
+            c.batches,
+            c.generated,
+            c.replacements
+        );
+        log!(
             "framegen-vulkan: release gate gated={} delayed={} kinds={}",
             self.latency.gated,
             self.latency.delayed,

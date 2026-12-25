@@ -5,7 +5,6 @@
 use super::slots::MAX;
 use fgvk_policy::{pacing::Pacer, source::RateChange};
 use std::{
-    io::Write,
     thread,
     time::{Duration, Instant},
 };
@@ -112,8 +111,7 @@ impl Clock {
 
     pub fn report(&self, size: usize) {
         let s = &self.schedule;
-        let _ = writeln!(std::io::stderr(),
-            "framegen-vulkan: batch size={size} planned={} restarted={} partial={} dispatched={} min_gap_ns={} max_dispatch_delay_ns={}",
+        log!("framegen-vulkan: batch size={size} planned={} restarted={} partial={} dispatched={} min_gap_ns={} max_dispatch_delay_ns={}",
             s.planned, s.restarted, s.partial, s.dispatches, s.minimum_gap.unwrap_or_default(), s.max_dispatch_delay);
     }
 }

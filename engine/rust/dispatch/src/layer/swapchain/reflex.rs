@@ -13,12 +13,9 @@ use fgvk_policy::{
     latency::reflex_interval_us,
     Time,
 };
-use std::{
-    io::Write,
-    sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-        Arc, Mutex, MutexGuard, PoisonError,
-    },
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    Arc, Mutex, MutexGuard, PoisonError,
 };
 
 #[derive(Clone, Copy)]
@@ -62,8 +59,7 @@ pub(super) unsafe fn mark_queue(lower: vk::PFN_vkQueueNotifyOutOfBandNV, queue: 
         // SAFETY: guaranteed by the caller.
         unsafe { lower(queue, &info) };
     }
-    let _ = writeln!(
-        std::io::stderr(),
+    log!(
         "framegen-vulkan: reflex out-of-band queue: applied={}",
         !off
     );
@@ -261,10 +257,7 @@ impl Reflex {
 
     fn accepted(&self, state: &mut State, app: u32, sent: u32) {
         if std::mem::replace(&mut state.forwarded_us, sent) != sent {
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: reflex frame limit: app_interval_us={app} applied_interval_us={sent}"
-            );
+            log!("framegen-vulkan: reflex frame limit: app_interval_us={app} applied_interval_us={sent}");
         }
     }
 }
@@ -315,11 +308,8 @@ impl Swapchains {
         // SAFETY: a live info without a chain, on a swapchain that the
         // application is using.
         let status = unsafe { limit.request(&info) };
-        let _ = writeln!(
-            std::io::stderr(),
-            "framegen-vulkan: reflex mode kept from the swapchain before: low_latency={} result={status:?}",
-            last.low_latency
-        );
+        log!("framegen-vulkan: reflex mode kept from the swapchain before: low_latency={} result={status:?}",
+            last.low_latency);
     }
 
     /// The application asked the driver for its sleep before a frame.

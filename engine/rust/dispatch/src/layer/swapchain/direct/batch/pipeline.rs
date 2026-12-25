@@ -19,7 +19,6 @@ use crate::{
 use ash::vk::{self, Handle};
 use fgvk_policy::{resample, Time};
 use std::{
-    io::Write,
     mem,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -214,8 +213,7 @@ impl Producer {
     }
 
     pub fn restore(self, d: &mut Direct) {
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: mixed render sets={} peak_pending={} oldest_joins={}",
             self.live.sets(),
             self.depth,

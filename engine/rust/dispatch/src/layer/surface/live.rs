@@ -9,7 +9,6 @@ use ash::vk::{self, Handle};
 use std::{
     collections::VecDeque,
     fmt::Write as _,
-    io::Write as _,
     sync::mpsc::{self, RecvTimeoutError, SyncSender},
     thread::{self, JoinHandle},
     time::Duration,
@@ -451,10 +450,7 @@ impl Live {
             return None;
         }
         let Some(folder) = Folder::open() else {
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: Live readings unavailable: no private runtime folder"
-            );
+            log!("framegen-vulkan: Live readings unavailable: no private runtime folder");
             return None;
         };
         let (events, records) = mpsc::sync_channel::<Event>(4096);

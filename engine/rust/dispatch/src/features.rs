@@ -89,7 +89,6 @@ pub(crate) unsafe fn prepare(
 /// The device must support the feature. The loader link must already be
 /// advanced. Keep the request, its feature block and the acyclic chain readable
 /// through the callback, which must not retain pointers to the temporary copies.
-#[cfg(feature = "layer-probe")]
 pub(crate) unsafe fn with_extended_storage(
     info: *const vk::DeviceCreateInfo<'_>,
     fp16: bool,
@@ -356,7 +355,7 @@ unsafe fn prepare_chain(
     lower(chain, enabled, storage_bit.seen)
 }
 
-#[cfg(all(test, feature = "layer-probe"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

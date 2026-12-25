@@ -269,7 +269,6 @@ impl Ring {
     }
 
     /// Advance a lane with work that returns no application image.
-    #[cfg(feature = "layer-probe")]
     pub(crate) fn order(&self, lane: Lane, signal: impl FnOnce(Stamp) -> Status) -> Status {
         self.signal(lane, None, signal)
     }

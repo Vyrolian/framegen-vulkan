@@ -21,7 +21,6 @@ use crate::{
 use ash::vk::{self, Result as Status};
 use fgvk_policy::resample::{Batch, Display};
 use std::{
-    io::Write,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -470,8 +469,7 @@ impl Group {
     }
 
     fn abort(&mut self, error: Status) -> Status {
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: batch failed operation={} copies={} result={error:?}",
             self.operation,
             self.direct.copies
@@ -491,10 +489,7 @@ impl Group {
                     error = self.direct.stop(status);
                 }
                 if status != Status::SUCCESS {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "framegen-vulkan: batch release failed {status:?}"
-                    );
+                    log!("framegen-vulkan: batch release failed {status:?}");
                 }
             }
         }
@@ -749,15 +744,13 @@ impl Scheduled {
         self.join()?;
         let group = self.group.take().ok_or(FAILED)?;
         if group.direct.owner.independent {
-            let _ = writeln!(
-                std::io::stderr(),
+            log!(
                 "framegen-vulkan: submitted presentation modes={}",
                 group.submitted_modes
             );
         }
         if group.submitted_ids != 0 {
-            let _ = writeln!(
-                std::io::stderr(),
+            log!(
                 "framegen-vulkan: real presentation IDs={}",
                 group.submitted_ids
             );

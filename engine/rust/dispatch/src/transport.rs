@@ -118,7 +118,6 @@ impl Pool {
     }
 
     /// The callback must signal the supplied release on this lane's queue.
-    #[cfg(feature = "layer-probe")]
     pub(crate) fn order(
         &self,
         lane: Lane,
@@ -306,7 +305,6 @@ pub struct Job {
 impl Job {
     // Keep caller reads ahead of the private real copy, including history,
     // bypass after provider failure and cancellation without a lower image.
-    #[cfg(feature = "layer-probe")]
     pub(crate) fn after_source(&mut self, point: (vk::Semaphore, u64)) {
         self.source = Some(point);
     }
@@ -314,7 +312,6 @@ impl Job {
     // Only needed on mixed output for bypass. The caller's presentation fence
     // covers its waits, which this submission or the one before it consumes.
     // A later compute copy cannot rely on private graphics queue order.
-    #[cfg(feature = "layer-probe")]
     pub(crate) unsafe fn stage_for_compute(
         &mut self,
         waits: &[vk::Semaphore],

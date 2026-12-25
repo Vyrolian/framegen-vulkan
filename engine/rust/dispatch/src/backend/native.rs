@@ -6,10 +6,7 @@ use super::*;
 use std::{ffi::OsString, path::PathBuf};
 
 pub fn report(error: fgvk_backend::Error) -> Status {
-    let _ = writeln!(
-        std::io::stderr(),
-        "framegen-vulkan: generation failed ({error})"
-    );
+    log!("framegen-vulkan: generation failed ({error})");
     error.status
 }
 
@@ -124,22 +121,15 @@ pub unsafe fn open(info: &Attach, options: Options<'_>) -> Result<fgvk_backend::
             split_outputs: model.native_fp16() && split_outputs(info),
         };
         let context = lossless::open(&exchange, &model, quality).map_err(report)?;
-        let _ = writeln!(
-            std::io::stderr(),
+        log!(
             "framegen-vulkan: model DLL inspected: component=lsfg; {}; setup_ms={}",
             model.describe(),
             started.elapsed().as_millis()
         );
         if !model.vulkan() {
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: this Lossless.dll has no Vulkan models, use the lsfg-vk branch of Lossless Scaling in Steam"
-            );
+            log!("framegen-vulkan: this Lossless.dll has no Vulkan models, use the lsfg-vk branch of Lossless Scaling in Steam");
         } else if options.allow_fp16 && !model.native_fp16() {
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: this Lossless.dll has no FP16 models, using FP32"
-            );
+            log!("framegen-vulkan: this Lossless.dll has no FP16 models, using FP32");
         }
         Ok(context)
     }
@@ -157,17 +147,13 @@ unsafe fn open_flow(
     let prepared = match flow::prepare(exchange, model, half) {
         Ok(prepared) => prepared,
         Err(error) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "framegen-vulkan: no native optical flow ({error})"
-            );
+            log!("framegen-vulkan: no native optical flow ({error})");
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
     };
     // SAFETY: forwarded from the caller.
     let context = unsafe { prepared.open(exchange) }.map_err(report)?;
-    let _ = writeln!(
-        std::io::stderr(),
+    log!(
         "framegen-vulkan: optical flow: {} setup_ms={}",
         model.describe(half, exchange.outputs),
         started.elapsed().as_millis()

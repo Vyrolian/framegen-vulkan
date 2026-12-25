@@ -10,7 +10,6 @@ use super::{
 use ash::vk::{self, Result as Status};
 use std::{
     collections::VecDeque,
-    io::Write,
     os::fd::OwnedFd,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
@@ -116,8 +115,7 @@ impl Link {
                 // Setup waits for its own errors, so this is a lost present.
                 Ok(Event::Error(error)) => {
                     if self.alive.swap(false, SeqCst) {
-                        let _ = writeln!(
-                            std::io::stderr(),
+                        log!(
                             "framegen-vulkan: DMA-BUF window lost, X11 error {:?}",
                             error.error_kind
                         );

@@ -42,7 +42,6 @@ use ash::vk::{self, Handle, Result as Status};
 use batch::Scheduled;
 use output::{Reply, Request, Worker};
 use std::{
-    io::Write,
     slice,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -482,10 +481,7 @@ impl Direct {
                 let (_, index) = self.outstanding.expect("rejected lower image");
                 self.drain_fence = Some(self.resources.targets[index as usize].presented);
             } else {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "framegen-vulkan: rejected wait drain failed {drain:?}"
-                );
+                log!("framegen-vulkan: rejected wait drain failed {drain:?}");
             }
         }
         match reply.status() {

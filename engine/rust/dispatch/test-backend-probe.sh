@@ -28,7 +28,7 @@ done
 here=$(cd "$(dirname "$0")" && pwd)
 out="$here/../target/release/examples"
 CARGO_TARGET_DIR="$here/../target" cargo build --manifest-path "$here/Cargo.toml" \
-    --release --offline --locked --features driver-probe,backend-probe --example backend-probe
+    --release --offline --locked --features driver-probe --example backend-probe
 unset VK_LAYER_PATH VK_ADD_LAYER_PATH VK_LOADER_LAYERS_ENABLE
 export VK_LOADER_LAYERS_DISABLE='~implicit~' VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 export VK_LOADER_DEBUG=layer VK_LAYER_VALIDATE_SYNC=1
