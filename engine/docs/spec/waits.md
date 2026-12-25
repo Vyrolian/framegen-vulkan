@@ -109,7 +109,7 @@ Three threads share it under one mutex (`Hold`): the thread that presents report
 | `ready` | When the game called present, before any wait of the layer in it, minus the time that the driver blocked the game's submissions for it |
 | `first` | When the first work of this source was submitted. Without followed submissions, `ready` |
 | `dry` | When the latest later submission came that found the work before it finished, or zero |
-| `after` | The time at which the game last went on after its [sleep](#the-sleep), minus the `end` of the prediction of that moment. None if there was no prediction, or if the game did not go on between the previous arrival and this one |
+| `after` | The time at which the game last went on after its [sleep](#the-sleep), minus the `end` of the prediction of that moment, together with the `period` that this prediction used. None if there was no prediction, or if the game did not go on between the previous arrival and this one |
 | `held` | True if any sleep that ended since the previous arrival was held. False if `after` is none |
 
 **`ready`.** The blocked time is what the presenting thread spent inside the driver's `vkQueueSubmit` and `vkQueueSubmit2` for the presenting queue since its last present there, at most the time between the last arrival and this present. A driver whose queue is full blocks a submission until the GPU gets further. Such a frame was ready early and only looks late. If the time counted as lateness, the game would be released earlier for every such frame, which fills the queue even more: the delay then grows and does not come back while the load lasts. With room in the queue a submission takes a small part of a millisecond and changes next to nothing. Games that submit from another thread than the one that presents have no blocked time. The layer's own waits, for a batch in front of this one or after a change of the cap, must not count either, for the same reason.
@@ -126,9 +126,9 @@ starved(end) = first > end or dry > end          end: when the batch of the sour
 
 ### What it learns
 
-State: the [length of a batch](#the-length-of-a-batch), `usual` (none at first), `margin`, `spread` (both zero), how many sources were resolved, the last batch end, and the last eight arrivals. `longest = 3 * max(period, interval)`, where `period` is the guessed length at that moment and `interval` that of the cap, with `FGVK_TARGET_GRID=1` times the multiplier. A frame at the GPU's limit takes longer than the cap's interval, and a game can wait for a present that is several frames older, as Cyberpunk 2077 does. The offsets have to reach that far. All divisions round towards zero.
+State: the [length of a batch](#the-length-of-a-batch), five offsets `usual[b]` with their `spread[b]` for `b = 0..4`, the number `between` of the one in use, `margin`, `known`, `busy` (all zero at first), `right` and `length` of the latest twelve sources (zero as well), the last batch end, and the last eight arrivals. `longest = 3 * max(period, interval)`, where `period` is the guessed length at that moment and `interval` that of the cap, with `FGVK_TARGET_GRID=1` times the multiplier. A frame at the GPU's limit takes longer than the cap's interval, and a game can wait for a present that is several frames older, as Cyberpunk 2077 does. The offsets have to reach that far. All divisions round towards zero.
 
-**A batch end** of source `n` at time `end`, newer than the last one `(m, at)`. Nobody sees every end, and those in between count as evenly spread:
+**A batch end** of source `n` at time `end`, newer than the last one `(m, at)`. Nobody sees every end, and those in between count as evenly spread. If `n - m > 8`, not even the arrivals reach back that far. Then only the last two lines apply:
 
 ```text
 each      = (end - at) / (n - m)
@@ -140,7 +140,7 @@ else:                                             the gap contains time without 
     least = clamp(end - ready of n, 1 ms, longest), if known and n = m + 1, otherwise 1 ms
     bound = clamp(period, min(least, gap), gap)
     if bound != period: learn the length bound
-resolve all known arrivals s in m + 2 .. n with before(s), the oldest first
+resolve the known arrivals s = m + 2 .. n in this order, each with before(s)
 remember (n, end)
 if the arrival of source n + 1 is known: resolve it with end
 ```
@@ -152,24 +152,40 @@ After the GPU stood still, the batch took no longer than the gap, and no less th
 **Resolving** compares an arrival with the `end` of the batch before it, only if `after` is known:
 
 ```text
-right   = clamp(clamp(after, -longest, longest) + clamp(end - ready, -longest, longest), -longest, longest)
-step    = max(spread, 0.02 ms) / 2
-k       = min(number of sources resolved so far with this one, 16)
-spread += (|right - usual| - spread) / k          usual = right the first time
-usual   = clamp(usual + (right - usual) / k, -longest, longest)
-if not starved(end):  margin += step / 5
-else if held, or the arrival of the source before was held:
-                      margin -= step - step / 5
-margin  = clamp(margin, -longest, period)
+right  = clamp(clamp(after, -longest, longest) + clamp(end - ready, -longest, longest), -longest, longest)
+S      = max(spread[between], 0.1 ms)
+step   = S / 2
+known  = min(known + 1, 16)
+for b in 0..4:
+    x          = right - b * (the period that after comes with)
+    usual[b]   = x if known = 1
+    spread[b] += (|x - usual[b]| - spread[b]) / known
+    usual[b]  += (x - usual[b]) / known
+if known = 16:
+    best = the b with the smallest spread[b], the smallest b if several have it
+    if 2 * spread[best] < spread[between]: between = best
+if not starved(end):
+    busy    = min(busy + 1, 120)
+    margin += step / 12 * 2^(busy / 24)
+else:
+    busy    = 0
+    if held, or the arrival of the source before was held:
+        margin -= step - step / 12
+S      = max(spread[between], 0.1 ms)
+needed = min over the latest twelve sources of right - between * length
+margin = max(margin, needed - usual[between] - S)
+margin = clamp(margin, -longest, period)
 ```
 
 `right` is the offset from the predicted end with which this source would have arrived exactly at the end of the batch before. It contains what the game needs from its release to its present, for a game that waits for an older present also the frames between, and the error of the predicted end.
 
-Nobody knows which release belongs to which source. A game that takes longer than one frame time from its start to its present has started later frames in the meantime, so `after` is then about a frame that is presented `L` sources later. In a replay of the recorded stage times of Cyberpunk 2077 that was so for 5427 of 5430 sources. If source `n` really needed the offset `X`, `right` is therefore `X + o[n + L] - o[n]`, with `o` the offset in force. Only for `L = 0` does the offset in force have no part in it. Otherwise `usual` is an average that reacts to its own changes `L` sources later. Without noise such a loop is stable for a gain below `2 sin(π / (2 (2 L + 1)))`, for 1/16 up to `L = 24`, and does not overshoot up to `L = 5`.
+Nobody knows which release belongs to which source. A game that takes longer than one frame time from its start to its present has started later frames in the meantime, so `after` is then about a frame that is presented `L` sources later. In a replay of the recorded stage times of Cyberpunk 2077 that was so for 5427 of 5430 sources. If source `n` really needed the offset `X`, `right` is therefore `X + o[n + L] - o[n]`, with `o` the offset in force. Only for `L = 0` does the offset in force have no part in it. Otherwise each `usual` is an average that reacts to its own changes `L` sources later. Without noise such a loop is stable for a gain below `2 sin(π / (2 (2 L + 1)))`, for 1/16 up to `L = 24`, and does not overshoot up to `L = 5`.
 
 If the game waits for the GPU between its release and its present, a later release does not move `ready`, and `right` rises with the offset. That ends by itself as soon as the hold decides again when the frame arrives.
 
 For the same reason `held` looks at more than the latest release. If a long batch comes every few frames, the source that finds the GPU idle can always be one that was held, while the release after it was not. Judged by that one alone, the margin would rise for every other source and never fall, until the GPU stands still for most of a frame.
+
+**The batches between.** A game that prepares several frames at once goes on while the GPU still has whole frames in front of the next one. With `b` of them, the right offset is `b` batch lengths plus something that the game's own work decides. As long as the load stays the same, that is one number, and `usual[0]` alone would find it. When the load changes, the right offset moves by `b` times the change at once, and `usual[0]` follows only over some 40 frames, with that much delay too much or too little in between. No call of the game tells `b`. But only for the right `b` does what remains stay the same when the length changes, so its spread shows it. All five are learned from every source, and the release uses the one that held best. In a steady load they are equally good, so another one is taken only if it is twice as good. That threshold is not critical: anything from 1.25 to 2 times gave the same results within 1 % in the simulation.
 
 ### The length of a batch
 
@@ -201,15 +217,30 @@ Its derivative by `o` is `W * P(X < o) - P(X > o)`. It is zero where the share o
 P(X < o) = 1 / (1 + W)
 ```
 
-This holds for any continuous distribution of `X` that does not depend on `o`, so no assumption about the noise is needed, and no typical size of it. The rule for `margin` moves up by `step * p` when the GPU had work and down by `step * (1 - p)` when it stood still, with `p = 1/5`. The step is fixed before the source is looked at, so the average movement is zero exactly at the share `p`. That is `W = 4`.
+This holds for any continuous distribution of `X` that does not depend on `o`, so no assumption about the noise is needed, and no typical size of it. The rule for `margin` moves up by `step * p` when the GPU had work and down by `step * (1 - p)` when it stood still, with `p = 1/12`. The step is fixed before the source is looked at, so without the doubling below the average movement is zero exactly at the share `p`. That is `W = 11`. With the doubling, and sources that find the GPU idle independently of each other, it is zero at a share of 1/10.7, that is `W = 9.7`.
 
-Over `N` held sources in a row with the same `step`, and away from the limits, the margin moves by exactly `step * (p * N - idle)`, where `idle` counts the sources that found the GPU idle. The margin stays within a range of `R = longest + period`, so
+`W` is a choice, and the only one here. In the simulation, over 22 kinds of games with 25 kinds of loads each, against the best release that knows the whole future:
+
+| `W` | Delay above the best | Frame rate lost | Added change between real gaps, 95 % |
+| --- | --- | --- | --- |
+| 4 | 1.7 ms | 0.84 % | 0.60 ms |
+| 7 | 1.9 ms | 0.54 % | 0.40 ms |
+| 11 | 2.1 ms | 0.39 % | 0.29 ms |
+| 19 | 2.3 ms | 0.27 % | 0.19 ms |
+
+A GPU that stands still costs more than the time: the gap before that frame grows and the one after it shrinks, so it is visible as unevenness. `W = 11` halves both against `W = 4` for half a millisecond of delay.
+
+**Limits of the margin.** Only one source in twelve should need a release earlier than the one in use. So the release does not have to be earlier than what the latest twelve sources needed, that is the smallest of their `right - b * length`. One `S` in reserve keeps this limit away from the ordinary movement of the margin. A lower margin is left over from a load that is gone: without the limit a stretch of twelve frames in which the game itself was too slow kept the delay up for about 100 frames, with it for about 20. The outer limits are `-longest` and `period`, and they come last, because after a very large jump the first limit can lie above `period`. The floor for `S` keeps the margin moving when all sources arrive alike.
+
+**Rising faster.** Some games wait for the GPU themselves between their release and their hand-over. They arrive at the same moment with any release that is early enough, so `right` says that every one of them was right, and nothing pulls a release that is much too early back. Only the margin moves, and its ordinary step upwards is a small part of the spread. So the step doubles after every 24 sources in a row that did not find the GPU idle, up to 32 times, and one that did sets it back. While the margin is right, only one row in eight gets as long as 24, `(11/12)^24`. In the simulation of such a game the delay came back within about 50 frames after a slow stretch, before it had not after 100. In all other games the doubling costs 0.02 % of the frame rate and saves 0.03 ms.
+
+Over `N` held sources in a row with the same `step`, away from the limits and without a row of 24 that did not find the GPU idle, the margin moves by exactly `step * (p * N - idle)`, where `idle` counts the sources that found the GPU idle. The margin stays within a range of `R <= longest + period`, so
 
 ```text
 |idle / N - p| <= R / (step * N)
 ```
 
-That bound needs no assumption about the load, but it needs a constant step. If the load repeats in a pattern that changes the spread with it, the share can settle elsewhere: a search over such patterns in a simulation found up to 0.37 instead of 0.20. With usual loads it stayed between 0.14 and 0.24. When the game goes on later than the hold for reasons of its own, an earlier release would not have helped, so such a source moves the margin down only if the source before it was held. It can move it up until the hold is what decides again.
+That bound needs no assumption about the load, but it needs a constant step. If the load repeats in a pattern that changes the spread with it, the share can settle elsewhere. When the game goes on later than the hold for reasons of its own, an earlier release would not have helped, so such a source moves the margin down only if the source before it was held. It can move it up until the hold is what decides again.
 
 ### The hold
 
@@ -217,10 +248,10 @@ For source `n`, given the last batch end `(m, end)`, if `m + 1 - 4 <= n < m + 1 
 
 ```text
 predicted end = end + (n - (m + 1)) * period
-hold          = predicted end + usual + margin          usual = 0 as long as it is none
+hold          = predicted end + between * period + usual[between] + margin
 ```
 
-Otherwise there is none. A game that waits for an older present asks for a source whose batch before can have finished already. The predicted end is then earlier than `end`, and `usual` contains the frames between. A hold only ever moves the release later than the deadline, and no release lies more than 250 ms after the layer's part of the wait began.
+Otherwise there is none. A game that waits for an older present asks for a source whose batch before can have finished already. The predicted end is then earlier than `end`, and the offset contains the frames between. A hold only ever moves the release later than the deadline, and no release lies more than 250 ms after the layer's part of the wait began.
 
 ## Reflex limiter
 

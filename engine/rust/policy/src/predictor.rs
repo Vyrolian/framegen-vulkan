@@ -5,6 +5,10 @@
 //! dry. Absolute times and signed durations are nanoseconds.
 
 const MS: i64 = 1_000_000;
+/// How many batches or sources an average knows.
+const KNOWN: i64 = 16;
+/// How many arrivals are kept.
+const SEEN: usize = 8;
 
 /// How a source came to the GPU.
 #[derive(Clone, Copy, Debug)]
@@ -19,10 +23,9 @@ pub struct Arrival {
     /// The latest submission of further work at which the GPU had already
     /// finished the work before it, or zero.
     pub dry: i64,
-    /// When the game last went on after a wait before the hand-over, from the
-    /// end that the prediction of that moment assumed. That can have been for
-    /// a later source. None when it did not wait for one.
-    pub after: Option<i64>,
+    /// When the game last went on after a wait before the hand-over. That can
+    /// have been for a later source. None when it did not wait for one.
+    pub after: Option<After>,
     /// Since the source before, the game slept until a predicted release, so
     /// the prediction chose when it went on. How late its thread woke up does
     /// not matter.
@@ -34,7 +37,27 @@ pub struct Arrival {
 pub struct Prediction {
     /// The end of the batch before it, as far as anyone knows.
     pub end: i64,
+    /// The length of a batch.
+    pub length: i64,
     pub release: i64,
+}
+
+/// When the game went on, as the prediction of that moment saw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct After {
+    /// From the end that it assumed.
+    pub offset: i64,
+    /// The length of a batch that it assumed.
+    pub length: i64,
+}
+
+impl Prediction {
+    pub fn after(&self, at: i64) -> After {
+        After {
+            offset: at - self.end,
+            length: self.length,
+        }
+    }
 }
 
 impl Arrival {
@@ -43,6 +66,16 @@ impl Arrival {
     fn starved(&self, end: i64) -> bool {
         self.first > end || self.dry > end
     }
+}
+
+/// Move an average by one part in `parts` of the way to a new value.
+fn toward(average: i64, value: i64, parts: i64) -> i64 {
+    average + (value - average) / parts
+}
+
+/// One of up to `SEEN` equal parts.
+fn part(whole: i64, parts: u64) -> i64 {
+    whole / parts as i64
 }
 
 /// Predicts the length of the next batch. A load that moves needs the latest
@@ -76,48 +109,83 @@ impl Length {
 
     fn learn(&mut self, length: i64) {
         for (error, guess) in self.errors.iter_mut().zip([self.latest, self.average]) {
-            *error += ((length - guess).abs() - *error) / 16;
+            *error = toward(*error, (length - guess).abs(), KNOWN);
         }
         self.latest = length;
-        self.average += (length - self.average) / 16;
+        self.average = toward(self.average, length, KNOWN);
+    }
+}
+
+/// From the end of the batch before a source, and some more batches, to the
+/// release with which the source would have arrived exactly at that end.
+#[derive(Clone, Copy, Default)]
+struct Offset {
+    usual: i64,
+    /// How far single sources are from it, on average.
+    spread: i64,
+}
+
+impl Offset {
+    /// The first sources count alike, so that the start is short.
+    fn learn(&mut self, right: i64, known: i64) {
+        if known == 1 {
+            self.usual = right;
+        }
+        self.spread = toward(self.spread, (right - self.usual).abs(), known);
+        self.usual = toward(self.usual, right, known);
     }
 }
 
 pub struct Predictor {
     /// The length of a batch on a busy GPU.
     length: Length,
-    /// From the end of the batch before a source to the release with which it
-    /// would have arrived exactly then, on average. None before the first one.
-    usual: Option<i64>,
+    /// A game that prepares several frames at once goes on while the GPU still
+    /// has whole frames before it. When the load changes, the right release
+    /// moves by the length of that many batches. The game does not tell how
+    /// many there are, so this has an offset for each number of them.
+    offsets: [Offset; Self::BETWEEN + 1],
+    /// The number whose offset holds best.
+    between: usize,
+    /// How many sources the offsets know, at most `KNOWN`.
+    known: i64,
     /// How much later than that to release. Negative: earlier.
     margin: i64,
-    /// How far single sources are from the usual offset, on average.
-    spread: i64,
-    /// How many sources those two know, at most 16.
-    known: i64,
+    /// How many sources in a row did not find the GPU idle, at most `MOST`.
+    busy: u32,
+    /// The offsets that would have been right for the latest sources, each
+    /// with the length of a batch that its prediction assumed. Zero at first.
+    rights: [(i64, i64); Self::SHARE],
     last: Option<(u64, i64)>,
     /// The latest sources.
-    seen: [Option<Arrival>; 8],
+    seen: [Option<Arrival>; SEEN],
     next: usize,
 }
 
 impl Predictor {
     const MAX_LAG: i64 = 4;
+    const BETWEEN: usize = 4;
     /// One source in this many may find the GPU idle. An idle millisecond
-    /// then counts as much as four milliseconds of delay.
-    const SHARE: i64 = 5;
+    /// then counts as much as eleven milliseconds of delay.
+    const SHARE: usize = 12;
+    /// After each row of this many busy sources the margin rises twice as
+    /// fast, up to 32 times. If the margin were right, only one row in eight
+    /// would get this long.
+    const LONG: u32 = 2 * Self::SHARE as u32;
+    const MOST: u32 = 5 * Self::LONG;
     /// The margin still moves when all sources arrive alike.
-    const LEAST_SPREAD: i64 = 20_000;
+    const LEAST_SPREAD: i64 = MS / 10;
 
     pub fn new(period_ns: i64) -> Self {
         Self {
             length: Length::new(period_ns),
-            usual: None,
-            margin: 0,
-            spread: 0,
+            offsets: Default::default(),
+            between: 0,
             known: 0,
+            margin: 0,
+            busy: 0,
+            rights: [(0, 0); Self::SHARE],
             last: None,
-            seen: [None; 8],
+            seen: [None; SEEN],
             next: 0,
         }
     }
@@ -130,10 +198,41 @@ impl Predictor {
             .find(|s| s.source == source)
     }
 
+    fn spread(&self) -> i64 {
+        self.offsets[self.between].spread.max(Self::LEAST_SPREAD)
+    }
+
     /// The offsets stay within this. A game can wait for a present that is
     /// several frames older.
     fn longest(&self, frame: i64) -> i64 {
         3 * self.length.guess().max(frame)
+    }
+
+    /// The offset that would have been right for a source: the one that the
+    /// game really went on with, and what was left at its arrival. If that one
+    /// was for a source L later, the average answers to its own changes L
+    /// sources late. A 16th is stable for that up to L = 24.
+    fn right(&self, offset: i64, left: i64, frame: i64) -> i64 {
+        let longest = self.longest(frame);
+        let bound = |v: i64| v.clamp(-longest, longest);
+        bound(bound(offset) + bound(left))
+    }
+
+    /// The game should have gone on `right` after the end that it assumed,
+    /// when it assumed batches of this length.
+    fn learn(&mut self, right: i64, length: i64) {
+        self.rights.copy_within(..Self::SHARE - 1, 1);
+        self.rights[0] = (right, length);
+        for (between, offset) in (0..).zip(&mut self.offsets) {
+            offset.learn(right - between * length, self.known);
+        }
+        // Without a change of the load all of them are as good. Another one
+        // has to be twice as good, or noise would choose.
+        let spread = |n: usize| self.offsets[n].spread;
+        let best = (0..=Self::BETWEEN).min_by_key(|&n| spread(n)).unwrap_or(0);
+        if self.known == KNOWN && 2 * spread(best) < spread(self.between) {
+            self.between = best;
+        }
     }
 
     /// The batch before this source ended at `end`.
@@ -141,32 +240,43 @@ impl Predictor {
         let Some(after) = seen.after else {
             return;
         };
-        let longest = self.longest(frame);
-        let bound = |v: i64| v.clamp(-longest, longest);
-        // The offset that would have been right for this source: the one that
-        // the game really went on with, and what was left at its arrival. If
-        // that one was for a source L later, the average answers to its own
-        // changes L sources late. A 16th is stable for that up to L = 24.
-        let right = bound(bound(after) + bound(end - seen.ready));
-        let usual = self.usual.unwrap_or(right);
+        let right = self.right(after.offset, end - seen.ready, frame);
         // Settles where one source in SHARE finds the GPU idle. The step must
         // not depend on this source, or the share would.
-        let step = self.spread.max(Self::LEAST_SPREAD) / 2;
-        // The first sources count alike, so that the start is short.
-        self.known = (self.known + 1).min(16);
-        self.spread += ((right - usual).abs() - self.spread) / self.known;
-        self.usual = Some(bound(usual + (right - usual) / self.known));
+        let step = self.spread() / 2;
+        self.known = (self.known + 1).min(KNOWN);
+        self.learn(right, after.length);
         // A game that prepares several frames at once can go on for this
         // source before it hands over the one before.
         let mut near = self.seen.iter().flatten();
         let held = seen.held || near.any(|s| s.held && s.source + 1 == seen.source);
+        let up = step / Self::SHARE as i64;
         if !seen.starved(end) {
-            self.margin += step / Self::SHARE;
-        } else if held {
+            // A game that waits for the GPU before its hand-over arrives in
+            // time with every release, so nothing tells how far it is off.
+            self.busy = (self.busy + 1).min(Self::MOST);
+            self.margin += up << (self.busy / Self::LONG);
+        } else {
+            self.busy = 0;
             // Otherwise an earlier release would not have helped.
-            self.margin -= step - step / Self::SHARE;
+            if held {
+                self.margin -= step - up;
+            }
         }
-        self.margin = self.margin.clamp(-longest, self.length.guess());
+        // After a large jump the first limit can lie above the last one.
+        let (longest, most) = (self.longest(frame), self.length.guess());
+        self.margin = self.margin.max(self.least_margin()).clamp(-longest, most);
+    }
+
+    /// Only one source in SHARE may need a release that is earlier than the
+    /// one in use. So it need not be earlier than what the latest SHARE of
+    /// them needed, with one spread in reserve. A lower margin is left over
+    /// from a load that is gone.
+    fn least_margin(&self) -> i64 {
+        let between = self.between as i64;
+        let needed = |&(right, length): &(i64, i64)| right - between * length;
+        let least = self.rights.iter().map(needed).min().unwrap_or(0);
+        least - self.offsets[self.between].usual - self.spread()
     }
 
     /// The batch of `source` finished at `end_ns`.
@@ -174,13 +284,15 @@ impl Predictor {
         if frame_ns <= 0 || self.last.is_some_and(|(last, _)| source <= last) {
             return;
         }
-        if let Some((last, at)) = self.last {
+        // After a longer pause nothing is known about the time in between.
+        let recent = |last: &(u64, i64)| source - last.0 <= SEEN as u64;
+        if let Some((last, at)) = self.last.filter(recent) {
             // A pause cannot move the period arbitrarily.
             let longest = self.longest(frame_ns);
             let bound = |v: i64| v.max(MS).min(longest);
             // Ends that nobody saw count as evenly spread. This is when the
             // batch before a source ended.
-            let each = (end_ns - at) / (source - last) as i64;
+            let each = part(end_ns - at, source - last);
             let before = |s: u64| at + (s - last - 1) as i64 * each;
             let gap = bound(each);
             let known = self.find(source);
@@ -198,11 +310,9 @@ impl Predictor {
                     self.length.learn(bounded);
                 }
             }
-            for slot in self.next..self.next + self.seen.len() {
-                let seen = self.seen[slot % self.seen.len()];
-                let missed = last + 2..=source;
-                if let Some(seen) = seen.filter(|s| missed.contains(&s.source)) {
-                    self.resolve(before(seen.source), seen, frame_ns);
+            for missed in last + 2..=source {
+                if let Some(seen) = self.find(missed) {
+                    self.resolve(before(missed), seen, frame_ns);
                 }
             }
         }
@@ -238,9 +348,16 @@ impl Predictor {
         let (last, end) = self.last?;
         let ahead = source as i64 - last as i64 - 1;
         (-Self::MAX_LAG..Self::MAX_LAG).contains(&ahead).then(|| {
-            let end = end + ahead * self.length.guess();
-            let release = end + self.usual.unwrap_or(0) + self.margin;
-            Prediction { end, release }
+            let length = self.length.guess();
+            let end = end + ahead * length;
+            // Before the first source the next one counts as in time.
+            let between = self.between as i64 * length;
+            let release = end + between + self.offsets[self.between].usual + self.margin;
+            Prediction {
+                end,
+                length,
+                release,
+            }
         })
     }
 }

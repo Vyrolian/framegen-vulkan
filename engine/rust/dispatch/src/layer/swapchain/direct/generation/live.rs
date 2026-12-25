@@ -271,7 +271,7 @@ impl Latency {
             ready,
             first: work.map_or(ready, |w| signed(w.first)),
             dry: work.and_then(|w| w.dry).map_or(0, signed),
-            after: returned.and_then(|r| Some(signed(r.at) - r.prediction?.end)),
+            after: returned.and_then(|r| Some(r.prediction?.after(signed(r.at)))),
             held: returned.is_some_and(|r| r.held),
         };
         token.gpu.arrival(arrival, interval);

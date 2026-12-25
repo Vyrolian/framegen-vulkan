@@ -6,6 +6,12 @@ const MS: i64 = 1_000_000;
 /// The cap is 120 FPS.
 const FRAME: i64 = 8_333_333;
 
+/// The game went on at the end that the prediction assumed.
+const ON_TIME: Option<After> = Some(After {
+    offset: 0,
+    length: FRAME,
+});
+
 /// Nanoseconds for each frame.
 type Load = fn(usize) -> i64;
 
@@ -76,9 +82,8 @@ impl Ends {
     }
 }
 
-/// When a frame started, how long after the predicted end, and whether the
-/// prediction chose that.
-type Start = (i64, Option<i64>, bool);
+/// When a frame started, how the prediction saw that, and whether it chose it.
+type Start = (i64, Option<After>, bool);
 
 /// The game comes to its wait for this present at `own`. It sleeps until the
 /// hold, which every batch end in the meantime corrects.
@@ -89,7 +94,7 @@ fn wait(game: &Game, predictor: &mut Predictor, ends: &mut Ends, own: i64, prese
         let hold = predictor.release(present + 1);
         let Some(at) = hold.map(|p| p.release).filter(|&at| at > now) else {
             let start = now + if held { game.wake } else { 0 };
-            return (start, hold.map(|p| start - p.end), held);
+            return (start, hold.map(|p| p.after(start)), held);
         };
         held = true;
         now = ends.report(predictor, at).unwrap_or(at);
@@ -364,7 +369,7 @@ fn a_source_whose_batch_ended_unseen_still_counts() {
             ready,
             first: ready,
             dry: 0,
-            after: Some(0),
+            after: ON_TIME,
             held: true,
         };
         if n % 2 == 1 {
@@ -393,6 +398,54 @@ fn it_follows_a_load_that_changes_and_changes_back() {
     let result = play(&game, 4000, 400);
     assert!(result.frame < 14_300, "{result:?}");
     assert!(result.delay < 24_000, "{result:?}");
+}
+
+#[test]
+fn a_game_that_is_frames_ahead_follows_a_jump_of_the_load_at_once() {
+    // It starts a frame while the GPU still has two or three before it.
+    let ahead = Game {
+        lag: 3,
+        cpu: |n| 24 * MS + noise(n, MS / 2),
+        ..PLAIN
+    };
+    let steady = play(
+        &Game {
+            gpu: |_| 14 * MS,
+            ..ahead
+        },
+        1500,
+        900,
+    );
+    let jumps = Game {
+        gpu: |n| {
+            if (n / 100).is_multiple_of(2) {
+                9 * MS
+            } else {
+                14 * MS
+            }
+        },
+        ..ahead
+    };
+    // The game holds its first frames only with the next present, so the
+    // GPU's work grows for about seven.
+    let result = play(&jumps, 1130, 1110);
+    assert!(result.delay < steady.delay + 1500, "{result:?}, {steady:?}");
+}
+
+#[test]
+fn nothing_is_known_about_the_time_in_a_long_pause() {
+    let mut p = Predictor::new(FRAME);
+    let mut end = 1_000 * MS;
+    for source in 1..40 {
+        p.batch_end(source, end, FRAME);
+        end += 12 * MS;
+    }
+    let length = period(&p, 39);
+    // Eight ends that nobody saw are spread evenly, one more is a pause.
+    p.batch_end(39 + 9, end + 9 * 2 * MS, FRAME);
+    assert_eq!(period(&p, 48), length);
+    p.batch_end(48 + 8, end + 9 * 2 * MS + 8 * 2 * MS, FRAME);
+    assert!(period(&p, 56) < length);
 }
 
 #[test]
@@ -435,7 +488,7 @@ fn an_idle_gpu_only_bounds_the_length_of_the_batch_after_it() {
                     ready,
                     first,
                     dry: 0,
-                    after: Some(0),
+                    after: ON_TIME,
                     held: true,
                 },
                 FRAME,
@@ -492,7 +545,7 @@ fn an_idle_gpu_moves_the_release_forward_only_if_the_release_caused_it() {
             ready: end,
             first,
             dry,
-            after: Some(0),
+            after: ON_TIME,
             held,
         };
         p.arrival(arrival, FRAME);
@@ -520,7 +573,7 @@ fn a_hold_counts_for_the_source_that_comes_next_too() {
         p.batch_end(2, end - FRAME, FRAME);
         p.arrival(source(3, held[1], None), FRAME);
         p.batch_end(3, end, FRAME);
-        p.arrival(source(4, false, Some(0)), FRAME);
+        p.arrival(source(4, false, ON_TIME), FRAME);
         let next = p.release(4).unwrap();
         assert_eq!((next.release - next.end).signum(), moves, "{held:?}");
     }
@@ -540,7 +593,7 @@ fn a_wrong_first_source_is_soon_forgotten() {
                 ready: end - early,
                 first: end - early,
                 dry: 0,
-                after: Some(0),
+                after: ON_TIME,
                 held: true,
             },
             FRAME,
@@ -553,6 +606,192 @@ fn a_wrong_first_source_is_soon_forgotten() {
     let next = p.release(12).unwrap();
     let left = next.release - next.end;
     assert!((0..5 * MS).contains(&left), "{left}");
+}
+
+/// Sources in a row on a GPU that takes 20 ms for each. All are ready when the
+/// batch before them ends. `source` tells how the game went on before it and
+/// whether its first work found the GPU idle. Returns from the last end to the
+/// release of the next one, and the length of a batch.
+fn ready_in_time(
+    p: &mut Predictor,
+    sources: std::ops::Range<u64>,
+    source: impl Fn(u64) -> (After, bool),
+) -> (i64, i64) {
+    let end = |n: u64| (1_000 + 20 * n as i64) * MS;
+    if sources.start == 1 {
+        p.batch_end(0, end(0), FRAME);
+    }
+    let last = sources.end - 1;
+    for n in sources {
+        let (after, idle) = source(n);
+        let ready = end(n - 1);
+        p.arrival(
+            Arrival {
+                source: n,
+                ready,
+                first: if idle { ready + 1 } else { ready - MS },
+                dry: 0,
+                after: Some(after),
+                held: true,
+            },
+            FRAME,
+        );
+        p.batch_end(n, end(n), FRAME);
+    }
+    let next = p.release(last + 1).unwrap();
+    (next.release - end(last), next.length)
+}
+
+#[test]
+fn the_first_sources_count_at_once() {
+    let late = |_| {
+        (
+            After {
+                offset: 10 * MS,
+                length: FRAME,
+            },
+            false,
+        )
+    };
+    for sources in 1..=3 {
+        let mut p = Predictor::new(FRAME);
+        let (release, _) = ready_in_time(&mut p, 1..sources + 1, late);
+        assert!(
+            (0..MS / 50).contains(&(release - 10 * MS)),
+            "{sources}: {release}"
+        );
+    }
+}
+
+#[test]
+fn it_finds_how_many_batches_lie_between_from_16_sources() {
+    // The game goes on one batch after the end that the prediction assumed,
+    // however long that prediction thought a batch would be.
+    let one_later = |n: u64| {
+        let length = if n.is_multiple_of(2) { 8 * MS } else { 12 * MS };
+        (
+            After {
+                offset: length,
+                length,
+            },
+            false,
+        )
+    };
+    let mut p = Predictor::new(FRAME);
+    let (release, length) = ready_in_time(&mut p, 1..16, one_later);
+    assert!((release - 10 * MS).abs() < 2 * MS, "{release}");
+    assert_eq!(length, 20 * MS);
+    let (release, _) = ready_in_time(&mut p, 16..40, one_later);
+    assert!((release - length).abs() < 2 * MS, "{release}");
+}
+
+#[test]
+fn an_uneven_time_leaves_no_early_release_behind() {
+    // Everything comes too late for a while, by very different times.
+    let uneven = |n: u64| {
+        let offset = if n.is_multiple_of(2) { 8 * MS } else { -8 * MS };
+        (
+            After {
+                offset,
+                length: FRAME,
+            },
+            true,
+        )
+    };
+    let mut p = Predictor::new(FRAME);
+    let (release, _) = ready_in_time(&mut p, 1..60, uneven);
+    assert!(release < -10 * MS, "{release}");
+    let even = |_| {
+        (
+            After {
+                offset: 0,
+                length: FRAME,
+            },
+            false,
+        )
+    };
+    let (release, _) = ready_in_time(&mut p, 60..160, even);
+    assert!(release > -MS, "{release}");
+}
+
+/// Sources that go on `offset` after the end and arrive exactly at one. All of
+/// them find the GPU idle, so only the limit keeps the margin from falling.
+fn idle_after(offset: i64) -> impl Fn(u64) -> (After, bool) {
+    move |_| {
+        let length = FRAME;
+        (After { offset, length }, true)
+    }
+}
+
+#[test]
+fn a_short_slow_stretch_is_soon_forgotten() {
+    let mut p = Predictor::new(FRAME);
+    let (usual, _) = ready_in_time(&mut p, 1..60, idle_after(0));
+    // Twelve sources are 8 ms late, whatever the release.
+    let (slow, _) = ready_in_time(&mut p, 60..72, idle_after(-8 * MS));
+    assert!(slow < usual - 6 * MS, "{slow}");
+    let (after, _) = ready_in_time(&mut p, 72..92, idle_after(0));
+    assert!(after > usual - 4 * MS, "{after}");
+    let (after, _) = ready_in_time(&mut p, 92..112, idle_after(0));
+    assert!(after > usual - 3 * MS / 2, "{after}");
+}
+
+#[test]
+fn a_game_that_waits_for_the_gpu_itself_does_not_stay_early() {
+    // A slow stretch asks for early releases.
+    let mut p = Predictor::new(FRAME);
+    let slow = |n: u64| {
+        let (offset, length) = (
+            if n.is_multiple_of(2) {
+                -7 * MS
+            } else {
+                -9 * MS
+            },
+            FRAME,
+        );
+        (After { offset, length }, true)
+    };
+    let (mut release, _) = ready_in_time(&mut p, 1..60, slow);
+    assert!(release < -9 * MS, "{release}");
+    // After it the hand-over always comes when the batch before ends, however
+    // late the game went on: 10 ms before that end, or at the release.
+    let mut early = 0;
+    while release < 0 && early < 500 {
+        let (offset, length) = (release.max(-10 * MS), FRAME);
+        let source = 60 + early;
+        let even = |_| (After { offset, length }, false);
+        (release, _) = ready_in_time(&mut p, source..source + 1, even);
+        early += 1;
+    }
+    assert!(early < 100, "{early}, {release}");
+}
+
+#[test]
+fn a_very_large_jump_leaves_the_margin_in_its_range() {
+    // A low cap allows offsets that are far longer than a batch. Then the
+    // latest sources can all need more than the margin may reach.
+    let frame = 200 * MS;
+    let end = |n: u64| (1_000 + 5 * n as i64) * MS;
+    let mut p = Predictor::new(frame);
+    p.batch_end(0, end(0), frame);
+    for source in 1..120 {
+        let offset = if source < 60 { -3 * frame } else { 3 * frame };
+        let ready = end(source - 1);
+        p.arrival(
+            Arrival {
+                source,
+                ready,
+                first: ready - MS,
+                dry: 0,
+                after: Some(After { offset, length: MS }),
+                held: true,
+            },
+            frame,
+        );
+        p.batch_end(source, end(source), frame);
+        let hold = p.release(source + 1).unwrap();
+        assert!((hold.release - hold.end).abs() <= 7 * frame);
+    }
 }
 
 #[test]
@@ -568,7 +807,7 @@ fn it_follows_a_moving_load_and_averages_a_jittering_one() {
                 ready,
                 first,
                 dry: 0,
-                after: Some(0),
+                after: ON_TIME,
                 held: true,
             },
             FRAME,
