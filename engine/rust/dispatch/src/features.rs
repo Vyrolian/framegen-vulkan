@@ -20,6 +20,7 @@ type Timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>;
 type Core = vk::PhysicalDeviceVulkan12Features<'static>;
 type Core13 = vk::PhysicalDeviceVulkan13Features<'static>;
 type Sizes = vk::PhysicalDeviceSubgroupSizeControlFeatures<'static>;
+type All = vk::PhysicalDeviceFeatures2<'static>;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Features {
@@ -60,12 +61,153 @@ pub(crate) unsafe fn timed(head: *const c_void) -> bool {
 #[repr(C, align(16))]
 struct Block([MaybeUninit<u8>; 16]);
 
-// Each planned edit belongs to exactly one node in the original chain.
-#[derive(Default)]
+/// The features that the renderer can need.
+#[derive(Clone, Copy)]
+enum Need {
+    Timeline,
+    Maintenance,
+    Storage,
+    Half,
+    Model,
+    Scope,
+    Matrix,
+    Control,
+}
+const NEEDS: usize = Need::Control as usize + 1;
+
+/// Every node that has one of them, and where in it.
+const PLACES: [(Tag, Need, usize); 13] = [
+    (CORE, Need::Timeline, offset_of!(Core, timeline_semaphore)),
+    (
+        Tag::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        Need::Timeline,
+        offset_of!(Timeline, timeline_semaphore),
+    ),
+    (
+        Tag::PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
+        Need::Maintenance,
+        offset_of!(Maintenance, swapchain_maintenance1),
+    ),
+    (
+        Tag::PHYSICAL_DEVICE_FEATURES_2,
+        Need::Storage,
+        offset_of!(All, features.shader_storage_image_extended_formats),
+    ),
+    (CORE, Need::Half, offset_of!(Core, shader_float16)),
+    (
+        Tag::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+        Need::Half,
+        offset_of!(Half, shader_float16),
+    ),
+    (CORE, Need::Model, offset_of!(Core, vulkan_memory_model)),
+    (MEMORY, Need::Model, offset_of!(Memory, vulkan_memory_model)),
+    (
+        CORE,
+        Need::Scope,
+        offset_of!(Core, vulkan_memory_model_device_scope),
+    ),
+    (
+        MEMORY,
+        Need::Scope,
+        offset_of!(Memory, vulkan_memory_model_device_scope),
+    ),
+    (
+        Tag::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+        Need::Matrix,
+        offset_of!(Matrix, cooperative_matrix),
+    ),
+    (
+        Tag::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        Need::Control,
+        offset_of!(Core13, subgroup_size_control),
+    ),
+    (
+        Tag::PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+        Need::Control,
+        offset_of!(Sizes, subgroup_size_control),
+    ),
+];
+const CORE: Tag = Tag::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+const MEMORY: Tag = Tag::PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+
+/// What the chain says about one of them.
+#[derive(Clone, Copy, Default)]
 struct Bit {
+    /// Only then it must not be in the chain twice.
+    watched: bool,
+    needed: bool,
     seen: bool,
     enabled: bool,
+    /// Where the copy has to switch it on, in bytes.
     edit: Option<usize>,
+}
+
+/// Find the watched features in the chain. Returns how many blocks of it have
+/// to be copied for the edits. None if a feature is there twice, or if one
+/// must be switched on behind a node of unknown size.
+///
+/// # Safety
+/// The chain must be valid and acyclic.
+unsafe fn find(head: *const Header, bits: &mut [Bit; NEEDS]) -> Option<usize> {
+    let mut copied = 0;
+    // None after a node of unknown size, which cannot safely be copied.
+    let mut length = Some(0usize);
+    let mut node = head;
+    // SAFETY: every node starts with the common header, and its tag fixes the
+    // type that has the feature.
+    unsafe {
+        while let Some(&Header { s_type, p_next, .. }) = node.as_ref() {
+            let start = length;
+            length = length.and_then(|n| n.checked_add(device_sizes::size(s_type)?.div_ceil(16)));
+            for (_, need, offset) in PLACES.iter().filter(|(tag, ..)| *tag == s_type) {
+                let bit = &mut bits[*need as usize];
+                if !bit.watched {
+                    continue;
+                }
+                if bit.seen {
+                    return None;
+                }
+                bit.seen = true;
+                let value = node.cast::<u8>().add(*offset).cast::<vk::Bool32>();
+                bit.enabled = value.read() == vk::TRUE;
+                if bit.needed && !bit.enabled {
+                    copied = length?;
+                    bit.edit = Some(start? * 16 + offset);
+                }
+            }
+            node = p_next;
+        }
+    }
+    Some(copied)
+}
+
+/// Copy the first `length` blocks of the chain. The copy goes on with the
+/// original tail.
+///
+/// # Safety
+/// The chain must be valid, and `find` must have returned this length.
+unsafe fn copy(head: *const Header, length: usize) -> Option<Vec<Block>> {
+    let mut storage = Vec::<Block>::new();
+    storage.try_reserve_exact(length).ok()?;
+    storage.resize_with(length, || Block([MaybeUninit::uninit(); 16]));
+    let base = storage.as_mut_ptr();
+    let (mut node, mut offset) = (head, 0);
+    // SAFETY: all copied sizes and alignment come from the pinned ABI table.
+    // The storage is disjoint and never grows after links are made. Padding
+    // is copied as uninitialized bytes.
+    unsafe {
+        while offset < length {
+            let size = device_sizes::size((*node).s_type)?;
+            let dest = base.add(offset).cast::<Header>();
+            ptr::copy_nonoverlapping(node.cast::<u8>(), dest.cast::<u8>(), size);
+            offset += size.div_ceil(16);
+            if offset < length {
+                (*dest).p_next = base.add(offset).cast();
+            }
+            node = (*node).p_next;
+        }
+    }
+    Some(storage)
 }
 
 /// The chain must be a valid, acyclic VkDeviceCreateInfo chain. The loader
@@ -138,221 +280,78 @@ unsafe fn prepare_chain(
     sleet: Option<Support>,
     lower: impl FnOnce(*const c_void, Features, bool) -> Status,
 ) -> Status {
+    let half = attached == Some(true);
     let matrices = sleet.is_some_and(|s| s.matrices);
     let lanes = sleet.is_some_and(|s| s.lanes == Lanes::Required);
-    let mut timeline_bit = Bit::default();
-    let mut maintenance_bit = Bit::default();
-    let mut storage_bit = Bit::default();
-    let mut half_bit = Bit::default();
-    let mut model = Bit::default();
-    let mut scope = Bit::default();
-    let mut matrix = Bit::default();
-    let mut control = Bit::default();
-    let mut length = Some(0usize);
-    let mut copy_length = 0;
-    let mut node = head.cast::<Header>();
-    while !node.is_null() {
-        // SAFETY: read only the common header and the selected feature bit.
-        unsafe {
-            let tag = (*node).s_type;
-            let start = length;
-            length = length.and_then(|n| n.checked_add(device_sizes::size(tag)?.div_ceil(16)));
-            // Core 1.2 can need multiple edits. Never prepend standalone
-            // alternatives to an existing promoted feature block.
-            let mut edit = |bit: &mut Bit, offset: usize| {
-                if bit.seen {
-                    return false;
-                }
-                bit.seen = true;
-                if node.cast::<u8>().add(offset).cast::<vk::Bool32>().read() != vk::TRUE {
-                    let (Some(begin), Some(end)) = (start, length) else {
-                        return false;
-                    };
-                    copy_length = end;
-                    bit.edit = Some(begin * 16 + offset);
-                }
-                true
-            };
-            if attached == Some(true) {
-                let valid = match tag {
-                    Tag::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
-                        edit(&mut half_bit, offset_of!(Core, shader_float16))
-                    }
-                    Tag::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES => {
-                        edit(&mut half_bit, offset_of!(Half, shader_float16))
-                    }
-                    _ => true,
-                };
-                if !valid {
-                    return Status::ERROR_INITIALIZATION_FAILED;
-                }
-            }
-            if matrices {
-                let valid = match tag {
-                    Tag::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
-                        edit(&mut model, offset_of!(Core, vulkan_memory_model))
-                            && edit(
-                                &mut scope,
-                                offset_of!(Core, vulkan_memory_model_device_scope),
-                            )
-                    }
-                    Tag::PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES => {
-                        edit(&mut model, offset_of!(Memory, vulkan_memory_model))
-                            && edit(
-                                &mut scope,
-                                offset_of!(Memory, vulkan_memory_model_device_scope),
-                            )
-                    }
-                    Tag::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR => {
-                        edit(&mut matrix, offset_of!(Matrix, cooperative_matrix))
-                    }
-                    _ => true,
-                };
-                if !valid {
-                    return Status::ERROR_INITIALIZATION_FAILED;
-                }
-            }
-            if lanes {
-                let valid = match tag {
-                    Tag::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
-                        edit(&mut control, offset_of!(Core13, subgroup_size_control))
-                    }
-                    Tag::PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES => {
-                        edit(&mut control, offset_of!(Sizes, subgroup_size_control))
-                    }
-                    _ => true,
-                };
-                if !valid {
-                    return Status::ERROR_INITIALIZATION_FAILED;
-                }
-            }
-            let feature = match tag {
-                Tag::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => Some((
-                    &mut timeline_bit,
-                    required.timeline,
-                    offset_of!(Core, timeline_semaphore),
-                )),
-                Tag::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => Some((
-                    &mut timeline_bit,
-                    required.timeline,
-                    offset_of!(Timeline, timeline_semaphore),
-                )),
-                Tag::PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT => Some((
-                    &mut maintenance_bit,
-                    required.maintenance,
-                    offset_of!(Maintenance, swapchain_maintenance1),
-                )),
-                Tag::PHYSICAL_DEVICE_FEATURES_2 if attached.is_some() => Some((
-                    &mut storage_bit,
-                    true,
-                    offset_of!(
-                        vk::PhysicalDeviceFeatures2<'_>,
-                        features.shader_storage_image_extended_formats
-                    ),
-                )),
-                _ => None,
-            };
-            if let Some((bit, needed, offset)) = feature {
-                if bit.seen {
-                    return Status::ERROR_INITIALIZATION_FAILED;
-                }
-                bit.seen = true;
-                bit.enabled = node.cast::<u8>().add(offset).cast::<vk::Bool32>().read() == vk::TRUE;
-                if needed && !bit.enabled {
-                    let (Some(begin), Some(end)) = (start, length) else {
-                        // An unknown prefix cannot safely be copied or modified.
-                        return Status::ERROR_INITIALIZATION_FAILED;
-                    };
-                    copy_length = end;
-                    bit.edit = Some(begin * 16 + offset);
-                }
-            }
-            node = (*node).p_next;
-        }
+    let mut bits = [Bit::default(); NEEDS];
+    for (need, watched, needed) in [
+        (Need::Timeline, true, required.timeline),
+        (Need::Maintenance, true, required.maintenance),
+        (Need::Storage, attached.is_some(), true),
+        (Need::Half, half, true),
+        (Need::Model, matrices, true),
+        (Need::Scope, matrices, true),
+        (Need::Matrix, matrices, true),
+        (Need::Control, lanes, true),
+    ] {
+        let bit = &mut bits[need as usize];
+        (bit.watched, bit.needed) = (watched, needed);
     }
-
+    // SAFETY: the caller keeps the chain valid.
+    let Some(length) = (unsafe { find(head.cast(), &mut bits) }) else {
+        return Status::ERROR_INITIALIZATION_FAILED;
+    };
     let mut chain = head;
-    let mut storage = Vec::<Block>::new();
-    if copy_length > 0 {
-        if storage.try_reserve_exact(copy_length).is_err() {
-            return Status::ERROR_OUT_OF_HOST_MEMORY;
+    // Lives until the callback has returned.
+    let mut storage;
+    if length > 0 {
+        // SAFETY: the same chain and its length.
+        match unsafe { copy(head.cast(), length) } {
+            Some(copied) => storage = copied,
+            None => return Status::ERROR_OUT_OF_HOST_MEMORY,
         }
-        storage.resize_with(copy_length, || Block([MaybeUninit::uninit(); 16]));
-        let base = storage.as_mut_ptr();
-        chain = base.cast();
-        let mut offset = 0;
-        node = head.cast();
-        // SAFETY: all copied sizes and alignment come from the pinned ABI
-        // table. Storage is disjoint and never grows after links are made.
-        // Copy padding as uninitialized bytes and preserve the original tail.
-        unsafe {
-            while offset < copy_length {
-                let size = device_sizes::size((*node).s_type).unwrap();
-                let dest = base.add(offset).cast::<Header>();
-                ptr::copy_nonoverlapping(node.cast::<u8>(), dest.cast::<u8>(), size);
-                offset += size.div_ceil(16);
-                if offset < copy_length {
-                    (*dest).p_next = base.add(offset).cast();
-                }
-                node = (*node).p_next;
-            }
-            for bit in [
-                timeline_bit.edit,
-                maintenance_bit.edit,
-                storage_bit.edit,
-                half_bit.edit,
-                model.edit,
-                scope.edit,
-                matrix.edit,
-                control.edit,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                base.cast::<u8>()
-                    .add(bit)
-                    .cast::<vk::Bool32>()
-                    .write(vk::TRUE);
-            }
+        let base = storage.as_mut_ptr().cast::<u8>();
+        for edit in bits.iter().filter_map(|b| b.edit) {
+            // SAFETY: `find` placed every edit inside of the copied nodes.
+            unsafe { base.add(edit).cast::<vk::Bool32>().write(vk::TRUE) };
         }
+        chain = base.cast_const().cast();
     }
+    // Never add a standalone node for what a promoted one already has.
+    let bit = |need: Need| bits[need as usize];
+    let missing = |need: Need| bit(need).watched && bit(need).needed && !bit(need).seen;
     let mut timeline = Timeline::default().timeline_semaphore(true);
-    if required.timeline && !timeline_bit.seen {
-        timeline.p_next = chain.cast_mut();
-        chain = ptr::from_ref(&timeline).cast();
-    }
     let mut maintenance = Maintenance::default().swapchain_maintenance1(true);
-    if required.maintenance && !maintenance_bit.seen {
-        maintenance.p_next = chain.cast_mut();
-        chain = ptr::from_ref(&maintenance).cast();
-    }
     let mut half = Half::default().shader_float16(true);
-    if attached == Some(true) && !half_bit.seen {
-        half.p_next = chain.cast_mut();
-        chain = ptr::from_ref(&half).cast();
-    }
     let mut memory = Memory::default()
         .vulkan_memory_model(true)
         .vulkan_memory_model_device_scope(true);
-    if matrices && !model.seen {
-        memory.p_next = chain.cast_mut();
-        chain = ptr::from_ref(&memory).cast();
-    }
-    let mut cooperative = Matrix::default().cooperative_matrix(true);
-    if matrices && !matrix.seen {
-        cooperative.p_next = chain.cast_mut();
-        chain = ptr::from_ref(&cooperative).cast();
-    }
+    let mut matrix = Matrix::default().cooperative_matrix(true);
     let mut sizes = Sizes::default().subgroup_size_control(true);
-    if lanes && !control.seen {
-        sizes.p_next = chain.cast_mut();
-        chain = ptr::from_ref(&sizes).cast();
+    for (need, node) in [
+        (
+            Need::Timeline,
+            ptr::from_mut(&mut timeline).cast::<Header>(),
+        ),
+        (Need::Maintenance, ptr::from_mut(&mut maintenance).cast()),
+        (Need::Half, ptr::from_mut(&mut half).cast()),
+        (Need::Model, ptr::from_mut(&mut memory).cast()),
+        (Need::Matrix, ptr::from_mut(&mut matrix).cast()),
+        (Need::Control, ptr::from_mut(&mut sizes).cast()),
+    ] {
+        if missing(need) {
+            // SAFETY: the node is a local of this call and starts with the
+            // common header.
+            unsafe { (*node).p_next = chain.cast() };
+            chain = node.cast_const().cast();
+        }
     }
+    let enabled = |need: Need| bit(need).enabled || bit(need).needed;
     let enabled = Features {
-        timeline: timeline_bit.enabled || required.timeline,
-        maintenance: maintenance_bit.enabled || required.maintenance,
+        timeline: enabled(Need::Timeline),
+        maintenance: enabled(Need::Maintenance),
     };
-    lower(chain, enabled, storage_bit.seen)
+    lower(chain, enabled, bit(Need::Storage).seen)
 }
 
 #[cfg(test)]
