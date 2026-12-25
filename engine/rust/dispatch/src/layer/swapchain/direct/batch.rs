@@ -19,7 +19,10 @@ use crate::{
     present, release,
 };
 use ash::vk::{self, Result as Status};
-use fgvk_policy::resample::{Batch, Display};
+use fgvk_policy::{
+    resample::{Batch, Display},
+    steady::Steady,
+};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -66,6 +69,8 @@ struct Group {
     ids: Option<Arc<Delivery>>,
     /// Output times at a target rate.
     display: Display,
+    /// The usual gap between frames, for a fixed multiplier.
+    steady: Steady,
     watched: pipeline::Watched,
 }
 
@@ -162,7 +167,7 @@ impl Group {
         let asked = self.metadata.timing();
         let due = match (&mut self.direct.aim, &mut show.slots, frame) {
             (Some(aim), Some(slots), Some(plan)) if outputs > 0 => {
-                aim.plan(slots, plan.pace(), outputs, asked)
+                aim.plan(slots, plan.pace(&self.steady), outputs, asked)
             }
             _ => None,
         };
@@ -260,12 +265,25 @@ impl Group {
         let deadline = self.spacing(outputs);
         let d = &mut self.direct;
         if let Some(Exchange::Live(live)) = &mut d.resources.generator {
+            let steady = &mut self.steady;
             if generated > 0 {
                 self.operation = "readiness";
-                live.observe_ready(&d.owner.device, deadline.is_some())?;
+                live.observe_ready(&d.owner.device, deadline.is_some(), steady)?;
+                steady.finished(release::now());
+            } else {
+                *steady = Steady::default();
             }
-            let (times, capped) = live.targets(deadline, outputs);
-            show.slots = Some(Slots::new(times, outputs, !capped, self.previous_start));
+            let capped = live.capped(deadline, outputs);
+            let times = capped.unwrap_or_else(|| {
+                let step = match outputs {
+                    1 => None,
+                    _ => steady.step(live.interval(), outputs),
+                };
+                let (now, step) = (Instant::now(), Duration::from_nanos(step.unwrap_or(0)));
+                std::array::from_fn(|i| now + step * i as u32)
+            });
+            let released = capped.is_none();
+            show.slots = Some(Slots::new(times, outputs, released, self.previous_start));
         }
         Ok(show)
     }
@@ -277,6 +295,7 @@ impl Group {
             &self.direct.owner.device,
             self.previous_start,
             &mut self.display,
+            &mut self.steady,
             &self.watched,
         )?;
         let skipped = |skip| {
@@ -549,6 +568,7 @@ impl Scheduled {
             submitted_ids: 0,
             ids,
             display: Display::default(),
+            steady: Steady::default(),
             watched: Default::default(),
         }));
         self

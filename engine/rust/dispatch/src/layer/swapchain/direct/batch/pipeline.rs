@@ -37,9 +37,11 @@ pub(super) struct Plan {
     pub count: usize,
     pub generated: Generated,
     epoch: u64,
-    times: [Instant; MAX],
+    /// Output times inside the cap's interval.
+    capped: Option<[Instant; MAX]>,
+    /// The least that a source can take, for the cap.
+    least: u64,
     arrival: Instant,
-    capped: bool,
     set: usize,
     sets: usize,
     /// Set in FIFO, where every output is shown.
@@ -48,17 +50,33 @@ pub(super) struct Plan {
     source: u64,
     /// Learns when the batches finish.
     token: Arc<Owner>,
-    /// Outputs at a target rate, instead of `times`.
+    /// Outputs at a target rate.
     pub resampled: Option<resample::Batch>,
 }
 
-/// The latest batch that finished while the worker showed an earlier one.
+/// Batches that finished while the worker showed an earlier one.
 #[derive(Default)]
 pub(super) struct Watched {
+    /// The latest one.
     source: u64,
     at: Time,
     /// The batch after it, at the last look that found it unfinished.
     running: (u64, Time),
+    /// By source, as many as can wait and more.
+    ends: [(u64, Time); 2 * BATCHES],
+}
+
+impl Watched {
+    fn finished(&mut self, source: u64, at: Time) {
+        (self.source, self.at) = (source, at);
+        self.ends[source as usize % self.ends.len()] = (source, at);
+    }
+
+    /// When this batch finished, if someone looked.
+    fn end(&self, source: u64) -> Option<Time> {
+        let (of, at) = self.ends[source as usize % self.ends.len()];
+        (of == source).then_some(at)
+    }
 }
 
 struct Packet {
@@ -468,18 +486,17 @@ impl Producer {
     fn plan(&mut self, count: usize, set: usize, turn: &Turn, within: Option<Instant>) -> Plan {
         let generated = self.live.runtime.active().snapshot(set);
         let resampled = self.live.resampled();
-        let (times, capped) = if resampled.is_some() {
-            ([turn.arrival; MAX], false)
-        } else {
-            self.live.targets(within, count + 1)
+        let capped = match &resampled {
+            Some(_) => None,
+            None => self.live.capped(within, count + 1),
         };
         Plan {
             epoch: self.live.epoch(),
             count,
             generated,
-            times,
-            arrival: turn.arrival,
             capped,
+            least: self.live.interval(),
+            arrival: turn.arrival,
             set,
             sets: self.live.sets(),
             fifo: ordered(self.mode),

@@ -61,24 +61,22 @@ The reference is `RealFramePacer::schedule` and `lastLateness` in `swapchain/rea
 
 ## Step 2 contract for source cadence and output pacing
 
-One pacer per swapchain keeps the cap clock, the usual source interval and the last capped batch. The caller supplies all timestamps. No policy method queries the clock or waits. The Rust worker always releases the source before it shows the outputs, so the C++ paths for synchronous delivery, readiness budgets, chained batches and cap ownership have no counterpart.
+One pacer per swapchain keeps the cap clock and the last capped batch. The output worker keeps the usual gap between frames. The caller supplies all timestamps. No policy method queries the clock or waits. The Rust worker always releases the source before it shows the outputs, so the C++ paths for synchronous delivery, readiness budgets, chained batches and cap ownership have no counterpart.
 
 ### Source observations
 
-- Learn from application arrivals only, and only while generation is active. An inactive source clears the measurement.
-- Collect eight intervals at a time and use their full mean, because sources may arrive in bursts. If the mean exceeds the learned period by more than one sixteenth, wait for a second consecutive slower block, then adopt the smaller of the two means. Anything else is adopted at once.
-- An interval of zero, reversed time or a gap over 250 ms clears the measurement.
+The [usual gap between frames](spec/rate.md#usual-gap-between-frames) replaced the learned arrival interval of the C++ renderer on 25 December 2026.
 
 ### Batch scheduling
 
 - A batch has two to five outputs at one interval, and the last one belongs to the real frame.
-- `spread` divides the longer of the learned period and the cap interval evenly from the moment the batch is ready. It needs an output interval between 1 ms and 1 s.
+- Outputs outside the cap spread over the longer of the usual gap and the cap interval, from the moment the batch is finished.
 - `capped` places outputs inside the cap interval, with the last one at the cap deadline. A batch continues one step after the previous capped one at the same rate, but starts no earlier than it is ready. A start one step or more after the deadline is refused, and the batch is spread instead. Output rates outside 1 to 1000 Hz, or a span that does not fit the source interval, are refused too.
 - An unsuccessful or a spread batch forgets the capped one before it. So does a new cap, unless the change preserves the phase.
 
 ### Implemented cadence boundary
 
-`fgvk_policy::pacing::Pacer` is the implementation. The parity test replays 3,200 synthetic application presents through it and the C++ pacer, for both ways to place outputs, and compares the cap return time, lateness, learned period and every output target. The Rust implementation also rejects timestamp overflow.
+`fgvk_policy::pacing::Pacer` is the implementation. The parity test replays 3,200 synthetic application presents through it and the C++ pacer, and compares the cap return time, lateness and every output target inside the cap. The Rust implementation also rejects timestamp overflow.
 
 ## Step 3 contract for live profile changes
 

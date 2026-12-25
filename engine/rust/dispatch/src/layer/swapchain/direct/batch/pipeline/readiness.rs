@@ -3,7 +3,11 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 use crate::release;
 
-use fgvk_policy::resample::{Batch, Display, Ready};
+use fgvk_policy::{
+    resample::{Batch, Display, Ready},
+    steady::Steady,
+    Time,
+};
 
 use super::{vk, Duration, Instant, Ordering, Plan, Result, Slots, Status, Watched};
 
@@ -34,8 +38,8 @@ enum Step {
 /// How a batch finished.
 #[derive(Default)]
 struct Finish {
-    /// While the worker waited for it.
-    seen: bool,
+    /// When, if the worker was waiting for it.
+    seen: Option<Time>,
     /// When its real frame was drawn, if the worker had to wait for that.
     drawn: Option<Instant>,
 }
@@ -50,24 +54,28 @@ fn observe(
 }
 
 impl Plan {
-    fn interval(&self) -> Duration {
-        self.times[1].saturating_duration_since(self.times[0])
-    }
+    /// Whether its outputs spread over the usual gap between frames.
     pub(super) fn released(&self) -> bool {
-        !self.capped && self.count > 0 && !self.interval().is_zero()
+        self.count > 0 && self.capped.is_none() && self.resampled.is_none()
+    }
+
+    /// The step between two outputs, or zero.
+    fn step(&self, steady: &Steady) -> Duration {
+        match (&self.resampled, &self.capped) {
+            (Some(batch), _) => Duration::from_nanos(batch.step_ns),
+            (_, Some(times)) => times[1].saturating_duration_since(times[0]),
+            _ => Duration::from_nanos(steady.step(self.least, self.count + 1).unwrap_or(0)),
+        }
     }
 
     /// The step between outputs and the usual length of a batch, in FIFO.
-    pub(in super::super) fn pace(&self) -> Option<(Duration, Duration)> {
-        let (step, outputs) = match &self.resampled {
-            Some(batch) => (Duration::from_nanos(batch.step_ns), batch.outputs()),
-            None => (self.interval(), self.count + 1),
+    pub(in super::super) fn pace(&self, steady: &Steady) -> Option<(Duration, Duration)> {
+        let outputs = match &self.resampled {
+            Some(batch) => batch.outputs(),
+            None => self.count + 1,
         };
+        let step = self.step(steady);
         (self.fifo && !step.is_zero()).then(|| (step, step * outputs as u32))
-    }
-
-    fn budget(&self) -> Duration {
-        self.interval() * (self.count as u32 + 1)
     }
 
     pub(in super::super) fn prepare(
@@ -75,30 +83,48 @@ impl Plan {
         device: &ash::Device,
         previous: Option<Instant>,
         display: &mut Display,
+        steady: &mut Steady,
         watched: &Watched,
     ) -> Result<Outcome> {
         if let Some(batch) = &self.resampled {
+            *steady = Steady::default();
             return self.resample(device, batch, display, watched);
         }
-        let mut times = self.times;
         let outputs = self.count + 1;
-        let released = self.released();
         let mut drawn = None;
-        if self.count > 0 && !self.interval().is_zero() {
-            let period = self.budget();
-            let patience = if released { period * 4 } else { period };
-            match self.wait(device, patience)? {
-                Some(finish) => drawn = finish.drawn,
-                None => return Ok(Outcome::RealOnly),
+        if self.count > 0 {
+            let period = self.step(steady) * outputs as u32;
+            let patience = match self.capped {
+                Some(_) => period,
+                None if period.is_zero() => PATIENCE,
+                None => period * 4,
+            };
+            let Some(finish) = self.wait(device, patience)? else {
+                steady.interrupt();
+                return Ok(Outcome::RealOnly);
+            };
+            drawn = finish.drawn;
+            // Never the time at which the worker got to this batch. That one
+            // follows the outputs, and they would then follow themselves.
+            match finish.seen.or_else(|| watched.end(self.source)) {
+                Some(at) => steady.finished(at),
+                None => steady.interrupt(),
             }
-            let shift = Instant::now().saturating_duration_since(times[0]);
-            for target in &mut times[..outputs] {
-                *target += shift;
-            }
+        } else {
+            *steady = Steady::default();
         }
+        let (step, now) = (self.step(steady), Instant::now());
+        let times = match self.capped {
+            Some(times) => {
+                let late = now.saturating_duration_since(times[0]);
+                times.map(|at| at + late)
+            }
+            None => std::array::from_fn(|i| now + step * i as u32),
+        };
+        let slots = Slots::new(times, outputs, self.released(), previous);
         let since = drawn.unwrap_or(self.arrival);
-        let limit = released.then(|| since + self.budget() * 3 + self.interval() / 8);
-        let slots = Slots::new(times, outputs, released, previous);
+        let limit = self.released() && !step.is_zero();
+        let limit = limit.then(|| since + step * outputs as u32 * 3 + step / 8);
         Ok(Outcome::Show(slots.within(limit)))
     }
 
@@ -107,10 +133,7 @@ impl Plan {
         let (drawn, ready) = (self.generated.drawn(), self.generated.ready()?);
         // SAFETY: the exchange owns this live timeline.
         let reached = unsafe { device.get_semaphore_counter_value(self.generated.timeline)? };
-        let mut finish = Finish {
-            seen: reached < ready,
-            drawn: None,
-        };
+        let mut finish = Finish::default();
         let patience = if self.fifo {
             PATIENCE
         } else {
@@ -139,8 +162,10 @@ impl Plan {
             }
             Ok(true)
         })?;
-        if complete && finish.seen {
-            self.token.gpu.batch_end(self.source, release::now());
+        if complete && reached < ready {
+            let at = release::now();
+            self.token.gpu.batch_end(self.source, at);
+            finish.seen = Some(at);
         }
         Ok(complete.then_some(finish))
     }
@@ -208,7 +233,7 @@ impl Plan {
             let at = release::now();
             let (last, seen) = watched.running;
             if !done || last == source && at.since(seen) < BLIND {
-                (watched.source, watched.at) = (source, at);
+                watched.finished(source, at);
                 self.token.gpu.batch_end(source, at);
             }
         }
@@ -226,8 +251,7 @@ impl Plan {
         let mut finished = (watched.source == self.source).then_some(watched.at);
         if self.count > 0 {
             match self.wait(device, span * 4)? {
-                Some(finish) if finish.seen => finished = Some(release::now()),
-                Some(_) => {}
+                Some(finish) => finished = finish.seen.or(finished),
                 None => return Ok(Outcome::RealOnly),
             }
         }

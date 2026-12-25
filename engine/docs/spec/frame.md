@@ -50,7 +50,7 @@ The order matters, and each step names the reason where it is not obvious.
 5. **[Reserve the source](#reserve-a-source)**: apply profile edits, compute the caps and decide the outputs.
 6. **Record the submission mark** as a token, before any sleep of this call. The game may already wait on it from another thread.
 7. **[Submit the source and its generation](#submit-the-source).** From here on the game's image and its wait semaphores are consumed.
-8. **Compute the output times**, or take the batch of the target rate. A present that is [early behind other batches](#early-behind-other-batches) does not count as ahead of its deadline here.
+8. **Compute the output times inside the cap**, or take the batch of the target rate. Otherwise the worker spreads the outputs once they are finished. A present that is [early behind other batches](#early-behind-other-batches) does not count as ahead of its deadline here.
 9. **Publish the end of the batch** for the worker, if the batch is spread or belongs to a target rate: store the generator's timeline value in `published[set]`. The worker reads it to learn that a newer batch exists and when it finishes.
 10. **Accept the present ID**, so a wait for it is held until the worker has presented it.
 11. **Send the packet** to the worker and wake it.
@@ -76,7 +76,6 @@ The call returns `SUCCESS`, or the error that a step reported. A suboptimal lowe
 8. Find the [holder](waits.md#who-holds-the-game) of the game. Unless that is `Present`, the present does not wait for the deadline. If the holder is `Driver`, or the token is [active](waits.md#when-the-game-is-held-by-its-own-wait), a present more than three intervals early still sleeps here, until three intervals before its deadline.
 9. `delayed` is true if there is a cap, generation is active, and the holder is `Wait` or `Present`. Then the [release controller](waits.md#release-controller) moves the release point later.
 10. Decide the [target rate batch](rate.md#grid-of-a-target-rate) from `started`, or from the arrival.
-11. Report the arrival to the [usual source interval](rate.md#usual-source-interval).
 
 The present waits for its deadline only if there is a cap, the holder is `Present`, and the deadline is still ahead.
 
@@ -145,5 +144,5 @@ Without a second queue family for output, one private graphics queue does all th
 
 - The present waits until the worker has returned from the previous frame.
 - It submits the game's waits to the private queue, reserves the source, sends everything to the worker, and waits for the cap deadline. If the present carries an ID or a timing request, it also waits until the worker has presented all outputs, so the driver knows the ID before the game can wait for it.
-- The worker submits the source copy and the generation itself. For an uncapped source with a known usual interval it waits up to that interval, at most 50 ms, for the last generated image before it computes the output times.
+- The worker submits the source copy and the generation itself. For an uncapped source with a known [usual gap](rate.md#usual-gap-between-frames) it waits up to that gap, at most 50 ms, for the last generated image. The moment after that counts as the end of the batch, and it computes the output times from there.
 - There is no release token, no release controller, no target rate grid and no display time planning on this route.

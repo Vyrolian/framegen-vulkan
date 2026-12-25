@@ -24,7 +24,6 @@ struct Frame {
     preserve: bool,
     route: Route,
     prep: u64,
-    cap_period: u64,
 }
 
 impl Frame {
@@ -37,16 +36,13 @@ impl Frame {
             RateChange::Restart
         };
         let d = p.cap(now, cap, change);
-        p.observe(now, !matches!(f.route, Route::Skip));
-        let learned = p.learned_period_ns().unwrap_or(0);
-        let mut result = format!("{} {} {learned}", d.return_ns, d.late_ns);
+        let mut result = format!("{} {}", d.return_ns, d.late_ns);
         let at = now + f.prep;
         let batch = match f.route {
-            Route::Skip => {
+            Route::Skip | Route::Spread => {
                 p.reset_outputs();
                 None
             }
-            Route::Spread => p.spread(at, f.cap_period, count),
             Route::Capped => p.capped(at, d.return_ns, cap * count as f64, count),
         };
         for t in batch.iter().flat_map(|batch| batch.targets()) {
@@ -109,21 +105,27 @@ fn cadence_and_batch_transitions_match_the_recorded_answers() {
                         39 => 10 * MS,
                         _ => MS / 2,
                     },
-                    cap_period: if (128..250).contains(&index) {
-                        0
-                    } else {
-                        20 * MS
-                    },
                 };
                 let actual = frame.play(&mut p);
-                batches += usize::from(actual.split(' ').count() > 3);
+                batches += usize::from(actual.split(' ').count() > 2);
+                // The third column is the period that it learned, and spread
+                // outputs were its own as well. Both are now in `steady`.
+                let row = rows.next().unwrap().split(' ').enumerate();
+                let kept = match route {
+                    Route::Capped => usize::MAX,
+                    _ => 2,
+                };
+                let expected: Vec<_> = row
+                    .filter(|&(i, _)| i != 2 && i < kept)
+                    .map(|(_, value)| value)
+                    .collect();
                 assert_eq!(
                     actual,
-                    rows.next().unwrap(),
+                    expected.join(" "),
                     "{outputs} outputs, frame {index}: {frame:?}"
                 );
             }
         }
     }
-    assert!(batches > 2000, "only {batches} rows have outputs");
+    assert!(batches > 1000, "only {batches} rows have outputs");
 }

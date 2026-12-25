@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 pub(super) const MAX: usize = 5;
 
-/// Absolute worker deadlines. Only the generated slots of an early
-/// just-in-time batch move inward. The real keeps its readiness-based slot.
+/// Absolute worker deadlines. The slots of an early just-in-time batch share
+/// the time since the last output evenly.
 pub(super) struct Slots {
     times: [Instant; MAX],
     interval: Duration,
@@ -15,6 +15,14 @@ pub(super) struct Slots {
     held: bool,
     /// No output is due later, if it keeps a distance to the one before.
     limit: Option<Instant>,
+}
+
+/// How long the real frame of an early batch waits. The more of its interval
+/// is over, the more of the rest, so that small jitter does not show. A batch
+/// from a queue comes right after the last output and does not wait.
+fn patience(rest: Duration, over: Duration, interval: Duration) -> Duration {
+    let wait = rest.as_nanos() * over.as_nanos() / interval.as_nanos();
+    Duration::from_nanos(wait as u64).min(rest)
 }
 
 impl Slots {
@@ -37,8 +45,11 @@ impl Slots {
             let shortfall = interval.saturating_sub(start - last);
             let compression = shortfall / count as u32;
             compressed = !compression.is_zero();
+            let over = times[0].saturating_duration_since(last);
+            let rest = patience(shortfall, over, interval) / count as u32;
             for (index, slot) in times[..count].iter_mut().enumerate() {
-                *slot += shift + compression * (count - 1 - index) as u32;
+                let index = index as u32;
+                *slot += shift + compression * (count as u32 - 1 - index) + rest * (index + 1);
             }
         }
         Self {
@@ -149,8 +160,14 @@ mod proofs {
         next >= slots.times[i - 1] + least
     }
 
+    /// All that the slots rely on. Whole numbers of this size are too much
+    /// for the solver to multiply and divide.
+    fn any_patience(rest: Duration, _: Duration, _: Duration) -> Duration {
+        any_length().min(rest)
+    }
+
     /// A batch starts after the output before it, and never earlier than
-    /// planned.
+    /// planned. An early one ends no later than a regular one.
     fn room_between_outputs(count: usize) {
         let (interval, first) = (any_length(), any_moment());
         let mut times = [first; MAX];
@@ -164,6 +181,10 @@ mod proofs {
         if just_in_time && count > 1 && !interval.is_zero() {
             assert!(before.is_none_or(|b| slots.times[0] >= b + interval / 4));
         }
+        if slots.compressed {
+            let regular = (0..count).fold(before.unwrap(), |at, _| at + interval);
+            assert!(slots.times[count - 1] <= regular);
+        }
         for i in 1..count {
             assert!(apart(&slots, i));
         }
@@ -174,6 +195,7 @@ mod proofs {
             #[kani::proof]
             #[kani::unwind(6)]
             #[kani::solver(kissat)]
+            #[kani::stub(patience, any_patience)]
             fn $name() {
                 room_between_outputs($count);
             }
@@ -185,6 +207,17 @@ mod proofs {
         a_plan_of_three_leaves_room 3
         a_plan_of_four_leaves_room 4
         a_plan_of_five_leaves_room 5
+    }
+
+    /// The stand-in above allows every wait that there is.
+    #[kani::proof]
+    fn a_batch_waits_no_longer_than_it_is_early() {
+        let tiny = || Duration::from_nanos(kani::any::<u8>().into());
+        let (rest, over, interval) = (tiny(), tiny(), tiny());
+        kani::assume(!interval.is_zero());
+        let wait = patience(rest, over, interval);
+        assert!(wait <= rest);
+        assert!(!over.is_zero() || wait.is_zero());
     }
 
     /// Whenever the output before really left, the next one follows at least

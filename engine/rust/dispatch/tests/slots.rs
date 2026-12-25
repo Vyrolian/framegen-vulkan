@@ -16,12 +16,15 @@ fn early_slots_share_the_window_and_late_slots_keep_their_spacing() {
     let ms = Duration::from_millis;
     let plan = |first: u64| std::array::from_fn(|i| last + ms(first + i as u64 * 8));
     let mut early = Slots::new(plan(2), 3, true, Some(last));
-    assert_eq!(early.last(3), last + ms(18));
+    let half = |n: u64| last + ms(n) / 2;
+    // Its real frame is due 6 ms early. A quarter of the interval is over, so
+    // it waits a quarter of that.
+    assert_eq!(early.last(3), half(39));
     assert_eq!(
         std::array::from_fn(|i| early.target(i, None)),
-        [last + ms(6), last + ms(12), last + ms(18)]
+        [half(13), half(26), half(39)]
     );
-    assert_eq!(early.target(2, Some(last + ms(17))), last + ms(19));
+    assert_eq!(early.target(2, Some(last + ms(18))), last + ms(20));
     let mut guarded = Slots::new(plan(0), 2, true, Some(last));
     assert_eq!(
         std::array::from_fn(|i| guarded.target(i, None)),
@@ -37,6 +40,25 @@ fn early_slots_share_the_window_and_late_slots_keep_their_spacing() {
     }
     let mut warmup = Slots::new([last; MAX], 1, true, Some(last));
     assert_eq!(warmup.target(0, Some(last)), last);
+}
+
+#[test]
+fn a_little_early_waits_and_a_queue_drains() {
+    let last = Instant::now();
+    let us = Duration::from_micros;
+    for (over, real) in [
+        (8000, 16_000),
+        (7600, 15_980),
+        (6000, 15_500),
+        (4000, 14_000),
+        (2000, 11_500),
+        (0, 10_000),
+    ] {
+        let plan = std::array::from_fn(|i| last + us(over + i as u64 * 8000));
+        let mut slots = Slots::new(plan, 2, true, Some(last));
+        assert_eq!(slots.target(0, Some(last)), last + us(real) / 2);
+        assert_eq!(slots.last(2), last + us(real), "{over}");
+    }
 }
 
 #[test]

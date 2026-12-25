@@ -10,6 +10,7 @@ use fgvk_policy::{
     refresh::{AutoCap, Output},
     resample::{Grid, Limits},
     source::{RateChange, SourceClock},
+    steady::Steady,
     vblank::{self, Refreshes},
     Ordered, Plan, Time,
 };
@@ -220,16 +221,16 @@ fn beat(page: &mut Page) {
 fn output_times(page: &mut Page) {
     page.part(
         "Output times of a fixed multiplier",
-        "A multiplier of 2 and a cap of 100. Every present is ready 1 ms after it arrives. See [the rule](rate.md#output-times-of-a-fixed-multiplier).",
-        &["Arrival", "Deadline", "Method", "Output times"],
+        "A multiplier of 2 and a cap of 100. Every batch is finished 1 ms after its present. These are the times before the [slots](output.md#slots). See [the rule](rate.md#output-times-of-a-fixed-multiplier).",
+        &["Arrival", "Deadline", "Method", "Usual gap", "Output times"],
     );
-    let mut pacer = Pacer::default();
+    let (mut pacer, mut steady) = (Pacer::default(), Steady::default());
     let mut arrivals: Vec<u64> = (0..4).map(|i| 1_000 * MS + i * 8 * MS).collect();
     arrivals.extend((1..=9).map(|i| 1_040 * MS + i * 12 * MS));
     for now in arrivals {
         let deadline = pacer.cap(now, 100.0, RateChange::Restart);
-        pacer.observe(now, true);
         let ready = now + MS;
+        steady.finished(Time::from_ns(ready));
         let inside = deadline.late_ns == 0 && now < deadline.return_ns;
         let capped = inside
             .then(|| pacer.capped(ready, deadline.return_ns, 200.0, 2))
@@ -239,12 +240,20 @@ fn output_times(page: &mut Page) {
         } else {
             "spread"
         };
-        let batch = capped.or_else(|| pacer.spread(ready, 10 * MS, 2));
+        let times = capped.map_or_else(
+            || {
+                pacer.reset_outputs();
+                let step = steady.step(10 * MS, 2).unwrap();
+                vec![ready, ready + step]
+            },
+            |batch| batch.targets().collect(),
+        );
         page.row(&[
             number(now),
             number(deadline.return_ns),
             method.into(),
-            batch.map_or("at once".into(), |b| list(b.targets().map(number))),
+            steady.usual().map_or("unknown".into(), number),
+            list(times.into_iter().map(number)),
         ]);
     }
 }

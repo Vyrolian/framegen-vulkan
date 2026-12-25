@@ -244,21 +244,30 @@ last_start = at;  return max(at, now)
 
 A wake shortly after a beat still belongs to it, hence the sixteenth of a step. Taking the first possible beat every time shows the most frames, because starting later never lets a following frame start earlier. [Waits](waits.md#the-beat-of-a-target-rate) describes how the game is held.
 
-## Usual source interval
+## Usual gap between frames
 
-`Pacer` learns the usual interval from blocks of eight arrivals, while generation is active:
+`Steady` in `policy/src/steady.rs` knows how far apart the game's frames usually are. The output worker keeps one per swapchain. It measures between the times at which batches **finish**, not between presents: a game that waits for the GPU presents unevenly, and the picture can only follow what is finished.
 
-- An inactive source clears it. The first active source only sets the reference time.
-- An interval of zero, or longer than 250 ms, clears everything but the reference time.
-- After eight intervals take their mean. If a period is known and the mean exceeds it by more than `period / 16`, the block is slow. If a mean is remembered from the slow block before, the period becomes the smaller of the two. Either way remember the new mean. After a block that is not slow, its mean becomes the period at once and a remembered one is dropped.
+State: `at` (when the last batch finished, or unknown), the latest four `gaps`.
 
-The mean is right for games that present in bursts, where the median would be the short interval inside a burst.
+- **A batch finished** at `t`: if `at` is known, `gap = t - at`. A gap of zero, or longer than 250 ms, is a pause and forgets all gaps. Any other one replaces the oldest of the four. Then `at = t`.
+- **A batch whose end is unknown**, or that was not finished in time: `at` becomes unknown, the gaps stay. The next batch then only sets the reference time.
+- **A present without generated outputs**, or one of a target rate: forget everything.
+
+```text
+median = middle of the known gaps (mean of the middle two)
+usual  = mean of the gaps that are at most 2 * median        whole numbers, cut off
+```
+
+A longer gap is a hitch and says nothing about the pace. There is no `usual` until one gap is known.
+
+**Which time counts.** The end that the worker saw while it waited for this batch, otherwise the one that it noted for this batch while it [showed an earlier one](output.md#watching-for-the-ends). If it has neither, the end is unknown. It must never be the time at which the worker got to the batch: in a queue that time follows the outputs, the outputs would follow themselves, and every slow output would make the next ones slower.
 
 ## Output times of a fixed multiplier
 
-Without a target rate the producer computes the output times right after it submitted the generation. `count` is the number of outputs including the real one, `now` is that moment. One output alone is due at once.
+`count` is the number of outputs including the real one. One output alone is due at once.
 
-**Inside the cap.** Used when the present arrived before its cap deadline and is not [behind other batches](frame.md#early-behind-other-batches). `hz = cap * count`.
+**Inside the cap.** The producer computes these times right after it submitted the generation, `now` is that moment. Used when the present arrived before its cap deadline and is not [behind other batches](frame.md#early-behind-other-batches). `hz = cap * count`.
 
 ```text
 needs 1 <= hz <= 1000, 2 <= count <= 5, an active cap
@@ -275,16 +284,16 @@ needs first < deadline + interval
 needs first later than the last time of the last capped batch, whatever its rate
 ```
 
-The result is `count` times, `interval` apart, and its last time is remembered. If a condition fails, the remembered batch is forgotten and the outputs are spread instead.
+The result is `count` times, `interval` apart, and its last time is remembered. If a condition fails, the outputs are spread instead.
 
-**Spread.** Forget the remembered batch. Divide the longer of the learned period and the cap interval:
+**Spread.** The producer forgets the remembered batch and leaves the times to the output worker, which computes them once the batch is finished. `now` is then that moment, and `cap_interval` is zero without a cap:
 
 ```text
-interval = max(cap_interval, period) / count
-needs 1 ms <= interval <= 1 s
-times    = now + interval * i
+step  = max(cap_interval, usual) / count          usual counts as zero while it is unknown
+needs 1 ms <= step <= 1 s
+times = now + step * i
 ```
 
-If this fails too, for example before the first period is known, all outputs are due at once.
+If this fails, for example before the first gap is known, all outputs are due at once. The [slots](output.md#slots) then correct the times against the last output.
 
 The remembered batch is also forgotten when the cap goes from none to any rate, when it changes with `Restart`, when there is no cap, and when the multiplier changes. Losing an active cap clears the whole pacer.

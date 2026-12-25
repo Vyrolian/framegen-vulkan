@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! The source cap, the usual source interval, and output times for a fixed
-//! multiplier. The caller supplies monotonic nanoseconds and performs all
-//! waits.
+//! The source cap, and output times inside its interval. The caller supplies
+//! monotonic nanoseconds and performs all waits.
 use crate::source::{Deadline, RateChange, SourceClock};
 
 const MAX_OUTPUTS: usize = crate::plan::MAX + 1;
-/// Intervals in one measurement.
-const WINDOW: usize = 8;
-/// A longer interval is a pause.
-const PAUSE: u64 = 250_000_000;
 
 /// Evenly spaced output times. The last one belongs to the real frame.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,51 +35,6 @@ impl OutputBatch {
     }
 }
 
-/// The usual source interval, from blocks of eight arrivals. The mean of a
-/// block is right for a source that presents in bursts, unlike the median.
-#[derive(Default)]
-struct Cadence {
-    at: Option<u64>,
-    intervals: [u64; WINDOW],
-    count: usize,
-    /// Zero until the first full block.
-    period: u64,
-    /// The mean of a slower block that waits for a second one.
-    slower: Option<u64>,
-}
-
-impl Cadence {
-    fn observe(&mut self, now: u64) {
-        let Some(previous) = self.at.replace(now) else {
-            return;
-        };
-        let elapsed = now.saturating_sub(previous);
-        if !(1..=PAUSE).contains(&elapsed) {
-            *self = Self {
-                at: self.at,
-                ..Self::default()
-            };
-            return;
-        }
-        self.intervals[self.count] = elapsed;
-        self.count += 1;
-        if self.count < WINDOW {
-            return;
-        }
-        self.count = 0;
-        let mean = self.intervals.iter().sum::<u64>() / WINDOW as u64;
-        if self.period > 0 && mean > self.period + self.period / 16 {
-            // One slow block can be a hitch. Two in a row are a new rate.
-            if let Some(earlier) = self.slower.replace(mean) {
-                self.period = earlier.min(mean);
-            }
-        } else {
-            self.period = mean;
-            self.slower = None;
-        }
-    }
-}
-
 /// The last batch that was spaced inside the cap.
 #[derive(Clone, Copy)]
 struct Tail {
@@ -95,7 +45,6 @@ struct Tail {
 #[derive(Default)]
 pub struct Pacer {
     clock: SourceClock,
-    cadence: Cadence,
     tail: Option<Tail>,
 }
 
@@ -121,38 +70,6 @@ impl Pacer {
             _ => {}
         }
         deadline
-    }
-
-    /// Call once per source. An inactive source has no cadence.
-    pub fn observe(&mut self, now_ns: u64, active: bool) {
-        if active {
-            self.cadence.observe(now_ns);
-        } else {
-            self.cadence = Cadence::default();
-        }
-    }
-
-    pub fn learned_period_ns(&self) -> Option<u64> {
-        (self.cadence.period > 0).then_some(self.cadence.period)
-    }
-
-    /// Divide the usual source interval evenly from now on. The cap's
-    /// interval is the least it can be.
-    pub fn spread(
-        &mut self,
-        now_ns: u64,
-        cap_interval_ns: u64,
-        count: usize,
-    ) -> Option<OutputBatch> {
-        self.reset_outputs();
-        if !(2..=MAX_OUTPUTS).contains(&count) {
-            return None;
-        }
-        let interval = cap_interval_ns.max(self.cadence.period) / count as u64;
-        if !(1_000_000..=1_000_000_000).contains(&interval) {
-            return None;
-        }
-        OutputBatch::new(now_ns, interval, count)
     }
 
     /// Outputs at `hz` inside the cap's interval. The last one is due at the

@@ -20,7 +20,7 @@ The wait comes before the acquire. The copy is submitted right before its presen
 
 ## Readiness
 
-`now` is the current time, `arrival` the time of the game's present. The *interval* of a packet is the distance of its first two output times. A packet is *released* if it has generated outputs, was not placed inside a cap and its interval is not zero.
+`now` is the current time, `arrival` the time of the game's present. The *interval* of a packet is the distance of its output times: inside a cap the planned one, otherwise the [step](rate.md#output-times-of-a-fixed-multiplier) of its spread, which is zero while no gap is known. A packet is *released* if it has generated outputs, was not placed inside a cap and belongs to no target rate.
 
 ### Waiting for the GPU
 
@@ -35,17 +35,17 @@ If the value of the last output had not been reached when the wait began, and wa
 
 ### A fixed multiplier
 
-With generated outputs and an interval above zero, let `period = interval * outputs`:
+With generated outputs, let `period = interval * outputs`, from what is known before this batch:
 
 | Packet | `patience` |
 | --- | --- |
-| Released | `4 * period` |
+| Released | `4 * period`, or 50 ms if the interval is zero |
 | Inside a cap | `period` |
 
 - Not finished in time: show the real frame alone, now.
-- Otherwise move all output times later by `max(now - first time, 0)` and build the slots.
+- Otherwise report its end to the [usual gap](rate.md#usual-gap-between-frames). Spread the outputs of a released packet from now on, with the interval that is known now. Move the times inside a cap later by `max(now - first time, 0)`. Then build the slots.
 
-A finished batch is always shown, in every present mode, also when newer ones have finished behind it. After a sudden drop of the load several finished batches can wait. Each of them is then due before its usual time, see [slots](#slots), so their real frames leave `n - 3/4` intervals apart instead of `n`, and the extra delay is gone after a few frames.
+A finished batch is always shown, in every present mode, also when newer ones have finished behind it. After a sudden drop of the load several finished batches can wait. Each of them is then due before its usual time, see [slots](#slots), so their real frames leave `n - 3/4` intervals apart instead of `n`, and the extra delay is gone after a few frames. They do not wait for the rest of their interval.
 
 ### A target rate
 
@@ -107,13 +107,29 @@ Target rate times are used as they are. The times of a fixed multiplier go throu
 
 ```text
 start       = max(times[0], last + interval/4)
-shortfall   = interval ⊖ (start - last)
+shortfall   = interval ⊖ (start - last)                       how early it is
+over        = times[0] ⊖ last
+wait        = min(shortfall * over / interval, shortfall)     whole nanoseconds, cut off
 compression = shortfall / n
 compressed  = compression > 0
-times[i]   += (start - times[0]) + compression * (n - 1 - i)
+times[i]   += (start - times[0]) + compression * (n - 1 - i) + wait/n * (i + 1)
 ```
 
-A batch that arrives early is pressed together so that its first output keeps a distance to the one before, and its real frame does not move.
+The outputs of a batch that is early share the time between the last real frame and their own evenly. Their real frame would come `shortfall` too early after the last one. It waits a part of that:
+
+- **A little early:** most of the interval is over, so it waits for almost all of the rest. Of a shortfall `e` only `e² / interval` remains, and the small jitter of the finish times does not reach the display.
+- **From a queue:** the batch was finished before the last output left, so `over` is about zero and it does not wait. The queue drains as fast as the distance of a quarter interval allows.
+
+In between, the share changes without a step. For example with two outputs, an interval of 10 ms and `last` at 0:
+
+| Finished at | Real frame without the wait | `wait` | Real frame | Generated frame |
+| --- | --- | --- | --- | --- |
+| 10 ms | 20 ms | 0 | 20 ms | 10 ms |
+| 8 ms | 18 ms | 1.6 ms | 19.6 ms | 9.8 ms |
+| 5 ms | 15 ms | 2.5 ms | 17.5 ms | 8.75 ms |
+| 0 ms | 12.5 ms | 0 | 12.5 ms | 6.25 ms |
+
+A batch that is late starts at once, and its outputs keep their interval. Its generated frame is then off the middle by half of the delay. Making up for the rest at the real frame would only move the unevenness to the frames after it.
 
 **When output `i > 0` is due.** `last` is now when output `i - 1` left:
 
@@ -136,7 +152,7 @@ An output that left late moves its successors, so that the display never gets tw
 
 ### Watching for the ends
 
-While the worker waits for a slot, it also watches the timeline for the ends of this and the following batches and reports them to the [GPU predictor](waits.md#gpu-predictor). It stops 0.5 ms before the slot. An end that it did not see itself is dated by the look at the timeline only if the look before was less than 2 ms ago.
+While the worker waits for a slot, it also watches the timeline for the ends of this and the following batches. It reports them to the [GPU predictor](waits.md#gpu-predictor) and keeps the latest eight by their source, for the [usual gap](rate.md#usual-gap-between-frames). It stops 0.5 ms before the slot. An end that it did not see itself is dated by the look at the timeline only if the look before was less than 2 ms ago.
 
 ## Copy and present
 

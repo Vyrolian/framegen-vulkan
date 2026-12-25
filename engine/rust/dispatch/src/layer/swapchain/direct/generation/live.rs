@@ -26,6 +26,7 @@ use fgvk_policy::{
     refresh::{AutoCap, Output},
     resample::{self, Grid, Limits},
     source::RateChange,
+    steady::Steady,
     Plan, Time,
 };
 use std::{
@@ -476,7 +477,6 @@ impl Live {
         }
         let limits = self.limits(&goal, resample);
         self.batch = self.resample(goal.started.unwrap_or(now), limits);
-        self.runtime.pacing.observe(now.ns(), p.active());
         Turn {
             arrival: release::instant(now),
             deadline: (interval > 0 && !(gate && holder.elsewhere()) && due > now)
@@ -649,7 +649,7 @@ impl Live {
     }
 
     // The cap's period in nanoseconds, or zero without a cap.
-    fn interval(&self) -> u64 {
+    pub(in crate::layer::swapchain::direct) fn interval(&self) -> u64 {
         if self.cap > 0.0 {
             (1e9 / self.cap) as u64
         } else {
@@ -790,8 +790,9 @@ impl Live {
         &self,
         device: &ash::Device,
         capped: bool,
+        steady: &Steady,
     ) -> Result<()> {
-        let Some(period) = self.runtime.pacing.learned_period_ns() else {
+        let Some(period) = steady.usual() else {
             return Ok(());
         };
         if !self.profiles.launcher || capped {
@@ -812,34 +813,26 @@ impl Live {
         }
     }
 
-    pub(in crate::layer::swapchain::direct) fn targets(
+    /// Output times inside the cap's interval, for a present ahead of its
+    /// deadline. None spreads the outputs over the usual gap instead, because
+    /// a slower source keeps its own pace.
+    pub(in crate::layer::swapchain::direct) fn capped(
         &mut self,
         deadline: Option<Instant>,
         outputs: usize,
-    ) -> ([Instant; 5], bool) {
-        let now = release::now();
-        let mut targets = [release::instant(now); 5];
-        let now = now.ns();
-        let cap = self.cap;
-        let period = self.interval();
+    ) -> Option<[Instant; 5]> {
         let pacer = &mut self.runtime.pacing;
-        if outputs == 1 {
+        let Some(deadline) = deadline.filter(|_| outputs > 1) else {
             pacer.reset_outputs();
-            return (targets, false);
+            return None;
+        };
+        let (now, hz) = (release::now(), self.cap * outputs as f64);
+        let batch = pacer.capped(now.ns(), release::time(deadline).ns(), hz, outputs)?;
+        let mut times = [release::instant(now); 5];
+        for (time, at) in times.iter_mut().zip(batch.targets()) {
+            *time = release::instant(Time::from_ns(at));
         }
-        // Only a present ahead of its deadline spaces its outputs inside the
-        // cap interval. A slower source keeps its learned cadence.
-        let plan = deadline.and_then(|at| {
-            pacer.capped(now, release::time(at).ns(), cap * outputs as f64, outputs)
-        });
-        let capped = plan.is_some();
-        let plan = plan.or_else(|| pacer.spread(now, period, outputs));
-        if let Some(batch) = plan {
-            for (slot, target) in targets.iter_mut().zip(batch.targets()) {
-                *slot = release::instant(Time::from_ns(target));
-            }
-        }
-        (targets, capped)
+        Some(times)
     }
 
     pub(in crate::layer::swapchain::direct) fn delivered(&mut self, generated: usize) {
