@@ -6,6 +6,28 @@ use std::time::{Duration, Instant};
 
 pub(super) const MAX: usize = 5;
 
+/// The output before a batch.
+#[derive(Clone, Copy)]
+pub(super) struct Last {
+    /// When it was due.
+    pub(super) slot: Instant,
+    /// When it really left, which is not before that.
+    pub(super) left: Instant,
+}
+
+impl Last {
+    /// Where the next outputs continue. Every output leaves a moment after its
+    /// slot. Counted from there, each batch would move the ones after it a
+    /// little further from the times at which they finish.
+    fn base(self, interval: Duration) -> Instant {
+        if self.left > self.slot + interval / 2 {
+            self.left
+        } else {
+            self.slot
+        }
+    }
+}
+
 /// Absolute worker deadlines. The slots of an early just-in-time batch share
 /// the time since the last output evenly.
 pub(super) struct Slots {
@@ -23,7 +45,7 @@ impl Slots {
         mut times: [Instant; MAX],
         count: usize,
         just_in_time: bool,
-        previous: Option<Instant>,
+        previous: Option<Last>,
     ) -> Self {
         let interval = if count > 1 {
             times[1].duration_since(times[0])
@@ -32,10 +54,11 @@ impl Slots {
         };
         let mut compressed = false;
         if let Some(last) = previous.filter(|_| just_in_time && !interval.is_zero()) {
-            let ready = times[0].saturating_duration_since(last);
+            let base = last.base(interval);
+            let ready = times[0].saturating_duration_since(base);
             let spread = Spread::new(ready.as_nanos() as u64, interval.as_nanos() as u64, count);
             compressed = spread.early;
-            times[0] = last + Duration::from_nanos(spread.first);
+            times[0] = (base + Duration::from_nanos(spread.first)).max(last.left + interval / 4);
             for i in 1..count {
                 times[i] = times[i - 1] + Duration::from_nanos(spread.step);
             }

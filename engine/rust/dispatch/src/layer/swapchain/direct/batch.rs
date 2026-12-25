@@ -7,7 +7,7 @@ use super::super::ids::Delivery;
 use super::{
     generation::{Exchange, Handed},
     output::{id::Metadata, Mailbox, TIMING_QUEUE_FULL},
-    slots::{Slots, MAX},
+    slots::{Last, Slots, MAX},
     timing::{wait_until, Clock, INTERVAL},
     Direct, Interrupt, Job, Request, Result, State, FAILED, UNSUPPORTED,
 };
@@ -57,7 +57,7 @@ struct Group {
     jobs: [Option<Job>; MAX],
     len: usize,
     clock: Clock,
-    previous_start: Option<Instant>,
+    previous: Option<Last>,
     deadline: Option<Instant>,
     delayed: bool,
     operation: &'static str,
@@ -195,7 +195,12 @@ impl Group {
             } else {
                 // The compositor holds an output sent ahead of its slot. The
                 // next ones still follow the slot.
-                self.previous_start = slot.max(Some(Instant::now()));
+                let now = Instant::now();
+                let slot = slot.unwrap_or(now);
+                self.previous = Some(Last {
+                    slot,
+                    left: slot.max(now),
+                });
             }
             let real = index >= generated;
             self.operation = if real {
@@ -221,7 +226,7 @@ impl Group {
 
     /// Where the next batch at a target rate continues.
     fn note_display(&mut self, resampled: Option<Batch>, outputs: usize) {
-        let Some(at) = self.previous_start.map(release::time) else {
+        let Some(at) = self.previous.map(|p| release::time(p.left)) else {
             return;
         };
         match resampled {
@@ -283,7 +288,7 @@ impl Group {
                 std::array::from_fn(|i| now + step * i as u32)
             });
             let released = capped.is_none();
-            show.slots = Some(Slots::new(times, outputs, released, self.previous_start));
+            show.slots = Some(Slots::new(times, outputs, released, self.previous));
         }
         Ok(show)
     }
@@ -293,7 +298,7 @@ impl Group {
         self.operation = "readiness";
         let outcome = plan.prepare(
             &self.direct.owner.device,
-            self.previous_start,
+            self.previous,
             &mut self.display,
             &mut self.steady,
             &self.watched,
@@ -351,7 +356,7 @@ impl Group {
         self.operation = "recycle";
         let d = &mut self.direct;
         d.recycle()?;
-        let target = slots.target(index, self.previous_start);
+        let target = slots.target(index, self.previous.map(|p| p.left));
         let target = slots.floor(index).map_or(target, |floor| target.max(floor));
         if let Some(trace) = &mut d.trace {
             trace.scheduled(target);
@@ -558,7 +563,7 @@ impl Scheduled {
             jobs: std::array::from_fn(|_| None),
             len: 0,
             clock: Clock::new(),
-            previous_start: None,
+            previous: None,
             deadline: None,
             delayed: false,
             operation: "stage",

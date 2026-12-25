@@ -22,9 +22,9 @@ fn after(gaps: &[u64]) -> Vec<Option<u64>> {
 }
 
 #[test]
-fn it_is_the_mean_of_the_last_four() {
+fn it_is_the_mean_of_the_last_six() {
     let usual = after(&[10, 12, 8, 10, 14, 16, 12, 14]);
-    assert_eq!(usual, [10, 11, 10, 10, 11, 12, 13, 14].map(Some));
+    assert_eq!(usual, [10, 11, 10, 10, 10, 11, 12, 12].map(Some));
 }
 
 #[test]

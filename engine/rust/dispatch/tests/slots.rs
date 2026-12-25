@@ -4,18 +4,23 @@
 #[path = "../src/layer/swapchain/direct/slots.rs"]
 mod slots;
 
-use slots::{Slots, MAX};
+use slots::{Last, Slots, MAX};
 use std::time::{Duration, Instant};
 
 /// What the C++ renderer answered, recorded before its removal at 817e76db.
 const RECORDED: &str = include_str!("golden/slots.txt");
+
+/// The output before left right at its slot.
+fn on_time(at: Instant) -> Option<Last> {
+    Some(Last { slot: at, left: at })
+}
 
 #[test]
 fn early_slots_share_the_window_and_late_slots_keep_their_spacing() {
     let last = Instant::now();
     let ms = Duration::from_millis;
     let plan = |first: u64| std::array::from_fn(|i| last + ms(first + i as u64 * 8));
-    let mut early = Slots::new(plan(2), 3, true, Some(last));
+    let mut early = Slots::new(plan(2), 3, true, on_time(last));
     let half = |n: u64| last + ms(n) / 2;
     // Its real frame is due 6 ms early. A quarter of the interval is over, so
     // it waits a quarter of that.
@@ -25,20 +30,20 @@ fn early_slots_share_the_window_and_late_slots_keep_their_spacing() {
         [half(13), half(26), half(39)]
     );
     assert_eq!(early.target(2, Some(last + ms(18))), last + ms(20));
-    let mut guarded = Slots::new(plan(0), 2, true, Some(last));
+    let mut guarded = Slots::new(plan(0), 2, true, on_time(last));
     assert_eq!(
         std::array::from_fn(|i| guarded.target(i, None)),
         [last + ms(5), last + ms(10)]
     );
     for count in 2..=MAX {
         for (times, jit) in [(plan(10), true), (plan(4), false)] {
-            let mut slots = Slots::new(times, count, jit, Some(last));
+            let mut slots = Slots::new(times, count, jit, on_time(last));
             for (index, expected) in times.into_iter().take(count).enumerate() {
                 assert_eq!(slots.target(index, None), expected);
             }
         }
     }
-    let mut warmup = Slots::new([last; MAX], 1, true, Some(last));
+    let mut warmup = Slots::new([last; MAX], 1, true, on_time(last));
     assert_eq!(warmup.target(0, Some(last)), last);
 }
 
@@ -55,9 +60,56 @@ fn a_little_early_waits_and_a_queue_drains() {
         (0, 10_000),
     ] {
         let plan = std::array::from_fn(|i| last + us(over + i as u64 * 8000));
-        let mut slots = Slots::new(plan, 2, true, Some(last));
+        let mut slots = Slots::new(plan, 2, true, on_time(last));
         assert_eq!(slots.target(0, Some(last)), last + us(real) / 2);
         assert_eq!(slots.last(2), last + us(real), "{over}");
+    }
+}
+
+/// The GPU finishes every 12 ms, and each output leaves 0.14 ms after its slot.
+#[test]
+fn outputs_that_leave_a_moment_late_do_not_add_up() {
+    let start = Instant::now();
+    let us = Duration::from_micros;
+    let mut last = Last {
+        slot: start,
+        left: start + us(140),
+    };
+    for frame in 0..500 {
+        // Later than its slot at first, then as regular as the GPU.
+        let done = start + us(6300 + frame * 12_000);
+        let plan = std::array::from_fn(|i| done + us(i as u64 * 6000));
+        let mut slots = Slots::new(plan, 2, true, Some(last));
+        let first = slots.target(0, Some(last.left));
+        assert_eq!(first, done, "{frame}");
+        let slot = slots.target(1, Some(first + us(140)));
+        assert_eq!(slot, first + us(6000), "{frame}");
+        last = Last {
+            slot,
+            left: slot + us(140),
+        };
+    }
+}
+
+#[test]
+fn an_output_that_left_far_too_late_moves_the_next_batch() {
+    let slot = Instant::now();
+    let us = Duration::from_micros;
+    for (late, done, due) in [
+        // Up to half of the spacing, the slot counts, but the next output
+        // keeps a quarter of the spacing to the one that left.
+        (3000, 6000, 6000),
+        (3000, 1000, 4500),
+        // Beyond that, the time at which it left.
+        (3001, 9001, 9001),
+        (4000, 9000, 9916),
+    ] {
+        let left = slot + us(late);
+        let plan = std::array::from_fn(|i| slot + us(done + i as u64 * 6000));
+        let mut slots = Slots::new(plan, 2, true, Some(Last { slot, left }));
+        let first = slots.target(0, Some(left));
+        assert_eq!((first - slot).as_micros(), due, "{late} {done}");
+        assert!(slots.target(1, Some(first)) >= first + us(1500));
     }
 }
 
@@ -91,7 +143,7 @@ fn a_limit_pulls_late_slots_in_but_keeps_them_apart() {
 fn cap_grid_does_not_take_the_just_in_time_guard() {
     let t = Instant::now();
     let plan = std::array::from_fn(|i| t + Duration::from_millis(i as u64 * 8));
-    let mut slots = Slots::new(plan, 2, false, Some(t));
+    let mut slots = Slots::new(plan, 2, false, on_time(t));
     assert_eq!(slots.target(0, Some(t)), t);
 }
 

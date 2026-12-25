@@ -9,8 +9,8 @@ use super::super::{
     Bridge, Direct, Factory, Job, Lane, Pool, BATCHES,
 };
 use super::{
-    present, wait_until, with_stages, Delivery, Group, Mailbox, Metadata, Result, Slots, Status,
-    FAILED, MAX, UNSUPPORTED,
+    present, wait_until, with_stages, Delivery, Group, Last, Mailbox, Metadata, Result, Slots,
+    Status, FAILED, MAX, UNSUPPORTED,
 };
 use crate::{
     layer::surface::{Frame, Trace},

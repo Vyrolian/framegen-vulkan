@@ -9,7 +9,7 @@ use fgvk_policy::{
     Time,
 };
 
-use super::{vk, Duration, Instant, Ordering, Plan, Result, Slots, Status, Watched};
+use super::{vk, Duration, Instant, Last, Ordering, Plan, Result, Slots, Status, Watched};
 
 pub(in super::super) enum Outcome {
     Show(Slots),
@@ -81,7 +81,7 @@ impl Plan {
     pub(in super::super) fn prepare(
         &self,
         device: &ash::Device,
-        previous: Option<Instant>,
+        previous: Option<Last>,
         display: &mut Display,
         steady: &mut Steady,
         watched: &Watched,

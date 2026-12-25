@@ -101,22 +101,25 @@ The longer window of an `exact` source keeps the delay that an occasional long i
 
 ## Slots
 
-Target rate times are used as they are. The times of a fixed multiplier go through two corrections. `last` is when the previous batch's last output left, and `n` the number of outputs.
+Target rate times are used as they are. The times of a fixed multiplier go through two corrections. For the previous batch's last output, `slot` is when it was due and `left` when it really left, `n` is the number of outputs.
 
-**When the batch is built.** Only for a released batch with a known `last` and an interval above zero:
+**When the batch is built.** Only for a released batch with a known `slot` and an interval above zero:
 
 ```text
+last       = left if left > slot + interval/2, else slot
 ready      = times[0] ⊖ last
 start      = max(ready, interval/4)                          after last
 shortfall  = interval ⊖ start                                how early it is
 wait       = min(shortfall * ready / interval, shortfall)
 closer     = shortfall / n
 compressed = closer > 0
-times[0]   = last + start + closer * (n - 1) + wait/n
+times[0]   = max(last + start + closer * (n - 1) + wait/n, left + interval/4)
 times[i]   = times[i-1] + interval - closer + wait/n
 ```
 
-All of these are whole nanoseconds, and every division cuts off. The outputs of such a batch are planned one interval apart, so `times[0]` is enough. `Spread` in `policy/src/steady.rs` calculates it.
+All of these are whole nanoseconds, and every division cuts off. The outputs of such a batch are planned one interval apart, so `times[0]` is enough. `Spread` in `policy/src/steady.rs` calculates it, `Slots::new` in `dispatch/src/layer/swapchain/direct/slots.rs` adds the rest.
+
+The batch continues from the **slot** of the last output, not from the time at which that left. Waking up and copying take about 0.15 ms, so every output leaves that much after its slot. Counted from there, each batch would push the next slots back by that time `c`, while the GPU keeps its pace. Batches would then seem earlier and earlier, until the wait gives back as much as is added: at `shortfall² / interval = c`, which is 0.9 ms for an interval of 6 ms. Every output would reach the screen that much later for nothing. An output that left more than half an interval late says that something held up the worker, so the rest continues from there.
 
 The outputs of a batch that is early share the time between the last real frame and their own evenly. Their real frame would come `shortfall` too early after the last one. It waits a part of that:
 
@@ -134,7 +137,7 @@ In between, the share changes without a step. For example with two outputs, an i
 
 A batch that is late starts at once, and its outputs keep their interval. Its generated frame is then off the middle by half of the delay. Making up for the rest at the real frame would only move the unevenness to the frames after it.
 
-**When output `i > 0` is due.** `last` is now when output `i - 1` left:
+**When output `i > 0` is due.** `last` is when output `i - 1` left:
 
 ```text
 at = times[i]
