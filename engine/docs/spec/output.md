@@ -125,12 +125,12 @@ The batch continues from the **slot** of the last output, not from the time at w
 
 ```text
 later = usual(real) - usual(generated)                       0 while one of them is unknown
-by    = min(|later|, interval/4)
+by    = min(|later|, interval/16)
 ```
 
 Every generated output of a `compressed` batch moves by `by`: later if `later` is positive, otherwise earlier, but not before the batch was finished and not closer than `interval/4` to the time at which the output before really left. The real output keeps its slot, and the slots after a moved output are calculated as if it had not moved. The time after the slot counts from the moved slot, so that a move does not add to the next one. A batch that is not `compressed` is overdue, and any move would only make it later. The generated outputs of a batch with [display times](#display-times) do not move, and it does not count for `usual`.
 
-This follows chance too if outputs leave at very different times. Simulated at 2x with recorded finish times and purely random delays, it does harm from the point where the time after the slot usually varies by 1.7 to 2 times as much as `later`. Recorded delays are not purely random, a late output is often followed by another late one of its kind, and there it still helped at 2 to 3 times. The worst cases found in a steady game: with random delays, generated outputs are a third further off the middle (4x, one output in three 2 ms late), and with delays that change every three frames, almost twice as far. If many outputs are late by a large part of the interval, a moved output can also hold up the real one after it and so raise the delay, or take the last spare time from a worker that barely keeps up. In 12 recorded runs of a game, one output in 4000 was more than 1 ms late.
+This follows chance too if outputs leave at very different times. Simulated at 2x with recorded finish times and purely random delays, it does harm from the point where the time after the slot usually varies by 1.7 to 2 times as much as `later`. Recorded delays are not purely random, a late output is often followed by another late one of its kind, and there it still helped at 2 to 3 times. The limit keeps that harm small: a sixteenth of the interval is still many times the usual `later`, and recorded games come out as with a quarter. The worst cases found in a steady game: with random delays, generated outputs are 14 % further off the middle (4x, one output in three 0.5 ms late), and with delays that change every three frames, 50 % (2x, 0.31 instead of 0.21 ms). If many outputs are late by a large part of the interval, a moved output can also hold up the real one after it and so raise the delay, by more than 0.5 ms in 6 of 819 simulated cases. In 12 recorded runs of a game, one output in 4000 was more than 1 ms late.
 
 `Lateness` in `policy/src/lateness.rs` keeps the times, `Slots::center` applies them.
 

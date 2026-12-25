@@ -106,18 +106,18 @@ impl Slots {
     }
 
     /// Move a generated output, so that it leaves in the middle and not only
-    /// its slot is there. Those of a late batch are overdue and do not move.
+    /// its slot is there. Those of a late batch are overdue and do not move. The
+    /// usual times can be chance, so it is at most a sixteenth of the spacing.
     fn centered(&self, index: usize, at: Instant, previous: Option<Instant>) -> Instant {
         let (generated, later) = self.later;
         if !self.compressed || index >= generated {
             return at;
         }
-        let most = self.interval / 4;
-        let by = Duration::from_nanos(later.unsigned_abs()).min(most);
+        let by = Duration::from_nanos(later.unsigned_abs()).min(self.interval / 16);
         if later >= 0 {
             return at + by;
         }
-        let least = previous.map_or(self.ready, |last| self.ready.max(last + most));
+        let least = previous.map_or(self.ready, |last| self.ready.max(last + self.interval / 4));
         at - by.min(at.saturating_duration_since(least))
     }
 

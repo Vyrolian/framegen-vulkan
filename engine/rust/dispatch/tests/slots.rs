@@ -132,18 +132,18 @@ fn a_generated_output_moves_so_that_it_leaves_in_the_middle() {
     for (later, moved) in [
         (30, 30),
         (-30, -30),
-        // At most a quarter of the spacing.
-        (4000, 1500),
-        (-4000, -1500),
+        // At most a sixteenth of the spacing.
+        (4000, 375),
+        (-4000, -375),
     ] {
         assert_eq!(slots(4000, later), [first + moved, real], "{later}");
     }
     // Not before it is finished.
-    assert!(slots(5000, 0)[0] > 5000);
-    assert_eq!(slots(5000, -4000)[0], 5000);
+    assert!(slots(5800, 0)[0] > 5800);
+    assert_eq!(slots(5800, -4000)[0], 5800);
     // Not closer than a quarter of the spacing to the last one that left.
-    assert!(after(2900, 2900, 0)[0] > 4400);
-    assert_eq!(after(2900, 2900, -4000)[0], 4400);
+    assert!(after(2900, 1900, 0)[0] > 4400);
+    assert_eq!(after(2900, 1900, -4000)[0], 4400);
     // A late batch stays where it is.
     assert_eq!(slots(7000, 30), slots(7000, 0));
 }
