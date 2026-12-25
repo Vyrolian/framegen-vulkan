@@ -268,7 +268,6 @@ fn blocked_output_moves_later_slots() {
         finished: Some(at(300)),
     };
     assert_eq!(display.times(found, &batch)[0], at(28_000_000));
-    assert_eq!(display.late_ns(at(50_000_000), 8_000_000), 14_000_000);
 }
 
 #[test]

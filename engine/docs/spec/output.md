@@ -6,7 +6,7 @@ Everything here runs on the output worker, one packet at a time and in order. Th
 
 ## Overview of one packet
 
-1. [Wait for the generated images](#readiness) and decide: show the batch, show only the real frame, or give the frame up for a newer one.
+1. [Wait for the generated images](#readiness) and decide: show the batch, or show only the real frame.
 2. If the real frame is not shown, give its image back to the game now.
 3. If the swapchain has [display times](#display-times), plan them for the whole batch.
 4. For each output, in order:
@@ -43,18 +43,16 @@ With generated outputs and an interval above zero, let `period = interval * outp
 | Inside a cap | `period` |
 
 - Not finished in time: show the real frame alone, now.
-- Finished, the packet is released and *replaceable*, and the next batch has finished as well: replace this frame. Give the source image back, settle its present ID, and present nothing.
 - Otherwise move all output times later by `max(now - first time, 0)` and build the slots.
 
-The next batch has finished if `published[(set + 1) % sets]` is greater than this batch's last value and the timeline has reached it.
+A finished batch is always shown, in every present mode, also when newer ones have finished behind it. After a sudden drop of the load several finished batches can wait. Each of them is then due before its usual time, see [slots](#slots), so their real frames leave `n - 3/4` intervals apart instead of `n`, and the extra delay is gone after a few frames.
 
 ### A target rate
 
 Let `span` be the length of the source interval.
 
 - Wait with `patience = 4 * span`. Not finished in time: show the real frame alone, now.
-- If the batch is not a restart, is late by more than `span`, is replaceable, and the next batch has finished: replace it. Late means `now ⊖ (last slot + step)`.
-- If the mode is not FIFO, the batch has generated outputs and its real frame and is not a restart, and the next batch has finished: *catch up*. Skip the generated outputs, show the real frame alone, and use the smaller of `step` and `span / outputs` as the step.
+- If the mode is not FIFO, the batch has generated outputs and its real frame and is not a restart, and the next batch has finished: *catch up*. Skip the generated outputs, show the real frame alone, and use the smaller of `step` and `span / outputs` as the step. The next batch has finished if `published[(set + 1) % sets]` is greater than this batch's last value and the timeline has reached it.
 - The output times come from the next section.
 
 ## Output times of a target rate

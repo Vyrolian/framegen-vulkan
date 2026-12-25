@@ -42,7 +42,6 @@ pub(super) struct Plan {
     capped: bool,
     set: usize,
     sets: usize,
-    replaceable: bool,
     /// Set in FIFO, where every output is shown.
     fifo: bool,
     published: Published,
@@ -297,7 +296,6 @@ impl Producer {
         };
         let fence = metadata.take_fence();
         let mode = metadata.mode().unwrap_or(self.mode);
-        let replaceable = mode == self.mode && replaces(mode);
         // A changed mode must reach the driver with this frame's output, and
         // a target rate can leave a frame without one.
         let resample = mode == self.mode;
@@ -320,10 +318,10 @@ impl Producer {
         call.hand_off();
         let behind = turn.deadline.is_some() && behind(worker.depth(), mode);
         let within = turn.deadline.filter(|_| !behind);
-        let plan = self.plan(count, set, &turn, within, replaceable);
+        let plan = self.plan(count, set, &turn, within);
         let overlap = plan.released() || plan.resampled.is_some();
         if overlap {
-            // Only accepted provider submissions can become replacement candidates.
+            // The worker sees by this value that the next batch has finished.
             let end = match plan.resampled {
                 Some(_) => plan.generated.finished(),
                 None => plan.generated.ready().unwrap_or(0),
@@ -467,14 +465,7 @@ impl Producer {
 
     /// What the worker needs to show this batch. `within` is the deadline of
     /// a batch that has to fit into the cap's interval.
-    fn plan(
-        &mut self,
-        count: usize,
-        set: usize,
-        turn: &Turn,
-        within: Option<Instant>,
-        replaceable: bool,
-    ) -> Plan {
+    fn plan(&mut self, count: usize, set: usize, turn: &Turn, within: Option<Instant>) -> Plan {
         let generated = self.live.runtime.active().snapshot(set);
         let resampled = self.live.resampled();
         let (times, capped) = if resampled.is_some() {
@@ -491,7 +482,6 @@ impl Producer {
             capped,
             set,
             sets: self.live.sets(),
-            replaceable,
             fifo: ordered(self.mode),
             published: self.published.clone(),
             source: turn.release.source,
@@ -525,15 +515,6 @@ fn ordered(mode: vk::PresentModeKHR) -> bool {
     matches!(
         mode,
         vk::PresentModeKHR::FIFO | vk::PresentModeKHR::FIFO_RELAXED
-    )
-}
-
-/// Modes in which a newer frame may replace one that waits.
-fn replaces(mode: vk::PresentModeKHR) -> bool {
-    const FIFO_LATEST_READY: vk::PresentModeKHR = vk::PresentModeKHR::from_raw(1_000_361_000);
-    matches!(
-        mode,
-        vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX | FIFO_LATEST_READY
     )
 }
 

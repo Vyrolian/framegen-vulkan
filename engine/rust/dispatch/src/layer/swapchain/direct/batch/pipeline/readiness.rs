@@ -12,7 +12,6 @@ pub(in super::super) enum Outcome {
     /// The next batch is finished too. Skip the generated outputs of this one.
     CatchUp(Slots),
     RealOnly,
-    Replace,
 }
 
 /// For the generated outputs, once the real frame is drawn.
@@ -92,10 +91,6 @@ impl Plan {
                 Some(finish) => drawn = finish.drawn,
                 None => return Ok(Outcome::RealOnly),
             }
-            if released && self.superseded(device)? {
-                return Ok(Outcome::Replace);
-            }
-
             let shift = Instant::now().saturating_duration_since(times[0]);
             for target in &mut times[..outputs] {
                 *target += shift;
@@ -148,10 +143,6 @@ impl Plan {
             self.token.gpu.batch_end(self.source, release::now());
         }
         Ok(complete.then_some(finish))
-    }
-
-    fn superseded(&self, device: &ash::Device) -> Result<bool> {
-        Ok(self.replaceable && self.followed(device)?)
     }
 
     /// Whether the next batch has finished as well.
@@ -238,15 +229,6 @@ impl Plan {
                 Some(finish) if finish.seen => finished = Some(release::now()),
                 Some(_) => {}
                 None => return Ok(Outcome::RealOnly),
-            }
-            // Queued batches are normal here. Drop one only when it is late
-            // by more than it would show.
-            let now = release::now();
-            if !batch.restart
-                && display.late_ns(now, batch.step_ns) > batch.span_ns
-                && self.superseded(device)?
-            {
-                return Ok(Outcome::Replace);
             }
         }
         // A finished successor means that a hitch left whole batches of delay

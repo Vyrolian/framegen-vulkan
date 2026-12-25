@@ -397,11 +397,6 @@ impl Display {
         self.spare = None;
     }
 
-    /// How far the next output of a batch finished at `ready` is late.
-    pub fn late_ns(&self, ready: Time, step: u64) -> u64 {
-        self.slot.map_or(0, |slot| ready.since(slot + step))
-    }
-
     /// The source was shown at `at` without the planned outputs.
     pub fn shown(&mut self, at: Time) {
         *self = Self {

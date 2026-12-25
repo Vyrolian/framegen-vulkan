@@ -142,10 +142,7 @@ impl Group {
         self.inject_delay();
         self.operation = "generation";
         let mut show = match frame {
-            Some(plan) => match self.prepare(plan)? {
-                Some(show) => show,
-                None => return Ok(0),
-            },
+            Some(plan) => self.prepare(plan)?,
             None => self.generate()?,
         };
         let generated = show.generated;
@@ -273,9 +270,8 @@ impl Group {
         Ok(show)
     }
 
-    /// Schedule a batch that the producer already submitted. None means that
-    /// a newer frame replaces all of it.
-    fn prepare(&mut self, plan: &pipeline::Plan) -> Result<Option<Show>> {
+    /// Schedule a batch that the producer already submitted.
+    fn prepare(&mut self, plan: &pipeline::Plan) -> Result<Show> {
         self.operation = "readiness";
         let outcome = plan.prepare(
             &self.direct.owner.device,
@@ -289,7 +285,7 @@ impl Group {
             }
         };
         let real = plan.resampled.is_none_or(|batch| batch.real);
-        Ok(Some(match outcome {
+        Ok(match outcome {
             pipeline::Outcome::Show(slots) => Show {
                 generated: plan.count,
                 real,
@@ -315,13 +311,7 @@ impl Group {
                     slots: Some(slots),
                 }
             }
-            pipeline::Outcome::Replace => {
-                skipped(Skip::Replaced);
-                self.release_source()?;
-                self.settle(self.metadata.id(), false);
-                return Ok(None);
-            }
-        }))
+        })
     }
 
     /// Give the source back without showing it.
