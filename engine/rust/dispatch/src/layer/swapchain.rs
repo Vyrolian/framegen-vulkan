@@ -852,6 +852,16 @@ unsafe extern "system" fn sleep_mode(
     // SAFETY: the caller's info is null or live for the call.
     unsafe {
         with_state(device.as_raw(), |state| {
+            // Null turns the mode off.
+            let mode = info.as_ref().map_or((false, false, 0), |i| {
+                let on = |flag| flag != vk::FALSE;
+                (
+                    on(i.low_latency_mode),
+                    on(i.low_latency_boost),
+                    i.minimum_interval_us,
+                )
+            });
+            state.origins.reflex(mode);
             match (state.reflex.request(swapchain, info), state.sleep_mode) {
                 (Some(status), _) => status,
                 (None, Some(lower)) => lower(device, swapchain, info),

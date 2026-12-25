@@ -127,6 +127,15 @@ impl Origins {
         self.capture.simulation(swapchain, id);
     }
 
+    /// Record what Reflex is asked for, and each of its sleeps.
+    pub(super) fn reflex(&self, mode: trace::Mode) {
+        self.capture.reflex(mode);
+    }
+
+    pub(super) fn sleep(&self) {
+        self.capture.sleep();
+    }
+
     pub(super) fn trace(&self, surface: vk::SurfaceKHR) -> Option<Trace> {
         let observer = match self.origin(surface)? {
             Origin::Wayland(observer, ..) => observer,

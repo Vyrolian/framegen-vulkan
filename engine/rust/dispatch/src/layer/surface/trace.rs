@@ -12,7 +12,7 @@ use std::{
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         mpsc::{self, SyncSender},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
     },
     thread::{self, JoinHandle},
     time::Instant,
@@ -51,7 +51,12 @@ fn enabled(key: &str) -> bool {
 pub(super) struct Capture {
     sink: Arc<OnceLock<Option<Arc<Sink>>>>,
     live: Arc<OnceLock<Option<Arc<Live>>>>,
+    mode: Arc<Mutex<Option<Mode>>>,
 }
+
+/// What Reflex is asked for: low latency, boost and the shortest frame in
+/// microseconds.
+pub(in crate::layer) type Mode = (bool, bool, u32);
 
 impl Capture {
     fn sink(&self) -> Option<Arc<Sink>> {
@@ -87,6 +92,23 @@ impl Capture {
         }
         if let Some(Some(sink)) = self.sink.get().filter(|_| id != 0) {
             sink.send(Record::Simulation { id, at: now() });
+        }
+    }
+
+    /// Some games ask again with every frame. Only changes are recorded.
+    pub(super) fn reflex(&self, mode: Mode) {
+        let Some(Some(sink)) = self.sink.get() else {
+            return;
+        };
+        let mut last = self.mode.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.replace(mode) != Some(mode) {
+            sink.send(Record::Reflex(mode, now()));
+        }
+    }
+
+    pub(super) fn sleep(&self) {
+        if let Some(Some(sink)) = self.sink.get() {
+            sink.send(Record::Sleep(now()));
         }
     }
 
@@ -164,6 +186,8 @@ enum Record {
         id: u64,
         at: u64,
     },
+    Reflex(Mode, u64),
+    Sleep(u64),
     Presented(Tag, u64, u32, u32, u32, u64),
     Discarded(Tag),
     End(u32, u64),
@@ -179,6 +203,10 @@ impl Record {
                 "framegen-vulkan: Rust pacing context={context} source={source} event=source reflex_id={id}"),
             Self::Simulation { id, at } => return writeln!(file,
                 "framegen-vulkan: Rust pacing event=simulation reflex_id={id} monotonic_ns={at}"),
+            Self::Reflex((on, boost, interval), at) => return writeln!(file,
+                "framegen-vulkan: Rust pacing event=reflex low_latency={} boost={} interval_us={interval} monotonic_ns={at}", u8::from(on), u8::from(boost)),
+            Self::Sleep(at) => return writeln!(file,
+                "framegen-vulkan: Rust pacing event=sleep monotonic_ns={at}"),
             Self::Calibration { context, ticks, host, deviation } => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} event=calibration gpu_ticks={ticks} monotonic_ns={host} max_deviation_ns={deviation}"),
             Self::End(pending, missed) => {

@@ -18,6 +18,8 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 | --- | --- |
 | `source` | Source number, Reflex frame ID |
 | `simulation` | Reflex frame ID, when the game marked its simulation start |
+| `reflex` | Low latency, boost and shortest frame in microseconds, as they were asked for. Only when they change |
+| `sleep` | Start of each `vkLatencySleepNV` call |
 | `output` | Arrival of the source, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for |
 | `presented` | Time on screen, clock, refresh period, flags, sequence number |
 | `discarded` | The compositor never showed it |
