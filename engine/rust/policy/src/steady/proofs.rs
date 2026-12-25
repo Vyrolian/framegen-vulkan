@@ -18,7 +18,7 @@ fn any_steady() -> Steady {
 
 /// Whatever the times are, only gaps up to a pause count.
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(6)]
 fn only_gaps_between_frames_count() {
     let mut steady = any_steady();
     let (before, at) = (steady.at, any_time());
@@ -48,7 +48,7 @@ fn like_those_seen(count: usize) {
 macro_rules! like_those_seen {
     ($($name:ident $count:literal)*) => {$(
         #[kani::proof]
-        #[kani::unwind(8)]
+        #[kani::unwind(6)]
         #[kani::solver(kissat)]
         fn $name() {
             like_those_seen($count);
@@ -60,8 +60,6 @@ like_those_seen! {
     the_usual_of_two_is_like_them 2
     the_usual_of_three_is_like_them 3
     the_usual_of_four_is_like_them 4
-    the_usual_of_five_is_like_them 5
-    the_usual_of_six_is_like_them 6
 }
 
 /// Any wait up to the rest. Numbers of this size are too much for the solver to

@@ -4,7 +4,7 @@
 use crate::Time;
 
 /// The gaps that count.
-const MEMORY: usize = 6;
+const MEMORY: usize = 4;
 /// A longer gap is a pause.
 const PAUSE: u64 = 250_000_000;
 
