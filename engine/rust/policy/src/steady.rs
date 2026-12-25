@@ -61,5 +61,42 @@ fn usual(mut gaps: [u64; MEMORY], count: usize) -> u64 {
     sum / count
 }
 
+/// Output times of a batch that is not placed inside a cap, in nanoseconds
+/// after the last output.
+pub struct Spread {
+    pub first: u64,
+    /// From one output to the next. The last one is the real frame.
+    pub step: u64,
+    /// The batch finished before its first output was due, so its outputs share
+    /// the time since the last one evenly.
+    pub early: bool,
+}
+
+impl Spread {
+    /// For a batch that finished `ready` after the last output, with its
+    /// outputs usually `interval` apart. It keeps a quarter of that distance.
+    pub fn new(ready: u64, interval: u64, outputs: usize) -> Self {
+        let start = ready.max(interval / 4);
+        let shortfall = interval.saturating_sub(start);
+        let (closer, wait) = (
+            shortfall / outputs as u64,
+            patience(shortfall, ready, interval) / outputs as u64,
+        );
+        Self {
+            first: start + closer * (outputs as u64 - 1) + wait,
+            step: interval - closer + wait,
+            early: closer > 0,
+        }
+    }
+}
+
+/// How long the real frame of an early batch waits. The more of its interval
+/// is over, the more of the rest, so that small jitter does not show. A batch
+/// from a queue comes right after the last output and does not wait.
+fn patience(rest: u64, over: u64, interval: u64) -> u64 {
+    let wait = u128::from(rest) * u128::from(over) / u128::from(interval);
+    wait.min(rest.into()) as u64
+}
+
 #[cfg(kani)]
 mod proofs;

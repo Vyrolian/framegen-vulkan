@@ -106,19 +106,22 @@ Target rate times are used as they are. The times of a fixed multiplier go throu
 **When the batch is built.** Only for a released batch with a known `last` and an interval above zero:
 
 ```text
-start       = max(times[0], last + interval/4)
-shortfall   = interval ⊖ (start - last)                       how early it is
-over        = times[0] ⊖ last
-wait        = min(shortfall * over / interval, shortfall)     whole nanoseconds, cut off
-compression = shortfall / n
-compressed  = compression > 0
-times[i]   += (start - times[0]) + compression * (n - 1 - i) + wait/n * (i + 1)
+ready      = times[0] ⊖ last
+start      = max(ready, interval/4)                          after last
+shortfall  = interval ⊖ start                                how early it is
+wait       = min(shortfall * ready / interval, shortfall)
+closer     = shortfall / n
+compressed = closer > 0
+times[0]   = last + start + closer * (n - 1) + wait/n
+times[i]   = times[i-1] + interval - closer + wait/n
 ```
+
+All of these are whole nanoseconds, and every division cuts off. The outputs of such a batch are planned one interval apart, so `times[0]` is enough. `Spread` in `policy/src/steady.rs` calculates it.
 
 The outputs of a batch that is early share the time between the last real frame and their own evenly. Their real frame would come `shortfall` too early after the last one. It waits a part of that:
 
 - **A little early:** most of the interval is over, so it waits for almost all of the rest. Of a shortfall `e` only `e² / interval` remains, and the small jitter of the finish times does not reach the display.
-- **From a queue:** the batch was finished before the last output left, so `over` is about zero and it does not wait. The queue drains as fast as the distance of a quarter interval allows.
+- **From a queue:** the batch was finished before the last output left, so `ready` is about zero and it does not wait. The queue drains as fast as the distance of a quarter interval allows.
 
 In between, the share changes without a step. For example with two outputs, an interval of 10 ms and `last` at 0:
 
