@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! One owned lower presentation at a time. Only the swapchain owner receives
 //! replies and updates its acquired image and maintenance fence records.
+mod exit;
 pub(super) mod id;
 mod wake;
 use super::{Interrupt, Result, FAILED};
@@ -125,8 +126,13 @@ impl Request {
 
 pub(super) type Worker = Mailbox<Request, Reply>;
 
+/// The process is on its way out: nothing may wait for a lower image any more.
+pub(super) fn ending() -> bool {
+    exit::EXIT.ending()
+}
+
 pub(super) struct Mailbox<T, R> {
-    requests: Option<SyncSender<T>>,
+    requests: Option<SyncSender<(T, exit::Job)>>,
     replies: Receiver<R>,
     thread: Option<JoinHandle<()>>,
     pending: usize,
@@ -139,13 +145,14 @@ impl<T: Send + 'static, R: Send + 'static> Mailbox<T, R> {
     }
 
     pub fn bounded(limit: usize, mut present: impl FnMut(T) -> R + Send + 'static) -> Result<Self> {
-        let (requests, jobs) = sync_channel(limit);
+        exit::watch();
+        let (requests, jobs) = sync_channel::<(T, exit::Job)>(limit);
         let (done, replies) = sync_channel(limit);
         let thread = Builder::new()
             .name("fgvk-present".into())
             .spawn(move || {
                 wake::promptly();
-                while let Ok(job) = jobs.recv() {
+                while let Ok((job, _running)) = jobs.recv() {
                     if done.send(present(job)).is_err() {
                         break;
                     }
@@ -176,13 +183,14 @@ impl<T: Send + 'static, R: Send + 'static> Mailbox<T, R> {
         self.requests
             .as_ref()
             .ok_or(FAILED)?
-            .send(request)
+            .send((request, exit::EXIT.job()))
             .map_err(|_| FAILED)?;
         // It may be waiting for an output time and watch its successors.
         if let Some(worker) = &self.thread {
             worker.thread().unpark();
         }
         self.pending += 1;
+        exit::EXIT.submitted();
         Ok(())
     }
 

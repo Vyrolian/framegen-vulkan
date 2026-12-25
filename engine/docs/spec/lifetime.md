@@ -60,3 +60,17 @@ When the game passes an old swapchain to `vkCreateSwapchainKHR`, the layer first
 Each wait ends after 2 s. If one of them fails, the objects are kept and the lower swapchain is not destroyed: a leak is better than a GPU that reads freed memory. After a lost device the checks are skipped, because nothing runs any more.
 
 The token that connects the swapchain with the game's waits is retired when it is dropped, so a reused semaphore handle never sleeps for an old swapchain.
+
+## When the process ends
+
+A program can return from `main`, or call `exit`, without destroying its swapchain. The C library then runs the exit handlers and destructors of all libraries, and the driver takes itself apart, while the other threads keep running. An output worker that is inside of the driver at that moment crashes.
+
+The first worker of the process therefore registers an exit handler with `atexit`. Handlers run in reverse order, and the driver was loaded before, so this one runs before the driver's. The code is `direct/output/exit.rs`.
+
+- Every job is counted from its submission until the worker has replied to it. The count also falls if the worker panics or never takes the job.
+- The handler sets the *ending* flag and waits until no job is left. It looks every 250 µs, for at most 2 s: a process that does not end is worse than a crash at its end.
+- With the flag set, a worker stops polling for a lower image, as with the stop flag of a swapchain. The compositor may never return one.
+- With the flag set, a submission returns only after its job is done, within the same 2 s. Handlers of other libraries run later and can still present: Zink finishes the presents of its own thread there. A submission sets its count before it reads the flag, and the handler sets the flag before it reads the count, so one of the two always sees the other.
+- A forked child does nothing. It has the count of its parent, but not the workers.
+
+The handler only uses atomics and sleeps, because `exit` can run in a signal handler on any thread. It cannot help a program whose own thread still draws or presents while another one calls `exit`. That crashes in the driver without the layer too.

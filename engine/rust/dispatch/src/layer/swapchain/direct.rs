@@ -359,6 +359,7 @@ impl Direct {
             },
             || {
                 self.resources.stopping.load(Ordering::Acquire)
+                    || output::ending()
                     || !mixed && begun.elapsed().as_nanos() >= u128::from(TIMEOUT)
             },
             std::thread::sleep,
