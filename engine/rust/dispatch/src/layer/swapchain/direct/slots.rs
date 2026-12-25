@@ -38,6 +38,11 @@ pub(super) struct Slots {
     held: bool,
     /// No output is due later, if it keeps a distance to the one before.
     limit: Option<Instant>,
+    /// When the batch was finished.
+    ready: Instant,
+    /// The number of generated outputs, and how much later than those the real
+    /// ones usually leave, in nanoseconds.
+    later: (usize, i64),
 }
 
 impl Slots {
@@ -52,11 +57,12 @@ impl Slots {
         } else {
             Duration::ZERO
         };
+        let ready = times[0];
         let mut compressed = false;
         if let Some(last) = previous.filter(|_| just_in_time && !interval.is_zero()) {
             let base = last.base(interval);
-            let ready = times[0].saturating_duration_since(base);
-            let spread = Spread::new(ready.as_nanos() as u64, interval.as_nanos() as u64, count);
+            let over = ready.saturating_duration_since(base);
+            let spread = Spread::new(over.as_nanos() as u64, interval.as_nanos() as u64, count);
             compressed = spread.early;
             times[0] = (base + Duration::from_nanos(spread.first)).max(last.left + interval / 4);
             for i in 1..count {
@@ -70,6 +76,8 @@ impl Slots {
             previous_slot: None,
             held: false,
             limit: None,
+            ready,
+            later: (0, 0),
         }
     }
 
@@ -86,7 +94,31 @@ impl Slots {
             previous_slot: None,
             held: false,
             limit: None,
+            ready: times[0],
+            later: (0, 0),
         }
+    }
+
+    /// Real outputs usually leave this much later after their slots than the
+    /// first `generated` ones.
+    pub(super) fn center(&mut self, generated: usize, later: i64) {
+        self.later = (generated, later);
+    }
+
+    /// Move a generated output, so that it leaves in the middle and not only
+    /// its slot is there. Those of a late batch are overdue and do not move.
+    fn centered(&self, index: usize, at: Instant, previous: Option<Instant>) -> Instant {
+        let (generated, later) = self.later;
+        if !self.compressed || index >= generated {
+            return at;
+        }
+        let most = self.interval / 4;
+        let by = Duration::from_nanos(later.unsigned_abs()).min(most);
+        if later >= 0 {
+            return at + by;
+        }
+        let least = previous.map_or(self.ready, |last| self.ready.max(last + most));
+        at - by.min(at.saturating_duration_since(least))
     }
 
     /// Move all outputs so that the first one is not before this time.
@@ -112,6 +144,7 @@ impl Slots {
     // slot was moved. The floor protects the actual scheduled copy slot.
     pub(super) fn target(&mut self, index: usize, previous: Option<Instant>) -> Instant {
         let mut at = self.times[index];
+        let left = previous;
         let previous = previous.filter(|_| index > 0);
         if let Some(last) = previous {
             if self.compressed {
@@ -132,6 +165,7 @@ impl Slots {
             }
         }
         self.previous_slot = Some(at);
+        let at = self.centered(index, at, left);
         self.limit.map_or(at, |limit| {
             at.min(previous.map_or(limit, |last| limit.max(last + self.interval / 4)))
         })
@@ -186,6 +220,8 @@ mod proofs {
             previous_slot: None,
             held: kani::any(),
             limit: kani::any::<bool>().then(any_moment),
+            ready: any_moment(),
+            later: (kani::any(), kani::any()),
         };
         (slots.times[i - 1], slots.times[i]) = (any_moment(), any_moment());
         kani::assume(apart(&slots, i));
@@ -198,7 +234,11 @@ mod proofs {
         assert!(at >= least);
         match slots.limit {
             Some(limit) => assert!(at <= limit.max(least)),
-            None => assert!(at >= slots.times[i] && slots.previous_slot == Some(at)),
+            None => {
+                assert!(slots.previous_slot >= Some(slots.times[i]));
+                assert!(at + slots.interval / 4 >= slots.times[i]);
+                assert!(i < slots.later.0 || slots.previous_slot == Some(at));
+            }
         }
     }
 }

@@ -8,6 +8,7 @@
 pub mod beat;
 pub mod holder;
 pub mod latency;
+pub mod lateness;
 pub mod lowest;
 pub mod pacing;
 mod plan;

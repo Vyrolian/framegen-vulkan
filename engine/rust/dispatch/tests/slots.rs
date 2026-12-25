@@ -113,6 +113,41 @@ fn an_output_that_left_far_too_late_moves_the_next_batch() {
     }
 }
 
+/// Real outputs leave later than generated ones, or the other way round.
+#[test]
+fn a_generated_output_moves_so_that_it_leaves_in_the_middle() {
+    let last = Instant::now();
+    let us = |n: i64| last + Duration::from_micros(n as u64);
+    // The outputs are 6 ms apart. The batch is finished at `done`.
+    let after = |left: i64, done: i64, later: i64| {
+        let plan = std::array::from_fn(|i| us(done + i as i64 * 6000));
+        let (slot, left) = (last, us(left));
+        let mut slots = Slots::new(plan, 2, true, Some(Last { slot, left }));
+        slots.center(1, later * 1000);
+        let first = slots.target(0, Some(left));
+        [first, slots.target(1, Some(first))].map(|at| (at - last).as_micros() as i64)
+    };
+    let slots = |done, later| after(0, done, later);
+    let [first, real] = slots(4000, 0);
+    for (later, moved) in [
+        (30, 30),
+        (-30, -30),
+        // At most a quarter of the spacing.
+        (4000, 1500),
+        (-4000, -1500),
+    ] {
+        assert_eq!(slots(4000, later), [first + moved, real], "{later}");
+    }
+    // Not before it is finished.
+    assert!(slots(5000, 0)[0] > 5000);
+    assert_eq!(slots(5000, -4000)[0], 5000);
+    // Not closer than a quarter of the spacing to the last one that left.
+    assert!(after(2900, 2900, 0)[0] > 4400);
+    assert_eq!(after(2900, 2900, -4000)[0], 4400);
+    // A late batch stays where it is.
+    assert_eq!(slots(7000, 30), slots(7000, 0));
+}
+
 #[test]
 fn ordinary_copy_slots_rephase_only_beyond_half_an_interval() {
     let t = Instant::now();

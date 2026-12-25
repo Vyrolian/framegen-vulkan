@@ -121,6 +121,17 @@ All of these are whole nanoseconds, and every division cuts off. The outputs of 
 
 The batch continues from the **slot** of the last output, not from the time at which that left. Waking up and copying take about 0.15 ms, so every output leaves that much after its slot. Counted from there, each batch would push the next slots back by that time `c`, while the GPU keeps its pace. Batches would then seem earlier and earlier, until the wait gives back as much as is added: at `shortfall² / interval = c`, which is 0.9 ms for an interval of 6 ms. Every output would reach the screen that much later for nothing. An output that left more than half an interval late says that something held up the worker, so the rest continues from there.
 
+**The middle on the display.** A real output usually leaves a little later after its slot than a generated one, because its copy takes longer to submit. If only the slots are in the middle, the generated outputs are then too early. So the worker keeps, for real and for generated outputs separately, how long after its slot each of the last four left (`left - slot`, at most 250 ms). `usual` of them is the same mean as for the [gaps](rate.md#usual-gap-between-frames) between batches, without those over twice the median. For a batch without display times:
+
+```text
+later = usual(real) - usual(generated)                       0 while one of them is unknown
+by    = min(|later|, interval/4)
+```
+
+Every generated output of a `compressed` batch moves by `by`: later if `later` is positive, otherwise earlier, but not before the batch was finished and not closer than `interval/4` to the time at which the output before really left. The real output keeps its slot, and the slots after a moved output are calculated as if it had not moved. The time after the slot counts from the moved slot, so that a move does not add to the next one. A batch that is not `compressed` is overdue, and any move would only make it later. The generated outputs of a batch with [display times](#display-times) do not move, and it does not count for `usual`.
+
+This follows chance too if outputs leave at very different times. Simulated with recorded finish times at 2x, it does harm from the point where the time after the slot usually varies by about 1.7 times as much as `later`, and then makes the distance from the middle up to 6 % larger, or 11 % if it varies by a whole millisecond. `Lateness` in `policy/src/lateness.rs` keeps the times, `Slots::center` applies them.
+
 The outputs of a batch that is early share the time between the last real frame and their own evenly. Their real frame would come `shortfall` too early after the last one. It waits a part of that:
 
 - **A little early:** most of the interval is over, so it waits for almost all of the rest. Of a shortfall `e` only `e² / interval` remains, and the small jitter of the finish times does not reach the display.

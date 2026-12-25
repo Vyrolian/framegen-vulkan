@@ -20,6 +20,7 @@ use crate::{
 };
 use ash::vk::{self, Result as Status};
 use fgvk_policy::{
+    lateness::Lateness,
     resample::{Batch, Display},
     steady::Steady,
 };
@@ -71,6 +72,8 @@ struct Group {
     display: Display,
     /// The usual gap between frames, for a fixed multiplier.
     steady: Steady,
+    /// How long after their slots outputs leave.
+    lateness: Lateness,
     watched: pipeline::Watched,
 }
 
@@ -171,6 +174,10 @@ impl Group {
             }
             _ => None,
         };
+        // An output with a display time does not leave at its slot.
+        if let (Some(slots), None) = (&mut show.slots, &due) {
+            slots.center(generated, self.lateness.difference());
+        }
         for index in 0..outputs {
             // A live deadline starts acquisition. Keep the semaphore-backed
             // copy adjacent to its present, including the final real image.
@@ -197,6 +204,11 @@ impl Group {
                 // next ones still follow the slot.
                 let now = Instant::now();
                 let slot = slot.unwrap_or(now);
+                if due.is_none() {
+                    let late = now.saturating_duration_since(slot);
+                    self.lateness
+                        .left(index >= generated, late.as_nanos() as u64);
+                }
                 self.previous = Some(Last {
                     slot,
                     left: slot.max(now),
@@ -574,6 +586,7 @@ impl Scheduled {
             ids,
             display: Display::default(),
             steady: Steady::default(),
+            lateness: Lateness::default(),
             watched: Default::default(),
         }));
         self

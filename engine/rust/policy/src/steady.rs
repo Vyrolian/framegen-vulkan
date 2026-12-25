@@ -4,7 +4,7 @@
 use crate::Time;
 
 /// The gaps that count.
-const MEMORY: usize = 4;
+pub(crate) const MEMORY: usize = 4;
 /// A longer gap is a pause.
 const PAUSE: u64 = 250_000_000;
 
@@ -50,7 +50,7 @@ impl Steady {
 }
 
 /// The mean without hitches, which are more than twice the median.
-fn usual(mut gaps: [u64; MEMORY], count: usize) -> u64 {
+pub(crate) fn usual(mut gaps: [u64; MEMORY], count: usize) -> u64 {
     let gaps = &mut gaps[..count];
     gaps.sort_unstable();
     let limit = gaps[(count - 1) / 2] + gaps[count / 2];
