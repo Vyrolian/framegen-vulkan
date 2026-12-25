@@ -4,6 +4,10 @@
 //! late that its input is fresh, and early enough that the GPU does not run
 //! dry. Absolute times and signed durations are nanoseconds.
 
+mod own_wait;
+
+use own_wait::{OwnWait, Verdict};
+
 const MS: i64 = 1_000_000;
 /// How many batches or sources an average knows.
 const KNOWN: i64 = 16;
@@ -64,7 +68,12 @@ impl Arrival {
     /// Whether the GPU had nothing to do before or during this source, when
     /// the batch before it ended at `end`.
     fn starved(&self, end: i64) -> bool {
-        self.first > end || self.dry > end
+        self.late(end) > 0
+    }
+
+    /// For how long the GPU had nothing to do by then, or negative.
+    fn late(&self, end: i64) -> i64 {
+        self.first.max(self.dry) - end
     }
 }
 
@@ -155,6 +164,7 @@ pub struct Predictor {
     /// The offsets that would have been right for the latest sources, each
     /// with the length of a batch that its prediction assumed. Zero at first.
     rights: [(i64, i64); Self::SHARE],
+    own_wait: OwnWait,
     last: Option<(u64, i64)>,
     /// The latest sources.
     seen: [Option<Arrival>; SEEN],
@@ -184,6 +194,7 @@ impl Predictor {
             margin: 0,
             busy: 0,
             rights: [(0, 0); Self::SHARE],
+            own_wait: OwnWait::default(),
             last: None,
             seen: [None; SEEN],
             next: 0,
@@ -245,16 +256,19 @@ impl Predictor {
         let Some(after) = seen.after else {
             return;
         };
+        // A game that prepares several frames at once can go on for this
+        // source before it hands over the one before.
+        let mut near = self.seen.iter().flatten();
+        let held = seen.held || near.any(|s| s.held && s.source + 1 == seen.source);
+        if self.waits_itself(seen.late(end), held, after, frame) {
+            return;
+        }
         let right = self.right(after.offset, end - seen.ready, frame);
         // Settles where one source in SHARE finds the GPU idle. The step must
         // not depend on this source, or the share would.
         let step = self.spread() / 2;
         self.known = (self.known + 1).min(KNOWN);
         self.learn(right, after.length);
-        // A game that prepares several frames at once can go on for this
-        // source before it hands over the one before.
-        let mut near = self.seen.iter().flatten();
-        let held = seen.held || near.any(|s| s.held && s.source + 1 == seen.source);
         let up = step / Self::SHARE as i64;
         if !seen.starved(end) {
             // A game that waits for the GPU before its hand-over arrives in
@@ -271,6 +285,37 @@ impl Predictor {
         // After a large jump the first limit can lie above the last one.
         let (longest, most) = (self.longest(frame), self.length.guess());
         self.margin = self.margin.max(self.least_margin()).clamp(-longest, most);
+    }
+
+    /// Whether the search decides about the margin instead of the share of
+    /// sources that find the GPU idle.
+    fn waits_itself(&mut self, late: i64, held: bool, after: After, frame: i64) -> bool {
+        let longest = self.longest(frame);
+        let own = &mut self.own_wait;
+        let Some(search) = &mut own.search else {
+            if !held {
+                let offset = after.offset.clamp(-longest, longest);
+                let between = self.between as i64 * after.length;
+                own.usual = toward(own.usual, offset - between, KNOWN);
+            }
+            if !own.notice(late > 0 && !held) || self.known < KNOWN {
+                return false;
+            }
+            let usual = &mut self.offsets[self.between].usual;
+            own.begin((*usual, self.margin));
+            *usual = own.usual;
+            self.margin = own.search.map_or(0, |s| s.margin());
+            return true;
+        };
+        let verdict = search.learn(late.clamp(0, longest), longest);
+        self.margin = search.margin().clamp(-longest, longest);
+        if verdict == Verdict::Nothing {
+            (self.offsets[self.between].usual, self.margin) = search.before;
+        }
+        if verdict != Verdict::Go {
+            own.end(verdict == Verdict::Done);
+        }
+        true
     }
 
     /// Only one source in SHARE may need a release that is earlier than the

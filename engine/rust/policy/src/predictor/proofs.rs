@@ -40,7 +40,7 @@ fn any_resolve(p: &mut Predictor, end: i64, seen: Arrival, frame: i64) {
     let after = any_predictor();
     (p.offsets, p.between) = (after.offsets, after.between);
     (p.known, p.margin, p.busy) = (after.known, after.margin, after.busy);
-    p.rights = after.rights;
+    (p.rights, p.own_wait) = (after.rights, after.own_wait);
 }
 
 fn fine_time(at: i64) -> bool {
@@ -90,7 +90,8 @@ fn any_predictor() -> Predictor {
     }
     p.between = any_up_to(Predictor::BETWEEN as u64) as usize;
     p.known = any_between(0, KNOWN);
-    p.margin = any_between(-3 * FAR, FAR);
+    p.margin = any_between(-3 * FAR, 3 * FAR);
+    p.own_wait = own_wait::proofs::any_own_wait();
     p.busy = any_up_to(120) as u32;
     for right in &mut p.rights {
         *right = (any_between(-3 * FAR, 3 * FAR), any_between(0, FAR));
@@ -123,7 +124,8 @@ fn fine(p: &Predictor) -> bool {
             .all(|o| (-OFFSET..=OFFSET).contains(&o.usual) && (0..=SPREAD).contains(&o.spread))
         && p.between <= Predictor::BETWEEN
         && (0..=KNOWN).contains(&p.known)
-        && (-3 * FAR..=FAR).contains(&p.margin)
+        && (-3 * FAR..=3 * FAR).contains(&p.margin)
+        && own_wait::proofs::fine(&p.own_wait)
         && p.busy <= 120
         && p.rights.iter().all(|&(right, length)| {
             (-3 * FAR..=3 * FAR).contains(&right) && (0..=FAR).contains(&length)
@@ -221,11 +223,16 @@ fn the_offset_in_use_is_at_most_twice_as_uneven_as_the_best() {
 fn an_idle_gpu_weighs_eleven_times_a_busy_one() {
     let mut p = any_predictor();
     any_seen(&mut p);
+    // A search decides without this rule.
+    p.own_wait.search = None;
     let (margin, step, busy) = (p.margin, p.spread() / 2, p.busy);
     let (seen, end, frame) = (any_arrival(), any_between(0, FAR), any_between(1, SECOND));
     let before = |s: &Arrival| s.held && s.source + 1 == seen.source;
     let held = seen.held || p.seen.iter().any(|s| s.as_ref().is_some_and(before));
     p.resolve(end, seen, frame);
+    if p.own_wait.search.is_some() {
+        return;
+    }
     let (longest, most) = (p.longest(frame), p.length.guess());
     let up = step / 12;
     let moved = if !seen.starved(end) {

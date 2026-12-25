@@ -36,6 +36,9 @@ struct Game {
     wake: i64,
     /// Nobody sees the end of every batch whose number this divides.
     unseen: usize,
+    /// Before the hand-over it waits for the batch before, and then works for
+    /// this long.
+    after_gpu: Option<i64>,
 }
 
 const PLAIN: Game = Game {
@@ -48,6 +51,7 @@ const PLAIN: Game = Game {
     room: i64::MAX,
     wake: 0,
     unseen: usize::MAX,
+    after_gpu: None,
 };
 
 /// What the frames after `skip` got, in microseconds.
@@ -137,7 +141,10 @@ fn play(game: &Game, frames: usize, skip: usize) -> Result {
             start(game, &mut predictor, &mut ends, &mut starts, i64::MAX);
         }
         let began = starts[n].0;
-        let ready = (began + (game.cpu)(n)).max(hands.last().map_or(0, |h| h + 1));
+        let mut ready = (began + (game.cpu)(n)).max(hands.last().map_or(0, |h| h + 1));
+        if let (Some(work), Some(&end)) = (game.after_gpu, ends.at.last()) {
+            ready = ready.max(end) + work;
+        }
         let work = (game.gpu)(n);
         let (mut left, mut first, mut dry) = (work, i64::MAX, 0);
         let mut submit = |at: i64, work: i64, free: &mut i64| {
@@ -764,6 +771,42 @@ fn a_game_that_waits_for_the_gpu_itself_does_not_stay_early() {
         early += 1;
     }
     assert!(early < 100, "{early}, {release}");
+}
+
+/// The GPU is idle for `work` in every frame, whatever the release.
+fn own_wait(work: i64) -> Game {
+    Game {
+        lag: 2,
+        // On average 8 and 14 ms.
+        cpu: |n| 15 * MS / 2 + noise(n, MS),
+        gpu: |n| 27 * MS / 2 + noise(n + 7, MS),
+        after_gpu: Some(work),
+        ..PLAIN
+    }
+}
+
+#[test]
+fn a_game_that_works_on_after_its_own_wait_for_the_gpu_still_starts_late() {
+    for work in [MS / 2, MS, 3 * MS] {
+        let result = play(&own_wait(work), 3000, 1000);
+        // It cannot be faster than both together, nor start later than the
+        // 8 ms that it needs before its wait.
+        let least = (14 * MS + work) / 1000;
+        assert!(result.frame < least + 200, "{work}: {result:?}");
+        assert!(result.delay < least + 8000 + 3500, "{work}: {result:?}");
+    }
+}
+
+#[test]
+fn a_game_that_is_slow_itself_loses_no_speed_to_the_search() {
+    // One frame after the other, 8 ms on the CPU and 14 ms on the GPU, which
+    // is idle in the meantime. Each later start makes the frame later.
+    let game = Game {
+        lag: 0,
+        ..own_wait(0)
+    };
+    let result = play(&game, 3000, 100);
+    assert!(result.frame < 22_000 + 100, "{result:?}");
 }
 
 #[test]

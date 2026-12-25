@@ -126,7 +126,7 @@ starved(end) = first > end or dry > end          end: when the batch of the sour
 
 ### What it learns
 
-State: the [length of a batch](#the-length-of-a-batch), five offsets `usual[b]` with their `spread[b]` for `b = 0..4`, the number `between` of the one in use, `margin`, `known`, `busy` (all zero at first), `right` and `length` of the latest twelve sources (zero as well), the last batch end, and the last eight arrivals. `longest = 3 * max(period, interval)`, where `period` is the guessed length at that moment and `interval` that of the cap, with `FGVK_TARGET_GRID=1` times the multiplier. A frame at the GPU's limit takes longer than the cap's interval, and a game can wait for a present that is several frames older, as Cyberpunk 2077 does. The offsets have to reach that far. All divisions round towards zero.
+State: the [length of a batch](#the-length-of-a-batch), the [search](#games-that-work-on-after-their-own-wait), five offsets `usual[b]` with their `spread[b]` for `b = 0..4`, the number `between` of the one in use, `margin`, `known`, `busy` (all zero at first), `right` and `length` of the latest twelve sources (zero as well), the last batch end, and the last eight arrivals. `longest = 3 * max(period, interval)`, where `period` is the guessed length at that moment and `interval` that of the cap, with `FGVK_TARGET_GRID=1` times the multiplier. A frame at the GPU's limit takes longer than the cap's interval, and a game can wait for a present that is several frames older, as Cyberpunk 2077 does. The offsets have to reach that far. All divisions round towards zero.
 
 **A batch end** of source `n` at time `end`, newer than the last one `(m, at)`. Nobody sees every end, and those in between count as evenly spread. If `n - m > 8`, not even the arrivals reach back that far. Then only the last two lines apply:
 
@@ -149,7 +149,7 @@ After the GPU stood still, the batch took no longer than the gap, and no less th
 
 **An arrival** of source `n` is stored. If the last batch end is that of source `n - 1`, it is resolved with it.
 
-**Resolving** compares an arrival with the `end` of the batch before it, only if `after` is known:
+**Resolving** compares an arrival with the `end` of the batch before it, only if `after` is known. It first goes to the [search](#games-that-work-on-after-their-own-wait). If that runs or begins with this source, nothing of the following happens:
 
 ```text
 right  = clamp(clamp(after, -longest, longest) + clamp(end - ready, -longest, longest), -longest, longest)
@@ -241,6 +241,71 @@ Over `N` held sources in a row with the same `step`, away from the limits and wi
 ```
 
 That bound needs no assumption about the load, but it needs a constant step. If the load repeats in a pattern that changes the spread with it, the share can settle elsewhere. When the game goes on later than the hold for reasons of its own, an earlier release would not have helped, so such a source moves the margin down only if the source before it was held. It can move it up until the hold is what decides again.
+
+### Games that work on after their own wait
+
+Some games wait for the GPU themselves and then still have work to do before they hand the frame over. The GPU stands still during that work, in every frame and with every release that is early enough. `starved` then says nothing about the release, but the rule for the margin takes it for a release that was too late and moves it earlier, until it no longer holds the game at all. An example, with a batch that ends at 20 ms, 10 ms of work before the wait and 1 ms after it:
+
+| Release | Wait of the game | Hand-over | Input is old by |
+| --- | --- | --- | --- |
+| 0 ms | 10 to 20 ms | 21 ms | 21 ms |
+| 5 ms | 15 to 20 ms | 21 ms | 16 ms |
+| 10 ms | none | 21 ms | 11 ms |
+| 12 ms | none | 23 ms | 11 ms, and the GPU loses 2 ms |
+
+The right release is the latest one that does not make the hand-over later. No single source shows it, because the hand-over looks the same for all earlier ones. So the search tries.
+
+**When it begins.** `late = max(first, dry) - end` says how long the GPU had nothing to do. A source counts if `late > 0` although neither it nor the source before it was `held`: nobody released it too late, so an earlier release cannot help. The search begins once 16 of the latest 64 sources counted and `known = 16`. While a hold decides about the release this does not happen, and a game that starts in time by itself is not late. `natural` is the average over 1/16 of `clamp(after, -longest, longest) - between * length`, over the sources that were not held.
+
+```text
+begin:  before = (usual[between], margin)
+        usual[between] = natural
+        good = -1.5 ms, usual lateness unknown, step = 1.5 ms, rest = 0
+```
+
+**While it runs** it alone sets the margin, and the offsets do not learn:
+
+```text
+margin = good + step     during a trial, that is when the usual lateness is known and rest = 0
+margin = good            otherwise
+margin = clamp(margin, -longest, longest)
+```
+
+With each margin it takes the lateness `clamp(late, 0, longest)` of a block of 16 sources. The two sources before a block are left out, because they can still have started with the margin before. The first block only measures the usual lateness. After that:
+
+```text
+in a trial, at each source:
+    if 2 * (sum of the lateness so far - count * usual lateness) > 3 * step:
+        the trial failed: step = step / 2, next block
+        if step < 0.75 ms:
+            if good <= 0: end the search, it found nothing
+            step = 0.75 ms, rest = 32
+in a trial, at the end of the block:
+    good = min(good + step, longest)
+    if good > 0: step = min(2 * step, 6 ms)
+between trials, at each source from the second of the block on:
+    more = min(lateness of this source, that of the one before) - usual lateness
+    if more > 0.75 ms:                                the load has changed
+        good = max(good - more, -longest), step = more, rest = 32, next block
+between trials, at the end of the block:
+    if the usual lateness and the mean of this block are 0: end the search, it is done
+    if mean - usual lateness > 0.25 ms: good = max(good - 0.75 ms, -longest)
+    rest = rest - 1
+at the end of each block: usual lateness = mean of the block
+```
+
+All divisions round towards zero. A trial that makes the frames later costs no more than 1.5 times its step, spread over the block, plus what the sources that are already on their way lose.
+
+**How it ends.** If the sources come in time, the usual rule can judge again and goes on from the margin found. If the smallest trial fails and no release later than `natural` was free, nothing waits between the release and the hand-over: the game itself is slow, and a later start always makes the frame later. Then `usual[between]` and `margin` get back their values from `before`, and the next search can begin after 512 sources, twice as many after each further one that finds nothing, at most 16384. In both cases the 64 latest sources are forgotten.
+
+The numbers come from a search over several thousand sets of them in the simulation, with 28 kinds of games and 25 kinds of loads, and were then checked with other random loads. They are not critical. Take the sum of the delay above the best in ms, the lost frame rate in % and the added change between real gaps in ms: halving or doubling a single number moves it by at most 0.6 from 4.1 in the games that this is for, and by at most 0.2 from 2.8 in all others. Only judging a change of the load by one source instead of two costs 1.0 in the first ones. In the simulation:
+
+| Games | Delay above the best | Frame rate lost |
+| --- | --- | --- |
+| That work on for 1 to 3 ms after their own wait, without the search | 16.6 ms | 0.00 % |
+| The same with it | 2.9 ms | 0.71 % |
+| All others, without the search | 2.0 ms | 0.37 % |
+| The same with it | 1.9 ms | 0.44 % |
 
 ### The hold
 

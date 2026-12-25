@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+//! For a game that waits for the GPU itself and still has work to do before it
+//! hands the frame over. The GPU then stands still with every release that is
+//! early enough, so an idle GPU does not say that the release was too late.
+//! This finds the latest release that does not make the frames any later.
+
+const MS: i64 = 1_000_000;
+
+/// So many of the latest 64 sources must have come late without being held.
+const OFTEN: u32 = 16;
+/// Sources with the same release that are judged together, after `LAG` that
+/// can still have started with the one before.
+const BLOCK: i64 = 16;
+const LAG: i64 = 2;
+/// The steps between releases.
+const LEAST: i64 = 3 * MS / 4;
+const FIRST: i64 = 2 * LEAST;
+const MOST: i64 = 8 * LEAST;
+/// Blocks between the trials, after the first ones.
+const REST: u32 = 32;
+/// Sources until the next search after one that found nothing. Twice as many
+/// after each further one, up to 64 times.
+const PAUSE: u32 = 256;
+const MOST_FAILED: u32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verdict {
+    Go,
+    /// The game is no longer late, so its lateness tells enough.
+    Done,
+    /// Each later release made the frames later: nothing waits before them.
+    Nothing,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Search {
+    /// The usual offset and the margin from before it.
+    pub before: (i64, i64),
+    /// The latest margin that did not make the frames later.
+    good: i64,
+    /// How late they come with it, once that is measured.
+    late: Option<i64>,
+    /// How much later the trial is.
+    step: i64,
+    /// Blocks until the next trial. Zero in one.
+    rest: u32,
+    /// Sources in this block, their lateness together and the last one's.
+    count: i64,
+    sum: i64,
+    last: i64,
+}
+
+impl Search {
+    fn new(before: (i64, i64)) -> Self {
+        Self {
+            before,
+            good: -FIRST,
+            late: None,
+            step: FIRST,
+            rest: 0,
+            count: 0,
+            sum: 0,
+            last: 0,
+        }
+    }
+
+    pub fn margin(&self) -> i64 {
+        let trying = self.late.is_some() && self.rest == 0;
+        self.good + if trying { self.step } else { 0 }
+    }
+
+    /// A source came `late` after the end of the batch before it. Nothing
+    /// moves further than `longest`.
+    pub fn learn(&mut self, late: i64, longest: i64) -> Verdict {
+        let both = late.min(self.last);
+        self.last = late;
+        self.count += 1;
+        let count = self.count - LAG;
+        if count <= 0 {
+            return Verdict::Go;
+        }
+        self.sum += late;
+        if let Some(usual) = self.late {
+            let more = both - usual;
+            if self.rest == 0 {
+                if 2 * (self.sum - count * usual) > 3 * self.step {
+                    return self.too_late();
+                }
+            } else if count > 1 && more > LEAST {
+                // The load changed. Two sources in a row agree on this much.
+                self.good = (self.good - more).max(-longest);
+                self.step = more;
+                self.rest = REST;
+                self.next();
+                return Verdict::Go;
+            }
+        }
+        if count < BLOCK {
+            return Verdict::Go;
+        }
+        let mean = self.sum / BLOCK;
+        match self.late {
+            None => {}
+            Some(_) if self.rest == 0 => {
+                self.good = (self.good + self.step).min(longest);
+                // The first one only brings back the game's own time.
+                if self.good > 0 {
+                    self.step = (2 * self.step).min(MOST);
+                }
+            }
+            Some(0) if mean == 0 => return Verdict::Done,
+            Some(usual) => {
+                if mean - usual > LEAST / 3 {
+                    self.good = (self.good - LEAST).max(-longest);
+                }
+                self.rest -= 1;
+            }
+        }
+        self.late = Some(mean);
+        self.next();
+        Verdict::Go
+    }
+
+    fn too_late(&mut self) -> Verdict {
+        self.step /= 2;
+        if self.step < LEAST {
+            if self.good <= 0 {
+                return Verdict::Nothing;
+            }
+            self.step = LEAST;
+            self.rest = REST;
+        }
+        self.next();
+        Verdict::Go
+    }
+
+    fn next(&mut self) {
+        self.count = 0;
+        self.sum = 0;
+    }
+}
+
+/// Notices such a game.
+#[derive(Clone, Copy, Default)]
+pub(super) struct OwnWait {
+    /// The latest 64 sources: a set bit came late without being held.
+    late: u64,
+    /// The offset with which the game goes on when nobody holds it.
+    pub usual: i64,
+    /// Sources until the next search, and how many found nothing.
+    pause: u32,
+    failed: u32,
+    pub search: Option<Search>,
+}
+
+impl OwnWait {
+    /// Whether to search from now on.
+    pub fn notice(&mut self, late: bool) -> bool {
+        self.late = self.late << 1 | u64::from(late);
+        self.pause = self.pause.saturating_sub(1);
+        self.pause == 0 && self.late.count_ones() >= OFTEN
+    }
+
+    pub fn begin(&mut self, before: (i64, i64)) {
+        self.search = Some(Search::new(before));
+    }
+
+    pub fn end(&mut self, found: bool) {
+        self.search = None;
+        self.late = 0;
+        self.failed = if found {
+            0
+        } else {
+            (self.failed + 1).min(MOST_FAILED)
+        };
+        self.pause = if found { 0 } else { PAUSE << self.failed };
+    }
+}
+
+#[cfg(kani)]
+pub(super) mod proofs {
+    use super::*;
+    use crate::proofs::{any_between, any_up_to};
+
+    /// Two years, as in the proofs of the predictor.
+    const FAR: i64 = 1 << 56;
+    const LONGEST: i64 = 3 * FAR;
+
+    fn any_search() -> Search {
+        let search = Search {
+            before: (
+                any_between(-7 * FAR, 7 * FAR),
+                any_between(-LONGEST, LONGEST),
+            ),
+            good: any_between(-LONGEST, LONGEST),
+            late: kani::any::<bool>().then(|| any_between(0, LONGEST)),
+            step: any_between(LEAST, LONGEST),
+            rest: any_up_to(u64::from(REST)) as u32,
+            count: any_between(0, LAG + BLOCK - 1),
+            sum: any_between(0, (BLOCK - 1) * LONGEST),
+            last: any_between(0, LONGEST),
+        };
+        kani::assume(fine_search(&search));
+        search
+    }
+
+    fn fine_search(s: &Search) -> bool {
+        (-7 * FAR..=7 * FAR).contains(&s.before.0)
+            && (-LONGEST..=LONGEST).contains(&s.before.1)
+            && (-LONGEST..=LONGEST).contains(&s.good)
+            && s.late.is_none_or(|l| (0..=LONGEST).contains(&l))
+            && (LEAST..=LONGEST).contains(&s.step)
+            && s.rest <= REST
+            && (0..LAG + BLOCK).contains(&s.count)
+            && (0..=(s.count - LAG).max(0) * LONGEST).contains(&s.sum)
+            && (0..=LONGEST).contains(&s.last)
+    }
+
+    pub fn any_own_wait() -> OwnWait {
+        OwnWait {
+            late: kani::any(),
+            usual: any_between(-7 * FAR, 7 * FAR),
+            pause: any_up_to(u64::from(PAUSE << MOST_FAILED)) as u32,
+            failed: any_up_to(u64::from(MOST_FAILED)) as u32,
+            search: kani::any::<bool>().then(any_search),
+        }
+    }
+
+    pub fn fine(own: &OwnWait) -> bool {
+        (-7 * FAR..=7 * FAR).contains(&own.usual)
+            && own.pause <= PAUSE << MOST_FAILED
+            && own.failed <= MOST_FAILED
+            && own.search.as_ref().is_none_or(fine_search)
+    }
+
+    /// No source overflows a number of the search or takes it out of its
+    /// range. Within a block only a load that got slower moves the release,
+    /// and only to an earlier one. A trial that goes on was no more than one
+    /// and a half steps too late altogether.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn a_search_stays_in_its_range() {
+        let mut s = any_search();
+        let old = s;
+        let longest = any_between(8 * MS, LONGEST);
+        kani::assume(old.good.abs() <= longest);
+        let verdict = s.learn(any_between(0, longest), longest);
+        if verdict != Verdict::Go {
+            return;
+        }
+        assert!(fine_search(&s));
+        assert!(old.count + 1 >= LAG + BLOCK || s.good <= old.good);
+        let trying = |s: &Search| s.late.is_some() && s.rest == 0;
+        if let (true, true, Some(usual)) = (trying(&s), s.count > LAG, s.late) {
+            assert!(2 * (s.sum - (s.count - LAG) * usual) <= 3 * s.step);
+        }
+    }
+}
