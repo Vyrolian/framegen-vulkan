@@ -82,9 +82,10 @@ if [[ "$work_root" != /* ]]; then
     work_root="$repo_root/$work_root"
 fi
 mkdir -p "$work_root"
-recipe_dir="$(mktemp -d "$work_root/fgvk-local-release-arch.XXXXXX")"
+source "$repo_root/scripts/own-folder.sh"
+own_folder_make recipe_dir "$work_root" fgvk-local-release-arch
 cleanup() {
-    rm -rf -- "$recipe_dir"
+    own_folder_remove "$recipe_dir"
 }
 trap cleanup EXIT
 cp -- \
@@ -129,7 +130,7 @@ fi
 
 checksums_path="$output_dir/SHA256SUMS"
 checksums_tmp="$checksums_path.tmp.$$"
-trap 'rm -rf -- "$recipe_dir"; rm -f -- "$checksums_tmp"' EXIT
+trap 'own_folder_remove "$recipe_dir"; rm -f -- "$checksums_tmp"' EXIT
 (
     cd "$output_dir"
     "${checksum_command[@]}" \

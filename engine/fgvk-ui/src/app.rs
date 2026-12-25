@@ -646,7 +646,10 @@ mod tests {
 
     #[test]
     fn a_dll_that_cannot_work_is_never_saved() {
-        let folder = std::env::temp_dir().join(format!("fgvk-app-dll-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!(
+            "fgvk-app-dll-{}",
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
         std::fs::create_dir_all(&folder).unwrap();
         let conf = folder.join("conf.toml");
         let text = "version = 2\n[[profile]]\nname = 'Alpha'\ndll = '/games/Lossless.dll'\n";
@@ -659,7 +662,6 @@ mod tests {
             assert!(matches!(&app.status, Status::Error(_)), "{path}");
             assert_eq!(std::fs::read_to_string(&conf).unwrap(), text);
         }
-        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

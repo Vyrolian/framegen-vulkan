@@ -186,16 +186,12 @@ namespace {
             throw std::runtime_error("failed to write synthetic DLL fixture");
     }
 
-    class TemporaryDirectory {
+    class TestDirectory {
     public:
-        TemporaryDirectory() : path(
+        TestDirectory() : path(
                 std::filesystem::temp_directory_path() /
                 ("fgvk-dll-inspection-tests-" + std::to_string(::getpid()))) {
             std::filesystem::create_directories(this->path);
-        }
-        ~TemporaryDirectory() {
-            std::error_code ignored;
-            std::filesystem::remove_all(this->path, ignored);
         }
         std::filesystem::path path;
     };
@@ -545,7 +541,7 @@ namespace {
             "SHA-256 implementation returned the wrong known digest");
     }
 
-    void testPeResourceAllocationBudget(const TemporaryDirectory& temporary) {
+    void testPeResourceAllocationBudget(const TestDirectory& temporary) {
         for (const bool pe32 : {false, true}) {
             const auto path = temporary.path / (pe32 ? "budget32.dll" : "budget64.dll");
             // Two 144-byte aliases exactly consume the 288-byte resource
@@ -576,7 +572,7 @@ namespace {
         }
     }
 
-    void testPeExtractionAndIdentity(const TemporaryDirectory& temporary) {
+    void testPeExtractionAndIdentity(const TestDirectory& temporary) {
         const auto firstPath = temporary.path / "first.dll";
         writeFile(firstPath, syntheticPe(
             {1U, 2U, 3U}, {
@@ -748,7 +744,7 @@ namespace {
 
 int main() {
     try {
-        const TemporaryDirectory temporary;
+        const TestDirectory temporary;
         testSha256();
         testLsfgDxbcResolutionAndTranslation();
         testPeResourceAllocationBudget(temporary);

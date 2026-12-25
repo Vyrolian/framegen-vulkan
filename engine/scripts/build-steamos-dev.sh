@@ -154,8 +154,9 @@ if [[ "$vulkan_headers_revision" == vulkan-sdk-* ||
         exit 1
     fi
     mkdir -p "$vulkan_headers_cache"
-    vulkan_headers_stage="$(mktemp -d "$vulkan_headers_cache/.stage.XXXXXX")"
-    trap 'rm -rf -- "$vulkan_headers_stage"' EXIT
+    source "$repo_root/scripts/own-folder.sh"
+    own_folder_make vulkan_headers_stage "$vulkan_headers_cache" .stage
+    trap 'own_folder_remove "$vulkan_headers_stage"' EXIT
     git clone --depth=1 --branch "$vulkan_headers_revision" \
         https://github.com/KhronosGroup/Vulkan-Headers.git \
         "$vulkan_headers_stage/source"
@@ -166,8 +167,8 @@ if [[ "$vulkan_headers_revision" == vulkan-sdk-* ||
     if [[ ! -e "$vulkan_headers_source" ]]; then
         mv -- "$vulkan_headers_stage/source" "$vulkan_headers_source"
     fi
-    rm -rf -- "$vulkan_headers_stage"
     trap - EXIT
+    own_folder_remove "$vulkan_headers_stage"
 fi
 if [[ ! -f "$vulkan_headers_source/include/vulkan/vulkan_core.h" ]]; then
     echo "Cached Vulkan-Headers source is incomplete: $vulkan_headers_source" >&2

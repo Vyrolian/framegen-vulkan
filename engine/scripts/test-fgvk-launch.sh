@@ -16,8 +16,9 @@ fi
 launcher_dir="$(cd -- "$(dirname -- "$launcher")" && pwd -P)"
 # The helper is installed as <prefix>/libexec/framegen-vulkan/fgvk-launch.
 install_prefix="$(cd -- "$launcher_dir/../.." && pwd -P)"
-test_root="$(mktemp -d /tmp/fgvk-launch-contract.XXXXXX)"
-trap 'rm -rf -- "$test_root"' EXIT
+source "$(dirname -- "${BASH_SOURCE[0]}")/own-folder.sh"
+own_folder_make test_root /tmp fgvk-launch-contract
+trap 'own_folder_remove "$test_root"' EXIT
 test_data_home="$test_root/data"
 test_config_home="$test_root/config"
 mkdir -p "$test_data_home" "$test_config_home"

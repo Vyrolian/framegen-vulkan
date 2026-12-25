@@ -44,6 +44,5 @@ int main(int argc, char** argv) {
     expect(!loaded.hookLoaded && loaded.vulkanLoaded, "inspection must not keep a library loaded");
     dlclose(vulkan);
     dlclose(unrelated);
-    std::filesystem::remove_all(root);
     std::cout << "Steam overlay library diagnostics: PASS\n";
 }

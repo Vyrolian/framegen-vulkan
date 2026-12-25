@@ -12,9 +12,10 @@ const FAKE_HELPER: &str =
     "#!/bin/sh\nfor argument in \"$@\"; do\n  printf '%s\\n' \"$argument\"\ndone\nexit 23\n";
 
 fn scratch_directory(name: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("fgvk-launch-handoff-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&directory);
+    let directory = std::env::temp_dir().join(format!(
+        "fgvk-launch-handoff-{name}-{}",
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
     fs::create_dir_all(&directory).expect("create scratch directory");
     directory
 }
@@ -51,7 +52,6 @@ fn arguments_reach_the_helper_unchanged_with_its_exit_status() {
         String::from_utf8_lossy(&output.stdout),
         "--help\n%command%\n\na b\n--\nGame.exe\n"
     );
-    let _ = fs::remove_dir_all(&directory);
 }
 
 #[test]
@@ -83,7 +83,6 @@ fn an_open_settings_window_refuses_another_window_but_allows_command_handoff() {
     assert_eq!(command.status.code(), Some(23), "{command:?}");
     assert_eq!(command.stdout, b"game\n");
     drop(lock);
-    let _ = fs::remove_dir_all(&directory);
 }
 
 #[test]
@@ -115,7 +114,6 @@ fn installed_layout_routes_each_command_to_its_helper() {
         assert_eq!(output.status.code(), Some(23), "{output:?}");
         assert_eq!(output.stdout, expected.as_bytes());
     }
-    let _ = fs::remove_dir_all(&prefix);
 }
 
 #[test]
@@ -134,7 +132,6 @@ fn missing_helper_exits_127_with_a_clear_message() {
     assert!(stderr.contains("launch helper not found"), "{stderr}");
     assert!(stderr.contains("FGVK_LAUNCH_HELPER"), "{stderr}");
     assert!(output.stdout.is_empty(), "{output:?}");
-    let _ = fs::remove_dir_all(&directory);
 }
 
 #[test]
@@ -154,5 +151,4 @@ fn helper_without_execute_permission_exits_126() {
         String::from_utf8_lossy(&output.stderr).contains("cannot start launch helper"),
         "{output:?}"
     );
-    let _ = fs::remove_dir_all(&directory);
 }

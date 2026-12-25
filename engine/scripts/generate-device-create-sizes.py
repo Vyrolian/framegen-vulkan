@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Generate the size lookup for safely copying a Vulkan device feature chain."""
 
+from contextlib import nullcontext
 import argparse
 import os
 from pathlib import Path
@@ -61,7 +62,7 @@ int main() {
         f'    std::printf("%d %zu\\n", int({tag}), sizeof({name}));\n'
         for tag, name in cases
     ) + "}\n"
-    with tempfile.TemporaryDirectory() as temp:
+    with nullcontext(tempfile.mkdtemp()) as temp:
         layouts = []
         for bits in (64, 32):
             probe = Path(temp) / f"device-layout{bits}"

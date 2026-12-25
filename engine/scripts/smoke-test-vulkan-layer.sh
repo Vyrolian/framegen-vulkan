@@ -20,9 +20,10 @@ if [[ ! -f "$archive" ]]; then
     exit 1
 fi
 
-smoke_root="$(mktemp -d "${TMPDIR:-/tmp}/fgvk-vulkan-smoke.XXXXXX")"
+source "$(dirname -- "${BASH_SOURCE[0]}")/own-folder.sh"
+own_folder_make smoke_root "${TMPDIR:-/tmp}" fgvk-vulkan-smoke
 cleanup() {
-    rm -rf -- "$smoke_root"
+    own_folder_remove "$smoke_root"
 }
 trap cleanup EXIT
 

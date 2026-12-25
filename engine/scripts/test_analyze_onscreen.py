@@ -6,6 +6,7 @@ A 2x run (real, generated, ...) with one replaced generated frame (its completio
 the previous one) and one timed-out wait, and a 3x run with perfect spacing.
 """
 
+from contextlib import nullcontext
 import os
 import re
 import subprocess
@@ -68,7 +69,7 @@ def three_x_log():
 
 
 def run_analyzer(lines, extra=()):
-    with tempfile.TemporaryDirectory() as directory:
+    with nullcontext(tempfile.mkdtemp()) as directory:
         path = os.path.join(directory, "profile.log")
         with open(path, "w", encoding="utf-8") as handle:
             handle.writelines(lines)

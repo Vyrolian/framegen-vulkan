@@ -12,8 +12,9 @@ fail() {
 [[ -x "$installer" ]] || fail "installer is not executable: $installer"
 bash -n "$installer"
 
-test_root="$(mktemp -d /tmp/fgvk-installer-contract.XXXXXX)"
-trap 'rm -rf -- "$test_root"' EXIT
+source "$(dirname -- "${BASH_SOURCE[0]}")/own-folder.sh"
+own_folder_make test_root /tmp fgvk-installer-contract
+trap 'own_folder_remove "$test_root"' EXIT
 export HOME="$test_root/home"
 mkdir -p "$HOME"
 package_root="$test_root/package"
@@ -184,7 +185,7 @@ write_manifest
 "$package_root/install" --install >/dev/null
 cp "$rollback_prefix/share/framegen-vulkan/installer/installed-files.sha256" "$test_root/before.sha256"
 rm "$package_root/bin/obsolete"
-rm -r "$package_root/share/framegen-vulkan/obsolete-dir"
+mv "$package_root/share/framegen-vulkan/obsolete-dir" "$test_root/obsolete-dir"
 printf 'new payload\n' > "$package_root/bin/new-file"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 77' > "$package_root/libexec/framegen-vulkan/fgvk-cli"
 write_manifest
@@ -273,6 +274,26 @@ XDG_CONFIG_HOME="$purge_config_home" \
 [[ ! -e "$purge_config_home/framegen-vulkan" ]] ||
     fail "explicit configuration purge left profiles or diagnostics behind"
 
+# A purge names its files. Whatever else lies in the folder has to survive, also
+# below a link or a folder that looks like one of the files.
+FGVK_INSTALL_PREFIX="$purge_prefix" XDG_CONFIG_HOME="$purge_config_home" \
+    "$package_root/install" --install >/dev/null
+purge_config="$purge_config_home/framegen-vulkan"
+mkdir -p "$purge_config/themes" "$purge_config/vkbasalt" "$purge_config/ui.toml" "$test_root/precious"
+printf '%s\n' 'version = 2' > "$purge_config/conf.toml"
+printf '%s\n' mine | tee "$purge_config/themes/mine.toml" "$purge_config/vkbasalt/current.conf" \
+    "$purge_config/ui.toml/mine" "$test_root/precious/file" >/dev/null
+ln -s "$test_root/precious" "$purge_config/launcher.conf"
+FGVK_INSTALL_PREFIX="$purge_prefix" XDG_CONFIG_HOME="$purge_config_home" \
+    "$purge_prefix/libexec/framegen-vulkan/fgvk-installer" --uninstall --purge-configuration \
+    >/dev/null 2>&1 || true
+[[ ! -e "$purge_config/conf.toml" && ! -L "$purge_config/launcher.conf" ]] ||
+    fail "a purge kept a file of framegen-vulkan"
+for path in "$purge_config/themes/mine.toml" "$purge_config/vkbasalt/current.conf" \
+        "$purge_config/ui.toml/mine" "$test_root/precious/file"; do
+    [[ "$(cat "$path")" == mine ]] || fail "a purge deleted a file that is not from framegen-vulkan: $path"
+done
+
 # A library and its Vulkan manifest removed from a later package must leave the
 # prefix and the installed-state record; the shape is the one used by obsolete
 # payload files above, applied to a shared object and a layer manifest.
@@ -309,7 +330,6 @@ if grep -Fq -e "$layer_library" -e "$layer_manifest" \
         "$layer_prefix/share/framegen-vulkan/installer/installed-files.sha256"; then
     fail "the installed-state record still names a removed layer file"
 fi
-rm -rf -- "$layer_prefix"
 unset FGVK_INSTALL_PREFIX FGVK_INSTALLER_ASSUME_YES
 
 printf '%s\n' 'fgvk-installer contract test passed'

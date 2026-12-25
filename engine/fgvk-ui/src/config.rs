@@ -1119,7 +1119,6 @@ mod tests {
         let settings = ready(&config);
         assert!(settings.profiles[0].allow_fp16);
         assert!(!settings.profiles[0].performance_mode);
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1141,7 +1140,6 @@ mod tests {
         assert!(saved.contains("real_present_lead = true"), "{saved}");
         assert!(saved.contains("low_latency = false"), "{saved}");
         assert!(saved.contains("batch_hold = true"), "{saved}");
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1182,7 +1180,6 @@ mod tests {
             .is_err());
         assert!(config.set_target(&alpha, 29).is_err());
         assert!(config.set_target(&alpha, 1001).is_err());
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1221,7 +1218,6 @@ mod tests {
         )
         .expect("write fixture");
         assert_eq!(read().profiles[0].last_target, DEFAULT_TARGET);
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1241,7 +1237,6 @@ mod tests {
         }
         let saved = fs::read_to_string(&path).expect("read saved file");
         assert_eq!(saved.matches("output_route").count(), 2, "{saved}");
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1266,7 +1261,6 @@ mod tests {
         let changed = &settings.profiles[0];
         assert!(!changed.allow_fp16 && changed.optical_flow);
         assert!(changed.dll.is_none());
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1324,7 +1318,6 @@ mod tests {
         assert!(out.contains("multiplier = 3 # trailing note"));
         assert!(out.find("[global]") < out.find("[[profile]]"));
         assert!(out.find("name = \"Alpha\"") < out.find("performance_mode = true"));
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1495,7 +1488,6 @@ mod tests {
         assert!(
             matches!(config.view(), ConfigView::Ready(settings) if settings.default_profile.as_deref() == Some("Alpha"))
         );
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1512,7 +1504,6 @@ mod tests {
         let saved = fs::read_to_string(&path).expect("read back");
         assert!(saved.contains("multiplier = 5"));
         assert!(!dir.join("conf.toml.tmp").exists(), "no .tmp left behind");
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1537,7 +1528,6 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&path).expect("read back"), broken);
         assert!(!dir.join("conf.toml.tmp").exists());
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1554,7 +1544,6 @@ mod tests {
             }
             other => panic!("expected ready view, got {other:?}"),
         }
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1573,6 +1562,5 @@ mod tests {
         assert!(
             matches!(config.view(), ConfigView::Ready(settings) if settings.default_profile.as_deref() == Some("Alpha"))
         );
-        fs::remove_dir_all(&dir).ok();
     }
 }

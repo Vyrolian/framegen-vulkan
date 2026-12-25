@@ -337,12 +337,6 @@ mod tests {
         }
     }
 
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     const NATIVE_MAPS: &str = "\
 00400000-00452000 r-xp 00000000 08:01 1234 /opt/games/factorio/bin/x64/factorio
 7f0000000000-7f0000100000 r--p 00000000 08:01 99 /usr/lib/libc.so.6

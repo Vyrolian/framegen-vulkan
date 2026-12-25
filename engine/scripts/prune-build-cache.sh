@@ -1,34 +1,27 @@
 #!/usr/bin/env bash
-# Inspect or explicitly remove this checkout's centralized build storage.
+# Show the size of build data in this checkout. Removes nothing.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cache_dir="$repo_root/build/cache"
 work_dir="$repo_root/build/work"
-confirm=false
 
 usage() {
     cat <<'EOF'
-Usage: scripts/prune-build-cache.sh [--confirm]
+Usage: scripts/prune-build-cache.sh
 
 Reports framegen-vulkan's repository-local reusable cache and disposable work storage.
-With no arguments this is a dry run: nothing is removed.
+It removes nothing.
 
 Options:
-  --confirm   Remove only this checkout's build/cache and build/work trees.
   -h, --help  Show this help.
 
-This preserves source, incremental CMake build trees, release artifacts,
-installed plugins/renderers, profiles, and the normal user Flatpak install.
-Later release builds will download the Flatpak SDK dependencies again.
+Without the cache, later builds download the Flatpak SDK dependencies again.
 EOF
 }
 
 while (($#)); do
     case "$1" in
-        --confirm)
-            confirm=true
-            ;;
         -h|--help)
             usage
             exit 0
@@ -57,21 +50,7 @@ echo "Build storage for: $repo_root"
 report_dir "Reusable cache" "$cache_dir"
 report_dir "Disposable work" "$work_dir"
 
-if [[ "$confirm" != true ]]; then
-    cat <<EOF
-
-Dry run only: nothing was removed.
-To remove exactly these two directories, run:
-  $0 --confirm
-EOF
-    exit 0
-fi
-
+printf '\nNothing is removed. If you no longer need them, delete these folders yourself:\n'
 for path in "$cache_dir" "$work_dir"; do
-    if [[ -e "$path" ]]; then
-        rm -rf --one-file-system -- "$path"
-        echo "Removed: $path"
-    fi
+    [[ ! -e "$path" ]] || printf '  %s\n' "$path"
 done
-
-echo "Repository-local build storage pruned; installed framegen-vulkan data was preserved."

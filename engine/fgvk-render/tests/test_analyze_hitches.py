@@ -104,15 +104,12 @@ def capture_lines():
 
 class AnalyseHitchesTest(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.log = Path(self.directory.name) / "capture.log"
-        self.marks = Path(self.directory.name) / "marks.log"
+        self.directory = tempfile.mkdtemp()
+        self.log = Path(self.directory) / "capture.log"
+        self.marks = Path(self.directory) / "marks.log"
         self.log.write_text("\n".join(capture_lines()) + "\n", encoding="utf-8")
         self.marks.write_text(f"framegen-vulkan: mark monotonic_ns={ms(55)} note=stutter here\n",
                               encoding="utf-8")
-
-    def tearDown(self):
-        self.directory.cleanup()
 
     def run_analyser(self, *extra):
         result = subprocess.run([sys.executable, "-I", str(ANALYSER), str(self.log), *extra],

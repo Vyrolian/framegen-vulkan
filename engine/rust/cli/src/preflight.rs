@@ -199,7 +199,10 @@ dll = '/dev/null'
 
     #[test]
     fn a_launcher_leads_to_the_game_in_its_folder() {
-        let root = std::env::temp_dir().join(format!("fgvk-preflight-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "fgvk-preflight-{}",
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
         let game = root.join("steamapps/common/Some Game");
         fs::create_dir_all(game.join("bin/x64")).unwrap();
         let launcher = game.join("REDprelauncher.exe");
@@ -210,6 +213,5 @@ dll = '/dev/null'
         // Without a Steam library around it, nothing else is searched.
         let outside = root.join("Setup.exe");
         assert_eq!(faulty(&[outside.to_str().unwrap()], None), None);
-        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -86,7 +86,10 @@ mod tests {
 
     #[test]
     fn files_are_replaced_whole_and_oversized_ones_ignored() {
-        let folder = std::env::temp_dir().join(format!("fgvk-cache-{}", process::id()));
+        let folder = std::env::temp_dir().join(format!(
+            "fgvk-cache-{}",
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
         fs::create_dir_all(&folder).unwrap();
         let path = folder.join("cache.bin");
         assert!(read(&path).is_empty());
@@ -101,6 +104,5 @@ mod tests {
             .unwrap();
         assert!(read(&path).is_empty());
         assert!(replace(&folder.join("missing/cache.bin"), b"x").is_err());
-        fs::remove_dir_all(&folder).unwrap();
     }
 }

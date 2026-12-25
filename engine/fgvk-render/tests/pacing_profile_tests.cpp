@@ -394,7 +394,6 @@ void fgTimelineThroughProfile() {
         "framegen-vulkan: d7 fg stall_ms=2750 context=7 sync_gpu=error-4 recent=3:S13:B12\n",
         "FG timeline probe lost a context, kept a released lease's entry, or changed its format");
     expect(read(root / "off.log").empty(), "the FG timeline wrote with the pacing profile off");
-    std::filesystem::remove_all(root);
 }
 // Driven on the plain registry, so the wrap and the staging tag need no environment.
 void fgTimelineLedgerWrapsAndTagsStaging() {
@@ -785,7 +784,6 @@ int main() {
         details.find("wait_count=18 wait_recorded=16") != std::string::npos &&
         details.find("wait_16=") == std::string::npos,
         "detailed trace lost acquire partitions, actual return results or bounded submission dependencies");
-    std::filesystem::remove_all(root);
     fgTimelineLedgerWrapsAndTagsStaging();
     fgTimelineStallsReportTheOldestStuckCopy();
     gpuStallWatchRecoversOnce();

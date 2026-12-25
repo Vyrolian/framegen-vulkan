@@ -841,7 +841,6 @@ flow_scale = 0.95
     unsetenv("FGVK_BASE_FPS_CAP");
     unsetenv("FGVK_ENV");
 
-    std::filesystem::remove_all(directory);
     std::cout << "configuration watcher tests passed\n";
     return 0;
 }

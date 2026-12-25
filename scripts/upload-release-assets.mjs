@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { createHash } from "node:crypto";
-import { createReadStream, mkdtempSync, rmSync, statSync } from "node:fs";
+import { createReadStream, mkdtempSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { basename, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -113,7 +113,7 @@ async function main() {
                 const verificationDirectory = mkdtempSync(
                     join(tmpdir(), "fgvk-release-verify-"),
                 );
-                verificationDirectories.push(verificationDirectory);
+                verificationDirectories.push([verificationDirectory, local.name]);
                 runGh([
                     "release",
                     "download",
@@ -157,8 +157,14 @@ async function main() {
             );
         }
     } finally {
-        for (const directory of verificationDirectories) {
-            rmSync(directory, { recursive: true, force: true });
+        // Only the one downloaded file, by its name, and then the empty folder.
+        for (const [directory, name] of verificationDirectories) {
+            try {
+                unlinkSync(join(directory, name));
+                rmdirSync(directory);
+            } catch (error) {
+                console.error(`Left ${directory}: ${error.message}`);
+            }
         }
     }
 }

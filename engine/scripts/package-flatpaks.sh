@@ -59,18 +59,18 @@ if [[ "$work_root" != /* ]]; then
     work_root="$repo_root/$work_root"
 fi
 mkdir -p "$work_root"
-build_root="$(mktemp -d "$work_root/fgvk-flatpak-package.XXXXXX")"
+source "$repo_root/scripts/own-folder.sh"
+own_folder_make build_root "$work_root" fgvk-flatpak-package
 cleanup() {
-    rm -rf "$build_root"
+    own_folder_remove "$build_root"
 }
 trap cleanup EXIT
 
 # The sandbox builds without a network, from crates that Cargo checks against
 # Cargo.lock here. This runs before HOME moves away from the Cargo cache.
 vendor_dir="$repo_root/build/flatpak-vendor"
-rm -rf "$vendor_dir"
 mkdir -p "$vendor_dir"
-(cd "$repo_root/rust" && cargo vendor --quiet --locked --versioned-dirs "$vendor_dir/crates" >/dev/null)
+(cd "$repo_root/rust" && cargo vendor --quiet --locked --versioned-dirs --no-delete "$vendor_dir/crates" >/dev/null)
 cat >"$vendor_dir/config.toml" <<'CONFIG'
 [source.crates-io]
 replace-with = "vendored-sources"

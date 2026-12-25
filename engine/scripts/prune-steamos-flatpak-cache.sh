@@ -1,35 +1,27 @@
 #!/usr/bin/env bash
-# Inspect or explicitly remove the isolated Flatpak development cache.
+# Show the size of build data in this checkout. Removes nothing.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cache_dir="$repo_root/build/cache/flatpak"
 tmp_dir="$repo_root/build/work/flatpak"
-confirm=false
 
 usage() {
     cat <<'EOF'
-Usage: scripts/prune-steamos-flatpak-cache.sh [--confirm]
+Usage: scripts/prune-steamos-flatpak-cache.sh
 
 Reports the persistent Flatpak development cache used by framegen-vulkan's SteamOS
-development commands. With no arguments this is a dry run: nothing is removed.
+development commands. It removes nothing.
 
 Options:
-  --confirm   Remove only this checkout's Flatpak download cache and temporary
-              staging directory.
   -h, --help  Show this help.
 
-This never removes native build trees, installed framegen-vulkan files, or your
-normal user Flatpak installation. A later dev:flatpaks
-or dev:e2e run will download the Flatpak SDK/runtime dependencies again.
+Without the cache, later builds download the Flatpak SDK dependencies again.
 EOF
 }
 
 while (($#)); do
     case "$1" in
-        --confirm)
-            confirm=true
-            ;;
         -h|--help)
             usage
             exit 0
@@ -59,23 +51,7 @@ echo "Flatpak development cache for: $repo_root"
 report_dir "Download cache" "$cache_dir"
 report_dir "Temporary staging" "$tmp_dir"
 
-if [[ "$confirm" != true ]]; then
-    cat <<EOF
-
-Dry run only: nothing was removed.
-To remove exactly these two directories, run:
-  $0 --confirm
-EOF
-    exit 0
-fi
-
-# These paths are constructed from the checkout root rather than user input;
-# the confirmation step deliberately never follows environment overrides.
+printf '\nNothing is removed. If you no longer need them, delete these folders yourself:\n'
 for path in "$cache_dir" "$tmp_dir"; do
-    if [[ -e "$path" ]]; then
-        rm -rf --one-file-system -- "$path"
-        echo "Removed: $path"
-    fi
+    [[ ! -e "$path" ]] || printf '  %s\n' "$path"
 done
-
-echo "Flatpak development cache pruned. Native builds and installed framegen-vulkan artifacts were preserved."

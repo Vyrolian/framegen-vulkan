@@ -5,3 +5,4 @@ repository_root=$(git rev-parse --show-toplevel)
 cd "$repository_root"
 
 ./scripts/check-protected-inputs.sh
+python3 scripts/check-deletes.py

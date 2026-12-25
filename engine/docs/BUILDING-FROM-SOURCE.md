@@ -163,27 +163,19 @@ The same catalogue drives the bundles and extension refresh. When it changes, bu
 
 ## SteamOS Flatpak development cache
 
-Reusable package data lives under `build/cache`; disposable staging lives under `build/work`. Inspect both without deleting anything:
+Reusable package data lives under `build/cache`; disposable staging lives under `build/work`. This shows how large both are:
 
 ```bash
 ./scripts/prune-build-cache.sh
 ```
 
-Add `--confirm` to remove those two trees. Native incremental builds, release artifacts, installed framegen-vulkan files, and profiles are not removed.
-
-To inspect only the Flatpak cache and staging area, run:
+For only the Flatpak cache and staging area, run:
 
 ```bash
 ./scripts/prune-steamos-flatpak-cache.sh
 ```
 
-Add `--confirm` to remove only those Flatpak directories:
-
-```bash
-./scripts/prune-steamos-flatpak-cache.sh --confirm
-```
-
-Both pruners target only the default repository-local paths. They do not remove custom locations selected through environment overrides.
+Neither script deletes anything. Remove the folders by hand if you need the space; later builds download what they need again.
 
 Set `FGVK_BUILD_JOBS=4` to limit parallelism on a memory-constrained Deck, or `FGVK_BUILD_DIR=/path/to/build` to relocate the incremental development tree.
 

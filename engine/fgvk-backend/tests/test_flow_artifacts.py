@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import subprocess
 import sys
 import tempfile
@@ -63,7 +64,7 @@ class FlowArtifacts(unittest.TestCase):
         for y in range(16, 32):
             start = 4 * (64 * y + 16)
             tile[start:start + 4 * 32] = bytes([80, 80, 80, 0]) * 32
-        with tempfile.TemporaryDirectory() as tmp:
+        with nullcontext(tempfile.mkdtemp()) as tmp:
             flat, generated = Path(tmp) / "flat", Path(tmp) / "tile"
             flat.write_bytes(background)
             generated.write_bytes(tile)
@@ -87,7 +88,7 @@ class FlowArtifacts(unittest.TestCase):
             self.assertIn("surroundings RGB MAE 0.0000, channels over 30 levels 0", output)
 
     def test_whole_frame_transition(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with nullcontext(tempfile.mkdtemp()) as tmp:
             first, mid, last = (Path(tmp) / s for s in ("first", "mid", "last"))
             first.write_bytes(self.base)
             last.write_bytes(bytes([60, 90, 30, 0]) * (19 * 15))
@@ -119,7 +120,7 @@ class FlowArtifacts(unittest.TestCase):
         def image(level, line=220):
             return (bytes([level, level, level, 255]) * 16 + bytes([0, line, line, 255]) * 4) * 16
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with nullcontext(tempfile.mkdtemp()) as tmp:
             first, mid, last = (Path(tmp) / s for s in ("first", "mid", "last"))
             first.write_bytes(image(15))
             last.write_bytes(image(255))
@@ -189,7 +190,7 @@ class FlowArtifacts(unittest.TestCase):
             worst_tile_change(mid, baseline, target, (35, 4), (1, 0, 35, 4))
 
     def test_tile_limit(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with nullcontext(tempfile.mkdtemp()) as tmp:
             ref, mid = (Path(tmp) / s for s in ("ref", "mid"))
             ref.write_bytes(self.base)
             mid.write_bytes(bytes([6, 0, 0, 255]) * (19 * 15))
@@ -237,7 +238,7 @@ class FlowArtifacts(unittest.TestCase):
             flicker(dark, dark, high, light, (4, 1), (3, 0, 2, 1))
 
     def test_stability_limits(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with nullcontext(tempfile.mkdtemp()) as tmp:
             ref, mid = (Path(tmp) / s for s in ("ref", "mid"))
             ref.write_bytes(self.base)
             mid.write_bytes(bytes([90, 0, 0, 255]) * (19 * 15))

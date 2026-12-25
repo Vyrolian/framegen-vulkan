@@ -33,15 +33,16 @@ if [[ ! -f "$source_dir/.fgvk-source-pin" ]]; then
         echo "Incomplete optimizer cache: $source_dir" >&2
         exit 1
     fi
-    stage="$(mktemp -d "$cache/.stage.XXXXXX")"
-    trap 'rm -rf -- "$stage"' EXIT
+    source "$(dirname -- "${BASH_SOURCE[0]}")/own-folder.sh"
+    own_folder_make stage "$cache" .stage
+    trap 'own_folder_remove "$stage"' EXIT
     mkdir -p "$stage/source"
     tar -xzf "$cache/tools.tar.gz" --strip-components=1 -C "$stage/source"
     mkdir -p "$stage/source/external/spirv-headers"
     tar -xzf "$cache/headers.tar.gz" --strip-components=1 -C "$stage/source/external/spirv-headers"
     printf 'SPIRV-Tools %s\nSPIRV-Headers %s\n' "$tools_commit" "$headers_commit" > "$stage/source/.fgvk-source-pin"
     mv -- "$stage/source" "$source_dir"
-    rm -rf -- "$stage"
     trap - EXIT
+    own_folder_remove "$stage"
 fi
 printf '%s\n' "$source_dir"

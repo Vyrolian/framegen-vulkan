@@ -3,6 +3,7 @@ set -euo pipefail
 
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repository_root"
+source "$repository_root/engine/scripts/own-folder.sh"
 
 ci_skip_suffix=""
 if [[ "${FGVK_RELEASE_SKIP_TESTS:-0}" == "1" ]]; then
@@ -148,14 +149,14 @@ release_asset_checksum_matches() {
 
   local verification_dir
   local downloaded_checksum
-  verification_dir="$(mktemp -d "${TMPDIR:-/tmp}/fgvk-release-verify.XXXXXX")"
+  own_folder_make verification_dir "${TMPDIR:-/tmp}" fgvk-release-verify
   if ! gh release download "$tag" --repo "$github_repository" \
     --pattern "$asset" --dir "$verification_dir"; then
-    rm -rf -- "$verification_dir"
+    own_folder_remove "$verification_dir"
     return 1
   fi
   downloaded_checksum="$("${checksum_command[@]}" "$verification_dir/$asset" | awk '{print $1}')"
-  rm -rf -- "$verification_dir"
+  own_folder_remove "$verification_dir"
   [[ "$downloaded_checksum" == "$expected_checksum" ]]
 }
 

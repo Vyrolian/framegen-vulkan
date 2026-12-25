@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regenerate or verify the embedded optical-flow compute shaders."""
 
+from contextlib import nullcontext
 import argparse
 import hashlib
 from pathlib import Path
@@ -166,7 +167,7 @@ def generate(directory, shaders, namespace, weights):
         "#pragma once", "", "#include <cstdint>", "",
         f"namespace fgvk::backend::{namespace} {{",
     ]
-    with tempfile.TemporaryDirectory() as temporary:
+    with nullcontext(tempfile.mkdtemp()) as temporary:
         binary = Path(temporary) / "shader.spv"
         for name, filename, defines in shaders:
             source = directory / f"{filename}.comp"

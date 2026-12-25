@@ -163,28 +163,22 @@ namespace {
         require(mkdtemp(name.data()) != nullptr, "no temporary directory");
         const std::filesystem::path directory(name), path = directory / "cache.bin";
         const auto write = [&](std::string_view text) { std::ofstream(path, std::ios::binary) << text; };
-        try {
+        { const auto vk = makeVulkan(path); vk.persistPipelineCache(); }
+        require(contents(path) == driverCache, "cache not saved");
+        const auto saved = std::filesystem::last_write_time(path);
+        { const auto vk = makeVulkan(path); vk.persistPipelineCache(); }
+        require(std::filesystem::last_write_time(path) == saved, "unchanged cache written again");
+        // Damage that keeps the size must not survive either.
+        for (const std::string& bad : {std::string("bad"), std::string(driverCache.size(), 'x')}) {
+            write(bad);
             { const auto vk = makeVulkan(path); vk.persistPipelineCache(); }
-            require(contents(path) == driverCache, "cache not saved");
-            const auto saved = std::filesystem::last_write_time(path);
-            { const auto vk = makeVulkan(path); vk.persistPipelineCache(); }
-            require(std::filesystem::last_write_time(path) == saved, "unchanged cache written again");
-            // Damage that keeps the size must not survive either.
-            for (const std::string& bad : {std::string("bad"), std::string(driverCache.size(), 'x')}) {
-                write(bad);
-                { const auto vk = makeVulkan(path); vk.persistPipelineCache(); }
-                require(contents(path) == driverCache, "damaged cache not replaced");
-            }
-            size_t files{};
-            for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator(directory)) ++files;
-            require(files == 1, "temporary cache file left behind");
-            // A missing directory must not throw.
-            { const auto vk = makeVulkan(directory / "missing" / "cache.bin"); vk.persistPipelineCache(); }
-        } catch (...) {
-            std::filesystem::remove_all(directory);
-            throw;
+            require(contents(path) == driverCache, "damaged cache not replaced");
         }
-        std::filesystem::remove_all(directory);
+        size_t files{};
+        for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator(directory)) ++files;
+        require(files == 1, "temporary cache file left behind");
+        // A missing directory must not throw.
+        { const auto vk = makeVulkan(directory / "missing" / "cache.bin"); vk.persistPipelineCache(); }
     }
 }
 

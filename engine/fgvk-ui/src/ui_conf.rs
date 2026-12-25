@@ -159,7 +159,6 @@ mod tests {
     fn missing_file_holds_no_choices() {
         let dir = temp_dir("missing");
         assert_eq!(load(&dir.join(FILE_NAME)), Ok(Choice::default()));
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -184,7 +183,6 @@ mod tests {
         let choice = load(&path).expect("load");
         assert_eq!(choice.theme.as_deref(), Some("Nord"));
         assert_eq!(choice.accent.as_deref(), Some("mauve"));
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -202,7 +200,6 @@ mod tests {
             fs::read_to_string(&path).expect("read back"),
             "# window choices\nscale = 1.5\ntheme = \"Nord\"\ncatppuccin_accent = \"rosewater\"\n[section]\nkey = true\n"
         );
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -217,6 +214,5 @@ mod tests {
         assert!(refused.contains("line 1"), "{refused}");
         assert_eq!(fs::read_to_string(&path).expect("read back"), broken);
         assert!(!dir.join("ui.toml.tmp").exists());
-        fs::remove_dir_all(&dir).ok();
     }
 }

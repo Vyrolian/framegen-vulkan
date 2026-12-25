@@ -779,7 +779,6 @@ mod tests {
             "{notes:?}"
         );
         assert_eq!(notes.len(), 2, "notes.txt is not a theme file: {notes:?}");
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -794,7 +793,6 @@ mod tests {
         let (_, notes) = scan(&file, &builtin);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].problem);
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -806,7 +804,6 @@ mod tests {
         assert_eq!(catalog.current().name, "Nord");
         assert_eq!(catalog.accent(), Accent::Teal);
         assert!(catalog.notes().is_empty());
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -818,7 +815,6 @@ mod tests {
         assert_eq!(catalog.current().name, theme::DEFAULT_THEME);
         assert_eq!(catalog.accent(), Accent::Blue);
         assert_eq!(catalog.notes().len(), 2, "{:?}", catalog.notes());
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -835,7 +831,6 @@ mod tests {
             "a broken file is never overwritten"
         );
         assert_eq!(fs::read_to_string(&ui).expect("read"), "theme = = 1\n");
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -874,7 +869,6 @@ mod tests {
             .notes()
             .iter()
             .any(|note| note.text.contains("no longer listed")));
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

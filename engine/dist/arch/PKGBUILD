@@ -116,9 +116,10 @@ prepare() {
         printf '%s\n' 'No public framegen-vulkan release is pinned. To build locally, run scripts/dev.sh package-renderer-local-release from the repository root.' >&2
         return 1
     fi
-    # The archive is noextract so its root files never leak into srcdir. Recreate
+    # The archive is noextract so its root files never leak into srcdir. Extract
     # and verify one private payload copy outside fakeroot on every preparation.
-    rm -rf payload
+    # A file left from an earlier one does no harm: package() only takes files
+    # that the manifest names, and all of these are checked here.
     mkdir -p payload
     tar -xJf "$srcdir/framegen-vulkan-v${pkgver}-linux.tar.xz" -C payload
     cd "$srcdir/payload"

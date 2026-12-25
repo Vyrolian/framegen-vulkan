@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Portable mutation coverage for the shared Flatpak header dependency."""
 
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import subprocess
@@ -18,7 +19,7 @@ class FlatpakVulkanHeadersTests(unittest.TestCase):
         subprocess.run([sys.executable, str(GENERATOR), "--check"], check=True)
 
     def test_pin_changes_require_regeneration_without_check_rewriting(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             pin = Path(directory) / "revision.txt"
             output = Path(directory) / "module.json"
             command = [sys.executable, str(GENERATOR), "--revision-file", str(pin), "--output", str(output)]
@@ -36,7 +37,7 @@ class FlatpakVulkanHeadersTests(unittest.TestCase):
             subprocess.run(command + ["--check"], check=True, capture_output=True)
 
     def test_invalid_ref_does_not_replace_generated_module(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             pin = Path(directory) / "revision.txt"
             output = Path(directory) / "module.json"
             pin.write_text("v1.4.362; unexpected-command\n")

@@ -132,9 +132,10 @@ for command in cc nm python3 readelf strings strip tar xz sha256sum; do
 done
 
 mkdir -p "$build_work_root"
-build_root="$(mktemp -d "$build_work_root/fgvk-package.XXXXXX")"
+source "$repo_root/scripts/own-folder.sh"
+own_folder_make build_root "$build_work_root" fgvk-package
 cleanup() {
-    rm -rf "$build_root"
+    own_folder_remove "$build_root"
 }
 trap cleanup EXIT
 

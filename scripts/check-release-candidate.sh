@@ -76,8 +76,9 @@ if [[ "$source_commit" != "$(git rev-parse "refs/remotes/origin/$branch")" ]]; t
 fi
 engine_short_commit="${engine_commit:0:12}"
 
-work_root="$(mktemp -d "${TMPDIR:-/tmp}/fgvk-release-candidate.XXXXXX")"
-trap 'rm -rf -- "$work_root"' EXIT
+source "$repo_root/engine/scripts/own-folder.sh"
+own_folder_make work_root "${TMPDIR:-/tmp}" fgvk-release-candidate
+trap 'own_folder_remove "$work_root"' EXIT
 
 # Extract the host archive and verify its declared identity, checksums, layers,
 # and build fingerprint. The fingerprint is compiled from the clean engine commit.

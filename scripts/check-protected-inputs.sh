@@ -7,9 +7,10 @@ if [[ -z "$repository_root" ]]; then
 fi
 repository_root="$(git -C "$repository_root" rev-parse --show-toplevel)"
 
-snapshot_root="$(mktemp -d "${TMPDIR:-/tmp}/fgvk-protected-inputs.XXXXXX")"
+source "$(dirname -- "${BASH_SOURCE[0]}")/../engine/scripts/own-folder.sh"
+own_folder_make snapshot_root "${TMPDIR:-/tmp}" fgvk-protected-inputs
 cleanup() {
-    rm -rf "$snapshot_root"
+    own_folder_remove "$snapshot_root"
 }
 trap cleanup EXIT
 

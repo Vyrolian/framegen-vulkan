@@ -61,6 +61,9 @@ Subcommands:
   install-hooks                      Enable the commit hook that rejects licensed inputs (Lossless.dll) and binary payloads.
   update-contributors                Update CONTRIBUTORS.md from this branch's history.
   check-contributors                 Check that CONTRIBUTORS.md matches this branch's history.
+  check-deletes                      Reject every recursive delete outside of engine/scripts/own-folder.
+  test-own-folder                    Try to trick own-folder into deleting the wrong files, in a sandbox without a home folder. Needs bwrap.
+  check-own-folder-proofs            Prove that own-folder only deletes what was made in its own folder. Needs cargo-kani.
   check-links                        Check every relative Markdown link and #anchor in the tracked Markdown files.
 EOF
 }
@@ -72,6 +75,23 @@ check_rust_proofs() {
   cd engine/rust
   "${kani[@]}" -p fgvk-policy --jobs "${FGVK_JOBS:-4}"
   "${kani[@]}" -p fgvk-dispatch --features layer-probe --jobs "${FGVK_JOBS:-4}"
+}
+
+check_deletes() {
+  python3 scripts/check-deletes.py --test
+  python3 scripts/check-deletes.py
+}
+
+test_own_folder() {
+  command -v bwrap >/dev/null || die "bwrap not found; install bubblewrap"
+  cargo build --quiet --release --locked --manifest-path engine/scripts/own-folder/Cargo.toml
+  python3 engine/scripts/own-folder/test.py engine/scripts/own-folder/target/release/own-folder
+}
+
+check_own_folder_proofs() {
+  command -v cargo-kani >/dev/null || die "cargo-kani not found; cargo install --locked kani-verifier && cargo kani setup"
+  cd engine/scripts/own-folder
+  cargo kani -Z stubbing -Z unstable-options --output-format terse --jobs 3
 }
 
 no_arguments() {
@@ -136,6 +156,8 @@ test_scripts() {
     "python3 scripts/generate-flatpak-runtimes.py --check"
     "python3 scripts/generate-launcher-exclusions.py --check"
     "python3 scripts/check-markdown-links.py"
+    "python3 scripts/check-deletes.py --test"
+    "python3 scripts/check-deletes.py"
     "./engine/dist/arch/check-release-pin.sh"
     "./engine/dist/arch/test-package-contract.sh"
   )
@@ -248,6 +270,9 @@ main() {
     install-hooks) no_arguments "$@"; ./scripts/install-git-hooks.sh ;;
     update-contributors) no_arguments "$@"; python3 scripts/update-contributors.py ;;
     check-contributors) no_arguments "$@"; python3 scripts/update-contributors.py --check ;;
+    check-deletes) no_arguments "$@"; check_deletes ;;
+    test-own-folder) no_arguments "$@"; test_own_folder ;;
+    check-own-folder-proofs) no_arguments "$@"; check_own_folder_proofs ;;
     check-links) no_arguments "$@"; python3 scripts/check-markdown-links.py ;;
     *) die "unknown subcommand '$subcommand'; run scripts/dev.sh help" ;;
   esac

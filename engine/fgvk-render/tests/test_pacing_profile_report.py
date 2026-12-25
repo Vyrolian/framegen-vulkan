@@ -1,4 +1,5 @@
 """Portable attribution and privacy tests for the CPU pacing report."""
+from contextlib import nullcontext
 import importlib.util
 import contextlib
 import io
@@ -41,7 +42,7 @@ class FrameTimelineTests(unittest.TestCase):
         return "framegen-vulkan: present diagnostics: operation="+operation+" version=1 "+" ".join(f"{k}={v}" for k,v in record.items())+"\n"
 
     def parse(self, lines):
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path=Path(directory)/"pacing.log";path.write_text("".join(lines))
             return report.read_observations(path)
 
@@ -71,7 +72,7 @@ class FrameTimelineTests(unittest.TestCase):
         text="\n".join(report.frame_trace_report(observations,10,30,5))
         self.assertIn("2 exact application joins, 2 exact completed GPU joins",text)
         self.assertIn("outside outer 13.000 ms",text)
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             log=Path(directory)/"input"; log.write_text("".join(lines))
             output=Path(directory)/"frames.json"
             result=subprocess.run([sys.executable,str(SCRIPT),str(log),"--frames-json",str(output)],capture_output=True,text=True)
@@ -123,7 +124,7 @@ class FrameTimelineTests(unittest.TestCase):
         import os
         before=os.environ.get("FGVK_PACING_PROFILE_TRACE")
         code="import os,sys; sys.exit(0 if os.environ.get('FGVK_PACING_PROFILE_TRACE')=='1' else 8)"
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             with contextlib.redirect_stderr(io.StringIO()):
                 result=protocol.capture([sys.executable,"-c",code],Path(directory)/"protocol",frame_trace=True)
         self.assertEqual(result,0)
@@ -301,7 +302,7 @@ class WaylandProtocolTests(unittest.TestCase):
 
     def test_correlates_actual_commits_and_deduplicates_other_observers(self):
         lines, observations = self.fixture(extra_observer=True)
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path = Path(directory)/"protocol.log"
             path.write_text("\n".join(lines))
             text = protocol.protocol_report(path, observations)
@@ -322,7 +323,7 @@ class WaylandProtocolTests(unittest.TestCase):
                     if inserted_attach:
                         lines.append(stamp + f" -> wl_surface@9.attach({inserted_attach}, 0, 0)")
                     lines += [stamp + " -> wp_fifo_v1@80.wait_barrier()", stamp + " -> wl_surface@9.commit()"]
-            with tempfile.TemporaryDirectory() as directory:
+            with nullcontext(tempfile.mkdtemp()) as directory:
                 path = Path(directory)/"protocol.log"
                 path.write_text("\n".join(lines))
                 text = protocol.protocol_report(path, observations)
@@ -336,7 +337,7 @@ class WaylandProtocolTests(unittest.TestCase):
     def test_attachment_pairs_reject_feedback_gaps_and_context_changes(self):
         lines, observations = self.fixture()
         observations["wayland"] = [r for r in observations["wayland"] if r["feedback"] != 2]
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path = Path(directory)/"protocol.log"
             path.write_text("\n".join(lines))
             text = protocol.protocol_report(path, observations)
@@ -358,7 +359,7 @@ class WaylandProtocolTests(unittest.TestCase):
                   "[1020.001] -> wl_surface@9.commit()",
                   "[1020.002] wp_presentation_feedback@50.sync_output(wl_output@26)",
                   "[1020.003] wp_presentation_feedback@50.presented(0, 2, 16000000, 4167404, 0, 102, 14)"]
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path = Path(directory)/"protocol.log"
             path.write_text("\n".join(lines))
             text = protocol.protocol_report(path, observations)
@@ -371,7 +372,7 @@ class WaylandProtocolTests(unittest.TestCase):
         lines, observations = self.fixture()
         lines[:0] = ["framegen-vulkan: wayland protocol clock monotonic_before_ns=100 realtime_ns=1000 monotonic_after_ns=110",
                      "framegen-vulkan: wayland protocol clock monotonic_before_ns=200 realtime_ns=2002000 monotonic_after_ns=210"]
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path = Path(directory)/"protocol.log"
             path.write_text("\n".join(lines))
             text = protocol.protocol_report(path, observations)
@@ -381,7 +382,7 @@ class WaylandProtocolTests(unittest.TestCase):
 
     def test_wrapper_preserves_beginning_and_rejects_existing_files(self):
         code = "import sys; sys.stderr.write('[1000.000] -> wl_surface@9.commit()\\n'*200); sys.exit(7)"
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path = Path(directory)/"protocol.log"
             with contextlib.redirect_stderr(io.StringIO()):
                 result = protocol.capture([sys.executable, "-c", code], path, limit=2048)
@@ -400,7 +401,7 @@ class WaylandProtocolTests(unittest.TestCase):
                     b'[1000.000] -> xdg_toplevel@3.set_title("private title")',
                     b'[1000.000] -> wl_surface@3.attach("private", 0, 0)'):
             self.assertIsNone(protocol.message(raw))
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path = Path(directory)/"protocol.log"
             code = ("import os,sys; assert os.environ['WAYLAND_DEBUG']=='client'; "
                     "assert os.environ['FGVK_PACING_PROFILE_WAYLAND']=='1'; "
@@ -448,7 +449,7 @@ class PacingReportTests(unittest.TestCase):
         def line(values):
             return "framegen-vulkan: present diagnostics: operation=pacing-profile-wayland " + " ".join(f"{k}={v}" for k,v in values.items())
         prefix="framegen-vulkan: present diagnostics: operation=pacing-profile "
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path=Path(directory)/"capture.log"
             path.write_text("\n".join([line(record),line(record | {"event":"private"}),line(record | {"generated":2}),
                 prefix+"version=2 pid=10 context=20 wsi=wayland window_ms=1000 sources=60 output_attempts=120 source_interval_samples=60 source_interval_mean_ms=16 source_interval_max_ms=20"]))
@@ -468,7 +469,7 @@ class PacingReportTests(unittest.TestCase):
                prefix+"event=presented feedback=1 received_ns=150 clock_id=1 presented_ns=140 sequence=1 refresh_ns=8 flags=7 output_id=40",
                prefix+"event=discarded feedback=2 received_ns=160",
                prefix+"event=call feedback=3 finished_ns=120 result=0"]
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path=Path(directory)/"capture.log"
             path.write_text("\n".join(lines))
             observations,invalid=report.read_observations(path)
@@ -482,7 +483,7 @@ class PacingReportTests(unittest.TestCase):
 
     def test_capture_retention_limits_and_fg_transitions_are_explicit(self):
         prefix="framegen-vulkan: present diagnostics: operation="
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path=Path(directory)/"capture.log"
             path.write_text(prefix+"pacing-profile-log-wrap version=2\n"+prefix+
                 "pacing-profile-capture-limit version=1 pid=10 limit_bytes=67108864 captured_bytes=66000000 rejected_bytes=1000000\n")
@@ -508,7 +509,7 @@ class PacingReportTests(unittest.TestCase):
                  prefix + base + "context=20 worst_source_interval_ms=50 worst_source_layer_ms=10 worst_source_outside_ms=40 worst_source_profiler_publish_ms=1 profiler_publish_max_ms=1",
                  prefix + base + "context=21",
                  prefix + base + "context=22 worst_source_interval_ms=nan"]
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path = Path(directory) / "capture.log"
             path.write_text("\n".join(lines), encoding="utf-8")
             windows, invalid = report.read_windows(path)
@@ -582,7 +583,7 @@ class PacingReportTests(unittest.TestCase):
                  "image_index=2 scheduled_ns=0 started_ns=100 finished_ns=200 result=-4 copy_checked=0 copy_status=1 copy_sampled_ns=0")
         wait = (prefix + "application-present-wait pid=10 swapchain=0x12 api=KHR2 sample_end_monotonic_ms=1000 "
                 "calls=60 successful=59 timeouts=1 errors=0 polls=1 duration_mean_ms=8 duration_max_ms=20")
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path = Path(directory) / "capture.log"
             path.write_text("\n".join([trace, trace.replace("finished_ns=200", "finished_ns=50"),
                                         wait, wait.replace("swapchain=0x12", "swapchain=0x13"),
@@ -754,7 +755,7 @@ class VulkanSetupTests(unittest.TestCase):
         return lines
 
     def snapshot(self, lines, pid=None):
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path = Path(directory)/"setup.log"
             path.write_text("".join(lines))
             return setup.snapshot(path, pid)
@@ -803,7 +804,7 @@ class VulkanSetupTests(unittest.TestCase):
         self.assertEqual(self.snapshot([setup.PREFIX + "version=1 pid=10 call=1 kind=device boundary=incoming role=frame-generation result=0\n"])["malformed_records"], 1)
 
     def test_runtime_companion_is_private_child_only_filtered_and_bounded(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             root = Path(directory)
             runtime = root/"runtime.log"
             wire = root/"wire.log"
@@ -842,7 +843,7 @@ class WindowFieldTests(unittest.TestCase):
                "generated_present_modes=immediate:89 real_offset_us=-120")
 
     def read(self, lines):
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path = Path(directory) / "capture.log"
             path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             return report.read_windows(path)
@@ -975,7 +976,7 @@ class WindowFieldTests(unittest.TestCase):
         self.assertIn("Repeated/backwards requested targets: 2", text)
 
     def test_command_line_reports_a_current_log(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with nullcontext(tempfile.mkdtemp()) as directory:
             path = Path(directory) / "capture.log"
             path.write_text(self.prefix + self.base + self.current + "\n", encoding="utf-8")
             result = subprocess.run([sys.executable, "-I", str(SCRIPT), str(path)],

@@ -70,9 +70,10 @@ for command in bsdtar find od readelf; do
     fi
 done
 
-work_dir="$(mktemp -d "${TMPDIR:-/tmp}/fgvk-arch-release-package.XXXXXX")"
+source "$script_dir/../../scripts/own-folder.sh"
+own_folder_make work_dir "${TMPDIR:-/tmp}" fgvk-arch-release-package
 cleanup() {
-    rm -rf -- "$work_dir"
+    own_folder_remove "$work_dir"
 }
 trap cleanup EXIT
 
@@ -203,7 +204,7 @@ done < <(find "$work_dir/audit" -type f -print0)
 
 if [[ -n "$output_path" ]]; then
     output_tmp="${output_path}.tmp.$$"
-    trap 'rm -rf -- "$work_dir"; rm -f -- "$output_tmp"' EXIT
+    trap 'own_folder_remove "$work_dir"; rm -f -- "$output_tmp"' EXIT
     install -Dm644 "${package_files[0]}" "$output_tmp"
     mv -f -- "$output_tmp" "$output_path"
     echo "Verified Arch release package: $output_path"

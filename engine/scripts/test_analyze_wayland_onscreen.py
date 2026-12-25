@@ -127,12 +127,8 @@ def analyze_file(path: Path, context=None, from_s=0.0, to_s=None, legacy=False):
 class MainLogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.directory = tempfile.TemporaryDirectory()
-        cls.path = write_log(Path(cls.directory.name), main_lines())
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.directory.cleanup()
+        cls.directory = tempfile.mkdtemp()
+        cls.path = write_log(Path(cls.directory), main_lines())
 
     def test_totals_and_parse_rejects_bad_record(self):
         result = analyze_file(self.path)
@@ -237,9 +233,8 @@ class MainLogTests(unittest.TestCase):
 
 class ClockAndDuplicateTests(unittest.TestCase):
     def write(self, lines):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        return write_log(Path(directory.name), lines)
+        directory = tempfile.mkdtemp()
+        return write_log(Path(directory), lines)
 
     def reals(self, now_shift, clock_shift, count=3):
         lines = []
@@ -285,9 +280,8 @@ class LegacyJoinTests(unittest.TestCase):
             presented_line(5001, 10, 1_000_000),
             presented_line(5001, 11, 2_000_000),
         ]
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        result = analyze_file(write_log(Path(directory.name), lines), legacy=True)
+        directory = tempfile.mkdtemp()
+        result = analyze_file(write_log(Path(directory), lines), legacy=True)
         self.assertEqual(result["legacy"].get("outputs"), 2)
         self.assertEqual(result["legacy"].get("matched"), 1)
         self.assertEqual(result["legacy"].get("different"), 1)

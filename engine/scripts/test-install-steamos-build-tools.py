@@ -14,9 +14,8 @@ INSTALLER = Path(__file__).with_name("install-steamos-build-tools.sh")
 
 class SteamOSBuildToolsTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.temporary = tempfile.mkdtemp()
+        self.root = Path(self.temporary)
         self.log = self.root / "commands.log"
         source = INSTALLER.read_text()
         # Redirect the script's absolute host reads, never system writes.

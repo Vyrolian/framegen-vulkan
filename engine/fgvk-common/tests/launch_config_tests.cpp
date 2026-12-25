@@ -160,7 +160,6 @@ int main() {
         "FGVK_LAUNCH_CONFIG must override launcher configuration discovery");
     unsetenv("FGVK_LAUNCH_CONFIG");
 
-    std::filesystem::remove_all(directory);
     std::cout << "standalone launcher configuration tests passed\n";
     return 0;
 }

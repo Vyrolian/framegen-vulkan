@@ -238,5 +238,4 @@ int main() {
     // Samples are queued, not buffered per second, so this run's few hundred samples are all kept.
     // A gap is only reported when the recorder queue itself is full, which this test never reaches.
     expect(contents.find("pacing-profile-wayland-gap")==std::string::npos);
-    std::filesystem::remove_all(directory);
 }

@@ -19,9 +19,10 @@ for command in cmake ctest; do
     fi
 done
 
-build_root="$(mktemp -d "${TMPDIR:-/tmp}/fgvk-adaptive-tests.XXXXXX")"
+source "$(dirname -- "${BASH_SOURCE[0]}")/own-folder.sh"
+own_folder_make build_root "${TMPDIR:-/tmp}" fgvk-adaptive-tests
 cleanup() {
-    rm -rf "$build_root"
+    own_folder_remove "$build_root"
 }
 trap cleanup EXIT
 

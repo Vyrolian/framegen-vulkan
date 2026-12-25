@@ -2,11 +2,14 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-test_root="$(mktemp -d "${TMPDIR:-/tmp}/fgvk-release-candidate-test.XXXXXX")"
-trap 'rm -rf -- "$test_root"' EXIT
+source "$repo_root/engine/scripts/own-folder.sh"
+own_folder_make test_root "${TMPDIR:-/tmp}" fgvk-release-candidate-test
+trap 'own_folder_remove "$test_root"' EXIT
 fixture_repo="$test_root/repo"
 mkdir -p "$fixture_repo/scripts" "$fixture_repo/engine/dist/flatpak/fgvk-render"
 cp "$repo_root/scripts/check-release-candidate.sh" "$fixture_repo/scripts/"
+mkdir -p "$fixture_repo/engine/scripts"
+printf 'source %q\n' "$repo_root/engine/scripts/own-folder.sh" > "$fixture_repo/engine/scripts/own-folder.sh"
 printf '0.0.0\n' > "$fixture_repo/engine/VERSION"
 printf '%s\n' runtime-a runtime-b > "$fixture_repo/engine/dist/flatpak/fgvk-render/runtime-versions.txt"
 printf 'engine source\n' > "$fixture_repo/engine/source.txt"
@@ -27,7 +30,6 @@ other_short="0123456789ab"
 # make_host DIRECTORY FINGERPRINT [MODE]: writes a complete host payload tree.
 make_host() {
   local directory="$1" fingerprint="$2" mode="${3:-complete}"
-  rm -rf -- "$directory"
   mkdir -p "$directory/bin" "$directory/libexec/framegen-vulkan" "$directory/lib" "$directory/lib32" \
     "$directory/share/vulkan/implicit_layer.d"
   printf '0.0.0\n' > "$directory/framegen-vulkan-version.txt"
@@ -51,7 +53,8 @@ make_host() {
 # make_host_archive ARCHIVE FINGERPRINT [MODE]
 make_host_archive() {
   local archive="$1" fingerprint="$2" mode="${3:-complete}"
-  local directory="$test_root/host-tree"
+  local directory
+  directory="$(mktemp -d "$test_root/host-tree.XXXXXX")"
   make_host "$directory" "$fingerprint" "$mode"
   tar -cJf "$archive" -C "$directory" .
 }
@@ -59,9 +62,8 @@ make_host_archive() {
 # make_flatpak_archive ARCHIVE [MISSING_RUNTIME]
 make_flatpak_archive() {
   local archive="$1" missing="${2:-}"
-  local directory="$test_root/flatpak-tree"
-  rm -rf -- "$directory"
-  mkdir -p "$directory"
+  local directory
+  directory="$(mktemp -d "$test_root/flatpak-tree.XXXXXX")"
   for runtime in runtime-a runtime-b; do
     if [[ "$runtime" != "$missing" ]]; then
       printf 'bundle %s\n' "$runtime" > \

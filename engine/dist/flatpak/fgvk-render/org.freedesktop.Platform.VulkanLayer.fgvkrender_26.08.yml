@@ -32,7 +32,8 @@ modules:
       - install -Dm644 vendor/config.toml cargo/config.toml
       - engine/rust/build-release.sh "$FLATPAK_DEST" 64 lib64 "$FLATPAK_DEST"
       - engine/rust/build-release.sh "$FLATPAK_DEST" 32 lib/i386-linux-gnu "$FLATPAK_DEST"
-      - rm -r "$FLATPAK_DEST/libexec"
+      - rm "$FLATPAK_DEST/libexec/framegen-vulkan/fgvk-cli"
+      - rmdir "$FLATPAK_DEST/libexec/framegen-vulkan" "$FLATPAK_DEST/libexec"
       - install -Dm644 -t "$FLATPAK_DEST/share/doc/framegen-vulkan" LICENSE COPYRIGHT.md THIRD_PARTY_NOTICES.md ASSET_PROVENANCE.md
       - python3 engine/scripts/collect-crate-licenses.py "$FLATPAK_DEST/share/doc/framegen-vulkan/CRATE_LICENSES.txt" --renderer-only
       - install -Dm644 -t "$FLATPAK_DEST/share/doc/framegen-vulkan/themes" engine/dist/themes/example.toml

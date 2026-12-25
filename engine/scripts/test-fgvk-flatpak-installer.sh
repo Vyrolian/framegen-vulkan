@@ -12,8 +12,9 @@ fail() {
 [[ -x "$installer" ]] || fail "installer is not executable: $installer"
 bash -n "$installer"
 
-test_root="$(mktemp -d /tmp/fgvk-flatpak-installer-contract.XXXXXX)"
-trap 'rm -rf -- "$test_root"' EXIT
+source "$(dirname -- "${BASH_SOURCE[0]}")/own-folder.sh"
+own_folder_make test_root /tmp fgvk-flatpak-installer-contract
+trap 'own_folder_remove "$test_root"' EXIT
 package_root="$test_root/package"
 fake_bin="$test_root/bin"
 invocation_log="$test_root/flatpak.log"

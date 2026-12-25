@@ -201,6 +201,24 @@ install_replacing=0
 install_committed=0
 install_destinations=()
 install_backups=()
+install_staged_files=()
+
+# Removes one work folder of this installer. Never recursive: only files that it
+# put there itself, each by its name, and then the folders that are empty.
+remove_work_folder() {
+    local folder="$1" file directory
+    shift
+    for file in "$@"; do
+        rm -f -- "$folder/$file"
+        directory="$(dirname -- "$folder/$file")"
+        while [[ "$directory" == "$folder"/* ]]; do
+            rmdir -- "$directory" 2>/dev/null || break
+            directory="$(dirname -- "$directory")"
+        done
+    done
+    rmdir -- "$folder" ||
+        printf 'framegen-vulkan: could not remove staging directory %s\n' "$folder" >&2
+}
 
 finish_install() {
     local status=$? index directory destination restore_failed=0
@@ -220,10 +238,14 @@ finish_install() {
             fi
         done
     fi
-    for directory in "${install_backups[@]}" "$install_staging"; do
-        [[ -n "$directory" ]] || continue
-        rm -rf -- "$directory" || printf 'framegen-vulkan: could not remove staging directory %s\n' "$directory" >&2
+    for directory in "${install_backups[@]}"; do
+        [[ -z "$directory" ]] || remove_work_folder "$directory" previous replacement
     done
+    if [[ -n "$install_staging" ]]; then
+        remove_work_folder "$install_staging" "${install_staged_files[@]}" \
+            installed-files.sha256 "installed-files.sha256.fgvk-install.$$" \
+            active-renderer.json "active-renderer.json.fgvk-install.$$"
+    fi
     # Obsolete payload files were deleted above; drop the directories they leave empty.
     if [[ "$install_committed" == 1 ]]; then
         for destination in "${install_destinations[@]}"; do
@@ -289,6 +311,7 @@ install_payload() {
         source_path="$script_dir/$manifest_path"
         [[ -f "$source_path" ]] || fail "The package is missing $manifest_path."
         staged_path="$install_staging/payload/$manifest_path"
+        install_staged_files+=("payload/$manifest_path")
         mkdir -p -- "$(dirname -- "$staged_path")"
         cp -p -- "$source_path" "$staged_path"
         [[ "$(hash_file "$staged_path")" == "$manifest_hash" ]] ||
@@ -297,6 +320,7 @@ install_payload() {
 
     write_installed_state_manifest "$install_staging/payload" "$install_staging/installed-files.sha256"
     local desktop_entry=0
+    install_staged_files+=("payload/$desktop_entry_path")
     if write_desktop_entry "$install_staging/payload/$desktop_entry_path"; then
         desktop_entry=1
         printf '%s  %s\n' "$(hash_file "$install_staging/payload/$desktop_entry_path")" \
@@ -346,6 +370,18 @@ install_payload() {
 \"$install_prefix/bin/fgvk\" %command%"
 }
 
+# Every file that framegen-vulkan writes there, or once wrote. Anything else in
+# the folder belongs to the user or to another program, and stays.
+remove_configuration() {
+    local name
+    for name in conf.toml launcher.conf ui.toml; do
+        rm -f -- "$config_dir/$name" "$config_dir/$name.tmp"
+    done
+    rm -f -- "$config_dir/present-diagnostics.log"
+    rmdir -- "$config_dir/runtime-state" "$config_dir/themes" 2>/dev/null || true
+    rmdir -- "$config_dir" 2>/dev/null || true
+}
+
 uninstall_payload() {
     local purge_configuration="${1:-0}"
     [[ -f "$state_manifest" ]] ||
@@ -373,9 +409,13 @@ uninstall_payload() {
 
     if [[ "$purge_configuration" == "1" ]] ||
             { [[ "${FGVK_INSTALLER_ASSUME_YES:-0}" != "1" ]] &&
-                confirm "Also remove your framegen-vulkan profiles, settings, and diagnostics from $config_dir? This cannot be undone."; }; then
-        rm -rf -- "$config_dir"
-        notice "framegen-vulkan, its configuration, and its diagnostics have been removed."
+                confirm "Also remove your framegen-vulkan profiles, settings, and diagnostics from $config_dir? This cannot be undone. Your own themes and other files there stay."; }; then
+        remove_configuration
+        if [[ -e "$config_dir" || -L "$config_dir" ]]; then
+            notice "framegen-vulkan, its configuration, and its diagnostics have been removed. Files that it did not write remain in $config_dir."
+        else
+            notice "framegen-vulkan, its configuration, and its diagnostics have been removed."
+        fi
     else
         notice "framegen-vulkan has been removed. Your profiles remain in $config_dir."
     fi

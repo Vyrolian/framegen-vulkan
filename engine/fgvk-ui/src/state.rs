@@ -179,8 +179,6 @@ mod tests {
             [OsString::from(FILE_NAME)],
             "no temporary file left"
         );
-
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -190,7 +188,6 @@ mod tests {
         save(&path, "First").expect("first save");
         save(&path, "Second").expect("second save");
         assert_eq!(load(&path), Some("Second".to_owned()));
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -198,7 +195,6 @@ mod tests {
         let dir = temp_dir("missing");
         assert_eq!(load(&dir.join(FILE_NAME)), None, "missing file");
         assert_eq!(load(&dir), None, "a directory cannot be read as a file");
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -209,7 +205,6 @@ mod tests {
         assert_eq!(load(&path), None);
         fs::write(&path, "\n").expect("write newline-only fixture");
         assert_eq!(load(&path), None);
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -220,7 +215,6 @@ mod tests {
         assert_eq!(load(&path), Some("Alpha".to_owned()));
         fs::write(&path, "Alpha ").expect("write fixture without newline");
         assert_eq!(load(&path), Some("Alpha ".to_owned()));
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -229,6 +223,5 @@ mod tests {
         let path = dir.join(FILE_NAME);
         assert!(save(&path, "Two\nLines").is_err());
         assert!(!path.exists());
-        fs::remove_dir_all(&dir).ok();
     }
 }

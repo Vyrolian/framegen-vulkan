@@ -5,11 +5,12 @@ set -euo pipefail
 
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dev="$repository_root/scripts/dev.sh"
-scratch_root="$(mktemp -d "${TMPDIR:-/tmp}/fgvk-dev-test.XXXXXX")"
+source "$repository_root/engine/scripts/own-folder.sh"
+own_folder_make scratch_root "${TMPDIR:-/tmp}" fgvk-dev-test
 failures=0
 
 cleanup() {
-  rm -rf -- "$scratch_root"
+  own_folder_remove "$scratch_root"
 }
 trap cleanup EXIT
 

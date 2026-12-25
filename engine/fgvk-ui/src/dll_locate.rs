@@ -77,7 +77,10 @@ mod tests {
 
     #[test]
     fn locate_finds_a_second_library_and_ignores_directories() {
-        let tmp = std::env::temp_dir().join(format!("fgvk-dll-locate-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!(
+            "fgvk-dll-locate-{}",
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
         let home = tmp.join("home");
         let lib2 = tmp.join("lib2");
         let vdf_dir = home.join(".local/share/Steam/steamapps");
@@ -98,7 +101,5 @@ mod tests {
 
         fs::remove_file(&file_dll).unwrap();
         assert_eq!(locate(Some(&home), None), None);
-
-        fs::remove_dir_all(&tmp).unwrap();
     }
 }

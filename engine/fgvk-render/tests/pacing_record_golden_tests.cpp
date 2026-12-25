@@ -267,7 +267,6 @@ int main(int argc, char** argv) {
     expect(mkdtemp(directory) != nullptr, "cannot create golden fixture");
     const std::filesystem::path root{directory};
     const std::string captured = runScenario(root, "profile", true) + runScenario(root, "trace", false);
-    std::filesystem::remove_all(root);
     if (const char* write = std::getenv("FGVK_PACING_RECORD_GOLDEN_WRITE")) {
         std::ofstream out(write, std::ios::trunc | std::ios::binary);
         expect(out.good(), "cannot write the golden record file");

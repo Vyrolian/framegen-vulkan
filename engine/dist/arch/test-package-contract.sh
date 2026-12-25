@@ -3,9 +3,11 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../../.." && pwd)"
-work_dir="$(mktemp -d "${TMPDIR:-/tmp}/fgvk-arch-package-test.XXXXXX")"
+source "$repo_root/engine/scripts/own-folder.sh"
+own_folder_make work_dir "${TMPDIR:-/tmp}" fgvk-arch-package-test
+export FGVK_TEST_WORK_DIR="$work_dir"
 cleanup() {
-    rm -rf -- "$work_dir"
+    own_folder_remove "$work_dir"
 }
 trap cleanup EXIT
 
@@ -37,7 +39,7 @@ grep -Fq 'sudo pacman -S --needed base-devel' \
     "$script_dir/verify-release-package.sh"
 grep -Fq 'command -v makepkg >/dev/null 2>&1 || ! command -v fakeroot' \
     "$script_dir/verify-release-package.sh"
-grep -Fq "rm -rf -- \"\$work_dir\"; rm -f -- \"\$output_tmp\"' EXIT" \
+grep -Fq "own_folder_remove \"\$work_dir\"; rm -f -- \"\$output_tmp\"' EXIT" \
     "$script_dir/verify-release-package.sh"
 bash -n "$script_dir/verify-release-package.sh"
 bash -n "$repo_root/engine/scripts/package-local-release.sh"
@@ -49,8 +51,7 @@ cat > "$fake_tools/makepkg" <<'EOF'
 set -euo pipefail
 [[ "$*" == "--nodeps --cleanbuild --noconfirm" ]]
 [[ -f "framegen-vulkan-v${FGVK_TEST_PKGVER}-linux.tar.xz" ]]
-package_root="$(mktemp -d "${TMPDIR:-/tmp}/fgvk-arch-fake-package.XXXXXX")"
-trap 'rm -rf -- "$package_root"' EXIT
+package_root="$(mktemp -d "$FGVK_TEST_WORK_DIR/fake-package.XXXXXX")"
 mkdir -p \
     "$package_root/usr/bin" \
     "$package_root/usr/libexec/framegen-vulkan" \
@@ -413,6 +414,8 @@ local_release_output="$local_release_fixture/out"
 mkdir -p "$local_release_fixture/scripts" "$local_release_fixture/dist/arch"
 cp "$repo_root/engine/scripts/package-local-release.sh" \
     "$local_release_fixture/scripts/package-local-release.sh"
+printf 'source %q\n' "$repo_root/engine/scripts/own-folder.sh" \
+    > "$local_release_fixture/scripts/own-folder.sh"
 cp "$script_dir/PKGBUILD" "$local_release_fixture/dist/arch/PKGBUILD"
 cp "$script_dir/framegen-vulkan-bin.install" \
     "$local_release_fixture/dist/arch/framegen-vulkan-bin.install"

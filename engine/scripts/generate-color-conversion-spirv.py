@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import argparse
 import hashlib
 from pathlib import Path
@@ -156,7 +157,7 @@ def check_source_hashes() -> None:
 def generate() -> None:
     hashes = source_hashes()
     arrays: list[tuple[str, bytes]] = []
-    with tempfile.TemporaryDirectory(prefix="fgvk-spirv-") as temp_dir:
+    with nullcontext(tempfile.mkdtemp(prefix="fgvk-spirv-")) as temp_dir:
         for filename, symbol in SHADERS:
             source = SHADER_DIR / filename
             binary = Path(temp_dir) / f"{filename}.spv"

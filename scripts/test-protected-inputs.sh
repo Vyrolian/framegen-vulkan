@@ -3,9 +3,10 @@ set -euo pipefail
 
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 scanner="$repository_root/scripts/check-protected-inputs.sh"
-test_root="$(mktemp -d "${TMPDIR:-/tmp}/fgvk-protected-input-test.XXXXXX")"
+source "$repository_root/engine/scripts/own-folder.sh"
+own_folder_make test_root "${TMPDIR:-/tmp}" fgvk-protected-input-test
 cleanup() {
-    rm -rf "$test_root"
+    own_folder_remove "$test_root"
 }
 trap cleanup EXIT
 

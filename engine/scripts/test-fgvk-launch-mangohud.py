@@ -13,9 +13,8 @@ LAUNCHER = Path(__file__).with_name("fgvk-launch")
 
 class MangoHudLauncherTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="fgvk-mangohud-")
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.temp = tempfile.mkdtemp(prefix="fgvk-mangohud-")
+        self.root = Path(self.temp)
         self.environment = {
             "PATH": "/usr/bin:/bin", "HOME": str(self.root),
             "XDG_CONFIG_HOME": str(self.root / "config with spaces'"),

@@ -376,7 +376,6 @@ mod tests {
             switch_states(conf.view().expect("valid")),
             [false, false, true, false, false]
         );
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -393,7 +392,6 @@ mod tests {
             format!("{original}log_pacing=1\n")
         );
         assert!(conf.view().expect("still valid").get(Switch::Pacing));
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -416,7 +414,6 @@ mod tests {
             !dir.join("launcher.conf.tmp").exists(),
             "no .tmp left behind"
         );
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -431,7 +428,6 @@ mod tests {
             fs::read_to_string(&path).expect("read back"),
             "version=1\r\nlog_trace=0\r\n"
         );
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -447,7 +443,6 @@ mod tests {
         assert!(refused.contains("not changed"), "{refused}");
         assert_eq!(fs::read_to_string(&path).expect("read back"), broken);
         assert!(!dir.join("launcher.conf.tmp").exists());
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

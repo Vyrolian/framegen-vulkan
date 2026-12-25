@@ -1,0 +1,19 @@
+[package]
+name = "own-folder"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Makes work folders and is the only thing here that may delete one"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+panic = "abort"
+overflow-checks = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[workspace]

@@ -314,7 +314,10 @@ mod tests {
 
     #[test]
     fn steam_runtimes_are_searched_in_order_of_stability() {
-        let root = std::env::temp_dir().join(format!("fgvk-translate-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "fgvk-translate-{}",
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
         let library = |tree: &str, version: &str| {
             let directory = root.join("common").join(tree);
             fs::create_dir_all(&directory).unwrap();
@@ -338,7 +341,6 @@ mod tests {
             "1.12",
         );
         let found = runtime_libraries(&root.join("common/Lossless Scaling/Lossless.dll"));
-        fs::remove_dir_all(&root).unwrap();
         assert_eq!(found, [stable, temporary, soldier]);
     }
 }
