@@ -46,6 +46,7 @@ pub(super) fn wrap(name: &[u8], lower: Proc) -> Proc {
             proc_address!(release_khr, vk::PFN_vkReleaseSwapchainImagesEXT)
         }
         b"vkQueuePresentKHR" => proc_address!(queue_present, vk::PFN_vkQueuePresentKHR),
+        b"vkQueueSubmit" => proc_address!(submit, vk::PFN_vkQueueSubmit),
         b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => {
             proc_address!(submit2, vk::PFN_vkQueueSubmit2)
         }
@@ -658,6 +659,23 @@ unsafe extern "system" fn queue_present(
                     defined(context.present(state, call))
                 }),
             )
+        })
+    }
+}
+
+unsafe extern "system" fn submit(
+    queue: vk::Queue,
+    count: u32,
+    submits: *const vk::SubmitInfo<'_>,
+    fence: vk::Fence,
+) -> Status {
+    // SAFETY: the application holds queue access and owns the arrays.
+    unsafe {
+        with_state(queue.as_raw(), |state| {
+            let started = release::now();
+            let status = (state.lower.submit)(queue, count, submits, fence);
+            release::submitted(queue, release::now().since(started));
+            status
         })
     }
 }

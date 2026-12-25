@@ -28,7 +28,7 @@ git -C "$root" ls-files -z --cached --others --exclude-standard -- . ':!Testing'
 # The same files are tracked as in the checkout.
 git -C "$work/repo" add --update
 git -C "$root" diff --cached --name-only --diff-filter=ACMR -z |
-    git -C "$work/repo" add --pathspec-from-file=- --pathspec-file-nul
+    git -C "$work/repo" -c advice.addEmptyPathspec=false add --pathspec-from-file=- --pathspec-file-nul
 
 arguments=(--unshare-all --die-with-parent --new-session --clearenv
     --setenv PATH /usr/bin --setenv HOME /home/sandbox --setenv LANG C.UTF-8 --setenv TERM dumb

@@ -394,6 +394,23 @@ struct Thread {
     next: usize,
 }
 
+impl Thread {
+    /// The mark of this queue. A new queue takes the place of the oldest one.
+    fn mark(&mut self, queue: vk::Queue) -> &mut Mark {
+        let known = self.marks.iter().position(|m| m.queue == queue);
+        let index = known.unwrap_or_else(|| {
+            let index = self.next;
+            self.next = (index + 1) % self.marks.len();
+            self.marks[index] = Mark {
+                queue,
+                ..Mark::default()
+            };
+            index
+        });
+        &mut self.marks[index]
+    }
+}
+
 thread_local! {
     static THREAD: RefCell<Thread> = RefCell::default();
 }
@@ -431,13 +448,10 @@ pub fn enter_present(queue: vk::Queue) -> (Option<(vk::Semaphore, u64)>, u64) {
     .unwrap_or_default()
 }
 
-/// Call after each submission that `observe_submit` saw, with its duration.
+/// Call after each submission of the application, with its duration. The old
+/// vkQueueSubmit counts as well: a full driver blocks it in the same way.
 pub fn submitted(queue: vk::Queue, took_ns: u64) {
-    with_thread(|t| {
-        if let Some(mark) = t.marks.iter_mut().find(|m| m.queue == queue) {
-            mark.blocked += took_ns;
-        }
-    });
+    with_thread(|t| t.mark(queue).blocked += took_ns);
 }
 
 fn timeline(infos: &[vk::SemaphoreSubmitInfo<'_>]) -> Option<(vk::Semaphore, u64)> {
@@ -471,21 +485,7 @@ pub unsafe fn observe_submit(
     }
     let armed = with_thread(|t| {
         if let Some(last) = submits.last() {
-            let index = t
-                .marks
-                .iter()
-                .position(|m| m.queue == queue)
-                .unwrap_or_else(|| {
-                    let index = t.next;
-                    t.next = (index + 1) % t.marks.len();
-                    index
-                });
-            let mark = &mut t.marks[index];
-            if mark.queue != queue {
-                *mark = Mark::default();
-                mark.queue = queue;
-            }
-            mark.signal = timeline(signals(last));
+            t.mark(queue).signal = timeline(signals(last));
         }
         t.armed.take()
     })
@@ -631,6 +631,12 @@ mod tests {
         assert_eq!(enter_present(queue), (None, 0));
         submit(queue, &plain);
         assert!(gate.is_empty());
+        // vkQueueSubmit only reports its time and leaves the signal alone.
+        submitted(queue, 8);
+        assert_eq!(enter_present(queue), (Some((semaphore(7), 4)), 8));
+        let old = vk::Queue::from_raw(4);
+        submitted(old, 9);
+        assert_eq!(enter_present(old), (None, 9));
     }
 
     #[test]
