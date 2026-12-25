@@ -86,6 +86,9 @@ pub struct Owner {
     acquire: Mutex<Option<Point>>,
     /// The latest release that returned to the application.
     returned: Mutex<Option<Returned>>,
+    /// The application's latest wait ended without a release because of the
+    /// hold, not because of the deadline.
+    refused: AtomicBool,
     pub gpu: Hold,
 }
 
@@ -147,6 +150,8 @@ impl Owner {
     }
 
     fn went_on(&self, mut returned: Returned) {
+        // An application that asks again and again finds the last wait open.
+        returned.held |= self.refused.swap(false, Relaxed) && returned.prediction.is_some();
         let mut latest = lock(&self.returned);
         // The one before can be the one of the next source to be presented.
         returned.held |= latest.is_some_and(|r| r.held);
@@ -316,7 +321,8 @@ impl Gate {
                 latest = Some((at, entry.point, owner));
             }
         }
-        if let Some(&(at, point, _)) = latest.as_ref().filter(|(at, ..)| *at > limit) {
+        if let Some((at, point, owner)) = latest.take_if(|(at, ..)| *at > limit) {
+            owner.refused.store(at > point.deadline, Relaxed);
             return Some(Release {
                 at,
                 point,
@@ -585,6 +591,34 @@ mod tests {
         assert!(second.owner.is_some());
         assert_eq!(second.at, at(7 * MS));
         assert!(gate.is_empty());
+    }
+
+    #[test]
+    fn a_game_that_asks_until_the_release_counts_as_held() {
+        // Once until the end of the batch, once until its own deadline.
+        for (end, deadline, held) in [(40 * MS, 0, true), (0, 40 * MS, false)] {
+            let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
+            let start = now().ns();
+            busy(&owner.gpu, 1, at(start + end));
+            let point = point(at(start + deadline));
+            gate.record(&owner, Kind::LastSubmit, 7, 1, point, at(start));
+            let mut refused = 0;
+            loop {
+                let limit = limit(now(), 0);
+                let release = wait(&gate, 1, now().ns(), limit).unwrap();
+                if release.finish(limit, vk::Result::SUCCESS) == vk::Result::SUCCESS {
+                    break;
+                }
+                refused += 1;
+                std::thread::yield_now();
+            }
+            let returned = owner.take_returned().unwrap();
+            assert!(refused > 0 && returned.at >= at(start + 40 * MS));
+            assert_eq!(returned.held, held);
+            // It counts only for the source that it was for.
+            owner.went_on(owner.gpu.returned(point, false));
+            assert!(!owner.take_returned().unwrap().held);
+        }
     }
 
     #[test]

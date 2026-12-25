@@ -220,15 +220,18 @@ fn the_offset_in_use_is_at_most_twice_as_uneven_as_the_best() {
 #[kani::stub(toward, any_toward)]
 fn an_idle_gpu_weighs_eleven_times_a_busy_one() {
     let mut p = any_predictor();
+    any_seen(&mut p);
     let (margin, step, busy) = (p.margin, p.spread() / 2, p.busy);
     let (seen, end, frame) = (any_arrival(), any_between(0, FAR), any_between(1, SECOND));
+    let before = |s: &Arrival| s.held && s.source + 1 == seen.source;
+    let held = seen.held || p.seen.iter().any(|s| s.as_ref().is_some_and(before));
     p.resolve(end, seen, frame);
     let (longest, most) = (p.longest(frame), p.length.guess());
     let up = step / 12;
     let moved = if !seen.starved(end) {
         assert!(p.busy > 0 || seen.after.is_none());
         up * [1, 2, 4, 8, 16, 32][(busy as usize + 1).min(120) / 24]
-    } else if seen.held {
+    } else if held {
         up - step
     } else {
         0
@@ -245,7 +248,7 @@ fn an_idle_gpu_weighs_eleven_times_a_busy_one() {
 
 /// The release is never earlier than what one of the latest twelve sources
 /// needed, by more than a spread. Only the ends of the range of the margin
-/// come before that. No limit makes it later than all twelve needed.
+/// come before that. This limit never makes it later than all twelve needed.
 #[kani::proof]
 #[kani::unwind(14)]
 #[kani::solver(kissat)]

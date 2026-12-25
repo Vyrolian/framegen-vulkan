@@ -47,7 +47,7 @@ release(present) = min(max(deadline, hold(present + 1)), start + 250 ms)
 
 `start` is when the layer's part begins, after the game's own wait returned from the driver. `hold(n)` is what the [GPU predictor](#gpu-predictor) says at that moment about source `n`, or zero if it says nothing.
 
-If the release lies after the end of the game's own timeout, keep the tokens, sleep until the timeout and return `VK_TIMEOUT`. Otherwise remove all matching tokens, add one to the owner's run for each, [sleep](#the-sleep) until the release of the latest one, and give the game the driver's result. A timeout of an hour or more counts as endless. A `vkWaitSemaphores` for any of several semaphores proves nothing about each of them and is never held.
+If the release lies after the end of the game's own timeout, keep the tokens, sleep until the timeout and return `VK_TIMEOUT`. Otherwise remove all matching tokens, add one to the owner's run for each, [sleep](#the-sleep) until the release of the latest one, and give the game the driver's result. A game that asks again and again with a short timeout finds the last of its waits after the release, so that wait says nothing about the hold. Such a source counts as [held](#the-sleep) if the wait before was refused because of the hold, that is if the release lay after the deadline. A timeout of an hour or more counts as endless. A `vkWaitSemaphores` for any of several semaphores proves nothing about each of them and is never held.
 
 ### The sleep
 
@@ -74,7 +74,7 @@ The place matters. Many native games present, read their input, and only then ac
 
 The price is that a stall of the game's CPU shows more. A game that is held in the acquire has already prepared its next frame, and that reserve hides a part of the stall. It is the same trade as with NVIDIA Reflex, and Smooth Motion waits at this place too.
 
-If a present ends early with an error, the point stays set, and the next blocking acquire waits for it. That wait takes the release point once, when it begins, and does not listen to batch ends. `FGVK_HOLD=acquire` turns off the wait in the present, so that all of these games are held in `vkAcquireNextImageKHR`.
+If a present ends early with an error, the point stays set, and the next blocking acquire waits for it. That wait takes the release point once, when it begins, does not listen to batch ends, and does not note that it was refused if the game asks without a timeout. `FGVK_HOLD=acquire` turns off the wait in the present, so that all of these games are held in `vkAcquireNextImageKHR`.
 
 ## Release controller
 
@@ -100,7 +100,7 @@ Three threads share it under one mutex (`Hold`): the thread that presents report
 
 ### What it is told
 
-**A batch end.** When the output worker's wait for the generated images had to block, the return of that wait is the end of the batch. At a target rate it also [watches](output.md#watching-for-the-ends) between two outputs. A batch whose end nobody saw is left out.
+**A batch end.** When the output worker's wait for the generated images had to block, the return of that wait is the end of the batch. While it waits for the slot of an output it [watches](output.md#watching-for-the-ends) for the ends too. This matters most at multipliers from 3 on, where the worker spends most of its time between two outputs. If it only saw the ends it had to wait for, it would miss just the short batches. The predictor would place them too late, take an idle GPU for a busy one, and hold the game longer and longer. A batch whose end nobody saw is left out.
 
 **An arrival,** at every present on the mixed output:
 
@@ -110,7 +110,7 @@ Three threads share it under one mutex (`Hold`): the thread that presents report
 | `first` | When the first work of this source was submitted. Without followed submissions, `ready` |
 | `dry` | When the latest later submission came that found the work before it finished, or zero |
 | `after` | The time at which the game last went on after its [sleep](#the-sleep), minus the `end` of the prediction of that moment, together with the `period` that this prediction used. None if there was no prediction, or if the game did not go on between the previous arrival and this one |
-| `held` | True if any sleep that ended since the previous arrival was held. False if `after` is none |
+| `held` | True if any sleep that ended since the previous arrival was held. False if the game did not go on in this time |
 
 **`ready`.** The blocked time is what the presenting thread spent inside the driver's `vkQueueSubmit` and `vkQueueSubmit2` for the presenting queue since its last present there, at most the time between the last arrival and this present. A driver whose queue is full blocks a submission until the GPU gets further. Such a frame was ready early and only looks late. If the time counted as lateness, the game would be released earlier for every such frame, which fills the queue even more: the delay then grows and does not come back while the load lasts. With room in the queue a submission takes a small part of a millisecond and changes next to nothing. Games that submit from another thread than the one that presents have no blocked time. The layer's own waits, for a batch in front of this one or after a change of the cap, must not count either, for the same reason.
 
@@ -230,7 +230,7 @@ This holds for any continuous distribution of `X` that does not depend on `o`, s
 
 A GPU that stands still costs more than the time: the gap before that frame grows and the one after it shrinks, so it is visible as unevenness. `W = 11` halves both against `W = 4` for half a millisecond of delay.
 
-**Limits of the margin.** Only one source in twelve should need a release earlier than the one in use. So the release does not have to be earlier than what the latest twelve sources needed, that is the smallest of their `right - b * length`. One `S` in reserve keeps this limit away from the ordinary movement of the margin. A lower margin is left over from a load that is gone: without the limit a stretch of twelve frames in which the game itself was too slow kept the delay up for about 100 frames, with it for about 20. The outer limits are `-longest` and `period`, and they come last, because after a very large jump the first limit can lie above `period`. The floor for `S` keeps the margin moving when all sources arrive alike.
+**Limits of the margin.** Only one source in twelve should need a release earlier than the one in use. So the release does not have to be earlier than what the latest twelve sources needed, that is the smallest of their `right - b * length`. One `S` in reserve keeps this limit away from the ordinary movement of the margin. A lower margin is left over from a load that is gone: without the limit a stretch of twelve frames in which the game itself was too slow kept the delay up for about 100 frames, with it for about 20 in most kinds of games and for up to 50 in those that start their frames far ahead or wait for the GPU themselves. The outer limits are `-longest` and `period`, and they come last, because after a very large jump the first limit can lie above `period`. The floor for `S` keeps the margin moving when all sources arrive alike.
 
 **Rising faster.** Some games wait for the GPU themselves between their release and their hand-over. They arrive at the same moment with any release that is early enough, so `right` says that every one of them was right, and nothing pulls a release that is much too early back. Only the margin moves, and its ordinary step upwards is a small part of the spread. So the step doubles after every 24 sources in a row that did not find the GPU idle, up to 32 times, and one that did sets it back. While the margin is right, only one row in eight gets as long as 24, `(11/12)^24`. In the simulation of such a game the delay came back within about 50 frames after a slow stretch, before it had not after 100. In all other games the doubling costs 0.02 % of the frame rate and saves 0.03 ms.
 

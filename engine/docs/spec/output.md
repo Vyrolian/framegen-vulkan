@@ -138,7 +138,7 @@ An output that left late moves its successors, so that the display never gets tw
 
 ### Watching for the ends
 
-While the worker waits for a slot at a target rate, it also watches the timeline for the ends of this and the following batches and reports them to the [GPU predictor](waits.md#gpu-predictor). It stops 0.5 ms before the slot. An end that it did not see itself is dated by the look at the timeline only if the look before was less than 2 ms ago.
+While the worker waits for a slot, it also watches the timeline for the ends of this and the following batches and reports them to the [GPU predictor](waits.md#gpu-predictor). It stops 0.5 ms before the slot. An end that it did not see itself is dated by the look at the timeline only if the look before was less than 2 ms ago.
 
 ## Copy and present
 

@@ -165,7 +165,7 @@ impl Predictor {
     const MAX_LAG: i64 = 4;
     const BETWEEN: usize = 4;
     /// One source in this many may find the GPU idle. An idle millisecond
-    /// then counts as much as eleven milliseconds of delay.
+    /// then counts as much as ten to eleven milliseconds of delay.
     const SHARE: usize = 12;
     /// After each row of this many busy sources the margin rises twice as
     /// fast, up to 32 times. If the margin were right, only one row in eight

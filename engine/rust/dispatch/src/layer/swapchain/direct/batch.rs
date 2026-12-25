@@ -173,10 +173,7 @@ impl Group {
             // A live deadline starts acquisition. Keep the semaphore-backed
             // copy adjacent to its present, including the final real image.
             let slot = match &mut show.slots {
-                Some(slots) => {
-                    let watch = show.resampled.is_some();
-                    Some(self.wait_slot(slots, index, frame, watch, due.is_some())?)
-                }
+                Some(slots) => Some(self.wait_slot(slots, index, frame, due.is_some())?),
                 None => None,
             };
             let (mut request, suboptimal) =
@@ -340,7 +337,6 @@ impl Group {
         slots: &mut Slots,
         index: usize,
         frame: Option<&pipeline::Plan>,
-        resampled: bool,
         held: bool,
     ) -> Result<Instant> {
         self.operation = "recycle";
@@ -353,7 +349,7 @@ impl Group {
         }
         // An output with a display time is sent once it is finished.
         if !held {
-            if let Some(plan) = frame.filter(|_| resampled) {
+            if let Some(plan) = frame {
                 plan.watch(&d.owner.device, target, &mut self.watched)?;
             }
             wait_until(target);
