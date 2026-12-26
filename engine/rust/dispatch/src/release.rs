@@ -74,6 +74,8 @@ pub enum Kind {
     PresentId = 2,
     LastSubmit = 4,
 }
+/// The waits of an application's own, each with a token.
+const TOKENS: u32 = Kind::Semaphore as u32 | Kind::PresentId as u32 | Kind::LastSubmit as u32;
 const ACQUIRE: u32 = 8;
 const INPUT: u32 = 16;
 
@@ -135,8 +137,7 @@ impl Owner {
     }
 
     fn acquire_point(&self) -> Option<Point> {
-        let tokens = Kind::Semaphore as u32 | Kind::PresentId as u32 | Kind::LastSubmit as u32;
-        lock(&self.acquire).filter(|_| self.kinds() & tokens == 0 && !self.tells())
+        lock(&self.acquire).filter(|_| self.kinds() & TOKENS == 0 && !self.tells())
     }
 
     /// The application presented, and its next frame starts here, or where the
@@ -346,10 +347,11 @@ impl Gate {
             }
             !stale
         });
-        // The application stopped waiting. Hold presents again, and keep a
-        // bounded backlog so that a later wait can be observed.
+        // The application stopped waiting. Hold it in its presents again, and
+        // keep a bounded backlog so that a later wait can be observed.
         if owner.outstanding.load(Relaxed) >= OUTSTANDING {
             owner.run.store(0, Relaxed);
+            owner.kinds.fetch_and(!TOKENS, Relaxed);
             let old = Arc::downgrade(owner);
             match entries.iter().position(|e| e.owner.ptr_eq(&old)) {
                 Some(index) => {
@@ -652,11 +654,17 @@ mod tests {
         }
         assert!(owner.active());
         assert_eq!(owner.kinds(), Kind::Semaphore as u32);
+        owner.set_acquire(Some(point(at(20))));
+        assert_eq!(owner.acquire_point(), None);
         for value in 3..=9 {
             token(&gate, &owner, value, 10, 0);
         }
         assert!(!owner.active());
         assert_eq!(gate.lock().len(), OUTSTANDING as usize);
+        // From now on its presents hold it, until it waits again.
+        assert_eq!(owner.acquire_point(), Some(point(at(20))));
+        assert!(wait(&gate, 9, 0, Time::NEVER).is_some());
+        assert_eq!(owner.acquire_point(), None);
     }
 
     #[test]

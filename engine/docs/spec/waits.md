@@ -31,13 +31,13 @@ A token connects a present with the game's later wait. It has a kind, a key (the
 | --- | --- | --- |
 | Present ID | At the end of a present whose ID the game may wait for | A successful `vkWaitForPresentKHR` or `vkWaitForPresent2KHR` for that ID or a higher one |
 | Semaphore | By the first `vkQueueSubmit2` after a present, on the same thread and queue, if it is one batch without commands, waits or fence and with exactly one timeline signal | A successful `vkWaitSemaphores` for that semaphore and at least that value |
-| Last submission | At the start of a present, from the timeline value that the thread's last submission on this queue signals | As above. Used only while the game has never used one of the other two, and only if the release controller is on |
+| Last submission | At the start of a present, from the timeline value that the thread's last submission on this queue signals | As above. Used only while the game uses none of the other two, and only if the release controller is on |
 
 Each thread remembers the last timeline signal for up to four queues. A present takes and clears the mark of its queue, so a mark never belongs to an earlier frame.
 
 All tokens of the process live in one list under a mutex, with an atomic count so that a wait without tokens takes no lock.
 
-**Registering.** Drop tokens of the same kind and key with an equal or higher value (the handle was reused), and all older than 1 s. If the owner already has six outstanding tokens, the game stopped waiting on them: set its run to zero and drop its oldest one. The list holds at most 32 tokens, and the oldest one makes room.
+**Registering.** Drop tokens of the same kind and key with an equal or higher value (the handle was reused), and all older than 1 s. If the owner already has six outstanding tokens, the game stopped waiting on them: set its run to zero, forget which kinds it used, and drop its oldest one. The list holds at most 32 tokens, and the oldest one makes room.
 
 **Matching.** After the game's wait succeeded in the driver, look at all matching tokens and take the latest release point:
 
@@ -68,7 +68,7 @@ It then notes for the [predictor](#what-it-is-told): the time at which the game 
 
 A swapchain's token owner is **active** if the game has consumed at least two tokens since it last stopped waiting, and at most six are outstanding. Then the present does not wait for the cap deadline, see [step 8](frame.md#reserve-a-source).
 
-**Games that wait on nothing** are held at the end of `vkQueuePresentKHR`. The present sets a point for them, whose deadline is one interval before the next release. As its last step it [sleeps](#the-sleep) for that point and clears it. This applies only while the release controller is on and as long as the game has never consumed a token.
+**Games that wait on nothing** are held at the end of `vkQueuePresentKHR`. The present sets a point for them, whose deadline is one interval before the next release. As its last step it [sleeps](#the-sleep) for that point and clears it. This applies only while the release controller is on, and not to a game that has consumed a token since it last stopped waiting.
 
 The place matters. Many native games present, read their input, and only then acquire the next image. A wait in the acquire would hold a frame whose input has already been read, and that input would be older by the whole wait. A game that acquires first and reads its input afterwards gets the same latency from both places.
 
