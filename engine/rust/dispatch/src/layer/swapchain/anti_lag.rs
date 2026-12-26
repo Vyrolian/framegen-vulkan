@@ -42,6 +42,16 @@ pub(super) struct Data {
 
 pub(super) type Update = unsafe extern "system" fn(vk::Device, *const Data);
 
+/// Frames per second for the shortest time between two frames, which was cut
+/// to whole nanoseconds. Never fewer than that allows, because the driver only
+/// knows whole numbers. Zero for no limit.
+fn rate(interval: u64) -> u32 {
+    if interval == 0 {
+        return 0;
+    }
+    SECOND.div_ceil(interval + 1) as u32
+}
+
 #[derive(Default)]
 struct State {
     /// The swapchains that can generate, the newest last.
@@ -111,7 +121,7 @@ impl AntiLag {
         } else {
             // The driver holds the application to the layer's cap as well.
             let capped = Data {
-                max_fps: SECOND.checked_div(shortest.max(cap)).unwrap_or(0) as u32,
+                max_fps: rate(shortest.max(cap)),
                 ..*on
             };
             // SAFETY: the caller's own arguments apart from the limit.
@@ -202,6 +212,16 @@ mod tests {
         drop(token);
         update(&anti_lag, 1, 0, None);
         assert_eq!(sent(), [(1, 0)]);
+    }
+
+    #[test]
+    fn the_driver_never_limits_more_than_the_layer() {
+        for fps in 1..=1000 {
+            assert_eq!(rate(SECOND / fps), fps as u32);
+        }
+        assert_eq!(rate((1e9 / 82.5) as u64), 83);
+        assert_eq!(rate((1e9 / 59.94) as u64), 60);
+        assert_eq!(rate(0), 0);
     }
 
     #[test]

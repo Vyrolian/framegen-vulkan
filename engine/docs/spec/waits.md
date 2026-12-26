@@ -86,7 +86,7 @@ If a present ends early with an error, the point stays set, and the next blockin
 
 | Call | The swapchain generates and the release controller is on | Otherwise |
 | --- | --- | --- |
-| Mode on or left to the driver, at the input stage or without a stage | The layer holds the game. The first time it tells the driver to switch its own Anti-Lag off | The driver gets the call. Its `maxFPS` is the lower of the game's and the layer's cap, rounded down |
+| Mode on or left to the driver, at the input stage or without a stage | The layer holds the game. The first time it tells the driver to switch its own Anti-Lag off | The driver gets the call. Its `maxFPS` is the lower of the game's and the layer's cap. A cap that is no whole number is rounded up, so that the driver never holds the game longer than the layer would |
 | The same at the present stage | Nothing. It only says that a present follows | The driver gets the call unchanged |
 | Mode off | The driver gets the call unchanged | The same |
 
