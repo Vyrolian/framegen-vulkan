@@ -306,7 +306,7 @@ impl Predictor {
             if slept == Slept::Not {
                 let offset = after.offset.clamp(-longest, longest);
                 let between = self.between as i64 * after.length;
-                own.usual = toward(own.usual, offset - between, KNOWN);
+                own.alone(offset - between, late.clamp(0, longest));
             }
             if !own.notice(late > 0 && slept == Slept::Not) || self.known < KNOWN {
                 return false;

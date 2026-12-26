@@ -283,23 +283,23 @@ Some games wait for the GPU themselves and then still have work to do before the
 
 The right release is the latest one that does not make the hand-over later. No single source shows it, because the hand-over looks the same for all earlier ones. So the search tries.
 
-**When it begins.** `late = max(first, dry) - end` says how long the GPU had nothing to do. A source counts if `late > 0` and `slept` is `not` for it and for the source before it: nobody released it too late, so an earlier release cannot help. A source that slept for the deadline does not count, because a GPU that waits for the cap is meant to be idle. The search begins once 16 of the latest 64 sources counted and `known = 16`. While a hold decides about the release this does not happen, and a game that starts in time by itself is not late. `natural` is the average over 1/16 of `clamp(after, -longest, longest) - between * length`, over the sources that slept for nothing.
+**When it begins.** `late = max(first, dry) - end` says how long the GPU had nothing to do. A source counts if `late > 0` and `slept` is `not` for it and for the source before it: nobody released it too late, so an earlier release cannot help. A source that slept for the deadline does not count, because a GPU that waits for the cap is meant to be idle. The search begins once 16 of the latest 64 sources counted and `known = 16`. While a hold decides about the release this does not happen, and a game that starts in time by itself is not late. Two averages over the sources that slept for nothing while no search runs tell what the game does by itself: `natural` of `clamp(after, -longest, longest) - between * length`, and `natural lateness` of `clamp(late, 0, longest)`. Source number `k` of them moves both by `1 / min(k, 8)` of the way, so that the first ones count alike and little is left of an older load after a change.
 
 ```text
 begin:  before = (usual[between], margin)
         usual[between] = natural
-        good = -1.5 ms, usual lateness unknown, step = 1.5 ms, rest = 0
+        good = -3 ms, usual lateness = natural lateness, step = 1.5 ms, rest = 0
 ```
 
 **While it runs** it alone sets the margin, and the offsets do not learn. It leaves out every source for which the stronger reason of itself and the source before it is the deadline: the cap made that one late, and no margin would change it. Without this rule the search would find that later and later releases cost nothing, up to the point where the prediction overtakes the deadline, and the game would then miss the cap every second frame.
 
 ```text
-margin = good + step     during a trial, that is when the usual lateness is known and rest = 0
+margin = good + step     during a trial, that is when rest = 0
 margin = good            otherwise
 margin = clamp(margin, -longest, longest)
 ```
 
-With each margin it takes the lateness `clamp(late, 0, longest)` of a block of 16 sources. The two sources before a block are left out, because they can still have started with the margin before. The first block only measures the usual lateness. After that:
+With each margin it takes the lateness `clamp(late, 0, longest)` of a block of 16 sources. The two sources before a block are left out, because they can still have started with the margin before. The first trial is thus a release 1.5 ms earlier than the game's own. It must not make the frames later than they were before the search. If it does, the averages do not fit the load any more, or the game is the limit itself, and the search soon ends. Without that comparison the search would take the lateness that it causes itself for the usual one, and slow a game down whose load has just got light.
 
 ```text
 in a trial, at each source:

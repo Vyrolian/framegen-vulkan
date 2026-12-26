@@ -841,6 +841,26 @@ fn a_game_that_is_slow_itself_loses_no_speed_to_the_search() {
 }
 
 #[test]
+fn a_load_that_gets_light_does_not_slow_the_game_down() {
+    // Two threads that need 13 ms each for a frame. The GPU needs 15 ms and
+    // then only 4, so that the game itself is the limit. The search after that
+    // must not begin with the times of the old load.
+    for lag in 2..=4 {
+        let game = Game {
+            lag,
+            own: 13 * MS,
+            cpu: |n| 26 * MS + noise(n, MS / 2),
+            gpu: |n| if n < 200 { 15 * MS } else { 4 * MS },
+            ..PLAIN
+        };
+        let result = play(&game, 400, 210);
+        assert!(result.frame < 13_000 + 20, "{lag}: {result:?}");
+        // Nothing but the noise of the game's own work.
+        assert!(result.change < 1000, "{lag}: {result:?}");
+    }
+}
+
+#[test]
 fn a_cap_is_not_taken_for_a_wait_of_the_game() {
     // The GPU is idle for a part of each frame, because the cap holds the
     // game. No later release may be tried because of that.

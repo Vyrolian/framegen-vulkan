@@ -5,6 +5,8 @@
 //! early enough, so an idle GPU does not say that the release was too late.
 //! This finds the latest release that does not make the frames any later.
 
+use super::toward;
+
 const MS: i64 = 1_000_000;
 
 /// So many of the latest 64 sources must have come late without being held.
@@ -23,6 +25,9 @@ const REST: u32 = 32;
 /// after each further one, up to 64 times.
 const PAUSE: u32 = 256;
 const MOST_FAILED: u32 = 6;
+/// How many sources without a hold tell what is usual for the game. A search
+/// begins with that, so it must not still contain an older load.
+const RECENT: i64 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Verdict {
@@ -39,8 +44,8 @@ pub(super) struct Search {
     pub before: (i64, i64),
     /// The latest margin that did not make the frames later.
     good: i64,
-    /// How late they come with it, once that is measured.
-    late: Option<i64>,
+    /// How late they come with it.
+    late: i64,
     /// How much later the trial is.
     step: i64,
     /// Blocks until the next trial. Zero in one.
@@ -52,11 +57,13 @@ pub(super) struct Search {
 }
 
 impl Search {
-    fn new(before: (i64, i64)) -> Self {
+    /// Without a hold they come `late`. The first trial is an earlier release
+    /// than the game's own, so it must not make them any later.
+    fn new(before: (i64, i64), late: i64) -> Self {
         Self {
             before,
-            good: -FIRST,
-            late: None,
+            good: -2 * FIRST,
+            late,
             step: FIRST,
             rest: 0,
             count: 0,
@@ -66,8 +73,7 @@ impl Search {
     }
 
     pub fn margin(&self) -> i64 {
-        let trying = self.late.is_some() && self.rest == 0;
-        self.good + if trying { self.step } else { 0 }
+        self.good + if self.rest == 0 { self.step } else { 0 }
     }
 
     /// A source came `late` after the end of the batch before it. Nothing
@@ -81,43 +87,38 @@ impl Search {
             return Verdict::Go;
         }
         self.sum += late;
-        if let Some(usual) = self.late {
-            let more = both - usual;
-            if self.rest == 0 {
-                if 2 * (self.sum - count * usual) > 3 * self.step {
-                    return self.too_late();
-                }
-            } else if count > 1 && more > LEAST {
-                // The load changed. Two sources in a row agree on this much.
-                self.good = (self.good - more).max(-longest);
-                self.step = more;
-                self.rest = REST;
-                self.next();
-                return Verdict::Go;
+        let more = both - self.late;
+        if self.rest == 0 {
+            if 2 * (self.sum - count * self.late) > 3 * self.step {
+                return self.too_late();
             }
+        } else if count > 1 && more > LEAST {
+            // The load changed. Two sources in a row agree on this much.
+            self.good = (self.good - more).max(-longest);
+            self.step = more;
+            self.rest = REST;
+            self.next();
+            return Verdict::Go;
         }
         if count < BLOCK {
             return Verdict::Go;
         }
         let mean = self.sum / BLOCK;
-        match self.late {
-            None => {}
-            Some(_) if self.rest == 0 => {
-                self.good = (self.good + self.step).min(longest);
-                // The first one only brings back the game's own time.
-                if self.good > 0 {
-                    self.step = (2 * self.step).min(MOST);
-                }
+        if self.rest == 0 {
+            self.good = (self.good + self.step).min(longest);
+            // The first two only bring back the game's own time.
+            if self.good > 0 {
+                self.step = (2 * self.step).min(MOST);
             }
-            Some(0) if mean == 0 => return Verdict::Done,
-            Some(usual) => {
-                if mean - usual > LEAST / 3 {
-                    self.good = (self.good - LEAST).max(-longest);
-                }
-                self.rest -= 1;
+        } else if self.late == 0 && mean == 0 {
+            return Verdict::Done;
+        } else {
+            if mean - self.late > LEAST / 3 {
+                self.good = (self.good - LEAST).max(-longest);
             }
+            self.rest -= 1;
         }
-        self.late = Some(mean);
+        self.late = mean;
         self.next();
         Verdict::Go
     }
@@ -146,8 +147,12 @@ impl Search {
 pub(super) struct OwnWait {
     /// The latest 64 sources: a set bit came late without being held.
     late: u64,
-    /// The offset with which the game goes on when nobody holds it.
+    /// The offset with which the game goes on when nobody holds it, and how
+    /// late its sources come then.
     pub usual: i64,
+    usual_late: i64,
+    /// How many sources these two know, at most `RECENT`.
+    known: i64,
     /// Sources until the next search, and how many found nothing.
     pause: u32,
     failed: u32,
@@ -155,6 +160,13 @@ pub(super) struct OwnWait {
 }
 
 impl OwnWait {
+    /// Nobody held the game for a source. The first ones count alike.
+    pub fn alone(&mut self, offset: i64, late: i64) {
+        self.known = (self.known + 1).min(RECENT);
+        self.usual = toward(self.usual, offset, self.known);
+        self.usual_late = toward(self.usual_late, late, self.known);
+    }
+
     /// Whether to search from now on.
     pub fn notice(&mut self, late: bool) -> bool {
         self.late = self.late << 1 | u64::from(late);
@@ -163,7 +175,7 @@ impl OwnWait {
     }
 
     pub fn begin(&mut self, before: (i64, i64)) {
-        self.search = Some(Search::new(before));
+        self.search = Some(Search::new(before, self.usual_late));
     }
 
     pub fn end(&mut self, found: bool) {
@@ -194,7 +206,7 @@ pub(super) mod proofs {
                 any_between(-LONGEST, LONGEST),
             ),
             good: any_between(-LONGEST, LONGEST),
-            late: kani::any::<bool>().then(|| any_between(0, LONGEST)),
+            late: any_between(0, LONGEST),
             step: any_between(LEAST, LONGEST),
             rest: any_up_to(u64::from(REST)) as u32,
             count: any_between(0, LAG + BLOCK - 1),
@@ -209,7 +221,7 @@ pub(super) mod proofs {
         (-7 * FAR..=7 * FAR).contains(&s.before.0)
             && (-LONGEST..=LONGEST).contains(&s.before.1)
             && (-LONGEST..=LONGEST).contains(&s.good)
-            && s.late.is_none_or(|l| (0..=LONGEST).contains(&l))
+            && (0..=LONGEST).contains(&s.late)
             && (LEAST..=LONGEST).contains(&s.step)
             && s.rest <= REST
             && (0..LAG + BLOCK).contains(&s.count)
@@ -221,6 +233,8 @@ pub(super) mod proofs {
         OwnWait {
             late: kani::any(),
             usual: any_between(-7 * FAR, 7 * FAR),
+            usual_late: any_between(0, LONGEST),
+            known: any_between(0, RECENT),
             pause: any_up_to(u64::from(PAUSE << MOST_FAILED)) as u32,
             failed: any_up_to(u64::from(MOST_FAILED)) as u32,
             search: kani::any::<bool>().then(any_search),
@@ -229,6 +243,8 @@ pub(super) mod proofs {
 
     pub fn fine(own: &OwnWait) -> bool {
         (-7 * FAR..=7 * FAR).contains(&own.usual)
+            && (0..=LONGEST).contains(&own.usual_late)
+            && (0..=RECENT).contains(&own.known)
             && own.pause <= PAUSE << MOST_FAILED
             && own.failed <= MOST_FAILED
             && own.search.as_ref().is_none_or(fine_search)
@@ -251,9 +267,8 @@ pub(super) mod proofs {
         }
         assert!(fine_search(&s));
         assert!(old.count + 1 >= LAG + BLOCK || s.good <= old.good);
-        let trying = |s: &Search| s.late.is_some() && s.rest == 0;
-        if let (true, true, Some(usual)) = (trying(&s), s.count > LAG, s.late) {
-            assert!(2 * (s.sum - (s.count - LAG) * usual) <= 3 * s.step);
+        if s.rest == 0 && s.count > LAG {
+            assert!(2 * (s.sum - (s.count - LAG) * s.late) <= 3 * s.step);
         }
     }
 }
