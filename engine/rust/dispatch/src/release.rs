@@ -10,7 +10,7 @@
 //! one keeps the ordinary present hold.
 use crate::hold::{Hold, Point, Returned};
 use ash::vk::{self, Handle};
-use fgvk_policy::Time;
+use fgvk_policy::{predictor::Slept, Time};
 use std::{
     cell::RefCell,
     sync::{
@@ -86,9 +86,9 @@ pub struct Owner {
     acquire: Mutex<Option<Point>>,
     /// The latest release that returned to the application.
     returned: Mutex<Option<Returned>>,
-    /// The application's latest wait ended without a release because of the
-    /// hold, not because of the deadline.
-    refused: AtomicBool,
+    /// What held the application before the wait that is still to return: a
+    /// wait that ended without a release, or the present before it.
+    pending: Mutex<Slept>,
     pub gpu: Hold,
 }
 
@@ -151,15 +151,23 @@ impl Owner {
 
     fn went_on(&self, mut returned: Returned) {
         // An application that asks again and again finds the last wait open.
-        returned.held |= self.refused.swap(false, Relaxed) && returned.prediction.is_some();
+        let pending = std::mem::take(&mut *lock(&self.pending));
         let mut latest = lock(&self.returned);
         // The one before can be the one of the next source to be presented.
-        returned.held |= latest.is_some_and(|r| r.held);
+        let before = latest.map_or(Slept::Not, |r| r.slept);
+        returned.slept = returned.slept.max(pending).max(before);
         *latest = Some(returned);
     }
 
-    /// The latest release that returned to the application, taken once. It
-    /// counts as held if any since the last call was.
+    /// The application slept, or was told to ask again, before the wait that
+    /// lets it go on.
+    pub fn slept(&self, slept: Slept) {
+        let mut pending = lock(&self.pending);
+        *pending = slept.max(*pending);
+    }
+
+    /// The latest release that returned to the application, taken once, with
+    /// the strongest that the application slept for since the last call.
     pub fn take_returned(&self) -> Option<Returned> {
         lock(&self.returned).take()
     }
@@ -322,7 +330,7 @@ impl Gate {
             }
         }
         if let Some((at, point, owner)) = latest.take_if(|(at, ..)| *at > limit) {
-            owner.refused.store(at > point.deadline, Relaxed);
+            owner.slept(point.reason(at));
             return Some(Release {
                 at,
                 point,
@@ -596,7 +604,10 @@ mod tests {
     #[test]
     fn a_game_that_asks_until_the_release_counts_as_held() {
         // Once until the end of the batch, once until its own deadline.
-        for (end, deadline, held) in [(40 * MS, 0, true), (0, 40 * MS, false)] {
+        for (end, deadline, slept) in [
+            (40 * MS, 0, Slept::Prediction),
+            (0, 40 * MS, Slept::Deadline),
+        ] {
             let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
             let start = now().ns();
             busy(&owner.gpu, 1, at(start + end));
@@ -614,10 +625,14 @@ mod tests {
             }
             let returned = owner.take_returned().unwrap();
             assert!(refused > 0 && returned.at >= at(start + 40 * MS));
-            assert_eq!(returned.held, held);
+            assert_eq!(returned.slept, slept);
             // It counts only for the source that it was for.
             owner.went_on(owner.gpu.returned(point, false));
-            assert!(!owner.take_returned().unwrap().held);
+            assert_eq!(owner.take_returned().unwrap().slept, Slept::Not);
+            // Neither does the present that the cap held before it.
+            owner.slept(Slept::Deadline);
+            owner.went_on(owner.gpu.returned(point, false));
+            assert_eq!(owner.take_returned().unwrap().slept, Slept::Deadline);
         }
     }
 
@@ -718,13 +733,14 @@ mod tests {
         owner.set_acquire(Some(point(at(1))));
         owner.hold();
         let returned = owner.take_returned().unwrap();
-        assert!(now() >= end && returned.at >= end && returned.held);
+        assert!(now() >= end && returned.at >= end);
+        assert_eq!(returned.slept, Slept::Prediction);
         assert_eq!(owner.kinds(), ACQUIRE);
         assert_eq!(owner.acquire_release(at(0)), None);
         // A second release before the next present does not hide it.
         owner.went_on(returned);
         owner.went_on(owner.gpu.returned(point(at(1)), false));
-        assert!(owner.take_returned().unwrap().held);
+        assert_eq!(owner.take_returned().unwrap().slept, Slept::Prediction);
         // A point in the past does not count as a hold.
         let late = Owner::default();
         late.set_acquire(Some(point(at(1))));

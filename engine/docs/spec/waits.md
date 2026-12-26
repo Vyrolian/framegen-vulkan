@@ -47,22 +47,22 @@ release(present) = min(max(deadline, hold(present + 1)), start + 250 ms)
 
 `start` is when the layer's part begins, after the game's own wait returned from the driver. `hold(n)` is what the [GPU predictor](#gpu-predictor) says at that moment about source `n`, or zero if it says nothing.
 
-If the release lies after the end of the game's own timeout, keep the tokens, sleep until the timeout and return `VK_TIMEOUT`. Otherwise remove all matching tokens, add one to the owner's run for each, [sleep](#the-sleep) until the release of the latest one, and give the game the driver's result. A game that asks again and again with a short timeout finds the last of its waits after the release, so that wait says nothing about the hold. Such a source counts as [held](#the-sleep) if the wait before was refused because of the hold, that is if the release lay after the deadline. A timeout of an hour or more counts as endless. A `vkWaitSemaphores` for any of several semaphores proves nothing about each of them and is never held.
+If the release lies after the end of the game's own timeout, keep the tokens, sleep until the timeout and return `VK_TIMEOUT`. Otherwise remove all matching tokens, add one to the owner's run for each, [sleep](#the-sleep) until the release of the latest one, and give the game the driver's result. A game that asks again and again with a short timeout finds the last of its waits after the release, so that wait says nothing about the hold. So a refused wait counts as a [sleep](#the-sleep) for the same reason: for the prediction if the release lay after the deadline, otherwise for the deadline. A timeout of an hour or more counts as endless. A `vkWaitSemaphores` for any of several semaphores proves nothing about each of them and is never held.
 
 ### The sleep
 
 The prediction gets better while the game sleeps, because the GPU goes on. So the sleep listens: every batch end that the output worker reports wakes it, and it takes the release point again.
 
 ```text
-held = false
+slept = not
 repeat:
     at = min(release(present), end of the game's timeout)
     if at <= now: stop
-    held = at > deadline
+    slept = prediction if at > deadline, else deadline
     sleep until at, or until a batch end is reported
 ```
 
-It then notes for the [predictor](#what-it-is-told): the time at which the game goes on, the prediction of that moment, and `held`. `held` is true if the game last slept for the hold, not for the deadline and not at all. The end of the swapchain, or a predictor that stops, wakes a sleeping game in the same way, and then only the deadline counts.
+It then notes for the [predictor](#what-it-is-told): the time at which the game goes on, the prediction of that moment, and `slept`: whether the game last slept for the prediction, for the deadline, or not at all. The end of the swapchain, or a predictor that stops, wakes a sleeping game in the same way, and then only the deadline counts.
 
 ## When the game is held by its own wait
 
@@ -110,7 +110,7 @@ Three threads share it under one mutex (`Hold`): the thread that presents report
 | `first` | When the first work of this source was submitted. Without followed submissions, `ready` |
 | `dry` | When the latest later submission came that found the work before it finished, or zero |
 | `after` | The time at which the game last went on after its [sleep](#the-sleep), minus the `end` of the prediction of that moment, together with the `period` that this prediction used. None if there was no prediction, or if the game did not go on between the previous arrival and this one |
-| `held` | True if any sleep that ended since the previous arrival was held. False if the game did not go on in this time |
+| `slept` | The strongest reason of all sleeps that ended since the previous arrival: `prediction` before `deadline` before `not`. A present that itself waited for its [deadline](frame.md#reserve-a-source) counts as a sleep for the deadline. `not` if the game did not go on in this time |
 
 **`ready`.** The blocked time is what the presenting thread spent inside the driver's `vkQueueSubmit` and `vkQueueSubmit2` for the presenting queue since its last present there, at most the time between the last arrival and this present. A driver whose queue is full blocks a submission until the GPU gets further. Such a frame was ready early and only looks late. If the time counted as lateness, the game would be released earlier for every such frame, which fills the queue even more: the delay then grows and does not come back while the load lasts. With room in the queue a submission takes a small part of a millisecond and changes next to nothing. Games that submit from another thread than the one that presents have no blocked time. The layer's own waits, for a batch in front of this one or after a change of the cap, must not count either, for the same reason.
 
@@ -169,7 +169,7 @@ if not starved(end):
     margin += step / 12 * 2^(busy / 24)
 else:
     busy    = 0
-    if held, or the arrival of the source before was held:
+    if slept = prediction, here or at the arrival of the source before:
         margin -= step - step / 12
 S      = max(spread[between], 0.1 ms)
 needed = min over the latest twelve sources of right - between * length
@@ -183,7 +183,7 @@ Nobody knows which release belongs to which source. A game that takes longer tha
 
 If the game waits for the GPU between its release and its present, a later release does not move `ready`, and `right` rises with the offset. That ends by itself as soon as the hold decides again when the frame arrives.
 
-For the same reason `held` looks at more than the latest release. If a long batch comes every few frames, the source that finds the GPU idle can always be one that was held, while the release after it was not. Judged by that one alone, the margin would rise for every other source and never fall, until the GPU stands still for most of a frame.
+For the same reason `slept` looks at more than the latest release. If a long batch comes every few frames, the source that finds the GPU idle can always be one that was held, while the release after it was not. Judged by that one alone, the margin would rise for every other source and never fall, until the GPU stands still for most of a frame.
 
 **The batches between.** A game that prepares several frames at once goes on while the GPU still has whole frames in front of the next one. With `b` of them, the right offset is `b` batch lengths plus something that the game's own work decides. As long as the load stays the same, that is one number, and `usual[0]` alone would find it. When the load changes, the right offset moves by `b` times the change at once, and `usual[0]` follows only over some 40 frames, with that much delay too much or too little in between. No call of the game tells `b`. But only for the right `b` does what remains stay the same when the length changes, so its spread shows it. All five are learned from every source, and the release uses the one that held best. In a steady load they are equally good, so another one is taken only if it is twice as good. That threshold is not critical: anything from 1.25 to 2 times gave the same results within 1 % in the simulation.
 
@@ -255,7 +255,7 @@ Some games wait for the GPU themselves and then still have work to do before the
 
 The right release is the latest one that does not make the hand-over later. No single source shows it, because the hand-over looks the same for all earlier ones. So the search tries.
 
-**When it begins.** `late = max(first, dry) - end` says how long the GPU had nothing to do. A source counts if `late > 0` although neither it nor the source before it was `held`: nobody released it too late, so an earlier release cannot help. The search begins once 16 of the latest 64 sources counted and `known = 16`. While a hold decides about the release this does not happen, and a game that starts in time by itself is not late. `natural` is the average over 1/16 of `clamp(after, -longest, longest) - between * length`, over the sources that were not held.
+**When it begins.** `late = max(first, dry) - end` says how long the GPU had nothing to do. A source counts if `late > 0` and `slept` is `not` for it and for the source before it: nobody released it too late, so an earlier release cannot help. A source that slept for the deadline does not count, because a GPU that waits for the cap is meant to be idle. The search begins once 16 of the latest 64 sources counted and `known = 16`. While a hold decides about the release this does not happen, and a game that starts in time by itself is not late. `natural` is the average over 1/16 of `clamp(after, -longest, longest) - between * length`, over the sources that slept for nothing.
 
 ```text
 begin:  before = (usual[between], margin)
@@ -263,7 +263,7 @@ begin:  before = (usual[between], margin)
         good = -1.5 ms, usual lateness unknown, step = 1.5 ms, rest = 0
 ```
 
-**While it runs** it alone sets the margin, and the offsets do not learn:
+**While it runs** it alone sets the margin, and the offsets do not learn. It leaves out every source for which the stronger reason of itself and the source before it is the deadline: the cap made that one late, and no margin would change it. Without this rule the search would find that later and later releases cost nothing, up to the point where the prediction overtakes the deadline, and the game would then miss the cap every second frame.
 
 ```text
 margin = good + step     during a trial, that is when the usual lateness is known and rest = 0

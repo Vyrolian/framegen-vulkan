@@ -30,10 +30,20 @@ pub struct Arrival {
     /// When the game last went on after a wait before the hand-over. That can
     /// have been for a later source. None when it did not wait for one.
     pub after: Option<After>,
-    /// Since the source before, the game slept until a predicted release, so
-    /// the prediction chose when it went on. How late its thread woke up does
-    /// not matter.
-    pub held: bool,
+    /// The strongest that the game slept for since the source before. How late
+    /// its thread woke up does not matter.
+    pub slept: Slept,
+}
+
+/// What a sleep of the game was for. The later one is the stronger one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Slept {
+    #[default]
+    Not,
+    /// The cap chose when the game went on.
+    Deadline,
+    /// The predicted release did.
+    Prediction,
 }
 
 /// When the game should start a source.
@@ -258,9 +268,9 @@ impl Predictor {
         };
         // A game that prepares several frames at once can go on for this
         // source before it hands over the one before.
-        let mut near = self.seen.iter().flatten();
-        let held = seen.held || near.any(|s| s.held && s.source + 1 == seen.source);
-        if self.waits_itself(seen.late(end), held, after, frame) {
+        let before = self.find(seen.source.wrapping_sub(1));
+        let slept = seen.slept.max(before.map_or(Slept::Not, |s| s.slept));
+        if self.waits_itself(seen.late(end), slept, after, frame) {
             return;
         }
         let right = self.right(after.offset, end - seen.ready, frame);
@@ -278,7 +288,7 @@ impl Predictor {
         } else {
             self.busy = 0;
             // Otherwise an earlier release would not have helped.
-            if held {
+            if slept == Slept::Prediction {
                 self.margin -= step - up;
             }
         }
@@ -289,16 +299,16 @@ impl Predictor {
 
     /// Whether the search decides about the margin instead of the share of
     /// sources that find the GPU idle.
-    fn waits_itself(&mut self, late: i64, held: bool, after: After, frame: i64) -> bool {
+    fn waits_itself(&mut self, late: i64, slept: Slept, after: After, frame: i64) -> bool {
         let longest = self.longest(frame);
         let own = &mut self.own_wait;
         let Some(search) = &mut own.search else {
-            if !held {
+            if slept == Slept::Not {
                 let offset = after.offset.clamp(-longest, longest);
                 let between = self.between as i64 * after.length;
                 own.usual = toward(own.usual, offset - between, KNOWN);
             }
-            if !own.notice(late > 0 && !held) || self.known < KNOWN {
+            if !own.notice(late > 0 && slept == Slept::Not) || self.known < KNOWN {
                 return false;
             }
             let usual = &mut self.offsets[self.between].usual;
@@ -307,6 +317,10 @@ impl Predictor {
             self.margin = own.search.map_or(0, |s| s.margin());
             return true;
         };
+        // The cap made this one late, not the margin.
+        if slept == Slept::Deadline {
+            return true;
+        }
         let verdict = search.learn(late.clamp(0, longest), longest);
         self.margin = search.margin().clamp(-longest, longest);
         if verdict == Verdict::Nothing {

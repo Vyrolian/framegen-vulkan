@@ -6,6 +6,7 @@
 //! second. Presenting threads only enqueue small records.
 use super::trace::{now, Tag};
 use ash::vk::{self, Handle};
+use fgvk_policy::predictor::Slept;
 use std::{
     collections::VecDeque,
     fmt::Write as _,
@@ -47,8 +48,8 @@ pub(in crate::layer) struct Wait {
     /// When the game went on, and the release that was predicted for it.
     pub returned: u64,
     pub release: u64,
-    /// Whether the layer held it until then.
-    pub held: bool,
+    /// What it slept for until then.
+    pub slept: Slept,
     /// The newest finished batch: how many sources before this one, and its end.
     pub behind: u64,
     pub end: u64,

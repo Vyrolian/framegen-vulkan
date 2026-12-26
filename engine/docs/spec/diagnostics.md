@@ -31,7 +31,7 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 
 `presented` and `discarded` need `FGVK_PACING_PROFILE_WAYLAND` as well. The trace then asks for feedback with every present.
 
-`wait` is written while the layer holds the game itself ([waits](waits.md)). `ready_ns` is the hand-over without the time in which the driver blocked it. `first_ns` is the first submission of work for the source and `dry_ns` the latest one that found the GPU idle. `returned_ns` is when the game went on after its wait, `release_ns` the release that was predicted for that moment, and `held` tells whether the layer held it until then. `end_ns` is the end of the newest finished batch, which belongs to the source `behind` places before this one.
+`wait` is written while the layer holds the game itself ([waits](waits.md)). `ready_ns` is the hand-over without the time in which the driver blocked it. `first_ns` is the first submission of work for the source and `dry_ns` the latest one that found the GPU idle. `returned_ns` is when the game went on after its wait, `release_ns` the release that was predicted for that moment, and `held` tells what it slept for: 0 nothing, 1 the predicted release, 2 only the deadline of the cap. `end_ns` is the end of the newest finished batch, which belongs to the source `behind` places before this one.
 
 ## Only watching
 
@@ -39,9 +39,11 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 
 `generated` is set for a present with `VkSetPresentConfigNV` and without a present ID. It belongs to the next present without that mark, which has the same `source` number. The Reflex frame ID comes from the markers that are set around each present, or from the present ID if there are none.
 
-`FGVK_REFLEX=0` keeps low latency mode off, for a comparison without it. The layer passes every request on as "off", and a sleep returns at once.
-
 `arrival` is the first present call of a source, because this layer cannot see when the game presented. Slot, display time and copy times stay zero.
+
+## Keeping Reflex off
+
+`FGVK_REFLEX=0` keeps the driver's low latency mode off, whoever asks for it, for a comparison without it. The layer passes every request on as "off", and a sleep returns at once. This works with and without watching.
 
 ## Live readings
 

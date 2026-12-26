@@ -39,6 +39,8 @@ struct Game {
     /// Before the hand-over it waits for the batch before, and then works for
     /// this long.
     after_gpu: Option<i64>,
+    /// The cap lets a frame start so long after the start of the one before.
+    cap: i64,
 }
 
 const PLAIN: Game = Game {
@@ -52,6 +54,7 @@ const PLAIN: Game = Game {
     wake: 0,
     unseen: usize::MAX,
     after_gpu: None,
+    cap: 0,
 };
 
 /// What the frames after `skip` got, in microseconds.
@@ -64,6 +67,8 @@ struct Result {
     longest: i64,
     /// The GPU's idle time per frame.
     idle: i64,
+    /// The largest change from the time between two ends to the next one.
+    change: i64,
 }
 
 /// The batch ends that the renderer reports to the predictor, in order.
@@ -86,21 +91,34 @@ impl Ends {
     }
 }
 
-/// When a frame started, how the prediction saw that, and whether it chose it.
-type Start = (i64, Option<After>, bool);
+/// When a frame started, how the prediction saw that, and what it slept for.
+type Start = (i64, Option<After>, Slept);
 
 /// The game comes to its wait for this present at `own`. It sleeps until the
-/// hold, which every batch end in the meantime corrects.
-fn wait(game: &Game, predictor: &mut Predictor, ends: &mut Ends, own: i64, present: u64) -> Start {
+/// deadline of the cap and the hold, which every batch end in the meantime
+/// corrects.
+fn wait(
+    game: &Game,
+    predictor: &mut Predictor,
+    ends: &mut Ends,
+    (own, deadline): (i64, i64),
+    present: u64,
+) -> Start {
     while ends.report(predictor, own).is_some() {}
-    let (mut now, mut held) = (own, false);
+    let (mut now, mut slept) = (own, Slept::Not);
     loop {
         let hold = predictor.release(present + 1);
-        let Some(at) = hold.map(|p| p.release).filter(|&at| at > now) else {
-            let start = now + if held { game.wake } else { 0 };
-            return (start, hold.map(|p| p.after(start)), held);
+        let at = hold.map_or(deadline, |p| p.release.max(deadline));
+        if at <= now {
+            let late = slept != Slept::Not;
+            let start = now + if late { game.wake } else { 0 };
+            return (start, hold.map(|p| p.after(start)), slept);
+        }
+        slept = if at > deadline {
+            Slept::Prediction
+        } else {
+            Slept::Deadline
         };
-        held = true;
         now = ends.report(predictor, at).unwrap_or(at);
     }
 }
@@ -115,13 +133,14 @@ fn start(
 ) -> bool {
     let k = starts.len();
     let after = starts[k - 1].0 + game.own;
+    let deadline = starts[k - 1].0 + game.cap;
     let awaited = k.checked_sub(1 + game.lag);
     let finished = awaited.map_or(Some(0), |i| ends.at.get(i).copied());
     let Some(own) = finished.map(|end| after.max(end)).filter(|&t| t <= until) else {
         return false;
     };
-    starts.push(awaited.map_or((own, None, false), |i| {
-        wait(game, predictor, ends, own, i as u64)
+    starts.push(awaited.map_or((own, None, Slept::Not), |i| {
+        wait(game, predictor, ends, (own, deadline), i as u64)
     }));
     true
 }
@@ -133,7 +152,7 @@ fn play(game: &Game, frames: usize, skip: usize) -> Result {
         next: 0,
         unseen: game.unseen,
     };
-    let (mut starts, mut hands): (Vec<Start>, _) = (vec![(0, None, false)], Vec::new());
+    let (mut starts, mut hands): (Vec<Start>, _) = (vec![(0, None, Slept::Not)], Vec::new());
     let mut free = 0;
     let (mut idle, mut delay, mut longest) = (0, 0, 0);
     for n in 0..frames {
@@ -182,7 +201,7 @@ fn play(game: &Game, frames: usize, skip: usize) -> Result {
         let between = |s: &&Start| s.0 > before && s.0 <= at;
         let latest = starts.iter().rev().find(between);
         let after = latest.and_then(|s| s.1);
-        let held = starts.iter().filter(between).any(|s| s.2);
+        let slept = starts.iter().filter(between).map(|s| s.2).max();
         predictor.arrival(
             Arrival {
                 source: n as u64,
@@ -190,20 +209,23 @@ fn play(game: &Game, frames: usize, skip: usize) -> Result {
                 first,
                 dry,
                 after,
-                held,
+                slept: slept.unwrap_or_default(),
             },
-            FRAME,
+            FRAME.max(game.cap),
         );
         while ends.report(&mut predictor, at).is_some() {}
         hands.push(at);
         ends.at.push(end);
     }
     let count = (frames - skip) as i64;
+    let gap = |n: usize| ends.at[n] - ends.at[n - 1];
+    let changes = (skip + 1..frames).map(|n| (gap(n) - gap(n - 1)).abs());
     Result {
         frame: (ends.at[frames - 1] - ends.at[skip - 1]) / count / 1000,
         delay: delay / count / 1000,
         longest: longest / 1000,
         idle: idle / count / 1000,
+        change: changes.max().unwrap_or(0) / 1000,
     }
 }
 
@@ -377,7 +399,7 @@ fn a_source_whose_batch_ended_unseen_still_counts() {
             first: ready,
             dry: 0,
             after: ON_TIME,
-            held: true,
+            slept: Slept::Prediction,
         };
         if n % 2 == 1 {
             p.batch_end(n as u64 - 1, end, FRAME);
@@ -496,7 +518,7 @@ fn an_idle_gpu_only_bounds_the_length_of_the_batch_after_it() {
                     first,
                     dry: 0,
                     after: ON_TIME,
-                    held: true,
+                    slept: Slept::Prediction,
                 },
                 FRAME,
             );
@@ -535,15 +557,17 @@ fn a_batch_of_an_unknown_source_only_bounds_the_length() {
 fn an_idle_gpu_moves_the_release_forward_only_if_the_release_caused_it() {
     let end = 1_000 * MS;
     // The first work, the latest work that found the GPU idle, whether the
-    // hold chose when the game went on, and where the release moves.
-    for (first, dry, held, moves) in [
-        (end - MS, 0, true, 1),
-        (end - MS, end - MS / 2, true, 1),
-        (end - MS, 0, false, 1),
-        (end + MS, 0, true, -1),
-        (end - 5 * MS, end + MS, true, -1),
-        (end + MS, 0, false, 0),
-        (end - 5 * MS, end + MS, false, 0),
+    // game slept for, and where the release moves.
+    for (first, dry, slept, moves) in [
+        (end - MS, 0, Slept::Prediction, 1),
+        (end - MS, end - MS / 2, Slept::Prediction, 1),
+        (end - MS, 0, Slept::Not, 1),
+        (end - MS, 0, Slept::Deadline, 1),
+        (end + MS, 0, Slept::Prediction, -1),
+        (end - 5 * MS, end + MS, Slept::Prediction, -1),
+        (end + MS, 0, Slept::Not, 0),
+        (end + MS, 0, Slept::Deadline, 0),
+        (end - 5 * MS, end + MS, Slept::Not, 0),
     ] {
         let mut p = Predictor::new(FRAME);
         p.batch_end(1, end, FRAME);
@@ -553,7 +577,7 @@ fn an_idle_gpu_moves_the_release_forward_only_if_the_release_caused_it() {
             first,
             dry,
             after: ON_TIME,
-            held,
+            slept,
         };
         p.arrival(arrival, FRAME);
         let next = p.release(2).unwrap();
@@ -564,25 +588,32 @@ fn an_idle_gpu_moves_the_release_forward_only_if_the_release_caused_it() {
 #[test]
 fn a_hold_counts_for_the_source_that_comes_next_too() {
     let end = 1_000 * MS;
-    // Whether the two sources before one that finds the GPU idle were held.
-    for (held, moves) in [([false, false], 0), ([false, true], -1), ([true, false], 0)] {
+    // What the game slept for at the two sources before one that finds the GPU
+    // idle.
+    let (not, held) = (Slept::Not, Slept::Prediction);
+    for (slept, moves) in [
+        ([not, not], 0),
+        ([not, Slept::Deadline], 0),
+        ([not, held], -1),
+        ([held, not], 0),
+    ] {
         let mut p = Predictor::new(FRAME);
         p.batch_end(1, end - 2 * FRAME, FRAME);
-        let source = |source, held, after| Arrival {
+        let source = |source, slept, after| Arrival {
             source,
             ready: end,
             first: end + MS,
             dry: 0,
             after,
-            held,
+            slept,
         };
-        p.arrival(source(2, held[0], None), FRAME);
+        p.arrival(source(2, slept[0], None), FRAME);
         p.batch_end(2, end - FRAME, FRAME);
-        p.arrival(source(3, held[1], None), FRAME);
+        p.arrival(source(3, slept[1], None), FRAME);
         p.batch_end(3, end, FRAME);
-        p.arrival(source(4, false, ON_TIME), FRAME);
+        p.arrival(source(4, not, ON_TIME), FRAME);
         let next = p.release(4).unwrap();
-        assert_eq!((next.release - next.end).signum(), moves, "{held:?}");
+        assert_eq!((next.release - next.end).signum(), moves, "{slept:?}");
     }
 }
 
@@ -601,7 +632,7 @@ fn a_wrong_first_source_is_soon_forgotten() {
                 first: end - early,
                 dry: 0,
                 after: ON_TIME,
-                held: true,
+                slept: Slept::Prediction,
             },
             FRAME,
         );
@@ -639,7 +670,7 @@ fn ready_in_time(
                 first: if idle { ready + 1 } else { ready - MS },
                 dry: 0,
                 after: Some(after),
-                held: true,
+                slept: Slept::Prediction,
             },
             FRAME,
         );
@@ -810,6 +841,22 @@ fn a_game_that_is_slow_itself_loses_no_speed_to_the_search() {
 }
 
 #[test]
+fn a_cap_is_not_taken_for_a_wait_of_the_game() {
+    // The GPU is idle for a part of each frame, because the cap holds the
+    // game. No later release may be tried because of that.
+    for (work, cap) in [(MS / 2, 20 * MS), (3 * MS, 20 * MS), (MS, 33 * MS)] {
+        let uneven = Game {
+            cap,
+            ..own_wait(work)
+        };
+        let result = play(&uneven, 3000, 200);
+        assert!(result.frame < cap / 1000 + 10, "{work}: {result:?}");
+        // Nothing but the noise of the game's own work.
+        assert!(result.change < 3000, "{work}: {result:?}");
+    }
+}
+
+#[test]
 fn a_very_large_jump_leaves_the_margin_in_its_range() {
     // A low cap allows offsets that are far longer than a batch. Then the
     // latest sources can all need more than the margin may reach.
@@ -827,7 +874,7 @@ fn a_very_large_jump_leaves_the_margin_in_its_range() {
                 first: ready - MS,
                 dry: 0,
                 after: Some(After { offset, length: MS }),
-                held: true,
+                slept: Slept::Prediction,
             },
             frame,
         );
@@ -851,7 +898,7 @@ fn it_follows_a_moving_load_and_averages_a_jittering_one() {
                 first,
                 dry: 0,
                 after: ON_TIME,
-                held: true,
+                slept: Slept::Prediction,
             },
             FRAME,
         );

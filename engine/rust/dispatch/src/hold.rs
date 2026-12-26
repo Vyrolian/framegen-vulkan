@@ -6,7 +6,7 @@
 //! it sleeps corrects the time at which it wakes up.
 use crate::release::now;
 use fgvk_policy::{
-    predictor::{Arrival, Prediction, Predictor},
+    predictor::{Arrival, Prediction, Predictor, Slept},
     Time,
 };
 use std::{
@@ -26,15 +26,24 @@ pub struct Point {
     pub source: u64,
 }
 
+impl Point {
+    /// What a sleep until `at` is for.
+    pub fn reason(&self, at: Time) -> Slept {
+        if at > self.deadline {
+            Slept::Prediction
+        } else {
+            Slept::Deadline
+        }
+    }
+}
+
 /// How the game went on after a wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Returned {
     pub at: Time,
     /// What the hold knew then. None without a prediction.
     pub prediction: Option<Prediction>,
-    /// The game slept until the predicted release, not until the deadline or
-    /// not at all.
-    pub held: bool,
+    pub slept: Slept,
 }
 
 #[derive(Default)]
@@ -108,18 +117,23 @@ impl Hold {
 
     /// The game goes on now, after a wait of its own.
     pub fn returned(&self, point: Point, held: bool) -> Returned {
-        let prediction = self.lock().predict(point);
+        let state = self.lock();
+        let slept = if held {
+            point.reason(state.at(point))
+        } else {
+            Slept::Not
+        };
         Returned {
             at: now(),
-            prediction,
-            held: held && prediction.is_some_and(|p| p.release > point.deadline.ns() as i64),
+            prediction: state.predict(point),
+            slept,
         }
     }
 
     /// Sleep until the point, at most until `limit`.
     pub fn sleep(&self, point: Point, limit: Time) -> Returned {
         let limit = limit.min(now() + MAX_DELAY);
-        let mut held = false;
+        let mut slept = Slept::Not;
         let mut state = self.lock();
         loop {
             let (now, at) = (now(), state.at(point).min(limit));
@@ -127,10 +141,10 @@ impl Hold {
                 return Returned {
                     at: now,
                     prediction: state.predict(point),
-                    held,
+                    slept,
                 };
             }
-            held = at > point.deadline;
+            slept = point.reason(at);
             let left = Duration::from_nanos(at.since(now));
             let woken = self.changed.wait_timeout(state, left);
             state = woken.unwrap_or_else(PoisonError::into_inner).0;
@@ -153,7 +167,7 @@ pub mod tests {
             first: 0,
             dry: 0,
             after: None,
-            held: false,
+            slept: Slept::Not,
         };
         hold.arrival(arrival, 10 * MS);
         hold.batch_end(source, end);
@@ -176,14 +190,15 @@ pub mod tests {
         // One source further ahead takes one more batch.
         assert_eq!(hold.at(point(early, 2), start), late + 10 * MS);
         let returned = hold.sleep(point(early, 1), Time::NEVER);
-        assert!(returned.at >= late && returned.held);
+        assert!(returned.at >= late && returned.slept == Slept::Prediction);
         assert_eq!(returned.prediction.unwrap().release, late.ns() as i64);
         // Nothing left to sleep for.
-        assert!(!hold.sleep(point(early, 1), Time::NEVER).held);
+        let again = hold.sleep(point(early, 1), Time::NEVER);
+        assert_eq!(again.slept, Slept::Not);
         // The deadline decided.
         let deadline = now() + 2 * MS;
         let returned = hold.sleep(point(deadline, 1), Time::NEVER);
-        assert!(returned.at >= deadline && !returned.held);
+        assert!(returned.at >= deadline && returned.slept == Slept::Deadline);
     }
 
     #[test]
@@ -197,7 +212,8 @@ pub mod tests {
                 std::thread::sleep(Duration::from_millis(2));
                 hold.batch_end(2, start + second * MS);
                 let returned = game.join().unwrap();
-                assert!(returned.held && returned.at >= start + second * MS);
+                assert_eq!(returned.slept, Slept::Prediction);
+                assert!(returned.at >= start + second * MS);
                 assert!(returned.at < start + (second + 100) * MS);
             });
         }

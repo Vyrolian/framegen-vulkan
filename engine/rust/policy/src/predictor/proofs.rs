@@ -64,7 +64,7 @@ fn any_arrival() -> Arrival {
             offset: any_between(-5 * FAR, 5 * FAR),
             length: kani::any(),
         }),
-        held: kani::any(),
+        slept: [Slept::Not, Slept::Deadline, Slept::Prediction][any_up_to(2) as usize],
     };
     kani::assume(fine_arrival(&arrival));
     arrival
@@ -227,8 +227,11 @@ fn an_idle_gpu_weighs_eleven_times_a_busy_one() {
     p.own_wait.search = None;
     let (margin, step, busy) = (p.margin, p.spread() / 2, p.busy);
     let (seen, end, frame) = (any_arrival(), any_between(0, FAR), any_between(1, SECOND));
-    let before = |s: &Arrival| s.held && s.source + 1 == seen.source;
-    let held = seen.held || p.seen.iter().any(|s| s.as_ref().is_some_and(before));
+    let before = p.find(seen.source.wrapping_sub(1));
+    let held = [Some(seen), before]
+        .iter()
+        .flatten()
+        .any(|s| s.slept == Slept::Prediction);
     p.resolve(end, seen, frame);
     if p.own_wait.search.is_some() {
         return;

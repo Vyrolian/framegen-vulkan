@@ -17,7 +17,7 @@ use crate::{
     release::{self, Kind, Owner, GATE},
 };
 use ash::vk::{self, Handle};
-use fgvk_policy::{resample, Time};
+use fgvk_policy::{predictor::Slept, resample, Time};
 use std::{
     mem,
     sync::{
@@ -378,11 +378,12 @@ impl Producer {
         self.ahead = ahead(overlap, behind);
         self.next = (set + 1) % self.live.sets();
         self.depth = self.depth.max(worker.depth());
-        if let Some(deadline) = turn.deadline {
+        let token = &self.live.token;
+        if let Some(deadline) = turn.deadline.filter(|&at| at > Instant::now()) {
+            token.slept(Slept::Deadline);
             wait_until(deadline);
         }
         // Arm last. The application's next submission or ID wait follows.
-        let token = &self.live.token;
         match id {
             Some(id) => GATE.record(
                 token,

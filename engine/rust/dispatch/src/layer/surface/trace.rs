@@ -4,6 +4,7 @@
 //! One bounded writer per launch instance. The rendering thread only enqueues
 //! fixed-size records. Timestamps from unrelated clock domains stay distinct.
 use ash::vk;
+use fgvk_policy::predictor::Slept;
 use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::{self, BufWriter, Write},
@@ -194,6 +195,15 @@ enum Record {
     End(u32, u64),
 }
 
+/// 1: until the predicted release, 2: only until the deadline.
+fn held(slept: Slept) -> u8 {
+    match slept {
+        Slept::Not => 0,
+        Slept::Prediction => 1,
+        Slept::Deadline => 2,
+    }
+}
+
 impl Record {
     fn write(self, file: &mut impl Write) -> io::Result<()> {
         let tag = match self {
@@ -202,8 +212,8 @@ impl Record {
                 "framegen-vulkan: Rust pacing context={context} ordinal={ordinal} event=copy-gpu begin_ticks={begin} end_ticks={end} period_ns={period}"),
             Self::Source(Tag { context, source, .. }, id) => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} source={source} event=source reflex_id={id}"),
-            Self::Wait(Tag { context, source, .. }, Wait { ready, first, dry, returned, release, held, behind, end }) => return writeln!(file,
-                "framegen-vulkan: Rust pacing context={context} source={source} event=wait ready_ns={ready} first_ns={first} dry_ns={dry} returned_ns={returned} release_ns={release} held={} behind={behind} end_ns={end}", u8::from(held)),
+            Self::Wait(Tag { context, source, .. }, Wait { ready, first, dry, returned, release, slept, behind, end }) => return writeln!(file,
+                "framegen-vulkan: Rust pacing context={context} source={source} event=wait ready_ns={ready} first_ns={first} dry_ns={dry} returned_ns={returned} release_ns={release} held={} behind={behind} end_ns={end}", held(slept)),
             Self::Simulation { id, at } => return writeln!(file,
                 "framegen-vulkan: Rust pacing event=simulation reflex_id={id} monotonic_ns={at}"),
             Self::Reflex((on, boost, interval), at) => return writeln!(file,

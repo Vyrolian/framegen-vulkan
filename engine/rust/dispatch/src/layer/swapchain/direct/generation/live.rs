@@ -21,7 +21,7 @@ use fgvk_policy::{
     holder::Holder,
     latency::{catch_up, Release},
     lowest::Lowest,
-    predictor::Arrival,
+    predictor::{Arrival, Slept},
     profile::{Device, Drain, Handoff, Pending, Profile, Resources, Runtime},
     refresh::{AutoCap, Output},
     resample::{self, Grid, Limits},
@@ -276,7 +276,7 @@ impl Latency {
             first: work.map_or(ready, |w| signed(w.first)),
             dry: work.and_then(|w| w.dry).map_or(0, signed),
             after: returned.and_then(|r| Some(r.prediction?.after(signed(r.at)))),
-            held: returned.is_some_and(|r| r.held),
+            slept: returned.map_or(Slept::Not, |r| r.slept),
         };
         let time = |ns: i64| ns.max(0) as u64;
         let (last, end) = token.gpu.last().unwrap_or((self.source, 0));
@@ -288,7 +288,7 @@ impl Latency {
             release: returned
                 .and_then(|r| r.prediction)
                 .map_or(0, |p| time(p.release)),
-            held: arrival.held,
+            slept: arrival.slept,
             behind: self.source.saturating_sub(last),
             end: time(end),
         };
@@ -463,6 +463,7 @@ impl Live {
         if gated {
             // The release wait holds at most three intervals.
             if let Some(wake) = catch_up(now.ns(), deadline.return_ns, interval) {
+                self.token.slept(Slept::Deadline);
                 release::sleep_until(Time::from_ns(wake));
                 now = release::now();
             }
