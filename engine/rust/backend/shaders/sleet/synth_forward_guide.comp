@@ -521,7 +521,7 @@ vec3 retainInk(vec2 uv,vec3 a,vec3 b,vec3 world,float coverage,vec4 background){
     vec3 target=mix(mid+t*span,TEMPORAL(a,b),.25);
     float light=dot(scene-target,vec3(1./3.));
     target+=light*(1.-retention)*smoothstep(.06,.28,abs(light));
-    return mix(detail,clamp(target,0.,1.),background.w);
+    return mix(detail,clamp(target,CURVE==SCRGB?-1.:0.,1.),background.w);
 }
 
 // Geometric support is shared across the four pixels in a quad.

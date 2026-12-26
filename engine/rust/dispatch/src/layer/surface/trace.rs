@@ -439,6 +439,15 @@ impl Trace {
         now()
     }
 
+    /// Watch mode may first see the ID on the real image after generated images.
+    pub(in crate::layer) fn identify(&self, frame: Frame) {
+        let tag = self.tag(0, 0);
+        if let Some(live) = &self.live {
+            live.send(Event::Identify(tag, frame));
+        }
+        self.record(Record::Source(tag, frame.reflex));
+    }
+
     pub(in crate::layer) fn source_at(&mut self, arrival: u64, frame: Frame) {
         self.source += 1;
         self.arrival = arrival;

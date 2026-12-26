@@ -87,8 +87,15 @@ impl Direct {
         } else {
             call.waits
         };
+        // A rejected submission has consumed neither the waits nor the
+        // fence. Let the caller signal the fence and preserve the real error.
+        // SAFETY: this job has not been submitted and owns the pending waits.
+        let status = unsafe { job.release(waits, fence) };
+        if status != Status::SUCCESS {
+            return self.stop(status);
+        }
         call.hand_off();
-        self.release_failed(job, waits, error, fence)
+        self.stop(error)
     }
 
     pub(super) fn release_failed(

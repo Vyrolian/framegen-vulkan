@@ -3,9 +3,10 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process;
 
 use crate::config;
@@ -76,22 +77,8 @@ pub fn save(path: &Path, name: &str) -> Result<(), String> {
     };
     fs::create_dir_all(dir).map_err(|error| format!("Cannot create {}: {error}", dir.display()))?;
 
-    // The process id keeps two windows from writing the same temporary file.
-    let tmp = path.with_file_name(format!("{FILE_NAME}.{}.tmp", process::id()));
-    let outcome = write_and_rename(&tmp, path, name);
-    if outcome.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    outcome.map_err(|error| format!("Cannot write {}: {error}", path.display()))
-}
-
-fn write_and_rename(tmp: &Path, target: &Path, name: &str) -> io::Result<()> {
-    {
-        let mut file = File::create(tmp)?;
-        writeln!(file, "{name}")?;
-        file.sync_all()?;
-    }
-    fs::rename(tmp, target)
+    config::replace_file(path, &format!("{name}\n"))
+        .map_err(|error| format!("Cannot write {}: {error}", path.display()))
 }
 
 #[cfg(test)]

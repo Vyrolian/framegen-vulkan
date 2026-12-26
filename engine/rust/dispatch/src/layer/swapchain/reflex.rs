@@ -140,18 +140,13 @@ impl Reflex {
         }
     }
 
-    /// When the frame of the current present started, if a beat held it.
-    /// Call before `frame`.
-    pub(super) fn started(&self) -> Option<Time> {
-        let id = {
-            let markers = self.markers.lock().unwrap_or_else(PoisonError::into_inner);
-            match markers.out_of_band {
-                0 => markers.start?,
-                id => id,
-            }
-        };
+    /// Look up the marker already consumed by this present, with or without a trace.
+    pub(super) fn started(&self, id: u64) -> Option<Time> {
+        if id == 0 {
+            return None;
+        }
         let (frame, at) = self.starts().frames[id as usize % FRAMES];
-        (id != 0 && frame == id).then_some(at)
+        (frame == id).then_some(at)
     }
 
     fn simulation(&self, id: u64) {
@@ -205,8 +200,8 @@ impl Reflex {
         // SAFETY: the caller supplies a live info or null.
         let Some(app) = (unsafe { info.as_ref() }) else {
             // A null request turns the driver's low latency mode off.
-            // SAFETY: the driver accepts null, and the swapchain is live.
-            let status = unsafe { self.send(info) };
+            // SAFETY: an explicit off avoids the driver's null-pointer crash.
+            let status = unsafe { self.send(&vk::LatencySleepModeInfoNV::default()) };
             if status == Status::SUCCESS {
                 state.request = None;
                 state.forwarded_us = 0;
@@ -454,7 +449,12 @@ mod tests {
         }
         assert_eq!(
             SENT.take(),
-            [Some((1, 10_000)), Some((1, 20_000)), Some((1, 0)), None]
+            [
+                Some((1, 10_000)),
+                Some((1, 20_000)),
+                Some((1, 0)),
+                Some((0, 0))
+            ]
         );
     }
 
@@ -536,8 +536,11 @@ mod tests {
         let present = |id| {
             chains.marker(handle, vk::LatencyMarkerNV::SIMULATION_START, id);
             chains.marker(handle, vk::LatencyMarkerNV::PRESENT_START, id);
-            let started = limit.started();
-            assert_eq!(limit.frame(), id);
+            let marker = limit.frame();
+            assert_eq!(marker, id);
+            let started = limit.started(marker);
+            // The next unmarked present must not inherit this timestamp.
+            assert_eq!(limit.started(limit.frame()), None);
             started
         };
         // Without a beat nothing is held, and no start is known.

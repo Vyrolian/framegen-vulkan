@@ -91,7 +91,6 @@ trap cleanup EXIT
 cp -- \
     "$repo_root/dist/arch/PKGBUILD" \
     "$repo_root/dist/arch/framegen-vulkan-bin.install" \
-    "$repo_root/dist/arch/verify-release-package.sh" \
     "$recipe_dir/"
 python3 - "$recipe_dir/PKGBUILD" "$version" "$arch_pkgrel" "$host_checksum" <<'PY'
 from __future__ import annotations
@@ -123,9 +122,9 @@ if [[ -z "$package_epoch" ]] && git -C "$monorepo_root" rev-parse --verify HEAD 
 fi
 if [[ -n "$package_epoch" ]]; then
     SOURCE_DATE_EPOCH="$package_epoch" \
-        "$recipe_dir/verify-release-package.sh" "$host_archive" "$arch_package"
+        FGVK_ARCH_RECIPE_DIR="$recipe_dir" "$repo_root/dist/arch/verify-release-package.sh" "$host_archive" "$arch_package"
 else
-    "$recipe_dir/verify-release-package.sh" "$host_archive" "$arch_package"
+    FGVK_ARCH_RECIPE_DIR="$recipe_dir" "$repo_root/dist/arch/verify-release-package.sh" "$host_archive" "$arch_package"
 fi
 
 checksums_path="$output_dir/SHA256SUMS"

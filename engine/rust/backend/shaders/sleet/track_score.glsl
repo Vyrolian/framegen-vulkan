@@ -16,12 +16,12 @@ TrackWindow trackWindow(vec2 p,vec2 v,vec2 other,float stepSize){
     [[unroll]] for(int i=0;i<16;i++){
         vec2 d=vec2(i%4,i/4)-1.5;
         vec2 q=(p+stepSize*d)/size;
-        vec3 a=textureLod(sampler2D(sourceA,nearestEdge),q+v/size,0).rgb;
-        vec3 b=textureLod(sampler2D(sourceB,nearestEdge),q-v/size,0).rgb;
-        vec3 l=textureLod(sampler2D(sourceA,nearestEdge),q+other/size,0).rgb;
-        vec3 r=textureLod(sampler2D(sourceB,nearestEdge),q-other/size,0).rgb;
-        vec3 x=textureLod(sampler2D(sourceA,nearestEdge),q+(2.*v-other)/size,0).rgb;
-        vec3 y=textureLod(sampler2D(sourceB,nearestEdge),q-(2.*v-other)/size,0).rgb;
+        vec3 a=LOOK(sampler2D(sourceA,nearestEdge),q+v/size);
+        vec3 b=LOOK(sampler2D(sourceB,nearestEdge),q-v/size);
+        vec3 l=LOOK(sampler2D(sourceA,nearestEdge),q+other/size);
+        vec3 r=LOOK(sampler2D(sourceB,nearestEdge),q-other/size);
+        vec3 x=LOOK(sampler2D(sourceA,nearestEdge),q+(2.*v-other)/size);
+        vec3 y=LOOK(sampler2D(sourceB,nearestEdge),q-(2.*v-other)/size);
         float e=rgbDistance(a,b),o=rgbDistance(l,r);
         float lo=rgbDistance(l,y),ro=rgbDistance(r,x);
         vec3 m=.5*(a+b),n=.5*(l+r);

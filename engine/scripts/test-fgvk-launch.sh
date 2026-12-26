@@ -794,7 +794,7 @@ for live_case in enabled caller-off layer-off; do
 done
 
 logging_keys=(log_pacing log_trace log_wayland log_gpu_cost)
-logging_on_expected=('1|unset|unset|unset' 'unset|1|unset|unset' 'unset|unset|1|unset' '1|unset|unset|1')
+logging_on_expected=('1|unset|unset|unset' '1|1|unset|unset' '1|unset|1|unset' '1|unset|unset|1')
 for index in "${!logging_keys[@]}"; do
     key="${logging_keys[$index]}"
     on_config="$test_root/$key-on.conf"
@@ -881,7 +881,7 @@ done
 logging_retired="$test_root/logging-retired.conf"
 printf '%s\n' 'version=1' 'disable_hdr_exposure=1' 'log_present=1' 'log_wayland=1' > "$logging_retired"
 expect_logging "retired keys are accepted beside a logging switch" \
-    'unset|unset|1|unset' "$logging_retired"
+    '1|unset|1|unset' "$logging_retired"
 [[ ! -s "$test_root/logging.stderr" ]] || fail "retired keys produced a notice"
 
 # A Flatpak run receives the same exported variables as a native launch.

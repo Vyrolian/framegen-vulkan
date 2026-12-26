@@ -222,7 +222,8 @@ remove_work_folder() {
 
 finish_install() {
     local status=$? index directory destination restore_failed=0
-    trap - EXIT HUP INT TERM
+    trap - EXIT
+    trap '' HUP INT TERM
     if [[ "$install_replacing" == 1 && "$install_committed" != 1 ]]; then
         for ((index=${#install_destinations[@]}-1; index>=0; index--)); do
             destination="${install_destinations[index]}"
@@ -253,6 +254,7 @@ finish_install() {
                 remove_empty_parent_directories "$destination" "$install_prefix"
         done
     fi
+    trap - HUP INT TERM
     if ((status != 0)); then
         if ((restore_failed)); then
             fail "The Renderer update failed and some files could not be restored. Recovery backups were retained beside the affected files. Check destination permissions and free space before retrying."
@@ -338,6 +340,11 @@ install_payload() {
         prepare_install_destination "$install_prefix/$desktop_entry_path" \
             "$install_staging/payload/$desktop_entry_path"
     fi
+    local partial=0
+    if manifest_contains_path "$payload_manifest" lib/libfgvk-render.so &&
+            ! manifest_contains_path "$payload_manifest" lib32/libfgvk-render.so; then
+        partial=1
+    fi
     if [[ -f "$state_manifest" ]]; then
         while IFS= read -r line || [[ -n "$line" ]]; do
             parse_manifest_line "$line"
@@ -346,6 +353,15 @@ install_payload() {
             [[ "$desktop_entry" == 1 && "$old_path" == "$desktop_entry_path" ]] && continue
             if ! manifest_contains_path "$payload_manifest" "$old_path"; then
                 if [[ -f "$install_prefix/$old_path" && "$(hash_file "$install_prefix/$old_path")" == "$old_hash" ]]; then
+                    # A 64-bit development install leaves the existing 32-bit
+                    # layer and the ownership of its two manifests intact.
+                    if ((partial)); then
+                        case "$old_path" in
+                            lib32/libfgvk-render.so|share/vulkan/implicit_layer.d/VkLayer_FGVK_render.x86.json|share/framegen-vulkan/vulkan/implicit_layer.d/VkLayer_FGVK_render.x86.json)
+                                printf '%s  %s\n' "$old_hash" "$old_path" >> "$install_staging/installed-files.sha256"
+                                continue ;;
+                        esac
+                    fi
                     prepare_install_destination "$install_prefix/$old_path"
                 fi
             fi

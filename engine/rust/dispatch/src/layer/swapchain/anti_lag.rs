@@ -230,11 +230,13 @@ mod tests {
         anti_lag.track(&old);
         present(&old, now());
         let _armed = Arc::clone(&old);
+        old.retire();
+        update(&anti_lag, 1, 60, None);
         drop(old);
         update(&anti_lag, 1, 60, None);
         drop(live);
         update(&anti_lag, 1, 60, None);
-        assert_eq!(sent(), [(1, 50), (1, 60)]);
+        assert_eq!(sent(), [(1, 50), (1, 50), (1, 60)]);
     }
 
     #[test]

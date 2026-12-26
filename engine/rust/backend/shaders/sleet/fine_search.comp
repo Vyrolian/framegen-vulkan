@@ -141,7 +141,8 @@ void main(){
     if(lane<9u){
         bool repeat=false;
         [[unroll]] for(uint j=0u;j<8u;j++) repeat=repeat || j<lane && all(equal(candidates[j],candidates[lane]));
-        repeated[lane]=repeat;
+        // When the centre repeats an earlier vector it still owns the tie.
+        repeated[lane]=lane!=4u && (repeat || all(equal(candidates[lane],candidates[4])));
     }
     barrier();
     ivec2 blocks=imageSize(result);

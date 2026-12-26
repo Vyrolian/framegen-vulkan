@@ -290,7 +290,16 @@ impl std::ops::Deref for Token {
 
 impl Drop for Token {
     fn drop(&mut self) {
-        self.0.retired.store(true, Relaxed);
+        self.retire();
+    }
+}
+
+impl Token {
+    /// Superseding a swapchain ends its waits even if the handle stays alive.
+    pub(crate) fn retire(&self) {
+        if self.0.retired.swap(true, Relaxed) {
+            return;
+        }
         lock(&self.0.input).next = None;
         self.0.gpu.stop();
         GATE.forget(&self.0);

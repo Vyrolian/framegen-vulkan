@@ -235,17 +235,46 @@ fgvk_gamescope_wsi_layer_name() {
     return 0
 }
 
+# Staging and retirement must both stay below the caller's data directory.
+fgvk_layer_directory() {
+    local path="$1"
+    [[ "$path" == /* && "$path" != *:* && "$path" != *$'\n'* ]] || return 1
+    while [[ "$path" != / ]]; do
+        [[ ! -L "$path" && "${path##*/}" != .. && "${path##*/}" != . ]] || return 1
+        path="${path%/*}"
+        [[ -n "$path" ]] || break
+    done
+}
+
+fgvk_layer_link() {
+    local entry="$1" target
+    [[ -L "$entry" ]] || return 1
+    target="$(readlink -- "$entry")" || return 1
+    [[ "$target" == /*/vulkan/implicit_layer.d/"${entry##*/}" ]]
+}
+
+fgvk_stage_link() {
+    local target="$1" entry="$2"
+    if [[ -L "$entry" ]]; then
+        [[ "$(readlink -- "$entry")" != "$target" ]] || return 0
+        fgvk_layer_link "$entry" || return 1
+        ln -sfnT -- "$target" "$entry"
+    else
+        ln -sT -- "$target" "$entry"
+    fi
+}
+
 # H2c staged its links in gamescope-wsi/implicit_layer.d, which the loader no longer
 # searches. This removes the gamescope WSI links there and the directory itself when
 # nothing else remains in it. Other files are left alone, and nothing is removed
 # recursively.
 fgvk_gamescope_wsi_retire() {
     local directory="$1" entry
-    if [[ -L "$directory" || ! -d "$directory" ]]; then
+    if ! fgvk_layer_directory "$directory" || [[ ! -d "$directory" ]]; then
         return 0
     fi
     for entry in "$directory"/VkLayer_FROG_gamescope_wsi*.json; do
-        if [[ -L "$entry" ]]; then
+        if fgvk_layer_link "$entry"; then
             rm -f -- "$entry"
         fi
     done
@@ -263,11 +292,11 @@ fgvk_gamescope_wsi_stage() {
     local directory="$1" manifest name entry
     local -A wanted=()
     shift
+    if ! fgvk_layer_directory "$directory"; then
+        echo "framegen-vulkan: gamescope WSI layer not kept: directory must be an absolute path without ':' or a newline: $directory" >&2
+        return 1
+    fi
     if (($# > 0)); then
-        if [[ "$directory" != /* || "$directory" == *:* || "$directory" == *$'\n'* ]]; then
-            echo "framegen-vulkan: gamescope WSI layer not kept: directory must be an absolute path without ':' or a newline: $directory" >&2
-            return 1
-        fi
         if ! mkdir -p -m 700 -- "$directory" 2> /dev/null; then
             echo "framegen-vulkan: gamescope WSI layer not kept: cannot create $directory" >&2
             return 1
@@ -279,7 +308,7 @@ fgvk_gamescope_wsi_stage() {
         for manifest in "$@"; do
             name="${manifest##*/}"
             wanted[$name]=1
-            if ! ln -sfn -- "$manifest" "$directory/$name" 2> /dev/null; then
+            if ! fgvk_stage_link "$manifest" "$directory/$name" 2> /dev/null; then
                 echo "framegen-vulkan: gamescope WSI layer not kept: cannot link $manifest into $directory" >&2
                 return 1
             fi
@@ -291,7 +320,7 @@ fgvk_gamescope_wsi_stage() {
                 continue
             fi
             name="${entry##*/}"
-            if [[ -z "${wanted[$name]:-}" ]]; then
+            if [[ -z "${wanted[$name]:-}" ]] && fgvk_layer_link "$entry"; then
                 rm -f -- "$entry"
             fi
         done
@@ -369,7 +398,7 @@ fgvk_configure_compatibility() {
 # Logging switches from launcher.conf export the renderer's diagnostic variables
 # as 1. A variable the caller already set, including an explicit 0, always wins,
 # and nothing is exported when framegen-vulkan is disabled. FGVK_PACING_PROFILE=1
-# is also required by GPU split timing, so either pacing or GPU cost exports it.
+# is required for the trace, Wayland feedback and GPU timing.
 fgvk_configure_logging() {
     [[ "${DISABLE_FGVK:-0}" != 1 ]] || return 0
     # All benchmark modes need identical calibrated markers and display feedback.
@@ -395,7 +424,9 @@ fgvk_configure_logging() {
     if [[ "${fgvk_settings[live_readings]:-0}" == 1 && -z "${FGVK_LIVE_READINGS+x}" ]]; then
         export FGVK_LIVE_READINGS=1
     fi
-    if [[ "${fgvk_settings[log_pacing]:-0}" == 1 || "${fgvk_settings[log_gpu_cost]:-0}" == 1 ]] &&
+    if [[ "${fgvk_settings[log_pacing]:-0}" == 1 || "${fgvk_settings[log_gpu_cost]:-0}" == 1 ||
+            ( "${fgvk_settings[log_trace]:-0}" == 1 && "${FGVK_PACING_PROFILE_TRACE-1}" == 1 ) ||
+            ( "${fgvk_settings[log_wayland]:-0}" == 1 && "${FGVK_PACING_PROFILE_WAYLAND-1}" == 1 ) ]] &&
             [[ -z "${FGVK_PACING_PROFILE+x}" ]]; then
         export FGVK_PACING_PROFILE=1
     fi
@@ -620,9 +651,9 @@ fgvk_configure_nvidia_present() {
         echo "framegen-vulkan: NVIDIA's presentation layer is unavailable for Flatpak; continuing without it." >&2
         return 0
     fi
-    if [[ "$directory" != /* || "$directory" == *:* ]] ||
+    if ! fgvk_layer_directory "$directory" ||
             ! mkdir -p -m 700 -- "$directory" 2> /dev/null ||
-            ! ln -sfn -- "$manifest" "$directory/nvidia_layers.json" 2> /dev/null; then
+            ! fgvk_stage_link "$manifest" "$directory/nvidia_layers.json" 2> /dev/null; then
         echo "framegen-vulkan: cannot link $manifest into $directory; continuing without NVIDIA's presentation layer." >&2
         return 0
     fi

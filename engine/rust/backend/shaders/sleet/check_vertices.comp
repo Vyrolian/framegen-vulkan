@@ -103,7 +103,8 @@ bool inside(vec2 q,vec2 f){return inside(q+toFirst(f)) && inside(q-toLast(f));}
 const ivec2 group=ivec2(gl_WorkGroupSize.xy);
 const int lanes=group.x*group.y;
 const ivec2 ways[4]=ivec2[4](ivec2(1,0),ivec2(-1,0),ivec2(0,1),ivec2(0,-1));
-bool within(ivec2 p){return all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,group));}
+bool within(ivec2 p){return all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,group))
+    && all(lessThanEqual(ivec2(gl_WorkGroupID.xy)*group+p,ivec2(320,180)));}
 int laneAt(ivec2 p){return p.x+group.x*p.y;}
 
 // Every lane settles one vertex. The others only need to see its motion.
@@ -178,12 +179,13 @@ void main(){
     int lane=laneAt(at);
     if(lane==0)unsettled=0u;
     q=vec2(site*8);
-    node=imageLoad(result,site);
+    // Padding still joins every barrier. It must not read the second grid.
+    bool mine=site.x<=320 && site.y<=180;
+    node=mine?imageLoad(result,site):vec4(0.);
     vec2 before=node.xy;
     vec4 second=vec4(0.);
     motions[lane]=node;
     barrier();
-    bool mine=site.x<=320 && site.y<=180;
     if(mine){
         second=imageLoad(result,site+secondGrid);
         // The motion of a single source has nothing to be compared with.

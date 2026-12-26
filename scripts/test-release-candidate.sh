@@ -8,7 +8,9 @@ trap 'own_folder_remove "$test_root"' EXIT
 fixture_repo="$test_root/repo"
 mkdir -p "$fixture_repo/scripts" "$fixture_repo/engine/dist/flatpak/fgvk-render"
 cp "$repo_root/scripts/check-release-candidate.sh" "$fixture_repo/scripts/"
-mkdir -p "$fixture_repo/engine/scripts"
+mkdir -p "$fixture_repo/engine/scripts" "$fixture_repo/engine/rust/layer"
+cp "$repo_root/engine/rust/layer/VkLayer_FGVK_render.json.in" "$fixture_repo/engine/rust/layer/"
+cp "$repo_root/engine/scripts/fgvk-install-flatpaks" "$fixture_repo/engine/scripts/"
 printf 'source %q\n' "$repo_root/engine/scripts/own-folder.sh" > "$fixture_repo/engine/scripts/own-folder.sh"
 printf '0.0.0\n' > "$fixture_repo/engine/VERSION"
 printf '%s\n' runtime-a runtime-b > "$fixture_repo/engine/dist/flatpak/fgvk-render/runtime-versions.txt"
@@ -33,13 +35,27 @@ make_host() {
   mkdir -p "$directory/bin" "$directory/libexec/framegen-vulkan" "$directory/lib" "$directory/lib32" \
     "$directory/share/vulkan/implicit_layer.d"
   printf '0.0.0\n' > "$directory/framegen-vulkan-version.txt"
-  printf '#!/bin/sh\n' > "$directory/bin/fgvk"
+  printf '\177ELF\002' > "$directory/bin/fgvk"
   printf '#!/bin/sh\n' > "$directory/libexec/framegen-vulkan/fgvk-launch"
   printf '#!/bin/sh\n' > "$directory/libexec/framegen-vulkan/fgvk-installer"
-  printf '#!/bin/sh\n' > "$directory/libexec/framegen-vulkan/fgvk-cli"
-  printf 'layer %s\n' "$fingerprint" > "$directory/lib/libfgvk-render.so"
-  printf 'layer32 %s\n' "$fingerprint" > "$directory/lib32/libfgvk-render.so"
-  printf '{}\n' > "$directory/share/vulkan/implicit_layer.d/VkLayer_FGVK_render.json"
+  printf '\177ELF\002' > "$directory/libexec/framegen-vulkan/fgvk-cli"
+  cp "$directory/libexec/framegen-vulkan/fgvk-installer" "$directory/install"
+  chmod +x "$directory/install" "$directory/bin/fgvk" "$directory/libexec/framegen-vulkan/"*
+  printf '\177ELF\002layer %s\n' "$fingerprint" > "$directory/lib/libfgvk-render.so"
+  printf '\177ELF\001layer32 %s\n' "$fingerprint" > "$directory/lib32/libfgvk-render.so"
+  local bits root relative suffix library
+  for bits in 64 32; do
+    suffix="" library=lib
+    if [[ "$bits" == 32 ]]; then suffix=.x86; library=lib32; fi
+    for root in share share/framegen-vulkan; do
+      relative=../../..
+      [[ "$root" == share ]] || relative+=/..
+      mkdir -p "$directory/$root/vulkan/implicit_layer.d"
+      sed -e "s|@LIBRARY@|$relative/$library/libfgvk-render.so|" -e "s|@BITS@|$bits|" \
+        "$fixture_repo/engine/rust/layer/VkLayer_FGVK_render.json.in" \
+        > "$directory/$root/vulkan/implicit_layer.d/VkLayer_FGVK_render$suffix.json"
+    done
+  done
   if [[ "$mode" == complete ]]; then
     (
       cd "$directory"
@@ -64,9 +80,10 @@ make_flatpak_archive() {
   local archive="$1" missing="${2:-}"
   local directory
   directory="$(mktemp -d "$test_root/flatpak-tree.XXXXXX")"
+  cp "$fixture_repo/engine/scripts/fgvk-install-flatpaks" "$directory/install-flatpak"
   for runtime in runtime-a runtime-b; do
     if [[ "$runtime" != "$missing" ]]; then
-      printf 'bundle %s\n' "$runtime" > \
+      printf 'runtime/org.freedesktop.Platform.VulkanLayer.fgvkrender/x86_64/%s\n' "$runtime" > \
         "$directory/org.freedesktop.Platform.VulkanLayer.fgvkrender-$runtime.flatpak"
     fi
   done

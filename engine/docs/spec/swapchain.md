@@ -8,6 +8,8 @@ The code is `layer/swapchain.rs`, `direct/{factory, route, support, storage}.rs`
 
 The game never touches the driver's images. Its swapchain handle is the driver's, but `vkGetSwapchainImagesKHR` returns images that the layer allocated. The game acquires, draws into and presents those. The output worker acquires the driver's images on its own schedule and copies finished outputs into them.
 
+The source ring and its images use the same image count, even if the profile changes during creation. If only the added transfer usage prevents the format from working, the swapchain stays native.
+
 This separation is what lets one game frame become several presents without holding the game's thread, and lets the game continue with its next frame while the last one is still waiting for its slot.
 
 ## Which swapchains are managed
@@ -18,6 +20,7 @@ A swapchain that does not meet all of these stays *native*: the layer creates it
 | --- | --- |
 | Colour | See [colour](#colour) |
 | Images | 2 to 8 requested, one layer, exclusive sharing |
+| Alpha | Explicit pre-multiplied and post-multiplied alpha stay native because generated images carry opaque alpha |
 | Usage | At least one of colour attachment, transfer destination and storage. Transfer source, sampled and input attachment are allowed too, anything else is not |
 | Flags | Present ID 2 (0x40), present wait 2 (0x80), present timing (0x200), mutable format (0x4) with a list of view formats that is not empty |
 | Creation chain | The latency node of `VK_NV_low_latency2`, one list of view formats (`VkImageFormatListCreateInfo`) and one list of present modes that contains the swapchain's mode |

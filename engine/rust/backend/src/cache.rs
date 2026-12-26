@@ -28,14 +28,37 @@ fn read(path: &Path) -> Vec<u8> {
 /// Another game may read or replace the file at any time. Give each a
 /// complete one.
 fn replace(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".{}.tmp", process::id()));
-    let temporary = PathBuf::from(name);
-    let result = fs::write(&temporary, data).and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    use std::{
+        io::Write,
+        os::unix::fs::OpenOptionsExt,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for attempt in 0..=32 {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(
+            ".{}.{}.tmp",
+            process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temporary = PathBuf::from(name);
+        match fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+        {
+            Ok(mut file) => {
+                file.write_all(data)?;
+                return fs::rename(temporary, path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 32 => {
+                continue
+            }
+            Err(error) => return Err(error),
+        }
     }
-    result
+    unreachable!()
 }
 
 impl Cache {

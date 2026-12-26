@@ -301,6 +301,36 @@ pub fn make(parent: &OsStr, name: &OsStr) -> Result<(), String> {
     std::io::stdout().write_all(&line).map_err(text)
 }
 
+// Age alone cannot tell whether a newer file was moved in from elsewhere.
+// Only empty work trees on a disposable sandbox mount. Refuse bind mounts
+// of subdirectories, private mounts below a host home and host /tmp.
+fn scratch(mount: u64) -> bool {
+    if std::env::var_os("FGVK_IN_SANDBOX").as_deref() != Some(OsStr::new("1")) {
+        return false;
+    }
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let mut isolated_root = false;
+    let mut disposable = false;
+    for line in mounts.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            return false;
+        };
+        let mut fields = before.split_ascii_whitespace();
+        let id = fields.next().and_then(|v| v.parse::<u64>().ok());
+        let root = fields.nth(2);
+        let point = fields.next();
+        // Bubblewrap pivots into the newroot directory of its own tmpfs.
+        isolated_root |=
+            point == Some("/") && root == Some("/newroot") && after.starts_with("tmpfs ");
+        if root == Some("/") && after.starts_with("tmpfs ") {
+            disposable |= id == Some(mount) && matches!(point, Some("/tmp" | "/repo" | "/work"));
+        }
+    }
+    isolated_root && disposable
+}
+
 pub fn remove(path: &OsStr) -> Result<(), String> {
     let shown = Path::new(path).display();
     let text = |error: Error| format!("{shown}: {error}");
@@ -316,6 +346,11 @@ pub fn remove(path: &OsStr) -> Result<(), String> {
         path: PathBuf::from(path),
     };
     let work = facts(&folder.file, c"", libc::AT_EMPTY_PATH).map_err(text)?;
+    if !scratch(work.mount) {
+        return Err(format!(
+            "{shown}: outside disposable sandbox storage, nothing deleted"
+        ));
+    }
     let mut record = String::new();
     let read = open_below(&folder.file, RECORD, libc::O_RDONLY | libc::O_NONBLOCK)
         .and_then(|file| File::from(file).take(200).read_to_string(&mut record));

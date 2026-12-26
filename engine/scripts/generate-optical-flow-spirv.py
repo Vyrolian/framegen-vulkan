@@ -139,8 +139,8 @@ HEADER = """# SPDX-License-Identifier: GPL-3.0-or-later
 def generate():
     entries = []
     with nullcontext(tempfile.mkdtemp()) as temporary:
-        binary = Path(temporary) / "shader.spv"
         for name, filename, defines in SHADERS:
+            binary = Path(temporary) / f"{name}.spv"
             source = DIRECTORY / f"{filename}.comp"
             target = "vulkan1.3" if name == "aggregate_motion_trust_fp16" else "vulkan1.2"
             subprocess.run([
@@ -178,5 +178,6 @@ if __name__ == "__main__":
             raise SystemExit(f"Stale HUD layers. Run {Path(__file__).name}.")
         check()
     else:
-        layers.write_text(network)
+        if not layers.exists() or layers.read_text() != network:
+            layers.write_text(network)
         generate()

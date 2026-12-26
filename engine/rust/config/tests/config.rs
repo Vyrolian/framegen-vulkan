@@ -20,6 +20,17 @@ fn env<'a>(items: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
 }
 
 #[test]
+fn empty_suffixes_do_not_match_every_program_and_bad_profiles_fail() {
+    for profile in ["profile = [1,2]", "[profile]", "global = false"] {
+        assert!(Config::parse(&format!("version=2\n{profile}")).is_err());
+    }
+    let config =
+        Config::parse("version=2\nprofile=[{active_in=''}, {active_in=['','game']}]").unwrap();
+    assert!(config.entries()[0].active_in.is_empty());
+    assert_eq!(config.entries()[1].active_in, ["game"]);
+}
+
+#[test]
 fn legacy_defaults_and_overrides_are_distinct() {
     let cfg = Config::parse(FIXTURE).unwrap();
     let entries = cfg.entries();

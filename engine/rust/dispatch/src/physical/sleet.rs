@@ -48,6 +48,14 @@ fn wide(
         && (lanes == Lanes::Native || sizes.max_compute_workgroup_subgroups >= 512 / LANES)
 }
 
+// The HUD inference pass shares two arrays of f32vec4 pairs. Input
+// preparation uses 16x16 threads and half_luma writes five storage images.
+fn fits(limits: &vk::PhysicalDeviceLimits) -> bool {
+    limits.max_compute_shared_memory_size >= (400 + 324) * 4 * 8
+        && limits.max_compute_work_group_invocations >= 256
+        && limits.max_per_stage_descriptor_storage_images >= 5
+}
+
 fn shape_ok(shape: &vk::CooperativeMatrixPropertiesKHR<'_>) -> bool {
     [shape.m_size, shape.n_size, shape.k_size] == [16; 3]
         && shape.saturating_accumulation == vk::FALSE
@@ -85,6 +93,9 @@ impl Commands {
                 .push_next(&mut sizes);
             props(caps.handle, &mut all);
             let limits = all.properties.limits;
+            if !fits(&limits) {
+                return None;
+            }
             features(
                 caps.handle,
                 &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut control),
@@ -186,6 +197,29 @@ mod tests {
         assert!(!wide(&limits(511, 1024, 1024), &sizes(16), Lanes::Native));
         assert!(!wide(&limits(1024, 31, 1024), &sizes(16), Lanes::Native));
         assert!(!wide(&limits(1024, 1024, 15), &sizes(16), Lanes::Native));
+    }
+
+    #[test]
+    fn mandatory_resources_are_independent_of_wide_groups() {
+        let limits = vk::PhysicalDeviceLimits {
+            max_compute_shared_memory_size: 23168,
+            max_compute_work_group_invocations: 256,
+            max_per_stage_descriptor_storage_images: 5,
+            ..Default::default()
+        };
+        assert!(fits(&limits));
+        assert!(!fits(&vk::PhysicalDeviceLimits {
+            max_compute_shared_memory_size: 23167,
+            ..limits
+        }));
+        assert!(!fits(&vk::PhysicalDeviceLimits {
+            max_compute_work_group_invocations: 255,
+            ..limits
+        }));
+        assert!(!fits(&vk::PhysicalDeviceLimits {
+            max_per_stage_descriptor_storage_images: 4,
+            ..limits
+        }));
     }
 
     #[test]

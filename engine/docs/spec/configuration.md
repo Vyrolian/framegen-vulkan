@@ -6,7 +6,7 @@ This chapter defines how the renderer finds its profile, which settings it fixes
 
 The path is `FGVK_CONFIG`, or `framegen-vulkan/conf.toml` under the first of `XDG_CONFIG_HOME`, `HOME/.config` and `/etc`. Empty variables count as unset. If `FGVK_ENV` is set, even to nothing, one profile is built from environment variables instead and no file is read.
 
-- `version` must be 2. Unknown keys are ignored.
+- `version` must be 2. Unknown keys are ignored. If present, `global` must be a table and `profile` an array of tables. Empty executable suffixes in `active_in` are ignored.
 - `dll`, `optical_flow` and `allow_fp16` fall back to the `[global]` table, then to their defaults.
 - A value of a wrong type is an error for numbers and falls back to the default for switches and strings.
 - Accepted ranges: `multiplier` 2 to 5, `base_fps_cap` 0 to 1000, `target_output_fps` 0 or 30 to 1000, `flow_scale` 0.25 to 1, `pacing` only `none`. Anything else rejects the whole file.
@@ -21,6 +21,8 @@ The process is identified once by its executable path, by its process name and, 
 3. An `active_in` entry that the Windows executable path ends with.
 4. An `active_in` entry equal to the process name.
 5. The name in `FGVK_PROFILE_FALLBACK`, or the default profile if `FGVK_USE_DEFAULT_PROFILE` is 1.
+
+The launcher looks for a neighbouring executable in a Steam game directory only when the command names an excluded launcher. Profiles that request native image count compatibility skip DLL preflight.
 
 The layer stays native, which means that it forwards everything unchanged, if there is no profile, if the profile is not provisioned or asks for image count compatibility, or if it selects Lossless Scaling without a DLL. [Recording alone](diagnostics.md#only-watching) needs no DLL, so the launcher skips its check and the layer accepts a missing DLL in that case.
 
@@ -70,7 +72,7 @@ At most one replacement exists. Every present that generates polls it:
 
 1. **Waiting.** A new shape waits 500 ms, so that a moving slider does not build a generator for each step. An edit back to the running shape drops it. A further edit to the same shape updates it, a different shape starts again.
 2. **Building.** The new generator is built on the presenting thread, next to the old one. If that fails, the old one goes on, and the next try is after 5 s.
-3. **Draining.** From here on frames are shown without generated outputs, until the worker has no outstanding batch, the compute timeline has passed the last release, and the old generator's own work is complete.
+3. **Draining.** From here on frames are shown without generated outputs, until the worker has no outstanding batch, both the copy and private timelines have passed their last releases, and the old generator's own work is complete.
 4. **Taking over.** The old generator is freed, the held back fields apply, the epoch counts up, the set index starts at zero, the pacer is cleared and three sources feed the new history.
 
 The worker drops its recorded copy commands when it sees a new epoch.

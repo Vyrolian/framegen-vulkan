@@ -24,6 +24,8 @@ def problems():
             point, options = left.split()[4:6]
             kind = right.split()[0]
             if point == "/repo":
+                if kind != "tmpfs":
+                    yield "the checkout must be on a private tmpfs"
                 copies += 1
             elif "ro" not in options.split(",") and kind not in ALLOWED and not point.startswith("/dev/"):
                 yield f"{point} ({kind}) can be written to"

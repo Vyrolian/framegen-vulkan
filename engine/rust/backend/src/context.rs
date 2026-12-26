@@ -420,16 +420,24 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        // The caller frees the exchange next, so the last batch must finish.
         let latest = self.pending.into_iter().max().unwrap_or(0);
-        let mut reported = false;
-        while !self.lost && matches!(self.wait(latest, BUDGET), Ok(false)) {
-            if !reported {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "framegen-vulkan: waiting for a busy generation context"
-                );
-                reported = true;
+        if !self.lost && latest != 0 {
+            match self.wait(latest, Duration::from_secs(2)) {
+                Ok(true) => {}
+                Err(error) if error.status == vk::Result::ERROR_DEVICE_LOST => {}
+                _ => {
+                    // Neither a timeout nor a host failure proves completion.
+                    // Keep the command pool and all objects its commands use.
+                    std::mem::forget(std::mem::replace(
+                        &mut self.resources,
+                        Resources::new(&self.device),
+                    ));
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "framegen-vulkan: keeping busy generation resources"
+                    );
+                    return;
+                }
             }
         }
         // SAFETY: all work that used these commands has finished.

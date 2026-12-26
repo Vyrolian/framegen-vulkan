@@ -98,6 +98,7 @@ pub(super) enum Event {
         at: u64,
     },
     Source(Tag, Frame),
+    Identify(Tag, Frame),
     Output(Tag, vk::PresentModeKHR),
     Skipped(Tag, usize, Skip),
     Requested(Tag, u64),
@@ -375,7 +376,10 @@ impl Window {
 /// Everything the writer thread owns.
 #[derive(Default)]
 struct Readings {
-    latency: Latency,
+    // Markers arrive before the first source identifies its context.
+    markers: VecDeque<Marker>,
+    latencies: VecDeque<Box<Latency>>,
+    selected: u64,
     current: Vec<Window>,
     pending: String,
     finished: VecDeque<String>,
@@ -384,6 +388,31 @@ struct Readings {
 }
 
 impl Readings {
+    fn source(&mut self, tag: Tag, frame: Frame) {
+        let mut latency = self
+            .latencies
+            .iter()
+            .position(|l| l.context == tag.context)
+            .and_then(|index| self.latencies.remove(index))
+            .unwrap_or_default();
+        if frame.reflex != 0 {
+            if let Some(index) = self
+                .markers
+                .iter()
+                .position(|m| m.swapchain == frame.swapchain && m.id == frame.reflex)
+            {
+                let marker = self.markers.remove(index).unwrap();
+                latency.simulation(marker.swapchain, marker.id, marker.at);
+            }
+        }
+        latency.source(tag, frame);
+        // Keep short-lived auxiliary swapchains from retaining unbounded history.
+        if self.latencies.len() == 8 {
+            self.latencies.pop_front();
+        }
+        self.latencies.push_back(latency);
+    }
+
     fn window(&mut self, context: u64) -> &mut Window {
         let index = self.current.iter().position(|w| w.context == context);
         let index = index.unwrap_or_else(|| {
@@ -404,9 +433,25 @@ impl Readings {
 
     fn apply(&mut self, event: Event, now: u64) {
         match event {
-            Event::Simulation { swapchain, id, at } => self.latency.simulation(swapchain, id, at),
+            Event::Simulation { swapchain, id, at } => {
+                if let Some(old) = self
+                    .markers
+                    .iter_mut()
+                    .find(|m| m.swapchain == swapchain && m.id == id)
+                {
+                    if old.at != at {
+                        old.at = 0;
+                    }
+                } else {
+                    if self.markers.len() == HISTORY {
+                        self.markers.pop_front();
+                    }
+                    self.markers.push_back(Marker { swapchain, id, at });
+                }
+            }
+            Event::Identify(tag, frame) => self.source(tag, frame),
             Event::Source(tag, frame) => {
-                self.latency.source(tag, frame);
+                self.source(tag, frame);
                 let window = self.window(tag.context);
                 window.sources += 1;
                 window.multiplier = frame.multiplier;
@@ -438,7 +483,10 @@ impl Readings {
                 refresh,
                 flags,
             } => {
-                self.latency.presented(tag, request, at, now);
+                if let Some(latency) = self.latencies.iter_mut().find(|l| l.context == tag.context)
+                {
+                    latency.presented(tag, request, at, now);
+                }
                 self.line(format_args!(
                     "event=presented feedback={} presented_ns={at} refresh_ns={refresh} flags={flags}",
                     request.id
@@ -458,6 +506,7 @@ impl Readings {
             .filter(|w| w.sources != 0)
             .max_by_key(|w| (w.sources, w.context));
         if let Some(window) = busiest {
+            self.selected = window.context;
             let mut lines = std::mem::take(&mut self.pending);
             lines.push_str(&window.summary(elapsed));
             if self.finished.len() == WINDOWS {
@@ -469,7 +518,15 @@ impl Readings {
             return None;
         }
         let mut out = String::new();
-        self.latency.write(&mut out, now);
+        if let Some(latency) = self
+            .latencies
+            .iter_mut()
+            .find(|l| l.context == self.selected)
+        {
+            latency.write(&mut out, now);
+        } else {
+            Latency::default().write(&mut out, now);
+        }
         if now - self.last >= 2 * SECOND {
             out.push_str("fgvk-live-idle\n");
         } else {
@@ -643,10 +700,30 @@ mod tests {
             r.apply(Event::Output(tag(5, source, 0), MAILBOX), 0);
         }
         r.apply(Event::Source(tag(6, 1, 0), frame(0, 2)), 0);
+        r.apply(
+            Event::Simulation {
+                swapchain: vk::SwapchainKHR::null(),
+                id: 92,
+                at: 9 * MS,
+            },
+            0,
+        );
+        r.apply(Event::Identify(tag(5, 3, 0), frame(92, 2)), 0);
+        r.apply(
+            Event::Presented {
+                tag: tag(5, 3, 0),
+                request: REQUEST,
+                at: 12 * MS,
+                refresh: 0,
+                flags: 0,
+            },
+            2 * SECOND,
+        );
         r.apply(Event::Skipped(tag(5, 3, 0), 1, Skip::Replaced), 0);
         r.apply(Event::Requested(tag(5, 3, 1), 40), 0);
         r.apply(Event::Discarded(40), 0);
         let text = r.snapshot(3 * SECOND).unwrap();
+        assert!(text.contains("simulation real 6.0000 6.0000"), "{text}");
         assert!(text.contains("context=5 ") && !text.contains("context=6 "));
         assert!(text.contains(" window_ms=1000.000 sources=3 output_attempts=6 "));
         assert!(text.contains(" generated_skip_mailbox=1 "));

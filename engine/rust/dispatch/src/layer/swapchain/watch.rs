@@ -59,6 +59,7 @@ struct Output {
     ordinal: u64,
     /// Generated images since the last real one. They belong to the next.
     generated: usize,
+    unidentified: Option<Frame>,
 }
 
 struct Watched {
@@ -95,6 +96,7 @@ impl Swapchains {
                 trace,
                 ordinal: 0,
                 generated: 0,
+                unidentified: None,
             }),
         }));
     }
@@ -140,17 +142,24 @@ impl Output {
         call: impl FnOnce() -> Status,
     ) -> Status {
         self.ordinal += 1;
+        let id = if reflex != 0 { reflex } else { image.id };
         if self.generated == 0 {
             let entered = monotonic();
             let frame = Frame {
                 entered,
-                reflex: if reflex != 0 { reflex } else { image.id },
+                reflex: id,
                 swapchain: watched.handle,
                 multiplier: 0,
                 mode: watched.mode,
                 ..Frame::default()
             };
+            self.unidentified = (id == 0).then_some(frame);
             self.trace.source_at(entered, frame);
+        } else if id != 0 {
+            if let Some(mut frame) = self.unidentified.take() {
+                frame.reflex = id;
+                self.trace.identify(frame);
+            }
         }
         self.generated = if image.generated {
             self.generated + 1

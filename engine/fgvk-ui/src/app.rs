@@ -51,7 +51,7 @@ pub struct App {
     selected: usize,
     status: Status,
     name_edit: Option<NameEdit>,
-    confirm_delete: bool,
+    confirm_delete: Option<ProfileKey>,
     fps_memory: FpsMemory,
     /// Slider drafts exist only while a drag is in progress.
     fps_slider: Option<i64>,
@@ -101,7 +101,7 @@ impl App {
             selected: 0,
             status: Status::Idle,
             name_edit: None,
-            confirm_delete: false,
+            confirm_delete: None,
             fps_memory: FpsMemory::default(),
             fps_slider: None,
             fps_text: None,
@@ -143,7 +143,7 @@ impl App {
 
     fn select(&mut self, index: usize) {
         self.selected = index;
-        self.confirm_delete = false;
+        self.confirm_delete = None;
         self.name_edit = None;
         self.clear_profile_drafts();
     }
@@ -171,7 +171,7 @@ impl App {
             text,
             focus: true,
         });
-        self.confirm_delete = false;
+        self.confirm_delete = None;
     }
 
     fn content(&mut self, ui: &mut Ui) {
@@ -324,7 +324,7 @@ impl App {
             self.open_name_editor(NameTarget::Rename(key), name);
         }
         if delete_clicked {
-            self.confirm_delete = true;
+            self.confirm_delete = profiles.get(self.selected).map(|p| p.key.clone());
         }
     }
 
@@ -383,14 +383,16 @@ impl App {
     }
 
     fn delete_confirm(&mut self, ui: &mut Ui, profiles: &[Profile]) {
-        if !self.confirm_delete {
-            return;
-        }
-        let Some(profile) = profiles.get(self.selected) else {
-            self.confirm_delete = false;
+        let Some(key) = self.confirm_delete.clone() else {
             return;
         };
-        let key = profile.key.clone();
+        if profiles
+            .get(self.selected)
+            .is_none_or(|profile| profile.key != key)
+        {
+            self.confirm_delete = None;
+            return;
+        }
         let palette = theme::current(ui.ctx());
         let (delete, cancel) = ui
             .horizontal(|ui| {
@@ -410,7 +412,7 @@ impl App {
             }
             self.report(result);
         } else if cancel {
-            self.confirm_delete = false;
+            self.confirm_delete = None;
         }
     }
 
@@ -475,6 +477,9 @@ impl eframe::App for App {
         if !self.has_pending() {
             if self.config.changed_on_disk() {
                 self.config.reload();
+                self.confirm_delete = None;
+                self.picker = None;
+                self.restored = false;
             }
             if self.launcher.changed_on_disk() {
                 self.launcher.reload();

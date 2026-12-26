@@ -435,7 +435,13 @@ impl Drop for Output {
                 let wait = vk::SemaphoreWaitInfo::default()
                     .semaphores(slice::from_ref(&self.completed))
                     .values(slice::from_ref(&state.point));
-                let _ = d.wait_semaphores(&wait, u64::MAX);
+                match d.wait_semaphores(&wait, 2_000_000_000) {
+                    Ok(()) | Err(Status::ERROR_DEVICE_LOST) => {}
+                    Err(error) => {
+                        log!("framegen-vulkan: DMA-BUF completion unknown ({error:?}), retaining Vulkan resources");
+                        return;
+                    }
+                }
             }
             for slot in self.slots.drain(..) {
                 drop(slot.buffer);

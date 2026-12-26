@@ -58,7 +58,7 @@ void fitPanel(int side){
         vec2 sum=vec2(0.),signs=vec2(0.),top=vec2(0.),topSign=vec2(0.);
         [[unroll]] for(int i=0;i<16;i++){
             vec2 uv=vec2(x,i*90+45)/vec2(2560,1440);
-            vec4 a=textureGather(first,uv,1),b=textureGather(last,uv,1);
+            vec4 a=gatherCurve(textureGather(first,uv,1)),b=gatherCurve(textureGather(last,uv,1));
             vec2 l=vec2(a.w,b.w),r=vec2(a.z,b.z);
             vec2 d=r-l;
             if(i==8){top=sum;topSign=signs;}

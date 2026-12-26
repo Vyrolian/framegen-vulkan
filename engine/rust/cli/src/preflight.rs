@@ -88,6 +88,7 @@ fn profile<'a>(
     }
     let inside = words
         .iter()
+        .filter(|word| identity(word).excluded())
         .filter_map(|word| game_folder(word))
         .flat_map(|folder| programs(&folder))
         .find_map(|path| named(path.to_str()?));
@@ -127,7 +128,10 @@ pub fn problem(
 ) -> Option<(String, String)> {
     let entry = profile(config, command, get)?;
     let profile = entry.profile();
-    if !profile.startup.provisioned || profile.resources.optical_flow {
+    if !profile.startup.provisioned
+        || profile.startup.image_compatibility
+        || profile.resources.optical_flow
+    {
         return None;
     }
     fault(entry.dll()).map(|fault| (entry.name.clone(), fault))
@@ -181,6 +185,8 @@ optical_flow = false
         assert!(missing.ends_with("/nonexistent/Lossless.dll"));
         let (_, unset) = check(CONFIG, &["/g/Unset.exe"], None).unwrap();
         assert!(unset.starts_with("No Lossless.dll"));
+        let native = format!("{CONFIG}swapchain_image_count_compatibility = true\n");
+        assert!(check(&native, &["Unset.exe"], None).is_none());
     }
 
     #[test]
@@ -210,6 +216,10 @@ dll = '/dev/null'
         assert_eq!(faulty(&[launcher], None), None);
         fs::write(game.join("bin/x64/Game.exe"), "").unwrap();
         assert_eq!(faulty(&[launcher], None).as_deref(), Some("lossless"));
+        assert_eq!(
+            faulty(&[game.join("Other.exe").to_str().unwrap()], None),
+            None
+        );
         // Without a Steam library around it, nothing else is searched.
         let outside = root.join("Setup.exe");
         assert_eq!(faulty(&[outside.to_str().unwrap()], None), None);

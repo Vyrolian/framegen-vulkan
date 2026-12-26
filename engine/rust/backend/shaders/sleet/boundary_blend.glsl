@@ -51,6 +51,12 @@ BlendContext blendContext(vec2 local,float hud,float labelWeight,float covered,b
 // Compare pixels at the same phase in each quadrant. Every lane must
 // participate even if the screen lock will discard its correction.
 vec4 regionMean(vec4 x){
+    // Partial tiles and the final round may skip a quadrant. All four
+    // partners must participate in both shuffles.
+    if(!SAME){
+        uint lanes=subgroupOr(1u<<gl_SubgroupInvocationID);
+        if(((lanes>>(gl_SubgroupInvocationID&~3u))&15u)!=15u)return x;
+    }
     x+=subgroupShuffleXor(x,1);
     return .25*(x+subgroupShuffleXor(x,2));
 }

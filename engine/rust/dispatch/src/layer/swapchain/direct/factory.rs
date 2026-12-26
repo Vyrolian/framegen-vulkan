@@ -366,7 +366,11 @@ impl Factory {
         {
             return Err(UNSUPPORTED);
         }
-        if app.image_array_layers != 1
+        // Generated pictures carry opaque alpha.
+        if app.composite_alpha.intersects(
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+                | vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        ) || app.image_array_layers != 1
             || app.flags.as_raw() & !flags != 0
             || app.image_sharing_mode != vk::SharingMode::EXCLUSIVE
             || !drawable(app.image_usage)
@@ -391,7 +395,11 @@ impl Factory {
         // SAFETY: the original creation chain and all its arrays remain
         // live through publication. Only owned modes enter the mapping.
         let modes = unsafe { output::id::declared_modes(app)? };
-        self.support.check(app)?;
+        self.support.check(app).map_err(|status| match status {
+            // Extra transfer usage is a layer requirement alone.
+            Status::ERROR_FORMAT_NOT_SUPPORTED => UNSUPPORTED,
+            other => other,
+        })?;
         Ok(modes)
     }
 
@@ -459,27 +467,29 @@ impl Factory {
         let pool =
             unsafe { Pool::create(self.source_count(app), self.private.clone(), None, commands)? };
         let mut resources = Storage::default();
-        let setup = resources.allocate(self, state, handle, app).and_then(|()| {
-            let registration = self
-                .layouts
-                .track_with_usage(&resources.sources, app.image_usage)?;
-            let images = wsi::Images::new(&pool, resources.sources.clone().into_boxed_slice())?;
-            let schedule = self
-                .group_size
-                .map(|size| Scheduled::new(size, self.families.caller))
-                .transpose()?;
-            let worker = if self.deferred && schedule.is_none() {
-                let queue = self.private.clone();
-                let releases = pool.clone();
-                let present = state.lower.present;
-                Some(Worker::start(move |request| {
-                    request.on_private(&queue, &releases, present, None)
-                })?)
-            } else {
-                None
-            };
-            Ok((registration, images, worker, schedule))
-        });
+        let setup = resources
+            .allocate(self, state, handle, app, pool.count())
+            .and_then(|()| {
+                let registration = self
+                    .layouts
+                    .track_with_usage(&resources.sources, app.image_usage)?;
+                let images = wsi::Images::new(&pool, resources.sources.clone().into_boxed_slice())?;
+                let schedule = self
+                    .group_size
+                    .map(|size| Scheduled::new(size, self.families.caller))
+                    .transpose()?;
+                let worker = if self.deferred && schedule.is_none() {
+                    let queue = self.private.clone();
+                    let releases = pool.clone();
+                    let present = state.lower.present;
+                    Some(Worker::start(move |request| {
+                        request.on_private(&queue, &releases, present, None)
+                    })?)
+                } else {
+                    None
+                };
+                Ok((registration, images, worker, schedule))
+            });
         let (registration, images, worker, schedule) = match setup {
             Ok(data) => data,
             Err(error) => {

@@ -148,10 +148,10 @@ log_gpu_cost = 0
 - `disable_steam_overlay`: on by default; it may reduce stutter but disables Steam's in-game overlay and FPS counter and may affect Steam Input.
 - `enable_zink`: runs OpenGL through Vulkan.
 - `force_alsa_audio`: changes the audio path for compatibility problems.
-- `log_pacing`: light pacing summaries; exports `FGVK_PACING_PROFILE=1`.
-- `log_trace`: detailed trace of every present, acquire and wait, with a larger file; exports `FGVK_PACING_PROFILE_TRACE=1`.
-- `log_wayland`: compositor presentation feedback; exports `FGVK_PACING_PROFILE_WAYLAND=1`.
-- `log_gpu_cost`: frame-generation GPU time, which does not change pacing; exports `FGVK_PACING_PROFILE_GPU_SPLIT=1` and `FGVK_PACING_PROFILE=1`.
+- `log_pacing` enables the [Rust pacing trace](spec/diagnostics.md#trace) with `FGVK_PACING_PROFILE=1`.
+- `log_trace` enables the same trace and keeps `FGVK_PACING_PROFILE_TRACE=1` for older renderers.
+- `log_wayland` enables the trace with compositor presentation feedback through `FGVK_PACING_PROFILE_WAYLAND=1`.
+- `log_gpu_cost` enables the trace with GPU timestamps for output copies through `FGVK_PACING_PROFILE_GPU_SPLIT=1`.
 
 **Live readings** work with the Rust renderer. **Capture analyzer** reads only pacing logs from before 2.0.0, when the renderer was written in C++.
 

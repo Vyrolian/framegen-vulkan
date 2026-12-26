@@ -9,12 +9,12 @@ const LOGGING: [(Switch, &str, &str); 4] = [
     (
         Switch::Pacing,
         "Pacing log",
-        "Records FPS, presentation timing, latency and skipped frames when available.",
+        "Records presentation timing, source IDs and waits when available.",
     ),
     (
         Switch::Trace,
         "Detailed trace",
-        "Every present, acquire and wait. Larger file.",
+        "Also enables the pacing log. The Rust renderer records the same events with either switch.",
     ),
     (
         Switch::Wayland,
@@ -24,7 +24,7 @@ const LOGGING: [(Switch, &str, &str); 4] = [
     (
         Switch::GpuCost,
         "GPU cost",
-        "Frame-generation GPU time. Does not change pacing.",
+        "Records GPU timestamps for output copies.",
     ),
 ];
 

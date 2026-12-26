@@ -22,6 +22,10 @@ layout(binding=48,rgba16f) uniform image2D outputChoice;
 
 // Positions count in units of a 2560x1440 picture at every size, see picture.glsl.
 const vec2 units=vec2(2560.,1440.);
+vec4 gatherCurve(vec4 values){
+    if(CURVE==0)return values;
+    return vec4(toCurve(values.xyz),toCurve(values.www).x);
+}
 vec3 readA(vec2 p){return LOOK(first,p/units);}
 vec3 readC(vec2 p){return LOOK(last,p/units);}
 
@@ -66,10 +70,10 @@ float min4(vec4 x){return min(min(x.x,x.y),min(x.z,x.w));}
 // need the persistent tint in cells with two-axis gradient agreement.
 void colourEdges(vec2 uv,out vec4 a,out vec4 b,out vec4 ca,out vec4 cb,
                  out vec4 crossTerm,out vec4 squares,out vec4 tintFloor){
-    a=textureGather(first,uv,1);
-    b=textureGather(last,uv,1);
-    vec4 redA=textureGather(first,uv,0),redB=textureGather(last,uv,0);
-    vec4 blueA=textureGather(first,uv,2),blueB=textureGather(last,uv,2);
+    a=gatherCurve(textureGather(first,uv,1));
+    b=gatherCurve(textureGather(last,uv,1));
+    vec4 redA=gatherCurve(textureGather(first,uv,0)),redB=gatherCurve(textureGather(last,uv,0));
+    vec4 blueA=gatherCurve(textureGather(first,uv,2)),blueB=gatherCurve(textureGather(last,uv,2));
     vec4 ga=a-a.yzwx,gb=b-b.yzwx;
     // Opposite sides of a gather measure the same spatial axis.
     // Subtract green so achromatic motion cannot vote for coloured ink.
@@ -250,9 +254,9 @@ void zoomLayers(float scale){
     vec4 verticalStats=vec4(0.),horizontalStats=vec4(0.);
     for(int i=0;i<24;i++){
         vec2 p=center+vec2(i%6*5-12,i/6*6-9);
-        vec4 a=textureGather(first,p*inv,1);
-        vec4 b=textureGather(last,(p+vertical)*inv,1);
-        vec4 c=textureGather(last,(p+horizontal)*inv,1);
+        vec4 a=gatherCurve(textureGather(first,p*inv,1));
+        vec4 b=gatherCurve(textureGather(last,(p+vertical)*inv,1));
+        vec4 c=gatherCurve(textureGather(last,(p+horizontal)*inv,1));
         a-=a.yzwx;b-=b.yzwx;c-=c.yzwx;
         verticalStats+=vec4(dot(a,b),dot(a,a),dot(b,b),0.);
         horizontalStats+=vec4(dot(a,c),dot(a,a),dot(c,c),0.);
@@ -266,7 +270,7 @@ void zoomLayers(float scale){
     if(lane<24){
         vec2 p=center+vec2(lane%6*5-12,lane/6*6-9);
         vec2 middle=.5*units;
-        vec4 a=textureGather(first,p*inv,1),b;
+        vec4 a=gatherCurve(textureGather(first,p*inv,1)),b;
         for(int i=0;i<4;i++){
             vec2 q=p+vec2(i==1 || i==2 ? .5 : -.5,i<2 ? .5 : -.5);
             b[i]=LOOK(last,(middle+(q-middle)*(1.-scale)/(1.+scale))*inv).g;
@@ -301,8 +305,8 @@ void localLayer(){
     float support=0.,miss=0.;
     for(int k=0;k<24;k++){
         vec2 q=p+vec2(k%6*12-30,k/6*20-30);
-        vec4 a=textureGather(first,(q+aStep)*inv,1);
-        vec4 b=textureGather(last,(q+bStep)*inv,1);
+        vec4 a=gatherCurve(textureGather(first,(q+aStep)*inv,1));
+        vec4 b=gatherCurve(textureGather(last,(q+bStep)*inv,1));
         vec4 l=a-a.yzwx,r=b-b.yzwx;
         float hit=dot(l,r);
         float err=dot(l-r,l-r);
@@ -356,7 +360,7 @@ void panMarks(ivec2 at,ivec2 mid,int lane,int tile,float consensus){
     vec3 total=subgroupAdd(vec3(hint*w,w));
     vec2 cam=total.xy/max(1.,total.z);
     vec2 cellUV=vec2(mid+ivec2((lane%16)*2-15,(lane/16)*4-7))/vec2(2560.,1440.);
-    vec4 quad=textureGather(first,cellUV,1);
+    vec4 quad=gatherCurve(textureGather(first,cellUV,1));
     float energy=subgroupMax(max4(quad)>.78 ? max4(quad)-min4(quad) : 0.);
     if(gl_SubgroupInvocationID==0u)lineSupport[gl_SubgroupID]=vec3(0.,energy,0.);
     barrier();
@@ -568,7 +572,7 @@ float fixedMarks(vec2 at,vec2 motion,int lane){
     for(int i=0;i<8;i++){
         int k=lane+32*i;
         vec2 p=floor(at)+(vec2(k%16,k/16)-7.5)*2.;
-        vec4 a=textureGather(first,p*inv,1),b=textureGather(last,p*inv,1);
+        vec4 a=gatherCurve(textureGather(first,p*inv,1)),b=gatherCurve(textureGather(last,p*inv,1));
         float x=dot(vec2(a.y+a.z-a.x-a.w,a.x+a.y-a.w-a.z),dir),y=dot(vec2(b.y+b.z-b.x-b.w,b.x+b.y-b.w-b.z),dir);
         float peak=max(abs(x),abs(y));
         if(peak>.05)sum+=vec2(1.,float(abs(x-y)<.5*peak));

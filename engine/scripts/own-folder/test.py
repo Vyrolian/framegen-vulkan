@@ -233,7 +233,7 @@ def swap(precious):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "swap":
         swap(sys.argv[2])
-    elif os.environ.get("FGVK_IN_SANDBOX") == "1":
+    elif __file__ == INSIDE and len(sys.argv) == 1:
         sys.exit(inside())
     else:
         sys.exit(outside(sys.argv[1]))

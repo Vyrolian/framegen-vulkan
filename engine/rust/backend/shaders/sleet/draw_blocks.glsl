@@ -21,6 +21,9 @@ bool openBlock(int round){
     ivec2 origin=ivec2(gl_WorkGroupID.xy)*ivec2(64,16);
     int lane=int(gl_LocalInvocationIndex);
     if(SAME){
+#ifndef SLEET_FAST
+        lane=int(gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID);
+#endif
         // Consecutive sets of four lanes cover one 4x4 recovery cell.
         // Each subgroup still covers 16x8 pixels, with two per axis per lane.
         block=origin+ivec2((lane&1)+2*((lane/4)%4)+8*(lane/32%4),(lane/2)%2+(lane/16%2)*2+lane/128*4)*2;

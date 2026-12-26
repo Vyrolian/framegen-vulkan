@@ -639,12 +639,14 @@ mod tests {
 
     #[test]
     fn held_window_stays_with_the_segment_it_was_measured_in() {
-        let mut capture = Capture::default();
-        capture.windows = [230, 230, 230, 230, 230, 80]
-            .iter()
-            .enumerate()
-            .map(|(second, &sources)| fg_off_window(second as u64, sources))
-            .collect();
+        let mut capture = Capture {
+            windows: [230, 230, 230, 230, 230, 80]
+                .iter()
+                .enumerate()
+                .map(|(second, &sources)| fg_off_window(second as u64, sources))
+                .collect(),
+            ..Default::default()
+        };
         let mut settings_change = fg_off_window(6, 60);
         settings_change.multiplier = 2;
         capture.windows.push(settings_change);

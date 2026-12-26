@@ -11,8 +11,13 @@ ivec2 quadOrigin(){return ivec2(gl_GlobalInvocationID.xy)*2;}
 ivec2 corner(int k){return ivec2(k&1,k>>1);}
 vec3 readSource(int slot,ivec2 p){
     p=clamp(p,ivec2(0),ivec2(WIDTH,HEIGHT)-1);
-    return toCurve(slot==0?texelFetch(sampler2D(originalA,pointSampler),p,0).rgb:
-                           texelFetch(sampler2D(originalB,pointSampler),p,0).rgb);
+    vec3 inputColor=slot==0?texelFetch(sampler2D(originalA,pointSampler),p,0).rgb:
+                           texelFetch(sampler2D(originalB,pointSampler),p,0).rgb;
+#ifdef HIGH_PRECISION
+    // Floating point SDR can exceed the range used to bound the network.
+    if(CURVE==0)return clamp(inputColor,0.,1.);
+#endif
+    return toCurve(inputColor);
 }
 
 #ifndef DETECT

@@ -372,7 +372,15 @@ fn read(queue: &mut EventQueue<Events>, events: &mut Events, stop: &OwnedFd) {
         if queue.dispatch_pending(events).is_err() {
             return;
         }
-        let _ = queue.flush();
+        let blocked = match queue.flush() {
+            Ok(()) => false,
+            Err(wayland_client::backend::WaylandError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                true
+            }
+            Err(_) => return,
+        };
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
@@ -382,6 +390,9 @@ fn read(queue: &mut EventQueue<Events>, events: &mut Events, stop: &OwnedFd) {
                 events: libc::POLLIN,
                 revents: 0,
             });
+        if blocked {
+            waits[0].events |= libc::POLLOUT;
+        }
         // SAFETY: both descriptors and the array live through the call. Other
         // threads may read the socket first, which wakes every reader.
         let ready = unsafe { libc::poll(waits.as_mut_ptr(), 2, -1) };
@@ -393,6 +404,9 @@ fn read(queue: &mut EventQueue<Events>, events: &mut Events, stop: &OwnedFd) {
                 continue;
             }
             return;
+        }
+        if waits[0].revents == libc::POLLOUT {
+            continue;
         }
         match guard.read() {
             Ok(_) => {}

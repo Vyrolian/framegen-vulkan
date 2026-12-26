@@ -110,10 +110,10 @@ These keys live in `${XDG_CONFIG_HOME:-$HOME/.config}/framegen-vulkan/launcher.c
 | `force_alsa_audio` | `0` | Changes the audio path for compatibility problems. |
 | `disable_hdr_exposure` | Not written | Retired. `0` or `1` is still accepted and ignored. |
 | `live_readings` | `0` | Exports `FGVK_LIVE_READINGS=1` for the Live panel. |
-| `log_pacing` | `0` | Exports `FGVK_PACING_PROFILE=1`: light pacing summaries. |
-| `log_trace` | `0` | Exports `FGVK_PACING_PROFILE_TRACE=1`: every present, acquire and wait. Larger file. |
-| `log_wayland` | `0` | Exports `FGVK_PACING_PROFILE_WAYLAND=1`: compositor presentation feedback. |
-| `log_gpu_cost` | `0` | Exports `FGVK_PACING_PROFILE_GPU_SPLIT=1` and `FGVK_PACING_PROFILE=1`: frame-generation GPU time. Does not change pacing. |
+| `log_pacing` | `0` | Enables the [Rust pacing trace](spec/diagnostics.md#trace) with `FGVK_PACING_PROFILE=1`. |
+| `log_trace` | `0` | Enables the same trace and exports `FGVK_PACING_PROFILE_TRACE=1` for older renderers. |
+| `log_wayland` | `0` | Enables tracing and requests compositor feedback with `FGVK_PACING_PROFILE_WAYLAND=1`. |
+| `log_gpu_cost` | `0` | Enables tracing and records GPU timestamps for output copies with `FGVK_PACING_PROFILE_GPU_SPLIT=1`. |
 | `log_present` | Not written | Retired. `0` or `1` is still accepted and ignored. |
 
 A live readings or logging key exports its variable only when the caller has not already set that variable, so a value in the launch options always wins, including `=0`. The Logging section of the `fgvk` settings window writes the four `log_*` keys.

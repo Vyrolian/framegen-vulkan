@@ -3,6 +3,7 @@
 # Copyright (C) 2026 Vyrolian
 # Run after stage-renderer.sh. Keep the compositor outside the layer chain.
 set -euo pipefail
+python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/../../scripts/sandbox-check.py" /usr/bin/true
 ulimit -c 0
 cd "$(dirname "$0")"
 export CARGO_TARGET_DIR="$PWD/target"

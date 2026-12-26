@@ -190,6 +190,7 @@ pub(super) struct Producer {
     ahead: usize,
     ids: Arc<Delivery>,
     pub stopping: Arc<AtomicBool>,
+    pub draining: Arc<AtomicBool>,
 }
 
 impl Producer {
@@ -218,6 +219,7 @@ impl Producer {
             ahead: 0,
             ids,
             stopping: d.resources.stopping.clone(),
+            draining: d.resources.draining.clone(),
         }
     }
 
@@ -320,11 +322,17 @@ impl Producer {
         self.mode = mode;
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
         self.live.token.begin_present();
+        let marker = self.live.take_marker();
         let turn = self.live.reserve(
             &self.owner.device,
             true,
             resample,
-            Handed { at, blocked, work },
+            Handed {
+                at,
+                blocked,
+                work,
+                marker,
+            },
         );
         self.owner.feed.follow(call.queue, turn.delayed);
         // Recorded before any sleep below. The game may already wait on it.
@@ -348,7 +356,7 @@ impl Producer {
             self.published[set].store(end, Ordering::Release);
         }
         let frame = if self.trace {
-            self.live.frame(swapchain, mode, entered)
+            self.live.frame(swapchain, mode, entered, marker)
         } else {
             Frame::default()
         };
@@ -450,7 +458,10 @@ impl Producer {
                 &self.owner,
                 self.extent,
                 self.sources[job.index() as usize],
-                Previous::Ring { pending, release },
+                Previous::Ring {
+                    pending,
+                    pool: &self.pool,
+                },
                 None,
                 Some(&mut caller),
             );

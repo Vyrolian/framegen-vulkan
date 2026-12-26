@@ -295,23 +295,29 @@ fi
 git push "$release_remote" "$release_branch"
 git push "$release_remote" "$tag"
 
-if gh release view "$tag" --repo "$release_repository" >/dev/null 2>&1; then
-    node "$repository_root/scripts/upload-release-assets.mjs" \
-        "$release_repository" "$tag" \
-        "$archive" "$arch_package" "$flatpak_archive"
-    gh release edit "$tag" \
-        --repo "$release_repository" \
-        --title "framegen-vulkan v$version" \
-        --notes-file "$notes_file" \
-        --latest
-else
-    gh release create "$tag" "$archive" "$arch_package" "$flatpak_archive" \
-        --repo "$release_repository" \
-        --title "framegen-vulkan v$version" \
-        --latest \
-        --notes-file "$notes_file" \
-        --verify-tag
-fi
+# Only the tag workflow creates the release. Wait for its verified zip
+# before appending the separately checked native, Arch and Flatpak archives.
+zip="framegen-vulkan-$tag.zip"
+deadline=$((SECONDS + 10800))
+while :; do
+    assets="$(gh release view "$tag" --repo "$release_repository" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+    if grep -Fxq "$zip" <<< "$assets" && grep -Fxq "$zip.sha256" <<< "$assets"; then
+        break
+    fi
+    if ((SECONDS >= deadline)); then
+        echo "The tag workflow has not published $zip and its checksum. Check release-build before resuming." >&2
+        exit 1
+    fi
+    sleep 30
+done
+node "$repository_root/scripts/upload-release-assets.mjs" \
+    "$release_repository" "$tag" \
+    "$archive" "$arch_package" "$flatpak_archive"
+gh release edit "$tag" \
+    --repo "$release_repository" \
+    --title "framegen-vulkan v$version" \
+    --notes-file "$notes_file" \
+    --latest
 
 release_metadata_paths=(
     engine/renderer-release.json

@@ -89,7 +89,7 @@ else                       -> no generated frames
 
 Sleet is the only built-in model. It takes every size, every encoding and one to four outputs. If the device cannot run it, the game gets a native swapchain and the log says why. The same happens to a live change to it: the running model stays.
 
-**Sleet is supported** on a device of any vendor with Vulkan 1.3 whose compute stage supports basic, arithmetic, shuffle and relative shuffle operations in subgroups of 32. The shaders count on exactly 32 invocations:
+**Sleet is supported** on a device of any vendor with Vulkan 1.3 whose compute stage supports basic, arithmetic, shuffle and relative shuffle operations in subgroups of 32. The mandatory passes need 256 invocations per workgroup, 23,168 bytes of shared memory and five storage images per stage. The shaders count on exactly 32 invocations per subgroup:
 
 | Subgroup sizes of the device | What Sleet does |
 | --- | --- |
@@ -120,13 +120,13 @@ The model works at every size and in every encoding on the game's own pictures. 
 
 **Units.** The model was made on pictures of 2560×1440. All motion, grids, thresholds and trained weights therefore count in *units* of such a picture: the picture is always 2560 units wide and 1440 high, and one unit is 0.75 pixels at 1920×1080 and 1.5 at 3840×2160. If the shape differs, a unit is not square. Pixel `q` has its centre at `(q + 0.5) · (2560, 1440) / (width, height)`. Passes that sample the pictures with a filter only use units. Three kinds of passes need the pixels themselves:
 
-- *The interface passes* work on tiles of 32×32 pixels at every size, `/32` of the picture in each direction, because their network looks at strokes that are a few pixels wide. Tiles and blocks of 2×2 can hang over the edge. Reads are limited to the picture, and writes outside it have no effect.
+- *The interface passes* work on tiles of 32×32 pixels at every size, `/32` of the picture in each direction, because their network looks at strokes that are a few pixels wide. Tiles and blocks of 2×2 can hang over the edge. The network clamps source reads to the picture. Only valid quads fetch a matte and only valid pixels read or write cleaned sources and output. On a cut the interface pass copies the same original chosen by synthesis, including the earlier source at a tie. A reveal always uses the later source.
 - *`full_fit_sdr8`* takes its colour samples from single pixels.
-- *The synthesis* always runs 40×90 workgroups of 64×16 units, since the grids that a workgroup shares have fixed distances in units. Each draws the pixels whose centres lie inside its area. The first one along an axis with `start` units is `(2 · start · width + 2559) / 5120` in whole numbers, and the same with 1439 and 2880 for the height. They are drawn in blocks of 2×2, one per invocation, in rows from the first pixel on. A smaller picture leaves invocations idle, and a larger one takes several rounds. At 2560×1440 there is exactly one block for each invocation, in the order that suits the full model's 4×4 cells. What the four pixels of a block share, such as the four motion vertices around them, is looked up at the block's centre. A block can reach past those vertices by half a pixel, where the weights are limited to 0 and 1.
+- *The synthesis* always runs 40×90 workgroups of 64×16 units, since the grids that a workgroup shares have fixed distances in units. Each draws the pixels whose centres lie inside its area. The first one along an axis with `start` units is `(2 · start · width + 2559) / 5120` in whole numbers, and the same with 1439 and 2880 for the height. They are drawn in blocks of 2×2, one per invocation, in rows from the first pixel on. A smaller picture leaves invocations idle, and a larger one takes several rounds. At 2560×1440 there is exactly one block for each invocation, in subgroup order for the full model’s 4×4 cells. At other sizes the full model uses a local value when any quadrant needed for the boundary mean is inactive. What the four pixels of a block share, such as the four motion vertices around them, is looked up at the block's centre. A block can reach past those vertices by half a pixel, where the weights are limited to 0 and 1.
 
 **Pictures of more than 8 bits.** The cleaned sources then have 16-bit floats instead of RGBA8, and the passes that write them or the output use their `_high` variant. Some GPUs cut a value off when they store it with 16 bits, so these variants first round it to the nearest value that 16 bits can hold. A still picture then comes back exactly in 10-bit SDR.
 
-**HDR.** Light has no upper end there, and the thresholds were chosen for SDR. Every pass sends a colour that it reads from a source through a curve: with `n` in nits a channel becomes `sign(n)·(|n| / (|n| + 200))^(1/2.2)`. Dark and ordinary tones then look as in SDR, 200 nits come out at 0.73 and 1000 nits at 0.92. The cleaned sources hold such values. The synthesis and `hud_restore` turn what they write back into the encoding of the game. An unchanged HDR10 colour comes back as the same step of 10 bits up to about 3000 nits, and within three steps above that.
+**HDR.** Light has no upper end there, and the thresholds were chosen for SDR. Every pass sends a colour that it reads from a source through a curve: with `n` in nits a channel becomes `sign(n)·(|n| / (|n| + 200))^(1/2.2)`. Dark and ordinary tones then look as in SDR, 200 nits come out at 0.73 and 1000 nits at 0.92. Motion tracking and stroke detection apply it to the original samples, including gathers. The cleaned sources hold such values. The interface network also limits floating-point SDR inputs to the range from zero to one and keeps the sign of scRGB colours. The synthesis and `hud_restore` turn what they write back into the encoding of the game. An unchanged HDR10 colour comes back as the same step of 10 bits up to about 3000 nits, and within three steps above that.
 
 ### The passes
 
@@ -160,7 +160,7 @@ The motion comes from a tile search that goes from L6 down to L2.
 | | `relight` | Sources, dense and competing motion, position | Exposure and fixed marks, in the same image |
 | | `check_vertices`, fast model only | L1 and detail of both, dense and competing motion, interface flags, position | The same image: better motion, and how well it matches |
 | Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination |
-| | `hud_restore` | Sources, flags, cleaned sources, position | The same, interface put back |
+| | `hud_restore` | Sources, flags, cleaned sources, scene decision, position | The same, interface put back |
 
 - `coarse_scale` and `half_search` alternate, from L6 down to L2. They are described [below](#the-tile-search).
 - The coarse levels are small and each waits for the one before, so they leave much of the GPU unused. The passes that need no motion run beside them. They must keep their own order, and no pass may write an image that another pass beside it touches.
@@ -214,7 +214,7 @@ The vectors belong to places in the new source, but the picture between the sour
 
 #### Checking the motion of the vertices
 
-The search and the fits compare areas in which a letter, a thin line or a spark is too faint to be followed. `check_vertices` compares the largest small copies of the pictures, L1, and lets every vertex take over a motion that explains the pictures better. It invents none: apart from standing still and parts of a pixel, it only tries motions that other vertices have.
+The search and the fits compare areas in which a letter, a thin line or a spark is too faint to be followed. `check_vertices` compares the largest small copies of the pictures, L1, and lets every vertex take over a motion that explains the pictures better. The 321×181 vertices alone read the grid. Padding lanes take part in the barriers and supply no neighbouring motion. It invents none: apart from standing still and parts of a pixel, it only tries motions that other vertices have.
 
 Vertex (*x*, *y*) of the 321×181 is at `q = (8x, 8y)` units. Its motion `f` is half of the whole one: at the position `t` the vertex comes from `q + 2t·f` in the first source and from `q - 2(1 - t)·f` in the last. The image has 642×181 texels. The left half holds the motion in *xy* and two values of the fit in *zw*, which stay with a motion wherever it goes. In the right half *x* is the share of the vertex that does not move, negative if the motion belongs to one source only, and *y* is the match from 0 to 1, which only this pass writes. The full model keeps other values there, so it has no such pass.
 

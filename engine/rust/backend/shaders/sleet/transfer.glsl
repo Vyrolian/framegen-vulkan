@@ -9,7 +9,7 @@ layout(constant_id=3) const int CURVE=0;
 
 const float m1=.1593017578125,m2=78.84375,c1=.8359375,c2=18.8515625,c3=18.6875;
 vec3 nits(vec3 v){
-    if(CURVE==SCRGB)return 80.*v;
+    if(CURVE==SCRGB)return 80.*clamp(v,-65504.,65504.);
     vec3 p=pow(clamp(v,0.,1.),vec3(1./m2));
     return 10000.*pow(max(p-c1,0.)/(c2-c3*p),vec3(1./m1));
 }

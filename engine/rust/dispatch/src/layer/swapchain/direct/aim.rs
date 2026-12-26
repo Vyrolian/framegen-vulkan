@@ -123,7 +123,18 @@ impl Aim {
         let way = self.way(step);
         match self.assign(slots.last(outputs) + way, span, outputs, floor) {
             Some(shown) => Some(Due::Refreshes(shown)),
-            None => self.unfixed.then_some(Due::AfterSlot(way)),
+            None if self.unfixed => Some(Due::AfterSlot(way)),
+            None => {
+                // Use the actual plan. The refresh grid can disappear while planning.
+                if let Some(ns) = floor {
+                    let ahead = Duration::from_nanos(ns.saturating_sub(surface::monotonic()));
+                    let earliest = Instant::now() + ahead;
+                    if slots.last(1) < earliest {
+                        slots.hold(earliest);
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -147,6 +158,14 @@ impl Aim {
             _ => None,
         };
         let request = times.and_then(|(from, _)| self.at(from, asked.filter(|_| first)));
+        if let Some((from, _)) = times {
+            // The domain can disappear between planning and presentation.
+            // Direct Wayland commits carry 'from' without a Vulkan request.
+            if self.clocks.is_some() && request.is_none() {
+                let left = from.saturating_sub(surface::monotonic());
+                super::timing::wait_until(Instant::now() + Duration::from_nanos(left));
+            }
+        }
         if first {
             // Without a time it goes out right away.
             self.first_ns = Some(times.map_or_else(surface::monotonic, |(_, at)| at));
@@ -351,6 +370,30 @@ mod tests {
         assert!((before..=surface::monotonic()).contains(&sent));
         assert_eq!(aim.stamp(None, 1, None, None), (0, None));
         assert_eq!(aim.first_ns, Some(sent));
+    }
+
+    #[test]
+    fn lost_time_domain_keeps_the_planned_earliest_time() {
+        let mut aim = aim(Refresh::default(), true);
+        let mut asked = Timing::absolute(0, CLOCK + 1, 1);
+        asked.stages = 1;
+        let slot = Instant::now();
+        let due = Due::AfterSlot(Duration::from_millis(5));
+        let (from, request) = aim.stamp(Some(&due), 0, Some(slot), Some(asked));
+        assert!(request.is_none());
+        assert_ne!(from, 0);
+        assert!(surface::monotonic() >= from);
+    }
+
+    #[test]
+    fn worker_enforces_the_full_floor_without_a_timestamp() {
+        let (first, mut slots) = slots();
+        let mut aim = aim(Refresh::default(), false);
+        let wanted = Aim::time(first) + 300 * MS;
+        let asked = Timing::absolute(wanted, CLOCK, 1);
+        assert!(aim.plan(&mut slots, PACE, 2, Some(asked)).is_none());
+        assert!(Aim::time(slots.floor(0).unwrap()).abs_diff(wanted) < SLACK);
+        assert_eq!(slots.last(2) - slots.last(1), STEP);
     }
 
     #[test]

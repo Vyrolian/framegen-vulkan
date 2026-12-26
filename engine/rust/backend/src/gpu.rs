@@ -307,7 +307,11 @@ impl Resources {
             let info = vk::SamplerCreateInfo::default()
                 .mag_filter(filter)
                 .min_filter(filter)
-                .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                .mipmap_mode(if filter == Filter::NEAREST {
+                    vk::SamplerMipmapMode::NEAREST
+                } else {
+                    vk::SamplerMipmapMode::LINEAR
+                })
                 .address_mode_u(mode)
                 .address_mode_v(mode)
                 .address_mode_w(mode)

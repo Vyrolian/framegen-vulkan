@@ -29,12 +29,14 @@ void predict(ivec2 q,V4 v0,V4 v1,V4 v2,V4 v3,V4 v4,V4 v5,V4 v6,V4 v7){
     vec4 occ=1./(1.+exp(2.-vec4(v6)));
     vec4 mask=occ/(1.+exp(-vec4(v7)));
     vec4 w=clamp((occ-.07)/.24,0.,1.);
+    if(any(greaterThanEqual(q,ivec2(WIDTH,HEIGHT))))return;
     imageStore(matte,q/2,w*mask);
     for(int k=0;k<4;k++){
         ivec2 p=q+corner(k);
+        if(any(greaterThanEqual(p,ivec2(WIDTH,HEIGHT))))continue;
         vec3 a=readSource(0,p),b=readSource(1,p);
-        vec3 x=clamp(a+.35*occ[k]*vec3(v0[k],v1[k],v2[k]),0.,1.);
-        vec3 y=clamp(b+.35*occ[k]*vec3(v3[k],v4[k],v5[k]),0.,1.);
+        vec3 x=clamp(a+.35*occ[k]*vec3(v0[k],v1[k],v2[k]),CURVE==SCRGB?-1.:0.,1.);
+        vec3 y=clamp(b+.35*occ[k]*vec3(v3[k],v4[k],v5[k]),CURVE==SCRGB?-1.:0.,1.);
         imageStore(cleanA,p,vec4(stored(mix(a,x,w[k])),0.));
         imageStore(cleanB,p,vec4(stored(mix(b,y,w[k])),1.));
     }

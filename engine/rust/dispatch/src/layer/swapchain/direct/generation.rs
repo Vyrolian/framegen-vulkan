@@ -259,11 +259,11 @@ impl Generated {
     }
 }
 
-pub(super) enum Previous {
+pub(super) enum Previous<'a> {
     Fence(Option<vk::Fence>),
     Ring {
         pending: bool,
-        release: (vk::Semaphore, u64),
+        pool: &'a crate::transport::Pool,
     },
 }
 

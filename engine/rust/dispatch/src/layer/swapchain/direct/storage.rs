@@ -35,6 +35,7 @@ pub(super) struct Storage {
     pub(super) transfer: Option<copy::TransferBuffer>,
     pub(super) epoch: u64,
     pub(super) stopping: Arc<AtomicBool>,
+    pub(super) draining: Arc<AtomicBool>,
     pub(super) overlap: Option<generation::Overlap>,
     pub(super) bridges: Vec<Bridge>,
     pub(super) generator: Option<generation::Exchange>,
@@ -93,6 +94,7 @@ impl Storage {
         state: &State,
         handle: vk::SwapchainKHR,
         app: &vk::SwapchainCreateInfoKHR<'_>,
+        count: u32,
     ) -> Result<()> {
         let device = &factory.device;
         if factory.split().is_some() {
@@ -114,7 +116,7 @@ impl Storage {
                 pending: false,
             });
         }
-        self.source_images(factory, app)?;
+        self.source_images(factory, app, count)?;
         if let Some(setup) = &factory.backend {
             self.overlap = setup.measure.then(generation::Overlap::default);
             let color =
@@ -201,6 +203,7 @@ impl Storage {
         &mut self,
         factory: &Factory,
         app: &vk::SwapchainCreateInfoKHR<'_>,
+        count: u32,
     ) -> Result<()> {
         let device = &factory.device;
         // The application may view the images in every format of its list.
@@ -233,7 +236,6 @@ impl Storage {
         } else {
             desc.push_next(&mut list)
         };
-        let count = factory.source_count(app);
         if factory.independent {
             self.bridges
                 .try_reserve_exact(count as usize)

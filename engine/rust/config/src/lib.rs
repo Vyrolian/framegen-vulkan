@@ -109,9 +109,14 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
         Some(items) => items
             .iter()
             .filter_map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
             .map(String::from)
             .collect(),
-        _ => string("active_in").map(String::from).into_iter().collect(),
+        _ => string("active_in")
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .into_iter()
+            .collect(),
     };
     let dll = string("dll").or_else(|| global?.get("dll")?.as_str());
     let scale = match table.get("flow_scale") {
@@ -169,7 +174,10 @@ impl Config {
         if document.get("version").and_then(Item::as_integer) != Some(2) {
             return Err(Error::Invalid("version"));
         }
-        let global = document.get("global").and_then(Item::as_table_like);
+        let global = document
+            .get("global")
+            .map(|item| item.as_table_like().ok_or(Error::Invalid("global")))
+            .transpose()?;
         let default = global
             .and_then(|g| g.get("default_profile")?.as_str())
             .map(String::from);
@@ -180,11 +188,12 @@ impl Config {
                     entries.push(parse_entry(table, global)?);
                 }
             } else if let Some(array) = profiles.as_array() {
-                if array.iter().all(|v| v.is_inline_table()) {
-                    for table in array.iter().filter_map(|v| v.as_inline_table()) {
-                        entries.push(parse_entry(table, global)?);
-                    }
+                for value in array {
+                    let table = value.as_inline_table().ok_or(Error::Invalid("profile"))?;
+                    entries.push(parse_entry(table, global)?);
                 }
+            } else {
+                return Err(Error::Invalid("profile"));
             }
         }
         Ok(Self {

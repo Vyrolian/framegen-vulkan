@@ -157,6 +157,7 @@ test_scripts() {
 }
 
 test_protected_inputs() {
+  ./scripts/check-protected-inputs.sh
   ./scripts/test-protected-inputs.sh
 }
 

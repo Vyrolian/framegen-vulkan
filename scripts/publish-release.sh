@@ -198,6 +198,8 @@ renderer_is_complete() {
   [[ "$(tr -d '[:space:]' < engine/VERSION)" == "$version" ]] || return 1
   git show-ref --verify --quiet "refs/tags/$renderer_tag" || return 1
   gh release view "$renderer_tag" --repo "$github_repository" >/dev/null 2>&1 || return 1
+  release_has_asset "$renderer_tag" "framegen-vulkan-$renderer_tag.zip" || return 1
+  release_has_asset "$renderer_tag" "framegen-vulkan-$renderer_tag.zip.sha256" || return 1
   release_has_asset "$renderer_tag" "$renderer_archive" || return 1
   release_has_asset "$renderer_tag" "$flatpak_archive" || return 1
   release_has_asset "$renderer_tag" "$arch_package" || return 1

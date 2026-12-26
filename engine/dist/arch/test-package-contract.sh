@@ -49,7 +49,7 @@ mkdir -p "$fake_tools"
 cat > "$fake_tools/makepkg" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == "--nodeps --cleanbuild --noconfirm" ]]
+[[ "$*" == "--nodeps --noconfirm" && "$BUILDDIR" == "$PWD" ]]
 [[ -f "framegen-vulkan-v${FGVK_TEST_PKGVER}-linux.tar.xz" ]]
 package_root="$(mktemp -d "$FGVK_TEST_WORK_DIR/fake-package.XXXXXX")"
 mkdir -p \
@@ -438,7 +438,7 @@ EOF
 cat > "$local_release_fixture/dist/arch/verify-release-package.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script_dir="${FGVK_ARCH_RECIPE_DIR:?}"
 archive="$1"
 output="$2"
 [[ "$(basename "$archive")" == "framegen-vulkan-v9.8.7-linux.tar.xz" ]]

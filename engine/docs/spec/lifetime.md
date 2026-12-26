@@ -25,7 +25,7 @@ If a failed submission left work behind that cannot be tracked, the layer waits 
 The worker records the first error of a swapchain. It is final: the swapchain never presents again.
 
 - Every image that the game can acquire is still answered: a waiting acquire returns the error.
-- A present after the failure returns it as well, but still takes the image and consumes the game's wait semaphores with an empty submission. The present's fence is signalled.
+- A present after the failure returns it as well, but still takes the image and consumes the game's wait semaphores with an empty submission. The empty submission takes over the present fence only on success. A rejected submission leaves the fence with the caller.
 - Waits for present IDs return the error.
 - A timeout inside the layer becomes `ERROR_OUT_OF_DATE_KHR`, so that the game makes a new swapchain.
 - After a lost device nothing is submitted any more. All later calls of the device's swapchain commands return `ERROR_DEVICE_LOST`.
@@ -38,7 +38,7 @@ The worker records the first error of a swapchain. It is final: the swapchain ne
 
 ## Waiting for idle
 
-`vkDeviceWaitIdle`, and `vkQueueWaitIdle` on one of the game's queues, first let the worker of every managed swapchain finish what it has. Then the private queues are locked, waited for, and the call goes to the driver. Without this an idle device could still have a present ahead of it.
+`vkDeviceWaitIdle`, and `vkQueueWaitIdle` on one of the game's queues, first let the worker of every managed swapchain finish what it has. Then the private queues are locked, waited for, and the call goes to the driver. Without this an idle device could still have a present ahead of it. During this drain, polling for a lower image stops after two seconds from the start of the acquire. The mixed worker has no such limit during ordinary play.
 
 ## Replacing a swapchain
 
@@ -57,9 +57,9 @@ When the game passes an old swapchain to `vkCreateSwapchainKHR`, the layer first
 7. Retire all copy slots. Check that each timeline of the image ring has reached the last submitted value.
 8. Free the generator, the images and all other objects, then destroy the lower swapchain.
 
-Each wait ends after 2 s. If one of them fails, the objects are kept and the lower swapchain is not destroyed: a leak is better than a GPU that reads freed memory. After a lost device the checks are skipped, because nothing runs any more.
+Fence and timeline waits during retirement each allow 2 s, including the final generation and DMA-BUF timeline checks. This limit does not cover the driver’s queue idle calls. If one of them fails, the objects are kept and the lower swapchain is not destroyed: a leak is better than a GPU that reads freed memory. After a lost device the checks are skipped, because nothing runs any more.
 
-The token that connects the swapchain with the game's waits is retired when it is dropped, so a reused semaphore handle never sleeps for an old swapchain.
+Superseding a swapchain retires its wait tokens as soon as the worker has joined, even if the game keeps the old handle. Destruction also retires them. A reused semaphore handle must never sleep for an old swapchain.
 
 ## When the process ends
 

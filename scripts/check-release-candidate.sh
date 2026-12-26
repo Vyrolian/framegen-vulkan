@@ -25,7 +25,7 @@ if (($# < 1 || $# > 2)); then
   exit 2
 fi
 
-for command in git realpath sha256sum tar; do
+for command in git realpath sha256sum tar cmp od; do
   if ! command -v "$command" >/dev/null 2>&1; then
     echo "Required command not found: $command" >&2
     exit 1
@@ -100,10 +100,34 @@ fi
 for renderer_file in ./bin/fgvk ./libexec/framegen-vulkan/fgvk-cli ./libexec/framegen-vulkan/fgvk-launch \
   ./libexec/framegen-vulkan/fgvk-installer ./lib/libfgvk-render.so \
   ./lib32/libfgvk-render.so ./share/vulkan/implicit_layer.d/VkLayer_FGVK_render.json; do
-  if ! grep -Fxq "$renderer_file" "$work_root/host-files.txt"; then
+  if ! grep -Fxq "$renderer_file" "$work_root/host-files.txt" ||
+      ! grep -Fxq "${renderer_file#./}" <(cut -c67- "$package_root/framegen-vulkan-install-manifest.txt"); then
     echo "The host archive is missing $renderer_file." >&2
     exit 1
   fi
+done
+for program in install bin/fgvk libexec/framegen-vulkan/{fgvk-cli,fgvk-launch,fgvk-installer}; do
+  [[ -f "$package_root/$program" && -x "$package_root/$program" ]] ||
+    { echo "Missing executable $program." >&2; exit 1; }
+done
+cmp "$package_root/install" "$package_root/libexec/framegen-vulkan/fgvk-installer"
+for binary in bin/fgvk libexec/framegen-vulkan/fgvk-cli lib/libfgvk-render.so lib32/libfgvk-render.so; do
+  class=02
+  [[ "$binary" != lib32/* ]] || class=01
+  [[ "$(od -An -tx1 -N5 "$package_root/$binary" | tr -d '[:space:]')" == "7f454c46$class" ]] ||
+    { echo "Wrong ELF identity for $binary." >&2; exit 1; }
+done
+for bits in 64 32; do
+  suffix="" library=lib
+  if [[ "$bits" == 32 ]]; then suffix=.x86; library=lib32; fi
+  for root in share share/framegen-vulkan; do
+    relative=../../..
+    [[ "$root" == share ]] || relative+=/..
+    manifest="$root/vulkan/implicit_layer.d/VkLayer_FGVK_render$suffix.json"
+    grep -Fxq "$manifest" <(cut -c67- "$package_root/framegen-vulkan-install-manifest.txt")
+    sed -e "s|@LIBRARY@|$relative/$library/libfgvk-render.so|" -e "s|@BITS@|$bits|" \
+      "$repo_root/engine/rust/layer/VkLayer_FGVK_render.json.in" | cmp - "$package_root/$manifest"
+  done
 done
 for layer in "$package_root/lib/libfgvk-render.so" "$package_root/lib32/libfgvk-render.so"; do
   if ! grep -aFq -- "$engine_short_commit" "$layer"; then
@@ -124,13 +148,16 @@ if [[ -n "$flatpak_archive" ]]; then
   tar -tJf "$flatpak_archive" | sed 's|^\./||' > "$work_root/flatpak-files.txt"
   mkdir -p "$work_root/flatpaks"
   tar -xJf "$flatpak_archive" -C "$work_root/flatpaks"
+  [[ -x "$work_root/flatpaks/install-flatpak" ]] || { echo "Missing Flatpak installer." >&2; exit 1; }
+  cmp "$work_root/flatpaks/install-flatpak" "$repo_root/engine/scripts/fgvk-install-flatpaks"
   runtime_count=0
   while IFS= read -r runtime_version || [[ -n "$runtime_version" ]]; do
     [[ -n "$runtime_version" && "$runtime_version" != \#* ]] || continue
     runtime_count=$((runtime_count + 1))
     bundle="org.freedesktop.Platform.VulkanLayer.fgvkrender-$runtime_version.flatpak"
     if ! grep -Fxq "$bundle" "$work_root/flatpak-files.txt" ||
-        [[ ! -s "$work_root/flatpaks/$bundle" ]]; then
+        [[ ! -s "$work_root/flatpaks/$bundle" ]] ||
+        ! grep -aFq "runtime/org.freedesktop.Platform.VulkanLayer.fgvkrender/x86_64/$runtime_version" "$work_root/flatpaks/$bundle"; then
       echo "The complete candidate is missing Flatpak bundle $bundle." >&2
       exit 1
     fi

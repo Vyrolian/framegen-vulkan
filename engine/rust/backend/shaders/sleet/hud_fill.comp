@@ -45,11 +45,13 @@ void main(){
         bv+=right[index].rgb;
     }
     ivec2 q=quadOrigin();
+    if(any(greaterThanEqual(q,ivec2(WIDTH,HEIGHT))))return;
     vec4 mask=texelFetch(sampler2D(matte,pointSampler),q/2,0);
     float support=smoothstep(2.,6.,votes);
     float inv=1./max(1.,av.w);
     for(int k=0;k<4;k++){
         ivec2 p=q+corner(k);
+        if(any(greaterThanEqual(p,ivec2(WIDTH,HEIGHT))))continue;
         float a=mask[k];
         float fill=max(clamp((a-.19)/.5,0.,1.),.74*clamp((peak-.20)/.5,0.,1.))*min(1.,av.w*.06);
         vec3 x=readSource(0,p),y=readSource(1,p);

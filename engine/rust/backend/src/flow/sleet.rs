@@ -588,7 +588,14 @@ fn synthesize(c: &mut Chain<'_>, i: &Images, index: usize, commands: Option<usiz
     let hud = c.hud();
     let restore = alternate(|new| {
         let bind = Bind {
-            sampled: &[1 - new, new, i.flags, i.clean[1 - new], i.clean[new]],
+            sampled: &[
+                1 - new,
+                new,
+                i.flags,
+                i.clean[1 - new],
+                i.clean[new],
+                i.competing,
+            ],
             storage: &[to],
         };
         c.rewrite(c.picture("hud_restore"), bind, Nearest, time, hud)

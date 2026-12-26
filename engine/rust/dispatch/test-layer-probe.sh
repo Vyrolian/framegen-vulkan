@@ -3,6 +3,7 @@
 # Copyright (C) 2026 Vyrolian
 # Opt-in Linux 64-bit hardware test. Surface tests require an explicit mode.
 set -euo pipefail
+python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/../../../scripts/sandbox-check.py" /usr/bin/true
 mode=${1:-}
 client_format=44
 case "$mode:$#" in

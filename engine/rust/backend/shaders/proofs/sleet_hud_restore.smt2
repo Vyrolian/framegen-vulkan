@@ -13,6 +13,16 @@
 (define-fun restore ((u Real) (v Real) (opacity Real)) Real
     (+ (blend u v) (* (- 1 opacity) (- bg (blend x y)))))
 (define-fun over ((color Real)) Real (+ (* alpha ink) (* (- 1 alpha) color)))
+; A hard cut selects one original even if a previously confirmed tile
+; has nonzero opacity. A tie keeps the first unless the last is revealed.
+(declare-const reveal Bool)
+(define-fun cut () Real (ite (or reveal (> t (/ 1 2))) b a))
+(push)
+(assert (or (and reveal (distinct cut b))
+            (and (not reveal) (<= t (/ 1 2)) (distinct cut a))
+            (and (> t (/ 1 2)) (distinct cut b))))
+(check-sat)
+(pop)
 ; Unsupported pixel, unmodified endpoints.
 (push)
 (assert (distinct (restore x y 0) bg))

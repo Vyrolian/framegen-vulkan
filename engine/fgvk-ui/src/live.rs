@@ -578,13 +578,14 @@ impl Readings {
                 "Generated frame: {}, on screen",
                 placed.text()
             ))),
-            None => match placement(&self.markers, shown, multiplier) {
-                Some(placed) => rows.push(Row::Text(format!(
-                    "Generated frame: {}, GPU clock",
-                    placed.text()
-                ))),
-                None => {}
-            },
+            None => {
+                if let Some(placed) = placement(&self.markers, shown, multiplier) {
+                    rows.push(Row::Text(format!(
+                        "Generated frame: {}, GPU clock",
+                        placed.text()
+                    )));
+                }
+            }
         }
         let real_outputs: Vec<&Output> = shown_outputs
             .iter()

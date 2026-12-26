@@ -350,8 +350,15 @@ impl Config {
         })
     }
 
-    pub fn set_active_in(&mut self, key: &ProfileKey, entries: &[String]) -> Result<(), String> {
-        self.edit_profile(key, |table| write_active_in(table, entries))
+    pub fn set_active_in(&mut self, profile: &Profile, entries: &[String]) -> Result<(), String> {
+        self.edit(|doc| {
+            let table = profile_mut(doc, &profile.key)?;
+            if read_active_in(table.get("active_in")) != profile.active_in {
+                return Err("The games changed on disk. Reloaded the list. Try again.".to_owned());
+            }
+            write_active_in(table, entries);
+            Ok(())
+        })
     }
 
     /// Stores the flow scale rounded to hundredths, so the file holds `0.85` rather than a float artifact.
@@ -518,6 +525,41 @@ fn parse_document(text: &str) -> Result<DocumentMut, String> {
         .is_some_and(|item| item.as_table_like().is_none())
     {
         return Err("global must be a table".to_owned());
+    }
+    for table in profiles_ref(&doc).into_iter().flatten() {
+        for (key, range) in [
+            ("multiplier", MULTIPLIER_RANGE),
+            ("base_fps_cap", BASE_FPS_CAP_RANGE),
+            ("target_output_fps", TARGET_RANGE),
+        ] {
+            if let Some(item) = table.get(key) {
+                if !item
+                    .as_integer()
+                    .is_some_and(|v| range.contains(&v) || key == "target_output_fps" && v == 0)
+                {
+                    return Err(format!("Invalid {key} in profile {}", profile_name(table)));
+                }
+            }
+        }
+        if let Some(item) = table.get("flow_scale") {
+            if !item
+                .as_float()
+                .or_else(|| item.as_integer().map(|n| n as f64))
+                .is_some_and(|v| FLOW_SCALE_RANGE.contains(&v))
+            {
+                return Err(format!(
+                    "Invalid flow_scale in profile {}",
+                    profile_name(table)
+                ));
+            }
+        }
+        if table
+            .get("pacing")
+            .and_then(Item::as_str)
+            .is_some_and(|v| v != "none")
+        {
+            return Err(format!("Invalid pacing in profile {}", profile_name(table)));
+        }
     }
     Ok(doc)
 }
@@ -801,43 +843,62 @@ fn global_mut(doc: &mut DocumentMut) -> Option<&mut dyn TableLike> {
     doc.get_mut("global")?.as_table_like_mut()
 }
 
-/// Writes `conf.toml.tmp` beside the target, syncs it, then renames it over the target.
+/// Syncs an exclusively created sibling before replacing the target.
 ///
 /// Symbolic links are followed so the link itself survives. The original file's
 /// permissions carry over to the replacement.
 pub(crate) fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = match fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+            path.to_path_buf()
+        }
+        Err(error) => return Err(error),
+    };
+    replace_file(&target, text)
+}
+
+pub(crate) fn replace_file(target: &Path, text: &str) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let Some(file_name) = target.file_name() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "configuration path has no file name",
         ));
     };
-    let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = target.with_file_name(tmp_name);
-    let permissions = fs::metadata(&target).ok().map(|meta| meta.permissions());
-    let outcome = write_and_replace(&tmp, &target, text, permissions);
-    if outcome.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    outcome
-}
-
-fn write_and_replace(
-    tmp: &Path,
-    target: &Path,
-    text: &str,
-    permissions: Option<fs::Permissions>,
-) -> io::Result<()> {
-    {
-        let mut file = File::create(tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-    }
+    let permissions = fs::symlink_metadata(target)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions());
+    let mut attempts = 0;
+    let (tmp, mut file) = loop {
+        let mut name = file_name.to_os_string();
+        name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = target.with_file_name(name);
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempts < 32 => {
+                attempts += 1
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    file.write_all(text.as_bytes())?;
     if let Some(permissions) = permissions {
-        fs::set_permissions(tmp, permissions)?;
+        file.set_permissions(permissions)?;
     }
+    file.sync_all()?;
     fs::rename(tmp, target)?;
     if let Some(handle) = target.parent().and_then(|dir| File::open(dir).ok()) {
         let _ = handle.sync_all();
@@ -1488,6 +1549,39 @@ mod tests {
         assert!(
             matches!(config.view(), ConfigView::Ready(settings) if settings.default_profile.as_deref() == Some("Alpha"))
         );
+    }
+
+    #[test]
+    fn refuses_bad_renderer_numbers_and_stale_game_edits() {
+        for setting in [
+            "multiplier=6",
+            "flow_scale=0.01",
+            "target_output_fps=20",
+            "base_fps_cap='60'",
+            "pacing='auto'",
+        ] {
+            assert!(parse_document(&format!("version=2\n[[profile]]\n{setting}")).is_err());
+        }
+        let dir = temp_dir("games");
+        let path = dir.join("conf.toml");
+        fs::write(&path, BASE).unwrap();
+        let mut config = Config::open(Ok(path.clone()));
+        let snapshot = ready(&config);
+        let external = BASE.replace("Game.exe", "Other.exe");
+        fs::write(&path, &external).unwrap();
+        assert!(config.set_active_in(&snapshot.profiles[0], &[]).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), external);
+    }
+
+    #[test]
+    fn atomic_save_preserves_existing_temporary_links() {
+        let dir = temp_dir("links");
+        let other = dir.join("other");
+        fs::write(&other, "preserve").unwrap();
+        std::os::unix::fs::symlink(&other, dir.join("conf.toml.tmp")).unwrap();
+        write_atomically(&dir.join("conf.toml"), BASE).unwrap();
+        assert!(dir.join("conf.toml.tmp").is_symlink());
+        assert_eq!(fs::read_to_string(other).unwrap(), "preserve");
     }
 
     #[test]

@@ -6,7 +6,7 @@ This chapter defines how the library enters a process and what it changes when t
 
 `libfgvk-render.so` is an implicit Vulkan layer. It negotiates interface version 2 with the loader and returns its own `vkGetInstanceProcAddr` and `vkGetDeviceProcAddr`. Commands that the layer does not know go straight to the next layer, so they cost nothing.
 
-The layer keeps one table of instances and one of devices, found by the loader's dispatch pointer. No lock is held while a lower command runs.
+The layer keeps one table of instances and one of devices, found by the loader's dispatch pointer. No lock is held while a lower command runs. A queue submission or semaphore wait obtained through the instance can also reach a device without swapchain support. In that case the layer forwards it using that device’s resolver, including the KHR aliases.
 
 ## Instance
 

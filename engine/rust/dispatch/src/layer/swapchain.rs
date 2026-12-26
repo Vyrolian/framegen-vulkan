@@ -697,6 +697,25 @@ unsafe fn readable<'a, T>(batches: *const T, count: u32) -> Option<&'a [T]> {
         .then(|| unsafe { std::slice::from_raw_parts(batches, count as usize) })
 }
 
+// An instance-level proc can be used on a device with no swapchain extension.
+// Only resolve the forwarding entry point on that cold path.
+unsafe fn submission(
+    raw: u64,
+    managed: impl FnOnce(&State) -> Status,
+    native: impl FnOnce(&crate::loader::Device) -> Status,
+) -> Status {
+    contain(FAILED, || {
+        // SAFETY: the caller passes a live queue or device.
+        let Some(device) = DEVICES.get(unsafe { dispatch_key(raw) }) else {
+            return FAILED;
+        };
+        match &device.swapchains {
+            Some(state) => defined(state.observe(managed(state))),
+            None => native(&device.created.device),
+        }
+    })
+}
+
 unsafe extern "system" fn submit(
     queue: vk::Queue,
     count: u32,
@@ -705,16 +724,27 @@ unsafe extern "system" fn submit(
 ) -> Status {
     // SAFETY: the application holds queue access and owns the arrays.
     unsafe {
-        with_state(queue.as_raw(), |state| {
-            let lower = state.lower.submit;
-            let started = release::now();
-            let status = match state.feed().zip(readable(submits, count)) {
-                Some((feed, all)) => feed.submit(lower, started, queue, all, fence),
-                None => lower(queue, count, submits, fence),
-            };
-            release::submitted(queue, release::now().since(started));
-            status
-        })
+        submission(
+            queue.as_raw(),
+            |state| {
+                let lower = state.lower.submit;
+                let started = release::now();
+                let status = match state.feed().zip(readable(submits, count)) {
+                    Some((feed, all)) => feed.submit(lower, started, queue, all, fence),
+                    None => lower(queue, count, submits, fence),
+                };
+                release::submitted(queue, release::now().since(started));
+                status
+            },
+            |lower| {
+                let proc = (lower.get_proc)(lower.handle, c"vkQueueSubmit".as_ptr());
+                // The core and KHR names have the same signature.
+                match mem::transmute::<Proc, Option<vk::PFN_vkQueueSubmit>>(proc) {
+                    Some(call) => call(queue, count, submits, fence),
+                    None => FAILED,
+                }
+            },
+        )
     }
 }
 
@@ -726,20 +756,32 @@ unsafe extern "system" fn submit2(
 ) -> Status {
     // SAFETY: the application holds queue access and owns the arrays.
     unsafe {
-        with_state(queue.as_raw(), |state| {
-            let Some(lower) = state.submit2 else {
-                return FAILED;
-            };
-            let all = readable(submits, count);
-            release::observe_submit(&GATE, queue, all.unwrap_or_default(), fence);
-            let started = release::now();
-            let status = match state.feed().zip(all) {
-                Some((feed, all)) => feed.submit2(lower, started, queue, all, fence),
-                None => lower(queue, count, submits, fence),
-            };
-            release::submitted(queue, release::now().since(started));
-            status
-        })
+        submission(
+            queue.as_raw(),
+            |state| {
+                let Some(lower) = state.submit2 else {
+                    return FAILED;
+                };
+                let all = readable(submits, count);
+                release::observe_submit(&GATE, queue, all.unwrap_or_default(), fence);
+                let started = release::now();
+                let status = match state.feed().zip(all) {
+                    Some((feed, all)) => feed.submit2(lower, started, queue, all, fence),
+                    None => lower(queue, count, submits, fence),
+                };
+                release::submitted(queue, release::now().since(started));
+                status
+            },
+            |lower| {
+                let proc = (lower.get_proc)(lower.handle, c"vkQueueSubmit2".as_ptr())
+                    .or_else(|| (lower.get_proc)(lower.handle, c"vkQueueSubmit2KHR".as_ptr()));
+                // The core and KHR names have the same signature.
+                match mem::transmute::<Proc, Option<vk::PFN_vkQueueSubmit2>>(proc) {
+                    Some(call) => call(queue, count, submits, fence),
+                    None => FAILED,
+                }
+            },
+        )
     }
 }
 
@@ -750,41 +792,53 @@ unsafe extern "system" fn wait_semaphores(
 ) -> Status {
     // SAFETY: the caller owns the wait arrays for the call.
     unsafe {
-        with_state(device.as_raw(), |state| {
-            let Some(lower) = state.wait_semaphores else {
-                return FAILED;
-            };
-            let started = release::now();
-            let status = lower(device, info, timeout);
-            if status != Status::SUCCESS {
-                return status;
-            }
-            let info = &*info;
-            // A wait for any value proves nothing about each of them.
-            if info.semaphore_count == 0
-                || info.semaphore_count > 1 && info.flags.contains(vk::SemaphoreWaitFlags::ANY)
-            {
-                return status;
-            }
-            let count = info.semaphore_count as usize;
-            let waited = std::slice::from_raw_parts(info.p_semaphores, count)
-                .iter()
-                .copied()
-                .zip(
-                    std::slice::from_raw_parts(info.p_values, count)
-                        .iter()
-                        .copied(),
-                );
-            let limit = release::limit(started, timeout);
-            state.reflex.woke(waited.clone(), limit);
-            if GATE.is_empty() {
-                return status;
-            }
-            match GATE.semaphores(waited, release::now(), limit) {
-                Some(release) => release.finish(limit, status),
-                None => status,
-            }
-        })
+        submission(
+            device.as_raw(),
+            |state| {
+                let Some(lower) = state.wait_semaphores else {
+                    return FAILED;
+                };
+                let started = release::now();
+                let status = lower(device, info, timeout);
+                if status != Status::SUCCESS {
+                    return status;
+                }
+                let info = &*info;
+                // A wait for any value proves nothing about each of them.
+                if info.semaphore_count == 0
+                    || info.semaphore_count > 1 && info.flags.contains(vk::SemaphoreWaitFlags::ANY)
+                {
+                    return status;
+                }
+                let count = info.semaphore_count as usize;
+                let waited = std::slice::from_raw_parts(info.p_semaphores, count)
+                    .iter()
+                    .copied()
+                    .zip(
+                        std::slice::from_raw_parts(info.p_values, count)
+                            .iter()
+                            .copied(),
+                    );
+                let limit = release::limit(started, timeout);
+                state.reflex.woke(waited.clone(), limit);
+                if GATE.is_empty() {
+                    return status;
+                }
+                match GATE.semaphores(waited, release::now(), limit) {
+                    Some(release) => release.finish(limit, status),
+                    None => status,
+                }
+            },
+            |lower| {
+                let proc = (lower.get_proc)(lower.handle, c"vkWaitSemaphores".as_ptr())
+                    .or_else(|| (lower.get_proc)(lower.handle, c"vkWaitSemaphoresKHR".as_ptr()));
+                // The core and KHR names have the same signature.
+                match mem::transmute::<Proc, Option<vk::PFN_vkWaitSemaphores>>(proc) {
+                    Some(call) => call(device, info, timeout),
+                    None => FAILED,
+                }
+            },
+        )
     }
 }
 
@@ -872,7 +926,7 @@ unsafe extern "system" fn sleep_mode(
     let info = if reflex::refused() { &off } else { info };
     // SAFETY: the caller's info is null or live for the call.
     unsafe {
-        with_state(device.as_raw(), |state| {
+        with_creation(device.as_raw(), |state| {
             // Null turns the mode off.
             let mode = info.as_ref().map_or((false, false, 0), |i| {
                 let on = |flag| flag != vk::FALSE;
@@ -885,7 +939,7 @@ unsafe extern "system" fn sleep_mode(
             state.origins.reflex(mode);
             match (state.reflex.request(swapchain, info), state.sleep_mode) {
                 (Some(status), _) => status,
-                (None, Some(lower)) => lower(device, swapchain, info),
+                (None, Some(lower)) => lower(device, swapchain, info.as_ref().unwrap_or(&off)),
                 (None, None) => FAILED,
             }
         })

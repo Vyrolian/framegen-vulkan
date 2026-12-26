@@ -106,6 +106,7 @@ impl Profiles {
     pub(super) fn startable(&self) -> bool {
         let selected = self.settings.snapshot(true);
         self.sleet.is_some()
+            || !self.startup.resources.optical_flow
             || !selected.is_some_and(|entry| entry.profile().resources.optical_flow)
     }
 
@@ -201,6 +202,7 @@ pub(in crate::layer::swapchain::direct) struct Handed {
     pub blocked: u64,
     /// When its work came, where the submissions are followed.
     pub work: Option<Work>,
+    pub marker: u64,
 }
 
 /// How one source meets its cap.
@@ -395,18 +397,24 @@ impl Live {
         self.link = Link { refresh, reflex };
     }
 
+    /// Consume the ordinary marker once, even when nobody is recording.
+    pub(in crate::layer::swapchain::direct) fn take_marker(&self) -> u64 {
+        self.link.reflex.as_ref().map_or(0, |r| r.frame())
+    }
+
     /// What the Live panel shows for this present.
     pub(in crate::layer::swapchain::direct) fn frame(
         &self,
         swapchain: vk::SwapchainKHR,
         mode: vk::PresentModeKHR,
         entered: u64,
+        reflex: u64,
     ) -> Frame {
         let applied = self.runtime.applied();
         let clock = Trace::arrival_time().saturating_sub(release::now().ns());
         Frame {
             entered,
-            reflex: self.link.reflex.as_ref().map_or(0, |r| r.frame()),
+            reflex,
             swapchain,
             multiplier: if applied.active() { self.fixed } else { 0 },
             mode,
@@ -455,7 +463,7 @@ impl Live {
         let mut now = release::now();
         self.follow_settings(device, now, selected);
         let p = self.runtime.applied();
-        let goal = self.goal(resample);
+        let goal = self.goal(resample, handed.marker);
         let change = self.limit(now, &goal);
         let waits = self.token.active() || self.token.tells();
         let holder = self.holder(goal.started.is_some(), waits);
@@ -509,7 +517,7 @@ impl Live {
         }
     }
 
-    fn goal(&self, resample: bool) -> Goal {
+    fn goal(&self, resample: bool, marker: u64) -> Goal {
         let p = self.runtime.applied();
         let target = (p.resources.target > 0).then(|| f64::from(p.resources.target));
         let free = resample && even_grid();
@@ -520,7 +528,7 @@ impl Live {
         let started = shown
             .filter(|_| resample && !free && p.active())
             .and(self.link.reflex.as_ref())
-            .and_then(|r| r.started());
+            .and_then(|r| r.started(marker));
         Goal {
             target,
             shown,
@@ -688,7 +696,7 @@ impl Live {
         owner: &Factory,
         extent: vk::Extent2D,
         source: vk::Image,
-        previous: super::Previous,
+        previous: super::Previous<'_>,
         fault: Option<super::Interrupt>,
         mut caller: Option<&mut super::Caller<'_>>,
     ) -> Result<usize> {
@@ -720,10 +728,17 @@ impl Live {
                 };
                 let transferred = match previous {
                     super::Previous::Fence(fence) => fence.is_none_or(signaled),
-                    super::Previous::Ring {
-                        pending,
-                        release: (handle, value),
-                    } => !pending && (value == 0 || reached(handle, value)),
+                    super::Previous::Ring { pending, pool } => {
+                        use crate::images::Lane;
+                        // A skipped real image can still wait on the old generator
+                        // on the private lane after all copies have completed.
+                        !pending
+                            && [Lane::Copy, Lane::Private].into_iter().all(|lane| {
+                                pool.submitted(lane).is_none_or(|(handle, value)| {
+                                    value == 0 || reached(handle, value)
+                                })
+                            })
+                    }
                 };
                 if transferred && old.context.as_ref().is_some_and(|c| c.ready() == Ok(true)) {
                     Drain::Idle

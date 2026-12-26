@@ -47,7 +47,7 @@ impl App {
         if let Some(index) = remove {
             let mut entries = profile.active_in.clone();
             entries.remove(index);
-            let result = self.config.set_active_in(&profile.key, &entries);
+            let result = self.config.set_active_in(profile, &entries);
             self.report(result);
         }
         self.picker_window(ui.ctx(), profile);
@@ -72,7 +72,7 @@ impl App {
         if entries.len() == profile.active_in.len() {
             return;
         }
-        let result = self.config.set_active_in(&profile.key, &entries);
+        let result = self.config.set_active_in(profile, &entries);
         self.report(result);
     }
 
@@ -87,7 +87,7 @@ impl App {
         }
         let mut entries = profile.active_in.clone();
         entries.push(entry);
-        let result = self.config.set_active_in(&profile.key, &entries);
+        let result = self.config.set_active_in(profile, &entries);
         if result.is_ok() {
             self.new_game.clear();
         }

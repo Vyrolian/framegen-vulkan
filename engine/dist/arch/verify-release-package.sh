@@ -6,6 +6,7 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+recipe_dir="${FGVK_ARCH_RECIPE_DIR:-$script_dir}"
 package_epoch="${SOURCE_DATE_EPOCH:-}"
 if [[ -n "$package_epoch" && ! "$package_epoch" =~ ^[0-9]+$ ]]; then
     echo "SOURCE_DATE_EPOCH must be a Unix timestamp, received: $package_epoch" >&2
@@ -32,10 +33,10 @@ fi
 archive_dir="$(cd "$(dirname "$archive_argument")" && pwd -P)"
 archive_path="$archive_dir/$(basename "$archive_argument")"
 
-pkgver="$(sed -n 's/^pkgver=\(.*\)$/\1/p' "$script_dir/PKGBUILD" | head -n 1)"
-pkgrel="$(sed -n 's/^pkgrel=\(.*\)$/\1/p' "$script_dir/PKGBUILD" | head -n 1)"
+pkgver="$(sed -n 's/^pkgver=\(.*\)$/\1/p' "$recipe_dir/PKGBUILD" | head -n 1)"
+pkgrel="$(sed -n 's/^pkgrel=\(.*\)$/\1/p' "$recipe_dir/PKGBUILD" | head -n 1)"
 if [[ -z "$pkgver" || -z "$pkgrel" ]]; then
-    echo "Could not read pkgver and pkgrel from $script_dir/PKGBUILD" >&2
+    echo "Could not read pkgver and pkgrel from $recipe_dir/PKGBUILD" >&2
     exit 1
 fi
 
@@ -77,7 +78,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cp -- "$script_dir/PKGBUILD" "$script_dir/framegen-vulkan-bin.install" "$work_dir/"
+cp -- "$recipe_dir/PKGBUILD" "$recipe_dir/framegen-vulkan-bin.install" "$work_dir/"
 cp -- "$archive_path" "$work_dir/$expected_archive"
 mkdir -p "$work_dir/home" "$work_dir/config"
 
@@ -87,7 +88,8 @@ mkdir -p "$work_dir/home" "$work_dir/config"
         XDG_CONFIG_HOME="$work_dir/config" \
         SRCDEST="$work_dir" \
         PKGDEST="$work_dir" \
-        makepkg --nodeps --cleanbuild --noconfirm
+        BUILDDIR="$work_dir" \
+        makepkg --nodeps --noconfirm
 )
 
 mapfile -t package_files < <(

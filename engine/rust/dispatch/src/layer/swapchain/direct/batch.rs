@@ -102,11 +102,15 @@ impl Group {
         }
         self.operation = "stage";
         self.metadata = d.metadata(&call)?;
+        let marker = match &d.resources.generator {
+            Some(Exchange::Live(live)) => live.take_marker(),
+            _ => 0,
+        };
         if let Some(trace) = &mut d.trace {
             let frame = match &d.resources.generator {
                 Some(Exchange::Live(live)) => {
                     let mode = self.metadata.mode().unwrap_or(self.mode);
-                    live.frame(call.swapchain, mode, entered)
+                    live.frame(call.swapchain, mode, entered, marker)
                 }
                 _ => Default::default(),
             };
@@ -738,7 +742,16 @@ impl Scheduled {
         if self.group.as_ref().is_some_and(|group| group.len > 0) {
             let _ = self.send();
         }
+        // A hidden surface may never return an image. Bound only an idle
+        // drain. During ordinary play the worker can still wait indefinitely.
+        let draining = self.producer.as_ref().map(|p| p.draining.clone());
+        if let Some(flag) = &draining {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         let _ = self.resolve(true);
+        if let Some(flag) = draining {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub fn join(&mut self) -> Result<()> {

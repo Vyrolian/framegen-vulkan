@@ -48,6 +48,9 @@ impl Route {
             Self::Single(direct) => direct.as_mut(),
             Self::Scheduled(schedule) => schedule.joined()?,
         };
+        if let Some(super::generation::Exchange::Live(live)) = &direct.resources.generator {
+            live.token.retire();
+        }
         if direct.failure.is_none() {
             let _ = direct.stop(Status::ERROR_OUT_OF_DATE_KHR);
         }

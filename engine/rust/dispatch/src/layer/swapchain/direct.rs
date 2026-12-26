@@ -363,7 +363,8 @@ impl Direct {
             || {
                 self.resources.stopping.load(Ordering::Acquire)
                     || output::ending()
-                    || !mixed && begun.elapsed().as_nanos() >= u128::from(TIMEOUT)
+                    || (!mixed || self.resources.draining.load(Ordering::Acquire))
+                        && begun.elapsed().as_nanos() >= u128::from(TIMEOUT)
             },
             |time| {
                 look(d)?;
