@@ -12,16 +12,17 @@ const MS: i64 = 1_000_000;
 /// So many of the latest 64 sources must have come late without being held.
 const OFTEN: u32 = 32;
 /// Sources with the same release that are judged together, after `LAG` that
-/// can still have started with the one before.
+/// surely started with the one before. `too_late` allows for others.
 const GROUP: i64 = 8;
-const LAG: i64 = 2;
+const LAG: i64 = 1;
 /// The smallest reserve, in a game that is always equally late.
 const LEAST: i64 = 3 * MS / 4;
-/// How many reserves a probe is later or earlier than the usual release.
-const WIDE: i64 = 3;
-/// The probes get twice as wide until the first one comes late, up to so many
-/// times. So the search soon gets far after a large change of the load.
-const GROW: i64 = 2;
+/// Five halves of a reserve: how much later than the usual release a probe is.
+/// Until one came late, they are twice as wide. So the search soon gets far
+/// when it begins and after a large change of the load.
+const WIDE: i64 = 5;
+/// How many reserves a look at an earlier release is away.
+const BACK: i64 = 3;
 /// Groups until the next probe after the first one that came late. Twice as
 /// many after each further one, up to 2 to the power of the second number.
 const REST: i64 = 8;
@@ -30,7 +31,7 @@ const MOST_FOUND: i64 = 3;
 const LOOK: i64 = 8;
 /// Sources until the next search after one that found nothing. Twice as many
 /// after each further one, up to 128 times.
-const PAUSE: u32 = 128;
+const PAUSE: u32 = 512;
 const MOST_FAILED: u32 = 7;
 /// How many sources without a hold tell what is usual for the game. A search
 /// begins with that, so it must not still contain an older load.
@@ -46,9 +47,14 @@ fn noise(usual: i64, change: i64, parts: i64) -> i64 {
     toward(usual, change.abs().min(LEAST + usual), parts)
 }
 
+/// What a difference must exceed so that it is not only chance.
+fn reserve(noise: i64) -> i64 {
+    LEAST + noise * 3 / 4
+}
+
 /// How much too late a release was that made the frames come `later`. The
-/// frames between see the delay and start later as well, so only two fifths
-/// of it show.
+/// first frames of a group do not have it yet, and the ones after them see
+/// the delay and start later as well, so only two fifths of it show.
 fn too_late(later: i64, wide: i64) -> i64 {
     (later * 5 / 2).clamp(0, wide)
 }
@@ -60,8 +66,8 @@ pub(super) enum Verdict {
     Done,
     /// Each later release made the frames later: nothing waits before them.
     Nothing,
-    /// The frames come at another time than before, but not because of a
-    /// probe. What it found belongs to a load that is gone.
+    /// The frames come at another time than before, but not because of the
+    /// release. What it found belongs to a load that is gone.
     Again,
 }
 
@@ -82,8 +88,6 @@ pub(super) struct Search {
     off: i64,
     /// How much later the latest probe was, and how late its sources came.
     probe: Option<(i64, i64)>,
-    /// How many times as wide as usual the next probe is.
-    grow: i64,
     /// Probes that came late, at most `MOST_FOUND`.
     found: i64,
     /// Groups until the next probe and until the next look.
@@ -103,9 +107,8 @@ impl Search {
             known: 1,
             noise,
             last: late,
-            off: WIDE * (LEAST + noise),
+            off: WIDE * reserve(noise),
             probe: None,
-            grow: 1,
             found: 0,
             rest: 0,
             look: LOOK,
@@ -131,11 +134,16 @@ impl Search {
             return Verdict::Go;
         }
         self.sum += late;
-        let reserve = LEAST + self.noise;
-        // A probe that is clearly too late need not go on.
-        let clear =
-            self.off > 0 && count > 1 && 2 * (self.sum - count * self.late) > GROUP * reserve;
-        if count < GROUP && !clear {
+        let reserve = reserve(self.noise);
+        let missed = self.sum - count * self.late;
+        // A probe that is clearly too late need not go on, nor a load that
+        // clearly changed.
+        let clear = match self.off {
+            1.. => 2 * missed > GROUP * reserve,
+            0 => missed.abs() > GROUP * reserve,
+            _ => false,
+        };
+        if count < GROUP && !(clear && count > 1) {
             return Verdict::Go;
         }
         let mean = self.sum / count;
@@ -153,7 +161,23 @@ impl Search {
         if mean == 0 {
             return Verdict::Done;
         }
-        if (mean - self.late).abs() > reserve {
+        let later = mean - self.late;
+        if later > reserve && self.margin > 0 {
+            // The GPU has less to do now. It takes back what is too late, but
+            // no more than it found, and looks again.
+            self.margin = (self.margin - later * 5 / 2).max(0);
+            self.known = 1;
+            self.found = 0;
+            self.rest = 0;
+            self.probe = None;
+            return Verdict::Go;
+        }
+        if later > reserve && self.probe.is_some() {
+            // It did not even recover from the probe: the game has no time
+            // left itself.
+            return Verdict::Nothing;
+        }
+        if later.abs() > reserve {
             return Verdict::Again;
         }
         self.known = (self.known + 1).min(KNOWN);
@@ -167,9 +191,10 @@ impl Search {
         self.rest -= 1;
         self.look = (self.look - 1).max(0);
         if self.rest < 0 {
-            self.off = WIDE * self.grow * reserve;
+            let twice = if self.found == 0 { 2 } else { 1 };
+            self.off = WIDE * twice * reserve / 2;
         } else if self.look == 0 {
-            self.off = -WIDE * reserve;
+            self.off = -BACK * reserve;
         }
         Verdict::Go
     }
@@ -181,16 +206,14 @@ impl Search {
         self.rest = 0;
         if self.found == 0 && 2 * room > wide {
             self.margin += wide;
-            self.grow = (2 * self.grow).min(GROW);
             return true;
         }
-        if self.margin <= 0 && room < reserve {
+        if self.margin <= 0 && room < 2 * reserve {
             return false;
         }
         let first = self.found == 0;
         self.rest = REST << self.found;
         self.found = (self.found + 1).min(MOST_FOUND);
-        self.grow = 1;
         let more = (room - reserve).max(-reserve);
         // Only the first one may use all of the room that it found.
         self.margin += if more > 0 && !first { more / 2 } else { more };
@@ -221,6 +244,10 @@ pub(super) struct OwnWait {
     /// late its sources come then.
     pub usual: i64,
     usual_late: i64,
+    /// When the batch before the latest of them ended, and the usual time
+    /// from one such end to the next.
+    end: i64,
+    usual_gap: i64,
     /// How late the latest of them came, and how much that usually changes.
     last: i64,
     noise: i64,
@@ -236,11 +263,14 @@ pub(super) struct OwnWait {
 
 impl OwnWait {
     /// Nobody held the game for a source. The first ones count alike.
-    pub fn alone(&mut self, offset: i64, late: i64) {
+    pub fn alone(&mut self, offset: i64, late: i64, (end, longest): (i64, i64)) {
         self.known = (self.known + 1).min(CALM);
         let known = self.known.min(RECENT);
         self.usual = toward(self.usual, offset, known);
         self.usual_late = toward(self.usual_late, late, known);
+        let gap = (end - self.end).clamp(0, longest);
+        self.usual_gap = toward(self.usual_gap, gap, known);
+        self.end = end;
         self.noise = noise(self.noise, late - self.last, self.known);
         self.last = late;
     }
@@ -254,8 +284,8 @@ impl OwnWait {
         if 2 * length > 3 * self.failed_length {
             self.pause = 0;
         }
-        // A GPU that stands still for more than half of its work is not the limit.
-        self.pause == 0 && self.late.count_ones() >= OFTEN && 2 * self.usual_late < length
+        // A GPU that stands still for longer than it works is not the limit.
+        self.pause == 0 && self.late.count_ones() >= OFTEN && 2 * self.usual_late < self.usual_gap
     }
 
     pub fn begin(&mut self, before: (i64, i64)) {
@@ -296,10 +326,8 @@ pub(super) mod proofs {
             known: any_between(1, KNOWN),
             noise: any_between(0, LONGEST),
             last: any_between(0, LONGEST),
-            off: any_between(-STEP, GROW * STEP),
-            probe: kani::any::<bool>()
-                .then(|| (any_between(1, GROW * STEP), any_between(0, LONGEST))),
-            grow: any_between(1, GROW),
+            off: any_between(-STEP, STEP),
+            probe: kani::any::<bool>().then(|| (any_between(1, STEP), any_between(0, LONGEST))),
             found: any_between(0, MOST_FOUND),
             rest: any_between(-1, REST << MOST_FOUND),
             look: any_between(0, LOOK),
@@ -318,11 +346,10 @@ pub(super) mod proofs {
             && (1..=KNOWN).contains(&s.known)
             && (0..=LONGEST).contains(&s.noise)
             && (0..=LONGEST).contains(&s.last)
-            && (-STEP..=GROW * STEP).contains(&s.off)
+            && (-STEP..=STEP).contains(&s.off)
             && s.probe.is_none_or(|(wide, mean)| {
-                (1..=GROW * STEP).contains(&wide) && (0..=LONGEST).contains(&mean)
+                (1..=STEP).contains(&wide) && (0..=LONGEST).contains(&mean)
             })
-            && (1..=GROW).contains(&s.grow)
             && (0..=MOST_FOUND).contains(&s.found)
             && (-1..=REST << MOST_FOUND).contains(&s.rest)
             // A probe that is due begins at once.
@@ -337,6 +364,8 @@ pub(super) mod proofs {
             late: kani::any(),
             usual: any_between(-7 * FAR, 7 * FAR),
             usual_late: any_between(0, LONGEST),
+            end: any_between(-2 * FAR, 2 * FAR),
+            usual_gap: any_between(0, LONGEST),
             last: any_between(0, LONGEST),
             noise: any_between(0, LONGEST),
             known: any_between(0, CALM),
@@ -350,6 +379,8 @@ pub(super) mod proofs {
     pub fn fine(own: &OwnWait) -> bool {
         (-7 * FAR..=7 * FAR).contains(&own.usual)
             && (0..=LONGEST).contains(&own.usual_late)
+            && (-2 * FAR..=2 * FAR).contains(&own.end)
+            && (0..=LONGEST).contains(&own.usual_gap)
             && (0..=LONGEST).contains(&own.last)
             && (0..=LONGEST).contains(&own.noise)
             && (0..=CALM).contains(&own.known)
@@ -374,7 +405,7 @@ pub(super) mod proofs {
         assert!(fine_search(&s));
         let count = s.count - LAG;
         if s.off > 0 && count > 1 {
-            assert!(2 * (s.sum - count * s.late) <= GROUP * (LEAST + s.noise));
+            assert!(2 * (s.sum - count * s.late) <= GROUP * reserve(s.noise));
         }
     }
 }

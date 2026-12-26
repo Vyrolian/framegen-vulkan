@@ -283,11 +283,11 @@ Some games wait for the GPU themselves and then still have work to do before the
 
 The right release is the latest one that does not make the hand-over later. No single source shows it, because the hand-over looks the same for all earlier ones. So the search tries.
 
-**When it begins.** `late = max(first, dry) - end` says how long the GPU had nothing to do. A source counts if `late > 0` and `slept` is `not` for it and for the source before it: nobody released it too late, so an earlier release cannot help. A source that slept for the deadline does not count, because a GPU that waits for the cap is meant to be idle. Two averages over the sources that slept for nothing while no search runs tell what the game does by itself: `natural` of `clamp(after, -longest, longest) - between * length`, and `natural lateness` of `clamp(late, 0, longest)`. Source number `k` of them moves both by `1 / min(k, 8)` of the way, so that the first ones count alike and little is left of an older load after a change. The search begins with a source if all of this is true:
+**When it begins.** `late = max(first, dry) - end` says how long the GPU had nothing to do. A source counts if `late > 0` and `slept` is `not` for it and for the source before it: nobody released it too late, so an earlier release cannot help. A source that slept for the deadline does not count, because a GPU that waits for the cap is meant to be idle. Three averages over the sources that slept for nothing while no search runs tell what the game does by itself: `natural` of `clamp(after, -longest, longest) - between * length`, `natural lateness` of `clamp(late, 0, longest)`, and `natural gap` of `clamp(end - end of the source of them before, 0, longest)`, with 0 as the first end before. Source number `k` of them moves all three by `1 / min(k, 8)` of the way, so that the first ones count alike and little is left of an older load after a change. The search begins with a source if all of this is true:
 
 - 32 of the latest 64 sources counted. While a hold decides about the release this does not happen, and a game that starts in time by itself is not late.
 - `known = 16`.
-- `2 * natural lateness < average`, with the [average length of a batch](#the-length-of-a-batch). A GPU that stands still for longer than half of its work is not the limit.
+- `2 * natural lateness < natural gap`. A GPU that stands still for longer than it works is not the limit. The [length of a batch](#the-length-of-a-batch) cannot tell this, because nothing shows how short a batch is while the GPU stands still.
 - No pause is left, see below.
 
 The same sources tell the `noise`, how much the lateness usually changes from one source to the next:
@@ -298,16 +298,16 @@ noise = noise + (min(|lateness - lateness of the source before|, 0.75 ms + noise
 
 `parts` is `min(k, 32)` here and 32 during a search. For the first source of a search the natural lateness stands for the source before it. The limit keeps a single slow frame from looking like a game that is always uneven.
 
-**The idea.** A release that is a little later than possible makes the frames a little later, and that disappears in the noise. So the search does not feel its way in small steps. It lets a few frames start clearly later, a *probe*, and measures how much later they come. If a probe is `wide` later and the frames would come `x` later because of it, there was room for `wide - x`. Only two fifths of the delay show in the lateness, because the frames in between see it and start later as well. This share is measured: 0.4 to 0.5 in the simulation, 0.3 to 0.5 in four runs of a test program on a graphics card.
+**The idea.** A release that is a little later than possible makes the frames a little later, and that disappears in the noise. So the search does not feel its way in small steps. It lets a few frames start clearly later, a *probe*, and measures how much later they come. If a probe is `wide` later and the frames would come `x` later because of it, there was room for `wide - x`. Only two fifths of the delay show in the lateness: the first frames of a group do not have the new release yet, and the ones after them see the delay and start later as well. This share is measured: 0.4 to 0.5 in the simulation, 0.3 to 0.5 in four runs of a test program on a graphics card.
 
 ```text
-reserve = 0.75 ms + noise
+reserve = 0.75 ms + noise * 3 / 4
 shown(later, wide) = clamp(later * 5 / 2, 0, wide)
 
 begin:  before = (usual[between], margin)
         usual[between] = natural
         usual lateness = natural lateness, noise as learned, known = 1
-        base = 0, off = 3 * reserve, grow = 1, found = 0, rest = 0, look = 8
+        base = 0, off = 5 * reserve, found = 0, rest = 0, look = 8
         no probe is remembered
 ```
 
@@ -319,15 +319,16 @@ margin = clamp(base + off, -longest, longest)
 
 `base = 0` is the game's own release. The search leaves out every source for which the stronger reason of itself and the source before it is the deadline: the cap made that one late, and no margin would change it. Without this rule the search would find that later and later releases cost nothing, up to the point where the prediction overtakes the deadline, and the game would then miss the cap every second frame.
 
-Sources with the same margin form a group. The first two of a group are left out, because they can still have started with the margin before. `n` counts the others, `sum` is their lateness `clamp(late, 0, longest)` together.
+Sources with the same margin form a group. The first one of a group is left out, because it surely started with the margin before. `n` counts the others, `sum` is their lateness `clamp(late, 0, longest)` together.
 
 ```text
 at each source:
     if off = 0 and no probe is remembered: learn the noise
-    the first two of a group: nothing else
-    sum = sum + lateness, n = n + 1
+    the first one of a group: nothing else
+    sum = sum + lateness, n = n + 1, missed = sum - n * usual lateness
     the group ends if n = 8
-    or if off > 0, n > 1 and 2 * (sum - n * usual lateness) > 8 * reserve
+    or if n > 1 and off > 0 and 2 * missed > 8 * reserve                 a probe that is clearly too late
+    or if n > 1 and off = 0 and |missed| > 8 * reserve                   a load that clearly changed
 
 at the end of a group:
     mean = sum / n, was = off, off = 0, a new group begins
@@ -337,54 +338,64 @@ at the end of a group:
                    base = max(base + was, -longest)
                    usual lateness = mean, known = 1, found = 1, rest = 8
                    off = was                                              and maybe even earlier
-    was = 0:   if mean = 0: end the search, it is done
-               if |mean - usual lateness| > reserve: end the search, its load is gone
+    was = 0:   later = mean - usual lateness
+               if mean = 0: end the search, it is done
+               if later > reserve and base > 0:                           take back what is too late
+                   base = max(base - later * 5 / 2, 0)
+                   known = 1, found = 0, rest = 0, forget the probe
+                   nothing else
+               if later > reserve and a probe is remembered: end the search, it found nothing
+               if |later| > reserve: end the search, its load is gone
                known = min(known + 1, 8)
                usual lateness = usual lateness + (mean - usual lateness) / known
                if a probe is remembered: judge it and forget it
                rest = rest - 1, look = max(look - 1, 0)
-               if rest < 0: off = 3 * grow * reserve
+               if rest < 0: off = 5 * reserve if found = 0, otherwise 5 * reserve / 2
                else if look = 0: off = -3 * reserve
 
 judge a probe (wide, mean):
     room = wide - shown(mean - usual lateness, wide)
     rest = 0
     if found = 0 and 2 * room > wide:                                    nothing found yet
-        base = base + wide, grow = 2
-    else if base <= 0 and room < reserve: end the search, it found nothing
+        base = base + wide
+    else if base <= 0 and room < 2 * reserve: end the search, it found nothing
     else:
         more = max(room - reserve, -reserve)
         if more > 0 and found > 0: more = more / 2
         base = base + more
-        rest = 8 * 2^found, found = min(found + 1, 3), grow = 1
+        rest = 8 * 2^found, found = min(found + 1, 3)
     base = clamp(base, -longest, longest)
 ```
 
-`reserve` always uses the latest noise, and every division rounds towards zero. A probe is judged only after a group with the usual release behind it. That group renews the usual lateness, and it shows whether the frames are back at their time. If they are not, the load has changed, and the probe says nothing.
+`reserve` always uses the latest noise, and every division rounds towards zero. A probe is judged only after a group with the usual release behind it. That group renews the usual lateness, and it shows whether the frames are back at their time.
 
-Until a probe comes late, each one moves the release by its whole width, and all but the first are twice as wide. So the search gets far within a few groups after a large change of the load. The first probe that comes late uses all of the room that it found, except for one `reserve`. After that, the release only moves by half of what is left, and the probes get rarer: 8, 16, 32 and then always 64 groups lie between them. They notice when the game has more room than before.
+If they are not, there are three cases. With a release that is later than the game's own, the GPU may have less to do now, so the release moves earlier by what is too late, at most back to the game's own, and the search looks again from there. The usual lateness stays, because the frames are meant to come back to it. With the game's own release right after a probe, the game could not make up for the delay: it has no time left itself, and it was the limit all along. In every other case the lateness of the game itself has changed.
+
+Until a probe comes late, each one moves the release by its whole width, and they are twice as wide as later. So the search gets far within a few groups, when it begins and after a large change of the load. The first probe that comes late uses all of the room that it found, except for one `reserve`. After that, the release only moves by half of what is left, and the probes get rarer: 8, 16, 32 and then always 64 groups lie between them. They notice when the game has more room than before.
 
 After every eighth group with the usual release, a group starts `3 * reserve` earlier instead. If the release is right, its frames come at the usual time, and nothing is lost but eight frames with a little more delay. If they come earlier, the release was too late, because the load has grown slowly or a probe was judged wrong by chance.
 
 **What a probe costs.** It ends as soon as its frames came `4 * reserve` later altogether, not counting its last source and those that are already on their way. The reserve is what makes this rare after the first ones: with it, an ordinary frame does not wait for the GPU any longer than the noise asks for.
 
-**How it ends.** If the sources come in time, it is done. The usual rule can judge again and goes on from the margin found. If a release no later than the game's own leaves no room, nothing waits between the release and the hand-over: the game itself is slow, and a later start always makes the frame later. Then `usual[between]` and `margin` get back their values from `before`, and the next search can begin after 256 sources, twice as many after each further one that finds nothing, at most 16384. This pause ends at once when `2 * average > 3 * average then`, with the average length of a batch now and when the search failed. A game that is the limit itself is still the limit when the GPU has less to do, but with half as much again it may not be, for example after a menu.
+**How it ends.** If the sources come in time, it is done. The usual rule can judge again and goes on from the margin found. If a release no later than the game's own leaves no room, or the game does not recover from a probe with it, nothing waits between the release and the hand-over: the game itself is slow, and a later start always makes the frame later. Then `usual[between]` and `margin` get back their values from `before`, and the next search can begin after 1024 sources, twice as many after each further one that finds nothing, at most 65536. This pause ends at once when `2 * average > 3 * average then`, with the average length of a batch now and when the search failed. A game that is the limit itself is still the limit when the GPU has less to do, but with half as much again it may not be, for example after a menu.
 
-If the mean of a group with the usual release lies more than one `reserve` beside the usual lateness, what the search found belongs to a load that is gone. `usual[between]` and `margin` get back their values from `before` as well, but the next search can begin as soon as 32 of the latest 64 sources have counted again. In all three cases the 64 latest sources are forgotten.
+If the lateness of the game itself has changed, what the search found belongs to a load that is gone. `usual[between]` and `margin` get back their values from `before` as well, but the next search can begin as soon as 32 of the latest 64 sources have counted again. In all three cases the 64 latest sources are forgotten.
 
 **What it brings.** In the simulation, with 28 kinds of games and 25 kinds of loads, and with 2000 random games whose load jumps again and again:
 
 | Games | Without the search | With it |
 | --- | --- | --- |
-| Work on for 1 to 3 ms after their own wait | 15.1 ms, 0.00 % | 3.8 ms, 0.55 % |
-| The same work, uneven with a standard deviation of 0.6 ms | 16.7 ms, 0.00 % | 3.0 ms, 0.15 % |
-| With 1 ms | 16.8 ms, 0.00 % | 3.9 ms, 0.14 % |
-| With 0.3 ms, and 3 % of the frames take 2 to 6 ms longer | 16.8 ms, 0.00 % | 4.2 ms, 0.21 % |
-| All others | 2.0 ms, 0.37 % | 1.8 ms, 0.51 % |
-| Jumping load, lost frame rate | 0.31 % | 0.70 % |
-| Jumping load, games that lose more than 2 % | 0.0 % | 2.6 % |
+| Work on for 1 to 3 ms after their own wait | 15.1 ms, 0.00 % | 3.9 ms, 0.47 % |
+| The same work, uneven with a standard deviation of 0.6 ms | 16.7 ms, 0.00 % | 2.7 ms, 0.11 % |
+| With 1 ms | 16.8 ms, 0.00 % | 3.5 ms, 0.11 % |
+| With 0.3 ms, and 3 % of the frames take 2 to 6 ms longer | 16.8 ms, 0.00 % | 3.9 ms, 0.19 % |
+| All others | 2.0 ms, 0.37 % | 1.9 ms, 0.43 % |
+| Jumping load, lost frame rate | 0.31 % | 0.53 % |
+| Jumping load, games that lose more than 2 % | 0.0 % | 0.6 % |
 
 The first number is the delay above the best release that knows the future, the second one the frame rate lost. The last two rows are the price: a load that jumps every few seconds makes what the search found worthless again and again.
+
+The numbers come from two searches over 204,000 sets of them. The best sets were only better in the games of the search itself: in three other sets of games, none of the best thirty of the second search was better than the simple one above. Moving a single number by one step changes the delay in each of these groups by at most 1 ms and the lost frame rate by at most 0.2 %. The one exception is the number of late sources: with 40 of 64 instead of 32, the search often does not begin.
 
 An earlier version felt its way in steps of one or two reserves and asked for each one whether the frames came later. That is a question about less than the noise. On graphics cards chance ended most of its searches in uneven games before they had found anything.
 

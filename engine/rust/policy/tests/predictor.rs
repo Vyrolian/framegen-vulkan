@@ -875,7 +875,7 @@ fn chance_does_not_end_the_search_of_an_uneven_game() {
         let least = (14 * MS + 3 * MS + longer) / 1000;
         assert!(result.frame < least + 200, "{start}: {result:?}");
         // It needs 8 ms before its wait. Without a hold it is 20 ms more.
-        assert!(result.delay < least + 8000 + 11_000, "{start}: {result:?}");
+        assert!(result.delay < least + 8000 + 8000, "{start}: {result:?}");
     }
 }
 
