@@ -1,6 +1,6 @@
 # Waits and latency
 
-A cap has to hold the game somewhere. This chapter defines where, for how long, and which waits of the game the layer touches. The code is `dispatch/src/release.rs`, `hold.rs`, `feed.rs`, `layer/swapchain/reflex.rs`, `layer/swapchain/ids.rs` and `fgvk_policy::{holder, latency, predictor, beat}`.
+A cap has to hold the game somewhere. This chapter defines where, for how long, and which waits of the game the layer touches. The code is `dispatch/src/release.rs`, `hold.rs`, `feed.rs`, `layer/swapchain/reflex.rs`, `layer/swapchain/anti_lag.rs`, `layer/swapchain/ids.rs` and `fgvk_policy::{holder, latency, predictor, beat}`.
 
 ## Why the present call is the wrong place for most games
 
@@ -18,7 +18,7 @@ Exactly one place holds a game. With two, a frame would wait with its input alre
 | --- | --- | --- | --- |
 | `Driver` | Low latency mode is on and the game is [sleeping](#reflex-limiter) | In its Reflex sleep, held by the driver | off |
 | `Beat` | A [beat](#the-beat-of-a-target-rate) held the start of this frame | In its Reflex sleep, held by the layer | off |
-| `Wait` | The game's token is [active](#when-the-game-is-held-by-its-own-wait) | In its own wait, held by the layer | on |
+| `Wait` | The game [tells when it reads its input](#games-that-tell-when-they-read-their-input), or its token is [active](#when-the-game-is-held-by-its-own-wait) | In that call or in its own wait, held by the layer | on |
 | `Present` | None of these | At the end of its present, or in the present until the cap's deadline | on |
 
 Only `Present` makes the present itself wait for the deadline. The release controller also needs a cap and active generation.
@@ -75,6 +75,34 @@ The place matters. Many native games present, read their input, and only then ac
 The price is that a stall of the game's CPU shows more. A game that is held in the acquire has already prepared its next frame, and that reserve hides a part of the stall. It is the same trade as with NVIDIA Reflex.
 
 If a present ends early with an error, the point stays set, and the next blocking acquire waits for it. That wait takes the release point once, when it begins, does not listen to batch ends, and does not note that it was refused if the game asks without a timeout. `FGVK_HOLD=acquire` turns off the wait in the present, so that all of these games are held in `vkAcquireNextImageKHR`.
+
+### Games that tell when they read their input
+
+`VK_AMD_anti_lag` gives a game one command, `vkAntiLagUpdateAMD`, which it calls once per frame right before it reads its input, and which may block. It is the best place of all to hold a game, because nothing has to be guessed: the frame begins when the call returns. D3D12 games reach it through vkd3d-proton as Anti-Lag 2.
+
+**Why the driver cannot do it.** The driver counts one frame from one `vkQueuePresentKHR` to the next. With generated frames it sees two or more for each frame of the game, takes a frame for half as long as it is or less, and lets the game go far too early.
+
+**Who holds.** The call goes to the newest swapchain of the device that is still alive.
+
+| Call | The swapchain generates and the release controller is on | Otherwise |
+| --- | --- | --- |
+| Mode on or left to the driver, at the input stage or without a stage | The layer holds the game. The first time it tells the driver to switch its own Anti-Lag off | The driver gets the call. Its `maxFPS` is the lower of the game's and the layer's cap, rounded down |
+| The same at the present stage | Nothing. It only says that a present follows | The driver gets the call unchanged |
+| Mode off | The driver gets the call unchanged | The same |
+
+With `FGVK_REFLEX=0` the driver always gets the mode "off", and the layer does not hold the game here.
+
+A game that made the call since its sixth latest present **tells**. The layer then holds it nowhere else: its present does not wait for the deadline, it is not held at the end of its present or in an acquire, and none of its other waits become [tokens](#tokens).
+
+**Which frame begins.** A game with several threads begins a frame before it has presented the one before. The layer counts these *open* frames. A call that returns adds one, and a present takes one off, but never below zero.
+
+```text
+release = min(max(deadline + open * interval, previous + 1 / maxFPS, hold(present + 1 + open)), start + 250 ms)
+```
+
+`deadline` is the one for the first frame after the latest present, `interval` the shortest time between two frames, and `previous` the time at which the last call returned. The game [sleeps](#the-sleep) until then. A present that arrives while it sleeps wakes it too, and the release is taken again with the new values. That also corrects a count that is too low: a present that arrives now cannot be the one of the frame that is still held.
+
+A count that is too high comes from a frame that began and was never presented, for example in a loading screen. The game shall not wait for it more than once. So if a call has slept, and the GPU has finished everything that was presented, then the open frames are forgotten before this one is counted: they had the time of the whole sleep to arrive, and the GPU has run dry without them.
 
 ## Release controller
 

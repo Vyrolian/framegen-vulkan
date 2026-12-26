@@ -385,6 +385,7 @@ impl Producer {
         }
         // Arm last. The application's next submission or ID wait follows.
         match id {
+            _ if token.tells() => {}
             Some(id) => GATE.record(
                 token,
                 Kind::PresentId,
@@ -407,7 +408,7 @@ impl Producer {
         let token = &self.live.token;
         let exact = Kind::Semaphore as u32 | Kind::PresentId as u32;
         if let Some((semaphore, value)) =
-            mark.filter(|_| turn.delayed && token.kinds() & exact == 0)
+            mark.filter(|_| turn.delayed && token.kinds() & exact == 0 && !token.tells())
         {
             GATE.record(
                 token,

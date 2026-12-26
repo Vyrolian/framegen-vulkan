@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Per-device WSI forwarding and opt-in private copy probe.
+mod anti_lag;
 mod direct;
 mod guarded;
 mod ids;
@@ -96,6 +97,7 @@ pub(super) struct State {
     wait_present2: Option<WaitForPresent2>,
     sleep_mode: Option<vk::PFN_vkSetLatencySleepModeNV>,
     reflex: reflex::Swapchains,
+    anti_lag: anti_lag::AntiLag,
     guarded: guarded::Commands,
     watched: watch::Swapchains,
     enumerated: AtomicU64,
@@ -198,6 +200,7 @@ impl State {
                     resolve(c"vkSetLatencySleepModeNV"),
                 ),
                 reflex: reflex::Swapchains::default(),
+                anti_lag: Default::default(),
                 guarded: guarded::Commands::load(resolve),
                 watched: Default::default(),
                 enumerated: AtomicU64::new(0),

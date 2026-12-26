@@ -455,7 +455,7 @@ impl Live {
         let p = self.runtime.applied();
         let goal = self.goal(resample);
         let change = self.limit(now, &goal);
-        let waits = self.token.active();
+        let waits = self.token.active() || self.token.tells();
         let holder = self.holder(goal.started.is_some(), waits);
         let interval = self.interval();
         let deadline = self.runtime.pacing.cap(now.ns(), self.cap, change);
@@ -494,6 +494,7 @@ impl Live {
                 deadline: release - interval,
                 ..point
             }));
+            self.token.set_input(delayed.then_some(point), interval);
         }
         let limits = self.limits(&goal, resample);
         self.batch = self.resample(goal.started.unwrap_or(now), limits);

@@ -495,6 +495,7 @@ impl Factory {
         );
         if let Some(generation::Exchange::Live(live)) = &mut resources.generator {
             live.attach(state.origins.refresh(app.surface), reflex);
+            state.anti_lag.track(&live.token);
         }
         if self.families.caller {
             if let (Some(clock), Some(trace)) = (self.clock, trace.as_ref()) {

@@ -66,6 +66,7 @@ The layer never uses a queue that the game asked for, apart from the submissions
 | `vkQueueSubmit2`, `vkWaitSemaphores`, present waits | [Tokens](waits.md#tokens) |
 | `vkQueueSubmit`, and `vkQueueSubmit2` again | [Time blocked by the driver, and one more batch](waits.md#gpu-predictor) |
 | `vkSetLatencySleepModeNV`, `vkLatencySleepNV`, `vkSetLatencyMarkerNV` | [Reflex](waits.md#reflex-limiter) |
+| `vkAntiLagUpdateAMD` | [Games that tell when they read their input](waits.md#games-that-tell-when-they-read-their-input) |
 | Other commands that name a swapchain | [Commands that share the swapchain](waits.md#commands-that-share-the-swapchain) |
 | Device and queue idle | [Waiting for idle](lifetime.md#waiting-for-idle) |
 | Queue family queries, surface creation and capabilities | This chapter |

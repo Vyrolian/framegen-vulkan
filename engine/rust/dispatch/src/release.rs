@@ -75,6 +75,25 @@ pub enum Kind {
     LastSubmit = 4,
 }
 const ACQUIRE: u32 = 8;
+const INPUT: u32 = 16;
+
+/// An application that told when it reads its input starts all its frames
+/// there, until it has presented more often than this without telling.
+const UNTOLD: u32 = 6;
+
+/// For an application that tells when it reads its input.
+#[derive(Default)]
+struct Input {
+    /// Where the first frame after the latest present starts. None while the
+    /// layer does not generate, so that the driver holds the application.
+    next: Option<Point>,
+    /// The shortest time from one frame to the next, or zero.
+    interval: u64,
+    /// Frames that began and were not presented yet.
+    open: u64,
+    /// Presents since it last told. None if it never did.
+    untold: Option<u32>,
+}
 
 #[derive(Default)]
 pub struct Owner {
@@ -89,6 +108,7 @@ pub struct Owner {
     /// What held the application before the wait that is still to return: a
     /// wait that ended without a release, or the present before it.
     pending: Mutex<Slept>,
+    input: Mutex<Input>,
     pub gpu: Hold,
 }
 
@@ -116,7 +136,59 @@ impl Owner {
 
     fn acquire_point(&self) -> Option<Point> {
         let tokens = Kind::Semaphore as u32 | Kind::PresentId as u32 | Kind::LastSubmit as u32;
-        lock(&self.acquire).filter(|_| self.kinds() & tokens == 0)
+        lock(&self.acquire).filter(|_| self.kinds() & tokens == 0 && !self.tells())
+    }
+
+    /// The application presented, and its next frame starts here, or where the
+    /// driver lets it. `interval` is the shortest time between two, or zero.
+    pub fn set_input(&self, next: Option<Point>, interval: u64) {
+        let mut input = lock(&self.input);
+        (input.next, input.interval) = (next, interval);
+        input.open = input.open.saturating_sub(1);
+        input.untold = input.untold.map(|n| n.saturating_add(1));
+        drop(input);
+        self.gpu.wake();
+    }
+
+    /// The application tells when it reads its input, so that is where it is
+    /// held, and nowhere else.
+    pub fn tells(&self) -> bool {
+        lock(&self.input).untold.is_some_and(|n| n <= UNTOLD)
+    }
+
+    /// The application tells now. Whether the layer holds it, and the shortest
+    /// time between two frames or zero.
+    pub fn told(&self) -> (bool, u64) {
+        let mut input = lock(&self.input);
+        input.untold = Some(0);
+        (input.next.is_some(), input.interval)
+    }
+
+    /// Hold the application until it should read the input of its next frame,
+    /// but not only until before `limit`.
+    pub fn hold_input(&self, limit: Time) {
+        self.kinds.fetch_or(INPUT, Relaxed);
+        // It can begin a frame before it presents the ones before. When one of
+        // those arrives, the time for this frame is known better.
+        let point = || {
+            let input = lock(&self.input);
+            input.next.map(|next| Point {
+                deadline: (next.deadline + input.open * input.interval).max(limit),
+                source: next.source + input.open,
+            })
+        };
+        let returned = self.gpu.follow(point, Time::NEVER);
+        let last = self.gpu.last().map(|(source, _)| source);
+        let mut input = lock(&self.input);
+        // The GPU has nothing left to do, and the frames before this one did
+        // not come in all that time. They never will.
+        let idle = last >= input.next.map(|next| next.source);
+        if idle && returned.slept != Slept::Not {
+            input.open = 0;
+        }
+        input.open += 1;
+        drop(input);
+        self.went_on(returned);
     }
 
     pub fn acquire_release(&self, now: Time) -> Option<Time> {
@@ -599,6 +671,53 @@ mod tests {
         assert!(second.owner.is_some());
         assert_eq!(second.at, at(7 * MS));
         assert!(gate.is_empty());
+    }
+
+    #[test]
+    fn a_frame_that_begins_early_waits_for_the_ones_before_it() {
+        let owner = Owner::default();
+        let start = now();
+        let next = |source| {
+            Some(Point {
+                deadline: Time::ZERO,
+                source,
+            })
+        };
+        // The GPU is busy with source 1 for 20 ms and needs 10 ms for each.
+        busy(&owner.gpu, 1, start + 20 * MS);
+        owner.set_input(next(1), 0);
+        owner.hold_input(Time::ZERO);
+        assert!(now() >= start + 20 * MS);
+        // The next frame begins before that one is presented.
+        std::thread::scope(|threads| {
+            let game = threads.spawn(|| {
+                owner.hold_input(Time::ZERO);
+                now()
+            });
+            std::thread::sleep(Duration::from_millis(2));
+            owner.set_input(next(2), 0);
+            assert!(game.join().unwrap() >= start + 30 * MS);
+        });
+        assert_eq!(lock(&owner.input).open, 1);
+    }
+
+    #[test]
+    fn a_frame_that_never_arrives_delays_the_next_one_only_once() {
+        let owner = Owner::default();
+        busy(&owner.gpu, 1, now() + 5 * MS);
+        let next = Point {
+            deadline: Time::ZERO,
+            source: 1,
+        };
+        owner.set_input(Some(next), 0);
+        owner.hold_input(Time::ZERO);
+        // It is not presented. The next one waits as if it still came.
+        let start = now();
+        owner.hold_input(Time::ZERO);
+        assert!(now().since(start) >= 5 * MS);
+        assert_eq!(lock(&owner.input).open, 1);
+        owner.set_input(Some(next), 0);
+        assert_eq!(lock(&owner.input).open, 0);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! using it. Everything else about them is unchanged.
 //! The present waits are absent. They block, so they cannot share the lock,
 //! and an identified present has already left the worker when it returns.
-use super::{contain, dispatch_key, mem, vk, with_state, Handle, Proc, State, Status};
+use super::{anti_lag, contain, dispatch_key, mem, vk, with_state, Handle, Proc, State, Status};
 use super::{DEVICES, FAILED};
 use std::ffi::{c_void, CStr};
 
@@ -32,6 +32,7 @@ macro_rules! guarded {
         /// The next layer's commands.
         pub(super) struct Commands {
             hdr: Option<HdrMetadata>,
+            anti_lag: Option<anti_lag::Update>,
             marker: Option<vk::PFN_vkSetLatencyMarkerNV>,
             past: Option<PastTiming>,
             sleep: Option<vk::PFN_vkLatencySleepNV>,
@@ -46,6 +47,7 @@ macro_rules! guarded {
                 unsafe {
                     Self {
                         hdr: mem::transmute::<Proc, Option<HdrMetadata>>(resolve(c"vkSetHdrMetadataEXT")),
+                        anti_lag: mem::transmute::<Proc, Option<anti_lag::Update>>(resolve(c"vkAntiLagUpdateAMD")),
                         marker: mem::transmute::<Proc, Option<vk::PFN_vkSetLatencyMarkerNV>>(resolve(c"vkSetLatencyMarkerNV")),
                         past: mem::transmute::<Proc, Option<PastTiming>>(resolve(c"vkGetPastPresentationTimingEXT")),
                         sleep: mem::transmute::<Proc, Option<vk::PFN_vkLatencySleepNV>>(resolve(c"vkLatencySleepNV")),
@@ -67,6 +69,7 @@ macro_rules! guarded {
             })*
             Some(match name {
                 b"vkSetHdrMetadataEXT" => proc_address!(hdr, HdrMetadata),
+                b"vkAntiLagUpdateAMD" => proc_address!(anti_lag, anti_lag::Update),
                 b"vkSetLatencyMarkerNV" => proc_address!(marker, vk::PFN_vkSetLatencyMarkerNV),
                 b"vkLatencySleepNV" => proc_address!(sleep, vk::PFN_vkLatencySleepNV),
                 b"vkGetPastPresentationTimingEXT" => proc_address!(past, PastTiming),
@@ -136,6 +139,17 @@ unsafe extern "system" fn hdr(
                 state.device(device).exclusive(*swapchain, || {
                     lower(device, 1, swapchain, metadata.add(index))
                 });
+            }
+        });
+    }
+}
+
+unsafe extern "system" fn anti_lag(device: vk::Device, data: *const anti_lag::Data) {
+    // SAFETY: the caller's data is live for the call.
+    unsafe {
+        find(device, (), |state| {
+            if let Some(lower) = state.guarded.anti_lag {
+                state.anti_lag.update(device, data, lower);
             }
         });
     }

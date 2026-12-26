@@ -43,7 +43,7 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 
 ## Keeping Reflex off
 
-`FGVK_REFLEX=0` keeps the driver's low latency mode off, whoever asks for it, for a comparison without it. The layer passes every request on as "off", and a sleep returns at once. This works with and without watching.
+`FGVK_REFLEX=0` keeps the driver's low latency mode off, whoever asks for it, for a comparison without it. The layer passes every request on as "off", and a sleep returns at once. The driver's Anti-Lag stays off in the same way, and the layer does not hold a game in that call. This works with and without watching.
 
 ## Live readings
 

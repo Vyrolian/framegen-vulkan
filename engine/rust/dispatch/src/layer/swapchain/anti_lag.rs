@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+//! VK_AMD_anti_lag: the application tells when it is about to read its input,
+//! and the driver may hold it there. A driver takes the time from one present
+//! to the next for a frame. With generated images that is only a part of one,
+//! so the application would go on far too early. While the layer generates, it
+//! holds the application at this place itself and the driver's part is off.
+use super::reflex::refused;
+use crate::release::{now, Owner, Token};
+use ash::vk;
+use fgvk_policy::Time;
+use std::{
+    ffi::c_void,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+};
+
+const SECOND: u64 = 1_000_000_000;
+const DATA: vk::StructureType = vk::StructureType::from_raw(1_000_476_001);
+/// Every other mode lets the driver hold the application.
+const OFF: i32 = 2;
+const STAGE_PRESENT: i32 = 1;
+
+/// VkAntiLagPresentationInfoAMD and VkAntiLagDataAMD, newer than the bindings.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct Presentation {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    stage: i32,
+    frame: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct Data {
+    s_type: vk::StructureType,
+    p_next: *const c_void,
+    mode: i32,
+    max_fps: u32,
+    presentation: *const Presentation,
+}
+
+pub(super) type Update = unsafe extern "system" fn(vk::Device, *const Data);
+
+#[derive(Default)]
+struct State {
+    /// The swapchains that can generate, the newest last.
+    owners: Vec<Weak<Owner>>,
+    /// The layer holds the application, and the driver has been told.
+    taken: bool,
+    /// When the application last read its input.
+    previous: Time,
+}
+
+/// One per device.
+#[derive(Default)]
+pub(super) struct AntiLag(Mutex<State>);
+
+impl AntiLag {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn track(&self, token: &Token) {
+        let owners = &mut self.lock().owners;
+        owners.retain(|owner| owner.strong_count() > 0);
+        owners.push(Arc::downgrade(token));
+    }
+
+    /// # Safety
+    /// Valid vkAntiLagUpdateAMD arguments, and that command of the next layer.
+    pub(super) unsafe fn update(&self, device: vk::Device, data: *const Data, lower: Update) {
+        let off = Data {
+            s_type: DATA,
+            p_next: std::ptr::null(),
+            mode: OFF,
+            max_fps: 0,
+            presentation: std::ptr::null(),
+        };
+        // SAFETY: null, or live for the call.
+        let on = unsafe { data.as_ref() }.filter(|d| d.mode != OFF && !refused());
+        let Some(on) = on else {
+            self.lock().taken = false;
+            let off = if refused() { &off } else { data };
+            // SAFETY: the caller's own arguments, or the same with the mode off.
+            return unsafe { lower(device, off) };
+        };
+        // SAFETY: null, or live for the call.
+        let stage = unsafe { on.presentation.as_ref() }.map(|p| p.stage);
+        if stage == Some(STAGE_PRESENT) {
+            // It only says that a present follows.
+            if !self.lock().taken {
+                // SAFETY: the caller's own arguments.
+                unsafe { lower(device, data) };
+            }
+            return;
+        }
+        let mut state = self.lock();
+        let owner = state.owners.iter().rev().find_map(Weak::upgrade);
+        let (held, cap) = owner.as_ref().map_or((false, 0), |o| o.told());
+        let taken = std::mem::replace(&mut state.taken, held);
+        let shortest = SECOND.checked_div(on.max_fps.into()).unwrap_or(0);
+        let limit = state.previous + shortest;
+        drop(state);
+        if let Some(owner) = owner.filter(|_| held) {
+            if !taken {
+                // SAFETY: a valid structure of this extension.
+                unsafe { lower(device, &off) };
+            }
+            owner.hold_input(limit);
+        } else {
+            // The driver holds the application to the layer's cap as well.
+            let capped = Data {
+                max_fps: SECOND.checked_div(shortest.max(cap)).unwrap_or(0) as u32,
+                ..*on
+            };
+            // SAFETY: the caller's own arguments apart from the limit.
+            unsafe { lower(device, &capped) };
+        }
+        self.lock().previous = now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hold::Point;
+    use std::cell::RefCell;
+
+    const MS: u64 = 1_000_000;
+
+    thread_local!(static SENT: RefCell<Vec<(i32, u32)>> = const { RefCell::new(Vec::new()) });
+    unsafe extern "system" fn driver(_: vk::Device, data: *const Data) {
+        // SAFETY: always a live structure in these tests.
+        let sent = unsafe { ((*data).mode, (*data).max_fps) };
+        SENT.with_borrow_mut(|s| s.push(sent));
+    }
+
+    fn update(anti_lag: &AntiLag, mode: i32, max_fps: u32, stage: Option<i32>) -> u64 {
+        let presentation = stage.map(|stage| Presentation {
+            s_type: vk::StructureType::from_raw(1_000_476_002),
+            p_next: std::ptr::null_mut(),
+            stage,
+            frame: 7,
+        });
+        let data = Data {
+            s_type: DATA,
+            p_next: std::ptr::null(),
+            mode,
+            max_fps,
+            presentation: presentation
+                .as_ref()
+                .map_or(std::ptr::null(), std::ptr::from_ref),
+        };
+        let start = now();
+        // SAFETY: both structures are live for the call.
+        unsafe { anti_lag.update(vk::Device::null(), &data, driver) };
+        now().since(start)
+    }
+
+    fn sent() -> Vec<(i32, u32)> {
+        SENT.with_borrow_mut(std::mem::take)
+    }
+
+    fn present(token: &Token, deadline: Time) {
+        let point = Point {
+            deadline,
+            source: 1,
+        };
+        token.set_input(Some(point), 5 * MS);
+    }
+
+    #[test]
+    fn the_driver_holds_whenever_the_layer_does_not() {
+        let anti_lag = AntiLag::default();
+        update(&anti_lag, 1, 60, None);
+        let token = Token::default();
+        anti_lag.track(&token);
+        // This swapchain does not generate yet.
+        update(&anti_lag, 1, 60, Some(0));
+        update(&anti_lag, 1, 60, Some(STAGE_PRESENT));
+        update(&anti_lag, 0, 0, None);
+        assert_eq!(sent(), [(1, 60), (1, 60), (1, 60), (0, 0)]);
+        present(&token, now());
+        update(&anti_lag, 1, 60, Some(0));
+        update(&anti_lag, 1, 60, Some(STAGE_PRESENT));
+        update(&anti_lag, 0, 60, None);
+        // Told once.
+        assert_eq!(sent(), [(OFF, 0)]);
+        // The application turns it off, and on again.
+        update(&anti_lag, OFF, 0, None);
+        assert_eq!(sent(), [(OFF, 0)]);
+        update(&anti_lag, 1, 0, None);
+        assert_eq!(sent(), [(OFF, 0)]);
+        // Generation ends. The cap of the layer still counts.
+        for (cap, own, both) in [(0, 0, 0), (0, 60, 60), (20 * MS, 0, 50), (20 * MS, 40, 40)] {
+            token.set_input(None, cap);
+            update(&anti_lag, 1, own, None);
+            assert_eq!(sent(), [(1, both)]);
+        }
+        present(&token, now());
+        drop(token);
+        update(&anti_lag, 1, 0, None);
+        assert_eq!(sent(), [(1, 0)]);
+    }
+
+    #[test]
+    fn the_application_goes_on_at_the_release_and_no_faster_than_it_asked_for() {
+        let (anti_lag, token) = (AntiLag::default(), Token::default());
+        anti_lag.track(&token);
+        present(&token, now() + 8 * MS);
+        assert!(update(&anti_lag, 1, 0, None) >= 7 * MS);
+        // A second frame before the next present starts one interval later.
+        let held = update(&anti_lag, 1, 0, Some(0));
+        assert!((4 * MS..50 * MS).contains(&held), "{held}");
+        present(&token, now());
+        present(&token, now());
+        assert!(update(&anti_lag, 1, 100, None) >= 9 * MS);
+        present(&token, now());
+        assert!(update(&anti_lag, 1, 0, None) < 5 * MS);
+    }
+}

@@ -110,6 +110,13 @@ impl Hold {
         self.changed.notify_all();
     }
 
+    /// The point of a thread that sleeps here moved.
+    pub fn wake(&self) {
+        // Without the lock it could have read the old one and not sleep yet.
+        drop(self.lock());
+        self.changed.notify_all();
+    }
+
     /// When a wait that begins now would end, from what is known now.
     pub fn at(&self, point: Point, now: Time) -> Time {
         self.lock().at(point).min(now + MAX_DELAY)
@@ -132,18 +139,26 @@ impl Hold {
 
     /// Sleep until the point, at most until `limit`.
     pub fn sleep(&self, point: Point, limit: Time) -> Returned {
+        self.follow(|| Some(point), limit)
+    }
+
+    /// The same for a point that can move while the game sleeps. `wake` tells
+    /// that it did, and without one the sleep ends. `point` must not use this
+    /// hold.
+    pub fn follow(&self, point: impl Fn() -> Option<Point>, limit: Time) -> Returned {
         let limit = limit.min(now() + MAX_DELAY);
         let mut slept = Slept::Not;
         let mut state = self.lock();
         loop {
-            let (now, at) = (now(), state.at(point).min(limit));
-            if at <= now {
+            let (now, point) = (now(), point());
+            let at = point.map_or(Time::ZERO, |p| state.at(p).min(limit));
+            let Some(point) = point.filter(|_| at > now) else {
                 return Returned {
                     at: now,
-                    prediction: state.predict(point),
+                    prediction: point.and_then(|p| state.predict(p)),
                     slept,
                 };
-            }
+            };
             slept = point.reason(at);
             let left = Duration::from_nanos(at.since(now));
             let woken = self.changed.wait_timeout(state, left);
