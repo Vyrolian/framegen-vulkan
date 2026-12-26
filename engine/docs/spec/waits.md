@@ -68,6 +68,8 @@ It then notes for the [predictor](#what-it-is-told): the time at which the game 
 
 A swapchain's token owner is **active** if the game has consumed at least two tokens since it last stopped waiting, and at most six are outstanding. Then the present does not wait for the cap deadline, see [step 8](frame.md#reserve-a-source).
 
+Before reserving a source, the producer counts presents since the last token consumed within its one-second lifetime. The seventh present without another such wait clears the run and the remembered token kinds, even if the game stopped offering tokens altogether. This can happen when a game switches from FIFO to IMMEDIATE on the same swapchain. Outstanding tokens can still be matched. Expired tokens are removed without counting towards activation.
+
 **Games that wait on nothing** are held at the end of `vkQueuePresentKHR`. The present sets a point for them, whose deadline is one interval before the next release. As its last step it [sleeps](#the-sleep) for that point and clears it. This applies only while the release controller is on, and not to a game that has consumed a token since it last stopped waiting.
 
 The place matters. Many native games present, read their input, and only then acquire the next image. A wait in the acquire would hold a frame whose input has already been read, and that input would be older by the whole wait. A game that acquires first and reads its input afterwards gets the same latency from both places.
@@ -82,7 +84,7 @@ If a present ends early with an error, the point stays set, and the next blockin
 
 **Why the driver cannot do it.** The driver counts one frame from one `vkQueuePresentKHR` to the next. With generated frames it sees two or more for each frame of the game, takes a frame for half as long as it is or less, and lets the game go far too early.
 
-**Who holds.** The call goes to the newest swapchain of the device that is still alive.
+**Who holds.** The call goes to the newest tracked swapchain of the device that has not retired. A thread can still have a reference to a retired swapchain from its last present. If none remain eligible, the driver handles the call.
 
 | Call | The swapchain generates and the release controller is on | Otherwise |
 | --- | --- | --- |
@@ -145,6 +147,8 @@ Three threads share it under one mutex (`Hold`): the thread that presents report
 **`first` and `dry`** come from the `Feed` of the device. While the release controller is on, every submission of the game to the presenting queue that contains command buffers gets one more batch at its end, in the same call, for `vkQueueSubmit` and `vkQueueSubmit2` alike. The batch has no commands and no waits. It signals the next value of a timeline semaphore that belongs to the layer. A call with more than eight batches of the game is forwarded as it is, and ours follows in a second call without the fence. A failed call ends this until the next present. The first submission with work after a present sets `first`. Each later one asks the timeline for its value before it submits: if it has reached the latest value submitted, the GPU had finished everything before, and `dry` becomes the current time. The present takes both and clears them. The game's own semaphores cannot serve for this: a game may destroy one as soon as its last use finished, and need not signal any. On an RTX 4060 Laptop GPU the extra batch and the question cost 0.6 to 0.9 µs of CPU time per submission and no measurable GPU time.
 
 A device has two such timelines, for the first two queues that present while the release controller is on. The end of a swapchain stops the extra batches, and the next present of another one turns them on again. Before the device is destroyed, the layer looks at each timeline until its last value has arrived, every 0.1 ms and at most 1000 times. The game may know from a semaphore of its last batch that its own work finished, while ours comes right after that.
+
+If the last signal is still pending or the counter query fails, the layer waits for that queue to become idle. It destroys the timeline only after the signal, a successful drain or device loss. If the drain fails for another reason, it logs the failure and leaves the timeline for device teardown.
 
 A frame can be handed over long after the batch before ended without any harm, because games submit most of their work earlier. In Cyberpunk 2077 the first submission comes about 5 ms before the present. So only `first` and `dry` tell whether the GPU stood still:
 

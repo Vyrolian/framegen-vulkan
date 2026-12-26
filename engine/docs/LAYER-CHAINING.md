@@ -30,6 +30,8 @@ The NVIDIA driver brings a presentation layer of its own, `VK_LAYER_NV_present`.
 
 The launcher links `nvidia_layers.json` into `$XDG_DATA_HOME/framegen-vulkan/nvidia-present/implicit_layer.d`, adds that directory to `VK_IMPLICIT_LAYER_PATH` and names `VK_LAYER_FGVK_render` in `VK_INSTANCE_LAYERS`, so framegen-vulkan loads below that layer.
 
+Once the launcher has set up recording, it skips the check for `Lossless.dll`. Recording keeps the game's Vulkan version, instance extensions and all queue counts unchanged.
+
 ## Support boundaries
 
 | Integration | Support |

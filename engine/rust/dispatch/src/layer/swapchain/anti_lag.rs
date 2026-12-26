@@ -106,7 +106,13 @@ impl AntiLag {
             return;
         }
         let mut state = self.lock();
-        let owner = state.owners.iter().rev().find_map(Weak::upgrade);
+        // An armed submission can keep an owner alive after its swapchain ends.
+        let owner = state
+            .owners
+            .iter()
+            .rev()
+            .filter_map(Weak::upgrade)
+            .find(|o| !o.retired());
         let (held, cap) = owner.as_ref().map_or((false, 0), |o| o.told());
         let taken = std::mem::replace(&mut state.taken, held);
         let shortest = SECOND.checked_div(on.max_fps.into()).unwrap_or(0);
@@ -212,6 +218,23 @@ mod tests {
         drop(token);
         update(&anti_lag, 1, 0, None);
         assert_eq!(sent(), [(1, 0)]);
+    }
+
+    #[test]
+    fn a_retired_owner_cannot_hide_a_live_swapchain_or_disable_the_driver() {
+        let anti_lag = AntiLag::default();
+        let live = Token::default();
+        live.set_input(None, 20 * MS);
+        anti_lag.track(&live);
+        let old = Token::default();
+        anti_lag.track(&old);
+        present(&old, now());
+        let _armed = Arc::clone(&old);
+        drop(old);
+        update(&anti_lag, 1, 60, None);
+        drop(live);
+        update(&anti_lag, 1, 60, None);
+        assert_eq!(sent(), [(1, 50), (1, 60)]);
     }
 
     #[test]

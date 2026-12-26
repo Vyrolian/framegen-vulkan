@@ -249,23 +249,35 @@ impl Feed {
     }
 
     /// # Safety
-    /// The device is idle and about to be destroyed.
-    pub unsafe fn retire(&self) {
+    /// The device is about to be destroyed. The caller has exclusive
+    /// access to its queues and supplies their lower vkQueueWaitIdle.
+    pub unsafe fn retire(&self, idle: vk::PFN_vkQueueWaitIdle) {
         for line in self.lines.iter().filter_map(|l| l.get()?.as_ref()) {
             line.on.store(false, Relaxed);
             // The game may know from a semaphore of its last batch that its
             // work finished. Ours comes right after that one.
             let submitted = line.submitted.load(Relaxed);
+            let mut done = false;
             for _ in 0..PATIENCE {
                 let mut finished = 0;
                 // SAFETY: the timeline is still live.
                 let result = unsafe { (self.counter)(self.device, line.timeline, &mut finished) };
-                if result != vk::Result::SUCCESS || finished >= submitted {
+                done = result == vk::Result::ERROR_DEVICE_LOST
+                    || result == vk::Result::SUCCESS && finished >= submitted;
+                if done || result != vk::Result::SUCCESS {
                     break;
                 }
                 std::thread::sleep(Duration::from_micros(100));
             }
-            // SAFETY: no submission can signal it any more.
+            if !done {
+                // SAFETY: device teardown has exclusive access to this queue.
+                let status = unsafe { idle(line.queue) };
+                if !matches!(status, vk::Result::SUCCESS | vk::Result::ERROR_DEVICE_LOST) {
+                    log!("framegen-vulkan: keeping submission timeline after queue idle failed: {status:?}");
+                    continue;
+                }
+            }
+            // SAFETY: the last signal completed, the queue drained or the device was lost.
             unsafe { (self.destroy)(self.device, line.timeline, ptr::null()) };
         }
     }
@@ -279,6 +291,8 @@ mod tests {
     #[derive(Default)]
     struct Driver {
         finished: u64,
+        drains: usize,
+        fail_counter: bool,
         live: i32,
         refuse: bool,
         /// Batches of each call, whether it had the fence, and our value.
@@ -312,9 +326,22 @@ mod tests {
         _: vk::Semaphore,
         out: *mut u64,
     ) -> vk::Result {
+        if driver(|d| d.fail_counter) {
+            return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+        }
         // SAFETY: the caller passes a writable value.
         unsafe { *out = driver(|d| d.finished) };
         vk::Result::SUCCESS
+    }
+    unsafe extern "system" fn idle(_: vk::Queue) -> vk::Result {
+        driver(|d| {
+            d.drains += 1;
+            if d.refuse {
+                return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+            }
+            d.finished = u64::MAX;
+            vk::Result::SUCCESS
+        })
     }
     fn answer(count: u32, fence: vk::Fence, own: Option<u64>) -> vk::Result {
         driver(|d| {
@@ -425,9 +452,30 @@ mod tests {
             feed.pause();
             send(&feed, 60, 1, true, old);
             assert_eq!(driver(|d| d.calls.pop()), Some((1, true, None)));
+            // The submission at 50 was the fifth and last tracked one.
+            driver(|d| d.finished = 5);
             // SAFETY: nothing uses the timeline.
-            unsafe { feed.retire() };
+            unsafe { feed.retire(idle) };
             assert_eq!(driver(|d| d.live), 0);
+            assert_eq!(driver(|d| d.drains), 0);
+        }
+    }
+
+    #[test]
+    fn a_private_signal_can_outlive_the_games_fence() {
+        for (fail_counter, refuse) in [(false, true), (true, false), (true, true)] {
+            let feed = feed();
+            driver(|d| *d = Driver::default());
+            feed.follow(queue(1), true);
+            send(&feed, 1, INLINE + 1, true, false);
+            driver(|d| {
+                d.fail_counter = fail_counter;
+                d.refuse = refuse;
+            });
+            // SAFETY: the mock queue has no other users.
+            unsafe { feed.retire(idle) };
+            assert_eq!(driver(|d| d.drains), 1);
+            assert_eq!(driver(|d| d.live), i32::from(refuse));
         }
     }
 

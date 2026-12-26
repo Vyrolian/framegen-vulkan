@@ -153,7 +153,9 @@ impl Profiles {
         let mut p = selected.profile();
         if !p.startup.provisioned
             || p.startup.image_compatibility
-            || (!p.resources.optical_flow && selected.dll().is_none())
+            || (!p.resources.optical_flow
+                && selected.dll().is_none()
+                && !crate::layer::swapchain::watching())
             || (!launcher && p.device.gpu.is_some())
         {
             return Err(UNSUPPORTED);

@@ -22,7 +22,7 @@ The process is identified once by its executable path, by its process name and, 
 4. An `active_in` entry equal to the process name.
 5. The name in `FGVK_PROFILE_FALLBACK`, or the default profile if `FGVK_USE_DEFAULT_PROFILE` is 1.
 
-The layer stays native, which means that it forwards everything unchanged, if there is no profile, if the profile is not provisioned or asks for image count compatibility, or if it selects Lossless Scaling without a DLL.
+The layer stays native, which means that it forwards everything unchanged, if there is no profile, if the profile is not provisioned or asks for image count compatibility, or if it selects Lossless Scaling without a DLL. [Recording alone](diagnostics.md#only-watching) needs no DLL, so the launcher skips its check and the layer accepts a missing DLL in that case.
 
 ## Fixed at the start
 

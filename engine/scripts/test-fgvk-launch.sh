@@ -980,6 +980,9 @@ present_expect "Flatpak" "$present_off" "*unavailable for Flatpak*" "$launcher" 
 [[ ! -e "$present_dir" ]] || fail "a launch without NVIDIA's presentation layer made a link"
 present_recorded="*framegen-vulkan only records."
 present_expect "presentation layer" "$expected_layer_path:$present_dir|VK_LAYER_FGVK_render|unset|1|" "$present_recorded" "$launcher" "${present_probe[@]}"
+present_expect "recording needs no DLL" "1" "$present_recorded" \
+    CHECK_STATUS=3 CHECK_ROOT="$test_root" "$check_helper" bash -c 'printf "%s" "$FGVK_WATCH"'
+[[ ! -e "$test_root/asked" ]] || fail "recording ran the DLL check"
 [[ "$(readlink -- "$present_dir/nvidia_layers.json")" == "$present_manifest" ]] || fail "the manifest of NVIDIA's presentation layer was not linked"
 present_expect "presentation layer with another layer" "$expected_layer_path:$present_dir|VK_LAYER_FGVK_render:VK_LAYER_existing|unset|1|" \
     "$present_recorded" VK_INSTANCE_LAYERS=VK_LAYER_existing "$launcher" "${present_probe[@]}"

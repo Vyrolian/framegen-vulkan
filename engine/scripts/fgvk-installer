@@ -373,12 +373,20 @@ install_payload() {
 # Every file that framegen-vulkan writes there, or once wrote. Anything else in
 # the folder belongs to the user or to another program, and stays.
 remove_configuration() {
-    local name
-    for name in conf.toml launcher.conf ui.toml; do
-        rm -f -- "$config_dir/$name" "$config_dir/$name.tmp"
-    done
-    rm -f -- "$config_dir/present-diagnostics.log"
-    rmdir -- "$config_dir/runtime-state" "$config_dir/themes" 2>/dev/null || true
+    [[ ! -L "$config_dir" ]] || return 1
+    [[ -e "$config_dir" ]] || return 0
+    # Pin the directory for all file operations. Recheck the name after
+    # entering it, in case it changed while the installer was running.
+    (
+        [[ "$config_dir" == /* ]] && cd -P -- "$config_dir" || exit 1
+        [[ ! -L "$config_dir" && . -ef "$config_dir" ]] || exit 1
+        local name
+        for name in conf.toml launcher.conf ui.toml; do
+            rm -f -- "./$name" "./$name.tmp" || exit 1
+        done
+        rm -f -- ./present-diagnostics.log || exit 1
+        rmdir -- ./runtime-state ./themes 2>/dev/null || true
+    ) || return 1
     rmdir -- "$config_dir" 2>/dev/null || true
 }
 
@@ -410,8 +418,9 @@ uninstall_payload() {
     if [[ "$purge_configuration" == "1" ]] ||
             { [[ "${FGVK_INSTALLER_ASSUME_YES:-0}" != "1" ]] &&
                 confirm "Also remove your framegen-vulkan profiles, settings, and diagnostics from $config_dir? This cannot be undone. Your own themes and other files there stay."; }; then
-        remove_configuration
-        if [[ -e "$config_dir" || -L "$config_dir" ]]; then
+        if ! remove_configuration; then
+            notice "framegen-vulkan has been removed. Could not safely remove settings at $config_dir. Check for a symbolic link or missing permissions."
+        elif [[ -e "$config_dir" || -L "$config_dir" ]]; then
             notice "framegen-vulkan, its configuration, and its diagnostics have been removed. Files that it did not write remain in $config_dir."
         else
             notice "framegen-vulkan, its configuration, and its diagnostics have been removed."

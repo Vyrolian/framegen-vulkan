@@ -144,6 +144,11 @@ unsafe extern "system" fn instance_proc(instance: vk::Instance, name: *const c_c
                     if LAUNCHER.get().is_some() && !state.independent {
                         return lower;
                     }
+                    if swapchain::watching() {
+                        return state
+                            .origins
+                            .wrap(command, swapchain::watch_command(command, lower));
+                    }
                     if lower.is_some() && state.independent {
                         let query = queue_query(command, state.commands.has_families2());
                         if query.is_some() {
@@ -174,10 +179,10 @@ unsafe extern "system" fn device_proc(device: vk::Device, name: *const c_char) -
                 unsafe {
                     let state = DEVICES.get(dispatch_key(device.as_raw()))?;
                     let lower = (state.created.device.get_proc)(device, name);
-                    if LAUNCHER.get().is_some()
-                        && state.created.queues.is_none()
-                        && !swapchain::watching()
-                    {
+                    if swapchain::watching() && state.swapchains.is_some() {
+                        return swapchain::watch_command(command, lower);
+                    }
+                    if LAUNCHER.get().is_some() && state.created.queues.is_none() {
                         return lower;
                     }
                     let lower = barrier::wrap(command, lower);
@@ -313,13 +318,14 @@ unsafe extern "system" fn create_instance(
                 None
             };
             let independent = independent && (!launcher || profiles.is_some());
-            let requested = requested.filter(|_| independent);
+            let rendering = independent && !swapchain::watching();
+            let requested = requested.filter(|_| rendering);
             // The built-in model needs Vulkan 1.3 from the device. The game
             // may ask for less or say nothing, which means 1.0. So ask for it
             // in the game's place.
             let mut request = *info;
             let mut application = (*info).p_application_info.as_ref().copied();
-            if independent {
+            if rendering {
                 let app = application.get_or_insert_default();
                 app.api_version = version.max(vk::API_VERSION_1_3);
                 version = app.api_version;
@@ -345,7 +351,7 @@ unsafe extern "system" fn create_instance(
                 &request,
                 alloc,
                 output,
-                !launcher || independent,
+                !launcher || rendering,
                 enumerate,
                 |lower, negotiated| {
                     let surface = requested.filter(|s| s.khr || s.ext).unwrap_or(negotiated);
@@ -633,7 +639,7 @@ unsafe extern "system" fn destroy_device(device: vk::Device, alloc: Alloc<'_>) {
         // SAFETY: the device remains live through removal.
         if let Some(state) = DEVICES.remove(unsafe { dispatch_key(device.as_raw()) }) {
             if let Some(wsi) = &state.swapchains {
-                wsi.shutdown();
+                wsi.shutdown(state.queue_idle);
                 wsi.summary();
             }
             // SAFETY: only the caller owning the device can retire it.
@@ -648,6 +654,21 @@ unsafe extern "system" fn destroy_device(device: vk::Device, alloc: Alloc<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_keeps_the_lower_queue_queries_and_submissions() {
+        unsafe extern "system" fn lower() {}
+        let hooked = |name| {
+            let proc = swapchain::watch_command(name, Some(lower)).unwrap();
+            !std::ptr::fn_addr_eq(proc, lower as unsafe extern "system" fn())
+        };
+        assert!(!hooked(b"vkGetPhysicalDeviceQueueFamilyProperties"));
+        assert!(!hooked(b"vkGetPhysicalDeviceQueueFamilyProperties2KHR"));
+        assert!(!hooked(b"vkQueueSubmit2"));
+        assert!(!hooked(b"vkWaitSemaphores"));
+        assert!(hooked(b"vkQueuePresentKHR"));
+        assert!(hooked(b"vkSetLatencyMarkerNV"));
+    }
 
     #[test]
     fn queue_family_queries_go_through_the_layer() {

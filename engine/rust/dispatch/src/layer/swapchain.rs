@@ -32,6 +32,21 @@ use std::{
 };
 pub(super) use watch::wanted as watching;
 
+/// Recording needs surface and swapchain lifetimes, presents and latency
+/// markers. Leave the game's queues, submissions and image layouts alone.
+pub(super) fn watch_command(name: &[u8], lower: Proc) -> Proc {
+    match name {
+        b"vkCreateSwapchainKHR"
+        | b"vkDestroySwapchainKHR"
+        | b"vkQueuePresentKHR"
+        | b"vkSetLatencySleepModeNV"
+        | b"vkLatencySleepNV"
+        | b"vkSetLatencyMarkerNV" => wrap(name, lower),
+        b"vkAntiLagUpdateAMD" if reflex::refused() => wrap(name, lower),
+        _ => lower,
+    }
+}
+
 pub(super) fn wrap(name: &[u8], lower: Proc) -> Proc {
     lower?;
     match name {
@@ -217,7 +232,7 @@ impl State {
         }
     }
 
-    pub(super) fn shutdown(&self) {
+    pub(super) fn shutdown(&self, idle: vk::PFN_vkQueueWaitIdle) {
         self.live.visit(|_, context| {
             context.with(|direct| {
                 let _ = direct.join();
@@ -228,7 +243,7 @@ impl State {
             // and their submissions have retired, before the lower destroy.
             unsafe {
                 factory.private.retire_tails();
-                factory.feed.retire();
+                factory.feed.retire(idle);
             }
         }
     }

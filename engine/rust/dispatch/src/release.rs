@@ -102,6 +102,8 @@ pub struct Owner {
     retired: AtomicBool,
     run: AtomicU32,
     outstanding: AtomicU32,
+    /// Presents since the last consumed token, even if no new token was offered.
+    missed: AtomicU32,
     kinds: AtomicU32,
     /// Where an application that waits on no token goes on.
     acquire: Mutex<Option<Point>>,
@@ -119,10 +121,32 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Owner {
+    pub fn retired(&self) -> bool {
+        self.retired.load(Relaxed)
+    }
+
+    /// A change from FIFO to IMMEDIATE can stop both the waits and the
+    /// registrations. The outstanding count alone then never grows.
+    pub fn begin_present(&self) {
+        if self.kinds() & TOKENS != 0 && self.missed.fetch_add(1, Relaxed) >= OUTSTANDING {
+            // A wait may have consumed a token while we took the lock.
+            let _entries = GATE.lock();
+            if self.missed.load(Relaxed) > OUTSTANDING {
+                self.stop_waiting();
+            }
+        }
+    }
+
+    /// Under the registry lock, like consumption.
+    fn stop_waiting(&self) {
+        self.run.store(0, Relaxed);
+        self.kinds.fetch_and(!TOKENS, Relaxed);
+    }
+
     /// Two consumed tokens and a bounded backlog prove that the application
     /// starts its frames through these waits.
     pub fn active(&self) -> bool {
-        !self.retired.load(Relaxed)
+        !self.retired()
             && self.run.load(Relaxed) >= ACTIVATION
             && self.outstanding.load(Relaxed) <= OUTSTANDING
     }
@@ -267,6 +291,7 @@ impl std::ops::Deref for Token {
 impl Drop for Token {
     fn drop(&mut self) {
         self.0.retired.store(true, Relaxed);
+        lock(&self.0.input).next = None;
         self.0.gpu.stop();
         GATE.forget(&self.0);
     }
@@ -350,8 +375,7 @@ impl Gate {
         // The application stopped waiting. Hold it in its presents again, and
         // keep a bounded backlog so that a later wait can be observed.
         if owner.outstanding.load(Relaxed) >= OUTSTANDING {
-            owner.run.store(0, Relaxed);
-            owner.kinds.fetch_and(!TOKENS, Relaxed);
+            owner.stop_waiting();
             let old = Arc::downgrade(owner);
             match entries.iter().position(|e| e.owner.ptr_eq(&old)) {
                 Some(index) => {
@@ -395,7 +419,7 @@ impl Gate {
             let Some(owner) = entry.owner.upgrade() else {
                 continue;
             };
-            if owner.retired.load(Relaxed) {
+            if owner.retired() {
                 continue;
             }
             let at = owner.gpu.at(entry.point, now);
@@ -417,8 +441,11 @@ impl Gate {
             }
             if let Some(owner) = e.owner.upgrade() {
                 owner.settle();
-                owner.run.fetch_add(1, Relaxed);
-                owner.kinds.fetch_or(e.kind as u32, Relaxed);
+                if now.since(e.registered) <= MAX_AGE && !owner.retired() {
+                    owner.missed.store(0, Relaxed);
+                    owner.run.fetch_add(1, Relaxed);
+                    owner.kinds.fetch_or(e.kind as u32, Relaxed);
+                }
             }
             false
         });
@@ -668,6 +695,40 @@ mod tests {
     }
 
     #[test]
+    fn waits_survive_a_gap_but_expire_even_without_new_tokens() {
+        let owner = Token::default();
+        let chain = vk::SwapchainKHR::from_raw(77);
+        let next = point(at(20));
+        owner.set_acquire(Some(next));
+        let consume = |id| {
+            GATE.record(&owner, Kind::PresentId, 77, id, next, at(0));
+            assert_eq!(
+                GATE.present(chain, id, at(0), Time::NEVER).unwrap().at,
+                at(20)
+            );
+        };
+        consume(1);
+        consume(2);
+        for id in 3..10 {
+            for _ in 0..OUTSTANDING {
+                owner.begin_present();
+                assert!(owner.active());
+                assert_eq!(owner.acquire_point(), None);
+            }
+            consume(id);
+        }
+        for _ in 0..=OUTSTANDING {
+            owner.begin_present();
+        }
+        assert!(!owner.active());
+        assert_eq!(owner.acquire_point(), Some(next));
+        consume(10);
+        assert!(!owner.active());
+        consume(11);
+        assert!(owner.active());
+    }
+
+    #[test]
     fn a_short_timeout_keeps_the_token_and_its_gpu_hold() {
         let (gate, owner) = (Gate::new(), Arc::<Owner>::default());
         busy(&owner.gpu, 1, at(7 * MS));
@@ -789,6 +850,7 @@ mod tests {
             .is_none());
         // A stale registration is consumed without a delay.
         assert!(wait(&gate, 5, MAX_AGE + 1, Time::NEVER).is_none());
+        assert_eq!(owner.kinds(), 0);
         token(&gate, &owner, 6, 10 * MS, 0);
         gate.forget(&owner);
         assert!(gate.is_empty());

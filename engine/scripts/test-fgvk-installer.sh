@@ -274,6 +274,20 @@ XDG_CONFIG_HOME="$purge_config_home" \
 [[ ! -e "$purge_config_home/framegen-vulkan" ]] ||
     fail "explicit configuration purge left profiles or diagnostics behind"
 
+linked_home="$test_root/linked-config"
+linked_target="$test_root/other-settings"
+mkdir -p "$linked_home" "$linked_target/themes"
+printf 'mine\n' > "$linked_target/conf.toml"
+ln -s "$linked_target" "$linked_home/framegen-vulkan"
+FGVK_INSTALL_PREFIX="$purge_prefix" XDG_CONFIG_HOME="$linked_home" \
+    "$package_root/install" --install >/dev/null
+FGVK_INSTALL_PREFIX="$purge_prefix" XDG_CONFIG_HOME="$linked_home" \
+    "$purge_prefix/libexec/framegen-vulkan/fgvk-installer" --uninstall --purge-configuration \
+    > "$test_root/linked-notice"
+[[ -L "$linked_home/framegen-vulkan" && -d "$linked_target/themes" && "$(cat "$linked_target/conf.toml")" == mine ]] ||
+    fail "purge followed a linked configuration directory"
+grep -Fq 'Could not safely remove settings' "$test_root/linked-notice" || fail "missing purge refusal"
+
 # A purge names its files. Whatever else lies in the folder has to survive, also
 # below a link or a folder that looks like one of the files.
 FGVK_INSTALL_PREFIX="$purge_prefix" XDG_CONFIG_HOME="$purge_config_home" \

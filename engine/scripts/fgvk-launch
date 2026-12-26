@@ -750,8 +750,6 @@ fgvk_flatpak_launch=0
 if [[ "${1##*/}" == flatpak && "${2:-}" == run ]]; then
     fgvk_flatpak_launch=1
 fi
-fgvk_check_dll "$@"
-
 fgvk_renderer_layer=VK_LAYER_FGVK_render
 if [[ ${FGVK_RENDERER:-} == rust ]]; then
     fgvk_renderer_layer=VK_LAYER_FGVK_rust
@@ -767,6 +765,10 @@ fgvk_configure_mangohud
 fgvk_configure_gamescope
 unset FGVK_WATCH
 fgvk_configure_nvidia_present
+# Only a successful handoff to the driver makes the renderer's DLL irrelevant.
+if [[ "${FGVK_WATCH:-0}" != 1 ]]; then
+    fgvk_check_dll "$@"
+fi
 export VK_IMPLICIT_LAYER_PATH="$fgvk_implicit_layer_path"
 unset VK_ADD_IMPLICIT_LAYER_PATH
 if [[ "${fgvk_settings[disable_steam_overlay]:-1}" == 1 ]]; then

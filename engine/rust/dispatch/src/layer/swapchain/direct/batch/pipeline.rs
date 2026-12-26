@@ -319,6 +319,7 @@ impl Producer {
         let resample = mode == self.mode;
         self.mode = mode;
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
+        self.live.token.begin_present();
         let turn = self.live.reserve(
             &self.owner.device,
             true,
