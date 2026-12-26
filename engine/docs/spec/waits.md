@@ -401,14 +401,15 @@ An earlier version felt its way in steps of one or two reserves and asked for ea
 
 ### The hold
 
-For source `n`, given the last batch end `(m, end)`, if `m + 1 - 4 <= n < m + 1 + 4`:
+For source `n`, given the last batch end `(m, end)`, if `m + 1 - 4 <= n`:
 
 ```text
-predicted end = end + (n - (m + 1)) * period
+ahead         = min(n - (m + 1), 3)
+predicted end = end + ahead * period
 hold          = predicted end + between * period + usual[between] + margin
 ```
 
-Otherwise there is none. A game that waits for an older present asks for a source whose batch before can have finished already. The predicted end is then earlier than `end`, and the offset contains the frames between. A hold only ever moves the release later than the deadline, and no release lies more than 250 ms after the layer's part of the wait began.
+Otherwise there is none. A source that is farther ahead gets the hold of the farthest one that can be predicted. The game must not start it any earlier, and each batch that ends while the game waits brings it closer. That happens with four batches in flight, or with three and a game that already began another frame ([open frames](#games-that-tell-when-they-read-their-input)). Without this hold the game would go on at once and keep the queue full. A game that waits for an older present asks for a source whose batch before can have finished already. The predicted end is then earlier than `end`, and the offset contains the frames between. A hold only ever moves the release later than the deadline, and no release lies more than 250 ms after the layer's part of the wait began.
 
 ## Reflex limiter
 

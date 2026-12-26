@@ -402,7 +402,9 @@ fn a_hold_stays_near_the_newest_end() {
         return;
     };
     let (last, end) = p.last.unwrap();
-    assert!(source + 4 > last && source <= last + 4);
+    assert!(source + 4 > last);
+    // Farther ahead nothing changes any more.
+    assert!(source <= last + 4 || p.release(last + 4) == Some(hold));
     let period = p.length.guess();
     assert!(hold.length == period);
     assert!((end - 4 * period..=end + 3 * period).contains(&hold.end));

@@ -710,6 +710,22 @@ mod tests {
     }
 
     #[test]
+    fn a_full_queue_and_an_open_frame_still_hold_the_game() {
+        let owner = Owner::default();
+        let start = now();
+        // The batches of sources 2 to 4 are in flight and need 10 ms each.
+        busy(&owner.gpu, 1, start);
+        let next = Point {
+            deadline: Time::ZERO,
+            source: 4,
+        };
+        owner.set_input(Some(next), 0);
+        lock(&owner.input).open = 1;
+        owner.hold_input(Time::ZERO);
+        assert!(now() >= start + 30 * MS);
+    }
+
+    #[test]
     fn a_frame_that_never_arrives_delays_the_next_one_only_once() {
         let owner = Owner::default();
         busy(&owner.gpu, 1, now() + 5 * MS);

@@ -413,13 +413,15 @@ impl Predictor {
     }
 
     /// When the game should start `source`, from what is known now. None
-    /// before the first batch end, or when the newest one is far from it. A
+    /// before the first batch end, or long after the batch of this source. A
     /// game that waits for an older present asks for a source whose batch can
-    /// have finished already.
+    /// have finished already. A game that prepares several frames at once can
+    /// ask for one far ahead. It must not start before the farthest one that
+    /// can be predicted, and each batch that ends brings it closer.
     pub fn release(&self, source: u64) -> Option<Prediction> {
         let (last, end) = self.last?;
-        let ahead = source as i64 - last as i64 - 1;
-        (-Self::MAX_LAG..Self::MAX_LAG).contains(&ahead).then(|| {
+        let ahead = (source as i64 - last as i64 - 1).min(Self::MAX_LAG - 1);
+        (ahead >= -Self::MAX_LAG).then(|| {
             let length = self.length.guess();
             let end = end + ahead * length;
             // Before the first source the next one counts as in time.

@@ -489,7 +489,9 @@ fn it_says_nothing_without_a_recent_batch() {
     let end = 1_000 * MS;
     assert_eq!(release(&p, 11), Some(end));
     assert_eq!(release(&p, 14), Some(end + 3 * FRAME));
-    assert_eq!(release(&p, 15), None);
+    // The driver can hold more frames than that.
+    assert_eq!(release(&p, 15), Some(end + 3 * FRAME));
+    assert_eq!(release(&p, 1_000), Some(end + 3 * FRAME));
     // The game can wait for an older present than the last finished one.
     assert_eq!(release(&p, 7), Some(end - 4 * FRAME));
     assert_eq!(release(&p, 6), None);
