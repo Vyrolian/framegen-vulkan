@@ -241,7 +241,7 @@ X11 windows have no feedback. Their refresh rate is read once with RandR, from t
 
 The grid has a refresh at `at + k * period` for every whole `k`. `first(t)` is the first refresh from `t` on, and `nearest(t)` the closest one.
 
-`way = min(step, period)` is the time that an output has for its way from its slot to the display. The compositor needs no more than one refresh. A whole step would show the frames of a slow game later, and a game that waits for them would become slower still, which makes the step longer again. `due` is the slot of the batch's last output plus `way`. `span = step * outputs`.
+`way = min(step, period)` is the time that an output has for its way from its slot to the display. A compositor can need a little more than one refresh at a high refresh rate. An output that misses its refresh is shown at the next one. A whole step would show the frames of a slow game later, and a game that waits for them would become slower still, which makes the step longer again. `due` is the slot of the batch's last output plus `way`. `span = step * outputs`.
 
 ```text
 usual = (span + period/2) / period            refreshes from one batch to the next

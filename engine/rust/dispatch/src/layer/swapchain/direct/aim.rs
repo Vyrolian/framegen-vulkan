@@ -94,8 +94,9 @@ impl Aim {
     }
 
     /// The time that an output has for its way from its slot to the display.
-    /// One refresh is enough for the compositor. A whole step would show the
-    /// frames of a slow game later, and slow it down more if it waits for them.
+    /// A whole step would show the frames of a slow game later, and slow it
+    /// down more if it waits for them. Without any time for the way, many
+    /// outputs miss their refresh, and KWin can then drop one.
     fn way(&self, step: Duration) -> Duration {
         let refresh = self.refresh.grid().map(|grid| grid.period_ns);
         refresh.map_or(step, |ns| step.min(Duration::from_nanos(ns)))
