@@ -251,7 +251,8 @@ floor = first(game's floor) + (outputs - 1) * usual / outputs      if the game s
 if the last batch was planned:
     before = nearest(the time of its last refresh)
     last   = max(clamp(before + usual, f, f + 1), floor)
-    spread = max(min(usual, last - before), 0)
+    more   = 1 if last - before = usual + 1 and there is no floor or last > floor, else 0
+    spread = max(min(usual + more, last - before), 0)
 else:
     last   = max(f, floor)
     spread = usual
@@ -260,6 +261,8 @@ refresh of output i = last - (outputs - 1 - i) * spread / outputs
 ```
 
 The last output gets one of the first two refreshes from its due time on: the one that keeps the distance to the batch before, or else the closer one. A source can so be early or late by up to a refresh without an effect. Rounding every output by itself would move some of them by one refresh.
+
+The outputs before it spread over the usual distance. If a correction makes the distance one refresh longer, they spread over all of it, so that they stay in the middle. After a pause they do not, because they were not ready then.
 
 The time that a present carries is its refresh minus half a period. A compositor shows an output at the first refresh from its time on, and there a small error of either clock changes nothing.
 

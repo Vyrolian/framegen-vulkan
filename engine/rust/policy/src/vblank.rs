@@ -80,6 +80,9 @@ impl Refreshes {
     /// then on: the one that keeps that distance, or else the closer one. A
     /// source can so be early or late by up to a refresh without an effect.
     ///
+    /// The other outputs spread evenly over the usual distance before it. A
+    /// correction by one refresh is shared by all of them, but not a pause.
+    ///
     /// The application may ask that nothing is shown before `floor_ns`. That
     /// moves the whole batch.
     pub fn assign(
@@ -99,7 +102,9 @@ impl Refreshes {
         let (last, spread) = match self.last_ns.map(|ns| grid.nearest(ns)) {
             Some(before) => {
                 let last = reach((before + usual).clamp(first, first + 1));
-                (last, usual.min(last - before).max(0))
+                // The floor leaves room for the usual distance only.
+                let more = last - before == usual + 1 && floor.is_none_or(|floor| last > floor);
+                (last, (usual + i64::from(more)).min(last - before).max(0))
             }
             None => (reach(first), usual),
         };
@@ -198,6 +203,27 @@ mod tests {
                 assert!(shown.refresh(0) >= floor as i64);
             }
         }
+    }
+
+    #[test]
+    fn one_refresh_more_than_usual_is_shared_but_not_a_pause() {
+        let tick = |n: u64| START + n * HZ240;
+        let shown = |last: u64, usual: u64, outputs: usize, floor: Option<u64>| {
+            let mut plan = Refreshes::default();
+            let span = usual * HZ240;
+            let _ = plan.assign(grid(), tick(8), span, outputs, None);
+            let shown = plan.assign(grid(), tick(last), span, outputs, floor.map(tick));
+            core::array::from_fn::<_, 4, _>(|i| shown.refresh(i.min(outputs - 1)))
+        };
+        // Usually three refreshes, now three, four and five.
+        assert_eq!(shown(11, 3, 2, None)[..2], [10, 11]);
+        assert_eq!(shown(12, 3, 2, None)[..2], [10, 12]);
+        assert_eq!(shown(13, 3, 2, None)[..2], [12, 13]);
+        assert_eq!(shown(16, 7, 4, None), [10, 12, 14, 16]);
+        assert_eq!(shown(48, 7, 4, None), [43, 45, 47, 48]);
+        // Never before the time that the application asked for.
+        assert_eq!(shown(12, 3, 2, Some(10))[..2], [10, 12]);
+        assert_eq!(shown(12, 3, 2, Some(11))[..2], [11, 12]);
     }
 
     #[test]
