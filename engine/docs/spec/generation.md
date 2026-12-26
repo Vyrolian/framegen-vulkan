@@ -17,6 +17,14 @@ What the optical flow shaders calculate is defined by their GLSL sources in `eng
 
 Sources and destinations are in `GENERAL` whenever the generator's work starts, and it leaves them there. It overwrites the destinations completely.
 
+## Starting the generator
+
+When the launcher and the current profile both select Sleet, swapchain creation checks device support and allocates the exchange. The first source admitted to generation opens the backend, builds the pipelines and records the commands before submitting the source copy. A swapchain replaced before that point never compiles shaders or opens the pipeline cache. The first source still feeds the history.
+
+If opening fails, the layer presents the real frame and uses the existing [recovery schedule](lifetime.md#recovery) to retry. Device loss propagates immediately. An exchange that never opened has no generator work to drain. The layer still checks outstanding transfers before replacing it.
+
+Probes, DLLs and a switch between models at swapchain creation still open immediately so the startup model can serve as a fallback. A [live replacement](configuration.md#replacing-the-generator) also opens before taking over.
+
 ## One batch
 
 A batch belongs to one source. `released` is the last value that the previous batch signals, zero at the start.
@@ -45,7 +53,7 @@ If the submission is refused, nothing was accepted. The caller then *abandons* t
 
 ## Phases
 
-All command buffers are recorded once, when the generator is built. A present only submits them, so nothing can fail for lack of command memory during the game.
+The generator records all its command buffers once when it opens. Later batches only submit them.
 
 What a pass binds depends on the batch number: the newest source alternates between two images, and the longest history of a model has three. The recordings therefore repeat every six batches. Six is also more than the three batches that may be in flight. For each phase there is one command buffer for the source part, one for the pair part, and one for each destination, in two versions if the model treats the exact midpoint differently.
 

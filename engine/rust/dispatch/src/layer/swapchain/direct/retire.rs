@@ -54,6 +54,11 @@ impl Direct {
         Ok(())
     }
 
+    /// Omit empty summaries during a resize. All retirement checks still run.
+    fn report_copies(&self) -> bool {
+        self.copies != 0 || self.failure.is_some() || !self.owner.families.caller
+    }
+
     fn report_worker(&self) {
         if self.handoffs > 0 {
             log!(
@@ -63,7 +68,7 @@ impl Direct {
                 self.device_drains
             );
         }
-        if self.resources.transfer.is_some() {
+        if self.resources.transfer.is_some() && self.report_copies() {
             let hits: u64 = self.resources.slots.iter().map(|s| s.cache.hits).sum();
             log!(
                 "framegen-vulkan: cached compute transfers={hits} total={}",
@@ -139,10 +144,12 @@ impl Direct {
                 break;
             }
         }
-        log!(
-            "framegen-vulkan: copy slots={SLOTS} reused={reused} tail={}",
-            self.drained - reused
-        );
+        if self.report_copies() {
+            log!(
+                "framegen-vulkan: copy slots={SLOTS} reused={reused} tail={}",
+                self.drained - reused
+            );
+        }
         if self.resources.slots[0].readback.is_some() {
             let pixels = u64::from(self.extent.width) * u64::from(self.extent.height);
             log!(
@@ -155,10 +162,12 @@ impl Direct {
 
     fn check_timelines(&self) -> Result<()> {
         let (host, queued) = self.pool.acquire_counts();
-        log!(
-            "framegen-vulkan: virtual acquire host={host} queued={queued} tail={}",
-            self.owner.private.submitted().is_some()
-        );
+        if self.report_copies() || host != 0 || queued != 0 {
+            log!(
+                "framegen-vulkan: virtual acquire host={host} queued={queued} tail={}",
+                self.owner.private.submitted().is_some()
+            );
+        }
         let mut value = 0;
         for lane in [Lane::Private, Lane::Copy] {
             if let Some((timeline, submitted)) = self.pool.submitted(lane) {
@@ -172,13 +181,15 @@ impl Direct {
                 }
             }
         }
-        log!(
-            "framegen-vulkan: private images={} lower={} copies={} timeline={value} retired={}",
-            self.resources.sources.len(),
-            self.resources.targets.len(),
-            self.copies,
-            self.completed
-        );
+        if self.report_copies() || value != 0 {
+            log!(
+                "framegen-vulkan: private images={} lower={} copies={} timeline={value} retired={}",
+                self.resources.sources.len(),
+                self.resources.targets.len(),
+                self.copies,
+                self.completed
+            );
+        }
         Ok(())
     }
 }

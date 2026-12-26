@@ -4,7 +4,9 @@ This chapter defines what the renderer reports about itself. None of it may chan
 
 ## Log lines
 
-Everything goes to standard error with the prefix `framegen-vulkan:`. At the start of each swapchain the log names the output route with its queue families and format, and the model with its precision. Afterwards it names each change: a new cap, a profile edit, a replaced generator, a failure. Nothing is logged per frame.
+Everything goes to standard error with the prefix `framegen-vulkan:`. At the start of each swapchain the log names the output route with its queue families and format. The model, precision and setup time appear when the [generator opens](generation.md#starting-the-generator). A discarded resize can therefore have a route without a model line. The log also reports cap changes, profile edits, generator replacements and failures. Nothing is logged per frame.
+
+The first packet sent to the output worker reports the compute transfer format, dimensions and byte count if it uses a transfer buffer. During a resize, the layer skips empty output and generation summaries for unused swapchains. Retirement checks and error reporting still run.
 
 Traces and live readings exist only in the shipped library. The probe builds that the tests use leave them out.
 

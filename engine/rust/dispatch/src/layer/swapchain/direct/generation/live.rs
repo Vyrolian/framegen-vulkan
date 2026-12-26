@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! The scheduling thread owns the active exchange and unpublished replacement.
 //! On mixed output only snapshots of submitted work cross to the worker.
-use super::{Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
+use super::{Algorithm, Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
 use crate::{
     feed::Work,
     hold::Point,
@@ -60,6 +60,20 @@ fn with_model(resources: Resources, model: Resources) -> Resources {
         multiplier: resources.multiplier,
         target: resources.target,
         ..model
+    }
+}
+
+/// During a resize the application can replace many swapchains before
+/// presenting once. Keep probes, DLLs and edited models eager so a failed
+/// model change can still fall back to the one selected at launch.
+fn at_creation(
+    algorithm: Algorithm<'_>,
+    launcher: bool,
+    startup: Resources,
+) -> Option<Algorithm<'_>> {
+    match algorithm {
+        Algorithm::OpticalFlow { .. } if launcher && startup.optical_flow => None,
+        _ => Some(algorithm),
     }
 }
 
@@ -357,7 +371,8 @@ impl Live {
         let build = |resources| {
             let algorithm = profiles.algorithm(resources, &dlls)?;
             let extent = app.image_extent;
-            Generator::create(factory, setup, color, extent, resources, algorithm)
+            let eager = at_creation(algorithm, profiles.launcher, startup.resources);
+            Generator::create(factory, setup, color, extent, resources, eager)
         };
         let mut generator = build(profile.resources);
         let model = |r: Resources| (r.optical_flow, r.dll);
@@ -712,7 +727,7 @@ impl Live {
             release::now().ns(),
             |resources| {
                 let algorithm = profiles.algorithm(resources, dlls)?;
-                Generator::create(owner, setup, color, extent, resources, algorithm)
+                Generator::create(owner, setup, color, extent, resources, Some(algorithm))
             },
             |old| {
                 let signaled = |fence| {
@@ -740,7 +755,7 @@ impl Live {
                             })
                     }
                 };
-                if transferred && old.context.as_ref().is_some_and(|c| c.ready() == Ok(true)) {
+                if transferred && old.ready() {
                     Drain::Idle
                 } else {
                     Drain::BackendBusy
@@ -786,11 +801,17 @@ impl Live {
             self.counts.bypassed += 1;
             return Ok(0);
         };
-        let Some(count) = self
-            .runtime
-            .active_mut()
-            .run(owner, extent, source, plan, fault, caller)?
-        else {
+        let resources = self.runtime.applied().resources;
+        let generator = self.runtime.active_mut();
+        let count = if generator.ensure_attached(|g| {
+            let algorithm = profiles.algorithm(resources, dlls)?;
+            g.attach(owner, setup, color, extent, resources, algorithm)
+        })? {
+            generator.run(owner, extent, source, plan, fault, caller)?
+        } else {
+            None
+        };
+        let Some(count) = count else {
             self.runtime.admission.transport_failed(release::now().ns());
             self.counts.bypassed += 1;
             return Ok(0);
@@ -888,20 +909,22 @@ impl Live {
 
     pub(super) unsafe fn free(self, d: &ash::Device) {
         let c = self.counts;
-        log!(
-            "framegen-vulkan: live history={} bypassed={} batches={} generated={} replacements={}",
-            c.history,
-            c.bypassed,
-            c.batches,
-            c.generated,
-            c.replacements
-        );
-        log!(
-            "framegen-vulkan: release gate gated={} delayed={} kinds={}",
-            self.latency.gated,
-            self.latency.delayed,
-            self.token.kinds()
-        );
+        if self.latency.source > 0 || !self.profiles.launcher {
+            log!(
+                "framegen-vulkan: live history={} bypassed={} batches={} generated={} replacements={}",
+                c.history,
+                c.bypassed,
+                c.batches,
+                c.generated,
+                c.replacements
+            );
+            log!(
+                "framegen-vulkan: release gate gated={} delayed={} kinds={}",
+                self.latency.gated,
+                self.latency.delayed,
+                self.token.kinds()
+            );
+        }
         let (active, candidate) = self.runtime.into_contexts();
         // SAFETY: the worker joined and all submitted work was drained.
         unsafe {
@@ -926,6 +949,23 @@ mod tests {
         lighter: true,
         target: 0,
     };
+
+    #[test]
+    fn only_a_live_swapchain_staying_on_sleet_can_skip_initial_setup() {
+        let flow = Algorithm::OpticalFlow {
+            support: crate::backend::Support::PLAIN,
+        };
+        let dll = Algorithm::Lossless(Path::new("Lossless.dll"));
+        let lossless = Resources {
+            optical_flow: false,
+            ..RESOURCES
+        };
+        assert_eq!(at_creation(flow, true, RESOURCES), None);
+        assert_eq!(at_creation(flow, false, RESOURCES), Some(flow));
+        assert_eq!(at_creation(flow, true, lossless), Some(flow));
+        assert_eq!(at_creation(dll, true, RESOURCES), Some(dll));
+        assert_eq!(at_creation(dll, true, lossless), Some(dll));
+    }
 
     #[test]
     fn each_path_has_one_number_and_lossless_needs_a_path() {

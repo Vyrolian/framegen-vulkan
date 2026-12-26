@@ -46,7 +46,7 @@ Wine presents HDR as pass-through on native Wayland. The layer remembers for eac
 3. Choose a [route](#output-routes).
 4. Change a copy of the request: add transfer destination usage, share the images between the graphics and compute family on the compute route, and add the present timing flag if [display times](output.md#when-it-is-used) are possible.
 5. Call the driver. If it refuses the timing flag, try again without it. If the DMA-BUF route fails for any reason but a lost device, or if an unadvertised compute route fails with an initialization, format or feature error, try again with the next route. The game's old swapchain is only passed to the first try, because the call retires it.
-6. Allocate the game's images and everything else of the swapchain. If that fails, destroy the lower swapchain and return the error, or try the next route.
+6. Allocate the game's images, copy resources and any generator exchange images, source commands and timeline. If that fails, destroy the lower swapchain and return the error, or try the next route. The initial Sleet context can wait for the [first source](generation.md#starting-the-generator).
 
 The lower swapchain keeps the game's image count, extent, format, mode and colour space.
 

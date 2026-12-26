@@ -33,6 +33,7 @@ pub(super) struct Storage {
     pub(super) slots: [CopySlot; SLOTS],
     pub(super) gpu: Option<gpu::Queries>,
     pub(super) transfer: Option<copy::TransferBuffer>,
+    transfer_format: vk::Format,
     pub(super) epoch: u64,
     pub(super) stopping: Arc<AtomicBool>,
     pub(super) draining: Arc<AtomicBool>,
@@ -131,25 +132,32 @@ impl Storage {
         factory: &Factory,
         app: &vk::SwapchainCreateInfoKHR<'_>,
     ) -> Result<copy::TransferBuffer> {
+        self.transfer_format = app.image_format;
         // SAFETY: both output kinds use this swapchain's format, extent
         // and private compute queue. Storage owns rollback and retirement.
-        let transfer = unsafe {
+        unsafe {
             copy::TransferBuffer::create(
                 &mut self.handles,
                 &factory.device,
                 &factory.memory,
                 app.image_format,
                 app.image_extent,
-            )?
-        };
-        log!(
-            "framegen-vulkan: compute output transfer format={:?} width={} height={} bytes={}",
-            app.image_format,
-            app.image_extent.width,
-            app.image_extent.height,
-            transfer.size()
-        );
-        Ok(transfer)
+            )
+        }
+    }
+
+    /// Only mixed output uses a transfer buffer. Report it when the first
+    /// packet hands the swapchain to the worker, once per used swapchain.
+    pub(super) fn report_transfer(&self, extent: vk::Extent2D) {
+        if let Some(transfer) = &self.transfer {
+            log!(
+                "framegen-vulkan: compute output transfer format={:?} width={} height={} bytes={}",
+                self.transfer_format,
+                extent.width,
+                extent.height,
+                transfer.size()
+            );
+        }
     }
 
     /// The images that reach the display.

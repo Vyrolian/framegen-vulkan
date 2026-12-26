@@ -132,6 +132,7 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
             return Reply::Group(retained.take().expect("worker owns the lower swapchain"));
         };
         if let Some(group) = task.group {
+            group.direct.resources.report_transfer(group.direct.extent);
             retained = Some(group);
         }
         let group = retained
@@ -232,12 +233,14 @@ impl Producer {
     }
 
     pub fn restore(self, d: &mut Direct) {
-        log!(
-            "framegen-vulkan: mixed render sets={} peak_pending={} oldest_joins={}",
-            self.live.sets(),
-            self.depth,
-            self.joins
-        );
+        if self.depth > 0 || self.failure.is_some() {
+            log!(
+                "framegen-vulkan: mixed render sets={} peak_pending={} oldest_joins={}",
+                self.live.sets(),
+                self.depth,
+                self.joins
+            );
+        }
         d.resources.generator = Some(Exchange::Live(self.live));
         d.resources.bridges = self.bridges;
         if let Some(error) = self.failure {

@@ -218,6 +218,7 @@ impl Outputs {
 
 #[derive(Default)]
 pub(super) struct Generator {
+    /// The initial Sleet exchange can own its images without ever getting a source.
     context: Option<Context>,
     handles: Handles,
     images: Vec<vk::Image>,
@@ -289,10 +290,10 @@ impl Generator {
         color: Color,
         extent: vk::Extent2D,
         resources: Resources,
-        algorithm: Algorithm<'_>,
+        eager: Option<Algorithm<'_>>,
     ) -> Result<Self> {
         let mut result = Self::default();
-        if let Err(error) = result.allocate(factory, setup, color, extent, resources, algorithm) {
+        if let Err(error) = result.allocate(factory, setup, color, extent, resources, eager) {
             // SAFETY: no source was submitted on this unpublished exchange.
             unsafe { result.free(&factory.device) };
             return Err(error);
@@ -307,7 +308,7 @@ impl Generator {
         color: Color,
         extent: vk::Extent2D,
         resources: Resources,
-        algorithm: Algorithm<'_>,
+        eager: Option<Algorithm<'_>>,
     ) -> Result<()> {
         self.continuous = setup.continuous;
         setup.check(factory, color, extent)?;
@@ -332,8 +333,35 @@ impl Generator {
         self.source_commands(factory)?;
         // SAFETY: a live device. The handles keep the timeline.
         self.timeline = unsafe { self.handles.timeline(&factory.device)? };
-        self.context = Some(self.attach(factory, setup, color, extent, resources, algorithm)?);
+        if let Some(algorithm) = eager {
+            self.context = Some(self.attach(factory, setup, color, extent, resources, algorithm)?);
+        }
         Ok(())
+    }
+
+    /// The caller checks the outstanding transfers separately. An unused
+    /// exchange has no backend submissions to drain.
+    fn ready(&self) -> bool {
+        match &self.context {
+            Some(context) => context.ready() == Ok(true),
+            None => self.inputs == 0 && !self.quarantined,
+        }
+    }
+
+    /// Open before recording or submitting the first source. On failure the
+    /// real frame still owns all its waits and recovery can retry from zero.
+    fn ensure_attached(&mut self, open: impl FnOnce(&Self) -> Result<Context>) -> Result<bool> {
+        if self.context.is_none() {
+            self.context = match open(self) {
+                Ok(context) => Some(context),
+                Err(vk::Result::ERROR_DEVICE_LOST) => return Err(vk::Result::ERROR_DEVICE_LOST),
+                Err(error) => {
+                    log!("framegen-vulkan: Sleet setup failed ({error:?}), presenting real frames");
+                    return Ok(false);
+                }
+            };
+        }
+        Ok(true)
     }
 
     /// Two sources, then every output of every set.
@@ -776,9 +804,9 @@ impl Exchange {
                 lighter: false,
                 target: 0,
             },
-            Algorithm::OpticalFlow {
+            Some(Algorithm::OpticalFlow {
                 support: Support::PLAIN,
-            },
+            }),
         )
         .map(Box::new)
         .map(Self::Scripted)
@@ -960,6 +988,26 @@ impl Direct {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_first_attachment_leaves_the_exchange_unused_and_retirable() {
+        let mut generator = Generator::default();
+        assert!(generator.ready());
+        for error in [
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+        ] {
+            assert_eq!(generator.ensure_attached(|_| Err(error)), Ok(false));
+            assert!(generator.context.is_none());
+            assert!(generator.ready());
+            assert_eq!((generator.inputs, generator.release), (0, 0));
+            assert!(generator.sources.iter().all(|slot| !slot.pending));
+        }
+        let lost = vk::Result::ERROR_DEVICE_LOST;
+        assert_eq!(generator.ensure_attached(|_| Err(lost)), Err(lost));
+    }
+
     #[test]
     fn submitted_sets_keep_their_images_and_exact_signal_after_the_next_schedule() {
         for capacity in 1..=4 {
