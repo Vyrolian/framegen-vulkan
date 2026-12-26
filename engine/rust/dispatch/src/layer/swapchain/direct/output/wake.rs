@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! A short scheduler slice for the threads that present on a deadline.
+//! Exact timers and a short scheduler slice for the threads that present on a
+//! deadline.
+//!
+//! The kernel ends a sleep up to 50 us late, so that it can serve several timers
+//! at once. A thread can give up that slack for itself.
 //!
 //! When every core has work, a thread that wakes queues behind the running
 //! one for up to that one's slice, a few milliseconds. The kernel lets a thread
@@ -51,9 +55,16 @@ fn shorten() -> io::Result<()> {
     }
 }
 
+/// The least slack that a thread can ask for, in nanoseconds. Zero would mean
+/// the default again.
+const SLACK_NS: libc::c_ulong = 1;
+
 /// Asks for prompt wake-ups. Presentation works without them, so a refusal is
-/// logged once and otherwise ignored. `FGVK_WAKE_SLICE=0` skips the request.
+/// logged once and otherwise ignored. `FGVK_WAKE_SLICE=0` skips the slice.
 pub(super) fn promptly() {
+    // SAFETY: it only changes the timers of the calling thread. It cannot fail
+    // with this argument.
+    unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, SLACK_NS) };
     static REFUSED: OnceLock<()> = OnceLock::new();
     if std::env::var_os("FGVK_WAKE_SLICE").is_some_and(|v| v == "0") {
         return;
@@ -68,6 +79,20 @@ pub(super) fn promptly() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_timers_of_the_calling_thread_get_exact() {
+        // SAFETY: it only reads the slack of the calling thread.
+        let slack = || unsafe { libc::prctl(libc::PR_GET_TIMERSLACK) };
+        let before = slack();
+        std::thread::spawn(move || {
+            promptly();
+            assert_eq!(slack(), 1);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(slack(), before);
+    }
 
     #[test]
     fn only_the_slice_of_the_calling_thread_changes() {

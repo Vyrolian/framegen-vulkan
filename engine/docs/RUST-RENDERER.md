@@ -955,6 +955,7 @@ The `fgvk-present` threads sleep until an output is due. When every core has wor
 - Only the slice changes. The policy and nice value stay, a real-time thread is left alone, and the application's own threads are not touched. No privilege is needed.
 - Linux before 6.12 ignores the request. A refusal is logged once and presentation continues.
 - `FGVK_WAKE_SLICE=0` skips the request, for comparisons.
+- Since 26 December 2026 they also give up their timer slack, so a sleep no longer ends about 50 µs late.
 
 Measured with the independent client at target 150 on 16 hardware threads, slice off against on, alternating. With 20 other busy threads (seven runs each) the thread woke 1.13 to 1.29 ms late at p95 without the slice and 0.08 to 0.19 ms with it, and the p95 error of a gap between present calls fell from 1.23-1.46 to 0.41-0.76 ms. Without other load (six runs each) there was no clear difference. The client's frame rate did not change in either case.
 

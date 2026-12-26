@@ -2,7 +2,7 @@
 
 This chapter follows a packet from the output worker's queue to the display. It defines when each output is due, how the worker copies and presents it, and how an output gets a display time where the compositor supports that. The code is `direct/batch.rs` (`Group`), `direct/batch/pipeline/readiness.rs`, `direct/slots.rs`, `direct/aim.rs`, `direct.rs`, `fgvk_policy::resample::Display` and `fgvk_policy::vblank`.
 
-Everything here runs on the output worker, one packet at a time and in order. The worker asks the kernel for a scheduler slice of 100 µs, so that a wake-up on a busy system is not queued behind another thread's slice. Its priority and policy stay as they are. `FGVK_WAKE_SLICE=0` skips this.
+Everything here runs on the output worker, one packet at a time and in order. The worker asks the kernel for a scheduler slice of 100 µs, so that a wake-up on a busy system is not queued behind another thread's slice. Its priority and policy stay as they are. `FGVK_WAKE_SLICE=0` skips this. It also sets its timer slack to 1 ns (`PR_SET_TIMERSLACK`). By default the kernel ends every sleep about 50 µs late to serve several timers at once, and every output left that much after its slot.
 
 ## Overview of one packet
 
@@ -119,7 +119,7 @@ times[i]   = times[i-1] + interval - closer + wait/n
 
 All of these are whole nanoseconds, and every division cuts off. The outputs of such a batch are planned one interval apart, so `times[0]` is enough. `Spread` in `policy/src/steady.rs` calculates it, `Slots::new` in `dispatch/src/layer/swapchain/direct/slots.rs` adds the rest.
 
-The batch continues from the **slot** of the last output, not from the time at which that left. Waking up and copying take about 0.15 ms, so every output leaves that much after its slot. Counted from there, each batch would push the next slots back by that time `c`, while the GPU keeps its pace. Batches would then seem earlier and earlier, until the wait gives back as much as is added: at `shortfall² / interval = c`, which is 0.9 ms for an interval of 6 ms. Every output would reach the screen that much later for nothing. An output that left more than half an interval late says that something held up the worker, so the rest continues from there.
+The batch continues from the **slot** of the last output, not from the time at which that left. Waking up and copying take about 0.1 ms, so every output leaves that much after its slot. Counted from there, each batch would push the next slots back by that time `c`, while the GPU keeps its pace. Batches would then seem earlier and earlier, until the wait gives back as much as is added: at `shortfall² / interval = c`, which is 0.9 ms for an interval of 6 ms. Every output would reach the screen that much later for nothing. An output that left more than half an interval late says that something held up the worker, so the rest continues from there.
 
 **The middle on the display.** Real and generated outputs do not leave equally long after their slots. In recorded runs of one game the real ones left 20 to 41 µs later than the generated ones with Reflex on, and 18 to 23 µs earlier with Reflex off. If only the slots are in the middle, the generated outputs are off it by that difference. So the worker keeps, for real and for generated outputs separately, how long after its slot each of the last four left (`left - slot`, at most 250 ms). `usual` of them is the same mean as for the [gaps](rate.md#usual-gap-between-frames) between batches, without those over twice the median. For a batch without display times:
 
