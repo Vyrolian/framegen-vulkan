@@ -376,7 +376,7 @@ impl Group {
         // An output with a display time is sent once it is finished.
         if !held {
             if let Some(plan) = frame {
-                plan.watch(&d.owner.device, target, &mut self.watched)?;
+                plan.watch(&d.owner.device, target, d.owner.lateness, &mut self.watched)?;
             }
             wait_until(target);
         }

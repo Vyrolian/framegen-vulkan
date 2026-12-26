@@ -25,6 +25,8 @@ const MAX_WAIT: Duration = Duration::from_millis(50);
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Leaves the exact output time to the ordinary wait.
 const EARLY: Duration = Duration::from_micros(500);
+/// Between two looks at the GPU, where the driver would wait for too long.
+const LOOK: Duration = Duration::from_micros(200);
 /// Longest look away, in nanoseconds, that still dates the end of a batch.
 const BLIND: u64 = 2_000_000;
 
@@ -51,6 +53,30 @@ fn observe(
     mut wait: impl FnMut(Step, Duration) -> Result<bool>,
 ) -> Result<bool> {
     Ok(wait(Step::Drawn, PATIENCE)? && wait(Step::Generated, patience)?)
+}
+
+/// Whether the GPU gets there while `left` lasts. The driver can end its wait
+/// `lateness` after the time it was given. It gets that much less, and short
+/// sleeps with a look at the GPU after each fill the rest.
+fn reaches(
+    left: impl Fn() -> Duration,
+    lateness: Duration,
+    mut wait: impl FnMut(Duration) -> Result<bool>,
+    mut look: impl FnMut(Duration) -> Result<bool>,
+) -> Result<bool> {
+    let safe = left().saturating_sub(lateness);
+    if !safe.is_zero() && wait(safe)? {
+        return Ok(true);
+    }
+    loop {
+        let left = left();
+        if left.is_zero() {
+            return Ok(false);
+        }
+        if look(left.min(LOOK))? {
+            return Ok(true);
+        }
+    }
 }
 
 impl Plan {
@@ -185,6 +211,7 @@ impl Plan {
         &self,
         device: &ash::Device,
         until: Instant,
+        lateness: Duration,
         watched: &mut Watched,
     ) -> Result<()> {
         for ahead in 0..self.sets {
@@ -213,19 +240,29 @@ impl Plan {
             let wait = vk::SemaphoreWaitInfo::default()
                 .semaphores(std::slice::from_ref(&self.generated.timeline))
                 .values(std::slice::from_ref(&value));
+            let timeline = self.generated.timeline;
             // SAFETY: a published batch uses the same live timeline. Its
             // packet is still queued.
-            let done =
-                unsafe { device.get_semaphore_counter_value(self.generated.timeline)? } >= value;
+            let look = || Ok(unsafe { device.get_semaphore_counter_value(timeline)? } >= value);
+            let done = look()?;
             if !done {
-                // SAFETY: as above.
-                match unsafe { device.wait_semaphores(&wait, left().as_nanos() as u64) } {
-                    Ok(()) => {}
-                    Err(Status::TIMEOUT) => {
-                        watched.running = (source, release::now());
-                        return Ok(());
-                    }
-                    Err(error) => return Err(error),
+                let ended = reaches(
+                    left,
+                    lateness,
+                    // SAFETY: as above.
+                    |time| match unsafe { device.wait_semaphores(&wait, time.as_nanos() as u64) } {
+                        Ok(()) => Ok(true),
+                        Err(Status::TIMEOUT) => Ok(false),
+                        Err(error) => Err(error),
+                    },
+                    |time| {
+                        std::thread::sleep(time);
+                        look()
+                    },
+                )?;
+                if !ended {
+                    watched.running = (source, release::now());
+                    return Ok(());
                 }
             }
             // It can finish while the worker copies an output. The time of
@@ -300,6 +337,43 @@ mod tests {
             Ok(done)
         })
         .unwrap()
+    }
+
+    /// When a wait until 10 ms ends, in microseconds, and whether the GPU was
+    /// done, for a driver that ends its waits this late.
+    fn watch(gpu: u64, late: u64, lateness: u64) -> (u64, bool) {
+        let now = std::cell::Cell::new(0);
+        let ended = reaches(
+            || Duration::from_micros(10_000u64.saturating_sub(now.get())),
+            Duration::from_micros(lateness),
+            |time| {
+                // The GPU wakes it until it really gives up.
+                let end = now.get() + time.as_micros() as u64 + late;
+                now.set(gpu.min(end));
+                Ok(gpu <= end)
+            },
+            |time| {
+                now.set(now.get() + time.as_micros() as u64);
+                Ok(gpu <= now.get())
+            },
+        );
+        (now.get(), ended.unwrap())
+    }
+
+    #[test]
+    fn a_driver_that_ends_its_waits_late_does_not_delay_the_output() {
+        // An exact driver is asked once, and nothing looks after it.
+        assert_eq!(watch(4_000, 0, 0), (4_000, true));
+        assert_eq!(watch(20_000, 0, 0), (10_000, false));
+        for late in [0, 700, 1_500, 2_000] {
+            assert_eq!(watch(20_000, late, 2_000), (10_000, false));
+            // It still sees the end of a batch, at most one look late.
+            assert_eq!(watch(4_000, late, 2_000), (4_000, true));
+            let (at, done) = watch(9_100, late, 2_000);
+            assert!(done && (9_100..=9_300).contains(&at), "{at}");
+        }
+        // Less time than the driver could be late by: it is not asked.
+        assert_eq!(watch(20_000, 30_000, 10_000), (10_000, false));
     }
 
     #[test]

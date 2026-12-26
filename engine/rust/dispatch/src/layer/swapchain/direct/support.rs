@@ -5,7 +5,7 @@
 use super::{loader, Result, FAILED, UNSUPPORTED};
 use crate::layer::{dmabuf::Export, surface::Timing};
 use ash::vk::{self, ImageUsageFlags as Usage, Result as Status};
-use std::{mem, ptr, slice};
+use std::{mem, ptr, slice, time::Duration};
 
 /// The formats in which the application may view its images.
 ///
@@ -145,6 +145,29 @@ impl Queries {
         // SAFETY: the launcher checked Vulkan 1.2 for this device.
         unsafe { query(self.physical, &mut props) };
         props.properties.vendor_id == 0x10de && driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY
+    }
+
+    /// How late the driver can end a wait at its deadline. NVIDIA's driver
+    /// has an exact timer. The others wait in the kernel's DRM code, which
+    /// rounds the deadline up by at most two ticks.
+    pub(super) fn lateness(&self) -> Duration {
+        if self.proprietary_nvidia() {
+            return Duration::ZERO;
+        }
+        let mut tick = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a valid output pointer. The coarse clock advances once per
+        // tick, and its resolution is the length of one.
+        let known = unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut tick) } == 0;
+        // The longest tick of Linux, 100 per second.
+        let tick = if known {
+            tick.tv_nsec as u64
+        } else {
+            10_000_000
+        };
+        Duration::from_nanos(tick) * 2
     }
 
     /// How this GPU can export output images of this kind. The device supports

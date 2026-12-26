@@ -106,7 +106,7 @@ A count that is too high comes from a frame that began and was never presented, 
 
 ## Release controller
 
-A game that is released exactly at its deadline renders ahead of the display and queues up frames. `Release` moves the release point later, until presents arrive just before their deadline. It never moves the deadline itself.
+A game that waits on nothing and is released exactly at its deadline presents its next frame long before the next deadline, and the frame then waits there with old input. `Release` moves the release point later, until presents arrive just before their deadline. It never moves the deadline itself. A game with its own wait does not get its frames shown at the deadline, because its batches spread over the [usual gap](rate.md#usual-gap-between-frames) from the time they are finished. For such a game the controller finds out how far its release and its present lie apart.
 
 `lead` is the deadline minus the arrival, negative for a late present. Call it once per present while `delayed` is true, otherwise reset it:
 

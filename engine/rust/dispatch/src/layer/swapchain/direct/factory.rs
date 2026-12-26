@@ -11,7 +11,7 @@ use crate::{
     device::Created, feed::Feed, layout::Layouts, loader, private::Timeline, registry::Registry,
     transport::Commands, wsi,
 };
-use std::{mem, ptr, sync::Mutex};
+use std::{mem, ptr, sync::Mutex, time::Duration};
 
 // Surface-specific queue views share one logical device. Only device loss
 // survives swapchain replacement. A newly created device gets a fresh flag.
@@ -201,6 +201,8 @@ pub(in crate::layer::swapchain) struct Factory {
     pub(in crate::layer::swapchain) feed: Arc<Feed>,
     pub(super) clock: Option<gpu::Clock>,
     pub(super) support: support::Queries,
+    /// How late a wait in the driver can end.
+    pub(super) lateness: Duration,
     pub(super) memory: vk::PhysicalDeviceMemoryProperties,
     pub(super) queues: Vec<vk::Queue>,
     /// The application presents from another queue family. Shared by all
@@ -285,6 +287,7 @@ impl Factory {
                 .map(|setup| setup.capacity + 1)
                 .or(group_size);
             let compute = worker.unwrap_or(present).location.family;
+            let support = support::Queries::load(instance, physical)?;
             // Setup enabled timelines on this device.
             let feed = Arc::new(Feed::new(
                 device.handle(),
@@ -307,7 +310,8 @@ impl Factory {
                 clock: gpu::Clock::load(instance, physical, lower),
                 interrupt: Arc::new(Mutex::new(interrupt)),
                 device,
-                support: support::Queries::load(instance, physical)?,
+                lateness: support.lateness(),
+                support,
                 memory,
                 queues: queues
                     .application
