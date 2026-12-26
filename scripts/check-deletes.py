@@ -34,7 +34,7 @@ RULES = [
     ("deletes a folder with its contents", re.compile(
         r"\brmtree\b|\bTemporaryDirectory\b|\bremove_dir_all\b|\bremove_all\s*\(|\brmSync\b|\brimraf\b|\brm_rf\b"
         r"|\bREMOVE_RECURSE\b|-E\s+(?:rm\s+-\w*[rR]|remove_directory)\b|\btempfile::(?:tempdir|TempDir|Builder)\b|\bfs(?:\.promises)?\.rm\("
-        r"|\bremove_tree\b|\brm(?:Sync)?\s*\(.*\brecursive\b")),
+        r"|\bremove_tree\b|--force-clean\b|\brm(?:Sync)?\s*\(.*\brecursive\b")),
     ("deletes with options from a variable", re.compile(
         RM + r"""[^;&|\n]*\[[@*]\]|["']?\$\{?\w+\}?["']?\s+-(?:[rR][fF]|[fF][rR])\b""")),
     ("deletes by pattern, or a name without quotes", re.compile(RM + r"""(?=[^;&|\n#]*(?:\s[^\s"']*[*?]|\s[$`]|"[^\s"']*\*|\*"))""")),
@@ -111,6 +111,7 @@ rm -f `ls`
 await rm(x, { recursive: true, force: true })
 git worktree remove --force x
 cargo clean
+flatpak-builder --force-clean x y.yml
 find . -exec sh -c 'rm -f "$1"' _ {} +
 find . -print0 | while read -r -d '' f; do rm -f "$f"; done
 perl -MFile::Path -e 'remove_tree("x")'

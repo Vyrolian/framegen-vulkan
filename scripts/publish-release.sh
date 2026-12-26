@@ -254,8 +254,7 @@ rm -f -- \
   "$repository_root/engine/out/$renderer_archive" \
   "$repository_root/engine/out/$flatpak_archive" \
   "$repository_root/engine/out/$arch_package"
-echo "Removed the release archives from engine/out. The staging folder stays, delete it yourself if you need the space:"
-echo "  $repository_root/engine/build/work"
+echo "Removed the release archives from engine/out. The compiler caches in engine/build/work stay for the next build."
 
 echo "Published and verified framegen-vulkan v$version:"
 echo "  Renderer: https://github.com/$github_repository/releases/tag/$renderer_tag"

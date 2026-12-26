@@ -120,7 +120,8 @@ while IFS= read -r runtime_version || [[ -n "$runtime_version" ]]; do
     fi
 
     echo "Building framegen-vulkan Flatpak runtime extension $runtime_version..."
-    flatpak-builder --force-clean --user --install-deps-from=flathub \
+    # The build folder is new in each run, so there is nothing to clean first.
+    flatpak-builder --user --install-deps-from=flathub \
         --state-dir="$build_root/state-$runtime_version" \
         --repo="$repo_dir" "$build_dir" "$manifest"
 
