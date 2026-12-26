@@ -254,13 +254,8 @@ rm -f -- \
   "$repository_root/engine/out/$renderer_archive" \
   "$repository_root/engine/out/$flatpak_archive" \
   "$repository_root/engine/out/$arch_package"
-cleanup_rm_args=(-rf)
-if [[ "$(uname -s)" == "Linux" ]]; then
-  cleanup_rm_args+=(--one-file-system)
-fi
-rm "${cleanup_rm_args[@]}" -- \
-  "$repository_root/engine/build/work"
-echo "Removed rebuildable release outputs and staging; reusable build caches were preserved."
+echo "Removed the release archives from engine/out. The staging folder stays, delete it yourself if you need the space:"
+echo "  $repository_root/engine/build/work"
 
 echo "Published and verified framegen-vulkan v$version:"
 echo "  Renderer: https://github.com/$github_repository/releases/tag/$renderer_tag"

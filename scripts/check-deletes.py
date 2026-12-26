@@ -22,18 +22,22 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 # A command starts a line, or follows one of these, `sudo`, a quote or a keyword.
-RM = r"""(?:^|[\s;&|(){}`"'!=])(?:/usr)?(?:/bin/)?rm(?=\s)"""
+RM = r"""(?:^|[\s;&|(){}`"'!=\\])(?:/usr)?(?:/bin/)?rm(?=\s)"""
 RULES = [
     ("deletes a folder with its contents", re.compile(RM + r"""[^;&|\n]*?\s["']?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b"""
                                                      r"""|["'](?:\S*/)?rm["']\s*,.*["'](?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)["']""")),
-    ("deletes everything that find finds", re.compile(r"\bfind\b.*(?:\s-delete\b|\s-(?:exec|execdir|ok|okdir)\s+\S*(?:rm|unlink|rmdir|shred)\b)")),
+    ("deletes everything that find finds", re.compile(r"\bfind\b.*(?:\s-delete\b|\s-(?:exec|execdir|ok|okdir)\b.*\b(?:rm|unlink|rmdir|shred)\b"
+                                                    r"|\|.*[\s;(]rm\s)")),
     ("deletes everything on a list", re.compile(r"\b(?:xargs|parallel)\b[^|;]*\b(?:rm|unlink|shred)\b")),
     ("deletes what the source does not have", re.compile(r"\brsync\b.*--(?:del\b|delete)|\brclone\s+(?:sync|purge|delete)\b")),
-    ("deletes files that are not in Git", re.compile(r"\bgit\b[^|;&\n]*\sclean\b")),
+    ("deletes files that are not in Git", re.compile(r"\bgit\b[^|;&\n]*\s(?:clean|worktree\s+remove)\b|\bcargo\b[^|;&\n]*\sclean\b")),
     ("deletes a folder with its contents", re.compile(
         r"\brmtree\b|\bTemporaryDirectory\b|\bremove_dir_all\b|\bremove_all\s*\(|\brmSync\b|\brimraf\b|\brm_rf\b"
-        r"|\bREMOVE_RECURSE\b|-E\s+(?:rm\s+-\w*[rR]|remove_directory)\b|\btempfile::(?:tempdir|TempDir|Builder)\b|\bfs(?:\.promises)?\.rm\(")),
-    ("deletes by pattern, or a name without quotes", re.compile(RM + r"""(?=[^;&|\n#]*(?:\s[^\s"']*[*?]|\s\$|"\s*\*|\*"))""")),
+        r"|\bREMOVE_RECURSE\b|-E\s+(?:rm\s+-\w*[rR]|remove_directory)\b|\btempfile::(?:tempdir|TempDir|Builder)\b|\bfs(?:\.promises)?\.rm\("
+        r"|\bremove_tree\b|\brm(?:Sync)?\s*\(.*\brecursive\b")),
+    ("deletes with options from a variable", re.compile(
+        RM + r"""[^;&|\n]*\[[@*]\]|["']?\$\{?\w+\}?["']?\s+-(?:[rR][fF]|[fF][rR])\b""")),
+    ("deletes by pattern, or a name without quotes", re.compile(RM + r"""(?=[^;&|\n#]*(?:\s[^\s"']*[*?]|\s[$`]|"[^\s"']*\*|\*"))""")),
 ]
 SCRIPTS = {".sh", ".bash", ".zsh", ".fish", ".py", ".rs", ".cpp", ".hpp", ".c", ".h", ".mjs", ".js", ".cmake",
            ".yml", ".yaml", ".in", ".toml", ".install", ".nix", ".mk"}
@@ -43,8 +47,8 @@ COMMENT = {".rs": "//", ".cpp": "//", ".hpp": "//", ".c": "//", ".h": "//", ".mj
 
 def findings(text, suffix):
     marker = COMMENT.get(suffix, "#")
-    # A command may go on over several lines.
-    for match in re.finditer(r"(?:[^\n]*\\\n)*[^\n]*", text):
+    # A command may go on over several lines, a comment may not.
+    for match in re.finditer(rf"[ \t]*{re.escape(marker)}[^\n]*|(?:[^\n]*\\\n)*[^\n]*", text):
         line = match[0].replace("\\\n", " ")
         if not line.strip() or line.lstrip().startswith(marker):
             continue
@@ -97,7 +101,20 @@ rm -f "$x"*
 rm -f logs/*
 rm -f *.log
 subprocess.run("rm -rf x", shell=True)
-subprocess.run(["rm", "-rf", x])""".split("\n")
+subprocess.run(["rm", "-rf", x])
+\\rm -rf "$x"
+rm -f "$x"/*
+rm -f -- "$x"/*.json
+rm "${options[@]}" -- "$x"
+"$RM" -rf x
+rm -f `ls`
+await rm(x, { recursive: true, force: true })
+git worktree remove --force x
+cargo clean
+find . -exec sh -c 'rm -f "$1"' _ {} +
+find . -print0 | while read -r -d '' f; do rm -f "$f"; done
+perl -MFile::Path -e 'remove_tree("x")'
+# a comment that ends with \\\nrm -rf x""".split("\n")
 GOOD = """rm -f -- "$x"
 rm "$FLATPAK_DEST/libexec/framegen-vulkan/fgvk-cli"
 rmdir -- "$x"
