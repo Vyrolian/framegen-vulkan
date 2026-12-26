@@ -14,6 +14,35 @@ framegen-vulkan (`fgvk`) is a Vulkan layer that brings frame generation to Linux
 - HDR10 and scRGB frame generation
 - One renderer in Rust for 64-bit games, 32-bit games and Flatpak apps
 
+## Frame pacing vs NVIDIA Smooth Motion
+
+Cyberpunk 2077, 2560×1440, RTX 4060 Laptop GPU, NVIDIA 620.85.02, 2× frame generation, Reflex enabled, tearing enabled, VRR disabled.
+
+Measured using Wayland presentation feedback over the built-in benchmark. Lower timing values are better.
+
+| Metric | framegen-vulkan | NVIDIA Smooth Motion |
+|---|---:|---:|
+| Game FPS | 85.41 | 84.55 |
+| Displayed FPS | 171 | 169 |
+| Midpoint error — median | **50 µs** | 226 µs |
+| Midpoint error — P95 | **223 µs** | 515 µs |
+| Midpoint error — P99 | **387 µs** | 714 µs |
+| Real frame gap change — median | **0.09 ms** | 0.25 ms |
+| Real frame gap change — P95 | **0.50 ms** | 0.97 ms |
+| Real frame gap change — P99 | **1.03 ms** | 1.61 ms |
+| Latency — median | **29.6 ms** | 30.3 ms |
+| Latency — P95 | **35.9 ms** | 36.9 ms |
+| Latency — P99 | **37.8 ms** | 39.0 ms |
+| Lost frames | 0 | 0 |
+
+- **Midpoint error** measures how far a generated frame appears from the exact midpoint between its two real neighbours.
+- **Real frame gap change** measures how much the interval between consecutive real frames varies.
+- **Latency** measures the time from the game's Reflex simulation start marker to presentation on screen.
+
+In these runs, framegen-vulkan achieved **78% lower median midpoint error** with similar throughput and latency.
+
+Results are from individual benchmark runs on one system using development build `a7d6190c`. Performance varies by game, hardware and compositor. This comparison measures timing only and makes no image quality comparison.
+
 ## Installation
 
 ### Requirements

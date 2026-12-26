@@ -1,39 +1,39 @@
-## What's new in framegen-vulkan v2.4.0
+## What's new in framegen-vulkan v2.5.0
 
-- **Less input lag in native Vulkan games without NVIDIA Reflex:** the renderer now waits before the game reads your input, not after. In a test program with a full GPU, a frame goes to the screen 19 instead of 26 ms after it starts at about 95 FPS, and 35 instead of 52 ms at about 50 FPS. With an idle GPU and a limit of 120 it is 11 instead of 15 ms. This needs an FPS cap or a known refresh rate. Stutters caused by the CPU show more than before, as they do with Reflex. `FGVK_HOLD=acquire` brings the old behaviour back. D3D games are not affected.
-- **No more missing generated frames at a full GPU:** a native Vulkan game could get into a rhythm where every second real frame had no generated one. In one Path of Exile 2 session about a quarter was missing. In a later session of 8.5 minutes none was. In such moments a frame can reach the screen up to 9 ms later than before, because the generated one is shown first.
-- **FPS cap with NVIDIA Reflex in native Vulkan games:** games such as Path of Exile 2 were held twice, by Reflex and by the renderer. In a test program a frame now goes to the screen 13 instead of 27 ms after it starts at a cap of 65, and 23 instead of 64 ms at a cap of 30.
-- **Games that switch Reflex on but do not use it:** nothing held such a game, and frames queued up at a full GPU. Path of Exile 2 does this while its window has no focus. The renderer now takes over until the game uses Reflex again. In a test program it is 18 instead of 30 ms at about 103 FPS.
-- **Reflex after a change of the window:** the renderer forgot the Reflex setting when a game recreated its swapchain, for example right after starting.
-- **Older Vulkan games:** native games that ask for Vulkan 1.0 or 1.1 got no generated frames at all. Now they do, on a GPU and driver with Vulkan 1.3.
-- **No crash when a game closes:** a game that quit without cleaning up its Vulkan swapchain could crash while it ended, most often OpenGL games through Zink. In test programs 10 of 40 runs crashed before, and none of 88 now.
-- **Faster clears on NVIDIA:** clearing the images that a game draws into takes about 30 % less time. Most games clear them once per frame at most and will not notice.
+- **Steadier frame generation at a fixed multiplier.** The renderer follows the last four frames the GPU finished. If several frames finish close together after a slowdown, it keeps the finished frames and their generated partners in order.
+- **Faster recovery with VSync.** On desktops that support commit timing, a game could stay at its loading-screen frame rate long after the GPU caught up. The renderer now checks for finished frames while it waits for a free image. It also spreads generated frames across the extra refresh when a real frame stays on screen longer.
+- **Less input lag without Reflex.** Some games wait for the GPU themselves and still have work to do before sending the next frame. The renderer measures how late those games can start a frame, adjusts when the load changes and takes over again if the game stops waiting. In a test program on an RTX 4060 Laptop GPU with varying work each frame, the delay from frame start to display fell from 52 to 36 ms at the same frame rate. Finding the right time can cost a little FPS.
+- **AMD Anti-Lag 2 with frame generation.** The renderer can now hold the game just before it reads input through `VK_AMD_anti_lag`, including in D3D12 games that use Anti-Lag 2 through vkd3d-proton. It also allows for late driver wakeups on AMD when VSync is off.
+- **NVIDIA Smooth Motion recording.** On native and Proton launches, `fgvk` can now [record the NVIDIA presentation layer](https://github.com/Vyrolian/framegen-vulkan/blob/v2.5.0/engine/docs/LAYER-CHAINING.md#nvidia-presentation-layer) while the driver generates the frames. Use `FGVK_REFLEX=0` to compare with Reflex disabled.
+- **Optical flow and the HUD.** At a scene cut the HUD follows the selected frame, so a disappearing mark no longer fades back in. We also fixed reads past the edges of partial tiles and corrected how the motion search handles HDR colours and tied matches.
+- **Window changes and game exit.** Replacing a swapchain releases waits that belonged to the old one. The renderer also handles stale Reflex markers and limits how long it waits for GPU work during shutdown.
+- **Settings and upgrades.** The settings window checks numeric edits and handles profile changes while the window is open. A 64-bit-only upgrade preserves an existing 32-bit installation.
 
 ### Tested hardware
 
-On an NVIDIA RTX 4060 Laptop GPU this version ran for 8.5 minutes in Path of Exile 2 and for over 20 minutes in Minecraft through Zink, before the fix for closing games. That fix and a tidy-up of the code after it ran in test programs only. The changes since 2.3.0 have not been tried on AMD. GPUs without subgroups of 32, such as AMD cards before the RX 5000 series, can only use Lossless Scaling. The AMD Anti-Lag support from 1.6.0 is not in the Rust renderer yet. DMA-BUF output on AMD and X11, and with VSync, has not been tried in a game. On Intel, games run without generated frames. HDR on a real display is untested. The settings window's **Capture analyzer** cannot read the renderer's pacing logs yet.
+Game testing during development included Cyberpunk 2077 on an NVIDIA RTX 4060 Laptop GPU. AMD testing used test programs on a Radeon 780M. Anti-Lag 2 still needs testing in games. The final optical flow changes have had shader and software checks only. HDR on a physical display remains untested. Built-in frame generation needs 32-lane subgroups. On Intel, games run without generated frames.
 
 ### Install
 
-Download `framegen-vulkan-v2.4.0.zip` from this release and extract it.
+Download `framegen-vulkan-v2.5.0.zip` from this release and extract it.
 
-For native Steam and other Linux apps, install or upgrade from the `native` folder:
+For native Steam and other Linux apps, run these commands to install or upgrade.
 
 ```bash
-cd framegen-vulkan-v2.4.0/native
+cd framegen-vulkan-v2.5.0/native
 ./install
 ```
 
-For Flatpak apps, run the extension installer from the `flatpak` folder, then configure each app using the [Flatpak setup guide](https://github.com/Vyrolian/framegen-vulkan/blob/v2.4.0/engine/docs/FLATPAK-GUIDE.md):
+For Flatpak apps, run the extension installer from the `flatpak` folder, then configure each app using the [Flatpak setup guide](https://github.com/Vyrolian/framegen-vulkan/blob/v2.5.0/engine/docs/FLATPAK-GUIDE.md).
 
 ```bash
-cd framegen-vulkan-v2.4.0/flatpak
+cd framegen-vulkan-v2.5.0/flatpak
 ./install-flatpak
 ```
 
 ### Uninstall
 
-Native: close games using framegen-vulkan and run:
+Close games using framegen-vulkan before removing the native installation.
 
 ```bash
 ~/.local/bin/fgvk uninstall
@@ -41,10 +41,10 @@ Native: close games using framegen-vulkan and run:
 
 The uninstaller asks separately whether to delete your profiles, settings, and diagnostics.
 
-Flatpak: to uninstall the extension for runtime 26.08, close the apps using it and run:
+Close the Flatpak apps using the extension before removing it for runtime 26.08.
 
 ```bash
 flatpak uninstall --user org.freedesktop.Platform.VulkanLayer.fgvkrender//26.08
 ```
 
-Repeat for each installed runtime branch. App overrides and profiles remain. [Flatpak removal and override cleanup](https://github.com/Vyrolian/framegen-vulkan/blob/v2.4.0/engine/docs/FLATPAK-GUIDE.md#uninstall-the-flatpak-extension)
+Repeat for each installed runtime branch. App overrides and profiles remain. [Flatpak removal and override cleanup](https://github.com/Vyrolian/framegen-vulkan/blob/v2.5.0/engine/docs/FLATPAK-GUIDE.md#uninstall-the-flatpak-extension)

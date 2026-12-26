@@ -2,8 +2,11 @@
 
 Each release of framegen-vulkan, newest first. The full notes of each release are on its GitHub release page; [`engine/RELEASE_NOTES.md`](engine/RELEASE_NOTES.md) holds the notes of the current release.
 
-## Unreleased
+## 2.5.0
 
+- **Optical flow.** The HUD follows the selected original frame at cuts and reveals. Partial tiles at the edge of an image are handled safely, HDR motion tracking uses consistent colours and tied matches keep their preference for the centre.
+- **Swapchain replacement.** Old waits are retired even when part of the old swapchain stays alive. Reflex markers are consumed once per present with logging on or off. If the desktop loses its timing support, the renderer still honours the game's earliest presentation time.
+- **Settings, upgrades and diagnostics.** The settings window checks numeric edits and handles changes to game profiles while open. A 64-bit-only upgrade keeps the installed 32-bit layer and its manifests. Live latency readings follow the busiest window.
 - **VSync no longer keeps a game slow after a slow stretch:** with VSync, a fixed refresh rate and a desktop with commit timing, the renderer missed when the graphics card finished a frame while it waited for a free image. After loading or another slow stretch it kept showing frames at the old, slow pace, and the game could not get faster again. In a test at 240 Hz and 2× the game stayed at 89 FPS with 46 ms of delay. Now it reaches 110 FPS with 19 ms at once.
 - **Less delay with VSync and commit timing:** each frame now gets one screen refresh for its way to the screen instead of a whole step between two frames. Games that wait until their own frame is shown no longer slow themselves down as much, in the test from 30 to 48 FPS. A slower game that waits three frames back had 6 ms less delay there at the same FPS.
 - **Generated frames closer to the middle with VSync and commit timing:** when a frame stays on screen one refresh longer than usual, its generated frames are now spread over all of that time. They used to come as if the frame had its usual length. In the test at 77 FPS and 240 Hz they are 1.8 instead of 2.35 ms off the middle, with the same FPS and delay.
