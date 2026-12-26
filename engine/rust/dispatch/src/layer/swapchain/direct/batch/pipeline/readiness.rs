@@ -205,6 +205,11 @@ impl Plan {
             && unsafe { device.get_semaphore_counter_value(self.generated.timeline)? } >= next)
     }
 
+    /// Note which of the next batches have finished by now.
+    pub(in super::super) fn look(&self, device: &ash::Device, watched: &mut Watched) -> Result<()> {
+        self.watch(device, Instant::now(), Duration::ZERO, watched)
+    }
+
     /// Until just before `until`, note when this and the next batches finish.
     /// The release controller follows the GPU by these times.
     pub(in super::super) fn watch(

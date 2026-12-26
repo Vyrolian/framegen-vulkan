@@ -171,7 +171,7 @@ An output that left late moves its successors, so that the display never gets tw
 
 ### Watching for the ends
 
-While the worker waits for a slot, it also watches the timeline for the ends of this and the following batches. It reports them to the [GPU predictor](waits.md#gpu-predictor) and keeps the latest eight by their source, for the [usual gap](rate.md#usual-gap-between-frames). It stops 0.5 ms before the slot. An end that it did not see itself is dated by the look at the timeline only if the look before was less than 2 ms ago.
+While the worker waits for a slot or for a lower image, it also watches the timeline for the ends of this and the following batches. It reports them to the [GPU predictor](waits.md#gpu-predictor) and keeps the latest eight by their source, for the [usual gap](rate.md#usual-gap-between-frames). Before a slot it stops 0.5 ms early. An end that it did not see itself is dated by the look at the timeline only if the look before was less than 2 ms ago.
 
 That stop has to be exact, or the output leaves late. NVIDIA's proprietary driver ends a timeline wait at its timeout to within a few microseconds. Mesa's drivers hand the wait to the kernel's DRM code, which counts the timeout in scheduler ticks and rounds it up: with 1000 ticks per second, waits of up to 4 ms on a Radeon 780M ended 1.5 ms too late in the middle and 2.2 ms in the worst 5%. So with every other driver the worker gives the driver two ticks less than the time that is left (the resolution of `CLOCK_MONOTONIC_COARSE` is one tick), does not call it if nothing remains, and from then on sleeps 200 µs at a time and looks at the timeline after each sleep.
 
@@ -180,7 +180,7 @@ That stop has to be exact, or the output leaves late. NVIDIA's proprietary drive
 The worker owns three copy slots, used in turn. Each has a command pool, a binary semaphore for the acquire, and a fence for the copy. Each lower image has a binary semaphore that its copy signals, and a fence that its present signals (`VK_EXT_swapchain_maintenance1`).
 
 1. **Recycle.** If three copies are in flight, wait up to 2 s for the oldest copy fence and reset it. This happens before the wait for the slot, because these calls would otherwise delay the copy after its slot began.
-2. **Acquire.** Call the lower acquire with a timeout of zero and repeat after 250 µs while it returns `VK_NOT_READY` or `VK_TIMEOUT`, until the swapchain is being stopped. The lock of the lower swapchain is only held for each attempt.
+2. **Acquire.** Call the lower acquire with a timeout of zero and repeat after 250 µs while it returns `VK_NOT_READY` or `VK_TIMEOUT`, until the swapchain is being stopped. The lock of the lower swapchain is only held for each attempt. Before each of these pauses the worker also [looks for the ends](#watching-for-the-ends) of this and the following batches, without waiting for them. In FIFO it can stay here for longer than a batch takes, and an output with a display time has no wait for a slot in which it could look.
 3. **Image fence.** If this lower image was presented before, wait up to 2 s for its present fence and reset it.
 4. **Copy.** On the compute route, images are copied [through a buffer](swapchain.md#copies). The command buffer for a pair of source and target image is recorded once per copy slot and used again. A changed epoch drops all of them.
 5. **Submit** to the private queue:
@@ -241,7 +241,7 @@ X11 windows have no feedback. Their refresh rate is read once with RandR, from t
 
 The grid has a refresh at `at + k * period` for every whole `k`. `first(t)` is the first refresh from `t` on, and `nearest(t)` the closest one.
 
-`due` is the slot of the batch's last output plus one `step`, which is the time an output has for its way from its slot to the display. `span = step * outputs`.
+`way = min(step, period)` is the time that an output has for its way from its slot to the display. The compositor needs no more than one refresh. A whole step would show the frames of a slow game later, and a game that waits for them would become slower still, which makes the step longer again. `due` is the slot of the batch's last output plus `way`. `span = step * outputs`.
 
 ```text
 usual = (span + period/2) / period            refreshes from one batch to the next
@@ -281,7 +281,7 @@ floor = asked time converted to CLOCK_MONOTONIC
 floor = floor - period/2      if the game allows the nearest refresh and a grid exists
 ```
 
-A target of zero is none. The slots move so that the first output is due no earlier than `floor` minus one step, and the refresh plan respects the floor as shown above. The report that the game asked for stays attached to the first output. On its other outputs the layer asks for no report.
+A target of zero is none. The slots move so that the first output is due no earlier than `floor` minus `way` (one step without a grid), and the refresh plan respects the floor as shown above. The report that the game asked for stays attached to the first output. On its other outputs the layer asks for no report.
 
 ## Direct output
 

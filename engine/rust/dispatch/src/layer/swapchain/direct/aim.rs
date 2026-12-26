@@ -93,10 +93,17 @@ impl Aim {
         aim
     }
 
+    /// The time that an output has for its way from its slot to the display.
+    /// One refresh is enough for the compositor. A whole step would show the
+    /// frames of a slow game later, and slow it down more if it waits for them.
+    fn way(&self, step: Duration) -> Duration {
+        let refresh = self.refresh.grid().map(|grid| grid.period_ns);
+        refresh.map_or(step, |ns| step.min(Duration::from_nanos(ns)))
+    }
+
     /// Choose the display times of one batch. None leaves its outputs to the
     /// worker's own pacing. `pace` is the step between two outputs and the
-    /// time that the whole batch covers. An output has that one step for its
-    /// way from its slot to the display. The batch does not come before the
+    /// time that the whole batch covers. The batch does not come before the
     /// time that the application asked for.
     pub(super) fn plan(
         &mut self,
@@ -108,13 +115,14 @@ impl Aim {
         let floor = asked.and_then(|asked| self.floor(asked));
         if let Some(ns) = floor {
             let ahead = Duration::from_nanos(ns.saturating_sub(surface::monotonic()));
-            let way = pace.map_or(Duration::ZERO, |(step, _)| step);
+            let way = pace.map_or(Duration::ZERO, |(step, _)| self.way(step));
             slots.hold(Instant::now() + ahead.saturating_sub(way));
         }
         let (step, span) = pace?;
-        match self.assign(slots.last(outputs) + step, span, outputs, floor) {
+        let way = self.way(step);
+        match self.assign(slots.last(outputs) + way, span, outputs, floor) {
             Some(shown) => Some(Due::Refreshes(shown)),
-            None => self.unfixed.then_some(Due::AfterSlot(step)),
+            None => self.unfixed.then_some(Due::AfterSlot(way)),
         }
     }
 
@@ -262,6 +270,15 @@ mod tests {
             first_ns: None,
             unfixed,
         }
+    }
+
+    #[test]
+    fn an_output_gets_one_refresh_for_its_way_but_never_more_than_a_step() {
+        let (short, long) = (Duration::from_millis(4), Duration::from_millis(30));
+        let fixed = aim(Refresh::fixed(7 * MS, 10 * MS as u32), false);
+        assert_eq!(fixed.way(short), short);
+        assert_eq!(fixed.way(long), Duration::from_millis(10));
+        assert_eq!(aim(Refresh::default(), true).way(long), long);
     }
 
     /// A batch whose first slot is a while from now.

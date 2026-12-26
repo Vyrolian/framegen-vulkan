@@ -73,7 +73,7 @@ impl CopySlot {
 pub(super) fn poll(
     mut acquire: impl FnMut() -> Status,
     stopping: impl Fn() -> bool,
-    mut sleep: impl FnMut(Duration),
+    mut pause: impl FnMut(Duration) -> Result<()>,
 ) -> Status {
     loop {
         match acquire() {
@@ -81,7 +81,9 @@ pub(super) fn poll(
                 if stopping() {
                     return Status::ERROR_OUT_OF_DATE_KHR;
                 }
-                sleep(Duration::from_micros(250));
+                if let Err(error) = pause(Duration::from_micros(250)) {
+                    return error;
+                }
             }
             result => return result,
         }
@@ -100,7 +102,10 @@ mod tests {
             poll(
                 || tries.next().unwrap(),
                 || false,
-                |delay| delays.push(delay)
+                |delay| {
+                    delays.push(delay);
+                    Ok(())
+                }
             ),
             Status::SUBOPTIMAL_KHR
         );
@@ -111,6 +116,11 @@ mod tests {
         );
         assert_eq!(
             poll(|| Status::ERROR_DEVICE_LOST, || false, |_| panic!()),
+            Status::ERROR_DEVICE_LOST
+        );
+        let lost = |_| Err(Status::ERROR_DEVICE_LOST);
+        assert_eq!(
+            poll(|| Status::NOT_READY, || false, lost),
             Status::ERROR_DEVICE_LOST
         );
     }

@@ -865,6 +865,7 @@ impl Direct {
         slot: usize,
         batch: Option<&Generated>,
         ends: bool,
+        look: &mut super::Look<'_>,
     ) -> Result<(Request, bool)> {
         let local;
         let batch = match batch {
@@ -883,7 +884,7 @@ impl Direct {
         let waits = [batch.outputs.value(slot)?, 0];
         let end = batch.outputs.ready()?;
         let released = batch.timeline;
-        let (copy, suboptimal) = self.prepare(acquire, handle, batch.images[slot], true)?;
+        let (copy, suboptimal) = self.prepare(acquire, handle, batch.images[slot], true, look)?;
         let semaphores = [released, copy.acquired];
         let commands = [copy.command];
         let separate = self.copy_lane() == super::Lane::Copy;

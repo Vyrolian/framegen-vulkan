@@ -394,6 +394,13 @@ impl Group {
         if let Some(trace) = &mut d.trace {
             trace.copy_begin();
         }
+        // In FIFO the worker can stay here for long. The next batches finish
+        // meanwhile.
+        let watched = &mut self.watched;
+        let mut look = |device: &ash::Device| match frame {
+            Some(plan) => plan.look(device, watched),
+            None => Ok(()),
+        };
         let copied = if index < generated {
             self.operation = "generated-copy";
             d.copy_generated(
@@ -402,11 +409,12 @@ impl Group {
                 index,
                 frame.map(|p| &p.generated),
                 end,
+                &mut look,
             )?
         } else {
             self.operation = "real-copy";
             let job = self.jobs[index - generated].take().ok_or(FAILED)?;
-            d.copy_job(self.acquire, self.handle, job, &[])?
+            d.copy_job(self.acquire, self.handle, job, &[], &mut look)?
         };
         if let Some(trace) = &mut d.trace {
             trace.copy_submitted();

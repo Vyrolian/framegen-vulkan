@@ -50,6 +50,8 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Status>;
+/// What the thread looks at while it waits for a lower image.
+type Look<'a> = dyn FnMut(&ash::Device) -> Result<()> + 'a;
 const UNSUPPORTED: Status = Status::ERROR_FEATURE_NOT_PRESENT;
 // VK_KHR_present_id2 and VK_KHR_present_wait2 postdate ash 0.38.
 const PRESENT_ID2: u32 = 0x40;
@@ -258,11 +260,12 @@ impl Direct {
         handle: vk::SwapchainKHR,
         source: vk::Image,
         generated: bool,
+        look: &mut Look<'_>,
     ) -> Result<(CopyTarget, bool)> {
         self.recycle()?;
         let number = slot_for(self.copies);
         self.resources.slots[number].generated = generated;
-        let (index, suboptimal) = self.acquire(acquire, handle, number)?;
+        let (index, suboptimal) = self.acquire(acquire, handle, number, look)?;
         let d = &self.owner.device;
         let target = self
             .resources
@@ -321,12 +324,13 @@ impl Direct {
     }
 
     /// Poll without a timeout. The application's own commands on this
-    /// swapchain wait for each attempt.
+    /// swapchain wait for each attempt. `look` runs between two of them.
     fn acquire(
         &mut self,
         acquire: vk::PFN_vkAcquireNextImageKHR,
         handle: vk::SwapchainKHR,
         number: usize,
+        look: &mut Look<'_>,
     ) -> Result<(u32, bool)> {
         let d = &self.owner.device;
         let slot = &self.resources.slots[number];
@@ -361,7 +365,11 @@ impl Direct {
                     || output::ending()
                     || !mixed && begun.elapsed().as_nanos() >= u128::from(TIMEOUT)
             },
-            std::thread::sleep,
+            |time| {
+                look(d)?;
+                std::thread::sleep(time);
+                Ok(())
+            },
         );
         if !matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
             return Err(status);
@@ -391,10 +399,11 @@ impl Direct {
         };
         let (queue, handle, waits) = (call.queue, call.swapchain, call.waits);
         call.hand_off();
-        let (request, suboptimal) = match self.copy_job(state.acquire, handle, job, waits) {
-            Ok(data) => data,
-            Err(error) => return error,
-        };
+        let (request, suboptimal) =
+            match self.copy_job(state.acquire, handle, job, waits, &mut |_| Ok(())) {
+                Ok(data) => data,
+                Err(error) => return error,
+            };
         let status = if let Some(worker) = &mut self.worker {
             if let Err(error) = worker.submit(request) {
                 return self.stop(error);
@@ -426,12 +435,14 @@ impl Direct {
         handle: vk::SwapchainKHR,
         job: Job,
         waits: &[vk::Semaphore],
+        look: &mut Look<'_>,
     ) -> Result<(Request, bool)> {
         let (copy, suboptimal) = match self.prepare(
             acquire,
             handle,
             self.resources.sources[job.index() as usize],
             false,
+            look,
         ) {
             Ok(ready) => ready,
             Err(error) => return Err(self.release_failed(job, waits, error, vk::Fence::null())),
