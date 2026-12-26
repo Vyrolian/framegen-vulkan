@@ -323,8 +323,7 @@ impl Predictor {
         if slept == Slept::Deadline {
             return true;
         }
-        let held = slept == Slept::Prediction;
-        let verdict = search.learn(late.clamp(0, longest), held, longest);
+        let verdict = search.learn(late.clamp(0, longest), longest);
         self.margin = search.margin().clamp(-longest, longest);
         if matches!(verdict, Verdict::Nothing | Verdict::Again) {
             (self.offsets[self.between].usual, self.margin) = search.before;

@@ -856,6 +856,30 @@ fn uneven_work_after_the_games_own_wait_does_not_end_the_search() {
 }
 
 #[test]
+fn chance_does_not_end_the_search_of_an_uneven_game() {
+    // Each start of the game must work, not only most of them. The noise has
+    // a standard deviation of 0.9 ms.
+    thread_local!(static START: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    let uneven: Load = |n| {
+        let n = 4 * (n + 1000 * START.get());
+        (0..4).map(|i| noise(n + i, 3 * MS / 2)).sum()
+    };
+    for start in 0..40 {
+        START.set(start);
+        let game = Game {
+            uneven,
+            ..own_wait(3 * MS)
+        };
+        let result = play(&game, 1000, 600);
+        let longer: i64 = (600..1000).map(uneven).sum::<i64>() / 400;
+        let least = (14 * MS + 3 * MS + longer) / 1000;
+        assert!(result.frame < least + 200, "{start}: {result:?}");
+        // It needs 8 ms before its wait. Without a hold it is 20 ms more.
+        assert!(result.delay < least + 8000 + 11_000, "{start}: {result:?}");
+    }
+}
+
+#[test]
 fn a_game_that_is_slow_itself_loses_no_speed_to_the_search() {
     // One frame after the other, 8 ms on the CPU and 14 ms on the GPU, which
     // is idle in the meantime. Each later start makes the frame later.

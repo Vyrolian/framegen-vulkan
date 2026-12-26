@@ -10,19 +10,24 @@ use super::toward;
 const MS: i64 = 1_000_000;
 
 /// So many of the latest 64 sources must have come late without being held.
-const OFTEN: u32 = 16;
+const OFTEN: u32 = 32;
 /// Sources with the same release that are judged together, after `LAG` that
 /// can still have started with the one before.
-const BLOCK: i64 = 16;
+const GROUP: i64 = 8;
 const LAG: i64 = 2;
-/// The smallest step between releases, in a game that is always equally late.
+/// The smallest reserve, in a game that is always equally late.
 const LEAST: i64 = 3 * MS / 4;
-/// How many steps of the smallest size the first ones have, and the largest.
-const FIRST: i64 = 2;
-const MOST: i64 = 8;
-/// Blocks between the trials of a later release, after the first ones. After
-/// every second of these blocks follows the trial of an earlier one.
-const REST: u32 = 32;
+/// How many reserves a probe is later or earlier than the usual release.
+const WIDE: i64 = 3;
+/// The probes get twice as wide until the first one comes late, up to so many
+/// times. So the search soon gets far after a large change of the load.
+const GROW: i64 = 2;
+/// Groups until the next probe after the first one that came late. Twice as
+/// many after each further one, up to 2 to the power of the second number.
+const REST: i64 = 8;
+const MOST_FOUND: i64 = 3;
+/// Groups between two looks at an earlier release.
+const LOOK: i64 = 8;
 /// Sources until the next search after one that found nothing. Twice as many
 /// after each further one, up to 128 times.
 const PAUSE: u32 = 128;
@@ -32,14 +37,20 @@ const MOST_FAILED: u32 = 7;
 const RECENT: i64 = 8;
 /// The same for the noise, which needs more of them.
 const CALM: i64 = 32;
-/// One block in so many moves the usual lateness of a search. The first ones
-/// count alike.
-const KNOWN: i64 = 4;
+/// How many groups the usual lateness knows.
+const KNOWN: i64 = 8;
 
 /// How much the lateness usually changes from one source to the next. A
 /// single long change counts only as far as it is not one of a kind.
 fn noise(usual: i64, change: i64, parts: i64) -> i64 {
     toward(usual, change.abs().min(LEAST + usual), parts)
+}
+
+/// How much too late a release was that made the frames come `later`. The
+/// frames between see the delay and start later as well, so only two fifths
+/// of it show.
+fn too_late(later: i64, wide: i64) -> i64 {
+    (later * 5 / 2).clamp(0, wide)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,160 +60,155 @@ pub(super) enum Verdict {
     Done,
     /// Each later release made the frames later: nothing waits before them.
     Nothing,
-    /// The frames come at another time than before, but not because of the
-    /// release. What it found belongs to a load that is gone.
+    /// The frames come at another time than before, but not because of a
+    /// probe. What it found belongs to a load that is gone.
     Again,
 }
 
+/// Measures where the game's own wait ends: a few frames start clearly later,
+/// and how much later they come tells how much room there was.
 #[derive(Clone, Copy)]
 pub(super) struct Search {
     /// The usual offset and the margin from before it.
     pub before: (i64, i64),
-    /// The latest margin that did not make the frames later.
-    good: i64,
-    /// How late they come with it, and how much that changes.
+    /// The usual margin, and how late the sources come with it.
+    margin: i64,
     late: i64,
-    noise: i64,
-    /// How much later the trial is.
-    step: i64,
-    /// Blocks until the next trial. Zero in one.
-    rest: u32,
-    /// How much earlier the trial of an earlier release is. Zero without one.
-    back: i64,
-    /// Blocks that `late` knows, at most `KNOWN`.
+    /// Groups that `late` knows, at most `KNOWN`.
     known: i64,
-    /// Sources in this block, their lateness together and the last one's.
+    noise: i64,
+    last: i64,
+    /// How much later (or, negative, earlier) this group starts.
+    off: i64,
+    /// How much later the latest probe was, and how late its sources came.
+    probe: Option<(i64, i64)>,
+    /// How many times as wide as usual the next probe is.
+    grow: i64,
+    /// Probes that came late, at most `MOST_FOUND`.
+    found: i64,
+    /// Groups until the next probe and until the next look.
+    rest: i64,
+    look: i64,
+    /// Sources in this group, and their lateness together.
     count: i64,
     sum: i64,
-    last: i64,
-    /// How much later than usual the held ones of them came together.
-    over: i64,
 }
 
 impl Search {
-    /// Without a hold they come `late`. The first trial is an earlier release
-    /// than the game's own, so it must not make them any later.
     fn new(before: (i64, i64), late: i64, noise: i64) -> Self {
-        let first = FIRST * (LEAST + noise);
         Self {
             before,
-            good: -2 * first,
+            margin: 0,
             late,
-            noise,
-            step: first,
-            rest: 0,
-            back: 0,
             known: 1,
+            noise,
+            last: late,
+            off: WIDE * (LEAST + noise),
+            probe: None,
+            grow: 1,
+            found: 0,
+            rest: 0,
+            look: LOOK,
             count: 0,
             sum: 0,
-            last: late,
-            over: 0,
         }
     }
 
     pub fn margin(&self) -> i64 {
-        self.good - self.back + if self.rest == 0 { self.step } else { 0 }
+        self.margin + self.off
     }
 
-    /// The smallest step, so that its effect is more than chance.
-    fn least(&self) -> i64 {
-        LEAST + self.noise
-    }
-
-    /// A source came `late` after the end of the batch before it. `held`: the
-    /// release delayed it or the one before. Nothing moves further than
-    /// `longest`.
-    pub fn learn(&mut self, late: i64, held: bool, longest: i64) -> Verdict {
+    /// A source came `late` after the end of the batch before it. Nothing
+    /// moves further than `longest`.
+    pub fn learn(&mut self, late: i64, longest: i64) -> Verdict {
         let last = core::mem::replace(&mut self.last, late);
+        if self.off == 0 && self.probe.is_none() {
+            self.noise = noise(self.noise, late - last, CALM);
+        }
         self.count += 1;
         let count = self.count - LAG;
         if count <= 0 {
             return Verdict::Go;
         }
         self.sum += late;
-        if self.rest == 0 {
-            // Whatever nobody held is not late because of the trial.
-            self.over += if held { late - self.late } else { 0 };
-            if 2 * self.over > 3 * self.step {
-                return self.too_late();
-            }
-        } else if self.back == 0 {
-            self.noise = noise(self.noise, late - last, CALM);
-            let more = late.min(last) - self.late;
-            if count > 1 && more > self.least() {
-                // The load changed. Two sources in a row agree on this much.
-                self.good = (self.good - more).max(-longest);
-                self.step = more;
-                self.pause();
-                return Verdict::Go;
-            }
-        }
-        if count < BLOCK {
+        let reserve = LEAST + self.noise;
+        // A probe that is clearly too late need not go on.
+        let clear =
+            self.off > 0 && count > 1 && 2 * (self.sum - count * self.late) > GROUP * reserve;
+        if count < GROUP && !clear {
             return Verdict::Go;
         }
-        let mean = self.sum / BLOCK;
-        self.next();
-        if self.back > 0 {
-            self.earlier(mean, longest);
+        let mean = self.sum / count;
+        self.count = 0;
+        self.sum = 0;
+        let off = core::mem::take(&mut self.off);
+        if off > 0 {
+            self.probe = Some((off, mean));
             return Verdict::Go;
         }
-        if (mean - self.late).abs() > LEAST {
-            return Verdict::Again;
+        if off < 0 {
+            self.earlier(mean, -off, longest);
+            return Verdict::Go;
         }
-        if self.rest == 0 {
-            self.good = (self.good + self.step).min(longest);
-            // The first two only bring back the game's own time.
-            if self.good > 0 {
-                self.step = (2 * self.step).min(MOST * self.least());
-            }
-        } else if mean == 0 {
+        if mean == 0 {
             return Verdict::Done;
-        } else {
-            self.rest -= 1;
-            if self.rest % 2 == 1 {
-                self.back = self.least();
-            }
-            self.step = self.step.max(self.least());
+        }
+        if (mean - self.late).abs() > reserve {
+            return Verdict::Again;
         }
         self.known = (self.known + 1).min(KNOWN);
         self.late = toward(self.late, mean, self.known);
-        Verdict::Go
-    }
-
-    /// An earlier release is better if the frames come earlier by a good part
-    /// of it. Then an even earlier one can be better still.
-    fn earlier(&mut self, mean: i64, longest: i64) {
-        if 4 * (self.late - mean) > self.back {
-            self.good = (self.good - self.back).max(-longest);
-            self.late = mean;
-            self.back = (2 * self.back).min(longest);
-        } else {
-            self.back = 0;
-        }
-    }
-
-    fn too_late(&mut self) -> Verdict {
-        self.step /= 2;
-        self.next();
-        if self.step < self.least() {
-            if self.good <= 0 {
+        if let Some((wide, mean)) = self.probe.take() {
+            if !self.later(mean, wide, reserve) {
                 return Verdict::Nothing;
             }
-            self.step = self.least();
-            self.pause();
+            self.margin = self.margin.clamp(-longest, longest);
+        }
+        self.rest -= 1;
+        self.look = (self.look - 1).max(0);
+        if self.rest < 0 {
+            self.off = WIDE * self.grow * reserve;
+        } else if self.look == 0 {
+            self.off = -WIDE * reserve;
         }
         Verdict::Go
     }
 
-    fn pause(&mut self) {
-        self.rest = REST;
-        self.next();
+    /// The sources that started `wide` later came `mean` late. False if there
+    /// is no room at all.
+    fn later(&mut self, mean: i64, wide: i64, reserve: i64) -> bool {
+        let room = wide - too_late(mean - self.late, wide);
+        self.rest = 0;
+        if self.found == 0 && 2 * room > wide {
+            self.margin += wide;
+            self.grow = (2 * self.grow).min(GROW);
+            return true;
+        }
+        if self.margin <= 0 && room < reserve {
+            return false;
+        }
+        let first = self.found == 0;
+        self.rest = REST << self.found;
+        self.found = (self.found + 1).min(MOST_FOUND);
+        self.grow = 1;
+        let more = (room - reserve).max(-reserve);
+        // Only the first one may use all of the room that it found.
+        self.margin += if more > 0 && !first { more / 2 } else { more };
+        true
     }
 
-    fn next(&mut self) {
-        self.count = 0;
-        self.sum = 0;
-        self.over = 0;
+    /// The sources that started `wide` earlier came `mean` late. If that was
+    /// earlier by a good part of it, the usual release is too late.
+    fn earlier(&mut self, mean: i64, wide: i64, longest: i64) {
+        self.look = LOOK;
+        if 2 * too_late(self.late - mean, wide) > wide {
+            self.margin = (self.margin - wide).max(-longest);
+            self.late = mean;
+            self.known = 1;
+            self.found = 1;
+            self.rest = REST;
+            self.off = -wide;
+        }
     }
 }
 
@@ -248,7 +254,8 @@ impl OwnWait {
         if 2 * length > 3 * self.failed_length {
             self.pause = 0;
         }
-        self.pause == 0 && self.late.count_ones() >= OFTEN
+        // A GPU that stands still for more than half of its work is not the limit.
+        self.pause == 0 && self.late.count_ones() >= OFTEN && 2 * self.usual_late < length
     }
 
     pub fn begin(&mut self, before: (i64, i64)) {
@@ -276,9 +283,7 @@ pub(super) mod proofs {
     /// Two years, as in the proofs of the predictor.
     const FAR: i64 = 1 << 56;
     const LONGEST: i64 = 3 * FAR;
-    const STEP: i64 = MOST * (LEAST + LONGEST);
-    /// A search begins this far before the game's own time.
-    const FIRST_GOOD: i64 = -2 * FIRST * (LEAST + LONGEST);
+    const STEP: i64 = WIDE * (LEAST + LONGEST);
 
     fn any_search() -> Search {
         let search = Search {
@@ -286,17 +291,20 @@ pub(super) mod proofs {
                 any_between(-7 * FAR, 7 * FAR),
                 any_between(-LONGEST, LONGEST),
             ),
-            good: any_between(FIRST_GOOD, LONGEST),
+            margin: any_between(-LONGEST, LONGEST),
             late: any_between(0, LONGEST),
-            noise: any_between(0, LONGEST),
-            step: any_between(LEAST, STEP),
-            rest: any_up_to(u64::from(REST)) as u32,
-            back: any_between(0, STEP),
-            count: any_between(0, LAG + BLOCK - 1),
-            sum: any_between(0, (BLOCK - 1) * LONGEST),
-            last: any_between(0, LONGEST),
             known: any_between(1, KNOWN),
-            over: any_between(-(BLOCK - 1) * LONGEST, STEP * 3 / 2),
+            noise: any_between(0, LONGEST),
+            last: any_between(0, LONGEST),
+            off: any_between(-STEP, GROW * STEP),
+            probe: kani::any::<bool>()
+                .then(|| (any_between(1, GROW * STEP), any_between(0, LONGEST))),
+            grow: any_between(1, GROW),
+            found: any_between(0, MOST_FOUND),
+            rest: any_between(-1, REST << MOST_FOUND),
+            look: any_between(0, LOOK),
+            count: any_between(0, LAG + GROUP - 1),
+            sum: any_between(0, (GROUP - 1) * LONGEST),
         };
         kani::assume(fine_search(&search));
         search
@@ -305,17 +313,23 @@ pub(super) mod proofs {
     fn fine_search(s: &Search) -> bool {
         (-7 * FAR..=7 * FAR).contains(&s.before.0)
             && (-LONGEST..=LONGEST).contains(&s.before.1)
-            && (FIRST_GOOD..=LONGEST).contains(&s.good)
+            && (-LONGEST..=LONGEST).contains(&s.margin)
             && (0..=LONGEST).contains(&s.late)
-            && (0..=LONGEST).contains(&s.noise)
-            && (LEAST..=STEP).contains(&s.step)
-            && s.rest <= REST
-            && (0..=STEP).contains(&s.back)
-            && (0..LAG + BLOCK).contains(&s.count)
-            && (0..=(s.count - LAG).max(0) * LONGEST).contains(&s.sum)
-            && (0..=LONGEST).contains(&s.last)
             && (1..=KNOWN).contains(&s.known)
-            && (-(s.count - LAG).max(0) * LONGEST..=STEP * 3 / 2).contains(&s.over)
+            && (0..=LONGEST).contains(&s.noise)
+            && (0..=LONGEST).contains(&s.last)
+            && (-STEP..=GROW * STEP).contains(&s.off)
+            && s.probe.is_none_or(|(wide, mean)| {
+                (1..=GROW * STEP).contains(&wide) && (0..=LONGEST).contains(&mean)
+            })
+            && (1..=GROW).contains(&s.grow)
+            && (0..=MOST_FOUND).contains(&s.found)
+            && (-1..=REST << MOST_FOUND).contains(&s.rest)
+            // A probe that is due begins at once.
+            && (s.rest >= 0 || s.off > 0 || s.probe.is_some())
+            && (0..=LOOK).contains(&s.look)
+            && (0..LAG + GROUP).contains(&s.count)
+            && (0..=(s.count - LAG).max(0) * LONGEST).contains(&s.sum)
     }
 
     pub fn any_own_wait() -> OwnWait {
@@ -346,25 +360,21 @@ pub(super) mod proofs {
     }
 
     /// No source overflows a number of the search or takes it out of its
-    /// range. Within a block only a load that got slower moves the release,
-    /// and only to an earlier one. A trial that goes on was no more than one
-    /// and a half steps too late altogether.
+    /// range. A probe that goes on made the frames no later than half a group
+    /// of reserves, all of them together.
     #[kani::proof]
     #[kani::solver(kissat)]
     fn a_search_stays_in_its_range() {
         let mut s = any_search();
-        let old = s;
         let longest = any_between(8 * MS, LONGEST);
-        kani::assume(old.good <= longest);
-        let verdict = s.learn(any_between(0, longest), kani::any(), longest);
+        let verdict = s.learn(any_between(0, longest), longest);
         if verdict != Verdict::Go {
             return;
         }
         assert!(fine_search(&s));
-        // The predictor never uses a margin below `-longest`.
-        assert!(old.count + 1 >= LAG + BLOCK || s.good <= old.good.max(-longest));
-        if s.rest == 0 && s.count > LAG {
-            assert!(2 * s.over <= 3 * s.step);
+        let count = s.count - LAG;
+        if s.off > 0 && count > 1 {
+            assert!(2 * (s.sum - count * s.late) <= GROUP * (LEAST + s.noise));
         }
     }
 }
