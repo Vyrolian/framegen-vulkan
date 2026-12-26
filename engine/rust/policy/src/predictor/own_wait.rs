@@ -277,6 +277,8 @@ pub(super) mod proofs {
     const FAR: i64 = 1 << 56;
     const LONGEST: i64 = 3 * FAR;
     const STEP: i64 = MOST * (LEAST + LONGEST);
+    /// A search begins this far before the game's own time.
+    const FIRST_GOOD: i64 = -2 * FIRST * (LEAST + LONGEST);
 
     fn any_search() -> Search {
         let search = Search {
@@ -284,7 +286,7 @@ pub(super) mod proofs {
                 any_between(-7 * FAR, 7 * FAR),
                 any_between(-LONGEST, LONGEST),
             ),
-            good: any_between(-LONGEST, LONGEST),
+            good: any_between(FIRST_GOOD, LONGEST),
             late: any_between(0, LONGEST),
             noise: any_between(0, LONGEST),
             step: any_between(LEAST, STEP),
@@ -303,7 +305,7 @@ pub(super) mod proofs {
     fn fine_search(s: &Search) -> bool {
         (-7 * FAR..=7 * FAR).contains(&s.before.0)
             && (-LONGEST..=LONGEST).contains(&s.before.1)
-            && (-LONGEST..=LONGEST).contains(&s.good)
+            && (FIRST_GOOD..=LONGEST).contains(&s.good)
             && (0..=LONGEST).contains(&s.late)
             && (0..=LONGEST).contains(&s.noise)
             && (LEAST..=STEP).contains(&s.step)
@@ -353,13 +355,14 @@ pub(super) mod proofs {
         let mut s = any_search();
         let old = s;
         let longest = any_between(8 * MS, LONGEST);
-        kani::assume(old.good.abs() <= longest);
+        kani::assume(old.good <= longest);
         let verdict = s.learn(any_between(0, longest), kani::any(), longest);
         if verdict != Verdict::Go {
             return;
         }
         assert!(fine_search(&s));
-        assert!(old.count + 1 >= LAG + BLOCK || s.good <= old.good);
+        // The predictor never uses a margin below `-longest`.
+        assert!(old.count + 1 >= LAG + BLOCK || s.good <= old.good.max(-longest));
         if s.rest == 0 && s.count > LAG {
             assert!(2 * s.over <= 3 * s.step);
         }

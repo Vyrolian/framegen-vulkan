@@ -16,7 +16,7 @@ const SPREAD: i64 = 2 * OFFSET;
 
 /// What `toward` can return.
 fn any_toward(average: i64, value: i64, parts: i64) -> i64 {
-    assert!((1..=KNOWN).contains(&parts));
+    assert!((1..=32).contains(&parts));
     assert!(average.abs() <= 1 << 61 && value.abs() <= 1 << 61);
     let new = any_between(average.min(value), average.max(value));
     kani::assume(parts > 1 || new == value);
