@@ -861,6 +861,45 @@ fn a_load_that_gets_light_does_not_slow_the_game_down() {
 }
 
 #[test]
+fn a_release_that_was_found_is_not_kept_for_another_load() {
+    // The GPU needs 20 ms and then only 10. The search must not take the time
+    // that its own release costs then for what is usual in this game.
+    for (lag, work) in [(2, MS), (3, MS), (2, 3 * MS), (3, 3 * MS)] {
+        let game = Game {
+            lag,
+            own: 8 * MS,
+            cpu: |n| 14 * MS + noise(n, MS / 2),
+            gpu: |n| if n < 300 { 20 * MS } else { 10 * MS },
+            after_gpu: Some(work),
+            ..PLAIN
+        };
+        let result = play(&game, 700, 310);
+        let least = (10 * MS + work) / 1000;
+        assert!(result.frame < least + 500, "{lag}, {work}: {result:?}");
+    }
+}
+
+#[test]
+fn a_search_that_failed_begins_again_with_more_work_for_the_gpu() {
+    // For half a minute the game itself is the limit, so that every search
+    // finds nothing and the next one waits longer. Then the GPU is the limit.
+    for work in [MS, 3 * MS] {
+        let game = Game {
+            lag: 3,
+            own: 8 * MS,
+            cpu: |n| 14 * MS + noise(n, MS / 2),
+            gpu: |n| if n < 4000 { 4 * MS } else { 20 * MS } + noise(n + 7, MS / 2),
+            after_gpu: Some(work),
+            ..PLAIN
+        };
+        let result = play(&game, 5000, 4300);
+        // Without a hold it is over 80 ms.
+        let least = (20 * MS + work + 14 * MS) / 1000;
+        assert!(result.delay < least + 4000, "{work}: {result:?}");
+    }
+}
+
+#[test]
 fn a_cap_is_not_taken_for_a_wait_of_the_game() {
     // The GPU is idle for a part of each frame, because the cap holds the
     // game. No later release may be tried because of that.

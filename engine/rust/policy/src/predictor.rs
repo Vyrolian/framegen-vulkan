@@ -301,6 +301,7 @@ impl Predictor {
     /// sources that find the GPU idle.
     fn waits_itself(&mut self, late: i64, slept: Slept, after: After, frame: i64) -> bool {
         let longest = self.longest(frame);
+        let length = self.length.average;
         let own = &mut self.own_wait;
         let Some(search) = &mut own.search else {
             if slept == Slept::Not {
@@ -308,7 +309,7 @@ impl Predictor {
                 let between = self.between as i64 * after.length;
                 own.alone(offset - between, late.clamp(0, longest));
             }
-            if !own.notice(late > 0 && slept == Slept::Not) || self.known < KNOWN {
+            if !own.notice(late > 0 && slept == Slept::Not, length) || self.known < KNOWN {
                 return false;
             }
             let usual = &mut self.offsets[self.between].usual;
@@ -323,11 +324,11 @@ impl Predictor {
         }
         let verdict = search.learn(late.clamp(0, longest), longest);
         self.margin = search.margin().clamp(-longest, longest);
-        if verdict == Verdict::Nothing {
+        if matches!(verdict, Verdict::Nothing | Verdict::Again) {
             (self.offsets[self.between].usual, self.margin) = search.before;
         }
         if verdict != Verdict::Go {
-            own.end(verdict == Verdict::Done);
+            own.end(verdict == Verdict::Nothing, length);
         }
         true
     }

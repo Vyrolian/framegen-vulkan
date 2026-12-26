@@ -36,6 +36,9 @@ pub(super) enum Verdict {
     Done,
     /// Each later release made the frames later: nothing waits before them.
     Nothing,
+    /// The frames come at another time than before, but not because of the
+    /// release. What it found belongs to a load that is gone.
+    Again,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +107,9 @@ impl Search {
             return Verdict::Go;
         }
         let mean = self.sum / BLOCK;
+        if (mean - self.late).abs() > LEAST {
+            return Verdict::Again;
+        }
         if self.rest == 0 {
             self.good = (self.good + self.step).min(longest);
             // The first two only bring back the game's own time.
@@ -156,6 +162,8 @@ pub(super) struct OwnWait {
     /// Sources until the next search, and how many found nothing.
     pause: u32,
     failed: u32,
+    /// The usual length of a batch when the last one found nothing.
+    failed_length: i64,
     pub search: Option<Search>,
 }
 
@@ -167,10 +175,15 @@ impl OwnWait {
         self.usual_late = toward(self.usual_late, late, self.known);
     }
 
-    /// Whether to search from now on.
-    pub fn notice(&mut self, late: bool) -> bool {
+    /// Whether to search from now on, when batches usually have this `length`.
+    pub fn notice(&mut self, late: bool, length: i64) -> bool {
         self.late = self.late << 1 | u64::from(late);
         self.pause = self.pause.saturating_sub(1);
+        // A game that is the limit itself still is with less work for the GPU,
+        // but maybe not with this much more.
+        if 2 * length > 3 * self.failed_length {
+            self.pause = 0;
+        }
         self.pause == 0 && self.late.count_ones() >= OFTEN
     }
 
@@ -178,15 +191,16 @@ impl OwnWait {
         self.search = Some(Search::new(before, self.usual_late));
     }
 
-    pub fn end(&mut self, found: bool) {
+    pub fn end(&mut self, failed: bool, length: i64) {
         self.search = None;
         self.late = 0;
-        self.failed = if found {
-            0
-        } else {
+        self.failed = if failed {
             (self.failed + 1).min(MOST_FAILED)
+        } else {
+            0
         };
-        self.pause = if found { 0 } else { PAUSE << self.failed };
+        self.pause = if failed { PAUSE << self.failed } else { 0 };
+        self.failed_length = length;
     }
 }
 
@@ -237,6 +251,7 @@ pub(super) mod proofs {
             known: any_between(0, RECENT),
             pause: any_up_to(u64::from(PAUSE << MOST_FAILED)) as u32,
             failed: any_up_to(u64::from(MOST_FAILED)) as u32,
+            failed_length: any_between(0, FAR),
             search: kani::any::<bool>().then(any_search),
         }
     }
@@ -247,6 +262,7 @@ pub(super) mod proofs {
             && (0..=RECENT).contains(&own.known)
             && own.pause <= PAUSE << MOST_FAILED
             && own.failed <= MOST_FAILED
+            && (0..=FAR).contains(&own.failed_length)
             && own.search.as_ref().is_none_or(fine_search)
     }
 

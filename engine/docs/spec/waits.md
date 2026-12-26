@@ -319,12 +319,17 @@ between trials, at the end of the block:
     if the usual lateness and the mean of this block are 0: end the search, it is done
     if mean - usual lateness > 0.25 ms: good = max(good - 0.75 ms, -longest)
     rest = rest - 1
-at the end of each block: usual lateness = mean of the block
+at the end of each block, first of all:
+    if |mean of the block - usual lateness| > 0.75 ms: end the search, its load is gone
+and last of all:
+    usual lateness = mean of the block
 ```
 
 All divisions round towards zero. A trial that makes the frames later costs no more than 1.5 times its step, spread over the block, plus what the sources that are already on their way lose.
 
-**How it ends.** If the sources come in time, the usual rule can judge again and goes on from the margin found. If the smallest trial fails and no release later than `natural` was free, nothing waits between the release and the hand-over: the game itself is slow, and a later start always makes the frame later. Then `usual[between]` and `margin` get back their values from `before`, and the next search can begin after 512 sources, twice as many after each further one that finds nothing, at most 16384. In both cases the 64 latest sources are forgotten.
+**How it ends.** If the sources come in time, it is done. The usual rule can judge again and goes on from the margin found. If the smallest trial fails and no release later than `natural` was free, nothing waits between the release and the hand-over: the game itself is slow, and a later start always makes the frame later. Then `usual[between]` and `margin` get back their values from `before`, and the next search can begin after 512 sources, twice as many after each further one that finds nothing, at most 16384. This pause ends at once when `2 * average > 3 * average then`, with the [average length of a batch](#the-length-of-a-batch) now and when the search failed. A game that is the limit itself is still the limit when the GPU has less to do, but with half as much again it may not be, for example after a menu.
+
+If the mean of a block lies more than 0.75 ms beside the usual lateness, the release is not the reason: a trial that goes on makes the frames at most `1.5 * step / 16` later, and after a load that got slower the release has already moved. So what the search found belongs to a load that is gone. `usual[between]` and `margin` get back their values from `before` as well, but the next search can begin as soon as 16 sources have counted. In all three cases the 64 latest sources are forgotten.
 
 The numbers come from a search over several thousand sets of them in the simulation, with 28 kinds of games and 25 kinds of loads, and were then checked with other random loads. They are not critical. Take the sum of the delay above the best in ms, the lost frame rate in % and the added change between real gaps in ms: halving or doubling a single number moves it by at most 0.6 from 4.1 in the games that this is for, and by at most 0.2 from 2.8 in all others. Only judging a change of the load by one source instead of two costs 1.0 in the first ones. In the simulation:
 
