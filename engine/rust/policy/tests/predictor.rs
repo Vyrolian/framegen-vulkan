@@ -39,6 +39,8 @@ struct Game {
     /// Before the hand-over it waits for the batch before, and then works for
     /// this long.
     after_gpu: Option<i64>,
+    /// How much longer that work takes in each frame.
+    uneven: Load,
     /// The cap lets a frame start so long after the start of the one before.
     cap: i64,
 }
@@ -54,6 +56,7 @@ const PLAIN: Game = Game {
     wake: 0,
     unseen: usize::MAX,
     after_gpu: None,
+    uneven: |_| 0,
     cap: 0,
 };
 
@@ -162,7 +165,7 @@ fn play(game: &Game, frames: usize, skip: usize) -> Result {
         let began = starts[n].0;
         let mut ready = (began + (game.cpu)(n)).max(hands.last().map_or(0, |h| h + 1));
         if let (Some(work), Some(&end)) = (game.after_gpu, ends.at.last()) {
-            ready = ready.max(end) + work;
+            ready = ready.max(end) + work + (game.uneven)(n);
         }
         let work = (game.gpu)(n);
         let (mut left, mut first, mut dry) = (work, i64::MAX, 0);
@@ -825,6 +828,30 @@ fn a_game_that_works_on_after_its_own_wait_for_the_gpu_still_starts_late() {
         let least = (14 * MS + work) / 1000;
         assert!(result.frame < least + 200, "{work}: {result:?}");
         assert!(result.delay < least + 8000 + 3500, "{work}: {result:?}");
+    }
+}
+
+#[test]
+fn uneven_work_after_the_games_own_wait_does_not_end_the_search() {
+    // The sum of four even ones comes close to a normal distribution, here
+    // with a standard deviation of 0.6 ms.
+    let normal: Load = |n| (0..4).map(|i| noise(4 * n + i, MS)).sum();
+    // Every 33rd frame takes 2 to 6 ms longer.
+    let slow: Load = |n| match n % 33 {
+        0 => 2 * MS + noise(n, 4 * MS),
+        _ => noise(n, MS),
+    };
+    for (work, uneven) in [(0, normal), (2 * MS, normal), (MS, slow), (3 * MS, slow)] {
+        let game = Game {
+            uneven,
+            ..own_wait(work)
+        };
+        let result = play(&game, 6000, 3000);
+        let longer: i64 = (3000..6000).map(uneven).sum::<i64>() / 3000;
+        let least = (14 * MS + work + longer) / 1000;
+        assert!(result.frame < least + 200, "{work}: {result:?}");
+        // Without a hold it is over 20 ms more.
+        assert!(result.delay < least + 8000 + 5000, "{work}: {result:?}");
     }
 }
 

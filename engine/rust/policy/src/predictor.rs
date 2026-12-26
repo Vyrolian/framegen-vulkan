@@ -315,7 +315,8 @@ impl Predictor {
             let usual = &mut self.offsets[self.between].usual;
             own.begin((*usual, self.margin));
             *usual = own.usual;
-            self.margin = own.search.map_or(0, |s| s.margin());
+            let margin = own.search.map_or(0, |s| s.margin());
+            self.margin = margin.clamp(-longest, longest);
             return true;
         };
         // The cap made this one late, not the margin.

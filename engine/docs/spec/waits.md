@@ -283,62 +283,89 @@ Some games wait for the GPU themselves and then still have work to do before the
 
 The right release is the latest one that does not make the hand-over later. No single source shows it, because the hand-over looks the same for all earlier ones. So the search tries.
 
-**When it begins.** `late = max(first, dry) - end` says how long the GPU had nothing to do. A source counts if `late > 0` and `slept` is `not` for it and for the source before it: nobody released it too late, so an earlier release cannot help. A source that slept for the deadline does not count, because a GPU that waits for the cap is meant to be idle. The search begins once 16 of the latest 64 sources counted and `known = 16`. While a hold decides about the release this does not happen, and a game that starts in time by itself is not late. Two averages over the sources that slept for nothing while no search runs tell what the game does by itself: `natural` of `clamp(after, -longest, longest) - between * length`, and `natural lateness` of `clamp(late, 0, longest)`. Source number `k` of them moves both by `1 / min(k, 8)` of the way, so that the first ones count alike and little is left of an older load after a change.
+**When it begins.** `late = max(first, dry) - end` says how long the GPU had nothing to do. A source counts if `late > 0` and `slept` is `not` for it and for the source before it: nobody released it too late, so an earlier release cannot help. A source that slept for the deadline does not count, because a GPU that waits for the cap is meant to be idle. The search begins once 16 of the latest 64 sources counted and `known = 16`. While a hold decides about the release this does not happen, and a game that starts in time by itself is not late. Two averages over the sources that slept for nothing while no search runs tell what the game does by itself: `natural` of `clamp(after, -longest, longest) - between * length`, and `natural lateness` of `clamp(late, 0, longest)`. Source number `k` of them moves both by `1 / min(k, 8)` of the way, so that the first ones count alike and little is left of an older load after a change. The same sources tell the `noise`, how much the lateness usually changes from one source to the next:
+
+```text
+noise = noise + (min(|lateness - lateness of the source before|, 0.75 ms + noise) - noise) / parts
+```
+
+`parts` is `4 * min(k, 8)` here and 32 during a search. For the first source of a search the usual lateness stands for the source before it. The limit keeps a single slow frame from looking like a game that is always uneven. All steps are measured in
+
+```text
+least = 0.75 ms + noise
+```
+
+so that a trial does not fail, or a search end, because of a difference that is only chance.
 
 ```text
 begin:  before = (usual[between], margin)
         usual[between] = natural
-        good = -3 ms, usual lateness = natural lateness, step = 1.5 ms, rest = 0
+        usual lateness = natural lateness, noise as learned
+        good = -4 * least, step = 2 * least, rest = 0, back = 0
 ```
 
 **While it runs** it alone sets the margin, and the offsets do not learn. It leaves out every source for which the stronger reason of itself and the source before it is the deadline: the cap made that one late, and no margin would change it. Without this rule the search would find that later and later releases cost nothing, up to the point where the prediction overtakes the deadline, and the game would then miss the cap every second frame.
 
 ```text
-margin = good + step     during a trial, that is when rest = 0
+margin = good + step     during a trial of a later release, that is when rest = 0
+margin = good - back     during a trial of an earlier one, that is when back > 0
 margin = good            otherwise
 margin = clamp(margin, -longest, longest)
 ```
 
-With each margin it takes the lateness `clamp(late, 0, longest)` of a block of 16 sources. The two sources before a block are left out, because they can still have started with the margin before. The first trial is thus a release 1.5 ms earlier than the game's own. It must not make the frames later than they were before the search. If it does, the averages do not fit the load any more, or the game is the limit itself, and the search soon ends. Without that comparison the search would take the lateness that it causes itself for the usual one, and slow a game down whose load has just got light.
+With each margin it takes the lateness `clamp(late, 0, longest)` of a block of 16 sources. The two sources before a block are left out, because they can still have started with the margin before. The first trial is thus a release `2 * least` earlier than the game's own. It must not make the frames later than they were before the search. If it does, the averages do not fit the load any more, or the game is the limit itself, and the search soon ends. Without that comparison the search would take the lateness that it causes itself for the usual one, and slow a game down whose load has just got light.
 
 ```text
-in a trial, at each source:
+in a trial of a later release, at each source:
     if 2 * (sum of the lateness so far - count * usual lateness) > 3 * step:
         the trial failed: step = step / 2, next block
-        if step < 0.75 ms:
+        if step < least:
             if good <= 0: end the search, it found nothing
-            step = 0.75 ms, rest = 32
-in a trial, at the end of the block:
-    good = min(good + step, longest)
-    if good > 0: step = min(2 * step, 6 ms)
-between trials, at each source from the second of the block on:
+            step = least, rest = 32
+outside of trials, at each source:
+    learn the noise
     more = min(lateness of this source, that of the one before) - usual lateness
-    if more > 0.75 ms:                                the load has changed
+    if more > least and this is not the first of the block:   the load has changed
         good = max(good - more, -longest), step = more, rest = 32, next block
-between trials, at the end of the block:
-    if the usual lateness and the mean of this block are 0: end the search, it is done
-    if mean - usual lateness > 0.25 ms: good = max(good - 0.75 ms, -longest)
-    rest = rest - 1
-at the end of each block, first of all:
-    if |mean of the block - usual lateness| > 0.75 ms: end the search, its load is gone
-and last of all:
-    usual lateness = mean of the block
+at the end of a block, in a trial of an earlier release:
+    if 4 * (usual lateness - mean) > back:                    it helped
+        good = max(good - back, -longest), usual lateness = mean
+        back = min(2 * back, longest)
+    else: back = 0
+at the end of every other block:
+    if |mean - usual lateness| > 0.75 ms: end the search, its load is gone
+    in a trial of a later release:
+        good = min(good + step, longest)
+        if good > 0: step = min(2 * step, 8 * least)
+    otherwise:
+        if mean = 0: end the search, it is done
+        rest = rest - 1, step = max(step, least)
+        if rest is odd: back = least
+    usual lateness = usual lateness + (mean - usual lateness) / 4
 ```
 
 All divisions round towards zero. A trial that makes the frames later costs no more than 1.5 times its step, spread over the block, plus what the sources that are already on their way lose.
 
-**How it ends.** If the sources come in time, it is done. The usual rule can judge again and goes on from the margin found. If the smallest trial fails and no release later than `natural` was free, nothing waits between the release and the hand-over: the game itself is slow, and a later start always makes the frame later. Then `usual[between]` and `margin` get back their values from `before`, and the next search can begin after 512 sources, twice as many after each further one that finds nothing, at most 16384. This pause ends at once when `2 * average > 3 * average then`, with the [average length of a batch](#the-length-of-a-batch) now and when the search failed. A game that is the limit itself is still the limit when the GPU has less to do, but with half as much again it may not be, for example after a menu.
+A trial can succeed by chance, and then `good` is too late from there on. The usual lateness follows only by a quarter of each block, but it follows, so after a while nothing would show the mistake. This is what the trials of an earlier release are for: after every second block between two trials of a later one, the search looks whether the frames come earlier with a release that is `least` earlier. If the release is right, they do not, and nothing is lost but a block with a little more delay.
 
-If the mean of a block lies more than 0.75 ms beside the usual lateness, the release is not the reason: a trial that goes on makes the frames at most `1.5 * step / 16` later, and after a load that got slower the release has already moved. So what the search found belongs to a load that is gone. `usual[between]` and `margin` get back their values from `before` as well, but the next search can begin as soon as 16 sources have counted. In all three cases the 64 latest sources are forgotten.
+**How it ends.** If the sources come in time, it is done. The usual rule can judge again and goes on from the margin found. If the smallest trial fails and no release later than `natural` was free, nothing waits between the release and the hand-over: the game itself is slow, and a later start always makes the frame later. Then `usual[between]` and `margin` get back their values from `before`, and the next search can begin after 256 sources, twice as many after each further one that finds nothing, at most 16384. This pause ends at once when `2 * average > 3 * average then`, with the [average length of a batch](#the-length-of-a-batch) now and when the search failed. A game that is the limit itself is still the limit when the GPU has less to do, but with half as much again it may not be, for example after a menu.
 
-The numbers come from a search over several thousand sets of them in the simulation, with 28 kinds of games and 25 kinds of loads, and were then checked with other random loads. They are not critical. Take the sum of the delay above the best in ms, the lost frame rate in % and the added change between real gaps in ms: halving or doubling a single number moves it by at most 0.6 from 4.1 in the games that this is for, and by at most 0.2 from 2.8 in all others. Only judging a change of the load by one source instead of two costs 1.0 in the first ones. In the simulation:
+If the mean of a block lies more than 0.75 ms beside the usual lateness, the release is not the reason: a trial that goes on makes the frames at most `1.5 * step / 16` later, which is less for every step up to 8 ms, and after a load that got slower the release has already moved. (With a larger `step`, after a large jump of the load or in a very uneven game, a trial can end the search by itself. Then it starts over.) So what the search found belongs to a load that is gone. `usual[between]` and `margin` get back their values from `before` as well, but the next search can begin as soon as 16 of the latest 64 sources have counted again. In all three cases the 64 latest sources are forgotten.
+
+The numbers come from a search over several thousand sets of them in the simulation, with 28 kinds of games and 25 kinds of loads, with even and uneven work, and were then checked with other random loads. In the simulation:
 
 | Games | Delay above the best | Frame rate lost |
 | --- | --- | --- |
 | That work on for 1 to 3 ms after their own wait, without the search | 16.6 ms | 0.00 % |
-| The same with it | 2.9 ms | 0.71 % |
+| The same with it | 3.1 ms | 0.76 % |
+| The same work, uneven with a standard deviation of 0.6 ms, without the search | 19.5 ms | 0.00 % |
+| The same with it | 2.7 ms | 0.30 % |
+| 0.3 ms, and 3 % of the frames take 2 to 6 ms longer, without the search | 19.4 ms | 0.00 % |
+| The same with it | 1.2 ms | 0.37 % |
 | All others, without the search | 2.0 ms | 0.37 % |
 | The same with it | 1.9 ms | 0.44 % |
+
+Halving or doubling a single number changes the first of these groups by at most 1.0 ms and 0.4 %, and all others together by at most 0.1 ms and 0.1 %, with three exceptions. Steps of half the size (0.75 ms in `least`, or the 2 in the first step) or half the limit for a failed trial let chance end the search more often: 5.0 to 7.7 instead of 3.1 ms, and 7.5 to 9.6 instead of 2.7 ms in uneven games. Uneven work limits the search in any case: with 1 ms it leaves 8 ms, and with 0.5 ms and 5 % of slow frames 12 ms.
 
 ### The hold
 
