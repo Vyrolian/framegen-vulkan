@@ -30,8 +30,11 @@ const MOST_FAILED: u32 = 7;
 /// How many sources without a hold tell what is usual for the game. A search
 /// begins with that, so it must not still contain an older load.
 const RECENT: i64 = 8;
-/// One source in so many moves the noise.
-const CALM: i64 = 4 * RECENT;
+/// The same for the noise, which needs more of them.
+const CALM: i64 = 32;
+/// One block in so many moves the usual lateness of a search. The first ones
+/// count alike.
+const KNOWN: i64 = 4;
 
 /// How much the lateness usually changes from one source to the next. A
 /// single long change counts only as far as it is not one of a kind.
@@ -66,10 +69,14 @@ pub(super) struct Search {
     rest: u32,
     /// How much earlier the trial of an earlier release is. Zero without one.
     back: i64,
+    /// Blocks that `late` knows, at most `KNOWN`.
+    known: i64,
     /// Sources in this block, their lateness together and the last one's.
     count: i64,
     sum: i64,
     last: i64,
+    /// How much later than usual the held ones of them came together.
+    over: i64,
 }
 
 impl Search {
@@ -85,9 +92,11 @@ impl Search {
             step: first,
             rest: 0,
             back: 0,
+            known: 1,
             count: 0,
             sum: 0,
             last: late,
+            over: 0,
         }
     }
 
@@ -100,9 +109,10 @@ impl Search {
         LEAST + self.noise
     }
 
-    /// A source came `late` after the end of the batch before it. Nothing
-    /// moves further than `longest`.
-    pub fn learn(&mut self, late: i64, longest: i64) -> Verdict {
+    /// A source came `late` after the end of the batch before it. `held`: the
+    /// release delayed it or the one before. Nothing moves further than
+    /// `longest`.
+    pub fn learn(&mut self, late: i64, held: bool, longest: i64) -> Verdict {
         let last = core::mem::replace(&mut self.last, late);
         self.count += 1;
         let count = self.count - LAG;
@@ -111,7 +121,9 @@ impl Search {
         }
         self.sum += late;
         if self.rest == 0 {
-            if 2 * (self.sum - count * self.late) > 3 * self.step {
+            // Whatever nobody held is not late because of the trial.
+            self.over += if held { late - self.late } else { 0 };
+            if 2 * self.over > 3 * self.step {
                 return self.too_late();
             }
         } else if self.back == 0 {
@@ -152,7 +164,8 @@ impl Search {
             }
             self.step = self.step.max(self.least());
         }
-        self.late = toward(self.late, mean, 4);
+        self.known = (self.known + 1).min(KNOWN);
+        self.late = toward(self.late, mean, self.known);
         Verdict::Go
     }
 
@@ -189,6 +202,7 @@ impl Search {
     fn next(&mut self) {
         self.count = 0;
         self.sum = 0;
+        self.over = 0;
     }
 }
 
@@ -204,7 +218,7 @@ pub(super) struct OwnWait {
     /// How late the latest of them came, and how much that usually changes.
     last: i64,
     noise: i64,
-    /// How many sources these know, at most `RECENT`.
+    /// How many sources these know, at most `CALM`.
     known: i64,
     /// Sources until the next search, and how many found nothing.
     pause: u32,
@@ -217,10 +231,11 @@ pub(super) struct OwnWait {
 impl OwnWait {
     /// Nobody held the game for a source. The first ones count alike.
     pub fn alone(&mut self, offset: i64, late: i64) {
-        self.known = (self.known + 1).min(RECENT);
-        self.usual = toward(self.usual, offset, self.known);
-        self.usual_late = toward(self.usual_late, late, self.known);
-        self.noise = noise(self.noise, late - self.last, 4 * self.known);
+        self.known = (self.known + 1).min(CALM);
+        let known = self.known.min(RECENT);
+        self.usual = toward(self.usual, offset, known);
+        self.usual_late = toward(self.usual_late, late, known);
+        self.noise = noise(self.noise, late - self.last, self.known);
         self.last = late;
     }
 
@@ -278,6 +293,8 @@ pub(super) mod proofs {
             count: any_between(0, LAG + BLOCK - 1),
             sum: any_between(0, (BLOCK - 1) * LONGEST),
             last: any_between(0, LONGEST),
+            known: any_between(1, KNOWN),
+            over: any_between(-(BLOCK - 1) * LONGEST, STEP * 3 / 2),
         };
         kani::assume(fine_search(&search));
         search
@@ -295,6 +312,8 @@ pub(super) mod proofs {
             && (0..LAG + BLOCK).contains(&s.count)
             && (0..=(s.count - LAG).max(0) * LONGEST).contains(&s.sum)
             && (0..=LONGEST).contains(&s.last)
+            && (1..=KNOWN).contains(&s.known)
+            && (-(s.count - LAG).max(0) * LONGEST..=STEP * 3 / 2).contains(&s.over)
     }
 
     pub fn any_own_wait() -> OwnWait {
@@ -304,7 +323,7 @@ pub(super) mod proofs {
             usual_late: any_between(0, LONGEST),
             last: any_between(0, LONGEST),
             noise: any_between(0, LONGEST),
-            known: any_between(0, RECENT),
+            known: any_between(0, CALM),
             pause: any_up_to(u64::from(PAUSE << MOST_FAILED)) as u32,
             failed: any_up_to(u64::from(MOST_FAILED)) as u32,
             failed_length: any_between(0, FAR),
@@ -317,7 +336,7 @@ pub(super) mod proofs {
             && (0..=LONGEST).contains(&own.usual_late)
             && (0..=LONGEST).contains(&own.last)
             && (0..=LONGEST).contains(&own.noise)
-            && (0..=RECENT).contains(&own.known)
+            && (0..=CALM).contains(&own.known)
             && own.pause <= PAUSE << MOST_FAILED
             && own.failed <= MOST_FAILED
             && (0..=FAR).contains(&own.failed_length)
@@ -335,14 +354,14 @@ pub(super) mod proofs {
         let old = s;
         let longest = any_between(8 * MS, LONGEST);
         kani::assume(old.good.abs() <= longest);
-        let verdict = s.learn(any_between(0, longest), longest);
+        let verdict = s.learn(any_between(0, longest), kani::any(), longest);
         if verdict != Verdict::Go {
             return;
         }
         assert!(fine_search(&s));
         assert!(old.count + 1 >= LAG + BLOCK || s.good <= old.good);
         if s.rest == 0 && s.count > LAG {
-            assert!(2 * (s.sum - (s.count - LAG) * s.late) <= 3 * s.step);
+            assert!(2 * s.over <= 3 * s.step);
         }
     }
 }

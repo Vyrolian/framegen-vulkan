@@ -881,9 +881,9 @@ fn a_load_that_gets_light_does_not_slow_the_game_down() {
             ..PLAIN
         };
         let result = play(&game, 400, 210);
-        assert!(result.frame < 13_000 + 20, "{lag}: {result:?}");
-        // Nothing but the noise of the game's own work.
-        assert!(result.change < 1000, "{lag}: {result:?}");
+        // One trial of a later release may fail, which costs 10 ms at most.
+        assert!(result.frame < 13_000 + 10_000 / 190, "{lag}: {result:?}");
+        assert!(result.change < 3000, "{lag}: {result:?}");
     }
 }
 
