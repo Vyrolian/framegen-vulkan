@@ -41,7 +41,7 @@ Measured using Wayland presentation feedback over the built-in benchmark. Lower 
 
 In these runs, framegen-vulkan achieved **78% lower median midpoint error** with similar throughput and latency.
 
-Results are from individual benchmark runs on one system using development build `a7d6190c`. Performance varies by game, hardware and compositor. This comparison measures timing only and makes no image quality comparison.
+Results are from individual benchmark runs on one system using development build `a7d6190c`, before 2.6.0. Since 2.6.0, frames are copied ahead of time: in the same game, median midpoint error was then 75 to 80 µs (P95 295 to 336 µs), and real frames reached the screen about 0.13 ms sooner. Performance varies by game, hardware and compositor. This comparison measures timing only and makes no image quality comparison.
 
 ## Installation
 
