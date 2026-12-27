@@ -251,6 +251,18 @@ pub(super) struct OwnWait {
     /// How late the latest of them came, and how much that usually changes.
     last: i64,
     noise: i64,
+    /// The usual time from one hand-over to the next, the latest one, and how
+    /// much that usually changes.
+    pub usual_step: i64,
+    step: i64,
+    beat: i64,
+    /// The search measures against the game's own beat. How far the group is
+    /// behind it by now, and how far ahead without what it only caught up.
+    paced: bool,
+    behind: i64,
+    ahead: i64,
+    /// What a game with a fixed schedule may still catch up.
+    owed: i64,
     /// How many sources these know, at most `CALM`.
     known: i64,
     /// Sources until the next search, and how many found nothing.
@@ -263,7 +275,7 @@ pub(super) struct OwnWait {
 
 impl OwnWait {
     /// Nobody held the game for a source. The first ones count alike.
-    pub fn alone(&mut self, offset: i64, late: i64, (end, longest): (i64, i64)) {
+    pub fn alone(&mut self, offset: i64, late: i64, (end, longest): (i64, i64), step: i64) {
         self.known = (self.known + 1).min(CALM);
         let known = self.known.min(RECENT);
         self.usual = toward(self.usual, offset, known);
@@ -273,6 +285,43 @@ impl OwnWait {
         self.end = end;
         self.noise = noise(self.noise, late - self.last, self.known);
         self.last = late;
+        self.beat = noise(self.beat, step - self.step, self.known);
+        self.usual_step = toward(self.usual_step, step, known);
+        self.step = step;
+    }
+
+    /// A source came for the search, `step` after the one before.
+    pub fn learn(&mut self, late: i64, step: i64, longest: i64) -> Verdict {
+        let Some(mut search) = self.search else {
+            return Verdict::Done;
+        };
+        if !self.paced {
+            let verdict = search.learn(late, longest);
+            self.search = Some(search);
+            return verdict;
+        }
+        if search.count == 0 {
+            self.ahead = 0;
+        }
+        let owed = self.owed + step - self.usual_step;
+        self.ahead += (-owed).max(0);
+        self.owed = owed.clamp(0, longest);
+        // The beat with which the search began is gone.
+        let faster = self.ahead > reserve(search.noise);
+        self.behind = if search.count < LAG {
+            0
+        } else {
+            (self.behind + step - self.usual_step).max(0)
+        };
+        let late = (self.usual_late + self.behind).min(longest);
+        let verdict = search.learn(late, longest);
+        // The beat does not move with what the search measures.
+        search.late = self.usual_late;
+        self.search = Some(search);
+        if faster && verdict == Verdict::Go {
+            return Verdict::Again;
+        }
+        verdict
     }
 
     /// Whether to search from now on, when batches usually have this `length`.
@@ -288,8 +337,15 @@ impl OwnWait {
         self.pause == 0 && self.late.count_ones() >= OFTEN && 2 * self.usual_late < self.usual_gap
     }
 
+    /// A game that waits for the GPU hands over the same work after each batch
+    /// end, so its steps change at least as much as its lateness. With a limiter
+    /// of its own the GPU's end moves instead, and only the beat of the game
+    /// tells that a frame came later, if it is steady enough.
     pub fn begin(&mut self, before: (i64, i64)) {
-        self.search = Some(Search::new(before, self.usual_late, self.noise));
+        self.paced = 2 * self.beat < self.noise.min(LEAST);
+        (self.behind, self.owed) = (0, 0);
+        let noise = if self.paced { self.beat } else { self.noise };
+        self.search = Some(Search::new(before, self.usual_late, noise));
     }
 
     pub fn end(&mut self, failed: bool, length: i64) {
@@ -360,7 +416,7 @@ pub(super) mod proofs {
     }
 
     pub fn any_own_wait() -> OwnWait {
-        OwnWait {
+        let own = OwnWait {
             late: kani::any(),
             usual: any_between(-7 * FAR, 7 * FAR),
             usual_late: any_between(0, LONGEST),
@@ -368,12 +424,21 @@ pub(super) mod proofs {
             usual_gap: any_between(0, LONGEST),
             last: any_between(0, LONGEST),
             noise: any_between(0, LONGEST),
+            usual_step: any_between(0, LONGEST),
+            step: any_between(0, LONGEST),
+            beat: any_between(0, LONGEST),
+            paced: kani::any(),
+            behind: any_between(0, GROUP * LONGEST),
+            ahead: any_between(0, (LAG + GROUP) * LONGEST),
+            owed: any_between(0, LONGEST),
             known: any_between(0, CALM),
             pause: any_up_to(u64::from(PAUSE << MOST_FAILED)) as u32,
             failed: any_up_to(u64::from(MOST_FAILED)) as u32,
             failed_length: any_between(0, FAR),
             search: kani::any::<bool>().then(any_search),
-        }
+        };
+        kani::assume(fine(&own));
+        own
     }
 
     pub fn fine(own: &OwnWait) -> bool {
@@ -383,11 +448,25 @@ pub(super) mod proofs {
             && (0..=LONGEST).contains(&own.usual_gap)
             && (0..=LONGEST).contains(&own.last)
             && (0..=LONGEST).contains(&own.noise)
+            && (0..=LONGEST).contains(&own.usual_step)
+            && (0..=LONGEST).contains(&own.step)
+            && (0..=LONGEST).contains(&own.beat)
+            && (0..=GROUP * LONGEST).contains(&own.behind)
+            && (0..=(LAG + GROUP) * LONGEST).contains(&own.ahead)
+            && (0..=LONGEST).contains(&own.owed)
             && (0..=CALM).contains(&own.known)
             && own.pause <= PAUSE << MOST_FAILED
             && own.failed <= MOST_FAILED
             && (0..=FAR).contains(&own.failed_length)
-            && own.search.as_ref().is_none_or(fine_search)
+            && own.search.as_ref().is_none_or(|s| {
+                fine_search(s)
+                    // Each source of a group adds no more than its own step.
+                    // Without the beat nothing reads these.
+                    && (!own.paced
+                        || s.count == 0
+                        || own.behind <= (s.count - LAG) * LONGEST
+                            && own.ahead <= s.count * LONGEST)
+            })
     }
 
     /// No source overflows a number of the search or takes it out of its
@@ -406,6 +485,26 @@ pub(super) mod proofs {
         let count = s.count - LAG;
         if s.off > 0 && count > 1 {
             assert!(2 * (s.sum - count * s.late) <= GROUP * reserve(s.noise));
+        }
+    }
+
+    /// The same with the game's own beat. A search that goes on never saw the
+    /// game get further ahead of that beat than one reserve in a group, apart
+    /// from what it still had to catch up.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn a_search_against_the_beat_stays_in_its_range() {
+        let mut own = any_own_wait();
+        kani::assume(own.search.is_some() && own.paced);
+        let longest = any_between(8 * MS, LONGEST);
+        let (first, noise) = own.search.map_or((false, 0), |s| (s.count == 0, s.noise));
+        let (owed, ahead) = (own.owed, if first { 0 } else { own.ahead });
+        let step = any_between(0, LONGEST);
+        let verdict = own.learn(any_between(0, longest), step, longest);
+        assert!(own.ahead == ahead + (own.usual_step - step - owed).max(0));
+        if verdict == Verdict::Go {
+            assert!(fine(&own));
+            assert!(own.ahead <= reserve(noise));
         }
     }
 }

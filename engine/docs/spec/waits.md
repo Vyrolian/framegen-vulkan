@@ -302,6 +302,8 @@ noise = noise + (min(|lateness - lateness of the source before|, 0.75 ms + noise
 
 `parts` is `min(k, 32)` here and 32 during a search. For the first source of a search the natural lateness stands for the source before it. The limit keeps a single slow frame from looking like a game that is always uneven.
 
+They also tell the game's own *beat*. The `step` of a source is the time from the hand-over before it to its own, `max(ready - ready before, 0)`, or the usual step if the one before is not known. `usual step` moves by `1 / min(k, 8)` of the way like the averages above, and `beat` is how much the step usually changes, by the same formula as the `noise`.
+
 **The idea.** A release that is a little later than possible makes the frames a little later, and that disappears in the noise. So the search does not feel its way in small steps. It lets a few frames start clearly later, a *probe*, and measures how much later they come. If a probe is `wide` later and the frames would come `x` later because of it, there was room for `wide - x`. Only two fifths of the delay show in the lateness: the first frames of a group do not have the new release yet, and the ones after them see the delay and start later as well. This share is measured: 0.4 to 0.5 in the simulation, 0.3 to 0.5 in four runs of a test program on a graphics card.
 
 ```text
@@ -313,6 +315,8 @@ begin:  before = (usual[between], margin)
         usual lateness = natural lateness, noise as learned, known = 1
         base = 0, off = 5 * reserve, found = 0, rest = 0, look = 8
         no probe is remembered
+        paced = 2 * beat < min(noise, 0.75 ms), and then noise = beat
+        behind = 0, owed = 0
 ```
 
 **While it runs** it alone sets the margin, and the offsets do not learn:
@@ -379,6 +383,21 @@ Until a probe comes late, each one moves the release by its whole width, and the
 
 After every eighth group with the usual release, a group starts `3 * reserve` earlier instead. If the release is right, its frames come at the usual time, and nothing is lost but eight frames with a little more delay. If they come earlier, the release was too late, because the load has grown slowly or a probe was judged wrong by chance.
 
+**A game with a limiter of its own.** A game that waits for the GPU hands over the same work after each batch end, so its steps change at least as much as its lateness. If a limiter in the game decides instead, the hand-overs keep a steady beat and it is the end of the batch that moves, with the load of the GPU. The lateness then changes for reasons that have nothing to do with the release: a busier GPU ends later, the game seems to come earlier, and a probe that costs a whole frame rate looks free. So with `paced` the search looks at the beat. Before each source it does this, and `late` takes the place of its lateness:
+
+```text
+the first source of a group: ahead = 0
+owed   = owed + step - usual step
+ahead  = ahead + max(-owed, 0)
+owed   = clamp(owed, 0, longest)
+behind = 0 for the first source of a group, else max(behind + step - usual step, 0)
+late   = min(natural lateness + behind, longest)
+```
+
+`behind` is how far the frames of this group have fallen behind the beat, so every frame that a probe costs counts until the game has caught up. The usual lateness stays the natural one for the whole search, because the beat does not move with what the search measures. `step` has no upper limit here: with one, a game that has become much slower would look like one that is only a little late.
+
+If `ahead > reserve` within one group, the game has become faster than its old beat, for example because its limiter was switched off, and the search ends because its load is gone. A game with a fixed schedule also comes early after a late frame, but only to catch up. `owed` is what it may still catch up, and that does not count as faster.
+
 **What a probe costs.** It ends as soon as its frames came `4 * reserve` later altogether, not counting its last source and those that are already on their way. The reserve is what makes this rare after the first ones: with it, an ordinary frame does not wait for the GPU any longer than the noise asks for.
 
 **How it ends.** If the sources come in time, it is done. The usual rule can judge again and goes on from the margin found. If a release no later than the game's own leaves no room, or the game does not recover from a probe with it, nothing waits between the release and the hand-over: the game itself is slow, and a later start always makes the frame later. Then `usual[between]` and `margin` get back their values from `before`, and the next search can begin after 1024 sources, twice as many after each further one that finds nothing, at most 65536. This pause ends at once when `2 * average > 3 * average then`, with the average length of a batch now and when the search failed. A game that is the limit itself is still the limit when the GPU has less to do, but with half as much again it may not be, for example after a menu.
@@ -400,6 +419,16 @@ If the lateness of the game itself has changed, what the search found belongs to
 The first number is the delay above the best release that knows the future, the second one the frame rate lost. The last two rows are the price: a load that jumps every few seconds makes what the search found worthless again and again.
 
 The numbers come from two searches over 204,000 sets of them. The best sets were only better in the games of the search itself: in three other sets of games, none of the best thirty of the second search was better than the simple one above. Moving a single number by one step changes the delay in each of these groups by at most 1 ms and the lost frame rate by at most 0.2 %. The one exception is the number of late sources: with 40 of 64 instead of 32, the search often does not begin.
+
+The beat was added later and measured with other random games, 1500 of each kind:
+
+| Games | Lateness only | With the beat |
+| --- | --- | --- |
+| A limiter of their own, games that lose more than 1 % | 3.8 % | 0.3 % |
+| A limiter of their own and a load that jumps, games that lose more than 1 % | 5.8 % | 0.1 % |
+| The same, average delay | 35.0 ms | 25.8 ms |
+
+In 58,800 games that were made to be difficult, the lost frame rate went from 0.37 to 0.22 % on average and the delay from 26.9 to 26.8 ms. Of these, 1754 became more than 1 % faster and 7 more than 1 % slower. The holds of 188,602 recorded sources of real games did not change.
 
 An earlier version felt its way in steps of one or two reserves and asked for each one whether the frames came later. That is a question about less than the noise. On graphics cards chance ended most of its searches in uneven games before they had found anything.
 

@@ -43,6 +43,11 @@ struct Game {
     uneven: Load,
     /// The cap lets a frame start so long after the start of the one before.
     cap: i64,
+    /// A limiter of the game's own lets it hand a frame over so long after the
+    /// one before. Zero without one.
+    limit: Load,
+    /// That limiter keeps a schedule: shorter frames follow a late one.
+    schedule: bool,
 }
 
 const PLAIN: Game = Game {
@@ -58,6 +63,8 @@ const PLAIN: Game = Game {
     after_gpu: None,
     uneven: |_| 0,
     cap: 0,
+    limit: |_| 0,
+    schedule: false,
 };
 
 /// What the frames after `skip` got, in microseconds.
@@ -156,7 +163,7 @@ fn play(game: &Game, frames: usize, skip: usize) -> Result {
         unseen: game.unseen,
     };
     let (mut starts, mut hands): (Vec<Start>, _) = (vec![(0, None, Slept::Not)], Vec::new());
-    let mut free = 0;
+    let (mut free, mut due) = (0, 0);
     let (mut idle, mut delay, mut longest) = (0, 0, 0);
     for n in 0..frames {
         if starts.len() == n {
@@ -166,6 +173,14 @@ fn play(game: &Game, frames: usize, skip: usize) -> Result {
         let mut ready = (began + (game.cpu)(n)).max(hands.last().map_or(0, |h| h + 1));
         if let (Some(work), Some(&end)) = (game.after_gpu, ends.at.last()) {
             ready = ready.max(end) + work + (game.uneven)(n);
+        }
+        let limit = (game.limit)(n);
+        if limit > 0 {
+            due += limit;
+            if !game.schedule || ready > due + 4 * limit {
+                due = due.max(ready);
+            }
+            ready = ready.max(due) + noise(n * 13 + 5, MS / 10);
         }
         let work = (game.gpu)(n);
         let (mut left, mut first, mut dry) = (work, i64::MAX, 0);
@@ -965,6 +980,80 @@ fn a_cap_is_not_taken_for_a_wait_of_the_game() {
         assert!(result.frame < cap / 1000 + 10, "{work}: {result:?}");
         // Nothing but the noise of the game's own work.
         assert!(result.change < 3000, "{work}: {result:?}");
+    }
+}
+
+/// A limiter of the game's own at 100 FPS, not the GPU, holds the game back.
+/// Every second frame is more work for the GPU.
+fn limited(schedule: bool, lag: usize, gpu: Load) -> Game {
+    Game {
+        lag,
+        own: 11 * MS / 2,
+        cpu: |n| 11 * MS / 2 + noise(n * 3 + 1, MS / 5),
+        gpu,
+        limit: |_| 10 * MS,
+        schedule,
+        ..PLAIN
+    }
+}
+
+fn longer(n: usize) -> i64 {
+    if n.is_multiple_of(2) {
+        noise(n * 7 + 3, 9 * MS / 2)
+    } else {
+        0
+    }
+}
+
+#[test]
+fn a_game_with_its_own_limiter_loses_no_speed() {
+    let loads: [Load; 3] = [
+        |n| 5 * MS + longer(n),
+        |n| 6 * MS + longer(n),
+        |n| 7 * MS + longer(n),
+    ];
+    for gpu in loads {
+        for (schedule, lag) in [(false, 1), (false, 2), (false, 3), (true, 2), (true, 3)] {
+            let result = play(&limited(schedule, lag, gpu), 4000, 500);
+            let case = format!("{} ns, {schedule}, {lag} older: {result:?}", gpu(1));
+            assert!(result.frame <= 10_020 && result.delay < 18_300, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_limiter_that_goes_away_does_not_hold_the_game_to_its_old_beat() {
+    for lag in 1..=3 {
+        let game = |limit| Game {
+            lag,
+            own: 13 * MS / 2,
+            cpu: |n| 13 * MS / 2 + noise(n * 3 + 1, MS / 5),
+            gpu: |n| 17 * MS / 2 + longer(n) / 5,
+            limit,
+            schedule: true,
+            ..PLAIN
+        };
+        let free = play(&game(|_| 0), 1000, 500);
+        let result = play(&game(|n| if n < 500 { 31 * MS / 2 } else { 0 }), 1000, 550);
+        let case = format!("{lag} older: {result:?}, always free: {free:?}");
+        assert!(result.frame <= free.frame + 200, "{case}");
+    }
+}
+
+#[test]
+fn a_game_that_catches_up_after_a_probe_stays_held() {
+    for lag in 1..=3 {
+        let game = Game {
+            lag,
+            own: 12 * MS,
+            cpu: |n| 12 * MS + noise(n * 3 + 1, MS / 5),
+            gpu: |n| 10 * MS + noise(n * 7 + 3, MS),
+            limit: |_| 33 * MS / 2,
+            schedule: true,
+            ..PLAIN
+        };
+        let result = play(&game, 4000, 1000);
+        assert!(result.delay < 26_000, "{lag} older: {result:?}");
     }
 }
 

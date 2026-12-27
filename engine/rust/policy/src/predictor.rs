@@ -270,7 +270,8 @@ impl Predictor {
         // source before it hands over the one before.
         let before = self.find(seen.source.wrapping_sub(1));
         let slept = seen.slept.max(before.map_or(Slept::Not, |s| s.slept));
-        if self.waits_itself((end, seen.late(end)), slept, after, frame) {
+        let step = before.map_or(self.own_wait.usual_step, |s| seen.ready - s.ready);
+        if self.waits_itself((end, seen.late(end)), slept, after, (frame, step)) {
             return;
         }
         let right = self.right(after.offset, end - seen.ready, frame);
@@ -304,18 +305,20 @@ impl Predictor {
         (end, late): (i64, i64),
         slept: Slept,
         after: After,
-        frame: i64,
+        (frame, step): (i64, i64),
     ) -> bool {
         let longest = self.longest(frame);
         let length = self.length.average;
         let own = &mut self.own_wait;
-        let Some(search) = &mut own.search else {
+        let waited = late > 0;
+        let (late, step) = (late.clamp(0, longest), step.max(0));
+        if own.search.is_none() {
             if slept == Slept::Not {
                 let offset = after.offset.clamp(-longest, longest);
                 let between = self.between as i64 * after.length;
-                own.alone(offset - between, late.clamp(0, longest), (end, longest));
+                own.alone(offset - between, late, (end, longest), step);
             }
-            if !own.notice(late > 0 && slept == Slept::Not, length) || self.known < KNOWN {
+            if !own.notice(waited && slept == Slept::Not, length) || self.known < KNOWN {
                 return false;
             }
             let usual = &mut self.offsets[self.between].usual;
@@ -324,12 +327,15 @@ impl Predictor {
             let margin = own.search.map_or(0, |s| s.margin());
             self.margin = margin.clamp(-longest, longest);
             return true;
-        };
+        }
         // The cap made this one late, not the margin.
         if slept == Slept::Deadline {
             return true;
         }
-        let verdict = search.learn(late.clamp(0, longest), longest);
+        let verdict = own.learn(late, step, longest);
+        let Some(search) = own.search else {
+            return true;
+        };
         self.margin = search.margin().clamp(-longest, longest);
         if matches!(verdict, Verdict::Nothing | Verdict::Again) {
             (self.offsets[self.between].usual, self.margin) = search.before;
