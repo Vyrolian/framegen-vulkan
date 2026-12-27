@@ -17,6 +17,8 @@ Choose a contiguous 2× segment after warm-up, without discards or missing feedb
 
 ## How to read the comparison
 
+Present lateness measures the time from the scheduled slot to the start of the lower present. An early copy can precede its slot, and the submit-to-present interval can include a deliberate wait. Missing timestamps and presents sent before their slot are excluded from the lateness percentile.
+
 The synthetic default sweeps the projected presentation interval down from 11.4 ms toward 3.9 ms, bounded by the 170 Hz scanout limit. For a constant projected interval, set `--initial-ms` and `--floor-ms` to the same value. Try 8.25 and 7.60 separately, then repeat with `--depth 3` and `--depth 5`.
 
 With `--fit N`, the simulator estimates only the starting interval and long-term floor from the first N smooth intervals. It uses exponential least squares with a decay factor of 1 − 1/(4 × Hz). It then runs its own clock from the start, rounding the budget adjustment to whole microseconds per output. The comparison table excludes the training intervals. The remaining presentation times are used for scoring only. The reported capture diagnostics, including median arrival-to-screen latency, cover the whole selected window.

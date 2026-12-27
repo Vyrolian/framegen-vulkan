@@ -83,6 +83,13 @@ impl Sampler {
         }
     }
 
+    /// Snapshot the compositor's support when WSI has created the swapchain.
+    pub(in crate::layer) fn has_syncobj(&self) -> bool {
+        crate::contain(false, || {
+            self.observer.try_lock().is_ok_and(|mut o| o.has_syncobj())
+        })
+    }
+
     /// Call on the presenting thread, right before the lower present whose
     /// commit the feedback should describe. Outputs with a display time need
     /// it always, because clocks drift.

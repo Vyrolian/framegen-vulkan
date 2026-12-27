@@ -37,6 +37,7 @@ struct State {
     live: Option<Arc<Live>>,
     refresh: Arc<Refresh>,
     presentation: Option<(u32, WpPresentation)>,
+    syncobj: Option<u32>,
     clock: Option<u32>,
     pending: u32,
     missed: u64,
@@ -72,6 +73,7 @@ impl Observer {
                 live,
                 refresh,
                 presentation: None,
+                syncobj: None,
                 clock: None,
                 pending: 0,
                 missed: 0,
@@ -82,6 +84,12 @@ impl Observer {
     /// Requests feedback that only updates the refresh.
     pub(in crate::layer::surface) fn sample(&mut self) {
         self.request(None);
+    }
+
+    /// Only announcements already read by the application or WSI. The
+    /// driver's swapchain owns the syncobj surface, so never bind it here.
+    pub(in crate::layer::surface) fn has_syncobj(&mut self) -> bool {
+        self.queue.dispatch_pending(&mut self.state).is_ok() && self.state.syncobj.is_some()
     }
 
     pub(super) fn request(&mut self, tag: Option<Tag>) -> bool {
@@ -140,6 +148,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         q: &QueueHandle<Self>,
     ) {
         match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == "wp_linux_drm_syncobj_manager_v1" && version >= 1 => {
+                state.syncobj = Some(name);
+            }
+            wl_registry::Event::GlobalRemove { name } if state.syncobj == Some(name) => {
+                state.syncobj = None;
+            }
             wl_registry::Event::Global {
                 name, interface, ..
             } if interface == "wp_presentation" && state.presentation.is_none() => {

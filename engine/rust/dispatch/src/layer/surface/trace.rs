@@ -144,7 +144,7 @@ impl Capture {
             source: 0,
             application_mode: Default::default(),
             output_mode_override: None,
-            arrival: 0,
+            arrival: [0; 2],
             copy: CopyTimes::default(),
         })
     }
@@ -171,7 +171,7 @@ struct CopyTimes {
 enum Record {
     Output(
         Tag,
-        u64,
+        [u64; 2],
         CopyTimes,
         u64,
         u64,
@@ -247,8 +247,8 @@ impl Record {
         } = tag;
         write!(file,"framegen-vulkan: Rust pacing context={context} source={source} ordinal={ordinal} generated={generated} ")?;
         match self {
-            Self::Output(_, arrival, CopyTimes {scheduled, target, begin, acquired, submitted}, start, end, result, requested, [application, output]) =>
-                writeln!(file,"event=output arrival_ns={arrival} scheduled_ns={scheduled} target_ns={target} copy_begin_ns={begin} copy_acquire_return_ns={acquired} copy_submit_return_ns={submitted} started_ns={start} finished_ns={end} result={result} feedback={} application_mode={} output_mode={}",u8::from(requested), application.as_raw(), output.as_raw()),
+            Self::Output(_, [entered, arrival], CopyTimes {scheduled, target, begin, acquired, submitted}, start, end, result, requested, [application, output]) =>
+                writeln!(file,"event=output arrival_ns={arrival} scheduled_ns={scheduled} target_ns={target} copy_begin_ns={begin} copy_acquire_return_ns={acquired} copy_submit_return_ns={submitted} started_ns={start} finished_ns={end} entered_ns={entered} result={result} feedback={} application_mode={} output_mode={}",u8::from(requested), application.as_raw(), output.as_raw()),
             Self::Presented(_, time, clock, refresh, flags, sequence) =>
                 writeln!(file,"event=presented presented_ns={time} clock_id={clock} refresh_ns={refresh} flags={flags} sequence={sequence}"),
             Self::Discarded(_) => writeln!(file,"event=discarded"),
@@ -374,7 +374,8 @@ pub(in crate::layer) struct Trace {
     source: u64,
     application_mode: vk::PresentModeKHR,
     output_mode_override: Option<vk::PresentModeKHR>,
-    arrival: u64,
+    /// Application entry, then admission to the producer.
+    arrival: [u64; 2],
     copy: CopyTimes,
 }
 impl Trace {
@@ -479,7 +480,7 @@ impl Trace {
 
     pub(in crate::layer) fn source_at(&mut self, arrival: u64, frame: Frame) {
         self.source += 1;
-        self.arrival = arrival;
+        self.arrival = [frame.entered, arrival];
         self.application_mode = frame.mode;
         if let Some(live) = &self.live {
             live.send(Event::Source(self.tag(0, 0), frame));
@@ -535,7 +536,7 @@ mod tests {
         let mut line = Vec::new();
         let record = Record::Output(
             Trace::default().tag(1, 0),
-            123,
+            [100, 123],
             CopyTimes::default(),
             456,
             789,
@@ -544,6 +545,8 @@ mod tests {
             [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO],
         );
         record.write(&mut line).unwrap();
+        let text = std::str::from_utf8(&line).unwrap();
+        assert!(text.contains(" arrival_ns=123 ") && text.contains(" entered_ns=100 "));
         assert!(line.ends_with(b"result=0 feedback=1 application_mode=1 output_mode=2\n"));
     }
 }

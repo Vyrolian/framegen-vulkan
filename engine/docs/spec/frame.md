@@ -35,7 +35,7 @@ Before it handles a present, the producer collects replies:
    - 0 if it was not `retainable`. A batch is retainable if it has a [target rate batch](rate.md#grid-of-a-target-rate), or generated outputs that are spread rather than placed inside a cap.
    - 1 if it was [behind](#early-behind-other-batches).
    - Otherwise one less than there are sets, or than the game has images if those are fewer. This also limits the two cases above.
-4. If more than `ahead` are outstanding, wait until only `ahead` are left.
+4. If more than `ahead` are outstanding, wait until only `ahead` are left. For this admission only, keep the last slot from the final reply received in this step. A target rate batch ending on a real output supplies that slot. Other replies supply none. Without this step the producer also has no slot for the [output count](rate.md#whole-multiples).
 
 The first error that a reply reports is final. Every later present returns it, and [failure handling](lifetime.md#failures) returns the game's image.
 
@@ -75,7 +75,7 @@ The call returns `SUCCESS`, or the error that a step reported. A suboptimal lowe
 7. `interval = trunc(1e9 / cap)`, or zero. Run the [source cap](rate.md#source-cap) with the arrival as `now`.
 8. Find the [holder](waits.md#who-holds-the-game) of the game. Unless that is `Present`, the present does not wait for the deadline. If the holder is `Driver`, the game [tells when it reads its input](waits.md#games-that-tell-when-they-read-their-input), or its token is [active](waits.md#when-the-game-is-held-by-its-own-wait), a present more than three intervals early still sleeps here, until three intervals before its deadline.
 9. `delayed` is true if there is a cap, generation is active, and the holder is `Wait` or `Present`. Then the [release controller](waits.md#release-controller) moves the release point later.
-10. Decide the [target rate batch](rate.md#grid-of-a-target-rate) from `started`, or from the arrival.
+10. Decide the [target rate batch](rate.md#grid-of-a-target-rate) from `started` or, without it, from present entry before admission. For [whole multiples](rate.md#whole-multiples) count the part of blocked admission past the last slot of the batch that freed the output set. Use the time sampled at the beginning of reservation, before the sleep in step 8. The worker still uses the reservation time to decide when outputs can leave.
 
 The present waits for its deadline only if there is a cap, the holder is `Present`, and the deadline is still ahead.
 
@@ -133,6 +133,7 @@ A source with an empty plan counts as history. A new generator needs three of th
 | Batch | The target rate batch, which replaces the times |
 | Set, number of sets, `published` | Where the next batch announces itself |
 | `fifo` | The output mode is FIFO or FIFO_RELAXED, where every output is shown |
+| `copy_ahead` | The swapchain meets the [RADV synchronization checks](swapchain.md#wayland-synchronization-on-radv) and the effective mode of this packet is MAILBOX or IMMEDIATE |
 | Arrival, source number, epoch | For lateness, for the GPU predictor, and to drop cached copy commands after a replacement |
 | Metadata | Present ID, mode and timing request |
 

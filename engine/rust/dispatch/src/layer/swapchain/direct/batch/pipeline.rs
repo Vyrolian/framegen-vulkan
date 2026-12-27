@@ -46,6 +46,8 @@ pub(super) struct Plan {
     sets: usize,
     /// Set in FIFO, where every output is shown.
     fifo: bool,
+    /// The output queue can prepare a copy before its presentation slot.
+    pub copy_ahead: bool,
     published: Published,
     source: u64,
     /// Learns when the batches finish.
@@ -114,6 +116,7 @@ pub(super) enum Reply {
         set: usize,
         generated: usize,
         release: u64,
+        slot: Option<Instant>,
         status: Status,
     },
 }
@@ -160,10 +163,17 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
         // Only this worker submits on this pool's compute lane. The release of
         // the last output covers all preceding generated reads on that queue.
         let release = group.direct.pool.submitted(Lane::Copy).map_or(0, |p| p.1);
+        // A whole batch ends on its real frame. A batch with no output
+        // would otherwise pass on the previous batch's slot.
+        let slot = match packet.plan.resampled {
+            Some(batch) if batch.real => group.previous.map(|last| last.slot),
+            _ => None,
+        };
         Reply::Done {
             set,
             generated,
             release,
+            slot,
             status,
         }
     })
@@ -187,6 +197,13 @@ impl PresentMode {
     fn output(&self) -> vk::PresentModeKHR {
         self.forced.unwrap_or(self.requested)
     }
+
+    fn replaceable(&self) -> bool {
+        matches!(
+            self.output(),
+            vk::PresentModeKHR::MAILBOX | vk::PresentModeKHR::IMMEDIATE
+        )
+    }
 }
 
 pub(super) struct Producer {
@@ -198,6 +215,7 @@ pub(super) struct Producer {
     extent: vk::Extent2D,
     modes: Vec<vk::PresentModeKHR>,
     mode: PresentMode,
+    radv_syncobj: bool,
     id2: bool,
     timing: bool,
     trace: bool,
@@ -207,6 +225,8 @@ pub(super) struct Producer {
     failure: Option<Status>,
     depth: usize,
     joins: u64,
+    /// Last slot of the batch that unblocked this admission, if any.
+    waited_for: Option<Instant>,
     /// Batches that may be unfinished when the next one is admitted.
     ahead: usize,
     ids: Arc<Delivery>,
@@ -236,6 +256,12 @@ impl Producer {
                 requested: mode,
                 forced,
             },
+            // With implicit sync the compositor can also wait for unrelated
+            // graphics work submitted between the copy and the present.
+            radv_syncobj: d.resources.direct.is_none()
+                && d.owner.families.distinct().is_some()
+                && d.owner.support.radv_syncobj
+                && d.sampler.as_ref().is_some_and(|s| s.has_syncobj()),
             id2: d.id2,
             timing: d.timing,
             trace: d.trace.is_some(),
@@ -245,6 +271,7 @@ impl Producer {
             failure: None,
             depth: 0,
             joins: 0,
+            waited_for: None,
             ahead: 0,
             ids,
             stopping: d.resources.stopping.clone(),
@@ -293,8 +320,12 @@ impl Producer {
                     set,
                     generated,
                     release,
+                    slot,
                     status,
                 })) => {
+                    if block {
+                        self.waited_for = slot;
+                    }
                     self.releases[set] = release;
                     if status == Status::SUCCESS {
                         self.live.delivered(generated);
@@ -310,6 +341,7 @@ impl Producer {
     }
 
     pub fn admit(&mut self, worker: &mut Worker) -> Status {
+        self.waited_for = None;
         let result = self.collect(worker, false, 0);
         if result != Status::NOT_READY {
             return result;
@@ -359,6 +391,7 @@ impl Producer {
             resample,
             Handed {
                 at,
+                waited_for: self.waited_for.map(release::time),
                 blocked,
                 work,
                 marker,
@@ -544,6 +577,7 @@ impl Producer {
             set,
             sets: self.live.sets(),
             fifo: ordered(self.mode.output()),
+            copy_ahead: self.radv_syncobj && self.mode.replaceable(),
             published: self.published.clone(),
             source: turn.release.source,
             token: self.live.token.clone(),
@@ -592,12 +626,34 @@ mod tests {
                 forced: Some(forced),
             };
             assert_eq!(ordered(mode.output()), forced == Mode::FIFO);
+            assert_eq!(mode.replaceable(), forced == Mode::MAILBOX);
             assert_eq!(behind(1, mode.output()), forced == Mode::MAILBOX);
             assert!(mode.update(Some(Mode::IMMEDIATE)));
             assert!(!mode.update(None));
             assert!(!mode.update(Some(Mode::IMMEDIATE)));
             assert_eq!(mode.requested, Mode::IMMEDIATE);
             assert_eq!(mode.output(), forced);
+            assert_eq!(mode.replaceable(), forced == Mode::MAILBOX);
+        }
+    }
+
+    #[test]
+    fn only_mailbox_and_immediate_prepare_copies_ahead() {
+        use vk::PresentModeKHR as Mode;
+        let mut mode = PresentMode {
+            requested: Mode::FIFO,
+            forced: None,
+        };
+        for (next, expected) in [
+            (Mode::MAILBOX, true),
+            (Mode::FIFO, false),
+            (Mode::IMMEDIATE, true),
+            (Mode::FIFO_RELAXED, false),
+            (Mode::from_raw(1_000_361_000), false), // FIFO_LATEST_READY
+            (Mode::from_raw(-1), false),
+        ] {
+            mode.update(Some(next));
+            assert_eq!(mode.replaceable(), expected);
         }
     }
 

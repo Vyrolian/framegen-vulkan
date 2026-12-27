@@ -8,6 +8,32 @@ use core::sync::atomic::{AtomicI64, Ordering::Relaxed};
 /// A step at one output per second.
 const SLOWEST: i64 = 1_000_000_000;
 
+/// A copy can start in the preceding interval only on an eligible path.
+#[kani::proof]
+fn copy_advance_is_bounded() {
+    let batch = Batch {
+        step_ns: kani::any(),
+        ..Batch::default()
+    };
+    let (target, allowed, timed): (bool, bool, bool) = kani::any();
+    let lead = copy_lead_ns(target.then_some(&batch), allowed, timed);
+    assert!(lead <= batch.step_ns && lead <= 6_000_000);
+    assert_eq!(lead > 0, target && allowed && !timed && batch.step_ns > 0);
+}
+
+/// Admission can only correct toward the usual interval, and by at most
+/// the wait on the side that can account for the difference.
+#[kani::proof]
+fn correction_never_exceeds_the_observed_wait() {
+    let (elapsed, previous, current, usual): (u64, u64, u64, u64) = kani::any();
+    let covered = covered_ns(elapsed, previous, current, usual);
+    if elapsed >= usual {
+        assert_eq!(covered, elapsed - previous.min(elapsed - usual));
+    } else {
+        assert_eq!(covered, elapsed + current.min(usual - elapsed));
+    }
+}
+
 fn any_batch() -> Batch {
     let real = kani::any();
     let step_ns = any_up_to(PAUSE);
@@ -83,6 +109,7 @@ fn any_grid(target: f64, exact: bool) -> Grid {
         steady: any_up_to(1 << 40) as usize,
         target,
         carry: any_between(-(PAUSE as i64) / 2, PAUSE as i64 / 2),
+        wait_ns: kani::any(),
         exact,
         met: any_up_to(1 << 40) as usize,
         ..Grid::default()
@@ -107,7 +134,7 @@ fn any_source(whole: bool, exact: bool) {
         exact,
     };
     let mut grid = any_grid(target, exact);
-    let batch = grid.source(any_time(), &limits);
+    let batch = grid.present(any_time(), kani::any(), &limits);
     assert!(batch.samples.len() <= capacity);
     assert!(batch.step_ns > 0 && batch.step_ns <= 1_000_000_000);
     assert!(batch.span_ns > 0);

@@ -47,6 +47,8 @@ pub(super) fn image_flags(app: &vk::SwapchainCreateInfoKHR<'_>) -> vk::ImageCrea
 pub(super) struct Queries {
     present: vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
     mesa: Option<mesa::Override>,
+    /// RADV can use Wayland explicit sync if the compositor offers it.
+    pub(super) radv_syncobj: bool,
     properties: Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
     physical: vk::PhysicalDevice,
     images: Option<vk::PFN_vkGetPhysicalDeviceImageFormatProperties2>,
@@ -70,6 +72,7 @@ impl Queries {
             let mut queries = Self {
                 physical,
                 mesa: None,
+                radv_syncobj: false,
                 present: mem::transmute::<
                     unsafe extern "system" fn(),
                     vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
@@ -111,10 +114,14 @@ impl Queries {
                     vk::PFN_vkGetPhysicalDeviceImageFormatProperties,
                 >(lookup(c"vkGetPhysicalDeviceImageFormatProperties")?),
             };
+            if crate::layer::LAUNCHER.get().is_some() && radv_wayland(queries.driver()) {
+                queries.radv_syncobj = external_semaphores(instance)
+                    .is_some_and(|query| exports_timeline(physical, query));
+            }
             if let Ok(value) = std::env::var("MESA_VK_WSI_PRESENT_MODE") {
                 queries.mesa = mesa::Override::new(
                     &value,
-                    || queries.driver().map(|(_, id)| id),
+                    || queries.driver().map(|(_, id, _)| id),
                     || {
                         mem::transmute::<
                             vk::PFN_vkVoidFunction,
@@ -163,17 +170,21 @@ impl Queries {
         timing.stage()
     }
 
-    fn driver(&self) -> Option<(u32, vk::DriverId)> {
+    fn driver(&self) -> Option<(u32, vk::DriverId, u32)> {
         let query = self.properties?;
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: the launcher checked Vulkan 1.2 for this device.
         unsafe { query(self.physical, &mut props) };
-        Some((props.properties.vendor_id, driver.driver_id))
+        let version = props.properties.driver_version;
+        Some((props.properties.vendor_id, driver.driver_id, version))
     }
 
     pub(super) fn proprietary_nvidia(&self) -> bool {
-        self.driver() == Some((0x10de, vk::DriverId::NVIDIA_PROPRIETARY))
+        matches!(
+            self.driver(),
+            Some((0x10de, vk::DriverId::NVIDIA_PROPRIETARY, _))
+        )
     }
 
     /// How late the driver can end a wait at its deadline. NVIDIA's driver
@@ -354,9 +365,110 @@ impl Queries {
     }
 }
 
+// Mirror Mesa's Wayland WSI decision only on recent RADV. The factory
+// already requires timeline semaphores. Older drivers can still use
+// implicit synchronization even on a compositor offering syncobj.
+fn radv_wayland(driver: Option<(u32, vk::DriverId, u32)>) -> bool {
+    matches!(driver, Some((0x1002, vk::DriverId::MESA_RADV, version))
+        if vk::api_version_major(version) >= 25)
+}
+
+unsafe fn external_semaphores(
+    instance: &loader::Instance,
+) -> Option<vk::PFN_vkGetPhysicalDeviceExternalSemaphoreProperties> {
+    // SAFETY: the live parent instance supplies either spelling of this command.
+    unsafe {
+        let query = (instance.get_proc)(
+            instance.handle,
+            c"vkGetPhysicalDeviceExternalSemaphoreProperties".as_ptr(),
+        )
+        .or_else(|| {
+            (instance.get_proc)(
+                instance.handle,
+                c"vkGetPhysicalDeviceExternalSemaphorePropertiesKHR".as_ptr(),
+            )
+        })?;
+        Some(mem::transmute::<
+            unsafe extern "system" fn(),
+            vk::PFN_vkGetPhysicalDeviceExternalSemaphoreProperties,
+        >(query))
+    }
+}
+
+unsafe fn exports_timeline(
+    physical: vk::PhysicalDevice,
+    query: vk::PFN_vkGetPhysicalDeviceExternalSemaphoreProperties,
+) -> bool {
+    let mut timeline =
+        vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+    let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)
+        .push_next(&mut timeline);
+    let mut properties = vk::ExternalSemaphoreProperties::default();
+    // SAFETY: the parent instance owns the physical device. Both structures
+    // and the timeline node are live throughout the query.
+    unsafe { query(physical, &info, &mut properties) };
+    properties
+        .external_semaphore_features
+        .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_recent_radv_uses_the_wayland_syncobj_rule() {
+        let version = vk::make_api_version(0, 25, 0, 0);
+        assert!(radv_wayland(Some((
+            0x1002,
+            vk::DriverId::MESA_RADV,
+            version
+        ))));
+        for driver in [
+            None,
+            Some((0x1002, vk::DriverId::MESA_RADV, version - 1)),
+            Some((0x1002, vk::DriverId::AMD_PROPRIETARY, version)),
+            Some((0x10de, vk::DriverId::NVIDIA_PROPRIETARY, version)),
+            Some((0x10de, vk::DriverId::MESA_RADV, version)),
+        ] {
+            assert!(!radv_wayland(driver));
+        }
+    }
+
+    #[test]
+    fn requires_export_of_an_opaque_timeline_fd() {
+        unsafe extern "system" fn query(
+            physical: vk::PhysicalDevice,
+            info: *const vk::PhysicalDeviceExternalSemaphoreInfo<'_>,
+            out: *mut vk::ExternalSemaphoreProperties<'_>,
+        ) {
+            // SAFETY: exports_timeline supplies the input, its optional
+            // semaphore type and a writable result for the whole call.
+            unsafe {
+                let info = &*info;
+                let kind = info
+                    .p_next
+                    .cast::<vk::SemaphoreTypeCreateInfo<'_>>()
+                    .as_ref();
+                if info.handle_type == vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD
+                    && kind.is_some_and(|t| t.semaphore_type == vk::SemaphoreType::TIMELINE)
+                {
+                    (*out).external_semaphore_features = if physical.is_null() {
+                        vk::ExternalSemaphoreFeatureFlags::IMPORTABLE
+                    } else {
+                        vk::ExternalSemaphoreFeatureFlags::EXPORTABLE
+                    };
+                }
+            }
+        }
+        use ash::vk::Handle;
+        // SAFETY: the stub uses the handle only to select a result.
+        unsafe {
+            assert!(!exports_timeline(vk::PhysicalDevice::null(), query));
+            assert!(exports_timeline(vk::PhysicalDevice::from_raw(1), query));
+        }
+    }
 
     unsafe extern "system" fn surface(
         _: vk::PhysicalDevice,
@@ -424,6 +536,7 @@ mod tests {
             physical: vk::PhysicalDevice::null(),
             present,
             mesa: None,
+            radv_syncobj: false,
             properties: None,
             images: None,
             formats: None,
@@ -505,18 +618,7 @@ impl Host {
         // SAFETY: resolve only against the parent and provisioned device.
         // A binary SYNC_FD import must be supported by this physical device.
         unsafe {
-            let query: vk::PFN_vkGetPhysicalDeviceExternalSemaphoreProperties = mem::transmute(
-                (instance.get_proc)(
-                    instance.handle,
-                    c"vkGetPhysicalDeviceExternalSemaphoreProperties".as_ptr(),
-                )
-                .or_else(|| {
-                    (instance.get_proc)(
-                        instance.handle,
-                        c"vkGetPhysicalDeviceExternalSemaphorePropertiesKHR".as_ptr(),
-                    )
-                })?,
-            );
+            let query = external_semaphores(instance)?;
             let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
                 .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
             let mut properties = vk::ExternalSemaphoreProperties::default();

@@ -21,7 +21,7 @@ use crate::{
 use ash::vk::{self, Result as Status};
 use fgvk_policy::{
     lateness::Lateness,
-    resample::{Batch, Display},
+    resample::{copy_lead_ns, Batch, Display},
     steady::Steady,
 };
 use std::{
@@ -182,15 +182,24 @@ impl Group {
         if let (Some(slots), None) = (&mut show.slots, &due) {
             slots.center(generated, self.lateness.difference());
         }
+        // The game's next submissions can otherwise get ahead of this copy.
+        let lead = Duration::from_nanos(copy_lead_ns(
+            show.resampled.as_ref(),
+            frame.is_some_and(|plan| plan.copy_ahead),
+            due.is_some() || asked.is_some(),
+        ));
         for index in 0..outputs {
-            // A live deadline starts acquisition. Keep the semaphore-backed
-            // copy adjacent to its present, including the final real image.
             let slot = match &mut show.slots {
-                Some(slots) => Some(self.wait_slot(slots, index, frame, due.is_some())?),
+                Some(slots) => Some(self.wait_slot(slots, index, frame, due.is_some(), lead)?),
                 None => None,
             };
             let (mut request, suboptimal) =
                 self.copy_output(frame, index, generated, index + 1 == outputs)?;
+            // Only acquisition and copy can move. Keep watching the same
+            // timeline until the original slot, without holding queue locks.
+            if let Some(target) = slot.filter(|_| !lead.is_zero()) {
+                self.wait_until_slot(frame, target)?;
+            }
             request.metadata = self.metadata.output(index);
             let mut target = 0;
             if let Some(aim) = &mut self.direct.aim {
@@ -368,6 +377,7 @@ impl Group {
         index: usize,
         frame: Option<&pipeline::Plan>,
         held: bool,
+        lead: Duration,
     ) -> Result<Instant> {
         self.operation = "recycle";
         let d = &mut self.direct;
@@ -379,12 +389,24 @@ impl Group {
         }
         // An output with a display time is sent once it is finished.
         if !held {
-            if let Some(plan) = frame {
-                plan.watch(&d.owner.device, target, d.owner.lateness, &mut self.watched)?;
+            if lead.is_zero() {
+                self.wait_until_slot(frame, target)?;
+            } else if let Some(at) = target.checked_sub(lead) {
+                if at > Instant::now() {
+                    self.wait_until_slot(frame, at)?;
+                }
             }
-            wait_until(target);
         }
         Ok(target)
+    }
+
+    fn wait_until_slot(&mut self, frame: Option<&pipeline::Plan>, target: Instant) -> Result<()> {
+        if let Some(plan) = frame {
+            let d = &self.direct;
+            plan.watch(&d.owner.device, target, d.owner.lateness, &mut self.watched)?;
+        }
+        wait_until(target);
+        Ok(())
     }
 
     fn copy_output(

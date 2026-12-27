@@ -2,12 +2,32 @@
 // Copyright (C) 2026 Vyrolian
 //! Runs simulated games through the grid and the display clock.
 use fgvk_policy::{
-    resample::{Batch, Display, Grid, Limits, Ready},
+    resample::{copy_lead_ns, Batch, Display, Grid, Limits, Ready},
     Time,
 };
 
 fn at(ns: u64) -> Time {
     Time::from_ns(ns)
+}
+
+#[test]
+fn only_untimed_target_outputs_move_the_copy_by_at_most_one_step() {
+    assert_eq!(copy_lead_ns(None, true, false), 0);
+    for (step_ns, expected) in [
+        (0, 0),
+        (4_166_667, 4_166_667),
+        (5_882_353, 5_882_353),
+        (16_666_667, 6_000_000),
+        (u64::MAX, 6_000_000),
+    ] {
+        let batch = Batch {
+            step_ns,
+            ..Batch::default()
+        };
+        assert_eq!(copy_lead_ns(Some(&batch), true, false), expected);
+        assert_eq!(copy_lead_ns(Some(&batch), false, false), 0);
+        assert_eq!(copy_lead_ns(Some(&batch), true, true), 0);
+    }
 }
 
 const MS: f64 = 1e6;
@@ -105,6 +125,64 @@ fn limits(target: f64, multiplier: usize) -> Limits {
         capacity: multiplier.min(4),
         whole: false,
         exact: false,
+    }
+}
+
+#[test]
+fn a_full_fifo_does_not_create_its_own_extra_outputs() {
+    let limits = Limits {
+        whole: true,
+        ..limits(170.0, 2)
+    };
+    for hz in [168, 169, 170] {
+        let mut grid = Grid::default();
+        let mut admitted = at(1_000_000_000);
+        let mut entered = admitted - 3_000_000;
+        assert!(
+            grid.present(entered, admitted.since(entered), &limits)
+                .restart
+        );
+        // A full queue releases the next set when this batch has left.
+        // CPU time varies by +/-2 ms. The next frame starts after admission.
+        let mut queued = 2;
+        for i in 0..512 {
+            let next = admitted + if i % 2 == 0 { 10_000_000 } else { 6_000_000 };
+            admitted = next.max(admitted + queued * (1_000_000_000 / hz));
+            let wait = admitted.since(next).min(1_000_000_000 / hz);
+            let batch = grid.present(next, wait, &limits);
+            assert_eq!(batch.span_ns, next.since(entered));
+            assert_eq!(grid.beat(), Some(next));
+            assert_eq!(batch.outputs(), 2, "{hz} Hz, source {i}");
+            queued = batch.outputs() as u64;
+            entered = next;
+        }
+        // A slow frame after the wait still gets an extra output. A pause
+        // still restarts the grid.
+        let slow = admitted + 19_000_000;
+        assert_eq!(grid.present(slow, 0, &limits).outputs(), 3);
+        let resumed = slow + 400_000_000;
+        assert!(grid.present(resumed, 0, &limits).restart);
+    }
+}
+
+#[test]
+fn admission_does_not_move_exact_or_even_grid_outputs() {
+    for exact in [false, true] {
+        let limits = Limits {
+            exact,
+            whole: exact,
+            ..limits(170.0, 4)
+        };
+        let (mut reference, mut blocked) = (Grid::default(), Grid::default());
+        for i in 0..128 {
+            let start = at(1_000_000_000 + i * 11_764_706 + i % 3 * 1_000_000);
+            let wait = i % 2 * 5_000_000;
+            assert_eq!(
+                blocked.present(start, wait, &limits),
+                reference.source(start, &limits)
+            );
+            assert_eq!(blocked.beat(), reference.beat());
+        }
     }
 }
 

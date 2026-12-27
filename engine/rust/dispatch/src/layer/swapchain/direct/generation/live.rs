@@ -212,11 +212,28 @@ struct Counts {
 pub(in crate::layer::swapchain::direct) struct Handed {
     /// When its present began, before any wait of the layer.
     pub at: Time,
+    /// Last scheduled slot of the batch that freed the output set.
+    pub waited_for: Option<Time>,
     /// How long the driver blocked its submissions, in ns.
     pub blocked: u64,
     /// When its work came, where the submissions are followed.
     pub work: Option<Work>,
     pub marker: u64,
+}
+
+impl Handed {
+    /// Waiting for an output set can turn steady presents into alternating
+    /// long and short intervals. The source already existed before that wait.
+    fn source_time(&self, started: Option<Time>) -> Time {
+        started.unwrap_or(self.at)
+    }
+
+    /// Only the overlap of a blocked present and late output delivery.
+    /// Counting the wait before the slot can hide GPU-limited frames.
+    fn overdue(&self, admitted: Time) -> u64 {
+        self.waited_for
+            .map_or(0, |slot| admitted.since(slot.max(self.at)))
+    }
 }
 
 /// How one source meets its cap.
@@ -475,7 +492,8 @@ impl Live {
         handed: Handed,
     ) -> Turn {
         let selected = self.profiles.settings.snapshot(false);
-        let mut now = release::now();
+        let admitted = release::now();
+        let mut now = admitted;
         self.follow_settings(device, now, selected);
         let p = self.runtime.applied();
         let goal = self.goal(resample, handed.marker);
@@ -522,7 +540,11 @@ impl Live {
             self.token.set_input(delayed.then_some(point), interval);
         }
         let limits = self.limits(&goal, resample);
-        self.batch = self.resample(goal.started.unwrap_or(now), limits);
+        self.batch = self.resample(
+            handed.source_time(goal.started),
+            handed.overdue(admitted),
+            limits,
+        );
         Turn {
             arrival: release::instant(now),
             deadline: (interval > 0 && !(gate && holder.elsewhere()) && due > now)
@@ -672,7 +694,12 @@ impl Live {
 
     /// This source's outputs at the target rate. The beat goes back to the
     /// limiter, so the game can start its next frame on it.
-    fn resample(&mut self, source: Time, limits: Option<Limits>) -> Option<resample::Batch> {
+    fn resample(
+        &mut self,
+        source: Time,
+        wait_ns: u64,
+        limits: Option<Limits>,
+    ) -> Option<resample::Batch> {
         let link = self.link.reflex.as_ref();
         let Some(limits) = limits else {
             self.grid = Grid::default();
@@ -681,7 +708,7 @@ impl Live {
             }
             return None;
         };
-        let batch = self.grid.source(source, &limits);
+        let batch = self.grid.present(source, wait_ns, &limits);
         if let Some(link) = link.filter(|_| limits.whole) {
             let step_ns = (1e9 / limits.target) as u64;
             let least = (limits.target / self.cap.max(1.0) + 0.95) as u64;
@@ -940,6 +967,49 @@ impl Live {
 mod tests {
     use super::*;
     use fgvk_policy::profile::Multiplier;
+
+    #[test]
+    fn only_a_blocked_admission_after_the_last_slot_counts() {
+        let mut frame = Handed {
+            at: Time::from_ns(100),
+            ..Handed::default()
+        };
+        let admitted = Time::from_ns(200);
+        assert_eq!(frame.overdue(admitted), 0);
+        for (slot, expected) in [(50, 100), (100, 100), (175, 25), (200, 0), (250, 0)] {
+            frame.waited_for = Some(Time::from_ns(slot));
+            assert_eq!(frame.overdue(admitted), expected);
+        }
+    }
+
+    #[test]
+    fn admission_stalls_do_not_turn_steady_pairs_into_single_and_triple_outputs() {
+        let limits = Limits {
+            target: 170.0,
+            multiplier: 2,
+            capacity: 4,
+            whole: true,
+            exact: false,
+        };
+        let mut sources = Grid::default();
+        let mut admissions = Grid::default();
+        let mut counts = Vec::new();
+        for i in 0..40 {
+            let at = Time::from_ns(10_000_000 + i * 11_764_706);
+            let frame = Handed {
+                at,
+                waited_for: Some(at + 3_500_000),
+                ..Handed::default()
+            };
+            let admitted = at + (i % 2) * 3_600_000;
+            let batch = sources.present(frame.source_time(None), frame.overdue(admitted), &limits);
+            assert_eq!(batch.outputs(), if i == 0 { 1 } else { 2 });
+            counts.push(admissions.source(admitted, &limits).outputs());
+            let started = at - 5_000_000;
+            assert_eq!(frame.source_time(Some(started)), started);
+        }
+        assert!(counts.windows(2).any(|pair| pair == [3, 1]));
+    }
 
     const RESOURCES: Resources = Resources {
         optical_flow: true,

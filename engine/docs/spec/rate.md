@@ -116,7 +116,9 @@ A fixed multiplier `m` asks for `m - 1` samples, limited by the capacity of the 
 
 ## Grid of a target rate
 
-`resample::Grid` decides which outputs one source interval brings when a target rate is set. It keeps the last 33 arrival times and answers with a `Batch`:
+`resample::Grid` decides which outputs one source interval brings when a target rate is set. It keeps the last 33 source times and returns a `Batch`.
+
+The source time is the frame start reported by the Reflex beat when available. Otherwise it is entry to the game's present, before [admission](frame.md#admission). Dating a steady game only after admission can turn two 11.76 ms intervals into 15.36 and 8.16 ms, producing three outputs then one at 170 Hz. A wait can also delay the next frame of a game that starts work when the present returns. [Whole multiples](#whole-multiples) account for both effects. The source cap and release controller still run on the reservation clock.
 
 | Field | Meaning |
 | --- | --- |
@@ -145,6 +147,10 @@ A restart forgets all arrivals but this one and all state below, and shows the r
 
 This is the normal mode of a target without the Reflex sleep call. Every source ends on its real frame, and a slower source gets one more output whenever a step is missing. `M` is the multiplier from `Lowest`, `carry` starts at zero.
 
+If [admission](frame.md#admission) blocks on a whole batch, the worker reports that batch's final scheduled slot. Count only the part of admission past that slot. Time before the slot can include genuine GPU work. The sample at the beginning of reservation excludes the later sleep for a present more than three intervals early. Without a blocking receive or a final slot, `wait` is zero.
+
+A wait on the previous frame can explain part of a long interval. A wait on this frame can absorb part of a short one. For counting outputs, use the interval closest to `M * step` within those bounds. Otherwise a full output queue can delay the game, cause another output to be generated and keep the queue full. All modes apply the same rule.
+
 ```text
 most    = min(M + 1, min(capacity, 4) + 1)
 capped  = M * target_step
@@ -153,7 +159,11 @@ held    = |usual - capped| < capped / 100           the cap holds the source
 slowest = usual / M if held, else mean(8) / most
 step    = max(target_step, slowest)
 
-due     = elapsed + carry_before
+wait    = admitted ⊖ max(entered, last_slot)         when blocked with a final slot
+least   = elapsed ⊖ previous_wait
+most_ns = elapsed + wait                            saturating at the largest u64
+covered = clamp(M * step, least, most_ns)
+due     = covered + carry_before
 outputs = clamp((due + step/2) / step, 1, most)
 carry   = clamp(due - outputs * step, -step/2, step/2)
 if held: carry -= carry / 8                         settle where jitter cannot add an output
@@ -163,7 +173,7 @@ early   = 0 if held, else step/2 - carry_before
 exact   = false
 ```
 
-All of these are signed integers. `due` can be negative only through `carry`, and its division truncates toward zero.
+The interval bounds use unsigned nanoseconds. `due` and the arithmetic with `carry` are signed, with division truncating toward zero. Without admission waits, `covered = elapsed`. A genuinely slow game still gets credit for every nanosecond beyond the previous wait. The measured `elapsed` still determines the history, restart, beat and batch span for readiness. The even grid and exact source times skip this correction.
 
 A cap always holds a little below its rate. Following the measured interval instead of the nominal one keeps the display from running out of images again and again.
 

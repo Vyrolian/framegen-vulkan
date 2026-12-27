@@ -188,6 +188,36 @@ fn window<'a>(input: &'a trace::Trace, opt: &Options) -> Result<&'a [Output], St
     Ok(data)
 }
 
+fn elapsed(start: u64, end: u64) -> Option<u64> {
+    if start == 0 {
+        return None;
+    }
+    end.checked_sub(start)
+}
+
+fn present_lateness(output: &Output) -> Option<u64> {
+    elapsed(output.scheduled, output.present)
+}
+
+#[test]
+fn copy_before_the_slot_still_records_present_lateness() {
+    let mut output = Output {
+        scheduled: 100,
+        begin: 60,
+        submit: 70,
+        present: 102,
+        ..Output::default()
+    };
+    assert_eq!(present_lateness(&output), Some(2));
+    output.present = 99;
+    assert_eq!(present_lateness(&output), None);
+    output.scheduled = 0;
+    assert_eq!(present_lateness(&output), None);
+    assert_eq!(elapsed(0, 60), None);
+    assert_eq!(elapsed(60, 0), None);
+    assert_eq!(elapsed(60, 60), Some(0));
+}
+
 fn diagnostics(data: &[Output], depth: usize) {
     let real = data.iter().filter(|o| !o.generated);
     let latency = real.clone().map(|o| o.shown.unwrap() - o.arrival).collect();
@@ -217,9 +247,9 @@ fn diagnostics(data: &[Output], depth: usize) {
         depth, pending, data.len().saturating_sub(depth), early, data.len().saturating_sub(4));
     let samples =
         |f: fn(&Output) -> Option<u64>| percentile(data.iter().filter_map(f).collect(), 0.95);
-    println!("Measured p95 (ms) slot lateness {:.3}, acquire {:.3}, submit to present {:.3}, GPU copy {:.3}",
-        samples(|o| o.begin.checked_sub(o.scheduled)), samples(|o| o.acquire.checked_sub(o.begin)),
-        samples(|o| o.present.checked_sub(o.submit)), samples(|o| o.gpu));
+    println!("Measured p95 (ms) present lateness {:.3}, acquire {:.3}, submit to present {:.3}, GPU copy {:.3}",
+        samples(present_lateness), samples(|o| elapsed(o.begin, o.acquire)),
+        samples(|o| elapsed(o.submit, o.present)), samples(|o| o.gpu));
 }
 
 fn run(mut opt: Options) -> Result<(), String> {

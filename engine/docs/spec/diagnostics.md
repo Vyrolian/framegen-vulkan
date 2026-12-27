@@ -23,7 +23,7 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 | `reflex` | Low latency, boost and shortest frame in microseconds, as they were asked for. Only when they change |
 | `wait` | What the layer's own wait knew when the source arrived, see below |
 | `sleep` | Start of each `vkLatencySleepNV` call |
-| `output` | Arrival of the source, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for, `application_mode` and `output_mode` as Vulkan present mode numbers |
+| `output` | Source entry and admission times, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for, `application_mode` and `output_mode` as Vulkan present mode numbers |
 | `presented` | Time on screen, clock, refresh period, flags, sequence number |
 | `discarded` | The compositor never showed it |
 | `copy-gpu`, `calibration` | With `FGVK_PACING_PROFILE_GPU_SPLIT`: GPU ticks of each copy, and pairs of GPU and host time |
@@ -31,9 +31,13 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 
 `context` counts swapchains in the process. `source` and `ordinal` name the output, `generated` tells its kind. All times are `CLOCK_MONOTONIC` in nanoseconds, zero if unknown.
 
+On the mixed producer, `entered_ns` marks entry to the game's present before the layer waits for an output set. The existing `arrival_ns` is sampled after [admission](frame.md#admission). Their difference includes any wait and the initial bookkeeping of the call. Use `entered_ns` for the game's present cadence when available. In watch mode both times refer to the first observed present of the group.
+
+For worker-paced output, compare `started_ns` (entry to the lower present) with `scheduled_ns` (the output slot). The [acquire and copy](output.md#copy-and-present) can run early, so `copy_begin_ns` and `copy_submit_return_ns` can precede the slot. The interval from copy submission to present can include a deliberate wait. A timely present alone does not establish that the compositor had a ready buffer.
+
 `presented` and `discarded` need `FGVK_PACING_PROFILE_WAYLAND` as well. The trace then asks for feedback with every present.
 
-`wait` is written while the layer holds the game itself ([waits](waits.md)). `ready_ns` is the hand-over without the time in which the driver blocked it. `first_ns` is the first submission of work for the source and `dry_ns` the latest one that found the GPU idle. `returned_ns` is when the game went on after its wait, `release_ns` the release that was predicted for that moment, and `held` tells what it slept for: 0 nothing, 1 the predicted release, 2 only the deadline of the cap. `end_ns` is the end of the newest finished batch, which belongs to the source `behind` places before this one.
+`wait` is written while the layer holds the game itself ([waits](waits.md)). `ready_ns` is the hand-over without the time in which the driver blocked it. `first_ns` is the first submission with commands for the source on the game's presenting queue. Work on another queue can start earlier. `dry_ns` is the latest submission that found the preceding work on this queue finished. `returned_ns` is when the game went on after its wait and `release_ns` the release predicted for that moment. The values of `held` are 0 for no sleep, 1 for the predicted release and 2 for the cap deadline alone. `end_ns` is the end of the newest finished batch, which belongs to the source `behind` places before this one.
 
 ## Only watching
 

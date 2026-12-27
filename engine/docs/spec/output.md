@@ -11,12 +11,10 @@ Everything here runs on the output worker, one packet at a time and in order. Th
 3. If the swapchain has [display times](#display-times), plan them for the whole batch.
 4. For each output, in order:
    1. Retire the oldest copy slot if all three are in use.
-   2. Compute the output's [slot](#slots) and wait for it. An output with a display time is not waited for: it is sent as soon as it is finished.
+   2. Compute the output's [slot](#slots) and wait until the [copy can start](#copy-and-present). An output with a display time is sent as soon as it is finished.
    3. Acquire a lower image, copy the output into it and submit the copy.
-   4. Attach the metadata of this output and present.
-5. Report what was shown to the [target rate plan](#output-times-of-a-target-rate), and reply to the producer.
-
-The wait comes before the acquire. The copy is submitted right before its present, so nothing but the present follows a late wake-up.
+   4. If the copy started ahead of the slot, wait for the slot. Attach the metadata of this output and present.
+5. Report what was shown to the [target rate plan](#output-times-of-a-target-rate), and reply to the producer. A target rate batch ending on a real output also reports its final scheduled slot for [admission](frame.md#admission).
 
 ## Readiness
 
@@ -176,6 +174,12 @@ While the worker waits for a slot or for a lower image, it also watches the time
 That stop has to be exact, or the output leaves late. NVIDIA's proprietary driver ends a timeline wait at its timeout to within a few microseconds. Mesa's drivers hand the wait to the kernel's DRM code, which counts the timeout in scheduler ticks and rounds it up: with 1000 ticks per second, waits of up to 4 ms on a Radeon 780M ended 1.5 ms too late in the middle and 2.2 ms in the worst 5%. So with every other driver the worker gives the driver two ticks less than the time that is left (the resolution of `CLOCK_MONOTONIC_COARSE` is one tick), does not call it if nothing remains, and from then on sleeps 200 µs at a time and looks at the timeline after each sleep.
 
 ## Copy and present
+
+Normally the worker waits for the slot before acquiring the lower image and submits the copy right before the present. With a target rate the game's next GPU work can reach the hardware first, delaying the copy even when the worker calls present on time.
+
+On the [RADV explicit sync path](swapchain.md#wayland-synchronization-on-radv) the worker can acquire and submit either kind of output up to `min(step, 6 ms)` before the slot. This requires a target rate batch, an effective mode of MAILBOX or IMMEDIATE, no application timing request and no assigned display time. A fixed multiplier or a real frame sent after a readiness timeout keeps the ordinary order.
+
+The worker retires the old copy slot and computes the same deadline, including any floor. It waits until the advance begins if necessary, submits the copy with the usual dependencies, then waits for the original deadline. Both waits [watch the timeline](#watching-for-the-ends). The worker holds no queue or swapchain lock during the wait after submission. Only one lower image can be between copy and present. The next output still starts after this present returns. Lateness, the next slot and the target rate clock use the time the output leaves.
 
 The worker owns three copy slots, used in turn. Each has a command pool, a binary semaphore for the acquire, and a fence for the copy. Each lower image has a binary semaphore that its copy signals, and a fence that its present signals (`VK_EXT_swapchain_maintenance1`).
 

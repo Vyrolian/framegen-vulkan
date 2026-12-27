@@ -42,6 +42,16 @@ impl Batch {
     }
 }
 
+/// How early the worker may prepare an output without moving its present.
+/// Stay within one target interval. At low rates and across hitches, limit
+/// how long the worker holds a lower image before presenting it.
+pub fn copy_lead_ns(batch: Option<&Batch>, allowed: bool, timed: bool) -> u64 {
+    match batch {
+        Some(batch) if allowed && !timed => batch.step_ns.min(6_000_000),
+        _ => 0,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Outputs per second.
@@ -70,6 +80,8 @@ pub struct Grid {
     target: f64,
     /// Source time that the outputs of whole sources have not covered yet.
     carry: i64,
+    /// Admission time past the last output slot on the latest whole source.
+    wait_ns: u64,
     exact: bool,
     /// Consecutive sources on the grid.
     met: usize,
@@ -85,6 +97,7 @@ impl Default for Grid {
             steady: 0,
             target: 0.0,
             carry: 0,
+            wait_ns: 0,
             exact: false,
             met: 0,
         }
@@ -108,6 +121,16 @@ fn part(at: i64, span: i64) -> f32 {
 
 fn planned(samples: &[f32]) -> Plan {
     Plan::explicit(samples).unwrap_or_default()
+}
+
+/// A wait on the previous present can delay this frame. A wait on this
+/// present can absorb an early arrival. Prefer the usual output count only
+/// to the extent those two waits can explain the difference.
+fn covered_ns(elapsed: u64, previous_wait: u64, wait: u64, usual: u64) -> u64 {
+    usual.clamp(
+        elapsed.saturating_sub(previous_wait),
+        elapsed.saturating_add(wait),
+    )
 }
 
 impl Grid {
@@ -188,7 +211,7 @@ impl Grid {
 
     /// Every source ends on its real frame. Outputs stay one step apart, and
     /// what is left of a step carries over to the next source.
-    fn whole(&mut self, elapsed: u64, target: u64, limits: &Limits) -> Batch {
+    fn whole(&mut self, elapsed: u64, target: u64, limits: &Limits, previous_wait: u64) -> Batch {
         // One more than the cap needs, also in a hitch: the GPU is busy then.
         let most = (limits.multiplier + 1).min(limits.capacity.min(MAX) + 1);
         let recent = self.mean(SHORT).unwrap_or(target) / most as u64;
@@ -202,9 +225,18 @@ impl Grid {
         } else {
             recent
         };
-        let step = target.max(slowest) as i64;
+        let step = target.max(slowest);
+        // Counting a blocked present as extra motion can add another output
+        // to an already full queue. Keep the actual span for readiness.
+        let covered = covered_ns(
+            elapsed,
+            previous_wait,
+            self.wait_ns,
+            step * limits.multiplier as u64,
+        );
+        let step = step as i64;
         let before = self.carry;
-        let due = elapsed as i64 + before;
+        let due = covered as i64 + before;
         let outputs = ((due + step / 2) / step).clamp(1, most as i64);
         self.carry = (due - outputs * step).clamp(-step / 2, step / 2);
         if held {
@@ -234,6 +266,19 @@ impl Grid {
     }
 
     pub fn source(&mut self, now: Time, limits: &Limits) -> Batch {
+        self.present(now, 0, limits)
+    }
+
+    /// The actual source time sets the grid and beat. For whole sources
+    /// without a beat, `wait_ns` is the part of admission past the last
+    /// slot of the batch that freed the output set.
+    pub fn present(&mut self, now: Time, wait_ns: u64, limits: &Limits) -> Batch {
+        let wait = if limits.whole && !limits.exact {
+            wait_ns
+        } else {
+            0
+        };
+        let previous_wait = core::mem::replace(&mut self.wait_ns, wait);
         let target = shortest(limits);
         if self.target != limits.target || self.exact != limits.exact {
             (self.target, self.exact) = (limits.target, limits.exact);
@@ -251,7 +296,7 @@ impl Grid {
         }
         self.arrive(now);
         if limits.whole && !limits.exact {
-            return self.whole(elapsed, target, limits);
+            return self.whole(elapsed, target, limits, previous_wait);
         }
         let (step, even) = self.spacing(elapsed, limits);
         let capacity = limits.capacity.min(MAX);
