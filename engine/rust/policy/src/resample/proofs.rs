@@ -11,14 +11,10 @@ const SLOWEST: i64 = 1_000_000_000;
 /// A copy can start in the preceding interval only on an eligible path.
 #[kani::proof]
 fn copy_advance_is_bounded() {
-    let batch = Batch {
-        step_ns: kani::any(),
-        ..Batch::default()
-    };
-    let (target, allowed, timed): (bool, bool, bool) = kani::any();
-    let lead = copy_lead_ns(target.then_some(&batch), allowed, timed);
-    assert!(lead <= batch.step_ns && lead <= 6_000_000);
-    assert_eq!(lead > 0, target && allowed && !timed && batch.step_ns > 0);
+    let (step_ns, allowed, timed): (u64, bool, bool) = kani::any();
+    let lead = copy_lead_ns(step_ns, allowed, timed);
+    assert!(lead <= step_ns && lead <= 6_000_000);
+    assert_eq!(lead > 0, allowed && !timed && step_ns > 0);
 }
 
 /// Admission can only correct toward the usual interval, and by at most

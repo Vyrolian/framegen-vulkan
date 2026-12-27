@@ -99,6 +99,11 @@ impl Slots {
         }
     }
 
+    /// The distance of the outputs, or zero if there is none to go by.
+    pub(super) fn interval(&self) -> Duration {
+        self.interval
+    }
+
     /// Real outputs usually leave this much later after their slots than the
     /// first `generated` ones.
     pub(super) fn center(&mut self, generated: usize, later: i64) {

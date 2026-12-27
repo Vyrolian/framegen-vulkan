@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! How long after their slots real and generated outputs leave.
+//! How long after their slots real and generated outputs leave, or how long
+//! their presents take.
 use crate::steady::{usual, MEMORY};
 
 /// Longer ones count as this much.
@@ -31,7 +32,7 @@ pub struct Lateness {
 }
 
 impl Lateness {
-    /// Report how long after its slot an output left.
+    /// Report how long after its slot an output left, or its present took.
     pub fn left(&mut self, real: bool, late: u64) {
         if real {
             self.real.add(late);

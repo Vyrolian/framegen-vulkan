@@ -126,6 +126,8 @@ later = usual(real) - usual(generated)                       0 while one of them
 by    = min(|later|, interval/16)
 ```
 
+That is for copies submitted at the slot. With [copies submitted ahead](#copy-and-present), outputs leave right at their slots and only the lower present call lies behind that. The driver takes longer for some outputs than for others, usually for the real ones. So the worker also keeps how long that call took for real and for generated outputs, in the same way, and a batch whose copies may go ahead uses `later = max(usual(real) - usual(generated), 0)` of these times instead. In sessions of one game at 85 FPS and 2x, generated outputs were typically 75 to 80 µs off the middle on the display with this rule and 84 to 89 µs without it.
+
 Every generated output of a `compressed` batch moves by `by`: later if `later` is positive, otherwise earlier, but not before the time at which the worker planned the batch, which is after it was finished, and not closer than `interval/4` to the time at which the output before really left. The real output keeps its slot, and the slots after a moved output are calculated as if it had not moved. The time after the slot counts from the moved slot, so that a move does not add to the next one. A batch that is not `compressed` is overdue, and any move would only make it later. The generated outputs of a batch with [display times](#display-times) do not move, and it does not count for `usual`.
 
 This follows chance too if outputs leave at very different times. Simulated at 2x with recorded finish times and purely random delays, it does harm from the point where the time after the slot usually varies by 1.7 to 2 times as much as `later`. Recorded delays are not purely random, a late output is often followed by another late one of its kind, and there it still helped at 2 to 3 times. The limit keeps that harm small: a sixteenth of the interval is still many times the usual `later`, and recorded games come out as with a quarter. The worst cases, from a search through 224,736 repeating patterns of delays in a steady game (2x and 4x, 30 to 120 FPS): at 2x, generated outputs are further off the middle by at most that sixteenth on average, so 0.37 ms at 85 FPS and 1.04 ms at 30 FPS; at 4x it was up to 0.55 ms at 30 FPS. If outputs leave late by about half the interval on average, a moved output can also hold up the real one after it. A worker that barely keeps up without the move then falls behind, and the application is slowed: by at most 7 % in the search, with up to 12 ms more delay. In 12 recorded runs of a game, one output in 4000 was more than 1 ms late.
@@ -175,9 +177,14 @@ That stop has to be exact, or the output leaves late. NVIDIA's proprietary drive
 
 ## Copy and present
 
-Normally the worker waits for the slot before acquiring the lower image and submits the copy right before the present. With a target rate the game's next GPU work can reach the hardware first, delaying the copy even when the worker calls present on time.
+The worker copies ahead where that is safe: it acquires the lower image and submits the copy up to `min(step, 6 ms)` before the slot, and still presents at the slot. A copy that is only submitted at the slot adds its own duration to every output, and the game's next GPU work can reach the hardware first and hold it up for much longer, even when the worker calls present on time. `step` is the distance of the outputs, from the target rate batch or from the [slots](#slots) of a fixed multiplier. A generated output that is finished later than that is copied as soon as it is finished.
 
-On the [RADV explicit sync path](swapchain.md#wayland-synchronization-on-radv) the worker can acquire and submit either kind of output up to `min(step, 6 ms)` before the slot. This requires a target rate batch, an effective mode of MAILBOX or IMMEDIATE, no application timing request and no assigned display time. A fixed multiplier or a real frame sent after a readiness timeout keeps the ordinary order.
+All of these must hold, otherwise the copy is submitted right before the present:
+
+- The route is `compute-wsi`, and the [driver synchronizes explicitly](swapchain.md#explicit-synchronization).
+- The effective mode is MAILBOX or IMMEDIATE. In FIFO the queue of the display decides when an output is shown, so there is nothing to gain.
+- The game made no timing request, and the output has no assigned display time.
+- The output has a slot and a step. A real frame sent after a readiness timeout has none.
 
 The worker retires the old copy slot and computes the same deadline, including any floor. It waits until the advance begins if necessary, submits the copy with the usual dependencies, then waits for the original deadline. Both waits [watch the timeline](#watching-for-the-ends). The worker holds no queue or swapchain lock during the wait after submission. Only one lower image can be between copy and present. The next output still starts after this present returns. Lateness, the next slot and the target rate clock use the time the output leaves.
 

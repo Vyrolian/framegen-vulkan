@@ -74,6 +74,8 @@ struct Group {
     steady: Steady,
     /// How long after their slots outputs leave.
     lateness: Lateness,
+    /// How long their presents take in the driver.
+    calls: Lateness,
     watched: pipeline::Watched,
 }
 
@@ -178,16 +180,27 @@ impl Group {
             }
             _ => None,
         };
-        // An output with a display time does not leave at its slot.
-        if let (Some(slots), None) = (&mut show.slots, &due) {
-            slots.center(generated, self.lateness.difference());
-        }
-        // The game's next submissions can otherwise get ahead of this copy.
+        // The game's next submissions can otherwise get ahead of the copies.
+        let step = match (&show.resampled, &show.slots) {
+            (Some(batch), _) => batch.step_ns,
+            (None, Some(slots)) => slots.interval().as_nanos() as u64,
+            (None, None) => 0,
+        };
         let lead = Duration::from_nanos(copy_lead_ns(
-            show.resampled.as_ref(),
+            step,
             frame.is_some_and(|plan| plan.copy_ahead),
             due.is_some() || asked.is_some(),
         ));
+        // An output with a display time does not leave at its slot. One whose
+        // copy is ready leaves right at it, but not every present takes as long.
+        if let (Some(slots), None) = (&mut show.slots, &due) {
+            let later = if lead.is_zero() {
+                self.lateness.difference()
+            } else {
+                self.calls.difference().max(0)
+            };
+            slots.center(generated, later);
+        }
         for index in 0..outputs {
             let slot = match &mut show.slots {
                 Some(slots) => Some(self.wait_slot(slots, index, frame, due.is_some(), lead)?),
@@ -481,12 +494,15 @@ impl Group {
         let copies = d.copies;
         let submit = || {
             let output = d.resources.direct.as_deref();
+            let called = Instant::now();
             let reply = request.on_private(
                 &d.owner.private,
                 &d.pool,
                 self.present,
                 output.map(|o| (o, show)),
             );
+            self.calls
+                .left(ordinal == 0, called.elapsed().as_nanos() as u64);
             if reply.enqueued() {
                 self.submitted_ids += u64::from(metadata.identified());
                 self.submitted_modes += u64::from(metadata.has_mode());
@@ -622,6 +638,7 @@ impl Scheduled {
             display: Display::default(),
             steady: Steady::default(),
             lateness: Lateness::default(),
+            calls: Lateness::default(),
             watched: Default::default(),
         }));
         self

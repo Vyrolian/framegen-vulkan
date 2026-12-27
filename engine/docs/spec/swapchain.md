@@ -64,11 +64,15 @@ The worker uses the supported override for the lifetime of the swapchain. When t
 
 The layer passes the original mode and the game's changes through to the driver. This keeps mode validation and the application's image count requirements intact. The [live readings](diagnostics.md#live-readings) distinguish the application and output modes.
 
-### Wayland synchronization on RADV
+### Explicit synchronization
+
+The worker may only [copy ahead of a slot](output.md#copy-and-present) if the compositor waits for that copy alone. With implicit synchronization it can also wait for later, unrelated graphics submissions on the buffer. On a Radeon 780M such images came up to 5 ms later than with a copy at the slot.
+
+NVIDIA's proprietary driver never synchronizes implicitly, so `compute-wsi` always may.
 
 For `compute-wsi` on AMD RADV from Mesa 25 onwards, the layer checks whether Mesa can use explicit synchronization. The device already requires timeline semaphores. It must also support exporting a timeline semaphore as `OPAQUE_FD`. When the lower swapchain has been created, the surface's observer checks for a live `wp_linux_drm_syncobj_manager_v1` announcement on its private registry queue. It only dispatches events already read by the application or WSI. It never binds the manager, creates a second syncobj surface or makes a round trip for this check.
 
-Only when both checks succeed may the worker [prepare a copy before its slot](output.md#copy-and-present). This follows Mesa's selection rule for the swapchain. With implicit synchronization the compositor can also wait for later, unrelated graphics submissions on the buffer. Missing information, a busy or unavailable observer, X11, direct DMA-BUF, graphics presentation and other drivers all keep the usual order.
+Only when both checks succeed may the worker copy ahead on RADV. This follows Mesa's selection rule for the swapchain. Missing information, a busy or unavailable observer and X11 on RADV, and direct DMA-BUF, graphics presentation and other drivers in general all submit the copy at the slot.
 
 ## Output routes
 

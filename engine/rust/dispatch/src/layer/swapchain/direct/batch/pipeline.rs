@@ -215,7 +215,8 @@ pub(super) struct Producer {
     extent: vk::Extent2D,
     modes: Vec<vk::PresentModeKHR>,
     mode: PresentMode,
-    radv_syncobj: bool,
+    /// This route can finish a copy before its slot without harm.
+    copy_ahead: bool,
     id2: bool,
     timing: bool,
     trace: bool,
@@ -256,12 +257,14 @@ impl Producer {
                 requested: mode,
                 forced,
             },
-            // With implicit sync the compositor can also wait for unrelated
-            // graphics work submitted between the copy and the present.
-            radv_syncobj: d.resources.direct.is_none()
+            // With implicit sync, which NVIDIA's driver never uses, the
+            // compositor can also wait for unrelated graphics work submitted
+            // between the copy and the present.
+            copy_ahead: d.resources.direct.is_none()
                 && d.owner.families.distinct().is_some()
-                && d.owner.support.radv_syncobj
-                && d.sampler.as_ref().is_some_and(|s| s.has_syncobj()),
+                && (d.owner.support.proprietary_nvidia()
+                    || d.owner.support.radv_syncobj
+                        && d.sampler.as_ref().is_some_and(|s| s.has_syncobj())),
             id2: d.id2,
             timing: d.timing,
             trace: d.trace.is_some(),
@@ -577,7 +580,7 @@ impl Producer {
             set,
             sets: self.live.sets(),
             fifo: ordered(self.mode.output()),
-            copy_ahead: self.radv_syncobj && self.mode.replaceable(),
+            copy_ahead: self.copy_ahead && self.mode.replaceable(),
             published: self.published.clone(),
             source: turn.release.source,
             token: self.live.token.clone(),

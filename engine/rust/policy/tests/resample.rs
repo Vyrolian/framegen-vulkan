@@ -11,8 +11,7 @@ fn at(ns: u64) -> Time {
 }
 
 #[test]
-fn only_untimed_target_outputs_move_the_copy_by_at_most_one_step() {
-    assert_eq!(copy_lead_ns(None, true, false), 0);
+fn only_untimed_outputs_move_the_copy_by_at_most_one_step() {
     for (step_ns, expected) in [
         (0, 0),
         (4_166_667, 4_166_667),
@@ -20,13 +19,9 @@ fn only_untimed_target_outputs_move_the_copy_by_at_most_one_step() {
         (16_666_667, 6_000_000),
         (u64::MAX, 6_000_000),
     ] {
-        let batch = Batch {
-            step_ns,
-            ..Batch::default()
-        };
-        assert_eq!(copy_lead_ns(Some(&batch), true, false), expected);
-        assert_eq!(copy_lead_ns(Some(&batch), false, false), 0);
-        assert_eq!(copy_lead_ns(Some(&batch), true, true), 0);
+        assert_eq!(copy_lead_ns(step_ns, true, false), expected);
+        assert_eq!(copy_lead_ns(step_ns, false, false), 0);
+        assert_eq!(copy_lead_ns(step_ns, true, true), 0);
     }
 }
 

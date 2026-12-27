@@ -42,13 +42,15 @@ impl Batch {
     }
 }
 
-/// How early the worker may prepare an output without moving its present.
-/// Stay within one target interval. At low rates and across hitches, limit
-/// how long the worker holds a lower image before presenting it.
-pub fn copy_lead_ns(batch: Option<&Batch>, allowed: bool, timed: bool) -> u64 {
-    match batch {
-        Some(batch) if allowed && !timed => batch.step_ns.min(6_000_000),
-        _ => 0,
+/// How early the worker may prepare an output without moving its present, when
+/// outputs are `step_ns` apart. Stay within one of these steps. At low rates
+/// and across hitches, limit how long the worker holds a lower image before
+/// presenting it.
+pub fn copy_lead_ns(step_ns: u64, allowed: bool, timed: bool) -> u64 {
+    if allowed && !timed {
+        step_ns.min(6_000_000)
+    } else {
+        0
     }
 }
 
