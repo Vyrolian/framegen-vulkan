@@ -142,7 +142,8 @@ impl Capture {
             live,
             observer,
             source: 0,
-            mode: Default::default(),
+            application_mode: Default::default(),
+            output_mode_override: None,
             arrival: 0,
             copy: CopyTimes::default(),
         })
@@ -168,7 +169,16 @@ struct CopyTimes {
 }
 
 enum Record {
-    Output(Tag, u64, CopyTimes, u64, u64, i32, bool),
+    Output(
+        Tag,
+        u64,
+        CopyTimes,
+        u64,
+        u64,
+        i32,
+        bool,
+        [vk::PresentModeKHR; 2],
+    ),
     Gpu {
         context: u64,
         ordinal: u64,
@@ -237,8 +247,8 @@ impl Record {
         } = tag;
         write!(file,"framegen-vulkan: Rust pacing context={context} source={source} ordinal={ordinal} generated={generated} ")?;
         match self {
-            Self::Output(_, arrival, CopyTimes {scheduled, target, begin, acquired, submitted}, start, end, result, requested) =>
-                writeln!(file,"event=output arrival_ns={arrival} scheduled_ns={scheduled} target_ns={target} copy_begin_ns={begin} copy_acquire_return_ns={acquired} copy_submit_return_ns={submitted} started_ns={start} finished_ns={end} result={result} feedback={}",u8::from(requested)),
+            Self::Output(_, arrival, CopyTimes {scheduled, target, begin, acquired, submitted}, start, end, result, requested, [application, output]) =>
+                writeln!(file,"event=output arrival_ns={arrival} scheduled_ns={scheduled} target_ns={target} copy_begin_ns={begin} copy_acquire_return_ns={acquired} copy_submit_return_ns={submitted} started_ns={start} finished_ns={end} result={result} feedback={} application_mode={} output_mode={}",u8::from(requested), application.as_raw(), output.as_raw()),
             Self::Presented(_, time, clock, refresh, flags, sequence) =>
                 writeln!(file,"event=presented presented_ns={time} clock_id={clock} refresh_ns={refresh} flags={flags} sequence={sequence}"),
             Self::Discarded(_) => writeln!(file,"event=discarded"),
@@ -355,17 +365,36 @@ impl Trace {
     }
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(in crate::layer) struct Trace {
     sink: Option<Arc<Sink>>,
     live: Option<Arc<Live>>,
     observer: Option<Arc<Mutex<Observer>>>,
     context: u64,
     source: u64,
-    mode: vk::PresentModeKHR,
+    application_mode: vk::PresentModeKHR,
+    output_mode_override: Option<vk::PresentModeKHR>,
     arrival: u64,
     copy: CopyTimes,
 }
 impl Trace {
+    #[cfg(test)]
+    pub(super) fn with_live(live: Live) -> Self {
+        Self {
+            context: 1,
+            live: Some(Arc::new(live)),
+            ..Self::default()
+        }
+    }
+
+    /// The driver can keep a single mode even if the application switches.
+    pub(in crate::layer) fn set_output_mode_override(
+        &mut self,
+        forced: Option<vk::PresentModeKHR>,
+    ) {
+        self.output_mode_override = forced;
+    }
+
     pub(in crate::layer) fn gpu_enabled() -> bool {
         enabled("FGVK_PACING_PROFILE") && enabled("FGVK_PACING_PROFILE_GPU_SPLIT")
     }
@@ -451,7 +480,7 @@ impl Trace {
     pub(in crate::layer) fn source_at(&mut self, arrival: u64, frame: Frame) {
         self.source += 1;
         self.arrival = arrival;
-        self.mode = frame.mode;
+        self.application_mode = frame.mode;
         if let Some(live) = &self.live {
             live.send(Event::Source(self.tag(0, 0), frame));
         }
@@ -479,8 +508,9 @@ impl Trace {
         });
         let start = now();
         let result = call();
+        let output_mode = self.output_mode_override.unwrap_or(self.application_mode);
         if let Some(live) = &self.live {
-            live.send(Event::Output(tag, self.mode));
+            live.send(Event::Output(tag, output_mode));
         }
         self.record(Record::Output(
             tag,
@@ -490,7 +520,30 @@ impl Trace {
             now(),
             result.as_raw(),
             requested,
+            [self.application_mode, output_mode],
         ));
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_records_append_both_numeric_present_modes() {
+        let mut line = Vec::new();
+        let record = Record::Output(
+            Trace::default().tag(1, 0),
+            123,
+            CopyTimes::default(),
+            456,
+            789,
+            0,
+            true,
+            [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO],
+        );
+        record.write(&mut line).unwrap();
+        assert!(line.ends_with(b"result=0 feedback=1 application_mode=1 output_mode=2\n"));
     }
 }

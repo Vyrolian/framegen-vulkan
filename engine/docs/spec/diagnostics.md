@@ -23,7 +23,7 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 | `reflex` | Low latency, boost and shortest frame in microseconds, as they were asked for. Only when they change |
 | `wait` | What the layer's own wait knew when the source arrived, see below |
 | `sleep` | Start of each `vkLatencySleepNV` call |
-| `output` | Arrival of the source, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for |
+| `output` | Arrival of the source, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for, `application_mode` and `output_mode` as Vulkan present mode numbers |
 | `presented` | Time on screen, clock, refresh period, flags, sequence number |
 | `discarded` | The compositor never showed it |
 | `copy-gpu`, `calibration` | With `FGVK_PACING_PROFILE_GPU_SPLIT`: GPU ticks of each copy, and pairs of GPU and host time |
@@ -48,5 +48,7 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 `FGVK_REFLEX=0` keeps the driver's low latency mode off, whoever asks for it, for a comparison without it. The layer passes every request on as "off", and a sleep returns at once. The driver's Anti-Lag stays off in the same way, and the layer does not hold a game in that call. This works with and without watching.
 
 ## Live readings
+
+For managed swapchains, **Game** shows the application's requested mode. **Real** and **Generated** show the output mode used for pacing, including a [Mesa override](swapchain.md#mesa-present-mode-overrides) when detected. The layer infers that mode from the driver, setting and surface support. Presentation feedback alone cannot establish which mode the driver used. For example, `application_mode=1 output_mode=2` in a pacing log means the game requested MAILBOX and the worker used FIFO. Older logs lack these fields.
 
 With `FGVK_LIVE_READINGS=1` the renderer keeps a small file in the user's runtime folder that the settings window reads. It has the counts of the current window and the mean latency of real and generated outputs, over the last five seconds and over the session: from the start of the simulation, and from the arrival of the present, to the screen. The counts and latency follow the same busiest swapchain in each window. The writer keeps latency history for the eight most recently used swapchains. A process that stops presenting marks its file as idle.

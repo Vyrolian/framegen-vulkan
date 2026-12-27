@@ -46,7 +46,7 @@ The order matters, and each step names the reason where it is not obvious.
 1. **Check the queue.** A present on a queue that the layer did not see at device creation ends with `ERROR_OUT_OF_DATE_KHR`, so the game makes a new swapchain.
 2. **Take the submission mark** of this thread and queue. It is the timeline value that the last submission before the present signals. See [waits](waits.md#tokens).
 3. **Read the present's extension chain** into plain values: present ID, present mode, timing request and fence. The chain is only valid during the call. The fence is taken out here and signalled in step 7.
-4. **Note the present mode.** A changed mode must reach the driver with this very frame, so a frame that changes it is not resampled to a target rate.
+4. **Note the present mode.** A changed mode must reach the driver with this very frame, so a frame that changes it is not resampled to a target rate. The game's choice still determines whether it may wait for a present ID. The worker uses the [output mode](swapchain.md#mesa-present-mode-overrides) for early batches, readiness waits, catch-up and display times.
 5. **[Reserve the source](#reserve-a-source)**: apply profile edits, compute the caps and decide the outputs.
 6. **Record the submission mark** as a token, before any sleep of this call. The game may already wait on it from another thread.
 7. **[Submit the source and its generation](#submit-the-source).** From here on the game's image and its wait semaphores are consumed.
@@ -132,7 +132,7 @@ A source with an empty plan counts as history. A new generator needs three of th
 | Times, `capped` | Output times of a fixed multiplier, and whether they were placed inside a cap |
 | Batch | The target rate batch, which replaces the times |
 | Set, number of sets, `published` | Where the next batch announces itself |
-| `fifo` | The mode is FIFO or FIFO_RELAXED, where every output is shown |
+| `fifo` | The output mode is FIFO or FIFO_RELAXED, where every output is shown |
 | Arrival, source number, epoch | For lateness, for the GPU predictor, and to drop cached copy commands after a replacement |
 | Metadata | Present ID, mode and timing request |
 

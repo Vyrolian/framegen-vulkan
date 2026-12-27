@@ -169,6 +169,26 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
     })
 }
 
+/// The game's selection persists across presents. Mesa can pin the output
+/// to a different mode for the lifetime of the swapchain.
+struct PresentMode {
+    requested: vk::PresentModeKHR,
+    forced: Option<vk::PresentModeKHR>,
+}
+
+impl PresentMode {
+    /// Whether this present changes the game's mode.
+    fn update(&mut self, next: Option<vk::PresentModeKHR>) -> bool {
+        let previous = self.requested;
+        self.requested = next.unwrap_or(previous);
+        self.requested != previous
+    }
+
+    fn output(&self) -> vk::PresentModeKHR {
+        self.forced.unwrap_or(self.requested)
+    }
+}
+
 pub(super) struct Producer {
     owner: Arc<Factory>,
     pool: Arc<Pool>,
@@ -177,7 +197,7 @@ pub(super) struct Producer {
     live: Box<Live>,
     extent: vk::Extent2D,
     modes: Vec<vk::PresentModeKHR>,
-    mode: vk::PresentModeKHR,
+    mode: PresentMode,
     id2: bool,
     timing: bool,
     trace: bool,
@@ -195,7 +215,12 @@ pub(super) struct Producer {
 }
 
 impl Producer {
-    pub fn take(d: &mut Direct, mode: vk::PresentModeKHR, ids: Arc<Delivery>) -> Self {
+    pub fn take(
+        d: &mut Direct,
+        mode: vk::PresentModeKHR,
+        ids: Arc<Delivery>,
+        forced: Option<vk::PresentModeKHR>,
+    ) -> Self {
         let Some(Exchange::Live(live)) = d.resources.generator.take() else {
             unreachable!("mixed output requires the live attached provider")
         };
@@ -207,7 +232,10 @@ impl Producer {
             live,
             extent: d.extent,
             modes: d.modes.clone(),
-            mode,
+            mode: PresentMode {
+                requested: mode,
+                forced,
+            },
             id2: d.id2,
             timing: d.timing,
             trace: d.trace.is_some(),
@@ -318,11 +346,10 @@ impl Producer {
             Err(error) => return error,
         };
         let fence = metadata.take_fence();
-        let mode = metadata.mode().unwrap_or(self.mode);
         // A changed mode must reach the driver with this frame's output, and
         // a target rate can leave a frame without one.
-        let resample = mode == self.mode;
-        self.mode = mode;
+        let resample = !self.mode.update(metadata.mode());
+        let mode = self.mode.requested;
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
         self.live.token.begin_present();
         let marker = self.live.take_marker();
@@ -346,7 +373,7 @@ impl Producer {
             Err(error) => return self.fail(error),
         };
         call.hand_off();
-        let behind = turn.deadline.is_some() && behind(worker.depth(), mode);
+        let behind = turn.deadline.is_some() && behind(worker.depth(), self.mode.output());
         let within = turn.deadline.filter(|_| !behind);
         let plan = self.plan(count, set, &turn, within);
         let overlap = plan.released() || plan.resampled.is_some();
@@ -516,7 +543,7 @@ impl Producer {
             arrival: turn.arrival,
             set,
             sets: self.live.sets(),
-            fifo: ordered(self.mode),
+            fifo: ordered(self.mode.output()),
             published: self.published.clone(),
             source: turn.release.source,
             token: self.live.token.clone(),
@@ -555,6 +582,37 @@ fn ordered(mode: vk::PresentModeKHR) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_override_survives_game_mode_changes_in_both_directions() {
+        use vk::PresentModeKHR as Mode;
+        for (requested, forced) in [(Mode::MAILBOX, Mode::FIFO), (Mode::FIFO, Mode::MAILBOX)] {
+            let mut mode = PresentMode {
+                requested,
+                forced: Some(forced),
+            };
+            assert_eq!(ordered(mode.output()), forced == Mode::FIFO);
+            assert_eq!(behind(1, mode.output()), forced == Mode::MAILBOX);
+            assert!(mode.update(Some(Mode::IMMEDIATE)));
+            assert!(!mode.update(None));
+            assert!(!mode.update(Some(Mode::IMMEDIATE)));
+            assert_eq!(mode.requested, Mode::IMMEDIATE);
+            assert_eq!(mode.output(), forced);
+        }
+    }
+
+    #[test]
+    fn unforced_output_tracks_the_last_requested_mode() {
+        let mut mode = PresentMode {
+            requested: vk::PresentModeKHR::MAILBOX,
+            forced: None,
+        };
+        assert!(behind(1, mode.output()));
+        assert!(mode.update(Some(vk::PresentModeKHR::FIFO)));
+        assert!(!mode.update(None));
+        assert!(ordered(mode.output()));
+        assert!(!behind(1, mode.output()));
+    }
 
     #[test]
     fn an_early_present_at_a_full_gpu_keeps_its_generated_outputs() {

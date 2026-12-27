@@ -688,6 +688,44 @@ mod tests {
     }
 
     #[test]
+    fn trace_keeps_game_modes_separate_from_forced_output_modes() {
+        use super::super::trace::Trace;
+
+        for (forced, output) in [
+            (None, "immediate:1,mailbox:1"),
+            (Some(vk::PresentModeKHR::FIFO), "fifo:2"),
+        ] {
+            let (events, rx) = mpsc::sync_channel(8);
+            let mut trace = Trace::with_live(Live {
+                events: Some(events),
+                writer: None,
+            });
+            trace.set_output_mode_override(forced);
+            for mode in [MAILBOX, vk::PresentModeKHR::IMMEDIATE] {
+                trace.source_at(
+                    MS,
+                    Frame {
+                        mode,
+                        ..frame(0, 2)
+                    },
+                );
+                for generated in [1, 0] {
+                    let result = trace.present(1, generated, || vk::Result::SUCCESS);
+                    assert_eq!(result, vk::Result::SUCCESS);
+                }
+            }
+            let mut readings = Readings::default();
+            for event in rx.try_iter() {
+                readings.apply(event, MS);
+            }
+            let text = readings.snapshot(SECOND).unwrap();
+            assert!(text.contains(&format!(
+                "application_present_modes=immediate:1,mailbox:1 real_present_modes={output} generated_present_modes={output}\n"
+            )), "{text}");
+        }
+    }
+
+    #[test]
     fn snapshots_follow_the_busiest_swapchain_and_turn_idle() {
         let mut r = Readings {
             started: SECOND,

@@ -7,6 +7,8 @@ use crate::layer::{dmabuf::Export, surface::Timing};
 use ash::vk::{self, ImageUsageFlags as Usage, Result as Status};
 use std::{mem, ptr, slice, time::Duration};
 
+mod mesa;
+
 /// The formats in which the application may view its images.
 ///
 /// # Safety
@@ -44,6 +46,7 @@ pub(super) fn image_flags(app: &vk::SwapchainCreateInfoKHR<'_>) -> vk::ImageCrea
 #[derive(Clone)]
 pub(super) struct Queries {
     present: vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
+    mesa: Option<mesa::Override>,
     properties: Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
     physical: vk::PhysicalDevice,
     images: Option<vk::PFN_vkGetPhysicalDeviceImageFormatProperties2>,
@@ -64,8 +67,9 @@ impl Queries {
             let lookup = |name: &std::ffi::CStr| {
                 (instance.get_proc)(instance.handle, name.as_ptr()).ok_or(FAILED)
             };
-            Ok(Self {
+            let mut queries = Self {
                 physical,
+                mesa: None,
                 present: mem::transmute::<
                     unsafe extern "system" fn(),
                     vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
@@ -106,8 +110,31 @@ impl Queries {
                     unsafe extern "system" fn(),
                     vk::PFN_vkGetPhysicalDeviceImageFormatProperties,
                 >(lookup(c"vkGetPhysicalDeviceImageFormatProperties")?),
-            })
+            };
+            if let Ok(value) = std::env::var("MESA_VK_WSI_PRESENT_MODE") {
+                queries.mesa = mesa::Override::new(
+                    &value,
+                    || queries.driver().map(|(_, id)| id),
+                    || {
+                        mem::transmute::<
+                            vk::PFN_vkVoidFunction,
+                            Option<vk::PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>,
+                        >((instance.get_proc)(
+                            instance.handle,
+                            c"vkGetPhysicalDeviceSurfacePresentModesKHR".as_ptr(),
+                        ))
+                    },
+                );
+            }
+            Ok(queries)
         }
+    }
+
+    pub(super) fn output_mode_override(
+        &self,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+    ) -> Option<vk::PresentModeKHR> {
+        self.mesa?.resolve(self.physical, app)
     }
 
     pub(super) fn presentation(&self, surface: vk::SurfaceKHR, family: u32) -> Option<bool> {
@@ -136,15 +163,17 @@ impl Queries {
         timing.stage()
     }
 
-    pub(super) fn proprietary_nvidia(&self) -> bool {
-        let Some(query) = self.properties else {
-            return false;
-        };
+    fn driver(&self) -> Option<(u32, vk::DriverId)> {
+        let query = self.properties?;
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: the launcher checked Vulkan 1.2 for this device.
         unsafe { query(self.physical, &mut props) };
-        props.properties.vendor_id == 0x10de && driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY
+        Some((props.properties.vendor_id, driver.driver_id))
+    }
+
+    pub(super) fn proprietary_nvidia(&self) -> bool {
+        self.driver() == Some((0x10de, vk::DriverId::NVIDIA_PROPRIETARY))
     }
 
     /// How late the driver can end a wait at its deadline. NVIDIA's driver
@@ -394,6 +423,7 @@ mod tests {
         Queries {
             physical: vk::PhysicalDevice::null(),
             present,
+            mesa: None,
             properties: None,
             images: None,
             formats: None,

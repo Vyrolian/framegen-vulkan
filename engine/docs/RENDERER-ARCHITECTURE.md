@@ -25,6 +25,7 @@ The settings window and the `fgvk` command are the separate crate `engine/fgvk-u
 | Device creation, features and queue reservation | `dispatch/src/device.rs`, `features.rs`, `extensions.rs`, `queues.rs` | [Device](spec/layer.md#device) |
 | Which profile applies, and live changes | `config/src/identify.rs`, `dispatch/src/layer/settings.rs`, `policy/src/profile.rs` | [Configuration](spec/configuration.md) |
 | Whether a swapchain is managed, and building it | `dispatch/src/layer/swapchain/direct/factory.rs`, `support.rs`, `storage.rs` | [Swapchains](spec/swapchain.md) |
+| The game's requested mode and the mode used for output | `dispatch/src/layer/swapchain/direct/support/mesa.rs`, `batch/pipeline.rs` | [Mesa present mode overrides](spec/swapchain.md#mesa-present-mode-overrides) |
 | The game's images | `dispatch/src/images.rs`, `transport.rs` | [The game's images](spec/swapchain.md#the-games-images) |
 | One present, from the game's call on | `dispatch/src/layer/swapchain.rs`, then `swapchain/direct/batch/pipeline.rs` | [The frame path](spec/frame.md) |
 | Making the generated frames | `dispatch/src/layer/swapchain/direct/generation.rs`, `backend/src/context.rs` | [Making generated frames](spec/generation.md) |

@@ -48,13 +48,21 @@ Wine presents HDR as pass-through on native Wayland. The layer remembers for eac
 5. Call the driver. If it refuses the timing flag, try again without it. If the DMA-BUF route fails for any reason but a lost device, or if an unadvertised compute route fails with an initialization, format or feature error, try again with the next route. The game's old swapchain is only passed to the first try, because the call retires it.
 6. Allocate the game's images, copy resources and any generator exchange images, source commands and timeline. If that fails, destroy the lower swapchain and return the error, or try the next route. The initial Sleet context can wait for the [first source](generation.md#starting-the-generator).
 
-The lower swapchain keeps the game's image count, extent, format, mode and colour space.
+The lower swapchain request keeps the game's image count, extent, format, mode and colour space.
 
 Images of a swapchain with mutable format can be viewed in other formats, for example as UNORM and as sRGB. DXVK does so for D3D11 games. The game's images then have the flags `MUTABLE_FORMAT` and `EXTENDED_USAGE` and the game's list of view formats, which is what the driver gives its own swapchain images. The support queries for the added transfer usage use the same flags.
 
 Every image that the layer allocates on the swapchain's device has memory of its own. If `VkMemoryDedicatedRequirements` says that the driver prefers or requires a dedicated allocation, the allocation names the image (`VkMemoryDedicatedAllocateInfo`). NVIDIA prefers it for images of 1280×720 and more that are drawn into, and only then clears them as fast as its own swapchain images.
 
 The game gets as many images as it asked for. With a target rate on the even grid (`FGVK_TARGET_GRID=1`) it gets one more, up to eight, because a real frame then keeps its image longer.
+
+### Mesa present mode overrides
+
+On a recognised Mesa driver the layer reads `MESA_VK_WSI_PRESENT_MODE` when it builds the device's support queries. It accepts Mesa's lower-case values `fifo`, `relaxed`, `mailbox` and `immediate`. For each managed driver-backed swapchain it checks the requested override against the modes of that surface. The game can declare a smaller set for switching modes during presentation.
+
+The worker uses the supported override for the lifetime of the swapchain. When the surface lacks the requested mode, Mesa keeps the initial application mode and still suppresses later switches, so the worker also keeps that initial mode. If the driver or setting is unknown, or the query is unavailable, incomplete or fails, the worker follows the application's mode. Direct DMA-BUF output bypasses Mesa's presentation code and always follows the application.
+
+The layer passes the original mode and the game's changes through to the driver. This keeps mode validation and the application's image count requirements intact. The [live readings](diagnostics.md#live-readings) distinguish the application and output modes.
 
 ## Output routes
 

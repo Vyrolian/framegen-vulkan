@@ -566,6 +566,7 @@ impl Scheduled {
         state: &State,
         handle: vk::SwapchainKHR,
         mode: vk::PresentModeKHR,
+        forced: Option<vk::PresentModeKHR>,
     ) -> Self {
         self.trace = direct.trace.is_some();
         self.direct = direct
@@ -576,7 +577,7 @@ impl Scheduled {
         let shared = direct.owner.families.caller;
         let ids = shared.then(|| state.ids.track(handle));
         if let Some(ids) = &ids {
-            let producer = Producer::take(&mut direct, mode, ids.clone());
+            let producer = Producer::take(&mut direct, mode, ids.clone(), forced);
             self.producer = Some(Box::new(producer));
         }
         self.group = Some(Box::new(Group {

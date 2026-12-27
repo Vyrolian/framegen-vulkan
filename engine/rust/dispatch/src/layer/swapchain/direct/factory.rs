@@ -500,7 +500,23 @@ impl Factory {
                 return Err(error);
             }
         };
-        let trace = state.origins.trace(app.surface);
+        // Direct DMA-BUF commits bypass Mesa's WSI. Only a driver-backed
+        // swapchain can have a different mode below the layer.
+        let forced = if self.transport().is_none() {
+            self.support.output_mode_override(app)
+        } else {
+            None
+        };
+        if let Some(output) = forced {
+            log!(
+                "framegen-vulkan: Mesa WSI present mode override application={:?} output={output:?}",
+                app.present_mode
+            );
+        }
+        let mut trace = state.origins.trace(app.surface);
+        if let Some(trace) = &mut trace {
+            trace.set_output_mode_override(forced);
+        }
         let reflex = state.reflex.track(
             self.device.handle(),
             handle,
@@ -557,7 +573,7 @@ impl Factory {
         };
         let route = match schedule {
             Some(schedule) => {
-                Route::Scheduled(schedule.attach(direct, state, handle, app.present_mode))
+                Route::Scheduled(schedule.attach(direct, state, handle, app.present_mode, forced))
             }
             None => Route::Single(Box::new(direct)),
         };
