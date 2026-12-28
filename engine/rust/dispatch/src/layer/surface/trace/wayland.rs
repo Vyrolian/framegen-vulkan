@@ -241,8 +241,8 @@ impl Dispatch<WpPresentationFeedback, Request> for State {
                 })
             }
             wp_presentation_feedback::Event::Discarded => {
-                if let (Some(live), Some(_)) = (&state.live, request.tag) {
-                    live.send(Event::Discarded(request.live.id));
+                if let (Some(live), Some(tag)) = (&state.live, request.tag) {
+                    live.send(Event::Discarded(tag, request.live.id));
                 }
                 request.tag.map(Record::Discarded)
             }

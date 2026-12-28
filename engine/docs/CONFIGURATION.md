@@ -155,7 +155,9 @@ log_gpu_cost = 0
 
 **Live readings** work with the Rust renderer. **Capture analyzer** reads only pacing logs from before 2.0.0, when the renderer was written in C++.
 
-Enable **Live readings** under **Live** before starting a game to see FPS, skipped frames, presentation modes, and latency as feedback becomes available. On native Wayland the window shows latency averages for the session and the last five seconds, starting at the game's simulation marker when available or its Vulkan present call otherwise. Both reset on a frame-generation mode change. See [Collect diagnostics](COLLECT_DIAGNOSTICS.md#lightweight-minecraft-pacing-capture) for how those timings are measured.
+Enable **Live readings** under **Live** before starting a game. **Session** and **Last 5 s** compare game and displayed FPS, frame timing, real-frame latency, GPU copy time, lost frames and direct scanout. The panel retains the game's requested mode and the real and generated output modes. Timing rows show the median, p95 and p99. Hover over a row for its definition.
+
+On native Wayland, a real frame's latency starts at its Reflex simulation marker when available or its Vulkan present call otherwise. A dash means no valid samples. GPU copy timings use supported output queues and do not require a saved log. A new swapchain or a change in frame-generation mode starts fresh readings. See [Collect diagnostics](COLLECT_DIAGNOSTICS.md#lightweight-minecraft-pacing-capture) for the measurement details.
 
 The logging switches default to 0 and take only 0 or 1. Enable **Pacing log** under **Logging** in `fgvk`, then restart the game. **Capture analyzer** opens the most recent capture when expanded. Choose another capture or enter a file path to inspect it. The report shows base FPS, latency, output spacing, GPU times when recorded, and presentation issues for each stretch of matching settings. Enter a start and end in seconds from the beginning of the capture to focus on gameplay or a benchmark. Captures are saved in `~/fgvk-logs`, with `${TMPDIR:-/tmp}` as the fallback. Values explicitly set in the game's launch options take priority over the corresponding switches.
 

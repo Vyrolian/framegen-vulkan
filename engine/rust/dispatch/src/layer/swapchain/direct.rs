@@ -218,7 +218,12 @@ impl Direct {
                 2
             };
             d.wait_for_fences(&fences[..count], true, TIMEOUT)?;
-            if let (Some(gpu), Some(trace)) = (&mut self.resources.gpu, &self.trace) {
+            let queries = self
+                .resources
+                .gpu
+                .as_mut()
+                .filter(|q| q.measures(slot.generated));
+            if let (Some(gpu), Some(trace)) = (queries, &self.trace) {
                 gpu.collect(d, self.drained, trace);
             }
             if let Some(readback) = &slot.readback {
@@ -284,7 +289,11 @@ impl Direct {
         }
         let recording = Recording {
             device: d,
-            gpu: self.resources.gpu.as_ref(),
+            gpu: self
+                .resources
+                .gpu
+                .as_ref()
+                .filter(|q| q.measures(generated)),
             transfer: self.resources.transfer.as_ref(),
             foreign: self
                 .resources

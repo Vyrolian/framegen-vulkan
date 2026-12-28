@@ -138,6 +138,7 @@ impl Capture {
         let observer = observer.filter(|_| capture || live.is_some());
         Some(Trace {
             context: NEXT.fetch_add(1, Relaxed),
+            log_gpu: Trace::log_gpu(),
             sink,
             live,
             observer,
@@ -367,6 +368,7 @@ impl Trace {
 
 #[cfg_attr(test, derive(Default))]
 pub(in crate::layer) struct Trace {
+    log_gpu: bool,
     sink: Option<Arc<Sink>>,
     live: Option<Arc<Live>>,
     observer: Option<Arc<Mutex<Observer>>>,
@@ -397,6 +399,10 @@ impl Trace {
     }
 
     pub(in crate::layer) fn gpu_enabled() -> bool {
+        Self::log_gpu() || std::env::var_os("FGVK_LIVE_READINGS").is_some_and(|v| v == "1")
+    }
+
+    pub(in crate::layer) fn log_gpu() -> bool {
         enabled("FGVK_PACING_PROFILE") && enabled("FGVK_PACING_PROFILE_GPU_SPLIT")
     }
 
@@ -448,6 +454,17 @@ impl Trace {
     }
 
     pub(in crate::layer) fn gpu(&self, ordinal: u64, ticks: [u64; 2], period: f32) {
+        if let Some(live) = &self.live {
+            live.send(Event::Copy {
+                context: self.context,
+                ordinal,
+                ticks,
+                period,
+            });
+        }
+        if !self.log_gpu {
+            return;
+        }
         self.record(Record::Gpu {
             context: self.context,
             ordinal,
@@ -511,7 +528,7 @@ impl Trace {
         let result = call();
         let output_mode = self.output_mode_override.unwrap_or(self.application_mode);
         if let Some(live) = &self.live {
-            live.send(Event::Output(tag, output_mode));
+            live.send(Event::Output(tag, output_mode, start));
         }
         self.record(Record::Output(
             tag,

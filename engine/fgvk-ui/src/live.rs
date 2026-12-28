@@ -2,6 +2,8 @@
 //! is also shared with the capture analyzer.
 
 mod parse;
+mod stats;
+pub use stats::Reading;
 #[cfg(test)]
 mod tests;
 
@@ -53,6 +55,7 @@ pub enum View {
 #[derive(Debug, PartialEq)]
 pub enum Row {
     Text(String),
+    Table(Vec<Reading>),
     /// A reading with no records in its window: it names the checkbox that writes them.
     Needs {
         reading: &'static str,
@@ -64,6 +67,13 @@ impl fmt::Display for Row {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Row::Text(text) => f.write_str(text),
+            Row::Table(rows) => {
+                writeln!(f, "Reading | Session | Last 5 s")?;
+                for row in rows {
+                    writeln!(f, "{} | {} | {}", row.label, row.session, row.recent)?;
+                }
+                Ok(())
+            }
             Row::Needs { reading, checkbox } => write!(f, "{reading}: needs \"{checkbox}\""),
         }
     }
@@ -125,12 +135,24 @@ impl Follower {
         if snapshot.len() as u64 > MAX_SNAPSHOT || !snapshot.ends_with('\n') {
             return None;
         }
+        Self::decode(&snapshot)
+    }
+
+    fn decode(snapshot: &str) -> Option<(bool, View)> {
         let mut readings = Readings::default();
+        let mut periods = [None, None];
+        let mut invalid = false;
         let mut simulation = Latency::default();
         let mut application = Latency::default();
         let mut idle = false;
         for line in snapshot.lines().filter(|line| line.len() <= MAX_LINE) {
-            if let Some(record) = parse_line(line) {
+            if line.starts_with("fgvk-live-stats version=1 ") {
+                if let Some((index, period)) = stats::parse(line) {
+                    invalid |= periods[index].replace(period).is_some();
+                } else {
+                    invalid = true;
+                }
+            } else if let Some(record) = parse_line(line) {
                 readings.apply(record);
             } else if let Some(values) =
                 line.strip_prefix("fgvk-live-latency version=2 simulation ")
@@ -142,6 +164,20 @@ impl Follower {
                 application = parse_latency(values).unwrap_or_default();
             } else if line == "fgvk-live-idle" {
                 idle = true;
+            }
+        }
+        if let [Some(session), Some(recent)] = periods {
+            if !invalid
+                && session.context == recent.context
+                && (idle || readings.context == Some(session.context))
+            {
+                let mut rows = vec![if idle {
+                    Row::Text("Waiting for frames".into())
+                } else {
+                    readings.latest.as_ref()?.modes()
+                }];
+                rows.push(stats::rows([session, recent], simulation, application));
+                return Some((idle, View::Readings(rows)));
             }
         }
         let mut rows = if idle {
@@ -338,6 +374,15 @@ struct Summary {
     generated_modes: String,
 }
 
+impl Summary {
+    fn modes(&self) -> Row {
+        Row::Text(format!(
+            "Game: {} · Real: {} · Generated: {}",
+            self.game_modes, self.real_modes, self.generated_modes
+        ))
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 struct WaylandKey {
     pid: u64,
@@ -519,10 +564,7 @@ impl Readings {
         let mut rows = Vec::new();
         match &self.latest {
             Some(summary) => {
-                rows.push(Row::Text(format!(
-                    "Game: {} · Real: {} · Generated: {}",
-                    summary.game_modes, summary.real_modes, summary.generated_modes
-                )));
+                rows.push(summary.modes());
                 if let Some(on) = summary.internal_images {
                     rows.push(Row::Text(format!(
                         "Internal images: {}",

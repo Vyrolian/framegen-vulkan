@@ -580,3 +580,89 @@ fn log_directory_follows_the_layer_rules() {
     assert_eq!(log_directory(with("")), PathBuf::from("/tmp"));
     assert_eq!(log_directory(|_| None), PathBuf::from("/tmp"));
 }
+
+const STATS: &str = "fgvk-live-stats version=1 context=17 session game=85.41 shown=171.00 output=171.02 lost=0 skipped=3 scanout=98.0 vsync=2.0 midpoint=50,223,387 gap=90,500,1030 simulation=29600,35900,37800 application=24000,30000,33300 copy=197,249,351 multi=-";
+const RECENT: &str = "fgvk-live-stats version=1 context=17 recent game=81.99 shown=164.00 output=164.01 lost=0 skipped=1 scanout=100.0 vsync=0.0 midpoint=55,288,410 gap=80,488,1111 simulation=19700,29000,37000 application=14000,20000,21000 copy=109,200,333 multi=-";
+
+fn panel(session: &str, recent: &str) -> Vec<Row> {
+    let s = format!(
+        "{session}\n{recent}\n{}\n",
+        summary_line(17, 85, 2, "mailbox:85")
+    );
+    let (false, View::Readings(rows)) = Follower::decode(&s).unwrap() else {
+        panic!()
+    };
+    rows
+}
+
+#[test]
+fn stats_match_the_session_and_recent_readings() {
+    let rows = panel(STATS, RECENT);
+    let [Row::Text(mode), Row::Table(table)] = rows.as_slice() else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(
+        mode,
+        "Game: mailbox · Real: immediate · Generated: immediate"
+    );
+    for (label, a, b) in [
+        ("Game FPS", "85.41", "81.99"),
+        ("Displayed FPS", "171.00", "164.00"),
+        ("Midpoint error — median", "50 µs", "55 µs"),
+        ("Midpoint error — p95", "223 µs", "288 µs"),
+        ("Midpoint error — p99", "387 µs", "410 µs"),
+        ("Real frame gap change — p99", "1.03 ms", "1.11 ms"),
+        ("Simulation latency — median", "29.6 ms", "19.7 ms"),
+        ("Real GPU copy — median", "0.197 ms", "0.109 ms"),
+        ("Real GPU copy — p95", "0.249 ms", "0.200 ms"),
+        ("Real GPU copy — p99", "0.351 ms", "0.333 ms"),
+        ("Direct scanout", "98%", "100%"),
+        ("Lost frames", "0", "0"),
+        ("Skipped generation", "3", "1"),
+    ] {
+        let r = table.iter().find(|r| r.label == label).unwrap();
+        assert_eq!((r.session.as_str(), r.recent.as_str()), (a, b), "{label}");
+    }
+    assert!(table
+        .iter()
+        .all(|r| !r.label.starts_with("Present latency")));
+}
+
+#[test]
+fn stats_require_both_periods_from_one_context() {
+    for broken in [
+        RECENT.replace("context=17", "context=1"),
+        RECENT.replace("81.99", "NaN"),
+        RECENT.replace("100.0", "101.0"),
+        RECENT.replace("55,288,410", "400,2,1"),
+        RECENT.replace("recent", "session"),
+        RECENT.replace("version=1", "version=2"),
+        format!("{RECENT}\n{RECENT}"),
+        String::new(),
+    ] {
+        let rows = panel(STATS, &broken);
+        assert!(rows.iter().all(|r| !matches!(r, Row::Table(_))), "{broken}");
+        assert!(rows.iter().any(|r| r.to_string().contains("mailbox")));
+    }
+}
+
+#[test]
+fn stats_keep_latency_origins_separate_and_show_missing_as_unknown() {
+    let recent = RECENT
+        .replace("simulation=19700,29000,37000", "simulation=-")
+        .replace("copy=109,200,333", "copy=-")
+        .replace("shown=164.00", "shown=-")
+        .replace("lost=0", "lost=-");
+    let rows = panel(STATS, &recent);
+    let text = rows.last().unwrap().to_string();
+    for row in [
+        "Simulation latency — median | 29.6 ms | —",
+        "Present latency — median | 24.0 ms | 14.0 ms",
+        "Real GPU copy — median | 0.197 ms | —",
+        "Displayed FPS | 171.00 | —",
+        "Submitted FPS | 171.02 | 164.01",
+        "Lost frames | 0 | —",
+    ] {
+        assert!(text.contains(row), "{text}");
+    }
+}

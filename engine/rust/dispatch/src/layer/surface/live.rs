@@ -16,7 +16,9 @@ use std::{
 };
 
 mod folder;
+mod stats;
 use folder::Folder;
+use stats::Stats;
 
 const SECOND: u64 = 1_000_000_000;
 /// The panel compares a window with the one before it.
@@ -99,7 +101,13 @@ pub(super) enum Event {
     },
     Source(Tag, Frame),
     Identify(Tag, Frame),
-    Output(Tag, vk::PresentModeKHR),
+    Output(Tag, vk::PresentModeKHR, u64),
+    Copy {
+        context: u64,
+        ordinal: u64,
+        ticks: [u64; 2],
+        period: f32,
+    },
     Skipped(Tag, usize, Skip),
     Requested(Tag, u64),
     Presented {
@@ -109,7 +117,7 @@ pub(super) enum Event {
         refresh: u32,
         flags: u32,
     },
-    Discarded(u64),
+    Discarded(Tag, u64),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -160,6 +168,7 @@ struct Latency {
     first: u64,
     markers: [Marker; HISTORY],
     sources: [Source; HISTORY],
+    stats: Stats,
     session: [Mean; 4],
     recent: [Mean; 4],
     samples: VecDeque<(u64, f64, usize)>,
@@ -173,6 +182,7 @@ impl Default for Latency {
             first: 0,
             markers: [Marker::default(); HISTORY],
             sources: [Source::default(); HISTORY],
+            stats: Stats::default(),
             session: Default::default(),
             recent: Default::default(),
             samples: VecDeque::new(),
@@ -182,6 +192,9 @@ impl Default for Latency {
 
 impl Latency {
     fn mode(&mut self, context: u64, first: u64, multiplier: usize) {
+        if self.context != context || self.multiplier != Some(multiplier) {
+            self.stats = Stats::default();
+        }
         if self.multiplier != Some(multiplier) {
             self.session = Default::default();
             self.recent = Default::default();
@@ -265,6 +278,9 @@ impl Latency {
     }
 
     fn add(&mut self, now: u64, series: usize, ns: f64) {
+        if matches!(series, SIMULATION | APPLICATION) {
+            self.stats.latency(now, series == SIMULATION, ns);
+        }
         if self.samples.len() == ROLLING {
             self.pop();
         }
@@ -388,6 +404,13 @@ struct Readings {
 }
 
 impl Readings {
+    fn stats(&mut self, tag: Tag) -> Option<&mut Stats> {
+        self.latencies
+            .iter_mut()
+            .find(|l| l.context == tag.context && tag.source >= l.first)
+            .map(|l| &mut l.stats)
+    }
+
     fn source(&mut self, tag: Tag, frame: Frame) {
         let mut latency = self
             .latencies
@@ -452,12 +475,18 @@ impl Readings {
             Event::Identify(tag, frame) => self.source(tag, frame),
             Event::Source(tag, frame) => {
                 self.source(tag, frame);
+                if let Some(stats) = self.stats(tag) {
+                    stats.game(now, frame.entered);
+                }
                 let window = self.window(tag.context);
                 window.sources += 1;
                 window.multiplier = frame.multiplier;
                 window.application[mode_slot(frame.mode)] += 1;
             }
-            Event::Output(tag, mode) => {
+            Event::Output(tag, mode, started) => {
+                if let Some(stats) = self.stats(tag) {
+                    stats.output(now, tag, started);
+                }
                 let window = self.window(tag.context);
                 window.outputs += 1;
                 let slot = mode_slot(mode);
@@ -467,15 +496,33 @@ impl Readings {
                     window.generated[slot] += 1;
                 }
             }
+            Event::Copy {
+                context,
+                ordinal,
+                ticks,
+                period,
+            } => {
+                if let Some(l) = self.latencies.iter_mut().find(|l| l.context == context) {
+                    l.stats.copy(now, ordinal, ticks, period);
+                }
+            }
             Event::Skipped(tag, count, reason) => {
+                if let Some(stats) = self.stats(tag) {
+                    stats.skipped(now, count);
+                }
                 self.window(tag.context).skipped[reason as usize] += count as u64;
             }
-            Event::Requested(tag, id) => self.line(format_args!(
-                "event=request feedback={id} context={} source={} generated={}",
-                tag.context,
-                tag.source,
-                u8::from(tag.generated != 0)
-            )),
+            Event::Requested(tag, id) => {
+                if let Some(stats) = self.stats(tag) {
+                    stats.request(now, tag, id);
+                }
+                self.line(format_args!(
+                    "event=request feedback={id} context={} source={} generated={}",
+                    tag.context,
+                    tag.source,
+                    u8::from(tag.generated != 0)
+                ));
+            }
             Event::Presented {
                 tag,
                 request,
@@ -485,6 +532,7 @@ impl Readings {
             } => {
                 if let Some(latency) = self.latencies.iter_mut().find(|l| l.context == tag.context)
                 {
+                    latency.stats.feedback(now, request.id, Some((at, flags)));
                     latency.presented(tag, request, at, now);
                 }
                 self.line(format_args!(
@@ -492,7 +540,12 @@ impl Readings {
                     request.id
                 ));
             }
-            Event::Discarded(id) => self.line(format_args!("event=discarded feedback={id}")),
+            Event::Discarded(tag, id) => {
+                if let Some(stats) = self.stats(tag) {
+                    stats.feedback(now, id, None);
+                }
+                self.line(format_args!("event=discarded feedback={id}"));
+            }
         }
     }
 
@@ -524,6 +577,7 @@ impl Readings {
             .find(|l| l.context == self.selected)
         {
             latency.write(&mut out, now);
+            latency.stats.write(&mut out, now, self.selected);
         } else {
             Latency::default().write(&mut out, now);
         }
@@ -726,6 +780,37 @@ mod tests {
     }
 
     #[test]
+    fn live_only_queries_follow_real_ordinals_and_reset_at_generation_changes() {
+        use super::super::trace::Trace;
+        let (events, rx) = mpsc::sync_channel(32);
+        let mut trace = Trace::with_live(Live {
+            events: Some(events),
+            writer: None,
+        });
+        trace.source_at(MS, frame(0, 2));
+        let success = vk::Result::SUCCESS;
+        assert_eq!(trace.present(1, 1, || success), success);
+        assert_eq!(trace.present(2, 0, || success), success);
+        trace.source_at(2 * MS, frame(0, 2));
+        assert_eq!(trace.present(3, 0, || success), success);
+        trace.gpu(1, [0, 1_000_000], 1.);
+        trace.gpu(2, [100, 100_100], 2.);
+        let mut readings = Readings::default();
+        for event in rx.try_iter() {
+            readings.apply(event, SECOND);
+        }
+        let text = readings.snapshot(SECOND).unwrap();
+        assert_eq!(text.matches("copy=200,200,200").count(), 2);
+        trace.source_at(3 * MS, frame(0, 0));
+        trace.gpu(3, [0, 1_000_000], 1.);
+        for event in rx.try_iter() {
+            readings.apply(event, 2 * SECOND);
+        }
+        let text = readings.snapshot(2 * SECOND).unwrap();
+        assert_eq!(text.matches("copy=-").count(), 2);
+    }
+
+    #[test]
     fn snapshots_follow_the_busiest_swapchain_and_turn_idle() {
         let mut r = Readings {
             started: SECOND,
@@ -734,8 +819,8 @@ mod tests {
         assert!(r.snapshot(2 * SECOND).is_none());
         for source in 1..=3 {
             r.apply(Event::Source(tag(5, source, 0), frame(0, 2)), 0);
-            r.apply(Event::Output(tag(5, source, 1), MAILBOX), 0);
-            r.apply(Event::Output(tag(5, source, 0), MAILBOX), 0);
+            r.apply(Event::Output(tag(5, source, 1), MAILBOX, 0), 0);
+            r.apply(Event::Output(tag(5, source, 0), MAILBOX, 0), 0);
         }
         r.apply(Event::Source(tag(6, 1, 0), frame(0, 2)), 0);
         r.apply(
@@ -759,7 +844,7 @@ mod tests {
         );
         r.apply(Event::Skipped(tag(5, 3, 0), 1, Skip::Replaced), 0);
         r.apply(Event::Requested(tag(5, 3, 1), 40), 0);
-        r.apply(Event::Discarded(40), 0);
+        r.apply(Event::Discarded(tag(5, 3, 1), 40), 0);
         let text = r.snapshot(3 * SECOND).unwrap();
         assert!(text.contains("simulation real 6.0000 6.0000"), "{text}");
         assert!(text.contains("context=5 ") && !text.contains("context=6 "));

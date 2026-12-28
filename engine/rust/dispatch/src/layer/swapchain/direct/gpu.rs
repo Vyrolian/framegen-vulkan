@@ -13,6 +13,7 @@ use std::{
 #[derive(Clone, Copy)]
 pub(super) struct Clock {
     period: f32,
+    include_generated: bool,
     calibrate: Option<vk::PFN_vkGetCalibratedTimestampsKHR>,
 }
 
@@ -37,6 +38,15 @@ impl Clock {
             let period = props.limits.timestamp_period;
             if !period.is_finite() || period <= 0.0 {
                 return None;
+            }
+            // Live needs only the elapsed ticks. Host calibration belongs
+            // to detailed copy logging and would add an extra driver call.
+            if !Trace::log_gpu() {
+                return Some(Self {
+                    period,
+                    include_generated: false,
+                    calibrate: None,
+                });
             }
             let calibrate = [
                 (
@@ -70,7 +80,11 @@ impl Clock {
                     vk::PFN_vkGetCalibratedTimestampsKHR,
                 >(sample))
             });
-            Some(Self { period, calibrate })
+            Some(Self {
+                period,
+                include_generated: true,
+                calibrate,
+            })
         }
     }
 
@@ -107,6 +121,12 @@ pub(super) struct Queries {
 }
 
 impl Queries {
+    /// Live shows only real copies. A detailed capture also records generated
+    /// ones. The same choice gates command recording and the eventual read.
+    pub(super) fn measures(&self, generated: bool) -> bool {
+        !generated || self.clock.include_generated
+    }
+
     pub(super) unsafe fn new(
         handles: &mut Handles,
         device: &ash::Device,
