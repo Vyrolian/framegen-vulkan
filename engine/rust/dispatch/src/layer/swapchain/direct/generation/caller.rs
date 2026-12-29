@@ -4,7 +4,8 @@
 //! Borrowed only during vkQueuePresentKHR. No caller queue or binary wait
 //! array is retained by the presentation worker.
 use super::{super::first::Written, vk, First};
-use crate::transport::retry_allocation;
+use crate::transport::{retry_allocation, with_waits};
+use std::slice;
 
 pub(in crate::layer::swapchain::direct) struct Caller<'a> {
     pub queue: vk::Queue,
@@ -31,52 +32,19 @@ impl Caller<'_> {
         previous: u64,
         signal: u64,
     ) -> vk::Result {
-        const ALL: vk::PipelineStageFlags = vk::PipelineStageFlags::ALL_COMMANDS;
-        let extra = [(timeline, previous), self.reuse];
-        let n = self.waits.len() + extra.iter().filter(|(_, value)| *value != 0).count();
-        if n > u32::MAX as usize {
-            return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
-        }
-        let mut semaphores = [vk::Semaphore::null(); 4];
-        let mut values = [0u64; 4];
-        let mut spill = (Vec::new(), Vec::new(), Vec::new());
-        let (semaphores, values, stages) = if n <= 4 {
-            (&mut semaphores[..n], &mut values[..n], &[ALL; 4][..n])
-        } else {
-            if spill.0.try_reserve_exact(n).is_err()
-                || spill.1.try_reserve_exact(n).is_err()
-                || spill.2.try_reserve_exact(n).is_err()
-            {
-                return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
-            }
-            spill.0.resize(n, vk::Semaphore::null());
-            spill.1.resize(n, 0u64);
-            spill.2.resize(n, ALL);
-            (
-                spill.0.as_mut_slice(),
-                spill.1.as_mut_slice(),
-                spill.2.as_slice(),
-            )
-        };
-        semaphores[..self.waits.len()].copy_from_slice(self.waits);
-        for (i, (handle, value)) in extra.into_iter().filter(|(_, v)| *v != 0).enumerate() {
-            semaphores[self.waits.len() + i] = handle;
-            values[self.waits.len() + i] = value;
-        }
-        let signals = [timeline];
-        let commands = [command];
-        let mut times = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(values)
-            .signal_semaphore_values(std::slice::from_ref(&signal));
-        let submit = vk::SubmitInfo::default()
-            .push_next(&mut times)
-            .wait_semaphores(semaphores)
-            .wait_dst_stage_mask(stages)
-            .command_buffers(&commands)
-            .signal_semaphores(&signals);
-        // SAFETY: the caller owns this validated graphics queue. Both reuse
-        // values have already been submitted. All wait arrays remain live.
-        let status = retry_allocation(|| unsafe { lower(self.queue, 1, &submit, fence) });
+        let own = [(timeline, previous), self.reuse].map(|p| Some(p).filter(|p| p.1 != 0));
+        let status = with_waits(self.waits, own, |request, values| {
+            let mut times = vk::TimelineSemaphoreSubmitInfo::default()
+                .wait_semaphore_values(values)
+                .signal_semaphore_values(slice::from_ref(&signal));
+            let submit = request
+                .push_next(&mut times)
+                .command_buffers(slice::from_ref(&command))
+                .signal_semaphores(slice::from_ref(&timeline));
+            // SAFETY: the caller owns this validated graphics queue. Both reuse
+            // values have already been submitted. All wait arrays remain live.
+            retry_allocation(|| unsafe { lower(self.queue, 1, &submit, fence) })
+        });
         if status == vk::Result::SUCCESS {
             self.accepted = Some((timeline, signal));
         }
@@ -88,7 +56,7 @@ impl Caller<'_> {
 mod tests {
     use super::*;
     use ash::vk::Handle;
-    use std::{cell::RefCell, slice};
+    use std::cell::RefCell;
 
     type Observed = (u64, Vec<u64>, Vec<u64>);
     thread_local! {

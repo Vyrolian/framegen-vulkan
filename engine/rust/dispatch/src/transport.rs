@@ -35,6 +35,48 @@ pub(crate) fn retry_allocation(mut send: impl FnMut() -> Status) -> Status {
     }
 }
 
+/// A submission that waits for the application's binary semaphores and then for
+/// the layer's own points, each at the whole pipeline. The callback gets it
+/// with the value of every wait, zero for a binary one. The arrays only live
+/// during the call.
+pub(crate) fn with_waits(
+    binaries: &[vk::Semaphore],
+    own: [Option<(vk::Semaphore, u64)>; 2],
+    submit: impl FnOnce(vk::SubmitInfo<'_>, &[u64]) -> Status,
+) -> Status {
+    const INLINE: usize = 4;
+    const ALL: vk::PipelineStageFlags = vk::PipelineStageFlags::ALL_COMMANDS;
+    let own = own.into_iter().flatten();
+    let n = binaries.len() + own.clone().count();
+    let (mut handles, mut values) = ([vk::Semaphore::null(); INLINE], [0; INLINE]);
+    let mut spill = (Vec::new(), Vec::new(), Vec::new());
+    let (handles, values, stages) = if n <= INLINE {
+        (&mut handles[..n], &mut values[..n], &[ALL; INLINE][..n])
+    } else {
+        if n > u32::MAX as usize
+            || spill.0.try_reserve_exact(n).is_err()
+            || spill.1.try_reserve_exact(n).is_err()
+            || spill.2.try_reserve_exact(n).is_err()
+        {
+            return OOM;
+        }
+        spill.0.resize(n, vk::Semaphore::null());
+        spill.1.resize(n, 0);
+        spill.2.resize(n, ALL);
+        (&mut spill.0[..], &mut spill.1[..], &spill.2[..])
+    };
+    let (given, points) = handles.split_at_mut(binaries.len());
+    given.copy_from_slice(binaries);
+    let points = points.iter_mut().zip(&mut values[binaries.len()..]);
+    for ((handle, value), point) in points.zip(own) {
+        (*handle, *value) = point;
+    }
+    let request = vk::SubmitInfo::default()
+        .wait_semaphores(handles)
+        .wait_dst_stage_mask(stages);
+    submit(request, values)
+}
+
 pub struct Commands {
     pub timeline: Timeline,
     pub submit: vk::PFN_vkQueueSubmit,
@@ -401,74 +443,36 @@ impl Job {
             if release == vk::Semaphore::null() {
                 return FAILED;
             }
-            let n =
-                waits.len() + usize::from(target.is_some()) + usize::from(self.source.is_some());
-            if n > u32::MAX as usize {
-                return OOM;
-            }
-            let mut local = [vk::Semaphore::null(); 3];
-            let mut extra = Vec::new();
-            let mut extra_stages = Vec::new();
-            let mut extra_values = Vec::new();
-            let stages = [vk::PipelineStageFlags::ALL_COMMANDS; 3];
-            let mut local_values = [0u64; 3];
-            let (all_waits, stages, wait_values) = if n <= 3 {
-                (&mut local[..n], &stages[..n], &mut local_values[..n])
-            } else {
-                if extra.try_reserve_exact(n).is_err()
-                    || extra_stages.try_reserve_exact(n).is_err()
-                    || extra_values.try_reserve_exact(n).is_err()
-                {
-                    return OOM;
-                }
-                extra.resize(n, vk::Semaphore::null());
-                extra_stages.resize(n, vk::PipelineStageFlags::ALL_COMMANDS);
-                extra_values.resize(n, 0u64);
-                (
-                    extra.as_mut_slice(),
-                    extra_stages.as_slice(),
-                    extra_values.as_mut_slice(),
-                )
-            };
-            all_waits[..waits.len()].copy_from_slice(waits);
-            if let Some((semaphore, value)) = self.source {
-                all_waits[n - 1] = semaphore;
-                wait_values[n - 1] = value;
-            }
-            let mut signals = [vk::Semaphore::null(), release];
-            let values = [0, value];
+            // A release alone has no copy to signal.
+            let copied = target.as_ref().map(|t| t.copied);
+            let (signals, values) = ([copied.unwrap_or_default(), release], [0, value]);
+            let start = usize::from(copied.is_none());
             let command = target.as_ref().map(|t| t.command);
-            let start = if let Some(t) = &target {
-                all_waits[waits.len()] = t.acquired;
-                signals[0] = t.copied;
-                0
-            } else {
-                1
-            };
-            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
-                .wait_semaphore_values(wait_values)
-                .signal_semaphore_values(&values[start..]);
-            let request = vk::SubmitInfo::default()
-                .wait_semaphores(all_waits)
-                .wait_dst_stage_mask(stages)
-                .command_buffers(command.as_slice())
-                .signal_semaphores(&signals[start..])
-                .push_next(&mut timeline);
-            let submit = pool.commands.submit;
-            // SAFETY: all submitted arrays remain live through the lower
-            // call. Each lane always uses the same queue and timeline.
-            let send = || unsafe {
-                match lane {
-                    Lane::Private => pool.private.submit(submit, &request, fence),
-                    Lane::Call => submit(pool.caller.unwrap(), 1, &request, fence),
-                    Lane::Copy => pool.private.submit_copy(submit, &request, fence),
+            let acquired = target.as_ref().map(|t| (t.acquired, 0));
+            with_waits(waits, [acquired, self.source], |request, wait_values| {
+                let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                    .wait_semaphore_values(wait_values)
+                    .signal_semaphore_values(&values[start..]);
+                let request = request
+                    .command_buffers(command.as_slice())
+                    .signal_semaphores(&signals[start..])
+                    .push_next(&mut timeline);
+                let submit = pool.commands.submit;
+                // SAFETY: all submitted arrays remain live through the lower
+                // call. Each lane always uses the same queue and timeline.
+                let send = || unsafe {
+                    match lane {
+                        Lane::Private => pool.private.submit(submit, &request, fence),
+                        Lane::Call => submit(pool.caller.unwrap(), 1, &request, fence),
+                        Lane::Copy => pool.private.submit_copy(submit, &request, fence),
+                    }
+                };
+                if target.is_none() && fence != vk::Fence::null() {
+                    retry_allocation(send)
+                } else {
+                    send()
                 }
-            };
-            if target.is_none() && fence != vk::Fence::null() {
-                retry_allocation(send)
-            } else {
-                send()
-            }
+            })
         })
     }
 }
