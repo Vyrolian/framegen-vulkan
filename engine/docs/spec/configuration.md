@@ -22,7 +22,7 @@ The process is identified once by its executable path, by its process name and, 
 4. An `active_in` entry equal to the process name.
 5. The name in `FGVK_PROFILE_FALLBACK`, or the default profile if `FGVK_USE_DEFAULT_PROFILE` is 1.
 
-The launcher looks for a neighbouring executable in a Steam game directory only when the command names an excluded launcher. Profiles that request native image count compatibility skip DLL preflight.
+The launcher looks for a neighbouring executable in a Steam game directory only when the command names an excluded launcher. Profiles that request native image count compatibility skip DLL preflight. For an eligible native profile the same preflight reports `radv-transfer` when compute presentation is selected and [Mesa transfer copies](layer.md#queues) are preferred. Before starting the command the launcher adds `transfer_queue` to the comma-separated `RADV_EXPERIMENTAL` list once. A failed or missing helper, an unmatched profile, disabled provisioning, recording alone, native image counts and Flatpak launches skip the addition. The actual renderer rechecks the profile, GPU and driver capabilities.
 
 The layer stays native, which means that it forwards everything unchanged, if there is no profile, if the profile is not provisioned or asks for image count compatibility, or if it selects Lossless Scaling without a DLL. [Recording alone](diagnostics.md#only-watching) needs no DLL, so the launcher skips its check and the layer accepts a missing DLL in that case.
 
@@ -36,7 +36,7 @@ The layer stays native, which means that it forwards everything unchanged, if th
 | GPU | The device exists already |
 | Output route | Every swapchain of the process follows the first choice |
 | Always copy generated frames (`compatibility`) | Every swapchain of the process follows the first choice, because it decides the number of lower images |
-| NVIDIA transfer queue fallback | The layer reserves the copy queue when creating the device |
+| Frame copy queue (`copy_queue`) | The layer reserves the copy queue when creating the device |
 
 An edit to one of the first four is reported as pending in the log. It does not hold back other changes of the same edit.
 

@@ -38,6 +38,31 @@ impl Output {
     }
 }
 
+/// Copy queue for compute presentation. Encode is a diagnostic override.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyMode {
+    #[default]
+    Auto,
+    Transfer,
+    Compute,
+    Encode,
+}
+
+impl CopyMode {
+    pub fn with_override(self, value: Option<&str>) -> Self {
+        match value {
+            Some("compute") => Self::Compute,
+            Some("transfer") => Self::Transfer,
+            Some("encode") => Self::Encode,
+            _ => self,
+        }
+    }
+
+    pub fn mesa_transfer(self) -> bool {
+        matches!(self, Self::Auto | Self::Transfer)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Startup {
     pub provisioned: bool,
@@ -50,8 +75,7 @@ pub struct Startup {
     /// Copy every output, and never generate one in a screen image. Fixed for
     /// the process as well.
     pub compatibility: bool,
-    /// Reserve a dedicated transfer queue for NVIDIA output copies at startup.
-    pub nvidia_transfer_queue: bool,
+    pub copy_queue: CopyMode,
 }
 
 /// Identity of the constructed device, which outlives swapchain recreation.

@@ -120,21 +120,31 @@ fn fault(dll: Option<&str>) -> Option<String> {
     }
 }
 
-/// The profile's name and what is wrong, if the command would not get a picture.
-pub fn problem(
+/// The launcher can expose RADV's transfer queue only before Vulkan starts.
+/// A DLL error is still the only condition that prevents the launch.
+pub fn check_launch(
     config: &Config,
     command: &[OsString],
     get: impl Fn(&str) -> Option<String>,
-) -> Option<(String, String)> {
-    let entry = profile(config, command, get)?;
+) -> Result<bool, (String, String)> {
+    let Some(entry) = profile(config, command, &get) else {
+        return Ok(false);
+    };
     let profile = entry.profile();
-    if !profile.startup.provisioned
-        || profile.startup.image_compatibility
-        || profile.resources.optical_flow
-    {
-        return None;
+    let startup = profile.startup;
+    if !startup.provisioned || startup.image_compatibility {
+        return Ok(false);
     }
-    fault(entry.dll()).map(|fault| (entry.name.clone(), fault))
+    if !profile.resources.optical_flow {
+        if let Some(problem) = fault(entry.dll()) {
+            return Err((entry.name.clone(), problem));
+        }
+    }
+    let compute = get("FGVK_COMPUTE_PRESENT").map(|v| v != "0");
+    let copies = startup
+        .copy_queue
+        .with_override(get("FGVK_COPY_QUEUE").as_deref());
+    Ok(startup.output.compute(compute) && copies.mesa_transfer())
 }
 
 #[cfg(test)]
@@ -164,11 +174,45 @@ optical_flow = false
                 .then(|| chosen.map(str::to_owned))
                 .flatten()
         };
-        problem(&Config::parse(config).unwrap(), &command, get)
+        check_launch(&Config::parse(config).unwrap(), &command, get).err()
     }
 
     fn faulty(words: &[&str], chosen: Option<&str>) -> Option<String> {
         check(CONFIG, words, chosen).map(|(name, _)| name)
+    }
+
+    #[test]
+    fn transfer_exposure_follows_the_selected_profile_and_overrides() {
+        let run = |options: &str, copy: Option<&str>, compute: Option<&str>| {
+            let config = Config::parse(&format!(
+                "version=2\n[[profile]]\nname='game'\nactive_in='Game.exe'\n{options}"
+            ))
+            .unwrap();
+            check_launch(&config, &["/g/Game.exe".into()], |key| match key {
+                "FGVK_COPY_QUEUE" => copy.map(str::to_owned),
+                "FGVK_COMPUTE_PRESENT" => compute.map(str::to_owned),
+                _ => None,
+            })
+            .unwrap()
+        };
+        assert!(run("", None, None));
+        assert!(run("copy_queue='transfer'", None, None));
+        assert!(run("copy_queue='compute'", Some("transfer"), None));
+        assert!(run("output_route='graphics'", None, Some("1")));
+        assert!(!run("", Some("compute"), None));
+        assert!(!run("", Some("encode"), None));
+        assert!(!run("", None, Some("0")));
+        for option in [
+            "copy_queue='compute'",
+            "output_route='graphics'",
+            "output_route='dmabuf'",
+            "swapchain_image_count_compatibility=true",
+            "frame_generation_provisioned=false",
+        ] {
+            assert!(!run(option, None, None), "{option}");
+        }
+        let cfg = Config::parse(CONFIG).unwrap();
+        assert!(!check_launch(&cfg, &["/g/REDprelauncher.exe".into()], |_| None).unwrap());
     }
 
     #[test]

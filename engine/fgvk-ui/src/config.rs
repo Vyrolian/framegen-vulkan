@@ -138,6 +138,24 @@ impl Output {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyQueue {
+    #[default]
+    Auto,
+    Transfer,
+    Compute,
+}
+
+impl CopyQueue {
+    fn setting(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Transfer => "transfer",
+            Self::Compute => "compute",
+        }
+    }
+}
+
 /// Identifies a profile by its position and name. Edits refuse to run when the
 /// file changed underneath the window and the profile at that position differs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,7 +180,7 @@ pub struct Profile {
     pub output: Output,
     /// Copies every frame instead of generating some in the screen image.
     pub compatibility: bool,
-    pub nvidia_transfer_queue: bool,
+    pub copy_queue: CopyQueue,
     pub dll: Option<String>,
     pub allow_fp16: bool,
     pub optical_flow: bool,
@@ -453,13 +471,9 @@ impl Config {
         })
     }
 
-    pub fn set_nvidia_transfer_queue(
-        &mut self,
-        key: &ProfileKey,
-        value: bool,
-    ) -> Result<(), String> {
+    pub fn set_copy_queue(&mut self, key: &ProfileKey, queue: CopyQueue) -> Result<(), String> {
         self.edit_profile(key, |table| {
-            set_value(table, "nvidia_transfer_queue", Value::from(value));
+            set_value(table, "copy_queue", Value::from(queue.setting()));
         })
     }
 
@@ -656,10 +670,14 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
             .get("compatibility")
             .and_then(Item::as_bool)
             .unwrap_or(false),
-        nvidia_transfer_queue: table
-            .get("nvidia_transfer_queue")
-            .and_then(Item::as_bool)
-            .unwrap_or(false),
+        copy_queue: match table.get("copy_queue").and_then(Item::as_str) {
+            Some("compute") => CopyQueue::Compute,
+            Some("transfer") => CopyQueue::Transfer,
+            None if table.get("nvidia_transfer_queue").and_then(Item::as_bool) == Some(true) => {
+                CopyQueue::Transfer
+            }
+            _ => CopyQueue::Auto,
+        },
         dll: table
             .get("dll")
             .and_then(Item::as_str)
@@ -1354,23 +1372,20 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_transfer_queue_is_per_profile_and_independent_of_compatibility() {
+    fn copy_queue_reads_old_profiles_and_changes_only_the_selected_profile() {
         let path = temp_dir("transfer-queue").join(FILE_NAME);
         fs::write(
             &path,
-            "version=2\n[[profile]]\nname='A'\n[[profile]]\nname='B'\ncompatibility=true\n",
+            "version=2\n[[profile]]\nname='A'\n[[profile]]\nname='B'\ncompatibility=true\nnvidia_transfer_queue=true\n",
         )
         .unwrap();
         let mut config = Config::open(Ok(path.clone()));
-        assert!(ready(&config)
-            .profiles
-            .iter()
-            .all(|p| !p.nvidia_transfer_queue));
-        for on in [true, false] {
-            config.set_nvidia_transfer_queue(&key(1, "B"), on).unwrap();
+        assert_eq!(ready(&config).profiles[1].copy_queue, CopyQueue::Transfer);
+        for choice in [CopyQueue::Compute, CopyQueue::Transfer, CopyQueue::Auto] {
+            config.set_copy_queue(&key(1, "B"), choice).unwrap();
             let settings = ready(&Config::open(Ok(path.clone())));
-            assert!(!settings.profiles[0].nvidia_transfer_queue);
-            assert_eq!(settings.profiles[1].nvidia_transfer_queue, on);
+            assert_eq!(settings.profiles[0].copy_queue, CopyQueue::Auto);
+            assert_eq!(settings.profiles[1].copy_queue, choice);
             assert!(settings.profiles[1].compatibility);
             assert_eq!(settings.profiles[1].output, Output::Auto);
         }

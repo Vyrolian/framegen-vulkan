@@ -26,7 +26,7 @@ COMMANDS:
     validate [-c, --config <PATH>]   Check a configuration file
     mark [NOTE...]                   Add a timestamped hitch mark to $XDG_RUNTIME_DIR/framegen-vulkan/marks.log
     inspect-dll -d, --dll <PATH>     Check which frame generation models a Lossless.dll offers
-    check-launch <COMMAND...>        Check the Lossless.dll of the profile a command will use
+    check-launch <COMMAND...>        Check the profile's DLL and report RADV transfer eligibility
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -157,11 +157,15 @@ fn main() -> ExitCode {
         Some(Command::CheckLaunch(command)) => {
             let get = |name: &str| env::var(name).ok();
             // The renderer reports a configuration it cannot read.
-            let config = Watch::open(get).ok();
-            let problem = config.and_then(|c| preflight::problem(c.snapshot(), &command, get));
-            if let Some((profile, fault)) = problem {
-                println!("{profile}\n{fault}");
-                return ExitCode::from(DO_NOT_START);
+            if let Ok(config) = Watch::open(get) {
+                match preflight::check_launch(config.snapshot(), &command, get) {
+                    Ok(true) => println!("radv-transfer"),
+                    Ok(false) => (),
+                    Err((profile, fault)) => {
+                        println!("{profile}\n{fault}");
+                        return ExitCode::from(DO_NOT_START);
+                    }
+                }
             }
             Ok(())
         }

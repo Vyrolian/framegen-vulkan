@@ -66,7 +66,9 @@ Expand **Compatibility** below **Precision** for these options.
 
 **DMA-BUF output** and **Graphics queue output** choose how finished frames reach the screen (`output_route`). Turning one on turns the other off, and with both off the renderer picks. DMA-BUF needs SDR, on an NVIDIA, AMD or Intel GPU that also runs the desktop. It works with in-game VSync on or off, for native Wayland games and for X11 games under Xwayland 24.1 or later. Otherwise the game uses the graphics queue, or the compute queue if it leaves no graphics queue free, as on AMD and Intel. Restart the game to apply.
 
-On NVIDIA, **Transfer queue fallback** (`nvidia_transfer_queue`) moves copies to a dedicated transfer queue when using compute presentation. The default keeps a spare queue for copies while leaving its video encoding capability visible to the game. These copies only move pixels within the GPU. They never record or encode video. Try the fallback if the default causes problems. It can leave the game one fewer transfer queue. Restart the game to apply. Kepler and Maxwell GPUs, including the GTX 900 series, always use graphics output.
+Under **Compatibility → Frame copy queue**, leave **Auto** selected for most games. It prefers a transfer queue on supported Mesa drivers and a spare video encode queue on proprietary NVIDIA. FGVK only copies pixels there. It never records or encodes video. Choose **Compute** to keep copies on the presentation queue, or **Transfer** to prefer a dedicated transfer queue on NVIDIA as well. Restart the game to apply.
+
+These choices apply to compute presentation. Graphics and DMA-BUF output keep their usual queues. Kepler and Maxwell GPUs, including the GTX 900 series, always use graphics output. On AMD RADV the native launcher enables [experimental transfer support](CONFIGURATION-REFERENCE.md#wayland-output-selection) for eligible launches. Try **Compute** if a game has problems.
 
 ## Themes
 
@@ -111,7 +113,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | Setting | What it does |
 | --- | --- |
 | `compatibility = true` (restart) | Copies every generated frame to the screen instead of drawing some there directly, and asks the driver for no extra screen images. |
-| `nvidia_transfer_queue = true` (restart) | Reserves a dedicated transfer queue for copies on the proprietary NVIDIA driver with compute presentation. Works independently of **Always copy generated frames**. |
+| `copy_queue = "compute"` (restart) | Copies on the compute presentation queue. Independent of **Always copy generated frames**. |
 | `swapchain_image_count_compatibility` (restart) | Leaves the game its own swapchain, so there are no generated frames. Only to find out whether a problem comes from the renderer's swapchain. |
 
 Keep the defaults unless a game needs a change.
@@ -126,7 +128,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 
 | Timing | Common settings |
 | --- | --- |
-| Restart | Enabling `frame_generation_provisioned`; `allow_fp16`; `gpu`; `output_route`; `compatibility`, `nvidia_transfer_queue`; `swapchain_image_count_compatibility`; launcher compatibility settings |
+| Restart | Enabling `frame_generation_provisioned`; `allow_fp16`; `gpu`; `output_route`; `compatibility`, `copy_queue`; `swapchain_image_count_compatibility`; launcher compatibility settings |
 | Live | `target_output_fps`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode`; `optical_flow`; `dll` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 

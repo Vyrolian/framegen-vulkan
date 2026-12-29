@@ -255,26 +255,22 @@ unsafe fn queue_settings(state: &Instance, physical: vk::PhysicalDevice) -> Sett
         return settings;
     }
     let value = std::env::var("FGVK_COPY_QUEUE").ok();
-    let Some(choice) = CopyQueue::select(
-        profiles.startup.startup.nvidia_transfer_queue,
-        value.as_deref(),
-    ) else {
-        return settings;
-    };
+    let mode = profiles
+        .startup
+        .startup
+        .copy_queue
+        .with_override(value.as_deref());
     // SAFETY: the profile requires a renderer-enabled instance. Read the
     // complete lower family list even if the application asks for a prefix.
     unsafe {
         if matches!(nvidia, Some(NvidiaOutput::Proprietary)) {
-            settings.nvidia_copy = Some(choice);
-        } else if state.independent
-            && LAUNCHER.get().is_some()
-            && value.as_deref() == Some("transfer")
-        {
+            settings.nvidia_copy = CopyQueue::nvidia(mode);
+        } else if state.independent && LAUNCHER.get().is_some() && mode.mesa_transfer() {
             if let Ok(caps) = state.commands.inspect(physical) {
                 if profiles.matches(caps.name.as_deref())
-                    && state.commands.radv_copy_available(&caps)
+                    && state.commands.mesa_copy_available(&caps)
                 {
-                    settings.radv_transfer = Settings::radv_family(&caps.families);
+                    settings.mesa_transfer = Settings::mesa_family(&caps.families);
                 }
             }
         }
@@ -556,7 +552,7 @@ unsafe extern "system" fn create_device(
             if settings.nvidia_graphics {
                 log!("framegen-vulkan: Kepler or Maxwell, using graphics output only");
             }
-            let host_query_reset = (settings.radv_transfer.is_some()
+            let host_query_reset = (settings.mesa_transfer.is_some()
                 || settings.nvidia_copy == Some(CopyQueue::Transfer))
                 && surface::Trace::gpu_enabled()
                 && state.commands.host_query_reset(physical);

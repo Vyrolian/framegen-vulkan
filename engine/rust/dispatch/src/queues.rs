@@ -6,6 +6,7 @@
 use ash::vk::{
     self, DeviceQueueCreateInfo as Request, QueueFamilyProperties as Family, QueueFlags,
 };
+use fgvk_policy::profile::CopyMode;
 use std::{ffi::CStr, slice};
 
 const AMD: u32 = 0x1002;
@@ -31,8 +32,8 @@ pub struct Settings {
     /// Kepler and Maxwell keep every private operation in the graphics family.
     pub nvidia_graphics: bool,
     pub nvidia_copy: Option<CopyQueue>,
-    /// Full lower family index, after checking the RADV driver and features.
-    pub radv_transfer: Option<u32>,
+    /// Full lower family index after checking the Mesa driver and features.
+    pub mesa_transfer: Option<u32>,
 }
 
 /// A separate queue for image copies. Presentation stays on compute.
@@ -43,13 +44,11 @@ pub enum CopyQueue {
 }
 
 impl CopyQueue {
-    pub(crate) fn select(transfer: bool, value: Option<&str>) -> Option<Self> {
-        match value {
-            Some("compute") => None,
-            Some("transfer") => Some(Self::Transfer),
-            Some("encode") => Some(Self::Encode),
-            _ if transfer => Some(Self::Transfer),
-            _ => Some(Self::Encode),
+    pub(crate) fn nvidia(mode: CopyMode) -> Option<Self> {
+        match mode {
+            CopyMode::Compute => None,
+            CopyMode::Transfer => Some(Self::Transfer),
+            CopyMode::Auto | CopyMode::Encode => Some(Self::Encode),
         }
     }
 
@@ -119,7 +118,7 @@ impl Settings {
     /// Select from the complete lower list, even for short application queries.
     /// Keep a singleton visible if hiding its capabilities would lose the
     /// device's only sparse or protected queue, or affect an unknown operation.
-    pub(crate) fn radv_family(families: &[Family]) -> Option<u32> {
+    pub(crate) fn mesa_family(families: &[Family]) -> Option<u32> {
         if !families.iter().any(output_family) {
             return None;
         }
@@ -188,14 +187,13 @@ impl Settings {
             }
             return;
         }
-        if !mesa(vendor) {
+        if !(mesa(vendor) || vendor == NVIDIA && self.mesa_transfer.is_some()) {
             return;
         }
         let mut graphics = false;
         let mut compute_done = false;
         for (index, family) in families.into_iter().enumerate() {
-            if vendor == AMD
-                && self.radv_transfer == Some(index as u32)
+            if self.mesa_transfer == Some(index as u32)
                 && CopyQueue::Transfer.supports(family.queue_flags)
             {
                 if family.queue_count > 1 {
@@ -206,7 +204,7 @@ impl Settings {
                     family.queue_flags = QueueFlags::empty();
                 }
             }
-            if compute_done {
+            if compute_done || vendor == NVIDIA {
                 continue;
             }
             if family.queue_flags.contains(QueueFlags::GRAPHICS) {
@@ -322,15 +320,17 @@ impl Plan {
                 None => properties.queue_count.min(2) - 1,
             };
             plan.worker = Some(Queue { family, index });
-            if vendor == NVIDIA && settings.compute_present && settings.worker_requested {
-                plan.copy = settings
-                    .nvidia_copy
-                    .and_then(|kind| kind.reserve(requests, families));
-            } else if vendor == AMD && settings.worker_requested && settings.radv_transfer.is_some()
+            if settings.compute_present
+                && settings.worker_requested
+                && settings.mesa_transfer.is_some()
             {
                 plan.copy = CopyQueue::Transfer
                     .reserve(requests, families)
-                    .filter(|q| Some(q.family) == settings.radv_transfer);
+                    .filter(|q| Some(q.family) == settings.mesa_transfer);
+            } else if vendor == NVIDIA && settings.compute_present && settings.worker_requested {
+                plan.copy = settings
+                    .nvidia_copy
+                    .and_then(|kind| kind.reserve(requests, families));
             }
             plan.dma_buf = settings.dma_buf
                 && !settings.gamescope
@@ -556,12 +556,19 @@ mod attached_tests {
     #[test]
     fn copy_override_can_restore_compute_or_override_the_profile() {
         use CopyQueue::{Encode, Transfer};
-        assert_eq!(CopyQueue::select(false, None), Some(Encode));
-        assert_eq!(CopyQueue::select(true, None), Some(Transfer));
-        assert_eq!(CopyQueue::select(true, Some("encode")), Some(Encode));
-        assert_eq!(CopyQueue::select(false, Some("transfer")), Some(Transfer));
-        assert_eq!(CopyQueue::select(true, Some("compute")), None);
-        assert_eq!(CopyQueue::select(true, Some("unknown")), Some(Transfer));
+        for (profile, value, nvidia, mesa) in [
+            (CopyMode::Auto, None, Some(Encode), true),
+            (CopyMode::Compute, None, None, false),
+            (CopyMode::Transfer, None, Some(Transfer), true),
+            (CopyMode::Transfer, Some("encode"), Some(Encode), false),
+            (CopyMode::Compute, Some("transfer"), Some(Transfer), true),
+            (CopyMode::Transfer, Some("compute"), None, false),
+            (CopyMode::Compute, Some("unknown"), None, false),
+        ] {
+            let mode = profile.with_override(value);
+            assert_eq!(CopyQueue::nvidia(mode), nvidia);
+            assert_eq!(mode.mesa_transfer(), mesa);
+        }
     }
 
     #[test]
@@ -586,10 +593,10 @@ mod attached_tests {
             provisioned: true,
             worker_requested: true,
             compute_present: true,
-            radv_transfer: Settings::radv_family(&raw),
+            mesa_transfer: Settings::mesa_family(&raw),
             ..Default::default()
         };
-        assert_eq!(settings.radv_transfer, Some(3));
+        assert_eq!(settings.mesa_transfer, Some(3));
         for n in 0..=raw.len() {
             let mut shown = raw;
             settings.advertise(AMD, &mut shown[..n]);
@@ -631,17 +638,26 @@ mod attached_tests {
                 index: 3
             })
         );
-        assert_eq!(
-            Plan::select(settings, true, &app[..1], &raw, INTEL, &[]).copy,
-            None
-        );
+        for vendor in [INTEL, NVIDIA] {
+            let mut shown = raw;
+            settings.advertise(vendor, &mut shown);
+            assert!(shown[3].queue_flags.is_empty());
+            assert_eq!(
+                Plan::select(settings, true, &app[..1], &raw, vendor, &[]).copy,
+                select(3).copy
+            );
+            assert_eq!(
+                Plan::select(settings, true, &app, &raw, vendor, &[]).copy,
+                None
+            );
+        }
         let mut protected = raw;
         protected[3].queue_flags |= QueueFlags::PROTECTED;
-        assert_eq!(Settings::radv_family(&protected), Some(3));
+        assert_eq!(Settings::mesa_family(&protected), Some(3));
         protected[0].queue_flags = general;
-        assert_eq!(Settings::radv_family(&protected), None);
+        assert_eq!(Settings::mesa_family(&protected), None);
         protected[3].queue_flags = transfer | QueueFlags::VIDEO_ENCODE_KHR;
-        assert_eq!(Settings::radv_family(&protected), None);
+        assert_eq!(Settings::mesa_family(&protected), None);
     }
 
     #[test]
@@ -661,10 +677,10 @@ mod attached_tests {
             provisioned: true,
             worker_requested: true,
             compute_present: true,
-            radv_transfer: Settings::radv_family(&raw),
+            mesa_transfer: Settings::mesa_family(&raw),
             ..Default::default()
         };
-        assert_eq!(settings.radv_transfer, Some(3));
+        assert_eq!(settings.mesa_transfer, Some(3));
         let mut shown = raw;
         settings.advertise(AMD, &mut shown);
         assert_eq!(shown.map(|f| f.queue_count), [1, 1, 3, 2]);

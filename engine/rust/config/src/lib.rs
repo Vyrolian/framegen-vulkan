@@ -10,7 +10,7 @@ mod watch;
 pub use identify::{Identity, Match, Selection};
 pub use watch::{config_path, Watch};
 
-use fgvk_policy::profile::{Device, Multiplier, Output, Profile, Resources, Startup};
+use fgvk_policy::profile::{CopyMode, Device, Multiplier, Output, Profile, Resources, Startup};
 use std::{fmt, io};
 use toml_edit::{DocumentMut, Item, TableLike};
 
@@ -142,7 +142,12 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
                 _ => Output::Auto,
             },
             compatibility: flag("compatibility", false),
-            nvidia_transfer_queue: flag("nvidia_transfer_queue", false),
+            copy_queue: match string("copy_queue") {
+                Some("compute") => CopyMode::Compute,
+                Some("transfer") => CopyMode::Transfer,
+                None if flag("nvidia_transfer_queue", false) => CopyMode::Transfer,
+                _ => CopyMode::Auto,
+            },
         },
         device: Device { gpu: None },
         resources: Resources {
@@ -221,7 +226,7 @@ impl Config {
                 allow_fp16: get("FGVK_NO_FP16").is_some_and(|s| !s.is_empty() && s != "1"),
                 output: Output::Auto,
                 compatibility: switch("FGVK_COMPATIBILITY", false),
-                nvidia_transfer_queue: get("FGVK_COPY_QUEUE").as_deref() == Some("transfer"),
+                copy_queue: CopyMode::Auto.with_override(get("FGVK_COPY_QUEUE").as_deref()),
             },
             device: Device { gpu: None },
             resources: Resources {

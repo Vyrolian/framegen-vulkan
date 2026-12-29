@@ -1,12 +1,11 @@
 use super::{hint, parse_in_range, section, slider_commit, text_commit, App, Status};
-use crate::config::{self, Mode, Output, Profile, ProfileKey};
+use crate::config::{self, CopyQueue, Mode, Output, Profile, ProfileKey};
 use crate::theme;
 use crate::{dll_check, dll_locate};
 use egui::{Button, RichText, Stroke, StrokeKind, Ui};
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::mpsc::{self, TryRecvError};
-use std::sync::OnceLock;
 use std::thread;
 
 const FPS_SLIDER_RANGE: RangeInclusive<i64> = 10..=360;
@@ -251,7 +250,7 @@ impl App {
     }
 
     pub(super) fn compatibility_options(&mut self, ui: &mut Ui, profile: &Profile) {
-        hint(ui, "Leave these off for most games.");
+        hint(ui, "Most games can use the defaults.");
 
         let mut copies = profile.compatibility;
         if ui
@@ -266,22 +265,22 @@ impl App {
             "Disables direct rendering of generated frames into screen images. Uses fewer screen images but can add latency on a busy GPU. Try it for crashes or visual glitches. Restart the game to apply.",
         );
 
-        if has_nvidia() {
-            let mut transfer = profile.nvidia_transfer_queue;
-            if ui
-                .checkbox(&mut transfer, "Transfer queue fallback (NVIDIA)")
-                .changed()
-            {
-                let result = self
-                    .config
-                    .set_nvidia_transfer_queue(&profile.key, transfer);
-                self.report(result);
-            }
-            hint(
-                ui,
-                "With compute presentation, use a dedicated transfer queue for copies. The default uses a spare video encode queue without encoding video. This option may leave the game one fewer transfer queue. Restart the game to apply.",
-            );
+        let mut queue = profile.copy_queue;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Frame copy queue");
+            ui.selectable_value(&mut queue, CopyQueue::Auto, "Auto");
+            ui.selectable_value(&mut queue, CopyQueue::Transfer, "Transfer");
+            ui.selectable_value(&mut queue, CopyQueue::Compute, "Compute");
+        });
+        if queue != profile.copy_queue {
+            let result = self.config.set_copy_queue(&profile.key, queue);
+            self.report(result);
         }
+        hint(ui, match queue {
+            CopyQueue::Auto => "Prefers transfer on Mesa and a spare encode queue on proprietary NVIDIA. RADV transfer support is experimental. Restart the game to apply.",
+            CopyQueue::Transfer => "Uses a dedicated transfer queue if available. Falls back to compute. Restart the game to apply.",
+            CopyQueue::Compute => "Copies on the compute presentation queue. Try this if transfer copies cause problems. Restart the game to apply.",
+        });
 
         for (route, label, text) in OUTPUT_ROUTES {
             let mut chosen = profile.output == route;
@@ -323,20 +322,6 @@ impl App {
 }
 
 const NOT_UTF8: &str = "The Lossless.dll path is not valid UTF-8.";
-
-/// Check all cards on hybrid systems without loading Vulkan in the settings window.
-fn has_nvidia() -> bool {
-    static PRESENT: OnceLock<bool> = OnceLock::new();
-    *PRESENT.get_or_init(|| {
-        std::fs::read_dir("/proc/driver/nvidia/gpus").is_ok_and(|mut gpus| gpus.next().is_some())
-            || std::fs::read_dir("/sys/class/drm").is_ok_and(|entries| {
-                entries.flatten().any(|entry| {
-                    std::fs::read_to_string(entry.path().join("device/vendor"))
-                        .is_ok_and(|vendor| vendor.trim() == "0x10de")
-                })
-            })
-    })
-}
 
 /// Turning one on turns the other off. With both off, the renderer picks the output.
 const OUTPUT_ROUTES: [(Output, &str, &str); 2] = [

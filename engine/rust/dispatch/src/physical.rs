@@ -227,13 +227,8 @@ impl Commands {
 
     /// # Safety
     /// The lower properties and features belong to this live physical device.
-    pub(crate) unsafe fn radv_copy_available(&self, physical: &Physical) -> bool {
-        if physical.vendor != 0x1002
-            || physical.api_version < vk::API_VERSION_1_2
-            || !crate::device::COMPRESSION
-                .iter()
-                .all(|n| crate::extensions::has(&physical.extensions, n))
-        {
+    pub(crate) unsafe fn mesa_copy_available(&self, physical: &Physical) -> bool {
+        if physical.api_version < vk::API_VERSION_1_2 {
             return false;
         }
         let (Some(props), Some(features)) = (self.properties, self.features) else {
@@ -243,7 +238,17 @@ impl Commands {
         let mut device = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: both queries use the physical device from this instance.
         unsafe { props(physical.handle, &mut device) };
-        if driver.driver_id != vk::DriverId::MESA_RADV {
+        match (physical.vendor, driver.driver_id) {
+            (0x8086, vk::DriverId::INTEL_OPEN_SOURCE_MESA) | (0x10de, vk::DriverId::MESA_NVK) => {
+                return true
+            }
+            (0x1002, vk::DriverId::MESA_RADV) => (),
+            _ => return false,
+        }
+        if !crate::device::COMPRESSION
+            .iter()
+            .all(|n| crate::extensions::has(&physical.extensions, n))
+        {
             return false;
         }
         let mut cc = vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default();

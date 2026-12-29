@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     plan::MAX,
-    profile::{Device, Multiplier, Output, Startup},
+    profile::{CopyMode, Device, Multiplier, Output, Startup},
 };
 
 fn any_multiplier() -> Multiplier {
@@ -41,7 +41,12 @@ fn any_profile(provisioned: bool, resources: Resources) -> Profile<'static> {
             image_compatibility: false,
             allow_fp16: false,
             compatibility: false,
-            nvidia_transfer_queue: kani::any(),
+            copy_queue: match kani::any::<u8>() % 4 {
+                0 => CopyMode::Auto,
+                1 => CopyMode::Compute,
+                2 => CopyMode::Transfer,
+                _ => CopyMode::Encode,
+            },
             output: Output::Auto,
         },
         device: Device { gpu: None },

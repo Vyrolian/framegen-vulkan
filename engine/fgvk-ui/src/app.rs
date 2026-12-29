@@ -646,7 +646,7 @@ mod tests {
             dll: None,
             allow_fp16: false,
             compatibility: false,
-            nvidia_transfer_queue: false,
+            copy_queue: crate::config::CopyQueue::Auto,
             optical_flow: true,
         }
     }

@@ -80,7 +80,7 @@ Copies go [ahead of their slot](output.md#copy-and-present) with every kind of s
 
 | Route | Generation | Copies | Presents from |
 | --- | --- | --- | --- |
-| `compute-wsi` | The game's graphics queue | Private copy queue on NVIDIA or with the RADV transfer override when available, otherwise private compute queue | Private compute queue |
+| `compute-wsi` | The game's graphics queue | Private copy queue on proprietary NVIDIA or supported Mesa drivers when available, otherwise private compute queue | Private compute queue |
 | `dmabuf` | The game's graphics queue | Private compute queue | Wayland commit or X11 present by the layer |
 | `graphics-wsi` | The game's graphics queue | Private graphics queue | Private graphics queue |
 
@@ -160,9 +160,9 @@ Submissions to the private graphics queue also signal a timeline of their own, t
 
 Before a copy the source goes from `GENERAL` to `TRANSFER_SRC_OPTIMAL` and the target from `UNDEFINED` to `TRANSFER_DST_OPTIMAL`, and afterwards to `GENERAL` and `PRESENT_SRC_KHR`. All barriers use the transfer stage, which the semaphore waits cover.
 
-With the [RADV transfer override](layer.md#queues), `compute-wsi` requests disabled compression only on the lower display swapchain. The game images and intermediate images retain their normal compression policy. If the driver rejects that request for format, feature, initialization, compression or device memory reasons, creation retries once with ordinary compute copies and no compression override. The retry omits the retired old swapchain.
+With [Mesa transfer copies](layer.md#queues) on RADV, `compute-wsi` requests disabled compression only on the lower display swapchain. The game images and intermediate images retain their normal compression policy. If the driver rejects that request for format, feature, initialization, compression or device memory reasons, creation retries once with ordinary compute copies and no compression override. The retry omits the retired old swapchain.
 
-RADV can require compute work to prepare an image for display. SDMA copies the pixels, restores the source layout and signals the copy semaphore with the target still in `TRANSFER_DST_OPTIMAL`. The presentation queue waits at `ALL_COMMANDS`, transitions that target to `PRESENT_SRC_KHR` and signals a second semaphore for presentation. Each lower image owns its transition command and both semaphores. The image is shared concurrently between families. Drawing a generated frame directly into a lower image bypasses this copy and transition.
+Mesa can require compute work to prepare an image for display. The dedicated transfer queue copies the pixels, restores the source layout and signals the copy semaphore with the target still in `TRANSFER_DST_OPTIMAL`. The presentation queue waits at `ALL_COMMANDS`, transitions that target to `PRESENT_SRC_KHR` and signals a second semaphore for presentation. Each lower image owns its transition command and both semaphores. The image is shared concurrently between families. Drawing a generated frame directly into a lower image bypasses this copy and transition.
 
 With the proprietary NVIDIA driver, `compute-wsi` uses a [separate copy queue](layer.md#queues) when available. It copies directly between images, without the intermediate buffer. Presentation waits for the copied image's binary semaphore on compute. DMA-BUF, graphics output and frames generated straight into a screen image keep their existing paths.
 
@@ -180,7 +180,7 @@ With every other driver the image is copied straight into the lower image. On AM
 | Copy | Method |
 | --- | --- |
 | Game image to generator | Blit with the nearest filter, since formats can differ |
-| To the lower image on a separate NVIDIA or RADV copy queue | Image copy |
+| To the lower image on a separate NVIDIA or Mesa copy queue | Image copy |
 | To the lower image on a compute queue, NVIDIA's proprietary driver | Image to buffer to image, through one device local buffer |
 | To the lower image on a compute queue, other drivers | Image copy |
 | Generated image of a BGRA8 or 10-bit swapchain, before a copy on a compute or separate copy queue | Blit on the generator's graphics queue |

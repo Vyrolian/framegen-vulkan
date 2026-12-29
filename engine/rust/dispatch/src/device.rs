@@ -258,7 +258,8 @@ impl Setup<'_> {
             };
             // Leave application compression settings alone. A game enabling
             // these extensions can also supply its own swapchain control node.
-            if self.settings.radv_transfer.is_some()
+            let radv_transfer = self.vendor == 0x1002 && self.settings.mesa_transfer.is_some();
+            if radv_transfer
                 && (attached.is_none()
                     || COMPRESSION.iter().any(|name| names.has(name))
                     // SAFETY: the creation chain is valid for this call.
@@ -266,7 +267,7 @@ impl Setup<'_> {
             {
                 plan.copy = None;
             }
-            let use_controls = self.settings.radv_transfer.is_some() && plan.copy.is_some();
+            let use_controls = radv_transfer && plan.copy.is_some();
             let maintenance = self.surface.device_maintenance(
                 presentation && self.settings.provisioned,
                 self.extensions,

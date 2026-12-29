@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 use fgvk_config::{config_path, Config, Identity, Match, Watch};
-use fgvk_policy::profile::{Multiplier, Output, Replacement, Runtime};
+use fgvk_policy::profile::{CopyMode, Multiplier, Output, Replacement, Runtime};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -79,7 +79,7 @@ fn compatibility_is_off_unless_the_profile_asks_for_it() {
 }
 
 #[test]
-fn nvidia_transfer_queue_is_an_independent_startup_option() {
+fn copy_queue_preserves_legacy_profiles_and_is_independent_of_presentation() {
     let read = |option: &str| {
         Config::parse(&format!("version=2\n[[profile]]\n{option}"))
             .unwrap()
@@ -88,10 +88,21 @@ fn nvidia_transfer_queue_is_an_independent_startup_option() {
             .startup
     };
     for option in ["", "compatibility=true", "nvidia_transfer_queue='yes'"] {
-        assert!(!read(option).nvidia_transfer_queue);
+        assert_eq!(read(option).copy_queue, CopyMode::Auto);
     }
     let startup = read("nvidia_transfer_queue=true");
-    assert!(startup.nvidia_transfer_queue);
+    assert_eq!(startup.copy_queue, CopyMode::Transfer);
+    for (name, expected) in [
+        ("transfer", CopyMode::Transfer),
+        ("compute", CopyMode::Compute),
+        ("auto", CopyMode::Auto),
+        ("other", CopyMode::Auto),
+    ] {
+        assert_eq!(
+            read(&format!("nvidia_transfer_queue=true\ncopy_queue='{name}'")).copy_queue,
+            expected
+        );
+    }
     assert!(!startup.compatibility);
     assert_eq!(startup.output, Output::Auto);
 }
@@ -240,7 +251,7 @@ fn environment_profile_is_static_and_skips_launchers() {
     assert_eq!(profile.effective_cap(), 50);
     assert!(profile.resources.lighter && profile.startup.allow_fp16);
     assert!(profile.startup.compatibility);
-    assert!(profile.startup.nvidia_transfer_queue);
+    assert_eq!(profile.startup.copy_queue, CopyMode::Transfer);
     assert!(!profile.resources.optical_flow);
     assert!(w
         .snapshot()

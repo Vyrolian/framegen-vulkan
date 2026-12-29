@@ -707,12 +707,20 @@ fgvk_filter_steam_overlay() {
 # profile like the renderer does and exits with 3 only for this reason; anything
 # else, including a missing helper, starts the game. A Flatpak has its own
 # configuration, so it is not checked.
-fgvk_check_dll() {
+fgvk_check_launch() {
     local directory report status=0 profile
     [[ "${DISABLE_FGVK:-0}" != 1 && "$fgvk_flatpak_launch" != 1 && -z "${FLATPAK_ID:-}" ]] || return 0
     directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
     [[ -x "$directory/fgvk-cli" ]] || return 0
     report="$(env -u LD_PRELOAD "$directory/fgvk-cli" check-launch "$@" 2> /dev/null)" || status=$?
+    # RADV reads its flags during driver initialization. Keep the user's
+    # flags intact and leave compute-only launches and other profiles alone.
+    if ((status == 0)) && [[ "$report" == radv-transfer ]]; then
+        case ",${RADV_EXPERIMENTAL:-}," in
+            *,transfer_queue,*) ;;
+            *) export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL:+$RADV_EXPERIMENTAL,}transfer_queue" ;;
+        esac
+    fi
     ((status == 3)) || return 0
     profile="${report%%$'\n'*}"
     report="${report#*$'\n'}"
@@ -808,7 +816,7 @@ unset FGVK_WATCH
 fgvk_configure_nvidia_present
 # Only a successful handoff to the driver makes the renderer's DLL irrelevant.
 if [[ "${FGVK_WATCH:-0}" != 1 ]]; then
-    fgvk_check_dll "$@"
+    fgvk_check_launch "$@"
 fi
 export VK_IMPLICIT_LAYER_PATH="$fgvk_implicit_layer_path"
 unset VK_ADD_IMPLICIT_LAYER_PATH

@@ -37,7 +37,7 @@ The settings window and the `fgvk` command are the separate crate `engine/fgvk-u
 | Copying ahead of the slot | `dispatch/src/layer/swapchain/direct/support.rs`, `batch/pipeline.rs`, `dispatch/src/layer/surface/trace/wayland.rs`, `policy/src/resample.rs` | [Explicit synchronization](spec/swapchain.md#explicit-synchronization), [copy and present](spec/output.md#copy-and-present) |
 | Display times | `dispatch/src/layer/swapchain/direct/aim.rs`, `policy/src/vblank.rs` | [Display times](spec/output.md#display-times) |
 | Direct output with DMA-BUF | `dispatch/src/layer/dmabuf.rs` and `dmabuf/` | [Direct output](spec/output.md#direct-output) |
-| Copies, RADV display transitions and layouts | `dispatch/src/copy.rs`, `private.rs`, `layer/swapchain/direct.rs`, `layout.rs`, `dispatch/src/layer/barrier.rs`, `dispatch/src/layer/swapchain/direct/{route,storage,gpu}.rs` | [Copies](spec/swapchain.md#copies) |
+| Copies, Mesa display transitions and layouts | `dispatch/src/copy.rs`, `private.rs`, `layer/swapchain/direct.rs`, `layout.rs`, `dispatch/src/layer/barrier.rs`, `dispatch/src/layer/swapchain/direct/{route,storage,gpu}.rs` | [Copies](spec/swapchain.md#copies) |
 | Failures, recovery and the end of a swapchain | `policy/src/recovery.rs`, `dispatch/src/layer/swapchain/direct/retire.rs` | [Failures and lifetime](spec/lifetime.md) |
 | Pacing log and live readings | `dispatch/src/layer/surface/trace.rs`, `surface/live.rs` | [Diagnostics](spec/diagnostics.md) |
 

@@ -18,8 +18,8 @@ pub(super) struct Destination {
     pub(super) pending: bool,
 }
 
-/// RADV can need compute work to prepare an image for display. Keep the
-/// presentation barrier off SDMA, even on drivers exposing it for transfers.
+/// Mesa can need compute work to prepare an image for display. Keep the
+/// presentation barrier on the presenting queue for dedicated transfers.
 pub(super) struct Transition {
     pub(super) command: vk::CommandBuffer,
     pub(super) ready: vk::Semaphore,
@@ -153,23 +153,24 @@ impl Storage {
         }
         // Every allocation is recorded at once, including those of a partial
         // setup. On error the factory calls free before rollback.
-        let finish_pool = if factory.radv_separate_copy() {
-            debug_assert!(self.slots.iter().all(|slot| slot.readback.is_none()));
-            log!(
-                "framegen-vulkan: display transition on compute={} after copy={}",
-                factory.compute,
-                factory.families.copy()
-            );
-            // SAFETY: the swapchain includes this private compute queue family.
-            Some(unsafe {
-                self.handles.commands(
-                    device,
-                    &vk::CommandPoolCreateInfo::default().queue_family_index(factory.compute),
-                )?
-            })
-        } else {
-            None
-        };
+        let finish_pool =
+            if factory.families.separate_copy() && !factory.support.proprietary_nvidia() {
+                debug_assert!(self.slots.iter().all(|slot| slot.readback.is_none()));
+                log!(
+                    "framegen-vulkan: display transition on compute={} after copy={}",
+                    factory.compute,
+                    factory.families.copy()
+                );
+                // SAFETY: the swapchain includes this private compute queue family.
+                Some(unsafe {
+                    self.handles.commands(
+                        device,
+                        &vk::CommandPoolCreateInfo::default().queue_family_index(factory.compute),
+                    )?
+                })
+            } else {
+                None
+            };
         for image in self.lower_images(factory, state, handle, app)? {
             // SAFETY: a live device. The handles keep both objects.
             let (copied, presented) =
