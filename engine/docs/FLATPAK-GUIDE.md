@@ -6,7 +6,7 @@ Complete the steps below for each app. Installing the native Renderer or creatin
 
 In `~/.config/framegen-vulkan/conf.toml`, set `active_in` to the game's executable, such as `Game.exe` or `dolphin-emu`, and enable the features you want. Match the executable, not the Flatpak application ID.
 
-For the default Lossless backend, set `dll` to the absolute path of `Lossless.dll` from the `lsfg-vk` branch of Lossless Scaling in Steam. The experimental optical-flow backend uses the shaders bundled with the Renderer.
+The default optical flow uses the shaders bundled with the Renderer and needs nothing else. For Lossless Scaling, set `optical_flow = false` and `dll` to the absolute path of `Lossless.dll` from the `lsfg-vk` branch of Lossless Scaling in Steam.
 
 ## Identify the application and runtime
 
@@ -60,7 +60,7 @@ flatpak override --user --filesystem="$HOME/.config/framegen-vulkan:rw" "$appid"
 flatpak override --user --env=FGVK_CONFIG="$HOME/.config/framegen-vulkan/conf.toml" "$appid"
 ```
 
-For the Lossless backend, grant access to the folder containing your configured `Lossless.dll`. Skip this step for optical flow.
+For Lossless Scaling, grant access to the folder containing your configured `Lossless.dll`. Skip this step for the default optical flow.
 
 ```bash
 fgvk_dll_directory="/absolute/path/to/steamapps/common/Lossless Scaling"

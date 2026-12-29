@@ -290,7 +290,7 @@ impl Plan {
         watched: &Watched,
     ) -> Result<Outcome> {
         let span = Duration::from_nanos(batch.span_ns);
-        let mut finished = (watched.source == self.source).then_some(watched.at);
+        let mut finished = watched.end(self.source);
         if self.count > 0 {
             match self.wait(device, span * 4)? {
                 Some(finish) => finished = finish.seen.or(finished),
@@ -306,6 +306,7 @@ impl Plan {
                 .min(batch.span_ns / batch.outputs().max(1) as u64),
             ..*batch
         };
+        // FIFO shows every output, so there only the delay shrinks.
         let behind = !self.fifo
             && self.count > 0
             && batch.real
@@ -316,6 +317,7 @@ impl Plan {
             arrival: release::time(self.arrival),
             now: release::now(),
             finished,
+            fifo: self.fifo,
         };
         let times = display.times(ready, batch).map(release::instant);
         let slots = Slots::exact(times);

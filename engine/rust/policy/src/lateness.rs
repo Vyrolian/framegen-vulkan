@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! How long after their slots real and generated outputs leave, or how long
-//! their presents take.
+//! How long the presents of real and generated outputs take.
 use crate::steady::{usual, MEMORY};
 
 /// Longer ones count as this much.
@@ -32,7 +31,7 @@ pub struct Lateness {
 }
 
 impl Lateness {
-    /// Report how long after its slot an output left, or its present took.
+    /// Report how long after its slot the present of an output returned.
     pub fn left(&mut self, real: bool, late: u64) {
         if real {
             self.real.add(late);
@@ -41,7 +40,7 @@ impl Lateness {
         }
     }
 
-    /// How much later than generated outputs the real ones usually leave.
+    /// How much longer than for generated outputs it usually takes for real ones.
     pub fn difference(&self) -> i64 {
         match (self.real.usual(), self.generated.usual()) {
             (Some(real), Some(generated)) => real as i64 - generated as i64,

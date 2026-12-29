@@ -30,9 +30,10 @@ pub(super) struct Storage {
     pub(super) handles: Handles,
     pub(super) sources: Vec<vk::Image>,
     pub(super) targets: Vec<Destination>,
+    pub(super) first: Option<Arc<super::first::First>>,
     pub(super) slots: [CopySlot; SLOTS],
     pub(super) gpu: Option<gpu::Queries>,
-    pub(super) transfer: Option<copy::TransferBuffer>,
+    pub(super) transfer: Option<copy::Transfer>,
     transfer_format: vk::Format,
     pub(super) epoch: u64,
     pub(super) stopping: Arc<AtomicBool>,
@@ -53,6 +54,8 @@ pub(super) struct CopySlot {
     pub(super) ready: vk::Fence,
     pub(super) readback: Option<readback::Readback>,
     pub(super) generated: bool,
+    /// Zero-based ordinal of the output, including outputs without a copy.
+    pub(super) ordinal: u64,
 }
 
 impl CopySlot {
@@ -122,7 +125,14 @@ impl Storage {
             self.overlap = setup.measure.then(generation::Overlap::default);
             let color =
                 generation::color::Color::classify(app, state.origins.wine_wayland(app.surface))?;
-            self.generator = Some(generation::Exchange::create(factory, setup, app, color)?);
+            self.first = super::first::First::create(factory, state, handle, self)?;
+            self.generator = Some(generation::Exchange::create(
+                factory,
+                setup,
+                app,
+                color,
+                self.first.clone(),
+            )?);
         }
         Ok(())
     }
@@ -131,19 +141,23 @@ impl Storage {
         &mut self,
         factory: &Factory,
         app: &vk::SwapchainCreateInfoKHR<'_>,
-    ) -> Result<copy::TransferBuffer> {
+    ) -> Result<copy::Transfer> {
         self.transfer_format = app.image_format;
+        if !factory.support.proprietary_nvidia() {
+            return Ok(copy::Transfer::Image);
+        }
         // SAFETY: both output kinds use this swapchain's format, extent
         // and private compute queue. Storage owns rollback and retirement.
-        unsafe {
+        let buffer = unsafe {
             copy::TransferBuffer::create(
                 &mut self.handles,
                 &factory.device,
                 &factory.memory,
                 app.image_format,
                 app.image_extent,
-            )
-        }
+            )?
+        };
+        Ok(copy::Transfer::Buffer(buffer))
     }
 
     /// Only mixed output uses a transfer buffer. Report it when the first

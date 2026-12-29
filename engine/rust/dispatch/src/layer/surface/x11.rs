@@ -5,10 +5,19 @@
 //! its own thread, because every round trip can block.
 use super::{outputs, Refresh};
 use fgvk_policy::refresh;
-use std::{error::Error, sync::Arc};
-use x11rb::protocol::{
-    randr::{ConnectionExt as _, ModeFlag},
-    xproto::ConnectionExt as _,
+use std::{
+    error::Error,
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
+use x11rb::{
+    connection::RequestConnection as _,
+    protocol::{
+        dri3::{self, ConnectionExt as _},
+        present::{self, ConnectionExt as _},
+        randr::{ConnectionExt as _, ModeFlag},
+        xproto::ConnectionExt as _,
+    },
 };
 
 type Failure = Box<dyn Error>;
@@ -24,6 +33,108 @@ pub(super) fn start(window: u32) -> Arc<Refresh> {
         Err(e) => log!("framegen-vulkan: x11 refresh: hz=0 reason={e}"),
     });
     cell
+}
+
+/// How long the creation of a swapchain waits for the X server.
+const LIMIT: Duration = Duration::from_millis(100);
+
+/// Whether the X server takes sync objects with the images of one window.
+#[derive(Default)]
+pub(super) struct Explicit {
+    asked: Mutex<Asked>,
+    answered: Condvar,
+}
+
+#[derive(Default)]
+enum Asked {
+    #[default]
+    No,
+    Running,
+    Known(bool),
+}
+
+impl Explicit {
+    pub(super) fn get(self: &Arc<Self>, window: u32) -> bool {
+        self.ask(LIMIT, move || match syncobj(window) {
+            Ok(offered) => Some(offered),
+            Err(e) => {
+                log!("framegen-vulkan: x11 explicit sync unknown: {e}");
+                None
+            }
+        })
+    }
+
+    /// The server can be slow, or serve only the thread that creates the
+    /// swapchain. Without an answer in time this swapchain does without sync
+    /// objects, and the next one finds the answer.
+    fn ask(
+        self: &Arc<Self>,
+        limit: Duration,
+        ask: impl FnOnce() -> Option<bool> + Send + 'static,
+    ) -> bool {
+        let Ok(mut asked) = self.asked.lock() else {
+            return false;
+        };
+        if matches!(*asked, Asked::No) {
+            let cell = self.clone();
+            let started = outputs::detached(move || {
+                let answer = ask().map_or(Asked::No, Asked::Known);
+                if let Ok(mut asked) = cell.asked.lock() {
+                    *asked = answer;
+                }
+                cell.answered.notify_all();
+            });
+            if !started {
+                return false;
+            }
+            *asked = Asked::Running;
+        }
+        let running = |asked: &mut Asked| matches!(asked, Asked::Running);
+        let waited = self.answered.wait_timeout_while(asked, limit, running);
+        waited.is_ok_and(|(asked, _)| matches!(*asked, Asked::Known(true)))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_slow_x_server_never_holds_up_a_swapchain() {
+    use std::sync::mpsc;
+    let long = Duration::from_secs(60);
+    let window = Arc::<Explicit>::default();
+    let (answer, slow) = mpsc::channel();
+    // No answer yet. The next swapchain does not ask a second time.
+    assert!(!window.ask(Duration::ZERO, move || slow.recv().ok()));
+    assert!(!window.ask(Duration::ZERO, || unreachable!()));
+    answer.send(true).unwrap();
+    assert!(window.ask(long, || unreachable!()));
+    assert!(window.ask(Duration::ZERO, || unreachable!()));
+    // A failed question can be asked again.
+    let window = Arc::<Explicit>::default();
+    assert!(!window.ask(long, || None));
+    assert!(window.ask(long, || Some(true)));
+    let window = Arc::<Explicit>::default();
+    assert!(!window.ask(long, || Some(false)));
+    assert!(!window.ask(long, || unreachable!()));
+}
+
+/// Mesa's X11 swapchains synchronize explicitly by the same rule, on drivers
+/// that can export timeline semaphores.
+fn syncobj(window: u32) -> Result<bool, Failure> {
+    let (conn, _) = x11rb::connect(None)?;
+    for extension in [dri3::X11_EXTENSION_NAME, present::X11_EXTENSION_NAME] {
+        if conn.extension_information(extension)?.is_none() {
+            return Ok(false);
+        }
+    }
+    let images = conn.dri3_query_version(1, 4)?.reply()?;
+    let presents = conn.present_query_version(1, 4)?.reply()?;
+    let versions = [
+        (images.major_version, images.minor_version),
+        (presents.major_version, presents.minor_version),
+    ];
+    let offered = conn.present_query_capabilities(window)?.reply()?;
+    let need = u32::from(u8::from(present::Capability::SYNCOBJ));
+    Ok(versions.iter().all(|&version| version >= (1, 4)) && offered.capabilities & need != 0)
 }
 
 #[derive(Clone, Copy, Debug)]

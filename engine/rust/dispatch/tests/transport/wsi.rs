@@ -226,6 +226,30 @@ fn both_acquires_share_a_fifo_and_failed_release_does_not_partially_recycle() {
     });
 }
 
+/// An idle call on one thread can visit a swapchain that another one destroys.
+#[test]
+fn a_visitor_never_keeps_the_images_of_a_destroyed_swapchain() {
+    let owner = private();
+    let images = pool(&owner, false).unwrap();
+    let live = Registry::default();
+    let binding = Images::new(&images, Box::new(app_handles())).unwrap();
+    live.publish_internal(handle(), Worker::default(), &binding)
+        .unwrap();
+    drop(binding);
+    let mut parts = Some((images, owner));
+    live.visit(|_, visited| {
+        assert!(matches!(
+            live.remove(handle()),
+            Some(Removed::Managed { .. })
+        ));
+        // Takes the pool apart, which needs the only reference to it.
+        let (images, owner) = parts.take().unwrap();
+        retire(images, owner);
+        assert!(visited.with(|_| ()).is_none());
+    });
+    assert!(parts.is_none());
+}
+
 #[test]
 fn retirement_deferred_failure_and_failed_signal_never_write_an_index() {
     internal(|d, _| {

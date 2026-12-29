@@ -41,6 +41,26 @@ pub fn converts(format: vk::Format) -> bool {
     )
 }
 
+/// How a compute queue moves an output to the display's image.
+pub enum Transfer {
+    /// In one step.
+    Image,
+    /// NVIDIA's compute queue shares the GPU with the game's rendering for an
+    /// image copy, but not for the two halves of a buffer copy. RADV runs
+    /// each half as a shader, and each can wait for the game.
+    Buffer(TransferBuffer),
+}
+
+impl Transfer {
+    /// The size of the memory in between.
+    pub fn size(&self) -> vk::DeviceSize {
+        match self {
+            Self::Image => 0,
+            Self::Buffer(buffer) => buffer.size,
+        }
+    }
+}
+
 pub struct TransferBuffer {
     buffer: vk::Buffer,
     size: vk::DeviceSize,
@@ -81,10 +101,6 @@ impl TransferBuffer {
             device.bind_buffer_memory(buffer, memory, 0)?;
             Ok(Self { buffer, size })
         }
-    }
-
-    pub fn size(&self) -> vk::DeviceSize {
-        self.size
     }
 
     pub(super) unsafe fn record(

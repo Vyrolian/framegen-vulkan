@@ -42,18 +42,6 @@ impl Batch {
     }
 }
 
-/// How early the worker may prepare an output without moving its present, when
-/// outputs are `step_ns` apart. Stay within one of these steps. At low rates
-/// and across hitches, limit how long the worker holds a lower image before
-/// presenting it.
-pub fn copy_lead_ns(step_ns: u64, allowed: bool, timed: bool) -> u64 {
-    if allowed && !timed {
-        step_ns.min(6_000_000)
-    } else {
-        0
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Outputs per second.
@@ -356,6 +344,8 @@ const WINDOW: u8 = 16;
 const CALM: u8 = 3;
 /// After a hitch.
 const BRIEF: u8 = 4;
+/// The longest window. What happens again within it is no hitch.
+const RECUR: u8 = WINDOW << CALM;
 
 /// Display times on the output worker.
 #[derive(Default)]
@@ -366,6 +356,14 @@ pub struct Display {
     /// Doublings of the window.
     calm: u8,
     excess: u64,
+    /// How far a hitch moved the slots.
+    raised: u64,
+    /// Batches until a late one counts as a hitch again.
+    rest: u8,
+    /// What hitches added and what is still there.
+    added: u64,
+    /// The doublings before a hitch, while a window measures it.
+    hitch: Option<u8>,
     /// From the arrival of a source to its finished batch.
     work: Option<u64>,
 }
@@ -377,6 +375,8 @@ pub struct Ready {
     pub now: Time,
     /// When the images finished. None is some time before `now`.
     pub finished: Option<Time>,
+    /// Every output is shown, so only smaller distances take back delay.
+    pub fifo: bool,
 }
 
 impl Display {
@@ -388,7 +388,7 @@ impl Display {
             _ => work,
         };
         let finished = ready.arrival + work;
-        let ready = ready.now;
+        let (fifo, ready) = (ready.fifo, ready.now);
         let mut times = [ready; MAX + 1];
         let planned = match self.slot {
             Some(slot) if !batch.restart => slot + step,
@@ -398,12 +398,19 @@ impl Display {
             }
         };
         self.work = Some(work);
+        self.rest = self.rest.saturating_sub(1);
         if planned < ready {
             self.excess = 0;
+            self.moved(ready.since(planned));
         }
         // The delay must cover the least favourable batch. Shorten it only
         // by what a whole window had to spare.
         let spare = planned.since(finished.offset(batch.early_ns).unwrap_or_default());
+        // It finished more than a source and a step ahead of its slot, so the
+        // batches wait in a row.
+        if fifo && !batch.restart && spare >= batch.span_ns.saturating_add(step) {
+            self.hitched();
+        }
         self.spare = Some(self.spare.map_or(spare, |old| old.min(spare)));
         self.seen += 1;
         // A longer memory keeps the delay that an occasional long interval
@@ -411,6 +418,12 @@ impl Display {
         if self.seen >= WINDOW << self.calm {
             self.excess = self.spare.take().unwrap_or(0).saturating_sub(step / 8);
             self.seen = 0;
+            // The delay from before a hitch was needed. The long memory
+            // goes on deciding about that part.
+            if let Some(calm) = self.hitch.take() {
+                self.excess = self.excess.min(self.added);
+                self.calm = calm;
+            }
             self.calm = if batch.exact {
                 (self.calm + 1).min(CALM)
             } else {
@@ -427,7 +440,9 @@ impl Display {
             let cut = (self.excess / 12).max(step / 32).min(self.excess);
             let due = (next - cut).max(ready);
             *time = due.max(least);
-            self.excess -= cut - time.since(due);
+            let cut = cut - time.since(due);
+            self.excess -= cut;
+            self.added = self.added.saturating_sub(cut);
             least = *time;
             next = *time + step;
         }
@@ -444,6 +459,35 @@ impl Display {
         self.spare = None;
     }
 
+    /// A late batch, or an output that was held up, moved the slots. A hitch
+    /// can do so several times in a row. What comes back within the longest
+    /// window is part of the load, and the delay has to cover it.
+    fn moved(&mut self, by: u64) {
+        if self.rest == 0 {
+            (self.raised, self.rest) = (by, RECUR);
+        } else if self.rest > RECUR - WINDOW {
+            self.raised = self.raised.saturating_add(by);
+        } else {
+            (self.raised, self.added, self.rest) = (0, 0, RECUR - WINDOW);
+        }
+    }
+
+    /// Take back what a hitch added, as far as one window can spare it. That
+    /// belongs to the hitch only while its batches are still being shown.
+    fn hitched(&mut self) {
+        let raised = core::mem::take(&mut self.raised);
+        let raised = if self.rest > RECUR - WINDOW {
+            raised
+        } else {
+            0
+        };
+        self.added = self.added.saturating_add(raised);
+        if raised > 0 || self.added > 0 && self.hitch.is_none() {
+            self.hitch = self.hitch.or(Some(self.calm));
+            (self.seen, self.calm, self.spare) = (0, 0, None);
+        }
+    }
+
     /// The source was shown at `at` without the planned outputs.
     pub fn shown(&mut self, at: Time) {
         *self = Self {
@@ -456,7 +500,9 @@ impl Display {
     pub fn sent(&mut self, at: Time, step: u64) {
         if let Some(slot) = &mut self.slot {
             if at > *slot + step / 2 {
+                let by = at.since(*slot);
                 *slot = at;
+                self.moved(by);
             }
         }
     }

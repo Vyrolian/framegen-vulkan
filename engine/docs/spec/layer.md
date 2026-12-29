@@ -30,7 +30,7 @@ The device stays native if one of these is missing:
 - the game enables `VK_KHR_swapchain`,
 - the profile's `gpu` is unset or equals the device's name,
 - the layer is not there to [only watch](diagnostics.md#only-watching),
-- Vulkan 1.2, timeline semaphores, extended storage image formats, and 16-bit floats if FP16 is on,
+- Vulkan 1.2, timeline semaphores, extended storage image formats, and 16-bit floats if FP16 is on (without them the renderer says so and uses FP32),
 - swapchain maintenance 1, in its KHR or EXT version, with its feature,
 - the external memory, external memory FD, external semaphore, external semaphore FD and timeline semaphore extensions,
 - at least one [private queue](#queues).
@@ -47,17 +47,17 @@ The layer never uses a queue that the game asked for, apart from the submissions
 | --- | --- |
 | Work | The game's first graphics family that has a request without flags. Presents from another family end frame generation for the device |
 | Private graphics | The next free index in that family |
-| Worker | The first compute family without graphics and with 64-bit timestamps that has a free index. This needs NVIDIA or AMD, 64-bit timestamps on the work queue as well, and a compute or DMA-BUF output that the user has not turned off. Otherwise the graphics index after the private one, if it is free too |
+| Worker | The first compute family without graphics that has a free index. This needs NVIDIA, AMD or Intel, and a compute or DMA-BUF output that the user has not turned off. Otherwise the graphics index after the private one, if it is free too |
 
-- On NVIDIA the worker gets index 1 of an unused family with two or more queues, else index 0. On AMD it gets index 0. In a family that the game uses it gets the next index. A family is skipped if a request for it has flags.
+- On NVIDIA the worker gets index 1 of an unused family with two or more queues, else index 0. On AMD and Intel it gets index 0. In a family that the game uses it gets the next index. A family is skipped if a request for it has flags.
 - An added queue copies the priority of the game's last queue in that family, and 1.0 in a new family.
 - If neither a private graphics queue nor a worker exists, the device stays native.
 
-**AMD.** A game that asks for every compute queue would leave none for the worker. If the device has exactly one graphics queue with 64-bit timestamps, the layer reports one queue less in the first compute family that has more than one. Device creation works with the real counts.
+**AMD and Intel.** A game that asks for every compute queue would leave none for the worker. If the device has exactly one graphics queue, the layer reports one queue less in the first compute family that has more than one. Device creation works with the real counts.
 
 ### DMA-BUF extensions
 
-`VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_EXT_queue_family_foreign`, `VK_KHR_external_memory_fd`, `VK_KHR_external_semaphore_fd`, `VK_KHR_external_fence_fd` and `VK_EXT_physical_device_drm`. They are added on NVIDIA and AMD outside Gamescope with a worker in a compute family, if the device has all of them and the user has not turned direct output off.
+`VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_EXT_queue_family_foreign`, `VK_KHR_external_memory_fd`, `VK_KHR_external_semaphore_fd`, `VK_KHR_external_fence_fd` and `VK_EXT_physical_device_drm`. They are added on NVIDIA, AMD and Intel outside Gamescope with a worker in a compute family, if the device has all of them and the user has not turned direct output off.
 
 ## Intercepted commands
 

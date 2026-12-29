@@ -117,7 +117,7 @@ fn private_output_skips_flagged_and_full_families() {
         request(1, &[0.2]).flags(Flags::PROTECTED),
         request(2, &[0.7]),
     ];
-    for (vendor, index) in [(0x10de, 1), (0x1002, 0)] {
+    for (vendor, index) in [(0x10de, 1), (0x1002, 0), (0x8086, 0)] {
         let plan = Plan::select(ENABLED, true, &requests, &families, vendor, &[]);
         assert_eq!(plan.graphics, None);
         assert_eq!(plan.worker, Some(Queue { family: 3, index }));
@@ -164,7 +164,7 @@ fn dma_requires_the_full_extension_set_and_a_known_vendor() {
     let plan = |settings, vendor, names: &[vk::ExtensionProperties]| {
         Plan::select(settings, true, &requests, &families, vendor, names)
     };
-    for vendor in [0x10de, 0x1002] {
+    for vendor in [0x10de, 0x1002, 0x8086] {
         assert!(plan(ENABLED, vendor, &names).dma_buf);
     }
     for i in 0..names.len() {
@@ -172,8 +172,8 @@ fn dma_requires_the_full_extension_set_and_a_known_vendor() {
         let _ = partial.remove(i);
         assert!(!plan(ENABLED, 0x10de, &partial).dma_buf);
     }
-    assert!(!plan(ENABLED, 0x8086, &names).dma_buf);
-    assert_eq!(plan(ENABLED, 0x8086, &names).worker, None);
+    assert!(!plan(ENABLED, 0, &names).dma_buf);
+    assert_eq!(plan(ENABLED, 0, &names).worker, None);
     let gamescope = Settings {
         gamescope: true,
         ..ENABLED
@@ -199,18 +199,21 @@ fn dma_requires_the_full_extension_set_and_a_known_vendor() {
         Plan::select(ENABLED, false, &requests, &families, 0x10de, &names),
         Plan::default()
     );
+    // Only the optional timing of copies needs whole timestamps. Intel's
+    // older GPUs have 36 bits.
     for i in [0, 2] {
-        families[i].timestamp_valid_bits = 32;
-        assert_eq!(
-            Plan::select(ENABLED, true, &requests, &families, 0x10de, &names).worker,
-            None
-        );
-        families[i].timestamp_valid_bits = 64;
+        families[i].timestamp_valid_bits = 36;
     }
+    let plan = Plan::select(ENABLED, true, &requests, &families, 0x8086, &names);
+    let worker = Queue {
+        family: 2,
+        index: 0,
+    };
+    assert_eq!((plan.worker, plan.dma_buf), (Some(worker), true));
 }
 
 #[test]
-fn amd_advertising_uses_only_the_returned_prefix() {
+fn mesa_advertising_uses_only_the_returned_prefix() {
     let graphics = family(QueueFlags::GRAPHICS, 1);
     let compute = family(QueueFlags::COMPUTE, 4);
     let mut extended = [graphics, compute, compute]
@@ -243,6 +246,8 @@ fn amd_advertising_uses_only_the_returned_prefix() {
     assert_eq!(query[1].queue_count, 4);
     ENABLED.advertise(0x1002, &mut query);
     assert_eq!(query[1].queue_count, 3);
+    ENABLED.advertise(0x8086, &mut query);
+    assert_eq!(query[1].queue_count, 2);
 }
 
 #[test]

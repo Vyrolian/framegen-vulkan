@@ -172,16 +172,38 @@ pub struct Prepared {
     lanes: Option<u32>,
     /// The size of the pictures and the curve they need, see picture.glsl.
     constants: [u32; 3],
+    /// In swapchain enumeration order. The caller retains ownership.
+    direct: Vec<vk::Image>,
 }
 
 /// Needs no device. Fails if this build lacks a shader of the model.
 pub fn prepare(exchange: &Exchange<'_>, model: Model, half: bool) -> Result<Prepared> {
+    prepare_direct(exchange, model, half, &[])
+}
+
+/// Also record a variant of the first output for each of these images.
+/// If the normal path converts the picture, direct the same blit to the
+/// acquired image. Otherwise Sleet writes the image itself.
+pub fn prepare_direct(
+    exchange: &Exchange<'_>,
+    model: Model,
+    half: bool,
+    direct: &[vk::Image],
+) -> Result<Prepared> {
+    if direct.len() > 64 || direct.contains(&vk::Image::null()) {
+        return Err(Error::new("invalid direct output images"));
+    }
+    let storage = if exchange.converted.is_empty() {
+        direct.len()
+    } else {
+        0
+    };
     let graph = sleet::build(
         &Settings {
             extent: exchange.extent,
             encoding: exchange.encoding,
             half: model.half(half),
-            destinations: exchange.destinations.len(),
+            destinations: exchange.destinations.len() + storage,
             outputs: exchange.outputs.max(1),
         },
         model.fast,
@@ -199,6 +221,7 @@ pub fn prepare(exchange: &Exchange<'_>, model: Model, half: bool) -> Result<Prep
         programs,
         lanes: (model.support.lanes == Lanes::Required).then_some(LANES),
         constants: [exchange.extent.width, exchange.extent.height, curve],
+        direct: direct.to_vec(),
     })
 }
 
@@ -208,13 +231,16 @@ impl Prepared {
     /// # Safety
     /// The exchange must be the prepared one and meet its documented contract
     /// until the context closes. The device must have every feature that the
-    /// model and its precision need.
+    /// model and its precision need. Direct images must stay live and match
+    /// the extent, device, family access and format of the normal outputs.
+    /// They require STORAGE for native writes or TRANSFER_DST and blit
+    /// support for converted writes. Scheduling supplies the acquire wait.
     pub unsafe fn open(mut self, exchange: &Exchange<'_>) -> Result<Context> {
         let mut constants = [0u32; crate::context::CONSTANTS];
         constants[crate::context::TIMESTAMP] = 0.5f32.to_bits();
         // SAFETY: forwarded from the caller.
         unsafe {
-            Context::open(exchange, &self.graph, constants, |program| {
+            Context::open_direct(exchange, &self.graph, constants, &self.direct, |program| {
                 let (code, contract) = self.programs.remove(&program).expect("one request each");
                 Ok(Shader {
                     code: code.into(),

@@ -27,10 +27,8 @@ pub enum Entry<T> {
 }
 
 /// A pin keeps the record alive, but removal can still detach the context.
-pub struct Context<T>(Arc<Record<T>>);
-
-struct Record<T> {
-    state: Mutex<Option<T>>,
+pub struct Context<T> {
+    state: Arc<Mutex<Option<T>>>,
     images: Option<Arc<Images>>,
 }
 
@@ -38,16 +36,28 @@ impl<T> Context<T> {
     /// Returns None after removal or a previous panic. Do not recursively
     /// visit, remove or lock this same entry from the callback.
     pub fn with<R>(&self, operation: impl FnOnce(&mut T) -> R) -> Option<R> {
-        let mut guard = self.0.state.lock().ok()?;
+        let mut guard = self.state.lock().ok()?;
         guard.as_mut().map(operation)
     }
 
     pub(crate) fn images(&self) -> Option<&Images> {
-        self.0.images.as_deref()
+        self.images.as_deref()
     }
 
     fn pin(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self {
+            images: self.images.clone(),
+            ..self.visitor()
+        }
+    }
+
+    /// Another thread may destroy the swapchain during a visit, and its owner
+    /// must then be the only one that holds the images.
+    fn visitor(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            images: None,
+        }
     }
 }
 
@@ -96,10 +106,10 @@ impl<T> Registry<T> {
             return Err(context);
         }
         let entry = match context {
-            Some(value) => Entry::Managed(Context(Arc::new(Record {
-                state: Mutex::new(Some(value)),
+            Some(value) => Entry::Managed(Context {
+                state: Arc::new(Mutex::new(Some(value))),
                 images: images.cloned(),
-            }))),
+            }),
             None => Entry::Native,
         };
         entries.insert(handle, entry);
@@ -118,7 +128,7 @@ impl<T> Registry<T> {
         Some(match entry {
             Entry::Native => Removed::Native,
             Entry::Managed(context) => {
-                let (mut guard, poisoned) = match context.0.state.lock() {
+                let (mut guard, poisoned) = match context.state.lock() {
                     Ok(guard) => (guard, false),
                     Err(error) => (error.into_inner(), true),
                 };
@@ -136,7 +146,7 @@ impl<T> Registry<T> {
             let entries = self.lock();
             let mut managed = entries.iter().filter_map(|(&key, entry)| match entry {
                 Entry::Native => None,
-                Entry::Managed(context) => Some((key, context.pin())),
+                Entry::Managed(context) => Some((key, context.visitor())),
             });
             (managed.next(), managed.collect::<Vec<_>>())
         };

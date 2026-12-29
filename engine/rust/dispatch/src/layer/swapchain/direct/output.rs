@@ -51,6 +51,10 @@ impl Reply {
         match self {
             Self::Called(status) => status,
             Self::Cancelled => Status::ERROR_OUT_OF_DATE_KHR,
+            Self::Rejected {
+                drain: Status::ERROR_DEVICE_LOST,
+                ..
+            } => Status::ERROR_DEVICE_LOST,
             Self::Rejected { error, .. } => error,
         }
     }

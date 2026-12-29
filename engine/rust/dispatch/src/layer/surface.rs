@@ -33,7 +33,7 @@ type Surfaces = HashMap<vk::SurfaceKHR, Origin>;
 #[derive(Clone)]
 enum Origin {
     Wayland(Option<Observer>, Arc<Refresh>, Option<Arc<Binding>>),
-    X11(u32, Option<Arc<Binding>>),
+    X11(u32, Arc<x11::Explicit>, Option<Arc<Binding>>),
 }
 
 #[derive(Clone, Default)]
@@ -60,6 +60,15 @@ impl Origins {
     pub fn wine_wayland(&self, surface: vk::SurfaceKHR) -> bool {
         self.wine && self.wayland(surface)
     }
+    pub(super) fn known(&self, surface: vk::SurfaceKHR) -> bool {
+        self.origin(surface).is_some()
+    }
+
+    /// Whether the X server takes sync objects with the images of this window.
+    pub(super) fn x11_syncobj(&self, surface: vk::SurfaceKHR) -> bool {
+        matches!(self.origin(surface), Some(Origin::X11(window, sync, _)) if sync.get(window))
+    }
+
     pub fn wayland(&self, surface: vk::SurfaceKHR) -> bool {
         self.surfaces.as_ref().is_some_and(|set| {
             matches!(set.lock().unwrap().get(&surface), Some(Origin::Wayland(..)))
@@ -75,7 +84,7 @@ impl Origins {
     pub(super) fn refresh(&self, surface: vk::SurfaceKHR) -> Arc<Refresh> {
         match self.origin(surface) {
             Some(Origin::Wayland(_, refresh, _)) => refresh,
-            Some(Origin::X11(window, _)) => x11::start(window),
+            Some(Origin::X11(window, ..)) => x11::start(window),
             None => Default::default(),
         }
     }
@@ -91,7 +100,7 @@ impl Origins {
     /// Who may present on this window.
     pub(super) fn binding(&self, surface: vk::SurfaceKHR) -> Option<Arc<Binding>> {
         match self.origin(surface)? {
-            Origin::Wayland(_, _, binding) | Origin::X11(_, binding) => binding,
+            Origin::Wayland(_, _, binding) | Origin::X11(_, _, binding) => binding,
         }
     }
 
@@ -100,7 +109,7 @@ impl Origins {
         super::LAUNCHER.get()?;
         let set = self.surfaces.as_ref()?.lock().ok()?;
         let shared = set.values().find_map(|origin| match origin {
-            Origin::Wayland(_, _, Some(binding)) | Origin::X11(_, Some(binding))
+            Origin::Wayland(_, _, Some(binding)) | Origin::X11(_, _, Some(binding))
                 if binding.same(window) =>
             {
                 Some(binding.clone())
@@ -260,7 +269,11 @@ create!(
     c"vkCreateXcbSurfaceKHR",
     |origins, info, private| {
         let window = Window::Xcb(info.connection, info.window);
-        Origin::X11(info.window, origins.bind(window, private))
+        Origin::X11(
+            info.window,
+            Default::default(),
+            origins.bind(window, private),
+        )
     }
 );
 create!(
@@ -273,7 +286,11 @@ create!(
     |origins, info, private| {
         let window = Window::Xlib(info.dpy, info.window);
         #[allow(clippy::unnecessary_cast)]
-        Origin::X11(info.window as u32, origins.bind(window, private))
+        Origin::X11(
+            info.window as u32,
+            Default::default(),
+            origins.bind(window, private),
+        )
     }
 );
 
@@ -321,7 +338,9 @@ mod tests {
         assert!(device.wine_wayland(surface));
         assert!(!second.wine_wayland(surface));
         assert!(!Origins::default().wine_wayland(surface));
-        second.insert(surface, Origin::X11(3, None)).unwrap();
+        second
+            .insert(surface, Origin::X11(3, Default::default(), None))
+            .unwrap();
         assert!(!second.wine_wayland(surface));
         first.remove(surface);
         assert!(!device.wine_wayland(surface));

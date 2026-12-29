@@ -2,27 +2,12 @@
 // Copyright (C) 2026 Vyrolian
 //! Runs simulated games through the grid and the display clock.
 use fgvk_policy::{
-    resample::{copy_lead_ns, Batch, Display, Grid, Limits, Ready},
-    Time,
+    resample::{Batch, Display, Grid, Limits, Ready},
+    Plan, Time,
 };
 
 fn at(ns: u64) -> Time {
     Time::from_ns(ns)
-}
-
-#[test]
-fn only_untimed_outputs_move_the_copy_by_at_most_one_step() {
-    for (step_ns, expected) in [
-        (0, 0),
-        (4_166_667, 4_166_667),
-        (5_882_353, 5_882_353),
-        (16_666_667, 6_000_000),
-        (u64::MAX, 6_000_000),
-    ] {
-        assert_eq!(copy_lead_ns(step_ns, true, false), expected);
-        assert_eq!(copy_lead_ns(step_ns, false, false), 0);
-        assert_eq!(copy_lead_ns(step_ns, true, true), 0);
-    }
 }
 
 const MS: f64 = 1e6;
@@ -92,6 +77,7 @@ fn play(limits: Limits, frames: usize, jitter: f64, period: impl Fn(usize) -> f6
             arrival: at(now as u64),
             now: at(ready as u64),
             finished: (finished >= worker).then_some(at(ready as u64)),
+            fifo: false,
         };
         let times = display.times(found, &batch).map(Time::ns);
         let content = batch
@@ -329,6 +315,7 @@ fn blocked_output_moves_later_slots() {
             arrival: at(now),
             now: at(now),
             finished: Some(at(now)),
+            fifo: false,
         };
         display.times(found, &batch)[0].ns()
     };
@@ -339,6 +326,7 @@ fn blocked_output_moves_later_slots() {
         arrival: at(300),
         now: at(300),
         finished: Some(at(300)),
+        fifo: false,
     };
     assert_eq!(display.times(found, &batch)[0], at(28_000_000));
 }
@@ -364,6 +352,7 @@ fn a_whole_source_shows_every_real_frame_on_an_even_grid() {
             arrival: at(now),
             now: at(now + 4_000_000),
             finished: Some(at(now + 4_000_000)),
+            fifo: false,
         };
         let times = display.times(ready, &batch).map(Time::ns);
         for &at in &times[..batch.outputs()] {
@@ -505,6 +494,7 @@ fn a_shorter_step_does_not_hide_spare_time() {
                 arrival: at(arrival),
                 now,
                 finished: Some(now),
+                fifo: false,
             };
             last = display.times(ready, &batch)[0].since(at(arrival));
         }
@@ -536,6 +526,7 @@ fn a_long_stall_never_puts_an_output_before_the_last_one() {
             arrival: at(arrival),
             now,
             finished: Some(now),
+            fifo: false,
         };
         let time = display.times(ready, &batch)[0];
         assert!(time >= now && last.is_none_or(|last| time >= last), "{i}");
@@ -544,4 +535,125 @@ fn a_long_stall_never_puts_an_output_before_the_last_one() {
         first = first.max(delay);
     }
     assert!(first >= 100_000_000 && delay < 3 * STEP, "{first} {delay}");
+}
+
+/// One output per source with VSync. Returns each batch's delay from arrival
+/// to slot and the gap before it, for the given finish times.
+fn with_vsync(step: u64, finished: &[u64], fifo: bool) -> Vec<(u64, u64)> {
+    let mut display = Display::default();
+    let mut last = 0;
+    let shown = finished.iter().enumerate().map(|(i, &finished)| {
+        let arrival = 1_000_000_000 + i as u64 * step;
+        let batch = Batch {
+            real: true,
+            exact: true,
+            restart: i == 0,
+            step_ns: step,
+            span_ns: step,
+            ..Batch::default()
+        };
+        // The worker gets to a batch after the last one was sent.
+        let now = finished.max(last);
+        let ready = Ready {
+            arrival: at(arrival),
+            now: at(now),
+            finished: Some(at(finished)),
+            fifo,
+        };
+        let time = display.times(ready, &batch)[0].ns();
+        assert!(time >= now && time > last, "{i}");
+        let gap = time - last;
+        last = time;
+        (time - arrival, gap)
+    });
+    shown.collect()
+}
+
+/// When each batch finishes, one after the other, after its work.
+fn drawn(step: u64, work: impl Fn(u64) -> u64, count: u64) -> Vec<u64> {
+    let mut last = 0;
+    let ends = (0..count).map(|i| {
+        last = last.max(1_000_000_000 + i * step) + work(i);
+        last
+    });
+    ends.collect()
+}
+
+/// With VSync every output is shown, so batches that finished during a hitch
+/// stay behind each other. What it added goes soon, but not the delay that an
+/// occasional long batch needed before.
+#[test]
+fn a_hitch_with_vsync_takes_back_only_what_it_added() {
+    const STEP: u64 = 6_250_000;
+    // One batch in 50 takes 5 ms longer, and batch 600 takes 60 ms longer. In
+    // the second case the next one is slow as well.
+    for second in [3_000_000, 30_000_000] {
+        let work = |i| match i {
+            600 => 63_000_000,
+            601 => second,
+            _ if i % 50 == 20 => 8_000_000,
+            _ => 3_000_000,
+        };
+        let finished = drawn(STEP, work, 1200);
+        let calm = |fifo| {
+            let shown = with_vsync(STEP, &finished, fifo);
+            let calm = (601..1200).find(|&i| shown[i].0 < shown[599].0 + STEP);
+            let worst = shown[640..].iter().map(|s| s.1).max().unwrap();
+            (calm.unwrap() - 600, worst)
+        };
+        let ((slow, _), (soon, worst)) = (calm(false), calm(true));
+        assert!(soon < 80 && slow > soon + 60, "{slow} {soon}");
+        // The long batches that follow are still on time.
+        assert!(worst <= STEP, "{worst}");
+    }
+}
+
+/// A long batch that comes again and again is no hitch, and neither is a short
+/// one some time after it. The delay that covers the long ones stays.
+#[test]
+fn regular_long_batches_keep_their_delay_with_vsync() {
+    const STEP: u64 = 5_000_000;
+    let regular = |i| {
+        if i > 200 && i % 64 == 63 {
+            40_000_000
+        } else {
+            2_000_000
+        }
+    };
+    let shown = with_vsync(STEP, &drawn(STEP, regular, 2000), true);
+    // The first two move the slots. From then on nothing does.
+    let worst = shown[340..].iter().map(|s| s.1).max().unwrap();
+    assert!(worst <= STEP, "{worst}");
+
+    // Reported by a review. One source in two outputs, 4 ms of work, 17 ms at
+    // every 64th and 1 ms at one of them.
+    let (span, step) = (10_000_000, 5_000_000);
+    let work = |i| match i {
+        255 | 319 | 383 | 447 => 17_000_000,
+        395 => 1_000_000,
+        _ => 4_000_000,
+    };
+    let (mut display, mut last) = (Display::default(), 0);
+    for (i, &finished) in drawn(span, work, 461).iter().enumerate() {
+        let batch = Batch {
+            samples: Plan::fixed(1).unwrap(),
+            real: true,
+            exact: true,
+            restart: i == 0,
+            step_ns: step,
+            span_ns: span,
+            ..Batch::default()
+        };
+        let ready = Ready {
+            arrival: at(1_000_000_000 + i as u64 * span),
+            now: at(finished.max(last + 200_000)),
+            finished: Some(at(finished)),
+            fifo: true,
+        };
+        let times = display.times(ready, &batch);
+        let gap = times[0].ns() - last;
+        assert!(i <= 255 || gap <= step + 100_000, "{i} {gap}");
+        last = times[1].ns();
+        display.sent(at(last + 100_000), step);
+    }
 }

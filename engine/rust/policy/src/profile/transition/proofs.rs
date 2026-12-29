@@ -40,6 +40,7 @@ fn any_profile(provisioned: bool, resources: Resources) -> Profile<'static> {
             provisioned,
             image_compatibility: false,
             allow_fp16: false,
+            compatibility: false,
             output: Output::Auto,
         },
         device: Device { gpu: None },

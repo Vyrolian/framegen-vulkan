@@ -47,6 +47,9 @@ pub struct Startup {
     /// Fixed for the process. A later edit waits for a restart without
     /// holding back other changes.
     pub output: Output,
+    /// Copy every output, and never generate one in a screen image. Fixed for
+    /// the process as well.
+    pub compatibility: bool,
 }
 
 /// Identity of the constructed device, which outlives swapchain recreation.

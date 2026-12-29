@@ -45,10 +45,10 @@ Wine presents HDR as pass-through on native Wayland. The layer remembers for eac
 2. Check the table above.
 3. Choose a [route](#output-routes).
 4. Change a copy of the request: add transfer destination usage, share the images between the graphics and compute family on the compute route, and add the present timing flag if [display times](output.md#when-it-is-used) are possible.
-5. Call the driver. If it refuses the timing flag, try again without it. If the DMA-BUF route fails for any reason but a lost device, or if an unadvertised compute route fails with an initialization, format or feature error, try again with the next route. The game's old swapchain is only passed to the first try, because the call retires it.
-6. Allocate the game's images, copy resources and any generator exchange images, source commands and timeline. If that fails, destroy the lower swapchain and return the error, or try the next route. The initial Sleet context can wait for the [first source](generation.md#starting-the-generator).
+5. Call the driver. If it refuses the additional images for [direct generation](output.md#acquiring-a-display-image-for-direct-generation), try again without them. If it refuses the timing flag, try again without it. If the DMA-BUF route fails for any reason but a lost device, or if an unadvertised compute route fails with an initialization, format or feature error, try again with the next route. The game's old swapchain is only passed to the first try, because the call retires it.
+6. Allocate the game's images, copy resources and any generator exchange images, source commands and timeline. If that fails, destroy the lower swapchain and try the next route. If the failed one had additional images, the next try has none. If the memory does not even suffice for that, a game started through `fgvk` gets the driver's own swapchain without generated frames. After a lost device or surface, and for any other reason, return the error. The initial Sleet context can wait for the [first source](generation.md#starting-the-generator).
 
-The lower swapchain request keeps the game's image count, extent, format, mode and colour space.
+The lower swapchain request keeps the game's extent, format, mode and colour space. It also keeps the image count, except for the additional images for direct generation.
 
 Images of a swapchain with mutable format can be viewed in other formats, for example as UNORM and as sRGB. DXVK does so for D3D11 games. The game's images then have the flags `MUTABLE_FORMAT` and `EXTENDED_USAGE` and the game's list of view formats, which is what the driver gives its own swapchain images. The support queries for the added transfer usage use the same flags.
 
@@ -66,13 +66,15 @@ The layer passes the original mode and the game's changes through to the driver.
 
 ### Explicit synchronization
 
-The worker may only [copy ahead of a slot](output.md#copy-and-present) if the compositor waits for that copy alone. With implicit synchronization it can also wait for later, unrelated graphics submissions on the buffer. On a Radeon 780M such images came up to 5 ms later than with a copy at the slot.
+The renderer only [draws into a lower image](output.md#acquiring-a-display-image-for-direct-generation) if the compositor waits for that work alone. With implicit synchronization it can also wait for later, unrelated graphics submissions on the buffer.
 
 NVIDIA's proprietary driver never synchronizes implicitly, so `compute-wsi` always may.
 
-For `compute-wsi` on AMD RADV from Mesa 25 onwards, the layer checks whether Mesa can use explicit synchronization. The device already requires timeline semaphores. It must also support exporting a timeline semaphore as `OPAQUE_FD`. When the lower swapchain has been created, the surface's observer checks for a live `wp_linux_drm_syncobj_manager_v1` announcement on its private registry queue. It only dispatches events already read by the application or WSI. It never binds the manager, creates a second syncobj surface or makes a round trip for this check.
+For `compute-wsi` on Mesa's AMD and Intel drivers from Mesa 25 onwards, the layer checks whether Mesa can use explicit synchronization. The device already requires timeline semaphores. It must also support exporting a timeline semaphore as `OPAQUE_FD`. When the lower swapchain has been created, the surface's observer checks for a live `wp_linux_drm_syncobj_manager_v1` announcement on its private registry queue. It only dispatches events already read by the application or WSI. It never binds the manager, creates a second syncobj surface or makes a round trip for this check.
 
-Only when both checks succeed may the worker copy ahead on RADV. This follows Mesa's selection rule for the swapchain. Missing information, a busy or unavailable observer and X11 on RADV, and direct DMA-BUF, graphics presentation and other drivers in general all submit the copy at the slot.
+On X11 the server has to announce the `SyncObj` capability instead. This follows Mesa's selection rule for the swapchain. A connection of the layer's own asks for it on a thread of its own, once per window. The creation of a swapchain waits at most 100 ms for the answer, because the server can be slow, or can serve only the thread that creates the swapchain. An answer that comes later counts for the next swapchain. With missing information, a busy or unavailable observer, or another driver, every output is copied.
+
+Copies go [ahead of their slot](output.md#copy-and-present) with every kind of synchronization. With implicit synchronization that has a price: on a Radeon 780M, images copied ahead came up to 5 ms later than with a copy at the slot, because the compositor also waited for the game's next frame. It concerns Mesa before 25, and compositors and X servers without explicit synchronization.
 
 ## Output routes
 
@@ -102,11 +104,11 @@ The choice, in order, where *copyable* means that a separate compute queue exist
 4. The DMA-BUF route qualifies: `dmabuf`.
 5. `graphics-wsi`.
 
-The last one needs a private graphics queue. If the game left none free, which is the usual case on AMD with its single graphics queue, a swapchain of any accepted format uses `compute-wsi` where the driver advertises it, even if the profile's `output_route` prefers another output. Only `FGVK_COMPUTE_PRESENT=0` forbids that. Otherwise the swapchain stays native.
+The last one needs a private graphics queue. If the game left none free, which is the usual case on AMD and Intel with their single graphics queue, a swapchain of any accepted format uses `compute-wsi` where the driver advertises it, even if the profile's `output_route` prefers another output. Only `FGVK_COMPUTE_PRESENT=0` forbids that. Otherwise the swapchain stays native.
 
 ### DMA-BUF route
 
-It qualifies outside Gamescope on NVIDIA or AMD, unless the user turned it off, with a separate compute queue and an 8-bit UNORM sRGB swapchain in IMMEDIATE or FIFO mode, without the present timing flag, with identity transform and opaque alpha, on a window that the driver does not own yet. The device needs the seven extensions of the [device chapter](layer.md#dma-buf-extensions). The rest depends on the window:
+It qualifies outside Gamescope on NVIDIA, AMD or Intel, unless the user turned it off, with a separate compute queue and an 8-bit UNORM sRGB swapchain in IMMEDIATE or FIFO mode, without the present timing flag, with identity transform and opaque alpha, on a window that the driver does not own yet. The device needs the seven extensions of the [device chapter](layer.md#dma-buf-extensions). The rest depends on the window:
 
 | Window | Swapchain format | The desktop needs |
 | --- | --- | --- |
@@ -156,7 +158,7 @@ Submissions to the private graphics queue also signal a timeline of their own, t
 
 Before a copy the source goes from `GENERAL` to `TRANSFER_SRC_OPTIMAL` and the target from `UNDEFINED` to `TRANSFER_DST_OPTIMAL`, and afterwards to `GENERAL` and `PRESENT_SRC_KHR`. All barriers use the transfer stage, which the semaphore waits cover.
 
-On a compute queue the detour through a buffer is deliberate. On NVIDIA an image copy or a shader there has to share the GPU with the game's rendering, so its duration depends on the load. The two buffer copies do not. For a 2560×1440 RGBA8 image on an RTX 4060 Laptop, median GPU time in ms:
+With NVIDIA's proprietary driver the detour through a buffer on a compute queue is deliberate. An image copy or a shader there has to share the GPU with the game's rendering, so its duration depends on the load. The two buffer copies do not. For a 2560×1440 RGBA8 image on an RTX 4060 Laptop, median GPU time in ms:
 
 | Copy on the compute queue | GPU otherwise idle | Graphics queue busy |
 | --- | --- | --- |
@@ -165,15 +167,18 @@ On a compute queue the detour through a buffer is deliberate. On NVIDIA an image
 | Shader, image to image | 0.11 | 2.7 to 3.2 |
 | Buffer to image alone | 0.25 to 0.5 | 0.25 |
 
+With every other driver the image is copied straight into the lower image. On AMD all of these copies run on the shader units, so a buffer only makes the same work wait for them twice.
+
 | Copy | Method |
 | --- | --- |
 | Game image to generator | Blit with the nearest filter, since formats can differ |
-| To the lower image on a compute queue | Image to buffer to image, through one device local buffer |
+| To the lower image on a compute queue, NVIDIA's proprietary driver | Image to buffer to image, through one device local buffer |
+| To the lower image on a compute queue, other drivers | Image copy |
 | Generated image of a BGRA8 or 10-bit swapchain, before a copy on a compute queue | Blit on the generator's graphics queue |
 | Real frame on the private graphics queue | Image copy |
 | Generated image on the private graphics queue | Blit, which also converts the format |
 
-A compute queue cannot blit, and a buffer copy keeps the bits as they are. If the swapchain is BGRA8 or 10-bit, the bits of a generated image therefore have to change before that copy. On the compute route and with DMA-BUF this is the last step of the generation, on the graphics queue that it runs on: a blit with the nearest filter from the generator's image into an image of the swapchain's format, which the output worker then copies like a real frame. The blit is finished before the output is due, so the timed copy is the same for all formats. A shader on the compute queue at the time of the copy would have to wait for the game's rendering, as the table above shows.
+A compute queue cannot blit, and the copies there keep the bits as they are. If the swapchain is BGRA8 or 10-bit, the bits of a generated image therefore have to change before that copy. On the compute route and with DMA-BUF this is the last step of the generation, on the graphics queue that it runs on: a blit with the nearest filter from the generator's image into an image of the swapchain's format, which the output worker then copies like a real frame. The blit is finished before the output is due, so the timed copy is the same for all formats. A shader on the compute queue at the time of the copy would have to wait for the game's rendering, as the table above shows.
 
 The generator's own outputs are only needed until the blit. All sets share one of them for each output, and each set has converted images of its own. The converted image is left in `GENERAL`, and the generator's timeline value for the output is signalled after the blit.
 

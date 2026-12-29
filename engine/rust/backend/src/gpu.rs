@@ -215,7 +215,7 @@ impl Resources {
     }
 
     /// Create the graph's images, pipelines and descriptor sets. `borrowed`
-    /// holds the caller's images, in graph order.
+    /// holds the caller's images in graph order, ordinary and direct.
     ///
     /// # Safety
     /// The device and the borrowed images must be live and match the graph.
@@ -224,7 +224,7 @@ impl Resources {
         &mut self,
         memory: &vk::PhysicalDeviceMemoryProperties,
         graph: &Graph<P>,
-        borrowed: &[vk::Image],
+        borrowed: (&[vk::Image], &[vk::Image]),
         constants: u64,
         cache: Option<&Path>,
         mut shader: impl FnMut(P) -> Result<Shader>,
@@ -232,6 +232,7 @@ impl Resources {
         // SAFETY: forwarded from the caller for all steps.
         unsafe {
             self.samplers()?;
+            let (images, direct) = borrowed;
             let read = graph.passes.iter().filter(|pass| pass.fractions);
             let fractions: HashSet<_> = read
                 .flat_map(|pass| &pass.sampled)
@@ -240,9 +241,10 @@ impl Resources {
                 .collect();
             for (index, &description) in graph.images.iter().enumerate() {
                 let image = match description.origin {
-                    Origin::Borrowed => *borrowed
-                        .get(index)
-                        .ok_or_else(|| Error::new("the exchange lacks an image"))?,
+                    Origin::Borrowed if index >= images.len() => *direct
+                        .get(index - images.len())
+                        .ok_or_else(|| Error::new("the exchange lacks a direct image"))?,
+                    Origin::Borrowed => images[index],
                     _ => self.image(memory, &description, fractions.contains(&index))?,
                 };
                 self.images.push((image, description));
@@ -251,6 +253,13 @@ impl Resources {
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(description.format)
                     .subresource_range(RANGE);
+                let mut usage =
+                    vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+                let info = if description.origin == Origin::Borrowed && index >= images.len() {
+                    info.push_next(&mut usage)
+                } else {
+                    info
+                };
                 self.views.push(self.device.create_image_view(&info, None)?);
                 if fractions.contains(&index) {
                     let mut sampled =

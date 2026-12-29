@@ -10,8 +10,9 @@ pub fn report(error: fgvk_backend::Error) -> Status {
     error.status
 }
 
-/// Split outputs were measured on RADV only. Register allocation and dead
-/// code removal differ too much between compilers to assume a gain.
+/// Split outputs were measured on RADV only. Intel's driver is treated like it.
+/// Register allocation and dead code removal differ too much between compilers
+/// to assume a gain on others.
 unsafe fn split_outputs(info: &Attach) -> bool {
     // SAFETY: core physical device queries on the caller's live handles.
     unsafe {
@@ -27,8 +28,10 @@ unsafe fn split_outputs(info: &Attach) -> bool {
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         query(info.physical, &mut properties);
-        let amd = properties.properties.vendor_id == 0x1002;
-        amd && driver.driver_id == vk::DriverId::MESA_RADV
+        matches!(
+            (properties.properties.vendor_id, driver.driver_id),
+            (0x1002, vk::DriverId::MESA_RADV) | (0x8086, vk::DriverId::INTEL_OPEN_SOURCE_MESA)
+        )
     }
 }
 
@@ -60,8 +63,12 @@ fn the_cache_file_needs_an_absolute_folder() {
 }
 
 /// # Safety
-/// The contract of `attach`.
-pub unsafe fn open(info: &Attach, options: Options<'_>) -> Result<fgvk_backend::Context, Status> {
+/// The contract of `attach_direct`.
+pub unsafe fn open(
+    info: &Attach,
+    options: Options<'_>,
+    direct: &[vk::Image],
+) -> Result<fgvk_backend::Context, Status> {
     options.check()?;
     let images = (info.capacity * info.sets) as usize;
     if !(1..=4).contains(&info.capacity)
@@ -113,7 +120,7 @@ pub unsafe fn open(info: &Attach, options: Options<'_>) -> Result<fgvk_backend::
         let started = std::time::Instant::now();
         let model = match model {
             Ok(model) => model,
-            Err(support) => return open_flow(&exchange, support, options.allow_fp16),
+            Err(support) => return open_flow(&exchange, support, options.allow_fp16, direct),
         };
         let quality = Quality {
             inverse_scale: info.flow,
@@ -141,10 +148,11 @@ unsafe fn open_flow(
     exchange: &Exchange<'_>,
     support: Support,
     half: bool,
+    direct: &[vk::Image],
 ) -> Result<fgvk_backend::Context, Status> {
     let started = std::time::Instant::now();
     let model = flow::Model::select(support, |name| std::env::var(name).ok());
-    let prepared = match flow::prepare(exchange, model, half) {
+    let prepared = match flow::prepare_direct(exchange, model, half, direct) {
         Ok(prepared) => prepared,
         Err(error) => {
             log!("framegen-vulkan: no native optical flow ({error})");

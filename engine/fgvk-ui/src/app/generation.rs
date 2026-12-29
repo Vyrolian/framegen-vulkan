@@ -252,6 +252,16 @@ impl App {
     pub(super) fn compatibility_options(&mut self, ui: &mut Ui, profile: &Profile) {
         hint(ui, "Leave these off for most games.");
 
+        let mut copies = profile.compatibility;
+        if ui.checkbox(&mut copies, "Compatibility mode").changed() {
+            let result = self.config.set_compatibility(&profile.key, copies);
+            self.report(result);
+        }
+        hint(
+            ui,
+            "Copies every generated frame to the screen instead of drawing some there directly. Needs fewer screen images, but can add latency on a busy GPU. Try it if a game crashes or shows wrong pictures. Restart the game to apply.",
+        );
+
         for (route, label, text) in OUTPUT_ROUTES {
             let mut chosen = profile.output == route;
             if ui.checkbox(&mut chosen, label).changed() {
@@ -298,7 +308,7 @@ const OUTPUT_ROUTES: [(Output, &str, &str); 2] = [
     (
         Output::Dmabuf,
         "DMA-BUF output",
-        "Sends frames straight to the desktop, for Wayland and X11 games in SDR, on the NVIDIA or AMD GPU that runs the desktop. Anything else uses another output. Restart the game to apply.",
+        "Sends frames straight to the desktop, for Wayland and X11 games in SDR, on the NVIDIA, AMD or Intel GPU that runs the desktop. Anything else uses another output. Restart the game to apply.",
     ),
     (
         Output::Graphics,

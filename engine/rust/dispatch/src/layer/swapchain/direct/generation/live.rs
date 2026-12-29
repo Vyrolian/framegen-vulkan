@@ -117,6 +117,15 @@ impl Profiles {
         even_grid() && selected.is_some_and(|entry| entry.profile().resources.target > 0)
     }
 
+    /// The model that is selected now can draw into screen images. Frame
+    /// generation may still be off, and starts with the next edit.
+    pub(super) fn draws_first(&self) -> bool {
+        let selected = self.settings.snapshot(true);
+        self.sleet.is_some()
+            && !self.startup.startup.compatibility
+            && selected.is_some_and(|entry| entry.profile().resources.optical_flow)
+    }
+
     pub(super) fn startable(&self) -> bool {
         let selected = self.settings.snapshot(true);
         self.sleet.is_some()
@@ -178,8 +187,8 @@ impl Profiles {
         if launcher {
             apply_quality(&mut p, true);
             crate::layer::surface::choose_output(p.startup.output);
-            log!("framegen-vulkan: Rust profile={:?} active={} multiplier={} target={} builtin={} fp16={} scale={} lighter={} output={:?}",
-                selected.name, p.active(), p.resources.multiplier as usize, p.resources.target, p.resources.optical_flow, p.startup.allow_fp16, p.resources.scale, p.resources.lighter, p.startup.output);
+            log!("framegen-vulkan: Rust profile={:?} active={} multiplier={} target={} builtin={} fp16={} scale={} lighter={} output={:?} compatibility={}",
+                selected.name, p.active(), p.resources.multiplier as usize, p.resources.target, p.resources.optical_flow, p.startup.allow_fp16, p.resources.scale, p.resources.lighter, p.startup.output, p.startup.compatibility);
         }
         let dll = selected.dll().map(Arc::from);
         let startup = Profile {
@@ -333,6 +342,7 @@ impl Latency {
 
 pub(in crate::layer::swapchain::direct) struct Live {
     pub(in crate::layer::swapchain::direct) runtime: Runtime<'static, Generator>,
+    first: Option<Arc<super::First>>,
     profiles: Profiles,
     selected: Option<Arc<Entry>>,
     dlls: Dlls,
@@ -363,6 +373,7 @@ impl Live {
         profiles: &Profiles,
         app: &vk::SwapchainCreateInfoKHR<'_>,
         color: Color,
+        first: Option<Arc<super::First>>,
     ) -> Result<Self> {
         let selected = profiles.settings.snapshot(true);
         let mut dlls = Dlls::default();
@@ -389,7 +400,15 @@ impl Live {
             let algorithm = profiles.algorithm(resources, &dlls)?;
             let extent = app.image_extent;
             let eager = at_creation(algorithm, profiles.launcher, startup.resources);
-            Generator::create(factory, setup, color, extent, resources, eager)
+            Generator::create(
+                factory,
+                setup,
+                color,
+                extent,
+                resources,
+                eager,
+                first.clone(),
+            )
         };
         let mut generator = build(profile.resources);
         let model = |r: Resources| (r.optical_flow, r.dll);
@@ -402,6 +421,7 @@ impl Live {
         let generator = generator?;
         Ok(Self {
             runtime: Runtime::new(profile, profile.reserved(), generator),
+            first,
             profiles: profiles.clone(),
             selected,
             dlls,
@@ -750,11 +770,20 @@ impl Live {
         let setup = owner.backend.as_ref().ok_or(FAILED)?;
         let color = self.color;
         let (profiles, dlls) = (&self.profiles, &self.dlls);
+        let first = &self.first;
         let handoff = self.runtime.poll(
             release::now().ns(),
             |resources| {
                 let algorithm = profiles.algorithm(resources, dlls)?;
-                Generator::create(owner, setup, color, extent, resources, Some(algorithm))
+                Generator::create(
+                    owner,
+                    setup,
+                    color,
+                    extent,
+                    resources,
+                    Some(algorithm),
+                    first.clone(),
+                )
             },
             |old| {
                 let signaled = |fence| {

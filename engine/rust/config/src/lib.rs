@@ -135,11 +135,13 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
             image_compatibility: flag("swapchain_image_count_compatibility", false),
             allow_fp16: legacy("allow_fp16", false),
             output: match string("output_route").unwrap_or("auto") {
-                "auto" => Output::Auto,
                 "dmabuf" => Output::Dmabuf,
                 "graphics" => Output::Graphics,
-                _ => return Err(Error::Invalid("output_route")),
+                // One unknown word must not cost every game its profile. The
+                // settings window shows it as automatic as well.
+                _ => Output::Auto,
             },
+            compatibility: flag("compatibility", false),
         },
         device: Device { gpu: None },
         resources: Resources {
@@ -217,6 +219,7 @@ impl Config {
                 image_compatibility: switch("FGVK_SWAPCHAIN_IMAGE_COUNT_COMPATIBILITY", false),
                 allow_fp16: get("FGVK_NO_FP16").is_some_and(|s| !s.is_empty() && s != "1"),
                 output: Output::Auto,
+                compatibility: switch("FGVK_COMPATIBILITY", false),
             },
             device: Device { gpu: None },
             resources: Resources {

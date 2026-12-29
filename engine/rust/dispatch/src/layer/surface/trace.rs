@@ -161,6 +161,7 @@ pub(super) struct Tag {
 
 #[derive(Default, Clone, Copy)]
 struct CopyTimes {
+    first: Option<[u64; 3]>,
     scheduled: u64,
     /// The time sent to the compositor, or zero.
     target: u64,
@@ -247,8 +248,20 @@ impl Record {
             generated,
         } = tag;
         write!(file,"framegen-vulkan: Rust pacing context={context} source={source} ordinal={ordinal} generated={generated} ")?;
+        if let Self::Output(
+            _,
+            _,
+            CopyTimes {
+                first: Some([start, acquired, submitted]),
+                ..
+            },
+            ..,
+        ) = self
+        {
+            write!(file, "direct_first=1 first_begin_ns={start} first_acquired_ns={acquired} first_submit_ns={submitted} ")?;
+        }
         match self {
-            Self::Output(_, [entered, arrival], CopyTimes {scheduled, target, begin, acquired, submitted}, start, end, result, requested, [application, output]) =>
+            Self::Output(_, [entered, arrival], CopyTimes {scheduled, target, begin, acquired, submitted, ..}, start, end, result, requested, [application, output]) =>
                 writeln!(file,"event=output arrival_ns={arrival} scheduled_ns={scheduled} target_ns={target} copy_begin_ns={begin} copy_acquire_return_ns={acquired} copy_submit_return_ns={submitted} started_ns={start} finished_ns={end} entered_ns={entered} result={result} feedback={} application_mode={} output_mode={}",u8::from(requested), application.as_raw(), output.as_raw()),
             Self::Presented(_, time, clock, refresh, flags, sequence) =>
                 writeln!(file,"event=presented presented_ns={time} clock_id={clock} refresh_ns={refresh} flags={flags} sequence={sequence}"),
@@ -441,7 +454,15 @@ impl Trace {
         self.copy.target = ns;
     }
 
+    pub(in crate::layer) fn direct_first(&mut self, times: [u64; 3]) {
+        self.copy.first = Some(times);
+        self.copy.begin = 0;
+        self.copy.acquired = 0;
+        self.copy.submitted = 0;
+    }
+
     pub(in crate::layer) fn copy_begin(&mut self) {
+        self.copy.first = None;
         self.copy.begin = now();
     }
 
@@ -547,6 +568,21 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_timing_cannot_be_mistaken_for_the_previous_or_next_copy() {
+        let mut t = Trace::default();
+        t.copy.scheduled = 99;
+        t.copy_begin();
+        t.copy_acquired();
+        t.copy_submitted();
+        t.direct_first([1, 3, 5]);
+        assert_eq!((t.copy.begin, t.copy.acquired, t.copy.submitted), (0, 0, 0));
+        assert_eq!(t.copy.scheduled, 99);
+        assert_eq!(t.copy.first, Some([1, 3, 5]));
+        t.copy_begin();
+        assert_eq!(t.copy.first, None);
+    }
 
     #[test]
     fn output_records_append_both_numeric_present_modes() {

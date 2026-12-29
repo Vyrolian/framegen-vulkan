@@ -47,20 +47,6 @@ fn early_slots_share_the_window_and_late_slots_keep_their_spacing() {
     assert_eq!(warmup.target(0, Some(last)), last);
 }
 
-/// A copy may start one interval before its slot. An output that is not one of
-/// several has none, so a real frame alone goes out as soon as it can.
-#[test]
-fn only_outputs_with_a_distance_have_an_interval() {
-    let start = Instant::now();
-    let step = Duration::from_millis(8);
-    let times = std::array::from_fn(|i| start + step * i as u32);
-    for count in 2..=MAX {
-        assert_eq!(Slots::new(times, count, true, None).interval(), step);
-    }
-    assert!(Slots::new(times, 1, true, None).interval().is_zero());
-    assert!(Slots::exact(times).interval().is_zero());
-}
-
 #[test]
 fn a_little_early_waits_and_a_queue_drains() {
     let last = Instant::now();

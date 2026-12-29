@@ -63,6 +63,22 @@ fn legacy_defaults_and_overrides_are_distinct() {
 }
 
 #[test]
+fn compatibility_is_off_unless_the_profile_asks_for_it() {
+    let read = |value: &str| {
+        Config::parse(&format!("version = 2\n[[profile]]\n{value}\n"))
+            .map(|c| c.entries()[0].profile().startup)
+            .unwrap()
+    };
+    for value in ["", "compatibility = false", "compatibility = 'yes'"] {
+        assert!(!read(value).compatibility, "{value}");
+    }
+    let startup = read("compatibility = true");
+    assert!(startup.compatibility);
+    // Not the native path, which has its own key.
+    assert!(!startup.image_compatibility);
+}
+
+#[test]
 fn output_route_sets_the_defaults_that_the_environment_overrides() {
     let read = |value: &str| {
         Config::parse(&format!("version = 2\n[[profile]]\n{value}\n"))
@@ -72,7 +88,7 @@ fn output_route_sets_the_defaults_that_the_environment_overrides() {
     assert_eq!(read("output_route = 'auto'").unwrap(), Output::Auto);
     assert_eq!(read("output_route = 'dmabuf'").unwrap(), Output::Dmabuf);
     assert_eq!(read("output_route = 'graphics'").unwrap(), Output::Graphics);
-    assert!(read("output_route = 'vulkan'").is_err());
+    assert_eq!(read("output_route = 'vulkan'").unwrap(), Output::Auto);
     let switches = |o: Output, c, d| (o.compute(c), o.direct(d));
     assert_eq!(switches(Output::Auto, None, None), (true, true));
     assert_eq!(switches(Output::Dmabuf, None, None), (false, true));
@@ -191,6 +207,7 @@ fn environment_profile_is_static_and_skips_launchers() {
         ("FGVK_MULTIPLIER", "4"),
         ("FGVK_BASE_FPS_CAP", "50"),
         ("FGVK_PERFORMANCE_MODE", "1"),
+        ("FGVK_COMPATIBILITY", "1"),
     ]))
     .unwrap();
     assert!(!w.poll(10, true).unwrap());
@@ -203,6 +220,7 @@ fn environment_profile_is_static_and_skips_launchers() {
     assert_eq!(profile.resources.multiplier, Multiplier::Four);
     assert_eq!(profile.effective_cap(), 50);
     assert!(profile.resources.lighter && profile.startup.allow_fp16);
+    assert!(profile.startup.compatibility);
     assert!(!profile.resources.optical_flow);
     assert!(w
         .snapshot()
@@ -361,4 +379,31 @@ fn the_launcher_exclusions_are_exact_and_unique() {
             assert!(seen.insert(name.clone()), "{name} twice");
         }
     }
+}
+
+#[test]
+fn a_whole_file_name_wins_over_the_end_of_another() {
+    let config = Config::parse(
+        "version = 2\n[[profile]]\nname = 'short'\nactive_in = ['Game.exe']\n\
+         [[profile]]\nname = 'long'\nactive_in = ['XComGame.exe']\n",
+    )
+    .unwrap();
+    let selected = |wine: &str| {
+        let id = Identity {
+            wine: Some(wine.into()),
+            ..Identity::default()
+        };
+        config.select(&id).map(|s| s.entry.name.clone())
+    };
+    for (path, name) in [
+        ("/games/XComGame.exe", "long"),
+        ("Z:\\games\\XComGame.exe", "long"),
+        ("/games/Game.exe", "short"),
+        ("Game.exe", "short"),
+        // The end of a name still counts where nothing fits better.
+        ("/games/OtherGame.exe", "short"),
+    ] {
+        assert_eq!(selected(path).as_deref(), Some(name), "{path}");
+    }
+    assert_eq!(selected("/games/Tool.exe"), None);
 }

@@ -24,7 +24,7 @@ pub struct Quality {
     /// Source size divided by the size motion is estimated at, 1 to 4.
     pub inverse_scale: f32,
     pub performance: bool,
-    /// Give independent outputs their own pipelines. Only RADV gains.
+    /// Give independent outputs their own pipelines. Measured on RADV only.
     pub split_outputs: bool,
 }
 

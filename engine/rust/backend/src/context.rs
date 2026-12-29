@@ -19,6 +19,8 @@ use std::{hash::Hash, io::Write, slice, time::Duration};
 const DEPTH: usize = 3;
 const _: () = assert!(PHASES >= DEPTH);
 const BUDGET: Duration = Duration::from_millis(250);
+/// For a context that is dropped without a drain.
+const CLOSE: Duration = Duration::from_secs(2);
 
 /// Words in one output's constants, and the one that holds its timestamp.
 pub const CONSTANTS: usize = 12;
@@ -27,6 +29,81 @@ pub const TIMESTAMP: usize = 7;
 /// Byte offset of one output's constants. Offset zero holds the fixed ones.
 const fn offset(outputs: usize, phase: usize, output: usize) -> usize {
     (1 + phase * outputs + output) * STRIDE as usize
+}
+
+/// One acquired image and the binary semaphores guarding its write.
+/// The index is in the image list passed to `flow::prepare_direct`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectOutput {
+    pub index: usize,
+    pub acquire: vk::Semaphore,
+    pub signal: vk::Semaphore,
+}
+
+impl DirectOutput {
+    fn valid(self, count: usize, timeline: vk::Semaphore) -> bool {
+        self.index < count
+            && !self.acquire.is_null()
+            && !self.signal.is_null()
+            && self.acquire != self.signal
+            && self.acquire != timeline
+            && self.signal != timeline
+    }
+}
+
+fn destination(
+    output: usize,
+    set: usize,
+    sets: usize,
+    outputs: usize,
+    first: Option<DirectOutput>,
+) -> usize {
+    match first {
+        Some(target) if output == 0 => sets * outputs + target.index,
+        _ => set * outputs + output,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    /// Index of the finish passes, their storage image and uniform slot.
+    finish: usize,
+    image: vk::Image,
+    output: usize,
+    convert: Option<vk::Image>,
+    present: bool,
+}
+
+/// Private images form complete sets, followed by one alternative for
+/// output zero per display image. Converted sets already share one raw
+/// scratch set and publish only their blit results.
+fn targets(
+    destinations: &[vk::Image],
+    converted: &[vk::Image],
+    outputs: usize,
+    direct: &[vk::Image],
+) -> Vec<Target> {
+    let private = destinations
+        .iter()
+        .enumerate()
+        .map(|(index, &image)| Target {
+            finish: index,
+            image,
+            output: index % outputs,
+            convert: converted.get(index).copied(),
+            present: false,
+        });
+    let acquired = direct.iter().enumerate().map(|(index, &image)| {
+        let blit = !converted.is_empty();
+        Target {
+            finish: if blit { 0 } else { destinations.len() + index },
+            image: if blit { destinations[0] } else { image },
+            output: 0,
+            convert: blit.then_some(image),
+            present: true,
+        }
+    });
+    private.chain(acquired).collect()
 }
 
 pub struct Context {
@@ -46,12 +123,15 @@ pub struct Context {
     constants: *mut u8,
     outputs: usize,
     sets: usize,
+    direct: usize,
     timeline: vk::Semaphore,
     /// Last timeline value the current batch signals.
     released: u64,
     frame: usize,
     pending: [u64; DEPTH],
     lost: bool,
+    /// Whether nothing can use these objects any more, once drained.
+    idle: Option<bool>,
 }
 
 // SAFETY: the constant mapping belongs to this context alone, and every
@@ -67,6 +147,20 @@ impl Context {
         constants: [u32; CONSTANTS],
         shader: impl FnMut(P) -> Result<Shader>,
     ) -> Result<Self> {
+        // SAFETY: same exchange, with no additional display images.
+        unsafe { Self::open_direct(exchange, graph, constants, &[], shader) }
+    }
+
+    /// # Safety
+    /// The exchange and direct images must match the graph and remain live
+    /// until close. Direct storage views use the exchange's encoding format.
+    pub(crate) unsafe fn open_direct<P: Copy + Eq + Hash>(
+        exchange: &Exchange<'_>,
+        graph: &Graph<P>,
+        constants: [u32; CONSTANTS],
+        direct: &[vk::Image],
+        shader: impl FnMut(P) -> Result<Shader>,
+    ) -> Result<Self> {
         let destinations = exchange.destinations.len();
         let outputs = exchange.outputs;
         if outputs == 0 || destinations == 0 || !destinations.is_multiple_of(outputs) {
@@ -74,6 +168,17 @@ impl Context {
         }
         if !exchange.converted.is_empty() && exchange.converted.len() != destinations {
             return Err(Error::new("not every output has an image to convert into"));
+        }
+        let storage = if exchange.converted.is_empty() {
+            direct
+        } else {
+            &[]
+        };
+        let images = destinations + storage.len();
+        if graph.finish.len() != images
+            || (!graph.midpoint.is_empty() && graph.midpoint.len() != images)
+        {
+            return Err(Error::new("incorrect number of destination passes"));
         }
         let d = exchange.device;
         // SAFETY: the caller lends live handles. The context owns everything
@@ -93,11 +198,13 @@ impl Context {
                 constants: std::ptr::null_mut(),
                 outputs,
                 sets: destinations / outputs,
+                direct: direct.len(),
                 timeline: exchange.timeline,
                 released: 0,
                 frame: 0,
                 pending: [0; DEPTH],
                 lost: false,
+                idle: None,
             };
             let size = offset(outputs, PHASES, 0);
             let mapped = context
@@ -112,21 +219,31 @@ impl Context {
             context.resources.build(
                 exchange.memory,
                 graph,
-                &borrowed,
+                (&borrowed, storage),
                 size_of::<[u32; CONSTANTS]>() as u64,
                 exchange.cache,
                 shader,
             )?;
-            context.record(exchange, graph)?;
+            context.record(exchange, graph, direct)?;
             Ok(context)
         }
     }
 
     /// Record everything once. Later batches only submit, so a full pool can
     /// not interrupt a running game.
-    unsafe fn record<P>(&mut self, exchange: &Exchange<'_>, graph: &Graph<P>) -> Result<()> {
+    unsafe fn record<P>(
+        &mut self,
+        exchange: &Exchange<'_>,
+        graph: &Graph<P>,
+        direct: &[vk::Image],
+    ) -> Result<()> {
         let d = self.device.clone();
-        let destinations = exchange.destinations;
+        let destinations = targets(
+            exchange.destinations,
+            exchange.converted,
+            self.outputs,
+            direct,
+        );
         let variants = 1 + usize::from(!graph.midpoint.is_empty());
         let each = 1 + usize::from(!graph.pair.is_empty()) + variants * destinations.len();
         // SAFETY: new command buffers from this context's own pool.
@@ -164,26 +281,40 @@ impl Context {
                     })?);
                 }
                 let mut row = |finish: &[Vec<Batch>]| -> Result<Vec<_>> {
-                    let each = destinations.iter().zip(finish).enumerate();
-                    each.map(|(index, (&image, finish))| {
-                        let output = offset(self.outputs, phase, index % self.outputs) as u32;
-                        record(&|command| {
-                            // Every pixel is written, so the old content can go.
-                            let discard = barrier(
-                                image,
-                                [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL],
-                                [vk::AccessFlags::empty(), vk::AccessFlags::SHADER_WRITE],
-                            );
-                            self.order(command, &[discard]);
-                            for batches in [&graph.shared, finish] {
-                                resources.record(command, batches, phase, output);
-                            }
-                            if let Some(&target) = exchange.converted.get(index) {
-                                self.convert(command, image, target, exchange.extent);
-                            }
+                    if finish.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    destinations
+                        .iter()
+                        .map(|target| {
+                            let image = target.image;
+                            let finish = &finish[target.finish];
+                            let output = offset(self.outputs, phase, target.output) as u32;
+                            record(&|command| {
+                                // Every pixel is written, so the old content can go.
+                                let discard = barrier(
+                                    image,
+                                    [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL],
+                                    [vk::AccessFlags::empty(), vk::AccessFlags::SHADER_WRITE],
+                                );
+                                self.order(command, &[discard]);
+                                for batches in [&graph.shared, finish] {
+                                    resources.record(command, batches, phase, output);
+                                }
+                                if let Some(convert) = target.convert {
+                                    self.convert(
+                                        command,
+                                        image,
+                                        convert,
+                                        exchange.extent,
+                                        target.present,
+                                    );
+                                } else if target.present {
+                                    self.to_present(command, image);
+                                }
+                            })
                         })
-                    })
-                    .collect()
+                        .collect()
                 };
                 let [finish, midpoint] = [row(&graph.finish)?, row(&graph.midpoint)?];
                 self.generate.push(finish);
@@ -217,14 +348,36 @@ impl Context {
         }
     }
 
-    /// Blit a finished output into the format of the display. The caller's copy
-    /// to the screen then moves plain bytes on any queue.
+    /// Make the synthesis and its HUD restoration visible to presentation.
+    unsafe fn to_present(&self, command: vk::CommandBuffer, image: vk::Image) {
+        use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+        let handoff = barrier(
+            image,
+            [Layout::GENERAL, Layout::PRESENT_SRC_KHR],
+            [Access::SHADER_WRITE, Access::empty()],
+        );
+        // SAFETY: the owner acquires the image before this command runs.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                command,
+                Stage::COMPUTE_SHADER,
+                Stage::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[handoff],
+            );
+        }
+    }
+
+    /// Blit into a private image or directly into an acquired image.
     unsafe fn convert(
         &self,
         command: vk::CommandBuffer,
         image: vk::Image,
         target: vk::Image,
         extent: vk::Extent2D,
+        present: bool,
     ) {
         use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
         let depend = |from, to, images: &[vk::ImageMemoryBarrier<'_>]| {
@@ -280,10 +433,18 @@ impl Context {
             );
         }
         // The next batch discards and overwrites the output after this read.
-        // The timeline signal hands the target to its reader.
+        // The timeline or presentation semaphore hands the target to its reader.
+        let (next, layout) = if present {
+            (
+                Stage::COMPUTE_SHADER | Stage::BOTTOM_OF_PIPE,
+                Layout::PRESENT_SRC_KHR,
+            )
+        } else {
+            (Stage::COMPUTE_SHADER, Layout::GENERAL)
+        };
         depend(
             Stage::TRANSFER,
-            Stage::COMPUTE_SHADER,
+            next,
             &[
                 barrier(
                     image,
@@ -292,7 +453,7 @@ impl Context {
                 ),
                 barrier(
                     target,
-                    [Layout::TRANSFER_DST_OPTIMAL, Layout::GENERAL],
+                    [Layout::TRANSFER_DST_OPTIMAL, layout],
                     [Access::TRANSFER_WRITE, Access::empty()],
                 ),
             ],
@@ -311,6 +472,11 @@ impl Context {
         }
     }
 
+    /// Whether this model has pre-recorded any display destinations.
+    pub fn supports_direct(&self) -> bool {
+        self.direct != 0
+    }
+
     /// Generate one output per timestamp, or only record history for none.
     /// Returns the last timeline value the batch signals.
     ///
@@ -326,9 +492,37 @@ impl Context {
         samples: &[f32],
         set: usize,
     ) -> Result<u64> {
+        // SAFETY: the ordinary schedule supplies no external image.
+        unsafe { self.schedule_direct(queue, samples, set, None) }
+    }
+
+    /// Optionally replace the first private destination with an acquired
+    /// image. Only the first submission waits for its acquire and signals
+    /// presentation. All outputs retain the usual timeline values.
+    ///
+    /// # Safety
+    /// The contract of `schedule` applies. The direct image must be acquired
+    /// and accessible to this queue family without an ownership transfer.
+    /// The corresponding binary acquire must be signalled by that acquire
+    /// and the binary signal semaphore must be free for presentation.
+    pub unsafe fn schedule_direct(
+        &mut self,
+        queue: vk::Queue,
+        samples: &[f32],
+        set: usize,
+        first: Option<DirectOutput>,
+    ) -> Result<u64> {
         let increasing = samples.windows(2).all(|w| w[0] < w[1]);
         let inside = samples.iter().all(|&t| t > 0.0 && t < 1.0);
-        if self.lost || set >= self.sets || samples.len() > self.outputs || !increasing || !inside {
+        let invalid = first
+            .is_some_and(|target| samples.is_empty() || !target.valid(self.direct, self.timeline));
+        if self.lost
+            || set >= self.sets
+            || samples.len() > self.outputs
+            || !increasing
+            || !inside
+            || invalid
+        {
             return Err(Error {
                 status: vk::Result::ERROR_INITIALIZATION_FAILED,
                 message: "invalid generation request".into(),
@@ -356,7 +550,8 @@ impl Context {
             .enumerate()
             .map(|(output, &sample)| {
                 let halfway = self.midpoint.get(phase).filter(|_| sample == 0.5);
-                halfway.unwrap_or(&self.generate[phase])[set * self.outputs + output]
+                let index = destination(output, set, self.sets, self.outputs, first);
+                halfway.unwrap_or(&self.generate[phase])[index]
             })
             .collect();
         let count = samples.len().max(1);
@@ -368,22 +563,39 @@ impl Context {
                 vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(signal)
             })
             .collect();
-        values[0] = values[0].wait_semaphore_values(slice::from_ref(&source));
+        // Timeline submit info requires a value for every semaphore,
+        // including the ignored entry for each binary semaphore.
+        let width = 1 + usize::from(first.is_some());
+        let waits = [
+            self.timeline,
+            first.map_or(vk::Semaphore::null(), |f| f.acquire),
+        ];
+        let ready = [
+            self.timeline,
+            first.map_or(vk::Semaphore::null(), |f| f.signal),
+        ];
+        let stages = [vk::PipelineStageFlags::ALL_COMMANDS; 2];
+        let source_values = [source, 0];
+        let ready_values = [signals[0], 0];
+        values[0] = values[0]
+            .wait_semaphore_values(&source_values[..width])
+            .signal_semaphore_values(&ready_values[..width]);
         commands.extend(generate.first());
         let submits: Vec<_> = values
             .iter_mut()
             .enumerate()
             .map(|(i, values)| {
-                let submit = vk::SubmitInfo::default()
-                    .push_next(values)
-                    .signal_semaphores(timeline);
+                let submit = vk::SubmitInfo::default().push_next(values);
                 if i == 0 {
                     submit
-                        .wait_semaphores(timeline)
-                        .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+                        .wait_semaphores(&waits[..width])
+                        .wait_dst_stage_mask(&stages[..width])
+                        .signal_semaphores(&ready[..width])
                         .command_buffers(&commands)
                 } else {
-                    submit.command_buffers(&generate[i..=i])
+                    submit
+                        .signal_semaphores(timeline)
+                        .command_buffers(&generate[i..=i])
                 }
             })
             .collect();
@@ -395,6 +607,7 @@ impl Context {
             return Err(status.into());
         }
         self.first = None;
+        self.idle = None;
         self.released = source + count as u64;
         self.pending[self.frame % DEPTH] = self.released;
         self.frame += 1;
@@ -413,34 +626,123 @@ impl Context {
 
     /// Whether every submitted batch has finished.
     pub fn ready(&self) -> Result<bool> {
-        let latest = self.pending.into_iter().max().unwrap_or(0);
-        self.wait(latest, Duration::ZERO)
+        self.wait(self.latest(), Duration::ZERO)
+    }
+
+    fn latest(&self) -> u64 {
+        self.pending.into_iter().max().unwrap_or(0)
+    }
+
+    /// Wait for every submitted batch before the context is closed. This is
+    /// the only such wait, the drop goes by its result.
+    pub fn drain(&mut self, budget: Duration) -> Result<bool> {
+        let done = match self.latest() {
+            _ if self.lost => Err(vk::Result::ERROR_DEVICE_LOST.into()),
+            0 => Ok(true),
+            latest => self.wait(latest, budget),
+        };
+        // A lost device runs nothing. Neither a timeout nor a host failure
+        // proves completion.
+        self.idle = Some(match &done {
+            Ok(done) => *done,
+            Err(error) => error.status == vk::Result::ERROR_DEVICE_LOST,
+        });
+        done
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let latest = self.pending.into_iter().max().unwrap_or(0);
-        if !self.lost && latest != 0 {
-            match self.wait(latest, Duration::from_secs(2)) {
-                Ok(true) => {}
-                Err(error) if error.status == vk::Result::ERROR_DEVICE_LOST => {}
-                _ => {
-                    // Neither a timeout nor a host failure proves completion.
-                    // Keep the command pool and all objects its commands use.
-                    std::mem::forget(std::mem::replace(
-                        &mut self.resources,
-                        Resources::new(&self.device),
-                    ));
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "framegen-vulkan: keeping busy generation resources"
-                    );
-                    return;
-                }
-            }
+        if self.idle.is_none() {
+            let _ = self.drain(CLOSE);
+        }
+        if self.idle != Some(true) {
+            // Keep the command pool and all objects its commands use.
+            std::mem::forget(std::mem::replace(
+                &mut self.resources,
+                Resources::new(&self.device),
+            ));
+            let _ = writeln!(
+                std::io::stderr(),
+                "framegen-vulkan: keeping busy generation resources"
+            );
+            return;
         }
         // SAFETY: all work that used these commands has finished.
         unsafe { self.device.destroy_command_pool(self.pool, None) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_output_uses_the_acquired_destination() {
+        let lower = [90, 91, 92, 93].map(vk::Image::from_raw);
+        for outputs in 1..=4 {
+            for sets in 1..=4 {
+                let n = outputs * sets;
+                let private: Vec<_> = (1..=n as u64).map(vk::Image::from_raw).collect();
+                let converted: Vec<_> = (31..31 + n as u64).map(vk::Image::from_raw).collect();
+                let shader = targets(&private, &[], outputs, &lower);
+                let blit = targets(&private, &converted, outputs, &lower);
+                assert_eq!(shader.len(), n + lower.len());
+                assert_eq!(blit.len(), shader.len());
+                for set in 0..sets {
+                    for (index, &image) in lower.iter().enumerate() {
+                        let first = DirectOutput {
+                            index,
+                            acquire: vk::Semaphore::from_raw(1),
+                            signal: vk::Semaphore::from_raw(2),
+                        };
+                        let i = destination(0, set, sets, outputs, Some(first));
+                        assert_eq!(i, n + index);
+                        assert_eq!(shader[i].image, image);
+                        assert_eq!(shader[i].finish, i);
+                        assert_eq!(shader[i].convert, None);
+                        assert_eq!(blit[i].convert, Some(image));
+                        assert_eq!(blit[i].image, private[0]);
+                        assert_eq!(blit[i].finish, 0);
+                        for target in [shader[i], blit[i]] {
+                            assert_eq!(target.output, 0);
+                            assert!(target.present);
+                        }
+                        for output in 0..outputs {
+                            let j = destination(output, set, sets, outputs, None);
+                            assert_eq!(j, set * outputs + output);
+                            if output != 0 {
+                                assert_eq!(destination(output, set, sets, outputs, Some(first)), j);
+                            }
+                            for target in [shader[j], blit[j]] {
+                                assert_eq!(target.output, output);
+                                assert_eq!(target.image, private[j]);
+                                assert_eq!(target.finish, j);
+                                assert!(!target.present);
+                            }
+                            assert_eq!(blit[j].convert, Some(converted[j]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_semaphores_are_binary_and_distinct_from_the_timeline() {
+        let timeline = vk::Semaphore::from_raw(3);
+        let target = DirectOutput {
+            index: 2,
+            acquire: vk::Semaphore::from_raw(1),
+            signal: vk::Semaphore::from_raw(2),
+        };
+        assert!(target.valid(3, timeline));
+        assert!(!target.valid(2, timeline));
+        for acquire in [target.signal, timeline, vk::Semaphore::null()] {
+            assert!(!DirectOutput { acquire, ..target }.valid(3, timeline));
+        }
+        for signal in [target.acquire, timeline, vk::Semaphore::null()] {
+            assert!(!DirectOutput { signal, ..target }.valid(3, timeline));
+        }
     }
 }

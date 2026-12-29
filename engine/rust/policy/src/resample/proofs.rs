@@ -8,15 +8,6 @@ use core::sync::atomic::{AtomicI64, Ordering::Relaxed};
 /// A step at one output per second.
 const SLOWEST: i64 = 1_000_000_000;
 
-/// A copy can start in the preceding interval only on an eligible path.
-#[kani::proof]
-fn copy_advance_is_bounded() {
-    let (step_ns, allowed, timed): (u64, bool, bool) = kani::any();
-    let lead = copy_lead_ns(step_ns, allowed, timed);
-    assert!(lead <= step_ns && lead <= 6_000_000);
-    assert_eq!(lead > 0, allowed && !timed && step_ns > 0);
-}
-
 /// Admission can only correct toward the usual interval, and by at most
 /// the wait on the side that can account for the difference.
 #[kani::proof]
@@ -54,6 +45,10 @@ fn any_display() -> Display {
         seen,
         calm,
         excess: any_time().ns(),
+        raised: any_time().ns(),
+        added: any_time().ns(),
+        rest: any_up_to(RECUR.into()) as u8,
+        hitch: kani::any::<bool>().then(|| any_up_to(CALM.into()) as u8),
         work: kani::any::<bool>().then(|| any_time().ns()),
     }
 }
@@ -74,9 +69,11 @@ fn display_times_keep_their_order() {
         arrival,
         now,
         finished,
+        fifo: kani::any(),
     };
     let times = display.times(ready, &batch);
     assert!(display.seen < WINDOW << display.calm && display.calm <= CALM);
+    assert!(display.rest <= RECUR);
     let i: usize = kani::any();
     kani::assume(i < batch.outputs());
     assert!(times[i] >= now);

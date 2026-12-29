@@ -12,6 +12,7 @@ use super::{
     Direct, Interrupt, Job, Request, Result, State, FAILED, UNSUPPORTED,
 };
 use crate::{
+    images::Held,
     layer::{
         dmabuf,
         surface::{Skip, Trace},
@@ -21,7 +22,7 @@ use crate::{
 use ash::vk::{self, Result as Status};
 use fgvk_policy::{
     lateness::Lateness,
-    resample::{copy_lead_ns, Batch, Display},
+    resample::{Batch, Display},
     steady::Steady,
 };
 use std::{
@@ -56,6 +57,8 @@ struct Group {
     present: vk::PFN_vkQueuePresentKHR,
     handle: vk::SwapchainKHR,
     jobs: [Option<Job>; MAX],
+    /// A real image that is copied, but not back with the application.
+    source: Option<Held>,
     len: usize,
     clock: Clock,
     previous: Option<Last>,
@@ -72,9 +75,7 @@ struct Group {
     display: Display,
     /// The usual gap between frames, for a fixed multiplier.
     steady: Steady,
-    /// How long after their slots outputs leave.
-    lateness: Lateness,
-    /// How long their presents take in the driver.
+    /// How long the presents of outputs take in the driver.
     calls: Lateness,
     watched: pipeline::Watched,
 }
@@ -180,39 +181,51 @@ impl Group {
             }
             _ => None,
         };
-        // The game's next submissions can otherwise get ahead of the copies.
-        let step = match (&show.resampled, &show.slots) {
-            (Some(batch), _) => batch.step_ns,
-            (None, Some(slots)) => slots.interval().as_nanos() as u64,
-            (None, None) => 0,
-        };
-        let lead = Duration::from_nanos(copy_lead_ns(
-            step,
-            frame.is_some_and(|plan| plan.copy_ahead),
-            due.is_some() || asked.is_some(),
-        ));
-        // An output with a display time does not leave at its slot. One whose
-        // copy is ready leaves right at it, but not every present takes as long.
+        let first = frame.and_then(|plan| plan.first);
+        // An output with a display time does not leave at its slot. Every other
+        // one leaves right at it, but not every present takes as long.
         if let (Some(slots), None) = (&mut show.slots, &due) {
-            let later = if lead.is_zero() {
-                self.lateness.difference()
-            } else {
-                self.calls.difference().max(0)
-            };
-            slots.center(generated, later);
+            slots.center(generated, self.calls.difference().max(0));
         }
         for index in 0..outputs {
             let slot = match &mut show.slots {
-                Some(slots) => Some(self.wait_slot(slots, index, frame, due.is_some(), lead)?),
+                Some(slots) => Some(self.next_slot(slots, index)?),
                 None => None,
             };
             let (mut request, suboptimal) =
-                self.copy_output(frame, index, generated, index + 1 == outputs)?;
-            // Only acquisition and copy can move. Keep watching the same
-            // timeline until the original slot, without holding queue locks.
-            if let Some(target) = slot.filter(|_| !lead.is_zero()) {
+                if let Some((reservation, times)) = first.filter(|_| index == 0 && generated > 0) {
+                    // Generation already consumed the lower acquire and signalled
+                    // its binary semaphore. Never read the unused private output.
+                    self.operation = "direct-first";
+                    let d = &mut self.direct;
+                    if let Some(trace) = &mut d.trace {
+                        trace.direct_first(times);
+                    }
+                    (d.first_request(self.handle, reservation)?, false)
+                } else {
+                    self.copy_output(frame, index, generated, index + 1 == outputs)?
+                };
+            if let Some(first) = &self.direct.resources.first {
+                // Once the driver refuses an image, nothing more is shown on
+                // this swapchain. NVIDIA rejects such a present and never
+                // signals its fence, so retirement would wait for it in vain.
+                self.operation = "reserve-next";
+                let d = &self.direct;
+                let watched = &mut self.watched;
+                first.fill(&d.owner, &d.pool, &mut |device| match frame {
+                    Some(plan) => plan.look(device, watched),
+                    None => Ok(()),
+                })?;
+            }
+            // Everything is ready ahead of the slot, before the game's next work
+            // can hold it up. Only the present waits, without queue locks.
+            if let Some(target) = slot.filter(|_| due.is_none()) {
                 self.wait_until_slot(frame, target)?;
             }
+            // The application gets its image back when the frame is due, not when
+            // it was copied. Where the images set its pace, one that is back sooner
+            // only lets its frames wait longer.
+            self.source = None;
             request.metadata = self.metadata.output(index);
             let mut target = 0;
             if let Some(aim) = &mut self.direct.aim {
@@ -230,11 +243,6 @@ impl Group {
                 // next ones still follow the slot.
                 let now = Instant::now();
                 let slot = slot.unwrap_or(now);
-                if due.is_none() {
-                    let late = now.saturating_duration_since(slot);
-                    self.lateness
-                        .left(index >= generated, late.as_nanos() as u64);
-                }
                 self.previous = Some(Last {
                     slot,
                     left: slot.max(now),
@@ -252,6 +260,12 @@ impl Group {
             }
             let ordinal = if real { 0 } else { index + 1 };
             self.present_output(request, suboptimal, ordinal, target)?;
+        }
+        if let Some((reservation, _)) = first.filter(|_| generated == 0) {
+            // Timeout or catch-up. The already submitted image was never
+            // presented. Retire its acquire and signal after the real output.
+            self.operation = "direct-skip";
+            self.direct.skip_first(reservation)?;
         }
         if let Some(Exchange::Live(live)) = &mut self.direct.resources.generator {
             live.delivered(generated);
@@ -384,14 +398,7 @@ impl Group {
         unsafe { job.release(&[], vk::Fence::null()) }.result()
     }
 
-    fn wait_slot(
-        &mut self,
-        slots: &mut Slots,
-        index: usize,
-        frame: Option<&pipeline::Plan>,
-        held: bool,
-        lead: Duration,
-    ) -> Result<Instant> {
+    fn next_slot(&mut self, slots: &mut Slots, index: usize) -> Result<Instant> {
         self.operation = "recycle";
         let d = &mut self.direct;
         d.recycle()?;
@@ -399,16 +406,6 @@ impl Group {
         let target = slots.floor(index).map_or(target, |floor| target.max(floor));
         if let Some(trace) = &mut d.trace {
             trace.scheduled(target);
-        }
-        // An output with a display time is sent once it is finished.
-        if !held {
-            if lead.is_zero() {
-                self.wait_until_slot(frame, target)?;
-            } else if let Some(at) = target.checked_sub(lead) {
-                if at > Instant::now() {
-                    self.wait_until_slot(frame, at)?;
-                }
-            }
         }
         Ok(target)
     }
@@ -453,7 +450,10 @@ impl Group {
         } else {
             self.operation = "real-copy";
             let job = self.jobs[index - generated].take().ok_or(FAILED)?;
-            d.copy_job(self.acquire, self.handle, job, &[], &mut look)?
+            let (request, suboptimal, held) =
+                d.copy_job(self.acquire, self.handle, job, &[], &mut look)?;
+            self.source = frame.map(|_| held);
+            (request, suboptimal)
         };
         if let Some(trace) = &mut d.trace {
             trace.copy_submitted();
@@ -491,7 +491,7 @@ impl Group {
             vk::PresentModeKHR::FIFO => dmabuf::Show::Ordered(from),
             _ => dmabuf::Show::Newest,
         };
-        let copies = d.copies;
+        let copies = d.copies + d.first_count();
         let submit = || {
             let output = d.resources.direct.as_deref();
             let called = Instant::now();
@@ -624,6 +624,7 @@ impl Scheduled {
             present: state.lower.present,
             handle,
             jobs: std::array::from_fn(|_| None),
+            source: None,
             len: 0,
             clock: Clock::new(),
             previous: None,
@@ -637,7 +638,6 @@ impl Scheduled {
             ids,
             display: Display::default(),
             steady: Steady::default(),
-            lateness: Lateness::default(),
             calls: Lateness::default(),
             watched: Default::default(),
         }));

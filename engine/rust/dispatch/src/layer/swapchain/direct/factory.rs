@@ -185,6 +185,8 @@ impl Families {
 pub(in crate::layer::swapchain) struct Factory {
     pub(in crate::layer::swapchain) health: Health,
     pub(super) families: Families,
+    /// Maximum pending first outputs allowed by this lower swapchain.
+    pub(super) first_slots: usize,
     /// The window that the layer presents on by itself, for this swapchain only.
     pub(super) claim: Option<dmabuf::Claim>,
     /// Compute presentation that the driver does not advertise.
@@ -300,6 +302,7 @@ impl Factory {
                 group_size,
                 health: Health::default(),
                 families: Families::new(compute, family, false),
+                first_slots: 0,
                 claim: None,
                 unadvertised: false,
                 timed: created.timed,
@@ -307,7 +310,7 @@ impl Factory {
                 get_proc: lower.get_proc,
                 host: support::Host::load(instance, physical, lower),
                 feed,
-                clock: gpu::Clock::load(instance, physical, lower),
+                clock: gpu::Clock::load(instance, physical, lower, [family, compute]),
                 interrupt: Arc::new(Mutex::new(interrupt)),
                 device,
                 lateness: support.lateness(),
@@ -430,6 +433,56 @@ impl Factory {
         self.claim.as_ref().map(|claim| &claim.transport)
     }
 
+    /// The reservation budget belongs to the lower swapchain.
+    /// Always keep the original virtual image count and source usage.
+    pub(in crate::layer::swapchain) fn first_request(
+        &self,
+        state: &State,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+        modes: &[vk::PresentModeKHR],
+    ) -> Option<(u32, vk::ImageUsageFlags, usize)> {
+        if self.transport().is_some()
+            || self.split().is_none()
+            || !self.independent
+            || !self
+                .backend
+                .as_ref()
+                .is_some_and(generation::Setup::draws_first)
+        {
+            return None;
+        }
+        let used = self.support.output_mode_override(app);
+        let used = used.unwrap_or(app.present_mode);
+        if !(self.support.mesa_syncobj || self.support.proprietary_nvidia()) {
+            return None;
+        }
+        let Some((count, usage, slots)) = self.support.first_usage(app, modes, used) else {
+            log!(
+                "framegen-vulkan: first direct unavailable format={:?} requested={} mode={:?}",
+                app.image_format,
+                app.min_image_count,
+                used
+            );
+            return None;
+        };
+        if !self.first_sync(state, app.surface) {
+            log!("framegen-vulkan: first direct unavailable without explicit sync");
+            return None;
+        }
+        Some((count, usage, slots))
+    }
+
+    fn first_sync(&self, state: &State, surface: vk::SurfaceKHR) -> bool {
+        if self.support.mesa_syncobj {
+            match state.origins.sampler(surface) {
+                Some(sampler) => sampler.has_syncobj(),
+                None => state.origins.x11_syncobj(surface),
+            }
+        } else {
+            self.support.proprietary_nvidia() && state.origins.known(surface)
+        }
+    }
+
     /// A real frame keeps its image until it is shown. At a target rate that
     /// takes longer, and the application would wait for an image.
     pub(super) fn source_count(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> u32 {
@@ -448,7 +501,12 @@ impl Factory {
         app: &vk::SwapchainCreateInfoKHR<'_>,
         modes: Vec<vk::PresentModeKHR>,
         stage: Option<u32>,
+        first_count: Option<(u32, usize)>,
     ) -> Result<()> {
+        // Creation may dispatch new registry events, so ask again.
+        if first_count.is_some() && !self.first_sync(state, app.surface) {
+            return Err(UNSUPPORTED);
+        }
         let f = self.device.fp_v1_0();
         let commands = Commands {
             timeline: Timeline {
@@ -466,9 +524,13 @@ impl Factory {
         // SAFETY: feature enablement and same-family private queue checked at setup.
         let pool =
             unsafe { Pool::create(self.source_count(app), self.private.clone(), None, commands)? };
+        let mut owner = self.clone();
+        if let Some((_, slots)) = first_count {
+            Arc::make_mut(&mut owner).first_slots = slots;
+        }
         let mut resources = Storage::default();
         let setup = resources
-            .allocate(self, state, handle, app, pool.count())
+            .allocate(&owner, state, handle, app, pool.count())
             .and_then(|()| {
                 let registration = self
                     .layouts
@@ -500,6 +562,20 @@ impl Factory {
                 return Err(error);
             }
         };
+        if let Some((requested, _)) = first_count {
+            let path = if crate::copy::converts(app.image_format) {
+                "blit"
+            } else {
+                "shader"
+            };
+            log!(
+                "framegen-vulkan: first direct path={path} format={:?} game={} requested={requested} lower={} reservations={}",
+                app.image_format,
+                app.min_image_count,
+                resources.targets.len(),
+                owner.first_slots
+            );
+        }
         // Direct DMA-BUF commits bypass Mesa's WSI. Only a driver-backed
         // swapchain can have a different mode below the layer.
         let forced = if self.transport().is_none() {
@@ -550,7 +626,7 @@ impl Factory {
             trace,
             aim,
             sampler: state.origins.sampler(app.surface),
-            owner: self.clone(),
+            owner,
             pool,
             resources,
             registration,

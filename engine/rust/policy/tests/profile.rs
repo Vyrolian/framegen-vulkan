@@ -14,6 +14,7 @@ const BASE: Profile<'static> = Profile {
         provisioned: true,
         image_compatibility: false,
         output: Output::Auto,
+        compatibility: false,
         allow_fp16: false,
     },
     device: Device { gpu: None },
@@ -99,6 +100,7 @@ struct Lease(u32);
 fn pending_restart_does_not_block_live_changes_or_replace_the_startup_choice() {
     let mut next = GROW;
     next.startup.allow_fp16 = true;
+    next.startup.compatibility = true;
     next.device.gpu = Some("secondary");
     next.base_fps_cap = 90;
     let projected = next.project(BASE.startup, Some(BASE));

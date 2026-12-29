@@ -60,7 +60,7 @@ Typed values apply when you press Enter or leave the field. Sliders apply when y
 
 **Target output rate** (`target_output_fps`) shows a steady number of frames per second, for example 150 from a game that varies between 60 and 90. Even motion comes first, then as many frames of the game itself as possible. In a game with NVIDIA Reflex on, the renderer starts each frame of the game exactly when it is due for an output, so every frame of the game is shown and generated frames fill the outputs between them. The game waits for that moment, so its own frame rate is a little lower than without a target. In other games the renderer caps the game at the target divided by 2, 3, 4 or 5, whichever it can keep up with, and motion is slightly less even while the game misses that cap. Delay is somewhat higher than with a fixed multiplier. Set the target at or below the display's refresh rate and turn in-game VSync off. It uses more GPU memory.
 
-Expand **Compatibility** below **Precision** for these options. **DMA-BUF output** and **Graphics queue output** choose how finished frames reach the screen (`output_route`). Turning one on turns the other off, and with both off the renderer picks. DMA-BUF needs SDR, on an NVIDIA or AMD GPU that also runs the desktop. It works with in-game VSync on or off, for native Wayland games and for X11 games under Xwayland 24.1 or later. Otherwise the game uses the graphics queue, or the compute queue if it leaves no graphics queue free, as on AMD. Restart the game to apply.
+Expand **Compatibility** below **Precision** for these options. **Compatibility mode** (`compatibility`) copies every generated frame to the screen. Normally the renderer draws some of them straight into the screen's image, which needs up to three more images. Try it if a game crashes or shows wrong pictures. It can add latency on a busy GPU. **DMA-BUF output** and **Graphics queue output** choose how finished frames reach the screen (`output_route`). Turning one on turns the other off, and with both off the renderer picks. DMA-BUF needs SDR, on an NVIDIA, AMD or Intel GPU that also runs the desktop. It works with in-game VSync on or off, for native Wayland games and for X11 games under Xwayland 24.1 or later. Otherwise the game uses the graphics queue, or the compute queue if it leaves no graphics queue free, as on AMD and Intel. Restart the game to apply.
 
 ## Themes
 
@@ -72,7 +72,7 @@ Custom themes are `*.toml` files in `~/.config/framegen-vulkan/themes/`, or in `
 
 ## Profiles
 
-Each `[[profile]]` has a unique `name`. `active_in` lists executable names, process names, or executable-path suffixes. Copy a profile block to create a variant for another game.
+Each `[[profile]]` has a unique `name`. `active_in` lists executable names, process names, or executable-path suffixes. A whole file name wins over the end of a longer one, so `Game.exe` does not take the profile of `XComGame.exe`. Copy a profile block to create a variant for another game.
 
 ### Launcher exclusions
 
@@ -104,7 +104,8 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 
 | Setting | What it does |
 | --- | --- |
-| `swapchain_image_count_compatibility` (restart) | Keeps the game's requested minimum on the driver swapchain. This can leave less room for generated frames. |
+| `compatibility = true` (restart) | Copies every generated frame to the screen instead of drawing some there directly, and asks the driver for no extra screen images. |
+| `swapchain_image_count_compatibility` (restart) | Leaves the game its own swapchain, so there are no generated frames. Only to find out whether a problem comes from the renderer's swapchain. |
 
 Keep the defaults unless a game needs a change.
 
@@ -118,7 +119,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 
 | Timing | Common settings |
 | --- | --- |
-| Restart | Enabling `frame_generation_provisioned`; `allow_fp16`; `gpu`; `output_route`; `swapchain_image_count_compatibility`; launcher compatibility settings |
+| Restart | Enabling `frame_generation_provisioned`; `allow_fp16`; `gpu`; `output_route`; `compatibility`; `swapchain_image_count_compatibility`; launcher compatibility settings |
 | Live | `target_output_fps`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode`; `optical_flow`; `dll` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 

@@ -474,8 +474,16 @@ unsafe extern "system" fn create_device(
             } else {
                 None
             };
-            let fp16 = profiles.as_ref().is_some_and(swapchain::Profiles::fp16);
-            if managed && !state.commands.attached_supported(&caps, fp16) {
+            let mut fp16 = profiles.as_ref().is_some_and(swapchain::Profiles::fp16);
+            let supported = |half| state.commands.attached_supported(&caps, half);
+            if let Some(profile) = profiles.as_mut().filter(|_| fp16) {
+                if !supported(true) && supported(false) {
+                    log!("framegen-vulkan: this GPU has no FP16, using FP32");
+                    profile.startup.startup.allow_fp16 = false;
+                    fp16 = false;
+                }
+            }
+            if managed && !supported(fp16) {
                 if launcher {
                     return native(true);
                 }

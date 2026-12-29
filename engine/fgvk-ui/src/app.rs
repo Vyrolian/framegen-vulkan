@@ -645,6 +645,7 @@ mod tests {
             output: Output::Auto,
             dll: None,
             allow_fp16: false,
+            compatibility: false,
             optical_flow: true,
         }
     }

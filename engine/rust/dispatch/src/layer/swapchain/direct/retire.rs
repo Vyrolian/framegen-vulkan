@@ -4,8 +4,70 @@
 //! Proves that nothing uses a retired swapchain, then frees it. A failed
 //! proof keeps every object, because the GPU may still use them.
 use super::{
-    slice, vk, CopySlot, Direct, Lane, Result, State, Status, FAILED, SLOTS, TIMEOUT, UNSUPPORTED,
+    factory::Health, first, slice, vk, CopySlot, Direct, Lane, Result, State, Status, FAILED,
+    SLOTS, TIMEOUT, UNSUPPORTED,
 };
+
+/// Everything that must end before the objects are freed. A lost device runs
+/// nothing and accepts no new work, whenever the loss was noticed. Any other
+/// failure keeps the objects, because their use is not known to have ended.
+fn settle(health: &Health, idle: Status, finish: impl FnOnce() -> Result<()>) -> Result<()> {
+    health.observe(idle);
+    if health.lost() {
+        return Ok(());
+    }
+    let ended = idle.result().and_then(|()| finish());
+    if let Err(error) = ended {
+        health.observe(error);
+    }
+    if health.lost() {
+        return Ok(());
+    }
+    ended
+}
+
+#[cfg(test)]
+#[test]
+fn a_lost_device_never_keeps_the_swapchain() {
+    use Status as S;
+    let settled = |lost: bool, idle: Status, end: Status| {
+        let health = Health::default();
+        if lost {
+            health.observe(S::ERROR_DEVICE_LOST);
+        }
+        let mut waited = false;
+        let result = settle(&health, idle, || {
+            waited = true;
+            end.result()
+        });
+        (result, waited, health.lost())
+    };
+    for idle in [
+        S::SUCCESS,
+        S::ERROR_DEVICE_LOST,
+        S::ERROR_OUT_OF_HOST_MEMORY,
+    ] {
+        for end in [S::SUCCESS, S::TIMEOUT, S::ERROR_DEVICE_LOST] {
+            // Known before. No wait and no submission follows.
+            assert_eq!(settled(true, idle, end), (Ok(()), false, true));
+        }
+    }
+    let lost = S::ERROR_DEVICE_LOST;
+    assert_eq!(
+        settled(false, S::SUCCESS, S::SUCCESS),
+        (Ok(()), true, false)
+    );
+    assert_eq!(settled(false, lost, S::SUCCESS), (Ok(()), false, true));
+    assert_eq!(settled(false, S::SUCCESS, lost), (Ok(()), true, true));
+    // Not known to have ended, so nothing may be freed.
+    for error in [S::TIMEOUT, S::ERROR_OUT_OF_HOST_MEMORY] {
+        assert_eq!(settled(false, S::SUCCESS, error), (Err(error), true, false));
+        assert_eq!(
+            settled(false, error, S::SUCCESS),
+            (Err(error), false, false)
+        );
+    }
+}
 
 impl Direct {
     // Mixed output acquires without a fence. Consume the signal of an image
@@ -39,14 +101,13 @@ impl Direct {
         let d = &owner.device;
         // SAFETY: the mapping is unpublished and the worker joined.
         let idle = unsafe { owner.private.private_idle(d.fp_v1_0().queue_wait_idle) };
-        owner.health.observe(idle);
-        if idle != Status::ERROR_DEVICE_LOST {
-            idle.result()?;
+        settle(&owner.health, idle, || {
             self.wait_submitted()?;
+            self.drain_first()?;
             self.release_outstanding(state, handle)?;
             self.verify_copies();
-            self.check_timelines()?;
-        }
+            self.check_timelines()
+        })?;
         drop(self.registration);
         // SAFETY: the checks above proved that all work is complete, or the
         // device is lost and runs none.
@@ -83,9 +144,9 @@ impl Direct {
         let d = &self.owner.device;
         // SAFETY: the worker joined, so nothing else uses these live fences.
         let wait = |fence| unsafe { d.wait_for_fences(&[fence], true, TIMEOUT) };
-        if let Some(generator) = &self.resources.generator {
-            // SAFETY: as above, for the sources of this device's generator.
-            unsafe { generator.drain_sources(d)? };
+        if let Some(generator) = &mut self.resources.generator {
+            // SAFETY: as above, for the generator of this device.
+            unsafe { generator.drain(d)? };
         }
         for bridge in self.resources.bridges.iter().filter(|b| b.pending) {
             wait(bridge.submitted)?;
@@ -127,7 +188,7 @@ impl Direct {
                 let info = vk::ReleaseSwapchainImagesInfoEXT::default()
                     .swapchain(handle)
                     .image_indices(slice::from_ref(&index));
-                release(d.handle(), &info).result()?;
+                first::released(release(d.handle(), &info)).result()?;
             }
         }
         log!("framegen-vulkan: private lower image released");

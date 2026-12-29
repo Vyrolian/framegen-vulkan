@@ -47,8 +47,8 @@ pub(super) fn image_flags(app: &vk::SwapchainCreateInfoKHR<'_>) -> vk::ImageCrea
 pub(super) struct Queries {
     present: vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
     mesa: Option<mesa::Override>,
-    /// RADV can use Wayland explicit sync if the compositor offers it.
-    pub(super) radv_syncobj: bool,
+    /// Mesa can use Wayland explicit sync if the compositor offers it.
+    pub(super) mesa_syncobj: bool,
     properties: Option<vk::PFN_vkGetPhysicalDeviceProperties2>,
     physical: vk::PhysicalDevice,
     images: Option<vk::PFN_vkGetPhysicalDeviceImageFormatProperties2>,
@@ -72,7 +72,7 @@ impl Queries {
             let mut queries = Self {
                 physical,
                 mesa: None,
-                radv_syncobj: false,
+                mesa_syncobj: false,
                 present: mem::transmute::<
                     unsafe extern "system" fn(),
                     vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
@@ -114,8 +114,8 @@ impl Queries {
                     vk::PFN_vkGetPhysicalDeviceImageFormatProperties,
                 >(lookup(c"vkGetPhysicalDeviceImageFormatProperties")?),
             };
-            if crate::layer::LAUNCHER.get().is_some() && radv_wayland(queries.driver()) {
-                queries.radv_syncobj = external_semaphores(instance)
+            if crate::layer::LAUNCHER.get().is_some() && mesa_wayland(queries.driver()) {
+                queries.mesa_syncobj = external_semaphores(instance)
                     .is_some_and(|query| exports_timeline(physical, query));
             }
             if let Ok(value) = std::env::var("MESA_VK_WSI_PRESENT_MODE") {
@@ -291,6 +291,78 @@ impl Queries {
                 .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
     }
 
+    /// Validate the complete lower request. The game still uses the original
+    /// usage and count. Leave room for the worker in every permitted mode.
+    pub(super) fn first_usage(
+        &self,
+        app: &vk::SwapchainCreateInfoKHR<'_>,
+        modes: &[vk::PresentModeKHR],
+        used: vk::PresentModeKHR,
+    ) -> Option<(u32, Usage, usize)> {
+        let count = app.min_image_count;
+        let usage = first_image_usage(app.image_format, app.image_usage)?;
+        let mut caps = vk::SurfaceCapabilitiesKHR::default();
+        // SAFETY: the application owns the live surface during creation.
+        unsafe { (self.surface)(self.physical, app.surface, &mut caps) }
+            .result()
+            .ok()?;
+        if !first_fits(&caps, count, usage) {
+            return None;
+        }
+        let mut minimum = 0;
+        let mut maximum = image_limit(caps.max_image_count);
+        // Giving images back needs surface maintenance, so the driver can always
+        // answer for each mode. Respect all of their limits, even if a
+        // particular frame uses only one. The surface alone names the largest
+        // minimum of all modes, also of those that are never used here.
+        let query = self.capabilities?;
+        for &mode in modes.iter().chain([&used]) {
+            let mut mode = vk::SurfacePresentModeEXT::default().present_mode(mode);
+            let info = vk::PhysicalDeviceSurfaceInfo2KHR::default()
+                .surface(app.surface)
+                .push_next(&mut mode);
+            let mut caps = vk::SurfaceCapabilities2KHR::default();
+            // SAFETY: both chains remain live for the query. These are the
+            // modes of this swapchain on the application's own surface.
+            unsafe { query(self.physical, &info, &mut caps) }
+                .result()
+                .ok()?;
+            if !first_fits(&caps.surface_capabilities, count, usage) {
+                return None;
+            }
+            minimum = minimum.max(caps.surface_capabilities.min_image_count);
+            maximum = maximum.min(image_limit(caps.surface_capabilities.max_image_count));
+        }
+
+        // Mutable swapchains have EXTENDED_USAGE, so also check the exact
+        // destination format. A compatible view alone is insufficient.
+        let mut props = vk::FormatProperties2::default();
+        // SAFETY: the parent instance owns this physical device.
+        unsafe { self.formats?(self.physical, app.image_format, &mut props) };
+        let need = if crate::copy::converts(app.image_format) {
+            vk::FormatFeatureFlags::BLIT_DST
+        } else {
+            vk::FormatFeatureFlags::STORAGE_IMAGE
+        };
+        if !props
+            .format_properties
+            .optimal_tiling_features
+            .contains(need)
+        {
+            return None;
+        }
+        self.check_image(
+            app.image_format,
+            app.image_extent,
+            app.image_array_layers,
+            usage,
+            image_flags(app),
+        )
+        .ok()?;
+        let (count, slots) = direct_count(count, minimum, maximum);
+        (slots != 0).then_some((count, usage, slots))
+    }
+
     pub(super) fn check(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> Result<()> {
         // The original usage is already a valid application request on this
         // surface.
@@ -365,12 +437,59 @@ impl Queries {
     }
 }
 
-// Mirror Mesa's Wayland WSI decision only on recent RADV. The factory
+fn first_image_usage(format: vk::Format, original: Usage) -> Option<Usage> {
+    let transfer = original | Usage::TRANSFER_DST;
+    match format {
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R16G16B16A16_SFLOAT => {
+            Some(transfer | Usage::STORAGE)
+        }
+        // The generator already needs a conversion blit for these formats.
+        _ if crate::copy::converts(format) => Some(transfer),
+        _ => None,
+    }
+}
+
+fn image_limit(maximum: u32) -> u32 {
+    if maximum == 0 {
+        u32::MAX
+    } else {
+        maximum
+    }
+}
+
+/// How many images the display's swapchain gets, and how many of them belong
+/// to generated frames. Those are added to the ones of the game, as far as the
+/// surface allows. The limits are the strictest ones of all modes that can be
+/// selected later.
+fn direct_count(requested: u32, minimum: u32, maximum: u32) -> (u32, usize) {
+    let own = requested.max(minimum);
+    let count = own.max(own.saturating_add(3).min(maximum).min(8));
+    (count, reservation_count(count, minimum))
+}
+
+/// The worker can hold one acquisition in addition to the producers.
+/// Use only the requested image count and the strictest mode minimum.
+fn reservation_count(count: u32, minimum: u32) -> usize {
+    if count < 3 || minimum == 0 || count <= minimum {
+        return 0;
+    }
+    // Keep room for the worker even with a mode that has a larger minimum.
+    (count - minimum).min(count - 2).min(3) as usize
+}
+
+fn first_fits(caps: &vk::SurfaceCapabilitiesKHR, count: u32, usage: Usage) -> bool {
+    (caps.max_image_count == 0 || count <= caps.max_image_count)
+        && caps.supported_usage_flags.contains(usage)
+}
+
+// Mirror Mesa's Wayland WSI decision only on recent AMD and Intel drivers. The factory
 // already requires timeline semaphores. Older drivers can still use
 // implicit synchronization even on a compositor offering syncobj.
-fn radv_wayland(driver: Option<(u32, vk::DriverId, u32)>) -> bool {
-    matches!(driver, Some((0x1002, vk::DriverId::MESA_RADV, version))
-        if vk::api_version_major(version) >= 25)
+fn mesa_wayland(driver: Option<(u32, vk::DriverId, u32)>) -> bool {
+    use vk::DriverId as Id;
+    matches!(driver, Some(
+        (0x1002, Id::MESA_RADV, version) | (0x8086, Id::INTEL_OPEN_SOURCE_MESA, version),
+    ) if vk::api_version_major(version) >= 25)
 }
 
 unsafe fn external_semaphores(
@@ -418,21 +537,103 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_recent_radv_uses_the_wayland_syncobj_rule() {
+    fn first_output_uses_storage_only_with_matching_channels() {
+        let color = Usage::COLOR_ATTACHMENT;
+        let transfer = color | Usage::TRANSFER_DST;
+        for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT] {
+            assert_eq!(
+                first_image_usage(format, color),
+                Some(transfer | Usage::STORAGE)
+            );
+        }
+        for format in [
+            vk::Format::B8G8R8A8_UNORM,
+            vk::Format::B8G8R8A8_SRGB,
+            vk::Format::A2B10G10R10_UNORM_PACK32,
+            vk::Format::A2R10G10B10_UNORM_PACK32,
+        ] {
+            assert_eq!(first_image_usage(format, color), Some(transfer));
+        }
+        assert_eq!(first_image_usage(vk::Format::R8G8B8A8_SRGB, color), None);
+        assert_eq!(first_image_usage(vk::Format::UNDEFINED, color), None);
+    }
+
+    #[test]
+    fn first_output_needs_complete_usage_support() {
+        let transfer = Usage::COLOR_ATTACHMENT | Usage::TRANSFER_DST;
+        let caps = vk::SurfaceCapabilitiesKHR::default()
+            .min_image_count(2)
+            .max_image_count(4)
+            .supported_usage_flags(transfer);
+        assert!(first_fits(&caps, 3, transfer));
+        assert!(first_fits(&caps, 4, transfer));
+        assert!(!first_fits(&caps, 5, transfer));
+        assert!(!first_fits(&caps, 4, transfer | Usage::STORAGE));
+        assert!(first_fits(&caps.max_image_count(0), 8, transfer));
+    }
+
+    #[test]
+    fn generated_frames_leave_images_for_the_worker_and_the_display() {
+        assert_eq!(direct_count(3, 2, image_limit(0)), (6, 3));
+        assert_eq!(direct_count(3, 3, image_limit(0)), (6, 3));
+        assert_eq!(direct_count(4, 4, 8), (7, 3));
+        assert_eq!(direct_count(4, 2, 4), (4, 2));
+        assert_eq!(direct_count(5, 4, 5), (5, 1));
+        assert_eq!(direct_count(8, 2, 8), (8, 3));
+        // Without a spare, generated frames are copied.
+        assert_eq!(direct_count(4, 4, 4), (4, 0));
+        assert_eq!(direct_count(3, 3, 3), (3, 0));
+        assert_eq!(direct_count(2, 1, 2), (2, 0));
+        for minimum in 1..=7 {
+            for requested in (minimum + 1).max(3)..=8 {
+                for maximum in requested..=8 {
+                    let (count, reserved) = direct_count(requested, minimum, maximum);
+                    assert!((requested..=maximum).contains(&count));
+                    assert!((1..=3).contains(&reserved));
+                    assert!(reserved as u32 <= count - minimum);
+                    assert!(reserved as u32 <= count - 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reservations_respect_the_worker_and_the_strictest_mode() {
+        for (images, minimum, n) in [
+            (2, 1, 0),
+            (3, 2, 1),
+            (4, 2, 2),
+            (4, 3, 1),
+            (4, 4, 0),
+            (5, 4, 1),
+            (6, 4, 2),
+            (5, 2, 3),
+            (5, 3, 2),
+            (7, 4, 3),
+            (8, 1, 3),
+            (4, 0, 0),
+        ] {
+            assert_eq!(reservation_count(images, minimum), n);
+        }
+    }
+
+    #[test]
+    fn only_recent_amd_and_intel_drivers_use_the_wayland_syncobj_rule() {
         let version = vk::make_api_version(0, 25, 0, 0);
-        assert!(radv_wayland(Some((
-            0x1002,
-            vk::DriverId::MESA_RADV,
-            version
-        ))));
+        for (vendor, driver) in [
+            (0x1002, vk::DriverId::MESA_RADV),
+            (0x8086, vk::DriverId::INTEL_OPEN_SOURCE_MESA),
+        ] {
+            assert!(mesa_wayland(Some((vendor, driver, version))));
+            assert!(!mesa_wayland(Some((vendor, driver, version - 1))));
+        }
         for driver in [
             None,
-            Some((0x1002, vk::DriverId::MESA_RADV, version - 1)),
             Some((0x1002, vk::DriverId::AMD_PROPRIETARY, version)),
             Some((0x10de, vk::DriverId::NVIDIA_PROPRIETARY, version)),
             Some((0x10de, vk::DriverId::MESA_RADV, version)),
         ] {
-            assert!(!radv_wayland(driver));
+            assert!(!mesa_wayland(driver));
         }
     }
 
@@ -536,7 +737,7 @@ mod tests {
             physical: vk::PhysicalDevice::null(),
             present,
             mesa: None,
-            radv_syncobj: false,
+            mesa_syncobj: false,
             properties: None,
             images: None,
             formats: None,

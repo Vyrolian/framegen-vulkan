@@ -70,6 +70,8 @@ impl CopySlot {
     }
 }
 
+/// TIMEOUT is the layer giving up between two attempts. Every other error is
+/// the driver's own answer, also while the swapchain ends.
 pub(super) fn poll(
     mut acquire: impl FnMut() -> Status,
     stopping: impl Fn() -> bool,
@@ -79,7 +81,7 @@ pub(super) fn poll(
         match acquire() {
             Status::NOT_READY | Status::TIMEOUT => {
                 if stopping() {
-                    return Status::ERROR_OUT_OF_DATE_KHR;
+                    return Status::TIMEOUT;
                 }
                 if let Err(error) = pause(Duration::from_micros(250)) {
                     return error;
@@ -112,6 +114,11 @@ mod tests {
         assert_eq!(delays, [Duration::from_micros(250); 2]);
         assert_eq!(
             poll(|| Status::TIMEOUT, || true, |_| panic!()),
+            Status::TIMEOUT
+        );
+        // The driver's refusal is not mistaken for giving up.
+        assert_eq!(
+            poll(|| Status::ERROR_OUT_OF_DATE_KHR, || true, |_| panic!()),
             Status::ERROR_OUT_OF_DATE_KHR
         );
         assert_eq!(

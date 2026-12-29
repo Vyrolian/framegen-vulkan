@@ -15,7 +15,7 @@ mod native;
 
 pub use fgvk_backend::{
     flow::{Lanes, Support},
-    Encoding,
+    DirectOutput, Encoding,
 };
 
 pub struct Attach {
@@ -80,7 +80,24 @@ impl Options<'_> {
 /// after GPU completion. Any DLL path is needed only during this call.
 pub unsafe fn attach(info: &Attach, options: Options<'_>) -> Result<Context, Status> {
     // SAFETY: forwarded from the caller.
-    let provider = unsafe { native::open(info, options) }?;
+    unsafe { attach_direct(info, options, &[]) }
+}
+
+/// Attach with optional direct destinations in swapchain enumeration order.
+/// DLLs keep using their ordinary destinations.
+///
+/// # Safety
+/// The contract of `attach` applies. Direct images must remain live until
+/// this context closes. Without conversion they require STORAGE usage and
+/// a format matching the encoding. With conversion, the usual blit into
+/// their format must be supported. The queue must be allowed to write them.
+pub unsafe fn attach_direct(
+    info: &Attach,
+    options: Options<'_>,
+    direct: &[vk::Image],
+) -> Result<Context, Status> {
+    // SAFETY: forwarded from the caller.
+    let provider = unsafe { native::open(info, options, direct) }?;
     Ok(Context {
         provider: Box::new(provider),
         cursor: Cursor::default(),
@@ -119,6 +136,10 @@ pub struct Context {
 unsafe impl Send for Context {}
 
 impl Context {
+    pub fn supports_direct(&self) -> bool {
+        self.provider.supports_direct()
+    }
+
     /// Reserve enough timeline space for the largest possible batch before
     /// permitting a source submission.
     pub fn source(&self) -> Option<(usize, u64)> {
@@ -135,14 +156,32 @@ impl Context {
         plan: Plan,
         set: u32,
     ) -> Result<u64, Status> {
+        // SAFETY: ordinary exchange destinations only.
+        unsafe { self.schedule_direct(queue, plan, set, None) }
+    }
+
+    /// # Safety
+    /// The contract of `schedule` applies. An optional first destination
+    /// must be acquired, with its matching acquire semaphore and an idle
+    /// presentation semaphore, both binary.
+    pub unsafe fn schedule_direct(
+        &mut self,
+        queue: vk::Queue,
+        plan: Plan,
+        set: u32,
+        first: Option<DirectOutput>,
+    ) -> Result<u64, Status> {
         let next = self
             .cursor
             .advance(Some(plan))
             .ok_or(Status::ERROR_UNKNOWN)?;
         let samples = plan.samples();
         // SAFETY: forwarded from the caller.
-        let released = unsafe { self.provider.schedule(queue, samples, set as usize) }
-            .map_err(native::report)?;
+        let released = unsafe {
+            self.provider
+                .schedule_direct(queue, samples, set as usize, first)
+        }
+        .map_err(native::report)?;
         debug_assert_eq!(released, next.released);
         self.cursor = next;
         Ok(self.cursor.released)
@@ -160,6 +199,16 @@ impl Context {
 
     pub fn ready(&self) -> Result<bool, Status> {
         self.provider.ready().map_err(native::report)
+    }
+
+    /// Wait for all submitted work. The provider keeps its objects if this
+    /// does not prove completion.
+    pub fn drain(&mut self, budget: std::time::Duration) -> Result<(), Status> {
+        match self.provider.drain(budget) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Status::TIMEOUT),
+            Err(error) => Err(error.status),
+        }
     }
 
     /// # Safety

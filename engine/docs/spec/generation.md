@@ -272,7 +272,7 @@ The user supplies `Lossless.dll`. The renderer reads the numbered resources (typ
 4. If a table is not at its usual place, look for one offset at which the whole table is valid. There must be exactly one.
 5. DirectX bytecode is translated with `vkd3d-shader`, from `FGVK_VKD3D_SHADER_PATH`, a Steam runtime or the system.
 
-The shader that writes the output gets an explicit storage format, which avoids an optional device feature. On RADV with FP16 quality shaders, five stages with four outputs are split into two pipelines, which that compiler handles faster.
+The shader that writes the output gets an explicit storage format, which avoids an optional device feature. With FP16 quality shaders on Mesa's AMD and Intel drivers, five stages with four outputs are split into two pipelines, which the AMD compiler handles faster. Intel is treated the same without a measurement.
 
 ### Passes
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Optional timing for the mixed output family, which has 64 valid timestamp bits.
+//! Optional timing for the mixed output family, if it has 64 valid timestamp bits.
 use super::{loader, slot_for, SLOTS};
 use crate::{handles::Handles, layer::surface::Trace};
 use ash::vk;
@@ -22,6 +22,7 @@ impl Clock {
         instance: &loader::Instance,
         physical: vk::PhysicalDevice,
         lower: &loader::Device,
+        families: [u32; 2],
     ) -> Option<Self> {
         if crate::layer::LAUNCHER.get().is_none() || !Trace::gpu_enabled() {
             return None;
@@ -35,6 +36,24 @@ impl Clock {
             )?);
             let mut props = vk::PhysicalDeviceProperties::default();
             properties(physical, &mut props);
+            let queues: vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties =
+                mem::transmute((instance.get_proc)(
+                    instance.handle,
+                    c"vkGetPhysicalDeviceQueueFamilyProperties".as_ptr(),
+                )?);
+            // Older Intel GPUs only count to 36 bits.
+            let mut found = [vk::QueueFamilyProperties::default(); 16];
+            let mut count = found.len() as u32;
+            queues(physical, &mut count, found.as_mut_ptr());
+            let known = found.get(..count as usize)?;
+            let whole = |family: u32| {
+                known
+                    .get(family as usize)
+                    .is_some_and(|f| f.timestamp_valid_bits == 64)
+            };
+            if !families.into_iter().all(whole) {
+                return None;
+            }
             let period = props.limits.timestamp_period;
             if !period.is_finite() || period <= 0.0 {
                 return None;
@@ -180,7 +199,13 @@ impl Queries {
         };
     }
 
-    pub(super) unsafe fn collect(&mut self, device: &ash::Device, index: u64, trace: &Trace) {
+    pub(super) unsafe fn collect(
+        &mut self,
+        device: &ash::Device,
+        index: u64,
+        ordinal: u64,
+        trace: &Trace,
+    ) {
         let first = 2 * slot_for(index) as u32;
         let mut ticks = [0u64; 2];
         // SAFETY: the existing copy fence signaled. Never wait for diagnostics.
@@ -194,7 +219,7 @@ impl Queries {
         }
         .is_ok()
         {
-            trace.gpu(index + 1, ticks, self.clock.period);
+            trace.gpu(ordinal + 1, ticks, self.clock.period);
         }
         if self.clock.calibrate.is_some() && self.last.elapsed() >= Duration::from_secs(1) {
             self.clock.sample(device, trace);

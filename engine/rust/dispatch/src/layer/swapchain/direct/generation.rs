@@ -22,8 +22,9 @@ mod live;
 pub(in crate::layer) use live::Profiles;
 pub(super) use live::{Handed, Live, Turn};
 pub(super) mod color;
+use super::first::First;
 use color::Color;
-use std::{mem, ptr};
+use std::{mem, ptr, sync::Arc, time::Duration};
 
 use crate::backend::{Algorithm, Options, Support};
 
@@ -42,6 +43,12 @@ pub(super) struct Setup {
 }
 
 impl Setup {
+    /// The first generated frame of a batch can be generated in its screen
+    /// image. The rest are copied. In compatibility mode all are.
+    pub(super) fn draws_first(&self) -> bool {
+        self.capacity > 0 && self.profiles.as_ref().is_some_and(Profiles::draws_first)
+    }
+
     pub(super) fn live(&self) -> bool {
         self.profiles.is_some()
     }
@@ -220,6 +227,7 @@ impl Outputs {
 pub(super) struct Generator {
     /// The initial Sleet exchange can own its images without ever getting a source.
     context: Option<Context>,
+    first: Option<Arc<First>>,
     handles: Handles,
     images: Vec<vk::Image>,
     /// The outputs in the display's format, if the generator writes another.
@@ -291,8 +299,12 @@ impl Generator {
         extent: vk::Extent2D,
         resources: Resources,
         eager: Option<Algorithm<'_>>,
+        first: Option<Arc<First>>,
     ) -> Result<Self> {
-        let mut result = Self::default();
+        let mut result = Self {
+            first,
+            ..Self::default()
+        };
         if let Err(error) = result.allocate(factory, setup, color, extent, resources, eager) {
             // SAFETY: no source was submitted on this unpublished exchange.
             unsafe { result.free(&factory.device) };
@@ -520,6 +532,18 @@ impl Generator {
             };
             // SAFETY: every handle belongs to this live device, and the
             // exchange keeps its images longer than the context.
+            if let Some(first) = &self.first {
+                // SAFETY: lower images belong to this swapchain and outlive every
+                // attached context, including a replacement in progress.
+                match unsafe { backend::attach_direct(&request, options, first.images()) } {
+                    Ok(context) => return Ok(context),
+                    Err(vk::Result::ERROR_DEVICE_LOST) => return Err(vk::Result::ERROR_DEVICE_LOST),
+                    Err(error) => {
+                        log!("framegen-vulkan: first-direct setup failed {error:?}, using private outputs");
+                    }
+                }
+            }
+            // SAFETY: the same exchange owns the ordinary private destinations.
             unsafe { backend::attach(&request, options) }
         })?;
         log!("framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={}",
@@ -528,6 +552,14 @@ impl Generator {
             matches!(options.algorithm, Algorithm::Lossless(_)),
             if factory.families.caller { "caller" } else { "private" },
             factory.private.copies());
+        if self.first.is_some() {
+            log!(
+                "framegen-vulkan: first-direct backend={} conversion={} capacity={}",
+                context.supports_direct(),
+                !self.converted.is_empty(),
+                self.capacity
+            );
+        }
         Ok(context)
     }
 
@@ -546,7 +578,7 @@ impl Generator {
         source: vk::Image,
         plan: Plan,
         fault: Option<Interrupt>,
-        caller: Option<&mut Caller<'_>>,
+        mut caller: Option<&mut Caller<'_>>,
     ) -> Result<Option<usize>> {
         let mut count = plan.samples().len();
         let context = self.context.as_ref().ok_or(FAILED)?;
@@ -561,7 +593,7 @@ impl Generator {
         let status = if fault == Some(Interrupt::SourceAllocation) {
             vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
         } else {
-            self.submit_source(owner, slot, signal, caller)
+            self.submit_source(owner, slot, signal, caller.as_deref_mut())
         };
         if crate::transport::allocation_error(status) {
             // Neither submit was accepted. Keep the old source cursor.
@@ -573,7 +605,57 @@ impl Generator {
         // The rejection probe has a single set. Set 1 is valid in a live ring.
         let inject = fault == Some(Interrupt::RejectedBatch) && self.inputs == 1;
         let set = if inject { 1 } else { set as u32 };
-        self.release = match self.schedule(owner, queue, plan, set, fault) {
+        // Only try when the actual plan still has generated outputs. Skipped
+        // batches, history and failed source submissions never hold an image.
+        let mut times = [0; 3];
+        let stamp = || crate::layer::surface::Trace::arrival_time();
+        let candidate = caller.as_ref().filter(|c| c.screen);
+        let mut reservation = 0;
+        let direct = match (&self.first, candidate) {
+            (Some(first), Some(c))
+                if count > 0
+                    && fault.is_none()
+                    && self.context.as_ref().is_some_and(Context::supports_direct) =>
+            {
+                if c.trace {
+                    times[0] = stamp();
+                }
+                let booked = match first.claim(owner, self.inputs) {
+                    Ok(Some((slot, output))) => {
+                        reservation = slot;
+                        Some(output)
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        if error != vk::Result::ERROR_DEVICE_LOST {
+                            self.abandon(&owner.device, queue, signal)?;
+                        }
+                        return Err(error);
+                    }
+                };
+                if c.trace {
+                    times[1] = stamp();
+                }
+                booked
+            }
+            _ => None,
+        };
+        let scheduled = self.schedule(owner, queue, plan, set, fault, direct);
+        if direct.is_some() {
+            let first = self.first.as_ref().ok_or(FAILED)?;
+            if scheduled.is_ok() {
+                first.submitted(reservation);
+                let c = caller.ok_or(FAILED)?;
+                if c.trace {
+                    times[2] = stamp();
+                }
+                c.first = Some((reservation, times));
+            } else if scheduled != Err(vk::Result::ERROR_DEVICE_LOST) {
+                // The backend accepts all outputs in one submit or none.
+                first.abandon(owner, reservation)?;
+            }
+        }
+        self.release = match scheduled {
             Err(vk::Result::ERROR_INITIALIZATION_FAILED) if inject => {
                 // SAFETY: the source was accepted, and the provider submitted
                 // nothing for this set.
@@ -700,6 +782,7 @@ impl Generator {
         plan: Plan,
         set: u32,
         fault: Option<Interrupt>,
+        first: Option<backend::DirectOutput>,
     ) -> Result<u64> {
         let context = self.context.as_mut().ok_or(FAILED)?;
         // SAFETY: the source copy was accepted and signals the value that the
@@ -709,7 +792,10 @@ impl Generator {
                 Some(Interrupt::ProviderSubmit) => {
                     fault::reject(|| context.schedule(queue, plan, set))
                 }
-                _ => context.schedule(queue, plan, set),
+                _ => match first {
+                    Some(output) => context.schedule_direct(queue, plan, set, Some(output)),
+                    None => context.schedule(queue, plan, set),
+                },
             }
         };
         match queue {
@@ -779,9 +865,10 @@ impl Exchange {
         setup: &Setup,
         app: &vk::SwapchainCreateInfoKHR<'_>,
         color: Color,
+        first: Option<Arc<First>>,
     ) -> Result<Self> {
         if let Some(profiles) = &setup.profiles {
-            let live = Live::new(factory, setup, profiles, app, color)?;
+            let live = Live::new(factory, setup, profiles, app, color, first)?;
             return Ok(Self::Live(Box::new(live)));
         }
         let multiplier = match setup.capacity {
@@ -807,26 +894,34 @@ impl Exchange {
             Some(Algorithm::OpticalFlow {
                 support: Support::PLAIN,
             }),
+            None,
         )
         .map(Box::new)
         .map(Self::Scripted)
-    }
-
-    pub(super) unsafe fn drain_sources(&self, device: &ash::Device) -> Result<()> {
-        for slot in &self.active().sources {
-            if slot.pending {
-                // SAFETY: the worker is joined. The source may have been
-                // accepted even when no real copy could be submitted.
-                unsafe { device.wait_for_fences(&[slot.fence], true, TIMEOUT)? };
-            }
-        }
-        Ok(())
     }
 
     fn active(&self) -> &Generator {
         match self {
             Self::Scripted(g) => g,
             Self::Live(live) => live.runtime.active(),
+        }
+    }
+
+    /// The worker has joined. A source may have been accepted even when no
+    /// real copy could be submitted, and a skipped output or a history-only
+    /// batch may still use the exchange on the caller queue.
+    pub(super) unsafe fn drain(&mut self, device: &ash::Device) -> Result<()> {
+        let generator = match self {
+            Self::Scripted(g) => g,
+            Self::Live(live) => live.runtime.active_mut(),
+        };
+        for slot in generator.sources.iter().filter(|s| s.pending) {
+            // SAFETY: a live fence of this device with a submitted signal.
+            unsafe { device.wait_for_fences(&[slot.fence], true, TIMEOUT)? };
+        }
+        match &mut generator.context {
+            Some(context) => context.drain(Duration::from_nanos(TIMEOUT)),
+            None => Ok(()),
         }
     }
 

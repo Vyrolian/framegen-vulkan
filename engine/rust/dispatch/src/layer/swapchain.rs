@@ -359,6 +359,10 @@ fn creation_error(error: Status) -> Status {
 struct Attempt {
     allow: Allow,
     timed: bool,
+    /// Images for drawing directly, on top of the application's count.
+    first: bool,
+    /// Otherwise the application gets the driver's own swapchain.
+    managed: bool,
     old: vk::SwapchainKHR,
 }
 
@@ -397,6 +401,30 @@ impl Attempt {
             log!("framegen-vulkan: added lower transfer destination");
         }
         lower
+    }
+
+    /// Whether a smaller one remains after the driver's swapchain was created
+    /// and ours could not be set up on it. `first` and `managed` tell what the
+    /// failed one had. A game without generated frames is better than none.
+    fn smaller(&mut self, error: Status, first: bool, managed: bool) -> bool {
+        self.old = vk::SwapchainKHR::null();
+        if matches!(
+            error,
+            Status::ERROR_DEVICE_LOST | Status::ERROR_SURFACE_LOST_KHR
+        ) {
+            return false;
+        }
+        if first {
+            self.first = false;
+            log!("framegen-vulkan: direct drawing unavailable ({error:?}), copying instead");
+            return true;
+        }
+        if managed && crate::transport::allocation_error(error) {
+            self.managed = false;
+            log!("framegen-vulkan: no memory for generated frames ({error:?}), native swapchain");
+            return true;
+        }
+        false
     }
 
     /// Whether another route remains after this one failed.
@@ -475,12 +503,14 @@ unsafe extern "system" fn create(
             let mut attempt = Attempt {
                 allow: Allow::new(),
                 timed: true,
+                first: true,
+                managed: true,
                 old,
             };
             let binding = state.origins.binding(app.surface);
             loop {
                 let factory = match &prepared {
-                    Ok(Some((factory, _))) => {
+                    Ok(Some((factory, _))) if attempt.managed => {
                         match factory.for_surface(state, app, attempt.allow) {
                             Ok(factory) => factory,
                             Err(error) => return creation_error(error),
@@ -497,7 +527,18 @@ unsafe extern "system" fn create(
                         return creation_error(error);
                     }
                 }
+                let first = match (&prepared, &factory) {
+                    (Ok(Some((_, modes))), Some(factory)) if attempt.first => {
+                        factory.first_request(state, app, modes)
+                    }
+                    _ => None,
+                };
                 let mut adjusted = attempt.request(state, app, factory.as_deref());
+                let stock = (adjusted.min_image_count, adjusted.image_usage);
+                if let Some((count, usage, _)) = first {
+                    adjusted.min_image_count = count;
+                    adjusted.image_usage = usage;
+                }
                 let stage = factory
                     .as_ref()
                     .filter(|_| attempt.timed)
@@ -507,6 +548,24 @@ unsafe extern "system" fn create(
                 }
                 let result = (state.create)(device, &adjusted, alloc, output);
                 if result != Status::SUCCESS {
+                    if first.is_some_and(|(count, usage, _)| (count, usage) != stock)
+                        && matches!(
+                            result,
+                            Status::ERROR_INITIALIZATION_FAILED
+                                | Status::ERROR_FORMAT_NOT_SUPPORTED
+                                | Status::ERROR_FEATURE_NOT_PRESENT
+                                | Status::ERROR_OUT_OF_DEVICE_MEMORY
+                        )
+                    {
+                        // Only the failed call may name the old swapchain.
+                        // Restore the ordinary request before dropping a route.
+                        attempt.first = false;
+                        attempt.old = vk::SwapchainKHR::null();
+                        log!(
+                            "framegen-vulkan: first direct request rejected ({result:?}), retrying ordinary worker"
+                        );
+                        continue;
+                    }
                     if stage.is_some() && result == Status::ERROR_INITIALIZATION_FAILED {
                         attempt.timed = false;
                         attempt.old = vk::SwapchainKHR::null();
@@ -525,9 +584,14 @@ unsafe extern "system" fn create(
                 }
                 let published = contain(Err(FAILED), || match (&prepared, &factory) {
                     (Err(error), _) => Err(*error),
-                    (Ok(Some((_, modes))), Some(factory)) => {
-                        factory.publish(state, handle, app, modes.clone(), stage)
-                    }
+                    (Ok(Some((_, modes))), Some(factory)) => factory.publish(
+                        state,
+                        handle,
+                        app,
+                        modes.clone(),
+                        stage,
+                        first.map(|(count, _, slots)| (count, slots)),
+                    ),
                     _ => state
                         .live
                         .publish(handle, None)
@@ -545,7 +609,11 @@ unsafe extern "system" fn create(
                 };
                 (state.destroy)(device, handle, alloc);
                 output.write(vk::SwapchainKHR::null());
-                if !attempt.next(error, direct, false) {
+                let launcher = super::LAUNCHER.get().is_some();
+                let managed = launcher && factory.is_some();
+                if !attempt.next(error, direct, false)
+                    && !attempt.smaller(error, first.is_some(), managed)
+                {
                     return creation_error(error);
                 }
             }
@@ -963,3 +1031,31 @@ macro_rules! release {
 }
 release!(release_ext);
 release!(release_khr);
+
+#[cfg(test)]
+#[test]
+fn a_swapchain_that_does_not_fit_gets_smaller_until_it_is_native() {
+    use Status as S;
+    let start = || Attempt {
+        allow: Allow::new(),
+        timed: true,
+        first: true,
+        managed: true,
+        old: vk::SwapchainKHR::from_raw(7),
+    };
+    for error in [S::ERROR_OUT_OF_DEVICE_MEMORY, S::ERROR_OUT_OF_HOST_MEMORY] {
+        let mut attempt = start();
+        assert!(attempt.smaller(error, true, true));
+        // Creating the failed one has retired the old one.
+        assert!(!attempt.first && attempt.managed && attempt.old == vk::SwapchainKHR::null());
+        assert!(attempt.smaller(error, false, true) && !attempt.managed);
+        assert!(!attempt.smaller(error, false, false));
+    }
+    // Only direct drawing was missing something.
+    let mut attempt = start();
+    assert!(attempt.smaller(S::ERROR_FEATURE_NOT_PRESENT, true, true));
+    assert!(!attempt.smaller(S::ERROR_FEATURE_NOT_PRESENT, false, true));
+    for error in [S::ERROR_DEVICE_LOST, S::ERROR_SURFACE_LOST_KHR] {
+        assert!(!start().smaller(error, true, true));
+    }
+}

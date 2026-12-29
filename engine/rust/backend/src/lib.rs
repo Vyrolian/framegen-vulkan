@@ -14,7 +14,7 @@ mod spirv;
 use ash::vk;
 use std::fmt;
 
-pub use context::Context;
+pub use context::{Context, DirectOutput};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {

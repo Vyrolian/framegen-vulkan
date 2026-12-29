@@ -9,6 +9,7 @@ use ash::vk::{
 use std::{ffi::CStr, slice};
 
 const AMD: u32 = 0x1002;
+const INTEL: u32 = 0x8086;
 const NVIDIA: u32 = 0x10de;
 pub(crate) const DMA: [&CStr; 7] = [
     c"VK_EXT_external_memory_dma_buf",
@@ -32,20 +33,25 @@ pub struct Settings {
 fn output_family(family: &Family) -> bool {
     family.queue_flags.contains(QueueFlags::COMPUTE)
         && !family.queue_flags.contains(QueueFlags::GRAPHICS)
-        && family.timestamp_valid_bits == 64
+}
+
+/// The vendors whose Mesa drivers present from the compute queue. Intel is
+/// treated like AMD.
+fn mesa(vendor: u32) -> bool {
+    matches!(vendor, AMD | INTEL)
 }
 
 impl Settings {
     /// Pass exactly the prefix returned by the lower query. For Properties2
     /// project each element onto its queue_family_properties field.
     pub fn advertise<'a>(self, vendor: u32, families: impl IntoIterator<Item = &'a mut Family>) {
-        if vendor != AMD || !self.provisioned || !self.worker_requested || !self.compute_present {
+        if !mesa(vendor) || !self.provisioned || !self.worker_requested || !self.compute_present {
             return;
         }
         let mut graphics = false;
         for family in families {
             if family.queue_flags.contains(QueueFlags::GRAPHICS) {
-                if graphics || family.queue_count != 1 || family.timestamp_valid_bits != 64 {
+                if graphics || family.queue_count != 1 {
                     return;
                 }
                 graphics = true;
@@ -64,7 +70,7 @@ impl Settings {
         } else {
             self.compute_present || self.dma_buf
         };
-        requested && (vendor == NVIDIA || (vendor == AMD && self.compute_present))
+        requested && (vendor == NVIDIA || (mesa(vendor) && self.compute_present))
     }
 }
 
@@ -136,7 +142,7 @@ impl Plan {
                 index: work.queue_count,
             });
         }
-        if graphics.timestamp_valid_bits != 64 || !settings.wants_output(vendor) {
+        if !settings.wants_output(vendor) {
             return plan;
         }
         for (i, properties) in families.iter().enumerate() {
@@ -150,12 +156,11 @@ impl Plan {
             let index = match family_requests(requests, family).next() {
                 Some(q) if q.queue_count > 0 && !q.p_queue_priorities.is_null() => q.queue_count,
                 Some(_) => break,
-                None if vendor == AMD => 0,
+                None if mesa(vendor) => 0,
                 None => properties.queue_count.min(2) - 1,
             };
             plan.worker = Some(Queue { family, index });
-            plan.dma_buf = matches!(vendor, NVIDIA | AMD)
-                && settings.dma_buf
+            plan.dma_buf = settings.dma_buf
                 && !settings.gamescope
                 && DMA.iter().all(|name| {
                     extensions
@@ -348,7 +353,12 @@ mod attached_tests {
             timestamp_valid_bits: 64,
             ..Default::default()
         });
-        for (vendor, index) in [(NVIDIA, Some(1)), (AMD, Some(0)), (0x8086, None)] {
+        for (vendor, index) in [
+            (NVIDIA, Some(1)),
+            (AMD, Some(0)),
+            (INTEL, Some(0)),
+            (0, None),
+        ] {
             let settings = Settings {
                 provisioned: true,
                 worker_requested: true,

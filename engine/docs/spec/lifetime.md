@@ -44,6 +44,12 @@ The worker records the first error of a swapchain. It is final: the swapchain ne
 
 When the game passes an old swapchain to `vkCreateSwapchainKHR`, the layer first joins the old one's worker and marks it as out of date. This happens even if the creation fails, since Vulkan retires the old swapchain in both cases. The lower creation gets the old lower swapchain only if both use the same surface: a driver surface and the DMA-BUF route's own surface do not mix.
 
+## Bookings of screen images
+
+Record a successful acquisition before querying its fence. A failed query leaves a tracked image and an unconsumed signal for recovery. A reservation starts with no cached readiness, even when the image index matches a previous booking. A successful generation submission consumes the acquire semaphore. Handoff requires completion of the batch and transfers responsibility for the image to the presenter.
+
+An unclaimed spare or an abandoned acquisition needs a drain of the acquire semaphore. A skipped submitted output needs a drain of the image's output semaphore instead. A submitted drain must never be repeated. The worker can release the image only after observing both the drain fence and the separate acquisition fence. Reset the latter only for a new acquisition on a vacant reservation. At teardown, wait for the pair under the same bounded timeout. A previously handed image has already passed the readiness check and uses only its own outstanding presentation or drain proof.
+
 ## Ending a swapchain
 
 `vkDestroySwapchainKHR` runs in this order:
@@ -52,12 +58,12 @@ When the game passes an old swapchain to `vkCreateSwapchainKHR`, the layer first
 2. Set the stop flag. It ends the worker's polling for a lower image.
 3. Let the worker finish its packets, take back the swapchain's state and join the thread.
 4. Wait until the private queues are idle.
-5. Wait for each fence that was submitted: source copies, bridges and lower presents. Idle queues alone do not prove these.
-6. If a lower image was acquired but not presented, consume its acquire signal and give it back with `vkReleaseSwapchainImagesEXT`.
+5. Wait for each fence that was submitted: source copies, bridges and lower presents. Idle queues alone do not prove these. Then wait once for the last value that the generator still has to signal. A skipped output or a batch that only records history can still run on the game's queue. The generator remembers the result, and frees its objects only if everything has ended.
+6. Give back the [bookings](#bookings-of-screen-images). If a lower image was acquired but not presented, consume its acquire signal and give it back with `vkReleaseSwapchainImagesEXT`.
 7. Retire all copy slots. Check that each timeline of the image ring has reached the last submitted value.
 8. Free the generator, the images and all other objects, then destroy the lower swapchain.
 
-Fence and timeline waits during retirement each allow 2 s, including the final generation and DMA-BUF timeline checks. This limit does not cover the driver’s queue idle calls. If one of them fails, the objects are kept and the lower swapchain is not destroyed: a leak is better than a GPU that reads freed memory. After a lost device the checks are skipped, because nothing runs any more.
+Fence and timeline waits during retirement each allow 2 s, including the final generation and DMA-BUF timeline checks. This limit does not cover the driver’s queue idle calls. If one of them fails, the objects are kept and the lower swapchain is not destroyed: a leak is better than a GPU that reads freed memory. After a lost device the checks are skipped, because nothing runs any more. This holds if the loss was known before, if waiting for the queues reports it, and if any later wait does. Everything is then freed, and nothing new is submitted.
 
 Superseding a swapchain retires its wait tokens as soon as the worker has joined, even if the game keeps the old handle. Destruction also retires them. A reused semaphore handle must never sleep for an old swapchain.
 

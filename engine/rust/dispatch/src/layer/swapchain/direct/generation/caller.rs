@@ -12,6 +12,11 @@ pub(in crate::layer::swapchain::direct) struct Caller<'a> {
     pub reuse: (vk::Semaphore, u64),
     pub set: usize,
     pub accepted: Option<(vk::Semaphore, u64)>,
+    /// Whether the first output can be generated in its screen image.
+    pub screen: bool,
+    pub trace: bool,
+    /// Only filled after the backend accepts a direct first output.
+    pub first: Option<(usize, [u64; 3])>,
 }
 
 impl Caller<'_> {
@@ -144,6 +149,9 @@ mod tests {
                 reuse: (sem(9), reuse),
                 set: 0,
                 accepted: None,
+                screen: false,
+                trace: false,
+                first: None,
             };
             // SAFETY: simulated dispatch with opaque handles.
             let status = unsafe {

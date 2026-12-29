@@ -265,18 +265,19 @@ impl Ring {
     // Order a drain or a graphics-to-compute handoff on the private
     // timeline without recycling an application image.
     pub(crate) fn drain_private(&self, signal: impl FnOnce(Stamp) -> Status) -> Status {
-        self.signal(Lane::Private, None, signal)
+        self.signal(Lane::Private, None, false, signal)
     }
 
     /// Advance a lane with work that returns no application image.
     pub(crate) fn order(&self, lane: Lane, signal: impl FnOnce(Stamp) -> Status) -> Status {
-        self.signal(lane, None, signal)
+        self.signal(lane, None, false, signal)
     }
 
     fn signal(
         &self,
         lane: Lane,
         index: Option<u32>,
+        held: bool,
         signal: impl FnOnce(Stamp) -> Status,
     ) -> Status {
         let sequence = &self.submitted[lane as usize];
@@ -296,7 +297,7 @@ impl Ring {
         } else {
             state.error.get_or_insert(status);
         }
-        if let Some(index) = index {
+        if let Some(index) = index.filter(|_| !held) {
             state.recycle(index);
         }
         self.changed.notify_all();
@@ -333,9 +334,37 @@ impl Pending {
     /// }
     /// ```
     pub fn submit(mut self, lane: Lane, signal: impl FnOnce(Stamp) -> Status) -> Status {
-        let status = self.ring.signal(lane, Some(self.index), signal);
+        let status = self.ring.signal(lane, Some(self.index), false, signal);
         self.resolved = true;
         status
+    }
+
+    /// Like `submit`, but the application gets the image back only when the
+    /// second value goes away.
+    pub fn submit_held(
+        mut self,
+        lane: Lane,
+        signal: impl FnOnce(Stamp) -> Status,
+    ) -> (Status, Held) {
+        let status = self.ring.signal(lane, Some(self.index), true, signal);
+        self.resolved = true;
+        let ring = Arc::clone(&self.ring);
+        let index = self.index;
+        (status, Held { ring, index })
+    }
+}
+
+/// An image whose use was submitted, before it returns to the free list.
+#[must_use = "the application cannot get the image before this goes away"]
+pub struct Held {
+    ring: Arc<Ring>,
+    index: u32,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.ring.state.lock().unwrap().recycle(self.index);
+        self.ring.changed.notify_all();
     }
 }
 

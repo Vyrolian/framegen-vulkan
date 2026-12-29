@@ -160,6 +160,8 @@ pub struct Profile {
     pub last_target: i64,
     pub performance_mode: bool,
     pub output: Output,
+    /// Copies every frame instead of generating some in the screen image.
+    pub compatibility: bool,
     pub dll: Option<String>,
     pub allow_fp16: bool,
     pub optical_flow: bool,
@@ -444,6 +446,12 @@ impl Config {
         })
     }
 
+    pub fn set_compatibility(&mut self, key: &ProfileKey, value: bool) -> Result<(), String> {
+        self.edit_profile(key, |table| {
+            set_value(table, "compatibility", Value::from(value));
+        })
+    }
+
     fn location(&self) -> String {
         match &self.path {
             Ok(path) => path.display().to_string(),
@@ -633,6 +641,10 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
             .and_then(Item::as_bool)
             .unwrap_or(DEFAULT_PERFORMANCE_MODE),
         output: Output::from_setting(table.get("output_route").and_then(Item::as_str)),
+        compatibility: table
+            .get("compatibility")
+            .and_then(Item::as_bool)
+            .unwrap_or(false),
         dll: table
             .get("dll")
             .and_then(Item::as_str)
@@ -1298,6 +1310,25 @@ mod tests {
         }
         let saved = fs::read_to_string(&path).expect("read saved file");
         assert_eq!(saved.matches("output_route").count(), 2, "{saved}");
+    }
+
+    #[test]
+    fn compatibility_is_off_by_default_and_stays_per_profile() {
+        let dir = temp_dir("compatibility");
+        let path = dir.join(FILE_NAME);
+        let text = "version = 2\n[[profile]]\nname = 'Alpha'\n[[profile]]\nname = 'Beta'\noutput_route = 'graphics'\n";
+        fs::write(&path, text).expect("write fixture");
+        let mut config = Config::open(Ok(path.clone()));
+        assert!(ready(&config).profiles.iter().all(|p| !p.compatibility));
+        for on in [true, false] {
+            config
+                .set_compatibility(&key(1, "Beta"), on)
+                .expect("save compatibility");
+            let settings = ready(&Config::open(Ok(path.clone())));
+            assert!(!settings.profiles[0].compatibility);
+            assert_eq!(settings.profiles[1].compatibility, on);
+            assert_eq!(settings.profiles[1].output, Output::Graphics);
+        }
     }
 
     #[test]

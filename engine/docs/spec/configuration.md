@@ -6,7 +6,7 @@ This chapter defines how the renderer finds its profile, which settings it fixes
 
 The path is `FGVK_CONFIG`, or `framegen-vulkan/conf.toml` under the first of `XDG_CONFIG_HOME`, `HOME/.config` and `/etc`. Empty variables count as unset. If `FGVK_ENV` is set, even to nothing, one profile is built from environment variables instead and no file is read.
 
-- `version` must be 2. Unknown keys are ignored. If present, `global` must be a table and `profile` an array of tables. Empty executable suffixes in `active_in` are ignored.
+- `version` must be 2. Unknown keys are ignored. If present, `global` must be a table and `profile` an array of tables. Empty executable suffixes in `active_in` are ignored. An unknown `output_route` counts as `auto`.
 - `dll`, `optical_flow` and `allow_fp16` fall back to the `[global]` table, then to their defaults.
 - A value of a wrong type is an error for numbers and falls back to the default for switches and strings.
 - Accepted ranges: `multiplier` 2 to 5, `base_fps_cap` 0 to 1000, `target_output_fps` 0 or 30 to 1000, `flow_scale` 0.25 to 1, `pacing` only `none`. Anything else rejects the whole file.
@@ -35,6 +35,7 @@ The layer stays native, which means that it forwards everything unchanged, if th
 | FP16 | The device enables the feature at creation |
 | GPU | The device exists already |
 | Output route | Every swapchain of the process follows the first choice |
+| Compatibility | Every swapchain of the process follows the first choice, because it decides the number of lower images |
 
 An edit to one of the first four is reported as pending in the log. It does not hold back other changes of the same edit.
 

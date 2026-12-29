@@ -5,6 +5,7 @@
 //! Only the worker touches lower images. One completion reserves one set
 //! until the worker has submitted the last read and returned its release.
 use super::super::{
+    ended,
     generation::{Caller, Exchange, Generated, Handed, Live, Previous, Turn},
     Bridge, Direct, Factory, Job, Lane, Pool, BATCHES,
 };
@@ -45,9 +46,10 @@ pub(super) struct Plan {
     set: usize,
     sets: usize,
     /// Set in FIFO, where every output is shown.
-    fifo: bool,
-    /// The output queue can prepare a copy before its presentation slot.
-    pub copy_ahead: bool,
+    pub fifo: bool,
+    /// Accepted direct generation of the first output. Timestamps are
+    /// sampled only when a trace is active.
+    pub first: Option<(usize, [u64; 3])>,
     published: Published,
     source: u64,
     /// Learns when the batches finish.
@@ -79,6 +81,13 @@ impl Watched {
         let (of, at) = self.ends[source as usize % self.ends.len()];
         (of == source).then_some(at)
     }
+}
+
+struct Staged {
+    job: Job,
+    count: usize,
+    set: usize,
+    first: Option<(usize, [u64; 3])>,
 }
 
 struct Packet {
@@ -197,13 +206,6 @@ impl PresentMode {
     fn output(&self) -> vk::PresentModeKHR {
         self.forced.unwrap_or(self.requested)
     }
-
-    fn replaceable(&self) -> bool {
-        matches!(
-            self.output(),
-            vk::PresentModeKHR::MAILBOX | vk::PresentModeKHR::IMMEDIATE
-        )
-    }
 }
 
 pub(super) struct Producer {
@@ -215,8 +217,7 @@ pub(super) struct Producer {
     extent: vk::Extent2D,
     modes: Vec<vk::PresentModeKHR>,
     mode: PresentMode,
-    /// This route can finish a copy before its slot without harm.
-    copy_ahead: bool,
+    try_first: bool,
     id2: bool,
     timing: bool,
     trace: bool,
@@ -257,14 +258,7 @@ impl Producer {
                 requested: mode,
                 forced,
             },
-            // With implicit sync, which NVIDIA's driver never uses, the
-            // compositor can also wait for unrelated graphics work submitted
-            // between the copy and the present.
-            copy_ahead: d.resources.direct.is_none()
-                && d.owner.families.distinct().is_some()
-                && (d.owner.support.proprietary_nvidia()
-                    || d.owner.support.radv_syncobj
-                        && d.sampler.as_ref().is_some_and(|s| s.has_syncobj())),
+            try_first: d.owner.first_slots != 0 && d.resources.first.is_some(),
             id2: d.id2,
             timing: d.timing,
             trace: d.trace.is_some(),
@@ -307,6 +301,7 @@ impl Producer {
     }
 
     fn fail(&mut self, error: Status) -> Status {
+        let error = ended(error);
         self.owner.health.observe(error);
         self.pool.report(error);
         self.ids.fail(error);
@@ -404,14 +399,21 @@ impl Producer {
         // Recorded before any sleep below. The game may already wait on it.
         self.record_mark(mark, &turn);
         let (queue, swapchain) = (call.queue, call.swapchain);
-        let (job, count, set) = match self.stage(worker.pending(), &call, fence) {
+        let screen = self.try_first && !metadata.timed();
+        let Staged {
+            job,
+            count,
+            set,
+            first,
+        } = match self.stage(worker.pending(), &call, fence, screen) {
             Ok(staged) => staged,
             Err(error) => return self.fail(error),
         };
         call.hand_off();
         let behind = turn.deadline.is_some() && behind(worker.depth(), self.mode.output());
         let within = turn.deadline.filter(|_| !behind);
-        let plan = self.plan(count, set, &turn, within);
+        let mut plan = self.plan(count, set, &turn, within);
+        plan.first = first;
         let overlap = plan.released() || plan.resampled.is_some();
         if overlap {
             // The worker sees by this value that the next batch has finished.
@@ -503,7 +505,8 @@ impl Producer {
         pending: bool,
         call: &present::Managed<'_>,
         fence: vk::Fence,
-    ) -> Result<(Job, usize, usize)> {
+        screen: bool,
+    ) -> Result<Staged> {
         with_stages(call.waits.len(), |masks| {
             let (mut job, bridge) =
                 Direct::reserve_source(&self.owner, &self.pool, &mut self.bridges, call)?;
@@ -519,6 +522,9 @@ impl Producer {
                 reuse: (release.0, self.releases[self.next]),
                 set: self.next,
                 accepted: None,
+                screen,
+                trace: self.trace,
+                first: None,
             };
             let run = self.live.run(
                 &self.owner,
@@ -557,7 +563,12 @@ impl Producer {
                 // SAFETY: no source submission consumed these binaries.
                 unsafe { job.stage_for_compute(waits, masks, fence) }.result()?;
             }
-            Ok((job, count, caller.set))
+            Ok(Staged {
+                job,
+                count,
+                set: caller.set,
+                first: caller.first,
+            })
         })
     }
 
@@ -580,7 +591,7 @@ impl Producer {
             set,
             sets: self.live.sets(),
             fifo: ordered(self.mode.output()),
-            copy_ahead: self.copy_ahead && self.mode.replaceable(),
+            first: None,
             published: self.published.clone(),
             source: turn.release.source,
             token: self.live.token.clone(),
@@ -629,34 +640,12 @@ mod tests {
                 forced: Some(forced),
             };
             assert_eq!(ordered(mode.output()), forced == Mode::FIFO);
-            assert_eq!(mode.replaceable(), forced == Mode::MAILBOX);
             assert_eq!(behind(1, mode.output()), forced == Mode::MAILBOX);
             assert!(mode.update(Some(Mode::IMMEDIATE)));
             assert!(!mode.update(None));
             assert!(!mode.update(Some(Mode::IMMEDIATE)));
             assert_eq!(mode.requested, Mode::IMMEDIATE);
             assert_eq!(mode.output(), forced);
-            assert_eq!(mode.replaceable(), forced == Mode::MAILBOX);
-        }
-    }
-
-    #[test]
-    fn only_mailbox_and_immediate_prepare_copies_ahead() {
-        use vk::PresentModeKHR as Mode;
-        let mut mode = PresentMode {
-            requested: Mode::FIFO,
-            forced: None,
-        };
-        for (next, expected) in [
-            (Mode::MAILBOX, true),
-            (Mode::FIFO, false),
-            (Mode::IMMEDIATE, true),
-            (Mode::FIFO_RELAXED, false),
-            (Mode::from_raw(1_000_361_000), false), // FIFO_LATEST_READY
-            (Mode::from_raw(-1), false),
-        ] {
-            mode.update(Some(next));
-            assert_eq!(mode.replaceable(), expected);
         }
     }
 

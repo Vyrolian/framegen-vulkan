@@ -8,6 +8,7 @@ mod batch;
 mod entry;
 pub(super) use entry::Route;
 mod factory;
+mod first;
 pub(super) use factory::Factory;
 mod generation;
 mod gpu;
@@ -30,7 +31,7 @@ use crate::layer::dmabuf;
 use crate::{
     acquire::Deferred,
     copy,
-    images::Lane,
+    images::{Held, Lane},
     layout::Registration,
     loader, present,
     private::Private,
@@ -111,7 +112,7 @@ pub(super) struct Direct {
 struct Recording<'a> {
     device: &'a ash::Device,
     gpu: Option<&'a gpu::Queries>,
-    transfer: Option<&'a copy::TransferBuffer>,
+    transfer: Option<&'a copy::Transfer>,
     /// The queue family that hands the image to the compositor.
     foreign: Option<u32>,
     extent: vk::Extent2D,
@@ -224,7 +225,7 @@ impl Direct {
                 .as_mut()
                 .filter(|q| q.measures(slot.generated));
             if let (Some(gpu), Some(trace)) = (queries, &self.trace) {
-                gpu.collect(d, self.drained, trace);
+                gpu.collect(d, self.drained, slot.ordinal, trace);
             }
             if let Some(readback) = &slot.readback {
                 readback.verify(
@@ -270,6 +271,7 @@ impl Direct {
         self.recycle()?;
         let number = slot_for(self.copies);
         self.resources.slots[number].generated = generated;
+        self.resources.slots[number].ordinal = self.copies + self.first_count();
         let (index, suboptimal) = self.acquire(acquire, handle, number, look)?;
         let d = &self.owner.device;
         let target = self
@@ -409,7 +411,7 @@ impl Direct {
         };
         let (queue, handle, waits) = (call.queue, call.swapchain, call.waits);
         call.hand_off();
-        let (request, suboptimal) =
+        let (request, suboptimal, _) =
             match self.copy_job(state.acquire, handle, job, waits, &mut |_| Ok(())) {
                 Ok(data) => data,
                 Err(error) => return error,
@@ -446,7 +448,7 @@ impl Direct {
         job: Job,
         waits: &[vk::Semaphore],
         look: &mut Look<'_>,
-    ) -> Result<(Request, bool)> {
+    ) -> Result<(Request, bool, Held)> {
         let (copy, suboptimal) = match self.prepare(
             acquire,
             handle,
@@ -459,11 +461,12 @@ impl Direct {
         };
         let (index, copied) = (copy.index, copy.copied);
         // SAFETY: prepare proved completion and recorded the copy.
-        let result = unsafe { job.copy(self.copy_lane(), waits, copy) };
+        let (result, held) = unsafe { job.copy_held(self.copy_lane(), waits, copy) };
         if result != Status::SUCCESS {
             return Err(self.stop(result));
         }
-        self.copied(handle, index, copied, suboptimal)
+        let (request, suboptimal) = self.copied(handle, index, copied, suboptimal)?;
+        Ok((request, suboptimal, held))
     }
 
     fn copied(
@@ -551,14 +554,20 @@ impl Direct {
     }
 
     fn stop(&mut self, error: Status) -> Status {
-        let error = match error {
-            Status::TIMEOUT | Status::NOT_READY => Status::ERROR_OUT_OF_DATE_KHR,
-            other => other,
-        };
+        let error = ended(error);
         self.owner.health.observe(error);
         self.failure = Some(error);
         self.pool.report(error);
         error
+    }
+}
+
+/// What ends a swapchain. A present that returned a wait of our own that ran
+/// out would look like a success to many games.
+fn ended(error: Status) -> Status {
+    match error {
+        Status::TIMEOUT | Status::NOT_READY => Status::ERROR_OUT_OF_DATE_KHR,
+        other => other,
     }
 }
 

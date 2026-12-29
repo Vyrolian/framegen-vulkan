@@ -112,10 +112,17 @@ impl Config {
             return None;
         }
         let named = |name: &str| self.entries.iter().find(|e| e.name == name);
+        // `Game.exe` also ends `XComGame.exe`, so whole names go first.
         let suffix = |path: &str| {
-            self.entries
-                .iter()
-                .find(|e| e.active_in.iter().any(|s| path.ends_with(s)))
+            let whole = |s: &str| {
+                let rest = path.strip_suffix(s);
+                rest.is_some_and(|r| r.is_empty() || r.ends_with(['/', '\\']))
+            };
+            let find = |matches: &dyn Fn(&str) -> bool| {
+                let mut entries = self.entries.iter();
+                entries.find(|e| e.active_in.iter().any(|s| matches(s)))
+            };
+            find(&whole).or_else(|| find(&|s| path.ends_with(s)))
         };
         let choose = |how, entry| Selection { how, entry };
         if self.environment {

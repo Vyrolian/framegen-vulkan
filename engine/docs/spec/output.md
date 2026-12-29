@@ -57,7 +57,7 @@ Let `span` be the length of the source interval.
 
 `Display` keeps the outputs of a target rate on one even row of slots, `step` apart. It adds just enough delay for the least favourable batch, and removes what a whole window did not need.
 
-State: `slot` (the last output's time, none at first), `spare` (the least slack in this window), `seen` (batches in this window), `calm` (0 to 3), `excess` (delay still to be removed), `work` (time from arrival to finished images).
+State: `slot` (the last output's time, none at first), `spare` (the least slack in this window), `seen` (batches in this window), `calm` (0 to 3), `excess` (delay still to be removed), `work` (time from arrival to finished images). For [hitches with VSync](#hitches-with-vsync) also `raised`, `added`, `rest` and `hitch`.
 
 ```text
 work     = finished ⊖ arrival     finished is the batch end if the worker saw it, else now
@@ -67,12 +67,16 @@ finished = arrival + work
 planned = slot + step            if there is a slot and the batch is no restart
         = now, with all state reset   otherwise
 remember work
-if planned < now: excess = 0
+rest = rest ⊖ 1
+if planned < now: excess = 0;  moved(now - planned)
 
-spare = min(spare, planned ⊖ (finished + early))      early is signed, see the grid
+free = planned ⊖ (finished + early)          early is signed, see the grid
+if FIFO, no restart and free >= span + step: hitched()
+spare = min(spare, free)
 seen += 1
 if seen >= 16 << calm:
     excess = spare ⊖ step/8;  forget spare;  seen = 0
+    if hitch is set: excess = min(excess, added);  calm = hitch;  clear hitch
     calm   = min(calm + 1, 3) if exact, else 0
 
 next  = planned
@@ -81,7 +85,8 @@ for each output of the batch:
     cut     = min(max(excess / 12, step / 32), excess)
     due     = max(next ⊖ cut, now)
     time    = max(due, least)
-    excess -= cut - (time - due)
+    cut    -= time - due
+    excess -= cut;  added = added ⊖ cut
     least   = time
     next    = time + step
 slot = the last output's time
@@ -92,10 +97,29 @@ No output is due before the one ahead of it. Without `least` that could happen: 
 Further events:
 
 - **Catch up**: set `seen = 12`, `calm = 0` and forget `spare`, so that a new measurement is complete after four batches.
-- **After the batch** with outputs: if the last output really left more than `step / 2` after its slot, the slot becomes that time.
+- **After the batch** with outputs: if the last output really left more than `step / 2` after its slot, the slot becomes that time, and `moved` gets the difference.
 - **The real frame was shown without its plan**: reset everything and set the slot to the time when it left.
 
 The longer window of an `exact` source keeps the delay that an occasional long interval needs. Finding it again would cost an uneven output each time.
+
+### Hitches with VSync
+
+In FIFO every output is shown, so there is no catching up with real frames alone. What a hitch added has to come back through shorter distances between the outputs, and the long window would first wait for up to 128 batches. A hitch is therefore measured by itself, with a window of 16 batches, and only what it added can be taken back that way. The delay from before it was needed, and the long window goes on deciding about that part.
+
+```text
+moved(by):       the slots had to move
+    if rest = 0:         raised = by;  rest = 128
+    else if rest > 112:  raised += by
+    else:                raised = 0;  added = 0;  rest = 112
+
+hitched():       this batch finished a source and a step before its slot, so batches wait in a row
+    take raised, or 0 if rest <= 112
+    added += raised
+    if raised > 0, or added > 0 and hitch is not set:
+        hitch = calm unless it is set;  seen = 0;  calm = 0;  forget spare
+```
+
+`rest` counts down from 128 batches, the longest window. A hitch can move the slots several times within its first 16 batches, and all of that belongs to it. A late batch that comes later, but within the longest window, is part of the load: its delay is kept. So a game with one long frame per second keeps the delay that covers it, and does not get an uneven output each time.
 
 ## Slots
 
@@ -119,16 +143,16 @@ All of these are whole nanoseconds, and every division cuts off. The outputs of 
 
 The batch continues from the **slot** of the last output, not from the time at which that left. Waking up and copying take about 0.1 ms, so every output leaves that much after its slot. Counted from there, each batch would push the next slots back by that time `c`, while the GPU keeps its pace. Batches would then seem earlier and earlier, until the wait gives back as much as is added: at `shortfall² / interval = c`, which is 0.9 ms for an interval of 6 ms. Every output would reach the screen that much later for nothing. An output that left more than half an interval late says that something held up the worker, so the rest continues from there.
 
-**The middle on the display.** Real and generated outputs do not leave equally long after their slots. In recorded runs of one game the real ones left 20 to 41 µs later than the generated ones with Reflex on, and 18 to 23 µs earlier with Reflex off. If only the slots are in the middle, the generated outputs are off it by that difference. So the worker keeps, for real and for generated outputs separately, how long after its slot each of the last four left (`left - slot`, at most 250 ms). `usual` of them is the same mean as for the [gaps](rate.md#usual-gap-between-frames) between batches, without those over twice the median. For a batch without display times:
+**The middle on the display.** Outputs leave [right at their slots](#copy-and-present), and only the lower present call lies behind that. The driver takes longer for some outputs than for others, usually for the real ones. If only the slots are in the middle, the generated outputs are off it by that difference. So the worker keeps, for real and for generated outputs separately, how long that call took for each of the last four (at most 250 ms). `usual` of them is the same mean as for the [gaps](rate.md#usual-gap-between-frames) between batches, without those over twice the median. For a batch without display times:
 
 ```text
-later = usual(real) - usual(generated)                       0 while one of them is unknown
-by    = min(|later|, interval/16)
+later = max(usual(real) - usual(generated), 0)               0 while one of them is unknown
+by    = min(later, interval/16)
 ```
 
-That is for copies submitted at the slot. With [copies submitted ahead](#copy-and-present), outputs leave right at their slots and only the lower present call lies behind that. The driver takes longer for some outputs than for others, usually for the real ones. So the worker also keeps how long that call took for real and for generated outputs, in the same way, and a batch whose copies may go ahead uses `later = max(usual(real) - usual(generated), 0)` of these times instead. In sessions of one game at 85 FPS and 2x, generated outputs were typically 75 to 80 µs off the middle on the display with this rule and 84 to 89 µs without it.
+In sessions of one game at 85 FPS and 2x, generated outputs were typically 75 to 80 µs off the middle on the display with this rule and 84 to 89 µs without it.
 
-Every generated output of a `compressed` batch moves by `by`: later if `later` is positive, otherwise earlier, but not before the time at which the worker planned the batch, which is after it was finished, and not closer than `interval/4` to the time at which the output before really left. The real output keeps its slot, and the slots after a moved output are calculated as if it had not moved. The time after the slot counts from the moved slot, so that a move does not add to the next one. A batch that is not `compressed` is overdue, and any move would only make it later. The generated outputs of a batch with [display times](#display-times) do not move, and it does not count for `usual`.
+Every generated output of a `compressed` batch moves later by `by`. The real output keeps its slot, and the slots after a moved output are calculated as if it had not moved. A batch that is not `compressed` is overdue, and any move would only make it later. The generated outputs of a batch with [display times](#display-times) do not move.
 
 This follows chance too if outputs leave at very different times. Simulated at 2x with recorded finish times and purely random delays, it does harm from the point where the time after the slot usually varies by 1.7 to 2 times as much as `later`. Recorded delays are not purely random, a late output is often followed by another late one of its kind, and there it still helped at 2 to 3 times. The limit keeps that harm small: a sixteenth of the interval is still many times the usual `later`, and recorded games come out as with a quarter. The worst cases, from a search through 224,736 repeating patterns of delays in a steady game (2x and 4x, 30 to 120 FPS): at 2x, generated outputs are further off the middle by at most that sixteenth on average, so 0.37 ms at 85 FPS and 1.04 ms at 30 FPS; at 4x it was up to 0.55 ms at 30 FPS. If outputs leave late by about half the interval on average, a moved output can also hold up the real one after it. A worker that barely keeps up without the move then falls behind, and the application is slowed: by at most 7 % in the search, with up to 12 ms more delay. In 12 recorded runs of a game, one output in 4000 was more than 1 ms late.
 
@@ -175,25 +199,40 @@ While the worker waits for a slot or for a lower image, it also watches the time
 
 That stop has to be exact, or the output leaves late. NVIDIA's proprietary driver ends a timeline wait at its timeout to within a few microseconds. Mesa's drivers hand the wait to the kernel's DRM code, which counts the timeout in scheduler ticks and rounds it up: with 1000 ticks per second, waits of up to 4 ms on a Radeon 780M ended 1.5 ms too late in the middle and 2.2 ms in the worst 5%. So with every other driver the worker gives the driver two ticks less than the time that is left (the resolution of `CLOCK_MONOTONIC_COARSE` is one tick), does not call it if nothing remains, and from then on sleeps 200 µs at a time and looks at the timeline after each sleep.
 
+## Acquiring a display image for direct generation
+
+The first generated output of a batch is drawn straight into a lower image where that is possible, in every present mode, with a fixed multiplier and at a target rate. The other generated outputs and all real ones are [copied](#copy-and-present). An output that is drawn directly needs no copy at all, so it is finished earlier, and no other GPU work can get between it and its copy.
+
+It is possible if all of these hold. They are checked when the swapchain is created:
+
+- The profile does not ask for `compatibility`, and it uses the built-in optical flow. Lossless Scaling always draws into its own images.
+- The route is `compute-wsi`, and the [driver synchronizes explicitly](swapchain.md#explicit-synchronization).
+- The surface allows the usage and enough images, and the driver can release an image without showing it (`VK_EXT_swapchain_maintenance1`).
+
+The lower swapchain then gets the image count that the game asked for plus three, at most eight and at most what the surface allows. The game keeps its own count and never sees the additional ones. They become up to three *bookings*, and only the worker acquires their images. The limits are those of every mode that the game can select. With `compatibility` or on any other route there are no additional images. If the bookings cannot be made, the swapchain is [created again](swapchain.md#creating-the-lower-swapchain) without additional images, because images that nobody holds would only lengthen the queue of the display.
+
+Each booking has an acquire semaphore, a fence for the acquire and a fence for giving an unused image back. Before every present the worker fills the empty bookings, with the same [polling](#copy-and-present) as for a copy. So a generated frame that is about to leave is replaced by an image for a later one.
+
+The producer takes the booking that was filled the longest ago, if its acquire fence has signalled. It never waits for one. The generation waits for the acquire semaphore on the GPU and signals the image's copy semaphore, so the present is the same as after a copy. If no booking is ready, the output goes to a private image and is copied like any other. The same happens if the game itself asks for a time at which its frame is shown.
+
+An output that was drawn directly and is then not shown, because the worker catches up or a wait ran out, leaves its booking through an empty submission and `vkReleaseSwapchainImagesEXT`. If that submission is refused, the booking stays taken until the swapchain closes, and the frames go on.
+
+When the swapchain closes, the record `first image` says how many images were `booked`, `taken` by the producer and `handed` to the display. `missed` counts generated frames that found no image and were copied, so it is no count of lost frames.
+
 ## Copy and present
 
-The worker copies ahead where that is safe: it acquires the lower image and submits the copy up to `min(step, 6 ms)` before the slot, and still presents at the slot. A copy that is only submitted at the slot adds its own duration to every output, and the game's next GPU work can reach the hardware first and hold it up for much longer, even when the worker calls present on time. `step` is the distance of the outputs, from the target rate batch or from the [slots](#slots) of a fixed multiplier. A generated output that is finished later than that is copied as soon as it is finished.
+The worker copies ahead, on every route, in every present mode and on every GPU: as soon as the output before it is handed over and its own image is finished, it acquires the lower image and submits the copy. Only the present waits for the slot. A copy that is only submitted at the slot adds its own duration to every output, and the game's next GPU work can reach the hardware first and hold it up for much longer, even when the worker calls present on time. The worker prepares one output at a time, so it never holds more than one lower image for a copy.
 
-All of these must hold, otherwise the copy is submitted right before the present:
+An output with an assigned [display time](#display-times) waits for neither: it is copied and presented as soon as it is finished, and the display holds it.
 
-- The route is `compute-wsi`, and the [driver synchronizes explicitly](swapchain.md#explicit-synchronization).
-- The effective mode is MAILBOX or IMMEDIATE. In FIFO the queue of the display decides when an output is shown, so there is nothing to gain.
-- The game made no timing request, and the output has no assigned display time.
-- The output has a slot and a step. A real frame sent after a readiness timeout has none.
-
-The worker retires the old copy slot and computes the same deadline, including any floor. It waits until the advance begins if necessary, submits the copy with the usual dependencies, then waits for the original deadline. Both waits [watch the timeline](#watching-for-the-ends). The worker holds no queue or swapchain lock during the wait after submission. Only one lower image can be between copy and present. The next output still starts after this present returns. Lateness, the next slot and the target rate clock use the time the output leaves.
+The worker retires the old copy slot and computes the same deadline, including any floor. It submits the copy with the usual dependencies at once, then waits for the deadline. That wait [watches the timeline](#watching-for-the-ends). The worker holds no queue or swapchain lock during the wait after submission. Only one lower image can be between copy and present. The next output still starts after this present returns. Lateness, the next slot and the target rate clock use the time the output leaves.
 
 The worker owns three copy slots, used in turn. Each has a command pool, a binary semaphore for the acquire, and a fence for the copy. Each lower image has a binary semaphore that its copy signals, and a fence that its present signals (`VK_EXT_swapchain_maintenance1`).
 
 1. **Recycle.** If three copies are in flight, wait up to 2 s for the oldest copy fence and reset it. This happens before the wait for the slot, because these calls would otherwise delay the copy after its slot began.
 2. **Acquire.** Call the lower acquire with a timeout of zero and repeat after 250 µs while it returns `VK_NOT_READY` or `VK_TIMEOUT`, until the swapchain is being stopped. The lock of the lower swapchain is only held for each attempt. Before each of these pauses the worker also [looks for the ends](#watching-for-the-ends) of this and the following batches, without waiting for them. In FIFO it can stay here for longer than a batch takes, and an output with a display time has no wait for a slot in which it could look.
 3. **Image fence.** If this lower image was presented before, wait up to 2 s for its present fence and reset it.
-4. **Copy.** On the compute route, images are copied [through a buffer](swapchain.md#copies). The command buffer for a pair of source and target image is recorded once per copy slot and used again. A changed epoch drops all of them.
+4. **Copy.** See [how](swapchain.md#copies). The command buffer for a pair of source and target image is recorded once per copy slot and used again. A changed epoch drops all of them.
 5. **Submit** to the private queue:
 
 | Output | Waits for | Signals |

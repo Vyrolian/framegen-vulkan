@@ -35,12 +35,14 @@ fn pinned() -> bool {
 }
 
 /// Round trips can block, so they stay off the application's threads.
-pub(super) fn detached(work: impl FnOnce() + Send + 'static) {
-    if pinned() {
-        let _ = thread::Builder::new()
+/// Returns whether the work was started.
+pub(super) fn detached(work: impl FnOnce() + Send + 'static) -> bool {
+    // A test is an executable, and that stays mapped by itself.
+    (cfg!(test) || pinned())
+        && thread::Builder::new()
             .name("fgvk-refresh".into())
-            .spawn(move || crate::contain((), work));
-    }
+            .spawn(move || crate::contain((), work))
+            .is_ok()
 }
 
 #[derive(Default)]

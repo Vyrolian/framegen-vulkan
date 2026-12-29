@@ -133,7 +133,7 @@ A source with an empty plan counts as history. A new generator needs three of th
 | Batch | The target rate batch, which replaces the times |
 | Set, number of sets, `published` | Where the next batch announces itself |
 | `fifo` | The output mode is FIFO or FIFO_RELAXED, where every output is shown |
-| `copy_ahead` | The swapchain [synchronizes explicitly](swapchain.md#explicit-synchronization) and the effective mode of this packet is MAILBOX or IMMEDIATE |
+| `first` | The booking of the lower image that the first generated output was [drawn into](output.md#acquiring-a-display-image-for-direct-generation), if there is one |
 | Arrival, source number, epoch | For lateness, for the GPU predictor, and to drop cached copy commands after a replacement |
 | Metadata | Present ID, mode and timing request |
 

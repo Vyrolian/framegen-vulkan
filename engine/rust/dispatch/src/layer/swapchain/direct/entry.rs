@@ -54,6 +54,7 @@ impl Route {
         if direct.failure.is_none() {
             let _ = direct.stop(Status::ERROR_OUT_OF_DATE_KHR);
         }
+        direct.retire_spares()?;
         if let Some(output) = &direct.resources.direct {
             output.stop();
         }

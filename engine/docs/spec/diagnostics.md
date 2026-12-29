@@ -26,7 +26,7 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 | `output` | Source entry and admission times, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for, `application_mode` and `output_mode` as Vulkan present mode numbers |
 | `presented` | Time on screen, clock, refresh period, flags, sequence number |
 | `discarded` | The compositor never showed it |
-| `copy-gpu`, `calibration` | With `FGVK_PACING_PROFILE_GPU_SPLIT`: GPU ticks of each copy, and pairs of GPU and host time |
+| `copy-gpu`, `calibration` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, if the work and output families have 64-bit timestamps: GPU ticks of each copy, and pairs of GPU and host time |
 | `surface-end` | Feedback that was still missing at the end |
 
 `context` counts swapchains in the process. `source` and `ordinal` name the output, `generated` tells its kind. All times are `CLOCK_MONOTONIC` in nanoseconds, zero if unknown.

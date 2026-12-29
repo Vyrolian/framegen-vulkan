@@ -230,10 +230,10 @@ fn source_blits_same_extent_for_initial_history_and_steady_state() {
 #[test]
 fn generated_and_real_follow_the_same_buffer_barriers_and_transfers() {
     let device = dispatch();
-    let buffer = TransferBuffer {
+    let buffer = Transfer::Buffer(TransferBuffer {
         buffer: vk::Buffer::from_raw(19),
         size: 14_745_600,
-    };
+    });
     for (generated, src, dst) in [(true, 1, 3), (true, 2, 4), (false, 5, 6)] {
         // SAFETY: the matching fake images cover the buffer's extent.
         unsafe {
@@ -275,6 +275,11 @@ fn generated_and_real_follow_the_same_buffer_barriers_and_transfers() {
                 ),
             ]
         );
+    }
+    // A compute queue cannot blit.
+    for generated in [true, false] {
+        let method = Method::output(Some(&Transfer::Image), generated);
+        assert!(matches!(method, Method::Image));
     }
     assert!(matches!(Method::output(None, true), Method::Blit));
     assert!(matches!(Method::output(None, false), Method::Image));

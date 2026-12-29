@@ -5,7 +5,7 @@
 use ash::vk::{self, AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
 mod buffer;
-pub use buffer::{buffered, converts, TransferBuffer};
+pub use buffer::{buffered, converts, Transfer, TransferBuffer};
 
 pub enum Method<'a> {
     Image,
@@ -14,11 +14,12 @@ pub enum Method<'a> {
 }
 
 impl<'a> Method<'a> {
-    pub fn output(transfer: Option<&'a TransferBuffer>, generated: bool) -> Self {
+    /// A graphics queue has no `transfer`. Only there can a blit convert.
+    pub fn output(transfer: Option<&'a Transfer>, generated: bool) -> Self {
         match transfer {
-            Some(buffer) => Self::Buffered(buffer),
+            Some(Transfer::Buffer(buffer)) => Self::Buffered(buffer),
             None if generated => Self::Blit,
-            None => Self::Image,
+            Some(Transfer::Image) | None => Self::Image,
         }
     }
 }

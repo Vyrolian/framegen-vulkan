@@ -4,7 +4,7 @@
 //! Application image transport. Resource retirement needs actual GPU evidence.
 use crate::{
     host::Host,
-    images::{Acquired, Lane, Pending, Ring, Stamp},
+    images::{Acquired, Held, Lane, Pending, Ring, Stamp},
     private::{Private, Tag, Timeline},
 };
 use ash::vk::{self, Result as Status};
@@ -358,7 +358,7 @@ impl Job {
     /// optional application fence is unsignaled and has not been forwarded.
     pub unsafe fn release(self, waits: &[vk::Semaphore], fence: vk::Fence) -> Status {
         // SAFETY: no command is executed. All outstanding waits belong to this release.
-        unsafe { self.enqueue(Lane::Private, waits, None, fence) }
+        unsafe { self.enqueue(Lane::Private, waits, None, fence) }.0
     }
 
     /// # Safety
@@ -368,6 +368,20 @@ impl Job {
     /// signals. The slot fence and output semaphore must be ready for reuse.
     /// Keep all resources live through the last use by the device.
     pub unsafe fn copy(self, lane: Lane, waits: &[vk::Semaphore], target: CopyTarget) -> Status {
+        // SAFETY: the same conditions.
+        unsafe { self.copy_held(lane, waits, target) }.0
+    }
+
+    /// The application gets the image back when the second value goes away.
+    ///
+    /// # Safety
+    /// As for `copy`.
+    pub unsafe fn copy_held(
+        self,
+        lane: Lane,
+        waits: &[vk::Semaphore],
+        target: CopyTarget,
+    ) -> (Status, Held) {
         let fence = target.fence;
         // SAFETY: the caller prepared all resources for this submission.
         unsafe { self.enqueue(lane, waits, Some(target), fence) }
@@ -379,10 +393,10 @@ impl Job {
         waits: &[vk::Semaphore],
         target: Option<CopyTarget>,
         fence: vk::Fence,
-    ) -> Status {
+    ) -> (Status, Held) {
         let index = self.pending.index();
         let pool = self.pool;
-        self.pending.submit(lane, |Stamp { value, .. }| {
+        self.pending.submit_held(lane, |Stamp { value, .. }| {
             let release = pool.release[lane as usize];
             if release == vk::Semaphore::null() {
                 return FAILED;
