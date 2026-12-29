@@ -45,6 +45,8 @@ pub enum CopyMode {
     Auto,
     Transfer,
     Compute,
+    /// Real frames on the game's queue, everything else on compute.
+    Graphics,
     Encode,
 }
 
@@ -53,6 +55,7 @@ impl CopyMode {
         match value {
             Some("compute") => Self::Compute,
             Some("transfer") => Self::Transfer,
+            Some("graphics") => Self::Graphics,
             Some("encode") => Self::Encode,
             _ => self,
         }

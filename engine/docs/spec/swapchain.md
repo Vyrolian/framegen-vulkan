@@ -45,10 +45,10 @@ Wine presents HDR as pass-through on native Wayland. The layer remembers for eac
 2. Check the table above.
 3. Choose a [route](#output-routes).
 4. Change a copy of the request: add transfer destination usage, share images across the graphics, presentation and optional copy families on the compute route, and add the present timing flag if [display times](output.md#when-it-is-used) are possible.
-5. Call the driver. If it refuses the additional images for [direct generation](output.md#acquiring-a-display-image-for-direct-generation), try again without them. If it refuses the timing flag, try again without it. If the DMA-BUF route fails for any reason but a lost device, or if an unadvertised compute route fails with an initialization, format or feature error, try again with the next route. The game's old swapchain is only passed to the first try, because the call retires it.
+5. Call the driver. If it refuses the additional images for [direct generation](output.md#acquiring-a-display-image-for-direct-generation) and for [real frames on the game's queue](output.md#real-frames-on-the-games-queue), try again without them. If it refuses the timing flag, try again without it. If the DMA-BUF route fails for any reason but a lost device, or if an unadvertised compute route fails with an initialization, format or feature error, try again with the next route. The game's old swapchain is only passed to the first try, because the call retires it.
 6. Allocate the game's images, copy resources and any generator exchange images, source commands and timeline. If that fails, destroy the lower swapchain and try the next route. If the failed one had additional images, the next try has none. If the memory does not even suffice for that, a game started through `fgvk` gets the driver's own swapchain without generated frames. After a lost device or surface, and for any other reason, return the error. The initial Sleet context can wait for the [first source](generation.md#starting-the-generator).
 
-The lower swapchain request keeps the game's extent, format, mode and colour space. It also keeps the image count, except for the additional images for direct generation.
+The lower swapchain request keeps the game's extent, format, mode and colour space. It also keeps the image count, except for the additional images for direct generation and for real frames on the game's queue.
 
 Images of a swapchain with mutable format can be viewed in other formats, for example as UNORM and as sRGB. DXVK does so for D3D11 games. The game's images then have the flags `MUTABLE_FORMAT` and `EXTENDED_USAGE` and the game's list of view formats, which is what the driver gives its own swapchain images. The support queries for the added transfer usage use the same flags.
 
@@ -80,7 +80,7 @@ Copies go [ahead of their slot](output.md#copy-and-present) with every kind of s
 
 | Route | Generation | Copies | Presents from |
 | --- | --- | --- | --- |
-| `compute-wsi` | The game's graphics queue | Private copy queue on proprietary NVIDIA or supported Mesa drivers when available, otherwise private compute queue | Private compute queue |
+| `compute-wsi` | The game's graphics queue | Private copy queue on proprietary NVIDIA or supported Mesa drivers when available, otherwise private compute queue. Real frames on the game's graphics queue if the [profile](configuration.md#fixed-at-the-start) asks for it | Private compute queue |
 | `dmabuf` | The game's graphics queue | Private compute queue | Wayland commit or X11 present by the layer |
 | `graphics-wsi` | The game's graphics queue | Private graphics queue | Private graphics queue |
 
@@ -184,7 +184,7 @@ With every other driver the image is copied straight into the lower image. On AM
 | To the lower image on a compute queue, NVIDIA's proprietary driver | Image to buffer to image, through one device local buffer |
 | To the lower image on a compute queue, other drivers | Image copy |
 | Generated image of a BGRA8 or 10-bit swapchain, before a copy on a compute or separate copy queue | Blit on the generator's graphics queue |
-| Real frame on the private graphics queue | Image copy |
+| Real frame on the private graphics queue or the game's | Image copy |
 | Generated image on the private graphics queue | Blit, which also converts the format |
 
 A compute queue cannot blit, and the copies there keep the bits as they are. If the swapchain is BGRA8 or 10-bit, the bits of a generated image therefore have to change before that copy. On the compute route and with DMA-BUF this is the last step of the generation, on the graphics queue that it runs on: a blit with the nearest filter from the generator's image into an image of the swapchain's format, which the output worker then copies like a real frame. The blit is finished before the output is due, so the timed copy is the same for all formats. A shader on the compute queue at the time of the copy would have to wait for the game's rendering, as the table above shows.

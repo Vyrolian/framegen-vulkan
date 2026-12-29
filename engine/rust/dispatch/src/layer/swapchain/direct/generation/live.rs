@@ -22,7 +22,7 @@ use fgvk_policy::{
     latency::{catch_up, Release},
     lowest::Lowest,
     predictor::{Arrival, Slept},
-    profile::{Device, Drain, Handoff, Pending, Profile, Resources, Runtime},
+    profile::{CopyMode, Device, Drain, Handoff, Pending, Profile, Resources, Runtime},
     refresh::{AutoCap, Output},
     resample::{self, Grid, Limits},
     source::RateChange,
@@ -124,6 +124,13 @@ impl Profiles {
         self.sleet.is_some()
             && !self.startup.startup.compatibility
             && selected.is_some_and(|entry| entry.profile().resources.optical_flow)
+    }
+
+    /// Where the profile or the environment wants frames copied.
+    pub(in crate::layer) fn copy_queue(&self) -> CopyMode {
+        let value = std::env::var("FGVK_COPY_QUEUE").ok();
+        let chosen = self.startup.startup.copy_queue;
+        chosen.with_override(value.as_deref())
     }
 
     pub(super) fn startable(&self) -> bool {
@@ -885,6 +892,11 @@ impl Live {
             self.counts.generated += count as u64;
         }
         Ok(count)
+    }
+
+    /// Whether the batch that was just submitted shows its real frame.
+    pub(in crate::layer::swapchain::direct) fn shows_real(&self) -> bool {
+        self.batch.as_ref().is_none_or(|batch| batch.real)
     }
 
     /// What to show of the last source at a target rate. None shows the

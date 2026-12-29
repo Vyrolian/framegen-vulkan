@@ -12,7 +12,7 @@ use crate::{
 };
 use ash::vk::{self, Handle, ImageUsageFlags as Usage};
 use fgvk_policy::{
-    profile::{Multiplier, Resources},
+    profile::{CopyMode, Multiplier, Resources},
     Plan,
 };
 mod caller;
@@ -47,6 +47,13 @@ impl Setup {
     /// image. The rest are copied. In compatibility mode all are.
     pub(super) fn draws_first(&self) -> bool {
         self.capacity > 0 && self.profiles.as_ref().is_some_and(Profiles::draws_first)
+    }
+
+    /// Real frames are copied on the game's queue, into images that are held
+    /// for them. This works with every model and in compatibility mode.
+    pub(super) fn places_real(&self) -> bool {
+        let mode = self.profiles.as_ref().map(Profiles::copy_queue);
+        self.capacity > 0 && mode == Some(CopyMode::Graphics)
     }
 
     pub(super) fn live(&self) -> bool {
@@ -620,7 +627,7 @@ impl Generator {
                 if c.trace {
                     times[0] = stamp();
                 }
-                let booked = match first.claim(owner, self.inputs) {
+                let booked = match first.claim(owner) {
                     Ok(Some((slot, output))) => {
                         reservation = slot;
                         Some(output)

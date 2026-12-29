@@ -201,9 +201,11 @@ optical_flow = false
         assert!(run("output_route='graphics'", None, Some("1")));
         assert!(!run("", Some("compute"), None));
         assert!(!run("", Some("encode"), None));
+        assert!(!run("", Some("graphics"), None));
         assert!(!run("", None, Some("0")));
         for option in [
             "copy_queue='compute'",
+            "copy_queue='graphics'",
             "output_route='graphics'",
             "output_route='dmabuf'",
             "swapchain_image_count_compatibility=true",

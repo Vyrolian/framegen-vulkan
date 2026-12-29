@@ -2,7 +2,10 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Check additions against both WSI and ordinary image creation limits.
-use super::{loader, Result, FAILED, UNSUPPORTED};
+use super::{
+    first::{Ahead, Uses},
+    loader, Result, FAILED, UNSUPPORTED,
+};
 use crate::layer::{dmabuf::Export, surface::Timing};
 use ash::vk::{self, ImageUsageFlags as Usage, Result as Status};
 use std::{mem, ptr, slice, time::Duration};
@@ -293,14 +296,19 @@ impl Queries {
 
     /// Validate the complete lower request. The game still uses the original
     /// usage and count. Leave room for the worker in every permitted mode.
-    pub(super) fn first_usage(
+    pub(super) fn ahead(
         &self,
         app: &vk::SwapchainCreateInfoKHR<'_>,
         modes: &[vk::PresentModeKHR],
         used: vk::PresentModeKHR,
-    ) -> Option<(u32, Usage, usize)> {
+        uses: Uses,
+    ) -> Option<Ahead> {
         let count = app.min_image_count;
-        let usage = first_image_usage(app.image_format, app.image_usage)?;
+        let usage = if uses.draws {
+            first_image_usage(app.image_format, app.image_usage)?
+        } else {
+            app.image_usage | Usage::TRANSFER_DST
+        };
         let mut caps = vk::SurfaceCapabilitiesKHR::default();
         // SAFETY: the application owns the live surface during creation.
         unsafe { (self.surface)(self.physical, app.surface, &mut caps) }
@@ -339,7 +347,9 @@ impl Queries {
         let mut props = vk::FormatProperties2::default();
         // SAFETY: the parent instance owns this physical device.
         unsafe { self.formats?(self.physical, app.image_format, &mut props) };
-        let need = if crate::copy::converts(app.image_format) {
+        let need = if !uses.draws {
+            vk::FormatFeatureFlags::TRANSFER_DST
+        } else if crate::copy::converts(app.image_format) {
             vk::FormatFeatureFlags::BLIT_DST
         } else {
             vk::FormatFeatureFlags::STORAGE_IMAGE
@@ -359,8 +369,13 @@ impl Queries {
             image_flags(app),
         )
         .ok()?;
-        let (count, slots) = direct_count(count, minimum, maximum);
-        (slots != 0).then_some((count, usage, slots))
+        let (count, slots) = direct_count(count, minimum, maximum, uses.count());
+        (slots != 0).then_some(Ahead {
+            count,
+            usage,
+            slots,
+            uses,
+        })
     }
 
     pub(super) fn check(&self, app: &vk::SwapchainCreateInfoKHR<'_>) -> Result<()> {
@@ -457,24 +472,24 @@ fn image_limit(maximum: u32) -> u32 {
     }
 }
 
-/// How many images the display's swapchain gets, and how many of them belong
-/// to generated frames. Those are added to the ones of the game, as far as the
-/// surface allows. The limits are the strictest ones of all modes that can be
-/// selected later.
-fn direct_count(requested: u32, minimum: u32, maximum: u32) -> (u32, usize) {
+/// How many images the display's swapchain gets, and how many of them are held
+/// ahead. Three frames can wait to be shown, and each needs one image for every
+/// use. Those are added to the ones of the game, as far as the surface allows.
+/// The limits are the strictest ones of all modes that can be selected later.
+fn direct_count(requested: u32, minimum: u32, maximum: u32, uses: u32) -> (u32, usize) {
     let own = requested.max(minimum);
-    let count = own.max(own.saturating_add(3).min(maximum).min(8));
-    (count, reservation_count(count, minimum))
+    let count = own.max(own.saturating_add(3 * uses).min(maximum).min(8));
+    (count, reservation_count(count, minimum, uses))
 }
 
 /// The worker can hold one acquisition in addition to the producers.
 /// Use only the requested image count and the strictest mode minimum.
-fn reservation_count(count: u32, minimum: u32) -> usize {
+fn reservation_count(count: u32, minimum: u32, uses: u32) -> usize {
     if count < 3 || minimum == 0 || count <= minimum {
         return 0;
     }
     // Keep room for the worker even with a mode that has a larger minimum.
-    (count - minimum).min(count - 2).min(3) as usize
+    (count - minimum).min(count - 2).min(3 * uses) as usize
 }
 
 fn first_fits(caps: &vk::SurfaceCapabilitiesKHR, count: u32, usage: Usage) -> bool {
@@ -574,24 +589,31 @@ mod tests {
 
     #[test]
     fn generated_frames_leave_images_for_the_worker_and_the_display() {
-        assert_eq!(direct_count(3, 2, image_limit(0)), (6, 3));
-        assert_eq!(direct_count(3, 3, image_limit(0)), (6, 3));
-        assert_eq!(direct_count(4, 4, 8), (7, 3));
-        assert_eq!(direct_count(4, 2, 4), (4, 2));
-        assert_eq!(direct_count(5, 4, 5), (5, 1));
-        assert_eq!(direct_count(8, 2, 8), (8, 3));
+        assert_eq!(direct_count(3, 2, image_limit(0), 1), (6, 3));
+        assert_eq!(direct_count(3, 3, image_limit(0), 1), (6, 3));
+        assert_eq!(direct_count(4, 4, 8, 1), (7, 3));
+        assert_eq!(direct_count(4, 2, 4, 1), (4, 2));
+        assert_eq!(direct_count(5, 4, 5, 1), (5, 1));
+        assert_eq!(direct_count(8, 2, 8, 1), (8, 3));
         // Without a spare, generated frames are copied.
-        assert_eq!(direct_count(4, 4, 4), (4, 0));
-        assert_eq!(direct_count(3, 3, 3), (3, 0));
-        assert_eq!(direct_count(2, 1, 2), (2, 0));
-        for minimum in 1..=7 {
-            for requested in (minimum + 1).max(3)..=8 {
-                for maximum in requested..=8 {
-                    let (count, reserved) = direct_count(requested, minimum, maximum);
-                    assert!((requested..=maximum).contains(&count));
-                    assert!((1..=3).contains(&reserved));
-                    assert!(reserved as u32 <= count - minimum);
-                    assert!(reserved as u32 <= count - 2);
+        assert_eq!(direct_count(4, 4, 4, 1), (4, 0));
+        assert_eq!(direct_count(3, 3, 3, 1), (3, 0));
+        assert_eq!(direct_count(2, 1, 2, 1), (2, 0));
+        // Real frames on the game's queue need images of their own.
+        assert_eq!(direct_count(3, 2, image_limit(0), 2), (8, 6));
+        assert_eq!(direct_count(4, 3, image_limit(0), 2), (8, 5));
+        assert_eq!(direct_count(2, 2, 8, 2), (8, 6));
+        assert_eq!(direct_count(3, 2, 7, 2), (7, 5));
+        for uses in 1..=2 {
+            for minimum in 1..=7 {
+                for requested in (minimum + 1).max(3)..=8 {
+                    for maximum in requested..=8 {
+                        let (count, reserved) = direct_count(requested, minimum, maximum, uses);
+                        assert!((requested..=maximum).contains(&count));
+                        assert!((1..=3 * uses as usize).contains(&reserved));
+                        assert!(reserved as u32 <= count - minimum);
+                        assert!(reserved as u32 <= count - 2);
+                    }
                 }
             }
         }
@@ -613,7 +635,9 @@ mod tests {
             (8, 1, 3),
             (4, 0, 0),
         ] {
-            assert_eq!(reservation_count(images, minimum), n);
+            assert_eq!(reservation_count(images, minimum, 1), n);
+            let both = reservation_count(images, minimum, 2);
+            assert!((n..=2 * n).contains(&both), "{images} {minimum} {both}");
         }
     }
 

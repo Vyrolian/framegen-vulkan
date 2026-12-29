@@ -201,7 +201,7 @@ That stop has to be exact, or the output leaves late. NVIDIA's proprietary drive
 
 ## Acquiring a display image for direct generation
 
-The first generated output of a batch is drawn straight into a lower image where that is possible, in every present mode, with a fixed multiplier and at a target rate. The other generated outputs and all real ones are [copied](#copy-and-present). An output that is drawn directly needs no copy at all, so it is finished earlier, and no other GPU work can get between it and its copy.
+The first generated output of a batch is drawn straight into a lower image where that is possible, in every present mode, with a fixed multiplier and at a target rate. The other generated outputs and all real ones are [copied](#copy-and-present), the real ones by the worker unless the profile wants them on the [game's queue](#real-frames-on-the-games-queue). An output that is drawn directly needs no copy at all, so it is finished earlier, and no other GPU work can get between it and its copy.
 
 It is possible if all of these hold. They are checked when the swapchain is created:
 
@@ -209,15 +209,25 @@ It is possible if all of these hold. They are checked when the swapchain is crea
 - The route is `compute-wsi`, and the [driver synchronizes explicitly](swapchain.md#explicit-synchronization).
 - The surface allows the usage and enough images, and the driver can release an image without showing it (`VK_EXT_swapchain_maintenance1`).
 
-The lower swapchain then gets the image count that the game asked for plus three, at most eight and at most what the surface allows. The game keeps its own count and never sees the additional ones. They become up to three *bookings*, and only the worker acquires their images. The limits are those of every mode that the game can select. With `compatibility` or on any other route there are no additional images. If the bookings cannot be made, the swapchain is [created again](swapchain.md#creating-the-lower-swapchain) without additional images, because images that nobody holds would only lengthen the queue of the display.
+The lower swapchain then gets the image count that the game asked for plus three, at most eight and at most what the surface allows. The game keeps its own count and never sees the additional ones. They become up to three *bookings*, and only the worker acquires their images. The limits are those of every mode that the game can select. With `compatibility` or on any other route there are no additional images for generated outputs. If the bookings cannot be made, the swapchain is [created again](swapchain.md#creating-the-lower-swapchain) without additional images, because images that nobody holds would only lengthen the queue of the display.
 
-Each booking has an acquire semaphore, a fence for the acquire and a fence for giving an unused image back. Before every present the worker fills the empty bookings, with the same [polling](#copy-and-present) as for a copy. So a generated frame that is about to leave is replaced by an image for a later one.
+Each booking has an acquire semaphore, a fence for the acquire and a fence for giving an unused image back. Before every present the worker fills the empty bookings with every image that is free, and waits with the same [polling](#copy-and-present) as for a copy until three bookings hold one, whichever they are. So a frame that is about to leave is replaced by an image for a later one.
 
-The producer takes the booking that was filled the longest ago, if its acquire fence has signalled. It never waits for one. The generation waits for the acquire semaphore on the GPU and signals the image's copy semaphore, so the present is the same as after a copy. If no booking is ready, the output goes to a private image and is copied like any other. The same happens if the game itself asks for a time at which its frame is shown.
+The producer takes the bookings in turn, starting with the one that was filled the longest ago, if its acquire fence has signalled. It never waits for one. The generation waits for the acquire semaphore on the GPU and signals the image's copy semaphore, so the present is the same as after a copy. If no booking is ready, the output goes to a private image and is copied like any other. The same happens if the game itself asks for a time at which its frame is shown.
 
 An output that was drawn directly and is then not shown, because the worker catches up or a wait ran out, leaves its booking through an empty submission and `vkReleaseSwapchainImagesEXT`. If that submission is refused, the booking stays taken until the swapchain closes, and the frames go on.
 
-When the swapchain closes, the record `first image` says how many images were `booked`, `taken` by the producer and `handed` to the display. `missed` counts generated frames that found no image and were copied, so it is no count of lost frames.
+When the swapchain closes, the record `first image` says how many images were `booked`, `taken` by the producer and `handed` to the display, and how many of them had a real frame `placed` in them. `missed` counts frames that found no image and were copied by the worker, so it is no count of lost frames.
+
+### Real frames on the game's queue
+
+With `copy_queue = "graphics"` the producer also copies the real frame, on the game's graphics queue and right behind the generation of its batch. It is off by default. The worker's own copy can wait behind async compute work of the game, and this one cannot, because nothing else runs on the graphics queue at the same time. For the same reason it costs time that the game would have used: 0.2 to 0.4 ms for each real frame of 2560×1440 on a Radeon 780M and an RTX 4060 Laptop with a full GPU.
+
+It has the same conditions as direct generation, except that it works with every model and with `compatibility`. A format or surface that does not allow direct generation can still allow this. The images come from the same bookings. Up to three batches can wait to be shown, and each needs one image for every use, so with both uses the lower swapchain gets six additional images and up to six bookings. The limit of eight images usually leaves fewer: games that ask for three or four images get eight. With this use alone it is three of each.
+
+The copy has a command buffer and a timeline semaphore for each booking. A timeline that all bookings share could go backwards, because a game can present on several queues of its family. The submission waits for the acquire semaphore and for the source value of the generator's timeline, and signals the image's copy semaphore and the next value of its own timeline. The source image is given back to the game by an empty submission of the worker that waits for this value, at the same time as after a copy by the worker.
+
+The worker waits until the copy has finished before it presents the image, so that the booking can be used again. The worker makes no copy for such a frame. The last output that it does copy then signals the compute timeline of the pool, which tells the generator that the images of the batch have been read. A real frame that found no image is copied by the worker as usual. A placed frame that is not shown is given back like an output that was drawn directly.
 
 ## Copy and present
 
@@ -237,7 +247,7 @@ The worker owns three copy slots, used in turn. Each has a command pool, a binar
 
 | Output | Waits for | Signals |
 | --- | --- | --- |
-| Generated | Its own value of the generator's timeline, and the acquire | The image's copy semaphore, the copy fence. The last output of a batch without its real frame also signals the next value of the pool's compute timeline |
+| Generated | Its own value of the generator's timeline, and the acquire | The image's copy semaphore, the copy fence. The last output of a batch whose real frame is not copied by the worker also signals the next value of the pool's compute timeline |
 | Real | The source's timeline value, and the acquire | The copy semaphore, the copy fence, and the next value of the pool's compute timeline |
 
    The copy queue signals the pool's compute timeline even when it runs in a separate family. That value releases the source image to the game and the batch's images to the generator.

@@ -95,6 +95,7 @@ fn copy_queue_preserves_legacy_profiles_and_is_independent_of_presentation() {
     for (name, expected) in [
         ("transfer", CopyMode::Transfer),
         ("compute", CopyMode::Compute),
+        ("graphics", CopyMode::Graphics),
         ("auto", CopyMode::Auto),
         ("other", CopyMode::Auto),
     ] {

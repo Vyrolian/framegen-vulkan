@@ -51,7 +51,7 @@ pub enum CopyQueue {
 impl CopyQueue {
     pub(crate) fn nvidia(mode: CopyMode) -> Option<Self> {
         match mode {
-            CopyMode::Compute => None,
+            CopyMode::Compute | CopyMode::Graphics => None,
             CopyMode::Transfer => Some(Self::Transfer),
             CopyMode::Auto | CopyMode::Encode => Some(Self::Encode),
         }
@@ -567,6 +567,8 @@ mod attached_tests {
             (CopyMode::Transfer, Some("encode"), Some(Encode), false),
             (CopyMode::Compute, Some("transfer"), Some(Transfer), true),
             (CopyMode::Transfer, Some("compute"), None, false),
+            (CopyMode::Graphics, None, None, false),
+            (CopyMode::Auto, Some("graphics"), None, false),
             (CopyMode::Compute, Some("unknown"), None, false),
         ] {
             let mode = profile.with_override(value);

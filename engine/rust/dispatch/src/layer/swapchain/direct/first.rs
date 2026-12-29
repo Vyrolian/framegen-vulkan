@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! Screen images that belong to the generated frames. The worker always holds
-//! them, and each source carries its reservation through submission,
-//! presentation or cancellation. The caller only takes one that is ready, and
-//! never waits for it, for an image or for a WSI host lock.
+//! Screen images that are written on the application's queue: generated frames
+//! are drawn into them, and real ones copied if the profile asks for it. The
+//! worker always holds some, and each source carries its reservations through
+//! submission, presentation or cancellation. The caller only takes one that is
+//! ready, and never waits for it, for an image or for a WSI host lock.
 use super::{
-    output, transfers, vk, Arc, AtomicBool, Direct, Factory, Look, Ordering, Pool, Request, Result,
-    State, Status, Storage, FAILED, SLOTS, TIMEOUT, UNSUPPORTED,
+    gpu, output, transfers, vk, Arc, AtomicBool, Direct, Factory, Look, Ordering, Pool, Request,
+    Result, State, Status, Storage, FAILED, SLOTS, TIMEOUT, UNSUPPORTED,
 };
-use crate::{backend::DirectOutput, transport::retry_allocation};
+use crate::{backend::DirectOutput, copy, transport::retry_allocation};
+use ash::vk::Handle as _;
 use std::{
     slice,
     sync::{atomic::AtomicU64, Mutex, PoisonError},
@@ -18,6 +20,35 @@ use std::{
 /// outstanding on presentation. A failure before that point goes through
 /// drain_first before ordinary release_outstanding can index a copy slot.
 const HANDED: usize = SLOTS;
+
+/// Images that the worker waits for. More are only taken when they are free.
+const NEEDED: usize = 3;
+
+type Point = (vk::Semaphore, u64);
+
+/// What the images that are held ahead are for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::layer::swapchain) struct Uses {
+    /// The first generated frame of a batch is drawn into one.
+    pub draws: bool,
+    /// The real frame is copied into one on the application's queue.
+    pub places: bool,
+}
+
+impl Uses {
+    pub(super) fn count(self) -> u32 {
+        u32::from(self.draws) + u32::from(self.places)
+    }
+}
+
+/// A lower swapchain with such images.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::layer::swapchain) struct Ahead {
+    pub count: u32,
+    pub usage: vk::ImageUsageFlags,
+    pub slots: usize,
+    pub uses: Uses,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -114,6 +145,17 @@ struct Reservation {
     writable: vk::Fence,
     drained: vk::Fence,
     ledger: Mutex<Ledger>,
+    real: Option<Real>,
+}
+
+/// Copies a real frame into the image of its reservation.
+struct Real {
+    command: vk::CommandBuffer,
+    /// A timeline for this reservation alone. An application can present on
+    /// several queues, whose copies do not finish in the order of a common one.
+    written: vk::Semaphore,
+    /// The value that the last accepted copy signals.
+    value: AtomicU64,
 }
 
 /// Without its surface a swapchain has no display that could want the image
@@ -143,8 +185,14 @@ pub(super) struct First {
     images: Vec<vk::Image>,
     signals: Vec<vk::Semaphore>,
     reservations: Vec<Reservation>,
+    /// Times the copies of real frames.
+    gpu: Option<gpu::Placed>,
+    /// Claims so far. The next one starts at the image that was held longest.
+    claims: AtomicU64,
+    /// Real frames copied on the application's queue.
+    placed: AtomicU64,
     handed: AtomicU64,
-    /// Generated frames that found no image, and are copied.
+    /// Frames that found no image, and are copied by the worker.
     missed: AtomicU64,
 }
 
@@ -164,17 +212,53 @@ impl First {
         let release = state.release_khr.or(state.release_ext);
         let release = release.ok_or(UNSUPPORTED)?;
         let device = &factory.device;
-        let mut reservations = Vec::with_capacity(factory.first_slots);
-        for _ in 0..factory.first_slots {
+        let slots = factory.first_slots;
+        let (mut commands, mut gpu) = (Vec::new(), None);
+        if factory.uses.places {
+            // SAFETY: a live device. The storage keeps the pools.
+            unsafe {
+                let pool = storage.handles.commands(
+                    device,
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(factory.families.source())
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                )?;
+                commands = device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(slots as u32),
+                )?;
+                for command in &commands {
+                    (factory.set_data)(device.handle(), command.as_raw() as *mut _).result()?;
+                }
+                gpu = factory
+                    .clock
+                    .as_ref()
+                    .and_then(|clock| gpu::Placed::new(&mut storage.handles, device, clock, slots));
+            }
+        }
+        let mut commands = commands.into_iter();
+        let mut reservations = Vec::with_capacity(slots);
+        for _ in 0..slots {
             // SAFETY: storage retains all handles even on partial allocation.
             let objects = unsafe {
                 storage.handles.semaphore(device).and_then(|acquired| {
                     let writable = storage.handles.fence(device)?;
-                    storage.handles.fence(device).map(|drained| Reservation {
+                    let drained = storage.handles.fence(device)?;
+                    let real = match commands.next() {
+                        Some(command) => Some(Real {
+                            command,
+                            written: storage.handles.timeline(device)?,
+                            value: AtomicU64::default(),
+                        }),
+                        None => None,
+                    };
+                    Ok(Reservation {
                         acquired,
                         writable,
                         drained,
                         ledger: Mutex::default(),
+                        real,
                     })
                 })
             };
@@ -191,6 +275,9 @@ impl First {
             images: storage.targets.iter().map(|t| t.image).collect(),
             signals: storage.targets.iter().map(|t| t.copied).collect(),
             reservations,
+            gpu,
+            claims: AtomicU64::default(),
+            placed: AtomicU64::default(),
             handed: AtomicU64::default(),
             missed: AtomicU64::default(),
         })))
@@ -229,11 +316,7 @@ impl First {
     /// The producer is the only claimant. It starts with the reservation that
     /// was filled the longest ago. The packet carries this exact slot, even if
     /// the generator changes or a subsequent source is skipped.
-    pub(super) fn claim(
-        &self,
-        owner: &Factory,
-        inputs: u64,
-    ) -> Result<Option<(usize, DirectOutput)>> {
+    pub(super) fn claim(&self, owner: &Factory) -> Result<Option<(usize, DirectOutput)>> {
         if owner.health.lost() {
             return Err(Status::ERROR_DEVICE_LOST);
         }
@@ -241,13 +324,14 @@ impl First {
             return Ok(None);
         }
         let count = self.capacity();
-        let oldest = (inputs % count as u64) as usize;
+        let oldest = (self.claims.load(Ordering::Relaxed) % count as u64) as usize;
         for slot in (oldest..count).chain(0..oldest) {
             let reservation = &self.reservations[slot];
             let Ok(mut ledger) = reservation.ledger.try_lock() else {
                 continue;
             };
             if let Some(index) = ledger.take(|| reservation.poll(owner))? {
+                self.claims.fetch_add(1, Ordering::Relaxed);
                 return self.output(slot, index).map(|d| Some((slot, d)));
             }
         }
@@ -255,28 +339,156 @@ impl First {
         Ok(None)
     }
 
-    /// The worker runs this before each present. A generated frame that is
-    /// about to leave is replaced by an image for the next one, and the real
-    /// frames never get these images. In FIFO, where every image in the queue
+    /// Copy a real frame on the application's queue, right behind its
+    /// generation. `after` tells when that has read the source. Returns the
+    /// reservation, and the point at which this copy has read it too. None
+    /// leaves the copy to the worker.
+    pub(super) fn place(
+        &self,
+        owner: &Factory,
+        queue: vk::Queue,
+        source: (vk::Image, vk::Extent2D),
+        after: Point,
+    ) -> Result<Option<(usize, Point)>> {
+        let Some((slot, output)) = self.claim(owner)? else {
+            return Ok(None);
+        };
+        let real = self.reservations[slot].real.as_ref().ok_or(FAILED)?;
+        let point = (real.written, real.value.load(Ordering::Relaxed) + 1);
+        // SAFETY: the reservation was vacant before this claim, so its last
+        // copy has finished.
+        let result = unsafe { self.record_real(owner, slot, real.command, source, output.index) }
+            .and_then(|()| Self::submit_real(owner, queue, real.command, &output, after, point));
+        match result {
+            Ok(()) => {}
+            Err(Status::ERROR_DEVICE_LOST) => return Err(Status::ERROR_DEVICE_LOST),
+            Err(error) => {
+                log!("framegen-vulkan: a real frame is copied by the worker ({error:?})");
+                self.abandon(owner, slot)?;
+                return Ok(None);
+            }
+        }
+        real.value.store(point.1, Ordering::Relaxed);
+        self.placed.fetch_add(1, Ordering::Relaxed);
+        self.submitted(slot);
+        Ok(Some((slot, point)))
+    }
+
+    /// # Safety
+    /// The command buffer is not in use.
+    unsafe fn record_real(
+        &self,
+        owner: &Factory,
+        slot: usize,
+        command: vk::CommandBuffer,
+        (source, extent): (vk::Image, vk::Extent2D),
+        target: usize,
+    ) -> Result<()> {
+        let d = &owner.device;
+        // SAFETY: both images have this extent and the same format. The source
+        // stays until the job that waits for this copy releases it.
+        unsafe {
+            d.begin_command_buffer(
+                command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            if let Some(gpu) = &self.gpu {
+                gpu.begin(d, command, slot);
+            }
+            copy::transfer(
+                d,
+                command,
+                source,
+                self.images[target],
+                extent,
+                copy::Destination::Present,
+                copy::Method::Image,
+            );
+            if let Some(gpu) = &self.gpu {
+                gpu.end(d, command, slot);
+            }
+            d.end_command_buffer(command)
+        }
+    }
+
+    fn submit_real(
+        owner: &Factory,
+        queue: vk::Queue,
+        command: vk::CommandBuffer,
+        output: &DirectOutput,
+        after: Point,
+        written: Point,
+    ) -> Result<()> {
+        let waits = [output.acquire, after.0];
+        let signals = [output.signal, written.0];
+        // Binary semaphores ignore their values.
+        let (reached, reaches) = ([0, after.1], [0, written.1]);
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&reached)
+            .signal_semaphore_values(&reaches);
+        let info = vk::SubmitInfo::default()
+            .push_next(&mut timeline)
+            .wait_semaphores(&waits)
+            .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS; 2])
+            .command_buffers(slice::from_ref(&command))
+            .signal_semaphores(&signals);
+        let submit = owner.device.fp_v1_0().queue_submit;
+        // SAFETY: the caller holds access to its queue during the present.
+        retry_allocation(|| unsafe { submit(queue, 1, &info, vk::Fence::null()) }).result()
+    }
+
+    /// The copy into this reservation has finished.
+    fn await_real(&self, owner: &Factory, slot: usize) -> Result<()> {
+        let reservation = self.reservations.get(slot).ok_or(FAILED)?;
+        let real = reservation.real.as_ref().ok_or(FAILED)?;
+        let (semaphores, values) = ([real.written], [real.value.load(Ordering::Relaxed)]);
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        // SAFETY: the copy was accepted and signals this value.
+        unsafe { owner.device.wait_semaphores(&info, TIMEOUT) }
+    }
+
+    /// The worker runs this before each present. A frame that is about to
+    /// leave is replaced by an image for a later one, and the worker's own
+    /// copies never get these images. In FIFO, where every image in the queue
     /// waits for its own refresh, the queue is as long as without them.
     pub(super) fn fill(&self, owner: &Factory, pool: &Pool, look: &mut Look<'_>) -> Result<()> {
-        for reservation in &self.reservations {
-            let status = transfers::poll(
-                || self.hold(owner, pool, reservation).unwrap_or_else(|e| e),
-                || self.ends(),
-                |time| {
-                    look(&owner.device)?;
-                    std::thread::sleep(time);
-                    Ok(())
-                },
-            );
-            match status {
-                Status::SUCCESS => {}
-                Status::TIMEOUT => break,
+        let status = transfers::poll(
+            || self.hold_free(owner, pool).unwrap_or_else(|e| e),
+            || self.ends(),
+            |time| {
+                look(&owner.device)?;
+                std::thread::sleep(time);
+                Ok(())
+            },
+        );
+        match status {
+            Status::SUCCESS | Status::TIMEOUT => Ok(()),
+            error => Err(error),
+        }
+    }
+
+    /// Take every image that is free now, without a wait. It is enough if
+    /// NEEDED reservations hold one, whichever they are.
+    fn hold_free(&self, owner: &Factory, pool: &Pool) -> Result<Status> {
+        let (mut held, mut free) = (0, true);
+        for r in &self.reservations {
+            if !free && r.ledger.lock().map_err(|_| FAILED)?.held.is_none() {
+                continue;
+            }
+            match self.hold(owner, pool, r)? {
+                Status::SUCCESS => held += 1,
+                Status::NOT_READY | Status::TIMEOUT => free = false,
                 error => return Err(error),
             }
         }
-        Ok(())
+        Ok(if held >= NEEDED.min(self.capacity()) {
+            Status::SUCCESS
+        } else {
+            Status::NOT_READY
+        })
     }
 
     /// Have an image in this reservation. One attempt, without a wait.
@@ -530,7 +742,26 @@ impl Direct {
         })
     }
 
-    /// A timeout or replacement omitted the booked generated output. The
+    /// As above for a real frame that was copied on the application's queue.
+    /// Its copy has to finish before the reservation can be used again.
+    pub(super) fn placed_request(
+        &mut self,
+        handle: vk::SwapchainKHR,
+        slot: usize,
+    ) -> Result<Request> {
+        let first = self.resources.first.clone().ok_or(FAILED)?;
+        first.await_real(&self.owner, slot)?;
+        let request = self.first_request(handle, slot)?;
+        if let (Some(gpu), Some(trace)) = (&first.gpu, &self.trace) {
+            let ordinal = self.copies + self.first_count();
+            // SAFETY: the copy has finished, and only the next claim of this
+            // reservation records another one.
+            unsafe { gpu.report(&self.owner.device, slot, ordinal, trace) };
+        }
+        Ok(request)
+    }
+
+    /// A timeout or replacement omitted the booked output. The
     /// fallback real can leave first. Later acquisitions poll the drain.
     pub(super) fn skip_first(&self, slot: usize) -> Result<()> {
         self.resources
@@ -631,9 +862,10 @@ impl Direct {
         }
         let handed = first.handed.load(Ordering::Relaxed);
         log!(
-            "framegen-vulkan: first image booked={} taken={} handed={handed} missed={} skipped={} abandoned={} released={}",
+            "framegen-vulkan: first image booked={} taken={} placed={} handed={handed} missed={} skipped={} abandoned={} released={}",
             ledger.booked,
             ledger.taken,
+            first.placed.load(Ordering::Relaxed),
             first.missed.load(Ordering::Relaxed),
             ledger.skipped,
             ledger.abandoned,
@@ -649,7 +881,6 @@ impl Direct {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash::vk::Handle;
 
     #[test]
     fn an_image_of_a_lost_surface_counts_as_given_back() {

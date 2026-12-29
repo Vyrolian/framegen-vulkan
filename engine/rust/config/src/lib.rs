@@ -145,6 +145,7 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
             copy_queue: match string("copy_queue") {
                 Some("compute") => CopyMode::Compute,
                 Some("transfer") => CopyMode::Transfer,
+                Some("graphics") => CopyMode::Graphics,
                 None if flag("nvidia_transfer_queue", false) => CopyMode::Transfer,
                 _ => CopyMode::Auto,
             },

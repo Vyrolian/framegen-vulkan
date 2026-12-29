@@ -41,10 +41,11 @@ fn any_profile(provisioned: bool, resources: Resources) -> Profile<'static> {
             image_compatibility: false,
             allow_fp16: false,
             compatibility: false,
-            copy_queue: match kani::any::<u8>() % 4 {
+            copy_queue: match kani::any::<u8>() % 5 {
                 0 => CopyMode::Auto,
                 1 => CopyMode::Compute,
                 2 => CopyMode::Transfer,
+                3 => CopyMode::Graphics,
                 _ => CopyMode::Encode,
             },
             output: Output::Auto,

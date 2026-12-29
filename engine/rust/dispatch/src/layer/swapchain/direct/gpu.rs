@@ -190,8 +190,113 @@ impl Clock {
     }
 }
 
+/// Two timestamps for each slot of copies.
+struct Stamps(vk::QueryPool);
+
+impl Stamps {
+    unsafe fn new(handles: &mut Handles, device: &ash::Device, slots: usize) -> Option<Self> {
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(2 * slots as u32);
+        // SAFETY: the owning storage frees this pool after draining the worker.
+        unsafe { handles.queries(device, &info) }.ok().map(Self)
+    }
+
+    /// The previous copy in this slot has retired.
+    unsafe fn reset(&self, device: &ash::Device, cmd: vk::CommandBuffer, slot: usize) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { device.cmd_reset_query_pool(cmd, self.0, 2 * slot as u32, 2) };
+    }
+
+    unsafe fn begin(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        stage: vk::PipelineStageFlags,
+    ) {
+        // SAFETY: the query was reset for this copy.
+        unsafe { device.cmd_write_timestamp(cmd, stage, self.0, 2 * slot as u32) };
+    }
+
+    unsafe fn end(&self, device: &ash::Device, cmd: vk::CommandBuffer, slot: usize) {
+        let (stage, query) = (vk::PipelineStageFlags::BOTTOM_OF_PIPE, 2 * slot as u32 + 1);
+        // SAFETY: the query was reset for this copy.
+        unsafe { device.cmd_write_timestamp(cmd, stage, self.0, query) };
+    }
+
+    /// Never waits. The copy in this slot has finished.
+    unsafe fn read(&self, device: &ash::Device, slot: usize) -> Option<[u64; 2]> {
+        let mut ticks = [0u64; 2];
+        let flags = vk::QueryResultFlags::TYPE_64;
+        // SAFETY: a live pool, and results for both queries of the slot.
+        unsafe { device.get_query_pool_results(self.0, 2 * slot as u32, &mut ticks, flags) }
+            .is_ok()
+            .then_some(ticks)
+    }
+}
+
+/// Times the copies of real frames on the game's queue. A clock exists only
+/// if that family counts with 64 bits.
+pub(super) struct Placed {
+    stamps: Stamps,
+    period: f32,
+}
+
+impl Placed {
+    /// # Safety
+    /// The handles must live as long as the copies.
+    pub(super) unsafe fn new(
+        handles: &mut Handles,
+        device: &ash::Device,
+        clock: &Clock,
+        slots: usize,
+    ) -> Option<Self> {
+        // SAFETY: guaranteed by the caller.
+        let stamps = unsafe { Stamps::new(handles, device, slots) }?;
+        let period = clock.period;
+        Some(Self { stamps, period })
+    }
+
+    /// # Safety
+    /// The command buffer is being recorded for a graphics queue, and the last
+    /// copy of this slot has finished.
+    pub(super) unsafe fn begin(&self, device: &ash::Device, cmd: vk::CommandBuffer, slot: usize) {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            self.stamps.reset(device, cmd, slot);
+            let stage = vk::PipelineStageFlags::TRANSFER;
+            self.stamps.begin(device, cmd, slot, stage);
+        }
+    }
+
+    /// # Safety
+    /// As for `begin`, after the copy.
+    pub(super) unsafe fn end(&self, device: &ash::Device, cmd: vk::CommandBuffer, slot: usize) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.stamps.end(device, cmd, slot) };
+    }
+
+    /// `ordinal` is the output that shows this copy.
+    ///
+    /// # Safety
+    /// The copy of this slot has finished.
+    pub(super) unsafe fn report(
+        &self,
+        device: &ash::Device,
+        slot: usize,
+        ordinal: u64,
+        trace: &Trace,
+    ) {
+        // SAFETY: guaranteed by the caller.
+        if let Some(ticks) = unsafe { self.stamps.read(device, slot) } {
+            trace.gpu(ordinal, ticks, self.period);
+        }
+    }
+}
+
 pub(super) struct Queries {
-    pool: vk::QueryPool,
+    stamps: Stamps,
     clock: Clock,
     counter: Counter,
     anchor: Option<u64>,
@@ -220,14 +325,11 @@ impl Queries {
                 host_reset: false,
             }
         };
-        let info = vk::QueryPoolCreateInfo::default()
-            .query_type(vk::QueryType::TIMESTAMP)
-            .query_count(2 * SLOTS as u32);
         // SAFETY: the owning storage frees this pool after draining the worker.
-        let pool = unsafe { handles.queries(device, &info) }.ok()?;
+        let stamps = unsafe { Stamps::new(handles, device, SLOTS) }?;
         let anchor = clock.sample(device, trace);
         Some(Self {
-            pool,
+            stamps,
             clock,
             counter,
             anchor,
@@ -240,7 +342,7 @@ impl Queries {
     pub(super) unsafe fn reset_host(&self, device: &ash::Device, slot: usize) {
         if self.counter.host_reset {
             // SAFETY: feature and device command were checked at creation.
-            unsafe { device.reset_query_pool(self.pool, 2 * slot as u32, 2) };
+            unsafe { device.reset_query_pool(self.stamps.0, 2 * slot as u32, 2) };
         }
     }
 
@@ -251,11 +353,10 @@ impl Queries {
         slot: usize,
         generated: bool,
     ) {
-        let first = 2 * slot as u32;
         // SAFETY: the previous copy in this slot has retired before reuse.
         unsafe {
             if !self.counter.host_reset {
-                device.cmd_reset_query_pool(cmd, self.pool, first, 2);
+                self.stamps.reset(device, cmd, slot);
             }
             // A generated copy counts from the start of its commands, a real
             // one from the start of its transfer.
@@ -264,20 +365,13 @@ impl Queries {
             } else {
                 vk::PipelineStageFlags::TRANSFER
             };
-            device.cmd_write_timestamp(cmd, stage, self.pool, first);
+            self.stamps.begin(device, cmd, slot, stage);
         }
     }
 
     pub(super) unsafe fn end(&self, device: &ash::Device, cmd: vk::CommandBuffer, slot: usize) {
         // SAFETY: both indices are reset on the host or in the command buffer.
-        unsafe {
-            device.cmd_write_timestamp(
-                cmd,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                self.pool,
-                2 * slot as u32 + 1,
-            )
-        };
+        unsafe { self.stamps.end(device, cmd, slot) };
     }
 
     pub(super) unsafe fn collect(
@@ -287,23 +381,12 @@ impl Queries {
         ordinal: u64,
         trace: &Trace,
     ) {
-        let first = 2 * slot_for(index) as u32;
-        let mut ticks = [0u64; 2];
         if self.clock.calibrate.is_some() && self.last.elapsed() >= Duration::from_secs(1) {
             self.anchor = self.clock.sample(device, trace);
             self.last = Instant::now();
         }
         // SAFETY: the existing copy fence signaled. Never wait for diagnostics.
-        if unsafe {
-            device.get_query_pool_results(
-                self.pool,
-                first,
-                &mut ticks,
-                vk::QueryResultFlags::TYPE_64,
-            )
-        }
-        .is_ok()
-        {
+        if let Some(ticks) = unsafe { self.stamps.read(device, slot_for(index)) } {
             trace.gpu(
                 ordinal + 1,
                 self.counter.ticks(ticks, self.anchor),

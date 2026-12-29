@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Decides whether a swapchain can be managed, and builds it.
+use super::first::{Ahead, Uses};
 use super::{
     aim, dmabuf, generation, gpu, output, present, slots, support, vk, Arc, AtomicBool, Direct,
     Interrupt, Ordering, Pool, Private, Profiles, Result, Route, Scheduled, State, Status, Storage,
@@ -200,8 +201,10 @@ impl Families {
 pub(in crate::layer::swapchain) struct Factory {
     pub(in crate::layer::swapchain) health: Health,
     pub(super) families: Families,
-    /// Maximum pending first outputs allowed by this lower swapchain.
+    /// Screen images that are held ahead on this lower swapchain.
     pub(super) first_slots: usize,
+    /// What they are for.
+    pub(super) uses: Uses,
     /// The window that the layer presents on by itself, for this swapchain only.
     pub(super) claim: Option<dmabuf::Claim>,
     /// Compute presentation that the driver does not advertise.
@@ -336,6 +339,7 @@ impl Factory {
                 health: Health::default(),
                 families: Families::new(compute, family, false),
                 first_slots: 0,
+                uses: Uses::default(),
                 claim: None,
                 unadvertised: false,
                 timed: created.timed,
@@ -482,14 +486,15 @@ impl Factory {
         state: &State,
         app: &vk::SwapchainCreateInfoKHR<'_>,
         modes: &[vk::PresentModeKHR],
-    ) -> Option<(u32, vk::ImageUsageFlags, usize)> {
+    ) -> Option<Ahead> {
+        let wanted = self.backend.as_ref().map_or(Uses::default(), |b| Uses {
+            draws: b.draws_first(),
+            places: b.places_real(),
+        });
         if self.transport().is_some()
             || self.split().is_none()
             || !self.independent
-            || !self
-                .backend
-                .as_ref()
-                .is_some_and(generation::Setup::draws_first)
+            || wanted.count() == 0
         {
             return None;
         }
@@ -498,7 +503,16 @@ impl Factory {
         if !(self.support.mesa_syncobj || self.support.proprietary_nvidia()) {
             return None;
         }
-        let Some((count, usage, slots)) = self.support.first_usage(app, modes, used) else {
+        // Images that cannot be drawn into can still take copies.
+        let copies = Uses {
+            draws: false,
+            ..wanted
+        };
+        let found = [wanted, copies]
+            .into_iter()
+            .filter(|uses| uses.count() > 0)
+            .find_map(|uses| self.support.ahead(app, modes, used, uses));
+        let Some(ahead) = found else {
             log!(
                 "framegen-vulkan: first direct unavailable format={:?} requested={} mode={:?}",
                 app.image_format,
@@ -511,7 +525,7 @@ impl Factory {
             log!("framegen-vulkan: first direct unavailable without explicit sync");
             return None;
         }
-        Some((count, usage, slots))
+        Some(ahead)
     }
 
     fn first_sync(&self, state: &State, surface: vk::SurfaceKHR) -> bool {
@@ -543,10 +557,10 @@ impl Factory {
         app: &vk::SwapchainCreateInfoKHR<'_>,
         modes: Vec<vk::PresentModeKHR>,
         stage: Option<u32>,
-        first_count: Option<(u32, usize)>,
+        ahead: Option<Ahead>,
     ) -> Result<()> {
         // Creation may dispatch new registry events, so ask again.
-        if first_count.is_some() && !self.first_sync(state, app.surface) {
+        if ahead.is_some() && !self.first_sync(state, app.surface) {
             return Err(UNSUPPORTED);
         }
         let f = self.device.fp_v1_0();
@@ -567,8 +581,10 @@ impl Factory {
         let pool =
             unsafe { Pool::create(self.source_count(app), self.private.clone(), None, commands)? };
         let mut owner = self.clone();
-        if let Some((_, slots)) = first_count {
-            Arc::make_mut(&mut owner).first_slots = slots;
+        if let Some(ahead) = ahead {
+            let owner = Arc::make_mut(&mut owner);
+            owner.first_slots = ahead.slots;
+            owner.uses = ahead.uses;
         }
         let mut resources = Storage::default();
         let setup = resources
@@ -604,18 +620,21 @@ impl Factory {
                 return Err(error);
             }
         };
-        if let Some((requested, _)) = first_count {
-            let path = if crate::copy::converts(app.image_format) {
+        if let Some(Ahead { count, uses, .. }) = ahead {
+            let path = if !uses.draws {
+                "none"
+            } else if crate::copy::converts(app.image_format) {
                 "blit"
             } else {
                 "shader"
             };
             log!(
-                "framegen-vulkan: first direct path={path} format={:?} game={} requested={requested} lower={} reservations={}",
+                "framegen-vulkan: first direct path={path} format={:?} game={} requested={count} lower={} reservations={} real_on_graphics={}",
                 app.image_format,
                 app.min_image_count,
                 resources.targets.len(),
-                owner.first_slots
+                owner.first_slots,
+                uses.places
             );
         }
         // Direct DMA-BUF commits bypass Mesa's WSI. Only a driver-backed

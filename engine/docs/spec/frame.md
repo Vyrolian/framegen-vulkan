@@ -111,6 +111,8 @@ Values of zero are left out. All waits block all commands. It signals the genera
 
 **The game's present fence.** If the present carried a fence, an empty submission signals it now. Everything that it covers has been consumed, because the presented image belongs to the layer.
 
+**The real frame.** If the profile wants [real frames copied on the game's queue](output.md#real-frames-on-the-games-queue), the batch shows its real frame and the game asks for no display time of its own, the copy follows here.
+
 ### Which samples are generated
 
 1. If the generator is quarantined after a partly failed submission, generate nothing.
@@ -134,6 +136,7 @@ A source with an empty plan counts as history. A new generator needs three of th
 | Set, number of sets, `published` | Where the next batch announces itself |
 | `fifo` | The output mode is FIFO or FIFO_RELAXED, where every output is shown |
 | `first` | The booking of the lower image that the first generated output was [drawn into](output.md#acquiring-a-display-image-for-direct-generation), if there is one |
+| `placed` | The booking of the lower image that the real frame was [copied into on the game's queue](output.md#real-frames-on-the-games-queue), if there is one |
 | Arrival, source number, epoch | For lateness, for the GPU predictor, and to drop cached copy commands after a replacement |
 | Metadata | Present ID, mode and timing request |
 

@@ -361,6 +361,16 @@ impl Job {
         unsafe { self.enqueue(Lane::Private, waits, None, fence) }.0
     }
 
+    /// As `release`. The application gets the image back when the second
+    /// value goes away.
+    ///
+    /// # Safety
+    /// As for `release`.
+    pub unsafe fn release_held(self) -> (Status, Held) {
+        // SAFETY: the caller supplies the same guarantees.
+        unsafe { self.enqueue(Lane::Private, &[], None, vk::Fence::null()) }
+    }
+
     /// # Safety
     /// The supplied command must copy this image into the acquired lower
     /// image on the selected queue. The caller must hold queue access for

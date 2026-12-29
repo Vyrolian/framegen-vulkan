@@ -162,6 +162,8 @@ pub(super) struct Tag {
 #[derive(Default, Clone, Copy)]
 struct CopyTimes {
     first: Option<[u64; 3]>,
+    /// The real frame was copied on the game's queue.
+    placed: bool,
     scheduled: u64,
     /// The time sent to the compositor, or zero.
     target: u64,
@@ -259,6 +261,9 @@ impl Record {
         ) = self
         {
             write!(file, "direct_first=1 first_begin_ns={start} first_acquired_ns={acquired} first_submit_ns={submitted} ")?;
+        }
+        if matches!(self, Self::Output(_, _, CopyTimes { placed: true, .. }, ..)) {
+            write!(file, "real_placed=1 ")?;
         }
         match self {
             Self::Output(_, [entered, arrival], CopyTimes {scheduled, target, begin, acquired, submitted, ..}, start, end, result, requested, [application, output]) =>
@@ -455,14 +460,27 @@ impl Trace {
     }
 
     pub(in crate::layer) fn direct_first(&mut self, times: [u64; 3]) {
+        self.no_copy();
         self.copy.first = Some(times);
-        self.copy.begin = 0;
-        self.copy.acquired = 0;
-        self.copy.submitted = 0;
+    }
+
+    pub(in crate::layer) fn real_placed(&mut self) {
+        self.no_copy();
+        self.copy.placed = true;
+    }
+
+    /// The worker copies nothing for this output.
+    fn no_copy(&mut self) {
+        self.copy = CopyTimes {
+            scheduled: self.copy.scheduled,
+            target: self.copy.target,
+            ..CopyTimes::default()
+        };
     }
 
     pub(in crate::layer) fn copy_begin(&mut self) {
         self.copy.first = None;
+        self.copy.placed = false;
         self.copy.begin = now();
     }
 
@@ -582,6 +600,15 @@ mod tests {
         assert_eq!(t.copy.first, Some([1, 3, 5]));
         t.copy_begin();
         assert_eq!(t.copy.first, None);
+        t.direct_first([1, 3, 5]);
+        t.real_placed();
+        assert!(t.copy.placed && t.copy.first.is_none());
+        assert_eq!((t.copy.scheduled, t.copy.begin), (99, 0));
+        t.direct_first([1, 3, 5]);
+        assert!(!t.copy.placed);
+        t.real_placed();
+        t.copy_begin();
+        assert!(!t.copy.placed);
     }
 
     #[test]

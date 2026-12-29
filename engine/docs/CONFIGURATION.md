@@ -114,6 +114,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | --- | --- |
 | `compatibility = true` (restart) | Copies every generated frame to the screen instead of drawing some there directly, and asks the driver for no extra screen images. |
 | `copy_queue = "compute"` (restart) | Copies on the compute presentation queue. Independent of **Always copy generated frames**. |
+| `copy_queue = "graphics"` (restart) | Copies real frames on the game's graphics queue. Heavy async compute cannot delay them there, but they can cost some FPS. Uses up to 8 screen images. |
 | `swapchain_image_count_compatibility` (restart) | Leaves the game its own swapchain, so there are no generated frames. Only to find out whether a problem comes from the renderer's swapchain. |
 
 Keep the defaults unless a game needs a change.

@@ -144,6 +144,7 @@ pub enum CopyQueue {
     Auto,
     Transfer,
     Compute,
+    Graphics,
 }
 
 impl CopyQueue {
@@ -152,6 +153,7 @@ impl CopyQueue {
             Self::Auto => "auto",
             Self::Transfer => "transfer",
             Self::Compute => "compute",
+            Self::Graphics => "graphics",
         }
     }
 }
@@ -673,6 +675,7 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
         copy_queue: match table.get("copy_queue").and_then(Item::as_str) {
             Some("compute") => CopyQueue::Compute,
             Some("transfer") => CopyQueue::Transfer,
+            Some("graphics") => CopyQueue::Graphics,
             None if table.get("nvidia_transfer_queue").and_then(Item::as_bool) == Some(true) => {
                 CopyQueue::Transfer
             }
@@ -1381,7 +1384,12 @@ mod tests {
         .unwrap();
         let mut config = Config::open(Ok(path.clone()));
         assert_eq!(ready(&config).profiles[1].copy_queue, CopyQueue::Transfer);
-        for choice in [CopyQueue::Compute, CopyQueue::Transfer, CopyQueue::Auto] {
+        for choice in [
+            CopyQueue::Compute,
+            CopyQueue::Transfer,
+            CopyQueue::Graphics,
+            CopyQueue::Auto,
+        ] {
             config.set_copy_queue(&key(1, "B"), choice).unwrap();
             let settings = ready(&Config::open(Ok(path.clone())));
             assert_eq!(settings.profiles[0].copy_queue, CopyQueue::Auto);

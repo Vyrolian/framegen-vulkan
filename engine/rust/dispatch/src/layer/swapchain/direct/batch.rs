@@ -182,11 +182,18 @@ impl Group {
             _ => None,
         };
         let first = frame.and_then(|plan| plan.first);
+        let placed = frame.and_then(|plan| plan.placed);
         // An output with a display time does not leave at its slot. Every other
         // one leaves right at it, but not every present takes as long.
         if let (Some(slots), None) = (&mut show.slots, &due) {
             slots.center(generated, self.calls.difference().max(0));
         }
+        // The last copy of the worker tells when the images of this set have
+        // been read. A placed real frame is not one of its copies.
+        let copies = match placed {
+            Some(_) if show.real => generated,
+            _ => outputs,
+        };
         for index in 0..outputs {
             let slot = match &mut show.slots {
                 Some(slots) => Some(self.next_slot(slots, index)?),
@@ -202,8 +209,10 @@ impl Group {
                         trace.direct_first(times);
                     }
                     (d.first_request(self.handle, reservation)?, false)
+                } else if let Some(reservation) = placed.filter(|_| index == generated) {
+                    (self.placed_output(reservation)?, false)
                 } else {
-                    self.copy_output(frame, index, generated, index + 1 == outputs)?
+                    self.copy_output(frame, index, generated, index + 1 == copies)?
                 };
             if let Some(first) = &self.direct.resources.first {
                 // Once the driver refuses an image, nothing more is shown on
@@ -265,6 +274,10 @@ impl Group {
             // Timeout or catch-up. The already submitted image was never
             // presented. Retire its acquire and signal after the real output.
             self.operation = "direct-skip";
+            self.direct.skip_first(reservation)?;
+        }
+        if let Some(reservation) = placed.filter(|_| !show.real) {
+            self.operation = "real-skip";
             self.direct.skip_first(reservation)?;
         }
         if let Some(Exchange::Live(live)) = &mut self.direct.resources.generator {
@@ -417,6 +430,22 @@ impl Group {
         }
         wait_until(target);
         Ok(())
+    }
+
+    /// The real frame that was copied on the application's queue.
+    fn placed_output(&mut self, reservation: usize) -> Result<Request> {
+        self.operation = "real-placed";
+        let d = &mut self.direct;
+        if let Some(trace) = &mut d.trace {
+            trace.real_placed();
+        }
+        let request = d.placed_request(self.handle, reservation)?;
+        let job = self.jobs[0].take().ok_or(FAILED)?;
+        // SAFETY: the job waits for the copy that read the source.
+        let (status, held) = unsafe { job.release_held() };
+        status.result()?;
+        self.source = Some(held);
+        Ok(request)
     }
 
     fn copy_output(

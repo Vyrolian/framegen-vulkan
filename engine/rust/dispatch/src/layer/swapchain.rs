@@ -554,9 +554,9 @@ unsafe extern "system" fn create(
                 };
                 let mut adjusted = attempt.request(state, app, factory.as_deref());
                 let stock = (adjusted.min_image_count, adjusted.image_usage);
-                if let Some((count, usage, _)) = first {
-                    adjusted.min_image_count = count;
-                    adjusted.image_usage = usage;
+                if let Some(ahead) = first {
+                    adjusted.min_image_count = ahead.count;
+                    adjusted.image_usage = ahead.usage;
                 }
                 let stage = factory
                     .as_ref()
@@ -579,7 +579,7 @@ unsafe extern "system" fn create(
                         log!("framegen-vulkan: uncompressed swapchain rejected ({result:?}), retrying with compute copies");
                         continue;
                     }
-                    if first.is_some_and(|(count, usage, _)| (count, usage) != stock)
+                    if first.is_some_and(|ahead| (ahead.count, ahead.usage) != stock)
                         && matches!(
                             result,
                             Status::ERROR_INITIALIZATION_FAILED
@@ -615,14 +615,9 @@ unsafe extern "system" fn create(
                 }
                 let published = contain(Err(FAILED), || match (&prepared, &factory) {
                     (Err(error), _) => Err(*error),
-                    (Ok(Some((_, modes))), Some(factory)) => factory.publish(
-                        state,
-                        handle,
-                        app,
-                        modes.clone(),
-                        stage,
-                        first.map(|(count, _, slots)| (count, slots)),
-                    ),
+                    (Ok(Some((_, modes))), Some(factory)) => {
+                        factory.publish(state, handle, app, modes.clone(), stage, first)
+                    }
                     _ => state
                         .live
                         .publish(handle, None)

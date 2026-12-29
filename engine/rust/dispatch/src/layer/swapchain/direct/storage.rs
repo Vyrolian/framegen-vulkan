@@ -197,7 +197,7 @@ impl Storage {
                 setup,
                 app,
                 color,
-                self.first.clone(),
+                self.first.clone().filter(|_| factory.uses.draws),
             )?);
         }
         Ok(())

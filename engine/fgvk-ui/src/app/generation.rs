@@ -271,6 +271,7 @@ impl App {
             ui.selectable_value(&mut queue, CopyQueue::Auto, "Auto");
             ui.selectable_value(&mut queue, CopyQueue::Transfer, "Transfer");
             ui.selectable_value(&mut queue, CopyQueue::Compute, "Compute");
+            ui.selectable_value(&mut queue, CopyQueue::Graphics, "Graphics");
         });
         if queue != profile.copy_queue {
             let result = self.config.set_copy_queue(&profile.key, queue);
@@ -280,6 +281,7 @@ impl App {
             CopyQueue::Auto => "Prefers transfer on Mesa and a spare encode queue on proprietary NVIDIA. RADV transfer support is experimental. Restart the game to apply.",
             CopyQueue::Transfer => "Uses a dedicated transfer queue if available. Falls back to compute. Restart the game to apply.",
             CopyQueue::Compute => "Copies on the compute presentation queue. Try this if transfer copies cause problems. Restart the game to apply.",
+            CopyQueue::Graphics => "Copies real frames on the game's graphics queue, right behind each frame. Heavy async compute cannot delay them there, but they can cost some FPS. Uses up to 8 screen images. Falls back to compute. Restart the game to apply.",
         });
 
         for (route, label, text) in OUTPUT_ROUTES {

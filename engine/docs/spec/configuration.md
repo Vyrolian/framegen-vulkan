@@ -36,7 +36,7 @@ The layer stays native, which means that it forwards everything unchanged, if th
 | GPU | The device exists already |
 | Output route | Every swapchain of the process follows the first choice |
 | Always copy generated frames (`compatibility`) | Every swapchain of the process follows the first choice, because it decides the number of lower images |
-| Frame copy queue (`copy_queue`) | The layer reserves the copy queue when creating the device |
+| Frame copy queue (`copy_queue`) | The layer reserves the copy queue when creating the device, and Graphics decides the number of lower images |
 
 An edit to one of the first four is reported as pending in the log. It does not hold back other changes of the same edit.
 

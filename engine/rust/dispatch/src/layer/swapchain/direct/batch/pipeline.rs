@@ -6,6 +6,7 @@
 //! until the worker has submitted the last read and returned its release.
 use super::super::{
     ended,
+    first::First,
     generation::{Caller, Exchange, Generated, Handed, Live, Previous, Turn},
     Bridge, Direct, Factory, Job, Lane, Pool, BATCHES,
 };
@@ -50,6 +51,8 @@ pub(super) struct Plan {
     /// Accepted direct generation of the first output. Timestamps are
     /// sampled only when a trace is active.
     pub first: Option<(usize, [u64; 3])>,
+    /// The held screen image that already has the real frame.
+    pub placed: Option<usize>,
     published: Published,
     source: u64,
     /// Learns when the batches finish.
@@ -88,6 +91,7 @@ struct Staged {
     count: usize,
     set: usize,
     first: Option<(usize, [u64; 3])>,
+    placed: Option<usize>,
 }
 
 struct Packet {
@@ -218,6 +222,8 @@ pub(super) struct Producer {
     modes: Vec<vk::PresentModeKHR>,
     mode: PresentMode,
     try_first: bool,
+    /// Where real frames are copied on the application's queue.
+    places: Option<Arc<First>>,
     id2: bool,
     timing: bool,
     trace: bool,
@@ -258,7 +264,8 @@ impl Producer {
                 requested: mode,
                 forced,
             },
-            try_first: d.owner.first_slots != 0 && d.resources.first.is_some(),
+            try_first: d.owner.uses.draws && d.resources.first.is_some(),
+            places: d.resources.first.clone().filter(|_| d.owner.uses.places),
             id2: d.id2,
             timing: d.timing,
             trace: d.trace.is_some(),
@@ -399,13 +406,14 @@ impl Producer {
         // Recorded before any sleep below. The game may already wait on it.
         self.record_mark(mark, &turn);
         let (queue, swapchain) = (call.queue, call.swapchain);
-        let screen = self.try_first && !metadata.timed();
+        let held = !metadata.timed();
         let Staged {
             job,
             count,
             set,
             first,
-        } = match self.stage(worker.pending(), &call, fence, screen) {
+            placed,
+        } = match self.stage(worker.pending(), &call, fence, held) {
             Ok(staged) => staged,
             Err(error) => return self.fail(error),
         };
@@ -414,6 +422,7 @@ impl Producer {
         let within = turn.deadline.filter(|_| !behind);
         let mut plan = self.plan(count, set, &turn, within);
         plan.first = first;
+        plan.placed = placed;
         let overlap = plan.released() || plan.resampled.is_some();
         if overlap {
             // The worker sees by this value that the next batch has finished.
@@ -499,13 +508,13 @@ impl Producer {
     }
 
     /// Submit the source and its generation. Returns the outputs and the set
-    /// that holds them.
+    /// that holds them. `held` allows the use of screen images held ahead.
     fn stage(
         &mut self,
         pending: bool,
         call: &present::Managed<'_>,
         fence: vk::Fence,
-        screen: bool,
+        held: bool,
     ) -> Result<Staged> {
         with_stages(call.waits.len(), |masks| {
             let (mut job, bridge) =
@@ -522,7 +531,7 @@ impl Producer {
                 reuse: (release.0, self.releases[self.next]),
                 set: self.next,
                 accepted: None,
-                screen,
+                screen: held && self.try_first,
                 trace: self.trace,
                 first: None,
             };
@@ -563,11 +572,24 @@ impl Producer {
                 // SAFETY: no source submission consumed these binaries.
                 unsafe { job.stage_for_compute(waits, masks, fence) }.result()?;
             }
+            // A real frame that will be shown goes right behind its generation,
+            // where no other work on the GPU can come between.
+            let mut placed = None;
+            let shown = held && self.live.shows_real();
+            let images = self.places.as_ref().filter(|_| shown);
+            if let (Some(images), Some(after)) = (images, caller.accepted) {
+                let source = (self.sources[job.index() as usize], self.extent);
+                if let Some((slot, point)) = images.place(&self.owner, call.queue, source, after)? {
+                    job.after_source(point);
+                    placed = Some(slot);
+                }
+            }
             Ok(Staged {
                 job,
                 count,
                 set: caller.set,
                 first: caller.first,
+                placed,
             })
         })
     }
@@ -592,6 +614,7 @@ impl Producer {
             sets: self.live.sets(),
             fifo: ordered(self.mode.output()),
             first: None,
+            placed: None,
             published: self.published.clone(),
             source: turn.release.source,
             token: self.live.token.clone(),

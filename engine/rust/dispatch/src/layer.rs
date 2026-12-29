@@ -259,12 +259,7 @@ unsafe fn queue_settings(state: &Instance, physical: vk::PhysicalDevice) -> Sett
     if !surface::compute_output() {
         return settings;
     }
-    let value = std::env::var("FGVK_COPY_QUEUE").ok();
-    let mode = profiles
-        .startup
-        .startup
-        .copy_queue
-        .with_override(value.as_deref());
+    let mode = profiles.copy_queue();
     // SAFETY: the profile requires a renderer-enabled instance. Read the
     // complete lower family list even if the application asks for a prefix.
     unsafe {
