@@ -163,6 +163,12 @@ impl Metadata {
         self.timing.is_some()
     }
 
+    /// The application chose when this frame is shown. A request without a
+    /// target only wants a report.
+    pub(in crate::layer::swapchain::direct) fn targeted(&self) -> bool {
+        self.timing().is_some_and(|t| t.target != 0)
+    }
+
     /// The application's non-zero present ID.
     pub(in crate::layer::swapchain::direct) fn id(&self) -> Option<u64> {
         self.id.as_ref()?.value.filter(|&id| id != 0)

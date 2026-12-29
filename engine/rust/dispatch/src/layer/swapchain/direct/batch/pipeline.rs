@@ -6,7 +6,7 @@
 //! until the worker has submitted the last read and returned its release.
 use super::super::{
     ended,
-    first::{First, Screens},
+    first::{held_for, First, Screens},
     generation::{Caller, Exchange, Generated, Handed, Live, Previous, Turn},
     Bridge, Direct, Factory, Job, Lane, Pool, BATCHES,
 };
@@ -398,7 +398,6 @@ impl Producer {
         // Recorded before any sleep below. The game may already wait on it.
         self.record_mark(mark, &turn);
         let (queue, swapchain) = (call.queue, call.swapchain);
-        let held = !metadata.timed();
         let mut job = match self.pool.present(call.image) {
             Ok(job) => job,
             Err(error) => return self.fail(error),
@@ -409,7 +408,7 @@ impl Producer {
             count,
             set,
             written,
-        } = match self.stage(&mut job, worker.pending(), &call, fence, held) {
+        } = match self.stage(&mut job, worker.pending(), &call, fence, &metadata) {
             Ok(staged) => staged,
             Err(error) => return self.fail(error),
         };
@@ -503,14 +502,14 @@ impl Producer {
     }
 
     /// Submit the source and its generation. Returns the outputs and the set
-    /// that holds them. `held` allows the use of screen images held ahead.
+    /// that holds them.
     fn stage(
         &mut self,
         job: &mut Job,
         pending: bool,
         call: &present::Managed<'_>,
         fence: vk::Fence,
-        held: bool,
+        metadata: &Metadata,
     ) -> Result<Staged> {
         with_stages(call.waits.len(), |masks| {
             let bridge = Direct::bridge(&self.owner, &mut self.bridges, call)?;
@@ -520,7 +519,8 @@ impl Producer {
                 call.waits
             };
             let release = self.pool.submitted(Lane::Copy).ok_or(FAILED)?;
-            let (held, uses) = (self.first.as_deref().filter(|_| held), self.owner.uses);
+            let held = held_for(self.first.as_deref(), metadata);
+            let uses = self.owner.uses;
             let mut caller = Caller {
                 queue: call.queue,
                 waits,

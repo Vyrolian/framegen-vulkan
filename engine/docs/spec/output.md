@@ -362,7 +362,7 @@ floor = asked time converted to CLOCK_MONOTONIC
 floor = floor - period/2      if the game allows the nearest refresh and a grid exists
 ```
 
-A target of zero is none. When outputs carry display times, the slots move so that the first output is due no earlier than `floor` minus `way`, and the refresh plan respects the floor as shown above. Without a display time the worker holds the first slot until the full floor. If the driver loses the time domain after planning, the worker waits until the planned earliest display time before sending the output. The report that the game asked for stays attached to the first output. On its other outputs the layer asks for no report.
+A target of zero is none. Only a nonzero application target prevents the presenting thread from using images held ahead. A report alone still allows direct drawing and placement of the real frame. When outputs carry display times, the slots move so that the first output is due no earlier than `floor` minus `way`, and the refresh plan respects the floor as shown above. Without a display time the worker holds the first slot until the full floor. If the driver loses the time domain after planning, the worker waits until the planned earliest display time before sending the output. The report that the game asked for stays attached to the first output. On its other outputs the layer asks for no report.
 
 ## Direct output
 

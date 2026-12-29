@@ -151,7 +151,12 @@ mod tests {
         let saved = read(&array).unwrap();
         item.target = 0;
         array.items = &item;
-        assert_ne!(saved, read(&array).unwrap());
+        let report = read(&array).unwrap();
+        assert_ne!(saved, report);
+        // Only a target chooses when the frame is shown.
+        assert!(saved.timed() && saved.targeted());
+        assert!(report.timed() && !report.targeted());
+        assert!(!Metadata::default().targeted());
         saved.output(1).with_chain(|p| assert!(p.is_null()));
         saved.output(0).with_chain(|p| {
             // SAFETY: the chain lives during the callback.
@@ -162,6 +167,7 @@ mod tests {
         assert_eq!(read(&array), Err(UNSUPPORTED));
         array.items = ptr::null();
         assert_eq!(read(&array).unwrap().timing, Some(None));
+        assert!(!read(&array).unwrap().targeted());
         array.count = 0;
         assert_eq!(read(&array), Err(UNSUPPORTED));
     }

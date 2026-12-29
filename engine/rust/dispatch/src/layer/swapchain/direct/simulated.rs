@@ -858,3 +858,35 @@ fn an_acquire_after_a_failed_present_gets_the_error_of_that_present() {
         assert_eq!(next(&screen), Err(error));
     }
 }
+
+#[test]
+fn a_timing_report_without_a_target_can_use_an_image_held_ahead() {
+    use output::id::{Metadata, Timing};
+    DRIVER.set(Driver::default());
+    let mut screen = Screen::open(
+        Copies::Compute,
+        first::Uses {
+            draws: true,
+            places: true,
+        },
+    );
+    screen.fill().unwrap();
+    let images = screen.direct.resources.first.as_deref();
+    let mut metadata = Metadata::default();
+    assert!(first::held_for(images, &metadata).is_some());
+    let target = Timing::absolute(5, 1, 4);
+    metadata.aim(Some(target));
+    assert!(first::held_for(images, &metadata).is_none());
+    metadata.aim(Some(target.report()));
+    assert!(metadata.timed());
+    assert!(first::held_for(None, &metadata).is_none());
+    let held = first::held_for(images, &metadata).expect("a report sets no deadline");
+    let owner = &screen.direct.owner;
+    let claim = held.claim(owner).unwrap().expect("ready image");
+    held.abandon(owner, claim).unwrap();
+    screen
+        .direct
+        .end(Status::SUCCESS, Some(release), swapchain())
+        .unwrap();
+    driver(|d| assert!(d.taken.is_empty() && d.faults.is_empty()));
+}

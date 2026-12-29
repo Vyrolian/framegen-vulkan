@@ -37,6 +37,15 @@ impl Uses {
     }
 }
 
+/// A target time rules out using an image held ahead. Asking for a report
+/// alone leaves both direct drawing and real-frame placement available.
+pub(super) fn held_for<'a>(
+    images: Option<&'a First>,
+    metadata: &output::id::Metadata,
+) -> Option<&'a First> {
+    images.filter(|_| !metadata.targeted())
+}
+
 /// An image that the presenting thread has taken. It is written or abandoned.
 #[must_use = "a claimed image is written or abandoned"]
 pub(super) struct Claim {
