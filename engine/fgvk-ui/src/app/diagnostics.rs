@@ -2,7 +2,7 @@ use super::{hint, section, App};
 use crate::launcher_conf::{Logging, Switch};
 use crate::live::{Reading, Row, View};
 use crate::theme;
-use egui::{Align, Label, Layout, RichText, Ui};
+use egui::{Align, Label, Layout, RichText, TextStyle, TextWrapMode, Ui, WidgetText};
 
 /// The Logging section, in launcher order: the switch, its checkbox label and the hint under it.
 const LOGGING: [(Switch, &str, &str); 4] = [
@@ -103,13 +103,28 @@ fn readings_table(ui: &mut Ui, readings: &[Reading]) {
         // horizontal() normally reserves the full height of a button. These
         // read-only rows only need one line, including at a larger text scale.
         let height = ui
-            .text_style_height(&egui::TextStyle::Body)
-            .max(ui.text_style_height(&egui::TextStyle::Monospace));
+            .text_style_height(&TextStyle::Body)
+            .max(ui.text_style_height(&TextStyle::Monospace));
         ui.spacing_mut().interact_size.y = height;
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 1.0);
+        // As wide as the content, so that the numbers stay beside their labels
+        // in a wide window. The columns do not depend on the current numbers,
+        // or the table would move with them.
+        let measure = |text: &str, style: TextStyle| {
+            WidgetText::from(text)
+                .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, style)
+                .size()
+                .x
+                .ceil()
+        };
+        let room = (ui.available_width() - 12.0).max(0.0);
+        let column = measure("000000 ms", TextStyle::Monospace).min(room * 0.235);
+        let name = readings
+            .iter()
+            .map(|r| measure(&r.label, TextStyle::Body))
+            .fold(0.0, f32::max)
+            .min(room - 2.0 * column);
         let row = |ui: &mut Ui, label: &str, values: [&str; 2], strong: bool, header: bool| {
-            let width = ui.available_width();
-            let column = ((width - 12.0) * 0.235).clamp(0.0, 125.0);
             let color = if header {
                 palette.accent
             } else if strong {
@@ -119,7 +134,6 @@ fn readings_table(ui: &mut Ui, readings: &[Reading]) {
             };
             ui.horizontal(|ui| {
                 let label = RichText::new(label).color(color);
-                let name = (width - 12.0 - 2.0 * column).max(0.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(name, height),
                     Layout::left_to_right(Align::Center),
@@ -146,14 +160,18 @@ fn readings_table(ui: &mut Ui, readings: &[Reading]) {
             })
             .response
         };
-        row(ui, "Reading", ["Session", "Last 5 s"], true, true);
-        ui.add(egui::Separator::default().spacing(4.0));
-        for r in readings {
-            if r.group {
-                ui.add(egui::Separator::default().spacing(4.0));
+        ui.scope(|ui| {
+            ui.set_max_width(name + 2.0 * column + 12.0);
+            row(ui, "Reading", ["Session", "Last 5 s"], true, true);
+            ui.add(egui::Separator::default().spacing(4.0));
+            for r in readings {
+                if r.group {
+                    ui.add(egui::Separator::default().spacing(4.0));
+                }
+                row(ui, &r.label, [&r.session, &r.recent], r.emphasis, false)
+                    .on_hover_text(r.detail);
             }
-            row(ui, &r.label, [&r.session, &r.recent], r.emphasis, false).on_hover_text(r.detail);
-        }
+        });
         hint(
             ui,
             "Session resets when frame generation changes. A dash means no samples.",
@@ -171,7 +189,7 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
         emphasis: true,
         group: false,
     };
-    for width in [340., 500.] {
+    for width in [340., 500., 1400.] {
         let ctx = egui::Context::default();
         theme::apply(&ctx, &theme::current(&ctx));
         let input = egui::RawInput {
@@ -212,5 +230,9 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
         assert!((session.right() - position("1.05 ms").right()).abs() <= 1.);
         assert!((recent.right() - position("0.21 ms").right()).abs() <= 1.);
         assert!(session.right() < recent.left() && recent.right() <= width + 1.);
+        // A wide window does not pull the numbers away from their labels.
+        let label = position("Real frame gap change — median");
+        assert!(width < 500. || second.left() - label.right() < 60.);
+        assert!(recent.right() - session.right() < 100.);
     }
 }
