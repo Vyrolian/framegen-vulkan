@@ -12,23 +12,6 @@ use std::{
     },
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Tag {
-    pub kind: u8,
-    pub application: Option<u32>,
-    pub lower: Option<u32>,
-    pub reason: u8,
-    pub source: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Submission {
-    pub value: u64,
-    pub tag: Tag,
-    pub waits: u32,
-    pub fence: vk::Fence,
-}
-
 pub struct Timeline {
     pub create: vk::PFN_vkCreateSemaphore,
     pub destroy: vk::PFN_vkDestroySemaphore,
@@ -52,8 +35,6 @@ impl Timeline {
         Ok(handle)
     }
 }
-
-type History = [Option<Submission>; 16];
 
 #[derive(Default)]
 struct Tail {
@@ -90,7 +71,7 @@ pub struct Private {
     // Graphics tail only. The copy queue has a separate release timeline.
     tail: Arc<Tail>,
     host_disabled: Arc<AtomicBool>,
-    lock: Arc<Mutex<Option<Box<History>>>>,
+    lock: Arc<Mutex<()>>,
 }
 
 impl Private {
@@ -103,14 +84,12 @@ impl Private {
         present: vk::Queue,
         compute: Option<vk::Queue>,
         timeline: Option<Timeline>,
-        profile: bool,
     ) -> Self {
         let tail = Arc::new(Tail::default());
         if let Some(functions) = timeline {
             // SAFETY: the device and timeline support are provided by the caller.
             unsafe { tail.enable(device, &functions) };
         }
-        let history = profile && tail.handle().is_some();
         Self {
             device,
             present,
@@ -120,7 +99,7 @@ impl Private {
             provider: compute.unwrap_or(present),
             tail,
             host_disabled: Arc::new(AtomicBool::new(false)),
-            lock: Arc::new(Mutex::new(history.then(|| Box::new([None; 16])))),
+            lock: Arc::default(),
         }
     }
 
@@ -266,11 +245,6 @@ impl Private {
         Some((tail.handle()?, tail.submitted.load(Ordering::Acquire)))
     }
 
-    pub fn recent(&self, value: u64) -> Option<Submission> {
-        let history = self.lock.try_lock().ok()?;
-        history.as_ref()?[value as usize % 16].filter(|s| s.value == value)
-    }
-
     /// # Safety
     /// The original submit must be valid for the private graphics queue.
     /// The caller retains wait and signal arrays through the call and must
@@ -281,9 +255,8 @@ impl Private {
         lower: vk::PFN_vkQueueSubmit,
         info: &vk::SubmitInfo<'_>,
         fence: vk::Fence,
-        tag: Tag,
     ) -> Status {
-        let Ok(mut history) = self.lock.lock() else {
+        let Ok(_guard) = self.lock.lock() else {
             return Status::ERROR_UNKNOWN;
         };
         // SAFETY: the queue is locked and the input is valid unchanged.
@@ -357,14 +330,6 @@ impl Private {
         let status = unsafe { lower(self.graphics, 1, &request, fence) };
         if status == Status::SUCCESS {
             cursor.submitted.store(next, Ordering::Release);
-            if let Some(records) = history.as_mut() {
-                records[next as usize % 16] = Some(Submission {
-                    value: next,
-                    tag,
-                    waits: info.wait_semaphore_count,
-                    fence,
-                });
-            }
         }
         status
     }
@@ -575,7 +540,6 @@ mod tests {
                 vk::Queue::from_raw(1),
                 Some(vk::Queue::from_raw(2)),
                 None,
-                false,
             );
             let first = device.compute_output().unwrap();
             let next = device.graphics_output();
@@ -597,8 +561,7 @@ mod tests {
                 first.submit(
                     graphics_submit,
                     &vk::SubmitInfo::default(),
-                    vk::Fence::null(),
-                    Tag::default()
+                    vk::Fence::null()
                 ),
                 Status::SUCCESS
             );
@@ -627,7 +590,7 @@ mod tests {
         let [graphics, compute, transfer] = [1, 2, 3].map(vk::Queue::from_raw);
         // SAFETY: synthetic handles and a synchronous fake wait command.
         unsafe {
-            let owner = Private::create(vk::Device::null(), graphics, Some(compute), None, false)
+            let owner = Private::create(vk::Device::null(), graphics, Some(compute), None)
                 .with_wsi_copy(Some(transfer));
             let view = owner.compute_wsi().unwrap();
             assert_eq!(view.copy, Some(transfer));
@@ -655,8 +618,7 @@ mod tests {
         let compute = vk::Queue::from_raw(2);
         // SAFETY: all calls use local fakes with opaque handles and no GPU resources.
         unsafe {
-            let original =
-                Private::create(vk::Device::null(), graphics, Some(compute), None, false);
+            let original = Private::create(vk::Device::null(), graphics, Some(compute), None);
             for view in [
                 original.compute_output().unwrap(),
                 original.graphics_output(),

@@ -291,14 +291,8 @@ impl Factory {
             // Allocate the shared private graphics tail lazily.
             let wsi_copy = queues.copy.map(|q| q.location.family);
             let private = Arc::new(
-                Private::create(
-                    lower.handle,
-                    present.handle,
-                    worker.map(|q| q.handle),
-                    None,
-                    false,
-                )
-                .with_wsi_copy(queues.copy.map(|q| q.handle)),
+                Private::create(lower.handle, present.handle, worker.map(|q| q.handle), None)
+                    .with_wsi_copy(queues.copy.map(|q| q.handle)),
             );
             if created.reflex {
                 mark_out_of_band(lower, worker.unwrap_or(present).handle);

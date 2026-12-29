@@ -5,7 +5,7 @@
 use crate::{
     host::Host,
     images::{Acquired, Held, Lane, Pending, Ring, Stamp},
-    private::{Private, Tag, Timeline},
+    private::{Private, Timeline},
 };
 use ash::vk::{self, Result as Status};
 use std::{
@@ -168,15 +168,7 @@ impl Pool {
             // SAFETY: the copy signal has no consumer, and only a rejected
             // allocation permits resubmitting these same handles and value.
             retry_allocation(|| unsafe {
-                self.private.submit(
-                    self.commands.submit,
-                    &request,
-                    fence,
-                    Tag {
-                        kind: 2,
-                        ..Tag::default()
-                    },
-                )
+                self.private.submit(self.commands.submit, &request, fence)
             })
         })
     }
@@ -339,8 +331,7 @@ impl Job {
             // SAFETY: either the caller copy consumed the binaries and
             // signaled source, or this submission is their sole consumer.
             retry_allocation(|| unsafe {
-                pool.private
-                    .submit(pool.commands.submit, &submit, fence, Tag::default())
+                pool.private.submit(pool.commands.submit, &submit, fence)
             })
         });
         if status == Status::SUCCESS {
@@ -404,7 +395,6 @@ impl Job {
         target: Option<CopyTarget>,
         fence: vk::Fence,
     ) -> (Status, Held) {
-        let index = self.pending.index();
         let pool = self.pool;
         self.pending.submit_held(lane, |Stamp { value, .. }| {
             let release = pool.release[lane as usize];
@@ -469,17 +459,7 @@ impl Job {
             // call. Each lane always uses the same queue and timeline.
             let send = || unsafe {
                 match lane {
-                    Lane::Private => pool.private.submit(
-                        submit,
-                        &request,
-                        fence,
-                        Tag {
-                            kind: if target.is_some() { 1 } else { 2 },
-                            application: Some(index),
-                            lower: target.as_ref().map(|t| t.index),
-                            ..Tag::default()
-                        },
-                    ),
+                    Lane::Private => pool.private.submit(submit, &request, fence),
                     Lane::Call => submit(pool.caller.unwrap(), 1, &request, fence),
                     Lane::Copy => pool.private.submit_copy(submit, &request, fence),
                 }

@@ -362,7 +362,6 @@ pub(super) unsafe fn run(
             present,
             Some(worker),
             Some(timeline()),
-            false,
         ));
         let pool = match Pool::create(2, owner.clone(), Some(application), commands) {
             Ok(pool) => pool,

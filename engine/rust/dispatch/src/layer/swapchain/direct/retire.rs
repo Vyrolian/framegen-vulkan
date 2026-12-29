@@ -79,12 +79,9 @@ impl Direct {
         // SAFETY: the acquisition succeeded and nothing else waits on it. Both
         // handles stay live until the caller observes the unsignaled fence.
         crate::transport::retry_allocation(|| unsafe {
-            self.owner.private.submit(
-                self.owner.device.fp_v1_0().queue_submit,
-                &info,
-                slot.ready,
-                crate::private::Tag::default(),
-            )
+            self.owner
+                .private
+                .submit(self.owner.device.fp_v1_0().queue_submit, &info, slot.ready)
         })
         .result()
     }

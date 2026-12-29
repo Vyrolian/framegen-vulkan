@@ -774,9 +774,7 @@ impl Generator {
             .signal_semaphores(&semaphores);
         // SAFETY: as above, on the private queue that this device owns.
         crate::transport::retry_allocation(|| unsafe {
-            owner
-                .private
-                .submit(submit, &info, slot.fence, crate::private::Tag::default())
+            owner.private.submit(submit, &info, slot.fence)
         })
     }
 
@@ -1039,16 +1037,7 @@ impl Direct {
                     // The copy fence covers the generated read.
                     return self.owner.private.submit_copy(lower, &submit, copy.fence);
                 }
-                self.owner.private.submit(
-                    lower,
-                    &submit,
-                    copy.fence,
-                    crate::private::Tag {
-                        kind: 3,
-                        lower: Some(copy.index),
-                        ..Default::default()
-                    },
-                )
+                self.owner.private.submit(lower, &submit, copy.fence)
             })
         };
         // A real copy releases every generated image read before it. Without

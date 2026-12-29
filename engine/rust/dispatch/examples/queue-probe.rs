@@ -17,7 +17,7 @@ use ash::{vk, Entry};
 use fgvk_dispatch::{
     loader,
     physical::{Commands, Physical},
-    private::{Private, Tag, Timeline},
+    private::{Private, Timeline},
     queues::{Queue, Reservation, Wish},
 };
 use fgvk_policy::profile::CopyMode;
@@ -41,7 +41,6 @@ unsafe fn check_tail(
                 create: lower.create_semaphore,
                 destroy: lower.destroy_semaphore,
             }),
-            false,
         );
         let Some((tail, _)) = owner.submitted() else {
             owner.retire();
@@ -53,7 +52,6 @@ unsafe fn check_tail(
                 lower.queue_submit,
                 &vk::SubmitInfo::default(),
                 vk::Fence::null(),
-                Tag::default(),
             );
             if status != vk::Result::SUCCESS {
                 break;

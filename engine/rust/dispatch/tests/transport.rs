@@ -173,7 +173,6 @@ fn private() -> Arc<Private> {
             vk::Queue::from_raw(1),
             Some(vk::Queue::from_raw(3)),
             Some(Timeline { create, destroy }),
-            true,
         )
     })
 }

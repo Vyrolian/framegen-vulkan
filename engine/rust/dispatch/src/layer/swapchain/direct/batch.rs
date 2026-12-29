@@ -134,12 +134,9 @@ impl Group {
                 .wait_dst_stage_mask(masks);
             // SAFETY: private source and output copies follow these waits on graphics.
             let status = crate::transport::retry_allocation(|| unsafe {
-                d.owner.private.submit(
-                    d.owner.device.fp_v1_0().queue_submit,
-                    &submit,
-                    fence,
-                    crate::private::Tag::default(),
-                )
+                d.owner
+                    .private
+                    .submit(d.owner.device.fp_v1_0().queue_submit, &submit, fence)
             });
             if status != Status::SUCCESS {
                 return Err(d.stop(status));

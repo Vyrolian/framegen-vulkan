@@ -4,7 +4,7 @@
 use ash::vk::{self, Handle, Result as Status};
 use fgvk_dispatch::{
     device::Bound,
-    private::{Idle, Private, Tag, Timeline},
+    private::{Idle, Private, Timeline},
     queues::Queue,
     registry::Registry,
 };
@@ -23,6 +23,7 @@ enum Call {
         fence: u64,
         signals: Vec<u64>,
         values: Vec<u64>,
+        wait_count: u32,
         waits: Vec<u64>,
     },
     Drain(u32),
@@ -105,6 +106,7 @@ unsafe extern "system" fn submit(
                 fence: fence.as_raw(),
                 signals: signals.iter().map(|s| s.as_raw()).collect(),
                 values: values.to_vec(),
+                wait_count: request.wait_semaphore_count,
                 waits,
             });
         }
@@ -130,7 +132,7 @@ unsafe extern "system" fn idle(device: vk::Device) -> Status {
     Status::SUCCESS
 }
 
-fn owner(compute: u64, profile: bool) -> Private {
+fn owner(compute: u64) -> Private {
     // SAFETY: all handles and operations are synthetic and thread-local.
     unsafe {
         Private::create(
@@ -138,14 +140,13 @@ fn owner(compute: u64, profile: bool) -> Private {
             vk::Queue::from_raw(2),
             Some(vk::Queue::from_raw(compute)),
             Some(Timeline { create, destroy }),
-            profile,
         )
     }
 }
 
 #[test]
 fn retry_keeps_the_unsent_value_and_preserves_existing_arrays() {
-    let private = owner(3, true);
+    let private = owner(3);
     let signals = [5, 6, 7].map(vk::Semaphore::from_raw);
     let waits = [vk::Semaphore::from_raw(9)];
     let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
@@ -156,15 +157,11 @@ fn retry_keeps_the_unsent_value_and_preserves_existing_arrays() {
         .wait_semaphores(&waits)
         .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
         .push_next(&mut timeline);
-    let tag = Tag {
-        source: 42,
-        ..Tag::default()
-    };
     // SAFETY: full backing arrays and fake submission functions.
     unsafe {
         for failed in [true, false] {
             FAIL.set(failed);
-            let result = private.submit(submit, &info, vk::Fence::from_raw(8), tag);
+            let result = private.submit(submit, &info, vk::Fence::from_raw(8));
             assert_eq!(
                 result,
                 if failed {
@@ -174,15 +171,12 @@ fn retry_keeps_the_unsent_value_and_preserves_existing_arrays() {
                 }
             );
             assert_eq!(private.submitted().unwrap().1, u64::from(!failed));
-            assert_eq!(private.recent(1).is_some(), !failed);
         }
-        assert_eq!(private.recent(1).unwrap().tag, tag);
-        assert_eq!(private.recent(1).unwrap().waits, 1);
         assert_eq!(info.signal_semaphore_count, 3);
         assert_eq!(timeline.signal_semaphore_value_count, 3);
         let binary = vk::SubmitInfo::default().signal_semaphores(&signals[..2]);
         assert_eq!(
-            private.submit(submit, &binary, vk::Fence::null(), tag),
+            private.submit(submit, &binary, vk::Fence::null()),
             Status::SUCCESS
         );
         private.retire();
@@ -192,6 +186,7 @@ fn retry_keeps_the_unsent_value_and_preserves_existing_arrays() {
         fence: 8,
         signals: vec![5, 6, 7, 77],
         values: vec![0, 11, 12, 1],
+        wait_count: 1,
         waits: vec![55],
     };
     assert_eq!(
@@ -205,6 +200,7 @@ fn retry_keeps_the_unsent_value_and_preserves_existing_arrays() {
                 fence: 0,
                 signals: vec![5, 6, 77],
                 values: vec![0, 0, 2],
+                wait_count: 0,
                 waits: vec![]
             },
             Call::Destroy(77)
@@ -215,7 +211,7 @@ fn retry_keeps_the_unsent_value_and_preserves_existing_arrays() {
 #[test]
 fn unsupported_chains_and_missing_tail_forward_the_original_pointer() {
     FORWARD.set(true);
-    let private = owner(2, true);
+    let private = owner(2);
     let unknown = vk::BaseInStructure::default();
     let nested = vk::TimelineSemaphoreSubmitInfo {
         p_next: ptr::from_ref(&unknown).cast(),
@@ -232,7 +228,7 @@ fn unsupported_chains_and_missing_tail_forward_the_original_pointer() {
             ..Default::default()
         };
         // SAFETY: these defensive inputs reach a pointer-only fake lower.
-        let result = unsafe { private.submit(submit, &info, vk::Fence::null(), Tag::default()) };
+        let result = unsafe { private.submit(submit, &info, vk::Fence::null()) };
         assert_eq!(result, Status::SUCCESS);
         assert_eq!(
             CALLS.take().last(),
@@ -243,14 +239,14 @@ fn unsupported_chains_and_missing_tail_forward_the_original_pointer() {
     // SAFETY: the fake lower holds no resources beyond each call.
     unsafe { private.retire() };
     FAIL.set(true);
-    let private = owner(2, true);
+    let private = owner(2);
     FAIL.set(false);
     assert!(private.submitted().is_none());
     let info = vk::SubmitInfo::default();
     // SAFETY: submission is synchronous and no real semaphore was created.
     unsafe {
         assert_eq!(
-            private.submit(submit, &info, vk::Fence::null(), Tag::default()),
+            private.submit(submit, &info, vk::Fence::null()),
             Status::SUCCESS
         );
         private.retire();
@@ -266,24 +262,16 @@ fn unsupported_chains_and_missing_tail_forward_the_original_pointer() {
 }
 
 #[test]
-fn bounded_history_records_only_successful_augmented_work() {
-    let private = owner(3, true);
+fn every_successful_submission_advances_the_tail_by_one() {
+    let private = owner(3);
     // SAFETY: empty synthetic submissions never touch GPU resources.
     unsafe {
-        for _ in 0..17 {
+        for value in 1..=17 {
             assert_eq!(
-                private.submit(
-                    submit,
-                    &vk::SubmitInfo::default(),
-                    vk::Fence::null(),
-                    Tag::default()
-                ),
+                private.submit(submit, &vk::SubmitInfo::default(), vk::Fence::null()),
                 Status::SUCCESS
             );
-        }
-        assert!(private.recent(1).is_none());
-        for value in 2..=17 {
-            assert_eq!(private.recent(value).unwrap().value, value);
+            assert_eq!(private.submitted().unwrap().1, value);
         }
         private.retire();
     }
@@ -303,7 +291,7 @@ fn drain_precedes_idle_and_unknown_queues_pass_through() {
         handle: vk::Queue::from_raw(1),
     }];
     for compute in [2, 3] {
-        let private = owner(compute, false);
+        let private = owner(compute);
         let owner = Idle {
             device: vk::Device::from_raw(10),
             private: Some(&private),
@@ -350,7 +338,7 @@ fn drain_precedes_idle_and_unknown_queues_pass_through() {
 
 #[test]
 fn multiple_producers_share_one_sequence_without_gaps() {
-    let private = owner(3, false);
+    let private = owner(3);
     let mut values = std::thread::scope(|scope| {
         let mut producers = Vec::new();
         for _ in 0..4 {
@@ -358,12 +346,7 @@ fn multiple_producers_share_one_sequence_without_gaps() {
                 for _ in 0..128 {
                     // SAFETY: each synthetic submission has empty arrays.
                     let result = unsafe {
-                        private.submit(
-                            submit,
-                            &vk::SubmitInfo::default(),
-                            vk::Fence::null(),
-                            Tag::default(),
-                        )
+                        private.submit(submit, &vk::SubmitInfo::default(), vk::Fence::null())
                     };
                     assert_eq!(result, Status::SUCCESS);
                 }
@@ -387,7 +370,6 @@ fn multiple_producers_share_one_sequence_without_gaps() {
     values.sort_unstable();
     assert!(values.into_iter().eq(1..=512));
     assert_eq!(private.submitted().unwrap().1, 512);
-    assert!(private.recent(512).is_none());
     // SAFETY: all producers have joined, with no GPU work pending.
     unsafe { private.retire() };
 }
