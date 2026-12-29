@@ -5,6 +5,7 @@
 //! batches in flight. The serial probes hand over the whole group.
 use super::super::ids::Delivery;
 use super::{
+    aim::Due,
     first::{Screens, Writer, Written},
     generation::{Exchange, Handed},
     output::{id::Metadata, Mailbox, TIMING_QUEUE_FULL},
@@ -197,18 +198,7 @@ impl Group {
                 Some(image) => (self.written_output(image)?, false),
                 None => self.copy_output(frame, index, generated, index + 1 == copies)?,
             };
-            if let Some(first) = &self.direct.resources.first {
-                // Once the driver refuses an image, nothing more is shown on
-                // this swapchain. NVIDIA rejects such a present and never
-                // signals its fence, so retirement would wait for it in vain.
-                self.operation = "reserve-next";
-                let d = &self.direct;
-                let watched = &mut self.watched;
-                first.fill(&d.owner, &d.pool, &mut |device| match frame {
-                    Some(plan) => plan.look(device, watched),
-                    None => Ok(()),
-                })?;
-            }
+            self.hold_ahead(frame)?;
             // Everything is ready ahead of the slot, before the game's next work
             // can hold it up. Only the present waits, without queue locks.
             if let Some(target) = slot.filter(|_| due.is_none()) {
@@ -218,16 +208,7 @@ impl Group {
             // it was copied. Where the images set its pace, one that is back sooner
             // only lets its frames wait longer.
             self.source = None;
-            request.metadata = self.metadata.output(index);
-            let mut target = 0;
-            if let Some(aim) = &mut self.direct.aim {
-                let (from, timing) = aim.stamp(due.as_ref(), index, slot, asked);
-                target = from;
-                request.metadata.aim(timing);
-            }
-            if let Some(trace) = &mut self.direct.trace {
-                trace.targeted(target);
-            }
+            let target = self.address(&mut request, index, slot, due.as_ref());
             if let Some(targets) = &mut targets {
                 self.clock.dispatch(targets.next().ok_or(FAILED)?);
             } else {
@@ -253,17 +234,7 @@ impl Group {
             let ordinal = if real { 0 } else { index + 1 };
             self.present_output(request, suboptimal, ordinal, target)?;
         }
-        // Timeout or catch-up. An image that was written and not presented
-        // retires its acquire and signal after the real output.
-        for (operation, image) in [
-            ("direct-skip", written.generated),
-            ("real-skip", written.real),
-        ] {
-            if let Some(image) = image {
-                self.operation = operation;
-                self.direct.skip(image)?;
-            }
-        }
+        self.skip(written)?;
         if let Some(Exchange::Live(live)) = &mut self.direct.resources.generator {
             live.delivered(generated);
         }
@@ -413,6 +384,58 @@ impl Group {
             plan.watch(&d.owner.device, target, d.owner.lateness, &mut self.watched)?;
         }
         wait_until(target);
+        Ok(())
+    }
+
+    /// Replace the screen image that is about to leave.
+    fn hold_ahead(&mut self, frame: Option<&pipeline::Plan>) -> Result<()> {
+        let d = &self.direct;
+        let Some(first) = &d.resources.first else {
+            return Ok(());
+        };
+        // Once the driver refuses an image, nothing more is shown on this
+        // swapchain. NVIDIA rejects such a present and never signals its
+        // fence, so retirement would wait for it in vain.
+        self.operation = "reserve-next";
+        let watched = &mut self.watched;
+        first.fill(&d.owner, &d.pool, &mut |device| match frame {
+            Some(plan) => plan.look(device, watched),
+            None => Ok(()),
+        })
+    }
+
+    /// Give the output what the application attached to its present, and its
+    /// display time, which this returns. Zero is none.
+    fn address(
+        &mut self,
+        request: &mut Request,
+        index: usize,
+        slot: Option<Instant>,
+        due: Option<&Due>,
+    ) -> u64 {
+        request.metadata = self.metadata.output(index);
+        let d = &mut self.direct;
+        let mut target = 0;
+        if let Some(aim) = &mut d.aim {
+            let (from, timing) = aim.stamp(due, index, slot, self.metadata.timing());
+            target = from;
+            request.metadata.aim(timing);
+        }
+        if let Some(trace) = &mut d.trace {
+            trace.targeted(target);
+        }
+        target
+    }
+
+    /// Timeout or catch-up. An image that was written and not presented
+    /// retires its acquire and signal after the real output.
+    fn skip(&mut self, left: Screens) -> Result<()> {
+        for (operation, image) in [("direct-skip", left.generated), ("real-skip", left.real)] {
+            if let Some(image) = image {
+                self.operation = operation;
+                self.direct.skip(image)?;
+            }
+        }
         Ok(())
     }
 
