@@ -254,13 +254,16 @@ impl App {
         hint(ui, "Leave these off for most games.");
 
         let mut copies = profile.compatibility;
-        if ui.checkbox(&mut copies, "Compatibility mode").changed() {
+        if ui
+            .checkbox(&mut copies, "Always copy generated frames")
+            .changed()
+        {
             let result = self.config.set_compatibility(&profile.key, copies);
             self.report(result);
         }
         hint(
             ui,
-            "Copies every generated frame to the screen instead of drawing some there directly. Needs fewer screen images, but can add latency on a busy GPU. Try it if a game crashes or shows wrong pictures. Restart the game to apply.",
+            "Disables direct rendering of generated frames into screen images. Uses fewer screen images but can add latency on a busy GPU. Try it for crashes or visual glitches. Restart the game to apply.",
         );
 
         if has_nvidia() {
