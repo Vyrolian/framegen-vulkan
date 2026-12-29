@@ -19,7 +19,7 @@ use crate::{
     release::{self, Kind, Owner, GATE},
 };
 use ash::vk::{self, Handle};
-use fgvk_policy::{predictor::Slept, resample, Time};
+use fgvk_policy::{predictor::Slept, profile::Multiplier, resample, Time};
 use std::{
     mem,
     sync::{
@@ -203,6 +203,19 @@ impl PresentMode {
 
     fn output(&self) -> vk::PresentModeKHR {
         self.forced.unwrap_or(self.requested)
+    }
+
+    /// Shifting a late capped pair together puts all the variation in the
+    /// gap after the previous real. Let the worker space both gaps instead.
+    /// A recovery midpoint can also have one generated output at 3× or above.
+    fn spread_pair(&self, generated: usize, multiplier: Multiplier, target: u32) -> bool {
+        generated == 1
+            && multiplier == Multiplier::Two
+            && target == 0
+            && matches!(
+                self.output(),
+                vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
+            )
     }
 }
 
@@ -414,7 +427,11 @@ impl Producer {
         };
         call.hand_off();
         let behind = turn.deadline.is_some() && behind(worker.depth(), self.mode.output());
-        let within = turn.deadline.filter(|_| !behind);
+        // Keep the source deadline for the present wait below.
+        let within = turn.deadline.filter(|_| {
+            let p = self.live.runtime.applied().resources;
+            !behind && !self.mode.spread_pair(count, p.multiplier, p.target)
+        });
         let plan = self.plan(count, set, &turn, within);
         let overlap = plan.released() || plan.resampled.is_some();
         if overlap {
@@ -683,9 +700,37 @@ mod tests {
     }
 
     #[test]
+    fn only_fixed_pairs_spread_outside_the_cap_on_immediate_and_mailbox() {
+        use vk::PresentModeKHR as Mode;
+        let mut mode = PresentMode {
+            requested: Mode::FIFO,
+            forced: None,
+        };
+        for output in [Mode::IMMEDIATE, Mode::MAILBOX] {
+            mode.forced = Some(output);
+            assert!(mode.spread_pair(1, Multiplier::Two, 0));
+            assert!(!mode.spread_pair(0, Multiplier::Two, 0));
+            assert!(!mode.spread_pair(1, Multiplier::Two, 170));
+            for mult in [Multiplier::Three, Multiplier::Four, Multiplier::Five] {
+                assert!(!mode.spread_pair(1, mult, 0));
+                assert!(!mode.spread_pair(mult as usize - 1, mult, 0));
+            }
+        }
+        mode.requested = Mode::IMMEDIATE;
+        for output in [Mode::FIFO, Mode::FIFO_RELAXED] {
+            mode.forced = Some(output);
+            assert!(!mode.spread_pair(1, Multiplier::Two, 0));
+        }
+        mode.forced = None;
+        assert!(mode.spread_pair(1, Multiplier::Two, 0));
+        mode.update(Some(Mode::FIFO));
+        assert!(!mode.spread_pair(1, Multiplier::Two, 0));
+    }
+
+    #[test]
     fn an_early_present_at_a_full_gpu_keeps_its_generated_outputs() {
         let immediate = vk::PresentModeKHR::IMMEDIATE;
-        // With room on the GPU it goes inside the cap's interval as before.
+        // The outstanding batch limit is independent of the spacing rule.
         assert!(!behind(0, immediate));
         assert!(behind(1, immediate) && behind(2, vk::PresentModeKHR::MAILBOX));
         assert!(!behind(1, vk::PresentModeKHR::FIFO));

@@ -277,6 +277,8 @@ A longer gap is a hitch and says nothing about the pace. There is no `usual` unt
 
 `count` is the number of outputs including the real one. One output alone is due at once.
 
+**Fixed 2×.** In IMMEDIATE and MAILBOX the producer leaves a generated and real pair to the worker's spread rule below, even when the game has a cap. Shifting both times together when generation finishes late would keep the gap inside the pair constant and put all the variation between pairs. The cap still sets the game's deadline and the minimum source period for the spread. The effective output mode includes any driver override. FIFO, FIFO relaxed and higher multipliers, including their recovery midpoints, keep the rules below.
+
 **Inside the cap.** The producer computes these times right after it submitted the generation, `now` is that moment. Used when the present arrived before its cap deadline and is not [behind other batches](frame.md#early-behind-other-batches). `hz = cap * count`.
 
 ```text

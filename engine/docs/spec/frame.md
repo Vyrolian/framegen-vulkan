@@ -50,7 +50,7 @@ The order matters, and each step names the reason where it is not obvious.
 5. **[Reserve the source](#reserve-a-source)**: apply profile edits, compute the caps and decide the outputs.
 6. **Record the submission mark** as a token, before any sleep of this call. The game may already wait on it from another thread.
 7. **[Submit the source and its generation](#submit-the-source).** From here on the game's image and its wait semaphores are consumed.
-8. **Compute the output times inside the cap**, or take the batch of the target rate. Otherwise the worker spreads the outputs once they are finished. A present that is [early behind other batches](#early-behind-other-batches) does not count as ahead of its deadline here.
+8. **Choose the output times.** Take the target rate batch if present. For [fixed 2×](rate.md#output-times-of-a-fixed-multiplier) in IMMEDIATE or MAILBOX, leave the pair to the worker to spread when it finishes. Otherwise compute the output times inside the cap where possible. A present that is [early behind other batches](#early-behind-other-batches) also uses the spread rule. The game keeps its cap deadline in all cases.
 9. **Publish the end of the batch** for the worker, if the batch is spread or belongs to a target rate: store the generator's timeline value in `published[set]`. The worker reads it to learn that a newer batch exists and when it finishes.
 10. **Accept the present ID**, so a wait for it is held until the worker has presented it.
 11. **Send the packet** to the worker and wake it.
