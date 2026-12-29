@@ -32,6 +32,8 @@ struct Driver {
     signaled: HashMap<vk::Semaphore, Option<u32>>,
     /// The value of each timeline.
     timelines: HashMap<vk::Semaphore, u64>,
+    /// Delay one signal until a submission or host wait explicitly orders it.
+    delayed: Option<(vk::Semaphore, u64)>,
     /// Signaled fences, with the image as above.
     fences: HashMap<vk::Fence, Option<u32>>,
     /// Lower images that the layer may acquire, the longest unused one first.
@@ -73,6 +75,10 @@ impl Driver {
     }
 
     fn wait(&mut self, semaphore: vk::Semaphore, value: u64) {
+        if self.delayed == Some((semaphore, value)) {
+            self.delayed = None;
+            self.signal(semaphore, value);
+        }
         match self.timelines.get(&semaphore).copied() {
             Some(reached) => self.check(reached >= value, || {
                 format!("{semaphore:?} is waited for at {value}, before {reached}")
@@ -753,6 +759,42 @@ impl Screen {
             error
         })
     }
+}
+
+/// The real copy was accepted but never handed over. Its binary signaled
+/// first, and the fallback source release failed before waiting on its timeline.
+#[test]
+fn closing_joins_both_placement_signals_after_an_aborted_batch() {
+    DRIVER.set(Driver::default());
+    let uses = first::Uses {
+        draws: false,
+        places: true,
+    };
+    let mut screen = Screen::open(Copies::Compute, uses);
+    screen.batch([false, true]).unwrap();
+    let mut job = screen.source().unwrap();
+    let d = &mut screen.direct;
+    let first = d.resources.first.as_ref().unwrap();
+    let source = (d.resources.sources[job.index() as usize], EXTENT);
+    let after = (screen.generator, screen.steps);
+    let (_written, point) = first
+        .place(&d.owner, d.owner.queues[0], source, after)
+        .unwrap()
+        .unwrap();
+    job.after_source(point);
+    driver(|d| {
+        assert_eq!(d.timelines.insert(point.0, point.1 - 1), Some(point.1));
+        d.delayed = Some(point);
+        d.fail = Some((d.calls + 1..d.calls + 2, MEMORY));
+    });
+    // SAFETY: the accepted copy consumed the source waits.
+    assert_eq!(unsafe { job.release(&[], vk::Fence::null()) }, MEMORY);
+    driver(|d| assert_eq!(d.delayed, Some(point)));
+    d.end(Status::SUCCESS, Some(release), swapchain()).unwrap();
+    driver(|d| {
+        assert!(d.delayed.is_none());
+        assert!(d.taken.is_empty() && d.faults.is_empty(), "{:?}", d.faults);
+    });
 }
 
 /// Every kind of batch after every other one, up to the first error. Returns

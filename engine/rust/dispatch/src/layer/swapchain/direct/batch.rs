@@ -456,6 +456,7 @@ impl Group {
         }
         let request = d.written_request(self.handle, image)?;
         if let Writer::Copy = by {
+            self.operation = "real-placed-release";
             let job = self.jobs[0].take().ok_or(FAILED)?;
             // SAFETY: the job waits for the copy that read the source.
             let (status, held) = unsafe { job.release_held() };
@@ -588,9 +589,10 @@ impl Group {
 
     fn abort(&mut self, error: Status) -> Status {
         log!(
-            "framegen-vulkan: batch failed operation={} copies={} result={error:?}",
+            "framegen-vulkan: batch failed operation={} copies={} result={error:?} handed={}",
             self.operation,
-            self.direct.copies
+            self.direct.copies,
+            self.direct.first_count()
         );
         let mut error = self.direct.stop(error);
         for slot in &mut self.jobs[..self.len] {

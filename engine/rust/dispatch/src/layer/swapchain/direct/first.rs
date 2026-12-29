@@ -10,7 +10,11 @@ use super::{
     Outstanding, Pool, ReleaseImages, Request, Result, State, Status, Storage, FAILED, TIMEOUT,
     UNSUPPORTED,
 };
-use crate::{backend::DirectOutput, copy, transport::retry_allocation};
+use crate::{
+    backend::DirectOutput,
+    copy,
+    transport::{retry_allocation, with_waits},
+};
 use ash::vk::Handle as _;
 use std::{
     slice,
@@ -506,7 +510,9 @@ impl First {
             .semaphores(&semaphores)
             .values(&values);
         // SAFETY: the copy was accepted and signals this value.
-        unsafe { owner.device.wait_semaphores(&info, TIMEOUT) }
+        unsafe { owner.device.wait_semaphores(&info, TIMEOUT) }.inspect_err(|error| {
+            log!("framegen-vulkan: real placement failed step=timeline slot={slot} value={} result={error:?}", values[0]);
+        })
     }
 
     /// The worker runs this before each present. A frame that is about to
@@ -658,22 +664,35 @@ impl First {
         reservation: &Reservation,
         signal: vk::Semaphore,
     ) -> Result<()> {
-        let info = vk::SubmitInfo::default()
-            .wait_semaphores(slice::from_ref(&signal))
-            .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS]);
+        // A placed copy signals the binary and the booking's private timeline
+        // in one submit. Neither signal orders the other. Even if releasing
+        // the source failed, the drain fence must cover both before reuse.
+        // For a later writer the last placement value is already complete.
+        let placed = reservation.real.as_ref().and_then(|real| {
+            let value = real.value.load(Ordering::Relaxed);
+            (signal != reservation.acquired && value != 0).then_some((real.written, value))
+        });
         // SAFETY: the slot is fresh or its previous drain completed before
         // releasing the old image. A failed reset leaves the booking owned,
         // with no new wait in flight, so teardown can still consume it.
         unsafe { owner.device.reset_fences(&[reservation.drained])? };
-        // SAFETY: the unique outstanding signal has no other consumer.
-        // The private graphics queue serializes this command-free wait.
-        // Storage owns the unsignalled dedicated fence until completion.
-        retry_allocation(|| unsafe {
-            owner.private.submit_acquire(
-                owner.device.fp_v1_0().queue_submit,
-                &info,
-                reservation.drained,
-            )
+        with_waits(&[signal], [placed, None], |info, values| {
+            let mut timeline =
+                vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(values);
+            let info = if placed.is_some() {
+                info.push_next(&mut timeline)
+            } else {
+                info
+            };
+            // SAFETY: only this drain consumes the binary. The placement
+            // point, if any, belongs to an accepted copy in this reservation.
+            retry_allocation(|| unsafe {
+                owner.private.submit_acquire(
+                    owner.device.fp_v1_0().queue_submit,
+                    &info,
+                    reservation.drained,
+                )
+            })
         })
         .result()
     }
@@ -798,8 +817,12 @@ impl Direct {
             // the binary after the previous presentation wait.
             unsafe {
                 let d = &self.owner.device;
-                d.wait_for_fences(&[target.presented], true, TIMEOUT)?;
-                d.reset_fences(&[target.presented])?;
+                d.wait_for_fences(&[target.presented], true, TIMEOUT).inspect_err(|error| {
+                    log!("framegen-vulkan: image handoff failed step=present-wait slot={slot} image={index} result={error:?}");
+                })?;
+                d.reset_fences(&[target.presented]).inspect_err(|error| {
+                    log!("framegen-vulkan: image handoff failed step=present-reset slot={slot} image={index} result={error:?}");
+                })?;
             }
             target.pending = false;
             self.completed += 1;

@@ -223,6 +223,16 @@ struct Counts {
     delivered: u64,
 }
 
+impl Counts {
+    /// With NVIDIA's unadvertised compute presentation, keep the initial
+    /// history burst on the worker. Forced graphics placement during this
+    /// burst coincided with device loss. Once interpolation starts, even
+    /// real-only target-rate batches can use the requested graphics queue.
+    fn placement_ready(&self, unadvertised: bool) -> bool {
+        !unadvertised || self.batches != 0
+    }
+}
+
 /// How the game handed a source over.
 #[derive(Clone, Copy, Default)]
 pub(in crate::layer::swapchain::direct) struct Handed {
@@ -894,9 +904,10 @@ impl Live {
         Ok(count)
     }
 
-    /// Whether the batch that was just submitted shows its real frame.
-    pub(in crate::layer::swapchain::direct) fn shows_real(&self) -> bool {
-        self.batch.as_ref().is_none_or(|batch| batch.real)
+    /// Whether to place the real frame of the batch that was just submitted.
+    pub(in crate::layer::swapchain::direct) fn may_place_real(&self, unadvertised: bool) -> bool {
+        self.counts.placement_ready(unadvertised)
+            && self.batch.as_ref().is_none_or(|batch| batch.real)
     }
 
     /// What to show of the last source at a target rate. None shows the
@@ -1050,6 +1061,20 @@ mod tests {
             assert_eq!(frame.source_time(Some(started)), started);
         }
         assert!(counts.windows(2).any(|pair| pair == [3, 1]));
+    }
+
+    #[test]
+    fn only_initial_history_on_the_unadvertised_route_stays_on_the_worker() {
+        let mut counts = Counts::default();
+        for _ in 0..3 {
+            counts.history += 1;
+            assert!(!counts.placement_ready(true));
+            assert!(counts.placement_ready(false));
+        }
+        counts.batches += 1;
+        assert!(counts.placement_ready(true));
+        counts.history += 1;
+        assert!(counts.placement_ready(true));
     }
 
     const RESOURCES: Resources = Resources {

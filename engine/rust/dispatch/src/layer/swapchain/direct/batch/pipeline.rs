@@ -571,7 +571,8 @@ impl Producer {
             // A real frame that will be shown goes right behind its generation,
             // where no other work on the GPU can come between.
             let mut real = None;
-            let images = held.filter(|_| uses.places && self.live.shows_real());
+            let images =
+                held.filter(|_| uses.places && self.live.may_place_real(self.owner.unadvertised));
             if let (Some(images), Some(after)) = (images, caller.accepted) {
                 let source = (self.sources[job.index() as usize], self.extent);
                 if let Some((image, point)) =

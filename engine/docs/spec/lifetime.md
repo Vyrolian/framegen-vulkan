@@ -50,6 +50,8 @@ Record a successful acquisition before querying its fence. A failed query leaves
 
 An unclaimed spare or an abandoned acquisition needs a drain of the acquire semaphore. A skipped submitted output needs a drain of the image's output semaphore instead. A submitted drain must never be repeated. The worker can release the image only after observing both the drain fence and the separate acquisition fence. Reset the latter only for a new acquisition on a vacant reservation. At teardown, wait for the pair under the same bounded timeout. A previously handed image has already passed the readiness check and uses only its own outstanding presentation or drain proof.
 
+The image binary and the booking timeline of a real copy are signalled by the same submission. Either can finish first. When a booking has accepted a placement, draining its output binary also waits on its last placement value. This covers a batch that failed before handoff even if the fallback source release also failed. The drain fence covers both signals before the booking is reused or freed.
+
 ## Ending a swapchain
 
 `vkDestroySwapchainKHR` runs in this order:
