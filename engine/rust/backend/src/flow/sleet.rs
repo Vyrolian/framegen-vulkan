@@ -60,6 +60,21 @@ impl<'a> Chain<'a> {
         if !self.high {
             return name;
         }
+        if self.settings.packed_output {
+            match name {
+                "hud_restore" => return "hud_restore_packed",
+                "synth_plain_evidence" => return "synth_plain_evidence_packed",
+                "synth_plain_evidence_pan" => return "synth_plain_evidence_pan_packed",
+                "synth_plain_ordinary" => return "synth_plain_ordinary_packed",
+                "synth_plain_turn" => return "synth_plain_turn_packed",
+                "synth_plain_rest" => return "synth_plain_rest_packed",
+                "synth_plain_other" => return "synth_plain_other_packed",
+                "synth_timed" => return "synth_timed_packed",
+                "synth_timed_ordinary" => return "synth_timed_ordinary_packed",
+                "synth_timed_other" => return "synth_timed_other_packed",
+                _ => {}
+            }
+        }
         match name {
             "hud_detect_kept" => "hud_detect_kept_high",
             "hud_infer" => "hud_infer_high",
@@ -234,8 +249,17 @@ pub fn build(settings: &Settings, fast: bool, wide: bool) -> Result<Graph<&'stat
     }
     refine(&mut c, &i, weights);
     let commands = fit(&mut c, &i);
+    // Finish each output before drawing the next one. Only the background
+    // of tiles selected for restoration needs an intermediate float image.
+    let background = settings
+        .packed_output
+        .then(|| c.scratch(settings.extent, HIGH));
     for index in 0..settings.destinations {
-        synthesize(&mut c, &i, index, commands);
+        if settings.packed_output {
+            c.graph.images[Graph::<&str>::destination(index)].format =
+                vk::Format::A2B10G10R10_UNORM_PACK32;
+        }
+        synthesize(&mut c, &i, index, commands, background);
     }
     Ok(c.graph)
 }
@@ -541,7 +565,13 @@ fn fit(c: &mut Chain<'_>, i: &Images) -> Option<usize> {
 type Variant = (&'static str, usize);
 
 /// Draw one output, halfway or at any other time, and put the interface back.
-fn synthesize(c: &mut Chain<'_>, i: &Images, index: usize, commands: Option<usize>) {
+fn synthesize(
+    c: &mut Chain<'_>,
+    i: &Images,
+    index: usize,
+    commands: Option<usize>,
+    background: Option<Image>,
+) {
     // The full model has one shader for all pictures.
     let middle: &[Variant] = match (c.fast, c.single) {
         (false, true) => &[("synth_plain_evidence_pan", 0)],
@@ -578,6 +608,10 @@ fn synthesize(c: &mut Chain<'_>, i: &Images, index: usize, commands: Option<usiz
                 let pass = &mut c.graph.passes[index];
                 // A later one adds to the picture of the ones before.
                 pass.rewrites = n > 0;
+                if let Some(image) = background {
+                    pass.sampled.push(i.flags);
+                    pass.storage.push(image);
+                }
                 pass.indirect = commands.map(|table| (table, command));
                 index
             })]
@@ -598,7 +632,11 @@ fn synthesize(c: &mut Chain<'_>, i: &Images, index: usize, commands: Option<usiz
             ],
             storage: &[to],
         };
-        c.rewrite(c.picture("hud_restore"), bind, Nearest, time, hud)
+        let restore = c.rewrite(c.picture("hud_restore"), bind, Nearest, time, hud);
+        if let Some(image) = background {
+            c.graph.passes[restore].sampled.push(image);
+        }
+        restore
     });
     halfway.push(vec![restore.clone()]);
     between.push(vec![restore]);

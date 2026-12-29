@@ -203,6 +203,8 @@ pub(in crate::layer::swapchain) struct Factory {
     pub(super) families: Families,
     /// Screen images that are held ahead on this lower swapchain.
     pub(super) first_slots: usize,
+    /// Lower images support Sleet's optional packed HDR10 storage writes.
+    pub(super) packed: bool,
     /// What they are for.
     pub(super) uses: Uses,
     /// The window that the layer presents on by itself, for this swapchain only.
@@ -333,6 +335,7 @@ impl Factory {
                 health: Health::default(),
                 families: Families::new(compute, family, false),
                 first_slots: 0,
+                packed: false,
                 uses: Uses::default(),
                 claim: None,
                 unadvertised: false,
@@ -480,6 +483,7 @@ impl Factory {
         state: &State,
         app: &vk::SwapchainCreateInfoKHR<'_>,
         modes: &[vk::PresentModeKHR],
+        allow_packed: bool,
     ) -> Option<Ahead> {
         let wanted = self.backend.as_ref().map_or(Uses::default(), |b| Uses {
             draws: b.draws_first(),
@@ -502,10 +506,16 @@ impl Factory {
             draws: false,
             ..wanted
         };
-        let found = [wanted, copies]
+        let packed = allow_packed
+            && wanted.draws
+            && app.image_format == vk::Format::A2B10G10R10_UNORM_PACK32
+            && generation::color::Color::classify(app, state.origins.wine_wayland(app.surface))
+                .is_ok_and(|color| color.packed_output());
+        let found = [(wanted, packed), (wanted, false), (copies, false)]
             .into_iter()
-            .filter(|uses| uses.count() > 0)
-            .find_map(|uses| self.support.ahead(app, modes, used, uses));
+            .skip(usize::from(!packed))
+            .filter(|(uses, _)| uses.count() > 0)
+            .find_map(|(uses, packed)| self.support.ahead(app, modes, used, uses, packed));
         let Some(ahead) = found else {
             log!(
                 "framegen-vulkan: first direct unavailable format={:?} requested={} mode={:?}",
@@ -578,6 +588,7 @@ impl Factory {
         if let Some(ahead) = ahead {
             let owner = Arc::make_mut(&mut owner);
             owner.first_slots = ahead.slots;
+            owner.packed = ahead.packed;
             owner.uses = ahead.uses;
         }
         let mut resources = Storage::default();
@@ -617,6 +628,8 @@ impl Factory {
         if let Some(Ahead { count, uses, .. }) = ahead {
             let path = if !uses.draws {
                 "none"
+            } else if owner.packed {
+                "packed-capable"
             } else if crate::copy::converts(app.image_format) {
                 "blit"
             } else {

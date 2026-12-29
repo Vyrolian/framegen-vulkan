@@ -38,12 +38,22 @@ void main(){
     copyOld=texelFetch(usampler2D(sourcesSince,pointSampler),ivec2(0),0).r!=1u
         || (imageLoad(tiles,ivec2(gl_WorkGroupID.xy)).r&4u)!=0u;
 #endif
-    // Initialize every projected source pixel while its colour is
-    // already resident. Inference overwrites only supported HUD tiles.
+#ifdef HIGH_PRECISION
+    // Issue the four pairs of wide reads together before writing either image.
     for(int k=0;k<4;k++){
         ivec2 p=quadOrigin()+corner(k);
         a[k]=readSource(0,p);
         b[k]=readSource(1,p);
+    }
+#endif
+    // Initialize every projected source pixel while its colour is
+    // already resident. Inference overwrites only supported HUD tiles.
+    for(int k=0;k<4;k++){
+        ivec2 p=quadOrigin()+corner(k);
+#ifndef HIGH_PRECISION
+        a[k]=readSource(0,p);
+        b[k]=readSource(1,p);
+#endif
         if(copyOld)imageStore(cleanA,p,vec4(stored(a[k]),0.));
         imageStore(cleanB,p,vec4(stored(b[k]),1.));
         float d=maximum(abs(a[k]-b[k]));

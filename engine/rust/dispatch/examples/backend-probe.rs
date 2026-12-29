@@ -515,6 +515,7 @@ fn main() -> Result<(), Status> {
     let options = Options {
         encoding,
         packed_sources: None,
+        packed_output: false,
         shader_float16: fp16,
         allow_fp16: fp16,
         algorithm,

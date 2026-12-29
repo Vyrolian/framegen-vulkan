@@ -136,14 +136,15 @@ impl Setup {
         }
     }
 
-    /// Check the exchange and choose an optional packed input format.
+    /// Choose packed sources and, independently of lower image availability,
+    /// check the private destination format for the same exchange.
     fn check(
         &self,
         factory: &Factory,
         color: Color,
         extent: vk::Extent2D,
         sleet: bool,
-    ) -> Result<Option<vk::Format>> {
+    ) -> Result<(Option<vk::Format>, bool)> {
         // SAFETY: both queries belong to this physical device's instance. The
         // array holds the count that it is given.
         let families = unsafe {
@@ -163,6 +164,7 @@ impl Setup {
         let plain = color.encoding.format();
         let (exchange, flags) = crate::copy::exchange(color.format, plain);
         let mut packed = None;
+        let mut output = false;
         for format in [color.format, exchange, plain] {
             let mut props = vk::FormatProperties::default();
             // SAFETY: as above.
@@ -188,6 +190,26 @@ impl Setup {
                     Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {}
                     Err(error) => return Err(error),
                 }
+                if packed.is_some()
+                    && color.packed_output()
+                    && factory.split().is_some()
+                    && (!factory.uses.draws || factory.packed)
+                    && props
+                        .optimal_tiling_features
+                        .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+                {
+                    match factory.support.check_image(
+                        format,
+                        extent,
+                        1,
+                        Usage::STORAGE | Usage::TRANSFER_SRC,
+                        vk::ImageCreateFlags::empty(),
+                    ) {
+                        Ok(()) => output = true,
+                        Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
             }
         }
         for transfer in [Usage::TRANSFER_DST, Usage::TRANSFER_SRC] {
@@ -202,7 +224,7 @@ impl Setup {
                 flags,
             )?;
         }
-        Ok(packed)
+        Ok((packed, output))
     }
 }
 
@@ -265,6 +287,7 @@ pub(super) struct Generator {
     images: Vec<vk::Image>,
     /// Chosen at allocation, also for a deferred first attachment.
     packed_sources: Option<vk::Format>,
+    packed_output: bool,
     /// The outputs in the display's format, if the generator writes another.
     converted: Vec<vk::Image>,
     sources: [Source; super::BATCHES],
@@ -358,7 +381,8 @@ impl Generator {
         eager: Option<Algorithm<'_>>,
     ) -> Result<()> {
         self.continuous = setup.continuous;
-        self.packed_sources = setup.check(factory, color, extent, resources.optical_flow)?;
+        (self.packed_sources, self.packed_output) =
+            setup.check(factory, color, extent, resources.optical_flow)?;
         // An uncapped source on an even grid holds an output for about
         // one source interval more. Elsewhere, a deeper queue only adds
         // delay after a hitch.
@@ -371,7 +395,8 @@ impl Generator {
         let (format, flags) = crate::copy::exchange(color.format, color.encoding.format());
         // Copies on a compute queue only move bytes, so there the generator's
         // queue converts first. One set of raw outputs is then enough.
-        let convert = factory.split().is_some() && crate::copy::converts(color.format);
+        let convert =
+            !self.packed_output && factory.split().is_some() && crate::copy::converts(color.format);
         let sets = if convert { 1 } else { self.sets };
         self.exchange_images(factory, format, flags, extent, sets)?;
         if convert {
@@ -429,7 +454,12 @@ impl Generator {
             }
             None => desc.usage(both | Usage::TRANSFER_DST),
         };
-        let output = desc.usage(both | Usage::TRANSFER_SRC);
+        let output = if self.packed_output {
+            image(vk::Format::A2B10G10R10_UNORM_PACK32, extent, families)
+                .usage(Usage::STORAGE | Usage::TRANSFER_SRC)
+        } else {
+            desc.usage(both | Usage::TRANSFER_SRC)
+        };
         for i in 0..2 + self.capacity * sets {
             let desc = if i < 2 { source } else { output };
             // SAFETY: the setup checked this format, extent and usage. The
@@ -517,6 +547,7 @@ impl Generator {
         let options = Options {
             encoding: color.encoding,
             packed_sources: self.packed_sources,
+            packed_output: self.packed_output,
             shader_float16: fp16,
             allow_fp16: fp16,
             algorithm,
@@ -557,12 +588,12 @@ impl Generator {
             // SAFETY: the same exchange owns the ordinary private destinations.
             unsafe { backend::attach(&request, options) }
         })?;
-        log!("framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={}",
+        log!("framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={} packed_output={}",
             color.encoding,
             fp16,
             matches!(options.algorithm, Algorithm::Lossless(_)),
             if factory.families.caller { "caller" } else { "private" },
-            factory.private.copies());
+            factory.private.copies(), self.packed_output);
         if self.first.is_some() {
             log!(
                 "framegen-vulkan: first-direct backend={} conversion={} capacity={}",

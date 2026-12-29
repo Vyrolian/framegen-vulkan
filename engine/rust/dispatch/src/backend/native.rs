@@ -153,8 +153,14 @@ unsafe fn open_flow(
     let started = std::time::Instant::now();
     let model = flow::Model::select(support, |name| std::env::var(name).ok());
     let half = options.allow_fp16;
-    let prepared = match flow::prepare_direct(exchange, model, half, direct, options.packed_sources)
-    {
+    let prepared = match flow::prepare_direct(
+        exchange,
+        model,
+        half,
+        direct,
+        options.packed_sources,
+        options.packed_output,
+    ) {
         Ok(prepared) => prepared,
         Err(error) => {
             log!("framegen-vulkan: no native optical flow ({error})");

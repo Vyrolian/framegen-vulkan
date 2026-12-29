@@ -6,6 +6,8 @@ This chapter defines what the renderer reports about itself. None of it may chan
 
 Everything goes to standard error with the prefix `framegen-vulkan:`. At the start of each swapchain the log names the output route with its queue families and format. The model, precision and setup time appear when the [generator opens](generation.md#starting-the-generator). A discarded resize can therefore have a route without a model line. The log also reports cap changes, profile edits, generator replacements and failures. Nothing is logged per frame.
 
+On HDR10 the first direct request can report `path=packed-capable` when lower images allow packed storage. The generator's attachment reports `packed_output=true` when it actually selects that output format. Compatibility mode can use packed private outputs without requesting any extra screen images.
+
 The first packet sent to the output worker reports the compute transfer format, dimensions and byte count if it uses a transfer buffer. During a resize, the layer skips empty output and generation summaries for unused swapchains. Retirement checks and error reporting still run.
 
 On a batch failure, `copies` counts worker copies and `handed` counts screen images handed over from bookings, including generated images. Neither is a source frame number. A failed placement timeline wait logs `step=timeline` with its slot and value. Failure to wait for or reset a previous presentation fence logs `step=present-wait` or `step=present-reset` with its slot and image. A failed source release after handoff reports `operation=real-placed-release`. These identify where an error surfaced. A device loss may have begun earlier.

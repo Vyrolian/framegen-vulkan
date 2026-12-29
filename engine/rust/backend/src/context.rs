@@ -153,7 +153,7 @@ impl Context {
 
     /// # Safety
     /// The exchange and direct images must match the graph and remain live
-    /// until close. Direct storage views use the exchange's encoding format.
+    /// until close. Direct storage views use the graph's output format.
     pub(crate) unsafe fn open_direct<P: Copy + Eq + Hash>(
         exchange: &Exchange<'_>,
         graph: &Graph<P>,

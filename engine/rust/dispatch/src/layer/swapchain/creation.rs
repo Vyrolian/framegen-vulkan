@@ -33,6 +33,8 @@ struct Attempt {
     timed: bool,
     /// Images for drawing directly, on top of the application's count.
     first: bool,
+    /// Allow requesting storage on a packed HDR10 screen image.
+    packed: bool,
     /// Otherwise the application gets the driver's own swapchain.
     managed: bool,
     old: vk::SwapchainKHR,
@@ -44,6 +46,8 @@ struct Tried {
     uncompressed: bool,
     /// More images, or a usage for drawing into them.
     ahead: bool,
+    /// Optional storage beyond what the game requested.
+    packed: bool,
     timed: bool,
     /// On the DMA-BUF route.
     direct: bool,
@@ -56,19 +60,24 @@ impl Attempt {
     /// thing is left out, the route last. Only the failed call may name the old
     /// swapchain, because it has retired it.
     fn refused(&mut self, error: Status, tried: &Tried, fresh: impl FnOnce() -> bool) -> bool {
+        let smaller_usage = matches!(
+            error,
+            Status::ERROR_INITIALIZATION_FAILED
+                | Status::ERROR_FORMAT_NOT_SUPPORTED
+                | Status::ERROR_FEATURE_NOT_PRESENT
+                | Status::ERROR_OUT_OF_DEVICE_MEMORY
+        );
+        if tried.packed && smaller_usage {
+            self.packed = false;
+            self.old = vk::SwapchainKHR::null();
+            log!("framegen-vulkan: packed HDR10 storage rejected ({error:?}), retrying with blit");
+            return true;
+        }
         if tried.uncompressed && self.retry_compute_copy(error) {
             log!("framegen-vulkan: uncompressed swapchain rejected ({error:?}), retrying with compute copies");
             return true;
         }
-        if tried.ahead
-            && matches!(
-                error,
-                Status::ERROR_INITIALIZATION_FAILED
-                    | Status::ERROR_FORMAT_NOT_SUPPORTED
-                    | Status::ERROR_FEATURE_NOT_PRESENT
-                    | Status::ERROR_OUT_OF_DEVICE_MEMORY
-            )
-        {
+        if tried.ahead && smaller_usage {
             self.first = false;
             self.old = vk::SwapchainKHR::null();
             log!(
@@ -240,6 +249,7 @@ pub(super) unsafe extern "system" fn create(
                 allow: Allow::new(),
                 timed: true,
                 first: true,
+                packed: true,
                 managed: true,
                 old,
             };
@@ -265,7 +275,7 @@ pub(super) unsafe extern "system" fn create(
                 }
                 let first = match (&prepared, &factory) {
                     (Ok(Some((_, modes))), Some(factory)) if attempt.first => {
-                        factory.first_request(state, app, modes)
+                        factory.first_request(state, app, modes, attempt.packed)
                     }
                     _ => None,
                 };
@@ -298,6 +308,8 @@ pub(super) unsafe extern "system" fn create(
                     };
                     let tried = Tried {
                         uncompressed,
+                        packed: first.is_some_and(|ahead| ahead.packed)
+                            && !stock.1.contains(vk::ImageUsageFlags::STORAGE),
                         ahead: first.is_some_and(|ahead| (ahead.count, ahead.usage) != stock),
                         timed: stage.is_some(),
                         direct,
@@ -355,6 +367,7 @@ pub(super) unsafe extern "system" fn create(
 fn a_swapchain_that_does_not_fit_gets_smaller_until_it_is_native() {
     use Status as S;
     let start = || Attempt {
+        packed: true,
         allow: Allow::new(),
         timed: true,
         first: true,
@@ -389,6 +402,7 @@ fn a_swapchain_that_does_not_fit_gets_smaller_until_it_is_native() {
 fn a_refused_request_leaves_out_one_thing_at_a_time_and_the_route_last() {
     use Status as S;
     let mut attempt = Attempt {
+        packed: true,
         allow: Allow::new(),
         timed: true,
         first: true,
@@ -399,12 +413,17 @@ fn a_refused_request_leaves_out_one_thing_at_a_time_and_the_route_last() {
     let left = |a: &Attempt| Tried {
         uncompressed: a.allow.separate_copy,
         ahead: a.first,
+        packed: a.packed,
         timed: a.timed,
         direct: false,
         unadvertised: a.allow.compute,
     };
     attempt.allow.separate_copy = true;
     attempt.allow.compute = true;
+    // Losing optional HDR storage must not lose transfers or reservations.
+    assert!(attempt.refused(S::ERROR_FORMAT_NOT_SUPPORTED, &left(&attempt), || panic!()));
+    assert_eq!(attempt.old, vk::SwapchainKHR::null());
+    assert!(!attempt.packed && attempt.allow.separate_copy && attempt.first && attempt.timed);
     let mut seen = Vec::new();
     while attempt.refused(S::ERROR_INITIALIZATION_FAILED, &left(&attempt), || {
         assert!(seen.len() >= 3, "surface locked during an option retry");

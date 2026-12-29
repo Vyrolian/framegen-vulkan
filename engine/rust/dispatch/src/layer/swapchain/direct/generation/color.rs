@@ -13,6 +13,11 @@ pub(in crate::layer::swapchain::direct) struct Color {
 }
 
 impl Color {
+    /// The shader's rgb10_a2 qualifier matches only this channel order.
+    pub(in crate::layer::swapchain::direct) fn packed_output(self) -> bool {
+        self.encoding == Encoding::Hdr10Pq && self.format == Format::A2B10G10R10_UNORM_PACK32
+    }
+
     /// Only Sleet samples the HDR10 originals without writing them.
     pub(super) fn packed_sources(self, sleet: bool, features: vk::FormatFeatureFlags) -> bool {
         use vk::FormatFeatureFlags as Features;
@@ -75,6 +80,10 @@ mod tests {
                 .image_color_space(Space::HDR10_ST2084_EXT);
             let hdr = Color::classify(&app, false).unwrap();
             assert!(hdr.packed_sources(true, all));
+            assert_eq!(
+                hdr.packed_output(),
+                format == Format::A2B10G10R10_UNORM_PACK32
+            );
             assert!(!hdr.packed_sources(false, all));
             for missing in [
                 Features::SAMPLED_IMAGE,
@@ -86,6 +95,7 @@ mod tests {
             let sdr =
                 Color::classify(&app.image_color_space(Space::SRGB_NONLINEAR), false).unwrap();
             assert!(!sdr.packed_sources(true, all));
+            assert!(!sdr.packed_output());
         }
     }
 

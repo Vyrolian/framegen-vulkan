@@ -51,6 +51,8 @@ pub struct Options<'a> {
     pub encoding: Encoding,
     /// An alternative format for Sleet's two sampled HDR10 inputs only.
     pub packed_sources: Option<vk::Format>,
+    /// All destinations are writable A2B10G10R10 views.
+    pub packed_output: bool,
     /// Feature enabled on the borrowed device, independent of profile intent.
     pub shader_float16: bool,
     pub allow_fp16: bool,
@@ -64,6 +66,13 @@ impl Options<'_> {
     fn check(&self) -> Result<(), Status> {
         if self.allow_fp16 && !self.shader_float16 {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
+        }
+        if self.packed_output
+            && (self.encoding != Encoding::Hdr10Pq
+                || self.packed_sources != Some(vk::Format::A2B10G10R10_UNORM_PACK32)
+                || !self.converted.is_empty())
+        {
+            return Err(Status::ERROR_FORMAT_NOT_SUPPORTED);
         }
         if let Algorithm::Lossless(path) = self.algorithm {
             if self.packed_sources.is_some() {
@@ -82,6 +91,8 @@ impl Options<'_> {
 /// Supply matching device handles, resolvers, synchronized queue and family, exchange images
 /// in `options.encoding.format()` and a zero timeline. When `packed_sources`
 /// is set, both sources use that format and support filtered sampling.
+/// With packed_output, private and direct destinations use that format too
+/// and support storage writes.
 /// Set shader_float16 only if enabled at device creation. Keep resources live through close
 /// after GPU completion. Any DLL path is needed only during this call.
 pub unsafe fn attach(info: &Attach, options: Options<'_>) -> Result<Context, Status> {
@@ -229,6 +240,7 @@ mod tests {
     const CONTROL: Options<'static> = Options {
         encoding: Encoding::Sdr8,
         packed_sources: None,
+        packed_output: false,
         shader_float16: false,
         allow_fp16: false,
         algorithm: Algorithm::OpticalFlow {

@@ -84,6 +84,8 @@ impl Model {
 struct Settings {
     extent: vk::Extent2D,
     encoding: Encoding,
+    /// Finish in an A2B10G10R10 storage view.
+    packed_output: bool,
     /// Use the 16-bit variants, where a shader has one.
     half: bool,
     /// Every image any output set can receive, and how many a set has.
@@ -178,22 +180,30 @@ pub struct Prepared {
 
 /// Needs no device. Fails if this build lacks a shader of the model.
 pub fn prepare(exchange: &Exchange<'_>, model: Model, half: bool) -> Result<Prepared> {
-    prepare_direct(exchange, model, half, &[], None)
+    prepare_direct(exchange, model, half, &[], None, false)
 }
 
 /// Also record a variant of the first output for each of these images.
 /// If the normal path converts the picture, direct the same blit to the
 /// acquired image. Otherwise Sleet writes the image itself. The two sampled
 /// sources may keep the game's HDR10 format independently of the outputs.
+/// Packed output requires A2B10G10R10 storage images for all destinations.
 pub fn prepare_direct(
     exchange: &Exchange<'_>,
     model: Model,
     half: bool,
     direct: &[vk::Image],
     packed_sources: Option<vk::Format>,
+    packed_output: bool,
 ) -> Result<Prepared> {
     if direct.len() > 64 || direct.contains(&vk::Image::null()) {
         return Err(Error::new("invalid direct output images"));
+    }
+    if packed_output
+        && (packed_sources != Some(vk::Format::A2B10G10R10_UNORM_PACK32)
+            || !exchange.converted.is_empty())
+    {
+        return Err(Error::new("invalid packed HDR10 output"));
     }
     let storage = if exchange.converted.is_empty() {
         direct.len()
@@ -205,6 +215,7 @@ pub fn prepare_direct(
             extent: exchange.extent,
             encoding: exchange.encoding,
             half: model.half(half),
+            packed_output,
             destinations: exchange.destinations.len() + storage,
             outputs: exchange.outputs.max(1),
         },
@@ -243,7 +254,7 @@ fn packed_hdr10(
     {
         return Err(Error::new("invalid packed HDR10 sources"));
     }
-    // The originals are only sampled. Cleaning and synthesis still need
+    // The originals are only sampled. Cleaning and HUD backgrounds need
     // 16-bit floats, including the alpha channel used by the HUD passes.
     for source in &mut graph.images[..2] {
         source.format = format;
@@ -257,7 +268,8 @@ impl Prepared {
     /// # Safety
     /// The exchange must be the prepared one and meet its documented contract
     /// until the context closes. Both sources must match the packed format
-    /// when specified and support filtered sampling. The device must have
+    /// when specified and support filtered sampling. With packed output,
+    /// all destinations must support A2B10G10R10 storage writes. The device must have
     /// every feature that the model and its precision need. Direct images
     /// must stay live and match
     /// the extent, device, family access and format of the normal outputs.

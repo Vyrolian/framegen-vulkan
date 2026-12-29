@@ -10,14 +10,18 @@ What the optical flow shaders calculate is defined by their GLSL sources in `eng
 | --- | --- |
 | Sources | Two images. The n-th source goes to image `n mod 2`, counted from zero |
 | Destinations | `sets × capacity` images. Set `s` has the images `s·capacity` to `s·capacity + capacity - 1` |
-| Format | RGBA8 UNORM for 8 bit SDR, otherwise RGBA16 float, with the packed HDR10 source option below |
+| Format | RGBA8 UNORM for 8 bit SDR, otherwise RGBA16 float, with the packed HDR10 options below |
 | Timeline | One semaphore, zero at the start, shared with the source copies |
 | Queue family | Every submission names its queue, always of this family |
 | Shader cache | A file path, optional |
 
 Sources and destinations are in `GENERAL` whenever the generator's work starts, and it leaves them there. It overwrites the destinations completely.
 
-**HDR10 source images.** Sleet can sample both originals directly in the game's A2B10G10R10 or A2R10G10B10 UNORM format. The layer checks optimal tiling, blit destination support, linear filtering and image support at the requested size with sampled and transfer destination usage. Without that support it uses RGBA16 float. The exchange retains this choice through deferred attachment. Sleet never binds an original for storage. Cleaned images and synthesis stay in RGBA16 float, including the alpha channel used by the interface passes. Sampling the original 10-bit values avoids rounding them to half floats before filtering, so the generated pixels can differ. The DLL model, scRGB and SDR keep their existing formats.
+**HDR10 source images.** Sleet can sample both originals directly in the game's A2B10G10R10 or A2R10G10B10 UNORM format. The layer checks optimal tiling, blit destination support, linear filtering and image support at the requested size with sampled and transfer destination usage. Without that support it uses RGBA16 float. The exchange retains this choice through deferred attachment. Sleet never binds an original for storage. Cleaned images stay in RGBA16 float, including the alpha channel used by the interface passes. Sampling the original 10-bit values avoids rounding them to half floats before filtering, so the generated pixels can differ. The DLL model, scRGB and SDR keep their existing formats.
+
+**HDR10 output images.** On routes that copy between queue families, Sleet can also write A2B10G10R10 UNORM directly. This requires the packed source option, optimal storage support, and a private image of the requested extent with storage and transfer source usage. When drawing into a lower image, [swapchain creation](swapchain.md#creating-the-lower-swapchain) must also have secured storage usage there. All destinations of an exchange use the same path. A2R10G10B10 has a different channel order from the shader's `rgb10_a2` and keeps the conversion blit.
+
+The `_packed` synthesis passes read the same tile flags as `hud_restore`. Each pixel outside a selected 32×32 tile goes straight to the destination. On a selected tile, synthesis stores the background in RGBA16 float. Restoration samples that background, applies the usual interface calculation and writes the packed pixel once. On a scene cut it can select an original instead. Outputs finish in order and reuse one full-size floating-point background. No pass reads a packed destination.
 
 ## Starting the generator
 
@@ -134,7 +138,7 @@ The model works at every size and in every encoding on the game's own pictures. 
 - *`full_fit_sdr8`* takes its colour samples from single pixels.
 - *The synthesis* always runs 40×90 workgroups of 64×16 units, since the grids that a workgroup shares have fixed distances in units. Each draws the pixels whose centres lie inside its area. The first one along an axis with `start` units is `(2 · start · width + 2559) / 5120` in whole numbers, and the same with 1439 and 2880 for the height. They are drawn in blocks of 2×2, one per invocation, in rows from the first pixel on. A smaller picture leaves invocations idle, and a larger one takes several rounds. At 2560×1440 there is exactly one block for each invocation, in subgroup order for the full model’s 4×4 cells. At other sizes the full model uses a local value when any quadrant needed for the boundary mean is inactive. What the four pixels of a block share, such as the four motion vertices around them, is looked up at the block's centre. A block can reach past those vertices by half a pixel, where the weights are limited to 0 and 1.
 
-**Pictures of more than 8 bits.** The cleaned sources then have 16-bit floats instead of RGBA8, and the passes that write them or the output use their `_high` variant. Some GPUs cut a value off when they store it with 16 bits, so these variants first round it to the nearest value that 16 bits can hold. A still picture then comes back exactly in 10-bit SDR.
+**Pictures of more than 8 bits.** The cleaned sources then have 16-bit floats instead of RGBA8, and passes writing pictures use their `_high` variant or the packed HDR10 finish described above. The detector issues the four pairs of source reads for a 2×2 block before storing its cleaned pixels. Some GPUs cut a value off when they store it with 16 bits, so these variants first round it to the nearest value that 16 bits can hold. A still picture then comes back exactly in 10-bit SDR.
 
 **HDR.** Light has no upper end there, and the thresholds were chosen for SDR. Every pass sends a colour that it reads from a source through a curve: with `n` in nits a channel becomes `sign(n)·(|n| / (|n| + 200))^(1/2.2)`. Dark and ordinary tones then look as in SDR, 200 nits come out at 0.73 and 1000 nits at 0.92. Motion tracking and stroke detection apply it to the original samples, including gathers. The cleaned sources hold such values. The interface network also limits floating-point SDR inputs to the range from zero to one and keeps the sign of scRGB colours. The synthesis and `hud_restore` turn what they write back into the encoding of the game. An unchanged HDR10 colour comes back as the same step of 10 bits up to about 3000 nits, and within three steps above that.
 
@@ -169,8 +173,8 @@ The motion comes from a tile search that goes from L6 down to L2.
 | | `synth_select`, together with `fit_vertices`, fast model only | Scene class, side panels | Group counts for the parts of the synthesis |
 | | `relight` | Sources, dense and competing motion, position | Exposure and fixed marks, in the same image |
 | | `check_vertices`, fast model only | L1 and detail of both, dense and competing motion, interface flags, position | The same image: better motion, and how well it matches |
-| Finish | `synth_…` | Cleaned sources, all motion, vertices | Destination |
-| | `hud_restore` | Sources, flags, cleaned sources, scene decision, position | The same, interface put back |
+| Finish | `synth_…` | Cleaned sources, all motion, vertices, tile flags for packed output | Destination and any floating-point background |
+| | `hud_restore` | Sources, flags, cleaned sources, scene decision, position, background | Destination with interface restored |
 
 - `coarse_scale` and `half_search` alternate, from L6 down to L2. They are described [below](#the-tile-search).
 - The coarse levels are small and each waits for the one before, so they leave much of the GPU unused. The passes that need no motion run beside them. They must keep their own order, and no pass may write an image that another pass beside it touches.

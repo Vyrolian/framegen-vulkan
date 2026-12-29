@@ -15,6 +15,7 @@ fn settings(width: u32, height: u32, encoding: Encoding, outputs: usize) -> Sett
         extent: extent(width, height),
         encoding,
         half: false,
+        packed_output: false,
         destinations: 3 * outputs,
         outputs,
     }
@@ -60,6 +61,40 @@ fn every_graph_is_ordered_and_matches_its_shaders() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn packed_outputs_share_one_float_background_and_never_read_the_destination() {
+    for fast in [false, true] {
+        for outputs in 1..=4 {
+            let settings = Settings {
+                packed_output: true,
+                ..settings(1247, 701, Encoding::Hdr10Pq, outputs)
+            };
+            check(&settings, fast, true);
+            let mut graph = sleet::build(&settings, fast, true).unwrap();
+            let format = vk::Format::A2B10G10R10_UNORM_PACK32;
+            packed_hdr10(&mut graph, settings.encoding, format).unwrap();
+            crate::graph::tests::check(&graph);
+            let end = 2 + settings.destinations;
+            assert!(graph.images[..end].iter().all(|i| i.format == format));
+            let mut background = None;
+            for pass in &graph.passes {
+                assert!(pass.sampled.iter().all(|i| !(2..end).contains(i)));
+                if pass.storage.iter().any(|i| (2..end).contains(i)) {
+                    assert!(pass.program.ends_with("_packed"));
+                    let image = if pass.program == "hud_restore_packed" {
+                        pass.sampled[6]
+                    } else {
+                        pass.storage[1]
+                    };
+                    assert_eq!(graph.images[image].format, HIGH);
+                    assert_eq!(*background.get_or_insert(image), image);
+                }
+            }
+            assert!(background.is_some());
         }
     }
 }

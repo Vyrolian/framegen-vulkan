@@ -102,6 +102,7 @@ pub(in crate::layer::swapchain) struct Ahead {
     pub usage: vk::ImageUsageFlags,
     pub slots: usize,
     pub uses: Uses,
+    pub packed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

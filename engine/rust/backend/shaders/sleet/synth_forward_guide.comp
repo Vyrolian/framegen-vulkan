@@ -29,8 +29,22 @@ layout(binding=35) uniform texture2D competingMotionTexture;
 #define competingMotion sampler2D(competingMotionTexture,linearEdge)
 layout(binding=36) uniform texture2D relightTexture;
 #define relightField sampler2D(relightTexture,nearestEdge)
+#ifdef PACKED_OUTPUT
+layout(binding=37) uniform utexture2D interfaceTiles;
+layout(binding=48,rgb10_a2) uniform writeonly image2D result;
+layout(binding=49,rgba16f) uniform writeonly image2D under;
+void draw(ivec2 q,vec3 c){
+    // Match selected() in hud_inputs.glsl. Only those tiles need another
+    // pass, and their background must stay at the original precision.
+    vec4 finalC=vec4(stored(fromCurve(c)),1.);
+    uint flags=texelFetch(usampler2D(interfaceTiles,nearestEdge),q/32,0).x;
+    if((flags&4u)!=0u)imageStore(under,q,finalC);
+    else imageStore(result,q,finalC);
+}
+#else
 layout(binding=48,PICTURE) uniform writeonly image2D result;
 void draw(ivec2 q,vec3 c){imageStore(result,q,vec4(stored(fromCurve(c)),1.));}
+#endif
 #include "reconstruction.glsl"
 
 // The coarse map pools four adjacent 8x8 cells per horizontal run.

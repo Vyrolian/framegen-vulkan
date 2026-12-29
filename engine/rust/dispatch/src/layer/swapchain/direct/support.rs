@@ -302,9 +302,12 @@ impl Queries {
         modes: &[vk::PresentModeKHR],
         used: vk::PresentModeKHR,
         uses: Uses,
+        packed: bool,
     ) -> Option<Ahead> {
         let count = app.min_image_count;
-        let usage = if uses.draws {
+        let usage = if packed {
+            app.image_usage | Usage::TRANSFER_DST | Usage::STORAGE
+        } else if uses.draws {
             first_image_usage(app.image_format, app.image_usage)?
         } else {
             app.image_usage | Usage::TRANSFER_DST
@@ -349,6 +352,8 @@ impl Queries {
         unsafe { self.formats?(self.physical, app.image_format, &mut props) };
         let need = if !uses.draws {
             vk::FormatFeatureFlags::TRANSFER_DST
+        } else if packed {
+            vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::BLIT_DST
         } else if crate::copy::converts(app.image_format) {
             vk::FormatFeatureFlags::BLIT_DST
         } else {
@@ -375,6 +380,7 @@ impl Queries {
             usage,
             slots,
             uses,
+            packed,
         })
     }
 

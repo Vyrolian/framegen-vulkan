@@ -11,6 +11,8 @@
 //! pair, without the uploads.
 //! hdr10 takes RGBA16F. hdr10-abgr and hdr10-argb take the Vulkan packed
 //! A2B10G10R10 and A2R10G10B10 UNORM inputs. All three return RGBA16F.
+//! hdr10-blit and hdr10-packed return A2B10G10R10 from the same packed
+//! input, using the conversion blit or the packed output shaders.
 //! FGVK_FLOW_OVERRIDE names a folder with NAME.spv files to use instead of
 //! the embedded shaders.
 #[path = "support/gpu.rs"]
@@ -39,12 +41,14 @@ fn main() {
         width: width.parse().unwrap(),
         height: height.parse().unwrap(),
     };
+    let packed_output = encoding == "hdr10-packed";
+    let blit = encoding == "hdr10-blit";
     let (encoding, packed) = match encoding.as_str() {
         "sdr" => (Encoding::Sdr8, None),
         "sdr-high" => (Encoding::SdrHighPrecision, None),
         "scrgb" => (Encoding::ScRgbLinear, None),
         "hdr10" => (Encoding::Hdr10Pq, None),
-        "hdr10-abgr" => (
+        "hdr10-abgr" | "hdr10-blit" | "hdr10-packed" => (
             Encoding::Hdr10Pq,
             Some(vk::Format::A2B10G10R10_UNORM_PACK32),
         ),
@@ -67,7 +71,12 @@ fn main() {
 
     let gpu = Gpu::open(extent, fp16, sleet);
     let d = &gpu.device;
-    let texel = if encoding == Encoding::Sdr8 { 4 } else { 8 };
+    let output = vk::Format::A2B10G10R10_UNORM_PACK32;
+    let texel = if encoding == Encoding::Sdr8 || blit || packed_output {
+        4
+    } else {
+        8
+    };
     let pixels = extent.width as usize * extent.height as usize;
     let bytes = pixels * texel;
     let input_bytes = if packed.is_some() { pixels * 4 } else { bytes };
@@ -85,8 +94,17 @@ fn main() {
         let timeline = d.create_semaphore(&info, None).unwrap();
         let source = packed.unwrap_or(encoding.format());
         let sources = [(); 2].map(|()| gpu.image(source, Usage::SAMPLED | Usage::TRANSFER_DST));
+        let target = if packed_output {
+            output
+        } else {
+            encoding.format()
+        };
+        let converted: Vec<_> = (0..if blit { outputs } else { 0 })
+            .map(|_| gpu.image(output, Usage::TRANSFER_SRC | Usage::TRANSFER_DST))
+            .collect();
+        let lower: Vec<_> = converted.iter().map(|d| d.0).collect();
         let destinations: Vec<_> = (0..outputs)
-            .map(|_| gpu.image(encoding.format(), Usage::STORAGE | Usage::TRANSFER_SRC))
+            .map(|_| gpu.image(target, Usage::STORAGE | Usage::TRANSFER_SRC))
             .collect();
         let upload = gpu.buffer(input_bytes);
         let readback = gpu.buffer(bytes * outputs);
@@ -99,7 +117,7 @@ fn main() {
             sources: sources.map(|s| s.0),
             destinations: &images,
             outputs,
-            converted: &[],
+            converted: &lower,
             timeline,
             extent,
             encoding,
@@ -107,7 +125,9 @@ fn main() {
         };
         let variable = |name: &str| std::env::var(name).ok();
         let model = Model::select(gpu.sleet, variable);
-        let prepared = flow::prepare_direct(&exchange, model, fp16, &[], packed).expect("model");
+        let images = if blit { &lower } else { &images };
+        let prepared = flow::prepare_direct(&exchange, model, fp16, &[], packed, packed_output)
+            .expect("model");
         let mut context = prepared.open(&exchange).expect("context");
         eprintln!(
             "framegen-vulkan: optical flow: {}",
@@ -231,7 +251,7 @@ fn main() {
         drop(context);
         d.destroy_query_pool(marks, None);
         d.destroy_semaphore(timeline, None);
-        for (image, memory) in sources.into_iter().chain(destinations) {
+        for (image, memory) in sources.into_iter().chain(destinations).chain(converted) {
             d.destroy_image(image, None);
             d.free_memory(memory, None);
         }

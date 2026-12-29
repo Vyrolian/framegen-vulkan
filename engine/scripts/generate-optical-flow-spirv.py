@@ -78,6 +78,13 @@ SHADERS += tuple(
     )
 )
 
+# Only synthesis and HUD restoration write the final HDR10 image.
+SHADERS += tuple(
+    (name.removesuffix("_high") + "_packed", source, (*defines, "PACKED_OUTPUT"))
+    for name, source, defines in SHADERS
+    if source in ("synth_forward_guide", "hud_restore") and name.endswith("_high")
+)
+
 
 def source_digest(source, defines):
     data = source.read_bytes()

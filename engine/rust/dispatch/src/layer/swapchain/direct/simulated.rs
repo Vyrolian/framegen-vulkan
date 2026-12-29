@@ -483,6 +483,7 @@ fn factory(copies: Copies) -> Factory {
             health: Default::default(),
             families,
             first_slots: 0,
+            packed: false,
             uses: Default::default(),
             claim: None,
             unadvertised: false,
