@@ -4,7 +4,7 @@
 //! It checks what the layer owes the driver: every binary signal has one wait,
 //! no fence is signaled twice, and every image is presented or given back.
 use super::{
-    first::First,
+    first::{First, Screens, Writer},
     output::Reply,
     storage::{Destination, Transition},
     support, *,
@@ -603,7 +603,6 @@ impl Screen {
                     device_drains: 0,
                     extent: EXTENT,
                     outstanding: None,
-                    unconsumed: false,
                     drain_fence: None,
                     interrupt: None,
                     modes: Vec::new(),
@@ -640,16 +639,17 @@ impl Screen {
         Ok(job)
     }
 
-    /// What the presenting thread does. Returns the bookings with an image.
-    fn stage(&mut self, job: &mut Job, real: bool) -> Result<[Option<usize>; 2]> {
+    /// What the presenting thread does.
+    fn stage(&mut self, job: &mut Job, real: bool) -> Result<Screens> {
         let d = &self.direct;
         let (owner, queue) = (&d.owner, d.owner.queues[0]);
         let Some(first) = &d.resources.first else {
-            return Ok([None; 2]);
+            return Ok(Screens::default());
         };
-        let mut booked = [None; 2];
+        let mut written = Screens::default();
         if owner.uses.draws {
-            if let Some((slot, output)) = first.claim(owner)? {
+            if let Some(claim) = first.claim(owner)? {
+                let output = claim.output;
                 let next = self.steps + 1;
                 let mut times = vk::TimelineSemaphoreSubmitInfo::default()
                     .signal_semaphore_values(slice::from_ref(&next));
@@ -661,24 +661,24 @@ impl Screen {
                 // SAFETY: a simulated submission that keeps nothing.
                 match unsafe { queue_submit(queue, 1, &info, vk::Fence::null()) } {
                     Status::SUCCESS => {
-                        first.submitted(slot);
+                        let by = Writer::Generator([0; 3]);
+                        written.generated = Some(first.written(claim, by));
                         self.steps = next;
-                        booked[0] = Some(slot);
                     }
                     LOST => return Err(LOST),
-                    _ => first.abandon(owner, slot)?,
+                    _ => first.abandon(owner, claim)?,
                 }
             }
         }
         if owner.uses.places && real {
             let source = (d.resources.sources[job.index() as usize], EXTENT);
             let after = (self.generator, self.steps);
-            if let Some((slot, point)) = first.place(owner, queue, source, after)? {
+            if let Some((image, point)) = first.place(owner, queue, source, after)? {
                 job.after_source(point);
-                booked[1] = Some(slot);
+                written.real = Some(image);
             }
         }
-        Ok(booked)
+        Ok(written)
     }
 
     fn present(&mut self, request: Request) -> Result<()> {
@@ -691,21 +691,24 @@ impl Screen {
     fn deliver(
         &mut self,
         job: &mut Option<Job>,
-        [drawn, placed]: [Option<usize>; 2],
+        mut written: Screens,
         [generated, real]: [bool; 2],
     ) -> Result<()> {
         if !real {
             // SAFETY: nothing else has read this source.
             unsafe { job.take().unwrap().release(&[], vk::Fence::null()) }.result()?;
         }
-        if let Some(slot) = drawn.filter(|_| generated) {
-            let request = self.direct.first_request(swapchain(), slot)?;
+        // A generated output that has no image needs a generator.
+        let generated = usize::from(generated && written.generated.is_some());
+        if generated == 1 {
+            let image = written.take(0, generated).unwrap();
+            let request = self.direct.written_request(swapchain(), image)?;
             self.fill()?;
             self.present(request)?;
         }
         if real {
-            let request = if let Some(slot) = placed {
-                let request = self.direct.placed_request(swapchain(), slot)?;
+            let request = if let Some(image) = written.take(generated, generated) {
+                let request = self.direct.written_request(swapchain(), image)?;
                 // SAFETY: the job waits for the copy that read the source.
                 let (status, _held) = unsafe { job.take().unwrap().release_held() };
                 status.result()?;
@@ -720,8 +723,8 @@ impl Screen {
             self.fill()?;
             self.present(request)?;
         }
-        if let Some(slot) = drawn.filter(|_| !generated) {
-            self.direct.skip_first(slot)?;
+        for image in [written.generated, written.real].into_iter().flatten() {
+            self.direct.skip(image)?;
         }
         Ok(())
     }
@@ -736,12 +739,12 @@ impl Screen {
 
     fn batch(&mut self, shown: [bool; 2]) -> Result<()> {
         let mut job = self.source()?;
-        let booked = match self.stage(&mut job, shown[1]) {
-            Ok(booked) => booked,
+        let written = match self.stage(&mut job, shown[1]) {
+            Ok(written) => written,
             Err(error) => return Err(self.direct.stop(error)),
         };
         let mut job = Some(job);
-        self.deliver(&mut job, booked, shown).map_err(|error| {
+        self.deliver(&mut job, written, shown).map_err(|error| {
             let error = self.direct.stop(error);
             if let Some(job) = job.take().filter(|_| error != LOST) {
                 // SAFETY: as above.

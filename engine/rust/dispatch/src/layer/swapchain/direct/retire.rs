@@ -4,8 +4,8 @@
 //! Proves that nothing uses a retired swapchain, then frees it. A failed
 //! proof keeps every object, because the GPU may still use them.
 use super::{
-    factory::Health, first, slice, vk, CopySlot, Direct, Lane, ReleaseImages, Result, State,
-    Status, FAILED, SLOTS, TIMEOUT, UNSUPPORTED,
+    factory::Health, first, slice, vk, CopySlot, Direct, Lane, Origin, Outstanding, ReleaseImages,
+    Result, State, Status, FAILED, SLOTS, TIMEOUT, UNSUPPORTED,
 };
 
 /// Everything that must end before the objects are freed. A lost device runs
@@ -176,8 +176,14 @@ impl Direct {
         release: Option<ReleaseImages>,
         handle: vk::SwapchainKHR,
     ) -> Result<()> {
-        let Some((slot, index)) = self.outstanding else {
+        let Some(Outstanding { index, origin }) = self.outstanding else {
             return Ok(());
+        };
+        let (slot, unconsumed) = match origin {
+            Origin::Acquisition(slot) => (slot, true),
+            Origin::Copy(slot) => (slot, false),
+            // `drain_first` has already given it back.
+            Origin::Booking => return Err(FAILED),
         };
         let d = &self.owner.device;
         // The acquire signal may have no queue consumer. Device idle alone
@@ -187,10 +193,10 @@ impl Direct {
         // SAFETY: the acquisition succeeded, and the worker that could have
         // used its signal joined. The image belongs to this swapchain.
         unsafe {
-            if !fenced && self.unconsumed {
+            if !fenced && unconsumed {
                 self.drain_acquired(slot)?;
             }
-            if fenced || self.unconsumed {
+            if fenced || unconsumed {
                 d.wait_for_fences(&[slot.ready], true, TIMEOUT)?;
             }
             if let Some(output) = &self.resources.direct {

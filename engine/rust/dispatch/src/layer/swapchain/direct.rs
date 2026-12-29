@@ -82,6 +82,24 @@ enum Interrupt {
     ProviderSubmit,
 }
 
+/// The lower image that the worker has, until a present takes it.
+#[derive(Clone, Copy)]
+struct Outstanding {
+    index: u32,
+    origin: Origin,
+}
+
+/// What an outstanding image still waits for if it is never presented.
+#[derive(Clone, Copy)]
+enum Origin {
+    /// The acquisition in this copy slot, which no accepted copy waits on yet.
+    Acquisition(usize),
+    /// The accepted copy of this slot.
+    Copy(usize),
+    /// Written on the application's queue. Only the image's own signal is left.
+    Booking,
+}
+
 pub(super) struct Direct {
     trace: Option<crate::layer::surface::Trace>,
     sampler: Option<crate::layer::surface::Sampler>,
@@ -96,9 +114,7 @@ pub(super) struct Direct {
     queue_drains: u64,
     device_drains: u64,
     extent: vk::Extent2D,
-    outstanding: Option<(usize, u32)>,
-    // No accepted copy waits on the outstanding acquisition yet.
-    unconsumed: bool,
+    outstanding: Option<Outstanding>,
     drain_fence: Option<vk::Fence>,
     interrupt: Option<Interrupt>,
     modes: Vec<vk::PresentModeKHR>,
@@ -396,8 +412,10 @@ impl Direct {
         if !matches!(status, Status::SUCCESS | Status::SUBOPTIMAL_KHR) {
             return Err(status);
         }
-        self.outstanding = Some((number, index));
-        self.unconsumed = true;
+        self.outstanding = Some(Outstanding {
+            index,
+            origin: Origin::Acquisition(number),
+        });
         if let Some(trace) = &mut self.trace {
             trace.copy_acquired();
         }
@@ -486,8 +504,11 @@ impl Direct {
         copied: vk::Semaphore,
         suboptimal: bool,
     ) -> Result<(Request, bool)> {
+        self.outstanding = Some(Outstanding {
+            index,
+            origin: Origin::Copy(slot_for(self.copies)),
+        });
         self.copies += 1;
-        self.unconsumed = false;
         let copied = if let Some(finish) = &self.resources.targets[index as usize].finish {
             let submit = vk::SubmitInfo::default()
                 .wait_semaphores(slice::from_ref(&copied))
@@ -527,12 +548,12 @@ impl Direct {
 
     fn record(&mut self, reply: Reply) -> Status {
         if reply.enqueued() {
-            let (_, index) = self.outstanding.take().expect("one acquired lower image");
-            self.resources.targets[index as usize].pending = true;
+            let image = self.outstanding.take().expect("one acquired lower image");
+            self.resources.targets[image.index as usize].pending = true;
         } else if let Reply::Rejected { drain, .. } = &reply {
             if *drain == Status::SUCCESS {
-                let (_, index) = self.outstanding.expect("rejected lower image");
-                self.drain_fence = Some(self.resources.targets[index as usize].presented);
+                let image = self.outstanding.expect("rejected lower image");
+                self.drain_fence = Some(self.resources.targets[image.index as usize].presented);
             } else {
                 log!("framegen-vulkan: rejected wait drain failed {drain:?}");
             }

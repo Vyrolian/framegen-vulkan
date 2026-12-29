@@ -696,7 +696,6 @@ impl Factory {
             queue_drains: 0,
             device_drains: 0,
             outstanding: None,
-            unconsumed: false,
             drain_fence: None,
             interrupt: self.interrupt.lock().unwrap().take(),
             modes,

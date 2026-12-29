@@ -199,6 +199,24 @@ While the worker waits for a slot or for a lower image, it also watches the time
 
 That stop has to be exact, or the output leaves late. NVIDIA's proprietary driver ends a timeline wait at its timeout to within a few microseconds. Mesa's drivers hand the wait to the kernel's DRM code, which counts the timeout in scheduler ticks and rounds it up: with 1000 ticks per second, waits of up to 4 ms on a Radeon 780M ended 1.5 ms too late in the middle and 2.2 ms in the worst 5%. So with every other driver the worker gives the driver two ticks less than the time that is left (the resolution of `CLOCK_MONOTONIC_COARSE` is one tick), does not call it if nothing remains, and from then on sleeps 200 µs at a time and looks at the timeline after each sleep.
 
+## Ways into a screen image
+
+Every output that is shown gets into its lower image in one of three ways. The worker acquires all lower images and presents them, and the present always waits for the image's own *copy semaphore*, whoever signals it.
+
+| | Drawn | Placed | Copied |
+| --- | --- | --- | --- |
+| Which outputs | The [first generated one](#acquiring-a-display-image-for-direct-generation) | The [real one](#real-frames-on-the-games-queue) | All others |
+| Image acquired | Ahead, into a [booking](lifetime.md#bookings-of-screen-images) | Ahead, into a booking | For this output, into a copy slot |
+| Written by | The generation, on the game's queue | A copy on the game's queue | The [worker's copy](#copy-and-present) |
+| The write waits for | The acquire semaphore and the source | The acquire semaphore and the source | The acquire semaphore and the output's own value of the generator's timeline, or the source |
+| It signals | The copy semaphore, the generator's timeline | The copy semaphore, the booking's timeline | The copy semaphore, the slot's fence, and with a real frame or the batch's last copy the pool's timeline |
+| The game's image goes back | With the real frame | By an empty submission behind the booking's timeline | By the copy itself |
+| Written but not shown | The booking gives it back | The booking gives it back | Does not happen, the worker only copies what it shows |
+
+In the code the presenting thread first has a `Claim` on a booked image, which it either writes or abandons. An accepted write turns it into a `Written`. The packet carries those of its batch as `Screens`, and the worker shows or skips each one once. From the acquisition or the booking until the present is accepted, the worker's image is its `Outstanding` one, which knows what it still waits for if the swapchain ends there: the acquisition of a copy slot, an accepted copy, or only its own semaphore.
+
+On the [DMA-BUF route](#direct-output) all outputs are copied, into images that the layer allocated itself.
+
 ## Acquiring a display image for direct generation
 
 The first generated output of a batch is drawn straight into a lower image where that is possible, in every present mode, with a fixed multiplier and at a target rate. The other generated outputs and all real ones are [copied](#copy-and-present), the real ones by the worker unless the profile wants them on the [game's queue](#real-frames-on-the-games-queue). An output that is drawn directly needs no copy at all, so it is finished earlier, and no other GPU work can get between it and its copy.

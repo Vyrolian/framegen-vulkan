@@ -6,8 +6,9 @@
 //! submission, presentation or cancellation. The caller only takes one that is
 //! ready, and never waits for it, for an image or for a WSI host lock.
 use super::{
-    gpu, output, transfers, vk, Arc, AtomicBool, Direct, Factory, Look, Ordering, Pool,
-    ReleaseImages, Request, Result, State, Status, Storage, FAILED, SLOTS, TIMEOUT, UNSUPPORTED,
+    gpu, output, transfers, vk, Arc, AtomicBool, Direct, Factory, Look, Ordering, Origin,
+    Outstanding, Pool, ReleaseImages, Request, Result, State, Status, Storage, FAILED, TIMEOUT,
+    UNSUPPORTED,
 };
 use crate::{backend::DirectOutput, copy, transport::retry_allocation};
 use ash::vk::Handle as _;
@@ -15,11 +16,6 @@ use std::{
     slice,
     sync::{atomic::AtomicU64, Mutex, PoisonError},
 };
-
-/// A handoff has no copy slot. The worker's normal output code will clear
-/// outstanding on presentation. A failure before that point goes through
-/// drain_first before ordinary release_outstanding can index a copy slot.
-const HANDED: usize = SLOTS;
 
 /// Images that the worker waits for. More are only taken when they are free.
 const NEEDED: usize = 3;
@@ -38,6 +34,51 @@ pub(in crate::layer::swapchain) struct Uses {
 impl Uses {
     pub(super) fn count(self) -> u32 {
         u32::from(self.draws) + u32::from(self.places)
+    }
+}
+
+/// An image that the presenting thread has taken. It is written or abandoned.
+#[must_use = "a claimed image is written or abandoned"]
+pub(super) struct Claim {
+    slot: usize,
+    pub output: DirectOutput,
+}
+
+/// An image whose write was accepted. The worker shows or skips it, once.
+/// After an error `drain_first` finds it in the ledger.
+#[must_use = "a written image is shown or skipped"]
+pub(super) struct Written {
+    slot: usize,
+    pub by: Writer,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Writer {
+    /// Drew a generated frame. With a trace, the times when it asked for an
+    /// image, had it, and had submitted.
+    Generator([u64; 3]),
+    /// Copied the real frame on the application's queue.
+    Copy,
+}
+
+/// The outputs of one batch that are already in their screen images. The
+/// worker copies all others.
+#[derive(Default)]
+pub(super) struct Screens {
+    /// The first generated output.
+    pub generated: Option<Written>,
+    pub real: Option<Written>,
+}
+
+impl Screens {
+    /// The image of this output, if it has one. What is left over after the
+    /// last output was not shown.
+    pub fn take(&mut self, output: usize, generated: usize) -> Option<Written> {
+        match output {
+            _ if output == generated => self.real.take(),
+            0 => self.generated.take(),
+            _ => None,
+        }
     }
 }
 
@@ -313,18 +354,19 @@ impl First {
             .unwrap_or_else(|error| error)
     }
 
-    fn output(&self, slot: usize, index: u32) -> Result<DirectOutput> {
-        Ok(DirectOutput {
+    fn claimed(&self, slot: usize, index: u32) -> Result<Claim> {
+        let output = DirectOutput {
             index: index as usize,
             acquire: self.reservations[slot].acquired,
             signal: *self.signals.get(index as usize).ok_or(FAILED)?,
-        })
+        };
+        Ok(Claim { slot, output })
     }
 
     /// The producer is the only claimant. It starts with the reservation that
     /// was filled the longest ago. The packet carries this exact slot, even if
     /// the generator changes or a subsequent source is skipped.
-    pub(super) fn claim(&self, owner: &Factory) -> Result<Option<(usize, DirectOutput)>> {
+    pub(super) fn claim(&self, owner: &Factory) -> Result<Option<Claim>> {
         if owner.health.lost() {
             return Err(Status::ERROR_DEVICE_LOST);
         }
@@ -340,7 +382,7 @@ impl First {
             };
             if let Some(index) = ledger.take(|| reservation.poll(owner))? {
                 self.claims.fetch_add(1, Ordering::Relaxed);
-                return self.output(slot, index).map(|d| Some((slot, d)));
+                return self.claimed(slot, index).map(Some);
             }
         }
         self.missed.fetch_add(1, Ordering::Relaxed);
@@ -349,18 +391,19 @@ impl First {
 
     /// Copy a real frame on the application's queue, right behind its
     /// generation. `after` tells when that has read the source. Returns the
-    /// reservation, and the point at which this copy has read it too. None
-    /// leaves the copy to the worker.
+    /// image, and the point at which this copy has read it too. None leaves
+    /// the copy to the worker.
     pub(super) fn place(
         &self,
         owner: &Factory,
         queue: vk::Queue,
         source: (vk::Image, vk::Extent2D),
         after: Point,
-    ) -> Result<Option<(usize, Point)>> {
-        let Some((slot, output)) = self.claim(owner)? else {
+    ) -> Result<Option<(Written, Point)>> {
+        let Some(claim) = self.claim(owner)? else {
             return Ok(None);
         };
+        let Claim { slot, output } = claim;
         let real = self.reservations[slot].real.as_ref().ok_or(FAILED)?;
         let point = (real.written, real.value.load(Ordering::Relaxed) + 1);
         // SAFETY: the reservation was vacant before this claim, so its last
@@ -372,14 +415,13 @@ impl First {
             Err(Status::ERROR_DEVICE_LOST) => return Err(Status::ERROR_DEVICE_LOST),
             Err(error) => {
                 log!("framegen-vulkan: a real frame is copied by the worker ({error:?})");
-                self.abandon(owner, slot)?;
+                self.abandon(owner, claim)?;
                 return Ok(None);
             }
         }
         real.value.store(point.1, Ordering::Relaxed);
         self.placed.fetch_add(1, Ordering::Relaxed);
-        self.submitted(slot);
-        Ok(Some((slot, point)))
+        Ok(Some((self.written(claim, Writer::Copy), point)))
     }
 
     /// # Safety
@@ -571,20 +613,19 @@ impl First {
         Ok(true)
     }
 
-    /// Called immediately after the generator accepted the submission and
-    /// before the producer can publish the corresponding packet.
-    pub(super) fn submitted(&self, slot: usize) {
+    /// Called immediately after the submission was accepted and before the
+    /// producer can publish the corresponding packet.
+    pub(super) fn written(&self, claim: Claim, by: Writer) -> Written {
+        let slot = claim.slot;
         let mut ledger = self.reservations[slot]
             .ledger
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let held = ledger
-            .held
-            .as_mut()
-            .expect("direct generation owns an image");
+        let held = ledger.held.as_mut().expect("a claim holds an image");
         debug_assert!(held.phase == Phase::Acquired);
         debug_assert!(held.ready);
         held.phase = Phase::Submitted;
+        Written { slot, by }
     }
 
     /// Only call while the matching swapchain and private locks are held,
@@ -653,9 +694,9 @@ impl First {
         Ok(())
     }
 
-    /// The generator never accepted the acquire wait.
-    pub(super) fn abandon(&self, owner: &Factory, slot: usize) -> Result<()> {
-        self.cancel(owner, slot, Phase::Acquired)
+    /// No submission accepted the acquire wait.
+    pub(super) fn abandon(&self, owner: &Factory, claim: Claim) -> Result<()> {
+        self.cancel(owner, claim.slot, Phase::Acquired)
     }
 
     /// Wait only during retirement. A failure leaves every object owned by
@@ -690,15 +731,38 @@ impl Direct {
             .map_or(0, |f| f.handed.load(Ordering::Relaxed))
     }
 
-    /// Called for a shown first output only after the generator timeline
-    /// reached the last output of its batch. That proves the acquisition wait
-    /// completed. Presentation still waits for the image's own binary signal.
-    pub(super) fn first_request(
+    /// Present an image that was written on the application's queue. Its
+    /// write has to finish before the reservation can be used again: the
+    /// worker has already waited for the generator's last output, and waits
+    /// here for a copy. That proves that the acquisition wait completed.
+    /// Presentation still waits for the image's own binary signal.
+    pub(super) fn written_request(
         &mut self,
+        handle: vk::SwapchainKHR,
+        image: Written,
+    ) -> Result<Request> {
+        let first = self.resources.first.clone().ok_or(FAILED)?;
+        let slot = image.slot;
+        if let Writer::Copy = image.by {
+            first.await_real(&self.owner, slot)?;
+        }
+        let request = self.hand_over(&first, handle, slot)?;
+        if let (Writer::Copy, Some(gpu), Some(trace)) = (image.by, &first.gpu, &self.trace) {
+            let ordinal = self.copies + self.first_count();
+            // SAFETY: the copy has finished, and only the next claim of this
+            // reservation records another one.
+            unsafe { gpu.report(&self.owner.device, slot, ordinal, trace) };
+        }
+        Ok(request)
+    }
+
+    /// Move the image of a reservation to the worker's next present.
+    fn hand_over(
+        &mut self,
+        first: &First,
         handle: vk::SwapchainKHR,
         slot: usize,
     ) -> Result<Request> {
-        let first = self.resources.first.as_ref().ok_or(FAILED)?;
         if first.handle != handle || self.outstanding.is_some() {
             return Err(FAILED);
         }
@@ -735,8 +799,10 @@ impl Direct {
         if ledger.held != Some(booking) {
             return Err(FAILED);
         }
-        self.outstanding = Some((HANDED, index));
-        self.unconsumed = false;
+        self.outstanding = Some(Outstanding {
+            index,
+            origin: Origin::Booking,
+        });
         ledger.held = None;
         ledger.handed += 1;
         first.handed.fetch_add(1, Ordering::Relaxed);
@@ -750,33 +816,11 @@ impl Direct {
         })
     }
 
-    /// As above for a real frame that was copied on the application's queue.
-    /// Its copy has to finish before the reservation can be used again.
-    pub(super) fn placed_request(
-        &mut self,
-        handle: vk::SwapchainKHR,
-        slot: usize,
-    ) -> Result<Request> {
-        let first = self.resources.first.clone().ok_or(FAILED)?;
-        first.await_real(&self.owner, slot)?;
-        let request = self.first_request(handle, slot)?;
-        if let (Some(gpu), Some(trace)) = (&first.gpu, &self.trace) {
-            let ordinal = self.copies + self.first_count();
-            // SAFETY: the copy has finished, and only the next claim of this
-            // reservation records another one.
-            unsafe { gpu.report(&self.owner.device, slot, ordinal, trace) };
-        }
-        Ok(request)
-    }
-
     /// A timeout or replacement omitted the booked output. The
     /// fallback real can leave first. Later acquisitions poll the drain.
-    pub(super) fn skip_first(&self, slot: usize) -> Result<()> {
-        self.resources
-            .first
-            .as_ref()
-            .ok_or(FAILED)?
-            .cancel(&self.owner, slot, Phase::Submitted)
+    pub(super) fn skip(&self, image: Written) -> Result<()> {
+        let first = self.resources.first.as_ref().ok_or(FAILED)?;
+        first.cancel(&self.owner, image.slot, Phase::Submitted)
     }
 
     /// The worker has joined. Cancel unused spares once and poll all
@@ -848,7 +892,11 @@ impl Direct {
             ledger.abandoned += record.abandoned;
             ledger.released += record.released;
         }
-        if let Some((HANDED, index)) = self.outstanding {
+        if let Some(Outstanding {
+            index,
+            origin: Origin::Booking,
+        }) = self.outstanding
+        {
             let target = self.resources.targets.get(index as usize).ok_or(FAILED)?;
             // A rejected present may already have consumed this signal in
             // drain_rejected. wait_submitted checked its fence in that case.
@@ -896,6 +944,26 @@ mod tests {
         for status in [Status::SUCCESS, Status::ERROR_DEVICE_LOST] {
             assert_eq!(released(status), status);
         }
+    }
+
+    #[test]
+    fn each_written_image_belongs_to_one_output_or_is_left_over() {
+        let written = |slot, by| Some(Written { slot, by });
+        for generated in 0..=2 {
+            let mut screens = Screens {
+                generated: written(4, Writer::Generator([0; 3])),
+                real: written(5, Writer::Copy),
+            };
+            let taken = [0, 1, 2].map(|i| screens.take(i, generated).map(|w| w.slot));
+            let mut expected = [None; 3];
+            expected[0] = Some(4);
+            expected[generated] = Some(5);
+            assert_eq!(taken, expected);
+            // Without generated outputs the image drawn for one is skipped.
+            assert_eq!(screens.generated.is_some(), generated == 0);
+            assert!(screens.real.is_none());
+        }
+        assert!(Screens::default().take(0, 1).is_none());
     }
 
     #[test]

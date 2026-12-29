@@ -5,6 +5,7 @@
 //! batches in flight. The serial probes hand over the whole group.
 use super::super::ids::Delivery;
 use super::{
+    first::{Screens, Writer, Written},
     generation::{Exchange, Handed},
     output::{id::Metadata, Mailbox, TIMING_QUEUE_FULL},
     slots::{Last, Slots, MAX},
@@ -149,8 +150,9 @@ impl Group {
         Ok(())
     }
 
-    /// Returns the number of generated outputs presented.
-    fn deliver(&mut self, frame: Option<&pipeline::Plan>) -> Result<usize> {
+    /// Returns the number of generated outputs presented. `written` has those
+    /// that are already in their screen images.
+    fn deliver(&mut self, frame: Option<&pipeline::Plan>, mut written: Screens) -> Result<usize> {
         self.inject_delay();
         self.operation = "generation";
         let mut show = match frame {
@@ -178,39 +180,23 @@ impl Group {
             }
             _ => None,
         };
-        let first = frame.and_then(|plan| plan.first);
-        let placed = frame.and_then(|plan| plan.placed);
         // An output with a display time does not leave at its slot. Every other
         // one leaves right at it, but not every present takes as long.
         if let (Some(slots), None) = (&mut show.slots, &due) {
             slots.center(generated, self.calls.difference().max(0));
         }
         // The last copy of the worker tells when the images of this set have
-        // been read. A placed real frame is not one of its copies.
-        let copies = match placed {
-            Some(_) if show.real => generated,
-            _ => outputs,
-        };
+        // been read. A real frame in its screen image is not one of its copies.
+        let copies = outputs - usize::from(show.real && written.real.is_some());
         for index in 0..outputs {
             let slot = match &mut show.slots {
                 Some(slots) => Some(self.next_slot(slots, index)?),
                 None => None,
             };
-            let (mut request, suboptimal) =
-                if let Some((reservation, times)) = first.filter(|_| index == 0 && generated > 0) {
-                    // Generation already consumed the lower acquire and signalled
-                    // its binary semaphore. Never read the unused private output.
-                    self.operation = "direct-first";
-                    let d = &mut self.direct;
-                    if let Some(trace) = &mut d.trace {
-                        trace.direct_first(times);
-                    }
-                    (d.first_request(self.handle, reservation)?, false)
-                } else if let Some(reservation) = placed.filter(|_| index == generated) {
-                    (self.placed_output(reservation)?, false)
-                } else {
-                    self.copy_output(frame, index, generated, index + 1 == copies)?
-                };
+            let (mut request, suboptimal) = match written.take(index, generated) {
+                Some(image) => (self.written_output(image)?, false),
+                None => self.copy_output(frame, index, generated, index + 1 == copies)?,
+            };
             if let Some(first) = &self.direct.resources.first {
                 // Once the driver refuses an image, nothing more is shown on
                 // this swapchain. NVIDIA rejects such a present and never
@@ -267,15 +253,16 @@ impl Group {
             let ordinal = if real { 0 } else { index + 1 };
             self.present_output(request, suboptimal, ordinal, target)?;
         }
-        if let Some((reservation, _)) = first.filter(|_| generated == 0) {
-            // Timeout or catch-up. The already submitted image was never
-            // presented. Retire its acquire and signal after the real output.
-            self.operation = "direct-skip";
-            self.direct.skip_first(reservation)?;
-        }
-        if let Some(reservation) = placed.filter(|_| !show.real) {
-            self.operation = "real-skip";
-            self.direct.skip_first(reservation)?;
+        // Timeout or catch-up. An image that was written and not presented
+        // retires its acquire and signal after the real output.
+        for (operation, image) in [
+            ("direct-skip", written.generated),
+            ("real-skip", written.real),
+        ] {
+            if let Some(image) = image {
+                self.operation = operation;
+                self.direct.skip(image)?;
+            }
         }
         if let Some(Exchange::Live(live)) = &mut self.direct.resources.generator {
             live.delivered(generated);
@@ -429,19 +416,29 @@ impl Group {
         Ok(())
     }
 
-    /// The real frame that was copied on the application's queue.
-    fn placed_output(&mut self, reservation: usize) -> Result<Request> {
-        self.operation = "real-placed";
+    /// An output that is already in its screen image. Never read the unused
+    /// private output of a generated one.
+    fn written_output(&mut self, image: Written) -> Result<Request> {
         let d = &mut self.direct;
+        let by = image.by;
+        self.operation = match by {
+            Writer::Generator(_) => "direct-first",
+            Writer::Copy => "real-placed",
+        };
         if let Some(trace) = &mut d.trace {
-            trace.real_placed();
+            match by {
+                Writer::Generator(times) => trace.direct_first(times),
+                Writer::Copy => trace.real_placed(),
+            }
         }
-        let request = d.placed_request(self.handle, reservation)?;
-        let job = self.jobs[0].take().ok_or(FAILED)?;
-        // SAFETY: the job waits for the copy that read the source.
-        let (status, held) = unsafe { job.release_held() };
-        status.result()?;
-        self.source = Some(held);
+        let request = d.written_request(self.handle, image)?;
+        if let Writer::Copy = by {
+            let job = self.jobs[0].take().ok_or(FAILED)?;
+            // SAFETY: the job waits for the copy that read the source.
+            let (status, held) = unsafe { job.release_held() };
+            status.result()?;
+            self.source = Some(held);
+        }
         Ok(request)
     }
 

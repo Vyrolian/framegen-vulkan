@@ -6,7 +6,7 @@
 //! until the worker has submitted the last read and returned its release.
 use super::super::{
     ended,
-    first::First,
+    first::{First, Screens},
     generation::{Caller, Exchange, Generated, Handed, Live, Previous, Turn},
     Bridge, Direct, Factory, Job, Lane, Pool, BATCHES,
 };
@@ -48,11 +48,6 @@ pub(super) struct Plan {
     sets: usize,
     /// Set in FIFO, where every output is shown.
     pub fifo: bool,
-    /// Accepted direct generation of the first output. Timestamps are
-    /// sampled only when a trace is active.
-    pub first: Option<(usize, [u64; 3])>,
-    /// The held screen image that already has the real frame.
-    pub placed: Option<usize>,
     published: Published,
     source: u64,
     /// Learns when the batches finish.
@@ -90,12 +85,12 @@ struct Staged {
     job: Job,
     count: usize,
     set: usize,
-    first: Option<(usize, [u64; 3])>,
-    placed: Option<usize>,
+    written: Screens,
 }
 
 struct Packet {
     job: Job,
+    written: Screens,
     plan: Plan,
     metadata: Metadata,
     arrival_ns: u64,
@@ -139,7 +134,7 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
     Mailbox::bounded(if mixed { BATCHES } else { 1 }, move |task: Task| {
         let Some(packet) = task.packet else {
             if let Some(mut group) = task.group {
-                if let Err(error) = group.deliver(None) {
+                if let Err(error) = group.deliver(None, Screens::default()) {
                     let _ = group.abort(error);
                 }
                 group.len = 0;
@@ -166,7 +161,7 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
         let result = match group.direct.failure {
             Some(error) => Err(error),
             None if group.direct.owner.health.lost() => Err(Status::ERROR_DEVICE_LOST),
-            None => group.deliver(Some(&packet.plan)),
+            None => group.deliver(Some(&packet.plan), packet.written),
         };
         let (generated, status) = match result {
             Ok(count) => (count, Status::SUCCESS),
@@ -221,9 +216,8 @@ pub(super) struct Producer {
     extent: vk::Extent2D,
     modes: Vec<vk::PresentModeKHR>,
     mode: PresentMode,
-    try_first: bool,
-    /// Where real frames are copied on the application's queue.
-    places: Option<Arc<First>>,
+    /// Screen images that this thread may write.
+    first: Option<Arc<First>>,
     id2: bool,
     timing: bool,
     trace: bool,
@@ -264,8 +258,7 @@ impl Producer {
                 requested: mode,
                 forced,
             },
-            try_first: d.owner.uses.draws && d.resources.first.is_some(),
-            places: d.resources.first.clone().filter(|_| d.owner.uses.places),
+            first: d.resources.first.clone(),
             id2: d.id2,
             timing: d.timing,
             trace: d.trace.is_some(),
@@ -411,8 +404,7 @@ impl Producer {
             job,
             count,
             set,
-            first,
-            placed,
+            written,
         } = match self.stage(worker.pending(), &call, fence, held) {
             Ok(staged) => staged,
             Err(error) => return self.fail(error),
@@ -420,9 +412,7 @@ impl Producer {
         call.hand_off();
         let behind = turn.deadline.is_some() && behind(worker.depth(), self.mode.output());
         let within = turn.deadline.filter(|_| !behind);
-        let mut plan = self.plan(count, set, &turn, within);
-        plan.first = first;
-        plan.placed = placed;
+        let plan = self.plan(count, set, &turn, within);
         let overlap = plan.released() || plan.resampled.is_some();
         if overlap {
             // The worker sees by this value that the next batch has finished.
@@ -450,6 +440,7 @@ impl Producer {
         }
         let packet = Packet {
             job,
+            written,
             plan,
             metadata,
             arrival_ns,
@@ -525,15 +516,16 @@ impl Producer {
                 call.waits
             };
             let release = self.pool.submitted(Lane::Copy).ok_or(FAILED)?;
+            let (held, uses) = (self.first.as_deref().filter(|_| held), self.owner.uses);
             let mut caller = Caller {
                 queue: call.queue,
                 waits,
                 reuse: (release.0, self.releases[self.next]),
                 set: self.next,
                 accepted: None,
-                screen: held && self.try_first,
+                screen: held.filter(|_| uses.draws),
                 trace: self.trace,
-                first: None,
+                drawn: None,
             };
             let run = self.live.run(
                 &self.owner,
@@ -574,22 +566,25 @@ impl Producer {
             }
             // A real frame that will be shown goes right behind its generation,
             // where no other work on the GPU can come between.
-            let mut placed = None;
-            let shown = held && self.live.shows_real();
-            let images = self.places.as_ref().filter(|_| shown);
+            let mut real = None;
+            let images = held.filter(|_| uses.places && self.live.shows_real());
             if let (Some(images), Some(after)) = (images, caller.accepted) {
                 let source = (self.sources[job.index() as usize], self.extent);
-                if let Some((slot, point)) = images.place(&self.owner, call.queue, source, after)? {
+                if let Some((image, point)) =
+                    images.place(&self.owner, call.queue, source, after)?
+                {
                     job.after_source(point);
-                    placed = Some(slot);
+                    real = Some(image);
                 }
             }
             Ok(Staged {
                 job,
                 count,
                 set: caller.set,
-                first: caller.first,
-                placed,
+                written: Screens {
+                    generated: caller.drawn,
+                    real,
+                },
             })
         })
     }
@@ -613,8 +608,6 @@ impl Producer {
             set,
             sets: self.live.sets(),
             fifo: ordered(self.mode.output()),
-            first: None,
-            placed: None,
             published: self.published.clone(),
             source: turn.release.source,
             token: self.live.token.clone(),

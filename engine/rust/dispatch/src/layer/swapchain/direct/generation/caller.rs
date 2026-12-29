@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Borrowed only during vkQueuePresentKHR. No caller queue or binary wait
 //! array is retained by the presentation worker.
-use super::vk;
+use super::{super::first::Written, vk, First};
 use crate::transport::retry_allocation;
 
 pub(in crate::layer::swapchain::direct) struct Caller<'a> {
@@ -12,11 +12,11 @@ pub(in crate::layer::swapchain::direct) struct Caller<'a> {
     pub reuse: (vk::Semaphore, u64),
     pub set: usize,
     pub accepted: Option<(vk::Semaphore, u64)>,
-    /// Whether the first output can be generated in its screen image.
-    pub screen: bool,
+    /// Where the first output can be drawn into its screen image.
+    pub screen: Option<&'a First>,
     pub trace: bool,
-    /// Only filled after the backend accepts a direct first output.
-    pub first: Option<(usize, [u64; 3])>,
+    /// Only filled after the backend accepted a first output drawn there.
+    pub drawn: Option<Written>,
 }
 
 impl Caller<'_> {
@@ -149,9 +149,9 @@ mod tests {
                 reuse: (sem(9), reuse),
                 set: 0,
                 accepted: None,
-                screen: false,
+                screen: None,
                 trace: false,
-                first: None,
+                drawn: None,
             };
             // SAFETY: simulated dispatch with opaque handles.
             let status = unsafe {

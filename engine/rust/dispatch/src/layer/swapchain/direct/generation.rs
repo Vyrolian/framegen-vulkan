@@ -9,6 +9,7 @@ use super::{
 use crate::{
     backend::{self, Attach, Context},
     handles::Handles,
+    layer::surface::Trace,
 };
 use ash::vk::{self, Handle, ImageUsageFlags as Usage};
 use fgvk_policy::{
@@ -22,7 +23,7 @@ mod live;
 pub(in crate::layer) use live::Profiles;
 pub(super) use live::{Handed, Live, Turn};
 pub(super) mod color;
-use super::first::First;
+use super::first::{First, Writer};
 use color::Color;
 use std::{mem, ptr, sync::Arc, time::Duration};
 
@@ -614,52 +615,34 @@ impl Generator {
         let set = if inject { 1 } else { set as u32 };
         // Only try when the actual plan still has generated outputs. Skipped
         // batches, history and failed source submissions never hold an image.
-        let mut times = [0; 3];
-        let stamp = || crate::layer::surface::Trace::arrival_time();
-        let candidate = caller.as_ref().filter(|c| c.screen);
-        let mut reservation = 0;
-        let direct = match (&self.first, candidate) {
-            (Some(first), Some(c))
-                if count > 0
-                    && fault.is_none()
-                    && self.context.as_ref().is_some_and(Context::supports_direct) =>
-            {
-                if c.trace {
-                    times[0] = stamp();
+        let mut screen = caller.and_then(|c| Some((c.screen?, c))).filter(|_| {
+            let direct = self.context.as_ref().is_some_and(Context::supports_direct);
+            count > 0 && fault.is_none() && direct
+        });
+        let stamp = |on: bool| on.then(Trace::arrival_time).unwrap_or(0);
+        let trace = screen.as_ref().is_some_and(|(_, c)| c.trace);
+        let asked = stamp(trace);
+        let claim = match screen.as_ref().map(|(first, _)| first.claim(owner)) {
+            Some(Err(error)) => {
+                if error != vk::Result::ERROR_DEVICE_LOST {
+                    self.abandon(&owner.device, queue, signal)?;
                 }
-                let booked = match first.claim(owner) {
-                    Ok(Some((slot, output))) => {
-                        reservation = slot;
-                        Some(output)
-                    }
-                    Ok(None) => None,
-                    Err(error) => {
-                        if error != vk::Result::ERROR_DEVICE_LOST {
-                            self.abandon(&owner.device, queue, signal)?;
-                        }
-                        return Err(error);
-                    }
-                };
-                if c.trace {
-                    times[1] = stamp();
-                }
-                booked
+                return Err(error);
             }
-            _ => None,
+            claim => claim.and_then(Result::unwrap_or_default),
         };
-        let scheduled = self.schedule(owner, queue, plan, set, fault, direct);
-        if direct.is_some() {
-            let first = self.first.as_ref().ok_or(FAILED)?;
-            if scheduled.is_ok() {
-                first.submitted(reservation);
-                let c = caller.ok_or(FAILED)?;
-                if c.trace {
-                    times[2] = stamp();
+        let had = stamp(trace);
+        let output = claim.as_ref().map(|c| c.output);
+        let scheduled = self.schedule(owner, queue, plan, set, fault, output);
+        if let (Some((first, caller)), Some(claim)) = (&mut screen, claim) {
+            match scheduled {
+                Ok(_) => {
+                    let times = [asked, had, stamp(trace)];
+                    caller.drawn = Some(first.written(claim, Writer::Generator(times)));
                 }
-                c.first = Some((reservation, times));
-            } else if scheduled != Err(vk::Result::ERROR_DEVICE_LOST) {
+                Err(vk::Result::ERROR_DEVICE_LOST) => {}
                 // The backend accepts all outputs in one submit or none.
-                first.abandon(owner, reservation)?;
+                Err(_) => first.abandon(owner, claim)?,
             }
         }
         self.release = match scheduled {

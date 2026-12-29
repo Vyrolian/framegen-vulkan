@@ -135,8 +135,7 @@ A source with an empty plan counts as history. A new generator needs three of th
 | Batch | The target rate batch, which replaces the times |
 | Set, number of sets, `published` | Where the next batch announces itself |
 | `fifo` | The output mode is FIFO or FIFO_RELAXED, where every output is shown |
-| `first` | The booking of the lower image that the first generated output was [drawn into](output.md#acquiring-a-display-image-for-direct-generation), if there is one |
-| `placed` | The booking of the lower image that the real frame was [copied into on the game's queue](output.md#real-frames-on-the-games-queue), if there is one |
+| `Screens` | The outputs that are [already in their screen images](output.md#ways-into-a-screen-image): the first generated one if it was [drawn there](output.md#acquiring-a-display-image-for-direct-generation), and the real one if it was [copied there on the game's queue](output.md#real-frames-on-the-games-queue) |
 | Arrival, source number, epoch | For lateness, for the GPU predictor, and to drop cached copy commands after a replacement |
 | Metadata | Present ID, mode and timing request |
 
