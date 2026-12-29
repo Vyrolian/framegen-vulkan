@@ -28,6 +28,8 @@ pub struct Settings {
     pub compute_present: bool,
     pub gamescope: bool,
     pub dma_buf: bool,
+    /// Kepler and Maxwell keep every private operation in the graphics family.
+    pub nvidia_graphics: bool,
     pub nvidia_copy: Option<CopyQueue>,
     /// Full lower family index, after checking the RADV driver and features.
     pub radv_transfer: Option<u32>,
@@ -106,6 +108,14 @@ fn mesa(vendor: u32) -> bool {
 }
 
 impl Settings {
+    /// NVIDIA PCI display families for Kepler and Maxwell, including mobile
+    /// variants. GP100 (Pascal) occupies intervening IDs at 15xx and 172x.
+    pub(crate) fn legacy_nvidia(device: u32) -> bool {
+        matches!(device,
+            0x0fc0..=0x103f | 0x1180..=0x11ff | 0x1280..=0x12bf | 0x130b
+            | 0x1340..=0x143f | 0x1600..=0x167f | 0x1740..=0x17ff)
+    }
+
     /// Select from the complete lower list, even for short application queries.
     /// Keep a singleton visible if hiding its capabilities would lose the
     /// device's only sparse or protected queue, or affect an unknown operation.
@@ -131,12 +141,45 @@ impl Settings {
     /// Pass exactly the prefix returned by the lower query. For Properties2
     /// project each element onto its queue_family_properties field.
     pub fn advertise<'a>(self, vendor: u32, families: impl IntoIterator<Item = &'a mut Family>) {
-        if !self.provisioned || !self.worker_requested || !self.compute_present {
+        if !self.provisioned || !self.worker_requested {
+            return;
+        }
+        if vendor == NVIDIA && self.nvidia_graphics {
+            // Leave room for graphics WSI even when the game requests every
+            // advertised queue. Never take the only graphics queue.
+            if let Some(f) = families
+                .into_iter()
+                .find(|f| f.queue_flags.contains(QueueFlags::GRAPHICS))
+            {
+                if f.queue_count > 1 {
+                    f.queue_count -= 1;
+                }
+            }
+            return;
+        }
+        if !self.compute_present {
+            return;
+        }
+        if vendor == NVIDIA && self.nvidia_copy == Some(CopyQueue::Encode) {
+            // A transfer picker can claim the encode queue without using
+            // video. Leaving just SPARSE beside VIDEO also attracts vkd3d.
+            // Earlier families suffice to decide this for any query prefix.
+            let mut other_sparse = false;
+            for f in families {
+                if CopyQueue::Encode.supports(f.queue_flags) {
+                    if f.queue_count > 1 {
+                        f.queue_count -= 1;
+                    } else if other_sparse || !f.queue_flags.contains(QueueFlags::SPARSE_BINDING) {
+                        f.queue_flags &= !(QueueFlags::TRANSFER | QueueFlags::SPARSE_BINDING);
+                    }
+                    break;
+                }
+                other_sparse |= f.queue_flags.contains(QueueFlags::SPARSE_BINDING);
+            }
             return;
         }
         if vendor == NVIDIA && self.nvidia_copy == Some(CopyQueue::Transfer) {
-            // Some games request every advertised transfer queue. Never hide
-            // the last queue or reduce any count for the default path.
+            // Some games request every advertised transfer queue.
             if let Some(f) = families
                 .into_iter()
                 .find(|f| f.queue_count > 1 && CopyQueue::Transfer.supports(f.queue_flags))
@@ -179,6 +222,9 @@ impl Settings {
     }
 
     fn wants_output(self, vendor: u32) -> bool {
+        if vendor == NVIDIA && self.nvidia_graphics {
+            return false;
+        }
         let requested = if self.gamescope {
             self.worker_requested && self.compute_present
         } else {
@@ -427,6 +473,86 @@ pub fn route(
 #[cfg(test)]
 mod attached_tests {
     use super::*;
+    #[test]
+    fn kepler_and_maxwell_ids_do_not_capture_pascal() {
+        for id in [
+            0x0fc0, 0x1004, 0x1180, 0x11e0, 0x1287, 0x1380, 0x139b, 0x13c0, 0x1401, 0x1617, 0x1667,
+            0x179c, 0x17c8,
+        ] {
+            assert!(Settings::legacy_nvidia(id), "{id:x}");
+        }
+        for id in [0, 0x15f0, 0x1725, 0x1b80, 0x1c03, 0x1f82, 0x28e0, 0x2c05] {
+            assert!(!Settings::legacy_nvidia(id), "{id:x}");
+        }
+    }
+
+    #[test]
+    fn legacy_graphics_wins_over_copy_and_output_overrides() {
+        let families = [
+            (QueueFlags::GRAPHICS | QueueFlags::COMPUTE, 4),
+            (QueueFlags::TRANSFER, 2),
+            (QueueFlags::COMPUTE, 8),
+            (QueueFlags::TRANSFER | QueueFlags::VIDEO_ENCODE_KHR, 1),
+        ]
+        .map(|(queue_flags, queue_count)| Family {
+            queue_flags,
+            queue_count,
+            ..Default::default()
+        });
+        for nvidia_copy in [None, Some(CopyQueue::Transfer), Some(CopyQueue::Encode)] {
+            for gamescope in [false, true] {
+                let settings = Settings {
+                    provisioned: true,
+                    worker_requested: true,
+                    compute_present: true,
+                    dma_buf: true,
+                    gamescope,
+                    nvidia_graphics: true,
+                    nvidia_copy,
+                    ..Default::default()
+                };
+                let mut visible = families;
+                settings.advertise(NVIDIA, &mut visible);
+                assert_eq!(visible.map(|f| f.queue_count), [3, 2, 8, 1]);
+                assert_eq!(
+                    visible.map(|f| f.queue_flags),
+                    families.map(|f| f.queue_flags)
+                );
+                let select = |values: &[f32]| {
+                    let app = [Request::default().queue_priorities(values)];
+                    Plan::select(settings, true, &app, &families, NVIDIA, &[])
+                        .attached(&app, &families)
+                };
+                let worker = select(&[1.0]);
+                assert_eq!(worker.worker.unwrap().family, 0);
+                let all_visible = select(&[1.0; 3]);
+                assert_eq!(
+                    all_visible.graphics,
+                    Some(Queue {
+                        family: 0,
+                        index: 3
+                    })
+                );
+                assert_eq!(all_visible.worker, None);
+                assert!(!all_visible.dma_buf && all_visible.copy.is_none());
+                let all = select(&[1.0; 4]);
+                assert!(all.graphics.is_none() && all.worker.is_none() && all.copy.is_none());
+            }
+        }
+        let mut single = [Family {
+            queue_count: 1,
+            ..families[0]
+        }];
+        Settings {
+            provisioned: true,
+            worker_requested: true,
+            nvidia_graphics: true,
+            ..Default::default()
+        }
+        .advertise(NVIDIA, &mut single);
+        assert_eq!(single[0].queue_count, 1);
+    }
+
     #[test]
     fn copy_override_can_restore_compute_or_override_the_profile() {
         use CopyQueue::{Encode, Transfer};

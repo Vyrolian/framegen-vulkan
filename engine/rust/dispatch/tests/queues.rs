@@ -18,6 +18,7 @@ const ENABLED: Settings = Settings {
     dma_buf: true,
     gamescope: false,
     nvidia_copy: None,
+    nvidia_graphics: false,
     radv_transfer: None,
 };
 
@@ -156,6 +157,73 @@ fn nvidia_output_copies_have_a_private_queue_and_keep_presentation_on_compute() 
             .copy
             .is_none());
     }
+}
+
+#[test]
+fn encode_is_visible_to_video_clients_but_skipped_by_transfer_and_sparse_pickers() {
+    let encode = Settings {
+        nvidia_copy: Some(CopyQueue::Encode),
+        ..ENABLED
+    };
+    let video = QueueFlags::VIDEO_ENCODE_KHR;
+    let sparse = QueueFlags::SPARSE_BINDING;
+    let transfer = QueueFlags::TRANSFER;
+    let families = [
+        family(
+            QueueFlags::GRAPHICS | QueueFlags::COMPUTE | transfer | sparse,
+            16,
+        ),
+        family(transfer | sparse, 2),
+        family(QueueFlags::COMPUTE | transfer | sparse, 8),
+        family(QueueFlags::VIDEO_DECODE_KHR | transfer | sparse, 1),
+        family(video | transfer | sparse, 1),
+        family(QueueFlags::OPTICAL_FLOW_NV | transfer | sparse, 1),
+    ];
+    for len in 0..=families.len() {
+        let mut shown = families;
+        encode.advertise(0x10de, &mut shown[..len]);
+        let mut expected = families.map(|f| f.queue_flags);
+        if len > 4 {
+            expected[4] = video;
+        }
+        assert_eq!(shown.map(|f| f.queue_flags), expected);
+        assert_eq!(shown.map(|f| f.queue_count), [16, 2, 8, 1, 1, 1]);
+    }
+    let mut visible = families;
+    encode.advertise(0x10de, &mut visible);
+    let mask = QueueFlags::GRAPHICS | QueueFlags::COMPUTE | transfer;
+    let mut app: Vec<_> = visible
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.queue_flags.intersects(mask))
+        .map(|(i, _)| request(i as u32, &[1.0]))
+        .collect();
+    assert_eq!(
+        Plan::select(encode, true, &app, &families, 0x10de, &[]).copy,
+        Some(Queue {
+            family: 4,
+            index: 0
+        })
+    );
+    app.push(request(4, &[1.0]));
+    let claimed = Plan::select(encode, true, &app, &families, 0x10de, &[]);
+    assert!(claimed.copy.is_none() && claimed.worker.is_some());
+    let mut only_sparse = [families[4]];
+    encode.advertise(0x10de, &mut only_sparse);
+    assert_eq!(only_sparse[0].queue_flags, families[4].queue_flags);
+    let mut multiple = families;
+    multiple[4].queue_count = 2;
+    let mut visible = multiple;
+    encode.advertise(0x10de, &mut visible);
+    assert_eq!(visible[4].queue_count, 1);
+    assert_eq!(visible[4].queue_flags, multiple[4].queue_flags);
+    assert_eq!(
+        Plan::select(encode, true, &app, &multiple, 0x10de, &[]).copy,
+        Some(Queue {
+            family: 4,
+            index: 1
+        })
+    );
 }
 
 #[test]

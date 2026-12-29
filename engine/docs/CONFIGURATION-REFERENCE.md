@@ -135,7 +135,9 @@ Presentation is true FIFO. In FIFO present mode every generated and real output 
 
 ## Wayland output selection
 
-On the proprietary NVIDIA driver, `compute-wsi` normally copies images on a spare queue that supports transfers and video encoding. The layer sends only transfer commands there. The **Transfer queue fallback** checkbox selects a dedicated transfer queue instead. If the requested queue is unavailable, the compute queue handles copies too. The presentation queue, pacing and image count stay the same. Graphics and DMA-BUF output use their usual queues.
+NVIDIA Kepler and Maxwell cards, including the GTX 900 series, always use graphics output. This takes precedence over output route and copy queue settings. If a private graphics queue is unavailable, the game keeps its own presentation path.
+
+On newer cards with the proprietary NVIDIA driver, `compute-wsi` normally copies images on a spare queue that supports transfers and video encoding. FGVK keeps video encoding visible to the game and reserves the queue against ordinary transfer searches where possible. The layer sends only transfer commands there. The **Transfer queue fallback** checkbox selects a dedicated transfer queue instead. If the requested queue is unavailable, the compute queue handles copies too. The presentation queue, pacing and image count stay the same. Graphics and DMA-BUF output use their usual queues.
 
 `FGVK_COPY_QUEUE=encode`, `transfer` or `compute` overrides the profile at startup, including with `FGVK_ENV=1`. Use `compute` to try the original buffered copy path. An unrecognized value leaves the profile choice in effect. Check `copy_family` and `present_family` in the output route log to see which queues were used.
 

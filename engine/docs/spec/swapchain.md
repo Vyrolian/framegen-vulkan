@@ -96,6 +96,8 @@ The compute route lets an output leave while the graphics queue is busy with the
 
 These are test programs at 2560×1440 on that GPU, whose load is made of clears. Games can differ.
 
+[Kepler and Maxwell](layer.md#queues) use only `graphics-wsi` or native presentation. With no separate worker family, neither compute presentation nor DMA-BUF qualifies, even when requested.
+
 The choice, in order, where *copyable* means that a separate compute queue exists and the user has not turned compute output off. The format does not matter:
 
 1. If this surface already belongs to the DMA-BUF route and still qualifies, stay with it.

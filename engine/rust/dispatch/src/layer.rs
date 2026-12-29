@@ -6,7 +6,7 @@ use crate::{
     contain,
     device::Created,
     loader,
-    physical::Commands,
+    physical::{Commands, NvidiaOutput},
     private::Timeline,
     queues::{CopyQueue, Settings},
 };
@@ -235,7 +235,23 @@ unsafe fn queue_settings(state: &Instance, physical: vk::PhysicalDevice) -> Sett
     let Some(profiles) = &state.profiles else {
         return settings;
     };
-    if !surface::compute_output() || swapchain::watching() {
+    if swapchain::watching() {
+        return settings;
+    }
+    // SAFETY: this is the physical device of the renderer-enabled instance.
+    let nvidia = unsafe {
+        state
+            .commands
+            .nvidia_output(physical, |name| profiles.matches(name))
+    };
+    // Decide before route or copy overrides, including a forced DMA-BUF path.
+    if matches!(nvidia, Some(NvidiaOutput::Graphics)) {
+        settings.nvidia_graphics = true;
+        settings.compute_present = false;
+        settings.dma_buf = false;
+        return settings;
+    }
+    if !surface::compute_output() {
         return settings;
     }
     let value = std::env::var("FGVK_COPY_QUEUE").ok();
@@ -248,10 +264,7 @@ unsafe fn queue_settings(state: &Instance, physical: vk::PhysicalDevice) -> Sett
     // SAFETY: the profile requires a renderer-enabled instance. Read the
     // complete lower family list even if the application asks for a prefix.
     unsafe {
-        if state
-            .commands
-            .nvidia_output(physical, |name| profiles.matches(name))
-        {
+        if matches!(nvidia, Some(NvidiaOutput::Proprietary)) {
             settings.nvidia_copy = Some(choice);
         } else if state.independent
             && LAUNCHER.get().is_some()
@@ -540,6 +553,9 @@ unsafe extern "system" fn create_device(
                 profile.sleet = sleet;
             }
             let settings = queue_settings(&state, physical);
+            if settings.nvidia_graphics {
+                log!("framegen-vulkan: Kepler or Maxwell, using graphics output only");
+            }
             let host_query_reset = (settings.radv_transfer.is_some()
                 || settings.nvidia_copy == Some(CopyQueue::Transfer))
                 && surface::Trace::gpu_enabled()

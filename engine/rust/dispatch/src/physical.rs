@@ -29,6 +29,11 @@ pub struct Physical {
     pub extensions: Vec<vk::ExtensionProperties>,
 }
 
+pub(crate) enum NvidiaOutput {
+    Graphics,
+    Proprietary,
+}
+
 impl Commands {
     /// # Safety
     /// The instance must be live and its lower resolver must return the
@@ -200,20 +205,24 @@ impl Commands {
         &self,
         handle: vk::PhysicalDevice,
         matches: impl FnOnce(Option<&str>) -> bool,
-    ) -> bool {
-        let Some(query) = self.properties else {
-            return false;
-        };
+    ) -> Option<NvidiaOutput> {
+        let query = self.properties?;
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: the renderer requests Vulkan 1.3. An unsupported driver
         // property remains at its default value and fails the check.
         unsafe { query(handle, &mut props) };
         let p = props.properties;
-        p.vendor_id == 0x10de
-            && p.api_version >= vk::API_VERSION_1_2
-            && driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY
-            && matches(p.device_name_as_c_str().ok().and_then(|s| s.to_str().ok()))
+        if p.vendor_id != 0x10de
+            || p.api_version < vk::API_VERSION_1_2
+            || !matches(p.device_name_as_c_str().ok().and_then(|s| s.to_str().ok()))
+        {
+            return None;
+        }
+        if Settings::legacy_nvidia(p.device_id) {
+            return Some(NvidiaOutput::Graphics);
+        }
+        (driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY).then_some(NvidiaOutput::Proprietary)
     }
 
     /// # Safety

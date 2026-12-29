@@ -66,7 +66,7 @@ Expand **Compatibility** below **Precision** for these options.
 
 **DMA-BUF output** and **Graphics queue output** choose how finished frames reach the screen (`output_route`). Turning one on turns the other off, and with both off the renderer picks. DMA-BUF needs SDR, on an NVIDIA, AMD or Intel GPU that also runs the desktop. It works with in-game VSync on or off, for native Wayland games and for X11 games under Xwayland 24.1 or later. Otherwise the game uses the graphics queue, or the compute queue if it leaves no graphics queue free, as on AMD and Intel. Restart the game to apply.
 
-On NVIDIA, **Transfer queue fallback** (`nvidia_transfer_queue`) moves copies to a dedicated transfer queue when using compute presentation. The default uses a spare queue that also supports video encoding. These copies only move pixels within the GPU. They never record or encode video. Try the fallback if the default causes problems. It can leave the game one fewer transfer queue. Restart the game to apply.
+On NVIDIA, **Transfer queue fallback** (`nvidia_transfer_queue`) moves copies to a dedicated transfer queue when using compute presentation. The default keeps a spare queue for copies while leaving its video encoding capability visible to the game. These copies only move pixels within the GPU. They never record or encode video. Try the fallback if the default causes problems. It can leave the game one fewer transfer queue. Restart the game to apply. Kepler and Maxwell GPUs, including the GTX 900 series, always use graphics output.
 
 ## Themes
 
