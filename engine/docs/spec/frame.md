@@ -11,7 +11,7 @@ Two threads take part:
 
 They exchange messages through two bounded channels. A packet moves the ownership of one source and one set of generated images to the worker. The reply moves the set back.
 
-This describes the compute and DMA-BUF [routes](swapchain.md#output-routes). [The graphics route](#the-graphics-route) differs and has its own section.
+This describes all three [output routes](swapchain.md#output-routes). Only the [serial path of the probes](#the-serial-path-of-the-probes) works differently.
 
 ## Sets
 
@@ -19,9 +19,9 @@ The generator owns several sets of output images, so that the next frame can be 
 
 | Case | Sets |
 | --- | --- |
-| Compute or DMA-BUF route | 3 |
+| Every output route | 3 |
 | The same with a target rate and `FGVK_TARGET_GRID=1` | 4 |
-| Graphics route | 1 |
+| Serial path of the probes | 1 |
 
 A set holds `capacity` images: the multiplier minus one, or 4 with a target rate, where a batch need not include its source. Sets are used in turn. The producer remembers for each set the compute timeline value after which its images are free again (`releases[set]`, zero at first).
 
@@ -141,11 +141,11 @@ A source with an empty plan counts as history. A new generator needs three of th
 
 [The output chapter](output.md) continues from here.
 
-## The graphics route
+## The serial path of the probes
 
-Without a second queue family for output, one private graphics queue does all the work: the source copy, the generation and the output copies. The presenting thread hands the complete state to the worker for each frame and takes it back before the next one, so generation and output never overlap.
+No game takes this path. When the layer runs without the launcher, as in the hardware probes of this repository, private queues do all the work: the graphics queue copies the source and the outputs and presents, and the compute queue generates, or the graphics queue if there is no compute queue. The presenting thread hands the complete state to the worker for each frame and takes it back before the next one, so generation and output never overlap.
 
 - The present waits until the worker has returned from the previous frame.
 - It submits the game's waits to the private queue, reserves the source, sends everything to the worker, and waits for the cap deadline. If the present carries an ID or a timing request, it also waits until the worker has presented all outputs, so the driver knows the ID before the game can wait for it.
 - The worker submits the source copy and the generation itself. For an uncapped source with a known [usual gap](rate.md#usual-gap-between-frames) it waits up to that gap, at most 50 ms, for the last generated image. The moment after that counts as the end of the batch, and it computes the output times from there.
-- There is no release token, no release controller, no target rate grid and no display time planning on this route.
+- There is no release token, no release controller, no target rate grid and no display time planning on this path.
