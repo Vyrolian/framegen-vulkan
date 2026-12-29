@@ -30,16 +30,16 @@ The settings window and the `fgvk` command are the separate crate `engine/fgvk-u
 | One present, from the game's call on | `dispatch/src/layer/swapchain.rs`, then `swapchain/direct/batch/pipeline.rs` | [The frame path](spec/frame.md) |
 | Making the generated frames | `dispatch/src/layer/swapchain/direct/generation.rs`, `backend/src/context.rs` | [Making generated frames](spec/generation.md) |
 | Replacing a generator while the game runs | `dispatch/src/layer/swapchain/direct/generation/live.rs` | [Replacing the generator](spec/configuration.md#replacing-the-generator) |
-| Caps, output times and target rates | `policy/src/pacing.rs`, `resample.rs`, `lowest.rs`, `refresh.rs` | [Rate control](spec/rate.md) |
+| Caps, output times and target rates | `policy/src/pacing.rs`, `steady.rs`, `resample.rs`, `lowest.rs`, `refresh.rs` | [Rate control](spec/rate.md) |
 | Holding the game | `policy/src/holder.rs`, `latency.rs`, `predictor.rs`, `dispatch/src/release.rs`, `feed.rs`, `dispatch/src/layer/swapchain/reflex.rs` | [Waits and latency](spec/waits.md) |
-| The output worker | `dispatch/src/layer/swapchain/direct/batch.rs`, `slots.rs`, `output.rs` | [Output](spec/output.md) |
+| The output worker | `dispatch/src/layer/swapchain/direct/batch.rs`, `batch/pipeline/readiness.rs`, `slots.rs`, `output.rs` | [Output](spec/output.md) |
 | Drawing straight into a screen image | `dispatch/src/layer/swapchain/direct/first.rs`, `generation.rs`, `backend/src/context.rs` | [Ways into a screen image](spec/output.md#ways-into-a-screen-image), [acquiring a display image](spec/output.md#acquiring-a-display-image-for-direct-generation), [real frames on the game's queue](spec/output.md#real-frames-on-the-games-queue), [bookings](spec/lifetime.md#bookings-of-screen-images) |
 | Copying ahead of the slot | `dispatch/src/layer/swapchain/direct/support.rs`, `batch/pipeline.rs`, `dispatch/src/layer/surface/trace/wayland.rs`, `policy/src/resample.rs` | [Explicit synchronization](spec/swapchain.md#explicit-synchronization), [copy and present](spec/output.md#copy-and-present) |
 | Display times | `dispatch/src/layer/swapchain/direct/aim.rs`, `policy/src/vblank.rs` | [Display times](spec/output.md#display-times) |
 | Direct output with DMA-BUF | `dispatch/src/layer/dmabuf.rs` and `dmabuf/` | [Direct output](spec/output.md#direct-output) |
 | Copies, Mesa display transitions and layouts | `dispatch/src/copy.rs`, `private.rs`, `layer/swapchain/direct.rs`, `layout.rs`, `dispatch/src/layer/barrier.rs`, `dispatch/src/layer/swapchain/direct/{route,storage,gpu}.rs` | [Copies](spec/swapchain.md#copies) |
 | Failures, recovery and the end of a swapchain | `policy/src/recovery.rs`, `dispatch/src/layer/swapchain/direct/retire.rs` | [Failures and lifetime](spec/lifetime.md) |
-| Pacing log and live readings | `dispatch/src/layer/surface/trace.rs`, `surface/live.rs` | [Diagnostics](spec/diagnostics.md) |
+| Pacing log and live readings | `dispatch/src/layer/surface/trace.rs`, `surface/live.rs`, `surface/live/stats.rs` and `../fgvk-ui/src/pacing.rs` | [Diagnostics](spec/diagnostics.md) |
 
 Most files start with a comment that says what they own. New decisions about time go into `policy`, where they can be tested and proven without a graphics card.
 

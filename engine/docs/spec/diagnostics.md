@@ -18,16 +18,16 @@ Traces and live readings exist only in the shipped library. The probe builds tha
 
 `FGVK_PACING_PROFILE` with a value other than empty and `0` writes one line per event to a new file, `~/fgvk-logs/fgvk-rust-pacing-<pid>-<time>.log`. `FGVK_PACING_PROFILE_LOG` names another absolute path, or `stderr`. The folder must belong to the user and be closed to others. An existing file is never opened.
 
-The output worker puts records into a queue of 2048, and a thread of its own writes them. If the queue is full the record is dropped and counted. The file ends after two million records.
+The output worker puts records into a queue of 2048, and a thread of its own writes them. If the queue is full the record is dropped and counted. On a normal close, the writer includes a nonzero drop count in the file. The file ends after two million records.
 
 | Event | Fields |
 | --- | --- |
-| `source` | Source number, Reflex frame ID |
-| `simulation` | Reflex frame ID, when the game marked its simulation start |
+| `source` | Source number, application entry time, Reflex frame ID and process-local swapchain key, including sources without output |
+| `simulation` | Swapchain key, Reflex frame ID and the time when the game marked its simulation start |
 | `reflex` | Low latency, boost and shortest frame in microseconds, as they were asked for. Only when they change |
 | `wait` | What the layer's own wait knew when the source arrived, see below |
 | `sleep` | Start of each `vkLatencySleepNV` call |
-| `output` | Source entry and admission times, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for, `application_mode` and `output_mode` as Vulkan present mode numbers |
+| `output` | Source entry and admission times, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for, `application_mode` and `output_mode` as Vulkan present mode numbers, and the number of skipped generated images on the real output |
 | `presented` | Time on screen, clock, refresh period, flags, sequence number |
 | `discarded` | The compositor never showed it |
 | `copy-gpu`, `calibration` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, GPU ticks of each measured copy and, when supported, pairs of GPU and host time |
@@ -65,7 +65,7 @@ Each snapshot adds a pair of `fgvk-live-stats version=1` lines for the same cont
 
 FPS divides the number of intervals by the span of their timestamps. Game FPS uses source presents and displayed FPS uses compositor times. The panel distinguishes output calls, skipped generation and confirmed compositor discards. It reports the zero-copy and VSync shares of displayed outputs. Only complete consecutive displayed real–generated–real sequences contribute midpoint errors. Longer groups use evenly spaced targets in a separate series. The absolute change in adjacent real-frame intervals follows displayed real frames. Unresolved feedback may delay ordering for up to a second. Missing records break the timing sequence without creating a loss.
 
-If the worker skips part of a generated batch, the surviving images have their original interpolation positions. Live excludes that incomplete group from both spacing series while keeping the skip count and real-frame gaps. The skip follows its source through any outstanding feedback for earlier outputs.
+If the worker skips part of a generated batch, the surviving images have their original interpolation positions. Live excludes that incomplete group from both spacing series while keeping the skip count and real-frame gaps. The skip follows its source through any outstanding feedback for earlier outputs. The real output also carries the count so a missing skip event cannot turn a partial batch into a midpoint. The saved viewer applies the same exclusion and pairs simulation markers with only one source on the matching swapchain. Old captures lack the extra fields. Live retains up to 256 expired request IDs so a late callback can count once toward displayed or lost frames without reconstructing the interrupted sequence.
 
 Live shows latency for real frames only, keeping the simulation and application series separate. Legacy snapshots still carry both roles. The writer matches GPU query results to real output ordinals in the same context. A real copy on the graphics queue can report before its output. The writer holds those early results separately from pending worker copies and counts each real copy once. It converts the tick difference to nanoseconds using the device period. Live alone enables timestamp queries only on real copies, without host calibration or a saved capture. Collecting a query follows the existing completion check for its copy and never adds a wait. Unsupported or incomplete data stays unavailable.
 

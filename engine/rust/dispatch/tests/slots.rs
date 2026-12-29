@@ -27,11 +27,28 @@ fn direct_four_shares_the_saved_time_and_never_anticipates_the_first_image() {
     ] {
         let plan = std::array::from_fn(|i| at(ready + i as u64 * 4000));
         let mut slots = Slots::from_first(plan, on_time(last));
+        assert_eq!(slots.real_deadline(), Some(at(expected[3])));
         let mut left = last;
         for (i, time) in expected.into_iter().enumerate() {
             left = slots.target(i, Some(left));
             assert_eq!(left, at(time));
         }
+    }
+}
+
+#[test]
+fn omitting_a_stale_tail_keeps_the_real_deadline_and_application_floor() {
+    let start = Instant::now();
+    let ms = |n| start + Duration::from_millis(n);
+    for last in 0..=1 {
+        let mut slots = Slots::from_first([ms(4), ms(8), ms(12), ms(16), ms(20)], on_time(start));
+        slots.hold(ms(6));
+        assert_eq!(slots.real_deadline(), Some(ms(18)));
+        let mut previous = start;
+        for i in 0..=last {
+            previous = slots.target(i, Some(previous));
+        }
+        assert_eq!(slots.target(3, Some(previous)), ms(18));
     }
 }
 

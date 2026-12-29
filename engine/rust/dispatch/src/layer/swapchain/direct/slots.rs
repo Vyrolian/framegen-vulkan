@@ -158,6 +158,11 @@ impl Slots {
         self.times[count - 1]
     }
 
+    /// With no known interval all slots coincide. There is no deadline yet.
+    pub(super) fn real_deadline(&self) -> Option<Instant> {
+        (!self.interval.is_zero()).then(|| self.last(4))
+    }
+
     // The deadline compares against the original plan even if the preceding
     // slot was moved. The floor protects the actual scheduled copy slot.
     pub(super) fn target(&mut self, index: usize, previous: Option<Instant>) -> Instant {
@@ -243,9 +248,8 @@ mod proofs {
         };
         (slots.times[i - 1], slots.times[i]) = (any_moment(), any_moment());
         kani::assume(apart(&slots, i));
-        // Where `target` put the one before, and when that one left.
+        // A skip can leave the last planned slot earlier than times[i - 1].
         let (planned, left) = (any_moment(), any_moment());
-        kani::assume(planned >= slots.times[i - 1]);
         slots.previous_slot = Some(planned);
         let at = slots.target(i, Some(left));
         let least = left + slots.interval / 4;

@@ -13,6 +13,10 @@ pub struct Steady {
     at: Option<Time>,
     /// Whether `at` dates the first generated image of its batch.
     first: bool,
+    /// Two sources back, only when the last two timestamps differed in kind.
+    alternate: Option<Time>,
+    /// Start and length of a run without a measured gap at direct 4×.
+    unmeasured: Option<(Time, usize)>,
     /// The latest ones, in no order.
     gaps: [u64; MEMORY],
     /// How many there have been since the last pause.
@@ -30,22 +34,64 @@ impl Steady {
         self.observe(at, true);
     }
 
-    fn observe(&mut self, at: Time, first: bool) {
-        // A switch would add or subtract the time to generate the remaining
-        // images. Keep the known gaps and start a new pair at this sample.
-        if self.first != first {
-            self.first = first;
-            self.interrupt();
+    /// An already finished first image may still have a watched batch end.
+    /// With neither clock producing gaps for a full window, faster source
+    /// arrivals can disprove a stale period. Never slow down to match a queue.
+    pub fn direct_four(&mut self, arrival: Time, first: Option<Time>, end: Option<Time>) {
+        let before = self.count;
+        let unmeasured = self.unmeasured;
+        match (first, end) {
+            (Some(at), _) => self.first_finished(at),
+            // An isolated missed first image need not switch clocks. Start
+            // using watched ends once the previous first was also unknown.
+            (_, Some(at)) if self.at.is_none() || !self.first => self.finished(at),
+            _ => self.interrupt(),
         }
+        if self.count != before {
+            return;
+        }
+        let Some((start, gaps)) = unmeasured else {
+            self.unmeasured = Some((arrival, 0));
+            return;
+        };
+        if gaps + 1 < MEMORY {
+            self.unmeasured = Some((start, gaps + 1));
+            return;
+        }
+        let period = arrival.since(start) / MEMORY as u64;
+        if (4_000_000..=PAUSE).contains(&period) && self.usual().is_none_or(|old| period < old) {
+            self.gaps[0] = period;
+            self.count = 1;
+        }
+        self.unmeasured = Some((arrival, 0));
+    }
+
+    fn observe(&mut self, at: Time, first: bool) {
+        self.unmeasured = None;
+        let switched = self.first != first;
+        self.first = first;
         let Some(before) = self.at.replace(at) else {
             return;
         };
         let gap = at.since(before);
+        if !(1..=PAUSE).contains(&gap) {
+            self.count = 0;
+            self.alternate = None;
+            return;
+        }
+        // A direct and a fallback timestamp cannot form a gap. If they
+        // alternate, the image two sources back is of the same kind.
+        let earlier = self.alternate.take();
+        let gap = if switched {
+            self.alternate = Some(before);
+            let Some(earlier) = earlier else { return };
+            at.since(earlier) / 2
+        } else {
+            gap
+        };
         if (1..=PAUSE).contains(&gap) {
             self.gaps[self.count % MEMORY] = gap;
             self.count += 1;
-        } else {
-            self.count = 0;
         }
     }
 
@@ -63,6 +109,8 @@ impl Steady {
     /// The next frame does not follow the last one.
     pub fn interrupt(&mut self) {
         self.at = None;
+        self.alternate = None;
+        self.unmeasured = None;
     }
 }
 
@@ -160,8 +208,9 @@ mod tests {
         let mut steady = Steady::default();
         steady.finished(at(2));
         steady.first_finished(at(16));
-        steady.finished(at(34));
         assert_eq!(steady.usual(), None);
+        steady.finished(at(34));
+        assert_eq!(steady.usual(), Some(16 * MS));
         steady.finished(at(50));
         assert_eq!(steady.usual(), Some(16 * MS));
         steady.interrupt();
@@ -170,6 +219,64 @@ mod tests {
         steady.first_finished(at(112));
         assert_eq!(steady.usual(), Some(16 * MS));
         steady.first_finished(at(132));
-        assert_eq!(steady.usual(), Some(18 * MS));
+        assert_eq!(steady.usual(), Some(52 * MS / 3));
+    }
+
+    #[test]
+    fn alternating_first_and_last_use_matching_pairs_only() {
+        let mut s = Steady::default();
+        for i in 0..100 {
+            if i % 2 == 0 {
+                s.first_finished(at(i * 16));
+            } else {
+                s.finished(at(i * 16 + 2));
+            }
+            if i >= 2 {
+                assert_eq!(s.step(0, 4), Some(4 * MS));
+            }
+        }
+        s.first_finished(at(2000));
+        assert_eq!(s.usual(), None);
+        s.finished(at(2018));
+        s.interrupt();
+        s.first_finished(at(2048));
+        assert_eq!(s.usual(), None);
+    }
+
+    #[test]
+    fn one_missed_first_keeps_the_estimate_but_a_queue_uses_watched_ends() {
+        let mut s = Steady::default();
+        for i in [0, 16, 32] {
+            s.direct_four(at(i), Some(at(i + 2)), None);
+        }
+        s.direct_four(at(48), None, Some(at(54)));
+        s.direct_four(at(68), Some(at(70)), None);
+        assert_eq!(s.usual(), Some(16 * MS));
+        for i in [76, 84, 92, 100, 108, 116] {
+            s.direct_four(at(i), None, Some(at(i + 5)));
+        }
+        assert_eq!(s.usual(), Some(8 * MS));
+    }
+
+    #[test]
+    fn a_backlog_can_shorten_but_never_lengthen_the_period() {
+        let mut s = Steady::default();
+        for i in 0..5 {
+            s.first_finished(at(i * 32));
+        }
+        for i in 0..4 {
+            s.direct_four(at(136 + i * 8), None, None);
+            assert_eq!(s.usual(), Some(32 * MS));
+        }
+        s.direct_four(at(168), None, None);
+        assert_eq!(s.step(0, 4), Some(2 * MS));
+        assert_eq!(s.step(16 * MS, 4), Some(4 * MS));
+        for i in 1..=8 {
+            s.direct_four(at(168 + i * 32), None, None);
+        }
+        assert_eq!(s.usual(), Some(8 * MS));
+        s.direct_four(at(456), None, Some(at(460)));
+        s.direct_four(at(488), None, Some(at(476)));
+        assert_eq!(s.usual(), Some(12 * MS));
     }
 }

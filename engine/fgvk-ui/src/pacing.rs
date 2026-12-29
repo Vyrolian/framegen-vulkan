@@ -51,6 +51,7 @@ pub struct Log {
 #[derive(Clone, Copy, Default)]
 struct Modes {
     generated: bool,
+    skipped: Option<u64>,
     game: u64,
     output: u64,
 }
@@ -67,11 +68,15 @@ struct Output {
     answer: Option<Option<(u64, u64, u64)>>, // Time, clock and flags.
 }
 
+/// Older logs have frame IDs but no swapchain key.
+type Marker = (Option<u64>, u64);
+
 #[derive(Default)]
 struct Raw {
     outputs: HashMap<(u64, u64), Output>, // By context and ordinal.
-    reflex_ids: HashMap<(u64, u64), u64>, // By context and source.
-    simulations: Vec<(u64, u64)>,         // Time and Reflex frame ID.
+    reflex_ids: HashMap<(u64, u64), Marker>,
+    sources: HashMap<(u64, u64), u64>,
+    simulations: Vec<(u64, Marker)>,
     sleeps: Vec<u64>,
     copies: Vec<((u64, u64), u64)>,
     reflex: Vec<(u64, bool)>,
@@ -86,6 +91,7 @@ impl Raw {
             return None;
         }
         let mut event = "";
+        let mut chain = None;
         let (mut context, mut source, mut ordinal, mut generated) = (0, 0, 0, 0);
         let (mut at, mut arrival, mut clock, mut flags, mut id, mut on) = (0, 0, 0, 0, 0, 0);
         let (mut begin, mut end, mut period, mut failed) = (0u64, 0u64, 0f64, false);
@@ -99,6 +105,8 @@ impl Raw {
                 "ordinal" => ordinal = number(),
                 "generated" => generated = number(),
                 "reflex_id" => id = number(),
+                "chain" => chain = value.parse().ok(),
+                "skipped" => output.modes.skipped = value.parse().ok(),
                 "low_latency" => on = number(),
                 "monotonic_ns" | "presented_ns" => at = number(),
                 "clock_id" => clock = number(),
@@ -119,10 +127,17 @@ impl Raw {
         }
         let key = (context, ordinal);
         match event {
-            "source" if id != 0 => {
-                self.reflex_ids.insert((context, source), id);
+            "source" => {
+                if id != 0 {
+                    self.reflex_ids.insert((context, source), (chain, id));
+                }
+                if output.entered != 0 {
+                    self.sources
+                        .entry((context, source))
+                        .or_insert(output.entered);
+                }
             }
-            "simulation" if at != 0 => self.simulations.push((at, id)),
+            "simulation" if at != 0 => self.simulations.push((at, (chain, id))),
             "sleep" if at != 0 => self.sleeps.push(at),
             "reflex" if at != 0 => self.reflex.push((at, on == 1)),
             "output" if !failed && output.started != 0 => {
@@ -156,7 +171,7 @@ impl Raw {
             reflex: self.reflex,
             ..Log::default()
         };
-        let mut simulations: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut simulations: HashMap<Marker, Vec<u64>> = HashMap::new();
         let mut previous = 0;
         for &(at, id) in &self.simulations {
             simulations.entry(id).or_default().push(at);
@@ -168,6 +183,39 @@ impl Raw {
         }
         // An answer whose output was dropped from the log has no start.
         self.outputs.retain(|_, output| output.started != 0);
+        // Include sources with no output. Older files only have entry times
+        // on outputs, and watch mode can identify the same source twice.
+        for (&(context, _), output) in &self.outputs {
+            if output.entered != 0 {
+                self.sources
+                    .entry((context, output.source))
+                    .or_insert(output.entered);
+            }
+        }
+        let mut sources: Vec<_> = self.sources.into_iter().collect();
+        sources.sort_unstable_by_key(|&(key, _)| key);
+        let mut starts = HashMap::new();
+        for chain in sources.chunk_by(|a, b| a.0 .0 == b.0 .0) {
+            let mut last = None;
+            for &(key, entered) in chain {
+                if let Some(at) = last {
+                    log.add(Timing::GameGap, entered, entered.saturating_sub(at));
+                }
+                last = Some(entered);
+                log.game.push(entered);
+                if let Some(times) = self
+                    .reflex_ids
+                    .get(&key)
+                    .and_then(|id| simulations.get_mut(id))
+                {
+                    let n = times.partition_point(|&t| t <= entered);
+                    if n > 0 {
+                        starts.insert(key, times[n - 1]);
+                        times.drain(..n);
+                    }
+                }
+            }
+        }
         for (key, ns) in &self.copies {
             if let Some(output) = self.outputs.get(key).filter(|o| !o.modes.generated) {
                 log.add(Timing::Copy, output.started, *ns);
@@ -177,20 +225,11 @@ impl Raw {
         outputs.sort_unstable_by_key(|&(key, _)| key);
         for swapchain in outputs.chunk_by(|a, b| a.0 .0 == b.0 .0) {
             let mut screen = Screen::default();
-            let mut game: Option<(u64, u64)> = None; // Source and time of its present.
             for &((context, ordinal), output) in swapchain {
                 log.outputs.push((output.started, output.modes));
                 if output.scheduled != 0 {
                     let late = output.started.saturating_sub(output.scheduled);
                     log.add(Timing::Late, output.started, late);
-                }
-                if output.entered != 0 && game.is_none_or(|(source, _)| source != output.source) {
-                    if let Some((_, at)) = game {
-                        let gap = output.entered.saturating_sub(at);
-                        log.add(Timing::GameGap, output.entered, gap);
-                    }
-                    log.game.push(output.entered);
-                    game = Some((output.source, output.entered));
                 }
                 if !output.asked {
                     continue;
@@ -201,6 +240,7 @@ impl Raw {
                     continue;
                 };
                 let generated = output.modes.generated;
+                screen.broken |= output.modes.skipped.is_some_and(|n| n > 0);
                 screen.next(&mut log, ordinal, generated, answer.map(|(at, ..)| at));
                 let Some((at, clock, flags)) = answer else {
                     log.lost.push(output.started);
@@ -210,14 +250,9 @@ impl Raw {
                 if clock != MONOTONIC || output.entered == 0 || at <= output.entered {
                     continue;
                 }
-                let simulation = self
-                    .reflex_ids
+                let simulation = starts
                     .get(&(context, output.source))
-                    .and_then(|id| simulations.get(id))
-                    .and_then(|times| {
-                        // IDs can start over with a new swapchain.
-                        times[..times.partition_point(|&t| t <= output.entered)].last()
-                    });
+                    .filter(|&&start| start <= output.entered);
                 match (generated, simulation) {
                     (false, simulation) => {
                         log.add(Timing::Application, at, at - output.entered);
@@ -424,7 +459,10 @@ impl Log {
             shown: rate(shown.iter().map(|&(at, _)| at)),
             output: rate(outputs.iter().map(|&(at, _)| at)),
             lost: (shown.len() as u64 + lost > 0).then_some(lost),
-            skipped: None,
+            skipped: outputs
+                .iter()
+                .filter_map(|(_, m)| m.skipped)
+                .reduce(u64::saturating_add),
             scanout: share(ZERO_COPY),
             vsync: share(VSYNC),
             midpoint: spread(Timing::Midpoint),
@@ -705,6 +743,76 @@ pub(crate) mod tests {
         // Two real frames enclose each generated one, except after the first, the discarded and
         // the two unanswered outputs.
         assert_eq!(log.timing(Timing::Midpoint, &whole).len(), 100 - 1 - 1 - 2);
+    }
+
+    #[test]
+    fn partial_groups_are_neither_midpoints_nor_thirds() {
+        let mut text = String::new();
+        for (i, (source, generated, at, skipped)) in [
+            (1, 0, 1, 0),
+            (2, 1, 5, 0),
+            (2, 0, 17, 2),
+            (3, 1, 21, 0),
+            (3, 2, 25, 0),
+            (3, 0, 33, 1),
+            (4, 1, 41, 0),
+            (4, 0, 49, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = format!(
+                "{HEADER}context=1 source={source} ordinal={} generated={generated}",
+                i + 1
+            );
+            let _ = writeln!(
+                text,
+                "{tag} event=output entered_ns={source} started_ns={} feedback=1 skipped={skipped}",
+                at * MS
+            );
+            let _ = writeln!(
+                text,
+                "{tag} event=presented clock_id=1 presented_ns={}",
+                at * MS
+            );
+        }
+        let log = log(&text);
+        let full = 0..log.length;
+        assert_eq!(log.timing(Timing::Midpoint, &full).len(), 1);
+        assert!(!log.has(Timing::Spacing));
+        assert_eq!(log.timing(Timing::GapChange, &full).len(), 2);
+        assert_eq!(log.period(&full).skipped, Some(3));
+    }
+
+    #[test]
+    fn one_simulation_marker_belongs_to_one_source_on_one_swapchain() {
+        let mut text = format!("{HEADER}event=simulation chain=11 reflex_id=7 monotonic_ns=100\n");
+        for (context, chain, source, at) in [(1, 22, 1, 200), (2, 11, 1, 300), (2, 11, 2, 400)] {
+            let tag = format!("{HEADER}context={context} source={source}");
+            let _ = writeln!(
+                text,
+                "{tag} event=source chain={chain} reflex_id=7 entered_ns={at}"
+            );
+            let _ = writeln!(
+                text,
+                "{tag} ordinal={source} event=output entered_ns={at} started_ns={at} feedback=1"
+            );
+            let _ = writeln!(
+                text,
+                "{tag} ordinal={source} event=presented clock_id=1 presented_ns={}",
+                at + 50
+            );
+        }
+        let _ = writeln!(
+            text,
+            "{HEADER}context=2 source=3 event=source chain=11 reflex_id=0 entered_ns=500"
+        );
+        let log = log(&text);
+        assert_eq!(log.game.len(), 4);
+        assert_eq!(
+            log.timing(Timing::Simulation, &(0..log.length)),
+            &[(150, 250)]
+        );
     }
 
     #[test]

@@ -193,7 +193,7 @@ impl Sequence {
         self.ordinal = Some(tag.ordinal);
         // A surviving first quarter of a batch is never a midpoint. Still
         // use the displayed real frame for gaps and the next interval.
-        self.broken |= incomplete;
+        self.broken |= incomplete || tag.skipped != 0;
         let Some(at) = shown else {
             // A confirmed discard breaks a midpoint. The next displayed real
             // still follows the last displayed real, even across a loss.
@@ -245,6 +245,8 @@ pub(super) struct Stats {
     session: Period,
     recent: VecDeque<(u64, Sample)>,
     pending: VecDeque<Pending>,
+    /// Late callbacks still count as shown or lost, without reopening gaps.
+    expired: VecDeque<u64>,
     incomplete: VecDeque<u64>,
     sequence: Sequence,
     last_output: u64,
@@ -356,7 +358,9 @@ impl Stats {
 
     pub(super) fn request(&mut self, now: u64, tag: Tag, id: u64) {
         if self.pending.len() == HISTORY {
-            self.pending.pop_front();
+            if let Some(p) = self.pending.pop_front().filter(|p| p.result.is_none()) {
+                self.remember_expired(p.id);
+            }
             self.sequence = Sequence::default();
         }
         self.pending.push_back(Pending {
@@ -367,15 +371,25 @@ impl Stats {
         });
     }
 
+    fn remember_expired(&mut self, id: u64) {
+        if self.expired.len() == HISTORY {
+            self.expired.pop_front();
+        }
+        self.expired.push_back(id);
+    }
+
     pub(super) fn feedback(&mut self, now: u64, id: u64, shown: Option<(u64, u32)>) {
-        let Some(p) = self
+        if let Some(p) = self
             .pending
             .iter_mut()
             .find(|p| p.id == id && p.result.is_none())
-        else {
+        {
+            p.result = Some(shown.map(|(at, _)| at));
+        } else if let Some(index) = self.expired.iter().position(|&old| old == id) {
+            self.expired.remove(index);
+        } else {
             return;
-        };
-        p.result = Some(shown.map(|(at, _)| at));
+        }
         self.add(
             now,
             match shown {
@@ -405,6 +419,7 @@ impl Stats {
                     self.add(now, sample);
                 }
             } else {
+                self.remember_expired(p.id);
                 self.sequence = Sequence::default();
             }
         }
@@ -433,6 +448,7 @@ mod tests {
             source: ordinal,
             ordinal,
             generated,
+            skipped: 0,
         }
     }
 
@@ -623,6 +639,16 @@ mod tests {
         s.finish(SECOND + MS);
         assert_eq!(s.session.lost, 0);
         assert_eq!(s.session.timings[GAP].count, 0);
+        s.feedback(2 * SECOND, 5, None);
+        s.feedback(2 * SECOND, 5, None);
+        assert_eq!(s.session.lost, 1);
+        assert_eq!(s.session.timings[GAP].count, 0);
+        s.request(2 * SECOND, tag(7, 1), 7);
+        s.finish(3 * SECOND);
+        let shown = s.session.shown.count;
+        s.feedback(4 * SECOND, 7, Some((21 * MS, 8)));
+        assert_eq!(s.session.shown.count, shown + 1);
+        assert_eq!(s.session.timings[MID].count, 0);
     }
 
     #[test]

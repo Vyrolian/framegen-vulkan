@@ -273,7 +273,9 @@ A longer gap is a hitch and says nothing about the pace. There is no `usual` unt
 
 **Which time counts.** The end that the worker saw while it waited for this batch, otherwise the one that it noted for this batch while it [showed an earlier one](output.md#watching-for-the-ends). If it has neither, the end is unknown. It must never be the time at which the worker got to the batch: in a queue that time follows the outputs, the outputs would follow themselves, and every slow output would make the next ones slower.
 
-For a [released 4× batch starting with its direct image](output.md#waiting-for-the-gpu), measure the first output's completion instead. If that value was already reached, the time is unknown. The previously watched end of the whole batch cannot date the first image. Switching between first-image and whole-batch times starts a new pair of measurements while keeping the previous valid gaps. Otherwise a single fallback copy would add the time of the remaining generation to one gap and subtract it from the next.
+For a [released 4× batch starting with its direct image](output.md#waiting-for-the-gpu), prefer the observed completion of the first image. An isolated missed first image interrupts the pair. If the preceding first-image timestamp was also unavailable, use a watched batch end when available. Compare only timestamps of the same kind. A switch keeps valid gaps and begins a fresh pair. With alternating kinds the observation two sources back matches the current one. Use half that span. A pause or missing timestamp breaks the pair.
+
+After four consecutive source intervals without a measurable gap in this path, divide the elapsed producer admission time by four. If the result is 4 to 250 ms inclusive and the usual period is unknown or longer, replace stale history with this one estimate. Repeat over disjoint intervals until measurements resume. The lower bound keeps each of four outputs at least 1 ms apart. This fallback can shorten an estimate when a queue stays full after a load drop. The cap still sets the minimum period.
 
 ## Output times of a fixed multiplier
 

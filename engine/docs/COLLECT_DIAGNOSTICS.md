@@ -127,7 +127,7 @@ Expand **Log analyzer** under **Logging** to read a saved log. Displayed FPS, mi
 
 The chart covers the whole log. Drag in it to select a period, or set the start and end in seconds from the first frame. **Zoom in** fills the chart with the selection. FPS show displayed and game frames, the other charts the median and the longest value of each part. Very few extreme parts, such as a loading screen, may lie above the scale. **Copy** puts the table on the clipboard as Markdown.
 
-**Whole log** and **Selection** follow the definitions of the Live panel above. The log does not contain skipped generation. These rows exist only here:
+**Whole log** and **Selection** follow the definitions of the Live panel above. New captures count skipped generation and exclude partial groups from midpoint and spacing measurements. Older files lack these markers and may show misleading results after a skip. The analyzer also reports the following measurements.
 
 - **1% low** is the FPS at the 99th percentile of the time between two game presents, or between two displayed frames. **Longest game frame** and **Longest displayed gap** are the single longest ones.
 - **Generated latency** measures from the simulation start of the newer real frame to the display time of the generated frame.

@@ -92,7 +92,11 @@ impl Capture {
             live.simulation(swapchain, id);
         }
         if let Some(Some(sink)) = self.sink.get().filter(|_| id != 0) {
-            sink.send(Record::Simulation { id, at: now() });
+            sink.send(Record::Simulation {
+                swapchain,
+                id,
+                at: now(),
+            });
         }
     }
 
@@ -143,6 +147,7 @@ impl Capture {
             live,
             observer,
             source: 0,
+            skipped: 0,
             application_mode: Default::default(),
             output_mode_override: None,
             arrival: [0; 2],
@@ -157,6 +162,7 @@ pub(super) struct Tag {
     pub source: u64,
     pub ordinal: u64,
     pub generated: usize,
+    pub skipped: usize,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -196,9 +202,10 @@ enum Record {
         deviation: u64,
     },
     /// The Reflex frame that a source belongs to.
-    Source(Tag, u64),
+    Source(Tag, vk::SwapchainKHR, u64, u64),
     Wait(Tag, Wait),
     Simulation {
+        swapchain: vk::SwapchainKHR,
         id: u64,
         at: u64,
     },
@@ -218,18 +225,25 @@ fn held(slept: Slept) -> u8 {
     }
 }
 
+/// Correlate simulation and present markers without logging driver addresses.
+fn chain_key(chain: vk::SwapchainKHR) -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    static KEYS: OnceLock<RandomState> = OnceLock::new();
+    KEYS.get_or_init(RandomState::new).hash_one(chain)
+}
+
 impl Record {
     fn write(self, file: &mut impl Write) -> io::Result<()> {
         let tag = match self {
             Self::Output(t, ..) | Self::Presented(t, ..) | Self::Discarded(t) => t,
             Self::Gpu { context, ordinal, ticks: [begin, end], period } => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} ordinal={ordinal} event=copy-gpu begin_ticks={begin} end_ticks={end} period_ns={period}"),
-            Self::Source(Tag { context, source, .. }, id) => return writeln!(file,
-                "framegen-vulkan: Rust pacing context={context} source={source} event=source reflex_id={id}"),
+            Self::Source(Tag { context, source, .. }, chain, id, entered) => return writeln!(file,
+                "framegen-vulkan: Rust pacing context={context} source={source} event=source reflex_id={id} chain={} entered_ns={entered}", chain_key(chain)),
             Self::Wait(Tag { context, source, .. }, Wait { ready, first, dry, returned, release, slept, behind, end }) => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} source={source} event=wait ready_ns={ready} first_ns={first} dry_ns={dry} returned_ns={returned} release_ns={release} held={} behind={behind} end_ns={end}", held(slept)),
-            Self::Simulation { id, at } => return writeln!(file,
-                "framegen-vulkan: Rust pacing event=simulation reflex_id={id} monotonic_ns={at}"),
+            Self::Simulation { swapchain, id, at } => return writeln!(file,
+                "framegen-vulkan: Rust pacing event=simulation reflex_id={id} monotonic_ns={at} chain={}", chain_key(swapchain)),
             Self::Reflex((on, boost, interval), at) => return writeln!(file,
                 "framegen-vulkan: Rust pacing event=reflex low_latency={} boost={} interval_us={interval} monotonic_ns={at}", u8::from(on), u8::from(boost)),
             Self::Sleep(at) => return writeln!(file,
@@ -248,8 +262,12 @@ impl Record {
             source,
             ordinal,
             generated,
+            skipped,
         } = tag;
         write!(file,"framegen-vulkan: Rust pacing context={context} source={source} ordinal={ordinal} generated={generated} ")?;
+        if matches!(self, Self::Output(..)) && generated == 0 {
+            write!(file, "skipped={skipped} ")?;
+        }
         if let Self::Output(
             _,
             _,
@@ -279,7 +297,7 @@ impl Record {
 struct Sink {
     tx: Option<SyncSender<Record>>,
     writer: Option<JoinHandle<io::Result<()>>>,
-    dropped: AtomicU64,
+    dropped: Arc<AtomicU64>,
 }
 
 fn destination() -> io::Result<(Box<dyn Write + Send>, PathBuf)> {
@@ -326,6 +344,9 @@ impl Sink {
     fn open() -> io::Result<Self> {
         let (file, path) = destination()?;
         let (tx, rx) = mpsc::sync_channel::<Record>(2048);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let losses = dropped.clone();
+        let capture_file = path != std::path::Path::new("stderr");
         let writer = thread::Builder::new()
             .name("fgvk-pacing".into())
             .spawn(move || {
@@ -348,6 +369,13 @@ impl Sink {
                         break;
                     }
                 }
+                let lost = losses.load(Relaxed);
+                if capture_file && lost > 0 {
+                    writeln!(
+                        file,
+                        "framegen-vulkan: Rust pacing writer ok=true dropped={lost}"
+                    )?;
+                }
                 file.flush()
             })?;
         log!(
@@ -357,7 +385,7 @@ impl Sink {
         Ok(Self {
             tx: Some(tx),
             writer: Some(writer),
-            dropped: AtomicU64::new(0),
+            dropped,
         })
     }
     fn send(&self, record: Record) {
@@ -392,6 +420,7 @@ pub(in crate::layer) struct Trace {
     observer: Option<Arc<Mutex<Observer>>>,
     context: u64,
     source: u64,
+    skipped: usize,
     application_mode: vk::PresentModeKHR,
     output_mode_override: Option<vk::PresentModeKHR>,
     /// Application entry, then admission to the producer.
@@ -436,11 +465,13 @@ impl Trace {
             source: self.source,
             ordinal,
             generated,
+            skipped: self.skipped,
         }
     }
 
     /// Generated outputs of the current source that will not be presented.
-    pub(in crate::layer) fn skipped(&self, count: usize, reason: Skip) {
+    pub(in crate::layer) fn skipped(&mut self, count: usize, reason: Skip) {
+        self.skipped += count;
         if let Some(live) = self.live.as_ref().filter(|_| count != 0) {
             live.send(Event::Skipped(self.tag(0, 0), count, reason));
         }
@@ -531,18 +562,29 @@ impl Trace {
         if let Some(live) = &self.live {
             live.send(Event::Identify(tag, frame));
         }
-        self.record(Record::Source(tag, frame.reflex));
+        self.record(Record::Source(
+            tag,
+            frame.swapchain,
+            frame.reflex,
+            self.arrival[0],
+        ));
     }
 
     pub(in crate::layer) fn source_at(&mut self, arrival: u64, frame: Frame) {
         self.source += 1;
+        self.skipped = 0;
         self.arrival = [frame.entered, arrival];
         self.application_mode = frame.mode;
         if let Some(live) = &self.live {
             live.send(Event::Source(self.tag(0, 0), frame));
         }
-        if frame.reflex != 0 {
-            self.record(Record::Source(self.tag(0, 0), frame.reflex));
+        if frame.reflex != 0 || frame.entered != 0 {
+            self.record(Record::Source(
+                self.tag(0, 0),
+                frame.swapchain,
+                frame.reflex,
+                frame.entered,
+            ));
         }
         if frame.wait.ready != 0 {
             self.record(Record::Wait(self.tag(0, 0), frame.wait));
@@ -612,10 +654,24 @@ mod tests {
     }
 
     #[test]
+    fn missed_images_follow_the_real_through_copy_and_source_changes() {
+        let mut trace = Trace::default();
+        trace.source_at(1, Frame::default());
+        trace.skipped(2, Skip::Late);
+        trace.real_placed();
+        assert_eq!(trace.tag(2, 0).skipped, 2);
+        trace.source_at(2, Frame::default());
+        assert_eq!(trace.tag(3, 0).skipped, 0);
+    }
+
+    #[test]
     fn output_records_append_both_numeric_present_modes() {
         let mut line = Vec::new();
         let record = Record::Output(
-            Trace::default().tag(1, 0),
+            Tag {
+                skipped: 2,
+                ..Trace::default().tag(1, 0)
+            },
             [100, 123],
             CopyTimes::default(),
             456,
@@ -626,6 +682,7 @@ mod tests {
         );
         record.write(&mut line).unwrap();
         let text = std::str::from_utf8(&line).unwrap();
+        assert!(text.contains(" skipped=2 "));
         assert!(text.contains(" arrival_ns=123 ") && text.contains(" entered_ns=100 "));
         assert!(line.ends_with(b"result=0 feedback=1 application_mode=1 output_mode=2\n"));
     }

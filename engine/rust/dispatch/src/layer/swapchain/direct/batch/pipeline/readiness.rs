@@ -15,7 +15,7 @@ pub(in super::super) enum Outcome {
     /// If present, the deadline for the rest after the first direct output.
     Show(Slots, Option<Instant>),
     /// The next batch is finished too. Skip the generated outputs of this one.
-    CatchUp(Slots),
+    CatchUp(Slots, Batch),
     RealOnly,
 }
 
@@ -168,15 +168,17 @@ impl Plan {
             tail = finish.tail;
             // Never the time at which the worker got to this batch. That one
             // follows the outputs, and they would then follow themselves.
-            // A watched batch end cannot date the first image, and a switch
-            // between the two kinds of timestamp cannot measure a period.
-            match (self.first, finish.seen) {
-                (true, Some(at)) => steady.first_finished(at),
-                (true, None) => steady.interrupt(),
-                (false, seen) => match seen.or_else(|| watched.end(self.source)) {
+            if self.first {
+                steady.direct_four(
+                    release::time(self.arrival),
+                    finish.seen,
+                    watched.end(self.source),
+                );
+            } else {
+                match finish.seen.or_else(|| watched.end(self.source)) {
                     Some(at) => steady.finished(at),
                     None => steady.interrupt(),
-                },
+                }
             }
         } else {
             *steady = Steady::default();
@@ -296,7 +298,7 @@ impl Plan {
     /// Whether the next batch has finished as well.
     fn followed(&self, device: &ash::Device) -> Result<bool> {
         let ready = self.generated.ready()?;
-        let next = self.published[(self.set + 1) % self.sets].load(Ordering::Acquire);
+        let next = self.published[(self.set + 1) % self.sets].replacement();
         // SAFETY: a pending successor uses the same live timeline.
         Ok(next > ready
             && unsafe { device.get_semaphore_counter_value(self.generated.timeline)? } >= next)
@@ -327,7 +329,7 @@ impl Plan {
             let left = || (until - EARLY).saturating_duration_since(Instant::now());
             let mut value = match ahead {
                 0 => self.generated.finished(),
-                _ => slot.load(Ordering::Acquire),
+                _ => slot.end.load(Ordering::Acquire),
             };
             while value == 0 {
                 watched.running = (source, release::now());
@@ -337,7 +339,7 @@ impl Plan {
                 }
                 // Each submission to this worker wakes it.
                 std::thread::park_timeout(left);
-                value = slot.load(Ordering::Acquire);
+                value = slot.end.load(Ordering::Acquire);
             }
             let wait = vk::SemaphoreWaitInfo::default()
                 .semaphores(std::slice::from_ref(&self.generated.timeline))
@@ -420,7 +422,7 @@ impl Plan {
         let slots = Slots::exact(times);
         Ok(if behind {
             display.catch_up();
-            Outcome::CatchUp(slots)
+            Outcome::CatchUp(slots, real)
         } else {
             Outcome::Show(slots, None)
         })

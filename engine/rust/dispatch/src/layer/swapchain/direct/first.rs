@@ -502,6 +502,15 @@ impl First {
         retry_allocation(|| unsafe { submit(queue, 1, &info, vk::Fence::null()) }).result()
     }
 
+    /// An overdue generated copy can yield to an already written real.
+    pub(super) fn real_ready(&self, owner: &Factory, image: &Written) -> Result<bool> {
+        let reservation = self.reservations.get(image.slot).ok_or(FAILED)?;
+        let real = reservation.real.as_ref().ok_or(FAILED)?;
+        // SAFETY: the worker still owns this written reservation.
+        let reached = unsafe { owner.device.get_semaphore_counter_value(real.written)? };
+        Ok(reached >= real.value.load(Ordering::Relaxed))
+    }
+
     /// The copy into this reservation has finished.
     fn await_real(&self, owner: &Factory, slot: usize) -> Result<()> {
         let reservation = self.reservations.get(slot).ok_or(FAILED)?;

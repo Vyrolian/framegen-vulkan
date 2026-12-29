@@ -33,13 +33,38 @@ mod readiness;
 pub(super) use readiness::{Outcome, Progress};
 
 type Worker = Mailbox<Task, Reply>;
-type Published = Arc<[AtomicU64; BATCHES]>;
+type Published = Arc<[Publication; BATCHES]>;
+
+/// History-only packets finish GPU work but cannot replace an output.
+#[derive(Default)]
+struct Publication {
+    end: AtomicU64,
+    visible: AtomicBool,
+}
+
+impl Publication {
+    fn publish(&self, end: u64, batch: Option<resample::Batch>) {
+        self.visible
+            .store(batch.is_none_or(|b| b.outputs() > 0), Ordering::Relaxed);
+        self.end.store(end, Ordering::Release);
+    }
+
+    fn replacement(&self) -> u64 {
+        // The worker clears the entry before the producer can reuse this set.
+        let end = self.end.load(Ordering::Acquire);
+        if end != 0 && self.visible.load(Ordering::Relaxed) {
+            end
+        } else {
+            0
+        }
+    }
+}
 
 pub(super) struct Plan {
     pub count: usize,
     pub generated: Generated,
     /// Start a released 4× batch with its independently signalled screen image.
-    first: bool,
+    pub(super) first: bool,
     epoch: u64,
     /// Output times inside the cap's interval.
     capped: Option<[Instant; MAX]>,
@@ -151,7 +176,7 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
             .as_mut()
             .expect("first packet supplies the lower swapchain");
         let set = packet.plan.set;
-        packet.plan.published[set].store(0, Ordering::Release);
+        packet.plan.published[set].end.store(0, Ordering::Release);
         group.direct.resources.epoch = packet.plan.epoch;
         group.len = 1;
         group.metadata = packet.metadata;
@@ -453,7 +478,7 @@ impl Producer {
                 Some(_) => plan.generated.finished(),
                 None => plan.generated.ready().unwrap_or(0),
             };
-            self.published[set].store(end, Ordering::Release);
+            self.published[set].publish(end, plan.resampled);
         }
         let frame = if self.trace {
             self.live.frame(swapchain, mode, entered, marker)
@@ -693,6 +718,34 @@ fn ordered(mode: vk::PresentModeKHR) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_only_successor_can_be_watched_but_cannot_replace() {
+        let slot = Publication::default();
+        let limits = resample::Limits {
+            target: 100.0,
+            multiplier: 2,
+            capacity: 2,
+            whole: false,
+            exact: false,
+        };
+        let mut grid = resample::Grid::default();
+        let mut present = |ms: u64| grid.source(Time::from_ns(ms * 1_000_000), &limits);
+        for ms in (0..=100).step_by(20) {
+            present(ms);
+        }
+        let pair = present(120);
+        assert_eq!(pair.outputs(), 2);
+        slot.publish(11, Some(pair));
+        assert_eq!(slot.replacement(), 11);
+        slot.end.store(0, Ordering::Release);
+        assert_eq!(slot.replacement(), 0);
+        slot.publish(13, Some(present(124)));
+        assert_eq!(slot.end.load(Ordering::Acquire), 13);
+        assert_eq!(slot.replacement(), 0);
+        slot.publish(15, Some(present(130)));
+        assert_eq!(slot.replacement(), 15);
+    }
 
     #[test]
     fn output_override_survives_game_mode_changes_in_both_directions() {

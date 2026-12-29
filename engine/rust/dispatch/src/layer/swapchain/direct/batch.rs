@@ -102,9 +102,9 @@ impl Show {
     /// A placed real releases the source on the private lane. Its preceding
     /// worker copy must cover the read on the copy lane, including when a
     /// later image may still time out. A successful last copy signals again.
-    fn releases_copy(&self, index: usize, outputs: usize, placed: bool) -> bool {
+    fn releases_copy(&self, index: usize, outputs: usize, placed: bool, may_skip: bool) -> bool {
         let copies = outputs - usize::from(self.real && placed);
-        index + 1 == copies || (placed && self.tail.is_some() && index > 0)
+        index + 1 == copies || (placed && (self.tail.is_some() || may_skip) && index > 0)
     }
 
     /// Keep the original output indices for the real frame and its source
@@ -113,14 +113,40 @@ impl Show {
         match progress {
             pipeline::Progress::Next => return 0,
             pipeline::Progress::Complete => self.tail = None,
-            pipeline::Progress::Timeout => {
-                self.tail = None;
-                let skipped = self.generated - next;
-                self.generated = next;
-                return skipped;
-            }
+            pipeline::Progress::Timeout => return self.omit(next),
         }
         0
+    }
+
+    fn omit(&mut self, next: usize) -> usize {
+        self.tail = None;
+        let skipped = self.generated - next;
+        self.generated = next;
+        skipped
+    }
+
+    fn wait_limit(&self, real: Option<Instant>, placed: bool) -> Option<Instant> {
+        let end = self.tail?;
+        // The worker can read the drawn source. A placed real can still be
+        // queued behind generation, so keep its original wait.
+        Some(match real {
+            Some(at) if !placed => end.min(at),
+            _ => end,
+        })
+    }
+
+    fn yield_to_real(
+        &mut self,
+        index: usize,
+        due: Option<Instant>,
+        now: impl FnOnce() -> Instant,
+        ready: impl FnOnce() -> Result<bool>,
+    ) -> Result<usize> {
+        if index > 0 && index < self.generated && due.is_some_and(|at| now() >= at) && ready()? {
+            Ok(self.omit(index))
+        } else {
+            Ok(0)
+        }
     }
 }
 
@@ -213,8 +239,32 @@ impl Group {
             slots.center(generated, self.calls.difference().max(0));
         }
         let placed = written.real.is_some();
+        let real_due = show
+            .slots
+            .as_ref()
+            .filter(|_| generated == 3 && due.is_none() && frame.is_some_and(|p| p.first))
+            .and_then(Slots::real_deadline);
         for index in 0..outputs {
             if index >= show.generated && index < generated {
+                continue;
+            }
+            // Before acquiring a screen image, even if the whole batch was
+            // already complete and there was no timeline wait.
+            let skipped =
+                show.yield_to_real(index, real_due, Instant::now, || match &written.real {
+                    None => Ok(true),
+                    Some(image) => self
+                        .direct
+                        .resources
+                        .first
+                        .as_ref()
+                        .ok_or(FAILED)?
+                        .real_ready(&self.direct.owner, image),
+                })?;
+            if skipped > 0 {
+                if let Some(trace) = &mut self.direct.trace {
+                    trace.skipped(skipped, Skip::Late);
+                }
                 continue;
             }
             let slot = match &mut show.slots {
@@ -227,7 +277,7 @@ impl Group {
                     frame,
                     index,
                     generated,
-                    show.releases_copy(index, outputs, placed),
+                    show.releases_copy(index, outputs, placed, real_due.is_some()),
                 )?,
             };
             self.hold_ahead(frame)?;
@@ -265,17 +315,25 @@ impl Group {
             }
             let ordinal = if real { 0 } else { index + 1 };
             self.present_output(request, suboptimal, ordinal, target)?;
-            if let Some(deadline) = show.tail {
+            if let Some(deadline) = show.wait_limit(real_due, placed) {
                 self.operation = "readiness";
+                let shortened = show.tail != Some(deadline);
                 let plan = frame.ok_or(FAILED)?;
                 let next = index + 1;
                 let progress =
                     plan.next_image(&self.direct.owner.device, &self.watched, next, deadline)?;
                 let skipped = show.advance(next, progress);
                 if skipped > 0 {
-                    self.steady.interrupt();
-                    if let Some(trace) = &self.direct.trace {
-                        trace.skipped(skipped, Skip::Readiness);
+                    // A missed slot alone does not invalidate the measured
+                    // first-image cadence. The full GPU timeout still does.
+                    let reason = if shortened {
+                        Skip::Late
+                    } else {
+                        self.steady.interrupt();
+                        Skip::Readiness
+                    };
+                    if let Some(trace) = &mut self.direct.trace {
+                        trace.skipped(skipped, reason);
                     }
                 }
             }
@@ -370,8 +428,8 @@ impl Group {
             &mut self.steady,
             &self.watched,
         )?;
-        let skipped = |skip| {
-            if let Some(trace) = &self.direct.trace {
+        let mut skipped = |skip| {
+            if let Some(trace) = &mut self.direct.trace {
                 trace.skipped(plan.count, skip);
             }
         };
@@ -384,13 +442,13 @@ impl Group {
                 resampled: plan.resampled,
                 slots: Some(slots),
             },
-            pipeline::Outcome::CatchUp(slots) => {
+            pipeline::Outcome::CatchUp(slots, real_batch) => {
                 skipped(Skip::Replaced);
                 Show {
                     generated: 0,
                     tail: None,
                     real,
-                    resampled: plan.resampled,
+                    resampled: Some(real_batch),
                     slots: Some(slots),
                 }
             }
@@ -947,6 +1005,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_four_yields_only_to_a_due_available_real_before_the_copy() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let slots = Slots::from_first([ms(4), ms(8), ms(12), ms(16), ms(20)], None);
+        let due = slots.real_deadline();
+        assert_eq!(due, Some(ms(16)));
+        assert!(Slots::from_first([start; 5], None)
+            .real_deadline()
+            .is_none());
+        for i in [1, 2] {
+            let mut s = Show {
+                generated: 3,
+                tail: Some(ms(50)),
+                real: true,
+                resampled: None,
+                slots: None,
+            };
+            assert_eq!(s.wait_limit(due, false), due);
+            assert_eq!(s.wait_limit(due, true), Some(ms(50)));
+            assert_eq!(s.wait_limit(None, false), Some(ms(50)));
+            assert_eq!(s.yield_to_real(0, due, || ms(18), || unreachable!()), Ok(0));
+            assert_eq!(s.yield_to_real(i, due, || ms(15), || unreachable!()), Ok(0));
+            assert_eq!(s.yield_to_real(i, due, || ms(18), || Ok(false)), Ok(0));
+            assert_eq!(
+                s.yield_to_real(i, due, || ms(18), || Err(FAILED)),
+                Err(FAILED)
+            );
+            // Even when all images completed, G2 has to cover its own read
+            // in case the worker reaches G3 after the real is due.
+            s.advance(1, pipeline::Progress::Complete);
+            assert!(s.releases_copy(1, 4, true, true));
+            assert_eq!(s.yield_to_real(i, due, || ms(16), || Ok(true)), Ok(3 - i));
+            assert_eq!(s.generated, i);
+            assert_eq!(s.yield_to_real(3, due, || ms(18), || unreachable!()), Ok(0));
+        }
+    }
+
+    #[test]
     fn a_partial_four_keeps_the_real_and_releases_every_worker_read() {
         use pipeline::Progress::{Complete, Next, Timeout};
         let deadline = Instant::now();
@@ -977,7 +1073,7 @@ mod tests {
                     } else if placed {
                         continue;
                     }
-                    if show.releases_copy(index, outputs, placed) {
+                    if show.releases_copy(index, outputs, placed, false) {
                         released = index;
                     }
                     if let Some(deadline_left) = show.tail {

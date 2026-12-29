@@ -35,7 +35,11 @@ If the value of the last output had not been reached when the wait began, and wa
 
 After presenting each generated image, the worker checks the timeline value of the next one before starting its copy. A known batch end satisfies all remaining checks. The second image can leave while the third is still being generated. Each GPU copy still waits on its own timeline value and the acquired image. All checks share the original generation deadline, including time spent on earlier presents.
 
-If the first wait times out, only the real is shown. A later timeout skips the remaining generated images, interrupts the gap history and keeps the original index of the real frame for its source job. The first output carries the application's present ID, mode and timing only once. If the real frame was already copied on the graphics queue and the third image can still time out, the second copy signals the pool's copy timeline as well. This protects the set from reuse even if the second copy becomes the last. A successful third copy advances that timeline again.
+If the first wait times out, only the real is shown. A later GPU timeout skips the remaining generated images and interrupts gap measurement. In either case keep the real frame's original source job. The first output carries the application's present ID, mode and timing only once.
+
+When the interval is known and the worker controls presentation, use the original fourth slot as the real deadline. If the worker will copy the real, bound the remaining generation waits by this deadline as well. If the real is placed, keep the full wait budget because its write may still be queued. Before starting either remaining generated copy, omit that image and the rest of the generated images if the real is due and the worker can copy it or its placement timeline has completed. Check this even for an already finished batch. This deadline alone preserves the first-image timing measurement. A generated frame that merely missed its own slot can still be useful.
+
+With a placed real, the second copy signals the pool's copy timeline whenever the third can time out or yield to the real. This protects the set from reuse even if the second copy becomes the last. A successful third copy advances that timeline again.
 
 ### A fixed multiplier
 
@@ -49,14 +53,14 @@ With generated outputs, let `period = interval * outputs`, from what is known be
 - Not finished in time: show the real frame alone, now.
 - Otherwise report the observed readiness time to the [usual gap](rate.md#usual-gap-between-frames). Spread the outputs of a released packet from now on, with the interval that is known now. Move the times inside a cap later by `max(now - first time, 0)`. Then build the slots.
 
-A finished batch is always shown, in every present mode, also when newer ones have finished behind it. After a sudden drop of the load several finished batches can wait. Each of them is then due before its usual time, see [slots](#slots), so their real frames leave `n - 3/4` intervals apart instead of `n`, and the extra delay is gone after a few frames. They do not wait for the rest of their interval.
+A finished fixed batch keeps its outputs even when newer batches have finished, subject to the direct 4× real deadline above. After a sudden drop of the load several finished batches can wait. Each of them is then due before its usual time, see [slots](#slots), so their real frames leave `n - 3/4` intervals apart instead of `n`, and the extra delay is gone after a few frames. They do not wait for the rest of their interval.
 
 ### A target rate
 
 Let `span` be the length of the source interval.
 
 - Wait with `patience = 4 * span`. Not finished in time: show the real frame alone, now.
-- If the mode is not FIFO, the batch has generated outputs and its real frame and is not a restart, and the next batch has finished: *catch up*. Skip the generated outputs, show the real frame alone, and use the smaller of `step` and `span / outputs` as the step. The next batch has finished if `published[(set + 1) % sets]` is greater than this batch's last value and the timeline has reached it.
+- Catch up only in a non-FIFO mode when the current batch includes generated outputs and a real, is outside restart, and its immediate successor has finished with at least one planned output. The successor's published end must exceed the current end and the timeline must have reached it. Skip the current generated outputs and show its real alone. Use the smaller of `step` and `span / outputs` for both scheduling and the half-step test after sending. A history-only completion still serves the GPU predictor.
 - The output times come from the next section.
 
 ## Output times of a target rate
