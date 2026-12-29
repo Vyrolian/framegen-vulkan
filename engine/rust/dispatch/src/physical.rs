@@ -20,18 +20,75 @@ pub struct Commands {
     pub(crate) create: vk::PFN_vkCreateDevice,
 }
 
+/// What one card and its driver say about themselves.
+#[derive(Default)]
 pub struct Physical {
     pub handle: vk::PhysicalDevice,
     pub name: Option<String>,
     pub vendor: u32,
+    pub device: u32,
+    pub driver: vk::DriverId,
+    pub driver_version: u32,
     pub api_version: u32,
     pub families: Vec<vk::QueueFamilyProperties>,
     pub extensions: Vec<vk::ExtensionProperties>,
+    pub features: Features,
+}
+
+/// The features that the layer asks about. All false below Vulkan 1.2.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Features {
+    pub extended_storage: bool,
+    pub timeline: bool,
+    pub float16: bool,
+    pub host_query_reset: bool,
+    pub maintenance: bool,
+    /// Both controls of COMPRESSION.
+    pub compression: bool,
 }
 
 pub(crate) enum NvidiaOutput {
     Graphics,
     Proprietary,
+}
+
+impl Physical {
+    /// What the renderer cannot do without.
+    pub(crate) fn supported(&self, fp16: bool) -> bool {
+        let f = &self.features;
+        f.extended_storage && f.timeline && (!fp16 || f.float16)
+    }
+
+    /// None with Mesa's driver, except on the old chips that keep to graphics.
+    pub(crate) fn nvidia_output(&self) -> Option<NvidiaOutput> {
+        if self.vendor != 0x10de || self.api_version < vk::API_VERSION_1_2 {
+            return None;
+        }
+        if Settings::legacy_nvidia(self.device) {
+            return Some(NvidiaOutput::Graphics);
+        }
+        (self.driver == vk::DriverId::NVIDIA_PROPRIETARY).then_some(NvidiaOutput::Proprietary)
+    }
+
+    /// Whether Mesa's transfer queue can copy into display images, and if so
+    /// whether they have to be created without compression.
+    pub(crate) fn mesa_copy(&self) -> Option<bool> {
+        if self.api_version < vk::API_VERSION_1_2 {
+            return None;
+        }
+        match (self.vendor, self.driver) {
+            (0x8086, vk::DriverId::INTEL_OPEN_SOURCE_MESA) | (0x10de, vk::DriverId::MESA_NVK) => {
+                Some(false)
+            }
+            (0x1002, vk::DriverId::MESA_RADV) => {
+                let named = crate::device::COMPRESSION
+                    .map(|name| crate::extensions::has(&self.extensions, name));
+                radv_uncompressed(vk::api_version_major(self.driver_version), named)
+                    .filter(|uncompressed| !uncompressed || self.features.compression)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// RADV's copy engine leaves the display metadata of a compressed image stale
@@ -128,34 +185,56 @@ impl Commands {
             return Err(FAILED);
         }
         families.truncate(count as usize);
-        let (vendor, api_version, name) = if let Some(query) = self.properties {
-            let mut props = vk::PhysicalDeviceProperties2::default();
-            // SAFETY: a live physical device and an initialized output header.
-            unsafe { query(handle, &mut props) };
-            let name = props
-                .properties
-                .device_name_as_c_str()
-                .ok()
-                .and_then(|s| s.to_str().ok())
-                .map(str::to_owned);
-            (
-                props.properties.vendor_id,
-                props.properties.api_version,
-                name,
-            )
-        } else {
-            (0, 0, None)
-        };
-        // SAFETY: device and extension query share the same parent.
-        let extensions = unsafe { enumerate(handle, self.extensions)? };
-        Ok(Physical {
+        let mut card = Physical {
             handle,
-            name,
-            vendor,
-            api_version,
             families,
-            extensions,
-        })
+            ..Physical::default()
+        };
+        if let Some(query) = self.properties {
+            let mut driver = vk::PhysicalDeviceDriverProperties::default();
+            let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+            // SAFETY: a live physical device and an initialized output chain.
+            // A driver that does not know the node leaves it alone.
+            unsafe { query(handle, &mut props) };
+            let props = props.properties;
+            let name = props.device_name_as_c_str().ok();
+            card.name = name.and_then(|s| s.to_str().ok()).map(str::to_owned);
+            card.vendor = props.vendor_id;
+            card.device = props.device_id;
+            card.driver = driver.driver_id;
+            card.driver_version = props.driver_version;
+            card.api_version = props.api_version;
+        }
+        if let Some(query) = self
+            .features
+            .filter(|_| card.api_version >= vk::API_VERSION_1_2)
+        {
+            let mut core = vk::PhysicalDeviceVulkan12Features::default();
+            let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
+            let mut images = vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default();
+            let mut swapchains =
+                vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT::default();
+            let mut all = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut swapchains)
+                .push_next(&mut images)
+                .push_next(&mut maintenance)
+                .push_next(&mut core);
+            // SAFETY: as for the properties. A feature of an extension that
+            // the device does not have stays false.
+            unsafe { query(handle, &mut all) };
+            card.features = Features {
+                extended_storage: all.features.shader_storage_image_extended_formats == vk::TRUE,
+                timeline: core.timeline_semaphore == vk::TRUE,
+                float16: core.shader_float16 == vk::TRUE,
+                host_query_reset: core.host_query_reset == vk::TRUE,
+                maintenance: maintenance.swapchain_maintenance1 == vk::TRUE,
+                compression: images.image_compression_control == vk::TRUE
+                    && swapchains.image_compression_control_swapchain == vk::TRUE,
+            };
+        }
+        // SAFETY: device and extension query share the same parent.
+        card.extensions = unsafe { enumerate(handle, self.extensions)? };
+        Ok(card)
     }
 
     /// Answer the application's queue family query, less the private queue
@@ -166,18 +245,21 @@ impl Commands {
     /// Same contract as vkGetPhysicalDeviceQueueFamilyProperties.
     pub(crate) unsafe fn advertise(
         &self,
-        settings: Settings,
         handle: vk::PhysicalDevice,
         count: *mut u32,
         data: *mut vk::QueueFamilyProperties,
+        settings: impl FnOnce(&Physical) -> Settings,
     ) {
         // SAFETY: forwarded unchanged. The driver returns the length of the
         // prefix it wrote in count.
         unsafe {
             (self.families)(handle, count, data);
-            if !data.is_null() && *count > 0 {
+            if data.is_null() || *count == 0 {
+                return;
+            }
+            if let Ok(card) = self.inspect(handle) {
                 let families = std::slice::from_raw_parts_mut(data, *count as usize);
-                settings.advertise(self.vendor(handle), families);
+                settings(&card).advertise(card.vendor, families);
             }
         }
     }
@@ -186,19 +268,22 @@ impl Commands {
     /// Same contract as vkGetPhysicalDeviceQueueFamilyProperties2.
     pub(crate) unsafe fn advertise2(
         &self,
-        settings: Settings,
         handle: vk::PhysicalDevice,
         count: *mut u32,
         data: *mut vk::QueueFamilyProperties2<'_>,
+        settings: impl FnOnce(&Physical) -> Settings,
     ) {
         let Some(query) = self.families2 else { return };
         // SAFETY: as in advertise. The output chains are left alone.
         unsafe {
             query(handle, count, data.cast());
-            if !data.is_null() && *count > 0 {
+            if data.is_null() || *count == 0 {
+                return;
+            }
+            if let Ok(card) = self.inspect(handle) {
                 let families = std::slice::from_raw_parts_mut(data, *count as usize);
-                settings.advertise(
-                    self.vendor(handle),
+                settings(&card).advertise(
+                    card.vendor,
                     families.iter_mut().map(|f| &mut f.queue_family_properties),
                 );
             }
@@ -207,111 +292,6 @@ impl Commands {
 
     pub(crate) fn has_families2(&self) -> bool {
         self.families2.is_some()
-    }
-
-    /// The profile's copy preference applies only on proprietary NVIDIA.
-    /// Apply the profile's device filter even during family enumeration.
-    ///
-    /// # Safety
-    /// The physical device belongs to this live, renderer-enabled instance.
-    pub(crate) unsafe fn nvidia_output(
-        &self,
-        handle: vk::PhysicalDevice,
-        matches: impl FnOnce(Option<&str>) -> bool,
-    ) -> Option<NvidiaOutput> {
-        let query = self.properties?;
-        let mut driver = vk::PhysicalDeviceDriverProperties::default();
-        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
-        // SAFETY: the renderer requests Vulkan 1.3. An unsupported driver
-        // property remains at its default value and fails the check.
-        unsafe { query(handle, &mut props) };
-        let p = props.properties;
-        if p.vendor_id != 0x10de
-            || p.api_version < vk::API_VERSION_1_2
-            || !matches(p.device_name_as_c_str().ok().and_then(|s| s.to_str().ok()))
-        {
-            return None;
-        }
-        if Settings::legacy_nvidia(p.device_id) {
-            return Some(NvidiaOutput::Graphics);
-        }
-        (driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY).then_some(NvidiaOutput::Proprietary)
-    }
-
-    /// # Safety
-    /// The physical device belongs to this live instance.
-    pub(crate) unsafe fn radv(&self, handle: vk::PhysicalDevice) -> bool {
-        let Some(query) = self.properties else {
-            return false;
-        };
-        let mut driver = vk::PhysicalDeviceDriverProperties::default();
-        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
-        // SAFETY: an unsupported driver property keeps its default value.
-        unsafe { query(handle, &mut props) };
-        driver.driver_id == vk::DriverId::MESA_RADV
-    }
-
-    /// Whether Mesa's transfer queue can copy into display images, and if so
-    /// whether they have to be created without compression.
-    ///
-    /// # Safety
-    /// The lower properties and features belong to this live physical device.
-    pub(crate) unsafe fn mesa_copy(&self, physical: &Physical) -> Option<bool> {
-        if physical.api_version < vk::API_VERSION_1_2 {
-            return None;
-        }
-        let (Some(props), Some(features)) = (self.properties, self.features) else {
-            return None;
-        };
-        let mut driver = vk::PhysicalDeviceDriverProperties::default();
-        let mut device = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
-        // SAFETY: both queries use the physical device from this instance.
-        unsafe { props(physical.handle, &mut device) };
-        let version = device.properties.driver_version;
-        match (physical.vendor, driver.driver_id) {
-            (0x8086, vk::DriverId::INTEL_OPEN_SOURCE_MESA) | (0x10de, vk::DriverId::MESA_NVK) => {
-                return Some(false)
-            }
-            (0x1002, vk::DriverId::MESA_RADV) => (),
-            _ => return None,
-        }
-        let named =
-            crate::device::COMPRESSION.map(|n| crate::extensions::has(&physical.extensions, n));
-        if !radv_uncompressed(vk::api_version_major(version), named)? {
-            return Some(false);
-        }
-        let mut cc = vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default();
-        let mut ws = vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT::default();
-        let mut queried = vk::PhysicalDeviceFeatures2::default()
-            .push_next(&mut cc)
-            .push_next(&mut ws);
-        // SAFETY: feature chain and physical device are live throughout the query.
-        unsafe { features(physical.handle, &mut queried) };
-        (cc.image_compression_control == vk::TRUE
-            && ws.image_compression_control_swapchain == vk::TRUE)
-            .then_some(true)
-    }
-
-    /// # Safety
-    /// Caller checked Vulkan 1.2 support on this instance and device.
-    pub(crate) unsafe fn host_query_reset(&self, handle: vk::PhysicalDevice) -> bool {
-        let Some(query) = self.features else {
-            return false;
-        };
-        let mut core = vk::PhysicalDeviceVulkan12Features::default();
-        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut core);
-        // SAFETY: both nodes are live for this synchronous query.
-        unsafe { query(handle, &mut features) };
-        core.host_query_reset == vk::TRUE
-    }
-
-    unsafe fn vendor(&self, handle: vk::PhysicalDevice) -> u32 {
-        self.properties.map_or(0, |query| {
-            let mut props = vk::PhysicalDeviceProperties2::default();
-            // SAFETY: a live physical device and an initialized output header.
-            unsafe { query(handle, &mut props) };
-            props.properties.vendor_id
-        })
     }
 
     pub fn setup<'a>(
@@ -331,38 +311,6 @@ impl Commands {
             extensions: &device.extensions,
             surface,
         }
-    }
-
-    /// # Safety
-    /// The instance must request at least Vulkan 1.2.
-    pub(crate) unsafe fn attached_supported(&self, device: &Physical, fp16: bool) -> bool {
-        if device.api_version < vk::API_VERSION_1_2 {
-            return false;
-        }
-        let Some(query) = self.features else {
-            return false;
-        };
-        let mut core = vk::PhysicalDeviceVulkan12Features::default();
-        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut core);
-        // SAFETY: the physical device belongs to the queried instance.
-        unsafe { query(device.handle, &mut features) };
-        features.features.shader_storage_image_extended_formats == vk::TRUE
-            && core.timeline_semaphore == vk::TRUE
-            && (!fp16 || core.shader_float16 == vk::TRUE)
-    }
-
-    /// # Safety
-    /// The device must be live under this instance. Call only after the
-    /// corresponding swapchain maintenance extension has been advertised.
-    pub unsafe fn maintenance_supported(&self, device: &Physical) -> bool {
-        let Some(query) = self.features else {
-            return false;
-        };
-        let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
-        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut maintenance);
-        // SAFETY: both output nodes remain live during the synchronous query.
-        unsafe { query(device.handle, &mut features) };
-        maintenance.swapchain_maintenance1 == vk::TRUE
     }
 }
 
@@ -415,6 +363,7 @@ mod tests {
         static OPTIONAL: Cell<bool> = const { Cell::new(true) };
         static CORE_QUERIES: Cell<u32> = const { Cell::new(0) };
         static FAMILY_COUNT: Cell<u32> = const { Cell::new(1) };
+        static API: Cell<u32> = const { Cell::new(vk::API_VERSION_1_2) };
     }
 
     #[test]
@@ -484,7 +433,7 @@ mod tests {
         // SAFETY: a valid output was supplied by inspect.
         unsafe {
             (*props).properties.vendor_id = 0x1002;
-            (*props).properties.api_version = vk::API_VERSION_1_2;
+            (*props).properties.api_version = API.get();
         }
     }
 
@@ -492,19 +441,25 @@ mod tests {
         _: vk::PhysicalDevice,
         features: *mut vk::PhysicalDeviceFeatures2<'_>,
     ) {
-        // SAFETY: each query supplies one initialized feature structure.
+        // SAFETY: every node starts with the common header, and its tag fixes
+        // the type.
         unsafe {
-            let head = (*features).p_next.cast::<vk::BaseOutStructure<'_>>();
-            if (*head).s_type == vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES {
-                (*features).features.shader_storage_image_extended_formats = vk::TRUE;
-                (*head.cast::<vk::PhysicalDeviceVulkan12Features<'_>>()).timeline_semaphore =
-                    vk::TRUE;
-                return;
+            (*features).features.shader_storage_image_extended_formats = vk::TRUE;
+            let mut node = (*features).p_next.cast::<vk::BaseOutStructure<'_>>();
+            while !node.is_null() {
+                match (*node).s_type {
+                    vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
+                        (*node.cast::<vk::PhysicalDeviceVulkan12Features<'_>>())
+                            .timeline_semaphore = vk::TRUE;
+                    }
+                    vk::StructureType::PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT => {
+                        (*node.cast::<vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT<'_>>())
+                            .swapchain_maintenance1 = vk::TRUE;
+                    }
+                    _ => {}
+                }
+                node = (*node).p_next;
             }
-            (*(*features)
-                .p_next
-                .cast::<vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT<'_>>())
-            .swapchain_maintenance1 = vk::TRUE
         };
     }
 
@@ -570,10 +525,10 @@ mod tests {
         let mut count = 0;
         // SAFETY: the fake commands write at most two entries.
         unsafe {
-            commands.advertise(settings, device, &mut count, ptr::null_mut());
+            commands.advertise(device, &mut count, ptr::null_mut(), |_| panic!("a count"));
             assert_eq!(count, 2);
-            commands.advertise(settings, device, &mut count, plain.as_mut_ptr());
-            commands.advertise2(settings, device, &mut count, extended.as_mut_ptr());
+            commands.advertise(device, &mut count, plain.as_mut_ptr(), |_| settings);
+            commands.advertise2(device, &mut count, extended.as_mut_ptr(), |_| settings);
         }
         assert_eq!(plain.map(|f| f.queue_count), [1, 3]);
         assert_eq!(
@@ -644,11 +599,15 @@ mod tests {
         // SAFETY: the fake device exposes timelines and extended storage only.
         unsafe {
             let commands = Commands::load(&parent, vk::API_VERSION_1_2).unwrap();
-            let mut physical = commands.inspect(vk::PhysicalDevice::from_raw(7)).unwrap();
-            assert!(commands.attached_supported(&physical, false));
-            assert!(!commands.attached_supported(&physical, true));
-            physical.api_version = vk::API_VERSION_1_1;
-            assert!(!commands.attached_supported(&physical, false));
+            let inspect = || commands.inspect(vk::PhysicalDevice::from_raw(7)).unwrap();
+            let mut physical = inspect();
+            assert!(physical.supported(false));
+            assert!(!physical.supported(true));
+            physical.features.float16 = true;
+            assert!(physical.supported(true));
+            API.set(vk::API_VERSION_1_1);
+            assert!(!inspect().supported(false));
+            API.set(vk::API_VERSION_1_2);
         }
     }
 
@@ -718,7 +677,7 @@ mod tests {
                     if optional { vk::API_VERSION_1_2 } else { 0 }
                 );
                 assert_eq!(physical.vendor, if optional { 0x1002 } else { 0 });
-                assert_eq!(commands.maintenance_supported(&physical), optional);
+                assert_eq!(physical.features.maintenance, optional);
             }
             let commands = Commands::load(&parent, vk::API_VERSION_1_1).unwrap();
             for count in [0, 3] {

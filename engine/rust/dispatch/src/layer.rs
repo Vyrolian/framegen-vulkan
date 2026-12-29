@@ -6,7 +6,7 @@ use crate::{
     contain,
     device::Created,
     loader,
-    physical::{Commands, NvidiaOutput},
+    physical::{Commands, NvidiaOutput, Physical},
     private::Timeline,
     queues::{CopyQueue, Settings},
 };
@@ -221,34 +221,27 @@ fn queue_query(command: &[u8], extended: bool) -> Proc {
     }
 }
 
-/// # Safety
-/// The physical device must belong to this live instance.
-unsafe fn queue_settings(state: &Instance, physical: vk::PhysicalDevice) -> Settings {
+/// What the layer does with this card's queues. Nothing in here changes while
+/// the process runs, so the queries and device creation agree.
+fn queue_settings(state: &Instance, card: &Physical) -> Settings {
+    let launcher = LAUNCHER.get().is_some();
     let mut settings = Settings {
         provisioned: true,
         worker_requested: true,
         compute_present: true,
         gamescope: swapchain::gamescope(),
-        dma_buf: LAUNCHER.get().is_some() && surface::direct_output(),
+        dma_buf: launcher && surface::direct_output(),
+        // Whatever happens below, also on a card without a profile.
+        hidden_transfer: launcher
+            && card.driver == vk::DriverId::MESA_RADV
+            && std::env::var_os("FGVK_RADV_TRANSFER").is_some_and(|v| v == "1"),
         ..Settings::default()
     };
-    // Whatever happens below, also on a card without a profile.
-    settings.hidden_transfer = LAUNCHER.get().is_some()
-        && std::env::var_os("FGVK_RADV_TRANSFER").is_some_and(|v| v == "1")
-        // SAFETY: this is the physical device of the instance.
-        && unsafe { state.commands.radv(physical) };
-    let Some(profiles) = &state.profiles else {
+    let matches = |p: &&swapchain::Profiles| p.matches(card.name.as_deref());
+    let Some(profiles) = state.profiles.as_ref().filter(matches) else {
         return settings;
     };
-    if swapchain::watching() {
-        return settings;
-    }
-    // SAFETY: this is the physical device of the renderer-enabled instance.
-    let nvidia = unsafe {
-        state
-            .commands
-            .nvidia_output(physical, |name| profiles.matches(name))
-    };
+    let nvidia = card.nvidia_output();
     // Decide before route or copy overrides, including a forced DMA-BUF path.
     if matches!(nvidia, Some(NvidiaOutput::Graphics)) {
         settings.nvidia_graphics = true;
@@ -260,20 +253,12 @@ unsafe fn queue_settings(state: &Instance, physical: vk::PhysicalDevice) -> Sett
         return settings;
     }
     let mode = profiles.copy_queue();
-    // SAFETY: the profile requires a renderer-enabled instance. Read the
-    // complete lower family list even if the application asks for a prefix.
-    unsafe {
-        if matches!(nvidia, Some(NvidiaOutput::Proprietary)) {
-            settings.nvidia_copy = CopyQueue::nvidia(mode);
-        } else if state.independent && LAUNCHER.get().is_some() && mode.mesa_transfer() {
-            if let Ok(caps) = state.commands.inspect(physical) {
-                if profiles.matches(caps.name.as_deref()) {
-                    if let Some(uncompressed) = state.commands.mesa_copy(&caps) {
-                        settings.mesa_transfer = Settings::mesa_family(&caps.families);
-                        settings.uncompressed = uncompressed;
-                    }
-                }
-            }
+    if matches!(nvidia, Some(NvidiaOutput::Proprietary)) {
+        settings.nvidia_copy = CopyQueue::nvidia(mode);
+    } else if mode.mesa_transfer() {
+        if let Some(uncompressed) = card.mesa_copy() {
+            settings.mesa_transfer = Settings::mesa_family(&card.families);
+            settings.uncompressed = uncompressed;
         }
     }
     settings
@@ -289,9 +274,8 @@ unsafe extern "system" fn queue_families(
         // layer, and the application's output is forwarded unchanged.
         unsafe {
             if let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) {
-                state
-                    .commands
-                    .advertise(queue_settings(&state, physical), physical, count, data);
+                let settings = |card: &_| queue_settings(&state, card);
+                state.commands.advertise(physical, count, data, settings);
             }
         }
     });
@@ -306,9 +290,8 @@ unsafe extern "system" fn queue_families2(
         // SAFETY: as in queue_families.
         unsafe {
             if let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) {
-                state
-                    .commands
-                    .advertise2(queue_settings(&state, physical), physical, count, data);
+                let settings = |card: &_| queue_settings(&state, card);
+                state.commands.advertise2(physical, count, data, settings);
             }
         }
     });
@@ -528,15 +511,14 @@ unsafe extern "system" fn create_device(
                 None
             };
             let mut fp16 = profiles.as_ref().is_some_and(swapchain::Profiles::fp16);
-            let supported = |half| state.commands.attached_supported(&caps, half);
             if let Some(profile) = profiles.as_mut().filter(|_| fp16) {
-                if !supported(true) && supported(false) {
+                if !caps.supported(true) && caps.supported(false) {
                     log!("framegen-vulkan: this GPU has no FP16, using FP32");
                     profile.startup.startup.allow_fp16 = false;
                     fp16 = false;
                 }
             }
-            if managed && !supported(fp16) {
+            if managed && !caps.supported(fp16) {
                 if launcher {
                     return native(true);
                 }
@@ -549,20 +531,20 @@ unsafe extern "system" fn create_device(
             if let Some(profile) = profiles.as_mut() {
                 profile.sleet = sleet;
             }
-            let settings = queue_settings(&state, physical);
+            let settings = queue_settings(&state, &caps);
             if settings.nvidia_graphics {
                 log!("framegen-vulkan: Kepler or Maxwell, using graphics output only");
             }
             let host_query_reset = (settings.mesa_transfer.is_some()
                 || settings.nvidia_copy == Some(CopyQueue::Transfer))
                 && surface::Trace::gpu_enabled()
-                && state.commands.host_query_reset(physical);
+                && caps.features.host_query_reset;
             let setup = state.commands.setup(&caps, state.surface, true, settings);
             setup.create_for_route(
                 info,
                 alloc,
                 output,
-                || state.independent && state.commands.maintenance_supported(&caps),
+                || state.independent && caps.features.maintenance,
                 |created| {
                     let native_wsi = launcher && created.queues.is_none();
                     if native_wsi {
