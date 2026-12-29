@@ -43,12 +43,14 @@ With FP16 and a device that [supports Sleet](generation.md#which-model-runs), co
 
 The layer never uses a queue that the game asked for, apart from the submissions inside the game's own present call.
 
+One description per card (`Reservation` in `queues.rs`) says what the game sees of every family and how to select the copy queue. Queue family queries and device creation use the same rules, built from the driver's complete list even if a query asks for fewer families.
+
 | Queue | Where it comes from |
 | --- | --- |
 | Work | The game's first graphics family that has a request without flags. Presents from another family end frame generation for the device |
 | Private graphics | The next free index in that family |
 | Worker | The first compute family without graphics that has a free index. This needs NVIDIA, AMD or Intel, and a compute or DMA-BUF output that the user has not turned off. Otherwise the graphics index after the private one, if it is free too |
-| Separate copy | Optional for compute presentation on proprietary NVIDIA or supported Mesa drivers. The next unrequested index in a transfer family without graphics or compute, skipping families with flagged requests |
+| Separate copy | Optional for compute presentation on proprietary NVIDIA or supported Mesa drivers. The next unrequested index in the card's copy family, which has transfer without graphics or compute. None if a request for that family has flags |
 
 - On NVIDIA the worker gets index 1 of an unused family with two or more queues, else index 0. On AMD and Intel it gets index 0. In a family that the game uses it gets the next index. A family is skipped if a request for it has flags.
 - An added queue copies the priority of the game's last queue in that family, and 1.0 in a new family.
@@ -62,9 +64,11 @@ The game can still request a family by index. The layer adds a private queue onl
 
 **NVIDIA graphics output.** A matched Kepler or Maxwell GPU, including the GeForce GTX 900 series, uses the graphics family for generation, copies and presentation on every surface. The layer identifies these chips by NVIDIA PCI device ID before applying output overrides. It advertises one fewer queue in the first graphics family when there are at least two. If the game still takes every graphics queue, it keeps native presentation. The layer never reserves a separate compute or copy family on these GPUs.
 
-**NVIDIA compute output.** The default on the proprietary driver picks a family with both transfer and video encode support. For a single queue the layer keeps video encode visible and masks transfer and sparse binding so ordinary queue searches skip it. If it supports sparse binding and no earlier family provides that capability, the layer leaves the flags unchanged. For multiple queues the layer advertises one fewer queue and keeps the flags. All queries preserve family indices and video properties. The game can explicitly request the encode queue and the layer yields to it.
+**NVIDIA compute output.** On the proprietary driver with Vulkan 1.2 or newer the default picks the first family with both transfer and video encode support. For a single queue the layer keeps video encode visible and masks transfer and sparse binding so ordinary queue searches skip it. If it supports sparse binding and no earlier family provides that capability, the layer leaves the flags unchanged. For multiple queues the layer advertises one fewer queue and keeps the flags. All queries preserve family indices and video properties.
 
-With `copy_queue = "transfer"` or the legacy `nvidia_transfer_queue = true`, the first dedicated transfer family with more than one queue advertises one fewer so that games requesting all visible queues leave one free. A dedicated transfer family excludes video encode, video decode and optical flow. The [startup override](../CONFIGURATION-REFERENCE.md#wayland-output-selection) takes precedence. Selection applies to the matched GPU when compute output is enabled and the layer is generating or ready to generate. The actual device request uses the driver's full counts. Missing, occupied or aliased copy queues leave the copies on compute.
+With `copy_queue = "transfer"` or the legacy `nvidia_transfer_queue = true`, the first dedicated transfer family with more than one queue advertises one fewer so that games requesting all visible queues leave one free. Single queues stay visible. A dedicated transfer family excludes video encode, video decode and optical flow. The [startup override](../CONFIGURATION-REFERENCE.md#wayland-output-selection) takes precedence. Selection applies to the matched GPU when compute output is enabled and the layer is generating or ready to generate.
+
+The actual device request uses the driver's full counts and skips full families and those with flagged requests. It takes the first available encode family, or for dedicated transfers prefers the first available family with multiple queues. Without a separate compute worker it takes neither. If there is no free copy queue or it aliases another queue, copies stay on compute.
 
 For [copy timestamps](diagnostics.md#live-readings) on the dedicated transfer queue the layer requests `hostQueryReset` when the device supports it. If the feature cannot be enabled in the private creation chain, copies still run and those timings stay unavailable.
 

@@ -2,7 +2,10 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Lower device discovery. The dispatch table is specific to one instance.
-use crate::{device::Setup, extensions::SurfaceSupport, loader::Instance, queues::Settings};
+use crate::{
+    loader::Instance,
+    queues::{Reservation, Wish},
+};
 use ash::vk::{self, Result as Status};
 use std::{ffi::CStr, mem, ptr};
 
@@ -47,27 +50,11 @@ pub struct Features {
     pub compression: bool,
 }
 
-pub(crate) enum NvidiaOutput {
-    Graphics,
-    Proprietary,
-}
-
 impl Physical {
     /// What the renderer cannot do without.
     pub(crate) fn supported(&self, fp16: bool) -> bool {
         let f = &self.features;
         f.extended_storage && f.timeline && (!fp16 || f.float16)
-    }
-
-    /// None with Mesa's driver, except on the old chips that keep to graphics.
-    pub(crate) fn nvidia_output(&self) -> Option<NvidiaOutput> {
-        if self.vendor != 0x10de || self.api_version < vk::API_VERSION_1_2 {
-            return None;
-        }
-        if Settings::legacy_nvidia(self.device) {
-            return Some(NvidiaOutput::Graphics);
-        }
-        (self.driver == vk::DriverId::NVIDIA_PROPRIETARY).then_some(NvidiaOutput::Proprietary)
     }
 
     /// Whether Mesa's transfer queue can copy into display images, and if so
@@ -237,9 +224,8 @@ impl Commands {
         Ok(card)
     }
 
-    /// Answer the application's queue family query, less the private queue
-    /// that [`Settings::advertise`] holds back. Device creation reads the
-    /// unmodified lower counts through inspect.
+    /// Answer the application's queue family query as the [`Reservation`] shows
+    /// it. If the card cannot be read, no device can be created on it either.
     ///
     /// # Safety
     /// Same contract as vkGetPhysicalDeviceQueueFamilyProperties.
@@ -248,7 +234,7 @@ impl Commands {
         handle: vk::PhysicalDevice,
         count: *mut u32,
         data: *mut vk::QueueFamilyProperties,
-        settings: impl FnOnce(&Physical) -> Settings,
+        wish: impl FnOnce(&Physical) -> Wish,
     ) {
         // SAFETY: forwarded unchanged. The driver returns the length of the
         // prefix it wrote in count.
@@ -259,7 +245,7 @@ impl Commands {
             }
             if let Ok(card) = self.inspect(handle) {
                 let families = std::slice::from_raw_parts_mut(data, *count as usize);
-                settings(&card).advertise(card.vendor, families);
+                Reservation::new(&card, wish(&card)).show(families);
             }
         }
     }
@@ -271,7 +257,7 @@ impl Commands {
         handle: vk::PhysicalDevice,
         count: *mut u32,
         data: *mut vk::QueueFamilyProperties2<'_>,
-        settings: impl FnOnce(&Physical) -> Settings,
+        wish: impl FnOnce(&Physical) -> Wish,
     ) {
         let Some(query) = self.families2 else { return };
         // SAFETY: as in advertise. The output chains are left alone.
@@ -282,35 +268,14 @@ impl Commands {
             }
             if let Ok(card) = self.inspect(handle) {
                 let families = std::slice::from_raw_parts_mut(data, *count as usize);
-                settings(&card).advertise(
-                    card.vendor,
-                    families.iter_mut().map(|f| &mut f.queue_family_properties),
-                );
+                let families = families.iter_mut().map(|f| &mut f.queue_family_properties);
+                Reservation::new(&card, wish(&card)).show(families);
             }
         }
     }
 
     pub(crate) fn has_families2(&self) -> bool {
         self.families2.is_some()
-    }
-
-    pub fn setup<'a>(
-        &self,
-        device: &'a Physical,
-        surface: SurfaceSupport,
-        active: bool,
-        settings: Settings,
-    ) -> Setup<'a> {
-        Setup {
-            parent_create: Some(self.create),
-            physical: device.handle,
-            active,
-            settings,
-            vendor: device.vendor,
-            families: &device.families,
-            extensions: &device.extensions,
-            surface,
-        }
     }
 }
 
@@ -513,12 +478,6 @@ mod tests {
             features: None,
             create,
         };
-        let settings = Settings {
-            provisioned: true,
-            worker_requested: true,
-            compute_present: true,
-            ..Settings::default()
-        };
         let device = vk::PhysicalDevice::from_raw(2);
         let mut plain = [vk::QueueFamilyProperties::default(); 2];
         let mut extended = [vk::QueueFamilyProperties2::default(); 2];
@@ -527,8 +486,10 @@ mod tests {
         unsafe {
             commands.advertise(device, &mut count, ptr::null_mut(), |_| panic!("a count"));
             assert_eq!(count, 2);
-            commands.advertise(device, &mut count, plain.as_mut_ptr(), |_| settings);
-            commands.advertise2(device, &mut count, extended.as_mut_ptr(), |_| settings);
+            commands.advertise(device, &mut count, plain.as_mut_ptr(), |_| Wish::default());
+            commands.advertise2(device, &mut count, extended.as_mut_ptr(), |_| {
+                Wish::default()
+            });
         }
         assert_eq!(plain.map(|f| f.queue_count), [1, 3]);
         assert_eq!(

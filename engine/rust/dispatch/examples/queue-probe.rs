@@ -18,7 +18,7 @@ use fgvk_dispatch::{
     loader,
     physical::{Commands, Physical},
     private::{Private, Tag, Timeline},
-    queues::{Plan, Queue, Settings},
+    queues::{Queue, Reservation, Wish},
 };
 use std::process::ExitCode;
 
@@ -101,19 +101,7 @@ unsafe fn probe(
     let application = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(family)
         .queue_priorities(&[1.0])];
-    let plan = Plan::select(
-        Settings {
-            provisioned: true,
-            worker_requested: true,
-            compute_present: true,
-            ..Settings::default()
-        },
-        true,
-        &application,
-        &physical.families,
-        physical.vendor,
-        &physical.extensions,
-    );
+    let plan = Reservation::new(physical, Wish::default()).probe(&application);
     if mode != Mode::Inspect {
         if plan.graphics.or(plan.worker).is_none() {
             return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);

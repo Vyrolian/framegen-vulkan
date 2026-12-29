@@ -4,13 +4,15 @@
 //! Attached launcher and explicit loader probe. Each live object retains its own downstream dispatch.
 use crate::{
     contain,
-    device::Created,
+    device::{Attached, Created, Setup},
+    extensions::SurfaceSupport,
     loader,
-    physical::{Commands, NvidiaOutput, Physical},
+    physical::{Commands, Physical},
     private::Timeline,
-    queues::{CopyQueue, Settings},
+    queues::{Reservation, Wish},
 };
 use ash::vk::{self, Handle, PFN_vkVoidFunction as Proc, Result as Status};
+use fgvk_policy::profile::CopyMode;
 use std::{
     ffi::{c_char, CStr},
     mem,
@@ -26,7 +28,7 @@ struct Instance {
     private_probe: bool,
     independent: bool,
     profiles: Option<swapchain::Profiles>,
-    surface: crate::extensions::SurfaceSupport,
+    surface: SurfaceSupport,
     commands: Commands,
     destroy: vk::PFN_vkDestroyInstance,
 }
@@ -221,47 +223,23 @@ fn queue_query(command: &[u8], extended: bool) -> Proc {
     }
 }
 
-/// What the layer does with this card's queues. Nothing in here changes while
-/// the process runs, so the queries and device creation agree.
-fn queue_settings(state: &Instance, card: &Physical) -> Settings {
+/// What to do with this card's queues. Nothing in here changes while the
+/// process runs, so the queries and device creation agree.
+fn wish(state: &Instance, card: &Physical) -> Wish {
     let launcher = LAUNCHER.get().is_some();
-    let mut settings = Settings {
-        provisioned: true,
-        worker_requested: true,
-        compute_present: true,
-        gamescope: swapchain::gamescope(),
-        dma_buf: launcher && surface::direct_output(),
-        // Whatever happens below, also on a card without a profile.
+    let profile = state
+        .profiles
+        .as_ref()
+        .filter(|p| p.matches(card.name.as_deref()));
+    Wish {
+        copies: profile.map(|p| match surface::compute_output() {
+            true => p.copy_queue(),
+            false => CopyMode::Compute,
+        }),
+        dma_buf: launcher && surface::direct_output() && !swapchain::gamescope(),
         hidden_transfer: launcher
-            && card.driver == vk::DriverId::MESA_RADV
             && std::env::var_os("FGVK_RADV_TRANSFER").is_some_and(|v| v == "1"),
-        ..Settings::default()
-    };
-    let matches = |p: &&swapchain::Profiles| p.matches(card.name.as_deref());
-    let Some(profiles) = state.profiles.as_ref().filter(matches) else {
-        return settings;
-    };
-    let nvidia = card.nvidia_output();
-    // Decide before route or copy overrides, including a forced DMA-BUF path.
-    if matches!(nvidia, Some(NvidiaOutput::Graphics)) {
-        settings.nvidia_graphics = true;
-        settings.compute_present = false;
-        settings.dma_buf = false;
-        return settings;
     }
-    if !surface::compute_output() {
-        return settings;
-    }
-    let mode = profiles.copy_queue();
-    if matches!(nvidia, Some(NvidiaOutput::Proprietary)) {
-        settings.nvidia_copy = CopyQueue::nvidia(mode);
-    } else if mode.mesa_transfer() {
-        if let Some(uncompressed) = card.mesa_copy() {
-            settings.mesa_transfer = Settings::mesa_family(&card.families);
-            settings.uncompressed = uncompressed;
-        }
-    }
-    settings
 }
 
 unsafe extern "system" fn queue_families(
@@ -274,8 +252,8 @@ unsafe extern "system" fn queue_families(
         // layer, and the application's output is forwarded unchanged.
         unsafe {
             if let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) {
-                let settings = |card: &_| queue_settings(&state, card);
-                state.commands.advertise(physical, count, data, settings);
+                let wish = |card: &_| wish(&state, card);
+                state.commands.advertise(physical, count, data, wish);
             }
         }
     });
@@ -290,8 +268,8 @@ unsafe extern "system" fn queue_families2(
         // SAFETY: as in queue_families.
         unsafe {
             if let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) {
-                let settings = |card: &_| queue_settings(&state, card);
-                state.commands.advertise2(physical, count, data, settings);
+                let wish = |card: &_| wish(&state, card);
+                state.commands.advertise2(physical, count, data, wish);
             }
         }
     });
@@ -338,7 +316,7 @@ unsafe extern "system" fn create_instance(
                     Ok(names) => names,
                     Err(error) => return error,
                 };
-                crate::extensions::SurfaceSupport::requested(&names)
+                SurfaceSupport::requested(&names)
             } else {
                 None
             };
@@ -531,29 +509,32 @@ unsafe extern "system" fn create_device(
             if let Some(profile) = profiles.as_mut() {
                 profile.sleet = sleet;
             }
-            let settings = queue_settings(&state, &caps);
-            if settings.nvidia_graphics {
+            let queues = Reservation::new(&caps, wish(&state, &caps));
+            if queues.graphics_only {
                 log!("framegen-vulkan: Kepler or Maxwell, using graphics output only");
             }
-            let host_query_reset = (settings.mesa_transfer.is_some()
-                || settings.nvidia_copy == Some(CopyQueue::Transfer))
-                && surface::Trace::gpu_enabled()
-                && caps.features.host_query_reset;
-            let setup = state.commands.setup(&caps, state.surface, true, settings);
-            setup.create_for_route(
-                info,
-                alloc,
-                output,
-                || state.independent && caps.features.maintenance,
-                |created| {
-                    let native_wsi = launcher && created.queues.is_none();
-                    if native_wsi {
-                        log!("framegen-vulkan: Rust native, required queues or extensions unavailable");
-                    }
-                    publish_device(&state, physical, created, profiles, native_wsi)
+            let setup = Setup {
+                create: state.commands.create,
+                queues,
+                surface: if state.independent {
+                    state.surface
+                } else {
+                    SurfaceSupport::default()
                 },
-                managed.then_some(crate::device::Attached { fp16, sleet, host_query_reset, native_fallback: launcher }),
-            )
+                attached: managed.then_some(Attached {
+                    fp16,
+                    sleet,
+                    host_query_reset: surface::Trace::gpu_enabled(),
+                    native_fallback: launcher,
+                }),
+            };
+            setup.create(info, alloc, output, |created| {
+                let native_wsi = launcher && created.queues.is_none();
+                if native_wsi {
+                    log!("framegen-vulkan: Rust native, required queues or extensions unavailable");
+                }
+                publish_device(&state, physical, created, profiles, native_wsi)
+            })
         }
     })
 }

@@ -8,7 +8,7 @@ use crate::{
     extensions::{Names, SurfaceSupport},
     features::{self, Features},
     loader::{Device, DeviceLink},
-    queues::{ApplicationFamily, Plan, Queue, Settings, DMA},
+    queues::{ApplicationFamily, Plan, Queue, Reservation, DMA},
 };
 use ash::vk::{self, Handle, Result as Status};
 use std::{ffi::CStr, mem, slice};
@@ -27,15 +27,14 @@ const REQUIRED: [&CStr; 5] = [
 const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
 const OOM: Status = Status::ERROR_OUT_OF_HOST_MEMORY;
 
+/// Creates one device with what the layer needs.
 pub struct Setup<'a> {
-    pub parent_create: Option<vk::PFN_vkCreateDevice>,
-    pub physical: vk::PhysicalDevice,
-    pub active: bool,
-    pub settings: Settings,
-    pub vendor: u32,
-    pub families: &'a [vk::QueueFamilyProperties],
-    pub extensions: &'a [vk::ExtensionProperties],
+    pub create: vk::PFN_vkCreateDevice,
+    pub queues: Reservation<'a>,
+    /// What the instance enabled. Without it the layer asks for no swapchain
+    /// maintenance.
     pub surface: SurfaceSupport,
+    pub(crate) attached: Option<Attached>,
 }
 
 impl Created {
@@ -53,9 +52,12 @@ impl Created {
     }
 }
 
+/// What the renderer needs of the device beyond its queues.
 pub(crate) struct Attached {
     pub fp16: bool,
+    /// Wanted for the timings of a dedicated transfer queue.
     pub host_query_reset: bool,
+    /// Leave the device to the game if something is missing.
     pub native_fallback: bool,
     pub sleet: Option<crate::backend::Support>,
 }
@@ -180,46 +182,28 @@ impl Queues {
 
 impl Setup<'_> {
     /// # Safety
-    /// The contracts of [crate::loader::create_device] apply. The physical
-    /// device, unmodified driver capabilities and loader must correspond.
-    /// All original extension names, priority arrays and feature nodes must
-    /// stay readable through creation. The lower device resolver must
-    /// provide commands with the signatures indicated by their names.
+    /// The contracts of [crate::loader::create_device] apply. The card and the
+    /// loader must correspond. All original extension names, priority arrays
+    /// and feature nodes must stay readable through creation. The lower device
+    /// resolver must provide commands with the signatures indicated by their
+    /// names. If attached, the card has extended storage image formats.
     pub unsafe fn create(
-        &self,
+        self,
         info: *const vk::DeviceCreateInfo<'_>,
         allocator: *const vk::AllocationCallbacks<'_>,
         output: *mut vk::Device,
-        maintenance_supported: impl FnOnce() -> bool,
         publish: impl FnOnce(Created) -> Status,
     ) -> Status {
-        // SAFETY: the default route makes no extra storage format request.
-        unsafe {
-            self.create_for_route(
-                info,
-                allocator,
-                output,
-                maintenance_supported,
-                publish,
-                None,
-            )
-        }
-    }
-
-    /// The same contract as create, with verified extended storage image
-    /// format support if attaching the built-in provider.
-    pub(crate) unsafe fn create_for_route(
-        &self,
-        info: *const vk::DeviceCreateInfo<'_>,
-        allocator: *const vk::AllocationCallbacks<'_>,
-        output: *mut vk::Device,
-        maintenance_supported: impl FnOnce() -> bool,
-        publish: impl FnOnce(Created) -> Status,
-        attached: Option<Attached>,
-    ) -> Status {
+        let Self {
+            create,
+            queues,
+            surface,
+            attached,
+        } = self;
+        let card = queues.card;
         contain(FAILED, || {
             // SAFETY: take the original link before copying any prefix.
-            let Some(link) = (unsafe { DeviceLink::take(self.parent_create, info, output) }) else {
+            let Some(link) = (unsafe { DeviceLink::take(Some(create), info, output) }) else {
                 return FAILED;
             };
             // SAFETY: take checked the input pointer, and the loader, arrays
@@ -246,48 +230,35 @@ impl Setup<'_> {
                 Err(error) => return error,
             };
             let presentation = names.has(c"VK_KHR_swapchain");
-            let plan = Plan::select(
-                self.settings,
-                presentation,
-                original,
-                self.families,
-                self.vendor,
-                self.extensions,
-            );
-            let mut plan = if attached.is_some() {
-                plan.attached(original, self.families)
+            let mut plan = if !presentation {
+                Plan::default()
+            } else if attached.is_some() {
+                queues.plan(original)
             } else {
-                plan
+                queues.probe(original)
             };
             // Leave the game's compression settings alone. With the control
             // for swapchains it can supply a node for its own swapchain.
-            let radv_transfer = self.vendor == 0x1002 && self.settings.mesa_transfer.is_some();
-            let controls = radv_transfer && self.settings.uncompressed;
             // SAFETY: the creation chain is valid for this call.
             let game = unsafe { features::compression(request.p_next) };
             let taken = names.has(COMPRESSION[1]) || game == features::Compression::Swapchain;
-            if ((radv_transfer && attached.is_none()) || (controls && taken))
-                && plan.copy.take().is_some()
-            {
+            if queues.uncompressed && taken && plan.copy.take().is_some() {
                 log!("framegen-vulkan: the game controls display compression, copying on compute");
             }
-            let use_controls = controls && plan.copy.is_some();
-            let maintenance = self.surface.device_maintenance(
-                presentation && self.settings.provisioned,
-                self.extensions,
-                maintenance_supported,
-            );
+            let use_controls = queues.uncompressed && plan.copy.is_some();
+            let maintenance = surface
+                .device_maintenance(presentation, &card.extensions, || card.features.maintenance);
             if attached.as_ref().is_some_and(|route| route.native_fallback)
                 && ((plan.graphics.is_none() && plan.worker.is_none())
                     || maintenance.is_none()
                     || REQUIRED
                         .iter()
-                        .any(|name| !crate::extensions::has(self.extensions, name)))
+                        .any(|name| !crate::extensions::has(&card.extensions, name)))
             {
                 // SAFETY: the link has been consumed exactly once. No change
                 // to the caller's queues, feature chain or extension names.
                 return unsafe {
-                    link.create(self.physical, info, allocator, output, |device| {
+                    link.create(card.handle, info, allocator, output, |device| {
                         publish(Created::native(device))
                     })
                 };
@@ -296,7 +267,7 @@ impl Setup<'_> {
                 .into_iter()
                 .filter(|_| plan.dma_buf)
                 .chain(COMPRESSION.into_iter().filter(|_| use_controls))
-                .chain(REQUIRED.into_iter().filter(|_| self.settings.provisioned))
+                .chain(REQUIRED)
                 .chain(maintenance)
                 .chain(
                     attached
@@ -315,19 +286,20 @@ impl Setup<'_> {
                 && names.has(c"VK_KHR_calibrated_timestamps")
                 && unsafe { features::timed(request.p_next) };
             let required = Features {
-                timeline: self.settings.provisioned,
+                timeline: true,
                 maintenance: maintenance.is_some(),
-                host_query_reset: plan.copy.is_some()
+                host_query_reset: card.features.host_query_reset
+                    && plan.copy.is_some_and(|q| queues.transfers(q))
                     && attached.as_ref().is_some_and(|a| a.host_query_reset),
             };
             // SAFETY: plan was selected from these original requests. The
             // temporary queue lists, names and chain outlive link.create.
             // Binding runs only after successful creation, before publication.
             unsafe {
-                plan.with_requests(original, |queues| {
+                plan.with_requests(original, |requests| {
                     features::prepare(request.p_next, required, |chain, enabled| {
                         let mut prepared = request
-                            .queue_create_infos(queues)
+                            .queue_create_infos(requests)
                             .enabled_extension_names(names.as_slice());
                         prepared.p_next = chain;
                         let mut cc =
@@ -344,14 +316,13 @@ impl Setup<'_> {
                             prepared = prepared.push_next(&mut ws);
                         }
                         let create = |info: *const vk::DeviceCreateInfo<'_>| {
-                            link.create(self.physical, info, allocator, output, |device| {
-                                let queues = if self.active && presentation {
-                                    match Queues::bind(&device, plan, original) {
-                                        Ok(queues) => Some(queues),
-                                        Err(error) => return error,
-                                    }
-                                } else {
-                                    None
+                            link.create(card.handle, info, allocator, output, |device| {
+                                let bound = presentation
+                                    .then(|| Queues::bind(&device, plan, original))
+                                    .transpose();
+                                let queues = match bound {
+                                    Ok(queues) => queues,
+                                    Err(error) => return error,
                                 };
                                 publish(Created {
                                     device,

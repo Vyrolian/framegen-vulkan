@@ -5,8 +5,10 @@ use super::*;
 use crate::{
     device::{Attached, Created, Setup, COMPRESSION},
     extensions::SurfaceSupport,
-    queues::Settings,
+    physical::{Features, Physical},
+    queues::{Reservation, Wish},
 };
+use fgvk_policy::profile::CopyMode;
 use std::{ffi::CString, slice};
 
 #[derive(Default)]
@@ -133,29 +135,40 @@ unsafe extern "system" fn resolve(
     }
 }
 
+const SURFACE: SurfaceSupport = SurfaceSupport {
+    capabilities2: true,
+    khr: true,
+    ext: false,
+};
+
+fn available(name: &CStr) -> vk::ExtensionProperties {
+    vk::ExtensionProperties::default()
+        .extension_name(name)
+        .unwrap()
+}
+
 fn run(
-    provisioned: bool,
+    surface: SurfaceSupport,
     extensions: &[&CStr],
     chain: *const c_void,
     publish: impl FnOnce(Created) -> Status,
 ) -> (Status, Observed) {
-    let settings = Settings {
-        provisioned,
-        compute_present: true,
-        ..Settings::default()
+    let nvidia = Physical {
+        vendor: 0x10de,
+        ..Physical::default()
     };
-    run_on(0x10de, settings, None, extensions, chain, publish)
+    run_on(nvidia, surface, None, extensions, chain, publish)
 }
 
+/// The card says what it is. Its queues are the same for all.
 fn run_on(
-    vendor: u32,
-    settings: Settings,
+    mut card: Physical,
+    surface: SurfaceSupport,
     attached: Option<Attached>,
     extensions: &[&CStr],
     chain: *const c_void,
     publish: impl FnOnce(Created) -> Status,
 ) -> (Status, Observed) {
-    let provisioned = settings.provisioned;
     let tag = Tag::LOADER_DEVICE_CREATE_INFO;
     let mut link = Link::<DeviceProc> {
         next: ptr::null_mut(),
@@ -191,7 +204,8 @@ fn run_on(
             .queue_create_infos(&requests)
             .enabled_extension_names(&names)
     };
-    let families = [
+    card.handle = vk::PhysicalDevice::from_raw(9);
+    card.families = [
         vk::QueueFlags::GRAPHICS,
         vk::QueueFlags::TRANSFER,
         vk::QueueFlags::COMPUTE,
@@ -202,45 +216,25 @@ fn run_on(
         queue_count: 3,
         timestamp_valid_bits: 64,
         ..Default::default()
-    });
-    let available = [vk::ExtensionProperties::default()
-        .extension_name(c"VK_KHR_swapchain_maintenance1")
-        .unwrap()];
+    })
+    .to_vec();
+    card.features.maintenance = true;
+    card.extensions
+        .push(available(c"VK_KHR_swapchain_maintenance1"));
+    let wish = Wish {
+        copies: Some(CopyMode::Transfer),
+        ..Wish::default()
+    };
     let setup = Setup {
-        parent_create: Some(create),
-        physical: vk::PhysicalDevice::from_raw(9),
-        active: true,
-        settings,
-        vendor,
-        families: &families,
-        extensions: &available,
-        surface: SurfaceSupport {
-            capabilities2: true,
-            khr: true,
-            ext: false,
-        },
+        create,
+        queues: Reservation::new(&card, wish),
+        surface,
+        attached,
     };
     let mut output = vk::Device::from_raw(18);
-    let mut queried = false;
     // SAFETY: tests pass a null or live feature chain, with a writable loader
     // cursor, original request arrays and matching fake device functions.
-    let result = unsafe {
-        setup.create_for_route(
-            &info,
-            ptr::null(),
-            &mut output,
-            || {
-                queried = true;
-                true
-            },
-            publish,
-            attached,
-        )
-    };
-    assert_eq!(
-        queried,
-        provisioned && extensions.contains(&c"VK_KHR_swapchain")
-    );
+    let result = unsafe { setup.create(&info, ptr::null(), &mut output, publish) };
     assert!(cursor.member.is_null());
     assert_eq!(requests[0].queue_count, 2);
     assert_eq!(info.enabled_extension_count as usize, names.len());
@@ -273,7 +267,7 @@ fn patches_only_the_required_prefix_then_registers_original_queues() {
         ..vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true)
     };
     let (status, seen) = run(
-        true,
+        SURFACE,
         &[c"VK_KHR_swapchain", c"VK_KHR_external_memory_fd"],
         ptr::from_ref(&core).cast(),
         |created| {
@@ -330,7 +324,7 @@ fn private_queue_failures_degrade_and_application_failures_rollback() {
     ] {
         MISSING.set(missing);
         FAIL.set(fail);
-        let (result, seen) = run(true, &[c"VK_KHR_swapchain"], ptr::null(), |created| {
+        let (result, seen) = run(SURFACE, &[c"VK_KHR_swapchain"], ptr::null(), |created| {
             let queues = created.queues.unwrap();
             assert_eq!(
                 queues.private_present().map(|q| q.handle.as_raw()),
@@ -352,7 +346,7 @@ fn private_queue_failures_degrade_and_application_failures_rollback() {
         MISSING.set(missing);
         FAIL.set(fail);
         let mut published = false;
-        let (result, _) = run(true, &[c"VK_KHR_swapchain"], ptr::null(), |_| {
+        let (result, _) = run(SURFACE, &[c"VK_KHR_swapchain"], ptr::null(), |_| {
             published = true;
             Status::SUCCESS
         });
@@ -377,7 +371,7 @@ fn unknown_prefix_is_never_truncated_or_modified() {
         ..Default::default()
     };
     let (result, seen) = run(
-        true,
+        SURFACE,
         &[c"VK_KHR_swapchain"],
         ptr::from_ref(&unknown).cast(),
         |_| Status::SUCCESS,
@@ -385,12 +379,14 @@ fn unknown_prefix_is_never_truncated_or_modified() {
     assert_eq!(result, FAILED);
     assert!(seen.queues.is_empty());
     assert_eq!(timeline.timeline_semaphore, vk::FALSE);
-    let (result, seen) = run(true, &[], ptr::from_ref(&timeline).cast(), |created| {
+    let (result, seen) = run(SURFACE, &[], ptr::from_ref(&timeline).cast(), |created| {
         assert!(created.timeline && !created.maintenance && created.queues.is_none());
         Status::SUCCESS
     });
     assert_eq!(result, Status::SUCCESS);
     assert_eq!(seen.nodes.len(), 3);
+    // Without presentation the game's queues stay as they are.
+    assert_eq!(seen.queues, [(0, 2), (1, 1), (3, 1)]);
     assert!(seen.timeline && seen.fetched.is_empty());
     assert_eq!(timeline.timeline_semaphore, vk::FALSE);
 }
@@ -405,19 +401,19 @@ fn honors_upper_maintenance_only_with_name_and_feature() {
             &[c"VK_KHR_swapchain", c"VK_EXT_swapchain_maintenance1"][..],
         ] {
             let (result, seen) = run(
-                false,
+                SurfaceSupport::default(),
                 names,
                 ptr::from_ref(&maintenance).cast(),
                 |created| {
                     assert_eq!(created.maintenance, enabled && names.len() == 2);
-                    assert!(!created.timeline);
-                    assert!(created.queues.unwrap().private_present().is_none());
+                    assert_eq!(created.queues.unwrap().application.len(), 3);
                     Status::SUCCESS
                 },
             );
             assert_eq!(result, Status::SUCCESS);
-            assert_eq!(seen.fetched, [1, 2, 11]);
-            assert_eq!(seen.extensions.len(), names.len());
+            // The layer adds what it needs, but no maintenance of its own.
+            assert_eq!(seen.maintenance, enabled);
+            assert_eq!(seen.extensions.len(), names.len() + 5);
         }
     }
 }
@@ -444,13 +440,19 @@ fn games_that_control_their_own_images_keep_the_transfer_copies() {
         (true, Some(swapchain), none, false),
         (false, None, none, true),
     ] {
-        let settings = Settings {
-            provisioned: true,
-            worker_requested: true,
-            compute_present: true,
-            mesa_transfer: Some(1),
-            uncompressed,
-            ..Settings::default()
+        // RDNA3 with both controls, or RDNA4 without any.
+        let needed = COMPRESSION.into_iter().filter(|_| uncompressed);
+        let card = Physical {
+            vendor: 0x1002,
+            driver: vk::DriverId::MESA_RADV,
+            driver_version: vk::make_api_version(0, 26, 0, 0),
+            api_version: vk::API_VERSION_1_3,
+            extensions: needed.map(available).collect(),
+            features: Features {
+                compression: uncompressed,
+                ..Features::default()
+            },
+            ..Physical::default()
         };
         let attached = Attached {
             fp16: false,
@@ -460,8 +462,8 @@ fn games_that_control_their_own_images_keep_the_transfer_copies() {
         };
         let names: Vec<_> = [c"VK_KHR_swapchain"].into_iter().chain(own).collect();
         let (status, seen) = run_on(
-            0x1002,
-            settings,
+            card,
+            SURFACE,
             Some(attached),
             &names,
             chain.cast(),
