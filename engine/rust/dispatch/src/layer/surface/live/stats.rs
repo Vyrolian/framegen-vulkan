@@ -182,7 +182,7 @@ struct Sequence {
 }
 
 impl Sequence {
-    fn next(&mut self, tag: Tag, shown: Option<u64>, samples: &mut Vec<Sample>) {
+    fn next(&mut self, tag: Tag, shown: Option<u64>, incomplete: bool, samples: &mut Vec<Sample>) {
         if self
             .ordinal
             .is_some_and(|last| last.checked_add(1) != Some(tag.ordinal))
@@ -191,6 +191,9 @@ impl Sequence {
             *self = Self::default();
         }
         self.ordinal = Some(tag.ordinal);
+        // A surviving first quarter of a batch is never a midpoint. Still
+        // use the displayed real frame for gaps and the next interval.
+        self.broken |= incomplete;
         let Some(at) = shown else {
             // A confirmed discard breaks a midpoint. The next displayed real
             // still follows the last displayed real, even across a loss.
@@ -242,8 +245,11 @@ pub(super) struct Stats {
     session: Period,
     recent: VecDeque<(u64, Sample)>,
     pending: VecDeque<Pending>,
+    incomplete: VecDeque<u64>,
     sequence: Sequence,
+    last_output: u64,
     copies: VecDeque<u64>,
+    early_copies: VecDeque<(u64, u64)>,
     ready: Vec<Sample>,
 }
 
@@ -272,28 +278,59 @@ impl Stats {
     }
 
     pub(super) fn output(&mut self, now: u64, tag: Tag, started: u64) {
+        let ordinal = tag.ordinal;
+        if ordinal != 0 && ordinal <= self.last_output {
+            return;
+        }
         self.add(now, Sample::Output(started));
-        if tag.generated == 0 && tag.ordinal != 0 {
+        if ordinal == 0 {
+            return;
+        }
+        // The worker presents in ordinal order. Retire early queries even
+        // for generated outputs and for records lost from the writer queue.
+        self.last_output = ordinal;
+        let mut measured = None;
+        self.early_copies.retain(|&(n, ns)| {
+            if n == ordinal {
+                measured = Some(ns);
+            }
+            n > ordinal
+        });
+        if tag.generated != 0 {
+            return;
+        }
+        if let Some(ns) = measured {
+            self.add(now, Sample::Timing(COPY, ns));
+        } else {
+            // A worker copy can stay outstanding through many placements.
             if self.copies.len() == HISTORY {
                 self.copies.pop_front();
             }
-            self.copies.push_back(tag.ordinal);
+            self.copies.push_back(ordinal);
         }
     }
 
     pub(super) fn copy(&mut self, now: u64, ordinal: u64, ticks: [u64; 2], period: f32) {
-        // Queries retire a few copies later, after the current source changed.
-        let Some(index) = self.copies.iter().position(|&n| n == ordinal) else {
+        let Some(delta) = ticks[1].checked_sub(ticks[0]) else {
             return;
         };
-        self.copies.remove(index);
-        if let Some(delta) = ticks[1].checked_sub(ticks[0]) {
-            if period.is_finite() && period > 0.0 {
-                self.add(
-                    now,
-                    Sample::Timing(COPY, (delta as f64 * f64::from(period)).round() as u64),
-                );
+        if ordinal == 0 || !period.is_finite() || period <= 0.0 {
+            return;
+        }
+        let ns = (delta as f64 * f64::from(period)).round() as u64;
+        if ordinal > self.last_output {
+            // A placed copy reports at handoff, before the corresponding
+            // output tells us whether this ordinal is a real frame.
+            if self.early_copies.iter().any(|&(n, _)| n == ordinal) {
+                return;
             }
+            if self.early_copies.len() == HISTORY {
+                self.early_copies.pop_front();
+            }
+            self.early_copies.push_back((ordinal, ns));
+        } else if let Some(i) = self.copies.iter().position(|&n| n == ordinal) {
+            self.copies.remove(i);
+            self.add(now, Sample::Timing(COPY, ns));
         }
     }
 
@@ -304,7 +341,16 @@ impl Stats {
         );
     }
 
-    pub(super) fn skipped(&mut self, now: u64, count: usize) {
+    pub(super) fn skipped(&mut self, now: u64, source: u64, count: usize) {
+        // Feedback for earlier sources may still be pending. Apply the skip
+        // only as the ordered reader reaches this source.
+        if count == 0 {
+            return;
+        }
+        if self.incomplete.len() == HISTORY {
+            self.incomplete.pop_front();
+        }
+        self.incomplete.push_back(source);
         self.add(now, Sample::Skipped(count));
     }
 
@@ -349,7 +395,12 @@ impl Stats {
             }
             let p = self.pending.pop_front().unwrap();
             if let Some(shown) = p.result {
-                self.sequence.next(p.tag, shown, &mut self.ready);
+                while self.incomplete.front().is_some_and(|&n| n < p.tag.source) {
+                    self.incomplete.pop_front();
+                }
+                let incomplete = self.incomplete.front() == Some(&p.tag.source);
+                self.sequence
+                    .next(p.tag, shown, incomplete, &mut self.ready);
                 while let Some(sample) = self.ready.pop() {
                     self.add(now, sample);
                 }
@@ -430,6 +481,99 @@ mod tests {
         s.copy(MS, 4, [20, 10], 1.);
         assert_eq!(s.session.timings[COPY].count, 1);
         assert_eq!(s.session.timings[COPY].percentiles(), Some([200; 3]));
+    }
+
+    #[test]
+    fn placed_copies_do_not_displace_a_worker_query_or_count_twice() {
+        let mut s = Stats::default();
+        s.output(MS, tag(1, 0), MS);
+        s.copy(MS, 2, [0, MS], 1.);
+        s.copy(MS, 3, [0, 100_000], 2.);
+        s.copy(MS, 3, [0, MS], 1.);
+        s.output(MS, tag(2, 1), MS);
+        s.output(MS, tag(3, 0), MS);
+        s.copy(MS, 2, [0, MS], 1.);
+        s.copy(MS, 3, [0, MS], 1.);
+        s.output(MS, tag(3, 0), MS);
+        assert_eq!(s.session.timings[COPY].count, 1);
+        assert_eq!(s.session.timings[COPY].percentiles(), Some([200; 3]));
+        for n in 4..4 + HISTORY as u64 {
+            s.copy(MS, n, [0, 91_000], 1.);
+            s.output(MS, tag(n, 0), MS);
+        }
+        assert!(s.early_copies.is_empty());
+        s.copy(MS, 1, [0, 500_000], 1.);
+        s.copy(MS, 1, [0, MS], 1.);
+        assert!(s.copies.is_empty());
+        assert_eq!(s.session.timings[COPY].count, HISTORY as u64 + 2);
+    }
+
+    #[test]
+    fn missing_copy_records_are_bounded_and_stale_results_are_ignored() {
+        let mut s = Stats::default();
+        let n = HISTORY as u64 + 1;
+        for ordinal in 1..=n {
+            s.copy(MS, ordinal, [0, MS], 1.);
+        }
+        assert_eq!(s.early_copies.len(), HISTORY);
+        for ordinal in n + 1..=2 * n {
+            s.output(MS, tag(ordinal, 0), MS);
+        }
+        assert!(s.early_copies.is_empty());
+        assert_eq!(s.copies.len(), HISTORY);
+        s.copy(MS, n + 1, [0, MS], 1.);
+        assert_eq!(s.session.timings[COPY].count, 0);
+    }
+
+    #[test]
+    fn skips_break_only_the_incomplete_group_in_feedback_order() {
+        let mut s = Stats::default();
+        // A complete pair, two partial 4x batches, a complete 4x batch,
+        // then a Target FPS interval spanning two sources.
+        let outputs = [
+            (1, 0, 1),
+            (2, 1, 9),
+            (2, 0, 17),
+            (3, 1, 21),
+            (3, 0, 33),
+            (4, 1, 37),
+            (4, 2, 41),
+            (4, 0, 49),
+            (5, 1, 53),
+            (5, 2, 57),
+            (5, 3, 61),
+            (5, 0, 65),
+            (6, 1, 73),
+            (7, 0, 81),
+        ];
+        for (i, (source, generated, at)) in outputs.into_iter().enumerate() {
+            let id = i as u64 + 1;
+            if source == 3 && generated == 0 {
+                s.skipped(MS, source, 2);
+            }
+            s.request(
+                MS,
+                Tag {
+                    source,
+                    ..tag(id, generated)
+                },
+                id,
+            );
+            if source == 4 && generated == 0 {
+                s.skipped(MS, source, 1);
+            }
+            if id != 2 {
+                s.feedback(MS, id, Some((at * MS, 8)));
+            }
+        }
+        s.feedback(MS, 2, Some((9 * MS, 8)));
+        assert_eq!(s.session.skipped, 3);
+        assert_eq!(s.session.lost, 0);
+        assert_eq!(s.session.timings[GAP].count, 4);
+        assert_eq!(s.session.timings[MID].count, 2);
+        assert_eq!(s.session.timings[MID].percentiles(), Some([0; 3]));
+        assert_eq!(s.session.timings[MULTI].count, 3);
+        assert_eq!(s.session.timings[MULTI].percentiles(), Some([0; 3]));
     }
 
     #[test]

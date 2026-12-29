@@ -265,7 +265,7 @@ struct Outputs {
 }
 
 impl Outputs {
-    // Host pacing observes the batch. Each GPU copy waits for its own slot.
+    // The full batch end. Each GPU copy also waits for its own slot.
     fn ready(self) -> Result<u64> {
         self.value(self.count.checked_sub(1).ok_or(FAILED)?)
     }
@@ -311,9 +311,9 @@ pub(super) struct Generated {
 }
 
 impl Generated {
-    /// The generator signals this with the direct image's binary semaphore.
-    pub fn first(&self) -> Result<u64> {
-        self.outputs.value(0)
+    /// Timeline value for a generated output in presentation order.
+    pub fn output(&self, index: usize) -> Result<u64> {
+        self.outputs.value(index)
     }
 
     pub fn ready(&self) -> Result<u64> {
@@ -1145,9 +1145,9 @@ mod tests {
                         packet.images[pass].as_raw(),
                         (3 + capacity * set + pass) as u64
                     );
-                    assert_eq!(packet.outputs.value(pass), Ok((10 * set + 2 + pass) as u64));
+                    assert_eq!(packet.output(pass), Ok((10 * set + 2 + pass) as u64));
                 }
-                assert_eq!(packet.first(), Ok((10 * set + 2) as u64));
+                assert_eq!(packet.output(capacity), Err(FAILED));
                 assert_eq!(packet.ready(), Ok((10 * set + 1 + capacity) as u64));
             }
         }

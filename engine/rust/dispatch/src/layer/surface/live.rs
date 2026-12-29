@@ -508,7 +508,7 @@ impl Readings {
             }
             Event::Skipped(tag, count, reason) => {
                 if let Some(stats) = self.stats(tag) {
-                    stats.skipped(now, count);
+                    stats.skipped(now, tag.source, count);
                 }
                 self.window(tag.context).skipped[reason as usize] += count as u64;
             }
@@ -801,13 +801,23 @@ mod tests {
         }
         let text = readings.snapshot(SECOND).unwrap();
         assert_eq!(text.matches("copy=200,200,200").count(), 2);
+        trace.gpu(4, [0, 900_000], 1.);
         trace.source_at(3 * MS, frame(0, 0));
         trace.gpu(3, [0, 1_000_000], 1.);
+        assert_eq!(trace.present(4, 0, || success), success);
         for event in rx.try_iter() {
             readings.apply(event, 2 * SECOND);
         }
         let text = readings.snapshot(2 * SECOND).unwrap();
         assert_eq!(text.matches("copy=-").count(), 2);
+        trace.source_at(4 * MS, frame(0, 0));
+        trace.gpu(5, [0, 91_000], 1.);
+        assert_eq!(trace.present(5, 0, || success), success);
+        for event in rx.try_iter() {
+            readings.apply(event, 3 * SECOND);
+        }
+        let text = readings.snapshot(3 * SECOND).unwrap();
+        assert_eq!(text.matches("copy=91,91,91").count(), 2);
     }
 
     #[test]

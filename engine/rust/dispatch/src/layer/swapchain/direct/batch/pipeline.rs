@@ -30,7 +30,7 @@ use std::{
 };
 
 mod readiness;
-pub(super) use readiness::Outcome;
+pub(super) use readiness::{Outcome, Progress};
 
 type Worker = Mailbox<Task, Reply>;
 type Published = Arc<[AtomicU64; BATCHES]>;

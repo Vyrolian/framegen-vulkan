@@ -762,8 +762,8 @@ impl Direct {
 
     /// Present an image that was written on the application's queue. Its
     /// write has to finish before the reservation can be used again: the
-    /// worker has already waited for the generator's last output, and waits
-    /// here for a copy. That proves that the acquisition wait completed.
+    /// worker has observed the generated image's timeline value, and waits
+    /// here for a real copy. That proves that the acquisition wait completed.
     /// Presentation still waits for the image's own binary signal.
     pub(super) fn written_request(
         &mut self,

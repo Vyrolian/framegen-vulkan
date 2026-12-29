@@ -19,6 +19,37 @@ pub(in super::super) enum Outcome {
     RealOnly,
 }
 
+/// How far generation got before the next copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum Progress {
+    Next,
+    Complete,
+    Timeout,
+}
+
+/// An already completed batch has no new timing observation. In particular,
+/// a wait for an intermediate value cannot date the end for the predictor.
+fn progress(
+    reached: u64,
+    value: u64,
+    end: u64,
+    wait: impl FnOnce() -> Result<bool>,
+    observed_end: impl FnOnce(),
+) -> Result<Progress> {
+    if reached >= end {
+        return Ok(Progress::Complete);
+    }
+    if reached < value && !wait()? {
+        return Ok(Progress::Timeout);
+    }
+    if value == end {
+        observed_end();
+        Ok(Progress::Complete)
+    } else {
+        Ok(Progress::Next)
+    }
+}
+
 /// For the generated outputs, once the real frame is drawn.
 const MAX_WAIT: Duration = Duration::from_millis(50);
 /// For the real frame, and in FIFO for every output, however late. Only a
@@ -45,7 +76,7 @@ struct Finish {
     seen: Option<Time>,
     /// When its real frame was drawn, if the worker had to wait for that.
     drawn: Option<Instant>,
-    /// A split wait spends one budget across both parts of generation.
+    /// All outputs share one generation budget.
     tail: Option<Instant>,
 }
 
@@ -137,15 +168,15 @@ impl Plan {
             tail = finish.tail;
             // Never the time at which the worker got to this batch. That one
             // follows the outputs, and they would then follow themselves.
-            // A watched batch end cannot date the first image.
-            let known = if self.first {
-                None
-            } else {
-                watched.end(self.source)
-            };
-            match finish.seen.or(known) {
-                Some(at) => steady.finished(at),
-                None => steady.interrupt(),
+            // A watched batch end cannot date the first image, and a switch
+            // between the two kinds of timestamp cannot measure a period.
+            match (self.first, finish.seen) {
+                (true, Some(at)) => steady.first_finished(at),
+                (true, None) => steady.interrupt(),
+                (false, seen) => match seen.or_else(|| watched.end(self.source)) {
+                    Some(at) => steady.finished(at),
+                    None => steady.interrupt(),
+                },
             }
         } else {
             *steady = Steady::default();
@@ -178,7 +209,11 @@ impl Plan {
     ) -> Result<Option<Finish>> {
         let drawn = self.generated.drawn();
         let end = self.generated.ready()?;
-        let ready = if first { self.generated.first()? } else { end };
+        let ready = if first {
+            self.generated.output(0)?
+        } else {
+            end
+        };
         // SAFETY: the exchange owns this live timeline.
         let reached = unsafe { device.get_semaphore_counter_value(self.generated.timeline)? };
         let mut finish = Finish::default();
@@ -200,15 +235,8 @@ impl Plan {
             if reached >= value {
                 return Ok(true);
             }
-            let wait = vk::SemaphoreWaitInfo::default()
-                .semaphores(std::slice::from_ref(&self.generated.timeline))
-                .values(std::slice::from_ref(&value));
-            // SAFETY: submitted by the caller before publication. No exchange
-            // can retire while a packet is outstanding.
-            match unsafe { device.wait_semaphores(&wait, time.as_nanos() as u64) } {
-                Ok(()) => {}
-                Err(Status::TIMEOUT) => return Ok(false),
-                Err(error) => return Err(error),
+            if !self.wait_value(device, value, time)? {
+                return Ok(false);
             }
             if step == Step::Drawn {
                 finish.drawn = Some(Instant::now());
@@ -225,18 +253,44 @@ impl Plan {
         Ok(complete.then_some(finish))
     }
 
-    /// The first image has left. The other copies still require the batch end.
-    pub(in super::super) fn finish_tail(
+    fn wait_value(&self, device: &ash::Device, value: u64, time: Duration) -> Result<bool> {
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(std::slice::from_ref(&self.generated.timeline))
+            .values(std::slice::from_ref(&value));
+        // SAFETY: submitted by the caller before publication. No exchange
+        // can retire while a packet is outstanding.
+        match unsafe { device.wait_semaphores(&wait, time.as_nanos() as u64) } {
+            Ok(()) => Ok(true),
+            Err(Status::TIMEOUT) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The first image has left. Wait only for the image about to be copied.
+    pub(in super::super) fn next_image(
         &self,
         device: &ash::Device,
         watched: &Watched,
+        index: usize,
         deadline: Instant,
-    ) -> Result<bool> {
+    ) -> Result<Progress> {
         if watched.source >= self.source {
-            return Ok(true);
+            return Ok(Progress::Complete);
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        Ok(self.wait(device, left, false)?.is_some())
+        let end = self.generated.ready()?;
+        let value = self.generated.output(index)?;
+        // SAFETY: the packet keeps the submitted generator timeline alive.
+        let reached = unsafe { device.get_semaphore_counter_value(self.generated.timeline)? };
+        progress(
+            reached,
+            value,
+            end,
+            || {
+                let left = deadline.saturating_duration_since(Instant::now());
+                self.wait_value(device, value, left)
+            },
+            || self.token.gpu.batch_end(self.source, release::now()),
+        )
     }
 
     /// Whether the next batch has finished as well.
@@ -376,6 +430,47 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_wait_for_the_final_image_reports_a_batch_end() {
+        let mut ends = 0;
+        // The middle image is ready before the batch ends. It can be copied
+        // regardless of whether the worker waited for its signal.
+        for reached in [11, 12] {
+            let result = progress(
+                reached,
+                12,
+                13,
+                || {
+                    assert_eq!(reached, 11);
+                    Ok(true)
+                },
+                || ends += 1,
+            );
+            assert_eq!(result, Ok(Progress::Next));
+        }
+        for value in [12, 13] {
+            assert_eq!(
+                progress(13, value, 13, || unreachable!(), || ends += 1),
+                Ok(Progress::Complete)
+            );
+            assert_eq!(
+                progress(11, value, 13, || Ok(false), || ends += 1),
+                Ok(Progress::Timeout)
+            );
+            let lost = || Err(Status::ERROR_DEVICE_LOST);
+            assert_eq!(
+                progress(11, value, 13, lost, || ends += 1),
+                Err(Status::ERROR_DEVICE_LOST)
+            );
+        }
+        assert_eq!(ends, 0);
+        assert_eq!(
+            progress(12, 13, 13, || Ok(true), || ends += 1),
+            Ok(Progress::Complete)
+        );
+        assert_eq!(ends, 1);
+    }
 
     /// Drawn and generated after so many milliseconds.
     fn finishes(gpu: [u64; 2], patience: u64) -> bool {

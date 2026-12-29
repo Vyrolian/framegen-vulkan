@@ -33,7 +33,9 @@ If the value of the last output had not been reached when the wait began, and wa
 
 **Direct first image at 4×.** This applies only to a released batch of three generated images at fixed 4×, with a direct first image and effective mode IMMEDIATE or MAILBOX. The generator signals the first image's timeline value and its presentation semaphore in the same submission. The worker starts the slots when that first value is ready. It still publishes the last value and reports only the actual batch end to the GPU predictor.
 
-After presenting the first image, the worker checks the last value before copying the second. It uses whatever remains of the original generation wait budget, including time spent presenting the first image. If the first wait times out, only the real is shown. If only the last wait times out, the worker skips the other two generated images, interrupts the gap history and presents the real in its original position. The application image, present ID and final copy signal still belong to that real output.
+After presenting each generated image, the worker checks the timeline value of the next one before starting its copy. A known batch end satisfies all remaining checks. The second image can leave while the third is still being generated. Each GPU copy still waits on its own timeline value and the acquired image. All checks share the original generation deadline, including time spent on earlier presents.
+
+If the first wait times out, only the real is shown. A later timeout skips the remaining generated images, interrupts the gap history and keeps the original index of the real frame for its source job. The first output carries the application's present ID, mode and timing only once. If the real frame was already copied on the graphics queue and the third image can still time out, the second copy signals the pool's copy timeline as well. This protects the set from reuse even if the second copy becomes the last. A successful third copy advances that timeline again.
 
 ### A fixed multiplier
 

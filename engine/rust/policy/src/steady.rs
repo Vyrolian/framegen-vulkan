@@ -11,6 +11,8 @@ const PAUSE: u64 = 250_000_000;
 #[derive(Default)]
 pub struct Steady {
     at: Option<Time>,
+    /// Whether `at` dates the first generated image of its batch.
+    first: bool,
     /// The latest ones, in no order.
     gaps: [u64; MEMORY],
     /// How many there have been since the last pause.
@@ -18,8 +20,23 @@ pub struct Steady {
 }
 
 impl Steady {
-    /// Report when a frame finished.
+    /// Report when the whole batch finished.
     pub fn finished(&mut self, at: Time) {
+        self.observe(at, false);
+    }
+
+    /// Report when the first generated image was ready.
+    pub fn first_finished(&mut self, at: Time) {
+        self.observe(at, true);
+    }
+
+    fn observe(&mut self, at: Time, first: bool) {
+        // A switch would add or subtract the time to generate the remaining
+        // images. Keep the known gaps and start a new pair at this sample.
+        if self.first != first {
+            self.first = first;
+            self.interrupt();
+        }
         let Some(before) = self.at.replace(at) else {
             return;
         };
@@ -112,3 +129,47 @@ fn patience(rest: u64, over: u64, interval: u64) -> u64 {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+
+    fn at(ms: u64) -> Time {
+        Time::from_ns(ms * MS)
+    }
+
+    #[test]
+    fn a_single_fallback_keeps_the_four_way_step() {
+        let mut steady = Steady::default();
+        for ms in [0, 16, 32, 48, 64] {
+            steady.first_finished(at(ms));
+        }
+        // The fallback at 80 ms takes two more milliseconds to finish.
+        steady.finished(at(82));
+        assert_eq!(steady.step(0, 4), Some(4 * MS));
+        steady.first_finished(at(96));
+        assert_eq!(steady.step(0, 4), Some(4 * MS));
+        steady.first_finished(at(116));
+        assert_eq!(steady.usual(), Some(17 * MS));
+    }
+
+    #[test]
+    fn switches_and_interruptions_start_fresh_pairs() {
+        let mut steady = Steady::default();
+        steady.finished(at(2));
+        steady.first_finished(at(16));
+        steady.finished(at(34));
+        assert_eq!(steady.usual(), None);
+        steady.finished(at(50));
+        assert_eq!(steady.usual(), Some(16 * MS));
+        steady.interrupt();
+        steady.first_finished(at(80));
+        steady.interrupt();
+        steady.first_finished(at(112));
+        assert_eq!(steady.usual(), Some(16 * MS));
+        steady.first_finished(at(132));
+        assert_eq!(steady.usual(), Some(18 * MS));
+    }
+}

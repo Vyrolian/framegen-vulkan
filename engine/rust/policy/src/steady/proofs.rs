@@ -7,6 +7,7 @@ use crate::proofs::{any_time, any_up_to};
 fn any_steady() -> Steady {
     let steady = Steady {
         at: kani::any::<bool>().then(any_time),
+        first: kani::any(),
         gaps: kani::any(),
         count: any_up_to(1 << 32) as usize,
     };
@@ -22,12 +23,22 @@ fn any_steady() -> Steady {
 fn only_gaps_between_frames_count() {
     let mut steady = any_steady();
     let (before, at) = (steady.at, any_time());
+    let first = kani::any();
+    let changed = steady.first != first;
     let count = steady.count;
-    steady.finished(at);
+    let gaps = steady.gaps;
+    steady.observe(at, first);
     for gap in &steady.gaps[..steady.count.min(MEMORY)] {
         assert!((1..=PAUSE).contains(gap));
     }
     assert!(steady.at == Some(at));
+    assert!(steady.first == first);
+    if changed {
+        assert_eq!(steady.count, count);
+        for (now, before) in steady.gaps.into_iter().zip(gaps) {
+            assert_eq!(now, before);
+        }
+    }
     assert!(steady.count == 0 || steady.count == count || steady.count == count + 1);
     assert!(before.is_some() || steady.count == count);
 }

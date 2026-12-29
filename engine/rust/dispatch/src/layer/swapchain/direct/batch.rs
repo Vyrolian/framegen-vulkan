@@ -98,6 +98,30 @@ impl Show {
     fn outputs(&self, sources: usize) -> usize {
         self.generated + if self.real { sources } else { 0 }
     }
+
+    /// A placed real releases the source on the private lane. Its preceding
+    /// worker copy must cover the read on the copy lane, including when a
+    /// later image may still time out. A successful last copy signals again.
+    fn releases_copy(&self, index: usize, outputs: usize, placed: bool) -> bool {
+        let copies = outputs - usize::from(self.real && placed);
+        index + 1 == copies || (placed && self.tail.is_some() && index > 0)
+    }
+
+    /// Keep the original output indices for the real frame and its source
+    /// job. Only the number of generated images actually shown changes.
+    fn advance(&mut self, next: usize, progress: pipeline::Progress) -> usize {
+        match progress {
+            pipeline::Progress::Next => return 0,
+            pipeline::Progress::Complete => self.tail = None,
+            pipeline::Progress::Timeout => {
+                self.tail = None;
+                let skipped = self.generated - next;
+                self.generated = next;
+                return skipped;
+            }
+        }
+        0
+    }
 }
 
 impl Group {
@@ -188,12 +212,8 @@ impl Group {
         if let (Some(slots), None) = (&mut show.slots, &due) {
             slots.center(generated, self.calls.difference().max(0));
         }
-        // The last copy of the worker tells when the images of this set have
-        // been read. A real frame in its screen image is not one of its copies.
-        let copies = outputs - usize::from(show.real && written.real.is_some());
+        let placed = written.real.is_some();
         for index in 0..outputs {
-            // Keep the real at its original index for the job, present ID and
-            // final copy signal, even if the remaining generated frames time out.
             if index >= show.generated && index < generated {
                 continue;
             }
@@ -203,7 +223,12 @@ impl Group {
             };
             let (mut request, suboptimal) = match written.take(index, generated) {
                 Some(image) => (self.written_output(image)?, false),
-                None => self.copy_output(frame, index, generated, index + 1 == copies)?,
+                None => self.copy_output(
+                    frame,
+                    index,
+                    generated,
+                    show.releases_copy(index, outputs, placed),
+                )?,
             };
             self.hold_ahead(frame)?;
             // Everything is ready ahead of the slot, before the game's next work
@@ -240,15 +265,18 @@ impl Group {
             }
             let ordinal = if real { 0 } else { index + 1 };
             self.present_output(request, suboptimal, ordinal, target)?;
-            if let Some(deadline) = show.tail.take() {
+            if let Some(deadline) = show.tail {
                 self.operation = "readiness";
                 let plan = frame.ok_or(FAILED)?;
-                if !plan.finish_tail(&self.direct.owner.device, &self.watched, deadline)? {
+                let next = index + 1;
+                let progress =
+                    plan.next_image(&self.direct.owner.device, &self.watched, next, deadline)?;
+                let skipped = show.advance(next, progress);
+                if skipped > 0 {
                     self.steady.interrupt();
                     if let Some(trace) = &self.direct.trace {
-                        trace.skipped(generated - 1, Skip::Readiness);
+                        trace.skipped(skipped, Skip::Readiness);
                     }
-                    show.generated = 1;
                 }
             }
         }
@@ -917,6 +945,55 @@ impl Scheduled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_four_keeps_the_real_and_releases_every_worker_read() {
+        use pipeline::Progress::{Complete, Next, Timeout};
+        let deadline = Instant::now();
+        for placed in [false, true] {
+            for (second, third, delivered) in [
+                (Complete, None, 3),
+                (Timeout, None, 1),
+                (Next, Some(Timeout), 2),
+                (Next, Some(Complete), 3),
+            ] {
+                let mut show = Show {
+                    generated: 3,
+                    real: true,
+                    resampled: None,
+                    slots: None,
+                    tail: Some(deadline),
+                };
+                let outputs = show.outputs(1);
+                let mut skipped = show.advance(1, second);
+                let mut last_read = 0;
+                let mut released = 0;
+                for index in 1..outputs {
+                    if index < 3 && index >= show.generated {
+                        continue;
+                    }
+                    if index < 3 {
+                        last_read = index;
+                    } else if placed {
+                        continue;
+                    }
+                    if show.releases_copy(index, outputs, placed) {
+                        released = index;
+                    }
+                    if let Some(deadline_left) = show.tail {
+                        assert_eq!(deadline, deadline_left);
+                        assert_eq!(index, 1);
+                        skipped += show.advance(2, third.unwrap());
+                    }
+                }
+                assert_eq!(show.tail, None);
+                assert_eq!(show.generated, delivered);
+                assert_eq!(skipped, 3 - delivered);
+                assert_eq!(last_read, delivered - 1);
+                assert_eq!(released, if placed { last_read } else { 3 });
+            }
+        }
+    }
 
     #[test]
     fn stage_masks_cover_bridge_inline_and_spilled_waits() {

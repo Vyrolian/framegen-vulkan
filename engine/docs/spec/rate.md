@@ -273,7 +273,7 @@ A longer gap is a hitch and says nothing about the pace. There is no `usual` unt
 
 **Which time counts.** The end that the worker saw while it waited for this batch, otherwise the one that it noted for this batch while it [showed an earlier one](output.md#watching-for-the-ends). If it has neither, the end is unknown. It must never be the time at which the worker got to the batch: in a queue that time follows the outputs, the outputs would follow themselves, and every slow output would make the next ones slower.
 
-For a [released 4× batch starting with its direct image](output.md#waiting-for-the-gpu), measure the first output's completion instead. If that value was already reached, the time is unknown. The previously watched end of the whole batch cannot date the first image.
+For a [released 4× batch starting with its direct image](output.md#waiting-for-the-gpu), measure the first output's completion instead. If that value was already reached, the time is unknown. The previously watched end of the whole batch cannot date the first image. Switching between first-image and whole-batch times starts a new pair of measurements while keeping the previous valid gaps. Otherwise a single fallback copy would add the time of the remaining generation to one gap and subtract it from the next.
 
 ## Output times of a fixed multiplier
 
