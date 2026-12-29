@@ -281,7 +281,7 @@ impl App {
             CopyQueue::Auto => "Prefers transfer on Mesa and a spare encode queue on proprietary NVIDIA. RADV transfer support is experimental. Restart the game to apply.",
             CopyQueue::Transfer => "Uses a dedicated transfer queue if available. Falls back to compute. Restart the game to apply.",
             CopyQueue::Compute => "Copies on the compute presentation queue. Try this if transfer copies cause problems. Restart the game to apply.",
-            CopyQueue::Graphics => "Copies real frames on the game's graphics queue, right behind each frame. Heavy async compute cannot delay them there, but they can cost some FPS. Uses up to 8 screen images. Falls back to compute. Restart the game to apply.",
+            CopyQueue::Graphics => "Copies real frames on the game's graphics queue, right behind each frame. The game's own rendering cannot delay them there, but they can cost some FPS. Uses up to 8 screen images. Falls back to compute. Restart the game to apply.",
         });
 
         for (route, label, text) in OUTPUT_ROUTES {
