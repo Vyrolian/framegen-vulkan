@@ -9,6 +9,27 @@ use super::{
 use crate::handles::Handles;
 use std::ptr;
 
+/// One plain picture that all of these queue families use.
+pub(super) fn image(
+    format: vk::Format,
+    extent: vk::Extent2D,
+    families: Option<&[u32]>,
+) -> vk::ImageCreateInfo<'_> {
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(extent.into())
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1);
+    match families {
+        Some(families) => info
+            .sharing_mode(vk::SharingMode::CONCURRENT)
+            .queue_family_indices(families),
+        None => info,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Destination {
     pub(super) image: vk::Image,
@@ -299,26 +320,9 @@ impl Storage {
         let formats = unsafe { support::view_formats(app) };
         let flags = support::image_flags(app);
         let mut list = vk::ImageFormatListCreateInfo::default().view_formats(formats);
-        let desc = vk::ImageCreateInfo::default()
+        let desc = image(app.image_format, app.image_extent, factory.split())
             .flags(flags)
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(app.image_format)
-            .extent(vk::Extent3D {
-                width: app.image_extent.width,
-                height: app.image_extent.height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
             .usage(app.image_usage | vk::ImageUsageFlags::TRANSFER_SRC);
-        let desc = match factory.split() {
-            Some(families) => desc
-                .sharing_mode(vk::SharingMode::CONCURRENT)
-                .queue_family_indices(families),
-            None => desc,
-        };
         let desc = if flags.is_empty() {
             desc
         } else {

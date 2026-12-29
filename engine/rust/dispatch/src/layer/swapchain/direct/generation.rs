@@ -24,6 +24,7 @@ pub(in crate::layer) use live::Profiles;
 pub(super) use live::{Handed, Live, Turn};
 pub(super) mod color;
 use super::first::{First, Writer};
+use super::storage::image;
 use color::Color;
 use std::{mem, ptr, sync::Arc, time::Duration};
 
@@ -393,23 +394,7 @@ impl Generator {
         extent: vk::Extent2D,
         sets: usize,
     ) -> Result<()> {
-        let mut desc = vk::ImageCreateInfo::default()
-            .flags(flags)
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(vk::Extent3D {
-                width: extent.width,
-                height: extent.height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1);
-        if let Some(families) = factory.families.distinct() {
-            desc = desc
-                .sharing_mode(vk::SharingMode::CONCURRENT)
-                .queue_family_indices(families);
-        }
+        let desc = image(format, extent, factory.families.distinct()).flags(flags);
         for i in 0..2 + self.capacity * sets {
             let transfer = if i < 2 {
                 Usage::TRANSFER_DST
@@ -441,20 +426,7 @@ impl Generator {
             .support
             .check_image(format, extent, 1, usage, none)?;
         let families = factory.split().ok_or(FAILED)?;
-        let desc = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(vk::Extent3D {
-                width: extent.width,
-                height: extent.height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::CONCURRENT)
-            .queue_family_indices(families);
+        let desc = image(format, extent, Some(families)).usage(usage);
         for _ in 0..self.capacity * self.sets {
             // SAFETY: checked above. The handles keep every image.
             let image = unsafe {
