@@ -219,6 +219,16 @@ impl Private {
         unsafe { self.forward(self.graphics, lower, info, fence) }
     }
 
+    /// Submit the last layout transition on the same queue as present.
+    pub(crate) unsafe fn submit_transition(
+        &self,
+        lower: vk::PFN_vkQueueSubmit,
+        info: &vk::SubmitInfo<'_>,
+    ) -> Status {
+        // SAFETY: the caller keeps the command and both semaphores live through idle.
+        unsafe { self.forward(self.present, lower, info, vk::Fence::null()) }
+    }
+
     unsafe fn forward(
         &self,
         queue: vk::Queue,
@@ -622,6 +632,10 @@ mod tests {
             let view = owner.compute_wsi().unwrap();
             assert_eq!(view.copy, Some(transfer));
             assert_eq!(view.present, compute);
+            assert_eq!(
+                view.submit_transition(copy, &vk::SubmitInfo::default()),
+                Status::SUCCESS
+            );
             assert_eq!(view.provider, graphics);
             assert!(Arc::ptr_eq(&view.lock, &owner.lock));
             assert_eq!(owner.compute_output().unwrap().copy, Some(compute));

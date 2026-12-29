@@ -40,11 +40,25 @@ pub fn exchange(application: vk::Format, plain: vk::Format) -> (vk::Format, vk::
 
 #[derive(Clone, Copy)]
 pub enum Destination {
+    /// Leave the target in TRANSFER_DST_OPTIMAL for the presenting queue.
+    Handoff,
     Present,
     Readback,
     /// Released to the compositor from this queue family. The next write
     /// discards the contents, so it needs no transfer back.
     Foreign(u32),
+}
+
+/// The semaphore wait on compute makes SDMA's writes available. These
+/// swapchain images are shared concurrently across both queue families.
+pub(crate) fn presentation_transition(image: vk::Image) -> vk::ImageMemoryBarrier<'static> {
+    barrier(
+        image,
+        Layout::TRANSFER_DST_OPTIMAL,
+        Layout::PRESENT_SRC_KHR,
+        Access::empty(),
+        Access::empty(),
+    )
 }
 
 fn barrier(
@@ -140,6 +154,11 @@ pub unsafe fn transfer(
     ];
     let (layout, access, stage) = match destination {
         Destination::Foreign(_) => (Layout::GENERAL, Access::empty(), Stage::BOTTOM_OF_PIPE),
+        Destination::Handoff => (
+            Layout::TRANSFER_DST_OPTIMAL,
+            Access::empty(),
+            Stage::BOTTOM_OF_PIPE,
+        ),
         Destination::Present => (
             Layout::PRESENT_SRC_KHR,
             Access::empty(),
@@ -212,7 +231,11 @@ pub unsafe fn transfer(
             vk::DependencyFlags::empty(),
             &[],
             &[],
-            &after,
+            if matches!(destination, Destination::Handoff) {
+                &after[..1]
+            } else {
+                &after
+            },
         );
     }
 }

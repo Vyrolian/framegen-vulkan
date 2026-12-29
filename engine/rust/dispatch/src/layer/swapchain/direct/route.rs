@@ -26,6 +26,7 @@ enum Route {
 pub(in crate::layer::swapchain) struct Allow {
     pub compute: bool,
     pub direct: bool,
+    pub separate_copy: bool,
 }
 
 impl Allow {
@@ -33,6 +34,7 @@ impl Allow {
         Self {
             compute: surface::compute_output(),
             direct: surface::direct_output(),
+            separate_copy: true,
         }
     }
 }
@@ -131,12 +133,17 @@ impl Factory {
                 }
             },
             Route::Compute { advertised } => {
-                let private = self.private.compute_wsi().ok_or(super::UNSUPPORTED)?;
+                let private = if allow.separate_copy {
+                    self.private.compute_wsi()
+                } else {
+                    self.private.compute_output()
+                }
+                .ok_or(super::UNSUPPORTED)?;
                 if !advertised {
                     log!("framegen-vulkan: NVIDIA compute presentation without advertised support (VUID-vkQueuePresentKHR-pSwapchains-01292), set FGVK_COMPUTE_PRESENT=0 to disable");
                 }
                 let mut output = self.output(private, compute);
-                if let Some(family) = self.wsi_copy {
+                if let Some(family) = self.wsi_copy.filter(|_| allow.separate_copy) {
                     output.families = output.families.copying_on(family);
                 }
                 let copy = output.families.copy();

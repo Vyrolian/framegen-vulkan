@@ -242,6 +242,10 @@ pub(in crate::layer::swapchain) struct Factory {
 }
 
 impl Factory {
+    pub(in crate::layer::swapchain) fn radv_separate_copy(&self) -> bool {
+        self.families.separate_copy() && self.support.radv()
+    }
+
     pub(in crate::layer::swapchain) unsafe fn new(
         instance: &loader::Instance,
         physical: vk::PhysicalDevice,

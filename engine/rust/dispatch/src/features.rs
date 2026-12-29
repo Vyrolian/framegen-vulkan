@@ -40,6 +40,24 @@ struct Timing {
     relative: vk::Bool32,
 }
 
+/// # Safety
+/// The chain must be a valid, acyclic VkDeviceCreateInfo chain.
+pub(crate) unsafe fn compression_requested(head: *const c_void) -> bool {
+    let mut node = head.cast::<Header>();
+    // SAFETY: every node starts with the common header.
+    while let Some(header) = unsafe { node.as_ref() } {
+        if matches!(
+            header.s_type,
+            Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT
+                | Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT
+        ) {
+            return true;
+        }
+        node = header.p_next;
+    }
+    false
+}
+
 /// Whether the application enabled presents at absolute times.
 ///
 /// # Safety
@@ -380,6 +398,24 @@ unsafe fn prepare_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compression_control_nodes_are_reserved_even_if_the_game_left_the_bit_off() {
+        let mut core = Core::default();
+        let mut image = vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default();
+        let mut swapchain =
+            vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT::default();
+        // SAFETY: every node remains live through the checks.
+        unsafe {
+            assert!(!compression_requested(ptr::null()));
+            let app = vk::DeviceCreateInfo::default()
+                .push_next(&mut image)
+                .push_next(&mut core);
+            assert!(compression_requested(app.p_next));
+            let app = vk::DeviceCreateInfo::default().push_next(&mut swapchain);
+            assert!(compression_requested(app.p_next));
+        }
+    }
 
     fn support(lanes: Lanes, matrices: bool) -> Option<Support> {
         Some(Support {

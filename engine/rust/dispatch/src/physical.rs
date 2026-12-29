@@ -191,7 +191,7 @@ impl Commands {
         self.families2.is_some()
     }
 
-    /// Only the proprietary NVIDIA driver uses the separate copy path.
+    /// The profile's copy preference applies only on proprietary NVIDIA.
     /// Apply the profile's device filter even during family enumeration.
     ///
     /// # Safety
@@ -214,6 +214,38 @@ impl Commands {
             && p.api_version >= vk::API_VERSION_1_2
             && driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY
             && matches(p.device_name_as_c_str().ok().and_then(|s| s.to_str().ok()))
+    }
+
+    /// # Safety
+    /// The lower properties and features belong to this live physical device.
+    pub(crate) unsafe fn radv_copy_available(&self, physical: &Physical) -> bool {
+        if physical.vendor != 0x1002
+            || physical.api_version < vk::API_VERSION_1_2
+            || !crate::device::COMPRESSION
+                .iter()
+                .all(|n| crate::extensions::has(&physical.extensions, n))
+        {
+            return false;
+        }
+        let (Some(props), Some(features)) = (self.properties, self.features) else {
+            return false;
+        };
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut device = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: both queries use the physical device from this instance.
+        unsafe { props(physical.handle, &mut device) };
+        if driver.driver_id != vk::DriverId::MESA_RADV {
+            return false;
+        }
+        let mut cc = vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default();
+        let mut ws = vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT::default();
+        let mut queried = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut cc)
+            .push_next(&mut ws);
+        // SAFETY: feature chain and physical device are live throughout the query.
+        unsafe { features(physical.handle, &mut queried) };
+        cc.image_compression_control == vk::TRUE
+            && ws.image_compression_control_swapchain == vk::TRUE
     }
 
     /// # Safety

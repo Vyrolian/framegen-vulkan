@@ -233,7 +233,7 @@ The worker owns three copy slots, used in turn. Each has a command pool, a binar
 2. **Acquire.** Call the lower acquire with a timeout of zero and repeat after 250 µs while it returns `VK_NOT_READY` or `VK_TIMEOUT`, until the swapchain is being stopped. The lock of the lower swapchain is only held for each attempt. Before each of these pauses the worker also [looks for the ends](#watching-for-the-ends) of this and the following batches, without waiting for them. In FIFO it can stay here for longer than a batch takes, and an output with a display time has no wait for a slot in which it could look.
 3. **Image fence.** If this lower image was presented before, wait up to 2 s for its present fence and reset it.
 4. **Copy.** See [how](swapchain.md#copies). The command buffer for a pair of source and target image is recorded once per copy slot and used again. A changed epoch drops all of them.
-5. **Submit** to the private copy queue. On NVIDIA this can be [a separate queue](swapchain.md#copies) from the one that presents.
+5. **Submit** to the private copy queue. On NVIDIA or RADV this can be [a separate queue](swapchain.md#copies) from the one that presents.
 
 | Output | Waits for | Signals |
 | --- | --- | --- |
@@ -241,7 +241,7 @@ The worker owns three copy slots, used in turn. Each has a command pool, a binar
 | Real | The source's timeline value, and the acquire | The copy semaphore, the copy fence, and the next value of the pool's compute timeline |
 
    The copy queue signals the pool's compute timeline even when it runs in a separate family. That value releases the source image to the game and the batch's images to the generator.
-6. **Present** with the copy semaphore, the image's present fence, and the output's metadata. The private queue's lock is taken first, then the swapchain's.
+6. **Present** with the copy semaphore, the image's present fence, and the output's metadata. For a RADV transfer copy the [display transition](swapchain.md#copies) consumes the copy semaphore first and presentation waits for its signal instead. The private queue's lock is taken first, then the swapchain's.
 
 Submissions and presents that fail with out of memory are tried once more. If a present is refused twice, an empty submission consumes its semaphore and signals its fence, so nothing is left pending.
 

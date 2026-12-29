@@ -110,6 +110,7 @@ pub(super) struct Direct {
 
 /// One output's copy into a lower image.
 struct Recording<'a> {
+    split_present: bool,
     device: &'a ash::Device,
     gpu: Option<&'a gpu::Queries>,
     transfer: Option<&'a copy::Transfer>,
@@ -138,6 +139,7 @@ impl Recording<'_> {
         let destination = match (self.foreign, readback) {
             (Some(family), _) => copy::Destination::Foreign(family),
             (None, Some(_)) => copy::Destination::Readback,
+            (None, None) if self.split_present => copy::Destination::Handoff,
             (None, None) => copy::Destination::Present,
         };
         // SAFETY: the caller owns this unused command buffer. Both images
@@ -290,6 +292,7 @@ impl Direct {
             self.completed += 1;
         }
         let recording = Recording {
+            split_present: target.finish.is_some(),
             device: d,
             gpu: self
                 .resources
@@ -483,6 +486,25 @@ impl Direct {
     ) -> Result<(Request, bool)> {
         self.copies += 1;
         self.unconsumed = false;
+        let copied = if let Some(finish) = &self.resources.targets[index as usize].finish {
+            let submit = vk::SubmitInfo::default()
+                .wait_semaphores(slice::from_ref(&copied))
+                .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+                .command_buffers(slice::from_ref(&finish.command))
+                .signal_semaphores(slice::from_ref(&finish.ready));
+            // SAFETY: this acquired image owns the command and both binaries through retirement.
+            let status = crate::transport::retry_allocation(|| unsafe {
+                self.owner
+                    .private
+                    .submit_transition(self.owner.device.fp_v1_0().queue_submit, &submit)
+            });
+            if status != Status::SUCCESS {
+                return Err(self.stop(status));
+            }
+            finish.ready
+        } else {
+            copied
+        };
         if self.interrupt == Some(Interrupt::Copied) && self.copies == 4 {
             return Err(self.stop(Status::ERROR_OUT_OF_DATE_KHR));
         }

@@ -367,6 +367,25 @@ struct Attempt {
 }
 
 impl Attempt {
+    /// Dropping the compression request must also move copies back to compute.
+    fn retry_compute_copy(&mut self, error: Status) -> bool {
+        if self.allow.separate_copy
+            && matches!(
+                error,
+                Status::ERROR_INITIALIZATION_FAILED
+                    | Status::ERROR_FEATURE_NOT_PRESENT
+                    | Status::ERROR_FORMAT_NOT_SUPPORTED
+                    | Status::ERROR_COMPRESSION_EXHAUSTED_EXT
+                    | Status::ERROR_OUT_OF_DEVICE_MEMORY
+            )
+        {
+            self.old = vk::SwapchainKHR::null();
+            self.allow.separate_copy = false;
+            return true;
+        }
+        false
+    }
+
     fn request<'a>(
         &self,
         state: &State,
@@ -546,8 +565,20 @@ unsafe extern "system" fn create(
                 if stage.is_some() {
                     adjusted.flags |= vk::SwapchainCreateFlagsKHR::from_raw(direct::PRESENT_TIMING);
                 }
+                // Both feature nodes were enabled on the private device request.
+                let mut cc = vk::ImageCompressionControlEXT::default()
+                    .flags(vk::ImageCompressionFlagsEXT::DISABLED);
+                let radv_transfer = factory.as_ref().is_some_and(|f| f.radv_separate_copy());
+                if radv_transfer {
+                    adjusted = adjusted.push_next(&mut cc);
+                    log!("framegen-vulkan: requested uncompressed lower swapchain");
+                }
                 let result = (state.create)(device, &adjusted, alloc, output);
                 if result != Status::SUCCESS {
+                    if radv_transfer && attempt.retry_compute_copy(result) {
+                        log!("framegen-vulkan: uncompressed swapchain rejected ({result:?}), retrying with compute copies");
+                        continue;
+                    }
                     if first.is_some_and(|(count, usage, _)| (count, usage) != stock)
                         && matches!(
                             result,
@@ -1057,5 +1088,11 @@ fn a_swapchain_that_does_not_fit_gets_smaller_until_it_is_native() {
     assert!(!attempt.smaller(S::ERROR_FEATURE_NOT_PRESENT, false, true));
     for error in [S::ERROR_DEVICE_LOST, S::ERROR_SURFACE_LOST_KHR] {
         assert!(!start().smaller(error, true, true));
+        assert!(!start().retry_compute_copy(error));
     }
+    let mut attempt = start();
+    assert!(attempt.retry_compute_copy(S::ERROR_COMPRESSION_EXHAUSTED_EXT));
+    assert!(!attempt.allow.separate_copy && attempt.old == vk::SwapchainKHR::null());
+    assert!(attempt.first && attempt.managed);
+    assert!(!attempt.retry_compute_copy(S::ERROR_INITIALIZATION_FAILED));
 }

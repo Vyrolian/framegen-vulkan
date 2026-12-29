@@ -18,6 +18,7 @@ const ENABLED: Settings = Settings {
     dma_buf: true,
     gamescope: false,
     nvidia_copy: None,
+    radv_transfer: None,
 };
 
 fn family(flags: QueueFlags, count: u32) -> Family {

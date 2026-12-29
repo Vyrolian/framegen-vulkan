@@ -29,6 +29,8 @@ pub struct Settings {
     pub gamescope: bool,
     pub dma_buf: bool,
     pub nvidia_copy: Option<CopyQueue>,
+    /// Full lower family index, after checking the RADV driver and features.
+    pub radv_transfer: Option<u32>,
 }
 
 /// A separate queue for image copies. Presentation stays on compute.
@@ -104,6 +106,28 @@ fn mesa(vendor: u32) -> bool {
 }
 
 impl Settings {
+    /// Select from the complete lower list, even for short application queries.
+    /// Keep a singleton visible if hiding its capabilities would lose the
+    /// device's only sparse or protected queue, or affect an unknown operation.
+    pub(crate) fn radv_family(families: &[Family]) -> Option<u32> {
+        if !families.iter().any(output_family) {
+            return None;
+        }
+        let family = CopyQueue::Transfer.reserve(&[], families)?.family;
+        let chosen = families[family as usize];
+        if chosen.queue_count == 1 {
+            let extra = chosen.queue_flags & !QueueFlags::TRANSFER;
+            if !(QueueFlags::SPARSE_BINDING | QueueFlags::PROTECTED).contains(extra)
+                || !families
+                    .iter()
+                    .any(|f| f.queue_flags.contains(QueueFlags::GRAPHICS | extra))
+            {
+                return None;
+            }
+        }
+        Some(family)
+    }
+
     /// Pass exactly the prefix returned by the lower query. For Properties2
     /// project each element onto its queue_family_properties field.
     pub fn advertise<'a>(self, vendor: u32, families: impl IntoIterator<Item = &'a mut Family>) {
@@ -125,17 +149,31 @@ impl Settings {
             return;
         }
         let mut graphics = false;
-        for family in families {
-            if family.queue_flags.contains(QueueFlags::GRAPHICS) {
-                if graphics || family.queue_count != 1 {
-                    return;
+        let mut compute_done = false;
+        for (index, family) in families.into_iter().enumerate() {
+            if vendor == AMD
+                && self.radv_transfer == Some(index as u32)
+                && CopyQueue::Transfer.supports(family.queue_flags)
+            {
+                if family.queue_count > 1 {
+                    family.queue_count -= 1;
+                } else {
+                    // Keep family indices and a legal nonzero count. Leaving
+                    // SPARSE_BINDING alone would attract sparse queue pickers.
+                    family.queue_flags = QueueFlags::empty();
                 }
+            }
+            if compute_done {
+                continue;
+            }
+            if family.queue_flags.contains(QueueFlags::GRAPHICS) {
+                compute_done = graphics || family.queue_count != 1;
                 graphics = true;
             } else if output_family(family) {
                 if graphics && family.queue_count > 1 {
                     family.queue_count -= 1;
                 }
-                return;
+                compute_done = true;
             }
         }
     }
@@ -242,6 +280,11 @@ impl Plan {
                 plan.copy = settings
                     .nvidia_copy
                     .and_then(|kind| kind.reserve(requests, families));
+            } else if vendor == AMD && settings.worker_requested && settings.radv_transfer.is_some()
+            {
+                plan.copy = CopyQueue::Transfer
+                    .reserve(requests, families)
+                    .filter(|q| Some(q.family) == settings.radv_transfer);
             }
             plan.dma_buf = settings.dma_buf
                 && !settings.gamescope
@@ -393,6 +436,142 @@ mod attached_tests {
         assert_eq!(CopyQueue::select(false, Some("transfer")), Some(Transfer));
         assert_eq!(CopyQueue::select(true, Some("compute")), None);
         assert_eq!(CopyQueue::select(true, Some("unknown")), Some(Transfer));
+    }
+
+    #[test]
+    fn radv_singleton_keeps_family_numbers_and_yields_to_an_explicit_request() {
+        let sparse = QueueFlags::SPARSE_BINDING;
+        let transfer = QueueFlags::TRANSFER;
+        let general = QueueFlags::GRAPHICS | QueueFlags::COMPUTE | transfer | sparse;
+        let raw = [
+            (general | QueueFlags::PROTECTED, 1),
+            (QueueFlags::COMPUTE | sparse | transfer, 4),
+            (QueueFlags::VIDEO_DECODE_KHR, 1),
+            (transfer | sparse, 1),
+            (QueueFlags::VIDEO_ENCODE_KHR, 1),
+            (sparse, 1),
+        ]
+        .map(|(queue_flags, queue_count)| Family {
+            queue_flags,
+            queue_count,
+            ..Default::default()
+        });
+        let settings = Settings {
+            provisioned: true,
+            worker_requested: true,
+            compute_present: true,
+            radv_transfer: Settings::radv_family(&raw),
+            ..Default::default()
+        };
+        assert_eq!(settings.radv_transfer, Some(3));
+        for n in 0..=raw.len() {
+            let mut shown = raw;
+            settings.advertise(AMD, &mut shown[..n]);
+            assert_eq!(
+                shown.map(|q| q.queue_count),
+                [1, if n > 1 { 3 } else { 4 }, 1, 1, 1, 1]
+            );
+            let mut flags = raw.map(|q| q.queue_flags);
+            if n > 3 {
+                flags[3] = QueueFlags::empty();
+            }
+            assert_eq!(shown.map(|q| q.queue_flags), flags);
+        }
+        let app = [
+            Request::default().queue_priorities(&[1.0]),
+            Request::default()
+                .queue_family_index(1)
+                .queue_priorities(&[1.0; 3]),
+            Request::default()
+                .queue_family_index(5)
+                .queue_priorities(&[1.0]),
+            Request::default()
+                .queue_family_index(3)
+                .queue_priorities(&[1.0]),
+        ];
+        let select = |n| Plan::select(settings, true, &app[..n], &raw, AMD, &[]);
+        assert_eq!(
+            select(3).copy,
+            Some(Queue {
+                family: 3,
+                index: 0
+            })
+        );
+        assert_eq!(select(4).copy, None);
+        assert_eq!(
+            select(4).worker,
+            Some(Queue {
+                family: 1,
+                index: 3
+            })
+        );
+        assert_eq!(
+            Plan::select(settings, true, &app[..1], &raw, INTEL, &[]).copy,
+            None
+        );
+        let mut protected = raw;
+        protected[3].queue_flags |= QueueFlags::PROTECTED;
+        assert_eq!(Settings::radv_family(&protected), Some(3));
+        protected[0].queue_flags = general;
+        assert_eq!(Settings::radv_family(&protected), None);
+        protected[3].queue_flags = transfer | QueueFlags::VIDEO_ENCODE_KHR;
+        assert_eq!(Settings::radv_family(&protected), None);
+    }
+
+    #[test]
+    fn radv_prefers_a_family_with_room_for_both_application_and_layer() {
+        let raw = [
+            (QueueFlags::GRAPHICS | QueueFlags::COMPUTE, 1),
+            (QueueFlags::TRANSFER, 1),
+            (QueueFlags::COMPUTE, 4),
+            (QueueFlags::TRANSFER, 3),
+        ]
+        .map(|(queue_flags, queue_count)| Family {
+            queue_flags,
+            queue_count,
+            ..Default::default()
+        });
+        let settings = Settings {
+            provisioned: true,
+            worker_requested: true,
+            compute_present: true,
+            radv_transfer: Settings::radv_family(&raw),
+            ..Default::default()
+        };
+        assert_eq!(settings.radv_transfer, Some(3));
+        let mut shown = raw;
+        settings.advertise(AMD, &mut shown);
+        assert_eq!(shown.map(|f| f.queue_count), [1, 1, 3, 2]);
+        assert_eq!(shown.map(|f| f.queue_flags), raw.map(|f| f.queue_flags));
+        let app = [
+            Request::default().queue_priorities(&[1.0]),
+            Request::default()
+                .queue_family_index(1)
+                .queue_priorities(&[1.0]),
+            Request::default()
+                .queue_family_index(3)
+                .queue_priorities(&[1.0, 0.25]),
+        ];
+        let plan = Plan::select(settings, true, &app, &raw, AMD, &[]);
+        assert_eq!(
+            plan.copy,
+            Some(Queue {
+                family: 3,
+                index: 2
+            })
+        );
+        // SAFETY: all priority arrays and the callback's lower list are live.
+        unsafe {
+            assert_eq!(
+                plan.with_requests(&app, |requests| {
+                    assert_eq!(requests[2].queue_count, 3);
+                    assert_eq!(*requests[2].p_queue_priorities.add(2), 0.25);
+                    vk::Result::SUCCESS
+                }),
+                vk::Result::SUCCESS
+            );
+        }
+        assert_eq!(app[2].queue_count, 2);
     }
 
     #[test]

@@ -48,13 +48,17 @@ The layer never uses a queue that the game asked for, apart from the submissions
 | Work | The game's first graphics family that has a request without flags. Presents from another family end frame generation for the device |
 | Private graphics | The next free index in that family |
 | Worker | The first compute family without graphics that has a free index. This needs NVIDIA, AMD or Intel, and a compute or DMA-BUF output that the user has not turned off. Otherwise the graphics index after the private one, if it is free too |
-| NVIDIA copy | Optional for compute presentation on the proprietary driver. The next unrequested index in a transfer family without graphics or compute, skipping families with flagged requests |
+| Separate copy | Optional for compute presentation on proprietary NVIDIA or with the RADV transfer override. The next unrequested index in a transfer family without graphics or compute, skipping families with flagged requests |
 
 - On NVIDIA the worker gets index 1 of an unused family with two or more queues, else index 0. On AMD and Intel it gets index 0. In a family that the game uses it gets the next index. A family is skipped if a request for it has flags.
 - An added queue copies the priority of the game's last queue in that family, and 1.0 in a new family.
 - If neither a private graphics queue nor a worker exists, the device stays native.
 
 **AMD and Intel.** A game that asks for every compute queue would leave none for the worker. If the device has exactly one graphics queue, the layer reports one queue less in the first compute family that has more than one. Device creation works with the real counts.
+
+**RADV transfer override.** Only an explicit `FGVK_COPY_QUEUE=transfer` on a matched launcher profile with compute output enables this path. It requires the RADV driver, a separate compute family and both image compression control features. The layer picks a dedicated transfer family from the complete lower list and prefers a family with multiple queues. In that case it reports one fewer queue. With a single queue it keeps the family number and count and reports no work flags so transfer and sparse queue searches both skip it. This requires a graphics family covering any sparse and protected capabilities it masks. Video, optical flow and unknown capabilities are never masked. Both queue property queries, including short prefixes and the KHR alias, use the same choice.
+
+The game can still request a family by index. The layer adds a private queue only at a free index in the chosen family, skipping flagged requests, and checks for aliased handles. When the game takes the queue or asks for either compression control extension or feature structure, the layer uses compute copies. Otherwise it enables `VK_EXT_image_compression_control` and `VK_EXT_image_compression_control_swapchain` in the private device request for [display images](swapchain.md#copies). The game and layer can still share physical hardware.
 
 **NVIDIA.** The default picks a family with both transfer and video encode support. It leaves all queue counts visible to the game. With `nvidia_transfer_queue`, the first dedicated transfer family with more than one queue advertises one fewer so that games requesting all visible queues leave one free. A dedicated transfer family excludes video encode, video decode and optical flow. The [startup override](../CONFIGURATION-REFERENCE.md#wayland-output-selection) takes precedence. Selection applies to the matched GPU when compute output is enabled and the layer is generating or ready to generate. The actual device request uses the driver's full counts. Missing, occupied or aliased copy queues leave the copies on compute.
 

@@ -22,7 +22,7 @@ The settings window and the `fgvk` command are the separate crate `engine/fgvk-u
 | To follow | Start in `engine/rust/` | Specification |
 | --- | --- | --- |
 | Loader negotiation and the live instances and devices | `dispatch/src/layer.rs`, `loader.rs` | [Loading and device setup](spec/layer.md) |
-| Device creation, features and queue reservation | `dispatch/src/device.rs`, `features.rs`, `extensions.rs`, `queues.rs` | [Device](spec/layer.md#device) |
+| Device creation, features and queue reservation | `dispatch/src/device.rs`, `features.rs`, `extensions.rs`, `physical.rs`, `queues.rs` | [Device](spec/layer.md#device) |
 | Which profile applies, and live changes | `config/src/identify.rs`, `dispatch/src/layer/settings.rs`, `policy/src/profile.rs` | [Configuration](spec/configuration.md) |
 | Whether a swapchain is managed, and building it | `dispatch/src/layer/swapchain/direct/factory.rs`, `support.rs`, `storage.rs` | [Swapchains](spec/swapchain.md) |
 | The game's requested mode and the mode used for output | `dispatch/src/layer/swapchain/direct/support/mesa.rs`, `batch/pipeline.rs` | [Mesa present mode overrides](spec/swapchain.md#mesa-present-mode-overrides) |
@@ -37,7 +37,7 @@ The settings window and the `fgvk` command are the separate crate `engine/fgvk-u
 | Copying ahead of the slot | `dispatch/src/layer/swapchain/direct/support.rs`, `batch/pipeline.rs`, `dispatch/src/layer/surface/trace/wayland.rs`, `policy/src/resample.rs` | [Explicit synchronization](spec/swapchain.md#explicit-synchronization), [copy and present](spec/output.md#copy-and-present) |
 | Display times | `dispatch/src/layer/swapchain/direct/aim.rs`, `policy/src/vblank.rs` | [Display times](spec/output.md#display-times) |
 | Direct output with DMA-BUF | `dispatch/src/layer/dmabuf.rs` and `dmabuf/` | [Direct output](spec/output.md#direct-output) |
-| Copies and layouts | `dispatch/src/copy.rs`, `layout.rs`, `dispatch/src/layer/barrier.rs`, `dispatch/src/layer/swapchain/direct/{route,storage,gpu}.rs` | [Copies](spec/swapchain.md#copies) |
+| Copies, RADV display transitions and layouts | `dispatch/src/copy.rs`, `private.rs`, `layer/swapchain/direct.rs`, `layout.rs`, `dispatch/src/layer/barrier.rs`, `dispatch/src/layer/swapchain/direct/{route,storage,gpu}.rs` | [Copies](spec/swapchain.md#copies) |
 | Failures, recovery and the end of a swapchain | `policy/src/recovery.rs`, `dispatch/src/layer/swapchain/direct/retire.rs` | [Failures and lifetime](spec/lifetime.md) |
 | Pacing log and live readings | `dispatch/src/layer/surface/trace.rs`, `surface/live.rs` | [Diagnostics](spec/diagnostics.md) |
 

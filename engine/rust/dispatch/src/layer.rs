@@ -224,30 +224,49 @@ fn queue_query(command: &[u8], extended: bool) -> Proc {
 /// # Safety
 /// The physical device must belong to this live instance.
 unsafe fn queue_settings(state: &Instance, physical: vk::PhysicalDevice) -> Settings {
-    let nvidia_copy = state.profiles.as_ref().and_then(|profiles| {
-        if !surface::compute_output() || swapchain::watching() {
-            return None;
-        }
-        let choice = CopyQueue::select(
-            profiles.startup.startup.nvidia_transfer_queue,
-            std::env::var("FGVK_COPY_QUEUE").ok().as_deref(),
-        )?;
-        // SAFETY: the profile requires a renderer-enabled instance.
-        unsafe {
-            state
-                .commands
-                .nvidia_output(physical, |name| profiles.matches(name))
-        }
-        .then_some(choice)
-    });
-    Settings {
+    let mut settings = Settings {
         provisioned: true,
         worker_requested: true,
         compute_present: true,
         gamescope: swapchain::gamescope(),
         dma_buf: LAUNCHER.get().is_some() && surface::direct_output(),
-        nvidia_copy,
+        ..Settings::default()
+    };
+    let Some(profiles) = &state.profiles else {
+        return settings;
+    };
+    if !surface::compute_output() || swapchain::watching() {
+        return settings;
     }
+    let value = std::env::var("FGVK_COPY_QUEUE").ok();
+    let Some(choice) = CopyQueue::select(
+        profiles.startup.startup.nvidia_transfer_queue,
+        value.as_deref(),
+    ) else {
+        return settings;
+    };
+    // SAFETY: the profile requires a renderer-enabled instance. Read the
+    // complete lower family list even if the application asks for a prefix.
+    unsafe {
+        if state
+            .commands
+            .nvidia_output(physical, |name| profiles.matches(name))
+        {
+            settings.nvidia_copy = Some(choice);
+        } else if state.independent
+            && LAUNCHER.get().is_some()
+            && value.as_deref() == Some("transfer")
+        {
+            if let Ok(caps) = state.commands.inspect(physical) {
+                if profiles.matches(caps.name.as_deref())
+                    && state.commands.radv_copy_available(&caps)
+                {
+                    settings.radv_transfer = Settings::radv_family(&caps.families);
+                }
+            }
+        }
+    }
+    settings
 }
 
 unsafe extern "system" fn queue_families(
@@ -521,7 +540,8 @@ unsafe extern "system" fn create_device(
                 profile.sleet = sleet;
             }
             let settings = queue_settings(&state, physical);
-            let host_query_reset = settings.nvidia_copy == Some(CopyQueue::Transfer)
+            let host_query_reset = (settings.radv_transfer.is_some()
+                || settings.nvidia_copy == Some(CopyQueue::Transfer))
                 && surface::Trace::gpu_enabled()
                 && state.commands.host_query_reset(physical);
             let setup = state.commands.setup(&caps, state.surface, true, settings);

@@ -13,8 +13,52 @@ use std::ptr;
 pub(super) struct Destination {
     pub(super) image: vk::Image,
     pub(super) copied: vk::Semaphore,
+    pub(super) finish: Option<Transition>,
     pub(super) presented: vk::Fence,
     pub(super) pending: bool,
+}
+
+/// RADV can need compute work to prepare an image for display. Keep the
+/// presentation barrier off SDMA, even on drivers exposing it for transfers.
+pub(super) struct Transition {
+    pub(super) command: vk::CommandBuffer,
+    pub(super) ready: vk::Semaphore,
+}
+
+impl Transition {
+    fn record(
+        handles: &mut Handles,
+        factory: &Factory,
+        pool: vk::CommandPool,
+        image: vk::Image,
+    ) -> Result<Self> {
+        let device = &factory.device;
+        // SAFETY: the pool belongs to the presenting family. The lower image
+        // and both semaphores are reused only after its presentation retires.
+        unsafe {
+            let command = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(1),
+            )?[0];
+            (factory.set_data)(device.handle(), command.as_raw() as *mut _).result()?;
+            device.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())?;
+            device.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[copy::presentation_transition(image)],
+            );
+            device.end_command_buffer(command)?;
+            Ok(Self {
+                command,
+                ready: handles.semaphore(device)?,
+            })
+        }
+    }
 }
 
 #[derive(Default)]
@@ -109,12 +153,33 @@ impl Storage {
         }
         // Every allocation is recorded at once, including those of a partial
         // setup. On error the factory calls free before rollback.
+        let finish_pool = if factory.radv_separate_copy() {
+            debug_assert!(self.slots.iter().all(|slot| slot.readback.is_none()));
+            log!(
+                "framegen-vulkan: display transition on compute={} after copy={}",
+                factory.compute,
+                factory.families.copy()
+            );
+            // SAFETY: the swapchain includes this private compute queue family.
+            Some(unsafe {
+                self.handles.commands(
+                    device,
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(factory.compute),
+                )?
+            })
+        } else {
+            None
+        };
         for image in self.lower_images(factory, state, handle, app)? {
             // SAFETY: a live device. The handles keep both objects.
             let (copied, presented) =
                 unsafe { (self.handles.semaphore(device)?, self.handles.fence(device)?) };
+            let finish = finish_pool
+                .map(|pool| Transition::record(&mut self.handles, factory, pool, image))
+                .transpose()?;
             self.targets.push(Destination {
                 image,
+                finish,
                 copied,
                 presented,
                 pending: false,

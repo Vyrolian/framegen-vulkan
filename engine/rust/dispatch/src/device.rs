@@ -13,6 +13,10 @@ use crate::{
 use ash::vk::{self, Handle, Result as Status};
 use std::{ffi::CStr, mem, slice};
 
+pub(crate) const COMPRESSION: [&CStr; 2] = [
+    c"VK_EXT_image_compression_control",
+    c"VK_EXT_image_compression_control_swapchain",
+];
 const REQUIRED: [&CStr; 5] = [
     c"VK_KHR_external_memory",
     c"VK_KHR_external_memory_fd",
@@ -247,11 +251,22 @@ impl Setup<'_> {
                 self.vendor,
                 self.extensions,
             );
-            let plan = if attached.is_some() {
+            let mut plan = if attached.is_some() {
                 plan.attached(original, self.families)
             } else {
                 plan
             };
+            // Leave application compression settings alone. A game enabling
+            // these extensions can also supply its own swapchain control node.
+            if self.settings.radv_transfer.is_some()
+                && (attached.is_none()
+                    || COMPRESSION.iter().any(|name| names.has(name))
+                    // SAFETY: the creation chain is valid for this call.
+                    || unsafe { features::compression_requested(request.p_next) })
+            {
+                plan.copy = None;
+            }
+            let use_controls = self.settings.radv_transfer.is_some() && plan.copy.is_some();
             let maintenance = self.surface.device_maintenance(
                 presentation && self.settings.provisioned,
                 self.extensions,
@@ -275,6 +290,7 @@ impl Setup<'_> {
             let additions = DMA
                 .into_iter()
                 .filter(|_| plan.dma_buf)
+                .chain(COMPRESSION.into_iter().filter(|_| use_controls))
                 .chain(REQUIRED.into_iter().filter(|_| self.settings.provisioned))
                 .chain(maintenance)
                 .chain(
@@ -309,6 +325,16 @@ impl Setup<'_> {
                             .queue_create_infos(queues)
                             .enabled_extension_names(names.as_slice());
                         prepared.p_next = chain;
+                        let mut cc =
+                            vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default()
+                                .image_compression_control(true);
+                        let mut ws =
+                            vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT::default(
+                            )
+                            .image_compression_control_swapchain(true);
+                        if use_controls {
+                            prepared = prepared.push_next(&mut cc).push_next(&mut ws);
+                        }
                         let create = |info: *const vk::DeviceCreateInfo<'_>| {
                             link.create(self.physical, info, allocator, output, |device| {
                                 let queues = if self.active && presentation {

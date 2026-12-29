@@ -180,6 +180,10 @@ impl Queries {
         Some((props.properties.vendor_id, driver.driver_id, version))
     }
 
+    pub(super) fn radv(&self) -> bool {
+        matches!(self.driver(), Some((0x1002, vk::DriverId::MESA_RADV, _)))
+    }
+
     pub(super) fn proprietary_nvidia(&self) -> bool {
         matches!(
             self.driver(),
