@@ -120,7 +120,7 @@ pub unsafe fn open(
         let started = std::time::Instant::now();
         let model = match model {
             Ok(model) => model,
-            Err(support) => return open_flow(&exchange, support, options.allow_fp16, direct),
+            Err(support) => return open_flow(&exchange, support, options, direct),
         };
         let quality = Quality {
             inverse_scale: info.flow,
@@ -147,12 +147,14 @@ pub unsafe fn open(
 unsafe fn open_flow(
     exchange: &Exchange<'_>,
     support: Support,
-    half: bool,
+    options: Options<'_>,
     direct: &[vk::Image],
 ) -> Result<fgvk_backend::Context, Status> {
     let started = std::time::Instant::now();
     let model = flow::Model::select(support, |name| std::env::var(name).ok());
-    let prepared = match flow::prepare_direct(exchange, model, half, direct) {
+    let half = options.allow_fp16;
+    let prepared = match flow::prepare_direct(exchange, model, half, direct, options.packed_sources)
+    {
         Ok(prepared) => prepared,
         Err(error) => {
             log!("framegen-vulkan: no native optical flow ({error})");

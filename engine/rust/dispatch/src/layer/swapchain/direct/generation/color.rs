@@ -13,6 +13,18 @@ pub(in crate::layer::swapchain::direct) struct Color {
 }
 
 impl Color {
+    /// Only Sleet samples the HDR10 originals without writing them.
+    pub(super) fn packed_sources(self, sleet: bool, features: vk::FormatFeatureFlags) -> bool {
+        use vk::FormatFeatureFlags as Features;
+        sleet
+            && self.encoding == Encoding::Hdr10Pq
+            && features.contains(
+                Features::SAMPLED_IMAGE
+                    | Features::SAMPLED_IMAGE_FILTER_LINEAR
+                    | Features::BLIT_DST,
+            )
+    }
+
     pub(in crate::layer::swapchain::direct) fn classify(
         app: &vk::SwapchainCreateInfoKHR<'_>,
         wine_wayland: bool,
@@ -49,6 +61,34 @@ impl Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_sources_require_filtered_hdr10_and_sleet() {
+        use vk::FormatFeatureFlags as Features;
+        let all =
+            Features::SAMPLED_IMAGE | Features::SAMPLED_IMAGE_FILTER_LINEAR | Features::BLIT_DST;
+        for format in [
+            Format::A2B10G10R10_UNORM_PACK32,
+            Format::A2R10G10B10_UNORM_PACK32,
+        ] {
+            let app = vk::SwapchainCreateInfoKHR::default()
+                .image_format(format)
+                .image_color_space(Space::HDR10_ST2084_EXT);
+            let hdr = Color::classify(&app, false).unwrap();
+            assert!(hdr.packed_sources(true, all));
+            assert!(!hdr.packed_sources(false, all));
+            for missing in [
+                Features::SAMPLED_IMAGE,
+                Features::SAMPLED_IMAGE_FILTER_LINEAR,
+                Features::BLIT_DST,
+            ] {
+                assert!(!hdr.packed_sources(true, all & !missing));
+            }
+            let sdr =
+                Color::classify(&app.image_color_space(Space::SRGB_NONLINEAR), false).unwrap();
+            assert!(!sdr.packed_sources(true, all));
+        }
+    }
+
     #[test]
     fn only_wine_wayland_disambiguates_high_precision_pass_through() {
         for (format, encoding) in [

@@ -157,7 +157,7 @@ impl Gpu {
             .mip_levels(1)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .usage(usage | Usage::STORAGE | Usage::SAMPLED);
+            .usage(usage);
         // SAFETY: new resources on a live device.
         unsafe {
             let image = self.device.create_image(&info, None).unwrap();

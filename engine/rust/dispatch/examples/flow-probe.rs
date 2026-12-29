@@ -9,6 +9,8 @@
 //! Output n is written to FOLDER/n.raw. REPEAT runs the list that many times
 //! more without reading results, and reports the GPU time of the model for each
 //! pair, without the uploads.
+//! hdr10 takes RGBA16F. hdr10-abgr and hdr10-argb take the Vulkan packed
+//! A2B10G10R10 and A2R10G10B10 UNORM inputs. All three return RGBA16F.
 //! FGVK_FLOW_OVERRIDE names a folder with NAME.spv files to use instead of
 //! the embedded shaders.
 #[path = "support/gpu.rs"]
@@ -37,11 +39,19 @@ fn main() {
         width: width.parse().unwrap(),
         height: height.parse().unwrap(),
     };
-    let encoding = match encoding.as_str() {
-        "sdr" => Encoding::Sdr8,
-        "sdr-high" => Encoding::SdrHighPrecision,
-        "scrgb" => Encoding::ScRgbLinear,
-        "hdr10" => Encoding::Hdr10Pq,
+    let (encoding, packed) = match encoding.as_str() {
+        "sdr" => (Encoding::Sdr8, None),
+        "sdr-high" => (Encoding::SdrHighPrecision, None),
+        "scrgb" => (Encoding::ScRgbLinear, None),
+        "hdr10" => (Encoding::Hdr10Pq, None),
+        "hdr10-abgr" => (
+            Encoding::Hdr10Pq,
+            Some(vk::Format::A2B10G10R10_UNORM_PACK32),
+        ),
+        "hdr10-argb" => (
+            Encoding::Hdr10Pq,
+            Some(vk::Format::A2R10G10B10_UNORM_PACK32),
+        ),
         _ => panic!("unknown encoding"),
     };
     let list: Vec<(String, Vec<f32>)> = io::stdin()
@@ -58,7 +68,14 @@ fn main() {
     let gpu = Gpu::open(extent, fp16, sleet);
     let d = &gpu.device;
     let texel = if encoding == Encoding::Sdr8 { 4 } else { 8 };
-    let bytes = (extent.width * extent.height * texel) as usize;
+    let pixels = extent.width as usize * extent.height as usize;
+    let bytes = pixels * texel;
+    let input_bytes = if packed.is_some() { pixels * 4 } else { bytes };
+    let input = |path: &str| {
+        let data = fs::read(path).unwrap();
+        assert_eq!(data.len(), input_bytes, "{path}");
+        data
+    };
     let general = [Layout::GENERAL; 2];
     // SAFETY: this thread owns the only queue. Everything is idle at the end.
     unsafe {
@@ -66,11 +83,12 @@ fn main() {
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
         let timeline = d.create_semaphore(&info, None).unwrap();
-        let sources = [(); 2].map(|()| gpu.image(encoding.format(), Usage::TRANSFER_DST));
+        let source = packed.unwrap_or(encoding.format());
+        let sources = [(); 2].map(|()| gpu.image(source, Usage::SAMPLED | Usage::TRANSFER_DST));
         let destinations: Vec<_> = (0..outputs)
-            .map(|_| gpu.image(encoding.format(), Usage::TRANSFER_SRC))
+            .map(|_| gpu.image(encoding.format(), Usage::STORAGE | Usage::TRANSFER_SRC))
             .collect();
-        let upload = gpu.buffer(bytes);
+        let upload = gpu.buffer(input_bytes);
         let readback = gpu.buffer(bytes * outputs);
         let images: Vec<_> = destinations.iter().map(|d| d.0).collect();
         let exchange = Exchange {
@@ -89,7 +107,7 @@ fn main() {
         };
         let variable = |name: &str| std::env::var(name).ok();
         let model = Model::select(gpu.sleet, variable);
-        let prepared = flow::prepare(&exchange, model, fp16).expect("model");
+        let prepared = flow::prepare_direct(&exchange, model, fp16, &[], packed).expect("model");
         let mut context = prepared.open(&exchange).expect("context");
         eprintln!(
             "framegen-vulkan: optical flow: {}",
@@ -108,8 +126,8 @@ fn main() {
             .iter()
             .filter(|_| repeat != 0)
             .map(|(path, _)| {
-                let buffer = gpu.buffer(bytes);
-                buffer.2.copy_from(fs::read(path).unwrap().as_ptr(), bytes);
+                let buffer = gpu.buffer(input_bytes);
+                buffer.2.copy_from(input(path).as_ptr(), input_bytes);
                 buffer
             })
             .collect();
@@ -128,9 +146,7 @@ fn main() {
         for round in 0..=repeat {
             for (n, (path, times)) in list.iter().enumerate() {
                 if round == 0 {
-                    let data = fs::read(path).unwrap();
-                    assert_eq!(data.len(), bytes, "{path}");
-                    upload.2.copy_from(data.as_ptr(), bytes);
+                    upload.2.copy_from(input(path).as_ptr(), input_bytes);
                 }
                 let source = sources[frame % 2].0;
                 let from = pictures.get(n).map_or(upload.0, |p| p.0);

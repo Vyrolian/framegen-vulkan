@@ -514,6 +514,7 @@ fn main() -> Result<(), Status> {
     let fp16 = matches!(case, "sdr-fp16" | "lossless-fp16");
     let options = Options {
         encoding,
+        packed_sources: None,
         shader_float16: fp16,
         allow_fp16: fp16,
         algorithm,

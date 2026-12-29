@@ -178,17 +178,19 @@ pub struct Prepared {
 
 /// Needs no device. Fails if this build lacks a shader of the model.
 pub fn prepare(exchange: &Exchange<'_>, model: Model, half: bool) -> Result<Prepared> {
-    prepare_direct(exchange, model, half, &[])
+    prepare_direct(exchange, model, half, &[], None)
 }
 
 /// Also record a variant of the first output for each of these images.
 /// If the normal path converts the picture, direct the same blit to the
-/// acquired image. Otherwise Sleet writes the image itself.
+/// acquired image. Otherwise Sleet writes the image itself. The two sampled
+/// sources may keep the game's HDR10 format independently of the outputs.
 pub fn prepare_direct(
     exchange: &Exchange<'_>,
     model: Model,
     half: bool,
     direct: &[vk::Image],
+    packed_sources: Option<vk::Format>,
 ) -> Result<Prepared> {
     if direct.len() > 64 || direct.contains(&vk::Image::null()) {
         return Err(Error::new("invalid direct output images"));
@@ -198,7 +200,7 @@ pub fn prepare_direct(
     } else {
         0
     };
-    let graph = sleet::build(
+    let mut graph = sleet::build(
         &Settings {
             extent: exchange.extent,
             encoding: exchange.encoding,
@@ -209,6 +211,9 @@ pub fn prepare_direct(
         model.fast,
         model.support.wide,
     )?;
+    if let Some(format) = packed_sources {
+        packed_hdr10(&mut graph, exchange.encoding, format)?;
+    }
     let programs = programs(&graph)?;
     // The numbers of transfer.glsl.
     let curve = match exchange.encoding {
@@ -225,13 +230,36 @@ pub fn prepare_direct(
     })
 }
 
+fn packed_hdr10(
+    graph: &mut Graph<&'static str>,
+    encoding: Encoding,
+    format: vk::Format,
+) -> Result<()> {
+    if encoding != Encoding::Hdr10Pq
+        || !matches!(
+            format,
+            vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32
+        )
+    {
+        return Err(Error::new("invalid packed HDR10 sources"));
+    }
+    // The originals are only sampled. Cleaning and synthesis still need
+    // 16-bit floats, including the alpha channel used by the HUD passes.
+    for source in &mut graph.images[..2] {
+        source.format = format;
+    }
+    Ok(())
+}
+
 impl Prepared {
     /// The first batch must only record history: one source has no motion.
     ///
     /// # Safety
     /// The exchange must be the prepared one and meet its documented contract
-    /// until the context closes. The device must have every feature that the
-    /// model and its precision need. Direct images must stay live and match
+    /// until the context closes. Both sources must match the packed format
+    /// when specified and support filtered sampling. The device must have
+    /// every feature that the model and its precision need. Direct images
+    /// must stay live and match
     /// the extent, device, family access and format of the normal outputs.
     /// They require STORAGE for native writes or TRANSFER_DST and blit
     /// support for converted writes. Scheduling supplies the acquire wait.

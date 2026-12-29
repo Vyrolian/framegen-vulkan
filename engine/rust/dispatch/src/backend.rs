@@ -49,6 +49,8 @@ pub enum Algorithm<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options<'a> {
     pub encoding: Encoding,
+    /// An alternative format for Sleet's two sampled HDR10 inputs only.
+    pub packed_sources: Option<vk::Format>,
     /// Feature enabled on the borrowed device, independent of profile intent.
     pub shader_float16: bool,
     pub allow_fp16: bool,
@@ -64,6 +66,9 @@ impl Options<'_> {
             return Err(Status::ERROR_FEATURE_NOT_PRESENT);
         }
         if let Algorithm::Lossless(path) = self.algorithm {
+            if self.packed_sources.is_some() {
+                return Err(Status::ERROR_FORMAT_NOT_SUPPORTED);
+            }
             let bytes = path.as_os_str().as_encoded_bytes();
             if bytes.is_empty() || bytes.contains(&0) {
                 return Err(Status::ERROR_INITIALIZATION_FAILED);
@@ -75,8 +80,9 @@ impl Options<'_> {
 
 /// # Safety
 /// Supply matching device handles, resolvers, synchronized queue and family, exchange images
-/// in `options.encoding.format()` and a zero timeline. Set shader_float16
-/// only if enabled at device creation. Keep resources live through close
+/// in `options.encoding.format()` and a zero timeline. When `packed_sources`
+/// is set, both sources use that format and support filtered sampling.
+/// Set shader_float16 only if enabled at device creation. Keep resources live through close
 /// after GPU completion. Any DLL path is needed only during this call.
 pub unsafe fn attach(info: &Attach, options: Options<'_>) -> Result<Context, Status> {
     // SAFETY: forwarded from the caller.
@@ -222,6 +228,7 @@ mod tests {
 
     const CONTROL: Options<'static> = Options {
         encoding: Encoding::Sdr8,
+        packed_sources: None,
         shader_float16: false,
         allow_fp16: false,
         algorithm: Algorithm::OpticalFlow {
@@ -229,6 +236,17 @@ mod tests {
         },
         converted: &[],
     };
+
+    #[test]
+    fn packed_sources_never_reach_the_dll_model() {
+        let options = Options {
+            encoding: Encoding::Hdr10Pq,
+            algorithm: Algorithm::Lossless(Path::new("Lossless.dll")),
+            packed_sources: Some(vk::Format::A2B10G10R10_UNORM_PACK32),
+            ..CONTROL
+        };
+        assert_eq!(options.check(), Err(Status::ERROR_FORMAT_NOT_SUPPORTED));
+    }
 
     #[test]
     fn color_formats_are_independent_of_shader_precision() {

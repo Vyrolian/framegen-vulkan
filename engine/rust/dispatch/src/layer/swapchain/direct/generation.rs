@@ -136,8 +136,14 @@ impl Setup {
         }
     }
 
-    /// Whether the device can generate this kind of output on its queue.
-    fn check(&self, factory: &Factory, color: Color, extent: vk::Extent2D) -> Result<()> {
+    /// Check the exchange and choose an optional packed input format.
+    fn check(
+        &self,
+        factory: &Factory,
+        color: Color,
+        extent: vk::Extent2D,
+        sleet: bool,
+    ) -> Result<Option<vk::Format>> {
         // SAFETY: both queries belong to this physical device's instance. The
         // array holds the count that it is given.
         let families = unsafe {
@@ -156,6 +162,7 @@ impl Setup {
         }
         let plain = color.encoding.format();
         let (exchange, flags) = crate::copy::exchange(color.format, plain);
+        let mut packed = None;
         for format in [color.format, exchange, plain] {
             let mut props = vk::FormatProperties::default();
             // SAFETY: as above.
@@ -168,8 +175,25 @@ impl Setup {
             if !props.optimal_tiling_features.contains(required) {
                 return Err(UNSUPPORTED);
             }
+            if format == color.format && color.packed_sources(sleet, props.optimal_tiling_features)
+            {
+                match factory.support.check_image(
+                    format,
+                    extent,
+                    1,
+                    Usage::SAMPLED | Usage::TRANSFER_DST,
+                    vk::ImageCreateFlags::empty(),
+                ) {
+                    Ok(()) => packed = Some(format),
+                    Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {}
+                    Err(error) => return Err(error),
+                }
+            }
         }
         for transfer in [Usage::TRANSFER_DST, Usage::TRANSFER_SRC] {
+            if packed.is_some() && transfer == Usage::TRANSFER_DST {
+                continue;
+            }
             factory.support.check_image(
                 exchange,
                 extent,
@@ -178,7 +202,7 @@ impl Setup {
                 flags,
             )?;
         }
-        Ok(())
+        Ok(packed)
     }
 }
 
@@ -239,6 +263,8 @@ pub(super) struct Generator {
     first: Option<Arc<First>>,
     handles: Handles,
     images: Vec<vk::Image>,
+    /// Chosen at allocation, also for a deferred first attachment.
+    packed_sources: Option<vk::Format>,
     /// The outputs in the display's format, if the generator writes another.
     converted: Vec<vk::Image>,
     sources: [Source; super::BATCHES],
@@ -332,7 +358,7 @@ impl Generator {
         eager: Option<Algorithm<'_>>,
     ) -> Result<()> {
         self.continuous = setup.continuous;
-        setup.check(factory, color, extent)?;
+        self.packed_sources = setup.check(factory, color, extent, resources.optical_flow)?;
         // An uncapped source on an even grid holds an output for about
         // one source interval more. Elsewhere, a deeper queue only adds
         // delay after a hitch.
@@ -394,14 +420,18 @@ impl Generator {
         extent: vk::Extent2D,
         sets: usize,
     ) -> Result<()> {
-        let desc = image(format, extent, factory.families.distinct()).flags(flags);
+        let families = factory.families.distinct();
+        let desc = image(format, extent, families).flags(flags);
+        let both = Usage::SAMPLED | Usage::STORAGE;
+        let source = match self.packed_sources {
+            Some(packed) => {
+                image(packed, extent, families).usage(Usage::SAMPLED | Usage::TRANSFER_DST)
+            }
+            None => desc.usage(both | Usage::TRANSFER_DST),
+        };
+        let output = desc.usage(both | Usage::TRANSFER_SRC);
         for i in 0..2 + self.capacity * sets {
-            let transfer = if i < 2 {
-                Usage::TRANSFER_DST
-            } else {
-                Usage::TRANSFER_SRC
-            };
-            let desc = desc.usage(Usage::SAMPLED | Usage::STORAGE | transfer);
+            let desc = if i < 2 { source } else { output };
             // SAFETY: the setup checked this format, extent and usage. The
             // handles keep every image, even if a later step fails.
             let image = unsafe {
@@ -486,6 +516,7 @@ impl Generator {
         let fp16 = setup.profiles.as_ref().is_some_and(Profiles::fp16);
         let options = Options {
             encoding: color.encoding,
+            packed_sources: self.packed_sources,
             shader_float16: fp16,
             allow_fp16: fp16,
             algorithm,

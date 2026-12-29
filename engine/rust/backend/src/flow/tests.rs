@@ -65,6 +65,38 @@ fn every_graph_is_ordered_and_matches_its_shaders() {
 }
 
 #[test]
+fn packed_hdr10_changes_only_the_two_read_only_sources() {
+    use vk::Format;
+    for fast in [false, true] {
+        let settings = settings(3840, 2160, Encoding::Hdr10Pq, 4);
+        let mut graph = sleet::build(&settings, fast, true).unwrap();
+        let original = graph.images.clone();
+        for format in [
+            Format::A2B10G10R10_UNORM_PACK32,
+            Format::A2R10G10B10_UNORM_PACK32,
+        ] {
+            packed_hdr10(&mut graph, settings.encoding, format).unwrap();
+            assert!(graph.images[..2].iter().all(|i| i.format == format));
+            assert_eq!(graph.images[2..], original[2..]);
+            assert!(graph
+                .passes
+                .iter()
+                .flat_map(|p| &p.storage)
+                .all(|&i| i >= 2));
+            crate::graph::tests::check(&graph);
+            for other in [
+                Encoding::Sdr8,
+                Encoding::SdrHighPrecision,
+                Encoding::ScRgbLinear,
+            ] {
+                assert!(packed_hdr10(&mut graph, other, format).is_err());
+            }
+        }
+        assert!(packed_hdr10(&mut graph, settings.encoding, Format::R8G8B8A8_UNORM).is_err());
+    }
+}
+
+#[test]
 fn the_full_model_is_a_diagnostic_choice() {
     let select = |value: Option<&'static str>| {
         Model::select(NATIVE, |name| {

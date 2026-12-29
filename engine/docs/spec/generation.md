@@ -10,12 +10,14 @@ What the optical flow shaders calculate is defined by their GLSL sources in `eng
 | --- | --- |
 | Sources | Two images. The n-th source goes to image `n mod 2`, counted from zero |
 | Destinations | `sets × capacity` images. Set `s` has the images `s·capacity` to `s·capacity + capacity - 1` |
-| Format | RGBA8 UNORM for 8 bit SDR, otherwise RGBA16 float |
+| Format | RGBA8 UNORM for 8 bit SDR, otherwise RGBA16 float, with the packed HDR10 source option below |
 | Timeline | One semaphore, zero at the start, shared with the source copies |
 | Queue family | Every submission names its queue, always of this family |
 | Shader cache | A file path, optional |
 
 Sources and destinations are in `GENERAL` whenever the generator's work starts, and it leaves them there. It overwrites the destinations completely.
+
+**HDR10 source images.** Sleet can sample both originals directly in the game's A2B10G10R10 or A2R10G10B10 UNORM format. The layer checks optimal tiling, blit destination support, linear filtering and image support at the requested size with sampled and transfer destination usage. Without that support it uses RGBA16 float. The exchange retains this choice through deferred attachment. Sleet never binds an original for storage. Cleaned images and synthesis stay in RGBA16 float, including the alpha channel used by the interface passes. Sampling the original 10-bit values avoids rounding them to half floats before filtering, so the generated pixels can differ. The DLL model, scRGB and SDR keep their existing formats.
 
 ## Starting the generator
 
