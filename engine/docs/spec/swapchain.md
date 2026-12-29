@@ -2,7 +2,7 @@
 
 This chapter defines what the layer does between the game and the driver's swapchain: which swapchains it manages, the images that the game draws into, the three routes to the display, and how the application's commands are translated.
 
-The code is `layer/swapchain.rs`, `direct/{factory, route, support, storage}.rs`, `images.rs`, `transport.rs`, `wsi.rs`, `private.rs`, `copy.rs`, `layout.rs` and `layer/barrier`.
+The code is `layer/swapchain.rs`, `layer/swapchain/creation.rs`, `direct/{factory, route, support, storage}.rs`, `images.rs`, `transport.rs`, `wsi.rs`, `private.rs`, `copy.rs`, `layout.rs` and `layer/barrier`.
 
 ## Two swapchains
 
@@ -45,7 +45,7 @@ Wine presents HDR as pass-through on native Wayland. The layer remembers for eac
 2. Check the table above.
 3. Choose a [route](#output-routes).
 4. Change a copy of the request: add transfer destination usage, share images across the graphics, presentation and optional copy families on the compute route, and add the present timing flag if [display times](output.md#when-it-is-used) are possible.
-5. Call the driver. If it refuses the additional images for [direct generation](output.md#acquiring-a-display-image-for-direct-generation) and for [real frames on the game's queue](output.md#real-frames-on-the-games-queue), try again without them. If it refuses the timing flag, try again without it. If the DMA-BUF route fails for any reason but a lost device, or if an unadvertised compute route fails with an initialization, format or feature error, try again with the next route. The game's old swapchain is only passed to the first try, because the call retires it.
+5. Call the driver. If it refuses the additional images for [direct generation](output.md#acquiring-a-display-image-for-direct-generation) and for [real frames on the game's queue](output.md#real-frames-on-the-games-queue), try again without them. If it refuses the timing flag, try again without it. If the DMA-BUF route fails for any reason but a lost device, try the next route. An initialization, format or feature error on an unadvertised compute route allows a different route only on an unclaimed surface with no old swapchain. The game's old swapchain is only passed to the first try, because the call retires it.
 6. Allocate the game's images, copy resources and any generator exchange images, source commands and timeline. If that fails, destroy the lower swapchain and try the next route. If the failed one had additional images, the next try has none. If the memory does not even suffice for that, a game started through `fgvk` gets the driver's own swapchain without generated frames. After a lost device or surface, and for any other reason, return the error. The initial Sleet context can wait for the [first source](generation.md#starting-the-generator).
 
 The lower swapchain request keeps the game's extent, format, mode and colour space. It also keeps the image count, except for the additional images for direct generation and for real frames on the game's queue.

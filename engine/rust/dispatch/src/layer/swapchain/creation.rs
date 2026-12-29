@@ -38,7 +38,54 @@ struct Attempt {
     old: vk::SwapchainKHR,
 }
 
+/// What the lower request held beyond the application's own.
+#[derive(Default)]
+struct Tried {
+    uncompressed: bool,
+    /// More images, or a usage for drawing into them.
+    ahead: bool,
+    timed: bool,
+    /// On the DMA-BUF route.
+    direct: bool,
+    /// On a compute route that the driver does not advertise.
+    unadvertised: bool,
+}
+
 impl Attempt {
+    /// Whether to try again after the driver refused the request. Each time one
+    /// thing is left out, the route last. Only the failed call may name the old
+    /// swapchain, because it has retired it.
+    fn refused(&mut self, error: Status, tried: &Tried, fresh: impl FnOnce() -> bool) -> bool {
+        if tried.uncompressed && self.retry_compute_copy(error) {
+            log!("framegen-vulkan: uncompressed swapchain rejected ({error:?}), retrying with compute copies");
+            return true;
+        }
+        if tried.ahead
+            && matches!(
+                error,
+                Status::ERROR_INITIALIZATION_FAILED
+                    | Status::ERROR_FORMAT_NOT_SUPPORTED
+                    | Status::ERROR_FEATURE_NOT_PRESENT
+                    | Status::ERROR_OUT_OF_DEVICE_MEMORY
+            )
+        {
+            self.first = false;
+            self.old = vk::SwapchainKHR::null();
+            log!(
+                "framegen-vulkan: first direct request rejected ({error:?}), retrying ordinary worker"
+            );
+            return true;
+        }
+        if tried.timed && error == Status::ERROR_INITIALIZATION_FAILED {
+            self.timed = false;
+            self.old = vk::SwapchainKHR::null();
+            return true;
+        }
+        // Reading the surface owner takes its lock. Only a route change
+        // needs it, after exhausting retries on the same route.
+        self.next(error, tried.direct, fresh() && tried.unadvertised)
+    }
+
     /// Dropping the compression request must also move copies back to compute.
     fn retry_compute_copy(&mut self, error: Status) -> bool {
         if self.allow.separate_copy
@@ -245,36 +292,18 @@ pub(super) unsafe extern "system" fn create(
                 }
                 let result = (state.create)(device, &adjusted, alloc, output);
                 if result != Status::SUCCESS {
-                    if uncompressed && attempt.retry_compute_copy(result) {
-                        log!("framegen-vulkan: uncompressed swapchain rejected ({result:?}), retrying with compute copies");
-                        continue;
-                    }
-                    if first.is_some_and(|ahead| (ahead.count, ahead.usage) != stock)
-                        && matches!(
-                            result,
-                            Status::ERROR_INITIALIZATION_FAILED
-                                | Status::ERROR_FORMAT_NOT_SUPPORTED
-                                | Status::ERROR_FEATURE_NOT_PRESENT
-                                | Status::ERROR_OUT_OF_DEVICE_MEMORY
-                        )
-                    {
-                        // Only the failed call may name the old swapchain.
-                        // Restore the ordinary request before dropping a route.
-                        attempt.first = false;
-                        attempt.old = vk::SwapchainKHR::null();
-                        log!(
-                            "framegen-vulkan: first direct request rejected ({result:?}), retrying ordinary worker"
-                        );
-                        continue;
-                    }
-                    if stage.is_some() && result == Status::ERROR_INITIALIZATION_FAILED {
-                        attempt.timed = false;
-                        attempt.old = vk::SwapchainKHR::null();
-                        continue;
-                    }
-                    let fresh = old == vk::SwapchainKHR::null()
-                        && binding.as_ref().is_some_and(|b| b.unclaimed());
-                    if attempt.next(result, direct, unadvertised && fresh) {
+                    let fresh = || {
+                        old == vk::SwapchainKHR::null()
+                            && binding.as_ref().is_some_and(|b| b.unclaimed())
+                    };
+                    let tried = Tried {
+                        uncompressed,
+                        ahead: first.is_some_and(|ahead| (ahead.count, ahead.usage) != stock),
+                        timed: stage.is_some(),
+                        direct,
+                        unadvertised,
+                    };
+                    if attempt.refused(result, &tried, fresh) {
                         continue;
                     }
                     return result;
@@ -353,4 +382,58 @@ fn a_swapchain_that_does_not_fit_gets_smaller_until_it_is_native() {
     assert!(!attempt.allow.separate_copy && attempt.old == vk::SwapchainKHR::null());
     assert!(attempt.first && attempt.managed);
     assert!(!attempt.retry_compute_copy(S::ERROR_INITIALIZATION_FAILED));
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_request_leaves_out_one_thing_at_a_time_and_the_route_last() {
+    use Status as S;
+    let mut attempt = Attempt {
+        allow: Allow::new(),
+        timed: true,
+        first: true,
+        managed: true,
+        old: vk::SwapchainKHR::from_raw(7),
+    };
+    // What the next request holds after each refusal, as in the creation loop.
+    let left = |a: &Attempt| Tried {
+        uncompressed: a.allow.separate_copy,
+        ahead: a.first,
+        timed: a.timed,
+        direct: false,
+        unadvertised: a.allow.compute,
+    };
+    attempt.allow.separate_copy = true;
+    attempt.allow.compute = true;
+    let mut seen = Vec::new();
+    while attempt.refused(S::ERROR_INITIALIZATION_FAILED, &left(&attempt), || {
+        assert!(seen.len() >= 3, "surface locked during an option retry");
+        true
+    }) {
+        assert_eq!(attempt.old, vk::SwapchainKHR::null());
+        let t = left(&attempt);
+        seen.push([t.uncompressed, t.ahead, t.timed, t.unadvertised]);
+    }
+    assert_eq!(
+        seen,
+        [
+            [false, true, true, true],
+            [false, false, true, true],
+            [false, false, false, true],
+            [false, false, false, false],
+        ]
+    );
+    attempt.allow.compute = true;
+    assert!(!attempt.refused(S::ERROR_INITIALIZATION_FAILED, &left(&attempt), || false));
+    assert!(attempt.allow.compute);
+    // Without generated frames is a step for a failed setup, not for this.
+    assert!(attempt.managed);
+    // An error that no smaller request can avoid goes to the application.
+    attempt.first = true;
+    attempt.timed = true;
+    attempt.allow.compute = true;
+    for error in [S::ERROR_DEVICE_LOST, S::ERROR_SURFACE_LOST_KHR] {
+        assert!(!attempt.refused(error, &left(&attempt), || true));
+    }
+    assert!(attempt.first && attempt.timed && attempt.allow.compute);
 }
