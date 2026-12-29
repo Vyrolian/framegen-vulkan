@@ -7,6 +7,7 @@ use crate::device_sizes;
 use ash::vk::{self, Result as Status, StructureType as Tag};
 use std::{
     ffi::c_void,
+    iter::successors,
     mem::{offset_of, MaybeUninit},
     ptr,
 };
@@ -22,13 +23,8 @@ type HostReset = vk::PhysicalDeviceHostQueryResetFeatures<'static>;
 type Core13 = vk::PhysicalDeviceVulkan13Features<'static>;
 type Sizes = vk::PhysicalDeviceSubgroupSizeControlFeatures<'static>;
 type All = vk::PhysicalDeviceFeatures2<'static>;
-
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Features {
-    pub timeline: bool,
-    pub maintenance: bool,
-    pub host_query_reset: bool,
-}
+type Images = vk::PhysicalDeviceImageCompressionControlFeaturesEXT<'static>;
+type Swapchain = vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT<'static>;
 
 /// VkPhysicalDevicePresentTimingFeaturesEXT, newer than the bindings.
 #[repr(C)]
@@ -40,45 +36,29 @@ struct Timing {
     relative: vk::Bool32,
 }
 
-/// What the application does with image compression control.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Compression {
-    /// Nothing. Both nodes can be added.
-    Unused,
-    /// It enabled the control for its own images, like vkd3d-proton always
-    /// does. The one for swapchains can still be added.
-    Images,
-    /// It may set the compression of its swapchain, or left the feature off.
-    Swapchain,
+/// # Safety
+/// The chain must be valid and acyclic while the iterator is in use.
+unsafe fn nodes(head: *const c_void) -> impl Iterator<Item = (Tag, *const Header)> {
+    // SAFETY: every node starts with the common header.
+    let read = |node: *const Header| unsafe { node.as_ref() }.map(|h| (h.s_type, node, h.p_next));
+    successors(read(head.cast()), move |(.., next)| read(*next)).map(|(tag, node, _)| (tag, node))
 }
 
+/// Whether the application may set the compression of its swapchain, or left
+/// the control for images off. One that enables it only for its own images,
+/// like vkd3d-proton always does, leaves the swapchain to the layer.
+///
 /// # Safety
 /// The chain must be a valid, acyclic VkDeviceCreateInfo chain.
-pub(crate) unsafe fn compression(head: *const c_void) -> Compression {
-    let mut found = Compression::Unused;
-    let mut node = head.cast::<Header>();
-    // SAFETY: every node starts with the common header, and its tag fixes
-    // the type.
+pub(crate) unsafe fn controls_compression(head: *const c_void) -> bool {
+    // SAFETY: the tag fixes the type.
     unsafe {
-        while let Some(header) = node.as_ref() {
-            match header.s_type {
-                Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT => {
-                    let image =
-                        &*node.cast::<vk::PhysicalDeviceImageCompressionControlFeaturesEXT<'_>>();
-                    if image.image_compression_control != vk::TRUE {
-                        return Compression::Swapchain;
-                    }
-                    found = Compression::Images;
-                }
-                Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT => {
-                    return Compression::Swapchain;
-                }
-                _ => {}
-            }
-            node = header.p_next;
-        }
+        nodes(head).any(|(tag, node)| match tag {
+            IMAGES => (*node.cast::<Images>()).image_compression_control != vk::TRUE,
+            SWAPCHAIN => true,
+            _ => false,
+        })
     }
-    found
 }
 
 /// Whether the application enabled presents at absolute times.
@@ -86,30 +66,56 @@ pub(crate) unsafe fn compression(head: *const c_void) -> Compression {
 /// # Safety
 /// The chain must be a valid, acyclic VkDeviceCreateInfo chain.
 pub(crate) unsafe fn timed(head: *const c_void) -> bool {
-    let mut node = head.cast::<Header>();
-    // SAFETY: every node starts with the common header, and its tag fixes
-    // the type.
+    // SAFETY: the tag fixes the type.
     unsafe {
-        while let Some(header) = node.as_ref() {
-            if header.s_type == Tag::from_raw(1_000_208_000) {
-                let node = &*node.cast::<Timing>();
-                return node.timing == vk::TRUE && node.absolute == vk::TRUE;
-            }
-            node = header.p_next;
-        }
+        nodes(head)
+            .find(|(tag, _)| *tag == Tag::from_raw(1_000_208_000))
+            .map(|(_, node)| &*node.cast::<Timing>())
+            .is_some_and(|node| node.timing == vk::TRUE && node.absolute == vk::TRUE)
     }
-    false
 }
 
 #[repr(C, align(16))]
 struct Block([MaybeUninit<u8>; 16]);
 
-/// The features that the renderer can need.
+/// What has to be switched on. The device supports all of it.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Needs {
+    pub timeline: bool,
+    pub maintenance: bool,
+    /// Only for the timing of copies. It stays off if the chain prevents it.
+    pub host_query_reset: bool,
+    /// The controls for display images without compression.
+    pub uncompressed: bool,
+    /// Extended formats for storage images.
+    pub storage: bool,
+    pub fp16: bool,
+    pub sleet: Option<Support>,
+}
+
+impl Needs {
+    fn has(&self, need: Need) -> bool {
+        match need {
+            Need::Timeline => self.timeline,
+            Need::Maintenance => self.maintenance,
+            Need::HostReset => self.host_query_reset,
+            Need::Images | Need::Swapchain => self.uncompressed,
+            Need::Storage => self.storage,
+            Need::Half => self.fp16,
+            Need::Model | Need::Scope | Need::Matrix => self.sleet.is_some_and(|s| s.matrices),
+            Need::Control => self.sleet.is_some_and(|s| s.lanes == Lanes::Required),
+        }
+    }
+}
+
+/// One feature.
 #[derive(Clone, Copy)]
-enum Need {
+pub(crate) enum Need {
     Timeline,
     Maintenance,
     HostReset,
+    Images,
+    Swapchain,
     Storage,
     Half,
     Model,
@@ -120,7 +126,7 @@ enum Need {
 const NEEDS: usize = Need::Control as usize + 1;
 
 /// Every node that has one of them, and where in it.
-const PLACES: [(Tag, Need, usize); 15] = [
+const PLACES: [(Tag, Need, usize); 17] = [
     (CORE, Need::HostReset, offset_of!(Core, host_query_reset)),
     (
         Tag::PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES,
@@ -137,6 +143,16 @@ const PLACES: [(Tag, Need, usize); 15] = [
         Tag::PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
         Need::Maintenance,
         offset_of!(Maintenance, swapchain_maintenance1),
+    ),
+    (
+        IMAGES,
+        Need::Images,
+        offset_of!(Images, image_compression_control),
+    ),
+    (
+        SWAPCHAIN,
+        Need::Swapchain,
+        offset_of!(Swapchain, image_compression_control_swapchain),
     ),
     (
         Tag::PHYSICAL_DEVICE_FEATURES_2,
@@ -179,62 +195,17 @@ const PLACES: [(Tag, Need, usize); 15] = [
 ];
 const CORE: Tag = Tag::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
 const MEMORY: Tag = Tag::PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+const IMAGES: Tag = Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+const SWAPCHAIN: Tag = Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT;
 
 /// What the chain says about one of them.
 #[derive(Clone, Copy, Default)]
 struct Bit {
-    /// Only then it must not be in the chain twice.
-    watched: bool,
     needed: bool,
     seen: bool,
     enabled: bool,
     /// Where the copy has to switch it on, in bytes.
     edit: Option<usize>,
-}
-
-/// Find the watched features in the chain. Returns how many blocks of it have
-/// to be copied for the edits. None if a feature is there twice, or if one
-/// must be switched on behind a node of unknown size.
-///
-/// # Safety
-/// The chain must be valid and acyclic.
-unsafe fn find(head: *const Header, bits: &mut [Bit; NEEDS]) -> Option<usize> {
-    let mut copied = 0;
-    // None after a node of unknown size, which cannot safely be copied.
-    let mut length = Some(0usize);
-    let mut node = head;
-    // SAFETY: every node starts with the common header, and its tag fixes the
-    // type that has the feature.
-    unsafe {
-        while let Some(&Header { s_type, p_next, .. }) = node.as_ref() {
-            let start = length;
-            length = length.and_then(|n| n.checked_add(device_sizes::size(s_type)?.div_ceil(16)));
-            for (_, need, offset) in PLACES.iter().filter(|(tag, ..)| *tag == s_type) {
-                let bit = &mut bits[*need as usize];
-                if !bit.watched {
-                    continue;
-                }
-                if bit.seen {
-                    return None;
-                }
-                bit.seen = true;
-                let value = node.cast::<u8>().add(*offset).cast::<vk::Bool32>();
-                bit.enabled = value.read() == vk::TRUE;
-                if bit.needed && !bit.enabled {
-                    // Copy timing is optional. If an unknown node blocks the
-                    // edit, leave this feature off and still create the device.
-                    if matches!(need, Need::HostReset) && length.is_none() {
-                        bit.needed = false;
-                        continue;
-                    }
-                    copied = length?;
-                    bit.edit = Some(start? * 16 + offset);
-                }
-            }
-            node = p_next;
-        }
-    }
-    Some(copied)
 }
 
 /// Copy the first `length` blocks of the chain. The copy goes on with the
@@ -266,170 +237,186 @@ unsafe fn copy(head: *const Header, length: usize) -> Option<Vec<Block>> {
     Some(storage)
 }
 
-/// The chain must be a valid, acyclic VkDeviceCreateInfo chain. The loader
-/// link must already be advanced. The callback must not retain any nodes.
-pub(crate) unsafe fn prepare(
-    head: *const c_void,
-    required: Features,
-    lower: impl FnOnce(*const c_void, Features) -> Status,
-) -> Status {
-    // SAFETY: the original chain remains valid through the callback.
-    unsafe {
-        prepare_chain(head, required, None, None, |chain, enabled, _| {
-            lower(chain, enabled)
+/// How to switch on what is needed for one device creation.
+pub(crate) struct Changes {
+    bits: [Bit; NEEDS],
+    /// How many blocks of the chain have to be copied for the edits.
+    length: usize,
+}
+
+impl Changes {
+    /// None if the request cannot be changed: a needed feature is there twice,
+    /// or it is off behind a node of unknown size, which cannot be copied.
+    ///
+    /// # Safety
+    /// The chain must be valid and acyclic.
+    pub(crate) unsafe fn find(info: &vk::DeviceCreateInfo<'_>, needs: Needs) -> Option<Self> {
+        let mut bits = [Bit::default(); NEEDS];
+        for (_, need, _) in PLACES {
+            bits[need as usize].needed = needs.has(need);
+        }
+        let mut copied = 0;
+        // None after a node of unknown size.
+        let mut length = Some(0usize);
+        // SAFETY: the tag fixes the type that has the feature.
+        for (tag, node) in unsafe { nodes(info.p_next) } {
+            let start = length;
+            length = length.and_then(|n| n.checked_add(device_sizes::size(tag)?.div_ceil(16)));
+            for (_, need, offset) in PLACES.iter().filter(|(place, ..)| *place == tag) {
+                let bit = &mut bits[*need as usize];
+                // We report these two features even when the game alone
+                // enabled them. Conflicting nodes cannot give one answer.
+                if !needs.has(*need) && !matches!(need, Need::Timeline | Need::Maintenance) {
+                    continue;
+                }
+                if bit.seen {
+                    return None;
+                }
+                bit.seen = true;
+                // SAFETY: as above.
+                let value = unsafe { node.cast::<u8>().add(*offset).cast::<vk::Bool32>().read() };
+                bit.enabled = value == vk::TRUE;
+                if bit.needed && !bit.enabled {
+                    if matches!(need, Need::HostReset) && length.is_none() {
+                        bit.needed = false;
+                        continue;
+                    }
+                    copied = length?;
+                    bit.edit = Some(start? * 16 + offset);
+                }
+            }
+        }
+        // VUID-VkDeviceCreateInfo-pNext-00373 forbids specifying both.
+        let storage = bits[Need::Storage as usize];
+        if storage.needed && storage.seen && !info.p_enabled_features.is_null() {
+            return None;
+        }
+        Some(Self {
+            bits,
+            length: copied,
         })
     }
-}
 
-/// Enable the attached provider's core storage feature on the prepared request.
-///
-/// # Safety
-/// The device must support the feature. The loader link must already be
-/// advanced. Keep the request, its feature block and the acyclic chain readable
-/// through the callback, which must not retain pointers to the temporary copies.
-pub(crate) unsafe fn with_extended_storage(
-    info: *const vk::DeviceCreateInfo<'_>,
-    fp16: bool,
-    sleet: Option<Support>,
-    lower: impl FnOnce(*const vk::DeviceCreateInfo<'_>) -> Status,
-) -> Status {
-    if info.is_null() {
-        return Status::ERROR_INITIALIZATION_FAILED;
+    /// Whether the device has the feature with these changes.
+    pub(crate) fn enabled(&self, need: Need) -> bool {
+        let bit = self.bits[need as usize];
+        bit.enabled || bit.needed
     }
-    // SAFETY: all pointers are borrowed for this synchronous call. The chain
-    // editor keeps private nodes alive until the lower callback returns.
-    unsafe {
-        let mut request = info.read();
-        prepare_chain(
-            request.p_next,
-            Features::default(),
-            Some(fp16),
-            sleet,
-            |chain, _, features2| {
-                request.p_next = chain;
-                if features2 {
-                    // VUID-VkDeviceCreateInfo-pNext-00373 forbids specifying both.
-                    if !request.p_enabled_features.is_null() {
-                        return Status::ERROR_INITIALIZATION_FAILED;
-                    }
-                    return lower(&request);
-                }
-                let legacy = request
-                    .p_enabled_features
-                    .as_ref()
-                    .copied()
-                    .unwrap_or_default()
-                    .shader_storage_image_extended_formats(true);
-                request.p_enabled_features = &legacy;
-                lower(&request)
-            },
-        )
-    }
-}
 
-/// Same chain contract as prepare. The final callback flag reports whether
-/// the storage request was handled by an existing Features2 node.
-unsafe fn prepare_chain(
-    head: *const c_void,
-    required: Features,
-    attached: Option<bool>,
-    sleet: Option<Support>,
-    lower: impl FnOnce(*const c_void, Features, bool) -> Status,
-) -> Status {
-    let half = attached == Some(true);
-    let matrices = sleet.is_some_and(|s| s.matrices);
-    let lanes = sleet.is_some_and(|s| s.lanes == Lanes::Required);
-    let mut bits = [Bit::default(); NEEDS];
-    for (need, watched, needed) in [
-        (Need::Timeline, true, required.timeline),
-        (Need::Maintenance, true, required.maintenance),
-        (
-            Need::HostReset,
-            required.host_query_reset,
-            required.host_query_reset,
-        ),
-        (Need::Storage, attached.is_some(), true),
-        (Need::Half, half, true),
-        (Need::Model, matrices, true),
-        (Need::Scope, matrices, true),
-        (Need::Matrix, matrices, true),
-        (Need::Control, lanes, true),
-    ] {
-        let bit = &mut bits[need as usize];
-        (bit.watched, bit.needed) = (watched, needed);
-    }
-    // SAFETY: the caller keeps the chain valid.
-    let Some(length) = (unsafe { find(head.cast(), &mut bits) }) else {
-        return Status::ERROR_INITIALIZATION_FAILED;
-    };
-    let mut chain = head;
-    // Lives until the callback has returned.
-    let mut storage;
-    if length > 0 {
-        // SAFETY: the same chain and its length.
-        match unsafe { copy(head.cast(), length) } {
-            Some(copied) => storage = copied,
-            None => return Status::ERROR_OUT_OF_HOST_MEMORY,
+    /// Hand on the request with the changes.
+    ///
+    /// # Safety
+    /// This must be the request of `find`, apart from the queues and extension
+    /// names. The loader link must already be advanced. The callback must not
+    /// retain pointers to the temporary copies.
+    pub(crate) unsafe fn apply(
+        &self,
+        info: &vk::DeviceCreateInfo<'_>,
+        lower: impl FnOnce(&vk::DeviceCreateInfo<'_>) -> Status,
+    ) -> Status {
+        let mut info = *info;
+        // Lives until the callback has returned.
+        let mut storage;
+        if self.length > 0 {
+            // SAFETY: the same chain and its length.
+            match unsafe { copy(info.p_next.cast(), self.length) } {
+                Some(copied) => storage = copied,
+                None => return Status::ERROR_OUT_OF_HOST_MEMORY,
+            }
+            let base = storage.as_mut_ptr().cast::<u8>();
+            for edit in self.bits.iter().filter_map(|b| b.edit) {
+                // SAFETY: `find` placed every edit inside of the copied nodes.
+                unsafe { base.add(edit).cast::<vk::Bool32>().write(vk::TRUE) };
+            }
+            info.p_next = base.cast_const().cast();
         }
-        let base = storage.as_mut_ptr().cast::<u8>();
-        for edit in bits.iter().filter_map(|b| b.edit) {
-            // SAFETY: `find` placed every edit inside of the copied nodes.
-            unsafe { base.add(edit).cast::<vk::Bool32>().write(vk::TRUE) };
+        // Never add a standalone node for what a promoted one already has.
+        let missing = |need: Need| {
+            let bit = self.bits[need as usize];
+            bit.needed && !bit.seen
+        };
+        let mut timeline = Timeline::default().timeline_semaphore(true);
+        let mut maintenance = Maintenance::default().swapchain_maintenance1(true);
+        let mut host_reset = HostReset::default().host_query_reset(true);
+        let mut images = Images::default().image_compression_control(true);
+        let mut swapchain = Swapchain::default().image_compression_control_swapchain(true);
+        let mut half = Half::default().shader_float16(true);
+        let mut memory = Memory::default()
+            .vulkan_memory_model(true)
+            .vulkan_memory_model_device_scope(true);
+        let mut matrix = Matrix::default().cooperative_matrix(true);
+        let mut sizes = Sizes::default().subgroup_size_control(true);
+        for (need, node) in [
+            (
+                Need::Timeline,
+                ptr::from_mut(&mut timeline).cast::<Header>(),
+            ),
+            (Need::Maintenance, ptr::from_mut(&mut maintenance).cast()),
+            (Need::HostReset, ptr::from_mut(&mut host_reset).cast()),
+            (Need::Images, ptr::from_mut(&mut images).cast()),
+            (Need::Swapchain, ptr::from_mut(&mut swapchain).cast()),
+            (Need::Half, ptr::from_mut(&mut half).cast()),
+            (Need::Model, ptr::from_mut(&mut memory).cast()),
+            (Need::Matrix, ptr::from_mut(&mut matrix).cast()),
+            (Need::Control, ptr::from_mut(&mut sizes).cast()),
+        ] {
+            if missing(need) {
+                // SAFETY: the node is a local of this call and starts with the
+                // common header.
+                unsafe { (*node).p_next = info.p_next.cast() };
+                info.p_next = node.cast_const().cast();
+            }
         }
-        chain = base.cast_const().cast();
-    }
-    // Never add a standalone node for what a promoted one already has.
-    let bit = |need: Need| bits[need as usize];
-    let missing = |need: Need| bit(need).watched && bit(need).needed && !bit(need).seen;
-    let mut timeline = Timeline::default().timeline_semaphore(true);
-    let mut maintenance = Maintenance::default().swapchain_maintenance1(true);
-    let mut host_reset = HostReset::default().host_query_reset(true);
-    let mut half = Half::default().shader_float16(true);
-    let mut memory = Memory::default()
-        .vulkan_memory_model(true)
-        .vulkan_memory_model_device_scope(true);
-    let mut matrix = Matrix::default().cooperative_matrix(true);
-    let mut sizes = Sizes::default().subgroup_size_control(true);
-    for (need, node) in [
-        (
-            Need::Timeline,
-            ptr::from_mut(&mut timeline).cast::<Header>(),
-        ),
-        (Need::Maintenance, ptr::from_mut(&mut maintenance).cast()),
-        (Need::HostReset, ptr::from_mut(&mut host_reset).cast()),
-        (Need::Half, ptr::from_mut(&mut half).cast()),
-        (Need::Model, ptr::from_mut(&mut memory).cast()),
-        (Need::Matrix, ptr::from_mut(&mut matrix).cast()),
-        (Need::Control, ptr::from_mut(&mut sizes).cast()),
-    ] {
-        if missing(need) {
-            // SAFETY: the node is a local of this call and starts with the
-            // common header.
-            unsafe { (*node).p_next = chain.cast() };
-            chain = node.cast_const().cast();
+        // SAFETY: the application's features are readable through creation.
+        let game = unsafe { info.p_enabled_features.as_ref() };
+        let features = game
+            .copied()
+            .unwrap_or_default()
+            .shader_storage_image_extended_formats(true);
+        if missing(Need::Storage) {
+            info.p_enabled_features = &features;
         }
+        lower(&info)
     }
-    let enabled = |need: Need| bit(need).enabled || bit(need).needed;
-    let enabled = Features {
-        timeline: enabled(Need::Timeline),
-        maintenance: enabled(Need::Maintenance),
-        host_query_reset: enabled(Need::HostReset),
-    };
-    lower(chain, enabled, bit(Need::Storage).seen)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// One creation. The callback gets the lower request.
+    unsafe fn change(
+        info: &vk::DeviceCreateInfo<'_>,
+        needs: Needs,
+        lower: impl FnOnce(&vk::DeviceCreateInfo<'_>, &Changes) -> Status,
+    ) -> Status {
+        // SAFETY: the tests keep their nodes alive.
+        unsafe {
+            match Changes::find(info, needs) {
+                Some(changes) => changes.apply(info, |copy| lower(copy, &changes)),
+                None => Status::ERROR_INITIALIZATION_FAILED,
+            }
+        }
+    }
+
+    /// What the renderer needs on every device.
+    fn renderer(fp16: bool, sleet: Option<Support>) -> Needs {
+        Needs {
+            storage: true,
+            fp16,
+            sleet,
+            ..Needs::default()
+        }
+    }
+
     #[test]
     fn only_control_over_the_swapchain_belongs_to_the_game() {
         for (image, swapchain, expected) in [
-            (None, false, Compression::Unused),
-            (Some(true), false, Compression::Images),
-            (Some(false), false, Compression::Swapchain),
-            (None, true, Compression::Swapchain),
-            (Some(true), true, Compression::Swapchain),
+            (None, false, false),
+            (Some(true), false, false),
+            (Some(false), false, true),
+            (None, true, true),
+            (Some(true), true, true),
         ] {
             let mut core = Core::default();
             let mut ws = vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT::default();
@@ -444,7 +431,7 @@ mod tests {
             }
             let app = app.push_next(&mut core);
             // SAFETY: every node remains live through the check.
-            assert_eq!(unsafe { compression(app.p_next) }, expected);
+            assert_eq!(unsafe { controls_compression(app.p_next) }, expected);
         }
     }
 
@@ -484,9 +471,11 @@ mod tests {
                     p_next: input.cast(),
                     ..Default::default()
                 };
-                let result =
-                    with_extended_storage(&request, false, support(lanes, false), |copy| {
-                        let node = (*copy).p_next.cast::<Header>();
+                let result = change(
+                    &request,
+                    renderer(false, support(lanes, false)),
+                    |copy, _| {
+                        let node = copy.p_next.cast::<Header>();
                         if !input.is_null() {
                             assert_eq!((*node).s_type, (*input).s_type);
                         }
@@ -505,7 +494,8 @@ mod tests {
                             );
                         }
                         Status::SUCCESS
-                    });
+                    },
+                );
                 assert_eq!(result, Status::SUCCESS);
             }
         }
@@ -524,33 +514,37 @@ mod tests {
             .push_next(&mut matrix);
         // SAFETY: both nodes remain live, and the callback examines only the private copy.
         let result = unsafe {
-            with_extended_storage(&request, true, support(Lanes::Native, true), |copy| {
-                let m = &*(*copy).p_next.cast::<Matrix>();
-                assert_eq!(
-                    m.s_type,
-                    Tag::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR
-                );
-                assert_eq!(
-                    (
-                        m.cooperative_matrix,
-                        m.cooperative_matrix_robust_buffer_access
-                    ),
-                    (1, 1)
-                );
-                let c = &*m.p_next.cast::<Core>();
-                assert_eq!(c.s_type, Tag::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
-                assert!(c.p_next.is_null());
-                assert_eq!(
-                    (
-                        c.shader_float16,
-                        c.vulkan_memory_model,
-                        c.vulkan_memory_model_device_scope,
-                        c.timeline_semaphore
-                    ),
-                    (1, 1, 1, 1)
-                );
-                Status::SUCCESS
-            })
+            change(
+                &request,
+                renderer(true, support(Lanes::Native, true)),
+                |copy, _| {
+                    let m = &*copy.p_next.cast::<Matrix>();
+                    assert_eq!(
+                        m.s_type,
+                        Tag::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR
+                    );
+                    assert_eq!(
+                        (
+                            m.cooperative_matrix,
+                            m.cooperative_matrix_robust_buffer_access
+                        ),
+                        (1, 1)
+                    );
+                    let c = &*m.p_next.cast::<Core>();
+                    assert_eq!(c.s_type, Tag::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+                    assert!(c.p_next.is_null());
+                    assert_eq!(
+                        (
+                            c.shader_float16,
+                            c.vulkan_memory_model,
+                            c.vulkan_memory_model_device_scope,
+                            c.timeline_semaphore
+                        ),
+                        (1, 1, 1, 1)
+                    );
+                    Status::SUCCESS
+                },
+            )
         };
         assert_eq!(result, Status::SUCCESS);
         assert_eq!(
@@ -574,7 +568,7 @@ mod tests {
 
     #[test]
     fn optional_host_reset_is_enabled_once_and_never_mutates_the_game_chain() {
-        let required = Features {
+        let needs = Needs {
             host_query_reset: true,
             ..Default::default()
         };
@@ -587,9 +581,14 @@ mod tests {
                 ptr::from_ref(&ext).cast(),
                 ptr::null(),
             ] {
-                let result = prepare(input.cast(), required, |chain, enabled| {
-                    assert!(enabled.host_query_reset);
-                    let node = chain.cast::<Header>();
+                let request = vk::DeviceCreateInfo {
+                    p_next: input.cast(),
+                    ..Default::default()
+                };
+                let result = change(&request, needs, |copy, changes| {
+                    assert!(changes.enabled(Need::HostReset));
+                    assert!(copy.p_enabled_features.is_null());
+                    let node = copy.p_next.cast::<Header>();
                     assert!((*node).p_next.is_null());
                     if (*node).s_type == CORE {
                         let f = &*node.cast::<Core>();
@@ -606,10 +605,13 @@ mod tests {
                 assert_eq!(result, Status::SUCCESS);
             }
             let blocked = unknown(ptr::from_ref(&core).cast());
-            let head = ptr::from_ref(&blocked).cast();
-            let result = prepare(head, required, |chain, enabled| {
-                assert_eq!(chain, head);
-                assert!(!enabled.host_query_reset);
+            let request = vk::DeviceCreateInfo {
+                p_next: ptr::from_ref(&blocked).cast(),
+                ..Default::default()
+            };
+            let result = change(&request, needs, |copy, changes| {
+                assert_eq!(copy.p_next, request.p_next);
+                assert!(!changes.enabled(Need::HostReset));
                 Status::SUCCESS
             });
             assert_eq!(result, Status::SUCCESS);
@@ -635,8 +637,8 @@ mod tests {
                     p_next: input.cast(),
                     ..Default::default()
                 };
-                let result = with_extended_storage(&request, true, None, |prepared| {
-                    let node = (*prepared).p_next.cast::<Header>();
+                let result = change(&request, renderer(true, None), |prepared, _| {
+                    let node = prepared.p_next.cast::<Header>();
                     assert_ne!(node, input);
                     assert!((*node).p_next.is_null());
                     if !input.is_null()
@@ -677,10 +679,10 @@ mod tests {
             };
             // SAFETY: both possible feature pointers and the tail live through the call.
             let result = unsafe {
-                with_extended_storage(&request, false, None, |copy| {
-                    assert_ne!(copy, ptr::from_ref(&request));
-                    assert_eq!((*copy).p_next, request.p_next);
-                    let enabled = (*copy).p_enabled_features;
+                change(&request, renderer(false, None), |copy, _| {
+                    assert!(!ptr::eq(copy, &request));
+                    assert_eq!(copy.p_next, request.p_next);
+                    let enabled = copy.p_enabled_features;
                     assert!(!enabled.is_null() && enabled != legacy);
                     assert_eq!((*enabled).shader_storage_image_extended_formats, vk::TRUE);
                     assert_eq!((*enabled).sampler_anisotropy == vk::TRUE, !legacy.is_null());
@@ -711,10 +713,10 @@ mod tests {
         };
         // SAFETY: all tagged structures are live, and only the callback reads the copy.
         let result = unsafe {
-            with_extended_storage(&request, false, None, |copy| {
-                assert!((*copy).p_enabled_features.is_null());
-                assert_ne!((*copy).p_next, request.p_next);
-                let prefix = &*(*copy).p_next.cast::<Timeline>();
+            change(&request, renderer(false, None), |copy, _| {
+                assert!(copy.p_enabled_features.is_null());
+                assert_ne!(copy.p_next, request.p_next);
+                let prefix = &*copy.p_next.cast::<Timeline>();
                 assert_eq!(prefix.timeline_semaphore, vk::TRUE);
                 assert_ne!(prefix.p_next, timeline.p_next);
                 let node = &*prefix.p_next.cast::<vk::PhysicalDeviceFeatures2<'_>>();
@@ -752,10 +754,10 @@ mod tests {
             };
             // SAFETY: the unknown node exposes only the common header.
             let result = unsafe {
-                with_extended_storage(&request, false, None, |copy| {
+                change(&request, renderer(false, None), |copy, _| {
                     assert!(enabled);
-                    assert_eq!((*copy).p_next, request.p_next);
-                    assert!((*copy).p_enabled_features.is_null());
+                    assert_eq!(copy.p_next, request.p_next);
+                    assert!(copy.p_enabled_features.is_null());
                     Status::SUCCESS
                 })
             };
@@ -792,7 +794,9 @@ mod tests {
         ] {
             // SAFETY: both malformed combinations use readable, acyclic chains.
             let result = unsafe {
-                with_extended_storage(&request, false, None, |_| panic!("unexpected creation"))
+                change(&request, renderer(false, None), |_, _| {
+                    panic!("unexpected creation")
+                })
             };
             assert_eq!(result, Status::ERROR_INITIALIZATION_FAILED);
         }

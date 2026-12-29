@@ -264,7 +264,9 @@ fn patches_only_the_required_prefix_then_registers_original_queues() {
     };
     let core = vk::PhysicalDeviceVulkan12Features {
         p_next: ptr::from_ref(&maintenance).cast_mut().cast(),
-        ..vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true)
+        ..vk::PhysicalDeviceVulkan12Features::default()
+            .buffer_device_address(true)
+            .host_query_reset(true)
     };
     let (status, seen) = run(
         SURFACE,
@@ -272,6 +274,8 @@ fn patches_only_the_required_prefix_then_registers_original_queues() {
         ptr::from_ref(&core).cast(),
         |created| {
             assert!(created.timeline && created.maintenance);
+            // The game's own feature says nothing about the layer's copies.
+            assert!(!created.host_query_reset);
             let queues = created.queues.unwrap();
             assert_eq!(
                 queues
@@ -389,6 +393,24 @@ fn unknown_prefix_is_never_truncated_or_modified() {
     assert_eq!(seen.queues, [(0, 2), (1, 1), (3, 1)]);
     assert!(seen.timeline && seen.fetched.is_empty());
     assert_eq!(timeline.timeline_semaphore, vk::FALSE);
+}
+
+#[test]
+fn a_probe_rejects_duplicate_maintenance_even_when_the_game_alone_enables_it() {
+    let maintenance =
+        vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default().swapchain_maintenance1(true);
+    let duplicate = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT {
+        p_next: ptr::from_ref(&maintenance).cast_mut().cast(),
+        ..Default::default()
+    };
+    let (result, seen) = run(
+        SurfaceSupport::default(),
+        &[c"VK_KHR_swapchain", c"VK_EXT_swapchain_maintenance1"],
+        ptr::from_ref(&duplicate).cast(),
+        |_| Status::SUCCESS,
+    );
+    assert_eq!(result, FAILED);
+    assert!(seen.queues.is_empty());
 }
 
 #[test]

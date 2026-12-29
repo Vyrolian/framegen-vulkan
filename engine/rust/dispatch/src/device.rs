@@ -6,7 +6,7 @@
 use crate::{
     contain,
     extensions::{Names, SurfaceSupport},
-    features::{self, Features},
+    features::{self, Changes, Need, Needs},
     loader::{Device, DeviceLink},
     queues::{ApplicationFamily, Plan, Queue, Reservation, DMA},
 };
@@ -53,6 +53,7 @@ impl Created {
 }
 
 /// What the renderer needs of the device beyond its queues.
+#[derive(Clone, Copy)]
 pub(crate) struct Attached {
     pub fp16: bool,
     /// Wanted for the timings of a dedicated transfer queue.
@@ -237,18 +238,17 @@ impl Setup<'_> {
             } else {
                 queues.probe(original)
             };
-            // Leave the game's compression settings alone. With the control
-            // for swapchains it can supply a node for its own swapchain.
+            // Leave the game's compression settings alone.
             // SAFETY: the creation chain is valid for this call.
-            let game = unsafe { features::compression(request.p_next) };
-            let taken = names.has(COMPRESSION[1]) || game == features::Compression::Swapchain;
+            let taken = names.has(COMPRESSION[1])
+                || unsafe { features::controls_compression(request.p_next) };
             if queues.uncompressed && taken && plan.copy.take().is_some() {
                 log!("framegen-vulkan: the game controls display compression, copying on compute");
             }
             let use_controls = queues.uncompressed && plan.copy.is_some();
             let maintenance = surface
                 .device_maintenance(presentation, &card.extensions, || card.features.maintenance);
-            if attached.as_ref().is_some_and(|route| route.native_fallback)
+            if attached.is_some_and(|a| a.native_fallback)
                 && ((plan.graphics.is_none() && plan.worker.is_none())
                     || maintenance.is_none()
                     || REQUIRED
@@ -285,66 +285,52 @@ impl Setup<'_> {
             let timed = names.has(c"VK_EXT_present_timing")
                 && names.has(c"VK_KHR_calibrated_timestamps")
                 && unsafe { features::timed(request.p_next) };
-            let required = Features {
+            let renderer = attached.filter(|_| presentation);
+            let needs = Needs {
                 timeline: true,
                 maintenance: maintenance.is_some(),
                 host_query_reset: card.features.host_query_reset
                     && plan.copy.is_some_and(|q| queues.transfers(q))
-                    && attached.as_ref().is_some_and(|a| a.host_query_reset),
+                    && renderer.is_some_and(|r| r.host_query_reset),
+                uncompressed: use_controls,
+                storage: renderer.is_some(),
+                fp16: renderer.is_some_and(|r| r.fp16),
+                sleet: renderer.and_then(|r| r.sleet),
+            };
+            // SAFETY: the caller's chain is valid through creation.
+            let Some(changes) = (unsafe { Changes::find(&request, needs) }) else {
+                return FAILED;
             };
             // SAFETY: plan was selected from these original requests. The
             // temporary queue lists, names and chain outlive link.create.
             // Binding runs only after successful creation, before publication.
             unsafe {
                 plan.with_requests(original, |requests| {
-                    features::prepare(request.p_next, required, |chain, enabled| {
-                        let mut prepared = request
-                            .queue_create_infos(requests)
-                            .enabled_extension_names(names.as_slice());
-                        prepared.p_next = chain;
-                        let mut cc =
-                            vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default()
-                                .image_compression_control(true);
-                        let mut ws =
-                            vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT::default(
-                            )
-                            .image_compression_control_swapchain(true);
-                        if use_controls {
-                            if game == features::Compression::Unused {
-                                prepared = prepared.push_next(&mut cc);
-                            }
-                            prepared = prepared.push_next(&mut ws);
-                        }
-                        let create = |info: *const vk::DeviceCreateInfo<'_>| {
-                            link.create(card.handle, info, allocator, output, |device| {
-                                let bound = presentation
-                                    .then(|| Queues::bind(&device, plan, original))
-                                    .transpose();
-                                let queues = match bound {
-                                    Ok(queues) => queues,
-                                    Err(error) => return error,
-                                };
-                                publish(Created {
-                                    device,
-                                    timeline: enabled.timeline,
-                                    maintenance: maintenance_named && enabled.maintenance,
-                                    host_query_reset: enabled.host_query_reset,
-                                    uncompressed: use_controls,
-                                    reflex,
-                                    timed,
-                                    queues,
-                                })
+                    let request = request
+                        .queue_create_infos(requests)
+                        .enabled_extension_names(names.as_slice());
+                    changes.apply(&request, |request| {
+                        link.create(card.handle, request, allocator, output, |device| {
+                            let bound = presentation
+                                .then(|| Queues::bind(&device, plan, original))
+                                .transpose();
+                            let queues = match bound {
+                                Ok(queues) => queues,
+                                Err(error) => return error,
+                            };
+                            publish(Created {
+                                device,
+                                timeline: changes.enabled(Need::Timeline),
+                                maintenance: maintenance_named
+                                    && changes.enabled(Need::Maintenance),
+                                host_query_reset: needs.host_query_reset
+                                    && changes.enabled(Need::HostReset),
+                                uncompressed: use_controls,
+                                reflex,
+                                timed,
+                                queues,
                             })
-                        };
-                        if let Some(route) = attached.filter(|_| presentation) {
-                            return features::with_extended_storage(
-                                &prepared,
-                                route.fp16,
-                                route.sleet,
-                                create,
-                            );
-                        }
-                        create(&prepared)
+                        })
                     })
                 })
             }
