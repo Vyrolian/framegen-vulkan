@@ -23,10 +23,12 @@ mod slots;
 mod source;
 mod storage;
 use storage::{Bridge, CopySlot, Storage};
+#[cfg(test)]
+mod simulated;
 mod support;
 mod timing;
 mod transfers;
-use super::{State, FAILED};
+use super::{ReleaseImages, State, FAILED};
 use crate::layer::dmabuf;
 use crate::{
     acquire::Deferred,

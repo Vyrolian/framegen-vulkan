@@ -4,11 +4,17 @@
 //! Layer ABI helpers. No linked Vulkan loader or global layer state.
 
 /// One line in the game's log. Unlike `eprintln`, a closed one is no error.
+#[cfg(not(test))]
 macro_rules! log {
     ($($line:tt)*) => {{
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), $($line)*);
     }};
+}
+/// The test harness only holds back the lines of `eprintln`.
+#[cfg(test)]
+macro_rules! log {
+    ($($line:tt)*) => { eprintln!($($line)*) };
 }
 
 pub mod acquire;

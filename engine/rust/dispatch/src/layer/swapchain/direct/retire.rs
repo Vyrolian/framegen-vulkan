@@ -4,8 +4,8 @@
 //! Proves that nothing uses a retired swapchain, then frees it. A failed
 //! proof keeps every object, because the GPU may still use them.
 use super::{
-    factory::Health, first, slice, vk, CopySlot, Direct, Lane, Result, State, Status, FAILED,
-    SLOTS, TIMEOUT, UNSUPPORTED,
+    factory::Health, first, slice, vk, CopySlot, Direct, Lane, ReleaseImages, Result, State,
+    Status, FAILED, SLOTS, TIMEOUT, UNSUPPORTED,
 };
 
 /// Everything that must end before the objects are freed. A lost device runs
@@ -98,18 +98,29 @@ impl Direct {
         let d = &owner.device;
         // SAFETY: the mapping is unpublished and the worker joined.
         let idle = unsafe { owner.private.private_idle(d.fp_v1_0().queue_wait_idle) };
-        settle(&owner.health, idle, || {
-            self.wait_submitted()?;
-            self.drain_first()?;
-            self.release_outstanding(state, handle)?;
-            self.verify_copies();
-            self.check_timelines()
-        })?;
+        self.end(idle, state.release_images(), handle)?;
         drop(self.registration);
         // SAFETY: the checks above proved that all work is complete, or the
         // device is lost and runs none.
         unsafe { self.resources.free(d, self.pool) };
         Ok(())
+    }
+
+    /// Take back whatever a frame left behind, on every way to the screen.
+    pub(super) fn end(
+        &mut self,
+        idle: Status,
+        release: Option<ReleaseImages>,
+        handle: vk::SwapchainKHR,
+    ) -> Result<()> {
+        let health = self.owner.health.clone();
+        settle(&health, idle, || {
+            self.wait_submitted()?;
+            self.drain_first()?;
+            self.release_outstanding(release, handle)?;
+            self.verify_copies();
+            self.check_timelines()
+        })
     }
 
     /// Omit empty summaries during a resize. All retirement checks still run.
@@ -160,7 +171,11 @@ impl Direct {
     }
 
     /// Give back a lower image that was acquired but never presented.
-    fn release_outstanding(&self, state: &State, handle: vk::SwapchainKHR) -> Result<()> {
+    fn release_outstanding(
+        &self,
+        release: Option<ReleaseImages>,
+        handle: vk::SwapchainKHR,
+    ) -> Result<()> {
         let Some((slot, index)) = self.outstanding else {
             return Ok(());
         };
@@ -181,7 +196,7 @@ impl Direct {
             if let Some(output) = &self.resources.direct {
                 output.release(index);
             } else {
-                let release = state.release_khr.or(state.release_ext).ok_or(UNSUPPORTED)?;
+                let release = release.ok_or(UNSUPPORTED)?;
                 let info = vk::ReleaseSwapchainImagesInfoEXT::default()
                     .swapchain(handle)
                     .image_indices(slice::from_ref(&index));

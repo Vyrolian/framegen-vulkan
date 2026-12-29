@@ -92,6 +92,8 @@ struct PresentWait2 {
 type WaitForPresent2 =
     unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *const PresentWait2) -> Status;
 
+type ReleaseImages = vk::PFN_vkReleaseSwapchainImagesEXT;
+
 pub(super) struct State {
     live: Registry<Route>,
     origins: super::surface::Origins,
@@ -123,6 +125,11 @@ pub(super) struct State {
 impl State {
     fn lost(&self) -> bool {
         self.factory.as_ref().is_some_and(|f| f.health.lost())
+    }
+
+    /// Gives lower images back that are not presented.
+    fn release_images(&self) -> Option<ReleaseImages> {
+        self.release_khr.or(self.release_ext)
     }
 
     fn feed(&self) -> Option<&Feed> {

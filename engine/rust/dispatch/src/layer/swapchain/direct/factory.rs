@@ -432,7 +432,7 @@ impl Factory {
         }) {
             return Err(UNSUPPORTED);
         }
-        if state.release_khr.or(state.release_ext).is_none() {
+        if state.release_images().is_none() {
             return Err(UNSUPPORTED);
         }
         // SAFETY: the original creation chain and all its arrays remain

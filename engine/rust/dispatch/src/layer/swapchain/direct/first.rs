@@ -6,8 +6,8 @@
 //! submission, presentation or cancellation. The caller only takes one that is
 //! ready, and never waits for it, for an image or for a WSI host lock.
 use super::{
-    gpu, output, transfers, vk, Arc, AtomicBool, Direct, Factory, Look, Ordering, Pool, Request,
-    Result, State, Status, Storage, FAILED, SLOTS, TIMEOUT, UNSUPPORTED,
+    gpu, output, transfers, vk, Arc, AtomicBool, Direct, Factory, Look, Ordering, Pool,
+    ReleaseImages, Request, Result, State, Status, Storage, FAILED, SLOTS, TIMEOUT, UNSUPPORTED,
 };
 use crate::{backend::DirectOutput, copy, transport::retry_allocation};
 use ash::vk::Handle as _;
@@ -179,7 +179,7 @@ impl Reservation {
 pub(super) struct First {
     handle: vk::SwapchainKHR,
     acquire: vk::PFN_vkAcquireNextImageKHR,
-    release: vk::PFN_vkReleaseSwapchainImagesEXT,
+    release: ReleaseImages,
     stopping: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     images: Vec<vk::Image>,
@@ -209,8 +209,16 @@ impl First {
         if factory.split().is_none() || storage.direct.is_some() || storage.targets.len() < 3 {
             return Err(UNSUPPORTED);
         }
-        let release = state.release_khr.or(state.release_ext);
-        let release = release.ok_or(UNSUPPORTED)?;
+        let release = state.release_images().ok_or(UNSUPPORTED)?;
+        Self::open(factory, (state.acquire, release), handle, storage).map(Some)
+    }
+
+    pub(super) fn open(
+        factory: &Factory,
+        (acquire, release): (vk::PFN_vkAcquireNextImageKHR, ReleaseImages),
+        handle: vk::SwapchainKHR,
+        storage: &mut Storage,
+    ) -> Result<Arc<Self>> {
         let device = &factory.device;
         let slots = factory.first_slots;
         let (mut commands, mut gpu) = (Vec::new(), None);
@@ -266,9 +274,9 @@ impl First {
             // of the display, so it is all of them or an ordinary swapchain.
             reservations.push(objects?);
         }
-        Ok(Some(Arc::new(Self {
+        Ok(Arc::new(Self {
             handle,
-            acquire: state.acquire,
+            acquire,
             release,
             stopping: storage.stopping.clone(),
             draining: storage.draining.clone(),
@@ -280,7 +288,7 @@ impl First {
             placed: AtomicU64::default(),
             handed: AtomicU64::default(),
             missed: AtomicU64::default(),
-        })))
+        }))
     }
 
     pub(super) fn capacity(&self) -> usize {
