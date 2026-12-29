@@ -227,15 +227,13 @@ fn queue_query(command: &[u8], extended: bool) -> Proc {
 /// process runs, so the queries and device creation agree.
 fn wish(state: &Instance, card: &Physical) -> Wish {
     let launcher = LAUNCHER.get().is_some();
-    let profile = state
-        .profiles
-        .as_ref()
-        .filter(|p| p.matches(card.name.as_deref()));
     Wish {
-        copies: profile.map(|p| match surface::compute_output() {
-            true => p.copy_queue(),
-            false => CopyMode::Compute,
-        }),
+        copies: match &state.profiles {
+            Some(p) if !p.matches(card.name.as_deref()) => None,
+            Some(p) if surface::compute_output() => Some(p.copy_queue()),
+            // Also for the probes, which have no profile here.
+            _ => Some(CopyMode::Compute),
+        },
         dma_buf: launcher && surface::direct_output() && !swapchain::gamescope(),
         hidden_transfer: launcher
             && std::env::var_os("FGVK_RADV_TRANSFER").is_some_and(|v| v == "1"),

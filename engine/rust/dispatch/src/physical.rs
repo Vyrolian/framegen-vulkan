@@ -478,6 +478,10 @@ mod tests {
             features: None,
             create,
         };
+        let wish = Wish {
+            copies: Some(fgvk_policy::profile::CopyMode::Compute),
+            ..Wish::default()
+        };
         let device = vk::PhysicalDevice::from_raw(2);
         let mut plain = [vk::QueueFamilyProperties::default(); 2];
         let mut extended = [vk::QueueFamilyProperties2::default(); 2];
@@ -486,10 +490,8 @@ mod tests {
         unsafe {
             commands.advertise(device, &mut count, ptr::null_mut(), |_| panic!("a count"));
             assert_eq!(count, 2);
-            commands.advertise(device, &mut count, plain.as_mut_ptr(), |_| Wish::default());
-            commands.advertise2(device, &mut count, extended.as_mut_ptr(), |_| {
-                Wish::default()
-            });
+            commands.advertise(device, &mut count, plain.as_mut_ptr(), |_| wish);
+            commands.advertise2(device, &mut count, extended.as_mut_ptr(), |_| wish);
         }
         assert_eq!(plain.map(|f| f.queue_count), [1, 3]);
         assert_eq!(

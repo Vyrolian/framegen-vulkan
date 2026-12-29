@@ -44,7 +44,7 @@ With FP16 and a device that [supports Sleet](generation.md#which-model-runs), co
 
 The layer never uses a queue that the game asked for, apart from the submissions inside the game's own present call.
 
-One description per card (`Reservation` in `queues.rs`) says what the game sees of every family and how to select the copy queue. Queue family queries and device creation use the same rules, built from the driver's complete list even if a query asks for fewer families.
+One description per card (`Reservation` in `queues.rs`) says what the game sees of every family and how to select the copy queue. Queue family queries and device creation use the same rules, built from the driver's complete list even if a query asks for fewer families. A card that the profile's `gpu` leaves out keeps the queues that the driver reports.
 
 | Queue | Where it comes from |
 | --- | --- |

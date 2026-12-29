@@ -125,8 +125,6 @@ impl<'a> Reservation<'a> {
         };
         if let Some(copies) = wish.copies {
             this.reserve(copies);
-        } else if mesa(card.vendor) {
-            this.reserve(CopyMode::Compute);
         }
         if wish.hidden_transfer && card.driver == vk::DriverId::MESA_RADV {
             for (shown, family) in this.shown.iter_mut().zip(families) {
@@ -713,6 +711,31 @@ mod tests {
         // Queues that the user turned on stay visible.
         let visible: [_; 4] = shown(&radv(&raw), copies(CopyMode::Compute));
         assert_eq!(visible.map(|f| f.queue_flags), raw.map(|f| f.queue_flags));
+    }
+
+    #[test]
+    fn a_card_that_the_profile_leaves_out_keeps_its_queues() {
+        let raw = families([
+            (QueueFlags::GRAPHICS | QueueFlags::COMPUTE, 1),
+            (QueueFlags::COMPUTE, 4),
+            (QueueFlags::TRANSFER, 1),
+        ]);
+        let card = radv(&raw);
+        let wish = Wish {
+            dma_buf: true,
+            ..Wish::default()
+        };
+        let visible: [_; 3] = shown(&card, wish);
+        assert_eq!(visible.map(|f| f.queue_count), [1, 4, 1]);
+        assert_eq!(visible.map(|f| f.queue_flags), raw.map(|f| f.queue_flags));
+        // Only what our launcher turned on stays hidden.
+        let hidden = Wish {
+            hidden_transfer: true,
+            ..wish
+        };
+        let visible: [_; 3] = shown(&card, hidden);
+        assert_eq!(visible.map(|f| f.queue_count), [1, 4, 1]);
+        assert!(visible[2].queue_flags.is_empty() && !visible[1].queue_flags.is_empty());
     }
 
     #[test]

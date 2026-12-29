@@ -20,6 +20,7 @@ use fgvk_dispatch::{
     private::{Private, Tag, Timeline},
     queues::{Queue, Reservation, Wish},
 };
+use fgvk_policy::profile::CopyMode;
 use std::process::ExitCode;
 
 unsafe fn check_tail(
@@ -101,7 +102,11 @@ unsafe fn probe(
     let application = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(family)
         .queue_priorities(&[1.0])];
-    let plan = Reservation::new(physical, Wish::default()).probe(&application);
+    let wish = Wish {
+        copies: Some(CopyMode::Compute),
+        ..Wish::default()
+    };
+    let plan = Reservation::new(physical, wish).probe(&application);
     if mode != Mode::Inspect {
         if plan.graphics.or(plan.worker).is_none() {
             return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
