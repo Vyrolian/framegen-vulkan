@@ -233,6 +233,30 @@ fn failed_or_abandoned_submission_wakes_waiters_without_advancing() {
 }
 
 #[test]
+fn a_held_image_comes_back_only_when_the_holder_lets_go() {
+    for (result, next) in [
+        (Status::SUCCESS, Ok(0)),
+        (Status::ERROR_DEVICE_LOST, Err(Status::ERROR_DEVICE_LOST)),
+    ] {
+        let ring = Ring::new(2).unwrap();
+        let pending = ring.present(take(&ring)).unwrap();
+        take(&ring);
+        let (status, held) = pending.submit_held(Lane::Copy, |_| result);
+        assert_eq!(status, result);
+        let submitted = u64::from(result == Status::SUCCESS);
+        assert_eq!(ring.submitted(Lane::Copy), submitted);
+        // The copy is submitted, but the image is not free yet.
+        let poll = ring.acquire(0, false, |_| panic!());
+        assert_eq!(poll, Err(next.err().unwrap_or(Status::NOT_READY)));
+        thread::scope(|scope| {
+            let game = scope.spawn(|| ring.acquire(u64::MAX, false, |_| Status::SUCCESS));
+            drop(held);
+            assert_eq!(game.join().unwrap().map(|image| image.index), next);
+        });
+    }
+}
+
+#[test]
 fn concurrent_submits_use_independent_queues_and_publish_only_after_success() {
     let ring = Ring::new(3).unwrap();
     let pending = [Lane::Call, Lane::Private, Lane::Copy]

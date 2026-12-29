@@ -265,19 +265,18 @@ impl Ring {
     // Order a drain or a graphics-to-compute handoff on the private
     // timeline without recycling an application image.
     pub(crate) fn drain_private(&self, signal: impl FnOnce(Stamp) -> Status) -> Status {
-        self.signal(Lane::Private, None, false, signal)
+        self.signal(Lane::Private, None, signal)
     }
 
     /// Advance a lane with work that returns no application image.
     pub(crate) fn order(&self, lane: Lane, signal: impl FnOnce(Stamp) -> Status) -> Status {
-        self.signal(lane, None, false, signal)
+        self.signal(lane, None, signal)
     }
 
     fn signal(
         &self,
         lane: Lane,
         index: Option<u32>,
-        held: bool,
         signal: impl FnOnce(Stamp) -> Status,
     ) -> Status {
         let sequence = &self.submitted[lane as usize];
@@ -296,9 +295,6 @@ impl Ring {
             }
         } else {
             state.error.get_or_insert(status);
-        }
-        if let Some(index) = index.filter(|_| !held) {
-            state.recycle(index);
         }
         self.changed.notify_all();
         status
@@ -333,10 +329,8 @@ impl Pending {
     ///     image.submit(Lane::Copy, |_| ash::vk::Result::SUCCESS);
     /// }
     /// ```
-    pub fn submit(mut self, lane: Lane, signal: impl FnOnce(Stamp) -> Status) -> Status {
-        let status = self.ring.signal(lane, Some(self.index), false, signal);
-        self.resolved = true;
-        status
+    pub fn submit(self, lane: Lane, signal: impl FnOnce(Stamp) -> Status) -> Status {
+        self.submit_held(lane, signal).0
     }
 
     /// Like `submit`, but the application gets the image back only when the
@@ -346,7 +340,7 @@ impl Pending {
         lane: Lane,
         signal: impl FnOnce(Stamp) -> Status,
     ) -> (Status, Held) {
-        let status = self.ring.signal(lane, Some(self.index), true, signal);
+        let status = self.ring.signal(lane, Some(self.index), signal);
         self.resolved = true;
         let ring = Arc::clone(&self.ring);
         let index = self.index;
