@@ -225,18 +225,38 @@ fn queue_query(command: &[u8], extended: bool) -> Proc {
 
 /// What to do with this card's queues. Nothing in here changes while the
 /// process runs, so the queries and device creation agree.
-fn wish(state: &Instance, card: &Physical) -> Wish {
-    let launcher = LAUNCHER.get().is_some();
+fn for_card(state: &Instance, card: &Physical) -> Wish {
+    if LAUNCHER.get().is_none() {
+        // The probes ask for compute without a startup profile.
+        return Wish {
+            copies: Some(CopyMode::Compute),
+            ..Wish::default()
+        };
+    }
+    let profile = state
+        .profiles
+        .as_ref()
+        .filter(|p| p.matches(card.name.as_deref()));
+    wish(
+        profile.map(swapchain::Profiles::copy_queue),
+        surface::compute_output(),
+        surface::direct_output(),
+        swapchain::gamescope(),
+        std::env::var_os("FGVK_RADV_TRANSFER").is_some_and(|v| v == "1"),
+    )
+}
+
+fn wish(
+    profile: Option<CopyMode>,
+    compute: bool,
+    direct: bool,
+    gamescope: bool,
+    hidden_transfer: bool,
+) -> Wish {
     Wish {
-        copies: match &state.profiles {
-            Some(p) if !p.matches(card.name.as_deref()) => None,
-            Some(p) if surface::compute_output() => Some(p.copy_queue()),
-            // Also for the probes, which have no profile here.
-            _ => Some(CopyMode::Compute),
-        },
-        dma_buf: launcher && surface::direct_output() && !swapchain::gamescope(),
-        hidden_transfer: launcher
-            && std::env::var_os("FGVK_RADV_TRANSFER").is_some_and(|v| v == "1"),
+        copies: profile.map(|mode| if compute { mode } else { CopyMode::Compute }),
+        dma_buf: profile.is_some() && direct && !gamescope,
+        hidden_transfer,
     }
 }
 
@@ -250,7 +270,7 @@ unsafe extern "system" fn queue_families(
         // layer, and the application's output is forwarded unchanged.
         unsafe {
             if let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) {
-                let wish = |card: &_| wish(&state, card);
+                let wish = |card: &_| for_card(&state, card);
                 state.commands.advertise(physical, count, data, wish);
             }
         }
@@ -266,7 +286,7 @@ unsafe extern "system" fn queue_families2(
         // SAFETY: as in queue_families.
         unsafe {
             if let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) {
-                let wish = |card: &_| wish(&state, card);
+                let wish = |card: &_| for_card(&state, card);
                 state.commands.advertise2(physical, count, data, wish);
             }
         }
@@ -507,7 +527,7 @@ unsafe extern "system" fn create_device(
             if let Some(profile) = profiles.as_mut() {
                 profile.sleet = sleet;
             }
-            let queues = Reservation::new(&caps, wish(&state, &caps));
+            let queues = Reservation::new(&caps, for_card(&state, &caps));
             if queues.graphics_only {
                 log!("framegen-vulkan: Kepler or Maxwell, using graphics output only");
             }
@@ -689,6 +709,34 @@ unsafe extern "system" fn destroy_device(device: vk::Device, alloc: Alloc<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gamescope_disables_dma_buf_without_changing_the_copy_queue() {
+        for compute in [true, false] {
+            for direct in [true, false] {
+                for gamescope in [true, false] {
+                    let mode = Some(CopyMode::Transfer);
+                    let selected = wish(mode, compute, direct, gamescope, false);
+                    assert_eq!(selected.dma_buf, direct && !gamescope);
+                    assert_eq!(
+                        selected.copies,
+                        if compute {
+                            mode
+                        } else {
+                            Some(CopyMode::Compute)
+                        }
+                    );
+                    assert!(!selected.hidden_transfer);
+
+                    // The launcher can expose a transfer queue even on a
+                    // card that the profile leaves to the game.
+                    let other = wish(None, compute, direct, gamescope, true);
+                    assert_eq!(other.copies, None);
+                    assert!(!other.dma_buf && other.hidden_transfer);
+                }
+            }
+        }
+    }
 
     #[test]
     fn recording_keeps_the_lower_queue_queries_and_submissions() {
