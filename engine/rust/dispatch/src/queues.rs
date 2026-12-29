@@ -34,6 +34,11 @@ pub struct Settings {
     pub nvidia_copy: Option<CopyQueue>,
     /// Full lower family index after checking the Mesa driver and features.
     pub mesa_transfer: Option<u32>,
+    /// The copies above need display images without compression.
+    pub uncompressed: bool,
+    /// Our launcher made the driver offer its transfer queues. The game would
+    /// not see them without it, and does not get to see them with it.
+    pub hidden_transfer: bool,
 }
 
 /// A separate queue for image copies. Presentation stays on compute.
@@ -193,10 +198,9 @@ impl Settings {
         let mut graphics = false;
         let mut compute_done = false;
         for (index, family) in families.into_iter().enumerate() {
-            if self.mesa_transfer == Some(index as u32)
-                && CopyQueue::Transfer.supports(family.queue_flags)
-            {
-                if family.queue_count > 1 {
+            let transfer = CopyQueue::Transfer.supports(family.queue_flags);
+            if transfer && (self.hidden_transfer || self.mesa_transfer == Some(index as u32)) {
+                if family.queue_count > 1 && !self.hidden_transfer {
                     family.queue_count -= 1;
                 } else {
                     // Keep family indices and a legal nonzero count. Leaving
@@ -658,6 +662,53 @@ mod attached_tests {
         assert_eq!(Settings::mesa_family(&protected), None);
         protected[3].queue_flags = transfer | QueueFlags::VIDEO_ENCODE_KHR;
         assert_eq!(Settings::mesa_family(&protected), None);
+    }
+
+    #[test]
+    fn the_game_never_sees_transfer_queues_that_our_launcher_turned_on() {
+        let raw = [
+            (QueueFlags::GRAPHICS | QueueFlags::COMPUTE, 1),
+            (QueueFlags::COMPUTE, 4),
+            (QueueFlags::TRANSFER | QueueFlags::SPARSE_BINDING, 4),
+            (QueueFlags::TRANSFER | QueueFlags::VIDEO_ENCODE_KHR, 1),
+        ]
+        .map(|(queue_flags, queue_count)| Family {
+            queue_flags,
+            queue_count,
+            ..Default::default()
+        });
+        // Also where the layer cannot use the queue itself.
+        for mesa_transfer in [Some(2), None] {
+            let settings = Settings {
+                provisioned: true,
+                worker_requested: true,
+                compute_present: true,
+                hidden_transfer: true,
+                mesa_transfer,
+                ..Default::default()
+            };
+            let mut shown = raw;
+            settings.advertise(AMD, &mut shown);
+            assert_eq!(shown.map(|f| f.queue_count), [1, 3, 4, 1]);
+            let mut flags = raw.map(|f| f.queue_flags);
+            flags[2] = QueueFlags::empty();
+            assert_eq!(shown.map(|f| f.queue_flags), flags);
+            let app = [Request::default().queue_priorities(&[1.0])];
+            assert_eq!(
+                Plan::select(settings, true, &app, &raw, AMD, &[]).copy,
+                mesa_transfer.map(|family| Queue { family, index: 0 })
+            );
+        }
+        // Queues that the user turned on stay visible.
+        let mut shown = raw;
+        Settings {
+            provisioned: true,
+            worker_requested: true,
+            compute_present: true,
+            ..Default::default()
+        }
+        .advertise(AMD, &mut shown);
+        assert_eq!(shown.map(|f| f.queue_flags), raw.map(|f| f.queue_flags));
     }
 
     #[test]

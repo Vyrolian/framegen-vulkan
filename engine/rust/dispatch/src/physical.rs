@@ -34,6 +34,19 @@ pub(crate) enum NvidiaOutput {
     Proprietary,
 }
 
+/// RADV's copy engine leaves the display metadata of a compressed image stale
+/// up to RDNA3, so display images need the control for swapchains there. From
+/// RDNA4 on it reads and writes compressed images itself. Since version 26 the
+/// driver tells these cards apart by not offering any control for them.
+/// `named` are the extensions of COMPRESSION, in that order.
+fn radv_uncompressed(major: u32, named: [bool; 2]) -> Option<bool> {
+    match named {
+        [true, true] => Some(true),
+        [false, false] if major >= 26 => Some(false),
+        _ => None,
+    }
+}
+
 impl Commands {
     /// # Safety
     /// The instance must be live and its lower resolver must return the
@@ -226,30 +239,46 @@ impl Commands {
     }
 
     /// # Safety
-    /// The lower properties and features belong to this live physical device.
-    pub(crate) unsafe fn mesa_copy_available(&self, physical: &Physical) -> bool {
-        if physical.api_version < vk::API_VERSION_1_2 {
+    /// The physical device belongs to this live instance.
+    pub(crate) unsafe fn radv(&self, handle: vk::PhysicalDevice) -> bool {
+        let Some(query) = self.properties else {
             return false;
+        };
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: an unsupported driver property keeps its default value.
+        unsafe { query(handle, &mut props) };
+        driver.driver_id == vk::DriverId::MESA_RADV
+    }
+
+    /// Whether Mesa's transfer queue can copy into display images, and if so
+    /// whether they have to be created without compression.
+    ///
+    /// # Safety
+    /// The lower properties and features belong to this live physical device.
+    pub(crate) unsafe fn mesa_copy(&self, physical: &Physical) -> Option<bool> {
+        if physical.api_version < vk::API_VERSION_1_2 {
+            return None;
         }
         let (Some(props), Some(features)) = (self.properties, self.features) else {
-            return false;
+            return None;
         };
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut device = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: both queries use the physical device from this instance.
         unsafe { props(physical.handle, &mut device) };
+        let version = device.properties.driver_version;
         match (physical.vendor, driver.driver_id) {
             (0x8086, vk::DriverId::INTEL_OPEN_SOURCE_MESA) | (0x10de, vk::DriverId::MESA_NVK) => {
-                return true
+                return Some(false)
             }
             (0x1002, vk::DriverId::MESA_RADV) => (),
-            _ => return false,
+            _ => return None,
         }
-        if !crate::device::COMPRESSION
-            .iter()
-            .all(|n| crate::extensions::has(&physical.extensions, n))
-        {
-            return false;
+        let named =
+            crate::device::COMPRESSION.map(|n| crate::extensions::has(&physical.extensions, n));
+        if !radv_uncompressed(vk::api_version_major(version), named)? {
+            return Some(false);
         }
         let mut cc = vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default();
         let mut ws = vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT::default();
@@ -258,8 +287,9 @@ impl Commands {
             .push_next(&mut ws);
         // SAFETY: feature chain and physical device are live throughout the query.
         unsafe { features(physical.handle, &mut queried) };
-        cc.image_compression_control == vk::TRUE
-            && ws.image_compression_control_swapchain == vk::TRUE
+        (cc.image_compression_control == vk::TRUE
+            && ws.image_compression_control_swapchain == vk::TRUE)
+            .then_some(true)
     }
 
     /// # Safety
@@ -385,6 +415,18 @@ mod tests {
         static OPTIONAL: Cell<bool> = const { Cell::new(true) };
         static CORE_QUERIES: Cell<u32> = const { Cell::new(0) };
         static FAMILY_COUNT: Cell<u32> = const { Cell::new(1) };
+    }
+
+    #[test]
+    fn only_cards_without_any_control_copy_into_compressed_display_images() {
+        // RDNA3 and older: both controls from Mesa 26.2, one before.
+        assert_eq!(radv_uncompressed(26, [true, true]), Some(true));
+        assert_eq!(radv_uncompressed(26, [true, false]), None);
+        assert_eq!(radv_uncompressed(25, [true, false]), None);
+        // RDNA4 has none. An older driver without them can be any card.
+        assert_eq!(radv_uncompressed(26, [false, false]), Some(false));
+        assert_eq!(radv_uncompressed(25, [false, false]), None);
+        assert_eq!(radv_uncompressed(26, [false, true]), None);
     }
 
     unsafe extern "system" fn extensions(

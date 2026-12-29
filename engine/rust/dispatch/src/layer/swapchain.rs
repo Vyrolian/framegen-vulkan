@@ -568,14 +568,14 @@ unsafe extern "system" fn create(
                 // Both feature nodes were enabled on the private device request.
                 let mut cc = vk::ImageCompressionControlEXT::default()
                     .flags(vk::ImageCompressionFlagsEXT::DISABLED);
-                let radv_transfer = factory.as_ref().is_some_and(|f| f.radv_separate_copy());
-                if radv_transfer {
+                let uncompressed = factory.as_ref().is_some_and(|f| f.uncompressed());
+                if uncompressed {
                     adjusted = adjusted.push_next(&mut cc);
                     log!("framegen-vulkan: requested uncompressed lower swapchain");
                 }
                 let result = (state.create)(device, &adjusted, alloc, output);
                 if result != Status::SUCCESS {
-                    if radv_transfer && attempt.retry_compute_copy(result) {
+                    if uncompressed && attempt.retry_compute_copy(result) {
                         log!("framegen-vulkan: uncompressed swapchain rejected ({result:?}), retrying with compute copies");
                         continue;
                     }

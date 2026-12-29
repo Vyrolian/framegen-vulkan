@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 use super::*;
 use crate::{
-    device::{Created, Setup},
+    device::{Attached, Created, Setup, COMPRESSION},
     extensions::SurfaceSupport,
     queues::Settings,
 };
@@ -139,6 +139,23 @@ fn run(
     chain: *const c_void,
     publish: impl FnOnce(Created) -> Status,
 ) -> (Status, Observed) {
+    let settings = Settings {
+        provisioned,
+        compute_present: true,
+        ..Settings::default()
+    };
+    run_on(0x10de, settings, None, extensions, chain, publish)
+}
+
+fn run_on(
+    vendor: u32,
+    settings: Settings,
+    attached: Option<Attached>,
+    extensions: &[&CStr],
+    chain: *const c_void,
+    publish: impl FnOnce(Created) -> Status,
+) -> (Status, Observed) {
+    let provisioned = settings.provisioned;
     let tag = Tag::LOADER_DEVICE_CREATE_INFO;
     let mut link = Link::<DeviceProc> {
         next: ptr::null_mut(),
@@ -193,12 +210,8 @@ fn run(
         parent_create: Some(create),
         physical: vk::PhysicalDevice::from_raw(9),
         active: true,
-        settings: Settings {
-            provisioned,
-            compute_present: true,
-            ..Settings::default()
-        },
-        vendor: 0x10de,
+        settings,
+        vendor,
         families: &families,
         extensions: &available,
         surface: SurfaceSupport {
@@ -212,7 +225,7 @@ fn run(
     // SAFETY: tests pass a null or live feature chain, with a writable loader
     // cursor, original request arrays and matching fake device functions.
     let result = unsafe {
-        setup.create(
+        setup.create_for_route(
             &info,
             ptr::null(),
             &mut output,
@@ -221,6 +234,7 @@ fn run(
                 true
             },
             publish,
+            attached,
         )
     };
     assert_eq!(
@@ -405,5 +419,73 @@ fn honors_upper_maintenance_only_with_name_and_feature() {
             assert_eq!(seen.fetched, [1, 2, 11]);
             assert_eq!(seen.extensions.len(), names.len());
         }
+    }
+}
+
+/// vkd3d-proton enables the control for images on every driver that has it.
+#[test]
+fn games_that_control_their_own_images_keep_the_transfer_copies() {
+    const IMAGE: Tag = Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+    const SWAPCHAIN: Tag = Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT;
+    let node = |on| {
+        vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default()
+            .image_compression_control(on)
+    };
+    let (on, off) = (node(true), node(false));
+    let [image, swapchain] = COMPRESSION;
+    let none: *const vk::PhysicalDeviceImageCompressionControlFeaturesEXT<'_> = ptr::null();
+    // Whether the card needs the control, the game's own extension and node,
+    // and whether the copy queue stays.
+    for (uncompressed, own, chain, copies) in [
+        (true, None, none, true),
+        (true, Some(image), &raw const on, true),
+        (true, Some(image), none, true),
+        (true, Some(image), &raw const off, false),
+        (true, Some(swapchain), none, false),
+        (false, None, none, true),
+    ] {
+        let settings = Settings {
+            provisioned: true,
+            worker_requested: true,
+            compute_present: true,
+            mesa_transfer: Some(1),
+            uncompressed,
+            ..Settings::default()
+        };
+        let attached = Attached {
+            fp16: false,
+            sleet: None,
+            host_query_reset: false,
+            native_fallback: false,
+        };
+        let names: Vec<_> = [c"VK_KHR_swapchain"].into_iter().chain(own).collect();
+        let (status, seen) = run_on(
+            0x1002,
+            settings,
+            Some(attached),
+            &names,
+            chain.cast(),
+            |created| {
+                assert_eq!(created.uncompressed, uncompressed && copies);
+                assert_eq!(created.queues.unwrap().copy.is_some(), copies);
+                Status::SUCCESS
+            },
+        );
+        assert_eq!(status, Status::SUCCESS);
+        let used = usize::from(uncompressed && copies);
+        let nodes = |tag| seen.nodes.iter().filter(|t| **t == tag).count();
+        let named = |name: &CStr| {
+            seen.extensions
+                .iter()
+                .filter(|n| n.as_c_str() == name)
+                .count()
+        };
+        assert_eq!(nodes(SWAPCHAIN), used);
+        assert_eq!(nodes(IMAGE), used.max(usize::from(!chain.is_null())));
+        assert_eq!(named(image), used.max(usize::from(own == Some(image))));
+        assert_eq!(
+            named(swapchain),
+            used.max(usize::from(own == Some(swapchain)))
+        );
     }
 }

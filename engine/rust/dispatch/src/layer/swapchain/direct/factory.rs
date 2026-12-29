@@ -236,14 +236,18 @@ pub(in crate::layer::swapchain) struct Factory {
     pub(in crate::layer::swapchain) private: Arc<Private>,
     pub(super) deferred: bool,
     pub(super) independent: bool,
+    /// The device can create display images without compression.
+    pub(super) uncompressed: bool,
     pub(super) group_size: Option<usize>,
     pub(super) backend: Option<generation::Setup>,
     pub(super) layouts: Arc<Layouts>,
 }
 
 impl Factory {
-    pub(in crate::layer::swapchain) fn radv_separate_copy(&self) -> bool {
-        self.families.separate_copy() && self.support.radv()
+    /// Copies on RADV's transfer queue need display images without compression
+    /// on cards where the device was created with the control for it.
+    pub(in crate::layer::swapchain) fn uncompressed(&self) -> bool {
+        self.families.separate_copy() && self.uncompressed
     }
 
     pub(in crate::layer::swapchain) unsafe fn new(
@@ -366,6 +370,7 @@ impl Factory {
                 set_data: lower.set_data,
                 private,
                 independent,
+                uncompressed: created.uncompressed,
                 deferred: independent
                     || std::env::var("FGVK_RUST_PROBE_WORKER").as_deref() == Ok("1"),
                 layouts,

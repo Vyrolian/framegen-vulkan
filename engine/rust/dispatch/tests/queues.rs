@@ -20,6 +20,8 @@ const ENABLED: Settings = Settings {
     nvidia_copy: None,
     nvidia_graphics: false,
     mesa_transfer: None,
+    uncompressed: false,
+    hidden_transfer: false,
 };
 
 fn family(flags: QueueFlags, count: u32) -> Family {

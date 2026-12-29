@@ -40,22 +40,45 @@ struct Timing {
     relative: vk::Bool32,
 }
 
+/// What the application does with image compression control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Compression {
+    /// Nothing. Both nodes can be added.
+    Unused,
+    /// It enabled the control for its own images, like vkd3d-proton always
+    /// does. The one for swapchains can still be added.
+    Images,
+    /// It may set the compression of its swapchain, or left the feature off.
+    Swapchain,
+}
+
 /// # Safety
 /// The chain must be a valid, acyclic VkDeviceCreateInfo chain.
-pub(crate) unsafe fn compression_requested(head: *const c_void) -> bool {
+pub(crate) unsafe fn compression(head: *const c_void) -> Compression {
+    let mut found = Compression::Unused;
     let mut node = head.cast::<Header>();
-    // SAFETY: every node starts with the common header.
-    while let Some(header) = unsafe { node.as_ref() } {
-        if matches!(
-            header.s_type,
-            Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT
-                | Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT
-        ) {
-            return true;
+    // SAFETY: every node starts with the common header, and its tag fixes
+    // the type.
+    unsafe {
+        while let Some(header) = node.as_ref() {
+            match header.s_type {
+                Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT => {
+                    let image =
+                        &*node.cast::<vk::PhysicalDeviceImageCompressionControlFeaturesEXT<'_>>();
+                    if image.image_compression_control != vk::TRUE {
+                        return Compression::Swapchain;
+                    }
+                    found = Compression::Images;
+                }
+                Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT => {
+                    return Compression::Swapchain;
+                }
+                _ => {}
+            }
+            node = header.p_next;
         }
-        node = header.p_next;
     }
-    false
+    found
 }
 
 /// Whether the application enabled presents at absolute times.
@@ -400,20 +423,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compression_control_nodes_are_reserved_even_if_the_game_left_the_bit_off() {
-        let mut core = Core::default();
-        let mut image = vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default();
-        let mut swapchain =
-            vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT::default();
-        // SAFETY: every node remains live through the checks.
-        unsafe {
-            assert!(!compression_requested(ptr::null()));
-            let app = vk::DeviceCreateInfo::default()
-                .push_next(&mut image)
-                .push_next(&mut core);
-            assert!(compression_requested(app.p_next));
-            let app = vk::DeviceCreateInfo::default().push_next(&mut swapchain);
-            assert!(compression_requested(app.p_next));
+    fn only_control_over_the_swapchain_belongs_to_the_game() {
+        for (image, swapchain, expected) in [
+            (None, false, Compression::Unused),
+            (Some(true), false, Compression::Images),
+            (Some(false), false, Compression::Swapchain),
+            (None, true, Compression::Swapchain),
+            (Some(true), true, Compression::Swapchain),
+        ] {
+            let mut core = Core::default();
+            let mut ws = vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT::default();
+            let mut cc = vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default()
+                .image_compression_control(image == Some(true));
+            let mut app = vk::DeviceCreateInfo::default();
+            if swapchain {
+                app = app.push_next(&mut ws);
+            }
+            if image.is_some() {
+                app = app.push_next(&mut cc);
+            }
+            let app = app.push_next(&mut core);
+            // SAFETY: every node remains live through the check.
+            assert_eq!(unsafe { compression(app.p_next) }, expected);
         }
     }
 

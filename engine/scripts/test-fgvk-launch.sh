@@ -922,7 +922,11 @@ cp "$launcher" "$check_prefix/libexec/framegen-vulkan/fgvk-launch"
 cat > "$check_prefix/libexec/framegen-vulkan/fgvk-cli" <<'EOF'
 #!/usr/bin/env bash
 printf '%s|' "$@" > "$CHECK_ROOT/asked"
-printf 'my "profile"\nfirst line\nsecond line\n'
+if [[ -n "${CHECK_REPORT:-}" ]]; then
+    printf '%s\n' "$CHECK_REPORT"
+else
+    printf 'my "profile"\nfirst line\nsecond line\n'
+fi
 exit "$CHECK_STATUS"
 EOF
 cat > "$check_prefix/bin/fgvk" <<'EOF'
@@ -949,6 +953,25 @@ for status in 0 1 127; do
 done
 check_launch CHECK_STATUS=3 DISABLE_FGVK=1 "$check_helper" touch "$test_root/started"
 [[ -e "$test_root/started" && ! -e "$test_root/asked" ]] || fail "a disabled launch was checked"
+
+# RADV's transfer queue is added once, beside the user's own flags. The renderer
+# only learns about it, and hides it from the game, if the launcher added it.
+radv_case() {
+    local report="$1" given="$2" expected="$3" actual
+    local -a flags=(-u RADV_EXPERIMENTAL)
+    [[ "$given" == unset ]] || flags=("RADV_EXPERIMENTAL=$given")
+    actual="$(env -u DISABLE_FGVK -u FGVK_RADV_TRANSFER "${flags[@]}" CHECK_ROOT="$test_root" CHECK_STATUS=0 \
+        CHECK_REPORT="$report" "$check_helper" \
+        bash -c 'printf "%s|%s" "${RADV_EXPERIMENTAL-unset}" "${FGVK_RADV_TRANSFER-unset}"')"
+    [[ "$actual" == "$expected" ]] || fail "RADV flags '$given' after '$report' became $actual"
+}
+radv_case radv-transfer unset 'transfer_queue|1'
+radv_case radv-transfer hic 'hic,transfer_queue|1'
+radv_case radv-transfer transfer_queue 'transfer_queue|unset'
+radv_case radv-transfer hic,transfer_queue,other 'hic,transfer_queue,other|unset'
+radv_case compute hic 'hic|unset'
+radv_case compute unset 'unset|unset'
+rm -f "$test_root/asked"
 
 # NVIDIA's presentation layer: with its own variable set, the driver's manifest is
 # linked into a directory of its own, and framegen-vulkan becomes an explicit layer

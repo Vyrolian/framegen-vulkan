@@ -715,10 +715,15 @@ fgvk_check_launch() {
     report="$(env -u LD_PRELOAD "$directory/fgvk-cli" check-launch "$@" 2> /dev/null)" || status=$?
     # RADV reads its flags during driver initialization. Keep the user's
     # flags intact and leave compute-only launches and other profiles alone.
+    # FGVK_RADV_TRANSFER tells the renderer that the game did not ask for the
+    # queue, which it then hides from it.
     if ((status == 0)) && [[ "$report" == radv-transfer ]]; then
         case ",${RADV_EXPERIMENTAL:-}," in
             *,transfer_queue,*) ;;
-            *) export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL:+$RADV_EXPERIMENTAL,}transfer_queue" ;;
+            *)
+                export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL:+$RADV_EXPERIMENTAL,}transfer_queue"
+                export FGVK_RADV_TRANSFER=1
+                ;;
         esac
     fi
     ((status == 3)) || return 0

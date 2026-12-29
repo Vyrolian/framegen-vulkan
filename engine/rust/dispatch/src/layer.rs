@@ -232,6 +232,11 @@ unsafe fn queue_settings(state: &Instance, physical: vk::PhysicalDevice) -> Sett
         dma_buf: LAUNCHER.get().is_some() && surface::direct_output(),
         ..Settings::default()
     };
+    // Whatever happens below, also on a card without a profile.
+    settings.hidden_transfer = LAUNCHER.get().is_some()
+        && std::env::var_os("FGVK_RADV_TRANSFER").is_some_and(|v| v == "1")
+        // SAFETY: this is the physical device of the instance.
+        && unsafe { state.commands.radv(physical) };
     let Some(profiles) = &state.profiles else {
         return settings;
     };
@@ -267,10 +272,11 @@ unsafe fn queue_settings(state: &Instance, physical: vk::PhysicalDevice) -> Sett
             settings.nvidia_copy = CopyQueue::nvidia(mode);
         } else if state.independent && LAUNCHER.get().is_some() && mode.mesa_transfer() {
             if let Ok(caps) = state.commands.inspect(physical) {
-                if profiles.matches(caps.name.as_deref())
-                    && state.commands.mesa_copy_available(&caps)
-                {
-                    settings.mesa_transfer = Settings::mesa_family(&caps.families);
+                if profiles.matches(caps.name.as_deref()) {
+                    if let Some(uncompressed) = state.commands.mesa_copy(&caps) {
+                        settings.mesa_transfer = Settings::mesa_family(&caps.families);
+                        settings.uncompressed = uncompressed;
+                    }
                 }
             }
         }

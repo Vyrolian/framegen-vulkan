@@ -47,6 +47,7 @@ impl Created {
             reflex: false,
             timed: false,
             host_query_reset: false,
+            uncompressed: false,
             queues: None,
         }
     }
@@ -69,6 +70,8 @@ pub struct Created {
     pub timed: bool,
     /// The dedicated transfer queue can use host resets for copy timings.
     pub host_query_reset: bool,
+    /// The control for swapchains without compression is enabled.
+    pub uncompressed: bool,
     /// Absent on native and compute-only devices.
     pub queues: Option<Queues>,
 }
@@ -256,18 +259,19 @@ impl Setup<'_> {
             } else {
                 plan
             };
-            // Leave application compression settings alone. A game enabling
-            // these extensions can also supply its own swapchain control node.
+            // Leave the game's compression settings alone. With the control
+            // for swapchains it can supply a node for its own swapchain.
             let radv_transfer = self.vendor == 0x1002 && self.settings.mesa_transfer.is_some();
-            if radv_transfer
-                && (attached.is_none()
-                    || COMPRESSION.iter().any(|name| names.has(name))
-                    // SAFETY: the creation chain is valid for this call.
-                    || unsafe { features::compression_requested(request.p_next) })
+            let controls = radv_transfer && self.settings.uncompressed;
+            // SAFETY: the creation chain is valid for this call.
+            let game = unsafe { features::compression(request.p_next) };
+            let taken = names.has(COMPRESSION[1]) || game == features::Compression::Swapchain;
+            if ((radv_transfer && attached.is_none()) || (controls && taken))
+                && plan.copy.take().is_some()
             {
-                plan.copy = None;
+                log!("framegen-vulkan: the game controls display compression, copying on compute");
             }
-            let use_controls = radv_transfer && plan.copy.is_some();
+            let use_controls = controls && plan.copy.is_some();
             let maintenance = self.surface.device_maintenance(
                 presentation && self.settings.provisioned,
                 self.extensions,
@@ -334,7 +338,10 @@ impl Setup<'_> {
                             )
                             .image_compression_control_swapchain(true);
                         if use_controls {
-                            prepared = prepared.push_next(&mut cc).push_next(&mut ws);
+                            if game == features::Compression::Unused {
+                                prepared = prepared.push_next(&mut cc);
+                            }
+                            prepared = prepared.push_next(&mut ws);
                         }
                         let create = |info: *const vk::DeviceCreateInfo<'_>| {
                             link.create(self.physical, info, allocator, output, |device| {
@@ -351,6 +358,7 @@ impl Setup<'_> {
                                     timeline: enabled.timeline,
                                     maintenance: maintenance_named && enabled.maintenance,
                                     host_query_reset: enabled.host_query_reset,
+                                    uncompressed: use_controls,
                                     reflex,
                                     timed,
                                     queues,
