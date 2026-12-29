@@ -31,7 +31,7 @@ Installing framegen-vulkan does not activate it for every game. A standalone nat
     multiplier = 2
     allow_fp16 = false
 
-2. Enable Frame Generation in the profile. If you use Lossless Scaling and automatic discovery fails, set dll to your Lossless.dll path. Settings that need a restart take effect the next time the game starts.
+2. Enable Frame Generation in the profile. If you use Lossless Scaling, set dll to your Lossless.dll path. Settings that need a restart take effect the next time the game starts.
 3. Check the file with ~/.local/bin/fgvk cli validate.
 
 Run ~/.local/bin/fgvk with no arguments to open the settings window. It edits the same conf.toml file.
@@ -51,7 +51,7 @@ Flatpak games, launchers, and emulators require the matching framegen-vulkan run
 Update
 ------
 
-Download and fully extract the newer framegen-vulkan archive, close games using framegen-vulkan, and run ./install from the extracted folder. The installer replaces only the managed payload and preserves your profiles and settings.
+Download and fully extract the newer framegen-vulkan archive, close games using framegen-vulkan, and run ./install from the extracted folder. The installer replaces only the managed payload and preserves your profiles and settings. If you changed one of its files, your version stays beside the new one with .saved-1 or a higher number at the end of its name.
 
 The complete payload is verified and staged before any installed file is replaced. If a later update step fails, the installer restores the previous files and selected Renderer version. Check destination permissions and available disk space before retrying; do not run the user-local installer with sudo. If restoration also fails, the installer reports where it retained recovery backups.
 
@@ -64,7 +64,7 @@ Run:
 
 The first confirmation removes the managed native Renderer while preserving modified files and your profiles. Shared Flatpak runtime extensions remain installed.
 
-The uninstaller then separately asks whether to remove profiles, settings, and diagnostics from ~/.config/framegen-vulkan. Declining keeps them for a later installation. Accepting permanently removes that directory and its contents.
+The uninstaller then separately asks whether to remove profiles, settings, and diagnostics from ~/.config/framegen-vulkan. Declining keeps them for a later installation. Accepting permanently removes them. Your own themes and other files in that directory stay.
 
 Documentation and support
 -------------------------

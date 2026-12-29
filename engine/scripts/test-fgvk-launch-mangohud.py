@@ -54,6 +54,15 @@ class MangoHudLauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
+    def test_an_unknown_value_never_stops_the_game(self):
+        self.manifest("64")
+        for value in ("yes", "2", "true"):
+            result = self.run_launcher("/usr/bin/env", MANGOHUD=value)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"MANGOHUD={value} does not turn MangoHud on", result.stderr)
+            self.assertNotIn(f"MANGOHUD={value}", result.stdout.splitlines())
+            self.assertIn("DISABLE_MANGOHUD=1", result.stdout.splitlines())
+
     def test_native_order_for_both_architectures(self):
         for bits in ("64", "32"):
             with self.subTest(bits=bits):
@@ -150,12 +159,6 @@ class MangoHudLauncherTests(unittest.TestCase):
         for result in results:
             self.assertEqual(result.get("MANGOHUD"), "1")
         self.assertEqual(len(list(self.private.iterdir())), 2)
-
-    def test_invalid_mangohud_request_fails_before_game_exec(self):
-        for options in ({"MANGOHUD": "yes"},):
-            result = self.run_launcher("/usr/bin/env", **options)
-            self.assertEqual(result.returncode, 2)
-            self.assertEqual(result.stdout, "")
 
 
 if __name__ == "__main__":

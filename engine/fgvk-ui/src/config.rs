@@ -906,12 +906,19 @@ pub(crate) fn replace_file(target: &Path, text: &str) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     };
-    file.write_all(text.as_bytes())?;
-    if let Some(permissions) = permissions {
-        file.set_permissions(permissions)?;
+    let mut fill = || {
+        file.write_all(text.as_bytes())?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()?;
+        fs::rename(&tmp, target)
+    };
+    if let Err(error) = fill() {
+        // Created above, under a name of its own.
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
-    file.sync_all()?;
-    fs::rename(tmp, target)?;
     if let Some(handle) = target.parent().and_then(|dir| File::open(dir).ok()) {
         let _ = handle.sync_all();
     }
@@ -1629,6 +1636,22 @@ mod tests {
         let saved = fs::read_to_string(&path).expect("read back");
         assert!(saved.contains("multiplier = 5"));
         assert!(!dir.join("conf.toml.tmp").exists(), "no .tmp left behind");
+    }
+
+    #[test]
+    fn failed_save_leaves_no_tmp_file_behind() {
+        let dir = temp_dir("failed-save");
+        // A folder with something in it cannot be replaced by a file.
+        let target = dir.join(FILE_NAME);
+        fs::create_dir(&target).expect("write fixture");
+        fs::write(target.join("kept"), "mine").expect("write fixture");
+        assert!(replace_file(&target, BASE).is_err());
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(left, [target.clone()]);
+        assert_eq!(fs::read_to_string(target.join("kept")).unwrap(), "mine");
     }
 
     #[test]

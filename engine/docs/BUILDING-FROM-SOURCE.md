@@ -42,7 +42,7 @@ A package contains the renderer from `engine/rust`, built by [`build-release.sh`
 | Standalone Renderer archive | `engine/scripts/package-local.sh` | Tests and packages the host Renderer payload; does not publish |
 | Complete local Renderer release-shaped set | `engine/scripts/package-local-release.sh` | Builds the host archive, Flatpak archive, verified Arch package, and `SHA256SUMS` natively without changing release pins or publishing; Linux only |
 | Complete local release candidate | `engine/scripts/package-local-release.sh`, then `scripts/check-release-candidate.sh` with the host and Flatpak archives from `engine/out/` | Builds once from a clean pushed commit and checks the existing complete archives without a CI rebuild or installation |
-| Public release | `scripts/publish-release.sh X.Y.Z` from the repository root | Publishes framegen-vulkan, records its checksums in `engine/renderer-release.json`, and synchronizes the Arch recipe |
+| Public release | Push the tag `vX.Y.Z` | The `release-build` workflow builds, checks and publishes the zip with the host and Flatpak archives |
 
 `package-local-release.sh` writes under `engine/out/` and synchronizes a disposable Arch recipe. The complete local archives serve as release candidates. Publication separately applies version and pin commits and rebuilds public assets.
 

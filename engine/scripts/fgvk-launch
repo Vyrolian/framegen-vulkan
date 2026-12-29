@@ -448,10 +448,14 @@ fgvk_configure_layer_policy() {
     if [[ "${ENABLE_VKBASALT:-0}" != 0 ]]; then
         echo "fgvk-launch: vkBasalt is no longer bundled; ENABLE_VKBASALT ignored." >&2
     fi
+    # MangoHud's own layer starts with 1 and with nothing else.
     fgvk_mangohud_requested="${MANGOHUD:-0}"
     case "$fgvk_mangohud_requested" in
         0|1) ;;
-        *) echo "framegen-vulkan: MANGOHUD must be 0 or 1." >&2; exit 2 ;;
+        *)
+            echo "framegen-vulkan: MANGOHUD=$fgvk_mangohud_requested does not turn MangoHud on, use MANGOHUD=1." >&2
+            fgvk_mangohud_requested=0
+            ;;
     esac
     unset MANGOHUD
     export DISABLE_MANGOHUD=1
@@ -493,6 +497,12 @@ fgvk_resolve_manifest_paths() {
     fgvk_launcher_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
     fgvk_install_prefix="$(cd -- "$fgvk_launcher_dir/../.." && pwd -P)"
     fgvk_data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+    # The data directory can lie behind a link, as with a /home that is one. What
+    # the launcher makes inside it must not.
+    fgvk_stage_home="$fgvk_data_home"
+    if [[ "$fgvk_data_home" == /* ]]; then
+        fgvk_stage_home="$(readlink -m -- "$fgvk_data_home")" || fgvk_stage_home="$fgvk_data_home"
+    fi
     if [[ ${FGVK_RENDERER:-} == rust ]]; then
         fgvk_implicit_layer_path="$fgvk_install_prefix/share/framegen-vulkan/rust/implicit_layer.d"
         if [[ ! -r "$fgvk_implicit_layer_path/VkLayer_FGVK_rust.json" ||
@@ -589,10 +599,10 @@ fgvk_configure_mangohud() {
 # FGVK_GAMESCOPE=0 has already exec'd the game unchanged above.
 fgvk_configure_gamescope() {
     [[ "${ENABLE_GAMESCOPE_WSI:-}" == 1 && "${DISABLE_GAMESCOPE_WSI:-}" != 1 ]] || return 0
-    local directory="$fgvk_data_home/framegen-vulkan/gamescope-wsi/explicit_layer.d"
+    local directory="$fgvk_stage_home/framegen-vulkan/gamescope-wsi/explicit_layer.d"
     local manifest name joined="" chain
     local -a names=() found
-    fgvk_gamescope_wsi_retire "$fgvk_data_home/framegen-vulkan/gamescope-wsi/implicit_layer.d"
+    fgvk_gamescope_wsi_retire "$fgvk_stage_home/framegen-vulkan/gamescope-wsi/implicit_layer.d"
     mapfile -t found < <(fgvk_gamescope_wsi_manifests)
     fgvk_gamescope_wsi_stage "$directory" "${found[@]}" || return 0
 
@@ -629,7 +639,7 @@ fgvk_configure_gamescope() {
 # puts explicit layers below implicit ones, and only below that layer does it see
 # every image. FGVK_WATCH=1 makes it record them and change nothing.
 fgvk_configure_nvidia_present() {
-    local directory="$fgvk_data_home/framegen-vulkan/nvidia-present/implicit_layer.d"
+    local directory="$fgvk_stage_home/framegen-vulkan/nvidia-present/implicit_layer.d"
     local base manifest="" content="" name value
     local switch='"enable_environment"[[:space:]]*:[[:space:]]*\{[[:space:]]*"([A-Za-z_][A-Za-z0-9_]*)"[[:space:]]*:[[:space:]]*"([^"]+)"'
     while IFS= read -r base; do
@@ -808,6 +818,6 @@ fi
 fgvk_enable_renderer
 unset fgvk_renderer_layer
 unset fgvk_settings fgvk_mangohud_requested
-unset fgvk_implicit_layer_path fgvk_data_home fgvk_flatpak_launch
+unset fgvk_implicit_layer_path fgvk_data_home fgvk_stage_home fgvk_flatpak_launch
 
 exec "$@"

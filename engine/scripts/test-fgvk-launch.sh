@@ -528,6 +528,22 @@ run_gamescope_wsi_cases() {
         fail "a gamescope WSI directory was created under a path with ':'"
     fi
 
+    # The data directory itself can lie behind a link, but nothing below it.
+    mkdir -p "$gamescope_wsi_root/real-data"
+    ln -s real-data "$gamescope_wsi_root/linked-data"
+    linked_dir="$gamescope_wsi_root/real-data/framegen-vulkan/gamescope-wsi/explicit_layer.d"
+    gamescope_wsi_expect "data directory behind a link" \
+        "$(gamescope_wsi_values "$private_dir" "$linked_dir" "$name64")" \
+        "framegen-vulkan: gamescope WSI layer kept: $linked_dir -> $kept" \
+        ENABLE_GAMESCOPE_WSI=1 XDG_DATA_HOME="$gamescope_wsi_root/linked-data"
+    mkdir -p "$gamescope_wsi_root/inner-link" "$gamescope_wsi_root/elsewhere"
+    ln -s ../elsewhere "$gamescope_wsi_root/inner-link/framegen-vulkan"
+    gamescope_wsi_expect "link below the data directory" \
+        "$(gamescope_wsi_values "$private_dir" unset unset)" \
+        "framegen-vulkan: gamescope WSI layer not kept: directory must be an absolute path without ':' or a newline: $gamescope_wsi_root/inner-link/framegen-vulkan/gamescope-wsi/explicit_layer.d" \
+        ENABLE_GAMESCOPE_WSI=1 XDG_DATA_HOME="$gamescope_wsi_root/inner-link"
+    [[ -z "$(ls -A "$gamescope_wsi_root/elsewhere")" ]] || fail "the launcher wrote through a link"
+
     # A relative data directory would depend on the working directory, so nothing is created.
     relative_cwd="$gamescope_wsi_root/relative-cwd"
     mkdir -p "$relative_cwd"

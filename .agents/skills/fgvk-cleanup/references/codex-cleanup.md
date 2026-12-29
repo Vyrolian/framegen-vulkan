@@ -14,12 +14,10 @@ Include task-private virtual environments and experiment sandboxes referenced by
 
 For managed worktrees, inspect attachments, status, untracked/ignored inputs, unique commits, and active consumers. Use supported lifecycle tools only for worktrees they can manage. Account for retained recovery snapshots. Do not bypass ownership restrictions by removing checkout directories directly. Archiving the current chat or deleting the current checkout is outside this skill.
 
-## Delete after approval
+## What the user has to know before deleting
 
-The official [Codex app-server documentation](https://learn.chatgpt.com/docs/app-server#delete-a-thread) documents `thread/delete` with `params: {"threadId": "..."}`. It removes persisted rollouts and metadata **and spawned descendants**. Include the full descendant set in the report and approval. Protect running, current, pinned, unrelated, or still-needed descendants; do not delete their ancestor if any would be affected. A loaded-thread query on a new connection does not prove inactivity on the desktop's existing server.
+The agent deletes no threads. The user deletes them in the app, so tell them what goes with each one: the official [Codex app-server documentation](https://learn.chatgpt.com/docs/app-server#delete-a-thread) says that deleting a thread removes its persisted rollouts and metadata **and spawned descendants**. Include the full descendant set in the report. Leave out a thread if any descendant is running, current, pinned, unrelated, or still needed.
 
-Use an available supported delete tool/app UI or a documented app-server connection supported by the installed version. Inspect current capabilities/schema/help first. If permanent deletion is unavailable, mark the rows unavailable and exclude them from actionable savings. Do not improvise SQLite deletes, remove rollouts behind the app's back, or start a second writer against the same store without documented support. Complete independently approved repository cleanup and report unresolved chat cleanup plainly.
+[Archiving](https://learn.chatgpt.com/docs/app-server#archive-a-thread) keeps the conversation data and frees nothing.
 
-`thread/archive` and `set_thread_archived` retain conversation data. They do not implement permanent deletion or free the rollout's space. Official reference: [archive semantics](https://learn.chatgpt.com/docs/app-server#archive-a-thread).
-
-After supported deletion, verify the targeted IDs and rollouts are gone. Do not assume attachments, images, visualizations, snapshots, or SQLite files also shrank. Re-inventory residual files and remove only separately approved, now-unreferenced paths. Never vacuum/remove live shared databases, WAL files, locks, or global logs to pursue extra savings. Measure filesystem changes and report partial outcomes accurately.
+After the user has deleted threads, do not assume that attachments, images, visualizations, snapshots, or SQLite files also shrank. Measure again and list what is left.

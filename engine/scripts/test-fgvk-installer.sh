@@ -108,10 +108,20 @@ printf '%s\n' '#!/usr/bin/env bash' 'exit 42' > "$package_root/libexec/framegen-
 chmod 0755 "$package_root/libexec/framegen-vulkan/fgvk-cli"
 write_manifest
 
+# An update keeps what the user changed, beside the new file.
+printf '%s\n' 'my launcher' > "$install_prefix/bin/fgvk"
+printf '%s\n' 'older copy' > "$install_prefix/bin/fgvk.saved-1"
 FGVK_INSTALL_PREFIX="$install_prefix" \
 XDG_CONFIG_HOME="$config_home" \
 FGVK_INSTALLER_ASSUME_YES=1 \
-"$package_root/install" --install >/dev/null
+"$package_root/install" --install >/dev/null 2> "$test_root/update-notice"
+
+cmp -s "$package_root/bin/fgvk" "$install_prefix/bin/fgvk" || fail "update did not replace a changed file"
+[[ "$(cat "$install_prefix/bin/fgvk.saved-2")" == 'my launcher' ]] || fail "update lost a changed file"
+[[ "$(cat "$install_prefix/bin/fgvk.saved-1")" == 'older copy' ]] || fail "update replaced an older saved file"
+grep -Fq "$install_prefix/bin/fgvk.saved-2" "$test_root/update-notice" || fail "update did not name the saved file"
+[[ "$(find "$install_prefix" -name '*.saved-*' | wc -l)" == 2 ]] || fail "update saved files that nobody changed"
+rm -f -- "$install_prefix/bin/fgvk.saved-1" "$install_prefix/bin/fgvk.saved-2"
 
 grep -Fq 'exit 42' "$install_prefix/libexec/framegen-vulkan/fgvk-cli" || fail "update did not replace the CLI"
 [[ ! -e "$install_prefix/bin/fgvk-cli" ]] || fail "update left the legacy CLI on PATH"
@@ -268,6 +278,7 @@ mkdir -p "$purge_config_home/framegen-vulkan"
 printf '%s\n' 'version = 2' > "$purge_config_home/framegen-vulkan/conf.toml"
 printf '%s\n' 'private diagnostics' > \
     "$purge_config_home/framegen-vulkan/present-diagnostics.log"
+printf '%s\n' 'cut off' > "$purge_config_home/framegen-vulkan/conf.toml.4711.3.tmp"
 FGVK_INSTALL_PREFIX="$purge_prefix" \
 XDG_CONFIG_HOME="$purge_config_home" \
 "$purge_prefix/libexec/framegen-vulkan/fgvk-installer" --uninstall --purge-configuration >/dev/null

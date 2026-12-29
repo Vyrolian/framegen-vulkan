@@ -1,11 +1,11 @@
 ---
 name: fgvk-cleanup
-description: Analyze and reclaim disposable framegen-vulkan storage after releases across the repositories under ~/fgvk and related Codex archived chats, worktrees, generated assets, and temporary test or experiment environments. Report estimated savings and what will be kept, then require confirmation before deletion. Preserve Flatpak caches and regularly used build and release tooling.
+description: Find disposable framegen-vulkan storage after releases across the repositories under ~/fgvk and related Codex archived chats, worktrees, generated assets, and temporary test or experiment environments. Report estimated savings, exact paths and what will be kept. The user deletes. Preserve Flatpak caches and regularly used build and release tooling.
 ---
 
 # framegen-vulkan cleanup
 
-Free space from completed builds, packages, investigations, and unused Codex material while retaining the inputs and tools needed for future builds and releases. The usual use is after a release: **there is no age cutoff; recent completed output is eligible too. Show the concrete cleanup report and wait for the user's explicit confirmation before deleting anything.** A report-only request ends after the report.
+Find what can go from completed builds, packages, investigations, and unused Codex material while retaining the inputs and tools needed for future builds and releases. The usual use is after a release: **there is no age cutoff; recent completed output is eligible too. The result is a concrete cleanup report. Delete nothing: the user does that.**
 
 Cleaning test leftovers is a primary purpose of this skill. Explicitly inspect completed, failed, and abandoned test runs, generated test binaries and sanitizer builds, coverage, logs, screenshots, rendered comparisons, reports, temporary fixtures, and disposable test environments. Include recent results too. Preserve test source, canonical fixtures/baselines, shared tooling and caches, and files still in use; do not retain completed generated results merely because they are test evidence.
 
@@ -53,14 +53,17 @@ Present a concise report containing:
 - Unresolved opportunities and sizes, excluded from the proposed total; explain why and what removal would lose.
 - Expected rebuild cost, estimation limits, and free space on affected filesystems before cleanup.
 
-Ask whether to proceed with that exact removal set. Explain that the pause implements the user's explicit report-before-deletion requirement and link this `SKILL.md`. Silence, a timeout, or the initial invocation is not confirmation. Keep the report and plan for the continuation; never run deletion in the same tool call as the question.
+Keep the report and plan for a later measurement.
 
-## Clean the approved set
+## Hand the list over
 
-1. Match confirmation to the reported paths and thread IDs. Excluding items needs no new approval. Adding items or changing a deletion's consequences requires an updated report and confirmation for that change.
-2. Recheck Git state, process activity, thread status, path identities, nested repositories, mounts, protected descendants, and references. Re-run measurement and compare fingerprints for proposed removals. Skip changed or newly active items and report them; do not expand the plan or kill builds to free space. Check proposed directories for untracked source, licensed inputs, SDKs, or dependencies missed during classification.
-3. Delete only approved, revalidated paths with literal arguments or argument arrays, without following symlinks or crossing mounts. For managed environments, use the owner's exact environment prefix/resource ID and verify attached storage separately. Use an owning cleanup command only if its exact scope matches the plan. Do not use broad globs, `git clean -fdx`, resets, global environment/package-cache purges, Flatpak pruning, or framegen-vulkan cache-prune scripts' `--confirm` modes. Never delete all of `engine/build`. Ordinary execution permissions still apply.
-4. Delete approved Codex threads through a supported interface, following the Codex procedure. Verify cascades stay inside the approved set. Remove unused associated files only when separately inventoried and approved. Archiving a chat is not deletion, and worktree archival may retain a recovery snapshot; count only measured reclaimed bytes.
-5. Re-measure affected filesystems, verify protected caches/tooling and Git source state remain intact, and report deletions, skipped/failed items, observed free-space change, and remaining opportunities. Concurrent writes can distort `df`; distinguish observed change from sizes removed. Do not rebuild deleted output to test cleanup. Keep the small report and manifest, not gigabytes of backup copies.
+The first rule in `AGENTS.md` forbids agents to delete folders with their contents, also after a yes. This skill therefore ends with the report:
+
+1. Re-run the measurement and leave out what changed or is in use again.
+2. Give the user the exact paths with their sizes, one per line, sorted by size, and what each one was. The user deletes them.
+3. For Codex threads give the exact titles and IDs. The user deletes them in the app.
+4. If the user says that it is done, measure again and report the change in free space.
+
+Never write a script or a command for the user that deletes by pattern. A folder that `engine/scripts/own-folder` made is removed by the script that made it, not here.
 
 Finish with the exact branch and staged/committed/pushed state of repositories involved. This skill does not deploy or change installed framegen-vulkan components.
