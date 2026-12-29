@@ -176,7 +176,7 @@ impl Follower {
                 } else {
                     readings.latest.as_ref()?.modes()
                 }];
-                rows.push(stats::rows([session, recent], simulation, application));
+                rows.push(stats::rows([session, recent]));
                 return Some((idle, View::Readings(rows)));
             }
         }
@@ -196,17 +196,16 @@ impl Follower {
 }
 
 #[derive(Clone, Copy, Default)]
-struct LatencyAverage {
+struct Latency {
     session: Option<f64>,
     recent: Option<f64>,
 }
 
-type Latency = [LatencyAverage; 2];
-
+// Legacy snapshots carry both roles. Validate the whole record, but show only
+// the latency of real frames, just as in the percentile table.
 fn parse_latency(values: &str) -> Option<Latency> {
     let mut fields = values.split_whitespace();
-    let mut results = Latency::default();
-    for (result, role) in results.iter_mut().zip(["real", "generated"]) {
+    let mut read = |role: &str| {
         if fields.next()? != role {
             return None;
         }
@@ -218,35 +217,35 @@ fn parse_latency(values: &str) -> Option<Latency> {
             let value: f64 = field.parse().ok()?;
             (value.is_finite() && value >= 0.0).then_some(Some(value))
         };
-        result.session = mean()?;
-        result.recent = mean()?;
-    }
-    fields.next().is_none().then_some(results)
+        Some(Latency {
+            session: mean()?,
+            recent: mean()?,
+        })
+    };
+    let real = read("real")?;
+    read("generated")?;
+    fields.next().is_none().then_some(real)
 }
 
-fn latency_rows(simulation: Latency, application: Latency) -> Vec<Row> {
+fn latency_rows(sim: Latency, app: Latency) -> Vec<Row> {
     let mut rows = Vec::new();
-    for (index, role) in ["real", "generated"].into_iter().enumerate() {
-        let sim = simulation[index];
-        let app = application[index];
-        let mut row = |label: &str, average: LatencyAverage| {
-            let format = |value: Option<f64>| {
-                value.map_or_else(|| "—".to_owned(), |value| format!("{value:.1} ms"))
-            };
-            rows.push(Row::Text(format!(
-                "{label}, {role} · Session {} · Last 5 s {}",
-                format(average.session),
-                format(average.recent),
-            )));
+    let mut row = |label: &str, average: Latency| {
+        let format = |value: Option<f64>| {
+            value.map_or_else(|| "—".to_owned(), |value| format!("{value:.1} ms"))
         };
-        if sim.session.is_some() {
-            row("Simulation-to-screen latency", sim);
-        }
-        if app.session.is_some()
-            && (sim.session.is_none() || sim.recent.is_none() && app.recent.is_some())
-        {
-            row("Application present-to-screen latency", app);
-        }
+        rows.push(Row::Text(format!(
+            "{label}, real · Session {} · Last 5 s {}",
+            format(average.session),
+            format(average.recent),
+        )));
+    };
+    if sim.session.is_some() {
+        row("Simulation-to-screen latency", sim);
+    }
+    if app.session.is_some()
+        && (sim.session.is_none() || sim.recent.is_none() && app.recent.is_some())
+    {
+        row("Application present-to-screen latency", app);
     }
     if rows.is_empty() {
         rows.push(Row::Text("Screen latency unavailable".to_owned()));

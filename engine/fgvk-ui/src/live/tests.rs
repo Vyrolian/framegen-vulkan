@@ -396,10 +396,7 @@ fn complete_snapshot_replaces_readings_and_carries_session_latency() {
         &rows,
         "Simulation-to-screen latency, real · Session 7.2 ms · Last 5 s 6.1 ms",
     );
-    assert_row(
-        &rows,
-        "Simulation-to-screen latency, generated · Session 4.8 ms · Last 5 s 5.3 ms",
-    );
+    assert!(rows.iter().all(|row| !row.contains("latency, generated")));
     write_lines(
         &path,
         &[
@@ -434,10 +431,7 @@ fn live_latency_falls_back_without_mixing_the_two_measurements() {
         &rows,
         "Application present-to-screen latency, real · Session 6.0 ms · Last 5 s 7.0 ms",
     );
-    assert_row(
-        &rows,
-        "Application present-to-screen latency, generated · Session 9.0 ms · Last 5 s 10.0 ms",
-    );
+    assert!(rows.iter().all(|row| !row.contains("latency, generated")));
 }
 
 #[test]
@@ -626,6 +620,22 @@ fn stats_match_the_session_and_recent_readings() {
     assert!(table
         .iter()
         .all(|r| !r.label.starts_with("Present latency")));
+}
+
+#[test]
+fn live_table_keeps_only_real_latency_even_with_legacy_means() {
+    let rows = panel(
+        &format!("fgvk-live-latency version=2 simulation real 7.2 6.1 generated 4.8 5.3\n{STATS}"),
+        RECENT,
+    );
+    let [Row::Text(_), Row::Table(table)] = rows.as_slice() else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(
+        table.iter().filter(|r| r.label.contains("latency")).count(),
+        3
+    );
+    assert!(table.iter().all(|r| !r.label.contains("generated mean")));
 }
 
 #[test]

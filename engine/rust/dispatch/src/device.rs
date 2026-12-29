@@ -42,6 +42,7 @@ impl Created {
             maintenance: false,
             reflex: false,
             timed: false,
+            host_query_reset: false,
             queues: None,
         }
     }
@@ -49,6 +50,7 @@ impl Created {
 
 pub(crate) struct Attached {
     pub fp16: bool,
+    pub host_query_reset: bool,
     pub native_fallback: bool,
     pub sleet: Option<crate::backend::Support>,
 }
@@ -61,6 +63,8 @@ pub struct Created {
     pub reflex: bool,
     /// It also enabled VK_EXT_present_timing with absolute times.
     pub timed: bool,
+    /// The dedicated transfer queue can use host resets for copy timings.
+    pub host_query_reset: bool,
     /// Absent on native and compute-only devices.
     pub queues: Option<Queues>,
 }
@@ -75,6 +79,8 @@ pub struct Queues {
     pub work: Bound,
     pub graphics: Option<Bound>,
     pub worker: Option<Bound>,
+    /// Optional private NVIDIA queue for compute-presentation copies.
+    pub copy: Option<Bound>,
     pub dma_buf: bool,
     pub families: Vec<ApplicationFamily>,
     pub application: Vec<Bound>,
@@ -118,6 +124,7 @@ impl Queues {
         let optional = |location| fetch(location).ok().flatten();
         let graphics = plan.graphics.and_then(optional);
         let worker = plan.worker.and_then(optional);
+        let copy = plan.copy.filter(|_| worker.is_some()).and_then(optional);
         let mut families = Vec::new();
         let mut application = Vec::new();
         families
@@ -144,10 +151,19 @@ impl Queues {
                 }
             }
         }
+        // A missing or aliased optional handle leaves copies on the worker.
+        let copy = copy.filter(|c| {
+            ![graphics, worker]
+                .into_iter()
+                .flatten()
+                .any(|q| q.handle == c.handle)
+                && !application.iter().any(|q| q.handle == c.handle)
+        });
         Ok(Self {
             work,
             graphics,
             worker,
+            copy,
             dma_buf: plan.dma_buf && worker.is_some(),
             families,
             application,
@@ -280,6 +296,8 @@ impl Setup<'_> {
             let required = Features {
                 timeline: self.settings.provisioned,
                 maintenance: maintenance.is_some(),
+                host_query_reset: plan.copy.is_some()
+                    && attached.as_ref().is_some_and(|a| a.host_query_reset),
             };
             // SAFETY: plan was selected from these original requests. The
             // temporary queue lists, names and chain outlive link.create.
@@ -305,6 +323,7 @@ impl Setup<'_> {
                                     device,
                                     timeline: enabled.timeline,
                                     maintenance: maintenance_named && enabled.maintenance,
+                                    host_query_reset: enabled.host_query_reset,
                                     reflex,
                                     timed,
                                     queues,

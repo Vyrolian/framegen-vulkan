@@ -3,7 +3,12 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! Attached launcher and explicit loader probe. Each live object retains its own downstream dispatch.
 use crate::{
-    contain, device::Created, loader, physical::Commands, private::Timeline, queues::Settings,
+    contain,
+    device::Created,
+    loader,
+    physical::Commands,
+    private::Timeline,
+    queues::{CopyQueue, Settings},
 };
 use ash::vk::{self, Handle, PFN_vkVoidFunction as Proc, Result as Status};
 use std::{
@@ -216,13 +221,32 @@ fn queue_query(command: &[u8], extended: bool) -> Proc {
     }
 }
 
-fn queue_settings() -> Settings {
+/// # Safety
+/// The physical device must belong to this live instance.
+unsafe fn queue_settings(state: &Instance, physical: vk::PhysicalDevice) -> Settings {
+    let nvidia_copy = state.profiles.as_ref().and_then(|profiles| {
+        if !surface::compute_output() || swapchain::watching() {
+            return None;
+        }
+        let choice = CopyQueue::select(
+            profiles.startup.startup.nvidia_transfer_queue,
+            std::env::var("FGVK_COPY_QUEUE").ok().as_deref(),
+        )?;
+        // SAFETY: the profile requires a renderer-enabled instance.
+        unsafe {
+            state
+                .commands
+                .nvidia_output(physical, |name| profiles.matches(name))
+        }
+        .then_some(choice)
+    });
     Settings {
         provisioned: true,
         worker_requested: true,
         compute_present: true,
         gamescope: swapchain::gamescope(),
         dma_buf: LAUNCHER.get().is_some() && surface::direct_output(),
+        nvidia_copy,
     }
 }
 
@@ -238,7 +262,7 @@ unsafe extern "system" fn queue_families(
             if let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) {
                 state
                     .commands
-                    .advertise(queue_settings(), physical, count, data);
+                    .advertise(queue_settings(&state, physical), physical, count, data);
             }
         }
     });
@@ -255,7 +279,7 @@ unsafe extern "system" fn queue_families2(
             if let Some(state) = INSTANCES.get(dispatch_key(physical.as_raw())) {
                 state
                     .commands
-                    .advertise2(queue_settings(), physical, count, data);
+                    .advertise2(queue_settings(&state, physical), physical, count, data);
             }
         }
     });
@@ -496,9 +520,11 @@ unsafe extern "system" fn create_device(
             if let Some(profile) = profiles.as_mut() {
                 profile.sleet = sleet;
             }
-            let setup = state
-                .commands
-                .setup(&caps, state.surface, true, queue_settings());
+            let settings = queue_settings(&state, physical);
+            let host_query_reset = settings.nvidia_copy == Some(CopyQueue::Transfer)
+                && surface::Trace::gpu_enabled()
+                && state.commands.host_query_reset(physical);
+            let setup = state.commands.setup(&caps, state.surface, true, settings);
             setup.create_for_route(
                 info,
                 alloc,
@@ -511,7 +537,7 @@ unsafe extern "system" fn create_device(
                     }
                     publish_device(&state, physical, created, profiles, native_wsi)
                 },
-                managed.then_some(crate::device::Attached { fp16, sleet, native_fallback: launcher }),
+                managed.then_some(crate::device::Attached { fp16, sleet, host_query_reset, native_fallback: launcher }),
             )
         }
     })
@@ -597,6 +623,13 @@ fn publish_device(
             worker.location.family,
             worker.location.index
         );
+        if let Some(copy) = q.copy {
+            log!(
+                "framegen-vulkan: private copy queue={}/{}",
+                copy.location.family,
+                copy.location.index
+            );
+        }
     }
     if LAUNCHER.get().is_none() {
         log!("framegen-vulkan: probe device create");

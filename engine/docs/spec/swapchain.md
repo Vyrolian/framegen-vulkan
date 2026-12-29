@@ -44,7 +44,7 @@ Wine presents HDR as pass-through on native Wayland. The layer remembers for eac
 1. Drain the old swapchain, if the game passed one. See [replacing a swapchain](lifetime.md#replacing-a-swapchain).
 2. Check the table above.
 3. Choose a [route](#output-routes).
-4. Change a copy of the request: add transfer destination usage, share the images between the graphics and compute family on the compute route, and add the present timing flag if [display times](output.md#when-it-is-used) are possible.
+4. Change a copy of the request: add transfer destination usage, share images across the graphics, presentation and optional copy families on the compute route, and add the present timing flag if [display times](output.md#when-it-is-used) are possible.
 5. Call the driver. If it refuses the additional images for [direct generation](output.md#acquiring-a-display-image-for-direct-generation), try again without them. If it refuses the timing flag, try again without it. If the DMA-BUF route fails for any reason but a lost device, or if an unadvertised compute route fails with an initialization, format or feature error, try again with the next route. The game's old swapchain is only passed to the first try, because the call retires it.
 6. Allocate the game's images, copy resources and any generator exchange images, source commands and timeline. If that fails, destroy the lower swapchain and try the next route. If the failed one had additional images, the next try has none. If the memory does not even suffice for that, a game started through `fgvk` gets the driver's own swapchain without generated frames. After a lost device or surface, and for any other reason, return the error. The initial Sleet context can wait for the [first source](generation.md#starting-the-generator).
 
@@ -80,13 +80,13 @@ Copies go [ahead of their slot](output.md#copy-and-present) with every kind of s
 
 | Route | Generation | Copies | Presents from |
 | --- | --- | --- | --- |
-| `compute-wsi` | The game's graphics queue | Private compute queue | Private compute queue |
+| `compute-wsi` | The game's graphics queue | Separate private copy queue when available on NVIDIA, otherwise private compute queue | Private compute queue |
 | `dmabuf` | The game's graphics queue | Private compute queue | Wayland commit or X11 present by the layer |
 | `graphics-wsi` | The game's graphics queue | Private graphics queue | Private graphics queue |
 
 Generation always runs on the game's graphics queue, right behind the frame that it needs. On a compute queue it would share the GPU with the game's next frame and finish late: on an RTX 4060 Laptop GPU by 1 to 2 ms with a GPU that is about 60% busy, and by 7 to 10 ms with a full one.
 
-The compute route lets an output leave while the graphics queue is busy with the game's next frame. That is why it comes first. `graphics-wsi` is close to it. Its copies take 0.04 instead of 0.5 ms, but with a busy GPU they can wait up to about 1 ms for the game. It uses the same worker, timelines and image sets as the compute route, with the private graphics queue in the compute queue's place. Only one queue family takes part, so nothing is shared between families, and the copies need no buffer and no conversion before them.
+The compute route lets an output leave while the graphics queue is busy with the game's next frame. That is why it comes first. `graphics-wsi` is close to it. Its copies can wait up to about 1 ms for a busy graphics queue. It uses the same worker, timelines and image sets as the compute route, with the private graphics queue in the compute queue's place. Only one queue family takes part, so nothing is shared between families, and the copies need no buffer and no conversion before them. The measurements below used the buffered NVIDIA compute path.
 
 | Sent to copy finished in ms, typical / worst 1% | `graphics-wsi` generated | real | `compute-wsi` generated | real |
 | --- | --- | --- | --- | --- |
@@ -142,7 +142,7 @@ The image ring gives images to the game and takes them back. Each image is free,
 - If the last use and all earlier work of the private graphics queue have already finished, and only a semaphore was asked for, give the semaphore a signalled payload from the CPU (a temporary `SYNC_FD` import of -1). No submission is needed. The first import that the driver refuses turns this off for the device, and `FGVK_HOST_ACQUIRE=0` does so from the start.
 - Otherwise submit an empty batch to the private graphics queue that waits for the image's last release value and signals the game's semaphore and fence.
 
-**Release values.** The ring has one timeline semaphore for the private graphics queue and one for the compute queue. Every use of an image ends with a signal of the next value on the queue that used it. The image remembers the timeline and the value.
+**Release values.** The ring has one timeline semaphore for the private graphics queue and one for the queue that copies images. Every use of an image ends with a signal of the next value on the queue that used it. The image remembers the timeline and the value.
 
 **Present** moves the image to pending and returns a job. Only the job can give it back, either with the copy that reads it or with an empty submission. A job that is dropped without either reports an error, since nothing proves that the game's semaphores were consumed.
 
@@ -150,13 +150,15 @@ The image ring gives images to the game and takes them back. Each image is free,
 
 ## Private queues
 
-All submissions and presents of the layer's own queues go through one mutex per device, which covers both queues, and also their idle waits. The swapchain lock is taken inside it, and nothing is taken inside that one.
+All private queues on a device share one mutex for submissions, presents and idle waits. This includes the optional NVIDIA copy queue. The swapchain lock is taken inside it, and nothing is taken inside that one.
 
-Submissions to the private graphics queue also signal a timeline of their own, the *tail*. The acquire above uses it to see whether the queue has finished. Compute submissions never signal it.
+Submissions to the private graphics queue also signal a timeline of their own, the *tail*. The acquire above uses it to see whether the queue has finished. Submissions on other queues never signal it.
 
 ## Copies
 
 Before a copy the source goes from `GENERAL` to `TRANSFER_SRC_OPTIMAL` and the target from `UNDEFINED` to `TRANSFER_DST_OPTIMAL`, and afterwards to `GENERAL` and `PRESENT_SRC_KHR`. All barriers use the transfer stage, which the semaphore waits cover.
+
+With the proprietary NVIDIA driver, `compute-wsi` uses a [separate copy queue](layer.md#queues) when available. It copies directly between images, without the intermediate buffer. Presentation waits for the copied image's binary semaphore on compute. DMA-BUF, graphics output and frames generated straight into a screen image keep their existing paths.
 
 With NVIDIA's proprietary driver the detour through a buffer on a compute queue is deliberate. An image copy or a shader there has to share the GPU with the game's rendering, so its duration depends on the load. The two buffer copies do not. For a 2560×1440 RGBA8 image on an RTX 4060 Laptop, median GPU time in ms:
 
@@ -172,9 +174,10 @@ With every other driver the image is copied straight into the lower image. On AM
 | Copy | Method |
 | --- | --- |
 | Game image to generator | Blit with the nearest filter, since formats can differ |
+| To the lower image on a separate NVIDIA copy queue | Image copy |
 | To the lower image on a compute queue, NVIDIA's proprietary driver | Image to buffer to image, through one device local buffer |
 | To the lower image on a compute queue, other drivers | Image copy |
-| Generated image of a BGRA8 or 10-bit swapchain, before a copy on a compute queue | Blit on the generator's graphics queue |
+| Generated image of a BGRA8 or 10-bit swapchain, before a copy on a compute or separate copy queue | Blit on the generator's graphics queue |
 | Real frame on the private graphics queue | Image copy |
 | Generated image on the private graphics queue | Blit, which also converts the format |
 

@@ -18,6 +18,7 @@ type Matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR<'static>;
 type Half = vk::PhysicalDeviceShaderFloat16Int8Features<'static>;
 type Timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>;
 type Core = vk::PhysicalDeviceVulkan12Features<'static>;
+type HostReset = vk::PhysicalDeviceHostQueryResetFeatures<'static>;
 type Core13 = vk::PhysicalDeviceVulkan13Features<'static>;
 type Sizes = vk::PhysicalDeviceSubgroupSizeControlFeatures<'static>;
 type All = vk::PhysicalDeviceFeatures2<'static>;
@@ -26,6 +27,7 @@ type All = vk::PhysicalDeviceFeatures2<'static>;
 pub(crate) struct Features {
     pub timeline: bool,
     pub maintenance: bool,
+    pub host_query_reset: bool,
 }
 
 /// VkPhysicalDevicePresentTimingFeaturesEXT, newer than the bindings.
@@ -66,6 +68,7 @@ struct Block([MaybeUninit<u8>; 16]);
 enum Need {
     Timeline,
     Maintenance,
+    HostReset,
     Storage,
     Half,
     Model,
@@ -76,7 +79,13 @@ enum Need {
 const NEEDS: usize = Need::Control as usize + 1;
 
 /// Every node that has one of them, and where in it.
-const PLACES: [(Tag, Need, usize); 13] = [
+const PLACES: [(Tag, Need, usize); 15] = [
+    (CORE, Need::HostReset, offset_of!(Core, host_query_reset)),
+    (
+        Tag::PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES,
+        Need::HostReset,
+        offset_of!(HostReset, host_query_reset),
+    ),
     (CORE, Need::Timeline, offset_of!(Core, timeline_semaphore)),
     (
         Tag::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
@@ -171,6 +180,12 @@ unsafe fn find(head: *const Header, bits: &mut [Bit; NEEDS]) -> Option<usize> {
                 let value = node.cast::<u8>().add(*offset).cast::<vk::Bool32>();
                 bit.enabled = value.read() == vk::TRUE;
                 if bit.needed && !bit.enabled {
+                    // Copy timing is optional. If an unknown node blocks the
+                    // edit, leave this feature off and still create the device.
+                    if matches!(need, Need::HostReset) && length.is_none() {
+                        bit.needed = false;
+                        continue;
+                    }
                     copied = length?;
                     bit.edit = Some(start? * 16 + offset);
                 }
@@ -287,6 +302,11 @@ unsafe fn prepare_chain(
     for (need, watched, needed) in [
         (Need::Timeline, true, required.timeline),
         (Need::Maintenance, true, required.maintenance),
+        (
+            Need::HostReset,
+            required.host_query_reset,
+            required.host_query_reset,
+        ),
         (Need::Storage, attached.is_some(), true),
         (Need::Half, half, true),
         (Need::Model, matrices, true),
@@ -322,6 +342,7 @@ unsafe fn prepare_chain(
     let missing = |need: Need| bit(need).watched && bit(need).needed && !bit(need).seen;
     let mut timeline = Timeline::default().timeline_semaphore(true);
     let mut maintenance = Maintenance::default().swapchain_maintenance1(true);
+    let mut host_reset = HostReset::default().host_query_reset(true);
     let mut half = Half::default().shader_float16(true);
     let mut memory = Memory::default()
         .vulkan_memory_model(true)
@@ -334,6 +355,7 @@ unsafe fn prepare_chain(
             ptr::from_mut(&mut timeline).cast::<Header>(),
         ),
         (Need::Maintenance, ptr::from_mut(&mut maintenance).cast()),
+        (Need::HostReset, ptr::from_mut(&mut host_reset).cast()),
         (Need::Half, ptr::from_mut(&mut half).cast()),
         (Need::Model, ptr::from_mut(&mut memory).cast()),
         (Need::Matrix, ptr::from_mut(&mut matrix).cast()),
@@ -350,6 +372,7 @@ unsafe fn prepare_chain(
     let enabled = Features {
         timeline: enabled(Need::Timeline),
         maintenance: enabled(Need::Maintenance),
+        host_query_reset: enabled(Need::HostReset),
     };
     lower(chain, enabled, bit(Need::Storage).seen)
 }
@@ -480,6 +503,54 @@ mod tests {
             p_next: next,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn optional_host_reset_is_enabled_once_and_never_mutates_the_game_chain() {
+        let required = Features {
+            host_query_reset: true,
+            ..Default::default()
+        };
+        let core = Core::default().shader_int8(true);
+        let ext = HostReset::default();
+        // SAFETY: all inputs are valid through the callback and tagged as read.
+        unsafe {
+            for input in [
+                ptr::from_ref(&core).cast::<Header>(),
+                ptr::from_ref(&ext).cast(),
+                ptr::null(),
+            ] {
+                let result = prepare(input.cast(), required, |chain, enabled| {
+                    assert!(enabled.host_query_reset);
+                    let node = chain.cast::<Header>();
+                    assert!((*node).p_next.is_null());
+                    if (*node).s_type == CORE {
+                        let f = &*node.cast::<Core>();
+                        assert_eq!((f.shader_int8, f.host_query_reset), (vk::TRUE, vk::TRUE));
+                    } else {
+                        assert_eq!(
+                            (*node).s_type,
+                            Tag::PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES
+                        );
+                        assert_eq!((*node.cast::<HostReset>()).host_query_reset, vk::TRUE);
+                    }
+                    Status::SUCCESS
+                });
+                assert_eq!(result, Status::SUCCESS);
+            }
+            let blocked = unknown(ptr::from_ref(&core).cast());
+            let head = ptr::from_ref(&blocked).cast();
+            let result = prepare(head, required, |chain, enabled| {
+                assert_eq!(chain, head);
+                assert!(!enabled.host_query_reset);
+                Status::SUCCESS
+            });
+            assert_eq!(result, Status::SUCCESS);
+        }
+        assert_eq!(
+            (core.host_query_reset, ext.host_query_reset),
+            (vk::FALSE, vk::FALSE)
+        );
     }
 
     #[test]

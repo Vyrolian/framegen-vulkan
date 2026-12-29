@@ -50,6 +50,8 @@ pub struct Startup {
     /// Copy every output, and never generate one in a screen image. Fixed for
     /// the process as well.
     pub compatibility: bool,
+    /// Reserve a dedicated transfer queue for NVIDIA output copies at startup.
+    pub nvidia_transfer_queue: bool,
 }
 
 /// Identity of the constructed device, which outlives swapchain recreation.

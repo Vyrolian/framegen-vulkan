@@ -646,6 +646,7 @@ mod tests {
             dll: None,
             allow_fp16: false,
             compatibility: false,
+            nvidia_transfer_queue: false,
             optical_flow: true,
         }
     }

@@ -324,6 +324,11 @@ impl Direct {
             recording.record(slot.command, slot.readback.as_ref())?;
             slot.command
         };
+        if let Some(gpu) = recording.gpu {
+            // SAFETY: recycle retired this slot before the command lookup.
+            // Host resets must also run when the command came from the cache.
+            unsafe { gpu.reset_host(d, number) };
+        }
         let copy = CopyTarget {
             index,
             command,

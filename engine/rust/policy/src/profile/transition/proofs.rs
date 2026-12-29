@@ -41,6 +41,7 @@ fn any_profile(provisioned: bool, resources: Resources) -> Profile<'static> {
             image_compatibility: false,
             allow_fp16: false,
             compatibility: false,
+            nvidia_transfer_queue: kani::any(),
             output: Output::Auto,
         },
         device: Device { gpu: None },
@@ -99,11 +100,15 @@ fn enough(r: &Runtime<'_, u8>) {
 #[kani::solver(kissat)]
 fn an_edit_is_applied_or_waits() {
     let mut runtime = any_runtime();
+    let startup = runtime.applied.startup;
     let next = any_profile(runtime.applied.startup.provisioned, any_resources());
     let (old, active) = (runtime.applied.resources, runtime.active);
     let edit = runtime.edit(kani::any(), next, 7);
     let applied = edit.update.applied;
     assert!(runtime.applied == applied && runtime.active == active);
+    // Queue reservation belongs to device creation, including when the same
+    // edit changes the cap or prepares a new generator.
+    assert!(applied.startup == startup);
     assert!(applied.enabled == next.enabled && applied.base_fps_cap == next.base_fps_cap);
     assert!(applied.resources.model() == old.model());
     // More than the generator has only stays from a time without generation.
@@ -150,6 +155,7 @@ fn a_replacement_arrives_whole() {
         },
         |_| if idle { Drain::Idle } else { Drain::SlotsBusy },
     );
+    assert!(runtime.applied.startup == applied.startup);
     if let Handoff::Committed { revision, retired } = handoff {
         assert!(idle && retired == old && runtime.candidate.is_none());
         assert!(waits == Some((runtime.applied.resources, revision)));

@@ -162,6 +162,7 @@ pub struct Profile {
     pub output: Output,
     /// Copies every frame instead of generating some in the screen image.
     pub compatibility: bool,
+    pub nvidia_transfer_queue: bool,
     pub dll: Option<String>,
     pub allow_fp16: bool,
     pub optical_flow: bool,
@@ -452,6 +453,16 @@ impl Config {
         })
     }
 
+    pub fn set_nvidia_transfer_queue(
+        &mut self,
+        key: &ProfileKey,
+        value: bool,
+    ) -> Result<(), String> {
+        self.edit_profile(key, |table| {
+            set_value(table, "nvidia_transfer_queue", Value::from(value));
+        })
+    }
+
     fn location(&self) -> String {
         match &self.path {
             Ok(path) => path.display().to_string(),
@@ -643,6 +654,10 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
         output: Output::from_setting(table.get("output_route").and_then(Item::as_str)),
         compatibility: table
             .get("compatibility")
+            .and_then(Item::as_bool)
+            .unwrap_or(false),
+        nvidia_transfer_queue: table
+            .get("nvidia_transfer_queue")
             .and_then(Item::as_bool)
             .unwrap_or(false),
         dll: table
@@ -906,7 +921,7 @@ pub(crate) fn replace_file(target: &Path, text: &str) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     };
-    let mut fill = || {
+    let fill = || {
         file.write_all(text.as_bytes())?;
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
@@ -1339,6 +1354,29 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_transfer_queue_is_per_profile_and_independent_of_compatibility() {
+        let path = temp_dir("transfer-queue").join(FILE_NAME);
+        fs::write(
+            &path,
+            "version=2\n[[profile]]\nname='A'\n[[profile]]\nname='B'\ncompatibility=true\n",
+        )
+        .unwrap();
+        let mut config = Config::open(Ok(path.clone()));
+        assert!(ready(&config)
+            .profiles
+            .iter()
+            .all(|p| !p.nvidia_transfer_queue));
+        for on in [true, false] {
+            config.set_nvidia_transfer_queue(&key(1, "B"), on).unwrap();
+            let settings = ready(&Config::open(Ok(path.clone())));
+            assert!(!settings.profiles[0].nvidia_transfer_queue);
+            assert_eq!(settings.profiles[1].nvidia_transfer_queue, on);
+            assert!(settings.profiles[1].compatibility);
+            assert_eq!(settings.profiles[1].output, Output::Auto);
+        }
+    }
+
+    #[test]
     fn profile_settings_override_legacy_values_and_stay_independent() {
         let dir = temp_dir("profile-settings");
         let path = dir.join(FILE_NAME);
@@ -1650,7 +1688,7 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().path())
             .collect();
-        assert_eq!(left, [target.clone()]);
+        assert_eq!(left.as_slice(), std::slice::from_ref(&target));
         assert_eq!(fs::read_to_string(target.join("kept")).unwrap(), "mine");
     }
 

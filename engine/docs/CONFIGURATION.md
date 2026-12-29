@@ -62,6 +62,8 @@ Typed values apply when you press Enter or leave the field. Sliders apply when y
 
 Expand **Compatibility** below **Precision** for these options. **Compatibility mode** (`compatibility`) copies every generated frame to the screen. Normally the renderer draws some of them straight into the screen's image, which needs up to three more images. Try it if a game crashes or shows wrong pictures. It can add latency on a busy GPU. **DMA-BUF output** and **Graphics queue output** choose how finished frames reach the screen (`output_route`). Turning one on turns the other off, and with both off the renderer picks. DMA-BUF needs SDR, on an NVIDIA, AMD or Intel GPU that also runs the desktop. It works with in-game VSync on or off, for native Wayland games and for X11 games under Xwayland 24.1 or later. Otherwise the game uses the graphics queue, or the compute queue if it leaves no graphics queue free, as on AMD and Intel. Restart the game to apply.
 
+On NVIDIA, **Transfer queue fallback** (`nvidia_transfer_queue`) moves copies to a dedicated transfer queue when using compute presentation. The default uses a spare queue that also supports video encoding. These copies only move pixels within the GPU. They never record or encode video. Try the fallback if the default causes problems. It can leave the game one fewer transfer queue. Restart the game to apply.
+
 ## Themes
 
 The Appearance section at the bottom of the settings window chooses the colours. A change applies at once and is saved to `~/.config/framegen-vulkan/ui.toml` as `theme = "…"` and `catppuccin_accent = "…"`. That file is separate from `conf.toml`, which the layer reads, so the theme choice never reaches the layer. Built-in themes are the four Catppuccin flavours (Mocha is the default; Latte, Frappé and Macchiato are the others), Dracula, Nord, Gruvbox Dark, Tokyo Night, Solarized Dark and Solarized Light. The built-in palettes follow each theme's public colour specification.
@@ -105,6 +107,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | Setting | What it does |
 | --- | --- |
 | `compatibility = true` (restart) | Copies every generated frame to the screen instead of drawing some there directly, and asks the driver for no extra screen images. |
+| `nvidia_transfer_queue = true` (restart) | Reserves a dedicated transfer queue for copies on the proprietary NVIDIA driver with compute presentation. Works independently of Compatibility mode. |
 | `swapchain_image_count_compatibility` (restart) | Leaves the game its own swapchain, so there are no generated frames. Only to find out whether a problem comes from the renderer's swapchain. |
 
 Keep the defaults unless a game needs a change.
@@ -119,7 +122,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 
 | Timing | Common settings |
 | --- | --- |
-| Restart | Enabling `frame_generation_provisioned`; `allow_fp16`; `gpu`; `output_route`; `compatibility`; `swapchain_image_count_compatibility`; launcher compatibility settings |
+| Restart | Enabling `frame_generation_provisioned`; `allow_fp16`; `gpu`; `output_route`; `compatibility`, `nvidia_transfer_queue`; `swapchain_image_count_compatibility`; launcher compatibility settings |
 | Live | `target_output_fps`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode`; `optical_flow`; `dll` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 

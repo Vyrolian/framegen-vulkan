@@ -100,7 +100,13 @@ impl App {
 fn readings_table(ui: &mut Ui, readings: &[Reading]) {
     let palette = theme::current(ui.ctx());
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+        // horizontal() normally reserves the full height of a button. These
+        // read-only rows only need one line, including at a larger text scale.
+        let height = ui
+            .text_style_height(&egui::TextStyle::Body)
+            .max(ui.text_style_height(&egui::TextStyle::Monospace));
+        ui.spacing_mut().interact_size.y = height;
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 1.0);
         let row = |ui: &mut Ui, label: &str, values: [&str; 2], strong: bool, header: bool| {
             let width = ui.available_width();
             let column = ((width - 12.0) * 0.235).clamp(0.0, 125.0);
@@ -115,7 +121,7 @@ fn readings_table(ui: &mut Ui, readings: &[Reading]) {
                 let label = RichText::new(label).color(color);
                 let name = (width - 12.0 - 2.0 * column).max(0.0);
                 ui.allocate_ui_with_layout(
-                    egui::vec2(name, 19.0),
+                    egui::vec2(name, height),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.set_min_width(name);
@@ -124,7 +130,7 @@ fn readings_table(ui: &mut Ui, readings: &[Reading]) {
                 );
                 for text in values {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(column, 19.0),
+                        egui::vec2(column, height),
                         Layout::right_to_left(Align::Center),
                         |ui| {
                             ui.set_min_width(column);
@@ -141,10 +147,10 @@ fn readings_table(ui: &mut Ui, readings: &[Reading]) {
             .response
         };
         row(ui, "Reading", ["Session", "Last 5 s"], true, true);
-        ui.separator();
+        ui.add(egui::Separator::default().spacing(4.0));
         for r in readings {
             if r.group {
-                ui.separator();
+                ui.add(egui::Separator::default().spacing(4.0));
             }
             row(ui, &r.label, [&r.session, &r.recent], r.emphasis, false).on_hover_text(r.detail);
         }
@@ -167,6 +173,7 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
     };
     for width in [340., 500.] {
         let ctx = egui::Context::default();
+        theme::apply(&ctx, &theme::current(&ctx));
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -199,6 +206,9 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
         };
         let session = position("84.19");
         let recent = position("153.47");
+        let second = position("1.05 ms");
+        assert!(second.top() >= session.bottom());
+        assert!(second.top() - session.top() < 23.0);
         assert!((session.right() - position("1.05 ms").right()).abs() <= 1.);
         assert!((recent.right() - position("0.21 ms").right()).abs() <= 1.);
         assert!(session.right() < recent.left() && recent.right() <= width + 1.);

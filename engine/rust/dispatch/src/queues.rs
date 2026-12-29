@@ -28,6 +28,68 @@ pub struct Settings {
     pub compute_present: bool,
     pub gamescope: bool,
     pub dma_buf: bool,
+    pub nvidia_copy: Option<CopyQueue>,
+}
+
+/// A separate queue for image copies. Presentation stays on compute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyQueue {
+    Encode,
+    Transfer,
+}
+
+impl CopyQueue {
+    pub(crate) fn select(transfer: bool, value: Option<&str>) -> Option<Self> {
+        match value {
+            Some("compute") => None,
+            Some("transfer") => Some(Self::Transfer),
+            Some("encode") => Some(Self::Encode),
+            _ if transfer => Some(Self::Transfer),
+            _ => Some(Self::Encode),
+        }
+    }
+
+    fn supports(self, flags: QueueFlags) -> bool {
+        if !flags.contains(QueueFlags::TRANSFER)
+            || flags.intersects(QueueFlags::GRAPHICS | QueueFlags::COMPUTE)
+        {
+            return false;
+        }
+        match self {
+            Self::Encode => flags.contains(QueueFlags::VIDEO_ENCODE_KHR),
+            Self::Transfer => !flags.intersects(
+                QueueFlags::VIDEO_DECODE_KHR
+                    | QueueFlags::VIDEO_ENCODE_KHR
+                    | QueueFlags::OPTICAL_FLOW_NV,
+            ),
+        }
+    }
+
+    fn reserve(self, requests: &[Request<'_>], families: &[Family]) -> Option<Queue> {
+        families
+            .iter()
+            .enumerate()
+            .filter_map(|(i, properties)| {
+                let family = i as u32;
+                if !self.supports(properties.queue_flags)
+                    || !spare(requests, family, properties.queue_count)
+                    || family_requests(requests, family).any(|q| !q.flags.is_empty())
+                {
+                    return None;
+                }
+                let index = match family_requests(requests, family).next() {
+                    Some(q) if q.queue_count > 0 && !q.p_queue_priorities.is_null() => {
+                        q.queue_count
+                    }
+                    Some(_) => return None,
+                    None => 0,
+                };
+                Some(Queue { family, index })
+            })
+            // Prefer the family where advertise held back a queue. A lone
+            // transfer queue is still fine when the game has left it unused.
+            .min_by_key(|q| self == Self::Transfer && families[q.family as usize].queue_count == 1)
+    }
 }
 
 fn output_family(family: &Family) -> bool {
@@ -45,7 +107,21 @@ impl Settings {
     /// Pass exactly the prefix returned by the lower query. For Properties2
     /// project each element onto its queue_family_properties field.
     pub fn advertise<'a>(self, vendor: u32, families: impl IntoIterator<Item = &'a mut Family>) {
-        if !mesa(vendor) || !self.provisioned || !self.worker_requested || !self.compute_present {
+        if !self.provisioned || !self.worker_requested || !self.compute_present {
+            return;
+        }
+        if vendor == NVIDIA && self.nvidia_copy == Some(CopyQueue::Transfer) {
+            // Some games request every advertised transfer queue. Never hide
+            // the last queue or reduce any count for the default path.
+            if let Some(f) = families
+                .into_iter()
+                .find(|f| f.queue_count > 1 && CopyQueue::Transfer.supports(f.queue_flags))
+            {
+                f.queue_count -= 1;
+            }
+            return;
+        }
+        if !mesa(vendor) {
             return;
         }
         let mut graphics = false;
@@ -85,6 +161,8 @@ pub struct Plan {
     pub work_family: Option<u32>,
     pub graphics: Option<Queue>,
     pub worker: Option<Queue>,
+    /// Optional private copy queue for compute presentation.
+    pub copy: Option<Queue>,
     pub dma_buf: bool,
 }
 
@@ -160,6 +238,11 @@ impl Plan {
                 None => properties.queue_count.min(2) - 1,
             };
             plan.worker = Some(Queue { family, index });
+            if vendor == NVIDIA && settings.compute_present && settings.worker_requested {
+                plan.copy = settings
+                    .nvidia_copy
+                    .and_then(|kind| kind.reserve(requests, families));
+            }
             plan.dma_buf = settings.dma_buf
                 && !settings.gamescope
                 && DMA.iter().all(|name| {
@@ -206,12 +289,15 @@ impl Plan {
             return lower(application);
         }
         let mut requests = Vec::new();
-        if requests.try_reserve_exact(application.len() + 1).is_err() {
+        if requests.try_reserve_exact(application.len() + 2).is_err() {
             return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
         }
         requests.extend_from_slice(application);
-        let mut storage = [Vec::new(), Vec::new()];
-        for (queue, priorities) in [self.graphics, self.worker].into_iter().zip(&mut storage) {
+        let mut storage = [Vec::new(), Vec::new(), Vec::new()];
+        for (queue, priorities) in [self.graphics, self.worker, self.copy]
+            .into_iter()
+            .zip(&mut storage)
+        {
             let Some(queue) = queue else { continue };
             let Some(count) = queue.index.checked_add(1) else {
                 return vk::Result::ERROR_INITIALIZATION_FAILED;
@@ -298,6 +384,17 @@ pub fn route(
 #[cfg(test)]
 mod attached_tests {
     use super::*;
+    #[test]
+    fn copy_override_can_restore_compute_or_override_the_profile() {
+        use CopyQueue::{Encode, Transfer};
+        assert_eq!(CopyQueue::select(false, None), Some(Encode));
+        assert_eq!(CopyQueue::select(true, None), Some(Transfer));
+        assert_eq!(CopyQueue::select(true, Some("encode")), Some(Encode));
+        assert_eq!(CopyQueue::select(false, Some("transfer")), Some(Transfer));
+        assert_eq!(CopyQueue::select(true, Some("compute")), None);
+        assert_eq!(CopyQueue::select(true, Some("unknown")), Some(Transfer));
+    }
+
     #[test]
     fn attached_preserves_a_reserved_compute_family_without_external_memory() {
         let app = [Request::default().queue_priorities(&[1.0])];

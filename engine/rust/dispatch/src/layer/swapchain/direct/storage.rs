@@ -143,7 +143,7 @@ impl Storage {
         app: &vk::SwapchainCreateInfoKHR<'_>,
     ) -> Result<copy::Transfer> {
         self.transfer_format = app.image_format;
-        if !factory.support.proprietary_nvidia() {
+        if factory.families.separate_copy() || !factory.support.proprietary_nvidia() {
             return Ok(copy::Transfer::Image);
         }
         // SAFETY: both output kinds use this swapchain's format, extent

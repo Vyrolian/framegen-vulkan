@@ -149,8 +149,9 @@ fn probe_group() -> Result<Option<usize>> {
 /// The queue families that make one swapchain's outputs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Families {
-    /// The one that generates, then the one that copies and presents.
-    pair: [u32; 2],
+    /// Generation, presentation and optionally a separate copy family.
+    indices: [u32; 3],
+    count: usize,
     /// The game's own queue generates, in its present calls. Without a
     /// launcher, in a test, a private one does.
     pub(super) caller: bool,
@@ -158,26 +159,40 @@ pub(super) struct Families {
 
 impl Families {
     pub(super) fn new(generate: u32, copy: u32, caller: bool) -> Self {
-        let pair = [generate, copy];
-        Self { pair, caller }
+        Self {
+            indices: [generate, copy, copy],
+            count: if generate == copy { 1 } else { 2 },
+            caller,
+        }
+    }
+
+    pub(super) fn copying_on(mut self, family: u32) -> Self {
+        debug_assert!(self.caller && self.count == 2 && !self.indices.contains(&family));
+        self.indices[2] = family;
+        self.count = 3;
+        self
+    }
+
+    pub(super) fn separate_copy(&self) -> bool {
+        self.count == 3
     }
 
     pub(super) fn generate(&self) -> u32 {
-        self.pair[0]
+        self.indices[0]
     }
 
     pub(super) fn copy(&self) -> u32 {
-        self.pair[1]
+        self.indices[2]
     }
 
     /// The family that reads the game's images for the generator.
     pub(super) fn source(&self) -> u32 {
-        self.pair[usize::from(!self.caller)]
+        self.indices[usize::from(!self.caller)]
     }
 
-    /// Both, if an image is used on two.
-    pub(super) fn distinct(&self) -> Option<&[u32; 2]> {
-        Some(&self.pair).filter(|[a, b]| a != b)
+    /// All families that share images on this route.
+    pub(super) fn distinct(&self) -> Option<&[u32]> {
+        (self.count > 1).then_some(&self.indices[..self.count])
     }
 }
 
@@ -214,6 +229,8 @@ pub(in crate::layer::swapchain) struct Factory {
     pub(super) graphics: u32,
     /// The family of the private worker, or `graphics` without one.
     pub(super) compute: u32,
+    /// Only the compute WSI route uses this additional family.
+    pub(super) wsi_copy: Option<u32>,
     pub(super) private_graphics: bool,
     pub(super) set_data: loader::SetDeviceData,
     pub(in crate::layer::swapchain) private: Arc<Private>,
@@ -261,15 +278,23 @@ impl Factory {
                 && std::env::var("FGVK_RUST_PROBE_FAULT").as_deref() == Ok("generated-shared");
             let worker = queues.worker.filter(|_| !shared);
             // Allocate the shared private graphics tail lazily.
-            let private = Arc::new(Private::create(
-                lower.handle,
-                present.handle,
-                worker.map(|q| q.handle),
-                None,
-                false,
-            ));
+            let wsi_copy = queues.copy.map(|q| q.location.family);
+            let private = Arc::new(
+                Private::create(
+                    lower.handle,
+                    present.handle,
+                    worker.map(|q| q.handle),
+                    None,
+                    false,
+                )
+                .with_wsi_copy(queues.copy.map(|q| q.handle)),
+            );
             if created.reflex {
                 mark_out_of_band(lower, worker.unwrap_or(present).handle);
+                // The driver must not count private copies as game work.
+                if let Some(copy) = queues.copy {
+                    mark_out_of_band(lower, copy.handle);
+                }
             }
             let (interrupt, group_size) = if independent {
                 (None, None)
@@ -310,7 +335,14 @@ impl Factory {
                 get_proc: lower.get_proc,
                 host: support::Host::load(instance, physical, lower),
                 feed,
-                clock: gpu::Clock::load(instance, physical, lower, [family, compute]),
+                clock: gpu::Clock::load(
+                    instance,
+                    physical,
+                    lower,
+                    [family, compute],
+                    wsi_copy,
+                    created.host_query_reset,
+                ),
                 interrupt: Arc::new(Mutex::new(interrupt)),
                 device,
                 lateness: support.lateness(),
@@ -325,6 +357,7 @@ impl Factory {
                 foreign: Arc::default(),
                 graphics: family,
                 compute,
+                wsi_copy,
                 private_graphics: queues.graphics.is_some(),
                 set_data: lower.set_data,
                 private,
@@ -423,9 +456,9 @@ impl Factory {
             .flatten()
     }
 
-    /// The families of a batch whose copies run on a compute queue. Such
-    /// copies only move bytes.
-    pub(in crate::layer::swapchain) fn split(&self) -> Option<&[u32; 2]> {
+    /// Mixed output shares images across the generating, copying and
+    /// presenting families. Copies on these routes only move bytes.
+    pub(in crate::layer::swapchain) fn split(&self) -> Option<&[u32]> {
         self.families.distinct().filter(|_| self.families.caller)
     }
 
@@ -607,7 +640,13 @@ impl Factory {
             if let (Some(clock), Some(trace)) = (self.clock, trace.as_ref()) {
                 // SAFETY: the device and timestamp-capable mixed family are live.
                 resources.gpu = unsafe {
-                    gpu::Queries::new(&mut resources.handles, &self.device, clock, trace)
+                    gpu::Queries::new(
+                        &mut resources.handles,
+                        &self.device,
+                        clock,
+                        self.families.separate_copy(),
+                        trace,
+                    )
                 };
             }
         }

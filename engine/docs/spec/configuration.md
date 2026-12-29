@@ -36,6 +36,7 @@ The layer stays native, which means that it forwards everything unchanged, if th
 | GPU | The device exists already |
 | Output route | Every swapchain of the process follows the first choice |
 | Compatibility | Every swapchain of the process follows the first choice, because it decides the number of lower images |
+| NVIDIA transfer queue fallback | The layer reserves the copy queue when creating the device |
 
 An edit to one of the first four is reported as pending in the log. It does not hold back other changes of the same edit.
 

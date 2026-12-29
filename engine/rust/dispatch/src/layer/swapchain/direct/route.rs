@@ -131,14 +131,19 @@ impl Factory {
                 }
             },
             Route::Compute { advertised } => {
-                let private = self.private.compute_output().ok_or(super::UNSUPPORTED)?;
+                let private = self.private.compute_wsi().ok_or(super::UNSUPPORTED)?;
                 if !advertised {
                     log!("framegen-vulkan: NVIDIA compute presentation without advertised support (VUID-vkQueuePresentKHR-pSwapchains-01292), set FGVK_COMPUTE_PRESENT=0 to disable");
                 }
-                log!("framegen-vulkan: Rust output route=compute-wsi generation_family={graphics} copy_family={compute} present_family={compute} format={format:?}");
+                let mut output = self.output(private, compute);
+                if let Some(family) = self.wsi_copy {
+                    output.families = output.families.copying_on(family);
+                }
+                let copy = output.families.copy();
+                log!("framegen-vulkan: Rust output route=compute-wsi generation_family={graphics} copy_family={copy} present_family={compute} format={format:?}");
                 Self {
                     unadvertised: !advertised,
-                    ..self.output(private, compute)
+                    ..output
                 }
             }
             Route::Graphics => {
@@ -272,9 +277,19 @@ mod tests {
     }
 
     #[test]
-    fn copies_leave_the_generating_queue_only_with_two_families() {
+    fn image_sharing_includes_each_output_family_once() {
         let of = |generate, copy, caller| Families::new(generate, copy, caller);
-        assert_eq!(of(0, 2, true).distinct(), Some(&[0, 2]));
+        assert_eq!(of(0, 2, true).distinct(), Some(&[0, 2][..]));
+        for copy in [1, 4] {
+            let separate = of(0, 2, true).copying_on(copy);
+            assert_eq!(separate.distinct(), Some(&[0, 2, copy][..]));
+            assert_eq!(
+                [separate.generate(), separate.copy(), separate.source()],
+                [0, copy, 0]
+            );
+            assert!(separate.separate_copy());
+        }
+        assert!(!of(0, 2, true).separate_copy());
         assert_eq!(of(0, 0, true).distinct(), None);
         // The game's images are read where it draws them.
         assert_eq!([of(0, 2, true).source(), of(2, 0, false).source()], [0, 0]);

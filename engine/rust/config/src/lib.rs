@@ -142,6 +142,7 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
                 _ => Output::Auto,
             },
             compatibility: flag("compatibility", false),
+            nvidia_transfer_queue: flag("nvidia_transfer_queue", false),
         },
         device: Device { gpu: None },
         resources: Resources {
@@ -220,6 +221,7 @@ impl Config {
                 allow_fp16: get("FGVK_NO_FP16").is_some_and(|s| !s.is_empty() && s != "1"),
                 output: Output::Auto,
                 compatibility: switch("FGVK_COMPATIBILITY", false),
+                nvidia_transfer_queue: get("FGVK_COPY_QUEUE").as_deref() == Some("transfer"),
             },
             device: Device { gpu: None },
             resources: Resources {

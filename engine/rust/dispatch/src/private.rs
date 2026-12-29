@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Serialize access to both private queues and publish successful tail signals.
+//! Serialize access to private queues and publish successful tail signals.
 use crate::host::Host;
 use ash::vk::{self, Result as Status};
 use std::{
@@ -83,6 +83,8 @@ pub struct Private {
     graphics: vk::Queue,
     /// Copies outputs in place of the graphics queue.
     copy: Option<vk::Queue>,
+    /// Optional queue reserved by the device for compute WSI copies only.
+    wsi_copy: Option<vk::Queue>,
     /// Prepares the generator.
     provider: vk::Queue,
     // Graphics tail only. The copy queue has a separate release timeline.
@@ -114,6 +116,7 @@ impl Private {
             present,
             graphics: present,
             copy: compute,
+            wsi_copy: None,
             provider: compute.unwrap_or(present),
             tail,
             host_disabled: Arc::new(AtomicBool::new(false)),
@@ -121,10 +124,22 @@ impl Private {
         }
     }
 
-    // One surface can support compute presentation while another needs
-    // graphics. Both views serialize the same two queues, including idle.
+    /// # Safety
+    /// The additional handle has the same ownership contract as in `create`.
+    pub(crate) unsafe fn with_wsi_copy(mut self, copy: Option<vk::Queue>) -> Self {
+        self.wsi_copy = copy;
+        self
+    }
+
+    // Surface views share one lock. DMA-BUF still copies on compute.
     pub(crate) fn compute_output(&self) -> Option<Self> {
         Some(self.output(self.copy?))
+    }
+
+    pub(crate) fn compute_wsi(&self) -> Option<Self> {
+        let mut view = self.compute_output()?;
+        view.copy = self.wsi_copy.or(view.copy);
+        Some(view)
     }
 
     /// The graphics queue copies in the compute queue's place.
@@ -138,6 +153,7 @@ impl Private {
             present: queue,
             graphics: self.graphics,
             copy: Some(queue),
+            wsi_copy: None,
             provider: self.graphics,
             tail: self.tail.clone(),
             host_disabled: self.host_disabled.clone(),
@@ -350,7 +366,7 @@ impl Private {
         let Ok(_guard) = self.lock.lock() else {
             return Status::ERROR_UNKNOWN;
         };
-        // SAFETY: both private queues remain synchronized across the wait.
+        // SAFETY: all private queues remain synchronized across the wait.
         unsafe { lower(self.device) }
     }
 
@@ -362,14 +378,20 @@ impl Private {
             let Ok(_guard) = self.lock.lock() else {
                 return Status::ERROR_UNKNOWN;
             };
-            for queue in [
+            // The device owner holds the spare queue. A compute WSI view
+            // has already bound it to copy and retains the present queue.
+            let queues = [
                 Some(self.graphics),
-                self.copy.filter(|&q| q != self.graphics),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                // SAFETY: the owner serializes both distinct private queues.
+                self.copy,
+                Some(self.present),
+                self.wsi_copy,
+            ];
+            for (i, &entry) in queues.iter().enumerate() {
+                let Some(queue) = entry else { continue };
+                if queues[..i].contains(&entry) {
+                    continue;
+                }
+                // SAFETY: the owner serializes each distinct private queue.
                 let status = unsafe { lower(queue) };
                 if status != Status::SUCCESS {
                     return status;
@@ -407,7 +429,7 @@ impl Private {
     // Only the device owner retires tails. Dropping a surface view never does.
     pub(crate) unsafe fn retire_tails(&self) {
         if let Some(Some((handle, destroy))) = self.tail.handle.get() {
-            // SAFETY: once per device after the last use of both queues.
+            // SAFETY: once per device after the last use of all private queues.
             unsafe { destroy(self.device, *handle, ptr::null()) };
         }
     }
@@ -440,7 +462,7 @@ impl<T> Idle<'_, T> {
         complete: impl FnMut(&mut T),
     ) -> Status {
         self.drain(complete);
-        // SAFETY: the owner locks both private queues after the worker joins.
+        // SAFETY: the owner locks all private queues after the worker joins.
         unsafe {
             match self.private {
                 Some(owner) => owner.device_idle(lower),
@@ -579,6 +601,38 @@ mod tests {
             device.retire();
         }
         assert_eq!(DESTROYED.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn dedicated_copy_keeps_compute_presentation_and_drains_each_private_queue_once() {
+        use std::sync::atomic::Ordering::Relaxed;
+        static MASK: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "system" fn idle(q: vk::Queue) -> Status {
+            let bit = 1u64 << q.as_raw();
+            if MASK.fetch_or(bit, Relaxed) & bit != 0 {
+                return Status::ERROR_UNKNOWN;
+            }
+            Status::SUCCESS
+        }
+        let [graphics, compute, transfer] = [1, 2, 3].map(vk::Queue::from_raw);
+        // SAFETY: synthetic handles and a synchronous fake wait command.
+        unsafe {
+            let owner = Private::create(vk::Device::null(), graphics, Some(compute), None, false)
+                .with_wsi_copy(Some(transfer));
+            let view = owner.compute_wsi().unwrap();
+            assert_eq!(view.copy, Some(transfer));
+            assert_eq!(view.present, compute);
+            assert_eq!(view.provider, graphics);
+            assert!(Arc::ptr_eq(&view.lock, &owner.lock));
+            assert_eq!(owner.compute_output().unwrap().copy, Some(compute));
+            assert_eq!(owner.graphics_output().copy, Some(graphics));
+            for queues in [&owner, &view] {
+                assert_eq!(queues.private_idle(idle), Status::SUCCESS);
+                assert_eq!(MASK.swap(0, Relaxed), 0b1110);
+            }
+            drop(view);
+            owner.retire();
+        }
     }
 
     #[test]

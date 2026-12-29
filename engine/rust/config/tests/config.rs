@@ -79,6 +79,24 @@ fn compatibility_is_off_unless_the_profile_asks_for_it() {
 }
 
 #[test]
+fn nvidia_transfer_queue_is_an_independent_startup_option() {
+    let read = |option: &str| {
+        Config::parse(&format!("version=2\n[[profile]]\n{option}"))
+            .unwrap()
+            .entries()[0]
+            .profile()
+            .startup
+    };
+    for option in ["", "compatibility=true", "nvidia_transfer_queue='yes'"] {
+        assert!(!read(option).nvidia_transfer_queue);
+    }
+    let startup = read("nvidia_transfer_queue=true");
+    assert!(startup.nvidia_transfer_queue);
+    assert!(!startup.compatibility);
+    assert_eq!(startup.output, Output::Auto);
+}
+
+#[test]
 fn output_route_sets_the_defaults_that_the_environment_overrides() {
     let read = |value: &str| {
         Config::parse(&format!("version = 2\n[[profile]]\n{value}\n"))
@@ -208,6 +226,7 @@ fn environment_profile_is_static_and_skips_launchers() {
         ("FGVK_BASE_FPS_CAP", "50"),
         ("FGVK_PERFORMANCE_MODE", "1"),
         ("FGVK_COMPATIBILITY", "1"),
+        ("FGVK_COPY_QUEUE", "transfer"),
     ]))
     .unwrap();
     assert!(!w.poll(10, true).unwrap());
@@ -221,6 +240,7 @@ fn environment_profile_is_static_and_skips_launchers() {
     assert_eq!(profile.effective_cap(), 50);
     assert!(profile.resources.lighter && profile.startup.allow_fp16);
     assert!(profile.startup.compatibility);
+    assert!(profile.startup.nvidia_transfer_queue);
     assert!(!profile.resources.optical_flow);
     assert!(w
         .snapshot()

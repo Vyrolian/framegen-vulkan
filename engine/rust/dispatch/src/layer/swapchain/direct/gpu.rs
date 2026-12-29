@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! Optional timing for the mixed output family, if it has 64 valid timestamp bits.
+//! Optional timing on the queue that actually copies the output.
 use super::{loader, slot_for, SLOTS};
 use crate::{handles::Handles, layer::surface::Trace};
 use ash::vk;
@@ -15,6 +15,50 @@ pub(super) struct Clock {
     period: f32,
     include_generated: bool,
     calibrate: Option<vk::PFN_vkGetCalibratedTimestampsKHR>,
+    separate: Option<Counter>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Counter {
+    bits: u32,
+    host_reset: bool,
+}
+
+impl Counter {
+    fn separate(family: &vk::QueueFamilyProperties, host_enabled: bool) -> Option<Self> {
+        let bits = family.timestamp_valid_bits;
+        // A transfer-only queue cannot record vkCmdResetQueryPool.
+        let host_reset = !family
+            .queue_flags
+            .contains(vk::QueueFlags::VIDEO_ENCODE_KHR);
+        ((32..=64).contains(&bits) && (!host_reset || host_enabled))
+            .then_some(Self { bits, host_reset })
+    }
+
+    /// Only the low bits are meaningful on some NVIDIA video queues. Unwrap
+    /// each pair around the nearest clock sample for detailed logs. Live only
+    /// needs the difference, including when a copy straddles a wrap.
+    fn ticks(self, [begin, end]: [u64; 2], anchor: Option<u64>) -> [u64; 2] {
+        if self.bits == 64 {
+            return [begin, end];
+        }
+        let wrap = 1u64 << self.bits;
+        let mask = wrap - 1;
+        let elapsed = end.wrapping_sub(begin) & mask;
+        let low = begin & mask;
+        let first = anchor
+            .and_then(|sample| {
+                let delta = begin.wrapping_sub(sample) & mask;
+                if delta < wrap / 2 {
+                    sample.checked_add(delta)
+                } else {
+                    sample.checked_sub(wrap - delta)
+                }
+            })
+            .filter(|&t| t <= u64::MAX - elapsed)
+            .unwrap_or(low);
+        [first, first + elapsed]
+    }
 }
 
 impl Clock {
@@ -23,6 +67,8 @@ impl Clock {
         physical: vk::PhysicalDevice,
         lower: &loader::Device,
         families: [u32; 2],
+        copy: Option<u32>,
+        host_reset: bool,
     ) -> Option<Self> {
         if crate::layer::LAUNCHER.get().is_none() || !Trace::gpu_enabled() {
             return None;
@@ -54,6 +100,13 @@ impl Clock {
             if !families.into_iter().all(whole) {
                 return None;
             }
+            let separate = copy
+                .and_then(|i| known.get(i as usize))
+                .and_then(|family| Counter::separate(family, host_reset))
+                .filter(|c| {
+                    !c.host_reset
+                        || (lower.get_proc)(lower.handle, c"vkResetQueryPool".as_ptr()).is_some()
+                });
             let period = props.limits.timestamp_period;
             if !period.is_finite() || period <= 0.0 {
                 return None;
@@ -65,6 +118,7 @@ impl Clock {
                     period,
                     include_generated: false,
                     calibrate: None,
+                    separate,
                 });
             }
             let calibrate = [
@@ -103,12 +157,13 @@ impl Clock {
                 period,
                 include_generated: true,
                 calibrate,
+                separate,
             })
         }
     }
 
-    fn sample(&self, device: &ash::Device, trace: &Trace) {
-        let Some(get) = self.calibrate else { return };
+    fn sample(&self, device: &ash::Device, trace: &Trace) -> Option<u64> {
+        let get = self.calibrate?;
         let info = [
             vk::TimeDomainKHR::DEVICE,
             vk::TimeDomainKHR::CLOCK_MONOTONIC,
@@ -129,13 +184,17 @@ impl Clock {
         } == vk::Result::SUCCESS
         {
             trace.calibration(times, deviation);
+            return Some(times[0]);
         }
+        None
     }
 }
 
 pub(super) struct Queries {
     pool: vk::QueryPool,
     clock: Clock,
+    counter: Counter,
+    anchor: Option<u64>,
     last: Instant,
 }
 
@@ -150,19 +209,39 @@ impl Queries {
         handles: &mut Handles,
         device: &ash::Device,
         clock: Clock,
+        separate: bool,
         trace: &Trace,
     ) -> Option<Self> {
+        let counter = if separate {
+            clock.separate?
+        } else {
+            Counter {
+                bits: 64,
+                host_reset: false,
+            }
+        };
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             .query_count(2 * SLOTS as u32);
         // SAFETY: the owning storage frees this pool after draining the worker.
         let pool = unsafe { handles.queries(device, &info) }.ok()?;
-        clock.sample(device, trace);
+        let anchor = clock.sample(device, trace);
         Some(Self {
             pool,
             clock,
+            counter,
+            anchor,
             last: Instant::now(),
         })
+    }
+
+    /// Run for every measured execution, including cached commands.
+    /// The caller has retired the previous submission in this slot.
+    pub(super) unsafe fn reset_host(&self, device: &ash::Device, slot: usize) {
+        if self.counter.host_reset {
+            // SAFETY: feature and device command were checked at creation.
+            unsafe { device.reset_query_pool(self.pool, 2 * slot as u32, 2) };
+        }
     }
 
     pub(super) unsafe fn begin(
@@ -175,7 +254,9 @@ impl Queries {
         let first = 2 * slot as u32;
         // SAFETY: the previous copy in this slot has retired before reuse.
         unsafe {
-            device.cmd_reset_query_pool(cmd, self.pool, first, 2);
+            if !self.counter.host_reset {
+                device.cmd_reset_query_pool(cmd, self.pool, first, 2);
+            }
             // A generated copy counts from the start of its commands, a real
             // one from the start of its transfer.
             let stage = if generated {
@@ -188,7 +269,7 @@ impl Queries {
     }
 
     pub(super) unsafe fn end(&self, device: &ash::Device, cmd: vk::CommandBuffer, slot: usize) {
-        // SAFETY: begin reset both indices in this command buffer.
+        // SAFETY: both indices are reset on the host or in the command buffer.
         unsafe {
             device.cmd_write_timestamp(
                 cmd,
@@ -208,6 +289,10 @@ impl Queries {
     ) {
         let first = 2 * slot_for(index) as u32;
         let mut ticks = [0u64; 2];
+        if self.clock.calibrate.is_some() && self.last.elapsed() >= Duration::from_secs(1) {
+            self.anchor = self.clock.sample(device, trace);
+            self.last = Instant::now();
+        }
         // SAFETY: the existing copy fence signaled. Never wait for diagnostics.
         if unsafe {
             device.get_query_pool_results(
@@ -219,11 +304,44 @@ impl Queries {
         }
         .is_ok()
         {
-            trace.gpu(ordinal + 1, ticks, self.clock.period);
+            trace.gpu(
+                ordinal + 1,
+                self.counter.ticks(ticks, self.anchor),
+                self.clock.period,
+            );
         }
-        if self.clock.calibrate.is_some() && self.last.elapsed() >= Duration::from_secs(1) {
-            self.clock.sample(device, trace);
-            self.last = Instant::now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_timing_uses_the_actual_family_and_supported_reset_method() {
+        let mut f = vk::QueueFamilyProperties {
+            queue_flags: vk::QueueFlags::TRANSFER,
+            timestamp_valid_bits: 64,
+            ..Default::default()
+        };
+        assert_eq!(Counter::separate(&f, false), None);
+        let transfer = Counter::separate(&f, true).unwrap();
+        assert!(transfer.host_reset);
+        assert_eq!(transfer.ticks([12, 42], None), [12, 42]);
+        f.queue_flags |= vk::QueueFlags::VIDEO_ENCODE_KHR;
+        f.timestamp_valid_bits = 32;
+        let video = Counter::separate(&f, false).unwrap();
+        assert!(!video.host_reset);
+        let wrap = 1u64 << 32;
+        let ticks = [9 * wrap - 5, 6 * wrap + 8];
+        assert_eq!(video.ticks(ticks, None), [wrap - 5, wrap + 8]);
+        for sample in [2 * wrap - 12, 2 * wrap + 18] {
+            assert_eq!(
+                video.ticks(ticks, Some(sample)),
+                [2 * wrap - 5, 2 * wrap + 8]
+            );
         }
+        f.timestamp_valid_bits = 0;
+        assert_eq!(Counter::separate(&f, true), None);
     }
 }

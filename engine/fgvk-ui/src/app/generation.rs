@@ -6,6 +6,7 @@ use egui::{Button, RichText, Stroke, StrokeKind, Ui};
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::mpsc::{self, TryRecvError};
+use std::sync::OnceLock;
 use std::thread;
 
 const FPS_SLIDER_RANGE: RangeInclusive<i64> = 10..=360;
@@ -262,6 +263,23 @@ impl App {
             "Copies every generated frame to the screen instead of drawing some there directly. Needs fewer screen images, but can add latency on a busy GPU. Try it if a game crashes or shows wrong pictures. Restart the game to apply.",
         );
 
+        if has_nvidia() {
+            let mut transfer = profile.nvidia_transfer_queue;
+            if ui
+                .checkbox(&mut transfer, "Transfer queue fallback (NVIDIA)")
+                .changed()
+            {
+                let result = self
+                    .config
+                    .set_nvidia_transfer_queue(&profile.key, transfer);
+                self.report(result);
+            }
+            hint(
+                ui,
+                "With compute presentation, use a dedicated transfer queue for copies. The default uses a spare video encode queue without encoding video. This option may leave the game one fewer transfer queue. Restart the game to apply.",
+            );
+        }
+
         for (route, label, text) in OUTPUT_ROUTES {
             let mut chosen = profile.output == route;
             if ui.checkbox(&mut chosen, label).changed() {
@@ -302,6 +320,20 @@ impl App {
 }
 
 const NOT_UTF8: &str = "The Lossless.dll path is not valid UTF-8.";
+
+/// Check all cards on hybrid systems without loading Vulkan in the settings window.
+fn has_nvidia() -> bool {
+    static PRESENT: OnceLock<bool> = OnceLock::new();
+    *PRESENT.get_or_init(|| {
+        std::fs::read_dir("/proc/driver/nvidia/gpus").is_ok_and(|mut gpus| gpus.next().is_some())
+            || std::fs::read_dir("/sys/class/drm").is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    std::fs::read_to_string(entry.path().join("device/vendor"))
+                        .is_ok_and(|vendor| vendor.trim() == "0x10de")
+                })
+            })
+    })
+}
 
 /// Turning one on turns the other off. With both off, the renderer picks the output.
 const OUTPUT_ROUTES: [(Output, &str, &str); 2] = [

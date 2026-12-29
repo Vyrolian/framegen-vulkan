@@ -48,12 +48,17 @@ The layer never uses a queue that the game asked for, apart from the submissions
 | Work | The game's first graphics family that has a request without flags. Presents from another family end frame generation for the device |
 | Private graphics | The next free index in that family |
 | Worker | The first compute family without graphics that has a free index. This needs NVIDIA, AMD or Intel, and a compute or DMA-BUF output that the user has not turned off. Otherwise the graphics index after the private one, if it is free too |
+| NVIDIA copy | Optional for compute presentation on the proprietary driver. The next unrequested index in a transfer family without graphics or compute, skipping families with flagged requests |
 
 - On NVIDIA the worker gets index 1 of an unused family with two or more queues, else index 0. On AMD and Intel it gets index 0. In a family that the game uses it gets the next index. A family is skipped if a request for it has flags.
 - An added queue copies the priority of the game's last queue in that family, and 1.0 in a new family.
 - If neither a private graphics queue nor a worker exists, the device stays native.
 
 **AMD and Intel.** A game that asks for every compute queue would leave none for the worker. If the device has exactly one graphics queue, the layer reports one queue less in the first compute family that has more than one. Device creation works with the real counts.
+
+**NVIDIA.** The default picks a family with both transfer and video encode support. It leaves all queue counts visible to the game. With `nvidia_transfer_queue`, the first dedicated transfer family with more than one queue advertises one fewer so that games requesting all visible queues leave one free. A dedicated transfer family excludes video encode, video decode and optical flow. The [startup override](../CONFIGURATION-REFERENCE.md#wayland-output-selection) takes precedence. Selection applies to the matched GPU when compute output is enabled and the layer is generating or ready to generate. The actual device request uses the driver's full counts. Missing, occupied or aliased copy queues leave the copies on compute.
+
+For [copy timestamps](diagnostics.md#live-readings) on the dedicated transfer queue the layer requests `hostQueryReset` when the device supports it. If the feature cannot be enabled in the private creation chain, copies still run and those timings stay unavailable.
 
 ### DMA-BUF extensions
 

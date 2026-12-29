@@ -1,6 +1,6 @@
 //! The optional versioned statistics in a renderer snapshot. Legacy snapshots
 //! still work, including those from a game left running during a UI upgrade.
-use super::{Latency, Row};
+use super::Row;
 
 #[derive(Debug, PartialEq)]
 pub struct Reading {
@@ -86,11 +86,7 @@ fn value<T>(x: Option<T>, fmt: impl FnOnce(T) -> String) -> String {
     x.map_or_else(|| "—".to_owned(), fmt)
 }
 
-pub(super) fn rows(
-    [session, recent]: [Period; 2],
-    simulation: Latency,
-    application: Latency,
-) -> Row {
+pub(super) fn rows([session, recent]: [Period; 2]) -> Row {
     let periods = [&session, &recent];
     let mut rows = Vec::new();
     let mut add =
@@ -184,21 +180,5 @@ pub(super) fn rows(
         false,
         false,
     );
-    for (name, series) in [("Simulation", simulation), ("Present", application)] {
-        let mean = series[1];
-        if mean.session.is_some()
-            && (name == "Simulation"
-                || simulation[1].session.is_none()
-                || simulation[1].recent.is_none() && mean.recent.is_some())
-        {
-            add(
-                &format!("{name} latency · generated mean"),
-                [mean.session, mean.recent].map(|n| value(n, |ms| format!("{ms:.1} ms"))),
-                "Time from the source frame's indicated start to a displayed generated frame.",
-                false,
-                true,
-            );
-        }
-    }
     Row::Table(rows)
 }

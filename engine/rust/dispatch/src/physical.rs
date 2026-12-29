@@ -140,7 +140,7 @@ impl Commands {
         })
     }
 
-    /// Answer the application's queue family query, less the compute queue
+    /// Answer the application's queue family query, less the private queue
     /// that [`Settings::advertise`] holds back. Device creation reads the
     /// unmodified lower counts through inspect.
     ///
@@ -189,6 +189,44 @@ impl Commands {
 
     pub(crate) fn has_families2(&self) -> bool {
         self.families2.is_some()
+    }
+
+    /// Only the proprietary NVIDIA driver uses the separate copy path.
+    /// Apply the profile's device filter even during family enumeration.
+    ///
+    /// # Safety
+    /// The physical device belongs to this live, renderer-enabled instance.
+    pub(crate) unsafe fn nvidia_output(
+        &self,
+        handle: vk::PhysicalDevice,
+        matches: impl FnOnce(Option<&str>) -> bool,
+    ) -> bool {
+        let Some(query) = self.properties else {
+            return false;
+        };
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: the renderer requests Vulkan 1.3. An unsupported driver
+        // property remains at its default value and fails the check.
+        unsafe { query(handle, &mut props) };
+        let p = props.properties;
+        p.vendor_id == 0x10de
+            && p.api_version >= vk::API_VERSION_1_2
+            && driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY
+            && matches(p.device_name_as_c_str().ok().and_then(|s| s.to_str().ok()))
+    }
+
+    /// # Safety
+    /// Caller checked Vulkan 1.2 support on this instance and device.
+    pub(crate) unsafe fn host_query_reset(&self, handle: vk::PhysicalDevice) -> bool {
+        let Some(query) = self.features else {
+            return false;
+        };
+        let mut core = vk::PhysicalDeviceVulkan12Features::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut core);
+        // SAFETY: both nodes are live for this synchronous query.
+        unsafe { query(handle, &mut features) };
+        core.host_query_reset == vk::TRUE
     }
 
     unsafe fn vendor(&self, handle: vk::PhysicalDevice) -> u32 {

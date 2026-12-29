@@ -5,7 +5,7 @@ use ash::vk::{
     self, DeviceQueueCreateFlags as Flags, DeviceQueueCreateInfo as Request,
     QueueFamilyProperties as Family, QueueFlags,
 };
-use fgvk_dispatch::queues::{route, ApplicationFamily, Plan, Queue, Route, Settings};
+use fgvk_dispatch::queues::{route, ApplicationFamily, CopyQueue, Plan, Queue, Route, Settings};
 use std::{ptr, slice};
 
 /// What the C++ renderer answered, recorded before its removal at 817e76db.
@@ -17,6 +17,7 @@ const ENABLED: Settings = Settings {
     worker_requested: true,
     dma_buf: true,
     gamescope: false,
+    nvidia_copy: None,
 };
 
 fn family(flags: QueueFlags, count: u32) -> Family {
@@ -32,6 +33,162 @@ fn request(family: u32, priorities: &[f32]) -> Request<'_> {
     Request::default()
         .queue_family_index(family)
         .queue_priorities(priorities)
+}
+
+#[test]
+fn nvidia_output_copies_have_a_private_queue_and_keep_presentation_on_compute() {
+    let families = [
+        family(
+            QueueFlags::GRAPHICS | QueueFlags::COMPUTE | QueueFlags::TRANSFER,
+            16,
+        ),
+        family(QueueFlags::TRANSFER | QueueFlags::SPARSE_BINDING, 2),
+        family(QueueFlags::COMPUTE | QueueFlags::TRANSFER, 8),
+        family(QueueFlags::VIDEO_DECODE_KHR | QueueFlags::TRANSFER, 1),
+        family(QueueFlags::VIDEO_ENCODE_KHR | QueueFlags::TRANSFER, 1),
+        family(QueueFlags::OPTICAL_FLOW_NV | QueueFlags::TRANSFER, 1),
+    ];
+    let encode = Settings {
+        nvidia_copy: Some(CopyQueue::Encode),
+        ..ENABLED
+    };
+    let transfer = Settings {
+        nvidia_copy: Some(CopyQueue::Transfer),
+        ..ENABLED
+    };
+    let select = |settings, app: &[Request<'_>], vendor| {
+        Plan::select(settings, true, app, &families, vendor, &[])
+    };
+    let mut advertised = families;
+    encode.advertise(0x10de, &mut advertised);
+    assert_eq!(advertised.map(|f| f.queue_count), [16, 2, 8, 1, 1, 1]);
+    transfer.advertise(0x10de, &mut advertised);
+    transfer.advertise(0x10de, &mut advertised);
+    assert_eq!(advertised.map(|f| f.queue_count), [16, 1, 8, 1, 1, 1]);
+    let gfx = request(0, &[1.0]);
+    let all_transfers = request(1, &[1.0, 0.5]);
+    let video = request(4, &[1.0]);
+    let plan = select(encode, &[gfx, all_transfers], 0x10de);
+    assert_eq!(
+        plan.copy,
+        Some(Queue {
+            family: 4,
+            index: 0
+        })
+    );
+    assert_eq!(
+        plan.worker,
+        Some(Queue {
+            family: 2,
+            index: 1
+        })
+    );
+    assert_eq!(
+        select(transfer, &[gfx], 0x10de).copy,
+        Some(Queue {
+            family: 1,
+            index: 0
+        })
+    );
+    let app = [gfx, request(1, &[0.25])];
+    let plan = select(transfer, &app, 0x10de);
+    assert_eq!(
+        plan.copy,
+        Some(Queue {
+            family: 1,
+            index: 1
+        })
+    );
+    // SAFETY: the original arrays are live and the callback only reads them.
+    unsafe {
+        for settings in [encode, transfer] {
+            let plan = select(settings, &app, 0x10de);
+            assert_eq!(
+                plan.with_requests(&app, |lower| {
+                    let copy = plan.copy.unwrap();
+                    let q = lower
+                        .iter()
+                        .find(|q| q.queue_family_index == copy.family)
+                        .unwrap();
+                    assert_eq!(q.queue_count, copy.index + 1);
+                    let priority = *q.p_queue_priorities.add(copy.index as usize);
+                    assert_eq!(priority, if copy.index == 0 { 1.0 } else { 0.25 });
+                    assert_eq!(lower.len(), if copy.index == 0 { 4 } else { 3 });
+                    vk::Result::SUCCESS
+                }),
+                vk::Result::SUCCESS
+            );
+            assert_eq!(app.map(|q| q.queue_count), [1, 1]);
+        }
+    }
+    for (settings, taken) in [(encode, video), (transfer, all_transfers)] {
+        let fallback = select(settings, &[gfx, taken], 0x10de);
+        assert!(fallback.copy.is_none() && fallback.worker.is_some());
+        assert!(select(
+            settings,
+            &[
+                gfx,
+                request(taken.queue_family_index, &[1.0]).flags(Flags::PROTECTED)
+            ],
+            0x10de
+        )
+        .copy
+        .is_none());
+        for vendor in [0x1002, 0x8086, 0] {
+            assert_eq!(
+                select(settings, &app, vendor),
+                select(ENABLED, &app, vendor)
+            );
+        }
+        assert!(select(
+            Settings {
+                compute_present: false,
+                ..settings
+            },
+            &app,
+            0x10de
+        )
+        .copy
+        .is_none());
+        let full_compute = request(2, &[1.0; 8]);
+        assert!(select(settings, &[gfx, full_compute], 0x10de)
+            .copy
+            .is_none());
+    }
+}
+
+#[test]
+fn transfer_fallback_uses_the_family_where_it_reserved_space() {
+    let settings = Settings {
+        nvidia_copy: Some(CopyQueue::Transfer),
+        ..ENABLED
+    };
+    let families = [
+        family(QueueFlags::GRAPHICS | QueueFlags::COMPUTE, 2),
+        family(QueueFlags::TRANSFER, 1),
+        family(QueueFlags::COMPUTE, 2),
+        family(QueueFlags::TRANSFER, 2),
+    ];
+    let mut visible = families;
+    settings.advertise(0x10de, &mut visible);
+    assert_eq!(visible.map(|f| f.queue_count), [2, 1, 2, 1]);
+    let app = [request(0, &[1.0]), request(3, &[0.5])];
+    let plan = Plan::select(settings, true, &app, &families, 0x10de, &[]);
+    assert_eq!(
+        plan.copy,
+        Some(Queue {
+            family: 3,
+            index: 1
+        })
+    );
+    let single = Plan::select(settings, true, &app[..1], &families[..3], 0x10de, &[]);
+    assert_eq!(
+        single.copy,
+        Some(Queue {
+            family: 1,
+            index: 0
+        })
+    );
 }
 
 #[test]

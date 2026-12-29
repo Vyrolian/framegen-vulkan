@@ -15,6 +15,7 @@ const BASE: Profile<'static> = Profile {
         image_compatibility: false,
         output: Output::Auto,
         compatibility: false,
+        nvidia_transfer_queue: false,
         allow_fp16: false,
     },
     device: Device { gpu: None },
@@ -101,6 +102,7 @@ fn pending_restart_does_not_block_live_changes_or_replace_the_startup_choice() {
     let mut next = GROW;
     next.startup.allow_fp16 = true;
     next.startup.compatibility = true;
+    next.startup.nvidia_transfer_queue = true;
     next.device.gpu = Some("secondary");
     next.base_fps_cap = 90;
     let projected = next.project(BASE.startup, Some(BASE));
