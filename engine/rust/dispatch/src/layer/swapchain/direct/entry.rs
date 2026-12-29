@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! What the registry holds for one managed swapchain.
-use super::{present, release, vk, wsi, Deferred, Direct, Result, Scheduled, State, Status};
+use super::{present, release, vk, wsi, Direct, Result, Scheduled, State, Status};
 
 pub(in crate::layer::swapchain) enum Route {
     Single(Box<Direct>),
@@ -77,33 +77,13 @@ impl Route {
     }
 }
 
-impl Deferred for Route {
-    fn retained(&self) -> bool {
-        false
-    }
-    fn pending(&self) -> bool {
-        match self {
-            Self::Single(direct) => direct.pending(),
-            Self::Scheduled(schedule) => schedule.pending(),
-        }
-    }
-    fn overlap(&self) -> bool {
-        false
-    }
-    fn complete(&mut self, timeout: u64, _: bool) -> Status {
-        match self {
-            Self::Single(direct) => direct.complete(timeout),
-            Self::Scheduled(schedule) => schedule.resolve(timeout != 0),
-        }
-    }
-    fn poll_spare(&mut self, poll: impl FnOnce() -> Status) -> Status {
-        poll()
-    }
-    fn wait_overlap(&mut self, _: u64, mut poll: impl FnMut() -> Status) -> Status {
-        poll()
-    }
-}
 impl wsi::Application for Route {
+    fn poll(&mut self) -> Status {
+        match self {
+            Self::Single(direct) => direct.complete(0),
+            Self::Scheduled(schedule) => schedule.resolve(false),
+        }
+    }
     fn retired(&self) -> bool {
         false
     }
@@ -117,5 +97,4 @@ impl wsi::Application for Route {
             token.acquire_returned(held > 0);
         }
     }
-    fn observe_internal_acquire(&mut self) {}
 }

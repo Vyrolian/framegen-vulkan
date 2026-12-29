@@ -695,10 +695,6 @@ impl Scheduled {
         self.producer.as_ref().map(|p| p.token())
     }
 
-    pub fn pending(&self) -> bool {
-        self.worker.as_ref().is_some_and(Mailbox::pending)
-    }
-
     pub fn resolve(&mut self, block: bool) -> Status {
         if let Some(p) = &mut self.producer {
             let Some(worker) = self.worker.as_mut() else {

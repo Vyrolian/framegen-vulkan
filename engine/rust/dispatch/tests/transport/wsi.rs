@@ -3,7 +3,6 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 use super::*;
 use fgvk_dispatch::{
-    acquire::Deferred,
     registry::{Entry, Registry, Removed},
     wsi::{Application, Device, Images},
 };
@@ -16,7 +15,6 @@ struct Worker {
     held: Vec<(u64, bool)>,
     observed: usize,
     first: Option<Status>,
-    joined: Option<Status>,
     polled: Option<mpsc::Sender<()>>,
 }
 
@@ -30,35 +28,12 @@ impl Application for Worker {
     fn released(&mut self, held: u64, expired: bool) {
         self.held.push((held, expired));
     }
-    fn observe_internal_acquire(&mut self) {
+    fn poll(&mut self) -> Status {
         self.observed += 1;
-    }
-}
-impl Deferred for Worker {
-    fn retained(&self) -> bool {
-        self.joined.is_some()
-    }
-    fn pending(&self) -> bool {
-        false
-    }
-    fn overlap(&self) -> bool {
-        false
-    }
-    fn complete(&mut self, timeout: u64, retain: bool) -> Status {
-        if retain {
-            return self.joined.take().unwrap();
-        }
-        assert_eq!(timeout, 0);
         if let Some(tx) = self.polled.take() {
             tx.send(()).unwrap();
         }
         self.first.take().unwrap_or(Status::SUCCESS)
-    }
-    fn poll_spare(&mut self, poll: impl FnOnce() -> Status) -> Status {
-        poll()
-    }
-    fn wait_overlap(&mut self, _: u64, _: impl FnMut() -> Status) -> Status {
-        unreachable!()
     }
 }
 
@@ -287,7 +262,7 @@ fn retirement_deferred_failure_and_failed_signal_never_write_an_index() {
 }
 
 #[test]
-fn held_lower_acquire_preserves_the_callers_chain_mask_and_original_timeout() {
+fn native_acquires_preserve_the_callers_chain_mask_and_original_timeout() {
     let live = Registry::default();
     let d = device(&live);
     let node = vk::BaseInStructure::default();
@@ -311,45 +286,89 @@ fn held_lower_acquire_preserves_the_callers_chain_mask_and_original_timeout() {
             Status::SUCCESS
         );
         assert_eq!(index, 300);
-        assert!(matches!(live.remove(handle()), Some(Removed::Native)));
-        live.publish(
-            handle(),
-            Some(Worker {
-                delay: Some(100),
-                ..Worker::default()
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            d.acquire2(&request, &mut index, Some(lower2)),
-            Status::SUCCESS
-        );
-        assert_eq!(index, 200);
         assert_eq!(request.timeout, 300);
-        assert_eq!(
-            d.acquire(handle(), 50, sem(11), fence(0), &mut index, lower),
-            Status::TIMEOUT
-        );
-        assert_eq!(index, 200);
         assert_eq!(
             d.acquire(handle(), 0, sem(11), fence(0), &mut index, lower),
             Status::NOT_READY
         );
-        let Some(Entry::Managed(pin)) = live.find(handle()) else {
+        assert_eq!(index, 300);
+        assert_eq!(
+            d.acquire(handle(), u64::MAX, sem(11), fence(0), &mut index, lower),
+            Status::SUCCESS
+        );
+        assert_eq!(index, 7);
+        assert!(matches!(live.remove(handle()), Some(Removed::Native)));
+    }
+}
+
+#[test]
+fn the_release_gate_spends_only_the_managed_acquires_budget() {
+    internal(|d, _| {
+        let Some(Entry::Managed(pin)) = d.live.find(handle()) else {
             panic!()
         };
         pin.with(|w| {
-            assert_eq!(w.held, [(100, false), (50, true), (0, false)]);
+            w.delay = Some(100);
             w.first = Some(Status::NOT_READY);
-            w.joined = Some(Status::SUBOPTIMAL_KHR);
         })
         .unwrap();
+        let mut index = 99;
+        // SAFETY: both calls use live simulated signal targets and storage.
+        unsafe {
+            assert_eq!(
+                d.acquire(handle(), 50, sem(11), fence(0), &mut index, lower),
+                Status::TIMEOUT
+            );
+            assert_eq!(index, 99);
+            assert_eq!(pin.with(|w| w.observed), Some(0));
+            assert_eq!(
+                d.acquire(handle(), 0, sem(11), fence(0), &mut index, lower),
+                Status::SUCCESS
+            );
+            assert_eq!(index, 0);
+            pin.with(|w| w.first = Some(Status::SUBOPTIMAL_KHR))
+                .unwrap();
+            assert_eq!(
+                d.acquire(handle(), u64::MAX, sem(12), fence(0), &mut index, lower),
+                Status::SUBOPTIMAL_KHR
+            );
+            assert_eq!(index, 1);
+            // The ring is full. A finite wait must expire without a driver acquire.
+            let request = vk::AcquireNextImageInfoKHR::default()
+                .swapchain(handle())
+                .timeout(300)
+                .device_mask(1)
+                .fence(fence(13));
+            assert_eq!(
+                d.acquire2(&request, &mut index, Some(lower2)),
+                Status::TIMEOUT
+            );
+            assert_eq!(index, 1);
+            assert_eq!(request.timeout, 300);
+        }
+        pin.with(|w| {
+            assert_eq!(w.held, [(50, true), (0, false), (100, false), (100, false)]);
+            assert_eq!(w.observed, 3);
+        })
+        .unwrap();
+        assert_eq!(driver(|d| d.submits.len()), 2);
+    });
+}
+
+#[test]
+fn a_managed_swapchain_without_images_never_exposes_driver_images() {
+    let live = Registry::default();
+    let d = device(&live);
+    live.publish(handle(), Some(Worker::default())).unwrap();
+    let mut index = 99;
+    // SAFETY: the simulated callback and output storage are live.
+    unsafe {
         assert_eq!(
-            d.acquire(handle(), u64::MAX, sem(11), fence(0), &mut index, lower),
-            Status::SUBOPTIMAL_KHR
+            d.acquire(handle(), 1, sem(11), fence(0), &mut index, lower),
+            Status::ERROR_INITIALIZATION_FAILED
         );
-        assert_eq!(index, 7);
     }
+    assert_eq!(index, 99);
 }
 
 #[test]

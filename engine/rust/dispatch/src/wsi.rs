@@ -4,16 +4,11 @@
 //! Application WSI entry points for one device. Keep the image pin independent
 //! of the mutable context so a lower wait can wake an internal acquire.
 use crate::{
-    acquire::{self, Deferred},
     registry::{Entry, Registry},
     transport::Pool,
 };
 use ash::vk::{self, Result as Status};
-use std::{
-    ptr, slice,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{ptr, slice, sync::Arc, time::Duration};
 
 const FAILED: Status = Status::ERROR_INITIALIZATION_FAILED;
 const MISSING: Status = Status::ERROR_EXTENSION_NOT_PRESENT;
@@ -155,12 +150,13 @@ fn internal<T>(entry: &Option<Entry<T>>) -> Option<&Images> {
     }
 }
 
-pub trait Application: Deferred {
+pub trait Application {
     fn retired(&self) -> bool;
     /// Remaining time to the release gate, if active.
     fn release_in_ns(&mut self) -> Option<u64>;
     fn released(&mut self, held_ns: u64, expired: bool);
-    fn observe_internal_acquire(&mut self);
+    /// Collect completed work without waiting for a present.
+    fn poll(&mut self) -> Status;
 }
 
 fn hold(owner: &mut impl Application, timeout: u64) -> Result<u64, Status> {
@@ -187,16 +183,6 @@ fn hold(owner: &mut impl Application, timeout: u64) -> Result<u64, Status> {
     }
 }
 
-enum Route<'a> {
-    Done(Status),
-    Forward(u64),
-    Internal {
-        pool: &'a Pool,
-        timeout: u64,
-        suboptimal: bool,
-    },
-}
-
 impl<T: Application> Device<'_, T> {
     /// # Safety
     /// Supply valid vkAcquireNextImageKHR arguments, the matching lower device
@@ -217,8 +203,8 @@ impl<T: Application> Device<'_, T> {
             .fence(fence);
         // SAFETY: all resources and output storage belong to this call.
         unsafe {
-            self.route(&request, index, |remaining| {
-                lower(self.handle, handle, remaining, semaphore, fence, index)
+            self.route(&request, index, || {
+                lower(self.handle, handle, timeout, semaphore, fence, index)
             })
         }
     }
@@ -243,20 +229,15 @@ impl<T: Application> Device<'_, T> {
                 MISSING
             };
         };
-        // SAFETY: the shallow copy changes only the timeout.
-        unsafe {
-            self.route(request, index, |remaining| {
-                let adjusted = (*request).timeout(remaining);
-                lower(self.handle, &adjusted, index)
-            })
-        }
+        // SAFETY: a native swapchain gets the original request unchanged.
+        unsafe { self.route(request, index, || lower(self.handle, info, index)) }
     }
 
     unsafe fn route(
         &self,
         request: &vk::AcquireNextImageInfoKHR<'_>,
         index: *mut u32,
-        mut lower: impl FnMut(u64) -> Status,
+        lower: impl FnOnce() -> Status,
     ) -> Status {
         crate::contain(Status::ERROR_UNKNOWN, || {
             if index.is_null() {
@@ -264,67 +245,43 @@ impl<T: Application> Device<'_, T> {
             }
             let context = match self.live.find(request.swapchain) {
                 None => return FAILED,
-                Some(Entry::Native) => return lower(request.timeout),
+                Some(Entry::Native) => return lower(),
                 Some(Entry::Managed(context)) => context,
             };
-            let images = context.images();
-            let route = context.with(|owner| {
+            let Some(images) = context.images() else {
+                return FAILED;
+            };
+            let ready = context.with(|owner| {
                 if owner.retired() {
-                    return Route::Done(Status::ERROR_OUT_OF_DATE_KHR);
+                    return Err(Status::ERROR_OUT_OF_DATE_KHR);
                 }
-                let timeout = match hold(owner, request.timeout) {
-                    Ok(timeout) => timeout,
-                    Err(error) => return Route::Done(error),
-                };
-                if let Some(images) = images {
-                    owner.observe_internal_acquire();
-                    let result = owner.complete(0, false);
-                    return match result {
-                        Status::SUCCESS | Status::NOT_READY | Status::SUBOPTIMAL_KHR => {
-                            Route::Internal {
-                                pool: &images.pool,
-                                timeout,
-                                suboptimal: result == Status::SUBOPTIMAL_KHR,
-                            }
-                        }
-                        error => Route::Done(error),
-                    };
+                let timeout = hold(owner, request.timeout)?;
+                match owner.poll() {
+                    Status::SUCCESS | Status::NOT_READY => Ok((timeout, false)),
+                    Status::SUBOPTIMAL_KHR => Ok((timeout, true)),
+                    error => Err(error),
                 }
-                if !owner.retained() {
-                    return Route::Forward(timeout);
-                }
-                let start = Instant::now();
-                Route::Done(acquire::retained(
-                    owner,
-                    timeout,
-                    || start.elapsed().as_nanos() as u64,
-                    &mut lower,
-                ))
             });
-            match route {
-                None => FAILED,
-                Some(Route::Done(status)) => status,
-                Some(Route::Forward(timeout)) => lower(timeout),
-                Some(Route::Internal {
-                    pool,
-                    timeout,
-                    suboptimal,
-                }) => {
-                    // SAFETY: call arguments are valid for this device and
-                    // the context lock was released before any ring wait.
-                    match unsafe {
-                        pool.acquire(timeout, request.semaphore, request.fence, suboptimal)
-                    } {
-                        Err(error) => error,
-                        Ok(image) => {
-                            // SAFETY: the output is exclusive and non-null.
-                            unsafe { index.write(image.index) };
-                            if image.suboptimal {
-                                Status::SUBOPTIMAL_KHR
-                            } else {
-                                Status::SUCCESS
-                            }
-                        }
+            let (timeout, suboptimal) = match ready.unwrap_or(Err(FAILED)) {
+                Ok(ready) => ready,
+                Err(error) => return error,
+            };
+            // SAFETY: the context pin keeps the pool alive. Any wait for a
+            // free image happens after releasing the presentation lock.
+            let image = unsafe {
+                images
+                    .pool
+                    .acquire(timeout, request.semaphore, request.fence, suboptimal)
+            };
+            match image {
+                Err(error) => error,
+                Ok(image) => {
+                    // SAFETY: the output is exclusive and non-null.
+                    unsafe { index.write(image.index) };
+                    if image.suboptimal {
+                        Status::SUBOPTIMAL_KHR
+                    } else {
+                        Status::SUCCESS
                     }
                 }
             }

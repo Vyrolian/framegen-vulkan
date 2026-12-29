@@ -31,7 +31,6 @@ mod transfers;
 use super::{ReleaseImages, State, FAILED};
 use crate::layer::dmabuf;
 use crate::{
-    acquire::Deferred,
     copy,
     images::{Held, Lane},
     layout::Registration,

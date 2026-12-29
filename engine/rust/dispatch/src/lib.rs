@@ -17,7 +17,6 @@ macro_rules! log {
     ($($line:tt)*) => { eprintln!($($line)*) };
 }
 
-pub mod acquire;
 pub mod backend;
 pub mod copy;
 pub mod device;
