@@ -3,7 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 use super::*;
 use crate::{
-    device::{Attached, Created, Setup, COMPRESSION},
+    device::{Attached, Created, Setup, COMPRESSION, REQUIRED},
     extensions::SurfaceSupport,
     physical::{Features, Physical},
     queues::{Reservation, Wish},
@@ -393,6 +393,51 @@ fn unknown_prefix_is_never_truncated_or_modified() {
     assert_eq!(seen.queues, [(0, 2), (1, 1), (3, 1)]);
     assert!(seen.timeline && seen.fetched.is_empty());
     assert_eq!(timeline.timeline_semaphore, vk::FALSE);
+}
+
+#[test]
+fn a_game_whose_chain_cannot_be_changed_gets_its_own_device() {
+    let timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+    let features = vk::PhysicalDeviceFeatures2 {
+        p_next: ptr::from_ref(&timeline).cast_mut().cast(),
+        ..Default::default()
+    };
+    let unknown = vk::BaseInStructure {
+        s_type: Tag::from_raw(1999999999),
+        p_next: ptr::from_ref(&features).cast(),
+        ..Default::default()
+    };
+    let twice = vk::PhysicalDeviceFeatures2 {
+        p_next: ptr::from_ref(&features).cast_mut().cast(),
+        ..Default::default()
+    };
+    for chain in [
+        ptr::from_ref(&unknown).cast::<c_void>(),
+        ptr::from_ref(&twice).cast(),
+    ] {
+        let card = Physical {
+            vendor: 0x10de,
+            extensions: REQUIRED.map(available).to_vec(),
+            ..Physical::default()
+        };
+        let attached = Attached {
+            fp16: false,
+            host_query_reset: false,
+            native_fallback: true,
+            sleet: None,
+        };
+        let names = [c"VK_KHR_swapchain"];
+        let (result, seen) = run_on(card, SURFACE, Some(attached), &names, chain, |created| {
+            assert!(created.queues.is_none() && !created.timeline);
+            Status::SUCCESS
+        });
+        assert_eq!(result, Status::SUCCESS);
+        // The driver got what the game asked for.
+        assert_eq!(seen.queues, [(0, 2), (1, 1), (3, 1)]);
+        assert_eq!(seen.extensions, names.map(CStr::to_owned));
+        assert_eq!(seen.nodes.len(), 5);
+        assert!(seen.fetched.is_empty());
+    }
 }
 
 #[test]

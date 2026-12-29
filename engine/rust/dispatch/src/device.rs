@@ -17,7 +17,7 @@ pub(crate) const COMPRESSION: [&CStr; 2] = [
     c"VK_EXT_image_compression_control",
     c"VK_EXT_image_compression_control_swapchain",
 ];
-const REQUIRED: [&CStr; 5] = [
+pub(crate) const REQUIRED: [&CStr; 5] = [
     c"VK_KHR_external_memory",
     c"VK_KHR_external_memory_fd",
     c"VK_KHR_external_semaphore",
@@ -248,13 +248,29 @@ impl Setup<'_> {
             let use_controls = queues.uncompressed && plan.copy.is_some();
             let maintenance = surface
                 .device_maintenance(presentation, &card.extensions, || card.features.maintenance);
-            if attached.is_some_and(|a| a.native_fallback)
-                && ((plan.graphics.is_none() && plan.worker.is_none())
-                    || maintenance.is_none()
-                    || REQUIRED
-                        .iter()
-                        .any(|name| !crate::extensions::has(&card.extensions, name)))
-            {
+            let renderer = attached.filter(|_| presentation);
+            let needs = Needs {
+                timeline: true,
+                maintenance: maintenance.is_some(),
+                host_query_reset: card.features.host_query_reset
+                    && plan.copy.is_some_and(|q| queues.transfers(q))
+                    && renderer.is_some_and(|r| r.host_query_reset),
+                uncompressed: use_controls,
+                storage: renderer.is_some(),
+                fp16: renderer.is_some_and(|r| r.fp16),
+                sleet: renderer.and_then(|r| r.sleet),
+            };
+            // SAFETY: the caller's chain is valid through creation.
+            let changes = unsafe { Changes::find(&request, needs) };
+            let missing = (plan.graphics.is_none() && plan.worker.is_none())
+                || maintenance.is_none()
+                || REQUIRED
+                    .iter()
+                    .any(|name| !crate::extensions::has(&card.extensions, name));
+            if attached.is_some_and(|a| a.native_fallback) && (missing || changes.is_none()) {
+                if !missing {
+                    log!("framegen-vulkan: the game's device features cannot be extended");
+                }
                 // SAFETY: the link has been consumed exactly once. No change
                 // to the caller's queues, feature chain or extension names.
                 return unsafe {
@@ -263,6 +279,9 @@ impl Setup<'_> {
                     })
                 };
             }
+            let Some(changes) = changes else {
+                return FAILED;
+            };
             let additions = DMA
                 .into_iter()
                 .filter(|_| plan.dma_buf)
@@ -285,22 +304,6 @@ impl Setup<'_> {
             let timed = names.has(c"VK_EXT_present_timing")
                 && names.has(c"VK_KHR_calibrated_timestamps")
                 && unsafe { features::timed(request.p_next) };
-            let renderer = attached.filter(|_| presentation);
-            let needs = Needs {
-                timeline: true,
-                maintenance: maintenance.is_some(),
-                host_query_reset: card.features.host_query_reset
-                    && plan.copy.is_some_and(|q| queues.transfers(q))
-                    && renderer.is_some_and(|r| r.host_query_reset),
-                uncompressed: use_controls,
-                storage: renderer.is_some(),
-                fp16: renderer.is_some_and(|r| r.fp16),
-                sleet: renderer.and_then(|r| r.sleet),
-            };
-            // SAFETY: the caller's chain is valid through creation.
-            let Some(changes) = (unsafe { Changes::find(&request, needs) }) else {
-                return FAILED;
-            };
             // SAFETY: plan was selected from these original requests. The
             // temporary queue lists, names and chain outlive link.create.
             // Binding runs only after successful creation, before publication.

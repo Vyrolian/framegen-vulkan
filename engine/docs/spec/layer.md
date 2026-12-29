@@ -33,9 +33,10 @@ The device stays native if one of these is missing:
 - Vulkan 1.2, timeline semaphores, extended storage image formats, and 16-bit floats if FP16 is on (without them the renderer says so and uses FP32),
 - swapchain maintenance 1, in its KHR or EXT version, with its feature,
 - the external memory, external memory FD, external semaphore, external semaphore FD and timeline semaphore extensions,
-- at least one [private queue](#queues).
+- at least one [private queue](#queues),
+- a feature chain of the game that can be extended, as below.
 
-The layer adds the extensions above and enables the features in a private copy of the game's creation chain. A feature that the game's chain already names is switched on in the copy, and one that it does not name gets a node of its own. The game's structures are never written. If a node before the one to be changed has an unknown size, it cannot be copied, and the creation fails.
+The layer adds the extensions above and enables the features in a private copy of the game's creation chain. A feature that the game's chain already names is switched on in the copy, and one that it does not name gets a node of its own. The game's structures are never written. The chain cannot be extended if a node before the one to be changed has an unknown size, because it cannot be copied, or if the game names a needed feature twice. The game then gets the device that it asked for, without frame generation, and the log says so.
 
 With FP16 and a device that [supports Sleet](generation.md#which-model-runs), cooperative matrices and the Vulkan memory model with device scope are enabled too. This also happens if the game starts with Lossless Scaling, so that it can change to optical flow later.
 
