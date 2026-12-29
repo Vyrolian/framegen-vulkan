@@ -4,7 +4,14 @@ use std::time::{Duration, SystemTime};
 
 use egui::{Button, Context, Ui};
 
-use crate::{analysis, live};
+use crate::log_view::LogView;
+use crate::{analysis, live, pacing};
+
+/// What a file turned out to be. Logs from before 2.0.0 keep their own report.
+enum Content {
+    Log(Box<LogView>),
+    Old(analysis::Report),
+}
 
 #[derive(Default)]
 pub struct Captures {
@@ -12,8 +19,8 @@ pub struct Captures {
     path: String,
     start: String,
     end: String,
-    report: Option<Result<analysis::Report, String>>,
-    progress: Option<Receiver<Result<analysis::Report, String>>>,
+    report: Option<Result<Content, String>>,
+    progress: Option<Receiver<Result<Content, String>>>,
     loaded: bool,
 }
 
@@ -112,7 +119,7 @@ impl Captures {
         };
         let path = PathBuf::from(self.path.trim());
         if !path.is_absolute() {
-            self.report = Some(Err("Enter an absolute capture path.".to_owned()));
+            self.report = Some(Err("Enter an absolute path.".to_owned()));
             return;
         }
         let (send, receive) = mpsc::channel();
@@ -120,10 +127,14 @@ impl Captures {
         let worker = std::thread::Builder::new()
             .name("fgvk-capture-analysis".to_owned())
             .spawn(move || {
-                let report = match analysis::analyze(&path, uid, range) {
-                    Ok(Some(report)) => Ok(report),
-                    Ok(None) => Err("No complete pacing windows in this capture.".to_owned()),
-                    Err(error) => Err(format!("Could not read the capture. {error}")),
+                let report = match pacing::read(&path, uid) {
+                    Ok(Some(log)) => Ok(Content::Log(Box::new(LogView::new(log)))),
+                    Ok(None) => match analysis::analyze(&path, uid, range) {
+                        Ok(Some(report)) => Ok(Content::Old(report)),
+                        Ok(None) => Err("There are no frames in this log.".to_owned()),
+                        Err(error) => Err(format!("Could not read the log. {error}")),
+                    },
+                    Err(error) => Err(format!("Could not read the log. {error}")),
                 };
                 let _ = send.send(report);
                 ctx.request_repaint();
@@ -132,12 +143,12 @@ impl Captures {
             self.progress = Some(receive);
             self.report = None;
         } else {
-            self.report = Some(Err("Could not start capture analysis.".to_owned()));
+            self.report = Some(Err("Could not start reading the log.".to_owned()));
         }
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
-        egui::CollapsingHeader::new("Capture analyzer").show(ui, |ui| {
+        egui::CollapsingHeader::new("Log analyzer").show(ui, |ui| {
             if !self.loaded {
                 self.loaded = true;
                 self.discover();
@@ -151,7 +162,7 @@ impl Captures {
                 let result = match progress.try_recv() {
                     Ok(report) => Some(report),
                     Err(TryRecvError::Disconnected) => {
-                        Some(Err("Capture analysis was interrupted.".to_owned()))
+                        Some(Err("Reading the log was interrupted.".to_owned()))
                     }
                     Err(TryRecvError::Empty) => None,
                 };
@@ -166,9 +177,9 @@ impl Captures {
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("saved-captures")
                         .selected_text(if self.logs.is_empty() {
-                            "No captures found"
+                            "No logs found"
                         } else {
-                            "Choose a capture"
+                            "Choose a log"
                         })
                         .show_ui(ui, |ui| {
                             for (path, label) in &self.logs {
@@ -185,35 +196,36 @@ impl Captures {
                         self.discover();
                     }
                 });
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.path)
-                            .hint_text("Absolute capture path")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    self.report = None;
-                }
                 let mut analyze = changed_capture;
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.start)
-                            .hint_text("Start (s)")
-                            .desired_width(65.0),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.end)
-                            .hint_text("End (s)")
-                            .desired_width(65.0),
-                    );
-                    if ui
-                        .add_enabled(!self.path.trim().is_empty(), Button::new("Analyze"))
-                        .clicked()
-                    {
+                ui.horizontal(|ui| {
+                    let open = ui.add_enabled(!self.path.trim().is_empty(), Button::new("Open"));
+                    let path = egui::TextEdit::singleline(&mut self.path)
+                        .hint_text("Absolute path of a log")
+                        .desired_width(f32::INFINITY);
+                    let path = ui.add(path);
+                    let entered =
+                        path.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if open.clicked() || entered {
+                        self.start.clear();
+                        self.end.clear();
                         analyze = true;
                     }
                 });
+                // The report of an old log is made for one period at a time.
+                if matches!(self.report, Some(Ok(Content::Old(_)))) {
+                    ui.horizontal_wrapped(|ui| {
+                        for (text, hint) in
+                            [(&mut self.start, "Start (s)"), (&mut self.end, "End (s)")]
+                        {
+                            ui.add(
+                                egui::TextEdit::singleline(text)
+                                    .hint_text(hint)
+                                    .desired_width(65.0),
+                            );
+                        }
+                        analyze |= ui.button("Analyze").clicked();
+                    });
+                }
                 if analyze {
                     self.start(ui.ctx());
                 }
@@ -222,13 +234,14 @@ impl Captures {
             if self.progress.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Reading capture…");
+                    ui.label("Reading the log…");
                 });
-            } else if let Some(report) = &self.report {
+            } else if let Some(report) = &mut self.report {
                 match report {
-                    Ok(report) => show_report(ui, report),
+                    Ok(Content::Log(log)) => log.show(ui),
+                    Ok(Content::Old(report)) => show_report(ui, report),
                     Err(message) => {
-                        ui.label(message);
+                        ui.label(message.as_str());
                     }
                 }
             }

@@ -93,7 +93,7 @@ The Wayland companion's optional `--runtime-log /absolute/new-runtime.log` enabl
 
 For games started through `fgvk`, turn on **Pacing log** in the Logging section of the settings window; it sets the same variable. For other launchers, set `FGVK_PACING_PROFILE=1` in the game's existing launch environment and restart it. Keep its working graphics/profile setup. For Prism Launcher, preserve the current Wrapper Command and prefix it with `env FGVK_PACING_PROFILE=1`, for example `env FGVK_PACING_PROFILE=1 mangohud /absolute/path/to/fgvk`. The profiler records CPU boundary/phase timing and makes no new GPU queries. It does not enable any other renderer logging. It works with other Vulkan games too.
 
-The Rust renderer writes `fgvk-rust-pacing-<pid>-<timestamp>.log` in its own format, which the analyzers below do not read. The rest of this section describes logs from before 2.0.0, when the renderer was written in C++.
+The Rust renderer writes `fgvk-rust-pacing-<pid>-<timestamp>.log` in its own format, which the [log analyzer](#log-analyzer) reads. The rest of this section describes logs from before 2.0.0, when the renderer was written in C++.
 
 The Renderer creates a private `fgvk-pacing-<uid>-<pid>-<timestamp>.log` under `~/fgvk-logs` at swapchain creation and prints its path once. Only framegen-vulkan timing and process/profile identity records enter this file; arbitrary game/launcher output, Java arguments and account details are not captured. CPU/GPU-only capture retains up to 1 GiB and restarts with a `pacing-profile-log-wrap` marker when full. With `FGVK_PACING_PROFILE_WAYLAND=1`, the file instead preserves its beginning up to 512 MiB, emits `pacing-profile-capture-limit`, and stops writing; earlier FG/settings portions are never overwritten. If the private home log directory is unavailable, the Renderer uses `${TMPDIR:-/tmp}`. A fallback directory on tmpfs uses memory until the file is removed. The session header records `capture_limit_bytes` and `retention=stop|wrap`. Concurrent writers use a nonblocking lock; missing/partial records produce a `pacing-profile-capture-gap` marker. No collection worker is added.
 
@@ -121,7 +121,20 @@ For timing rows, the median is the middle sample. p95 and p99 mark the slowest 5
 
 For NVIDIA compute presentation, compare `copy_family` and `present_family` in the `Rust output route` log. Different numbers mean a separate queue handled the copies. `private copy queue` gives the reserved family and index. The route line shows whether a particular swapchain uses it.
 
-Expand **Capture analyzer** under **Logging** to read saved captures and copy the report. It groups complete windows by swapchain and matching pacing settings. The optional time range is measured from the start of the capture. Wayland timestamps describe compositor-reported presentation. The report joins feedback to completed lower presents by their IDs, rejects conflicting associations, and reports the number of samples behind each percentile. Simulation latency requires Reflex markers that can be associated with a unique application present. It excludes input-device and panel latency.
+### Log analyzer
+
+Expand **Log analyzer** under **Logging** to read a saved log. Displayed FPS, midpoint error, gaps and latency need **On-screen times**, and GPU copy times need **GPU cost**, both under **Extra logging options**.
+
+The chart covers the whole log. Drag in it to select a period, or set the start and end in seconds from the first frame. **Zoom in** fills the chart with the selection. FPS show displayed and game frames, the other charts the median and the longest value of each part. Very few extreme parts, such as a loading screen, may lie above the scale. **Copy** puts the table on the clipboard as Markdown.
+
+**Whole log** and **Selection** follow the definitions of the Live panel above. The log does not contain skipped generation. These rows exist only here:
+
+- **1% low** is the FPS at the 99th percentile of the time between two game presents, or between two displayed frames. **Longest game frame** and **Longest displayed gap** are the single longest ones.
+- **Generated latency** measures from the simulation start of the newer real frame to the display time of the generated frame.
+- **Reflex hold** is the time from the game's Reflex sleep call to its next simulation start. The driver holds the game there so that frames do not queue. Near zero while the graphics card is fully used means that Reflex is not holding frames back.
+- **Sent late** is the time from the planned time of an output to its present call.
+
+A log from before 2.0.0 gets a report instead. It groups complete windows by swapchain and matching pacing settings. The optional time range is measured from the start of the capture. Wayland timestamps describe compositor-reported presentation. The report joins feedback to completed lower presents by their IDs, rejects conflicting associations, and reports the number of samples behind each percentile. Simulation latency requires Reflex markers that can be associated with a unique application present. It excludes input-device and panel latency.
 
 Current captures also retain `pacing-profile-output` version-1 records for individual lower-present attempts: `ordinal` and `source` identify the output and source batch; `generated`, `deferred` and `image_index` identify its role, delivery path and acquired image; `scheduled_ns`, `started_ns` and `finished_ns` retain its requested CPU deadline and actual call boundaries in the monotonic clock. A zero deadline means unavailable. Records are buffered with the existing one-second window, with at most 512 per window; `output_trace_dropped` makes overflow explicit and ordinal gaps prevent the reader from inventing intervals across missing samples. The report shows output-gap percentiles, individual worst pairs, preceding lower-call durations and deadline lateness, and separates changes in cap and present mode. Image indices and roles identify submissions, not image pixels or visible frames. The final incomplete window remains unavailable.
 

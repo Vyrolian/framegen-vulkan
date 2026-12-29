@@ -1,0 +1,749 @@
+//! Pacing logs of the current renderer. A log is read once on a background thread. Any period of
+//! it can then be measured, by the same definitions as the live readings.
+
+use crate::live::{self, Period, Reading};
+use crate::records::MAX_LINE;
+use std::collections::{BTreeSet, HashMap};
+use std::io::{self, BufRead, BufReader, Read};
+use std::ops::Range;
+use std::path::Path;
+
+const HEADER: &str = "framegen-vulkan: Rust pacing ";
+const SECOND: u64 = 1_000_000_000;
+/// The clock of every other time in the log.
+const MONOTONIC: u64 = 1;
+const VSYNC: u64 = 1;
+const ZERO_COPY: u64 = 8;
+/// Present modes by their Vulkan number.
+const MODES: [&str; 4] = ["immediate", "mailbox", "fifo", "fifo_relaxed"];
+
+/// What a timing sample measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Timing {
+    Midpoint,
+    Spacing,
+    GapChange,
+    Simulation,
+    Application,
+    Generated,
+    Copy,
+    Hold,
+    Late,
+    GameGap,
+    ShownGap,
+}
+
+const TIMINGS: usize = Timing::ShownGap as usize + 1;
+
+/// Times are nanoseconds from the start of the log. Every list is sorted by time.
+#[derive(Default)]
+pub struct Log {
+    pub length: u64,
+    pub dropped: u64,
+    game: Vec<u64>,
+    shown: Vec<(u64, u64)>, // Time and feedback flags.
+    lost: Vec<u64>,
+    outputs: Vec<(u64, Modes)>,
+    timings: [Vec<(u64, u64)>; TIMINGS],
+    reflex: Vec<(u64, bool)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Modes {
+    generated: bool,
+    game: u64,
+    output: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Output {
+    source: u64,
+    entered: u64,
+    scheduled: u64,
+    started: u64,
+    modes: Modes,
+    asked: bool,
+    /// The compositor's answer. A discarded output has no time on screen.
+    answer: Option<Option<(u64, u64, u64)>>, // Time, clock and flags.
+}
+
+#[derive(Default)]
+struct Raw {
+    outputs: HashMap<(u64, u64), Output>, // By context and ordinal.
+    reflex_ids: HashMap<(u64, u64), u64>, // By context and source.
+    simulations: Vec<(u64, u64)>,         // Time and Reflex frame ID.
+    sleeps: Vec<u64>,
+    copies: Vec<((u64, u64), u64)>,
+    reflex: Vec<(u64, bool)>,
+    dropped: u64,
+}
+
+impl Raw {
+    fn line(&mut self, line: &str) -> Option<()> {
+        let line = line.strip_prefix(HEADER)?;
+        if let Some(end) = line.strip_prefix("writer ") {
+            self.dropped = end.split_once("dropped=")?.1.trim().parse().ok()?;
+            return None;
+        }
+        let mut event = "";
+        let (mut context, mut source, mut ordinal, mut generated) = (0, 0, 0, 0);
+        let (mut at, mut arrival, mut clock, mut flags, mut id, mut on) = (0, 0, 0, 0, 0, 0);
+        let (mut begin, mut end, mut period, mut failed) = (0u64, 0u64, 0f64, false);
+        let mut output = Output::default();
+        for (key, value) in line.split(' ').filter_map(|token| token.split_once('=')) {
+            let number = || value.parse::<u64>().unwrap_or_default();
+            match key {
+                "event" => event = value,
+                "context" => context = number(),
+                "source" => source = number(),
+                "ordinal" => ordinal = number(),
+                "generated" => generated = number(),
+                "reflex_id" => id = number(),
+                "low_latency" => on = number(),
+                "monotonic_ns" | "presented_ns" => at = number(),
+                "clock_id" => clock = number(),
+                "flags" => flags = number(),
+                "arrival_ns" => arrival = number(),
+                "entered_ns" => output.entered = number(),
+                "scheduled_ns" => output.scheduled = number(),
+                "started_ns" => output.started = number(),
+                "feedback" => output.asked = value == "1",
+                "application_mode" => output.modes.game = number(),
+                "output_mode" => output.modes.output = number(),
+                "result" => failed = value.starts_with('-'),
+                "begin_ticks" => begin = number(),
+                "end_ticks" => end = number(),
+                "period_ns" => period = value.parse().unwrap_or_default(),
+                _ => {}
+            }
+        }
+        let key = (context, ordinal);
+        match event {
+            "source" if id != 0 => {
+                self.reflex_ids.insert((context, source), id);
+            }
+            "simulation" if at != 0 => self.simulations.push((at, id)),
+            "sleep" if at != 0 => self.sleeps.push(at),
+            "reflex" if at != 0 => self.reflex.push((at, on == 1)),
+            "output" if !failed && output.started != 0 => {
+                output.source = source;
+                output.modes.generated = generated != 0;
+                if output.entered == 0 {
+                    output.entered = arrival;
+                }
+                let slot = self.outputs.entry(key).or_default();
+                output.answer = slot.answer;
+                *slot = output;
+            }
+            "presented" if at != 0 => {
+                self.outputs.entry(key).or_default().answer = Some(Some((at, clock, flags)));
+            }
+            "discarded" => self.outputs.entry(key).or_default().answer = Some(None),
+            "copy-gpu" if period > 0.0 && end > begin => {
+                let ns = ((end - begin) as f64 * period).round() as u64;
+                self.copies.push((key, ns));
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn finish(mut self) -> Option<Log> {
+        self.simulations.sort_unstable();
+        self.sleeps.sort_unstable();
+        let mut log = Log {
+            dropped: self.dropped,
+            reflex: self.reflex,
+            ..Log::default()
+        };
+        let mut simulations: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut previous = 0;
+        for &(at, id) in &self.simulations {
+            simulations.entry(id).or_default().push(at);
+            let sleep = self.sleeps[..self.sleeps.partition_point(|&t| t <= at)].last();
+            if let Some(&sleep) = sleep.filter(|&&t| t > previous) {
+                log.add(Timing::Hold, at, at - sleep);
+            }
+            previous = at;
+        }
+        // An answer whose output was dropped from the log has no start.
+        self.outputs.retain(|_, output| output.started != 0);
+        for (key, ns) in &self.copies {
+            if let Some(output) = self.outputs.get(key).filter(|o| !o.modes.generated) {
+                log.add(Timing::Copy, output.started, *ns);
+            }
+        }
+        let mut outputs: Vec<_> = self.outputs.into_iter().collect();
+        outputs.sort_unstable_by_key(|&(key, _)| key);
+        for swapchain in outputs.chunk_by(|a, b| a.0 .0 == b.0 .0) {
+            let mut screen = Screen::default();
+            let mut game: Option<(u64, u64)> = None; // Source and time of its present.
+            for &((context, ordinal), output) in swapchain {
+                log.outputs.push((output.started, output.modes));
+                if output.scheduled != 0 {
+                    let late = output.started.saturating_sub(output.scheduled);
+                    log.add(Timing::Late, output.started, late);
+                }
+                if output.entered != 0 && game.is_none_or(|(source, _)| source != output.source) {
+                    if let Some((_, at)) = game {
+                        let gap = output.entered.saturating_sub(at);
+                        log.add(Timing::GameGap, output.entered, gap);
+                    }
+                    log.game.push(output.entered);
+                    game = Some((output.source, output.entered));
+                }
+                if !output.asked {
+                    continue;
+                }
+                let Some(answer) = output.answer else {
+                    // A missing answer might have been a real frame.
+                    screen = Screen::default();
+                    continue;
+                };
+                let generated = output.modes.generated;
+                screen.next(&mut log, ordinal, generated, answer.map(|(at, ..)| at));
+                let Some((at, clock, flags)) = answer else {
+                    log.lost.push(output.started);
+                    continue;
+                };
+                log.shown.push((at, flags));
+                if clock != MONOTONIC || output.entered == 0 || at <= output.entered {
+                    continue;
+                }
+                let simulation = self
+                    .reflex_ids
+                    .get(&(context, output.source))
+                    .and_then(|id| simulations.get(id))
+                    .and_then(|times| {
+                        // IDs can start over with a new swapchain.
+                        times[..times.partition_point(|&t| t <= output.entered)].last()
+                    });
+                match (generated, simulation) {
+                    (false, simulation) => {
+                        log.add(Timing::Application, at, at - output.entered);
+                        if let Some(start) = simulation {
+                            log.add(Timing::Simulation, at, at - start);
+                        }
+                    }
+                    (true, Some(start)) => log.add(Timing::Generated, at, at - start),
+                    (true, None) => {}
+                }
+            }
+        }
+        log.align()
+    }
+}
+
+/// The frames of one swapchain in the order in which they were sent, as in the live statistics.
+#[derive(Default)]
+struct Screen {
+    last: Option<u64>,
+    real: Option<u64>,
+    gap: Option<u64>,
+    ordinal: Option<u64>,
+    generated: Vec<u64>,
+    broken: bool,
+}
+
+impl Screen {
+    fn next(&mut self, log: &mut Log, ordinal: u64, generated: bool, shown: Option<u64>) {
+        if self.ordinal.is_some_and(|last| last + 1 != ordinal) {
+            *self = Self::default();
+        }
+        self.ordinal = Some(ordinal);
+        let Some(at) = shown else {
+            // A lost output breaks a midpoint, but not the gap between two displayed real frames.
+            self.generated.clear();
+            self.broken = true;
+            return;
+        };
+        if let Some(gap) = self.last.and_then(|last| at.checked_sub(last)) {
+            log.add(Timing::ShownGap, at, gap);
+        }
+        self.last = Some(at);
+        if generated {
+            self.generated.push(at);
+            return;
+        }
+        if let Some(left) = self.real {
+            self.gap = at
+                .checked_sub(left)
+                .filter(|&gap| gap != 0)
+                .inspect(|&gap| {
+                    if let Some(previous) = self.gap {
+                        log.add(Timing::GapChange, at, gap.abs_diff(previous));
+                    }
+                    let mut previous = left;
+                    let ordered = self.generated.iter().all(|&t| {
+                        let after = t > previous && t < at;
+                        previous = t;
+                        after
+                    });
+                    if ordered && !self.broken {
+                        let steps = self.generated.len() as u64 + 1;
+                        let kind = if steps == 2 {
+                            Timing::Midpoint
+                        } else {
+                            Timing::Spacing
+                        };
+                        for (index, &t) in self.generated.iter().enumerate() {
+                            let target = gap * (index as u64 + 1) / steps;
+                            log.add(kind, at, (t - left).abs_diff(target));
+                        }
+                    }
+                });
+        }
+        self.real = Some(at);
+        self.broken = false;
+        self.generated.clear();
+    }
+}
+
+fn within<T>(list: &[T], period: &Range<u64>, at: impl Fn(&T) -> u64) -> Range<usize> {
+    let start = list.partition_point(|x| at(x) < period.start);
+    start..list.partition_point(|x| at(x) < period.end).max(start)
+}
+
+/// Median, p95 and p99 between the two nearest samples, as in the live statistics.
+fn percentiles(values: &mut [u64]) -> Option<[u64; 3]> {
+    values.sort_unstable();
+    let last = values.len().checked_sub(1)?;
+    Some([50, 95, 99].map(|percent| {
+        let rank = last * percent;
+        let (low, high) = (values[rank / 100], values[rank.div_ceil(100)]);
+        low + (high - low) * (rank % 100) as u64 / 100
+    }))
+}
+
+fn rate(times: impl ExactSizeIterator<Item = u64> + DoubleEndedIterator) -> Option<f64> {
+    let count = times.len();
+    let mut times = times;
+    let (first, last) = (times.next()?, times.next_back()?);
+    (last > first).then(|| (count - 1) as f64 * SECOND as f64 / (last - first) as f64)
+}
+
+/// One point of the chart. A part without samples has none.
+pub type Point = Option<[f32; 2]>;
+
+impl Log {
+    fn add(&mut self, kind: Timing, at: u64, ns: u64) {
+        self.timings[kind as usize].push((at, ns));
+    }
+
+    /// Sorts everything and makes the times count from the start of the log.
+    fn align(mut self) -> Option<Self> {
+        let first = self
+            .game
+            .iter()
+            .chain(self.outputs.iter().map(|(at, _)| at));
+        let origin = *first.min()?;
+        let from = |at: &mut u64| *at = at.saturating_sub(origin);
+        self.game.iter_mut().for_each(from);
+        self.lost.iter_mut().for_each(from);
+        self.shown.iter_mut().for_each(|(at, _)| from(at));
+        self.outputs.iter_mut().for_each(|(at, _)| from(at));
+        self.reflex.iter_mut().for_each(|(at, _)| from(at));
+        self.game.sort_unstable();
+        self.lost.sort_unstable();
+        self.shown.sort_unstable();
+        self.outputs.sort_by_key(|&(at, _)| at);
+        self.reflex.sort_by_key(|&(at, _)| at);
+        for list in &mut self.timings {
+            list.iter_mut().for_each(|(at, _)| from(at));
+            list.sort_unstable();
+        }
+        let ends = [
+            self.game.last().copied(),
+            self.outputs.last().map(|&(at, _)| at),
+            self.shown.last().map(|&(at, _)| at),
+        ];
+        self.length = ends.into_iter().flatten().max()? + 1;
+        Some(self)
+    }
+
+    fn timing(&self, kind: Timing, period: &Range<u64>) -> &[(u64, u64)] {
+        let list = &self.timings[kind as usize];
+        &list[within(list, period, |&(at, _)| at)]
+    }
+
+    pub fn has(&self, kind: Timing) -> bool {
+        !self.timings[kind as usize].is_empty()
+    }
+
+    fn spread(&self, kind: Timing, period: &Range<u64>) -> Option<[u64; 3]> {
+        let mut values: Vec<u64> = self
+            .timing(kind, period)
+            .iter()
+            .map(|&(_, ns)| ns)
+            .collect();
+        percentiles(&mut values)
+    }
+
+    /// The live table's first line for a period.
+    pub fn modes(&self, period: &Range<u64>) -> String {
+        let mut names = [const { BTreeSet::new() }; 3];
+        for (_, modes) in &self.outputs[within(&self.outputs, period, |&(at, _)| at)] {
+            names[0].insert(modes.game);
+            names[1 + usize::from(modes.generated)].insert(modes.output);
+        }
+        let [game, real, generated] = names.map(|set| {
+            let list: Vec<_> = set
+                .into_iter()
+                .map(|mode| MODES.get(mode as usize).copied().unwrap_or("other"))
+                .collect();
+            if list.is_empty() {
+                "none".to_owned()
+            } else {
+                list.join("+")
+            }
+        });
+        let before = self.reflex.partition_point(|&(at, _)| at <= period.start);
+        let states: BTreeSet<_> = self.reflex[before.saturating_sub(1)..]
+            .iter()
+            .take_while(|&&(at, _)| at < period.end)
+            .map(|&(_, on)| if on { "on" } else { "off" })
+            .collect();
+        let states = states.into_iter().collect::<Vec<_>>().join("+");
+        let reflex = if states.is_empty() { "none" } else { &states };
+        format!("Game: {game} · Real: {real} · Generated: {generated} · Reflex: {reflex}")
+    }
+
+    fn period(&self, period: &Range<u64>) -> Period {
+        let shown = &self.shown[within(&self.shown, period, |&(at, _)| at)];
+        let game = &self.game[within(&self.game, period, |&at| at)];
+        let outputs = &self.outputs[within(&self.outputs, period, |&(at, _)| at)];
+        let lost = within(&self.lost, period, |&at| at).len() as u64;
+        let share = |flag| {
+            let count = shown.iter().filter(|(_, flags)| flags & flag != 0).count();
+            (!shown.is_empty()).then(|| 100.0 * count as f64 / shown.len() as f64)
+        };
+        let spread = |kind| Some(self.spread(kind, period)?.map(|ns| (ns + 500) / 1000));
+        Period {
+            context: 0,
+            game: rate(game.iter().copied()),
+            shown: rate(shown.iter().map(|&(at, _)| at)),
+            output: rate(outputs.iter().map(|&(at, _)| at)),
+            lost: (shown.len() as u64 + lost > 0).then_some(lost),
+            skipped: None,
+            scanout: share(ZERO_COPY),
+            vsync: share(VSYNC),
+            midpoint: spread(Timing::Midpoint),
+            gap: spread(Timing::GapChange),
+            simulation: spread(Timing::Simulation),
+            application: spread(Timing::Application),
+            copy: spread(Timing::Copy),
+            multi: spread(Timing::Spacing),
+        }
+    }
+
+    /// The live table for two periods, followed by what only a log can tell.
+    pub fn table(&self, periods: [Option<&Range<u64>>; 2]) -> Vec<Reading> {
+        let mut rows = live::table(periods.map(|p| p.map(|p| self.period(p)).unwrap_or_default()));
+        let mut add = |label: String, values: [Option<String>; 2], detail, first| {
+            let [session, recent] = values.map(|value| value.unwrap_or_else(|| "—".to_owned()));
+            rows.push(Reading {
+                label,
+                session,
+                recent,
+                detail,
+                emphasis: first,
+                group: first,
+            });
+        };
+        let ms = |ns: u64| {
+            let decimals = if ns < 100_000_000 { 2 } else { 0 };
+            format!("{:.decimals$} ms", ns as f64 / 1e6)
+        };
+        for (index, (name, kind, detail)) in [
+            (
+                "Game FPS",
+                Timing::GameGap,
+                "FPS of the slowest 1% of game frames, from the time between presents.",
+            ),
+            (
+                "Displayed FPS",
+                Timing::ShownGap,
+                "FPS of the longest 1% of gaps between displayed frames, generated ones included.",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let low = |p: Option<&Range<u64>>| {
+                let slow = self.spread(kind, p?)?[2];
+                (slow > 0).then(|| format!("{:.2}", SECOND as f64 / slow as f64))
+            };
+            add(
+                format!("{name} — 1% low"),
+                periods.map(low),
+                detail,
+                index == 0,
+            );
+        }
+        for (name, kind, detail) in [
+            (
+                "Longest game frame",
+                Timing::GameGap,
+                "Longest time between two presents of the game.",
+            ),
+            (
+                "Longest displayed gap",
+                Timing::ShownGap,
+                "Longest time without a new frame on screen.",
+            ),
+        ] {
+            let longest = |p: Option<&Range<u64>>| {
+                self.timing(kind, p?)
+                    .iter()
+                    .map(|&(_, ns)| ns)
+                    .max()
+                    .map(ms)
+            };
+            add(name.to_owned(), periods.map(longest), detail, false);
+        }
+        for (name, kind, detail) in [
+            ("Generated latency", Timing::Generated, "Reflex simulation start of the newer real frame to the display time of the generated frame."),
+            ("Reflex hold", Timing::Hold, "Reflex sleep call to the start of the simulation: how long the driver holds the game back so that frames do not queue."),
+            ("Sent late", Timing::Late, "How long after its planned time an output was handed to the driver."),
+        ] {
+            if !self.has(kind) {
+                continue;
+            }
+            let values = periods.map(|p| self.spread(kind, p?));
+            for (index, percentile) in ["median", "p95", "p99"].into_iter().enumerate() {
+                add(
+                    format!("{name} — {percentile}"),
+                    values.map(|v| v.map(|v| ms(v[index]))),
+                    detail,
+                    index == 0,
+                );
+            }
+        }
+        rows
+    }
+
+    /// Displayed and game FPS in `parts` equal parts of a period, as seconds and FPS.
+    pub fn fps(&self, period: &Range<u64>, parts: usize) -> [Vec<Point>; 2] {
+        let shown: Vec<u64> = self.shown[within(&self.shown, period, |&(at, _)| at)]
+            .iter()
+            .map(|&(at, _)| at)
+            .collect();
+        let shown = if self.shown.is_empty() {
+            let range = within(&self.outputs, period, |&(at, _)| at);
+            self.outputs[range].iter().map(|&(at, _)| at).collect()
+        } else {
+            shown
+        };
+        let game = &self.game[within(&self.game, period, |&at| at)];
+        [&shown[..], game].map(|times| {
+            split(period, parts)
+                .map(|part| {
+                    let range = within(times, &part, |&at| at);
+                    // Up to the first frame of the next part, so that no gap is left out.
+                    let end = (range.end + 1).min(times.len());
+                    let fps = rate(times[range.start..end].iter().copied()).unwrap_or_default();
+                    Some([
+                        middle(&part),
+                        if range.is_empty() { 0.0 } else { fps as f32 },
+                    ])
+                })
+                .collect()
+        })
+    }
+
+    /// Median and longest sample in `parts` equal parts of a period, as seconds and milliseconds.
+    pub fn spreads(&self, kind: Timing, period: &Range<u64>, parts: usize) -> [Vec<Point>; 2] {
+        let points = split(period, parts).map(|part| {
+            let mut values: Vec<u64> = self.timing(kind, &part).iter().map(|&(_, ns)| ns).collect();
+            let median = percentiles(&mut values)?[0];
+            let point = |ns: u64| [middle(&part), (ns as f64 / 1e6) as f32];
+            Some([point(median), point(*values.last()?)])
+        });
+        points
+            .map(|both| (both.map(|b| b[0]), both.map(|b| b[1])))
+            .collect::<(Vec<_>, Vec<_>)>()
+            .into()
+    }
+}
+
+fn split(period: &Range<u64>, parts: usize) -> impl Iterator<Item = Range<u64>> + '_ {
+    let length = (period.end - period.start) as u128;
+    let edge = move |part| period.start + (length * part as u128 / parts as u128) as u64;
+    (0..parts).map(move |part| edge(part)..edge(part + 1))
+}
+
+fn middle(part: &Range<u64>) -> f32 {
+    ((part.start + part.end) as f64 / 2.0 / SECOND as f64) as f32
+}
+
+/// Reads a log. `None` if the file has another format or no frames.
+pub fn read(path: &Path, uid: u32) -> io::Result<Option<Log>> {
+    let listed = std::fs::symlink_metadata(path)?;
+    let (file, meta) = live::open_checked(path, uid, &listed)
+        .ok_or_else(|| io::Error::other("Could not open the log as an owned regular file"))?;
+    // A running game keeps writing. Read what was there at the start.
+    let mut reader = BufReader::with_capacity(1 << 20, file.take(meta.len()));
+    let mut raw = Raw::default();
+    let mut line = Vec::new();
+    let mut first = true;
+    loop {
+        line.clear();
+        if reader
+            .by_ref()
+            .take(MAX_LINE as u64)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            break;
+        }
+        // The last line of a running game can be incomplete.
+        if let Some(text) = line
+            .strip_suffix(b"\n")
+            .and_then(|l| std::str::from_utf8(l).ok())
+        {
+            if first && !text.starts_with(HEADER) {
+                return Ok(None);
+            }
+            first = false;
+            raw.line(text);
+        }
+    }
+    Ok(raw.finish())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::fmt::Write;
+
+    const MS: u64 = 1_000_000;
+
+    /// 100 real frames, 10 ms apart, each after a generated one that is 200 µs late. The fifth
+    /// second frame of the log is shown 2 ms late.
+    pub(crate) fn text() -> String {
+        let mut text = format!("{HEADER}version=1 pid=1 host_clock=CLOCK_MONOTONIC\n");
+        let _ = writeln!(
+            text,
+            "{HEADER}event=reflex low_latency=1 boost=0 interval_us=0 monotonic_ns=1"
+        );
+        for n in 1..=100u64 {
+            let start = SECOND + n * 10 * MS;
+            let late = if n == 50 { 2 * MS } else { 0 };
+            let _ = writeln!(text, "{HEADER}event=sleep monotonic_ns={}", start - 8 * MS);
+            let _ = writeln!(
+                text,
+                "{HEADER}event=simulation reflex_id={} monotonic_ns={}",
+                n + 7,
+                start - 3 * MS
+            );
+            let _ = writeln!(
+                text,
+                "{HEADER}context=1 source={n} event=source reflex_id={}",
+                n + 7
+            );
+            for (generated, ordinal, shown) in [
+                (1, 2 * n - 1, start + 15 * MS + MS / 5),
+                (0, 2 * n, start + 20 * MS + late),
+            ] {
+                let tag =
+                    format!("{HEADER}context=1 source={n} ordinal={ordinal} generated={generated}");
+                let _ = writeln!(text, "{tag} event=output arrival_ns={start} scheduled_ns={start} started_ns={} entered_ns={start} result=0 feedback=1 application_mode=0 output_mode=1", start + MS / 10);
+                if n == 80 && generated == 1 {
+                    let _ = writeln!(text, "{tag} event=discarded");
+                } else if n != 90 {
+                    let _ = writeln!(text, "{tag} event=presented presented_ns={shown} clock_id=1 refresh_ns=1 flags=8 sequence=0");
+                }
+            }
+            let _ = writeln!(text, "{HEADER}context=1 ordinal={} event=copy-gpu begin_ticks=10 end_ticks=300010 period_ns=1", 2 * n);
+        }
+        let _ = writeln!(text, "{HEADER}writer ok=true dropped=3");
+        text
+    }
+
+    pub(crate) fn log(text: &str) -> Log {
+        let mut raw = Raw::default();
+        for line in text.lines() {
+            raw.line(line);
+        }
+        raw.finish().expect("frames")
+    }
+
+    fn value(log: &Log, period: Range<u64>, label: &str) -> String {
+        let rows = log.table([Some(&period), Some(&period)]);
+        let row = rows.iter().find(|row| row.label == label);
+        row.unwrap_or_else(|| panic!("{label} is missing"))
+            .recent
+            .clone()
+    }
+
+    #[test]
+    fn a_log_measures_like_the_live_readings() {
+        let log = log(&text());
+        let whole = 0..log.length;
+        for (label, expected) in [
+            ("Game FPS", "100.00"),
+            ("Midpoint error — median", "200 µs"),
+            ("Midpoint error — p99", "800 µs"),
+            ("Real frame gap change — median", "0.00 ms"),
+            ("Real frame gap change — p99", "2.12 ms"),
+            ("Simulation latency — median", "23.0 ms"),
+            ("Real GPU copy — median", "0.300 ms"),
+            ("Lost frames", "1"),
+            ("Direct scanout", "100%"),
+            ("Generated latency — median", "18.20 ms"),
+            ("Reflex hold — median", "5.00 ms"),
+            ("Sent late — p99", "0.10 ms"),
+            ("Longest displayed gap", "10.00 ms"),
+        ] {
+            assert_eq!(value(&log, whole.clone(), label), expected, "{label}");
+        }
+        assert_eq!(log.dropped, 3);
+        assert_eq!(
+            log.modes(&whole),
+            "Game: immediate · Real: mailbox · Generated: mailbox · Reflex: on"
+        );
+        // Two real frames enclose each generated one, except after the first, the discarded and
+        // the two unanswered outputs.
+        assert_eq!(log.timing(Timing::Midpoint, &whole).len(), 100 - 1 - 1 - 2);
+    }
+
+    #[test]
+    fn a_period_contains_only_its_own_frames() {
+        let log = log(&text());
+        let late = value(&log, 400 * MS..600 * MS, "Real frame gap change — p99");
+        assert_ne!(late, "0.00 ms");
+        let calm = 100 * MS..300 * MS;
+        assert_eq!(
+            value(&log, calm.clone(), "Real frame gap change — p99"),
+            "0.00 ms"
+        );
+        assert_eq!(value(&log, calm.clone(), "Lost frames"), "0");
+        assert_eq!(value(&log, calm.clone(), "Game FPS"), "100.00");
+        assert_eq!(log.timing(Timing::Hold, &calm).len(), 20);
+        let empty = log.length - 1..log.length;
+        assert_eq!(value(&log, empty, "Game FPS"), "—");
+        for line in log.fps(&calm, 4) {
+            assert_eq!(line.len(), 4);
+        }
+        let [_, game] = log.fps(&calm, 4);
+        assert!(game
+            .iter()
+            .flatten()
+            .all(|point| (point[1] - 100.0).abs() < 0.01));
+    }
+
+    #[test]
+    fn a_cut_log_and_foreign_lines_are_accepted() {
+        let text = text();
+        let cut: String = text.chars().take(text.len() / 2).collect();
+        let mut raw = Raw::default();
+        for line in cut
+            .lines()
+            .chain(["", "framegen-vulkan: Rust pacing", "x=1 event=output"])
+        {
+            raw.line(line);
+        }
+        assert!(raw.finish().is_some());
+        assert!(Raw::default().finish().is_none());
+    }
+}

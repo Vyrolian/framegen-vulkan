@@ -1,7 +1,7 @@
 //! The settings window. It renders typed snapshots from `config` and never touches TOML.
 
 mod appearance;
-mod diagnostics;
+pub(crate) mod diagnostics;
 mod games;
 mod generation;
 

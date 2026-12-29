@@ -1,9 +1,10 @@
 //! Live readings from the renderer's bounded runtime snapshots. Saved capture discovery
-//! is also shared with the capture analyzer.
+//! is also shared with the log analyzer.
 
 mod parse;
 mod stats;
 pub use stats::Reading;
+pub(crate) use stats::{table, Period};
 #[cfg(test)]
 mod tests;
 
@@ -18,7 +19,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-const FILE_PREFIX: &str = "fgvk-pacing-";
+const FILE_PREFIX: &str = "fgvk-rust-pacing-";
+const OLD_FILE_PREFIX: &str = "fgvk-pacing-";
 const FILE_SUFFIX: &str = ".log";
 const FRESH: Duration = Duration::from_secs(3);
 const MAX_SNAPSHOT: u64 = 2 << 20;
@@ -104,7 +106,14 @@ impl Follower {
         let mut candidates: Vec<_> = self
             .directories
             .iter()
-            .flat_map(|dir| files(dir, uid, SNAPSHOT_PREFIX, SNAPSHOT_SUFFIX))
+            .flat_map(|dir| {
+                files(
+                    dir,
+                    uid,
+                    format!("{SNAPSHOT_PREFIX}{uid}-"),
+                    SNAPSHOT_SUFFIX,
+                )
+            })
             .filter(|(_, meta)| meta.len() <= MAX_SNAPSHOT)
             .filter_map(|(path, meta)| {
                 let modified = meta.modified().ok()?;
@@ -176,7 +185,7 @@ impl Follower {
                 } else {
                     readings.latest.as_ref()?.modes()
                 }];
-                rows.push(stats::rows([session, recent]));
+                rows.push(Row::Table(table([session, recent])));
                 return Some((idle, View::Readings(rows)));
             }
         }
@@ -290,17 +299,22 @@ fn is_fresh(modified: SystemTime, now: SystemTime) -> bool {
     }
 }
 
+/// Pacing logs of the current renderer, and those from before 2.0.0, which carry the user ID.
 pub fn log_files(directory: &Path, uid: u32) -> impl Iterator<Item = (PathBuf, fs::Metadata)> {
-    files(directory, uid, FILE_PREFIX, FILE_SUFFIX)
+    files(directory, uid, FILE_PREFIX.to_owned(), FILE_SUFFIX).chain(files(
+        directory,
+        uid,
+        format!("{OLD_FILE_PREFIX}{uid}-"),
+        FILE_SUFFIX,
+    ))
 }
 
 fn files<'a>(
     directory: &Path,
     uid: u32,
-    prefix: &str,
+    prefix: String,
     suffix: &'a str,
 ) -> impl Iterator<Item = (PathBuf, fs::Metadata)> + 'a {
-    let prefix = format!("{prefix}{uid}-");
     fs::read_dir(directory)
         .ok()
         .into_iter()

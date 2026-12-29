@@ -43,7 +43,12 @@ impl App {
             View::Readings(rows) => {
                 for row in rows {
                     match row {
-                        Row::Table(readings) => readings_table(ui, readings),
+                        Row::Table(readings) => readings_table(
+                            ui,
+                            readings,
+                            ["Session", "Last 5 s"],
+                            "Session resets when frame generation changes. A dash means no samples.",
+                        ),
                         Row::Text(text) => {
                             ui.label(text);
                         }
@@ -86,7 +91,7 @@ impl App {
         checkbox(ui, LOGGING[0]);
         hint(
             ui,
-            "Applies when the game starts. Captures are saved in ~/fgvk-logs.",
+            "Applies when the game starts. Logs are saved in ~/fgvk-logs.",
         );
         egui::CollapsingHeader::new("Extra logging options").show(ui, |ui| {
             for option in &LOGGING[1..] {
@@ -97,7 +102,13 @@ impl App {
     }
 }
 
-fn readings_table(ui: &mut Ui, readings: &[Reading]) {
+/// The table of the live readings and of the log analyzer.
+pub(crate) fn readings_table(
+    ui: &mut Ui,
+    readings: &[Reading],
+    columns: [&str; 2],
+    footnote: &str,
+) {
     let palette = theme::current(ui.ctx());
     ui.scope(|ui| {
         // horizontal() normally reserves the full height of a button. These
@@ -162,7 +173,7 @@ fn readings_table(ui: &mut Ui, readings: &[Reading]) {
         };
         ui.scope(|ui| {
             ui.set_max_width(name + 2.0 * column + 12.0);
-            row(ui, "Reading", ["Session", "Last 5 s"], true, true);
+            row(ui, "Reading", columns, true, true);
             ui.add(egui::Separator::default().spacing(4.0));
             for r in readings {
                 if r.group {
@@ -172,10 +183,7 @@ fn readings_table(ui: &mut Ui, readings: &[Reading]) {
                     .on_hover_text(r.detail);
             }
         });
-        hint(
-            ui,
-            "Session resets when frame generation changes. A dash means no samples.",
-        );
+        hint(ui, footnote);
     });
 }
 
@@ -206,6 +214,8 @@ fn live_columns_stay_aligned_at_the_default_and_narrow_widths() {
                     line("Game FPS", "84.19", "153.47"),
                     line("Real frame gap change — median", "1.05 ms", "0.21 ms"),
                 ],
+                ["Session", "Last 5 s"],
+                "",
             );
         });
         // A headless layout test has no GPU to receive the font atlas.

@@ -10,6 +10,8 @@ mod launch;
 mod launch_error;
 mod launcher_conf;
 mod live;
+mod log_view;
+mod pacing;
 mod picker;
 mod processes;
 mod records;

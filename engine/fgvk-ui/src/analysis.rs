@@ -1,4 +1,4 @@
-//! Offline capture analysis. The report reads a bounded snapshot on a background thread.
+//! Report for logs from before 2.0.0. It reads a bounded snapshot on a background thread.
 
 mod parse;
 mod timing;

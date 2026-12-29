@@ -164,13 +164,11 @@ log_gpu_cost = 0
 - `log_wayland` enables the trace with compositor presentation feedback through `FGVK_PACING_PROFILE_WAYLAND=1`.
 - `log_gpu_cost` enables the trace with GPU timestamps for output copies through `FGVK_PACING_PROFILE_GPU_SPLIT=1`.
 
-**Live readings** work with the Rust renderer. **Capture analyzer** reads only pacing logs from before 2.0.0, when the renderer was written in C++.
-
 Enable **Live readings** under **Live** before starting a game. **Session** and **Last 5 s** compare game and displayed FPS, frame timing, real-frame latency, GPU copy time, lost frames and direct scanout. The panel retains the game's requested mode and the real and generated output modes. Timing rows show the median, p95 and p99. Hover over a row for its definition.
 
 On native Wayland, a real frame's latency starts at its Reflex simulation marker when available or its Vulkan present call otherwise. A dash means no valid samples. GPU copy timings use supported output queues and do not require a saved log. A new swapchain or a change in frame-generation mode starts fresh readings. See [Collect diagnostics](COLLECT_DIAGNOSTICS.md#lightweight-minecraft-pacing-capture) for the measurement details.
 
-The logging switches default to 0 and take only 0 or 1. Enable **Pacing log** under **Logging** in `fgvk`, then restart the game. **Capture analyzer** opens the most recent capture when expanded. Choose another capture or enter a file path to inspect it. The report shows base FPS, latency, output spacing, GPU times when recorded, and presentation issues for each stretch of matching settings. Enter a start and end in seconds from the beginning of the capture to focus on gameplay or a benchmark. Captures are saved in `~/fgvk-logs`, with `${TMPDIR:-/tmp}` as the fallback. Values explicitly set in the game's launch options take priority over the corresponding switches.
+The logging switches default to 0 and take only 0 or 1. Enable **Pacing log** under **Logging** in `fgvk`, then restart the game. **Log analyzer** opens the most recent log when expanded. Choose another log or enter a file path to inspect it. A chart shows FPS, latency, frame gaps, midpoint error or the Reflex hold over time. Drag in it to select a period, such as a benchmark, or enter its start and end. The table below has the rows of the live readings for the whole log and for the selection, and [some more](COLLECT_DIAGNOSTICS.md#log-analyzer). Logs from before 2.0.0 get a report for each stretch of matching settings instead. Logs are saved in `~/fgvk-logs`, with `${TMPDIR:-/tmp}` as the fallback. Values explicitly set in the game's launch options take priority over the corresponding switches.
 
 The retired `log_present` key from earlier builds is still accepted (0 or 1, no duplicates) and ignored; framegen-vulkan does not write it.
 

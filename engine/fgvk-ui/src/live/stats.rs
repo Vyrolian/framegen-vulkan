@@ -1,7 +1,5 @@
 //! The optional versioned statistics in a renderer snapshot. Legacy snapshots
 //! still work, including those from a game left running during a UI upgrade.
-use super::Row;
-
 #[derive(Debug, PartialEq)]
 pub struct Reading {
     pub label: String,
@@ -14,21 +12,23 @@ pub struct Reading {
 
 type Percentiles = Option<[u64; 3]>;
 
-pub(super) struct Period {
+/// What the table shows for one period.
+#[derive(Default)]
+pub(crate) struct Period {
     pub context: u64,
-    game: Option<f64>,
-    shown: Option<f64>,
-    output: Option<f64>,
-    lost: Option<u64>,
-    skipped: u64,
-    scanout: Option<f64>,
-    vsync: Option<f64>,
-    midpoint: Percentiles,
-    gap: Percentiles,
-    simulation: Percentiles,
-    application: Percentiles,
-    copy: Percentiles,
-    multi: Percentiles,
+    pub game: Option<f64>,
+    pub shown: Option<f64>,
+    pub output: Option<f64>,
+    pub lost: Option<u64>,
+    pub skipped: Option<u64>,
+    pub scanout: Option<f64>,
+    pub vsync: Option<f64>,
+    pub midpoint: Percentiles,
+    pub gap: Percentiles,
+    pub simulation: Percentiles,
+    pub application: Percentiles,
+    pub copy: Percentiles,
+    pub multi: Percentiles,
 }
 
 fn number(field: &str, limit: f64) -> Option<Option<f64>> {
@@ -69,7 +69,7 @@ pub(super) fn parse(line: &str) -> Option<(usize, Period)> {
             "-" => None,
             n => Some(n.parse().ok()?),
         },
-        skipped: field("skipped=")?.parse().ok()?,
+        skipped: Some(field("skipped=")?.parse().ok()?),
         scanout: number(field("scanout=")?, 100.0)?,
         vsync: number(field("vsync=")?, 100.0)?,
         midpoint: triple(field("midpoint=")?)?,
@@ -86,7 +86,7 @@ fn value<T>(x: Option<T>, fmt: impl FnOnce(T) -> String) -> String {
     x.map_or_else(|| "—".to_owned(), fmt)
 }
 
-pub(super) fn rows([session, recent]: [Period; 2]) -> Row {
+pub(crate) fn table([session, recent]: [Period; 2]) -> Vec<Reading> {
     let periods = [&session, &recent];
     let mut rows = Vec::new();
     let mut add =
@@ -164,13 +164,15 @@ pub(super) fn rows([session, recent]: [Period; 2]) -> Row {
         true,
         true,
     );
-    add(
-        "Skipped generation",
-        periods.map(|p| p.skipped.to_string()),
-        "Planned generated frames skipped by the renderer before presentation.",
-        false,
-        false,
-    );
+    if session.skipped.is_some() {
+        add(
+            "Skipped generation",
+            periods.map(|p| value(p.skipped, |n| n.to_string())),
+            "Planned generated frames skipped by the renderer before presentation.",
+            false,
+            false,
+        );
+    }
     let percent = |v| value(v, |n: f64| format!("{n:.0}%"));
     add("Direct scanout",periods.map(|p|percent(p.scanout)),"Share of displayed frames with the compositor’s zero-copy flag. This is a scanout indication.",false,true);
     add(
@@ -180,5 +182,5 @@ pub(super) fn rows([session, recent]: [Period; 2]) -> Row {
         false,
         false,
     );
-    Row::Table(rows)
+    rows
 }
