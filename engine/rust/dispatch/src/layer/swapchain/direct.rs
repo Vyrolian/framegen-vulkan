@@ -372,6 +372,9 @@ impl Direct {
         let d = &self.owner.device;
         let slot = &self.resources.slots[number];
         let mixed = self.resources.transfer.is_some();
+        // The shared worker holds nobody up. It can wait for as long as a
+        // window is hidden.
+        let shared = self.owner.families.caller;
         let access = self.pool.swapchain();
         // As in tryAcquireLowerLocked, mixed output takes no fence. Rollback
         // drains the semaphore at retirement.
@@ -400,7 +403,7 @@ impl Direct {
             || {
                 self.resources.stopping.load(Ordering::Acquire)
                     || output::ending()
-                    || (!mixed || self.resources.draining.load(Ordering::Acquire))
+                    || (!shared || self.resources.draining.load(Ordering::Acquire))
                         && begun.elapsed().as_nanos() >= u128::from(TIMEOUT)
             },
             |time| {

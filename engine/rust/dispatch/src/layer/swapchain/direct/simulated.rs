@@ -890,3 +890,24 @@ fn a_timing_report_without_a_target_can_use_an_image_held_ahead() {
         .unwrap();
     driver(|d| assert!(d.taken.is_empty() && d.faults.is_empty()));
 }
+
+/// A hidden window gives no image back. No route ends the swapchain for that.
+#[test]
+fn the_shared_worker_waits_longer_than_the_drain_limit_for_an_image() {
+    DRIVER.set(Driver::default());
+    let mut screen = Screen::open(Copies::Graphics, first::Uses::default());
+    let hidden = driver(|d| mem::take(&mut d.free));
+    let job = screen.source().unwrap();
+    let begun = std::time::Instant::now();
+    let limit = std::time::Duration::from_nanos(TIMEOUT + TIMEOUT / 20);
+    let (request, ..) = screen
+        .direct
+        .copy_job(acquire, swapchain(), job, &[], &mut |_| {
+            if begun.elapsed() > limit {
+                driver(|d| d.free.clone_from(&hidden));
+            }
+            Ok(())
+        })
+        .unwrap();
+    screen.present(request).unwrap();
+}

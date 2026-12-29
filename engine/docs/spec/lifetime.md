@@ -38,7 +38,7 @@ The worker records the first error of a swapchain. It is final: the swapchain ne
 
 ## Waiting for idle
 
-`vkDeviceWaitIdle`, and `vkQueueWaitIdle` on one of the game's queues, first let the worker of every managed swapchain finish what it has. Then the private queues are locked, waited for, and the call goes to the driver. Without this an idle device could still have a present ahead of it. During this drain, polling for a lower image stops after two seconds from the start of the acquire. The mixed worker has no such limit during ordinary play.
+`vkDeviceWaitIdle`, and `vkQueueWaitIdle` on one of the game's queues, first let the worker of every managed swapchain finish what it has. Then the private queues are locked, waited for, and the call goes to the driver. Without this an idle device could still have a present ahead of it. During this drain, polling for a lower image stops after two seconds from the start of the acquire. During ordinary play the shared worker can wait for an image on every output route, including graphics presentation when a window is hidden. The serial probes keep the two-second limit.
 
 ## Replacing a swapchain
 
