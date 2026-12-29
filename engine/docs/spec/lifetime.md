@@ -24,7 +24,7 @@ If a failed submission left work behind that cannot be tracked, the layer waits 
 
 The worker records the first error of a swapchain. It is final: the swapchain never presents again.
 
-- Every image that the game can acquire is still answered: a waiting acquire returns the error.
+- Every image that the game can acquire is still answered: a waiting acquire returns the error. A present that fails while preparing the source reports its error before dropping the pending job, so the acquire sees that specific error.
 - A present after the failure returns it as well, but still takes the image and consumes the game's wait semaphores with an empty submission. The empty submission takes over the present fence only on success. A rejected submission leaves the fence with the caller.
 - Waits for present IDs return the error.
 - A timeout inside the layer becomes `ERROR_OUT_OF_DATE_KHR`, so that the game makes a new swapchain.

@@ -4,8 +4,7 @@
 //! What the application hands over with a present, and how a failed present
 //! gives it back.
 use super::{
-    output, present, slice, vk, Arc, Bridge, Direct, Factory, Job, Pool, Result, Status, TIMEOUT,
-    UNSUPPORTED,
+    output, present, slice, vk, Bridge, Direct, Factory, Job, Result, Status, TIMEOUT, UNSUPPORTED,
 };
 
 impl Direct {
@@ -29,19 +28,25 @@ impl Direct {
         &mut self,
         call: &present::Managed<'_>,
     ) -> Result<(Job, Option<vk::Semaphore>)> {
-        Self::reserve_source(&self.owner, &self.pool, &mut self.resources.bridges, call)
-            .map_err(|error| self.stop(error))
+        let job = match self.pool.present(call.image) {
+            Ok(job) => job,
+            Err(error) => return Err(self.stop(error)),
+        };
+        // Stop before the job goes. A dropped one ends the swapchain as well,
+        // but the application's acquires would not get this error.
+        match Self::bridge(&self.owner, &mut self.resources.bridges, call) {
+            Ok(bridge) => Ok((job, bridge)),
+            Err(error) => Err(self.stop(error)),
+        }
     }
 
-    pub(super) fn reserve_source(
+    pub(super) fn bridge(
         owner: &Factory,
-        pool: &Arc<Pool>,
         bridges: &mut [Bridge],
         call: &present::Managed<'_>,
-    ) -> Result<(Job, Option<vk::Semaphore>)> {
-        let job = pool.present(call.image)?;
+    ) -> Result<Option<vk::Semaphore>> {
         if !owner.independent || !call.waits.is_empty() {
-            return Ok((job, None));
+            return Ok(None);
         }
         let bridge = &mut bridges[call.image as usize];
         let signal = vk::SubmitInfo::default().signal_semaphores(slice::from_ref(&bridge.ready));
@@ -62,7 +67,7 @@ impl Direct {
         })();
         result?;
         bridge.pending = true;
-        Ok((job, Some(bridge.ready)))
+        Ok(Some(bridge.ready))
     }
 
     // An image can already have been acquired when a deferred error

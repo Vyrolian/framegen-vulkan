@@ -814,3 +814,47 @@ fn every_way_to_the_screen_survives_an_error_at_every_call() {
         }
     }
 }
+
+/// Both ends of the swapchain name the same reason. The game presents without
+/// a semaphore, and the driver refuses the submission that stands in for it.
+#[test]
+fn an_acquire_after_a_failed_present_gets_the_error_of_that_present() {
+    for error in [MEMORY, LOST] {
+        DRIVER.set(Driver::default());
+        let mut screen = Screen::open(Copies::Compute, first::Uses::default());
+        let free = screen.game[0];
+        let next = |screen: &Screen| {
+            // SAFETY: the signal of the acquisition before was waited on.
+            unsafe {
+                screen
+                    .direct
+                    .pool
+                    .acquire(0, free, vk::Fence::null(), false)
+            }
+        };
+        let image = next(&screen).unwrap().index;
+        driver(|d| {
+            d.wait(free, 0);
+            d.fail = Some((d.calls + 1..d.calls + 3, error));
+        });
+        let registry = crate::registry::Registry::<()>::default();
+        registry.publish(swapchain(), Some(())).unwrap();
+        let (handles, images) = ([swapchain()], [image]);
+        let info = vk::PresentInfoKHR::default()
+            .swapchains(&handles)
+            .image_indices(&images);
+        let lower = present::Lower {
+            present: queue_present,
+            submit: queue_submit,
+        };
+        let queue = screen.direct.owner.queues[0];
+        // SAFETY: a simulated queue, and arrays that live through the call.
+        let status = unsafe {
+            present::dispatch(queue, &info, &lower, &registry, |(), call| {
+                screen.direct.take_source(&call).err().unwrap()
+            })
+        };
+        assert_eq!(status, error);
+        assert_eq!(next(&screen), Err(error));
+    }
+}

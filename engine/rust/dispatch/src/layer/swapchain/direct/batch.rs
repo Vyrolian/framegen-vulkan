@@ -33,7 +33,7 @@ use std::{
 
 // The application array is already live for the entire submission. Only
 // the matching stage masks need storage, including one for an empty-list
-// bridge. Allocate any spill before taking ownership of the source.
+// bridge. Allocate any spill before the first submission of the source.
 fn with_stages<T>(
     count: usize,
     stage: impl FnOnce(&[vk::PipelineStageFlags]) -> Result<T>,

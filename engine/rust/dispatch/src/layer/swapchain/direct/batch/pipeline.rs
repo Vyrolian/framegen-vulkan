@@ -82,7 +82,6 @@ impl Watched {
 }
 
 struct Staged {
-    job: Job,
     count: usize,
     set: usize,
     written: Screens,
@@ -400,12 +399,17 @@ impl Producer {
         self.record_mark(mark, &turn);
         let (queue, swapchain) = (call.queue, call.swapchain);
         let held = !metadata.timed();
+        let mut job = match self.pool.present(call.image) {
+            Ok(job) => job,
+            Err(error) => return self.fail(error),
+        };
+        // Fail before the job goes. A dropped one ends the swapchain as well,
+        // but the application's acquires would not get this error.
         let Staged {
-            job,
             count,
             set,
             written,
-        } = match self.stage(worker.pending(), &call, fence, held) {
+        } = match self.stage(&mut job, worker.pending(), &call, fence, held) {
             Ok(staged) => staged,
             Err(error) => return self.fail(error),
         };
@@ -502,14 +506,14 @@ impl Producer {
     /// that holds them. `held` allows the use of screen images held ahead.
     fn stage(
         &mut self,
+        job: &mut Job,
         pending: bool,
         call: &present::Managed<'_>,
         fence: vk::Fence,
         held: bool,
     ) -> Result<Staged> {
         with_stages(call.waits.len(), |masks| {
-            let (mut job, bridge) =
-                Direct::reserve_source(&self.owner, &self.pool, &mut self.bridges, call)?;
+            let bridge = Direct::bridge(&self.owner, &mut self.bridges, call)?;
             let waits = if bridge.is_some() {
                 bridge.as_slice()
             } else {
@@ -578,7 +582,6 @@ impl Producer {
                 }
             }
             Ok(Staged {
-                job,
                 count,
                 set: caller.set,
                 written: Screens {
