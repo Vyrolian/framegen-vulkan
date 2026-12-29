@@ -16,6 +16,26 @@ fn on_time(at: Instant) -> Option<Last> {
 }
 
 #[test]
+fn direct_four_shares_the_saved_time_and_never_anticipates_the_first_image() {
+    let last = Instant::now();
+    let at = |us| last + Duration::from_micros(us);
+    for (ready, expected) in [
+        (0, [3250, 6500, 9750, 13000]),
+        (2000, [3875, 7750, 11625, 15500]),
+        (4000, [4000, 8000, 12000, 16000]),
+        (6000, [6000, 10000, 14000, 18000]),
+    ] {
+        let plan = std::array::from_fn(|i| at(ready + i as u64 * 4000));
+        let mut slots = Slots::from_first(plan, on_time(last));
+        let mut left = last;
+        for (i, time) in expected.into_iter().enumerate() {
+            left = slots.target(i, Some(left));
+            assert_eq!(left, at(time));
+        }
+    }
+}
+
+#[test]
 fn early_slots_share_the_window_and_late_slots_keep_their_spacing() {
     let last = Instant::now();
     let ms = Duration::from_millis;

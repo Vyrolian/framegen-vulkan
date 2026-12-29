@@ -85,6 +85,8 @@ struct Group {
 /// What one source shows.
 struct Show {
     generated: usize,
+    /// Remaining generation to check after the first direct present.
+    tail: Option<Instant>,
     /// The real frame follows the generated ones.
     real: bool,
     resampled: Option<Batch>,
@@ -190,6 +192,11 @@ impl Group {
         // been read. A real frame in its screen image is not one of its copies.
         let copies = outputs - usize::from(show.real && written.real.is_some());
         for index in 0..outputs {
+            // Keep the real at its original index for the job, present ID and
+            // final copy signal, even if the remaining generated frames time out.
+            if index >= show.generated && index < generated {
+                continue;
+            }
             let slot = match &mut show.slots {
                 Some(slots) => Some(self.next_slot(slots, index)?),
                 None => None,
@@ -233,15 +240,26 @@ impl Group {
             }
             let ordinal = if real { 0 } else { index + 1 };
             self.present_output(request, suboptimal, ordinal, target)?;
+            if let Some(deadline) = show.tail.take() {
+                self.operation = "readiness";
+                let plan = frame.ok_or(FAILED)?;
+                if !plan.finish_tail(&self.direct.owner.device, &self.watched, deadline)? {
+                    self.steady.interrupt();
+                    if let Some(trace) = &self.direct.trace {
+                        trace.skipped(generated - 1, Skip::Readiness);
+                    }
+                    show.generated = 1;
+                }
+            }
         }
         self.skip(written)?;
         if let Some(Exchange::Live(live)) = &mut self.direct.resources.generator {
-            live.delivered(generated);
+            live.delivered(show.generated);
         }
         if frame.is_some() {
             self.note_display(show.resampled, outputs);
         }
-        Ok(generated)
+        Ok(show.generated)
     }
 
     /// Where the next batch at a target rate continues.
@@ -282,6 +300,7 @@ impl Group {
         };
         let mut show = Show {
             generated,
+            tail: None,
             real: true,
             resampled: None,
             slots: None,
@@ -330,8 +349,9 @@ impl Group {
         };
         let real = plan.resampled.is_none_or(|batch| batch.real);
         Ok(match outcome {
-            pipeline::Outcome::Show(slots) => Show {
+            pipeline::Outcome::Show(slots, tail) => Show {
                 generated: plan.count,
+                tail,
                 real,
                 resampled: plan.resampled,
                 slots: Some(slots),
@@ -340,6 +360,7 @@ impl Group {
                 skipped(Skip::Replaced);
                 Show {
                     generated: 0,
+                    tail: None,
                     real,
                     resampled: plan.resampled,
                     slots: Some(slots),
@@ -350,6 +371,7 @@ impl Group {
                 let slots = Slots::new([Instant::now(); MAX], 1, false, None);
                 Show {
                     generated: 0,
+                    tail: None,
                     real: true,
                     resampled: None,
                     slots: Some(slots),

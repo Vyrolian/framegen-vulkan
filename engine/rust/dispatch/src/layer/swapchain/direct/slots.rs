@@ -47,10 +47,28 @@ pub(super) struct Slots {
 
 impl Slots {
     pub(super) fn new(
-        mut times: [Instant; MAX],
+        times: [Instant; MAX],
         count: usize,
         just_in_time: bool,
         previous: Option<Last>,
+    ) -> Self {
+        Self::spread(
+            times,
+            count,
+            previous.filter(|_| just_in_time),
+            |over, interval| Spread::new(over, interval, count),
+        )
+    }
+
+    pub(super) fn from_first(times: [Instant; MAX], previous: Option<Last>) -> Self {
+        Self::spread(times, 4, previous, Spread::from_first)
+    }
+
+    fn spread(
+        mut times: [Instant; MAX],
+        count: usize,
+        previous: Option<Last>,
+        spacing: impl FnOnce(u64, u64) -> Spread,
     ) -> Self {
         let interval = if count > 1 {
             times[1].duration_since(times[0])
@@ -59,10 +77,10 @@ impl Slots {
         };
         let ready = times[0];
         let mut compressed = false;
-        if let Some(last) = previous.filter(|_| just_in_time && !interval.is_zero()) {
+        if let Some(last) = previous.filter(|_| !interval.is_zero()) {
             let base = last.base(interval);
             let over = ready.saturating_duration_since(base);
-            let spread = Spread::new(over.as_nanos() as u64, interval.as_nanos() as u64, count);
+            let spread = spacing(over.as_nanos() as u64, interval.as_nanos() as u64);
             compressed = spread.early;
             times[0] = (base + Duration::from_nanos(spread.first)).max(last.left + interval / 4);
             for i in 1..count {

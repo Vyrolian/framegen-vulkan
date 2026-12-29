@@ -38,6 +38,8 @@ type Published = Arc<[AtomicU64; BATCHES]>;
 pub(super) struct Plan {
     pub count: usize,
     pub generated: Generated,
+    /// Start a released 4× batch with its independently signalled screen image.
+    first: bool,
     epoch: u64,
     /// Output times inside the cap's interval.
     capped: Option<[Instant; MAX]>,
@@ -205,6 +207,13 @@ impl PresentMode {
         self.forced.unwrap_or(self.requested)
     }
 
+    fn immediate_or_mailbox(&self) -> bool {
+        matches!(
+            self.output(),
+            vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
+        )
+    }
+
     /// Shifting a late capped pair together puts all the variation in the
     /// gap after the previous real. Let the worker space both gaps instead.
     /// A recovery midpoint can also have one generated output at 3× or above.
@@ -212,10 +221,14 @@ impl PresentMode {
         generated == 1
             && multiplier == Multiplier::Two
             && target == 0
-            && matches!(
-                self.output(),
-                vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
-            )
+            && self.immediate_or_mailbox()
+    }
+
+    fn direct_four(&self, generated: usize, multiplier: Multiplier, target: u32) -> bool {
+        generated == 3
+            && multiplier == Multiplier::Four
+            && target == 0
+            && self.immediate_or_mailbox()
     }
 }
 
@@ -432,7 +445,7 @@ impl Producer {
             let p = self.live.runtime.applied().resources;
             !behind && !self.mode.spread_pair(count, p.multiplier, p.target)
         });
-        let plan = self.plan(count, set, &turn, within);
+        let plan = self.plan(count, set, &turn, within, written.generated.is_some());
         let overlap = plan.released() || plan.resampled.is_some();
         if overlap {
             // The worker sees by this value that the next batch has finished.
@@ -612,14 +625,27 @@ impl Producer {
 
     /// What the worker needs to show this batch. `within` is the deadline of
     /// a batch that has to fit into the cap's interval.
-    fn plan(&mut self, count: usize, set: usize, turn: &Turn, within: Option<Instant>) -> Plan {
+    fn plan(
+        &mut self,
+        count: usize,
+        set: usize,
+        turn: &Turn,
+        within: Option<Instant>,
+        direct: bool,
+    ) -> Plan {
         let generated = self.live.runtime.active().snapshot(set);
         let resampled = self.live.resampled();
         let capped = match &resampled {
             Some(_) => None,
             None => self.live.capped(within, count + 1),
         };
+        let p = self.live.runtime.applied().resources;
+        let first = direct
+            && capped.is_none()
+            && resampled.is_none()
+            && self.mode.direct_four(count, p.multiplier, p.target);
         Plan {
+            first,
             epoch: self.live.epoch(),
             count,
             generated,
@@ -697,6 +723,29 @@ mod tests {
         assert!(!mode.update(None));
         assert!(ordered(mode.output()));
         assert!(!behind(1, mode.output()));
+    }
+
+    #[test]
+    fn only_a_full_fixed_four_can_start_with_the_first_generated_image() {
+        use vk::PresentModeKHR as Mode;
+        let mut mode = PresentMode {
+            requested: Mode::FIFO,
+            forced: None,
+        };
+        for output in [Mode::IMMEDIATE, Mode::MAILBOX] {
+            mode.forced = Some(output);
+            assert!(mode.direct_four(3, Multiplier::Four, 0));
+            assert!(!mode.direct_four(3, Multiplier::Four, 240));
+            assert!(!mode.direct_four(3, Multiplier::Five, 0));
+            for count in [0, 1, 2, 4] {
+                assert!(!mode.direct_four(count, Multiplier::Four, 0));
+            }
+        }
+        mode.requested = Mode::IMMEDIATE;
+        for output in [Mode::FIFO, Mode::FIFO_RELAXED] {
+            mode.forced = Some(output);
+            assert!(!mode.direct_four(3, Multiplier::Four, 0));
+        }
     }
 
     #[test]

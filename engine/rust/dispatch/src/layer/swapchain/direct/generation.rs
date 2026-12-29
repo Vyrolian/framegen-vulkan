@@ -311,6 +311,11 @@ pub(super) struct Generated {
 }
 
 impl Generated {
+    /// The generator signals this with the direct image's binary semaphore.
+    pub fn first(&self) -> Result<u64> {
+        self.outputs.value(0)
+    }
+
     pub fn ready(&self) -> Result<u64> {
         self.outputs.ready()
     }
@@ -1142,6 +1147,7 @@ mod tests {
                     );
                     assert_eq!(packet.outputs.value(pass), Ok((10 * set + 2 + pass) as u64));
                 }
+                assert_eq!(packet.first(), Ok((10 * set + 2) as u64));
                 assert_eq!(packet.ready(), Ok((10 * set + 1 + capacity) as u64));
             }
         }

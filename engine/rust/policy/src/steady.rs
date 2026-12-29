@@ -73,6 +73,18 @@ pub struct Spread {
 }
 
 impl Spread {
+    /// A direct first image can leave while the next two are still being
+    /// generated. Give their copies some of the time we would have made up,
+    /// shared evenly across all four gaps. A queued batch still drains at
+    /// full speed and a late one still starts immediately.
+    pub fn from_first(ready: u64, interval: u64) -> Self {
+        let mut spread = Self::new(ready, interval, 4);
+        let extra = patience(interval - spread.step, ready, interval);
+        spread.first += extra;
+        spread.step += extra;
+        spread
+    }
+
     /// For a batch that finished `ready` after the last output, with its
     /// outputs usually `interval` apart. It keeps a quarter of that distance.
     pub fn new(ready: u64, interval: u64, outputs: usize) -> Self {

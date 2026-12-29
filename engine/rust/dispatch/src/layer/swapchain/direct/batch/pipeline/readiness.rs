@@ -12,7 +12,8 @@ use fgvk_policy::{
 use super::{vk, Duration, Instant, Last, Ordering, Plan, Result, Slots, Status, Watched};
 
 pub(in super::super) enum Outcome {
-    Show(Slots),
+    /// If present, the deadline for the rest after the first direct output.
+    Show(Slots, Option<Instant>),
     /// The next batch is finished too. Skip the generated outputs of this one.
     CatchUp(Slots),
     RealOnly,
@@ -40,10 +41,12 @@ enum Step {
 /// How a batch finished.
 #[derive(Default)]
 struct Finish {
-    /// When, if the worker was waiting for it.
+    /// When the requested timeline value was reached, if observed.
     seen: Option<Time>,
     /// When its real frame was drawn, if the worker had to wait for that.
     drawn: Option<Instant>,
+    /// A split wait spends one budget across both parts of generation.
+    tail: Option<Instant>,
 }
 
 /// Whether the batch finishes in time. Nothing of it can be shown before its
@@ -118,6 +121,7 @@ impl Plan {
         }
         let outputs = self.count + 1;
         let mut drawn = None;
+        let mut tail = None;
         if self.count > 0 {
             let period = self.step(steady) * outputs as u32;
             let patience = match self.capped {
@@ -125,14 +129,21 @@ impl Plan {
                 None if period.is_zero() => PATIENCE,
                 None => period * 4,
             };
-            let Some(finish) = self.wait(device, patience)? else {
+            let Some(finish) = self.wait(device, patience, self.first)? else {
                 steady.interrupt();
                 return Ok(Outcome::RealOnly);
             };
             drawn = finish.drawn;
+            tail = finish.tail;
             // Never the time at which the worker got to this batch. That one
             // follows the outputs, and they would then follow themselves.
-            match finish.seen.or_else(|| watched.end(self.source)) {
+            // A watched batch end cannot date the first image.
+            let known = if self.first {
+                None
+            } else {
+                watched.end(self.source)
+            };
+            match finish.seen.or(known) {
                 Some(at) => steady.finished(at),
                 None => steady.interrupt(),
             }
@@ -147,16 +158,27 @@ impl Plan {
             }
             None => std::array::from_fn(|i| now + step * i as u32),
         };
-        let slots = Slots::new(times, outputs, self.released(), previous);
+        let slots = if self.first {
+            Slots::from_first(times, previous)
+        } else {
+            Slots::new(times, outputs, self.released(), previous)
+        };
         let since = drawn.unwrap_or(self.arrival);
         let limit = self.released() && !step.is_zero();
         let limit = limit.then(|| since + step * outputs as u32 * 3 + step / 8);
-        Ok(Outcome::Show(slots.within(limit)))
+        Ok(Outcome::Show(slots.within(limit), tail))
     }
 
     /// None if the batch did not finish in time.
-    fn wait(&self, device: &ash::Device, patience: Duration) -> Result<Option<Finish>> {
-        let (drawn, ready) = (self.generated.drawn(), self.generated.ready()?);
+    fn wait(
+        &self,
+        device: &ash::Device,
+        patience: Duration,
+        first: bool,
+    ) -> Result<Option<Finish>> {
+        let drawn = self.generated.drawn();
+        let end = self.generated.ready()?;
+        let ready = if first { self.generated.first()? } else { end };
         // SAFETY: the exchange owns this live timeline.
         let reached = unsafe { device.get_semaphore_counter_value(self.generated.timeline)? };
         let mut finish = Finish::default();
@@ -168,7 +190,12 @@ impl Plan {
         let complete = observe(patience, |step, time| {
             let value = match step {
                 Step::Drawn => drawn,
-                Step::Generated => ready,
+                Step::Generated => {
+                    if first && reached < end {
+                        finish.tail = Some(Instant::now() + time);
+                    }
+                    ready
+                }
             };
             if reached >= value {
                 return Ok(true);
@@ -190,10 +217,26 @@ impl Plan {
         })?;
         if complete && reached < ready {
             let at = release::now();
-            self.token.gpu.batch_end(self.source, at);
+            if !first {
+                self.token.gpu.batch_end(self.source, at);
+            }
             finish.seen = Some(at);
         }
         Ok(complete.then_some(finish))
+    }
+
+    /// The first image has left. The other copies still require the batch end.
+    pub(in super::super) fn finish_tail(
+        &self,
+        device: &ash::Device,
+        watched: &Watched,
+        deadline: Instant,
+    ) -> Result<bool> {
+        if watched.source >= self.source {
+            return Ok(true);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        Ok(self.wait(device, left, false)?.is_some())
     }
 
     /// Whether the next batch has finished as well.
@@ -292,7 +335,7 @@ impl Plan {
         let span = Duration::from_nanos(batch.span_ns);
         let mut finished = watched.end(self.source);
         if self.count > 0 {
-            match self.wait(device, span * 4)? {
+            match self.wait(device, span * 4, false)? {
                 Some(finish) => finished = finish.seen.or(finished),
                 None => return Ok(Outcome::RealOnly),
             }
@@ -325,7 +368,7 @@ impl Plan {
             display.catch_up();
             Outcome::CatchUp(slots)
         } else {
-            Outcome::Show(slots)
+            Outcome::Show(slots, None)
         })
     }
 }
