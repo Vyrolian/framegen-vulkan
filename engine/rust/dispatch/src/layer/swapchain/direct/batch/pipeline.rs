@@ -558,11 +558,15 @@ impl Producer {
                 return status;
             }
         }
-        let token = &self.live.token;
-        if let Some(deadline) = turn.deadline.filter(|&at| at > Instant::now()) {
-            token.slept(Slept::Deadline);
-            wait_until(deadline);
+        if let Some(deadline) = turn.deadline {
+            let now = Instant::now();
+            if deadline > now {
+                self.live.token.slept(Slept::Deadline);
+                self.live.present_wait((deadline - now).as_nanos() as u64);
+                wait_until(deadline);
+            }
         }
+        let token = &self.live.token;
         // Arm last. The application's next submission or ID wait follows.
         match id {
             _ if token.tells() || token.predicting_input() => {}

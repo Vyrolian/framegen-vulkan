@@ -41,6 +41,8 @@ impl Point {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Returned {
     pub at: Time,
+    /// Time actually held for the cap. Excludes GPU holds and oversleep.
+    pub cap_ns: u64,
     /// What the hold knew then. None without a prediction.
     pub prediction: Option<Prediction>,
     pub slept: Slept,
@@ -50,6 +52,8 @@ pub struct Returned {
 struct State {
     /// None while the release controller is off.
     predictor: Option<Predictor>,
+    /// Rate selection still needs a completion with GPU prediction disabled.
+    observed: Option<(u64, i64)>,
     /// The shortest time between two sources, in ns.
     frame: i64,
 }
@@ -101,6 +105,9 @@ impl Hold {
     /// The batch of this source finished.
     pub fn batch_end(&self, source: u64, at: Time) {
         let mut state = self.lock();
+        if state.observed.is_none_or(|(last, _)| source > last) {
+            state.observed = Some((source, at.ns() as i64));
+        }
         let frame = state.frame;
         if let Some(predictor) = &mut state.predictor {
             predictor.batch_end(source, at.ns() as i64, frame);
@@ -112,6 +119,10 @@ impl Hold {
     /// The newest batch whose end is known.
     pub fn last(&self) -> Option<(u64, i64)> {
         self.lock().predictor.as_ref()?.last()
+    }
+
+    pub(crate) fn observed(&self) -> Option<(u64, i64)> {
+        self.lock().observed
     }
 
     /// From now on only deadlines count, also for a thread that sleeps.
@@ -142,6 +153,7 @@ impl Hold {
         };
         Returned {
             at: now(),
+            cap_ns: 0,
             prediction: state.predict(point),
             slept,
         }
@@ -156,7 +168,8 @@ impl Hold {
     /// that it did, and without one the sleep ends. `point` must not use this
     /// hold.
     pub fn follow(&self, point: impl Fn() -> Option<Point>, limit: Time) -> Returned {
-        let limit = limit.min(now() + MAX_DELAY);
+        let started = now();
+        let limit = limit.min(started + MAX_DELAY);
         let mut slept = Slept::Not;
         let mut state = self.lock();
         loop {
@@ -165,6 +178,9 @@ impl Hold {
             let Some(point) = point.filter(|_| at > now) else {
                 return Returned {
                     at: now,
+                    cap_ns: point
+                        .filter(|_| slept == Slept::Deadline)
+                        .map_or(0, |p| p.deadline.min(now).since(started)),
                     prediction: point.and_then(|p| state.predict(p)),
                     slept,
                 };
@@ -203,6 +219,15 @@ pub mod tests {
     }
 
     #[test]
+    fn observing_a_completion_does_not_enable_gpu_prediction() {
+        let hold = Hold::default();
+        hold.batch_end(2, Time::from_ns(50));
+        hold.batch_end(1, Time::from_ns(60));
+        assert_eq!(hold.observed(), Some((2, 50)));
+        assert_eq!(hold.last(), None);
+    }
+
+    #[test]
     fn the_later_of_the_deadline_and_the_prediction_counts() {
         let hold = Hold::default();
         let start = now();
@@ -215,6 +240,7 @@ pub mod tests {
         // One source further ahead takes one more batch.
         assert_eq!(hold.at(point(early, 2), start), late + 10 * MS);
         let returned = hold.sleep(point(early, 1), Time::NEVER);
+        assert_eq!(returned.cap_ns, 0);
         assert!(returned.at >= late && returned.slept == Slept::Prediction);
         assert_eq!(returned.prediction.unwrap().release, late.ns() as i64);
         // Nothing left to sleep for.
@@ -224,6 +250,7 @@ pub mod tests {
         let deadline = now() + 2 * MS;
         let returned = hold.sleep(point(deadline, 1), Time::NEVER);
         assert!(returned.at >= deadline && returned.slept == Slept::Deadline);
+        assert!((1..=2 * MS).contains(&returned.cap_ns));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use super::{Algorithm, Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
 use crate::{
     feed::Work,
-    hold::Point,
+    hold::{Point, Returned},
     layer::{
         settings::Settings,
         surface::{Frame, Refresh, Routes, Trace, Wait},
@@ -319,10 +319,44 @@ struct Latency {
     /// Counts presents. Names each one's batch to the predictor.
     source: u64,
     previous: Time,
+    /// Deadline wait inside the preceding present, before the release wait.
+    present_wait: u64,
     /// The latest arrival, for the trace.
     wait: Wait,
     gated: u64,
     delayed: u64,
+}
+
+/// One snapshot for the cap and the predictor. A completed batch can be
+/// missing, or several sources behind the game. Neither proves spare time.
+struct Feedback {
+    returned: Option<Returned>,
+    last: Option<(u64, i64)>,
+}
+
+impl Feedback {
+    fn read(token: &Token) -> Self {
+        Self {
+            returned: token.take_returned(),
+            last: token.gpu.observed(),
+        }
+    }
+
+    fn spare(&self, latency: &Latency, work: Option<Work>) -> u64 {
+        let (Some(work), Some((source, end))) = (work, self.last) else {
+            return 0;
+        };
+        if source != latency.source || end <= 0 {
+            return 0;
+        }
+        let idle = work.first.since(Time::from_ns(end as u64));
+        let hold = self
+            .returned
+            .filter(|r| r.slept == Slept::Deadline && r.at > latency.previous && r.at <= work.first)
+            .map_or(0, |r| r.cap_ns.min(r.at.since(latency.previous)));
+        idle.min(latency.present_wait.max(hold))
+            .min(work.first.since(latency.previous))
+    }
 }
 
 impl Latency {
@@ -334,14 +368,22 @@ impl Latency {
         handed: Handed,
         interval: u64,
         rules: &Rules,
+        feedback: Option<Feedback>,
     ) {
         let previous = std::mem::replace(&mut self.previous, arrival);
-        let returned = token.take_returned();
+        self.present_wait = 0;
         self.wait = Wait::default();
         if interval == 0 {
+            if feedback.is_none() {
+                token.take_returned();
+            }
             token.gpu.stop();
             return;
         }
+        let Feedback { returned, last } = feedback.unwrap_or_else(|| Feedback {
+            returned: token.take_returned(),
+            last: token.gpu.last(),
+        });
         let signed = |at: Time| at.ns() as i64;
         // Another thread may have presented the source before.
         let blocked = handed.blocked.min(handed.at.since(previous));
@@ -359,7 +401,7 @@ impl Latency {
             slept: returned.map_or(Slept::Not, |r| r.slept),
         };
         let time = |ns: i64| ns.max(0) as u64;
-        let (last, end) = token.gpu.last().unwrap_or((self.source, 0));
+        let (last, end) = last.unwrap_or((self.source, 0));
         self.wait = Wait {
             ready: time(ready),
             first: time(arrival.first),
@@ -539,6 +581,10 @@ impl Live {
         }
     }
 
+    pub(in crate::layer::swapchain::direct) fn present_wait(&mut self, ns: u64) {
+        self.latency.present_wait = ns;
+    }
+
     // Reserve on the producer before publishing this source. With `gate`,
     // the application's own release wait can take over the cap. `resample`
     // lets a target rate choose the outputs.
@@ -561,9 +607,19 @@ impl Live {
         } else {
             Route::Whole
         };
+        let rules = &p.startup.tuning.rules;
+        let feedback = (gate
+            && route == Route::Whole
+            && p.resources.target != 0
+            && self.rate.fixed() > 2
+            && rules[Rule::Multiplier] == 0)
+            .then(|| Feedback::read(&self.token));
         let source = Source {
             at: handed.at,
             admitted,
+            spare_ns: feedback
+                .as_ref()
+                .map_or(0, |f| f.spare(&self.latency, handed.work)),
             waited_for: handed.waited_for,
             fifo: handed.fifo,
             marker: handed.marker,
@@ -582,7 +638,6 @@ impl Live {
         self.cap = goal.cap.fps;
         self.log_cap(goal.cap.automatic);
         let waits = self.token.active() || self.token.tells();
-        let rules = &p.startup.tuning.rules;
         let interval = self.interval();
         let control = self.link.reflex.as_ref().map_or(Timing::None, |link| {
             let eligible = gate
@@ -627,7 +682,7 @@ impl Live {
             interval,
         );
         self.latency
-            .arrived(&self.token, now, handed, slowest, rules);
+            .arrived(&self.token, now, handed, slowest, rules, feedback);
         let point = Point {
             deadline: release,
             source: self.latency.source,
@@ -975,6 +1030,45 @@ impl Live {
 mod tests {
     use super::*;
     use fgvk_policy::profile::Multiplier;
+
+    #[test]
+    fn credit_only_the_cap_time_that_the_gpu_can_spare() {
+        let time = Time::from_ns;
+        let latency = Latency {
+            source: 42,
+            previous: time(100),
+            ..Latency::default()
+        };
+        let work = Some(Work {
+            first: time(120),
+            dry: None,
+        });
+        let mut feedback = Feedback {
+            returned: Some(Returned {
+                at: time(118),
+                cap_ns: 8,
+                prediction: None,
+                slept: Slept::Deadline,
+            }),
+            last: Some((42, 114)),
+        };
+        assert_eq!(feedback.spare(&latency, work), 6);
+        feedback.last = Some((42, 103));
+        assert_eq!(feedback.spare(&latency, work), 8);
+        assert_eq!(feedback.spare(&latency, None), 0);
+        feedback.last = Some((41, 103));
+        assert_eq!(feedback.spare(&latency, work), 0);
+        feedback.last = Some((42, 123));
+        assert_eq!(feedback.spare(&latency, work), 0);
+        feedback.last = Some((42, 103));
+        feedback.returned.as_mut().unwrap().slept = Slept::Prediction;
+        assert_eq!(feedback.spare(&latency, work), 0);
+        let present = Latency {
+            present_wait: 7,
+            ..latency
+        };
+        assert_eq!(feedback.spare(&present, work), 7);
+    }
 
     #[test]
     fn only_initial_history_on_the_unadvertised_route_stays_on_the_worker() {

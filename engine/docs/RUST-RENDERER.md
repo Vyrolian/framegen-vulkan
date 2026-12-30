@@ -877,7 +877,7 @@ The heaviest load is just at three beats per frame. Many frames miss them and ta
 
 Other applications get a cap of the target divided by a whole multiplier. Every source then ends on the grid, so every real frame is shown and motion error stays in the generated ones. A source that cannot hold the cap still shows every real frame, and some sources get one more output to keep the target.
 
-- `policy/src/lowest.rs` picks the lowest multiplier. It rises when the faster 14 of 16 source intervals average more than 0.1 outputs above the multiplier, five windows in a row, so a hitch does not lower the cap.
+- `policy/src/lowest.rs` selects the [lowest sustainable multiplier](spec/rate.md#lowest-multiplier-for-a-target) from measured source times, subtracting cap waits only to the extent the GPU was also idle. A sustained change in measured load can change the cap.
 - `Limits::whole` makes `Grid` end every batch on its real frame. `Display` still spaces the outputs evenly, so the jitter of the source does not reach the screen. That costs about 1 ms against the fixed scheduler.
 - Below the cap, `Grid::whole` rounds each source to the nearest whole number of steps and carries the rest over. Filling every step and showing every real frame then costs at most half a step of motion error. No assignment that shows them all can guarantee less: a source that meets `q` evenly spread phases needs a spread of `(q - 1) / q` steps. `policy/tests/resample.rs` checks both on the code, the bound with 418,177 sequences of six intervals.
 - Within 1% of the cap the step follows the source instead, because a cap holds slightly below its rate.

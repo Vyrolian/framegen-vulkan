@@ -244,9 +244,13 @@ impl Owner {
         }
     }
 
-    pub fn acquire_returned(&self, held: bool) {
+    pub fn acquire_returned(&self, held_ns: u64) {
         if let Some(point) = self.acquire_point() {
-            self.acquired(held, self.gpu.returned(point, held));
+            let mut returned = self.gpu.returned(point, held_ns > 0);
+            if returned.slept == Slept::Deadline {
+                returned.cap_ns = held_ns;
+            }
+            self.acquired(held_ns > 0, returned);
         }
     }
 

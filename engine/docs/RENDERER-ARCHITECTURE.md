@@ -51,19 +51,19 @@ Most files start with a comment that says what they own. New decisions about tim
 | Tests of each crate | `tests/` folders and `tests` modules | `scripts/dev.sh test-rust-renderer` |
 | Every way to the screen, with an error at every call, on a simulated driver | `dispatch/src/layer/swapchain/direct/simulated.rs` | the same |
 | Answers of the C++ renderer, recorded before its removal | `policy/tests/golden/`, `dispatch/tests/golden/` | the same |
-| Rate decisions from the Rust renderer at `8ed60dba` | `policy/src/rate/tests.rs`, `policy/tests/golden/rate.txt` | the same |
+| Rate decisions from `8ed60dba` with revised fallback divisor decisions | `policy/src/rate/tests.rs`, `policy/tests/golden/rate.txt` | the same |
 | Offline comparison of Reflex wake cutoffs | [reflex-sweep](../rust/policy/examples/reflex-sweep/README.md) | `cargo run --release -p fgvk-policy --example reflex-sweep` from `engine/rust` |
 | Examples in the specification | `policy/tests/examples.rs` | the same |
 | Proofs over every input within stated ranges | `proofs` modules | `scripts/dev.sh check-rust-proofs` |
 | Proofs about the optical flow shaders | `backend/shaders/proofs/` | `scripts/dev.sh check-flow-proofs` |
 | Tests on a real graphics card and display | `dispatch/examples/`, `dispatch/test-*.sh` | see each file |
 
-The recorded answers are plain text. The Rust rate replay uses one checksum per 640 simulated frames. Each line in `rate.txt` starts with the target and manual cap, followed by the twelve runs in `SCENARIOS` order. The test checks the cap, deadlines, release timing, beat commands, sample positions and output slots. It runs without a driver. A failure identifies the target, cap, scenario and zero-based column. Compare those decisions with the recorded version before accepting a deliberate policy change.
+The recorded answers are plain text. The Rust rate replay uses one checksum per 640 simulated frames. Each line in `rate.txt` starts with the target and manual cap, followed by the twelve runs in `SCENARIOS` order. The test checks the cap, deadlines, release timing, beat commands, sample positions and output slots. It runs without a driver. A failure identifies the target, cap, scenario and zero-based column. Compare those decisions with the recorded version before accepting a deliberate policy change. The ignored test `print_rate_decisions` prints a candidate recording with `--ignored --nocapture`. The passive divisor policy updates seven checksums for missing markers, no limiter or a mode change at 170 and 360 FPS.
 
 The pacing proofs in `scripts/dev.sh check-rust-proofs` have four useful boundaries.
 
 - `swapchain/reflex/proofs.rs` exercises one swapchain with a driver that accepts mode requests. It covers toggling low latency, missing sleeps, matching timeline waits against their deadlines and clearing pending state when Target FPS stops. It assumes sequential calls.
-- `policy/src/rate/proofs.rs` checks multiplier trials for integer targets from 1 to 1000 FPS with four generated images available. A separate transition starts at a 170 FPS target and an 82 FPS cap, discovers 120 or 144 Hz and either keeps the cap or changes it to 36 FPS, with and without a start marker.
+- `policy/src/rate/proofs.rs` checks that the fallback cap and output grid share one divisor for integer targets from 1 to 1000 FPS with four generated images available. A separate transition starts at a 170 FPS target and an 82 FPS cap, discovers 120 or 144 Hz and either keeps the cap or changes it to 36 FPS, with and without a start marker.
 - `policy/src/resample/proofs.rs` checks the binary32 fractions for evenly spaced samples through five outputs and preserves all timing inputs to the display clock. It compares actual deadlines from an arbitrary previous slot before any recovery budget is available.
 - The fixed 2× through 5× proofs in `steady` and `direct/slots.rs` assume a constant interval, a first image ready within one interval of the last real slot, and departures at most half an interval late. For Target FPS, advance a time bound by the selected step per output. If each image is ready by its bound, a late generated image can consume only the remaining margin. A final departure more than half a step late must itself meet the bound. These checks cover planned slots without extra application holds. GPU stalls, skipped outputs and end-to-end latency need separate measurements.
 

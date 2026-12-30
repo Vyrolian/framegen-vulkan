@@ -453,6 +453,7 @@ fn source(i: usize, path: Scenario, t: &mut u64, noise: &mut Noise) -> Source {
     Source {
         at,
         admitted,
+        spare_ns: 0,
         waited_for,
         fifo,
         marker,
@@ -560,7 +561,8 @@ fn play(target: u32, cap: u32, path: Scenario, noise: &mut Noise) -> u64 {
     record.0
 }
 
-// Recorded from the dispatch planner at 8ed60dba before its extraction.
+// Originally recorded from the dispatch planner at 8ed60dba. The fallback
+// columns now reflect passive rate selection without cap trials.
 // Each row holds the target, manual cap, then one checksum per path in order.
 #[test]
 fn rate_decisions_match_the_recorded_renderer() {
@@ -583,4 +585,21 @@ fn rate_decisions_match_the_recorded_renderer() {
         }
     }
     assert!(rows.next().is_none());
+}
+
+/// Print a candidate recording for diffing against the checked-in decisions.
+#[test]
+#[ignore = "only when reviewing an intentional policy change"]
+fn print_rate_decisions() {
+    extern crate std;
+    let mut noise = Noise(0x971d65da96bcee84);
+    for target in TARGETS {
+        for cap in CAPS {
+            std::print!("{target} {cap}");
+            for path in SCENARIOS {
+                std::print!(" {:016x}", play(target, cap, path, &mut noise));
+            }
+            std::println!();
+        }
+    }
 }

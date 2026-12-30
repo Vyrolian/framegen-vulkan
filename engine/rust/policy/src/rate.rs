@@ -39,6 +39,8 @@ pub struct Source {
     /// Entry into present, before waiting for a set of output images.
     pub at: Time,
     pub admitted: Time,
+    /// Removable cap wait, bounded by idle time on the game queue.
+    pub spare_ns: u64,
     /// Last slot on the set that became available, if admission blocked.
     pub waited_for: Option<Time>,
     pub fifo: bool,
@@ -128,7 +130,7 @@ impl Rate {
         self.auto.refresh()
     }
 
-    /// A live cap edit can invalidate the minimum divisor and an active trial.
+    /// A live cap edit can invalidate the minimum divisor and the measured load.
     pub fn reset_search(&mut self) {
         self.lowest = Lowest::default();
     }
@@ -167,9 +169,13 @@ impl Rate {
 
         self.fixed = if let Some(hz) = shown.filter(|_| !free && !exact) {
             let old = self.lowest.get();
-            let new = self
-                .lowest
-                .tuned(source.admitted, hz, user, &profile.startup.tuning.rules);
+            let new = self.lowest.measured(
+                source.admitted,
+                hz,
+                user,
+                source.spare_ns,
+                &profile.startup.tuning.rules,
+            );
             if new != old {
                 changed(hz, old, new);
             }
@@ -182,11 +188,8 @@ impl Rate {
                 profile.resources.multiplier as usize
             }
         };
-        // A multiplier trial can relax the cap without shrinking the batch.
         let (multiplier, per_source) = if exact || free {
             (profile.resources.multiplier as usize, divisor.unwrap_or(1))
-        } else if grid.is_some() {
-            (self.fixed, self.lowest.cap_multiplier())
         } else {
             (self.fixed, self.fixed)
         };
@@ -230,12 +233,7 @@ impl Rate {
             }
             return Some(self.grid.capped_source(source, &limits));
         }
-        let batch = self.grid.with_cap(
-            source,
-            frame.overdue(),
-            &limits,
-            self.lowest.cap_multiplier(),
-        );
+        let batch = self.grid.present(source, frame.overdue(), &limits);
         let even = goal.steady && !frame.fifo && goal.user == 0;
         if let Some(link) = link.filter(|_| limits.whole) {
             if !supports_cap(goal.user) {

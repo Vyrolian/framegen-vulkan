@@ -2,13 +2,8 @@
 // Copyright (C) 2026 Vyrolian
 //! The lowest fixed multiplier that reaches a target rate.
 //!
-//! The multiplier and a source cap make the target together, so every real
-//! frame is shown. A cap hides how fast the game could run. The only way to
-//! learn that a lower multiplier would do is to try it.
-//!
-//! A game that waits for the very frame it presented slows down with every
-//! output in between. A higher multiplier then costs game frames and adds few
-//! outputs, so a raise has to prove itself.
+//! A cap hides how fast a game could run. Only count spare time seen on
+//! both the game and GPU sides. Never lift the cap just to measure it.
 use crate::{
     tuning::{Rule, Rules},
     Time,
@@ -32,41 +27,33 @@ pub fn whole_divisor(target: f64, user: u32) -> Option<usize> {
 
 /// Longer gaps are pauses.
 const PAUSE: u64 = 250_000_000;
-/// Delay another increase after rolling back a failed one.
-const PATIENCE: u64 = 5_000_000_000;
-const LONGEST: u64 = 80_000_000_000;
-/// Windows in which a raise must show its gain. The game slows gradually.
-const PROOF: u8 = 4;
-
-/// After changing the game cap, discard the first measurement window.
-/// Then either check a raise or resume ordinary measurement.
-#[derive(Clone, Copy)]
-enum Phase {
-    Settle(Option<Raise>),
-    Track(u8), // consecutive windows below target
-    Probe,     // try a faster game cap for one window
-    Check(Raise),
+/// Measured work over consecutive sources. Comparing complete intervals
+/// keeps a long frame and its short neighbour together.
+#[derive(Clone, Copy, Default)]
+struct Window {
+    count: usize,
+    work: u64,
 }
 
 #[derive(Clone, Copy)]
-struct Raise {
+struct Change {
     from: usize,
-    minimum_fps: f64,
-    windows: u8,
-    failed: bool,
+    /// How far behind the target this source was, in output intervals.
+    deficit: f64,
 }
 
 pub struct Lowest {
     multiplier: usize,
     target: f64,
     previous: Option<Time>,
-    intervals: [u64; WINDOW],
-    count: usize,
-    phase: Phase,
-    since: Time,
-    /// Back off when more generated frames only slow the game down.
-    refused: Time,
-    refusal: u64,
+    window: Window,
+    settling: bool,
+    candidate: usize,
+    consecutive: u8,
+    change: Option<Change>,
+    /// A synchronous game can consume every additional slot waiting for
+    /// its own output. Remember that result until the load changes.
+    rejected: Option<usize>,
 }
 
 impl Default for Lowest {
@@ -75,39 +62,28 @@ impl Default for Lowest {
             multiplier: LEAST,
             target: 0.0,
             previous: None,
-            intervals: [0; WINDOW],
-            count: 0,
-            phase: Phase::Settle(None),
-            since: Time::ZERO,
-            refused: Time::ZERO,
-            refusal: PATIENCE,
+            window: Window::default(),
+            settling: true,
+            candidate: LEAST,
+            consecutive: 0,
+            change: None,
+            rejected: None,
         }
     }
 }
 
-/// Pick the smallest divisor the measured game rate can sustain. None
-/// means even 5× falls short, which matters when checking a raise.
-fn required(mean: f64, target: f64, tolerance: u8) -> Option<usize> {
-    let needed = mean * target / 1e9;
-    (LEAST..=MOST).find(|&m| {
-        let m = m as f64;
-        needed <= m + m * f64::from(tolerance) / 1000.
-    })
-}
-
-fn required_fps(rate: f64, from: usize, to: usize, target: f64, gain: u8) -> f64 {
-    let possible = (rate * to as f64 / from as f64).min(target);
-    if gain == 5 {
-        (rate + possible) / 2.0
-    } else {
-        rate + (possible - rate) * f64::from(gain) / 10.0
-    }
-}
-
-fn usual(intervals: &mut [u64; WINDOW], ignore: u8) -> f64 {
-    intervals.sort_unstable();
-    let usual = &intervals[..WINDOW - usize::from(ignore)];
-    usual.iter().sum::<u64>() as f64 / usual.len() as f64
+fn required(load: f64, current: usize, tolerance: u8) -> usize {
+    (LEAST..MOST)
+        .find(|&m| {
+            let margin = f64::from(tolerance) / 1000.;
+            load <= m as f64
+                * if m < current {
+                    1.0 - margin
+                } else {
+                    1.0 + margin
+                }
+        })
+        .unwrap_or(MOST)
 }
 
 impl Lowest {
@@ -115,16 +91,13 @@ impl Lowest {
         self.multiplier
     }
 
-    /// During a probe keep enough output capacity if the game stays slow.
-    pub fn cap_multiplier(&self) -> usize {
-        self.multiplier - usize::from(matches!(self.phase, Phase::Probe))
-    }
-
-    fn change(&mut self, now: Time, multiplier: usize, phase: Phase) {
+    fn set(&mut self, multiplier: usize) {
         self.multiplier = multiplier;
-        self.since = now;
-        self.count = 0;
-        self.phase = phase;
+        self.window = Window::default();
+        self.settling = true;
+        self.consecutive = 0;
+        self.change = None;
+        self.rejected = None;
     }
 
     pub fn source(&mut self, now: Time, target: f64) -> usize {
@@ -132,15 +105,24 @@ impl Lowest {
     }
 
     pub fn source_capped(&mut self, now: Time, target: f64, user: u32) -> usize {
-        self.tuned(now, target, user, &Rules::DEFAULT)
+        self.measured(now, target, user, 0, &Rules::DEFAULT)
     }
 
-    pub(crate) fn tuned(&mut self, now: Time, target: f64, user: u32, rules: &Rules) -> usize {
+    /// Spare time must come from the interval ending at this admission.
+    pub fn measured(
+        &mut self,
+        now: Time,
+        target: f64,
+        user: u32,
+        spare_ns: u64,
+        rules: &Rules,
+    ) -> usize {
         let minimum = whole_divisor(target, user).unwrap_or(MOST).max(LEAST);
         let manual = usize::from(rules[Rule::Multiplier]);
         if manual != 0 {
             self.target = target;
-            self.change(now, (manual + 1).max(minimum), Phase::Settle(None));
+            self.set((manual + 1).max(minimum));
+            self.previous = None;
             return self.multiplier;
         }
 
@@ -154,100 +136,67 @@ impl Lowest {
                 next -= 1;
             }
             self.target = target;
-            self.refused = Time::ZERO;
-            self.refusal = PATIENCE;
-            self.change(now, next.max(minimum), Phase::Settle(None));
+            self.set(next.max(minimum));
         }
 
-        let elapsed = self.previous.replace(now).map(|old| now.since(old));
-        let sample = elapsed.filter(|gap| (1..=PAUSE).contains(gap));
-        if matches!(self.phase, Phase::Probe) && (sample.is_none() || self.multiplier <= minimum) {
-            self.phase = Phase::Track(0);
-        }
-        let Some(gap) = sample else {
-            self.count = 0;
+        let gap = self.previous.replace(now).map_or(0, |old| now.since(old));
+        if !(1..=PAUSE).contains(&gap) {
+            self.window = Window::default();
+            // A bad timestamp invalidates the partial measurement only.
+            // A real pause also breaks the run of complete measurements.
+            if gap > PAUSE {
+                self.consecutive = 0;
+                self.change = None;
+            }
             return self.multiplier;
-        };
-        self.intervals[self.count] = gap;
-        self.count += 1;
-        if self.count == WINDOW {
-            self.count = 0;
-            self.decide(now, minimum, rules);
+        }
+        self.window.work += gap.saturating_sub(spare_ns);
+        self.window.count += 1;
+        if self.window.count == WINDOW {
+            let window = core::mem::take(&mut self.window);
+            if self.settling {
+                self.settling = false;
+            } else {
+                self.decide(window, minimum, rules);
+            }
         }
         self.multiplier
     }
 
-    fn decide(&mut self, now: Time, minimum: usize, rules: &Rules) {
-        let mean = usual(&mut self.intervals, rules[Rule::Ignore]);
-        let wanted = required(mean, self.target, rules[Rule::Tolerance]);
+    fn decide(&mut self, window: Window, minimum: usize, rules: &Rules) {
         let m = self.multiplier;
-        let short = wanted.is_none_or(|n| n > m);
-        let rate = || m as f64 * 1e9 / mean;
-
-        let previous = match self.phase {
-            Phase::Track(n) => n,
-            Phase::Probe => {
-                self.since = now;
-                if wanted.is_some_and(|n| n < m) {
-                    // The faster cap is already in force. No settling window.
-                    let next = m - 1;
-                    self.change(
-                        now,
-                        next,
-                        if next > minimum {
-                            Phase::Probe
-                        } else {
-                            Phase::Track(0)
-                        },
-                    );
-                    return;
-                }
-                0
-            }
-            Phase::Check(mut raise) => {
-                let fails = short && rate() < raise.minimum_fps;
-                if fails && raise.failed {
-                    self.refused = now + self.refusal;
-                    self.refusal = (2 * self.refusal).min(LONGEST);
-                    self.change(now, raise.from.max(minimum), Phase::Settle(None));
-                    return;
-                }
-                if raise.windows > 1 || fails {
-                    raise.windows = (raise.windows - 1).max(1);
-                    raise.failed = fails;
-                    self.phase = Phase::Check(raise);
-                    return;
-                }
-                self.refusal = PATIENCE;
-                0
-            }
-            Phase::Settle(raise) => {
-                self.phase = raise.map_or(Phase::Track(0), Phase::Check);
-                return;
-            }
-        };
-
-        if short {
-            let streak = previous.saturating_add(1);
-            if streak >= rules[Rule::Raise] && m < MOST && now >= self.refused {
-                let next = wanted.unwrap_or(MOST);
-                let raise = Raise {
-                    from: m,
-                    minimum_fps: required_fps(rate(), m, next, self.target, rules[Rule::Gain]),
-                    windows: PROOF,
-                    failed: false,
-                };
-                self.change(now, next, Phase::Settle(Some(raise)));
-            } else {
-                self.phase = Phase::Track(streak);
-            }
-        } else {
-            let retry = u64::from(rules[Rule::Probe]) * 1_000_000_000;
-            self.phase = if m > minimum && retry != 0 && now.since(self.since) >= retry {
-                Phase::Probe
-            } else {
-                Phase::Track(0)
-            };
+        let load = window.work as f64 * self.target / (1e9 * WINDOW as f64);
+        let next = required(load, m, rules[Rule::Tolerance]).max(minimum);
+        let deficit = load - m as f64;
+        let rollback = self.change.filter(|c| deficit >= c.deficit);
+        let wanted = rollback.map_or(next, |c| c.from.max(minimum));
+        // A drop from 5× can be clear even if only some windows fit 2×.
+        // Take the smallest change sustained by every window.
+        if self.consecutive == 0 || self.candidate.cmp(&m) != wanted.cmp(&m) {
+            self.candidate = wanted;
+            self.consecutive = 0;
+        } else if wanted.abs_diff(m) < self.candidate.abs_diff(m) {
+            self.candidate = wanted;
+        }
+        self.consecutive += 1;
+        if self.consecutive < rules[Rule::Confirm] {
+            return;
+        }
+        self.consecutive = 0;
+        self.change = None;
+        let wanted = self.candidate.max(minimum);
+        if self.rejected == Some(wanted) {
+            return;
+        }
+        self.rejected = None;
+        if wanted == m {
+            return;
+        }
+        self.set(wanted);
+        if rollback.is_some() {
+            self.rejected = Some(m);
+        } else if wanted > m {
+            self.change = Some(Change { from: m, deficit });
         }
     }
 }

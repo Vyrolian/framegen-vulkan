@@ -94,7 +94,7 @@ impl wsi::Application for Route {
     }
     fn released(&mut self, held: u64, expired: bool) {
         if let Some(token) = self.token().filter(|_| !expired) {
-            token.acquire_returned(held > 0);
+            token.acquire_returned(held);
         }
     }
 }

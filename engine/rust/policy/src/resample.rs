@@ -259,8 +259,7 @@ impl Grid {
             .mean(usize::from(self.rules[Rule::Short]))
             .unwrap_or(target)
             / most as u64;
-        // A probe changes the expected source interval while retaining the
-        // old output capacity. Correct blocked admission toward the new cap.
+        // Correct blocked admission toward the current cap.
         let capped = divisor as u64 * target;
         let usual = self
             .mean(usize::from(self.rules[Rule::Long]))
@@ -309,18 +308,14 @@ impl Grid {
     /// without a beat, `wait_ns` is the part of admission past the last
     /// slot of the batch that freed the output set.
     pub fn present(&mut self, now: Time, wait_ns: u64, limits: &Limits) -> Batch {
-        self.with_cap(now, wait_ns, limits, limits.multiplier)
+        let whole = (limits.whole && !limits.exact).then_some(limits.multiplier.max(1));
+        self.plan(now, wait_ns, limits, whole)
     }
 
     /// Non-divisor Reflex cap. Keep the simulation clock and display every
     /// real frame. Switching to present timestamps must restart history.
     pub fn capped_source(&mut self, now: Time, limits: &Limits) -> Batch {
         self.plan(now, 0, limits, Some(limits.multiplier))
-    }
-
-    pub fn with_cap(&mut self, now: Time, wait_ns: u64, limits: &Limits, divisor: usize) -> Batch {
-        let whole = (limits.whole && !limits.exact).then_some(divisor.max(1));
-        self.plan(now, wait_ns, limits, whole)
     }
 
     fn plan(&mut self, now: Time, wait_ns: u64, limits: &Limits, whole: Option<usize>) -> Batch {

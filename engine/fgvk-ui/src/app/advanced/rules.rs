@@ -30,10 +30,7 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
         GraceGain => ("Late wake allowance", "Use this share of the extra time left for a slightly late wake."),
         EvenSamples => ("Even interpolation", "When simulation follows the target clock, evenly space the motion between two real frames. Off uses measured sample positions."),
         Multiplier => ("Game rate divisor", "Without exact simulation markers, Auto finds a multiplier. A fixed choice sets the desired game cap to target divided by that number. Lower game limits still apply."),
-        Raise => ("Raise after", "Increase the divisor after this many consecutive groups of 16 game frame intervals fall short of the target."),
-        Probe => ("Retry lower divisor", "After this long at a stable rate, briefly relax the game cap to see if fewer generated frames suffice. Off stops these trials."),
-        Ignore => ("Ignore slowest", "Leave this many of the slowest intervals out of each group of 16 so brief hitches do not change the divisor."),
-        Gain => ("Required FPS gain", "Undo an increase if it repeatedly delivers less than this fraction of the expected gain in displayed FPS."),
+        Confirm => ("Confirm rate change", "How long the measured load must agree before the game cap changes. Each group covers 16 game frames. A faster cap needs spare time on both the game and GPU."),
         Tolerance => ("Cap tolerance", "Allow this much difference from the expected rate when testing a multiplier and recognizing a stable cap."),
         Short => ("Recent intervals", "Estimate the current sustainable rate over this many source intervals. Off skips the short average."),
         Long => ("Stable intervals", "Estimate a steady game rate over this many source intervals. Off disables matching the measured rate to the cap."),
@@ -60,15 +57,7 @@ fn label(rule: Rule, n: u8) -> String {
     if n == 0
         && !matches!(
             rule,
-            IntervalSource
-                | Multiplier
-                | Ignore
-                | Gain
-                | Tolerance
-                | Calm
-                | Reserve
-                | Margin
-                | SpreadFloor
+            IntervalSource | Multiplier | Tolerance | Calm | Reserve | Margin | SpreadFloor
         )
     {
         return "Off".into();
@@ -79,7 +68,7 @@ fn label(rule: Rule, n: u8) -> String {
         Multiplier => format!("{}×", n + 1),
         Prediction => ["Off", "Auto", "Latest", "Average"][usize::from(n)].into(),
         Fallback | Short | Long | Lock => frames(n),
-        Smooth | PerImage | CenterStrength | LeadGain | GraceGain | Gain => {
+        Smooth | PerImage | CenterStrength | LeadGain | GraceGain => {
             format!("{}%", 10 * u16::from(n))
         }
         CenterLimit | Cutoff | Reserve => {
@@ -97,11 +86,8 @@ fn label(rule: Rule, n: u8) -> String {
         IdleShare => format!("1 in {n}"),
         Response | JitterHistory | GpuHistory | Decay | Carry => format!("1/{n}"),
         Calm => format!("{} batches", 16 << n),
-        Probe => format!("{n} s"),
         Tail | Blocked | ReflexPredict | ReflexLimit | EvenSamples | OwnWait => "On".into(),
-        Raise if n == 1 => "1 group".into(),
-        Raise => format!("{n} groups"),
-        Ignore => frames(n),
+        Confirm => format!("{} frames", u16::from(n) * 16),
     }
 }
 
@@ -221,7 +207,7 @@ fn simulation(ui: &mut Ui, t: &mut Tuning, capped: bool) {
 }
 
 const FIXED: &str = "Fixed spacing";
-const TARGET: &str = "Target FPS";
+const SIMULATION: &str = "Target FPS · simulation";
 const GROUPS: &[(&str, &[Rule])] = &[
     (
         FIXED,
@@ -249,20 +235,26 @@ const GROUPS: &[(&str, &[Rule])] = &[
             OwnWait,
         ],
     ),
-    (TARGET, &[ReflexPredict, Multiplier]),
-];
-
-const EXPERT: &[(&str, &[Rule])] = &[
     (
-        "Simulation",
-        &[ReflexLimit, Cutoff, LeadGain, GraceGain, EvenSamples],
+        SIMULATION,
+        &[
+            ReflexPredict,
+            ReflexLimit,
+            Cutoff,
+            LeadGain,
+            GraceGain,
+            EvenSamples,
+        ],
     ),
-    ("Automatic divisor", &[Raise, Probe, Ignore, Gain]),
     (
-        "Source timing",
-        &[Tolerance, Short, Long, Lock, Carry, Blocked, Hitch],
+        "Target FPS · rate selection",
+        &[Multiplier, Confirm, Tolerance],
     ),
-    ("Output timing", &[Tail, Calm, Reserve, Decay]),
+    (
+        "Target FPS · source timing",
+        &[Short, Long, Lock, Carry, Blocked, Hitch],
+    ),
+    ("Target FPS · output timing", &[Tail, Calm, Reserve, Decay]),
 ];
 
 fn header(title: &str, changes: usize, open: bool) -> egui::CollapsingHeader {
@@ -286,7 +278,7 @@ fn rows(ui: &mut Ui, t: &mut Tuning, members: &[Rule], capped: bool) {
             IntervalSource => t.cadence_history != 0,
             LeadGain => t.early_wake,
             GraceGain => t.late_grace && t.rules[Cutoff] != 0,
-            Raise | Probe | Ignore | Gain => t.rules[Multiplier] == 0,
+            Confirm => t.rules[Multiplier] == 0,
             _ => true,
         };
         ui.add_enabled_ui(enabled, |ui| row(ui, &mut t.rules, rule));
@@ -312,12 +304,11 @@ fn group(
             usize::from(t.cadence_history != d.cadence_history)
                 + usize::from(t.midpoint_history != d.midpoint_history)
         }
-        TARGET => {
+        SIMULATION => {
             usize::from(t.early_wake != d.early_wake)
                 + usize::from(t.late_grace != d.late_grace)
                 + usize::from(t.history != d.history)
                 + usize::from(t.headroom != d.headroom)
-                + EXPERT.iter().map(|(_, keys)| changed(keys)).sum::<usize>()
         }
         _ => 0,
     };
@@ -326,18 +317,6 @@ fn group(
             fixed(ui, t);
         }
         rows(ui, t, members, capped);
-        if title == TARGET {
-            super::hint(
-                ui,
-                "The divisor applies when exact simulation timing is unavailable.",
-            );
-            header("Expert tuning", extra, initially_open).show(ui, |ui| {
-                for &(name, keys) in EXPERT {
-                    ui.strong(name);
-                    rows(ui, t, keys, capped);
-                }
-            });
-        }
     });
 }
 
@@ -413,15 +392,21 @@ mod tests {
             for name in fixed {
                 assert!((start..end).contains(&position(name)));
             }
-            let target = position("Target FPS · 26 changed");
-            let start = position("Expert tuning · 24 changed");
-            for name in ["FGVK controls Reflex sleep", "Game rate divisor"] {
-                assert!((target..start).contains(&position(name)));
+            let start = position("Target FPS · simulation · 10 changed");
+            let rate = position("Target FPS · rate selection · 3 changed");
+            let source = position("Target FPS · source timing · 6 changed");
+            let output = position("Target FPS · output timing · 4 changed");
+            for name in simulation
+                .into_iter()
+                .chain(["FGVK controls Reflex sleep", "FGVK driver cap"])
+            {
+                assert!((start..rate).contains(&position(name)));
             }
-            let end = position("Automatic divisor");
-            for name in simulation {
-                assert!((start..end).contains(&position(name)));
+            for name in ["Game rate divisor", "Confirm rate change", "Cap tolerance"] {
+                assert!((rate..source).contains(&position(name)));
             }
+            assert!((source..output).contains(&position("Recent intervals")));
+            assert!(position("Delay recovery") > output);
             for name in Rule::ALL
                 .iter()
                 .map(|&r| description(r).0)

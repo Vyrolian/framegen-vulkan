@@ -416,7 +416,7 @@ fn blocked_output_moves_later_slots() {
 }
 
 #[test]
-fn a_trial_corrects_late_admission_toward_the_faster_cap() {
+fn a_divisor_change_corrects_late_admission_toward_the_faster_cap() {
     let mut grid = Grid::default();
     let limits = Limits {
         whole: true,
@@ -429,9 +429,13 @@ fn a_trial_corrects_late_admission_toward_the_faster_cap() {
         t += 3 * step;
         grid.present(at(t), 0, &limits);
     }
+    let faster = Limits {
+        multiplier: 2,
+        ..limits
+    };
     for _ in 0..16 {
         t += 2 * step;
-        let batch = grid.with_cap(at(t), 4_000_000, &limits, 2);
+        let batch = grid.present(at(t), 4_000_000, &faster);
         assert_eq!(batch.outputs(), 2);
         assert!(batch.real);
     }

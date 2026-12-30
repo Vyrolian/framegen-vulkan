@@ -6,7 +6,7 @@ This chapter defines how fast the game may run, how many outputs each source bri
 
 Read [the conventions](README.md#conventions) first. Divisions truncate, and `a ⊖ b` is a subtraction that stops at zero.
 
-The formulas below use the factory defaults. The profile’s [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) change only the named decisions. In the multiplier search a manual divisor bypasses trials and is raised to the minimum required by the game cap. A zero probe interval skips downward trials. The selected cap tolerance applies to both multiplier tests and whole-source timing. With the long history or grid lock disabled, the free grid skips the ratio lock. With the short history disabled the target supplies the fallback interval. A zero hitch threshold retains only the pause test. Disabling admission correction makes the counted wait zero. Disabling rounding error decay leaves the bounded remainder intact.
+The formulas below use the factory defaults. The profile’s [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) change only the named decisions. A manual divisor bypasses automatic selection and respects the minimum required by the game cap. The selected cap tolerance applies to both divisor selection and whole-source timing. With the long history or grid lock disabled, the free grid skips the ratio lock. With the short history disabled the target supplies the fallback interval. A zero hitch threshold retains only the pause test. Disabling admission correction makes the counted wait zero. Disabling rounding error decay leaves the bounded remainder intact.
 
 ## Source cap
 
@@ -55,7 +55,7 @@ cap       = ceiling if automatic, else user
 change    = PreservePhase between automatic caps and when crossing an unchanged user limit with an active target, otherwise Restart
 ```
 
-Keeping phase avoids granting a free frame at the edge of a cap trial. With a target, if successive refresh reports round to periods within one nanosecond, keep the slower rate so that rounding noise cannot continually restart the grid and search.
+Keeping phase avoids granting a free frame when a divisor changes. With a target, if successive refresh reports round to periods within one nanosecond, keep the slower rate so that rounding noise cannot continually restart the grid and rate measurements.
 
 A refresh rate counts as known only from 20 to 1000 Hz. [Output times](output.md#what-the-display-reports) describes where it comes from.
 
@@ -67,7 +67,7 @@ The multiplier is fixed at 2 to 5 without a target. With a target it follows fro
 | --- | --- | --- |
 | No target | The profile's multiplier | Display rate ÷ multiplier, or the user's lower cap |
 | Target, and the game uses the Reflex sleep call | 1 to 5 | Target divided by the [whole divisor](#even-real-frame-spacing). If no divisor fits, respect the user cap as described under [the beat](#the-beat). |
-| Target, without that call | [The lowest multiplier](#lowest-multiplier-for-a-target) that reaches it, 2 to 5 | Target ÷ multiplier, or the next faster cap during a trial, subject to the user limit |
+| Target, without that call | [The lowest multiplier](#lowest-multiplier-for-a-target) that reaches it, 2 to 5 | Target ÷ multiplier, subject to the user limit |
 | Target, and `FGVK_TARGET_GRID=1` | As many as the grid needs | Target rate |
 
 The multiplier and the grid for a source use the same known refresh rate. Before the wait, limit the target to that refresh rate and choose the divisor once. The automatic cap can pick up a newer display limit during this present. Keep the original grid and divisor decision for this batch.
@@ -80,28 +80,29 @@ Find the first `d` from 1 to 5 with `target <= user * (1 + target/1e9) * d`. The
 
 When a divisor fits, the [even grid](#even-grid) reserves the last available slot for the real frame, even after a late Reflex start.
 
-For the [multiplier search](#lowest-multiplier-for-a-target), the minimum is `max(2, d)` or 5 when no divisor fits. Immediately raise a multiplier below this minimum. Enforce the minimum after a target change, a failed raise and during trials. The whole-output clock still fills individual slow intervals and uses the existing recovery and timeout rules.
+For the [multiplier search](#lowest-multiplier-for-a-target), the minimum is `max(2, d)` or 5 when no divisor fits. Immediately raise a multiplier below this minimum. Enforce the minimum after a target change and after undoing an increase. The whole-output clock still fills individual slow intervals and uses the existing recovery and timeout rules.
 
 ### Lowest multiplier for a target
 
 Without exact simulation markers, `Lowest` selects the lowest multiplier that can sustain the target. Its default range is 2× to 5×, subject to the [minimum divisor](#even-real-frame-spacing). A manual choice skips the search and respects that minimum. With exact markers the simulation clock decides how many outputs to schedule.
 
-The search makes one estimate per group of 16 source intervals. Drop the two longest by default and take the mean of the rest. The required divisor is the first integer from 2 through 5 whose budget covers the measured load. If even 5× falls short, keep that distinction when evaluating a change.
+Measure the interval between consecutive admissions. A zero interval discards the partial group. A pause over 250 ms also clears the confirmation count and the check on a recent increase. Discard one group of 16 intervals at startup and after a change of target or divisor. A lower target can immediately choose the smallest allowed divisor that sustains it at the old capped game rate.
+
+For an automatic divisor above 2, the layer can measure spare time without ever relaxing the cap. Use the existing completion observation for the immediately preceding source, even with GPU prediction disabled. Take the gap between that completion and the game's first submission of work. Without both observations for the right sources, credit zero. Bound this gap by how long the layer held the game for its cap. Count the longer of the wait inside the previous present and a deadline hold that returned between the previous admission and the first submission. Exclude GPU prediction holds. Never count more than the time from the previous arrival to that submission or the admission interval itself.
+
+For each complete group of 16 intervals compute the mean work in output slots. Count every interval. Choose the smallest allowed divisor whose budget covers the load, or 5 if none does. Use the same tolerance on opposite sides of a boundary to avoid oscillation.
 
 ```text
-load = mean_ns * target / 1e9
-budget(m) = m + m * tolerance / 1000     (default tolerance 10, or 1%)
-output_fps = m * 1e9 / mean_ns
+work = interval ⊖ spare
+load = sum(work) * target / (16 * 1e9)
+margin = tolerance / 1000                    default 1%
+budget(d) = d * (1 - margin)                 if d < current
+          = d * (1 + margin)                 otherwise
 ```
 
-The search is in one of four phases.
+By default five groups must agree on the direction of change, including staying at the current divisor. Apply the smallest change all groups support. A mixture of 2× and 3× recommendations from 5× therefore selects 3×. The cap and the whole-output grid always use the selected divisor together. A steady cap with no observed spare time can hide a load decrease indefinitely.
 
-- **Settle.** Start at 2× or the minimum if higher. Discard the first group after startup, a target change or a change of divisor, except after a successful faster-cap trial. Then check a pending increase or begin tracking.
-- **Track.** Count consecutive groups that need a higher divisor. After five by default, jump directly to the required divisor, at most 5×, provided the retry delay has expired. Save the previous divisor and the minimum acceptable output rate, then settle. A group that meets the target clears the count. If a smaller divisor is allowed and the current one has held for three seconds by default, try the faster cap. A zero retry interval disables these trials.
-- **Probe.** For one group use `m - 1` for the source cap and admission correction. Keep the output plan at `m` so it can still supply frames if the game stays slow. If the measured load fits the smaller divisor, accept it and immediately try one more step down if allowed. Otherwise keep the divisor and evaluate the group as in Track. A trial restarts the retry timer.
-- **Check.** A higher divisor can slow a game that waits for its previous output. Before raising from `a` to `b`, compute the possible rate as `min(target, old_fps * b / a)`. The minimum acceptable rate is halfway from the old rate to that rate by default. If two consecutive groups fall short of both the target budget and the minimum gain, return to the previous divisor and settle. Delay another increase by five seconds, doubling after repeated failures up to 80 seconds. After four groups, extend the check while the last group failed. On acceptance reset the delay to five seconds and use the final group to resume tracking.
-
-A missing, zero or over-250 ms interval clears the partial group and cancels an active probe. Cancel a probe immediately if the game cap rules it out. A change of target or a new minimum above the current divisor restarts the search at the current divisor clamped to the minimum, clearing any pending check and retry delay. A lower target can immediately choose the smallest allowed divisor that sustains it at the old capped game rate.
+Some games wait for their own outputs. On an increase, remember the previous divisor and the original shortfall in slots, `load - current`. If the extra work consumes all the extra slots, the shortfall is at least as large as before. In that case recommend returning to the previous divisor during confirmation. A confirmed rollback rules out the rejected divisor until a different decision is confirmed or the selector resets. There is no periodic trial, retry timer or required percentage gain.
 
 ## Fixed plans
 
@@ -140,7 +141,7 @@ A restart forgets all arrivals but this one and all state below, and shows the r
 
 ### Whole multiples
 
-This is the normal mode without the Reflex sleep call. It also applies when a Reflex game has a separate source period. Every source ends on its real frame. `M` is the current multiplier and `D` the cap divisor, normally `M` and `M - 1` during a trial. A separately paced Reflex source uses 5 for both, measures simulation starts and ignores admission waits. `carry` starts at zero.
+This is the normal mode without the Reflex sleep call. It also applies when a Reflex game has a separate source period. Every source ends on its real frame. `M` is the current multiplier and the cap divisor `D` equals `M`. A separately paced Reflex source uses 5 for both, measures simulation starts and ignores admission waits. `carry` starts at zero.
 
 If [admission](frame.md#admission) blocks on a whole batch, the worker reports that batch's final scheduled slot. Count only the part of admission past that slot. Time before the slot can include genuine GPU work. The sample at the beginning of reservation excludes the later sleep for a present more than three intervals early. Without a blocking receive or a final slot, `wait` is zero.
 

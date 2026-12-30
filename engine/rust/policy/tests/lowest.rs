@@ -5,6 +5,7 @@ use fgvk_policy::{
     refresh::{AutoCap, Output},
     resample::{Grid, Limits},
     source::SourceClock,
+    tuning::Rules,
     Time,
 };
 
@@ -15,17 +16,22 @@ const SECOND: f64 = 1e9;
 fn play(speed: impl Fn(f64) -> f64, target: f64, seconds: f64) -> Vec<(f64, usize)> {
     let mut lowest = Lowest::default();
     let (mut now, mut seen) = (SECOND, Vec::new());
+    let mut spare = 0;
     while now < (1.0 + seconds) * SECOND {
         let at = now / SECOND - 1.0;
-        let multiplier = lowest.source(Time::from_ns(now as u64), target);
+        let multiplier =
+            lowest.measured(Time::from_ns(now as u64), target, 0, spare, &Rules::DEFAULT);
         seen.push((at, multiplier));
-        now += SECOND / speed(at).min(target / lowest.cap_multiplier() as f64);
+        let work = SECOND / speed(at);
+        let elapsed = work.max(SECOND * multiplier as f64 / target);
+        spare = (elapsed - work) as u64;
+        now += elapsed;
     }
     seen
 }
 
 #[test]
-fn a_manual_limit_cannot_trigger_repeated_impossible_probes_or_free_frames() {
+fn a_manual_limit_cannot_trigger_impossible_rates_or_free_frames() {
     for (target, user) in [
         (120., 45),
         (170., 74),
@@ -42,7 +48,7 @@ fn a_manual_limit_cannot_trigger_repeated_impossible_probes_or_free_frames() {
         while now < 80_000_000_000 {
             let m = lowest.source_capped(Time::from_ns(now), target, user);
             let output = Output {
-                per_source: lowest.cap_multiplier(),
+                per_source: lowest.get(),
                 target: Some(target),
             };
             let c = cap.step(user, output, true, || None);
@@ -84,7 +90,7 @@ fn steady_spacing_keeps_the_requested_output_rate_and_complies_with_the_cap() {
         for i in 0..1001 {
             let divisor = lowest.source_capped(t, target, user);
             assert_eq!(divisor, m);
-            assert_eq!(lowest.cap_multiplier(), m);
+            assert_eq!(lowest.get(), m);
             let fps = cap
                 .step(
                     user,
@@ -128,8 +134,9 @@ fn steady_spacing_learns_the_load_and_recovers_without_a_manual_limit() {
     for speed in [80.0_f64, 82.0, 83.0] {
         let mut lowest = Lowest::default();
         let mut now = Time::ZERO;
+        let mut spare = 0;
         for frame in 0..2000 {
-            let m = lowest.source(now, 170.);
+            let m = lowest.measured(now, 170., 0, spare, &Rules::DEFAULT);
             if (200..1000).contains(&frame) {
                 assert_eq!(m, 3);
             }
@@ -137,7 +144,9 @@ fn steady_spacing_learns_the_load_and_recovers_without_a_manual_limit() {
                 assert_eq!(m, 2);
             }
             let speed = if frame < 1000 { speed } else { 130. };
-            now = now + (SECOND / speed.min(170. / lowest.cap_multiplier() as f64)) as u64;
+            let elapsed = SECOND / speed.min(170. / m as f64);
+            spare = (elapsed - SECOND / speed) as u64;
+            now = now + elapsed as u64;
         }
     }
 }
@@ -160,8 +169,7 @@ fn a_slow_game_gets_the_first_multiplier_that_reaches_the_target() {
         (15.0, 240.0, MOST),
     ] {
         let seen = play(|_| speed, target, 300.0);
-        // After one window to settle and five that fall short, and again
-        // after every try of a lower one.
+        // After one window to settle and five that fall short.
         let raised = 7.0 * 16.0 / speed;
         assert_eq!(
             seen.iter().find(|s| s.0 >= raised).unwrap().1,
@@ -174,20 +182,48 @@ fn a_slow_game_gets_the_first_multiplier_that_reaches_the_target() {
 }
 
 #[test]
-fn failed_tries_become_rare() {
+fn a_steady_load_never_triggers_a_faster_cap() {
     let seen = play(|_| 45.0, 120.0, 600.0);
-    let tries = |from: f64, to: f64| {
-        seen.windows(2)
-            .filter(|w| w[0].1 > w[1].1 && (from..to).contains(&w[1].0))
-            .count()
-    };
-    // A failed cap probe now leaves the multiplier alone, even at startup.
-    assert_eq!(tries(0.0, 60.0), 0);
-    assert_eq!(tries(300.0, 600.0), 0);
+    assert_eq!(seen.windows(2).filter(|w| w[0].1 != w[1].1).count(), 1);
+    assert_eq!(share(&seen, 3.0, 3), 1.0);
 }
 
 #[test]
-fn recovery_after_a_long_heavy_scene_does_not_depend_on_the_last_trial() {
+fn incomplete_measurements_can_still_prove_a_faster_cap() {
+    let mut lowest = Lowest::default();
+    let mut now = Time::ZERO;
+    let mut spare = 0;
+    for i in 0..800 {
+        let m = lowest.measured(now, 170., 0, spare, &Rules::DEFAULT);
+        if (120..400).contains(&i) {
+            assert_eq!(m, 5);
+        }
+        if i >= 640 {
+            assert_eq!(m, 2);
+        }
+        let work = if i < 400 { 28_571_429 } else { 7_692_308 };
+        let elapsed = work.max(1_000_000_000 * m as u64 / 170);
+        // Alternate windows can only certify 3×, others already fit 2×.
+        spare = if i % 5 == 0 { 0 } else { elapsed - work };
+        now = now + elapsed;
+    }
+}
+
+#[test]
+fn a_cap_hiding_all_load_changes_is_never_disturbed_by_a_timer() {
+    let mut lowest = Lowest::default();
+    let mut now = Time::ZERO;
+    for i in 0..12_000 {
+        let m = lowest.source(now, 170.);
+        if i >= 100 {
+            assert_eq!(m, 3);
+        }
+        now = now + 12_500_000.max(1_000_000_000 * m as u64 / 170);
+    }
+}
+
+#[test]
+fn recovery_after_a_long_heavy_scene_follows_the_workload() {
     for switch in 100..400 {
         let at = switch as f64;
         let seen = play(|t| if t < at { 35.0 } else { 130.0 }, 170.0, at + 7.0);
@@ -247,6 +283,7 @@ fn a_game_that_only_slows_down_keeps_the_least_multiplier() {
     }
     assert!(share(&seen, 0.0, 2) > 0.9);
     assert!(share(&seen, 150.0, 2) > 0.95);
+    assert_eq!(seen.windows(2).filter(|w| w[0].1 != w[1].1).count(), 2);
 }
 
 /// Measured with a client that waits for its previous frame.

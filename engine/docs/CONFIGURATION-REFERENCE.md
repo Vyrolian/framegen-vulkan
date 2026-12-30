@@ -101,7 +101,7 @@ The Adaptive keys `adaptive`, `adaptive_max_multiplier`, `adaptive_auto_base_fps
 
 ## Manual pacing
 
-Use **Advanced → Manual pacing** for per-profile tuning. All keys below are integers. The window shows times, percentages and fractions in their usual units. An absent, invalid or out-of-range value uses the factory setting for that key. The changes take effect at the next launch. A single Reset restores one value. **Reset pacing to defaults** also restores the frame and wake histories, wake switches and driver headroom, leaving rendering and queue choices alone. In **Target FPS**, the two main controls are **FGVK controls Reflex sleep** and **Game rate divisor**. Open **Expert tuning** for the other controls. A manual divisor disables the four automatic search controls. Cap tolerance remains available for source timing.
+Use **Advanced → Manual pacing** for per-profile tuning. All keys below are integers. The window shows times, percentages and fractions in their usual units. An absent, invalid or out-of-range value uses the factory setting for that key. The changes take effect at the next launch. A single Reset restores one value. **Reset pacing to defaults** also restores the frame and wake histories, wake switches and driver headroom, leaving rendering and queue choices alone. Target FPS has separate groups for simulation, rate selection, source timing and output timing. A manual divisor disables confirmation. Cap tolerance remains available for source timing.
 
 These settings affect timing decisions only. Image ownership, synchronization waits, application timeouts, pause handling, queue capacity and the bounds on delay and correction remain in force. The documented pacing algorithms describe the default values.
 
@@ -147,11 +147,10 @@ These settings affect timing decisions only. Image ownership, synchronization wa
 | Profile key | Default | Range | Meaning |
 | --- | ---: | --- | --- |
 | `pacing_target_ratio` | 0 | 0–4 | **Game rate divisor** (0 auto, 1–4 select 2×–5×). Without exact simulation markers, Auto finds a multiplier. A fixed choice sets the desired game cap to target divided by that number. Lower game limits still apply. |
-| `pacing_raise_windows` | 5 | 1–16 | **Raise after** (windows of 16 intervals). How many consecutive slow measurement windows trigger a higher multiplier. |
-| `pacing_probe_seconds` | 3 | 0–30 | **Retry lower divisor** (seconds, 0 to disable). After this long at a stable rate, test a lower multiplier. Off stops these tests. |
-| `pacing_slow_intervals` | 2 | 0–8 | **Ignore slowest** (intervals). Exclude the slowest intervals from each 16-frame multiplier search window. |
-| `pacing_raise_gain` | 5 | 0–10 | **Required FPS gain** (units of 10%). Reject a higher multiplier when it repeatedly delivers less than this share of its expected gain. |
-| `pacing_cap_tolerance` | 10 | 0–50 | **Cap tolerance** (units of 0.1%). Allow this much difference from the expected rate when testing a multiplier and recognizing a stable cap. |
+| `pacing_raise_windows` | 5 | 1–16 | **Confirm rate change** (groups of 16 game frames, shown as 16–256 frames). Change the automatic divisor after this many groups agree on the direction. |
+| `pacing_cap_tolerance` | 10 | 0–50 | **Cap tolerance** (units of 0.1%). Allow this much variation around a divisor boundary and when recognizing a stable cap. |
+
+The old keys `pacing_probe_seconds`, `pacing_slow_intervals` and `pacing_raise_gain` have no effect. Existing profile files can keep them.
 
 ### Target FPS · source timing
 

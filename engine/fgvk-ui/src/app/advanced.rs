@@ -385,11 +385,18 @@ mod tests {
                 let position = |name| labels.iter().position(|&s| s == name).unwrap();
                 assert!(position("Direct") < position("Copy"));
                 assert!(labels.contains(&"Fixed spacing"));
-                assert!(labels.contains(&"Target FPS"));
+                for title in [
+                    "Target FPS · simulation",
+                    "Target FPS · rate selection",
+                    "Target FPS · source timing",
+                    "Target FPS · output timing",
+                ] {
+                    assert!(labels.contains(&title), "{title}");
+                }
                 for label in [
                     "Expert tuning",
-                    "Raise after",
-                    "Target FPS · rate selection",
+                    "Game rate divisor",
+                    "Confirm rate change",
                     "General pacing",
                     "Target FPS pacing",
                     "Frame interval history",

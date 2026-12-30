@@ -113,7 +113,7 @@ impl AutoCap {
             .filter(|_| eligible)
             .filter(|&ceiling| user <= 0.0 || user > ceiling);
         let automatic = ceiling.is_some();
-        // A trial can cross the unchanged user limit in either direction.
+        // A divisor change can cross an unchanged user limit.
         // Restarting the source clock there grants an extra early frame.
         let change = if automatic && self.applied || same_target_cap && automatic != self.applied {
             RateChange::PreservePhase

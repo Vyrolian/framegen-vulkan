@@ -177,18 +177,17 @@ fn a_refresh_and_cap_edit_keep_the_right_divisor() {
     assert_eq!(limits.capacity, 4);
 }
 
-/// During a trial the cap can move one step faster. The generator must
-/// retain the old capacity. A newly available marker or a switch to the
-/// free grid ends the trial instead. A mode change bypasses resampling.
+/// With no simulation marker the source cap and output capacity must
+/// always use the same divisor. Markers and the free grid bypass it.
 #[kani::proof]
 #[kani::unwind(7)]
 #[kani::solver(kissat)]
-fn trials_relax_only_the_cap_of_a_whole_source() {
+fn the_whole_source_cap_matches_its_divisor() {
     let target = 1 + any_up_to(999) as u32;
-    let multiplier = 3 + any_up_to(2) as usize;
+    let multiplier = 2 + any_up_to(3) as usize;
     let p = profile(target, 0);
     let mut rate = Rate::new(p.resources.multiplier);
-    rate.lowest = Lowest::at_trial(f64::from(target), multiplier);
+    rate.lowest = Lowest::at_divisor(f64::from(target), multiplier);
     let link = Markers {
         start: kani::any::<bool>().then(any_time),
         ..Markers::default()
@@ -214,7 +213,7 @@ fn trials_relax_only_the_cap_of_a_whole_source() {
     assert_eq!(goal.started.is_some(), exact);
     let divisor = match route {
         Route::Fixed => multiplier,
-        Route::Whole if !exact => multiplier - 1,
+        Route::Whole if !exact => multiplier,
         _ => 1,
     };
     assert_eq!(goal.cap.fps, f64::from(target) / divisor as f64);

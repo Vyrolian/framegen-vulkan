@@ -355,8 +355,7 @@ fn any_source(whole: bool, exact: bool) {
     let batch = if whole && exact {
         grid.capped_source(any_time(), &limits)
     } else {
-        let divisor = multiplier - usize::from(multiplier > 2 && kani::any());
-        grid.with_cap(any_time(), kani::any(), &limits, divisor)
+        grid.present(any_time(), kani::any(), &limits)
     };
     assert!(batch.samples.len() <= capacity);
     assert!(batch.step_ns > 0 && batch.step_ns <= 1_000_000_000);
