@@ -51,6 +51,7 @@ Most files start with a comment that says what they own. New decisions about tim
 | Every way to the screen, with an error at every call, on a simulated driver | `dispatch/src/layer/swapchain/direct/simulated.rs` | the same |
 | Answers of the C++ renderer, recorded before its removal | `policy/tests/golden/`, `dispatch/tests/golden/` | the same |
 | Rate decisions from the Rust renderer at `8ed60dba` | `policy/src/rate/tests.rs`, `policy/tests/golden/rate.txt` | the same |
+| Offline comparison of Reflex wake cutoffs | [reflex-sweep](../rust/policy/examples/reflex-sweep/README.md) | `cargo run --release -p fgvk-policy --example reflex-sweep` from `engine/rust` |
 | Examples in the specification | `policy/tests/examples.rs` | the same |
 | Proofs over every input within stated ranges | `proofs` modules | `scripts/dev.sh check-rust-proofs` |
 | Proofs about the optical flow shaders | `backend/shaders/proofs/` | `scripts/dev.sh check-flow-proofs` |
