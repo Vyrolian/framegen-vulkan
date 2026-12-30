@@ -147,7 +147,7 @@ These settings affect timing decisions only. Image ownership, synchronization wa
 | Profile key | Default | Range | Meaning |
 | --- | ---: | --- | --- |
 | `pacing_target_ratio` | 0 | 0–4 | **Game rate divisor** (0 auto, 1–4 select 2×–5×). Without exact simulation markers, Auto finds a multiplier. A fixed choice sets the desired game cap to target divided by that number. Lower game limits still apply. |
-| `pacing_raise_windows` | 5 | 1–16 | **Confirm rate change** (groups of 16 game frames, shown as 16–256 frames). Change the automatic divisor after this many groups agree on the direction. |
+| `pacing_raise_windows` | 5 | 1–16 | **Confirm rate change** (groups of 16 game frames, shown as 16–256 frames). How many group averages must agree on the direction. Auto can raise game FPS earlier if all 16 frames in one group had measured spare time and even the slowest fits the faster rate. |
 | `pacing_cap_tolerance` | 10 | 0–50 | **Cap tolerance** (units of 0.1%). Allow this much variation around a divisor boundary and when recognizing a stable cap. |
 
 The old keys `pacing_probe_seconds`, `pacing_slow_intervals` and `pacing_raise_gain` have no effect. Existing profile files can keep them.

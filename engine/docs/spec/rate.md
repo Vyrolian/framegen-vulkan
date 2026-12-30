@@ -106,7 +106,9 @@ budget(d) = d * (1 - margin)                 if d < current
           = d * (1 + margin)                 otherwise
 ```
 
-By default five groups must agree on the direction of change, including staying at the current divisor. Apply the smallest change all groups support. A mixture of 2× and 3× recommendations from 5× therefore selects 3×. The cap and the whole-output grid use the selected divisor together.
+By default five group averages must agree on the direction of change, including staying at the current divisor. Apply the smallest change all groups support. A mixture of 2× and 3× recommendations from 5× therefore selects 3×. The cap and the whole-output grid use the selected divisor together.
+
+**Earlier recovery.** While confirmation is pending, one complete group can raise the game cap if all 16 intervals have positive measured spare time. Use the same budget and manual minimum with the largest individual `work` in the group instead of the mean. Take the smallest allowed divisor that covers even that frame, only if it is below the current divisor. For example, from 5× at 170 FPS a group averaging 8 ms with a peak of 16 ms can immediately reach 3×. A confirmed average takes precedence, including when the user selected one group. Keep the settling group after a change. Never accelerate a rollback, retry a rejected divisor or shorten confirmation for a lower game cap or missing measurements.
 
 **Missing timing.** Above the minimum divisor, count consecutive groups with no measurements, or with partial measurements whose measured intervals alone average fast enough for a smaller divisor. Use the existing confirmation length. If the full intervals also confirm a faster cap, apply that change normally. Otherwise switch to the minimum divisor and let [whole outputs](#whole-multiples) fill actual source intervals up to the available capacity. Keep all manual limits. This also covers a game that cannot provide measurements at the slower cap.
 

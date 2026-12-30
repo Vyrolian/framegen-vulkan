@@ -30,7 +30,7 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
         GraceGain => ("Late wake allowance", "Use this share of the extra time left for a slightly late wake."),
         EvenSamples => ("Even interpolation", "When simulation follows the target clock, evenly space the motion between two real frames. Off uses measured sample positions."),
         Multiplier => ("Game rate divisor", "Without exact simulation markers, Auto finds a multiplier. A fixed choice sets the desired game cap to target divided by that number. Lower game limits still apply."),
-        Confirm => ("Confirm rate change", "How long the measured load must agree before the game cap changes. Each group covers 16 game frames. A faster cap needs spare time on both the game and GPU."),
+        Confirm => ("Confirm rate change", "How long to confirm a rate change from average load. Auto can raise game FPS after one group of 16 frames if every frame had spare time and even the slowest fits the faster rate."),
         Tolerance => ("Cap tolerance", "Allow this much difference from the expected rate when testing a multiplier and recognizing a stable cap."),
         Short => ("Recent intervals", "Estimate the current sustainable rate over this many source intervals. Off skips the short average."),
         Long => ("Stable intervals", "Estimate a steady game rate over this many source intervals. Off disables matching the measured rate to the cap."),

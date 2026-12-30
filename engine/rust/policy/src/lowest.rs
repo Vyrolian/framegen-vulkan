@@ -36,6 +36,10 @@ struct Window {
     work: u64,
     measured: usize,
     measured_work: u64,
+    /// Only a whole group with removable time on every frame can
+    /// demonstrate a faster cap without averaging over more groups.
+    peak_work: u64,
+    without_spare: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -168,8 +172,11 @@ impl Lowest {
             }
             return self.multiplier;
         }
-        let work = gap.saturating_sub(spare_ns.unwrap_or(0));
+        let spare = spare_ns.unwrap_or(0);
+        let work = gap.saturating_sub(spare);
         self.window.work += work;
+        self.window.peak_work = self.window.peak_work.max(work);
+        self.window.without_spare |= spare == 0;
         if spare_ns.is_some() {
             self.window.measured += 1;
             self.window.measured_work += work;
@@ -241,6 +248,19 @@ impl Lowest {
             }
         }
         if !confirmed {
+            // Before the averages agree, only take a faster rate that
+            // even the slowest measured frame in this group supports.
+            if next < m && rollback.is_none() && !window.without_spare {
+                let sustained = required(
+                    window.peak_work as f64 * self.target / 1e9,
+                    m,
+                    rules[Rule::Tolerance],
+                )
+                .max(minimum);
+                if sustained < m && self.rejected != Some(sustained) {
+                    self.set(sustained);
+                }
+            }
             return;
         }
         self.consecutive = 0;

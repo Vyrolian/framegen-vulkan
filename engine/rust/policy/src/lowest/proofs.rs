@@ -30,6 +30,7 @@ fn fine(l: &Lowest) -> bool {
         && l.window.work <= l.window.count as u64 * PAUSE
         && l.window.measured <= l.window.count
         && l.window.measured_work <= l.window.work
+        && l.window.peak_work <= PAUSE
         && l.consecutive < Rule::Confirm.spec().2
         && l.missing < Rule::Confirm.spec().2
         && l.change.is_none_or(|c| (LEAST..=MOST).contains(&c.from))
@@ -52,6 +53,8 @@ fn the_multiplier_stays_between_two_and_five() {
             work,
             measured: any_up_to(count as u64) as usize,
             measured_work: any_up_to(work),
+            peak_work: any_up_to(PAUSE),
+            without_spare: kani::any(),
         },
         variable: kani::any(),
         missing: any_up_to(u64::from(Rule::Confirm.spec().2 - 1)) as u8,

@@ -5,7 +5,7 @@ use fgvk_policy::{
     refresh::{AutoCap, Output},
     resample::{Grid, Limits},
     source::SourceClock,
-    tuning::Rules,
+    tuning::{Rule, Rules},
     Time,
 };
 
@@ -257,7 +257,83 @@ fn recovery_after_a_long_heavy_scene_follows_the_workload() {
         let at = switch as f64;
         let seen = play(|t| if t < at { 35.0 } else { 130.0 }, 170.0, at + 7.0);
         assert_eq!(seen.iter().find(|s| s.0 >= at).unwrap().1, 5);
-        assert_eq!(share(&seen, at + 5.0, 2), 1.0, "switch at {at}");
+        // Even a switch inside a group needs at most one more full
+        // group. At 34 real FPS two groups take less than a second.
+        assert_eq!(share(&seen, at + 1.0, 2), 1.0, "switch at {at}");
+    }
+}
+
+#[test]
+fn a_fully_measured_group_can_recover_directly_to_any_sustainable_cap() {
+    for (user, work, expected) in [
+        (0, 7_692_308, 2),
+        (0, 12_500_000, 3),
+        (0, 18_000_000, 4),
+        (82, 7_692_308, 3),
+        (42, 7_692_308, 5),
+    ] {
+        let mut lowest = Lowest::default();
+        let mut now = Time::ZERO;
+        for _ in 0..=160 {
+            lowest.source_capped(now, 170., user);
+            now = now + 29_411_765;
+        }
+        assert_eq!(lowest.get(), 5);
+        for frame in 1..=16 {
+            let m = lowest.measured(now, 170., user, Some(29_411_765 - work), &Rules::DEFAULT);
+            assert_eq!(m, if frame < 16 { 5 } else { expected });
+            now = now + 29_411_765;
+        }
+    }
+}
+
+#[test]
+fn early_recovery_accepts_the_slowest_frame_but_a_confirmed_average_still_wins() {
+    for (groups, expected) in [(5, 3), (1, 2)] {
+        let mut rules = Rules::DEFAULT;
+        rules.set(Rule::Confirm, groups);
+        let mut lowest = Lowest::default();
+        let mut now = Time::ZERO;
+        for _ in 0..=160 {
+            lowest.measured(now, 170., 0, Some(0), &rules);
+            now = now + 29_411_765;
+        }
+        assert_eq!(lowest.get(), 5);
+        // The mean fits 85 FPS, but the slowest frame fits only 56.7.
+        for frame in 1..=16 {
+            let work = if frame == 8 { 16_000_000 } else { 8_000_000 };
+            lowest.measured(now, 170., 0, Some(29_411_765 - work), &rules);
+            now = now + 29_411_765;
+        }
+        assert_eq!(lowest.get(), expected);
+    }
+}
+
+#[test]
+fn a_fast_average_with_a_doubtful_frame_keeps_normal_confirmation() {
+    // At 170 FPS a 2× source has 11.765 ms. Even 11.7 ms misses
+    // the faster cap's 1% margin. Missing and busy samples also veto it.
+    for doubtful in [None, Some(0), Some(17_647_059 - 11_700_000)] {
+        let mut lowest = Lowest::default();
+        let mut now = Time::ZERO;
+        for _ in 0..=160 {
+            lowest.source(now, 170.);
+            now = now + 17_647_059;
+        }
+        for frame in 1..=80 {
+            let spare = if frame % 16 == 1 {
+                doubtful
+            } else {
+                Some(17_647_059 - 7_692_308)
+            };
+            let m = lowest.measured(now, 170., 0, spare, &Rules::DEFAULT);
+            assert_eq!(
+                m,
+                if frame < 80 { 3 } else { 2 },
+                "frame {frame}, {doubtful:?}"
+            );
+            now = now + 17_647_059;
+        }
     }
 }
 
