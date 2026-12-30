@@ -69,7 +69,7 @@ enum Step {
     Generated,
 }
 
-/// How a batch finished.
+/// What was observed before scheduling the batch.
 #[derive(Default)]
 struct Finish {
     /// When the requested timeline value was reached, if observed.
@@ -157,9 +157,7 @@ impl Plan {
             return self.resample(device, batch, display, watched);
         }
         let outputs = self.count + 1;
-        let mut drawn = None;
-        let mut tail = None;
-        if self.count > 0 {
+        let finish = if self.count > 0 {
             let period = self.step(steady) * outputs as u32;
             let patience = match self.capped {
                 Some(_) => period,
@@ -170,11 +168,9 @@ impl Plan {
                 steady.interrupt();
                 return Ok(Outcome::RealOnly);
             };
-            drawn = finish.drawn;
-            tail = finish.tail;
             // Never the time at which the worker got to this batch. That one
             // follows the outputs, and they would then follow themselves.
-            if self.first {
+            if self.per_image {
                 steady.observe_first(
                     outputs,
                     release::time(self.arrival),
@@ -187,13 +183,15 @@ impl Plan {
                     None => steady.interrupt(),
                 }
             }
+            finish
         } else {
             *steady = Steady::default();
-        }
+            Finish::default()
+        };
         let (step, now) = (self.step(steady), Instant::now());
         let times = match self.capped {
             Some(times) if self.refresh_paced => {
-                return Ok(Outcome::Show(fifo_slots(times, step, now), tail));
+                return Ok(Outcome::Show(fifo_slots(times, step, now), finish.tail));
             }
             Some(times) => {
                 let late = now.saturating_duration_since(times[0]);
@@ -201,22 +199,23 @@ impl Plan {
             }
             None => std::array::from_fn(|i| now + step * i as u32),
         };
-        let slots = if self.first && self.released() {
+        let released = self.released();
+        let slots = if self.per_image && released {
             Slots::from_first(times, outputs, previous)
         } else {
-            Slots::new(times, outputs, self.released(), previous)
+            Slots::new(times, outputs, released, previous)
         };
-        let since = drawn.unwrap_or(self.arrival);
-        let limit = self.released() && !step.is_zero();
+        let since = finish.drawn.unwrap_or(self.arrival);
+        let limit = released && !step.is_zero();
         let limit = limit.then(|| since + step * outputs as u32 * 3 + step / 8);
-        Ok(Outcome::Show(slots.within(limit), tail))
+        Ok(Outcome::Show(slots.within(limit), finish.tail))
     }
 
     /// None if the images needed to start the batch did not finish in time.
     fn wait(&self, device: &ash::Device, patience: Duration) -> Result<Option<Finish>> {
         let drawn = self.generated.drawn();
         let end = self.generated.ready()?;
-        let ready = if self.first {
+        let ready = if self.per_image {
             self.generated.output(0)?
         } else {
             end
@@ -233,7 +232,7 @@ impl Plan {
             let value = match step {
                 Step::Drawn => drawn,
                 Step::Generated => {
-                    if self.first && reached < end {
+                    if self.per_image && reached < end {
                         finish.tail = Some(Instant::now() + time);
                     }
                     ready
@@ -252,7 +251,7 @@ impl Plan {
         })?;
         if complete && reached < ready {
             let at = release::now();
-            if !self.first {
+            if !self.per_image {
                 self.token.gpu.batch_end(self.source, at);
             }
             finish.seen = Some(at);
