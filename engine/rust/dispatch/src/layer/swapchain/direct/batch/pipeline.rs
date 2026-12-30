@@ -490,8 +490,9 @@ impl Producer {
         let plan = self.plan(count, set, &turn, within, written.generated.is_some());
         // A FIFO present can wait for the preceding frame callback. Permit
         // the next source to start generation during that wait, one set only.
-        let overlap = plan.released() || plan.resampled.is_some() || plan.refresh_paced;
-        let next_ahead = ahead(overlap, behind || plan.refresh_paced);
+        let refresh_paced = plan.refresh_paced;
+        let overlap = plan.released() || plan.resampled.is_some() || refresh_paced;
+        let next_ahead = ahead(overlap, behind || refresh_paced);
         if overlap {
             // The worker sees by this value that the next batch has finished.
             let end = match plan.resampled {
@@ -533,6 +534,16 @@ impl Producer {
         self.ahead = next_ahead;
         self.next = (set + 1) % self.live.sets();
         self.depth = self.depth.max(worker.depth());
+        // Generation can overlap the previous FIFO callback. Let the game
+        // start another frame once only the batch just sent is outstanding.
+        // Waiting at the next present instead would age its input by a batch.
+        if refresh_paced && worker.depth() > 1 {
+            self.joins += 1;
+            let status = self.collect(worker, true, 1);
+            if status != Status::SUCCESS {
+                return status;
+            }
+        }
         let token = &self.live.token;
         if let Some(deadline) = turn.deadline.filter(|&at| at > Instant::now()) {
             token.slept(Slept::Deadline);

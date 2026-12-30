@@ -53,7 +53,7 @@ The order matters, and each step names the reason where it is not obvious.
 8. **Choose the output times.** Take the target rate batch if present. For [fixed 2×](rate.md#output-times-of-a-fixed-multiplier) in IMMEDIATE or MAILBOX, leave the pair to the worker to spread when it finishes. Otherwise compute the output times inside the cap where possible. A present that is [early behind other batches](#early-behind-other-batches) also uses the spread rule. The game keeps its cap deadline in all cases.
 9. **Publish the end of the batch** for spread, full-rate FIFO and target rate batches. Record whether the batch has any outputs, then publish the generator's timeline value in `published[set]`. The worker can observe every completion. Only a batch with output can trigger replacement outside FIFO.
 10. **Accept the present ID**, so a wait for it is held until the worker has presented it.
-11. **Send the packet** to the worker and wake it.
+11. **Send the packet** to the worker and wake it. For [full-rate FIFO](output.md#full-rate-fifo), collect all earlier replies before returning to the game. Leave the new packet outstanding. An error in those replies follows the usual failure path.
 12. **Wait until the cap deadline**, if the present has to hold the game itself.
 13. **Arm the release token**, after everything that this call submits. The game's next submission or its wait for this present ID follows. If the present has an ID that the game may wait for, record that ID. Otherwise arm the thread for the next signal-only submission.
 14. **Hold a game that waits on nothing**, until its [release point](waits.md#when-the-game-is-held-by-its-own-wait). The token of step 13 is already registered, so that a wait from another thread is still found.
