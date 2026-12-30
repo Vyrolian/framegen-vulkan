@@ -81,7 +81,6 @@ impl Wait {
 pub(in crate::layer) enum Skip {
     Readiness,
     Replaced,
-    Late,
 }
 
 /// A feedback request. `clock` samples the compositor's presentation clock
@@ -349,7 +348,7 @@ struct Window {
     multiplier: usize,
     sources: u64,
     outputs: u64,
-    skipped: [u64; 3],
+    skipped: [u64; 2],
     application: [u64; 6],
     real: [u64; 6],
     generated: [u64; 6],
@@ -371,14 +370,13 @@ impl Window {
     /// The fields of `operation=pacing-profile` that the panel reads.
     fn summary(&self, elapsed: u64) -> String {
         let mut out = format!(
-            "framegen-vulkan: present diagnostics: operation=pacing-profile version=2 context={} pid={} window_ms={:.3} sources={} output_attempts={} generated_skip_readiness={} generated_skip_expedite={} generated_skip_give_up=0 generated_skip_acquire=0 generated_skip_mailbox={} generated_skip_other=0 internal_images=1 frame_generation_enabled={} configured_multiplier={}",
+            "framegen-vulkan: present diagnostics: operation=pacing-profile version=2 context={} pid={} window_ms={:.3} sources={} output_attempts={} generated_skip_readiness={} generated_skip_expedite=0 generated_skip_give_up=0 generated_skip_acquire=0 generated_skip_mailbox={} generated_skip_other=0 internal_images=1 frame_generation_enabled={} configured_multiplier={}",
             self.context,
             std::process::id(),
             elapsed as f64 / 1e6,
             self.sources,
             self.outputs,
             self.skipped[Skip::Readiness as usize],
-            self.skipped[Skip::Late as usize],
             self.skipped[Skip::Replaced as usize],
             u8::from(self.multiplier != 0),
             self.multiplier.max(1),

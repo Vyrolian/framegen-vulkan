@@ -27,7 +27,7 @@ fn direct_four_shares_the_saved_time_and_never_anticipates_the_first_image() {
     ] {
         let plan = std::array::from_fn(|i| at(ready + i as u64 * 4000));
         let mut slots = Slots::from_first(plan, on_time(last));
-        assert_eq!(slots.real_deadline(), Some(at(expected[3])));
+        assert_eq!(slots.last(4), at(expected[3]));
         let mut left = last;
         for (i, time) in expected.into_iter().enumerate() {
             left = slots.target(i, Some(left));
@@ -37,13 +37,35 @@ fn direct_four_shares_the_saved_time_and_never_anticipates_the_first_image() {
 }
 
 #[test]
-fn omitting_a_stale_tail_keeps_the_real_deadline_and_application_floor() {
+fn a_slightly_early_direct_image_waits_for_its_corrected_slot() {
+    let start = Instant::now();
+    let at = |ns| start + Duration::from_nanos(ns);
+    let plan = std::array::from_fn(|i| at(3_000_000 + i as u64 * 4_000_000));
+    let mut slots = Slots::from_first(plan, on_time(start));
+    assert_eq!(slots.target(0, Some(start)), at(3_984_375));
+    assert_eq!(slots.last(4), at(15_937_500));
+    // A longer real present call adds a separate correction to generated
+    // slots only, bounded by 1/16 of the normal 4 ms interval.
+    for (later, shift) in [(50_000, 50_000), (500_000, 250_000)] {
+        let mut slots = Slots::from_first(plan, on_time(start));
+        slots.center(3, later);
+        let mut left = start;
+        for i in 0..4 {
+            left = slots.target(i, Some(left));
+            let extra = if i < 3 { shift } else { 0 };
+            assert_eq!(left, at((i as u64 + 1) * 3_984_375 + extra));
+        }
+    }
+}
+
+#[test]
+fn a_timed_out_tail_keeps_the_real_slot_and_application_floor() {
     let start = Instant::now();
     let ms = |n| start + Duration::from_millis(n);
     for last in 0..=1 {
         let mut slots = Slots::from_first([ms(4), ms(8), ms(12), ms(16), ms(20)], on_time(start));
         slots.hold(ms(6));
-        assert_eq!(slots.real_deadline(), Some(ms(18)));
+        assert_eq!(slots.last(4), ms(18));
         let mut previous = start;
         for i in 0..=last {
             previous = slots.target(i, Some(previous));

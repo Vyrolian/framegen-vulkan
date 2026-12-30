@@ -657,7 +657,7 @@ mod tests {
     fn missed_images_follow_the_real_through_copy_and_source_changes() {
         let mut trace = Trace::default();
         trace.source_at(1, Frame::default());
-        trace.skipped(2, Skip::Late);
+        trace.skipped(2, Skip::Readiness);
         trace.real_placed();
         assert_eq!(trace.tag(2, 0).skipped, 2);
         trace.source_at(2, Frame::default());

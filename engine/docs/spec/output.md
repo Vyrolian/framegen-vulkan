@@ -6,7 +6,7 @@ Everything here runs on the output worker, one packet at a time and in order. Th
 
 ## Overview of one packet
 
-1. [Wait for the generated images](#readiness). A released 4× batch with a direct first image can start as soon as that image is ready.
+1. [Wait for the generated images](#readiness). A released 4× batch with a direct first image can schedule all four slots as soon as that image is ready. The first present still waits for its slot.
 2. If the real frame is not shown, give its image back to the game now.
 3. If the swapchain has [display times](#display-times), plan them for the whole batch.
 4. For each output, in order:
@@ -37,9 +37,9 @@ After presenting each generated image, the worker checks the timeline value of t
 
 If the first wait times out, only the real is shown. A later GPU timeout skips the remaining generated images and interrupts gap measurement. In either case keep the real frame's original source job. The first output carries the application's present ID, mode and timing only once.
 
-When the interval is known and the worker controls presentation, use the original fourth slot as the real deadline. If the worker will copy the real, bound the remaining generation waits by this deadline as well. If the real is placed, keep the full wait budget because its write may still be queued. Before starting either remaining generated copy, omit that image and the rest of the generated images if the real is due and the worker can copy it or its placement timeline has completed. Check this even for an already finished batch. This deadline alone preserves the first-image timing measurement. A generated frame that merely missed its own slot can still be useful.
+The fourth slot schedules the real frame. Passing that time never shortens a generation wait or discards a ready image. If the third image leaves late, the real follows the usual [slot spacing rules](#slots). Only a generation timeout can omit the remaining images from a healthy direct fixed 4× batch.
 
-With a placed real, the second copy signals the pool's copy timeline whenever the third can time out or yield to the real. This protects the set from reuse even if the second copy becomes the last. A successful third copy advances that timeline again.
+With a placed real, the second copy signals the pool's copy timeline while the third can still time out. This protects the set from reuse even if the second copy becomes the last. A successful third copy advances that timeline again.
 
 ### A fixed multiplier
 
@@ -53,7 +53,7 @@ With generated outputs, let `period = interval * outputs`, from what is known be
 - Not finished in time: show the real frame alone, now.
 - Otherwise report the observed readiness time to the [usual gap](rate.md#usual-gap-between-frames). Spread the outputs of a released packet from now on, with the interval that is known now. Move the times inside a cap later by `max(now - first time, 0)`. Then build the slots.
 
-A finished fixed batch keeps its outputs even when newer batches have finished, subject to the direct 4× real deadline above. After a sudden drop of the load several finished batches can wait. Each of them is then due before its usual time, see [slots](#slots), so their real frames leave `n - 3/4` intervals apart instead of `n`, and the extra delay is gone after a few frames. They do not wait for the rest of their interval.
+A finished fixed batch keeps its outputs even when newer batches have finished. After a sudden drop of the load several finished batches can wait. Each of them is then due before its usual time, see [slots](#slots), so their real frames leave `n - 3/4` intervals apart instead of `n`, and the extra delay is gone after a few frames. They do not wait for the rest of their interval.
 
 ### A target rate
 
@@ -151,7 +151,7 @@ times[i]   = times[i-1] + interval - closer + wait/n
 
 All of these are whole nanoseconds, and every division cuts off. The outputs of such a batch are planned one interval apart, so `times[0]` is enough. `Spread` in `policy/src/steady.rs` calculates it, `Slots::new` in `dispatch/src/layer/swapchain/direct/slots.rs` adds the rest.
 
-For the [direct 4× case](#waiting-for-the-gpu), two more images can still be in flight. Let `saved = closer - wait/n` and `extra = min(saved * ready / interval, saved)`. Add `extra` to each of the four gaps. This keeps more time for those two images when the first is early. A late batch starts immediately as before, and a batch already queued at the previous slot still catches up at full speed.
+For the [direct 4× case](#waiting-for-the-gpu), two more images can still be in flight. Let `saved = closer - wait/n` and `extra = min(saved * ready / interval, saved)`. Add `extra` to each of the four gaps. This keeps more time for those two images when the first is early. A late batch starts immediately as before, and a batch already queued at the previous slot still catches up at full speed. For example, with 4 ms intervals and an on-time previous real frame, a first image ready at 3 ms gets a slot at 3.984375 ms. The next three slots follow at the same spacing before the correction for present duration.
 
 The batch continues from the **slot** of the last output, not from the time at which that left. Waking up and copying take about 0.1 ms, so every output leaves that much after its slot. Counted from there, each batch would push the next slots back by that time `c`, while the GPU keeps its pace. Batches would then seem earlier and earlier, until the wait gives back as much as is added: at `shortfall² / interval = c`, which is 0.9 ms for an interval of 6 ms. Every output would reach the screen that much later for nothing. An output that left more than half an interval late says that something held up the worker, so the rest continues from there.
 

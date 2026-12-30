@@ -64,7 +64,7 @@ pub(super) struct Plan {
     pub count: usize,
     pub generated: Generated,
     /// Start a released 4× batch with its independently signalled screen image.
-    pub(super) first: bool,
+    first: bool,
     epoch: u64,
     /// Output times inside the cap's interval.
     capped: Option<[Instant; MAX]>,
