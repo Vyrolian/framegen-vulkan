@@ -144,6 +144,10 @@ impl Reflex {
         self.starts().beat.follow_source(period);
     }
 
+    pub(super) fn follow_fifo(&self, pace: Pace, start: Time, present: Time) -> Option<Time> {
+        self.starts().beat.follow_fifo(pace, start, present)
+    }
+
     /// Look up the marker already consumed by this present, with or without a trace.
     pub(super) fn started(&self, id: u64) -> Option<Time> {
         if id == 0 {

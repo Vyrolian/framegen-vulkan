@@ -238,6 +238,8 @@ impl Counts {
 pub(in crate::layer::swapchain::direct) struct Handed {
     /// When its present began, before any wait of the layer.
     pub at: Time,
+    /// The effective output mode keeps every image in order.
+    pub fifo: bool,
     /// Last scheduled slot of the batch that freed the output set.
     pub waited_for: Option<Time>,
     /// How long the driver blocked its submissions, in ns.
@@ -581,6 +583,7 @@ impl Live {
             handed.source_time(goal.started),
             handed.overdue(admitted),
             limits,
+            handed.fifo.then_some(handed.at),
         );
         Turn {
             arrival: release::instant(now),
@@ -748,6 +751,7 @@ impl Live {
         source: Time,
         wait_ns: u64,
         limits: Option<Limits>,
+        fifo_present: Option<Time>,
     ) -> Option<resample::Batch> {
         let link = self.link.reflex.as_ref();
         let Some(limits) = limits else {
@@ -779,11 +783,20 @@ impl Live {
             }
             let step_ns = (1e9 / limits.target) as u64;
             let least = (limits.target / self.cap.max(1.0) + 0.95) as u64;
-            link.follow(self.grid.beat().map(|origin| Pace {
+            let pace = self.grid.beat().map(|origin| Pace {
                 origin,
                 step_ns,
                 least,
-            }));
+            });
+            if let (Some(pace), Some(present)) =
+                (pace, fifo_present.filter(|_| steady && !batch.restart))
+            {
+                if let Some(origin) = link.follow_fifo(pace, source, present) {
+                    self.grid.resume_at(origin);
+                }
+            } else {
+                link.follow(pace);
+            }
         }
         Some(if steady {
             batch.ending_on_real()
@@ -799,6 +812,13 @@ impl Live {
         } else {
             0
         }
+    }
+
+    pub(in crate::layer::swapchain::direct) fn matches_refresh(&self, outputs: usize) -> bool {
+        self.link
+            .refresh
+            .grid()
+            .is_some_and(|grid| grid.fills(self.interval(), outputs))
     }
 
     // Only replacement needs a host observation of the previous transfer.

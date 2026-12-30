@@ -51,9 +51,15 @@ With generated outputs, let `period = interval * outputs`, from what is known be
 | Inside a cap | `period` |
 
 - Not finished in time: show the real frame alone, now.
-- Otherwise report the observed readiness time to the [usual gap](rate.md#usual-gap-between-frames). Spread the outputs of a released packet from now on, with the interval that is known now. Move the times inside a cap later by `max(now - first time, 0)`. Then build the slots.
+- Otherwise report the observed readiness time to the [usual gap](rate.md#usual-gap-between-frames). Spread the outputs of a released packet from now on, with the interval that is known now. Except for [full-rate FIFO](#full-rate-fifo), move the times inside a cap later by `max(now - first time, 0)`. Then build the slots.
 
 A finished fixed batch keeps its outputs even when newer batches have finished. After a sudden drop of the load several finished batches can wait. Each of them is then due before its usual time, see [slots](#slots), so their real frames leave `n - 3/4` intervals apart instead of `n`, and the extra delay is gone after a few frames. They do not wait for the rest of their interval.
+
+#### Full-rate FIFO
+
+Use this rule only for a complete fixed 2× or 4× batch with times inside the cap, effective FIFO mode, no application timing enabled, no display-time planner and a known fixed refresh grid. The capped source period must equal the number of outputs times the refresh period within one nanosecond per output. A variable refresh ceiling alone is insufficient. A lower cap, a released batch, a recovery midpoint or FIFO_RELAXED keeps the ordinary rules.
+
+After the GPU finishes, send each output at `max(now, capped_time - step)` with the original interval as `step`. Use these times directly. No late first submission shifts the later ones. FIFO separates queued images by refresh. The next source can overlap one outstanding batch, still bounded by the available sets and game images. The game keeps its cap deadline. Every image keeps its GPU dependencies, ordering and normal release.
 
 ### A target rate
 

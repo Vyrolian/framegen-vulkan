@@ -30,6 +30,55 @@ fn limits() -> Limits {
     }
 }
 
+#[test]
+fn fifo_moves_the_next_start_and_grid_together_after_a_long_draw() {
+    for divisor in 1..=5 {
+        let period = divisor * STEP;
+        let (mut beat, mut grid) = (Beat::default(), Grid::default());
+        let first = at(100 * STEP);
+        assert!(grid.source(first, &limits()).restart);
+        beat.follow(pace(first.ns(), divisor));
+        let mut now = first + period;
+        let mut expected = now;
+        let mut total = 0;
+        for frame in 0..15 {
+            let start = beat.start(now);
+            assert_eq!(start, expected);
+            let age = 3_000_000 + if frame == 7 { 67_000_000 } else { 0 };
+            let present = start + age;
+            let batch = grid.source(start, &limits()).ending_on_real();
+            let pace = pace(grid.beat().unwrap().ns(), divisor);
+            let resume = beat.follow_fifo(pace, start, present);
+            assert_eq!(resume, (frame == 7).then_some(start + 67_000_000));
+            if let Some(origin) = resume {
+                grid.resume_at(origin);
+            }
+            assert!(batch.real && !batch.restart);
+            assert_eq!(batch.outputs() as u64, divisor);
+            total += batch.outputs();
+            now = present;
+            expected = present + (period - 3_000_000);
+        }
+        assert_eq!(total as u64, divisor * 15);
+    }
+}
+
+#[test]
+fn fifo_ignores_small_jitter_and_a_start_already_given_to_the_game() {
+    let mut beat = Beat::default();
+    let p = pace(0, 2);
+    beat.follow(p);
+    let a = beat.start(at(0));
+    assert_eq!(beat.follow_fifo(p, a, a + 1_000_000), None);
+    let b = beat.start(a + 1_000_000);
+    assert_eq!(beat.follow_fifo(p, b, b + 12_000_000), None);
+    let c = beat.start(b + 12_000_000);
+    assert_eq!(c, b + 2 * STEP);
+    let next = beat.start(c + 1_000_000);
+    assert_eq!(beat.follow_fifo(p, c, c + 60_000_000), None);
+    assert_eq!(beat.start(next), next + 2 * STEP);
+}
+
 /// The most frames that can start on beats 1 to `last`, when frame `i` keeps
 /// the game busy for `costs[i]` twelfths of a beat. Tries every schedule.
 fn most(costs: &[u64], beat: u64, last: u64) -> usize {

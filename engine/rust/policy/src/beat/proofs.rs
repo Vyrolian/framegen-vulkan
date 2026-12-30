@@ -4,6 +4,40 @@
 use super::*;
 use crate::proofs::{any_time, any_up_to};
 
+/// A stall can only move future starts. The new origin is within this draw,
+/// and removes exactly the increase in the simulation-to-present span.
+#[kani::proof]
+#[kani::solver(kissat)]
+fn fifo_moves_only_an_unissued_start() {
+    let start = any_time();
+    let present = any_time();
+    let prior = any_up_to(MOST);
+    let pace = Pace {
+        origin: start,
+        step_ns: 1 + any_up_to(50_000_000),
+        least: 1 + any_up_to(4),
+    };
+    let last = any_time();
+    let mut beat = Beat {
+        pace: Some(Rhythm::Grid(pace)),
+        last: Some(last),
+        fifo_age: Some(prior),
+    };
+    let result = beat.follow_fifo(pace, start, present);
+    let period = pace.step_ns * pace.least;
+    assert_eq!(
+        result.is_some(),
+        last <= start && present.since(start) >= prior + period
+    );
+    if let Some(origin) = result {
+        assert!(start + period <= origin && origin <= present);
+        assert_eq!(present.since(origin), prior);
+        assert_eq!(beat.last, Some(origin));
+    } else {
+        assert_eq!(beat.last, Some(last));
+    }
+}
+
 #[kani::proof]
 #[kani::solver(kissat)]
 fn a_separate_source_period_holds_only_for_the_remaining_time() {
@@ -37,6 +71,7 @@ fn a_start_is_on_the_beat() {
     let mut beat = Beat {
         pace: Some(Rhythm::Grid(pace)),
         last,
+        fifo_age: None,
     };
     let at = beat.start(now);
     assert!(at >= now && at <= now + MOST);

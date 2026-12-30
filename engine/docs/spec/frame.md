@@ -32,8 +32,8 @@ Before it handles a present, the producer collects replies:
 1. Take all finished replies without waiting. Each one stores the set's release value and reports the delivery, or the failure, of its batch.
 2. If nothing is outstanding, go on.
 3. The last batch decides how many batches may stay outstanding, `ahead`:
-   - 0 if it was not `retainable`. A batch is retainable if it has a [target rate batch](rate.md#grid-of-a-target-rate), or generated outputs that are spread rather than placed inside a cap.
-   - 1 if it was [behind](#early-behind-other-batches).
+   - 0 unless it has a [target rate batch](rate.md#grid-of-a-target-rate), generated outputs spread outside a cap, or a [full-rate FIFO batch](output.md#full-rate-fifo).
+   - 1 if it was [behind](#early-behind-other-batches) or a full-rate FIFO batch. In the FIFO case this lets the GPU work on the next source while the driver waits for a frame callback.
    - Otherwise one less than there are sets, or than the game has images if those are fewer. This also limits the two cases above.
 4. If more than `ahead` are outstanding, wait until only `ahead` are left. For this admission only, keep the last slot from the final reply received in this step. A target rate batch ending on a real output supplies that slot. Other replies supply none. Without this step the producer also has no slot for the [output count](rate.md#whole-multiples).
 
@@ -51,7 +51,7 @@ The order matters, and each step names the reason where it is not obvious.
 6. **Record the submission mark** as a token, before any sleep of this call. The game may already wait on it from another thread.
 7. **[Submit the source and its generation](#submit-the-source).** From here on the game's image and its wait semaphores are consumed.
 8. **Choose the output times.** Take the target rate batch if present. For [fixed 2×](rate.md#output-times-of-a-fixed-multiplier) in IMMEDIATE or MAILBOX, leave the pair to the worker to spread when it finishes. Otherwise compute the output times inside the cap where possible. A present that is [early behind other batches](#early-behind-other-batches) also uses the spread rule. The game keeps its cap deadline in all cases.
-9. **Publish the end of the batch** for spread and target rate batches. Record whether the batch has any outputs, then publish the generator's timeline value in `published[set]`. The worker can observe every completion. Only a batch with output can trigger replacement.
+9. **Publish the end of the batch** for spread, full-rate FIFO and target rate batches. Record whether the batch has any outputs, then publish the generator's timeline value in `published[set]`. The worker can observe every completion. Only a batch with output can trigger replacement outside FIFO.
 10. **Accept the present ID**, so a wait for it is held until the worker has presented it.
 11. **Send the packet** to the worker and wake it.
 12. **Wait until the cap deadline**, if the present has to hold the game itself.
@@ -135,6 +135,7 @@ A source with an empty plan counts as history. A new generator needs three of th
 | Batch | The target rate batch, which replaces the times |
 | Set, number of sets, `published` | Where the next batch announces itself |
 | `fifo` | The output mode is FIFO or FIFO_RELAXED, where every output is shown |
+| `refresh_paced` | A fixed batch that can be submitted up to one refresh early in strict FIFO |
 | `Screens` | The outputs that are [already in their screen images](output.md#ways-into-a-screen-image): the first generated one if it was [drawn there](output.md#acquiring-a-display-image-for-direct-generation), and the real one if it was [copied there on the game's queue](output.md#real-frames-on-the-games-queue) |
 | Arrival, source number, epoch | For lateness, for the GPU predictor, and to drop cached copy commands after a replacement |
 | Metadata | Present ID, mode and timing request |

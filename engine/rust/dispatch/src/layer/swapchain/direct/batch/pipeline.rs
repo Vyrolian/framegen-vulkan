@@ -75,6 +75,8 @@ pub(super) struct Plan {
     sets: usize,
     /// Set in FIFO, where every output is shown.
     pub fifo: bool,
+    /// Strict FIFO can time a full-rate capped batch without display times.
+    refresh_paced: bool,
     published: Published,
     source: u64,
     /// Learns when the batches finish.
@@ -255,6 +257,17 @@ impl PresentMode {
             && target == 0
             && self.immediate_or_mailbox()
     }
+
+    // A strict FIFO consumes one output per refresh. Leave partial batches
+    // and paced targets on their normal slots even if the counts coincide.
+    fn full_fifo(&self, generated: usize, multiplier: Multiplier, target: u32) -> bool {
+        self.output() == vk::PresentModeKHR::FIFO
+            && target == 0
+            && matches!(
+                (generated, multiplier),
+                (1, Multiplier::Two) | (3, Multiplier::Four)
+            )
+    }
 }
 
 pub(super) struct Producer {
@@ -270,6 +283,8 @@ pub(super) struct Producer {
     first: Option<Arc<First>>,
     id2: bool,
     timing: bool,
+    /// Neither application timing nor driver/compositor display times apply.
+    worker_timed: bool,
     trace: bool,
     published: Published,
     next: usize,
@@ -311,6 +326,7 @@ impl Producer {
             first: d.resources.first.clone(),
             id2: d.id2,
             timing: d.timing,
+            worker_timed: d.aim.is_none() && !d.timing,
             trace: d.trace.is_some(),
             published: Arc::default(),
             next: 0,
@@ -439,6 +455,7 @@ impl Producer {
             resample,
             Handed {
                 at,
+                fifo: ordered(self.mode.output()),
                 waited_for: self.waited_for.map(release::time),
                 blocked,
                 work,
@@ -471,7 +488,10 @@ impl Producer {
             !behind && !self.mode.spread_pair(count, p.multiplier, p.target)
         });
         let plan = self.plan(count, set, &turn, within, written.generated.is_some());
-        let overlap = plan.released() || plan.resampled.is_some();
+        // A FIFO present can wait for the preceding frame callback. Permit
+        // the next source to start generation during that wait, one set only.
+        let overlap = plan.released() || plan.resampled.is_some() || plan.refresh_paced;
+        let next_ahead = ahead(overlap, behind || plan.refresh_paced);
         if overlap {
             // The worker sees by this value that the next batch has finished.
             let end = match plan.resampled {
@@ -510,7 +530,7 @@ impl Producer {
         }) {
             return self.fail(error);
         }
-        self.ahead = ahead(overlap, behind);
+        self.ahead = next_ahead;
         self.next = (set + 1) % self.live.sets();
         self.depth = self.depth.max(worker.depth());
         let token = &self.live.token;
@@ -680,6 +700,10 @@ impl Producer {
             set,
             sets: self.live.sets(),
             fifo: ordered(self.mode.output()),
+            refresh_paced: self.worker_timed
+                && capped.is_some()
+                && self.mode.full_fifo(count, p.multiplier, p.target)
+                && self.live.matches_refresh(count + 1),
             published: self.published.clone(),
             source: turn.release.source,
             token: self.live.token.clone(),
@@ -699,8 +723,8 @@ fn behind(outstanding: usize, mode: vk::PresentModeKHR) -> bool {
 /// How many batches the next present may leave unfinished. One keeps the GPU
 /// busy. A game that presents early would fill the whole queue, and every
 /// batch in it is latency.
-fn ahead(overlap: bool, behind: bool) -> usize {
-    match (overlap, behind) {
+fn ahead(overlap: bool, limit_to_one: bool) -> usize {
+    match (overlap, limit_to_one) {
         (false, _) => 0,
         (true, true) => 1,
         (true, false) => usize::MAX,
@@ -776,6 +800,27 @@ mod tests {
         assert!(!mode.update(None));
         assert!(ordered(mode.output()));
         assert!(!behind(1, mode.output()));
+    }
+
+    #[test]
+    fn only_complete_fixed_pairs_and_quads_use_the_fifo_lead() {
+        use vk::PresentModeKHR as Mode;
+        let mut mode = PresentMode {
+            requested: Mode::MAILBOX,
+            forced: Some(Mode::FIFO),
+        };
+        assert!(mode.full_fifo(1, Multiplier::Two, 0));
+        assert!(mode.full_fifo(3, Multiplier::Four, 0));
+        assert!(!mode.full_fifo(3, Multiplier::Four, 170));
+        assert!(!mode.full_fifo(1, Multiplier::Four, 0));
+        assert!(!mode.full_fifo(3, Multiplier::Five, 0));
+        assert!(!mode.full_fifo(2, Multiplier::Three, 0));
+        mode.requested = Mode::FIFO;
+        for output in [Mode::FIFO_RELAXED, Mode::MAILBOX, Mode::IMMEDIATE] {
+            mode.forced = Some(output);
+            assert!(!mode.full_fifo(1, Multiplier::Two, 0));
+            assert!(!mode.full_fifo(3, Multiplier::Four, 0));
+        }
     }
 
     #[test]

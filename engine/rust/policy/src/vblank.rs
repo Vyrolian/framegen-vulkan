@@ -12,6 +12,18 @@ pub struct Grid {
 }
 
 impl Grid {
+    /// One output per fixed refresh. Allow a nanosecond of rounding on
+    /// each period when the cap and reported refresh use different units.
+    pub fn fills(&self, source_ns: u64, outputs: usize) -> bool {
+        let outputs = outputs as u64;
+        outputs > 0
+            && source_ns > 0
+            && self
+                .period_ns
+                .checked_mul(outputs)
+                .is_some_and(|span| source_ns.abs_diff(span) <= outputs)
+    }
+
     pub fn new(at_ns: u64, period_ns: u64) -> Option<Self> {
         (at_ns > 0 && period_ns > 0).then_some(Self { at_ns, period_ns })
     }
@@ -148,6 +160,17 @@ mod tests {
             }
         }
         all
+    }
+
+    #[test]
+    fn full_refresh_requires_a_matching_source_period() {
+        let grid = Grid::new(1, 5_882_353).unwrap();
+        assert!(grid.fills(11_764_705, 2));
+        assert!(grid.fills(23_529_411, 4));
+        assert!(!grid.fills(0, 2));
+        assert!(!grid.fills(12_500_000, 2));
+        assert!(!grid.fills(11_764_705, 4));
+        assert!(!grid.fills(u64::MAX, usize::MAX));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use fgvk_policy::{
     Time,
 };
 
-use super::{vk, Duration, Instant, Last, Ordering, Plan, Result, Slots, Status, Watched};
+use super::{vk, Duration, Instant, Last, Ordering, Plan, Result, Slots, Status, Watched, MAX};
 
 pub(in super::super) enum Outcome {
     /// If present, the deadline for the rest after the first direct output.
@@ -113,6 +113,12 @@ fn reaches(
     }
 }
 
+/// At full refresh, FIFO itself separates the images. Give the driver one
+/// refresh to deliver each image. A late first image need not move the rest.
+fn fifo_slots(times: [Instant; MAX], step: Duration, now: Instant) -> Slots {
+    Slots::exact(times.map(|at| at.checked_sub(step).unwrap_or(now).max(now)))
+}
+
 impl Plan {
     /// Whether its outputs spread over the usual gap between frames.
     pub(super) fn released(&self) -> bool {
@@ -185,6 +191,9 @@ impl Plan {
         }
         let (step, now) = (self.step(steady), Instant::now());
         let times = match self.capped {
+            Some(times) if self.refresh_paced => {
+                return Ok(Outcome::Show(fifo_slots(times, step, now), tail));
+            }
             Some(times) => {
                 let late = now.saturating_duration_since(times[0]);
                 times.map(|at| at + late)
@@ -432,6 +441,22 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_fifo_advances_each_submission_by_at_most_one_refresh() {
+        let origin = Instant::now();
+        let ms = |n| origin + Duration::from_millis(n);
+        for ready in [0, 7, 18, 30] {
+            let times = std::array::from_fn(|i| ms(6 * (i as u64 + 1)));
+            let mut slots = fifo_slots(times, Duration::from_millis(6), ms(ready));
+            let mut previous = None;
+            for i in 0..4 {
+                let at = slots.target(i, previous);
+                assert_eq!(at, ms(ready.max(i as u64 * 6)));
+                previous = Some(at);
+            }
+        }
+    }
 
     #[test]
     fn only_a_wait_for_the_final_image_reports_a_batch_end() {

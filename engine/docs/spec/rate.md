@@ -253,6 +253,8 @@ step   = trunc(1e9 / target)
 least  = trunc(target / max(cap, 1) + 0.95)       beats from one frame to the next
 ```
 
+In FIFO and FIFO_RELAXED with a whole divisor and exact simulation starts, remember the time from simulation start to entry into present, before admission can block. After planning this batch, if that time grew by at least one source period (`step * max(least, 1)`) at the same pace, move `origin` and `last_start` to the current present entry minus the previous duration. Restart the sampling history there for the next source. This removes the stall from the next sampling interval and delays the next game start relative to the old schedule. The current batch and earlier queued outputs are unchanged. A source restart, a missing or invalid start, a different pacing path or a start already issued for a later frame breaks the comparison.
+
 `Beat::start(now)` answers when a frame that could start now has to start:
 
 ```text

@@ -166,7 +166,8 @@ impl Grid {
         self.last = 0;
     }
 
-    fn restart(&mut self, now: Time, step: u64) -> Batch {
+    /// Start the next interval here without changing the current batch.
+    pub fn resume_at(&mut self, now: Time) {
         self.count = 0;
         self.arrive(now);
         self.last = 0;
@@ -174,6 +175,10 @@ impl Grid {
         self.met = 0;
         self.locked = false;
         self.steady = 0;
+    }
+
+    fn restart(&mut self, now: Time, step: u64) -> Batch {
+        self.resume_at(now);
         Batch {
             real: true,
             step_ns: step,

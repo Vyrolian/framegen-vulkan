@@ -43,14 +43,42 @@ enum Rhythm {
 pub struct Beat {
     pace: Option<Rhythm>,
     last: Option<Time>,
+    fifo_age: Option<u64>,
 }
 
 impl Beat {
     pub fn follow(&mut self, pace: Pace) {
+        self.fifo_age = None;
         self.pace = (pace.step_ns > 0).then_some(Rhythm::Grid(pace));
     }
 
+    /// A frame that stalls after simulation started can reach present just
+    /// before the next start. FIFO cannot drain a burst at full refresh.
+    /// Move the next start and the sampling grid together, after planning the
+    /// current batch. Never move a start already handed to the game.
+    pub fn follow_fifo(&mut self, pace: Pace, start: Time, present: Time) -> Option<Time> {
+        let previous = self.fifo_age;
+        let same = matches!(self.pace, Some(Rhythm::Grid(old))
+            if old.step_ns == pace.step_ns && old.least == pace.least);
+        self.follow(pace);
+        if self.last.is_none_or(|last| last > start) || present < start {
+            return None;
+        }
+        let age = present.since(start);
+        self.fifo_age = Some(age);
+        let period = pace.step_ns.saturating_mul(pace.least.max(1));
+        let previous = previous?;
+        if !same || period == 0 || age.saturating_sub(previous) < period {
+            return None;
+        }
+        let origin = present - previous;
+        self.last = Some(origin);
+        self.pace = Some(Rhythm::Grid(Pace { origin, ..pace }));
+        Some(origin)
+    }
+
     pub fn follow_source(&mut self, period: u64) {
+        self.fifo_age = None;
         self.pace = (1..=MOST)
             .contains(&period)
             .then_some(Rhythm::Source(period));
