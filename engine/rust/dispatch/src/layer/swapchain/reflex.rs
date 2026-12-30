@@ -602,6 +602,43 @@ mod tests {
     }
 
     #[test]
+    fn target_starts_survive_switching_off_the_driver_limiter() {
+        let chains = Swapchains::default();
+        let handle = vk::SwapchainKHR::from_raw(1);
+        let limit = chains
+            .track(vk::Device::null(), handle, Some(driver), &Arc::default())
+            .unwrap();
+        let sem = vk::Semaphore::from_raw(7);
+        let origin = Time::from_ns(1_000_000_000);
+        limit.follow(Some(Pace {
+            origin,
+            step_ns: 6_250_000,
+            least: 2,
+        }));
+        limit.observe(true, 80.0);
+        for (index, on) in [true, false, true].into_iter().enumerate() {
+            let id = index as u64 + 1;
+            let info = vk::LatencySleepModeInfoNV::default().low_latency_mode(on);
+            // SAFETY: the test driver consumes the live request synchronously.
+            let result = unsafe { chains.request(handle, &info) };
+            assert_eq!(result, Some(Status::SUCCESS));
+            assert_eq!(limit.observe(true, 80.0), on);
+            chains.sleep(handle, sem, id);
+            let now = origin + (id - 1) * 11_000_000;
+            assert_eq!(
+                limit.woke([(sem, id)].into_iter(), now, Time::NEVER),
+                Some(origin + (id - 1) * 12_500_000),
+            );
+            chains.marker(handle, vk::LatencyMarkerNV::SIMULATION_START, id);
+            assert!(limit.started(id).is_some());
+        }
+        assert_eq!(
+            SENT.take(),
+            [Some((1, 12500)), Some((0, 0)), Some((1, 12500))]
+        );
+    }
+
+    #[test]
     fn an_interrupted_beat_does_not_consume_a_future_start() {
         let chains = Swapchains::default();
         let handle = vk::SwapchainKHR::from_raw(1);

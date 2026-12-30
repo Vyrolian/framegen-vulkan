@@ -1022,6 +1022,46 @@ mod tests {
     }
 
     #[test]
+    fn a_target_timeout_keeps_the_real_slot_and_the_last_copy_release() {
+        let start = Instant::now();
+        let step = Duration::from_micros(6250);
+        let times = std::array::from_fn(|i| start + step * i as u32);
+        let deadline = start + Duration::from_millis(50);
+        for count in 2..=4 {
+            let batch = Batch {
+                samples: fgvk_policy::Plan::fixed(count).unwrap(),
+                real: true,
+                step_ns: 6_250_000,
+                ..Default::default()
+            };
+            for sent in 1..count {
+                let mut show = Show {
+                    generated: count,
+                    real: true,
+                    resampled: Some(batch),
+                    slots: Some(Slots::exact(times)),
+                    tail: Some(deadline),
+                };
+                let outputs = show.outputs(1);
+                for next in 1..sent {
+                    assert_eq!(show.advance(next, pipeline::Progress::Next), 0);
+                    assert!(show.releases_copy(next, outputs, true));
+                }
+                assert_eq!(show.tail, Some(deadline));
+                assert_eq!(
+                    show.advance(sent, pipeline::Progress::Timeout),
+                    count - sent
+                );
+                assert!(show.tail.is_none());
+                assert_eq!(show.generated, sent);
+                assert!(show.releases_copy(count, outputs, false));
+                assert_eq!(show.slots.unwrap().last(outputs), times[count]);
+                assert_eq!(show.resampled, Some(batch));
+            }
+        }
+    }
+
+    #[test]
     fn stage_masks_cover_bridge_inline_and_spilled_waits() {
         for count in [0, 1, 2, 3, 4, 16] {
             with_stages(count, |masks| {

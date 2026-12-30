@@ -63,7 +63,7 @@ impl Publication {
 pub(super) struct Plan {
     pub count: usize,
     pub generated: Generated,
-    /// Start a released 4× batch with its independently signalled screen image.
+    /// Schedule from the first direct image and check later images individually.
     first: bool,
     epoch: u64,
     /// Output times inside the cap's interval.
@@ -256,6 +256,12 @@ impl PresentMode {
             && multiplier == Multiplier::Four
             && target == 0
             && self.immediate_or_mailbox()
+    }
+
+    // A partial timeout must still leave a real output for the original
+    // source job and its final slot. A single sample already signals the end.
+    fn direct_target(&self, batch: &resample::Batch) -> bool {
+        batch.real && !batch.restart && batch.outputs() >= 3 && self.immediate_or_mailbox()
     }
 
     // A strict FIFO consumes one output per refresh. Leave partial batches
@@ -697,9 +703,10 @@ impl Producer {
         };
         let p = self.live.runtime.applied().resources;
         let first = direct
-            && capped.is_none()
-            && resampled.is_none()
-            && self.mode.direct_four(count, p.multiplier, p.target);
+            && match &resampled {
+                Some(batch) => self.worker_timed && self.mode.direct_target(batch),
+                None => capped.is_none() && self.mode.direct_four(count, p.multiplier, p.target),
+            };
         Plan {
             first,
             epoch: self.live.epoch(),
@@ -834,7 +841,40 @@ mod tests {
     }
 
     #[test]
-    fn only_a_full_fixed_four_can_start_with_the_first_generated_image() {
+    fn direct_target_checks_later_samples_only_when_the_batch_ends_on_a_real() {
+        use vk::PresentModeKHR as Mode;
+        let mut mode = PresentMode {
+            requested: Mode::FIFO,
+            forced: None,
+        };
+        for count in 0..=4 {
+            for exact in [false, true] {
+                let mut batch = resample::Batch {
+                    samples: fgvk_policy::Plan::fixed(count).unwrap(),
+                    exact,
+                    real: true,
+                    ..Default::default()
+                };
+                for output in [Mode::FIFO, Mode::FIFO_RELAXED] {
+                    mode.forced = Some(output);
+                    assert!(!mode.direct_target(&batch));
+                }
+                for output in [Mode::IMMEDIATE, Mode::MAILBOX] {
+                    mode.forced = Some(output);
+                    assert_eq!(mode.direct_target(&batch), count > 1);
+                    batch.restart = true;
+                    assert!(!mode.direct_target(&batch));
+                    batch.restart = false;
+                    batch.real = false;
+                    assert!(!mode.direct_target(&batch));
+                    batch.real = true;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_full_four_starts_with_the_first_image_at_fixed_rate() {
         use vk::PresentModeKHR as Mode;
         let mut mode = PresentMode {
             requested: Mode::FIFO,

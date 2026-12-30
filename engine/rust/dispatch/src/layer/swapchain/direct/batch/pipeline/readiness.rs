@@ -166,7 +166,7 @@ impl Plan {
                 None if period.is_zero() => PATIENCE,
                 None => period * 4,
             };
-            let Some(finish) = self.wait(device, patience, self.first)? else {
+            let Some(finish) = self.wait(device, patience)? else {
                 steady.interrupt();
                 return Ok(Outcome::RealOnly);
             };
@@ -211,16 +211,11 @@ impl Plan {
         Ok(Outcome::Show(slots.within(limit), tail))
     }
 
-    /// None if the batch did not finish in time.
-    fn wait(
-        &self,
-        device: &ash::Device,
-        patience: Duration,
-        first: bool,
-    ) -> Result<Option<Finish>> {
+    /// None if the images needed to start the batch did not finish in time.
+    fn wait(&self, device: &ash::Device, patience: Duration) -> Result<Option<Finish>> {
         let drawn = self.generated.drawn();
         let end = self.generated.ready()?;
-        let ready = if first {
+        let ready = if self.first {
             self.generated.output(0)?
         } else {
             end
@@ -237,7 +232,7 @@ impl Plan {
             let value = match step {
                 Step::Drawn => drawn,
                 Step::Generated => {
-                    if first && reached < end {
+                    if self.first && reached < end {
                         finish.tail = Some(Instant::now() + time);
                     }
                     ready
@@ -256,7 +251,7 @@ impl Plan {
         })?;
         if complete && reached < ready {
             let at = release::now();
-            if !first {
+            if !self.first {
                 self.token.gpu.batch_end(self.source, at);
             }
             finish.seen = Some(at);
@@ -398,13 +393,14 @@ impl Plan {
         watched: &Watched,
     ) -> Result<Outcome> {
         let span = Duration::from_nanos(batch.span_ns);
-        let mut finished = watched.end(self.source);
-        if self.count > 0 {
-            match self.wait(device, span * 4, false)? {
-                Some(finish) => finished = finish.seen.or(finished),
-                None => return Ok(Outcome::RealOnly),
-            }
-        }
+        let finish = if self.count > 0 {
+            let Some(finish) = self.wait(device, span * 4)? else {
+                return Ok(Outcome::RealOnly);
+            };
+            finish
+        } else {
+            Finish::default()
+        };
         // A finished successor means that a hitch left whole batches of delay
         // behind. Real frames alone take them back one step each.
         let real = Batch {
@@ -424,7 +420,8 @@ impl Plan {
         let ready = Ready {
             arrival: release::time(self.arrival),
             now: release::now(),
-            finished,
+            // A watched batch end also bounds when the first image was ready.
+            finished: finish.seen.or_else(|| watched.end(self.source)),
             fifo: self.fifo,
         };
         let times = display.times(ready, batch).map(release::instant);
@@ -433,7 +430,7 @@ impl Plan {
             display.catch_up();
             Outcome::CatchUp(slots, real)
         } else {
-            Outcome::Show(slots, None)
+            Outcome::Show(slots, finish.tail)
         })
     }
 }

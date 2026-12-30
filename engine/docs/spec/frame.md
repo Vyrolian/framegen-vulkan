@@ -133,6 +133,7 @@ A source with an empty plan counts as history. A new generator needs three of th
 | Count, images, timeline values | The generated outputs of this batch |
 | Times, `capped` | Output times of a fixed multiplier, and whether they were placed inside a cap |
 | Batch | The target rate batch, which replaces the times |
+| `first` | [Start scheduling with the first direct image](output.md#waiting-for-the-gpu) and check later generated images individually |
 | Set, number of sets, `published` | Where the next batch announces itself |
 | `fifo` | The output mode is FIFO or FIFO_RELAXED, where every output is shown |
 | `refresh_paced` | A complete fixed 2× or 4× batch matching the strict FIFO refresh rate. Limits overlap to one outstanding batch and allows submission one refresh early for slots inside the cap |
