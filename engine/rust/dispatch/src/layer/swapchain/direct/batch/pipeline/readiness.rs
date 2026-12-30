@@ -124,6 +124,14 @@ fn fifo_slots(times: [Instant; MAX], step: Duration, now: Instant) -> Slots {
 }
 
 impl Plan {
+    /// An already signalled final value gives an upper bound for rate
+    /// selection, even though we cannot date the end for the predictor.
+    fn note_complete(&self, reached: u64, end: u64) {
+        if reached >= end && self.resampled.is_some_and(|batch| !batch.exact) {
+            self.token.gpu.completed_by(self.source, release::now());
+        }
+    }
+
     /// Whether its outputs spread over the usual gap between frames.
     pub(super) fn released(&self) -> bool {
         self.count > 0 && self.capped.is_none() && self.resampled.is_none()
@@ -232,6 +240,7 @@ impl Plan {
         };
         // SAFETY: the exchange owns this live timeline.
         let reached = unsafe { device.get_semaphore_counter_value(self.generated.timeline)? };
+        self.note_complete(reached, end);
         let mut finish = Finish::default();
         let patience = if self.fifo {
             PATIENCE
@@ -297,6 +306,7 @@ impl Plan {
         let value = self.generated.output(index)?;
         // SAFETY: the packet keeps the submitted generator timeline alive.
         let reached = unsafe { device.get_semaphore_counter_value(self.generated.timeline)? };
+        self.note_complete(reached, end);
         let mut seen = None;
         let status = progress(
             reached,

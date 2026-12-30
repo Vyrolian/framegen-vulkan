@@ -54,6 +54,8 @@ struct State {
     predictor: Option<Predictor>,
     /// Rate selection still needs a completion with GPU prediction disabled.
     observed: Option<(u64, i64)>,
+    /// Already complete at a timeline check. Never a predictor sample.
+    completed_by: Option<(u64, Time)>,
     /// The shortest time between two sources, in ns.
     frame: i64,
 }
@@ -121,8 +123,20 @@ impl Hold {
         self.lock().predictor.as_ref()?.last()
     }
 
-    pub(crate) fn observed(&self) -> Option<(u64, i64)> {
-        self.lock().observed
+    pub(crate) fn completed_by(&self, source: u64, at: Time) {
+        let mut state = self.lock();
+        if state.completed_by.is_none_or(|(last, _)| source > last) {
+            state.completed_by = Some((source, at));
+        }
+    }
+
+    pub(crate) fn rate_timing(&self, source: u64) -> (Option<(u64, i64)>, Option<Time>) {
+        let state = self.lock();
+        let bound = state
+            .completed_by
+            .filter(|&(id, _)| id == source)
+            .map(|(_, at)| at);
+        (state.observed, bound)
     }
 
     /// From now on only deadlines count, also for a thread that sleeps.
@@ -223,8 +237,23 @@ pub mod tests {
         let hold = Hold::default();
         hold.batch_end(2, Time::from_ns(50));
         hold.batch_end(1, Time::from_ns(60));
-        assert_eq!(hold.observed(), Some((2, 50)));
+        assert_eq!(hold.rate_timing(2), (Some((2, 50)), None));
         assert_eq!(hold.last(), None);
+    }
+
+    #[test]
+    fn an_already_finished_batch_bound_is_only_for_the_matching_rate_sample() {
+        let hold = Hold::default();
+        busy(&hold, 1, Time::from_ns(30));
+        hold.completed_by(2, Time::from_ns(50));
+        hold.completed_by(2, Time::from_ns(70));
+        hold.completed_by(1, Time::from_ns(90));
+        assert_eq!(
+            hold.rate_timing(2),
+            (Some((1, 30)), Some(Time::from_ns(50)))
+        );
+        assert_eq!(hold.rate_timing(3).1, None);
+        assert_eq!(hold.last(), Some((1, 30)));
     }
 
     #[test]

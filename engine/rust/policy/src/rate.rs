@@ -40,7 +40,8 @@ pub struct Source {
     pub at: Time,
     pub admitted: Time,
     /// Removable cap wait, bounded by idle time on the game queue.
-    pub spare_ns: u64,
+    /// Missing telemetry is distinct from a fully occupied queue.
+    pub spare_ns: Option<u64>,
     /// Last slot on the set that became available, if admission blocked.
     pub waited_for: Option<Time>,
     pub fifo: bool,
@@ -80,6 +81,7 @@ pub struct Goal {
     limits: Option<Limits>,
     user: u32,
     steady: bool,
+    variable: bool,
 }
 
 impl Goal {
@@ -124,6 +126,10 @@ impl Rate {
 
     pub fn fixed(&self) -> usize {
         self.fixed
+    }
+
+    pub fn needs_feedback(&self) -> bool {
+        self.fixed > 2 || self.lowest.variable()
     }
 
     pub fn refresh(&self) -> Option<f64> {
@@ -209,6 +215,7 @@ impl Rate {
             user,
             started,
             steady: divisor.is_some(),
+            variable: self.lowest.variable(),
         }
     }
 
@@ -233,7 +240,12 @@ impl Rate {
             }
             return Some(self.grid.capped_source(source, &limits));
         }
-        let batch = self.grid.present(source, frame.overdue(), &limits);
+        let batch = if goal.variable {
+            self.grid
+                .fill_from_arrivals(source, frame.overdue(), &limits)
+        } else {
+            self.grid.present(source, frame.overdue(), &limits)
+        };
         let even = goal.steady && !frame.fifo && goal.user == 0;
         if let Some(link) = link.filter(|_| limits.whole) {
             if !supports_cap(goal.user) {

@@ -28,7 +28,10 @@ fn fine(l: &Lowest) -> bool {
         && (LEAST..=MOST).contains(&l.candidate)
         && l.window.count < WINDOW
         && l.window.work <= l.window.count as u64 * PAUSE
+        && l.window.measured <= l.window.count
+        && l.window.measured_work <= l.window.work
         && l.consecutive < Rule::Confirm.spec().2
+        && l.missing < Rule::Confirm.spec().2
         && l.change.is_none_or(|c| (LEAST..=MOST).contains(&c.from))
 }
 
@@ -39,14 +42,19 @@ fn fine(l: &Lowest) -> bool {
 #[kani::stub(required, any_required)]
 fn the_multiplier_stays_between_two_and_five() {
     let count = any_up_to(WINDOW as u64 - 1) as usize;
+    let work = any_up_to(count as u64 * PAUSE);
     let mut lowest = Lowest {
         multiplier: any_multiplier(),
         target: any_up_to(1000) as f64,
         previous: kani::any::<bool>().then(any_time),
         window: Window {
             count,
-            work: any_up_to(count as u64 * PAUSE),
+            work,
+            measured: any_up_to(count as u64) as usize,
+            measured_work: any_up_to(work),
         },
+        variable: kani::any(),
+        missing: any_up_to(u64::from(Rule::Confirm.spec().2 - 1)) as u8,
         settling: kani::any(),
         candidate: any_multiplier(),
         consecutive: any_up_to(u64::from(Rule::Confirm.spec().2 - 1)) as u8,

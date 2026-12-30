@@ -312,6 +312,16 @@ impl Grid {
         self.plan(now, wait_ns, limits, whole)
     }
 
+    /// Keep the fastest legal game cap for admission correction, but use
+    /// the provisioned output images if the game itself runs more slowly.
+    pub(crate) fn fill_from_arrivals(&mut self, now: Time, wait_ns: u64, limits: &Limits) -> Batch {
+        let full = Limits {
+            multiplier: limits.capacity.min(MAX) + 1,
+            ..*limits
+        };
+        self.plan(now, wait_ns, &full, Some(limits.multiplier.max(1)))
+    }
+
     /// Non-divisor Reflex cap. Keep the simulation clock and display every
     /// real frame. Switching to present timestamps must restart history.
     pub fn capped_source(&mut self, now: Time, limits: &Limits) -> Batch {

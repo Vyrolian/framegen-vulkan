@@ -19,8 +19,13 @@ fn play(speed: impl Fn(f64) -> f64, target: f64, seconds: f64) -> Vec<(f64, usiz
     let mut spare = 0;
     while now < (1.0 + seconds) * SECOND {
         let at = now / SECOND - 1.0;
-        let multiplier =
-            lowest.measured(Time::from_ns(now as u64), target, 0, spare, &Rules::DEFAULT);
+        let multiplier = lowest.measured(
+            Time::from_ns(now as u64),
+            target,
+            0,
+            Some(spare),
+            &Rules::DEFAULT,
+        );
         seen.push((at, multiplier));
         let work = SECOND / speed(at);
         let elapsed = work.max(SECOND * multiplier as f64 / target);
@@ -136,7 +141,7 @@ fn steady_spacing_learns_the_load_and_recovers_without_a_manual_limit() {
         let mut now = Time::ZERO;
         let mut spare = 0;
         for frame in 0..2000 {
-            let m = lowest.measured(now, 170., 0, spare, &Rules::DEFAULT);
+            let m = lowest.measured(now, 170., 0, Some(spare), &Rules::DEFAULT);
             if (200..1000).contains(&frame) {
                 assert_eq!(m, 3);
             }
@@ -192,7 +197,7 @@ fn a_steady_load_never_triggers_a_faster_cap() {
 fn incomplete_measurements_can_still_prove_a_faster_cap() {
     let mut lowest = Lowest::default();
     let mut now = Time::ZERO;
-    let mut spare = 0;
+    let mut spare = None;
     for i in 0..800 {
         let m = lowest.measured(now, 170., 0, spare, &Rules::DEFAULT);
         if (120..400).contains(&i) {
@@ -204,13 +209,37 @@ fn incomplete_measurements_can_still_prove_a_faster_cap() {
         let work = if i < 400 { 28_571_429 } else { 7_692_308 };
         let elapsed = work.max(1_000_000_000 * m as u64 / 170);
         // Alternate windows can only certify 3×, others already fit 2×.
-        spare = if i % 5 == 0 { 0 } else { elapsed - work };
+        spare = (i % 5 != 0).then_some(elapsed - work);
         now = now + elapsed;
     }
 }
 
 #[test]
-fn a_cap_hiding_all_load_changes_is_never_disturbed_by_a_timer() {
+fn any_coverage_recovers_when_every_observation_shows_the_load_drop() {
+    for known in 0..=16 {
+        for offset in 0..16 {
+            let mut lowest = Lowest::default();
+            let mut now = Time::ZERO;
+            let mut spare = Some(0);
+            for frame in 0..1100 {
+                let m = lowest.measured(now, 170., 0, spare, &Rules::DEFAULT);
+                if (120..400).contains(&frame) {
+                    assert_eq!(m, 5);
+                }
+                if frame >= 720 {
+                    assert_eq!(m, 2, "{known}/16, offset {offset}, frame {frame}");
+                }
+                let work = if frame < 400 { 28_571_429 } else { 7_692_308 };
+                let elapsed = work.max(1_000_000_000 * m as u64 / 170);
+                spare = (frame < 400 || (frame + offset) % 16 < known).then_some(elapsed - work);
+                now = now + elapsed;
+            }
+        }
+    }
+}
+
+#[test]
+fn confirmed_zero_spare_time_never_triggers_a_faster_cap() {
     let mut lowest = Lowest::default();
     let mut now = Time::ZERO;
     for i in 0..12_000 {

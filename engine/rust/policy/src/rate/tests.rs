@@ -315,6 +315,108 @@ fn driver_headroom_changes_only_the_reflex_request() {
 }
 
 #[test]
+fn losing_all_timing_after_a_heavy_scene_releases_only_the_inferred_cap() {
+    for fifo in [false, true] {
+        for (user, manual, fastest) in [(0, 0, 2), (82, 0, 3), (0, 4, 5)] {
+            let mut profile = profile(170, user);
+            profile.startup.tuning.rules.set(Rule::Multiplier, manual);
+            let mut rate = Rate::new(Multiplier::Five);
+            let mut now = Time::from_ns(1_000_000_000);
+            let mut changes = 0;
+            let mut counted = 0;
+            for i in 0..1800 {
+                let source = Source {
+                    at: now,
+                    admitted: now,
+                    spare_ns: (i < 300).then_some(0),
+                    fifo,
+                    ..Source::default()
+                };
+                let goal = rate.limit(
+                    profile,
+                    Route::Whole,
+                    source,
+                    None::<&Starts>,
+                    |_, _, _| changes += 1,
+                    || Some(240.),
+                );
+                let cap = goal.cap.fps;
+                let variable = goal.variable;
+                let batch = rate.resample(goal, None::<&Starts>).unwrap();
+                assert!(batch.real && batch.outputs() <= 5);
+                if (120..370).contains(&i) {
+                    assert_eq!(cap, 34.);
+                }
+                if i >= 400 {
+                    assert_eq!(cap, 170. / fastest as f64);
+                    assert_eq!(variable, manual == 0);
+                }
+                // Still heavy and completely unobserved, with the cap lifted.
+                if (440..790).contains(&i) {
+                    counted += batch.outputs();
+                }
+                if i >= 850 {
+                    assert_eq!(batch.outputs(), fastest);
+                    assert!(batch.step_ns.abs_diff(5_882_352) <= 1);
+                }
+                let work = if i < 800 { 28_571_429 } else { 7_692_308 };
+                now = now + work.max(interval(cap));
+            }
+            if manual == 0 {
+                // Ten seconds at 35 real FPS still cover the 170 FPS grid.
+                assert!(counted.abs_diff(1700) <= 1, "{counted}");
+                assert_eq!(changes, if user == 0 { 2 } else { 3 });
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_samples_do_not_cycle_the_cap_and_full_recovery_rearms_it() {
+    let p = profile(170, 0);
+    let mut rate = Rate::new(Multiplier::Five);
+    let mut now = Time::from_ns(1_000_000_000);
+    let mut changes = 0;
+    for i in 0..1800 {
+        // Measurements disappear only at the slower cap. Returning data
+        // must not cause another attempt while the game is still slow.
+        let source = Source {
+            at: now,
+            admitted: now,
+            spare_ns: (rate.fixed() == 2 || i >= 900).then_some(0),
+            ..Source::default()
+        };
+        let goal = rate.limit(
+            p,
+            Route::Whole,
+            source,
+            None::<&Starts>,
+            |_, _, _| changes += 1,
+            || None,
+        );
+        if (220..900).contains(&i) {
+            assert!(goal.variable);
+            assert_eq!(goal.cap.fps, 85.);
+            assert_eq!(changes, 2);
+        }
+        if i >= 1150 {
+            assert!(!goal.variable);
+            // The second heavy scene starts after frame 1200, exactly on
+            // a window boundary. Five groups of 16 confirm it.
+            assert_eq!(goal.cap.fps, if i < 1280 { 85. } else { 34. });
+        }
+        let work = if (900..1200).contains(&i) {
+            7_692_308
+        } else {
+            28_571_429
+        };
+        now = now + work.max(interval(goal.cap.fps));
+        rate.resample(goal, None::<&Starts>);
+    }
+    assert_eq!(changes, 3);
+}
+
+#[test]
 fn fifo_keeps_a_lower_target_with_and_without_simulation_markers() {
     let starts = Starts::default();
     for exact in [false, true] {
@@ -453,7 +555,7 @@ fn source(i: usize, path: Scenario, t: &mut u64, noise: &mut Noise) -> Source {
     Source {
         at,
         admitted,
-        spare_ns: 0,
+        spare_ns: Some(0),
         waited_for,
         fifo,
         marker,

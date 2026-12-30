@@ -354,6 +354,8 @@ fn any_source(whole: bool, exact: bool) {
     let mut grid = any_grid(target, exact);
     let batch = if whole && exact {
         grid.capped_source(any_time(), &limits)
+    } else if whole && kani::any() {
+        grid.fill_from_arrivals(any_time(), kani::any(), &limits)
     } else {
         grid.present(any_time(), kani::any(), &limits)
     };

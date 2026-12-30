@@ -3,7 +3,8 @@
 //! The lowest fixed multiplier that reaches a target rate.
 //!
 //! A cap hides how fast a game could run. Only count spare time seen on
-//! both the game and GPU sides. Never lift the cap just to measure it.
+//! both the game and GPU sides. If those observations disappear, fall
+//! back to counting output slots from arrivals instead of testing caps.
 use crate::{
     tuning::{Rule, Rules},
     Time,
@@ -33,6 +34,8 @@ const PAUSE: u64 = 250_000_000;
 struct Window {
     count: usize,
     work: u64,
+    measured: usize,
+    measured_work: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +50,10 @@ pub struct Lowest {
     target: f64,
     previous: Option<Time>,
     window: Window,
+    /// With no usable telemetry, keep only the minimum divisor and let
+    /// the grid fill the time between actual arrivals.
+    variable: bool,
+    missing: u8,
     settling: bool,
     candidate: usize,
     consecutive: u8,
@@ -63,6 +70,8 @@ impl Default for Lowest {
             target: 0.0,
             previous: None,
             window: Window::default(),
+            variable: false,
+            missing: 0,
             settling: true,
             candidate: LEAST,
             consecutive: 0,
@@ -91,9 +100,15 @@ impl Lowest {
         self.multiplier
     }
 
+    pub(crate) fn variable(&self) -> bool {
+        self.variable
+    }
+
     fn set(&mut self, multiplier: usize) {
         self.multiplier = multiplier;
         self.window = Window::default();
+        self.variable = false;
+        self.missing = 0;
         self.settling = true;
         self.consecutive = 0;
         self.change = None;
@@ -105,16 +120,18 @@ impl Lowest {
     }
 
     pub fn source_capped(&mut self, now: Time, target: f64, user: u32) -> usize {
-        self.measured(now, target, user, 0, &Rules::DEFAULT)
+        // The caller supplies the work interval directly, with no hold to remove.
+        self.measured(now, target, user, Some(0), &Rules::DEFAULT)
     }
 
-    /// Spare time must come from the interval ending at this admission.
+    /// None means no observation. Some(0) means the measurement was
+    /// available and the whole interval was needed.
     pub fn measured(
         &mut self,
         now: Time,
         target: f64,
         user: u32,
-        spare_ns: u64,
+        spare_ns: Option<u64>,
         rules: &Rules,
     ) -> usize {
         let minimum = whole_divisor(target, user).unwrap_or(MOST).max(LEAST);
@@ -146,11 +163,17 @@ impl Lowest {
             // A real pause also breaks the run of complete measurements.
             if gap > PAUSE {
                 self.consecutive = 0;
+                self.missing = 0;
                 self.change = None;
             }
             return self.multiplier;
         }
-        self.window.work += gap.saturating_sub(spare_ns);
+        let work = gap.saturating_sub(spare_ns.unwrap_or(0));
+        self.window.work += work;
+        if spare_ns.is_some() {
+            self.window.measured += 1;
+            self.window.measured_work += work;
+        }
         self.window.count += 1;
         if self.window.count == WINDOW {
             let window = core::mem::take(&mut self.window);
@@ -167,6 +190,35 @@ impl Lowest {
         let m = self.multiplier;
         let load = window.work as f64 * self.target / (1e9 * WINDOW as f64);
         let next = required(load, m, rules[Rule::Tolerance]).max(minimum);
+        // Missing data cannot justify keeping a slow cap indefinitely.
+        // Re-arm only after recovery at the faster rate, so a change of
+        // cap that hides its own timing cannot cause repeated trials.
+        if self.variable {
+            if window.measured == 0 || next != minimum {
+                self.consecutive = 0;
+            } else {
+                self.consecutive += 1;
+                if self.consecutive >= rules[Rule::Confirm] {
+                    self.set(minimum);
+                }
+            }
+            return;
+        }
+        // Sparse samples can show room for a faster cap while charging
+        // missing observations at full cost hides it. In that case let
+        // arrivals decide, without guessing how much work was missed.
+        let uncertain = m > minimum
+            && window.measured < WINDOW
+            && (window.measured == 0 || {
+                let known =
+                    window.measured_work as f64 * self.target / (1e9 * window.measured as f64);
+                required(known, m, rules[Rule::Tolerance]) < m
+            });
+        if uncertain {
+            self.missing += 1;
+        } else {
+            self.missing = 0;
+        }
         let deficit = load - m as f64;
         let rollback = self.change.filter(|c| deficit >= c.deficit);
         let wanted = rollback.map_or(next, |c| c.from.max(minimum));
@@ -179,7 +231,16 @@ impl Lowest {
             self.candidate = wanted;
         }
         self.consecutive += 1;
-        if self.consecutive < rules[Rule::Confirm] {
+        let confirmed = self.consecutive >= rules[Rule::Confirm];
+        if self.missing >= rules[Rule::Confirm] {
+            self.missing = 0;
+            if !confirmed || self.candidate >= m {
+                self.set(minimum);
+                self.variable = true;
+                return;
+            }
+        }
+        if !confirmed {
             return;
         }
         self.consecutive = 0;

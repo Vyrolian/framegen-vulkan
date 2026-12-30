@@ -332,30 +332,42 @@ struct Latency {
 struct Feedback {
     returned: Option<Returned>,
     last: Option<(u64, i64)>,
+    completed_by: Option<Time>,
 }
 
 impl Feedback {
-    fn read(token: &Token) -> Self {
+    fn read(token: &Token, previous: u64) -> Self {
+        let returned = token.take_returned();
+        let (last, completed_by) = token.gpu.rate_timing(previous);
         Self {
-            returned: token.take_returned(),
-            last: token.gpu.observed(),
+            returned,
+            last,
+            completed_by,
         }
     }
 
-    fn spare(&self, latency: &Latency, work: Option<Work>) -> u64 {
-        let (Some(work), Some((source, end))) = (work, self.last) else {
-            return 0;
+    fn spare(&self, latency: &Latency, work: Option<Work>) -> Option<u64> {
+        let first = work?.first;
+        let idle = match self.last {
+            Some((source, end)) if source == latency.source && end > 0 => {
+                first.since(Time::from_ns(end as u64))
+            }
+            // A late check cannot tell us whether the GPU was busy.
+            _ => first.since(self.completed_by.filter(|&at| at < first)?),
         };
-        if source != latency.source || end <= 0 {
-            return 0;
-        }
-        let idle = work.first.since(Time::from_ns(end as u64));
-        let hold = self
+        let returned = self
             .returned
-            .filter(|r| r.slept == Slept::Deadline && r.at > latency.previous && r.at <= work.first)
+            .filter(|r| r.at > latency.previous && r.at <= first);
+        if idle > 0 && returned.is_none() && latency.present_wait == 0 {
+            return None;
+        }
+        let hold = returned
+            .filter(|r| r.slept == Slept::Deadline)
             .map_or(0, |r| r.cap_ns.min(r.at.since(latency.previous)));
-        idle.min(latency.present_wait.max(hold))
-            .min(work.first.since(latency.previous))
+        Some(
+            idle.min(latency.present_wait.max(hold))
+                .min(first.since(latency.previous)),
+        )
     }
 }
 
@@ -380,9 +392,10 @@ impl Latency {
             token.gpu.stop();
             return;
         }
-        let Feedback { returned, last } = feedback.unwrap_or_else(|| Feedback {
+        let Feedback { returned, last, .. } = feedback.unwrap_or_else(|| Feedback {
             returned: token.take_returned(),
             last: token.gpu.last(),
+            completed_by: None,
         });
         let signed = |at: Time| at.ns() as i64;
         // Another thread may have presented the source before.
@@ -611,15 +624,15 @@ impl Live {
         let feedback = (gate
             && route == Route::Whole
             && p.resources.target != 0
-            && self.rate.fixed() > 2
+            && self.rate.needs_feedback()
             && rules[Rule::Multiplier] == 0)
-            .then(|| Feedback::read(&self.token));
+            .then(|| Feedback::read(&self.token, self.latency.source));
         let source = Source {
             at: handed.at,
             admitted,
             spare_ns: feedback
                 .as_ref()
-                .map_or(0, |f| f.spare(&self.latency, handed.work)),
+                .and_then(|f| f.spare(&self.latency, handed.work)),
             waited_for: handed.waited_for,
             fifo: handed.fifo,
             marker: handed.marker,
@@ -1051,23 +1064,30 @@ mod tests {
                 slept: Slept::Deadline,
             }),
             last: Some((42, 114)),
+            completed_by: None,
         };
-        assert_eq!(feedback.spare(&latency, work), 6);
+        assert_eq!(feedback.spare(&latency, work), Some(6));
         feedback.last = Some((42, 103));
-        assert_eq!(feedback.spare(&latency, work), 8);
-        assert_eq!(feedback.spare(&latency, None), 0);
+        assert_eq!(feedback.spare(&latency, work), Some(8));
+        assert_eq!(feedback.spare(&latency, None), None);
         feedback.last = Some((41, 103));
-        assert_eq!(feedback.spare(&latency, work), 0);
+        assert_eq!(feedback.spare(&latency, work), None);
+        feedback.completed_by = Some(time(121));
+        assert_eq!(feedback.spare(&latency, work), None);
+        feedback.completed_by = Some(time(117));
+        assert_eq!(feedback.spare(&latency, work), Some(3));
         feedback.last = Some((42, 123));
-        assert_eq!(feedback.spare(&latency, work), 0);
+        assert_eq!(feedback.spare(&latency, work), Some(0));
         feedback.last = Some((42, 103));
         feedback.returned.as_mut().unwrap().slept = Slept::Prediction;
-        assert_eq!(feedback.spare(&latency, work), 0);
+        assert_eq!(feedback.spare(&latency, work), Some(0));
+        feedback.returned = None;
+        assert_eq!(feedback.spare(&latency, work), None);
         let present = Latency {
             present_wait: 7,
             ..latency
         };
-        assert_eq!(feedback.spare(&present, work), 7);
+        assert_eq!(feedback.spare(&present, work), Some(7));
     }
 
     #[test]

@@ -74,6 +74,8 @@ For times inside the cap, after the GPU finishes, send each output at `max(now, 
 
 Let `span` be the length of the source interval.
 
+When the initial check or a later per-image check finds the final timeline value already reached for a batch without exact output timing, retain the first check time as an upper bound on completion for that source. This uses the existing counter read. Only [rate selection](rate.md#lowest-multiplier-for-a-target) consumes that bound. It never dates a wait, updates the GPU predictor, wakes a sleeper or changes the release rules.
+
 - Wait with `patience = 4 * span`. If the initial wait times out, show the real frame alone now. [Per-image waits](#waiting-for-the-gpu) share this budget. If a later wait times out, keep the real frame's original slot and report its actual departure as usual.
 - Catch up only in a non-FIFO mode when the current batch includes generated outputs and a real, is outside restart, and its immediate successor has finished with at least one planned output. The successor's published end must exceed the current end and the timeline must have reached it. Skip the current generated outputs and show its real alone. Use the smaller of `step` and `span / outputs` for both scheduling and the half-step test after sending. A history-only completion still serves the GPU predictor.
 - The output times come from the next section.

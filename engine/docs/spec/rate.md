@@ -88,7 +88,9 @@ Without exact simulation markers, `Lowest` selects the lowest multiplier that ca
 
 Measure the interval between consecutive admissions. A zero interval discards the partial group. A pause over 250 ms also clears the confirmation count and the check on a recent increase. Discard one group of 16 intervals at startup and after a change of target or divisor. A lower target can immediately choose the smallest allowed divisor that sustains it at the old capped game rate.
 
-For an automatic divisor above 2, the layer can measure spare time without ever relaxing the cap. Use the existing completion observation for the immediately preceding source, even with GPU prediction disabled. Take the gap between that completion and the game's first submission of work. Without both observations for the right sources, credit zero. Bound this gap by how long the layer held the game for its cap. Count the longer of the wait inside the previous present and a deadline hold that returned between the previous admission and the first submission. Exclude GPU prediction holds. Never count more than the time from the previous arrival to that submission or the admission interval itself.
+Measure spare time for an automatic divisor above 2 and while filling gaps from arrivals. Use the existing completion observation for the immediately preceding source, even with GPU prediction disabled. Take the gap between that completion and the game's first submission of work. If the worker found the final image already finished, the earliest [upper bound](output.md#a-target-rate) for this same source can also establish a gap when the check preceded the submission. A later check alone cannot establish that the GPU was busy.
+
+Bound the gap by the longer of the wait inside the previous present and a deadline hold that returned between the previous arrival and the first submission. Exclude GPU prediction holds. Never count more than the time from the previous arrival to that submission or the admission interval itself. A measured busy GPU gives zero spare time. A missing submission, no matching completion or bound, or a positive gap without any record of a release or present wait leaves the sample unknown. Charge the full interval for an unknown sample and keep a separate subtotal for measured work.
 
 For each complete group of 16 intervals compute the mean work in output slots. Count every interval. Choose the smallest allowed divisor whose budget covers the load, or 5 if none does. Use the same tolerance on opposite sides of a boundary to avoid oscillation.
 
@@ -100,7 +102,11 @@ budget(d) = d * (1 - margin)                 if d < current
           = d * (1 + margin)                 otherwise
 ```
 
-By default five groups must agree on the direction of change, including staying at the current divisor. Apply the smallest change all groups support. A mixture of 2× and 3× recommendations from 5× therefore selects 3×. The cap and the whole-output grid always use the selected divisor together. A steady cap with no observed spare time can hide a load decrease indefinitely.
+By default five groups must agree on the direction of change, including staying at the current divisor. Apply the smallest change all groups support. A mixture of 2× and 3× recommendations from 5× therefore selects 3×. The cap and the whole-output grid use the selected divisor together.
+
+**Missing timing.** Above the minimum divisor, count consecutive groups with no measurements, or with partial measurements whose measured intervals alone average fast enough for a smaller divisor. Use the existing confirmation length. If the full intervals also confirm a faster cap, apply that change normally. Otherwise switch to the minimum divisor and let [whole outputs](#whole-multiples) fill actual source intervals up to the available capacity. Keep all manual limits. This also covers a game that cannot provide measurements at the slower cap.
+
+Stay in this fallback until a full confirmation period has at least one usable measurement per group and every group fits the minimum divisor. Resume ordinary selection at that same divisor. A returning measurement alone cannot trigger a new attempt at the slow cap. Target changes, live cap edits and exact simulation starts reset this fallback.
 
 Some games wait for their own outputs. On an increase, remember the previous divisor and the original shortfall in slots, `load - current`. If the extra work consumes all the extra slots, the shortfall is at least as large as before. In that case recommend returning to the previous divisor during confirmation. A confirmed rollback rules out the rejected divisor until a different decision is confirmed or the selector resets. There is no periodic trial, retry timer or required percentage gain.
 
@@ -141,7 +147,7 @@ A restart forgets all arrivals but this one and all state below, and shows the r
 
 ### Whole multiples
 
-This is the normal mode without the Reflex sleep call. It also applies when a Reflex game has a separate source period. Every source ends on its real frame. `M` is the current multiplier and the cap divisor `D` equals `M`. A separately paced Reflex source uses 5 for both, measures simulation starts and ignores admission waits. `carry` starts at zero.
+This is the normal mode without the Reflex sleep call. It also applies when a Reflex game has a separate source period. Every source ends on its real frame. `M` is the current multiplier and the cap divisor `D` normally equals `M`. While timing is missing, `D` is the minimum legal divisor and `M` allows the available capacity, up to 5 outputs. A separately paced Reflex source uses 5 for both, measures simulation starts and ignores admission waits. `carry` starts at zero.
 
 If [admission](frame.md#admission) blocks on a whole batch, the worker reports that batch's final scheduled slot. Count only the part of admission past that slot. Time before the slot can include genuine GPU work. The sample at the beginning of reservation excludes the later sleep for a present more than three intervals early. Without a blocking receive or a final slot, `wait` is zero.
 
