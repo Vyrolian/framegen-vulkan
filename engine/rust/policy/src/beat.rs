@@ -216,6 +216,41 @@ impl Beat {
         adjustment.release(now, at, step)
     }
 
+    /// The semaphore has already succeeded at `now`. A forecast is a preferred
+    /// start, not a second semaphore deadline. Only move to a later slot if
+    /// it is closer. An exact tie leaves the game on the earlier slot.
+    pub fn start_near_prediction(
+        &mut self,
+        now: Time,
+        predicted: Time,
+        markers: &MarkerDelay,
+    ) -> Time {
+        let previous = self.last;
+        let ordinary = self.start_with_markers(now, markers);
+        let (Some(Rhythm::Grid(p)), Some(slot)) = (self.pace, self.last) else {
+            return ordinary;
+        };
+        let step = p.step_ns;
+        if p.least != 1 || predicted <= ordinary || predicted.since(now) > MOST {
+            return ordinary;
+        }
+        let distance = predicted.since(slot);
+        if distance <= step / 2 {
+            return ordinary;
+        }
+        let remainder = distance % step;
+        let shift = distance - remainder + if remainder > step / 2 { step } else { 0 };
+        let Some(chosen) = slot.ns().checked_add(shift).map(Time::from_ns) else {
+            return ordinary;
+        };
+        if chosen.since(now) > MOST {
+            return ordinary;
+        }
+        let advance = markers.adjustment(step, previous.filter(|&last| chosen.since(last) > step));
+        self.last = Some(chosen);
+        advance.release(now, chosen, step).max(ordinary)
+    }
+
     fn start_with_extra(&mut self, now: Time, extra: u64, rules: &Rules) -> Time {
         let pace = match self.pace {
             None => return now,
@@ -256,3 +291,114 @@ impl Beat {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod predicted_starts {
+    use super::*;
+    const STEP: u64 = 6_250_000;
+    fn grid(step: u64, least: u64) -> Beat {
+        let mut clock = Beat::default();
+        clock.follow(Pace {
+            origin: Time::ZERO,
+            step_ns: step,
+            least,
+        });
+        assert_eq!(clock.start(Time::ZERO), Time::ZERO);
+        clock
+    }
+    #[test]
+    fn forecast_can_be_later_than_a_reachable_start() {
+        let markers = MarkerDelay::default();
+        let now = Time::from_ns(5_734_390);
+        let mut clock = grid(STEP, 1);
+        let target = Time::from_ns(13_160_000);
+        let mut old = clock;
+        assert_eq!(old.start_with_markers(target, &markers).ns(), 3 * STEP);
+        assert_eq!(
+            clock.start_near_prediction(now, target, &markers).ns(),
+            2 * STEP
+        );
+        assert_eq!(clock.start(Time::from_ns(2 * STEP)).ns(), 3 * STEP);
+    }
+    #[test]
+    fn an_actual_late_wake_is_still_late() {
+        let markers = MarkerDelay::default();
+        let now = Time::from_ns(13_160_000);
+        assert_eq!(
+            grid(STEP, 1).start_near_prediction(now, now, &markers).ns(),
+            3 * STEP
+        );
+        let mut clock = grid(STEP, 1);
+        assert_eq!(
+            clock
+                .start_near_prediction(now, Time::from_ns(11_500_000), &markers)
+                .ns(),
+            3 * STEP
+        );
+        assert_eq!(clock.start(now).ns(), 4 * STEP);
+    }
+    #[test]
+    fn later_slots_keep_the_learned_handoff_and_the_ideal_grid() {
+        let mut markers = MarkerDelay::default();
+        markers.follow(STEP);
+        for _ in 0..8 {
+            markers.observe(Time::ZERO, Time::from_ns(200_000));
+        }
+        let mut clock = grid(STEP, 1);
+        let t = clock.start_near_prediction(
+            Time::from_ns(5_000_000),
+            Time::from_ns(13_160_000),
+            &markers,
+        );
+        assert_eq!(t.ns(), 2 * STEP - 190_625);
+        assert_eq!(clock.start(t).ns(), 3 * STEP);
+    }
+    #[test]
+    fn compare_every_nearby_slot_over_odd_and_even_steps() {
+        let markers = MarkerDelay::default();
+        for step in [9, 10, 101, 102, 4_166_667, 6_250_000, 8_333_333, 16_666_667] {
+            for i in 0..=64 {
+                let now = Time::from_ns(i * step / 16);
+                let mut real = grid(step, 1);
+                let first = real.start(now);
+                let earliest = real.last.unwrap();
+                for j in 0..=96 {
+                    let prediction = Time::from_ns(j * step / 16);
+                    let best = (0..=7)
+                        .map(|k| earliest + k * step)
+                        .min_by_key(|s| s.ns().abs_diff(prediction.ns()))
+                        .unwrap();
+                    let mut trial = grid(step, 1);
+                    let actual = trial.start_near_prediction(now, prediction, &markers);
+                    assert_eq!(trial.last, Some(best));
+                    assert_eq!(actual, first.max(best));
+                    assert!(actual >= now);
+                }
+            }
+        }
+    }
+    #[test]
+    fn limits_and_other_clocks_keep_their_ordinary_start() {
+        let markers = MarkerDelay::default();
+        let now = Time::from_ns(500_000);
+        assert_eq!(
+            grid(STEP, 2)
+                .start_near_prediction(now, Time::from_ns(5 * STEP), &markers)
+                .ns(),
+            2 * STEP
+        );
+        assert_eq!(
+            grid(STEP, 1)
+                .start_near_prediction(now, Time::NEVER, &markers)
+                .ns(),
+            STEP
+        );
+        let mut clock = Beat::default();
+        clock.follow_source(STEP);
+        assert_eq!(
+            clock.start_near_prediction(now, Time::from_ns(5 * STEP), &markers),
+            now
+        );
+        assert_eq!(clock.start(now), now + STEP);
+    }
+}

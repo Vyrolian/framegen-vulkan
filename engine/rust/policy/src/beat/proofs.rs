@@ -4,6 +4,37 @@
 use super::*;
 use crate::proofs::{any_time, any_up_to};
 
+/// At 160 FPS, a forecast with one slot of margin picks the closest reachable slot.
+/// The actual wake still determines which slots are reachable.
+#[kani::proof]
+#[kani::solver(kissat)]
+#[kani::unwind(10)]
+fn a_forecast_never_uses_an_earlier_slot() {
+    let step = 6_250_000;
+    let origin = Time::from_ns(250_000_000);
+    let now = origin + any_up_to(MOST);
+    let expected = now + any_up_to(MOST - step);
+    let mut trial = Beat::default();
+    trial.follow(Pace {
+        origin,
+        step_ns: step,
+        least: 1,
+    });
+    trial.last = Some(origin);
+    let mut ordinary = trial;
+    let markers = MarkerDelay::default();
+    let earliest = ordinary.start_with_markers(now, &markers);
+    let at = trial.start_near_prediction(now, expected, &markers);
+    assert!(at >= earliest && at <= now + MOST);
+    let slot = trial.last.unwrap();
+    let first = ordinary.last.unwrap();
+    assert!(slot >= first && slot.since(first).is_multiple_of(step));
+    if slot > first {
+        assert!(slot.since(expected) < step / 2);
+    }
+    assert!(expected.since(slot) <= step / 2);
+}
+
 /// An extended cutoff leaves room for any observed handoff inside the
 /// resampler's step/8 window. It adds at most one sixty-fourth of a step.
 #[kani::proof]

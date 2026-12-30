@@ -1,23 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-//! The application's Reflex state on a managed swapchain. At an output cap
-//! the driver's own limiter holds the game, before it samples input. Present
-//! markers pass through untouched. See "Reflex" in RUST-RENDERER.md.
+//! Keep the application's Reflex request while Target FPS can own the wait
+//! before simulation. Markers and the actual semaphore wait pass through.
 use super::Status;
+use crate::hold::{Point, Returned, MAX_DELAY};
 use crate::host::Host;
 use crate::layer::surface::{monotonic, ReflexWake};
-use crate::release;
+use crate::release::{self, Owner, Token};
 use ash::vk;
 use fgvk_policy::{
     beat::{Beat, MarkerDelay, Pace},
     latency::reflex_interval_us,
+    predictor::Slept,
     rate::Limiter,
     Time,
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-    Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
 };
 
 #[derive(Clone, Copy)]
@@ -45,6 +46,23 @@ struct State {
     generating: bool,
     cap: f64,
     forwarded_us: u32,
+    /// The driver has accepted a temporary suspension of low latency mode.
+    replaced: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Timing {
+    #[default]
+    None,
+    Driver,
+    Prediction,
+}
+
+pub(super) fn prediction_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !refused() && std::env::var_os("FGVK_REFLEX_PREDICT").is_none_or(|v| v != "0")
+    })
 }
 
 /// Submissions to the private presentation queue are not the game's work.
@@ -101,10 +119,35 @@ const FRAMES: usize = 16;
 /// sleeping. The same number as for the tokens of its other waits.
 const UNSLEPT: u32 = 6;
 
+/// Last presented source with an observed simulation marker. Do not retain
+/// a retired swapchain, or infer a queue depth from opaque Reflex IDs.
+struct InputPrediction {
+    owner: Weak<Owner>,
+    source: u64,
+    marker: Time,
+}
+
+impl InputPrediction {
+    fn sample(&self, now: Time) -> Option<Returned> {
+        if now.since(self.marker) >= MAX_DELAY {
+            return None;
+        }
+        let owner = self.owner.upgrade().filter(|o| !o.retired())?;
+        let point = Point {
+            deadline: Time::ZERO,
+            source: self.source,
+        };
+        let report = owner.gpu.returned(point, false);
+        report.prediction.map(|_| report)
+    }
+}
+
 /// Starts of the game's frames, held to the beat of a target rate.
 #[derive(Default)]
 struct Starts {
     beat: Beat,
+    input: Option<InputPrediction>,
+    feedback: Option<Returned>,
     delay: MarkerDelay,
     /// The timeline value of vkLatencySleepNV and its trace time (zero when off).
     sleep: Option<(vk::Semaphore, u64, u64)>,
@@ -112,6 +155,13 @@ struct Starts {
     held: Option<Time>,
     /// The present ID and start of recent held frames.
     frames: [(u64, Time); FRAMES],
+}
+
+impl Starts {
+    fn clear_prediction(&mut self) {
+        self.input = None;
+        self.feedback = None;
+    }
 }
 
 /// One swapchain's sleep mode. The application may set it from any thread,
@@ -138,6 +188,9 @@ impl Limiter for Reflex {
     /// Start later frames on this beat. None lets them start at once.
     fn follow(&self, pace: Option<Pace>, learn: bool) {
         let mut starts = self.starts();
+        if !learn || pace.is_none() {
+            starts.clear_prediction();
+        }
         match pace {
             Some(pace) => {
                 starts.delay.follow(if learn { pace.step_ns } else { 0 });
@@ -159,12 +212,14 @@ impl Limiter for Reflex {
     fn follow_source(&self, period: u64) {
         let mut starts = self.starts();
         starts.delay.follow(0);
+        starts.clear_prediction();
         starts.beat.follow_source(period);
     }
 
     fn follow_fifo(&self, pace: Pace, start: Time, present: Time) -> Option<Time> {
         let mut starts = self.starts();
         starts.delay.follow(0);
+        starts.clear_prediction();
         starts.beat.follow_fifo(pace, start, present)
     }
 
@@ -183,10 +238,36 @@ impl Reflex {
         self.starts().delay.configure(tuning);
     }
 
+    pub(super) fn predict_from(&self, owner: &Token, source: u64, marker: Option<Time>) {
+        let mut starts = self.starts();
+        // A queue thread can present the preceding frame between a wake and
+        // its simulation marker. Preserve that report for the same owner.
+        if marker.is_none()
+            || starts
+                .input
+                .as_ref()
+                .is_none_or(|i| i.owner.as_ptr() != Arc::as_ptr(owner))
+        {
+            starts.feedback = None;
+        }
+        starts.input = marker.map(|marker| InputPrediction {
+            owner: Arc::downgrade(owner),
+            source,
+            marker,
+        });
+    }
+
     fn simulation(&self, id: u64) {
         let mut starts = self.starts();
         if let Some(released) = starts.held.take() {
             let marker = release::now();
+            if let Some(mut feedback) = starts.feedback.take() {
+                let owner = starts.input.as_ref().and_then(|i| i.owner.upgrade());
+                if let Some(owner) = owner.filter(|o| !o.retired()) {
+                    feedback.at = marker;
+                    owner.went_on(feedback);
+                }
+            }
             starts.delay.observe(released, marker);
             starts.frames[id as usize % FRAMES] = (id, marker);
         }
@@ -209,11 +290,39 @@ impl Reflex {
         if starts.held.is_some() {
             // No simulation marker arrived for the previous release.
             starts.delay.follow(0);
+            starts.clear_prediction();
         }
         // A successful driver poll can leave no time for the additional
         // hold. Do not spend a future beat or mark the start as exact.
         let mut next = starts.beat;
-        let at = next.start_with_markers(now, &starts.delay);
+        let ordinary = next.start_with_markers(now, &starts.delay);
+        let mut at = ordinary;
+        starts.feedback = None;
+        if starts.held.is_none() && next.running() && ordinary <= limit {
+            if let Some(mut feedback) = starts.input.as_ref().and_then(|i| i.sample(now)) {
+                let release = feedback.prediction.map_or(0, |p| p.release.max(0));
+                let ready = Time::from_ns(release as u64);
+                // Select one start from the original grid. A prediction must
+                // never bring a start forward or consume an unavailable slot.
+                if ready > ordinary && ready.since(now) <= MAX_DELAY {
+                    let mut future = starts.beat;
+                    let proposal = future.start_near_prediction(now, ready, &starts.delay);
+                    if proposal > ordinary && proposal <= limit && proposal.since(now) <= MAX_DELAY
+                    {
+                        next = future;
+                        at = proposal;
+                    }
+                }
+                feedback.slept = if at > ordinary {
+                    Slept::Prediction
+                } else if at > now {
+                    Slept::Deadline
+                } else {
+                    Slept::Not
+                };
+                starts.feedback = Some(feedback);
+            }
+        }
         starts.held = (next.running() && at <= limit).then_some(at);
         if starts.held.is_some() {
             starts.beat = next;
@@ -259,20 +368,30 @@ impl Reflex {
             if status == Status::SUCCESS {
                 state.request = None;
                 state.forwarded_us = 0;
+                state.replaced = false;
+                self.starts().clear_prediction();
             }
             return status;
         };
         let mut sent = *app;
-        sent.minimum_interval_us = reflex_interval_us(
-            app.minimum_interval_us,
-            app.low_latency_mode != vk::FALSE,
-            state.generating,
-            state.cap,
-        );
+        let on = app.low_latency_mode != vk::FALSE;
+        let replaced = state.replaced && on;
+        if replaced {
+            // A repeated mode request must not re-enable a second limiter.
+            sent.low_latency_mode = vk::FALSE;
+            sent.low_latency_boost = vk::FALSE;
+        } else {
+            sent.minimum_interval_us =
+                reflex_interval_us(app.minimum_interval_us, on, state.generating, state.cap);
+        }
         // SAFETY: a copy of the live request, with its original chain.
         let status = unsafe { self.send(&sent) };
         if status == Status::SUCCESS {
             state.request = Some(app.into());
+            state.replaced = replaced;
+            if !on {
+                self.starts().clear_prediction();
+            }
             self.accepted(
                 &mut state,
                 app.minimum_interval_us,
@@ -282,31 +401,49 @@ impl Reflex {
         status
     }
 
-    /// Once per present. Calls the driver only when the interval changes.
-    /// Returns whether the game's own limiter is holding it.
+    #[cfg(any(test, kani))]
     pub(super) fn observe(&self, generating: bool, cap: f64) -> bool {
+        self.control(generating, cap, false) == Timing::Driver
+    }
+
+    /// Switch ownership only after the driver accepted the mode change.
+    /// Keep the application's minimum interval even while predicting.
+    pub(super) fn control(&self, generating: bool, cap: f64, predict: bool) -> Timing {
         let mut state = self.lock();
         state.generating = generating;
         state.cap = cap;
         let Some(request) = state.request else {
-            return false;
+            return Timing::None;
         };
         let on = request.low_latency != vk::FALSE;
         self.unslept.fetch_add(1, Relaxed);
-        let interval = reflex_interval_us(request.interval_us, on, generating, cap);
-        if interval != state.forwarded_us {
+        let replace = predict && generating && on && self.sleeping();
+        let interval = reflex_interval_us(request.interval_us, on && !replace, generating, cap);
+        if interval != state.forwarded_us || replace != state.replaced {
             let info = vk::LatencySleepModeInfoNV {
-                low_latency_mode: request.low_latency,
-                low_latency_boost: request.boost,
+                low_latency_mode: if replace {
+                    vk::FALSE
+                } else {
+                    request.low_latency
+                },
+                low_latency_boost: if replace { vk::FALSE } else { request.boost },
                 minimum_interval_us: interval,
                 ..Default::default()
             };
             // SAFETY: the swapchain is live for the whole present.
             if unsafe { self.send(&info) } == Status::SUCCESS {
+                if state.replaced != replace {
+                    log!("framegen-vulkan: Reflex Target FPS prediction active={replace}");
+                    state.replaced = replace;
+                }
                 self.accepted(&mut state, request.interval_us, interval);
             }
         }
-        on
+        match (on, state.replaced, replace) {
+            (true, false, _) => Timing::Driver,
+            (true, true, true) => Timing::Prediction,
+            _ => Timing::None,
+        }
     }
 
     /// Whether the game still sleeps before its frames. With low latency mode
@@ -611,6 +748,170 @@ mod tests {
         chains.sleep(handle, vk::Semaphore::from_raw(5), 2, 0);
         assert!(limit.sleeping());
         SENT.take();
+    }
+
+    #[test]
+    fn prediction_replaces_only_the_driver_wait_and_restores_the_latest_request() {
+        let chains = Swapchains::default();
+        let handle = vk::SwapchainKHR::from_raw(17);
+        let limit = chains
+            .track(vk::Device::null(), handle, Some(driver), &Arc::default())
+            .unwrap();
+        let on = vk::LatencySleepModeInfoNV::default()
+            .low_latency_mode(true)
+            .low_latency_boost(true)
+            .minimum_interval_us(700);
+        let set = |info: &_| {
+            // SAFETY: the live request is consumed by the mock driver.
+            let status = unsafe { chains.request(handle, info) };
+            assert_eq!(status, Some(Status::SUCCESS));
+        };
+        assert_eq!(limit.control(true, 160., true), Timing::None);
+        set(&on);
+        // A mode request alone cannot hand off the wait.
+        assert_eq!(limit.control(true, 160., true), Timing::Driver);
+        chains.sleep(handle, vk::Semaphore::from_raw(1), 3, 0);
+        assert_eq!(limit.control(true, 160., true), Timing::Prediction);
+        assert_eq!(limit.control(true, 160., true), Timing::Prediction);
+        set(&on.minimum_interval_us(800));
+        assert_eq!(limit.control(true, 80., false), Timing::Driver);
+        assert_eq!(limit.lock().request.unwrap().boost, vk::TRUE);
+        assert_eq!(limit.control(true, 160., true), Timing::Prediction);
+        assert_eq!(limit.control(false, 0., true), Timing::Driver);
+        set(&vk::LatencySleepModeInfoNV::default());
+        assert_eq!(limit.control(true, 160., true), Timing::None);
+        assert_eq!(
+            SENT.take(),
+            [
+                Some((1, 6250)),
+                Some((0, 700)),
+                Some((0, 800)),
+                Some((1, 12500)),
+                Some((0, 800)),
+                Some((1, 800)),
+                Some((0, 0))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_driver_handoff_never_enables_a_second_limiter() {
+        unsafe extern "system" fn refuse_off(
+            _: vk::Device,
+            _: vk::SwapchainKHR,
+            info: *const vk::LatencySleepModeInfoNV<'_>,
+        ) -> Status {
+            // SAFETY: Reflex sends a live mode even when turning off.
+            if unsafe { (*info).low_latency_mode } == vk::FALSE {
+                Status::ERROR_INITIALIZATION_FAILED
+            } else {
+                Status::SUCCESS
+            }
+        }
+        let chains = Swapchains::default();
+        let handle = vk::SwapchainKHR::from_raw(1);
+        let limit = chains
+            .track(
+                vk::Device::null(),
+                handle,
+                Some(refuse_off),
+                &Arc::default(),
+            )
+            .unwrap();
+        let on = vk::LatencySleepModeInfoNV::default().low_latency_mode(true);
+        // SAFETY: the live request is consumed by the mock driver.
+        assert_eq!(unsafe { limit.request(&on) }, Status::SUCCESS);
+        chains.sleep(handle, vk::Semaphore::from_raw(1), 3, 0);
+        assert_eq!(limit.control(true, 0., true), Timing::Driver);
+        assert!(!limit.lock().replaced);
+    }
+
+    #[test]
+    fn input_prediction_uses_one_slot_and_respects_limits_and_retirement() {
+        let handle = vk::SwapchainKHR::from_raw(17);
+        let sem = vk::Semaphore::from_raw(19);
+        let chains = Swapchains::default();
+        let limit = chains
+            .track(vk::Device::null(), handle, Some(driver), &Arc::default())
+            .unwrap();
+        let token = Token::default();
+        let now = Time::from_ns(100_000_000);
+        let step = 5_000_000;
+        let predicted = now + 2 * step;
+        crate::hold::tests::busy(&token.gpu, 1, predicted);
+        let prepare = || {
+            limit.follow(None, false);
+            limit.follow(
+                Some(Pace {
+                    origin: now,
+                    step_ns: step,
+                    least: 1,
+                }),
+                true,
+            );
+            limit.predict_from(&token, 1, Some(now));
+            chains.sleep(handle, sem, 1, 0);
+        };
+        let wake = |end| limit.woke([(sem, 1)].into_iter(), now, end).unwrap().0;
+        prepare();
+        assert_eq!(wake(now + step), now);
+        assert_eq!(limit.starts().beat.start(now), now + step);
+        prepare();
+        assert_eq!(wake(predicted), predicted);
+        assert_eq!(limit.starts().feedback.unwrap().slept, Slept::Prediction);
+        assert_eq!(limit.starts().beat.start(now), predicted + step);
+        prepare();
+        limit.follow(
+            Some(Pace {
+                origin: now,
+                step_ns: step,
+                least: 1,
+            }),
+            false,
+        );
+        assert_eq!(wake(Time::NEVER), now);
+        prepare();
+        token.retire();
+        assert_eq!(wake(Time::NEVER), now);
+        assert!(limit.starts().feedback.is_none());
+    }
+
+    #[test]
+    fn feedback_needs_a_matching_wake_and_reaches_the_predictor_once() {
+        let chains = Swapchains::default();
+        let handle = vk::SwapchainKHR::from_raw(17);
+        let sem = vk::Semaphore::from_raw(19);
+        let limit = chains
+            .track(vk::Device::null(), handle, Some(driver), &Arc::default())
+            .unwrap();
+        let token = Token::default();
+        let now = release::now();
+        crate::hold::tests::busy(&token.gpu, 1, now);
+        limit.follow(
+            Some(Pace {
+                origin: now,
+                step_ns: 5_000_000,
+                least: 1,
+            }),
+            true,
+        );
+        limit.predict_from(&token, 1, Some(now));
+        chains.sleep(handle, sem, 1, 0);
+        assert!(limit
+            .woke([(sem, 0)].into_iter(), now, Time::NEVER)
+            .is_none());
+        assert!(token.take_returned().is_none());
+        assert!(limit
+            .woke([(sem, 1)].into_iter(), now, Time::NEVER)
+            .is_some());
+        assert!(token.take_returned().is_none());
+        limit.predict_from(&token, 2, Some(now));
+        limit.simulation(2);
+        let report = token.take_returned().unwrap();
+        assert_eq!(Some(report.at), limit.started(2));
+        assert!(report.prediction.is_some());
+        limit.simulation(3);
+        assert!(token.take_returned().is_none());
     }
 
     #[test]

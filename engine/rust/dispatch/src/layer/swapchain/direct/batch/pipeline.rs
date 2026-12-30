@@ -473,7 +473,10 @@ impl Producer {
                 marker,
             },
         );
-        self.owner.feed.follow(call.queue, turn.delayed);
+        self.owner.feed.follow(
+            call.queue,
+            turn.delayed || self.live.token.predicting_input(),
+        );
         // Recorded before any sleep below. The game may already wait on it.
         self.record_mark(mark, &turn);
         let (queue, swapchain) = (call.queue, call.swapchain);
@@ -562,7 +565,7 @@ impl Producer {
         }
         // Arm last. The application's next submission or ID wait follows.
         match id {
-            _ if token.tells() => {}
+            _ if token.tells() || token.predicting_input() => {}
             Some(id) => GATE.record(
                 token,
                 Kind::PresentId,

@@ -60,6 +60,8 @@ For `reflex-wake`, match `sleep_ns` to the `sleep` timestamp. The interval up to
 
 `FGVK_REFLEX=0` keeps the driver's low latency mode off, whoever asks for it, for a comparison without it. The layer passes every request on as "off", and a sleep returns at once. The driver's Anti-Lag stays off in the same way, and the layer does not hold a game in that call. This works with and without watching.
 
+`Reflex Target FPS prediction active=true` records a successful handoff from the driver. A return to driver control reports `active=false`. The capture retains the application's mode request. During takeover, `wait` can report a predicted release and its matching simulation start.
+
 ## Live readings
 
 For managed swapchains, **Game** shows the application's requested mode. **Real** and **Generated** show the output mode used for pacing, including a [Mesa override](swapchain.md#mesa-present-mode-overrides) when detected. The layer infers that mode from the driver, setting and surface support. Presentation feedback alone cannot establish which mode the driver used. For example, `application_mode=1 output_mode=2` in a pacing log means the game requested MAILBOX and the worker used FIFO. Older logs lack these fields.

@@ -10,7 +10,7 @@ use crate::{
     layer::{
         settings::Settings,
         surface::{Frame, Refresh, Routes, Trace, Wait},
-        swapchain::reflex::Reflex,
+        swapchain::reflex::{self, Reflex, Timing},
     },
     release::{self, Token},
 };
@@ -582,11 +582,22 @@ impl Live {
         self.cap = goal.cap.fps;
         self.log_cap(goal.cap.automatic);
         let waits = self.token.active() || self.token.tells();
-        let sleeps = self.link.reflex.as_ref().is_some_and(|reflex| {
-            reflex.observe(p.active(), goal.driver_cap()) && reflex.sleeping()
-        });
-        let holder = Holder::find(sleeps, goal.started.is_some(), waits);
+        let rules = &p.startup.tuning.rules;
         let interval = self.interval();
+        let control = self.link.reflex.as_ref().map_or(Timing::None, |link| {
+            let eligible = gate
+                && goal.started.is_some()
+                && !handed.fifo
+                && p.effective_cap() == 0
+                && interval > 0
+                && rules[Rule::Prediction] != 0
+                && reflex::prediction_enabled();
+            link.control(p.active(), goal.driver_cap(), eligible)
+        });
+        let predicting = control == Timing::Prediction;
+        let sleeps =
+            control == Timing::Driver && self.link.reflex.as_ref().is_some_and(|r| r.sleeping());
+        let holder = Holder::find(sleeps, goal.started.is_some(), waits);
         let deadline = self.runtime.pacing.cap(now.ns(), self.cap, goal.cap.change);
         let gated = gate && (holder == Holder::Driver || waits);
         if gated {
@@ -601,7 +612,6 @@ impl Live {
         // A present after its deadline has a negative lead.
         let lead = deadline.return_ns as i64 - now.ns() as i64 - deadline.late_ns as i64;
         let delayed = gate && holder.layer() && interval > 0 && p.active();
-        let rules = &p.startup.tuning.rules;
         let delay = self
             .latency
             .release
@@ -609,7 +619,12 @@ impl Live {
         let due = Time::from_ns(deadline.return_ns);
         let release = due + delay as u64;
         self.latency.source += 1;
-        let slowest = goal.prediction_interval(delayed && rules[Rule::Prediction] != 0, interval);
+        let was_predicting = self.token.predicting_input();
+        self.token.set_input_prediction(predicting);
+        let slowest = goal.prediction_interval(
+            predicting || delayed && rules[Rule::Prediction] != 0,
+            interval,
+        );
         self.latency
             .arrived(&self.token, now, handed, slowest, rules);
         let point = Point {
@@ -623,6 +638,18 @@ impl Live {
                 ..point
             }));
             self.token.set_input(delayed.then_some(point), interval);
+        }
+        if let Some(link) = self
+            .link
+            .reflex
+            .as_ref()
+            .filter(|_| predicting || was_predicting)
+        {
+            link.predict_from(
+                &self.token,
+                point.source,
+                goal.started.filter(|_| predicting),
+            );
         }
         self.batch = self.rate.resample(goal, self.link.reflex.as_deref());
         Turn {
