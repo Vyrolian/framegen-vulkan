@@ -32,11 +32,20 @@ struct Request {
     live: live::Request,
 }
 
+/// v2 can tell us this surface's rate under VRR, but cannot distinguish it
+/// from a fixed clock. Keep all timing and diagnostic events on v1.
+struct Ceiling(u64);
+
 struct State {
     sink: Option<Arc<Sink>>,
     live: Option<Arc<Live>>,
     refresh: Arc<Refresh>,
     presentation: Option<(u32, WpPresentation)>,
+    rates: Option<WpPresentation>,
+    variable: bool,
+    rate_pending: bool,
+    next_rate: u64,
+    outputs: Vec<u32>,
     syncobj: Option<u32>,
     clock: Option<u32>,
     pending: u32,
@@ -73,6 +82,11 @@ impl Observer {
                 live,
                 refresh,
                 presentation: None,
+                rates: None,
+                variable: false,
+                rate_pending: false,
+                next_rate: 0,
+                outputs: Vec::new(),
                 syncobj: None,
                 clock: None,
                 pending: 0,
@@ -98,6 +112,20 @@ impl Observer {
                 let live = self.state.reading(tag);
                 presentation.feedback(&self.surface, &self.queue.handle(), Request { tag, live });
                 self.state.pending += 1;
+                if self.state.variable && !self.state.rate_pending {
+                    if let Some(rates) = &self.state.rates {
+                        let at = now();
+                        if at >= self.state.next_rate {
+                            self.state.next_rate = at.saturating_add(1_000_000_000);
+                            rates.feedback(
+                                &self.surface,
+                                &self.queue.handle(),
+                                Ceiling(self.state.next_rate),
+                            );
+                            self.state.rate_pending = true;
+                        }
+                    }
+                }
                 return true;
             }
         }
@@ -112,6 +140,9 @@ impl Drop for Observer {
         if let Some((_, p)) = self.state.presentation.take() {
             p.destroy();
         }
+        if let Some(p) = self.state.rates.take() {
+            p.destroy();
+        }
         if let Some(sink) = &self.state.sink {
             sink.send(Record::End(self.state.pending, self.state.missed));
         }
@@ -119,6 +150,12 @@ impl Drop for Observer {
 }
 
 impl State {
+    fn outputs_changed(&mut self) {
+        self.refresh.outputs_changed();
+        self.next_rate = 0;
+        self.rate_pending = false;
+    }
+
     /// Sample both clocks for the Live panel, just before the request.
     fn reading(&self, tag: Option<Tag>) -> live::Request {
         let (Some(live), Some(tag)) = (&self.live, tag) else {
@@ -149,6 +186,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
     ) {
         match event {
             wl_registry::Event::Global {
+                name, interface, ..
+            } if interface == "wl_output" => {
+                state.outputs.push(name);
+                state.outputs_changed();
+            }
+            wl_registry::Event::GlobalRemove { name } if state.outputs.contains(&name) => {
+                state.outputs.retain(|n| *n != name);
+                state.outputs_changed();
+            }
+            wl_registry::Event::Global {
                 name,
                 interface,
                 version,
@@ -159,9 +206,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 state.syncobj = None;
             }
             wl_registry::Event::Global {
-                name, interface, ..
+                name,
+                interface,
+                version,
             } if interface == "wp_presentation" && state.presentation.is_none() => {
                 state.presentation = Some((name, registry.bind(name, 1, q, ())));
+                if version >= 2 {
+                    state.rates = Some(registry.bind(name, 2, q, ()));
+                }
             }
             wl_registry::Event::GlobalRemove { name }
                 if state.presentation.as_ref().is_some_and(|(n, _)| *n == name) =>
@@ -169,6 +221,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 if let Some((_, p)) = state.presentation.take() {
                     p.destroy();
                 }
+                if let Some(p) = state.rates.take() {
+                    p.destroy();
+                }
+                state.rate_pending = false;
+                state.next_rate = 0;
+                state.refresh.ceiling(0);
             }
             _ => {}
         }
@@ -187,6 +245,31 @@ impl Dispatch<WpPresentation, ()> for State {
         if let wp_presentation::Event::ClockId { clk_id } = event {
             state.clock = Some(clk_id);
         }
+    }
+}
+
+impl Dispatch<WpPresentationFeedback, Ceiling> for State {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        request: &Ceiling,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if request.0 != state.next_rate {
+            return;
+        }
+        match event {
+            wp_presentation_feedback::Event::Presented { refresh, .. } => {
+                if state.variable && state.rates.is_some() {
+                    state.refresh.ceiling(refresh);
+                }
+            }
+            wp_presentation_feedback::Event::Discarded => {}
+            _ => return,
+        }
+        state.rate_pending = false;
     }
 }
 
@@ -214,6 +297,7 @@ impl Dispatch<WpPresentationFeedback, Request> for State {
                 let ns = seconds
                     .saturating_mul(1_000_000_000)
                     .saturating_add(tv_nsec.into());
+                state.variable = refresh == 0;
                 state.refresh.presented(refresh);
                 let fixed = flags
                     .into_result()

@@ -30,7 +30,7 @@ The settings window and the `fgvk` command are the separate crate `engine/fgvk-u
 | One present, from the game's call on | `dispatch/src/layer/swapchain.rs`, then `swapchain/direct/batch/pipeline.rs` | [The frame path](spec/frame.md) |
 | Making the generated frames | `dispatch/src/layer/swapchain/direct/generation.rs`, `backend/src/context.rs` | [Making generated frames](spec/generation.md) |
 | Replacing a generator while the game runs | `dispatch/src/layer/swapchain/direct/generation/live.rs` | [Replacing the generator](spec/configuration.md#replacing-the-generator) |
-| Caps, output times and target rates | `policy/src/pacing.rs`, `steady.rs`, `resample.rs`, `lowest.rs`, `refresh.rs` | [Rate control](spec/rate.md) |
+| Caps, output times and target rates | `policy/src/pacing.rs`, `steady.rs`, `resample.rs`, `lowest.rs`, `beat.rs`, `refresh.rs`, `dispatch/src/layer/surface/refresh.rs` | [Rate control](spec/rate.md), [Display refresh](spec/output.md#what-the-display-reports) |
 | Holding the game | `policy/src/holder.rs`, `latency.rs`, `predictor.rs`, `dispatch/src/release.rs`, `feed.rs`, `dispatch/src/layer/swapchain/reflex.rs` | [Waits and latency](spec/waits.md) |
 | The output worker | `dispatch/src/layer/swapchain/direct/batch.rs`, `batch/pipeline/readiness.rs`, `slots.rs`, `output.rs` | [Output](spec/output.md) |
 | Drawing straight into a screen image | `dispatch/src/layer/swapchain/direct/first.rs`, `generation.rs`, `backend/src/context.rs` | [Ways into a screen image](spec/output.md#ways-into-a-screen-image), [acquiring a display image](spec/output.md#acquiring-a-display-image-for-direct-generation), [real frames on the game's queue](spec/output.md#real-frames-on-the-games-queue), [bookings](spec/lifetime.md#bookings-of-screen-images) |

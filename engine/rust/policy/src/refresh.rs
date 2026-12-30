@@ -70,6 +70,7 @@ pub struct AutoCap {
     presents: u64,
     refresh: Option<f64>,
     applied: bool,
+    target_user: Option<u32>,
 }
 
 impl AutoCap {
@@ -83,9 +84,24 @@ impl AutoCap {
         refresh: impl FnOnce() -> Option<f64>,
     ) -> Cap {
         if query_due(self.presents, self.refresh.is_some()) {
-            self.refresh = refresh();
+            let next = refresh();
+            // A rounded period can alternate by a nanosecond. Keep the
+            // slower of the two so the target and its history stay stable.
+            let period = |hz: f64| (1e9 / hz + 0.5) as u64;
+            self.refresh = match (self.refresh, next) {
+                (Some(old), Some(new))
+                    if output.target.is_some()
+                        && old != new
+                        && period(old).abs_diff(period(new)) <= 1 =>
+                {
+                    Some(old.min(new))
+                }
+                _ => next,
+            };
         }
         self.presents += 1;
+        let same_target_cap = eligible && output.target.is_some() && self.target_user == Some(user);
+        self.target_user = (eligible && output.target.is_some()).then_some(user);
         let user = f64::from(user);
         let shown = match (self.refresh, output.target) {
             (Some(hz), Some(target)) => Some(hz.min(target)),
@@ -97,7 +113,9 @@ impl AutoCap {
             .filter(|_| eligible)
             .filter(|&ceiling| user <= 0.0 || user > ceiling);
         let automatic = ceiling.is_some();
-        let change = if automatic && self.applied {
+        // A trial can cross the unchanged user limit in either direction.
+        // Restarting the source clock there grants an extra early frame.
+        let change = if automatic && self.applied || same_target_cap && automatic != self.applied {
             RateChange::PreservePhase
         } else {
             RateChange::Restart
@@ -134,6 +152,19 @@ mod tests {
             per_source: 1,
             target: Some(fps),
         }
+    }
+
+    #[test]
+    fn adjacent_nanosecond_reports_settle_without_masking_a_mode_change() {
+        let mut cap = AutoCap::default();
+        let mut step = |ns| cap.step(0, target(180.), true, || from_period_ns(ns)).fps;
+        for i in 0..1200 {
+            let result = step(5_882_352 + (i / 240) % 2);
+            if i >= 240 {
+                assert_eq!(result, from_period_ns(5_882_353).unwrap());
+            }
+        }
+        assert_eq!(step(6_944_444), from_period_ns(6_944_444).unwrap());
     }
 
     #[test]

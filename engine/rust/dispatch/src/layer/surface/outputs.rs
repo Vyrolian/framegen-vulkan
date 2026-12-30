@@ -120,7 +120,30 @@ pub(super) fn named(name: &str) -> Option<f64> {
     refresh::from_millihertz(output.millihertz)
 }
 
-/// The rate that no output can exceed.
-pub(super) fn fastest() -> Option<f64> {
-    refresh::from_millihertz(query()?.iter().map(|o| o.millihertz).max()?)
+/// Without a surface-to-output association a mode is usable only if the
+/// answer is independent of which output the application is on.
+pub(super) fn common() -> Option<f64> {
+    common_rate(&query()?)
+}
+
+fn common_rate(outputs: &[Named]) -> Option<f64> {
+    let rate = outputs.first()?.millihertz;
+    if outputs.iter().all(|o| o.millihertz == rate) {
+        refresh::from_millihertz(rate)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn an_unrelated_fast_monitor_cannot_set_the_cap() {
+    let mode = |millihertz| Named {
+        millihertz,
+        ..Default::default()
+    };
+    assert_eq!(common_rate(&[]), None);
+    assert_eq!(common_rate(&[mode(144000)]), Some(144.0));
+    assert_eq!(common_rate(&[mode(144000), mode(144000)]), Some(144.0));
+    assert_eq!(common_rate(&[mode(144000), mode(240000)]), None);
+    assert_eq!(common_rate(&[mode(0), mode(144000)]), None);
 }

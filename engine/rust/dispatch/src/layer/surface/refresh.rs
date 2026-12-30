@@ -7,32 +7,58 @@ use super::{outputs, Observer};
 use fgvk_policy::{refresh, vblank::Grid};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
-    Arc,
+    Arc, Mutex, PoisonError,
 };
 
 #[derive(Default)]
 pub(in crate::layer) struct Refresh {
     period_ns: AtomicU32,
+    /// Advisory rate of this surface from presentation-time v2. Never a
+    /// fixed refresh clock for display timing.
+    ceiling_ns: AtomicU32,
     millihertz: AtomicU32,
     asked: AtomicBool,
+    /// Only hotplug and the detached mode query take this lock.
+    topology: Mutex<u64>,
     /// A refresh of a display with a fixed rate, in CLOCK_MONOTONIC.
     at_ns: AtomicU64,
 }
 
 impl Refresh {
-    /// Zero as the period means unknown or variable refresh. The current
-    /// mode is then the highest rate the output can show. Ask for it once,
-    /// away from the presenting thread.
+    /// Only v1 distinguishes a fixed period from a variable one. An
+    /// unambiguous mode is a fallback when neither version has a rate.
     pub(super) fn presented(self: &Arc<Self>, period_ns: u32) {
         self.period_ns.store(period_ns, Relaxed);
-        if period_ns == 0 && !self.asked.swap(true, Relaxed) {
+        if period_ns != 0 {
+            self.ceiling_ns.store(0, Relaxed);
+        } else if !self.asked.swap(true, Relaxed) {
             let refresh = self.clone();
+            let version = *self.topology.lock().unwrap_or_else(PoisonError::into_inner);
             outputs::detached(move || {
-                if let Some(hz) = outputs::fastest() {
-                    refresh.set(hz);
+                if let Some(hz) = outputs::common() {
+                    refresh.common_mode(version, hz);
                 }
             });
         }
+    }
+
+    fn common_mode(&self, version: u64, hz: f64) {
+        let current = self.topology.lock().unwrap_or_else(PoisonError::into_inner);
+        if *current == version {
+            self.set(hz);
+        }
+    }
+
+    pub(super) fn outputs_changed(&self) {
+        let mut current = self.topology.lock().unwrap_or_else(PoisonError::into_inner);
+        *current = current.wrapping_add(1);
+        self.millihertz.store(0, Relaxed);
+        self.ceiling(0);
+        self.asked.store(false, Relaxed);
+    }
+
+    pub(super) fn ceiling(&self, period_ns: u32) {
+        self.ceiling_ns.store(period_ns, Relaxed);
     }
 
     /// When an output was shown. Zero if that was not at a fixed refresh.
@@ -63,6 +89,7 @@ impl Refresh {
 
     pub(in crate::layer) fn hz(&self) -> Option<f64> {
         refresh::from_period_ns(self.period_ns.load(Relaxed))
+            .or_else(|| refresh::from_period_ns(self.ceiling_ns.load(Relaxed)))
             .or_else(|| refresh::from_millihertz(self.millihertz.load(Relaxed)))
     }
 }
@@ -123,6 +150,39 @@ mod tests {
         assert_eq!(r.hz(), Some(144.0));
         r.set(59.951);
         assert_eq!(r.hz(), Some(59.951));
+    }
+
+    #[test]
+    fn a_completed_query_from_before_hotplug_cannot_restore_an_old_mode() {
+        let r = Refresh::default();
+        r.common_mode(0, 240.);
+        assert_eq!(r.hz(), Some(240.));
+        r.outputs_changed();
+        r.common_mode(0, 240.);
+        assert_eq!(r.hz(), None);
+        r.common_mode(1, 144.);
+        assert_eq!(r.hz(), Some(144.));
+    }
+
+    #[test]
+    fn a_surface_rate_can_follow_vrr_between_displays_without_creating_a_grid() {
+        let r = Arc::new(Refresh::default());
+        r.asked.store(true, Relaxed);
+        r.presented(0);
+        r.shown(100);
+        r.ceiling(5_000_000);
+        assert_eq!(r.hz(), Some(200.));
+        assert!(r.grid().is_none());
+        r.ceiling(8_000_000);
+        assert_eq!(r.hz(), Some(125.));
+        assert!(r.grid().is_none());
+        r.ceiling(0);
+        assert_eq!(r.hz(), None);
+        r.ceiling(5_000_000);
+        r.presented(4_000_000);
+        assert_eq!(r.hz(), Some(250.));
+        r.presented(0);
+        assert_eq!(r.hz(), None);
     }
 
     #[test]

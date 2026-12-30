@@ -322,7 +322,7 @@ Without any of these, outputs are sent at their slots.
 
 The worker asks the compositor for `wp_presentation` feedback right before the present of a batch's real frame, or of its last output if it shows no real frame. It does so for every batch if display times are used, otherwise every 8 presents until a rate is known and then every 240. If a [trace](diagnostics.md#trace) already asks for every output, its answers are used instead.
 
-- The reported refresh period is stored. A period of zero means a variable or unknown refresh. The current mode of the fastest output is then read once, on a connection of its own, as the highest rate the display can reach.
+- Store the version 1 refresh period. A zero period means a variable or unknown refresh. If presentation-time version 2 is available, also sample its rate for this surface, with one outstanding request and at most one attempt per second while the output configuration stays the same. This advisory rate only limits FPS. It cannot establish a fixed refresh clock. Without a usable rate, query modes on a separate connection and accept the result only when all current outputs agree. A mixed set of rates leaves the ceiling unknown. Adding or removing an output clears fallback rates and invalidates pending queries.
 - The reported time is stored as the *observed refresh* if the feedback has the vsync flag and the compositor's clock is `CLOCK_MONOTONIC`. Otherwise it is cleared.
 
 A fixed refresh grid exists while both the observed refresh and the period are not zero. With VRR there is none.

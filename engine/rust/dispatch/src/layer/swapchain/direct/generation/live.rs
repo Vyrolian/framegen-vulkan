@@ -17,7 +17,7 @@ use crate::{
 use ash::vk;
 use fgvk_config::{Entry, Identity};
 use fgvk_policy::{
-    beat::Pace,
+    beat::{source_period, supports_cap, Pace},
     holder::Holder,
     latency::{catch_up, Release},
     lowest::Lowest,
@@ -534,7 +534,7 @@ impl Live {
         self.follow_settings(device, now, selected);
         let p = self.runtime.applied();
         let goal = self.goal(resample, handed.marker);
-        let change = self.limit(now, &goal);
+        let change = self.limit(now, &goal, resample);
         let waits = self.token.active() || self.token.tells();
         let holder = self.holder(goal.started.is_some(), waits);
         let interval = self.interval();
@@ -600,7 +600,7 @@ impl Live {
         // The game starts its frames on the beat. Without its own start time
         // a source goes by its arrival, which says less about its motion.
         let started = shown
-            .filter(|_| resample && !free && p.active())
+            .filter(|_| resample && !free && p.active() && supports_cap(p.effective_cap()))
             .and(self.link.reflex.as_ref())
             .and_then(|r| r.started(marker));
         Goal {
@@ -612,7 +612,7 @@ impl Live {
     }
 
     /// The multiplier and the cap of this source.
-    fn limit(&mut self, now: Time, goal: &Goal) -> RateChange {
+    fn limit(&mut self, now: Time, goal: &Goal, resample: bool) -> RateChange {
         let p = self.runtime.applied();
         let exact = goal.started.is_some();
         self.fixed = if exact {
@@ -627,6 +627,8 @@ impl Live {
             Output {
                 per_source: if goal.target.is_some() && (goal.free || exact) {
                     1
+                } else if resample && goal.target.is_some() && p.active() {
+                    self.lowest.cap_multiplier()
                 } else {
                     self.fixed
                 },
@@ -721,7 +723,9 @@ impl Live {
             return self.runtime.applied().resources.multiplier as usize;
         };
         let old = self.lowest.get();
-        let new = self.lowest.source(now, target);
+        let new = self
+            .lowest
+            .source_capped(now, target, self.runtime.applied().effective_cap());
         if new != old {
             self.runtime.pacing.reset_outputs();
             log!("framegen-vulkan: target={target} multiplier={new} previous={old}");
@@ -745,8 +749,25 @@ impl Live {
             }
             return None;
         };
-        let batch = self.grid.present(source, wait_ns, &limits);
+        let user = self.runtime.applied().effective_cap();
+        if let Some(period) = source_period(limits.target, user).filter(|_| limits.exact) {
+            // Schedule every real source and distribute the remaining
+            // slots between them, even though its start time is known.
+            if let Some(link) = link {
+                link.follow_source(period);
+            }
+            return Some(self.grid.capped_source(source, &limits));
+        }
+        let batch = self
+            .grid
+            .with_cap(source, wait_ns, &limits, self.lowest.cap_multiplier());
         if let Some(link) = link.filter(|_| limits.whole) {
+            if !supports_cap(user) {
+                // A single interval exceeds the beat's 250 ms budget.
+                // The ordinary source limiter handles these caps.
+                link.follow(None);
+                return Some(batch);
+            }
             let step_ns = (1e9 / limits.target) as u64;
             let least = (limits.target / self.cap.max(1.0) + 0.95) as u64;
             link.follow(self.grid.beat().map(|origin| Pace {

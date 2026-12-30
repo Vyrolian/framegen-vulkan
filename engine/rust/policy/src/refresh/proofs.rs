@@ -13,6 +13,7 @@ fn a_cap_is_never_above_the_user_or_the_display() {
         presents: any_up_to(1 << 60),
         refresh: known,
         applied: kani::any(),
+        target_user: kani::any(),
     };
     let user = any_up_to(1000) as u32;
     let per_source = any_up_to(5) as usize;

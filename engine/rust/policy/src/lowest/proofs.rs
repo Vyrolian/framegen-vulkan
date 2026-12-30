@@ -23,7 +23,7 @@ fn any_multiplier() -> usize {
 fn fine(l: &Lowest) -> bool {
     (LEAST..=MOST).contains(&l.multiplier)
         && l.count < WINDOW
-        && (PATIENCE..=LONGEST).contains(&l.patience)
+        && (LEAST..=l.multiplier).contains(&l.cap_multiplier())
         && (PATIENCE..=LONGEST).contains(&l.refusal)
         && l.raise
             .as_ref()
@@ -46,8 +46,7 @@ fn the_multiplier_stays_between_two_and_five() {
         count: any_up_to(WINDOW as u64 - 1) as usize,
         settling: kani::any(),
         since: any_time(),
-        patience: any_up_to(LONGEST),
-        trying: kani::any(),
+        probing: kani::any(),
         raise: kani::any::<bool>().then(|| Raise {
             from: any_multiplier(),
             rate: any_up_to(1 << 32) as f64,
@@ -61,8 +60,10 @@ fn the_multiplier_stays_between_two_and_five() {
     kani::assume(fine(&lowest));
     let before = lowest.multiplier;
     let from = lowest.raise.as_ref().map(|r| r.from);
-    let got = lowest.source(any_time(), 1.0 + any_up_to(999) as f64);
+    let old_target = lowest.target;
+    let target = 1.0 + any_up_to(999) as f64;
+    let got = lowest.source_capped(any_time(), target, any_up_to(1000) as u32);
     assert!(fine(&lowest) && got == lowest.multiplier);
-    // Down by one, or back to where a failed raise began.
-    assert!(got >= before || got == before - 1 || from == Some(got));
+    // Only lowering the target or reverting a failed raise can jump down.
+    assert!(got >= before - 1 || from == Some(got) || target < old_target);
 }

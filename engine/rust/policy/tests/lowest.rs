@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Vyrolian
 use fgvk_policy::{
     lowest::{Lowest, MOST},
+    refresh::{AutoCap, Output},
+    source::SourceClock,
     Time,
 };
 
@@ -16,9 +18,49 @@ fn play(speed: impl Fn(f64) -> f64, target: f64, seconds: f64) -> Vec<(f64, usiz
         let at = now / SECOND - 1.0;
         let multiplier = lowest.source(Time::from_ns(now as u64), target);
         seen.push((at, multiplier));
-        now += SECOND / speed(at).min(target / multiplier as f64);
+        now += SECOND / speed(at).min(target / lowest.cap_multiplier() as f64);
     }
     seen
+}
+
+#[test]
+fn a_manual_limit_cannot_trigger_repeated_impossible_probes_or_free_frames() {
+    for (target, user) in [
+        (120., 45),
+        (170., 74),
+        (170., 75),
+        (170., 76),
+        (170., 77),
+        (170., 80),
+    ] {
+        let mut lowest = Lowest::default();
+        let mut cap = AutoCap::default();
+        let mut clock = SourceClock::default();
+        let mut now = 0;
+        let mut last = 0;
+        while now < 80_000_000_000 {
+            let m = lowest.source_capped(Time::from_ns(now), target, user);
+            let output = Output {
+                per_source: lowest.cap_multiplier(),
+                target: Some(target),
+            };
+            let c = cap.step(user, output, true, || None);
+            let release = clock.schedule(now, c.fps, c.change).return_ns;
+            if now > 3_000_000_000 {
+                let expected = if user == 80 { 2 } else { 3 };
+                assert_eq!(
+                    (m, output.per_source),
+                    (expected, expected),
+                    "{target}/{user}"
+                );
+            }
+            if last > 0 {
+                assert!(release - last >= (SECOND / f64::from(user)) as u64 - 1);
+            }
+            last = release;
+            now = release + 2_000_000;
+        }
+    }
 }
 
 fn share(seen: &[(f64, usize)], after: f64, multiplier: usize) -> f64 {
@@ -65,8 +107,32 @@ fn failed_tries_become_rare() {
             .filter(|w| w[0].1 > w[1].1 && (from..to).contains(&w[1].0))
             .count()
     };
-    assert!(tries(0.0, 60.0) >= 2);
-    assert!(tries(300.0, 600.0) <= 4);
+    // A failed cap probe now leaves the multiplier alone, even at startup.
+    assert_eq!(tries(0.0, 60.0), 0);
+    assert_eq!(tries(300.0, 600.0), 0);
+}
+
+#[test]
+fn recovery_after_a_long_heavy_scene_does_not_depend_on_the_last_trial() {
+    for switch in 100..400 {
+        let at = switch as f64;
+        let seen = play(|t| if t < at { 35.0 } else { 130.0 }, 170.0, at + 7.0);
+        assert_eq!(seen.iter().find(|s| s.0 >= at).unwrap().1, 5);
+        assert_eq!(share(&seen, at + 5.0, 2), 1.0, "switch at {at}");
+    }
+}
+
+#[test]
+fn occasional_extra_outputs_preserve_a_fast_source_and_a_lower_target_takes_effect_now() {
+    for speed in [80.0, 79.9] {
+        assert_eq!(share(&play(|_| speed, 170.0, 60.0), 0.0, 2), 1.0);
+    }
+    let mut lowest = Lowest::default();
+    for i in 0..140 {
+        lowest.source(Time::from_ns(i * 29_000_000), 170.0);
+    }
+    assert_eq!(lowest.get(), 5);
+    assert_eq!(lowest.source(Time::from_ns(140 * 29_000_000), 60.0), 2);
 }
 
 #[test]

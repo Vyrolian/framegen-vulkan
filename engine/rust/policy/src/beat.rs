@@ -20,15 +20,40 @@ pub struct Pace {
     pub least: u64,
 }
 
+/// Longer periods belong to the ordinary limiter. Zero means no user cap.
+pub fn supports_cap(cap: u32) -> bool {
+    cap == 0 || 1_000_000_000u64.div_ceil(u64::from(cap)) <= MOST
+}
+
+/// When the user cap falls between whole divisors of the output rate, a
+/// fixed number of beats would either exceed the cap or lose real frames.
+pub fn source_period(target: f64, cap: u32) -> Option<u64> {
+    let hz = f64::from(cap);
+    (cap > 0 && supports_cap(cap) && hz < target && target % hz != 0.0)
+        .then(|| 1_000_000_000u64.div_ceil(u64::from(cap)))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Rhythm {
+    Grid(Pace),
+    Source(u64),
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Beat {
-    pace: Option<Pace>,
+    pace: Option<Rhythm>,
     last: Option<Time>,
 }
 
 impl Beat {
     pub fn follow(&mut self, pace: Pace) {
-        self.pace = Some(pace).filter(|pace| pace.step_ns > 0);
+        self.pace = (pace.step_ns > 0).then_some(Rhythm::Grid(pace));
+    }
+
+    pub fn follow_source(&mut self, period: u64) {
+        self.pace = (1..=MOST)
+            .contains(&period)
+            .then_some(Rhythm::Source(period));
     }
 
     pub fn stop(&mut self) {
@@ -45,8 +70,22 @@ impl Beat {
     /// frames, because starting later never lets a following frame start
     /// earlier.
     pub fn start(&mut self, now: Time) -> Time {
-        let Some(pace) = self.pace else {
-            return now;
+        let pace = match self.pace {
+            None => return now,
+            Some(Rhythm::Grid(pace)) => pace,
+            Some(Rhythm::Source(period)) => {
+                // Rebase a slow frame on its actual start. A small miss
+                // must not cost a second source interval.
+                let at = self.last.map_or(now, |last| {
+                    Time::from_ns(last.ns().saturating_add(period)).max(now)
+                });
+                if at > now + MOST {
+                    self.last = None;
+                    return now;
+                }
+                self.last = Some(at);
+                return at;
+            }
         };
         let step = pace.step_ns;
         let due = self

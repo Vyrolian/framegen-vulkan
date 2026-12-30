@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 use fgvk_policy::{
-    beat::{Beat, Pace},
+    beat::{source_period, supports_cap, Beat, Pace},
     resample::{Grid, Limits},
     Time,
 };
@@ -138,4 +138,54 @@ fn a_lower_cap_and_a_stop_are_followed() {
     assert_eq!(beat.start(at(first + 9 * STEP)).ns(), first + 9 * STEP);
     beat.stop();
     assert_eq!(beat.start(at(12345)).ns(), 12345);
+}
+
+#[test]
+fn periods_beyond_the_wait_budget_stay_with_the_normal_limiter() {
+    let mut beat = Beat::default();
+    assert!(supports_cap(0));
+    for cap in 1..4 {
+        assert!(!supports_cap(cap));
+        assert_eq!(source_period(170., cap), None);
+        beat.follow_source(1_000_000_000u64.div_ceil(u64::from(cap)));
+        assert!(!beat.running());
+    }
+    assert!(supports_cap(4));
+    beat.follow_source(250_000_000);
+    assert!(beat.running());
+}
+
+#[test]
+fn fractional_caps_keep_the_source_and_output_rates_separate() {
+    let target = 170.0;
+    for cap in [0, 34, 85, 170, 200] {
+        assert_eq!(source_period(target, cap), None);
+    }
+    for cap in [80, 82, 83, 84, 120, 162, 165] {
+        let period = source_period(target, cap).unwrap();
+        let mut beat = Beat::default();
+        let mut grid = Grid::default();
+        let mut t = at(1_000_000_000);
+        let limits = Limits {
+            target,
+            exact: true,
+            ..limits()
+        };
+        grid.capped_source(t, &limits);
+        let mut outputs = 0;
+        beat.follow_source(period);
+        beat.start(t);
+        for _ in 0..cap * 10 {
+            let next = beat.start(t + period * 95 / 100);
+            assert_eq!(next.since(t), period);
+            t = next;
+            let batch = grid.capped_source(t, &limits);
+            assert!(batch.real);
+            outputs += batch.outputs();
+        }
+        assert_eq!(outputs, 1700, "{cap}");
+        let late = t + period + 1_000_000;
+        assert_eq!(beat.start(late), late);
+        assert_eq!(beat.start(late + 1), late + period);
+    }
 }

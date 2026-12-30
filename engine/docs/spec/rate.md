@@ -48,10 +48,10 @@ shown = min(refresh, target)     if both are known
 ceiling   = shown / per_source
 automatic = eligible and ceiling exists and (user <= 0 or user > ceiling)
 cap       = ceiling if automatic, else user
-change    = PreservePhase if this and the previous step are automatic, else Restart
+change    = PreservePhase between automatic caps and when crossing an unchanged user limit with an active target, otherwise Restart
 ```
 
-A change between two automatic values keeps the phase, because a restart would grant the game one free frame and deepen the GPU queue.
+Keeping phase avoids granting a free frame at the edge of a cap trial. With a target, if successive refresh reports round to periods within one nanosecond, keep the slower rate so that rounding noise cannot continually restart the grid and search.
 
 A refresh rate counts as known only from 20 to 1000 Hz. [Output times](output.md#what-the-display-reports) describes where it comes from.
 
@@ -62,8 +62,8 @@ The multiplier is fixed at 2 to 5 without a target. With a target it follows fro
 | Situation | Outputs per source | Source cap |
 | --- | --- | --- |
 | No target | The profile's multiplier | Display rate ÷ multiplier, or the user's lower cap |
-| Target, and the game uses the Reflex sleep call | As many as [the beat](#grid-of-a-target-rate) needs, 1 to 5 | Target rate, because the game itself is held to the beat |
-| Target, without that call | [The lowest multiplier](#lowest-multiplier-for-a-target) that reaches it, 2 to 5 | Target ÷ multiplier |
+| Target, and the game uses the Reflex sleep call | 1 to 5 | Target rate or the lower user cap. A cap between whole divisors has its own [source period](#the-beat). |
+| Target, without that call | [The lowest multiplier](#lowest-multiplier-for-a-target) that reaches it, 2 to 5 | Target ÷ multiplier, or the next faster cap during a trial, subject to the user limit |
 | Target, and `FGVK_TARGET_GRID=1` | As many as the grid needs | Target rate |
 
 In all four rows the target is first limited to the known refresh rate.
@@ -72,14 +72,14 @@ In all four rows the target is first limited to the known refresh rate.
 
 `Lowest` finds the smallest multiplier that still reaches the target, because fewer generated outputs mean more real frames. A cap hides how fast the game could run, so the only way to learn that a lower multiplier would do is to try it.
 
-Constants: multipliers 2 to 5, a window of 16 intervals, `MORE = 0.1` outputs of tolerance, `SHORT = 5` windows, `HITCHES = 2`, `PAUSE = 250 ms`, `PATIENCE = 5 s`, `LONGEST = 80 s`, `PROOF = 4` windows.
+The search uses 2 to 5 outputs per source and measures 16 intervals at a time. Allow three extra outputs per window on average (`MORE = 3/16`). For example, 80 game frames can supply 170 outputs with ten triples and seventy pairs. Real frames can then be two or three slots apart. `SHORT = 5` windows, `HITCHES = 2`, `PAUSE = 250 ms`, `CHECK = 3 s`, `PATIENCE = 5 s`, `LONGEST = 80 s`, `PROOF = 4` windows.
 
-State: the current multiplier `m` (starts at 2), when it began (`since`), the window, `settling` (starts true), `patience` (starts at `PATIENCE`), `trying`, an optional `raise`, `short` (consecutive windows that fell short), `refused` (no raise before this time) and `refusal` (how long the next refusal lasts, starts at `PATIENCE`).
+Keep the current multiplier `m` (initially 2), `since`, the window, `settling` (initially true), `probing`, an optional `raise`, `short` (consecutive windows that fell short), `refused` (no raise before this time) and `refusal` (initially `PATIENCE`). A probe is viable if there is no user limit or `target <= user * (m - 1 + MORE)`. Cancel any probe that has become impossible.
 
-Call `source(now, target)` once per source:
+Call `source_capped(now, target, user)` once per source while a fixed multiplier serves the target.
 
-1. If the target changed, reset `patience`, `trying`, `raise`, `refused` and `refusal`, and `change` to the same multiplier. `change(m)` sets the multiplier and `since = now`, empties the window, and sets `settling = true` and `short = 0`.
-2. An interval of zero, or longer than `PAUSE`, empties the window and ends the step. So does the first source.
+1. A target change resets `raise`, `refused` and `refusal`. For a lower target choose the smallest multiplier from 2 through `m` that can still cover it at the old capped source rate. Otherwise keep `m`. Call `change` with the result. `change(m)` sets the multiplier and `since = now`, empties the window, clears `probing` and `short`, and sets `settling`.
+2. An interval of zero or longer than `PAUSE` empties the window, cancels the probe and ends the step. The first source does the same.
 3. Collect the interval. Continue only when 16 are there, then empty the window. If `settling`, clear it and end the step, since that window still holds frames from before the change.
 4. Sort the window and take the mean of the 14 shortest intervals. The longest two say more about loading than about speed.
 
@@ -89,7 +89,7 @@ rate   = m * 1e9 / mean               outputs per second at this multiplier
 short  = needed > m + MORE
 ```
 
-5. If a `raise` is being judged, it has to earn at least half of what the added outputs alone would bring:
+5. After a probe, clear `probing` and set `since = now`. If `needed <= m - 1 + MORE`, call `change(m - 1)`, clear `settling`, and immediately probe again if `m > 2` and viable. End the step on success. A failed trial keeps the existing multiplier. A `raise` under evaluation has to earn at least half of what the added outputs alone would bring.
 
 ```text
 promised = raise.rate * m / raise.from
@@ -103,8 +103,8 @@ forget the raise;  refusal = PATIENCE
 ```
 
 6. Count consecutive short windows in `short` (reset by a window that is not short).
-7. In a short window, raise the multiplier if a `trying` step is under way or five windows in a row were short, `m < 5` and `now >= refused`. If a try was under way, end it and double `patience` up to `LONGEST`. The new multiplier is the first above `m` with `needed <= multiplier + MORE`, or 5. Remember `raise = (from m, rate, windows = PROOF, failed = false)`.
-8. In a window that is not short, a try under way has succeeded: clear `trying` and reset `patience`. If `m > 2` and `m` has lasted at least `patience`, change to `m - 1` and set `trying`.
+7. Raise the multiplier after five short windows if `m < 5` and `now >= refused`. Use the first higher multiplier satisfying `needed <= multiplier + MORE`, or 5. Remember `raise = (from m, rate, windows = PROOF, failed = false)`.
+8. In a window that meets the rate, start a viable probe if `m > 2` and at least `CHECK` has passed since `since`. While probing, divide the target by `m - 1` for the source cap and admission correction. The plan retains capacity for `m + 1` outputs up to the normal limit. Only the worker path with target resampling relaxes the cap.
 
 Why a raise has to prove itself: a game that waits for the very frame it presented slows down with every output in between. There a higher multiplier costs game frames and adds few outputs.
 
@@ -128,13 +128,13 @@ The source time is the frame start reported by the Reflex beat when available. O
 | `span` | The length of this source interval |
 | `early` | How far the first output lies behind the earliest one that this interval could have shown. Signed |
 | `restart` | Unrelated to the outputs before it |
-| `exact` | The source time is when the frame started, not when it arrived |
+| `exact` | The grid uses simulation starts. A separately capped Reflex source still uses the shorter whole-output display window. |
 
 `mean(n)` is the average over the last `min(n, available)` intervals. `target_step = trunc(1e9 / target)`.
 
 ### Restart
 
-A source restarts the grid if the target or the exact mode changed, if its interval is zero, or if its interval is longer than `longest`:
+A source restarts the grid when the target, timestamp source or whole-output mode changes, its interval is zero, or its interval is longer than `longest`.
 
 ```text
 longest = clamp(3 * mean(8), 50 ms, 250 ms)    with more than 8 arrivals
@@ -145,24 +145,24 @@ A restart forgets all arrivals but this one and all state below, and shows the r
 
 ### Whole multiples
 
-This is the normal mode of a target without the Reflex sleep call. Every source ends on its real frame, and a slower source gets one more output whenever a step is missing. `M` is the multiplier from `Lowest`, `carry` starts at zero.
+This is the normal mode without the Reflex sleep call. It also applies when a Reflex game has a separate source period. Every source ends on its real frame. `M` is the current multiplier and `D` the cap divisor, normally `M` and `M - 1` during a trial. A separately paced Reflex source uses 5 for both, measures simulation starts and ignores admission waits. `carry` starts at zero.
 
 If [admission](frame.md#admission) blocks on a whole batch, the worker reports that batch's final scheduled slot. Count only the part of admission past that slot. Time before the slot can include genuine GPU work. The sample at the beginning of reservation excludes the later sleep for a present more than three intervals early. Without a blocking receive or a final slot, `wait` is zero.
 
-A wait on the previous frame can explain part of a long interval. A wait on this frame can absorb part of a short one. For counting outputs, use the interval closest to `M * step` within those bounds. Otherwise a full output queue can delay the game, cause another output to be generated and keep the queue full. All modes apply the same rule.
+A wait on the previous frame can explain part of a long interval. A wait on this frame can absorb part of a short one. For counting outputs, use the interval closest to `D * step` within those bounds. Otherwise a full output queue can delay the game, cause another output to be generated and keep the queue full.
 
 ```text
 most    = min(M + 1, min(capacity, 4) + 1)
-capped  = M * target_step
+capped  = D * target_step
 usual   = mean(32), or capped if unknown
 held    = |usual - capped| < capped / 100           the cap holds the source
-slowest = usual / M if held, else mean(8) / most
+slowest = usual / D if held, else mean(8) / most
 step    = max(target_step, slowest)
 
 wait    = admitted ⊖ max(entered, last_slot)         when blocked with a final slot
 least   = elapsed ⊖ previous_wait
 most_ns = elapsed + wait                            saturating at the largest u64
-covered = clamp(M * step, least, most_ns)
+covered = clamp(D * step, least, most_ns)
 due     = covered + carry_before
 outputs = clamp((due + step/2) / step, 1, most)
 carry   = clamp(due - outputs * step, -step/2, step/2)
@@ -170,7 +170,7 @@ if held: carry -= carry / 8                         settle where jitter cannot a
 samples = i / outputs for i in 1 .. outputs-1
 real    = true
 early   = 0 if held, else step/2 - carry_before
-exact   = false
+exact   = false for the display clock, including separately paced Reflex sources
 ```
 
 The interval bounds use unsigned nanoseconds. `due` and the arithmetic with `carry` are signed, with division truncating toward zero. Without admission waits, `covered = elapsed`. A genuinely slow game still gets credit for every nanosecond beyond the previous wait. The measured `elapsed` still determines the history, restart, beat and batch span for readiness. The even grid and exact source times skip this correction.
@@ -179,7 +179,7 @@ A cap always holds a little below its rate. Following the measured interval inst
 
 ### Even grid
 
-This mode lays evenly spaced points over the game's own time. It is used when the game uses the Reflex sleep call (`exact`), and with `FGVK_TARGET_GRID=1`. `last` is the time of the last output relative to the latest source, so it is zero or negative before a step.
+This mode lays evenly spaced points over the game's own time. It applies to Reflex starts aligned with the output beat and to `FGVK_TARGET_GRID=1`. `last` is the time of the last output relative to the latest source, so it is zero or negative before a step.
 
 First choose the step and whether sources divide into it evenly:
 
@@ -233,9 +233,9 @@ If the outputs of a batch were not shown as planned (recovery, warm-up, a refuse
 
 ### The beat
 
-The beat moves the start of the game's next frame onto the grid. What a frame shows is as old as its start, so a frame that starts on a beat can be shown on one without any motion error.
+Normally the Reflex beat aligns game starts with the output grid. A manual limit of 1 to 3 FPS exceeds the 250 ms beat budget, so it leaves the normal limiter in charge. For a lower user cap that does not divide the effective target exactly, pace known starts at `ceil(1e9 / cap)` nanoseconds instead. The first start without a prior beat is immediate. Later starts use the greater of now and the previous start plus this period. A late start therefore does not miss a whole extra period. Use [whole outputs](#whole-multiples) to fill the display slots.
 
-After each source of a target rate in whole or exact mode, publish to the Reflex link:
+For all other sources with an active Reflex beat, publish the following schedule.
 
 ```text
 origin = latest source + last            the last output on the grid

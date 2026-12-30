@@ -69,13 +69,13 @@ The call returns `SUCCESS`, or the error that a step reported. A suboptimal lowe
 1. Apply an edited profile, see [live profiles](configuration.md#live-changes).
 2. Read the target. `shown` is the target limited to the known refresh rate.
 3. `started` is the time at which this frame began, if a [beat](waits.md#the-beat-of-a-target-rate) held it. It exists only with a target rate, an active profile, an unchanged present mode and the game's Reflex sleep call. `exact` means that it exists.
-4. Choose the outputs per source. With `exact` the search for the lowest multiplier is reset. Without a target it is the profile's multiplier.
+4. Choose the outputs per source. With `exact` reset the search for the lowest multiplier. Without a target use the profile's multiplier. During a [cap trial](rate.md#lowest-multiplier-for-a-target) the worker still has the original output capacity.
 5. Run the [effective cap](rate.md#the-effective-cap) and log a change.
 6. Tell the [Reflex limiter](waits.md#reflex-limiter) about it, with 1.08 times the cap if `exact`: the driver must wake the game before the beat. It answers whether the game runs with low latency mode.
 7. `interval = trunc(1e9 / cap)`, or zero. Run the [source cap](rate.md#source-cap) with the arrival as `now`.
 8. Find the [holder](waits.md#who-holds-the-game) of the game. Unless that is `Present`, the present does not wait for the deadline. If the holder is `Driver`, the game [tells when it reads its input](waits.md#games-that-tell-when-they-read-their-input), or its token is [active](waits.md#when-the-game-is-held-by-its-own-wait), a present more than three intervals early still sleeps here, until three intervals before its deadline.
 9. `delayed` is true if there is a cap, generation is active, and the holder is `Wait` or `Present`. Then the [release controller](waits.md#release-controller) moves the release point later.
-10. Decide the [target rate batch](rate.md#grid-of-a-target-rate) from `started` or, without it, from present entry before admission. For [whole multiples](rate.md#whole-multiples) count the part of blocked admission past the last slot of the batch that freed the output set. Use the time sampled at the beginning of reservation, before the sleep in step 8. The worker still uses the reservation time to decide when outputs can leave.
+10. Decide the [target rate batch](rate.md#grid-of-a-target-rate) from `started` or, without it, from present entry before admission. A separate Reflex source period uses whole outputs with known simulation starts. Count blocked admission past the last slot only for whole outputs measured at present entry, using the time before step 8. Restart the grid when switching timestamp sources. The worker uses the reservation time to decide when outputs can leave.
 
 The present waits for its deadline only if there is a cap, the holder is `Present`, and the deadline is still ahead.
 

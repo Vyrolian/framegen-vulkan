@@ -73,6 +73,8 @@ pub struct Grid {
     /// Admission time past the last output slot on the latest whole source.
     wait_ns: u64,
     exact: bool,
+    /// An exact source clock can also have its own, non-divisor cap.
+    whole: bool,
     /// Consecutive sources on the grid.
     met: usize,
 }
@@ -89,6 +91,7 @@ impl Default for Grid {
             carry: 0,
             wait_ns: 0,
             exact: false,
+            whole: false,
             met: 0,
         }
     }
@@ -201,29 +204,29 @@ impl Grid {
 
     /// Every source ends on its real frame. Outputs stay one step apart, and
     /// what is left of a step carries over to the next source.
-    fn whole(&mut self, elapsed: u64, target: u64, limits: &Limits, previous_wait: u64) -> Batch {
+    fn whole(
+        &mut self,
+        elapsed: u64,
+        target: u64,
+        limits: &Limits,
+        previous_wait: u64,
+        divisor: usize,
+    ) -> Batch {
         // One more than the cap needs, also in a hitch: the GPU is busy then.
         let most = (limits.multiplier + 1).min(limits.capacity.min(MAX) + 1);
         let recent = self.mean(SHORT).unwrap_or(target) / most as u64;
-        let capped = limits.multiplier as u64 * target;
+        // A probe changes the expected source interval while retaining the
+        // old output capacity. Correct blocked admission toward the new cap.
+        let capped = divisor as u64 * target;
         let usual = self.mean(LONG).unwrap_or(capped);
         let held = usual.abs_diff(capped) < capped / 100;
         // A cap holds a little below its rate. Follow it, or the display runs
         // out of images over and over.
-        let slowest = if held {
-            usual / limits.multiplier as u64
-        } else {
-            recent
-        };
+        let slowest = if held { usual / divisor as u64 } else { recent };
         let step = target.max(slowest);
         // Counting a blocked present as extra motion can add another output
         // to an already full queue. Keep the actual span for readiness.
-        let covered = covered_ns(
-            elapsed,
-            previous_wait,
-            self.wait_ns,
-            step * limits.multiplier as u64,
-        );
+        let covered = covered_ns(elapsed, previous_wait, self.wait_ns, step * divisor as u64);
         let step = step as i64;
         let before = self.carry;
         let due = covered as i64 + before;
@@ -263,14 +266,33 @@ impl Grid {
     /// without a beat, `wait_ns` is the part of admission past the last
     /// slot of the batch that freed the output set.
     pub fn present(&mut self, now: Time, wait_ns: u64, limits: &Limits) -> Batch {
-        let wait = if limits.whole && !limits.exact {
+        self.with_cap(now, wait_ns, limits, limits.multiplier)
+    }
+
+    /// Non-divisor Reflex cap. Keep the simulation clock and display every
+    /// real frame. Switching to present timestamps must restart history.
+    pub fn capped_source(&mut self, now: Time, limits: &Limits) -> Batch {
+        self.plan(now, 0, limits, Some(limits.multiplier))
+    }
+
+    pub fn with_cap(&mut self, now: Time, wait_ns: u64, limits: &Limits, divisor: usize) -> Batch {
+        let whole = (limits.whole && !limits.exact).then_some(divisor.max(1));
+        self.plan(now, wait_ns, limits, whole)
+    }
+
+    fn plan(&mut self, now: Time, wait_ns: u64, limits: &Limits, whole: Option<usize>) -> Batch {
+        let wait = if whole.is_some() && !limits.exact {
             wait_ns
         } else {
             0
         };
         let previous_wait = core::mem::replace(&mut self.wait_ns, wait);
         let target = shortest(limits);
-        if self.target != limits.target || self.exact != limits.exact {
+        if self.target != limits.target
+            || self.exact != limits.exact
+            || self.whole != whole.is_some()
+        {
+            self.whole = whole.is_some();
             (self.target, self.exact) = (limits.target, limits.exact);
             return self.restart(now, target);
         }
@@ -285,8 +307,8 @@ impl Grid {
             return self.restart(now, target);
         }
         self.arrive(now);
-        if limits.whole && !limits.exact {
-            return self.whole(elapsed, target, limits, previous_wait);
+        if let Some(divisor) = whole {
+            return self.whole(elapsed, target, limits, previous_wait, divisor);
         }
         let (step, even) = self.spacing(elapsed, limits);
         let capacity = limits.capacity.min(MAX);

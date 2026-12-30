@@ -17,7 +17,7 @@ pub const MOST: usize = 5;
 const WINDOW: usize = 16;
 /// Outputs that a source may need beyond the multiplier. Until the next
 /// multiplier is due, some sources get one more.
-const MORE: f64 = 0.1;
+const MORE: f64 = 3.0 / WINDOW as f64;
 /// Windows in a row that must fall short. A hitch must not cap the game lower
 /// for seconds.
 const SHORT: u8 = 5;
@@ -25,6 +25,8 @@ const SHORT: u8 = 5;
 const HITCHES: usize = 2;
 /// Longer gaps are pauses.
 const PAUSE: u64 = 250_000_000;
+/// Test the next faster cap for one window without changing the output plan.
+const CHECK: u64 = 3_000_000_000;
 const PATIENCE: u64 = 5_000_000_000;
 const LONGEST: u64 = 80_000_000_000;
 /// Windows in which a raise must show its gain. The game slows gradually.
@@ -50,8 +52,7 @@ pub struct Lowest {
     settling: bool,
     /// When the current multiplier began.
     since: Time,
-    patience: u64,
-    trying: bool,
+    probing: bool,
     raise: Option<Raise>,
     /// Windows in a row that fell short.
     short: u8,
@@ -70,8 +71,7 @@ impl Default for Lowest {
             count: 0,
             settling: true,
             since: Time::ZERO,
-            patience: PATIENCE,
-            trying: false,
+            probing: false,
             raise: None,
             short: 0,
             refused: Time::ZERO,
@@ -106,28 +106,52 @@ impl Lowest {
         self.multiplier
     }
 
+    /// Only relax the source cap. The current plan can still supply all
+    /// outputs if the source cannot take advantage of the extra time.
+    pub fn cap_multiplier(&self) -> usize {
+        self.multiplier - usize::from(self.probing)
+    }
+
     fn change(&mut self, now: Time, multiplier: usize) {
         self.multiplier = multiplier;
         self.since = now;
         self.count = 0;
         self.settling = true;
+        self.probing = false;
         self.short = 0;
     }
 
     /// Call once per source while a fixed multiplier serves the target.
     pub fn source(&mut self, now: Time, target: f64) -> usize {
+        self.source_capped(now, target, 0)
+    }
+
+    pub fn source_capped(&mut self, now: Time, target: f64, user: u32) -> usize {
+        let viable = |m: usize| user == 0 || target <= f64::from(user) * ((m - 1) as f64 + MORE);
+        // A manual limit may rule out the lower multiplier on its own.
+        // Respect changes to that limit during a trial as well.
+        if self.probing && !viable(self.multiplier) {
+            self.probing = false;
+        }
         if self.target != target {
+            // A lower target can keep the old source rate with fewer outputs.
+            let mut next = self.multiplier;
+            while target < self.target
+                && next > LEAST
+                && target * self.multiplier as f64 <= self.target * (next - 1) as f64
+            {
+                next -= 1;
+            }
             self.target = target;
-            self.patience = PATIENCE;
-            self.trying = false;
             self.raise = None;
             self.refused = Time::ZERO;
             self.refusal = PATIENCE;
-            self.change(now, self.multiplier);
+            self.change(now, next);
         }
         let elapsed = self.previous.replace(now).map(|old| now.since(old));
         let Some(elapsed) = elapsed.filter(|gap| (1..=PAUSE).contains(gap)) else {
             self.count = 0;
+            self.probing = false;
             return self.multiplier;
         };
         self.intervals[self.count] = elapsed;
@@ -141,6 +165,16 @@ impl Lowest {
         }
         let mean = usual(&mut self.intervals);
         let (needed, rate) = measured(mean, target, self.multiplier);
+        if core::mem::take(&mut self.probing) {
+            self.since = now;
+            if needed <= (self.multiplier - 1) as f64 + MORE {
+                self.change(now, self.multiplier - 1);
+                // Continue down as soon as the faster source proves itself.
+                self.probing = self.multiplier > LEAST && viable(self.multiplier);
+                self.settling = false;
+                return self.multiplier;
+            }
+        }
         let short = needed > self.multiplier as f64 + MORE;
         if let Some(raise) = &mut self.raise {
             let fails = short && raise.disappoints(self.multiplier, target, rate);
@@ -167,12 +201,7 @@ impl Lowest {
             0
         };
         if short {
-            // A try that fails ends at once.
-            let proved = self.trying || self.short >= SHORT;
-            if proved && self.multiplier < MOST && now >= self.refused {
-                if core::mem::take(&mut self.trying) {
-                    self.patience = (2 * self.patience).min(LONGEST);
-                }
+            if self.short >= SHORT && self.multiplier < MOST && now >= self.refused {
                 let next = (self.multiplier + 1..MOST).find(|&m| needed <= m as f64 + MORE);
                 self.raise = Some(Raise {
                     from: self.multiplier,
@@ -182,14 +211,11 @@ impl Lowest {
                 });
                 self.change(now, next.unwrap_or(MOST));
             }
-        } else {
-            if core::mem::take(&mut self.trying) {
-                self.patience = PATIENCE;
-            }
-            if self.multiplier > LEAST && now.since(self.since) >= self.patience {
-                self.change(now, self.multiplier - 1);
-                self.trying = true;
-            }
+        } else if self.multiplier > LEAST
+            && now.since(self.since) >= CHECK
+            && viable(self.multiplier)
+        {
+            self.probing = true;
         }
         self.multiplier
     }

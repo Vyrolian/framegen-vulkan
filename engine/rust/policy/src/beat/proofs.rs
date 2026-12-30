@@ -4,6 +4,20 @@
 use super::*;
 use crate::proofs::{any_time, any_up_to};
 
+#[kani::proof]
+#[kani::solver(kissat)]
+fn a_separate_source_period_holds_only_for_the_remaining_time() {
+    let period = any_up_to(MOST);
+    kani::assume(period > 0);
+    let last = any_time();
+    let now = any_time();
+    kani::assume(last <= now);
+    let mut beat = Beat::default();
+    beat.follow_source(period);
+    assert_eq!(beat.start(last), last);
+    assert_eq!(beat.start(now), now.max(last + period));
+}
+
 /// A frame never starts before it may, waits at most `MOST`, and starts on a
 /// beat unless nothing in reach is one.
 #[kani::proof]
@@ -21,7 +35,7 @@ fn a_start_is_on_the_beat() {
     let last = kani::any::<bool>().then(any_time);
     kani::assume(last.is_none_or(|last| last <= now + MOST));
     let mut beat = Beat {
-        pace: Some(pace),
+        pace: Some(Rhythm::Grid(pace)),
         last,
     };
     let at = beat.start(now);

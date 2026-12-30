@@ -140,6 +140,10 @@ impl Reflex {
         }
     }
 
+    pub(super) fn follow_source(&self, period: u64) {
+        self.starts().beat.follow_source(period);
+    }
+
     /// Look up the marker already consumed by this present, with or without a trace.
     pub(super) fn started(&self, id: u64) -> Option<Time> {
         if id == 0 {
@@ -158,15 +162,27 @@ impl Reflex {
 
     /// The application's wait for these timeline values succeeded. Returns
     /// when its frame has to start if one of them was its Reflex sleep.
-    fn woke(&self, mut waited: impl Iterator<Item = (vk::Semaphore, u64)>) -> Option<Time> {
+    fn woke(
+        &self,
+        mut waited: impl Iterator<Item = (vk::Semaphore, u64)>,
+        now: Time,
+        limit: Time,
+    ) -> Option<Time> {
         let mut starts = self.starts();
         let (semaphore, value) = starts.sleep?;
         if !waited.any(|(s, v)| s == semaphore && v >= value) {
             return None;
         }
         starts.sleep = None;
-        starts.held = starts.beat.running();
-        Some(starts.beat.start(release::now()))
+        // A successful driver poll can leave no time for the additional
+        // hold. Do not spend a future beat or mark the start as exact.
+        let mut next = starts.beat;
+        let at = next.start(now);
+        starts.held = next.running() && at <= limit;
+        if starts.held {
+            starts.beat = next;
+        }
+        Some(at.min(limit))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -326,7 +342,9 @@ impl Swapchains {
 
     /// The application asked the driver for its sleep before a frame.
     pub(super) fn sleep(&self, handle: vk::SwapchainKHR, semaphore: vk::Semaphore, value: u64) {
-        if let Some(limit) = self.find(handle) {
+        // Serialize publication with the last waiter clearing the fast path.
+        let all = self.lock();
+        if let Some(limit) = all.iter().find(|l| l.handle == handle) {
             limit.starts().sleep = Some((semaphore, value));
             limit.unslept.store(0, Relaxed);
             self.asleep.store(true, Relaxed);
@@ -342,10 +360,17 @@ impl Swapchains {
         if !self.asleep.load(Relaxed) {
             return;
         }
-        let all = self.lock().clone();
-        if let Some(at) = all.iter().find_map(|l| l.woke(waited.clone())) {
-            self.asleep.store(false, Relaxed);
-            release::sleep_until(at.min(limit));
+        let all = self.lock();
+        let now = release::now();
+        let at = all
+            .iter()
+            .filter_map(|l| l.woke(waited.clone(), now, limit))
+            .max();
+        self.asleep
+            .store(all.iter().any(|l| l.starts().sleep.is_some()), Relaxed);
+        drop(all);
+        if let Some(at) = at {
+            release::sleep_until(at);
         }
     }
 
@@ -570,5 +595,64 @@ mod tests {
         chains.sleep(handle, sleep, 7);
         chains.woke([(sleep, 7)].into_iter(), Time::NEVER);
         assert_eq!(present(7), None);
+    }
+
+    #[test]
+    fn an_interrupted_beat_does_not_consume_a_future_start() {
+        let chains = Swapchains::default();
+        let handle = vk::SwapchainKHR::from_raw(1);
+        let limit = chains
+            .track(vk::Device::null(), handle, Some(driver), &Arc::default())
+            .unwrap();
+        let sem = vk::Semaphore::from_raw(7);
+        let at = |ms| Time::from_ns(1_000_000_000 + ms * 1_000_000u64);
+        limit.follow(Some(Pace {
+            origin: at(0),
+            step_ns: 10_000_000,
+            least: 2,
+        }));
+        for (id, ms, until, expected, held) in [
+            (1, 0, 20, 0, true),
+            (2, 5, 6, 6, false),
+            (3, 21, 50, 30, true),
+        ] {
+            chains.sleep(handle, sem, id);
+            assert_eq!(
+                limit.woke([(sem, id)].into_iter(), at(ms), at(until)),
+                Some(at(expected))
+            );
+            chains.marker(handle, vk::LatencyMarkerNV::SIMULATION_START, id);
+            assert_eq!(limit.started(id).is_some(), held);
+        }
+    }
+
+    #[test]
+    fn overlapping_swapchains_keep_both_sleeps() {
+        for together in [false, true] {
+            let chains = Swapchains::default();
+            let handles = [1, 2].map(vk::SwapchainKHR::from_raw);
+            let waits = [7, 8].map(|s| (vk::Semaphore::from_raw(s), 1));
+            let limits = handles.map(|h| {
+                chains
+                    .track(vk::Device::null(), h, Some(driver), &Arc::default())
+                    .unwrap()
+            });
+            for i in 0..2 {
+                limits[i].follow_source(10_000_000);
+                chains.sleep(handles[i], waits[i].0, 1);
+            }
+            if together {
+                chains.woke(waits.into_iter(), Time::NEVER);
+            } else {
+                for w in waits {
+                    chains.woke([w].into_iter(), Time::NEVER);
+                }
+            }
+            for i in 0..2 {
+                chains.marker(handles[i], vk::LatencyMarkerNV::SIMULATION_START, 1);
+                assert!(limits[i].started(1).is_some());
+            }
+            assert!(!chains.asleep.load(Relaxed));
+        }
     }
 }

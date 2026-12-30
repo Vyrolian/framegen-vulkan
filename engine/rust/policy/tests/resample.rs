@@ -332,6 +332,55 @@ fn blocked_output_moves_later_slots() {
 }
 
 #[test]
+fn a_trial_corrects_late_admission_toward_the_faster_cap() {
+    let mut grid = Grid::default();
+    let limits = Limits {
+        whole: true,
+        capacity: 4,
+        ..limits(170., 3)
+    };
+    let step = 5_882_352;
+    let mut t = 0;
+    for _ in 0..40 {
+        t += 3 * step;
+        grid.present(at(t), 0, &limits);
+    }
+    for _ in 0..16 {
+        t += 2 * step;
+        let batch = grid.with_cap(at(t), 4_000_000, &limits, 2);
+        assert_eq!(batch.outputs(), 2);
+        assert!(batch.real);
+    }
+}
+
+#[test]
+fn a_missing_marker_cannot_mix_source_starts_with_present_entry_times() {
+    let mut grid = Grid::default();
+    let capped = Limits {
+        whole: true,
+        exact: true,
+        ..limits(170., 5)
+    };
+    let normal = Limits {
+        exact: false,
+        ..capped
+    };
+    let period = 12_195_122;
+    let mut t = 1_000_000_000;
+    assert!(grid.capped_source(at(t), &capped).restart);
+    for _ in 0..10 {
+        t += period;
+        assert!(!grid.capped_source(at(t), &capped).restart);
+    }
+    t += period;
+    assert!(grid.present(at(t + 8_000_000), 4_000_000, &normal).restart);
+    t += period;
+    assert!(grid.capped_source(at(t), &capped).restart);
+    assert_eq!(grid.capped_source(at(t + period), &capped).outputs(), 2);
+    assert!(grid.source(at(t + 2 * period), &capped).restart);
+}
+
+#[test]
 fn a_whole_source_shows_every_real_frame_on_an_even_grid() {
     // 72 FPS behind a cap at 144, with up to 2 ms of jitter.
     let mut grid = Grid::default();

@@ -458,10 +458,10 @@ With NVIDIA Reflex the driver itself holds the game, before it samples input. Th
 
 ## The beat of a target rate
 
-With a target rate and the Reflex sleep call, frames start on the grid of the outputs. The mode itself may be off: the game only has to call `vkLatencySleepNV`.
+With a target and the Reflex sleep call, frame starts follow the output grid or a separate [source period](rate.md#the-beat) for a lower cap between whole divisors. A limit below 4 FPS leaves the ordinary limiter in charge. The mode itself may be off if the game calls `vkLatencySleepNV`.
 
 1. After a successful `vkLatencySleepNV`, remember its semaphore and value for the swapchain.
-2. When a `vkWaitSemaphores` covers that value, ask [`Beat::start`](rate.md#the-beat) when the frame has to start, and sleep until then, but not past the game's own timeout. The frame is marked as held if a beat is running.
+2. A successful wait consumes every matching swapchain sleep and leaves other sleeps pending. Compute each start with [`Beat::start`](rate.md#the-beat) at the same instant and wait for the latest one outside the locks, bounded by the application's timeout. Commit a beat and mark a start as held only if it fits. A shorter wait cannot consume a future beat.
 3. When the game then sets its `SIMULATION_START` marker, store the present ID with the current time, in a ring of 16 frames.
 4. The present of that ID finds its start there. This is the `started` time of [the frame path](frame.md#reserve-a-source).
 

@@ -104,6 +104,7 @@ fn any_grid(target: f64, exact: bool) -> Grid {
         carry: any_between(-(PAUSE as i64) / 2, PAUSE as i64 / 2),
         wait_ns: kani::any(),
         exact,
+        whole: kani::any(),
         met: any_up_to(1 << 40) as usize,
         ..Grid::default()
     };
@@ -127,7 +128,12 @@ fn any_source(whole: bool, exact: bool) {
         exact,
     };
     let mut grid = any_grid(target, exact);
-    let batch = grid.present(any_time(), kani::any(), &limits);
+    let batch = if whole && exact {
+        grid.capped_source(any_time(), &limits)
+    } else {
+        let divisor = multiplier - usize::from(multiplier > 2 && kani::any());
+        grid.with_cap(any_time(), kani::any(), &limits, divisor)
+    };
     assert!(batch.samples.len() <= capacity);
     assert!(batch.step_ns > 0 && batch.step_ns <= 1_000_000_000);
     assert!(batch.span_ns > 0);
@@ -154,6 +160,7 @@ macro_rules! sources {
 
 sources! {
     a_batch_of_whole_sources_fits true false
+    a_batch_of_capped_starts_fits true true
     a_batch_on_the_grid_fits false false
     a_batch_of_exact_times_fits false true
 }
