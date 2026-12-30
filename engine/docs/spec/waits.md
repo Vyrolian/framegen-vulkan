@@ -464,7 +464,7 @@ With a target and the Reflex sleep call, frame starts follow the [output grid](r
 
 1. After a successful `vkLatencySleepNV`, remember its semaphore and value for the swapchain.
 2. A successful wait consumes every matching swapchain sleep and leaves other sleeps pending. Compute each start with [`Beat::start`](rate.md#the-beat) at the same instant and wait for the latest one outside the locks, bounded by the application's timeout. Commit a beat and mark a start as held only if it fits. A shorter wait cannot consume a future beat.
-3. When the game then sets its `SIMULATION_START` marker, store the present ID with the current time, in a ring of 16 frames.
+3. When the game then sets its `SIMULATION_START` marker, store the present ID with the current time in a ring of 16 frames. For the [uncapped marker allowance](rate.md#the-beat), measure from the scheduled release to this marker using the same clock, independently of tracing. Clear the eight measurements if the next matching wait arrives without a marker, the hold does not fit the timeout, the grid restarts, the step changes or the source leaves this path. FIFO, FIFO_RELAXED, fixed multipliers and manual base caps keep their ordinary rules.
 4. The present of that ID finds its start there. This is the `started` time of [the frame path](frame.md#reserve-a-source).
 5. In FIFO and FIFO_RELAXED, a stall between simulation and present can [move the next start and sampling grid together](rate.md#the-beat). The check is under the same lock as the sleep decision. A start already assigned to a later frame stays in place. The existing timeout still bounds the wait.
 

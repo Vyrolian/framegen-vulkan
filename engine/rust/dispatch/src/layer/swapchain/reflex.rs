@@ -10,7 +10,7 @@ use crate::layer::surface::{monotonic, ReflexWake};
 use crate::release;
 use ash::vk;
 use fgvk_policy::{
-    beat::{Beat, Pace},
+    beat::{Beat, MarkerDelay, Pace},
     latency::reflex_interval_us,
     Time,
 };
@@ -104,10 +104,11 @@ const UNSLEPT: u32 = 6;
 #[derive(Default)]
 struct Starts {
     beat: Beat,
+    delay: MarkerDelay,
     /// The timeline value of vkLatencySleepNV and its trace time (zero when off).
     sleep: Option<(vk::Semaphore, u64, u64)>,
-    /// A held frame began and has no marker yet.
-    held: bool,
+    /// Scheduled release of the frame awaiting a simulation marker.
+    held: Option<Time>,
     /// The present ID and start of recent held frames.
     frames: [(u64, Time); FRAMES],
 }
@@ -132,21 +133,28 @@ impl Reflex {
     }
 
     /// Start later frames on this beat. None lets them start at once.
-    pub(super) fn follow(&self, pace: Option<Pace>) {
+    pub(super) fn follow(&self, pace: Option<Pace>, learn: bool) {
         let mut starts = self.starts();
         match pace {
-            Some(pace) => starts.beat.follow(pace),
+            Some(pace) => {
+                starts.delay.follow(if learn { pace.step_ns } else { 0 });
+                starts.beat.follow(pace);
+            }
             None if starts.beat.running() => *starts = Starts::default(),
             None => {}
         }
     }
 
     pub(super) fn follow_source(&self, period: u64) {
-        self.starts().beat.follow_source(period);
+        let mut starts = self.starts();
+        starts.delay.follow(0);
+        starts.beat.follow_source(period);
     }
 
     pub(super) fn follow_fifo(&self, pace: Pace, start: Time, present: Time) -> Option<Time> {
-        self.starts().beat.follow_fifo(pace, start, present)
+        let mut starts = self.starts();
+        starts.delay.follow(0);
+        starts.beat.follow_fifo(pace, start, present)
     }
 
     /// Look up the marker already consumed by this present, with or without a trace.
@@ -160,8 +168,10 @@ impl Reflex {
 
     fn simulation(&self, id: u64) {
         let mut starts = self.starts();
-        if std::mem::take(&mut starts.held) {
-            starts.frames[id as usize % FRAMES] = (id, release::now());
+        if let Some(released) = starts.held.take() {
+            let marker = release::now();
+            starts.delay.observe(released, marker);
+            starts.frames[id as usize % FRAMES] = (id, marker);
         }
     }
 
@@ -179,13 +189,19 @@ impl Reflex {
             return None;
         }
         starts.sleep = None;
+        if starts.held.is_some() {
+            // No simulation marker arrived for the previous release.
+            starts.delay.follow(0);
+        }
         // A successful driver poll can leave no time for the additional
         // hold. Do not spend a future beat or mark the start as exact.
         let mut next = starts.beat;
-        let at = next.start(now);
-        starts.held = next.running() && at <= limit;
-        if starts.held {
+        let at = next.start_with_markers(now, &starts.delay);
+        starts.held = (next.running() && at <= limit).then_some(at);
+        if starts.held.is_some() {
             starts.beat = next;
+        } else {
+            starts.delay.follow(0);
         }
         Some((at.min(limit), sleep))
     }
@@ -600,11 +616,14 @@ mod tests {
         assert!(chains.woke([(sleep, 1)].into_iter(), Time::NEVER).is_none());
         assert_eq!(present(1), None);
         let origin = release::now();
-        limit.follow(Some(Pace {
-            origin,
-            step_ns: 4_000_000,
-            least: 1,
-        }));
+        limit.follow(
+            Some(Pace {
+                origin,
+                step_ns: 4_000_000,
+                least: 1,
+            }),
+            true,
+        );
         for id in 2..6 {
             let began = monotonic();
             chains.sleep(handle, sleep, id, began);
@@ -626,7 +645,7 @@ mod tests {
         }
         // A frame that did not begin with the sleep has no exact start.
         assert_eq!(present(6), None);
-        limit.follow(None);
+        limit.follow(None, false);
         chains.sleep(handle, sleep, 7, 0);
         assert!(chains.woke([(sleep, 7)].into_iter(), Time::NEVER).is_none());
         assert_eq!(present(7), None);
@@ -641,11 +660,14 @@ mod tests {
             .unwrap();
         let sem = vk::Semaphore::from_raw(7);
         let origin = Time::from_ns(1_000_000_000);
-        limit.follow(Some(Pace {
-            origin,
-            step_ns: 6_250_000,
-            least: 2,
-        }));
+        limit.follow(
+            Some(Pace {
+                origin,
+                step_ns: 6_250_000,
+                least: 2,
+            }),
+            false,
+        );
         limit.observe(true, 80.0);
         for (index, on) in [true, false, true].into_iter().enumerate() {
             let id = index as u64 + 1;
@@ -678,11 +700,14 @@ mod tests {
             .unwrap();
         let sem = vk::Semaphore::from_raw(7);
         let at = |ms| Time::from_ns(1_000_000_000 + ms * 1_000_000u64);
-        limit.follow(Some(Pace {
-            origin: at(0),
-            step_ns: 10_000_000,
-            least: 2,
-        }));
+        limit.follow(
+            Some(Pace {
+                origin: at(0),
+                step_ns: 10_000_000,
+                least: 2,
+            }),
+            false,
+        );
         for (id, ms, until, expected, held) in [
             (1, 0, 20, 0, true),
             (2, 5, 6, 6, false),
@@ -696,6 +721,46 @@ mod tests {
             chains.marker(handle, vk::LatencyMarkerNV::SIMULATION_START, id);
             assert_eq!(limit.started(id).is_some(), held);
         }
+    }
+
+    #[test]
+    fn a_missing_marker_or_a_change_of_pacing_clears_the_extra_allowance() {
+        let chains = Swapchains::default();
+        let handle = vk::SwapchainKHR::from_raw(1);
+        let limit = chains
+            .track(vk::Device::null(), handle, Some(driver), &Arc::default())
+            .unwrap();
+        let sem = vk::Semaphore::from_raw(7);
+        let origin = Time::from_ns(1_000_000_000);
+        let step = 6_250_000;
+        let pace = Pace {
+            origin,
+            step_ns: step,
+            least: 1,
+        };
+        limit.follow(Some(pace), true);
+        let train = || {
+            for _ in 0..8 {
+                limit.starts().delay.observe(origin, origin + 200_000);
+            }
+        };
+        let wake = |id, now| {
+            chains.sleep(handle, sem, id, 0);
+            limit
+                .woke([(sem, id)].into_iter(), now, Time::NEVER)
+                .unwrap()
+                .0
+        };
+        train();
+        let late = origin + step / 16 + 9_000;
+        assert_eq!(wake(1, late), late);
+        // No marker for frame 1. Its allowance must not be reused.
+        assert_eq!(wake(2, late + step), origin + 2 * step);
+        limit.simulation(2);
+        limit.follow(Some(pace), true);
+        train();
+        limit.follow(Some(pace), false);
+        assert_eq!(wake(3, late + 3 * step), origin + 4 * step);
     }
 
     #[test]

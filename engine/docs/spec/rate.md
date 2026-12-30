@@ -255,16 +255,19 @@ least  = trunc(target / max(cap, 1) + 0.95)       beats from one frame to the ne
 
 In FIFO and FIFO_RELAXED with a whole divisor and exact simulation starts, remember the time from simulation start to entry into present, before admission can block. After planning this batch, if that time grew by at least one source period (`step * max(least, 1)`) at the same pace, move `origin` and `last_start` to the current present entry minus the previous duration. Restart the sampling history there for the next source. This removes the stall from the next sampling interval and delays the next game start relative to the old schedule. The current batch and earlier queued outputs are unchanged. A source restart, a missing or invalid start, a different pacing path or a start already issued for a later frame breaks the comparison.
 
-`Beat::start(now)` answers when a frame that could start now has to start:
+`Beat::start(now)` uses the ordinary cutoff with `extra = 0`. For an uncapped, non-FIFO target with exact simulation markers, `start_with_markers` can accept a slightly later wake on the same beat. This only applies when `least = 1` and the user has set no base FPS limit. A game can still call Reflex sleep when its low latency mode is off.
+
+Measure the time from the scheduled release of a successful wait to the game's actual simulation marker. Use the shortest and longest of the last eight measurements at the same step. An incomplete window contributes zero. The [even grid](#even-grid) accepts a marker within `step / 8` of its slot. Reserve half that window for the ordinary wake cutoff and enough of the rest for the longest observed delay. Allow at most half the smaller of the remaining room and the delay common to all eight samples.
 
 ```text
-due = max(now - step/16,  last_start + max(least, 1)*step - step/2)
+extra = min(shortest, (step/16) ⊖ longest) / 2     when eligible
+due = max(now ⊖ (step/16 + extra), last_start + max(least, 1)*step - step/2)
 at  = the first moment >= due that is a whole number of steps from origin
 if at > now + 250 ms:  forget last_start; return now
 last_start = at;  return max(at, now)
 ```
 
-A wake shortly after a beat still belongs to it, hence the sixteenth of a step. Taking the first possible beat every time shows the most frames, because starting later never lets a following frame start earlier. [Waits](waits.md#the-beat-of-a-target-rate) describes how the game is held.
+The extra allowance is bounded by `step / 64`. At 160 FPS this is at most 97.656 µs. A newly accepted wake returns at once and saves the original beat, so the allowance cannot accumulate. A later wake still waits for the next eligible beat. The display schedule and interpolation use the actual simulation marker as before. [Waits](waits.md#the-beat-of-a-target-rate) describes how the game is held.
 
 ## Usual gap between frames
 

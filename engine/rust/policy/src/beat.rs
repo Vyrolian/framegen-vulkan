@@ -46,6 +46,48 @@ pub struct Beat {
     fifo_age: Option<u64>,
 }
 
+/// Time between the planned release and the game's simulation marker.
+/// Zeros keep the ordinary cutoff until a full window has been observed.
+#[derive(Default)]
+pub struct MarkerDelay {
+    step: u64,
+    recent: [u64; 8],
+    next: usize,
+}
+
+impl MarkerDelay {
+    /// Only an uncapped, non-FIFO source following the same grid can learn.
+    pub fn follow(&mut self, step: u64) {
+        if self.step != step {
+            *self = Self {
+                step,
+                ..Self::default()
+            };
+        }
+    }
+
+    pub fn observe(&mut self, release: Time, marker: Time) {
+        if self.step != 0 {
+            self.recent[self.next] = marker.since(release);
+            self.next = (self.next + 1) % self.recent.len();
+        }
+    }
+
+    fn extra(&self, step: u64) -> u64 {
+        if self.step != step {
+            return 0;
+        }
+        let (shortest, longest) = self
+            .recent
+            .iter()
+            .fold((u64::MAX, 0), |(lo, hi), &ns| (lo.min(ns), hi.max(ns)));
+        // Grid accepts markers up to step/8 late. The ordinary cutoff uses
+        // half that budget. Keep room for the slowest observed handoff and
+        // use at most half the smaller of the remaining room and common delay.
+        shortest.min((step / 16).saturating_sub(longest)) / 2
+    }
+}
+
 impl Beat {
     pub fn follow(&mut self, pace: Pace) {
         self.fifo_age = None;
@@ -98,6 +140,20 @@ impl Beat {
     /// frames, because starting later never lets a following frame start
     /// earlier.
     pub fn start(&mut self, now: Time) -> Time {
+        self.start_with_extra(now, 0)
+    }
+
+    /// A near miss may still fit the current slot. Never advance an on-time
+    /// start or change the ideal grid point saved for the following frame.
+    pub fn start_with_markers(&mut self, now: Time, markers: &MarkerDelay) -> Time {
+        let extra = match self.pace {
+            Some(Rhythm::Grid(p)) if p.least == 1 => markers.extra(p.step_ns),
+            _ => 0,
+        };
+        self.start_with_extra(now, extra)
+    }
+
+    fn start_with_extra(&mut self, now: Time, extra: u64) -> Time {
         let pace = match self.pace {
             None => return now,
             Some(Rhythm::Grid(pace)) => pace,
@@ -121,7 +177,7 @@ impl Beat {
             .map_or(Time::ZERO, |last| {
                 last + pace.least.max(1) * step - step / 2
             })
-            .max(now - step / 16);
+            .max(now - step / 16 - extra);
         // The next beat at or after `due`, on either side of the origin.
         let phase = pace.origin.ns() % step;
         let at = due + (phase + step - due.ns() % step) % step;

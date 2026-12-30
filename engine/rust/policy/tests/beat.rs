@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 use fgvk_policy::{
-    beat::{source_period, supports_cap, Beat, Pace},
+    beat::{source_period, supports_cap, Beat, MarkerDelay, Pace},
     resample::{Grid, Limits},
     Time,
 };
@@ -28,6 +28,87 @@ fn limits() -> Limits {
         whole: true,
         exact: true,
     }
+}
+
+#[test]
+fn a_near_miss_uses_the_current_slot_and_preserves_the_next_one() {
+    // Cyberpunk, 160 FPS. The simulation marker arrived 141–261 us
+    // after release over the preceding eight frames.
+    let step = 6_250_000;
+    let origin = at(1_000_000_000);
+    let mut delay = MarkerDelay::default();
+    delay.follow(step);
+    for ns in [
+        142_594, 244_721, 141_006, 260_857, 243_847, 160_692, 230_577, 236_643,
+    ] {
+        delay.observe(origin, origin + ns);
+    }
+    let mut beat = Beat::default();
+    beat.follow(Pace {
+        origin,
+        step_ns: step,
+        least: 1,
+    });
+    assert_eq!(beat.start_with_markers(origin, &delay), origin);
+    let ready = origin + step + step / 16 + 8_618;
+    let mut ordinary = beat;
+    assert_eq!(ordinary.start(ready).since(ready), 5_850_757);
+    assert_eq!(beat.start_with_markers(ready, &delay), ready);
+    let marker = ready + 199_043;
+    let mut grid = Grid::default();
+    let limits = Limits {
+        target: 160.0,
+        ..limits()
+    };
+    grid.source(origin, &limits);
+    let batch = grid.source(marker, &limits);
+    assert!(batch.real && batch.outputs() == 1);
+    assert_eq!(grid.beat(), Some(origin + step));
+    assert_eq!(beat.start_with_markers(marker, &delay), origin + 2 * step);
+}
+
+#[test]
+fn marker_allowance_needs_a_full_stable_window_and_never_accumulates() {
+    let origin = at(100 * STEP);
+    let mut delay = MarkerDelay::default();
+    delay.follow(STEP);
+    let mut beat = Beat::default();
+    beat.follow(pace(origin.ns(), 1));
+    let ordinary = STEP / 16;
+    let miss = origin + ordinary + 1;
+    for _ in 0..8 {
+        let mut trial = beat;
+        assert_eq!(trial.start_with_markers(miss, &delay), origin + STEP);
+        delay.observe(origin, origin + 200_000);
+    }
+    let mut trial = beat;
+    let outside = origin + ordinary + 100_001;
+    assert_eq!(trial.start_with_markers(outside, &delay), origin + STEP);
+    for i in 0..100 {
+        let now = origin + i * STEP + ordinary + 100_000;
+        assert_eq!(beat.start_with_markers(now, &delay), now);
+        // The same slot cannot be used twice.
+        let mut again = beat;
+        assert_eq!(
+            again.start_with_markers(now, &delay),
+            origin + (i + 1) * STEP
+        );
+    }
+    let mut capped = Beat::default();
+    capped.follow(pace(origin.ns(), 2));
+    assert_eq!(capped.start_with_markers(miss, &delay), origin + STEP);
+    delay.observe(origin, origin + ordinary);
+    let mut trial = Beat::default();
+    trial.follow(pace(origin.ns(), 1));
+    assert_eq!(trial.start_with_markers(miss, &delay), origin + STEP);
+    for _ in 0..8 {
+        delay.observe(origin, origin + 200_000);
+    }
+    delay.follow(STEP + 1);
+    delay.follow(STEP);
+    let mut fresh = Beat::default();
+    fresh.follow(pace(origin.ns(), 1));
+    assert_eq!(fresh.start_with_markers(miss, &delay), origin + STEP);
 }
 
 #[test]

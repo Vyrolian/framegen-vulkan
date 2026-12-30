@@ -4,6 +4,29 @@
 use super::*;
 use crate::proofs::{any_time, any_up_to};
 
+/// An extended cutoff leaves room for any observed handoff inside the
+/// resampler's step/8 window. It adds at most one sixty-fourth of a step.
+#[kani::proof]
+#[kani::solver(kissat)]
+#[kani::unwind(10)]
+fn marker_allowance_fits_the_sampling_window() {
+    let step = any_up_to(50_000_000);
+    kani::assume(step >= 1_000_000);
+    let delay = MarkerDelay {
+        step,
+        recent: kani::any(),
+        next: 0,
+    };
+    let extra = delay.extra(step);
+    assert!(extra <= step / 64);
+    if extra > 0 {
+        for sample in delay.recent {
+            assert!(sample >= 2 * extra && sample <= step / 16);
+            assert!(step / 16 + extra + sample <= step / 8);
+        }
+    }
+}
+
 /// A stall can only move future starts. The new origin is within this draw,
 /// and removes exactly the increase in the simulation-to-present span.
 #[kani::proof]

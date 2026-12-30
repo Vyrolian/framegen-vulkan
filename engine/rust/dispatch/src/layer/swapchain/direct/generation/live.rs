@@ -757,7 +757,7 @@ impl Live {
         let Some(limits) = limits else {
             self.grid = Grid::default();
             if let Some(link) = link {
-                link.follow(None);
+                link.follow(None, false);
             }
             return None;
         };
@@ -778,7 +778,7 @@ impl Live {
             if !supports_cap(user) {
                 // A single interval exceeds the beat's 250 ms budget.
                 // The ordinary source limiter handles these caps.
-                link.follow(None);
+                link.follow(None, false);
                 return Some(batch);
             }
             let step_ns = (1e9 / limits.target) as u64;
@@ -795,7 +795,8 @@ impl Live {
                     self.grid.resume_at(origin);
                 }
             } else {
-                link.follow(pace);
+                let learn = steady && !batch.restart && fifo_present.is_none() && user == 0;
+                link.follow(pace, learn);
             }
         }
         Some(if steady {
