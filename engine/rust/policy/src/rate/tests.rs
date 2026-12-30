@@ -315,6 +315,39 @@ fn driver_headroom_changes_only_the_reflex_request() {
 }
 
 #[test]
+fn fifo_keeps_a_lower_target_with_and_without_simulation_markers() {
+    let starts = Starts::default();
+    for exact in [false, true] {
+        let p = profile(160, 0);
+        let mut rate = Rate::new(p.resources.multiplier);
+        for i in 0..128 {
+            let now = 1_000_000_000 + i * 12_500_000;
+            let source = Source {
+                at: Time::from_ns(now),
+                admitted: Time::from_ns(now),
+                fifo: true,
+                marker: if exact { now } else { 0 },
+                ..Source::default()
+            };
+            let goal = rate.limit(
+                p,
+                Route::Whole,
+                source,
+                Some(&starts),
+                |_, _, _| {},
+                || Some(240.),
+            );
+            let batch = rate.resample(goal, Some(&starts)).unwrap();
+            assert_eq!(batch.step_ns, 6_250_000);
+            if i > 0 {
+                assert!(batch.real);
+                assert_eq!(batch.outputs(), 2);
+            }
+        }
+    }
+}
+
+#[test]
 fn refreshed_cap_and_grid_change_on_their_own_boundaries() {
     // At 170 Hz a manual limit of 82 takes three steps. At 120 Hz it takes two.
     let p = profile(170, 82);

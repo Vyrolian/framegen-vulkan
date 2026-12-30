@@ -30,10 +30,10 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
         GraceGain => ("Late wake allowance", "Use this share of the extra time left for a slightly late wake."),
         EvenSamples => ("Even interpolation", "When simulation follows the target clock, evenly space the motion between two real frames. Off uses measured sample positions."),
         Multiplier => ("Game rate divisor", "Without exact simulation markers, Auto finds a multiplier. A fixed choice sets the desired game cap to target divided by that number. Lower game limits still apply."),
-        Raise => ("Slow windows before raising", "How many consecutive slow measurement windows trigger a higher multiplier."),
-        Probe => ("Try a faster game rate", "After this long at a stable rate, test a lower multiplier. Off stops these tests."),
-        Ignore => ("Slow intervals ignored", "Exclude the slowest intervals from each 16-frame multiplier search window."),
-        Gain => ("Required FPS gain", "Reject a higher multiplier when it repeatedly delivers less than this share of its expected gain."),
+        Raise => ("Raise after", "Increase the divisor after this many consecutive groups of 16 game frame intervals fall short of the target."),
+        Probe => ("Retry lower divisor", "After this long at a stable rate, briefly relax the game cap to see if fewer generated frames suffice. Off stops these trials."),
+        Ignore => ("Ignore slowest", "Leave this many of the slowest intervals out of each group of 16 so brief hitches do not change the divisor."),
+        Gain => ("Required FPS gain", "Undo an increase if it repeatedly delivers less than this fraction of the expected gain in displayed FPS."),
         Tolerance => ("Cap tolerance", "Allow this much difference from the expected rate when testing a multiplier and recognizing a stable cap."),
         Short => ("Recent intervals", "Estimate the current sustainable rate over this many source intervals. Off skips the short average."),
         Long => ("Stable intervals", "Estimate a steady game rate over this many source intervals. Off disables matching the measured rate to the cap."),
@@ -99,7 +99,9 @@ fn label(rule: Rule, n: u8) -> String {
         Calm => format!("{} batches", 16 << n),
         Probe => format!("{n} s"),
         Tail | Blocked | ReflexPredict | ReflexLimit | EvenSamples | OwnWait => "On".into(),
-        Raise | Ignore => n.to_string(),
+        Raise if n == 1 => "1 group".into(),
+        Raise => format!("{n} groups"),
+        Ignore => frames(n),
     }
 }
 
@@ -174,7 +176,6 @@ fn fixed(ui: &mut Ui, t: &mut Tuning) {
 }
 
 fn simulation(ui: &mut Ui, t: &mut Tuning, capped: bool) {
-    row(ui, &mut t.rules, ReflexPredict);
     let predict = t.rules[ReflexPredict] != 0 && t.rules[Prediction] != 0 && !capped;
     if predict {
         super::hint(
@@ -220,8 +221,7 @@ fn simulation(ui: &mut Ui, t: &mut Tuning, capped: bool) {
 }
 
 const FIXED: &str = "Fixed spacing";
-const SIMULATION: &str = "Target FPS · simulation";
-
+const TARGET: &str = "Target FPS";
 const GROUPS: &[(&str, &[Rule])] = &[
     (
         FIXED,
@@ -249,17 +249,49 @@ const GROUPS: &[(&str, &[Rule])] = &[
             OwnWait,
         ],
     ),
-    (SIMULATION, &[Cutoff, LeadGain, GraceGain, EvenSamples]),
-    (
-        "Target FPS · rate selection",
-        &[Multiplier, Raise, Probe, Ignore, Gain, Tolerance],
-    ),
-    (
-        "Target FPS · source timing",
-        &[Short, Long, Lock, Carry, Blocked, Hitch],
-    ),
-    ("Target FPS · output timing", &[Tail, Calm, Reserve, Decay]),
+    (TARGET, &[ReflexPredict, Multiplier]),
 ];
+
+const EXPERT: &[(&str, &[Rule])] = &[
+    (
+        "Simulation",
+        &[ReflexLimit, Cutoff, LeadGain, GraceGain, EvenSamples],
+    ),
+    ("Automatic divisor", &[Raise, Probe, Ignore, Gain]),
+    (
+        "Source timing",
+        &[Tolerance, Short, Long, Lock, Carry, Blocked, Hitch],
+    ),
+    ("Output timing", &[Tail, Calm, Reserve, Decay]),
+];
+
+fn header(title: &str, changes: usize, open: bool) -> egui::CollapsingHeader {
+    let label = if changes == 0 {
+        title.to_owned()
+    } else {
+        format!("{title} · {changes} changed")
+    };
+    egui::CollapsingHeader::new(label)
+        .id_salt(title)
+        .default_open(open)
+}
+
+fn rows(ui: &mut Ui, t: &mut Tuning, members: &[Rule], capped: bool) {
+    for &rule in members {
+        if rule == ReflexLimit {
+            simulation(ui, t, capped);
+            continue;
+        }
+        let enabled = match rule {
+            IntervalSource => t.cadence_history != 0,
+            LeadGain => t.early_wake,
+            GraceGain => t.late_grace && t.rules[Cutoff] != 0,
+            Raise | Probe | Ignore | Gain => t.rules[Multiplier] == 0,
+            _ => true,
+        };
+        ui.add_enabled_ui(enabled, |ui| row(ui, &mut t.rules, rule));
+    }
+}
 
 fn group(
     ui: &mut Ui,
@@ -269,51 +301,44 @@ fn group(
     initially_open: bool,
     capped: bool,
 ) {
+    let changed = |keys: &[Rule]| {
+        keys.iter()
+            .filter(|&&key| t.rules[key] != key.spec().3)
+            .count()
+    };
     let d = Tuning::DEFAULT;
     let extra = match title {
         FIXED => {
             usize::from(t.cadence_history != d.cadence_history)
                 + usize::from(t.midpoint_history != d.midpoint_history)
         }
-        SIMULATION => {
+        TARGET => {
             usize::from(t.early_wake != d.early_wake)
                 + usize::from(t.late_grace != d.late_grace)
                 + usize::from(t.history != d.history)
                 + usize::from(t.headroom != d.headroom)
-                + usize::from(t.rules[ReflexPredict] != d.rules[ReflexPredict])
-                + usize::from(t.rules[ReflexLimit] != d.rules[ReflexLimit])
+                + EXPERT.iter().map(|(_, keys)| changed(keys)).sum::<usize>()
         }
         _ => 0,
     };
-    let changed = members
-        .iter()
-        .filter(|&&key| t.rules[key] != key.spec().3)
-        .count()
-        + extra;
-    let header = if changed == 0 {
-        title.to_owned()
-    } else {
-        format!("{title} · {changed} changed")
-    };
-    egui::CollapsingHeader::new(header)
-        .id_salt(title)
-        .default_open(initially_open)
-        .show(ui, |ui| {
-            match title {
-                FIXED => fixed(ui, t),
-                SIMULATION => simulation(ui, t, capped),
-                _ => {}
-            }
-            for &rule in members {
-                let enabled = match rule {
-                    IntervalSource => t.cadence_history != 0,
-                    LeadGain => t.early_wake,
-                    GraceGain => t.late_grace && t.rules[Cutoff] != 0,
-                    _ => true,
-                };
-                ui.add_enabled_ui(enabled, |ui| row(ui, &mut t.rules, rule));
-            }
-        });
+    header(title, changed(members) + extra, initially_open).show(ui, |ui| {
+        if title == FIXED {
+            fixed(ui, t);
+        }
+        rows(ui, t, members, capped);
+        if title == TARGET {
+            super::hint(
+                ui,
+                "The divisor applies when exact simulation timing is unavailable.",
+            );
+            header("Expert tuning", extra, initially_open).show(ui, |ui| {
+                for &(name, keys) in EXPERT {
+                    ui.strong(name);
+                    rows(ui, t, keys, capped);
+                }
+            });
+        }
+    });
 }
 
 pub(super) fn controls(ui: &mut Ui, t: &mut Tuning, capped: bool) {
@@ -388,8 +413,12 @@ mod tests {
             for name in fixed {
                 assert!((start..end).contains(&position(name)));
             }
-            let start = position("Target FPS · simulation · 10 changed");
-            let end = position("Target FPS · rate selection · 6 changed");
+            let target = position("Target FPS · 26 changed");
+            let start = position("Expert tuning · 24 changed");
+            for name in ["FGVK controls Reflex sleep", "Game rate divisor"] {
+                assert!((target..start).contains(&position(name)));
+            }
+            let end = position("Automatic divisor");
             for name in simulation {
                 assert!((start..end).contains(&position(name)));
             }

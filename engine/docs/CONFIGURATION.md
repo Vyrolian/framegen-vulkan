@@ -80,7 +80,11 @@ Under **Advanced → Manual pacing**, expand a group to adjust its [individual c
 
 **Frame interval source** defaults to **G1**, the first generated frame. **Real** measures the end of each source copy on the GPU. It requires frame interval history, generation on the game queue and IMMEDIATE or MAILBOX output. FGVK still waits for each generated frame before showing it. If timestamps are unavailable it uses the usual worker observations.
 
-Under **Target FPS · simulation**, **Compensate for simulation start delay** shortens a long wait after missing a slot to allow time for the game to begin simulation. **Allow extra time for late wakes** lets the game continue immediately just past the normal cutoff when recent simulation starts leave enough room. Both use **Wake history** and require exact simulation markers, no game FPS limit and a non-FIFO output.
+**Target FPS** groups two choices. **FGVK controls Reflex sleep** selects who times the game's wake. **Game rate divisor** applies when exact simulation timing is missing. Auto picks the lowest multiplier that can sustain the target. A manual divisor of 2× at 160 FPS aims for 80 game FPS, subject to your game FPS limit. Expand **Expert tuning** for the timing controls and automatic search settings.
+
+With VSync enabled, the requested target still applies up to the detected refresh rate. On a fixed 240 Hz display, 120 FPS can use every second refresh. At 160 FPS the requested 6.25 ms interval spans one and a half refreshes, so the display may alternate between one and two refreshes per frame.
+
+Under **Expert tuning → Simulation**, **Compensate for simulation start delay** shortens a long wait after missing a slot to allow time for the game to begin simulation. **Allow extra time for late wakes** lets the game continue immediately just past the normal cutoff when recent simulation starts leave enough room. Both use **Wake history** and require exact simulation markers, no game FPS limit and a non-FIFO output.
 
 **FGVK controls Reflex sleep** defaults to On. With GPU prediction enabled, eligible uncapped Target FPS sessions use FGVK’s predicted wake time. Turn it off to leave the sleep to NVIDIA. **FGVK driver cap** and **Reflex headroom** apply only while NVIDIA controls sleep. The panel dims both when the profile selects FGVK timing and dims headroom whenever the additional driver cap is off. Saved driver settings remain available for fallback. Headroom raises the driver cap by the selected percentage while the display target stays the same.
 

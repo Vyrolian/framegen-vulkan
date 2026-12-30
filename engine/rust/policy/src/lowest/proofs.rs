@@ -9,10 +9,10 @@ use crate::proofs::{any_time, any_up_to};
 fn any_mean(_: &mut [u64; WINDOW], _: u8) -> f64 {
     kani::any()
 }
-fn any_measured(_: f64, _: f64, _: usize) -> (f64, f64) {
-    kani::any()
+fn any_required(_: f64, _: f64, _: u8) -> Option<usize> {
+    kani::any::<bool>().then(any_multiplier)
 }
-fn any_verdict(_: &Raise, _: usize, _: f64, _: f64, _: u8) -> bool {
+fn any_threshold(_: f64, _: usize, _: usize, _: f64, _: u8) -> f64 {
     kani::any()
 }
 
@@ -27,10 +27,16 @@ impl Lowest {
             multiplier,
             target,
             previous: Some(Time::ZERO),
-            settling: false,
-            probing: true,
+            phase: Phase::Probe,
             ..Self::default()
         }
+    }
+}
+
+fn pending(phase: Phase) -> Option<Raise> {
+    match phase {
+        Phase::Check(raise) | Phase::Settle(Some(raise)) => Some(raise),
+        _ => None,
     }
 }
 
@@ -39,8 +45,7 @@ fn fine(l: &Lowest) -> bool {
         && l.count < WINDOW
         && (LEAST..=l.multiplier).contains(&l.cap_multiplier())
         && (PATIENCE..=LONGEST).contains(&l.refusal)
-        && l.raise
-            .as_ref()
+        && pending(l.phase)
             .is_none_or(|r| (LEAST..=MOST).contains(&r.from) && (1..=PROOF).contains(&r.windows))
 }
 
@@ -49,31 +54,34 @@ fn fine(l: &Lowest) -> bool {
 #[kani::solver(kissat)]
 #[kani::unwind(7)]
 #[kani::stub(usual, any_mean)]
-#[kani::stub(measured, any_measured)]
-#[kani::stub(Raise::disappoints, any_verdict)]
+#[kani::stub(required, any_required)]
+#[kani::stub(required_fps, any_threshold)]
 fn the_multiplier_stays_between_two_and_five() {
+    let raise = Raise {
+        from: any_multiplier(),
+        minimum_fps: kani::any(),
+        windows: any_up_to(PROOF.into()) as u8,
+        failed: kani::any(),
+    };
     let mut lowest = Lowest {
         multiplier: any_multiplier(),
         target: any_up_to(1000) as f64,
         previous: kani::any::<bool>().then(any_time),
         intervals: [1; WINDOW],
         count: any_up_to(WINDOW as u64 - 1) as usize,
-        settling: kani::any(),
+        phase: match any_up_to(3) {
+            0 => Phase::Settle(kani::any::<bool>().then_some(raise)),
+            1 => Phase::Track(kani::any()),
+            2 => Phase::Probe,
+            _ => Phase::Check(raise),
+        },
         since: any_time(),
-        probing: kani::any(),
-        raise: kani::any::<bool>().then(|| Raise {
-            from: any_multiplier(),
-            rate: any_up_to(1 << 32) as f64,
-            windows: any_up_to(PROOF.into()) as u8,
-            failed: kani::any(),
-        }),
-        short: kani::any(),
         refused: any_time(),
         refusal: any_up_to(LONGEST),
     };
     kani::assume(fine(&lowest));
     let before = lowest.multiplier;
-    let from = lowest.raise.as_ref().map(|r| r.from);
+    let from = pending(lowest.phase).map(|r| r.from);
     let old_target = lowest.target;
     let target = 1.0 + any_up_to(999) as f64;
     let user = any_up_to(1000) as u32;

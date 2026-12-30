@@ -84,43 +84,24 @@ For the [multiplier search](#lowest-multiplier-for-a-target), the minimum is `ma
 
 ### Lowest multiplier for a target
 
-`Lowest` finds the smallest multiplier that still reaches the target, because fewer generated outputs mean more real frames. A cap hides how fast the game could run, so the only way to learn that a lower multiplier would do is to try it.
+Without exact simulation markers, `Lowest` selects the lowest multiplier that can sustain the target. Its default range is 2× to 5×, subject to the [minimum divisor](#even-real-frame-spacing). A manual choice skips the search and respects that minimum. With exact markers the simulation clock decides how many outputs to schedule.
 
-The search uses 2 to 5 outputs per source and measures 16 intervals at a time. Allow one percent extra to match the held-cap tolerance. Define `budget(m) = m + m / 100` in floating point. `SHORT = 5` windows, `HITCHES = 2`, `PAUSE = 250 ms`, `CHECK = 3 s`, `PATIENCE = 5 s`, `LONGEST = 80 s`, `PROOF = 4` windows.
-
-Keep the current multiplier `m` (initially 2), `since`, the window, `settling` (initially true), `probing`, an optional `raise`, `short` (consecutive windows that fell short), `refused` (no raise before this time) and `refusal` (initially `PATIENCE`). A probe is viable when `m` exceeds the minimum. Cancel any probe that has become impossible.
-
-Call `source_capped(now, target, user)` once per source while a fixed multiplier serves the target.
-
-1. A target change or a multiplier below the minimum resets `raise`, `refused` and `refusal`. For a lower target choose the smallest multiplier from 2 through `m` that can still cover it at the old capped source rate. Otherwise keep `m`. Call `change` with the result raised to at least the minimum. `change(m)` sets the multiplier and `since = now`, empties the window, clears `probing` and `short`, and sets `settling`.
-2. An interval of zero or longer than `PAUSE` empties the window, cancels the probe and ends the step. The first source does the same.
-3. Collect the interval. Continue only when 16 are there, then empty the window. If `settling`, clear it and end the step, since that window still holds frames from before the change.
-4. Sort the window and take the mean of the 14 shortest intervals. The longest two say more about loading than about speed.
+The search makes one estimate per group of 16 source intervals. Drop the two longest by default and take the mean of the rest. The required divisor is the first integer from 2 through 5 whose budget covers the measured load. If even 5× falls short, keep that distinction when evaluating a change.
 
 ```text
-needed = mean * target / 1e9          outputs that one source has to bring
-rate   = m * 1e9 / mean               outputs per second at this multiplier
-short  = needed > budget(m)
+load = mean_ns * target / 1e9
+budget(m) = m + m * tolerance / 1000     (default tolerance 10, or 1%)
+output_fps = m * 1e9 / mean_ns
 ```
 
-5. After a probe, clear `probing` and set `since = now`. If `needed <= budget(m - 1)`, call `change(m - 1)`, clear `settling`, and immediately probe again if viable. End the step on success. A failed trial keeps the existing multiplier. A `raise` under evaluation has to earn at least half of what the added outputs alone would bring.
+The search is in one of four phases.
 
-```text
-promised = raise.rate * m / raise.from
-fails    = short and rate < (raise.rate + min(promised, target)) / 2
-if fails and the window before also failed:
-    refused = now + refusal;  refusal = min(2 * refusal, LONGEST)
-    change(max(raise.from, minimum)) and end the step
-raise.failed = fails;  raise.windows -= 1
-if raise.windows > 0 or fails: keep at least one window left; end the step
-forget the raise;  refusal = PATIENCE
-```
+- **Settle.** Start at 2× or the minimum if higher. Discard the first group after startup, a target change or a change of divisor, except after a successful faster-cap trial. Then check a pending increase or begin tracking.
+- **Track.** Count consecutive groups that need a higher divisor. After five by default, jump directly to the required divisor, at most 5×, provided the retry delay has expired. Save the previous divisor and the minimum acceptable output rate, then settle. A group that meets the target clears the count. If a smaller divisor is allowed and the current one has held for three seconds by default, try the faster cap. A zero retry interval disables these trials.
+- **Probe.** For one group use `m - 1` for the source cap and admission correction. Keep the output plan at `m` so it can still supply frames if the game stays slow. If the measured load fits the smaller divisor, accept it and immediately try one more step down if allowed. Otherwise keep the divisor and evaluate the group as in Track. A trial restarts the retry timer.
+- **Check.** A higher divisor can slow a game that waits for its previous output. Before raising from `a` to `b`, compute the possible rate as `min(target, old_fps * b / a)`. The minimum acceptable rate is halfway from the old rate to that rate by default. If two consecutive groups fall short of both the target budget and the minimum gain, return to the previous divisor and settle. Delay another increase by five seconds, doubling after repeated failures up to 80 seconds. After four groups, extend the check while the last group failed. On acceptance reset the delay to five seconds and use the final group to resume tracking.
 
-6. Count consecutive short windows in `short` (reset by a window that is not short).
-7. Raise the multiplier after five short windows if `m < 5` and `now >= refused`. Use the first higher multiplier satisfying `needed <= budget(multiplier)`, or 5. Remember `raise = (from m, rate, windows = PROOF, failed = false)`.
-8. In a window that meets the rate, start a viable probe if `m > 2` and at least `CHECK` has passed since `since`. While probing, divide the target by `m - 1` for the source cap and admission correction. The plan retains capacity for `m + 1` outputs up to the normal limit. Only the worker path with target resampling relaxes the cap.
-
-Why a raise has to prove itself: a game that waits for the very frame it presented slows down with every output in between. There a higher multiplier costs game frames and adds few outputs.
+A missing, zero or over-250 ms interval clears the partial group and cancels an active probe. Cancel a probe immediately if the game cap rules it out. A change of target or a new minimum above the current divisor restarts the search at the current divisor clamped to the minimum, clearing any pending check and retry delay. A lower target can immediately choose the smallest allowed divisor that sustains it at the old capped game rate.
 
 ## Fixed plans
 
