@@ -176,7 +176,6 @@ pub struct Profile {
     pub base_fps_cap: i64,
     /// Outputs per second, or zero for the fixed multiplier.
     pub target: i64,
-    pub steady_real_frames: bool,
     /// What Target FPS returns to when it is chosen again.
     pub last_target: i64,
     pub performance_mode: bool,
@@ -411,16 +410,6 @@ impl Config {
         }
         self.edit_profile(key, |table| {
             set_value(table, "target_output_fps", Value::from(value));
-        })
-    }
-
-    pub fn set_steady_real_frames(
-        &mut self,
-        key: &ProfileKey,
-        enabled: bool,
-    ) -> Result<(), String> {
-        self.edit_profile(key, |table| {
-            set_value(table, "steady_real_frames", Value::from(enabled));
         })
     }
 
@@ -671,10 +660,6 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
         flow_scale: float_or(table, "flow_scale", DEFAULT_FLOW_SCALE),
         base_fps_cap: int_or(table, "base_fps_cap", 0),
         target: int_or(table, "target_output_fps", 0),
-        steady_real_frames: table
-            .get("steady_real_frames")
-            .and_then(Item::as_bool)
-            .unwrap_or(true),
         last_target: Some(int_or(table, LAST_TARGET, DEFAULT_TARGET))
             .filter(|last| TARGET_RANGE.contains(last))
             .unwrap_or(DEFAULT_TARGET),
@@ -1371,22 +1356,19 @@ mod tests {
     }
 
     #[test]
-    fn steady_real_frames_defaults_on_and_opt_out_survives_mode_changes() {
-        let path = temp_dir("steady-real").join(FILE_NAME);
-        fs::write(&path, "version=2\n[[profile]]\nname='A'\n[[profile]]\nname='B'\ntarget_output_fps=170\nbase_fps_cap=80\n").unwrap();
+    fn target_mode_keeps_the_game_limit_without_a_spacing_setting() {
+        let path = temp_dir("target-limit").join(FILE_NAME);
+        fs::write(&path, "version=2\n[[profile]]\nname='A'\nbase_fps_cap=80\n").unwrap();
         let mut config = Config::open(Ok(path.clone()));
-        assert!(ready(&config).profiles.iter().all(|p| p.steady_real_frames));
-        let b = key(1, "B");
-        config.set_steady_real_frames(&b, false).unwrap();
-        config.set_output_mode(&b, Mode::Fixed(2), 0).unwrap();
-        config.set_output_mode(&b, Mode::Fixed(2), 170).unwrap();
-        let stored = ready(&Config::open(Ok(path)));
-        assert!(stored.profiles[0].steady_real_frames);
-        assert!(!stored.profiles[1].steady_real_frames);
-        assert_eq!(stored.profiles[1].target, 170);
-        assert_eq!(stored.profiles[1].base_fps_cap, 80);
-        config.set_steady_real_frames(&b, true).unwrap();
-        assert!(ready(&config).profiles[1].steady_real_frames);
+        config
+            .set_output_mode(&key(0, "A"), Mode::Fixed(2), 170)
+            .unwrap();
+        let stored = ready(&Config::open(Ok(path.clone())));
+        assert_eq!(stored.profiles[0].target, 170);
+        assert_eq!(stored.profiles[0].base_fps_cap, 80);
+        assert!(!fs::read_to_string(path)
+            .unwrap()
+            .contains("steady_real_frames"));
     }
 
     #[test]

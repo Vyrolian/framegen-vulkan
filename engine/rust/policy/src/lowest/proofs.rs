@@ -62,16 +62,11 @@ fn the_multiplier_stays_between_two_and_five() {
     let from = lowest.raise.as_ref().map(|r| r.from);
     let old_target = lowest.target;
     let target = 1.0 + any_up_to(999) as f64;
-    let steady = kani::any();
     let user = any_up_to(1000) as u32;
-    let got = lowest.source_with_spacing(any_time(), target, user, steady);
+    let got = lowest.source_capped(any_time(), target, user);
     assert!(fine(&lowest) && got == lowest.multiplier);
     // Only lowering the target or reverting a failed raise can jump down.
-    let minimum = if steady {
-        whole_divisor(target, user).unwrap_or(MOST).max(LEAST)
-    } else {
-        LEAST
-    };
+    let minimum = whole_divisor(target, user).unwrap_or(MOST).max(LEAST);
     assert!(lowest.cap_multiplier() >= minimum);
     assert!(
         got >= before - 1 || from.is_some_and(|m| m.max(minimum) == got) || target < old_target

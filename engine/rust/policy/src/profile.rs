@@ -139,7 +139,6 @@ pub struct Profile<'a> {
     pub resources: Resources,
     pub enabled: bool,
     pub base_fps_cap: u32,
-    pub steady_real_frames: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -232,7 +231,6 @@ impl<'a> Profile<'a> {
             resources: projected.runtime.resources,
             enabled: next.enabled,
             base_fps_cap: next.base_fps_cap,
-            steady_real_frames: next.steady_real_frames,
         };
         let old = self.key();
         let new = applied.key();

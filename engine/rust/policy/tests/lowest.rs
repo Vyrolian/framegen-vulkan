@@ -48,12 +48,7 @@ fn a_manual_limit_cannot_trigger_repeated_impossible_probes_or_free_frames() {
             let c = cap.step(user, output, true, || None);
             let release = clock.schedule(now, c.fps, c.change).return_ns;
             if now > 3_000_000_000 {
-                let expected = if user == 80 { 2 } else { 3 };
-                assert_eq!(
-                    (m, output.per_source),
-                    (expected, expected),
-                    "{target}/{user}"
-                );
+                assert_eq!((m, output.per_source), (3, 3), "{target}/{user}");
             }
             if last > 0 {
                 assert!(release - last >= (SECOND / f64::from(user)) as u64 - 1);
@@ -87,7 +82,7 @@ fn steady_spacing_keeps_the_requested_output_rate_and_complies_with_the_cap() {
         let mut t = Time::ZERO;
         let mut total = 0;
         for i in 0..1001 {
-            let divisor = lowest.source_with_spacing(t, target, user, true);
+            let divisor = lowest.source_capped(t, target, user);
             assert_eq!(divisor, m);
             assert_eq!(lowest.cap_multiplier(), m);
             let fps = cap
@@ -130,18 +125,18 @@ fn steady_spacing_keeps_the_requested_output_rate_and_complies_with_the_cap() {
 
 #[test]
 fn steady_spacing_learns_the_load_and_recovers_without_a_manual_limit() {
-    for steady in [false, true] {
+    for speed in [80.0_f64, 82.0, 83.0] {
         let mut lowest = Lowest::default();
         let mut now = Time::ZERO;
         for frame in 0..2000 {
-            let m = lowest.source_with_spacing(now, 170., 0, steady);
+            let m = lowest.source(now, 170.);
             if (200..1000).contains(&frame) {
-                assert_eq!(m, if steady { 3 } else { 2 });
+                assert_eq!(m, 3);
             }
             if frame >= 1400 {
                 assert_eq!(m, 2);
             }
-            let speed: f64 = if frame < 1000 { 80. } else { 130. };
+            let speed = if frame < 1000 { speed } else { 130. };
             now = now + (SECOND / speed.min(170. / lowest.cap_multiplier() as f64)) as u64;
         }
     }
@@ -202,8 +197,8 @@ fn recovery_after_a_long_heavy_scene_does_not_depend_on_the_last_trial() {
 }
 
 #[test]
-fn occasional_extra_outputs_preserve_a_fast_source_and_a_lower_target_takes_effect_now() {
-    for speed in [80.0, 79.9] {
+fn small_cap_errors_preserve_a_fast_source_and_a_lower_target_takes_effect_now() {
+    for speed in [85.0, 84.5] {
         assert_eq!(share(&play(|_| speed, 170.0, 60.0), 0.0, 2), 1.0);
     }
     let mut lowest = Lowest::default();
@@ -277,7 +272,7 @@ fn a_raise_has_time_to_settle() {
 /// only once that is certain.
 #[test]
 fn a_cap_that_is_almost_met_holds() {
-    for (fps, usual) in [(74.0, 4), (78.0, 3)] {
+    for (fps, usual) in [(74.0, 4), (78.0, 4), (79.5, 3)] {
         let mut lowest = Lowest::default();
         let (mut now, mut seen) = (SECOND, Vec::new());
         while now < 121.0 * SECOND {

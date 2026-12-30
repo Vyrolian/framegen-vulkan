@@ -62,7 +62,7 @@ The multiplier is fixed at 2 to 5 without a target. With a target it follows fro
 | Situation | Outputs per source | Source cap |
 | --- | --- | --- |
 | No target | The profile's multiplier | Display rate ÷ multiplier, or the user's lower cap |
-| Target, and the game uses the Reflex sleep call | 1 to 5 | Target divided by the [whole divisor](#even-real-frame-spacing) by default. If disabled or no divisor fits, a lower user cap between whole divisors has its own [source period](#the-beat). |
+| Target, and the game uses the Reflex sleep call | 1 to 5 | Target divided by the [whole divisor](#even-real-frame-spacing). If no divisor fits, respect the user cap as described under [the beat](#the-beat). |
 | Target, without that call | [The lowest multiplier](#lowest-multiplier-for-a-target) that reaches it, 2 to 5 | Target ÷ multiplier, or the next faster cap during a trial, subject to the user limit |
 | Target, and `FGVK_TARGET_GRID=1` | As many as the grid needs | Target rate |
 
@@ -70,25 +70,25 @@ In all four rows the target is first limited to the known refresh rate.
 
 ### Even real-frame spacing
 
-By default, `steady_real_frames` keeps the target and favors a whole number of outputs per real frame. Fixed multiplier mode and the explicit `FGVK_TARGET_GRID=1` override ignore this choice. At a target of 170 with a user limit of 80, the smallest whole multiplier that can supply the target is 3. The cap becomes 170 ÷ 3. Any game or GPU stall can still change individual intervals.
+Target FPS keeps the target and favors a whole number of outputs per real frame. At a target of 170 with a user limit of 82, the smallest whole multiplier that can supply the target is 3. The cap becomes 170 ÷ 3. Any game or GPU stall can still change individual intervals. Fixed multipliers and the explicit `FGVK_TARGET_GRID=1` override have their own rules.
 
-Find the first `d` from 1 to 5 with `target <= user * (1 + target/1e9) * d`. The extra nanosecond accounts for refresh period rounding. An unset user limit gives 1. With exact Reflex starts, use `d` as the cap divisor and stay on the output beat. If no divisor fits, retain the independent user period and respect the five-output limit.
+Find the first `d` from 1 to 5 with `target <= user * (1 + target/1e9) * d`. The extra nanosecond accounts for refresh period rounding. An unset user limit gives 1. With exact Reflex starts, use `d` as the cap divisor and stay on the output beat. If no divisor fits, keep the user limit and respect the five-output limit.
 
-When a late Reflex start would produce only generated outputs, steady mode uses the last of those slots for the real frame and divides the preceding samples evenly. The output count, times and phase of the next beat stay unchanged. A source without a slot stays history only.
+When a divisor fits and a late Reflex start would produce only generated outputs, use the last of those slots for the real frame and divide the preceding samples evenly. The output count, times and phase of the next beat stay unchanged. A source without a slot stays history only.
 
-For the [multiplier search](#lowest-multiplier-for-a-target), the minimum is `max(2, d)` or 5 when no divisor fits. Immediately raise a multiplier below this minimum. Enforce the minimum after a target change, a failed raise and during trials. For a candidate `m`, use `MORE = m / 100` in place of `3/16` to match the one percent held-cap band. The whole-output clock still fills individual slow intervals and uses the existing recovery and timeout rules.
+For the [multiplier search](#lowest-multiplier-for-a-target), the minimum is `max(2, d)` or 5 when no divisor fits. Immediately raise a multiplier below this minimum. Enforce the minimum after a target change, a failed raise and during trials. The whole-output clock still fills individual slow intervals and uses the existing recovery and timeout rules.
 
 ### Lowest multiplier for a target
 
 `Lowest` finds the smallest multiplier that still reaches the target, because fewer generated outputs mean more real frames. A cap hides how fast the game could run, so the only way to learn that a lower multiplier would do is to try it.
 
-The search uses 2 to 5 outputs per source and measures 16 intervals at a time. Allow three extra outputs per window on average (`MORE = 3/16`). For example, 80 game frames can supply 170 outputs with ten triples and seventy pairs. Real frames can then be two or three slots apart. `SHORT = 5` windows, `HITCHES = 2`, `PAUSE = 250 ms`, `CHECK = 3 s`, `PATIENCE = 5 s`, `LONGEST = 80 s`, `PROOF = 4` windows.
+The search uses 2 to 5 outputs per source and measures 16 intervals at a time. Allow one percent extra to match the held-cap tolerance. Define `budget(m) = m + m / 100` in floating point. `SHORT = 5` windows, `HITCHES = 2`, `PAUSE = 250 ms`, `CHECK = 3 s`, `PATIENCE = 5 s`, `LONGEST = 80 s`, `PROOF = 4` windows.
 
-Keep the current multiplier `m` (initially 2), `since`, the window, `settling` (initially true), `probing`, an optional `raise`, `short` (consecutive windows that fell short), `refused` (no raise before this time) and `refusal` (initially `PATIENCE`). A probe is viable if there is no user limit or `target <= user * (m - 1 + MORE)`. Cancel any probe that has become impossible.
+Keep the current multiplier `m` (initially 2), `since`, the window, `settling` (initially true), `probing`, an optional `raise`, `short` (consecutive windows that fell short), `refused` (no raise before this time) and `refusal` (initially `PATIENCE`). A probe is viable when `m` exceeds the minimum. Cancel any probe that has become impossible.
 
 Call `source_capped(now, target, user)` once per source while a fixed multiplier serves the target.
 
-1. A target change resets `raise`, `refused` and `refusal`. For a lower target choose the smallest multiplier from 2 through `m` that can still cover it at the old capped source rate. Otherwise keep `m`. Call `change` with the result. `change(m)` sets the multiplier and `since = now`, empties the window, clears `probing` and `short`, and sets `settling`.
+1. A target change or a multiplier below the minimum resets `raise`, `refused` and `refusal`. For a lower target choose the smallest multiplier from 2 through `m` that can still cover it at the old capped source rate. Otherwise keep `m`. Call `change` with the result raised to at least the minimum. `change(m)` sets the multiplier and `since = now`, empties the window, clears `probing` and `short`, and sets `settling`.
 2. An interval of zero or longer than `PAUSE` empties the window, cancels the probe and ends the step. The first source does the same.
 3. Collect the interval. Continue only when 16 are there, then empty the window. If `settling`, clear it and end the step, since that window still holds frames from before the change.
 4. Sort the window and take the mean of the 14 shortest intervals. The longest two say more about loading than about speed.
@@ -96,24 +96,24 @@ Call `source_capped(now, target, user)` once per source while a fixed multiplier
 ```text
 needed = mean * target / 1e9          outputs that one source has to bring
 rate   = m * 1e9 / mean               outputs per second at this multiplier
-short  = needed > m + MORE
+short  = needed > budget(m)
 ```
 
-5. After a probe, clear `probing` and set `since = now`. If `needed <= m - 1 + MORE`, call `change(m - 1)`, clear `settling`, and immediately probe again if `m > 2` and viable. End the step on success. A failed trial keeps the existing multiplier. A `raise` under evaluation has to earn at least half of what the added outputs alone would bring.
+5. After a probe, clear `probing` and set `since = now`. If `needed <= budget(m - 1)`, call `change(m - 1)`, clear `settling`, and immediately probe again if viable. End the step on success. A failed trial keeps the existing multiplier. A `raise` under evaluation has to earn at least half of what the added outputs alone would bring.
 
 ```text
 promised = raise.rate * m / raise.from
 fails    = short and rate < (raise.rate + min(promised, target)) / 2
 if fails and the window before also failed:
     refused = now + refusal;  refusal = min(2 * refusal, LONGEST)
-    change(raise.from); end the step
+    change(max(raise.from, minimum)) and end the step
 raise.failed = fails;  raise.windows -= 1
 if raise.windows > 0 or fails: keep at least one window left; end the step
 forget the raise;  refusal = PATIENCE
 ```
 
 6. Count consecutive short windows in `short` (reset by a window that is not short).
-7. Raise the multiplier after five short windows if `m < 5` and `now >= refused`. Use the first higher multiplier satisfying `needed <= multiplier + MORE`, or 5. Remember `raise = (from m, rate, windows = PROOF, failed = false)`.
+7. Raise the multiplier after five short windows if `m < 5` and `now >= refused`. Use the first higher multiplier satisfying `needed <= budget(multiplier)`, or 5. Remember `raise = (from m, rate, windows = PROOF, failed = false)`.
 8. In a window that meets the rate, start a viable probe if `m > 2` and at least `CHECK` has passed since `since`. While probing, divide the target by `m - 1` for the source cap and admission correction. The plan retains capacity for `m + 1` outputs up to the normal limit. Only the worker path with target resampling relaxes the cap.
 
 Why a raise has to prove itself: a game that waits for the very frame it presented slows down with every output in between. There a higher multiplier costs game frames and adds few outputs.
@@ -243,7 +243,7 @@ If the outputs of a batch were not shown as planned (recovery, warm-up, a refuse
 
 ### The beat
 
-Normally the Reflex beat aligns game starts with the output grid. A manual limit of 1 to 3 FPS exceeds the 250 ms beat budget, so it leaves the normal limiter in charge. For a lower user cap that does not divide the effective target exactly, unless [even spacing](#even-real-frame-spacing) selects a whole divisor, pace known starts at `ceil(1e9 / cap)` nanoseconds instead. The first start without a prior beat is immediate. Later starts use the greater of now and the previous start plus this period. A late start therefore does not miss a whole extra period. Use [whole outputs](#whole-multiples) to fill the display slots.
+Normally the Reflex beat aligns game starts with the output grid. A manual limit of 1 to 3 FPS exceeds the 250 ms beat budget, so it leaves the normal limiter in charge. If no [whole divisor](#even-real-frame-spacing) fits and the user cap does not divide the effective target exactly, pace known starts at `ceil(1e9 / cap)` nanoseconds instead. The first start without a prior beat is immediate. Later starts use the greater of now and the previous start plus this period. A late start therefore does not miss a whole extra period. Use [whole outputs](#whole-multiples) to fill the display slots.
 
 For all other sources with an active Reflex beat, publish the following schedule.
 

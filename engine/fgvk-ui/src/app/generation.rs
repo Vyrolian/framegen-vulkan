@@ -71,7 +71,7 @@ impl App {
         }
         hint(
             ui,
-            "Generates only as many frames as this needs, up to 5x. Needs in-game VSync off. Applies while the game is running.",
+            "Favors even spacing up to 5×. This can lower game FPS and add latency. Turn off in-game VSync. Applies live.",
         );
     }
 
@@ -246,29 +246,6 @@ impl App {
         hint(
             ui,
             "Requests half precision on supported GPUs. Speed depends on the model and GPU. Off uses FP32. Restart the game to apply.",
-        );
-    }
-
-    pub(super) fn advanced_options(&mut self, ui: &mut Ui, profile: &Profile) {
-        let active = profile.target > 0 && profile.mode != Mode::Off;
-        let mut steady = profile.steady_real_frames;
-        if ui
-            .add_enabled(
-                active,
-                egui::Checkbox::new(&mut steady, "Even real-frame spacing"),
-            )
-            .changed()
-        {
-            let result = self.config.set_steady_real_frames(&profile.key, steady);
-            self.report(result);
-        }
-        hint(
-            ui,
-            if active {
-                "Favors a whole multiplier at the selected target. Turn off to favor higher game FPS and lower latency. Applies live."
-            } else {
-                "Select Target FPS to adjust real-frame spacing."
-            },
         );
     }
 

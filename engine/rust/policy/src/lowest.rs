@@ -15,9 +15,6 @@ const LEAST: usize = 2;
 /// Outputs per source that the models can make.
 pub const MOST: usize = 5;
 const WINDOW: usize = 16;
-/// Outputs that a source may need beyond the multiplier. Until the next
-/// multiplier is due, some sources get one more.
-const MORE: f64 = 3.0 / WINDOW as f64;
 
 /// Smallest whole divisor that respects a manual source limit. Two reports
 /// of the same refresh can differ by a nanosecond. Do not select an extra
@@ -29,6 +26,7 @@ pub fn whole_divisor(target: f64, user: u32) -> Option<usize> {
     let per_step = f64::from(user) * (1.0 + target / 1e9);
     (1..=MOST).find(|&m| target <= per_step * m as f64)
 }
+
 /// Windows in a row that must fall short. A hitch must not cap the game lower
 /// for seconds.
 const SHORT: u8 = 5;
@@ -138,29 +136,12 @@ impl Lowest {
     }
 
     pub fn source_capped(&mut self, now: Time, target: f64, user: u32) -> usize {
-        self.source_with_spacing(now, target, user, false)
-    }
-
-    pub fn source_with_spacing(
-        &mut self,
-        now: Time,
-        target: f64,
-        user: u32,
-        steady: bool,
-    ) -> usize {
-        let minimum = if steady {
-            whole_divisor(target, user).unwrap_or(MOST).max(LEAST)
-        } else {
-            LEAST
-        };
+        let minimum = whole_divisor(target, user).unwrap_or(MOST).max(LEAST);
         // The whole-output clock already follows a cap within one percent.
-        // Outside that band, favor a larger multiplier in steady mode.
-        let budget = |m: usize| m as f64 + if steady { m as f64 / 100. } else { MORE };
-        let viable =
-            |m: usize| m > minimum && (user == 0 || target <= f64::from(user) * budget(m - 1));
+        let budget = |m: usize| m as f64 + m as f64 / 100.;
         // A manual limit may rule out the lower multiplier on its own.
         // Respect changes to that limit during a trial as well.
-        if self.probing && !viable(self.multiplier) {
+        if self.multiplier <= minimum {
             self.probing = false;
         }
         if self.target != target || self.multiplier < minimum {
@@ -200,7 +181,7 @@ impl Lowest {
             if needed <= budget(self.multiplier - 1) {
                 self.change(now, self.multiplier - 1);
                 // Continue down as soon as the faster source proves itself.
-                self.probing = self.multiplier > LEAST && viable(self.multiplier);
+                self.probing = self.multiplier > minimum;
                 self.settling = false;
                 return self.multiplier;
             }
@@ -241,10 +222,7 @@ impl Lowest {
                 });
                 self.change(now, next.unwrap_or(MOST));
             }
-        } else if self.multiplier > LEAST
-            && now.since(self.since) >= CHECK
-            && viable(self.multiplier)
-        {
+        } else if self.multiplier > minimum && now.since(self.since) >= CHECK {
             self.probing = true;
         }
         self.multiplier

@@ -60,7 +60,7 @@ Typed values apply when you press Enter or leave the field. Sliders apply when y
 
 **Target FPS** (`target_output_fps`) sets the requested output rate. Reflex games can start on the output grid. Other games use a source cap and adjust the multiplier as the load changes. Set the target at or below your display's refresh rate and turn off in-game VSync. Target FPS uses more GPU memory and can add delay compared with a fixed multiplier.
 
-**Advanced → Even real-frame spacing** (`steady_real_frames`) is on by default. It keeps the target and favors a whole multiplier. With a target of 170 and a game limit of 80, it aims for 56.7 game frames per second at 3×. Turn it off to favor higher game FPS and lower latency. At 80 game FPS this allows 70 pairs and 10 triples each second, which can make motion uneven. The setting applies live per profile and has no effect on fixed multipliers. A slow game, a lower display ceiling, or a limit below one fifth of the target can still prevent reaching the requested rate.
+Target FPS favors even real-frame spacing. With a target of 170 and a game limit of 82, it aims for 56.7 game frames per second at 3×. A limit of 85 allows 2× at the same target. This can lower game FPS and increase latency. A slow game, a lower display ceiling, or a limit below one fifth of the target can still prevent reaching the requested rate.
 
 Expand **Compatibility** below **Precision** for these options.
 

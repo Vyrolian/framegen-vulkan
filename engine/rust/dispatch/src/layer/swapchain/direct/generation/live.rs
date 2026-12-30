@@ -409,7 +409,6 @@ impl Live {
             }
             profile.enabled = runtime.enabled;
             profile.base_fps_cap = runtime.base_fps_cap;
-            profile.steady_real_frames = runtime.steady_real_frames;
         } else {
             profile.enabled = false;
         }
@@ -626,11 +625,11 @@ impl Live {
         let cap = self.auto.step(
             p.effective_cap(),
             Output {
-                per_source: if exact && p.steady_real_frames {
+                per_source: if exact {
                     goal.shown
                         .and_then(|target| whole_divisor(target, p.effective_cap()))
                         .unwrap_or(1)
-                } else if goal.target.is_some() && (goal.free || exact) {
+                } else if goal.target.is_some() && goal.free {
                     1
                 } else if resample && goal.target.is_some() && p.active() {
                     self.lowest.cap_multiplier()
@@ -714,10 +713,7 @@ impl Live {
             unsafe { unused.free(device) };
         }
         let p = edit.update.applied;
-        if p.resources.target != 0
-            && (p.steady_real_frames != applied.steady_real_frames
-                || p.steady_real_frames && edit.update.cap_changed)
-        {
+        if p.resources.target != 0 && edit.update.cap_changed {
             // A live edit can invalidate the minimum divisor and an active trial.
             self.lowest = Lowest::default();
         }
@@ -735,13 +731,9 @@ impl Live {
             return self.runtime.applied().resources.multiplier as usize;
         };
         let old = self.lowest.get();
-        let profile = self.runtime.applied();
-        let new = self.lowest.source_with_spacing(
-            now,
-            target,
-            profile.effective_cap(),
-            profile.steady_real_frames,
-        );
+        let new = self
+            .lowest
+            .source_capped(now, target, self.runtime.applied().effective_cap());
         if new != old {
             self.runtime.pacing.reset_outputs();
             log!("framegen-vulkan: target={target} multiplier={new} previous={old}");
@@ -765,15 +757,11 @@ impl Live {
             }
             return None;
         };
-        let profile = self.runtime.applied();
-        let user = profile.effective_cap();
-        let steady = limits.exact
-            && profile.steady_real_frames
-            && whole_divisor(limits.target, user).is_some();
+        let user = self.runtime.applied().effective_cap();
+        let steady = limits.exact && whole_divisor(limits.target, user).is_some();
         if let Some(period) = source_period(limits.target, user).filter(|_| limits.exact && !steady)
         {
-            // Schedule every real source and distribute the remaining
-            // slots between them, even though its start time is known.
+            // Even five outputs cannot reach this target within the user's cap.
             if let Some(link) = link {
                 link.follow_source(period);
             }

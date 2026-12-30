@@ -458,7 +458,7 @@ With NVIDIA Reflex the driver itself holds the game, before it samples input. Th
 
 ## The beat of a target rate
 
-With a target and the Reflex sleep call, frame starts follow the output grid or a separate [source period](rate.md#the-beat) for a lower cap between whole divisors. A limit below 4 FPS leaves the ordinary limiter in charge. The mode itself may be off if the game calls `vkLatencySleepNV`.
+With a target and the Reflex sleep call, frame starts follow the [output grid](rate.md#the-beat). A lower cap that needs more than five outputs per game frame and falls between whole divisors uses a separate source period. A limit below 4 FPS leaves the ordinary limiter in charge. The mode itself may be off if the game calls `vkLatencySleepNV`.
 
 1. After a successful `vkLatencySleepNV`, remember its semaphore and value for the swapchain.
 2. A successful wait consumes every matching swapchain sleep and leaves other sleeps pending. Compute each start with [`Beat::start`](rate.md#the-beat) at the same instant and wait for the latest one outside the locks, bounded by the application's timeout. Commit a beat and mark a start as held only if it fits. A shorter wait cannot consume a future beat.

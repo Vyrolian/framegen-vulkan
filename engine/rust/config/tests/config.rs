@@ -356,31 +356,16 @@ fn failed_reload_preserves_snapshot_and_same_stamp_is_retryable() {
 }
 
 #[test]
-fn steady_real_frames_defaults_on_and_respects_each_profile() {
-    let c = Config::parse(
-        "version=2
-         [[profile]]
-         name='A'
-         target_output_fps=170
-         [[profile]]
-         name='B'
-         target_output_fps=170
-         steady_real_frames=false
-         [[profile]]
-         name='C'
-         steady_real_frames='wrong'
-         [[profile]]
-         name='D'
-         steady_real_frames=true",
-    )
-    .unwrap();
-    let default = c.entries()[0].profile();
-    assert!(default.steady_real_frames);
-    assert_eq!(default.resources.target, 170);
-    assert_eq!(default.effective_cap(), 0);
-    assert!(!c.entries()[1].profile().steady_real_frames);
-    assert!(c.entries()[2].profile().steady_real_frames);
-    assert!(c.entries()[3].profile().steady_real_frames);
+fn a_saved_spacing_switch_cannot_override_target_pacing() {
+    let profile = "version=2\n[[profile]]\nname='A'\ntarget_output_fps=170\nbase_fps_cap=82\n";
+    let plain = Config::parse(profile).unwrap();
+    let expected = plain.entries()[0].profile();
+    assert_eq!(expected.resources.target, 170);
+    assert_eq!(expected.effective_cap(), 82);
+    for value in ["true", "false", "'wrong'"] {
+        let saved = Config::parse(&format!("{profile}steady_real_frames={value}\n")).unwrap();
+        assert_eq!(saved.entries()[0].profile(), expected);
+    }
 }
 
 #[test]

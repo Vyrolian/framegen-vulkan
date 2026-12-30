@@ -29,7 +29,6 @@ const BASE: Profile<'static> = Profile {
     },
     enabled: true,
     base_fps_cap: 60,
-    steady_real_frames: false,
 };
 /// Generated images of BASE.
 const CAPACITY: usize = 1;
@@ -345,17 +344,17 @@ fn transient_reload_strings_can_expire_before_commit() {
 }
 
 #[test]
-fn real_frame_spacing_is_live_without_a_new_generator() {
+fn a_target_cap_change_is_live_without_a_new_generator() {
     let mut before = GROW;
     before.resources.target = 170;
     let after = Profile {
-        steady_real_frames: true,
+        base_fps_cap: 82,
         ..before
     };
     let edit = before.update(after, before.demand());
     assert_eq!(edit.applied, after);
     assert_eq!(edit.replacement, Replacement::None);
-    assert!(!edit.cap_changed && !edit.multiplier_changed);
+    assert!(edit.cap_changed && !edit.multiplier_changed);
 }
 
 #[test]
