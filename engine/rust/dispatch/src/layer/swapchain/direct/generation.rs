@@ -29,6 +29,7 @@ use super::storage::image;
 use color::Color;
 use std::{mem, ptr, sync::Arc, time::Duration};
 
+use super::gpu::Calibration;
 use crate::backend::{Algorithm, Options, Support};
 
 #[derive(Clone)]
@@ -41,6 +42,7 @@ pub(super) struct Setup {
     device_proc: vk::PFN_vkGetDeviceProcAddr,
     pub(super) capacity: usize,
     cadence_period: Option<f32>,
+    calibration: Option<Calibration>,
     profiles: Option<Profiles>,
     pub(super) continuous: bool,
     pub(super) measure: bool,
@@ -104,6 +106,9 @@ impl Setup {
         };
         // SAFETY: the parent remains live until all descendants retire.
         unsafe {
+            let calibration = cadence_period
+                .filter(|_| profiles.is_some())
+                .and_then(|_| Calibration::load(instance, physical, lower));
             let instance_proc = instance.get_proc;
             let instance = instance.handle;
             // Resolve only these two physical queries. Global loader commands
@@ -136,6 +141,7 @@ impl Setup {
                 },
                 capacity,
                 cadence_period,
+                calibration,
                 profiles,
                 continuous: !independent
                     && matches!(
@@ -308,6 +314,9 @@ pub(super) struct Generator {
     sources: [Source; super::BATCHES],
     stamps: Vec<cadence::Stamp>,
     first_stamp: Option<cadence::Stamp>,
+    target_clock: Option<cadence::Target>,
+    /// Only the last accepted target batch can supply the next admission.
+    rate_source: Option<u64>,
     capacity: usize,
     /// Batches whose images can be waiting for their output times.
     sets: usize,
@@ -350,6 +359,26 @@ impl Generated {
         }
     }
 
+    /// The caller has observed the signal it needs to start presentation.
+    /// A whole-batch wait must use the final output, even when tracing G1.
+    pub fn target_tick(
+        &self,
+        device: &ash::Device,
+        trace: Option<&Trace>,
+        per_image: bool,
+    ) -> Result<Option<cadence::Tick>> {
+        if per_image || self.outputs.count == 1 {
+            return self.first_tick(device, trace);
+        }
+        let Some(stamp) = self.stamp else {
+            return Ok(None);
+        };
+        if stamp.split && trace.is_some() {
+            self.first_tick(device, trace)?;
+        }
+        stamp.end_tick(device, self.outputs.count)
+    }
+
     /// Timeline value for a generated output in presentation order.
     pub fn output(&self, index: usize) -> Result<u64> {
         self.outputs.value(index)
@@ -379,6 +408,32 @@ pub(super) enum Previous<'a> {
 }
 
 impl Generator {
+    /// Read only the previous accepted target batch, before the next source
+    /// can reset this set. A recycled query may still hold an older result
+    /// until its GPU reset executes, so availability alone is insufficient.
+    fn rate_end(
+        &self,
+        device: &ash::Device,
+        source: u64,
+        start: fgvk_policy::Time,
+        observed: fgvk_policy::Time,
+    ) -> Result<Option<fgvk_policy::Time>> {
+        let Some(stamp) = self.first_stamp.filter(|s| {
+            self.rate_source == Some(source) && s.clock == Some(cadence::Clock::Target)
+        }) else {
+            return Ok(None);
+        };
+        // SAFETY: this live exchange owns the timeline and query pool. The
+        // producer cannot submit a replacement while inspecting this source.
+        match unsafe { device.get_semaphore_counter_value(self.timeline) } {
+            Ok(reached) if reached >= self.release => Ok(stamp
+                .end_tick(device, self.outputs.count)?
+                .and_then(|tick| tick.target_time(start, observed))),
+            Err(vk::Result::ERROR_DEVICE_LOST) => Err(vk::Result::ERROR_DEVICE_LOST),
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn snapshot(&self, set: usize) -> Generated {
         let mut images = [vk::Image::null(); 4];
         let outputs = match self.converted.as_slice() {
@@ -448,7 +503,15 @@ impl Generator {
             self.converted_images(factory, color.format, extent)?;
         }
         self.source_commands(factory)?;
-        let clock = cadence::Clock::select(setup.tuning(), self.capacity, resources.target);
+        self.target_clock = setup
+            .calibration
+            .filter(|_| resources.target != 0 && factory.families.caller)
+            .map(cadence::Target::new);
+        let clock = if self.target_clock.is_some() {
+            Some(cadence::Clock::Target)
+        } else {
+            cadence::Clock::select(setup.tuning(), self.capacity, resources.target)
+        };
         let split = setup.live() && Trace::log_gpu();
         if let Some(period) = setup
             .cadence_period
@@ -653,14 +716,14 @@ impl Generator {
             unsafe { backend::attach(&request, options) }
         })?;
         let clock = self.stamps.first().and_then(|s| s.clock);
-        log!("framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={} packed_output={} g1_timestamps={} real_timestamps={} generation_gpu_trace={}",
+        log!("framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={} packed_output={} g1_timestamps={} real_timestamps={} generation_gpu_trace={} target_timestamps={}",
             color.encoding,
             fp16,
             matches!(options.algorithm, Algorithm::Lossless(_)),
             if factory.families.caller { "caller" } else { "private" },
             factory.private.copies(), self.packed_output, clock == Some(cadence::Clock::G1),
             clock == Some(cadence::Clock::Real),
-            self.stamps.first().is_some_and(|s| s.split));
+            self.stamps.first().is_some_and(|s| s.split), clock == Some(cadence::Clock::Target));
         if self.first.is_some() {
             log!(
                 "framegen-vulkan: first-direct backend={} conversion={} capacity={}",
@@ -699,9 +762,15 @@ impl Generator {
         let slot = caller.as_ref().map_or(index, |c| c.set);
         let queue = caller.as_ref().map(|c| c.queue);
         self.first_stamp = caller.as_ref().and_then(|c| {
-            self.stamps
-                .get(set)?
-                .for_batch(count, c.time_first && count == self.capacity, c.trace)
+            let mut stamp = *self.stamps.get(set)?;
+            let eligible = if let Some(clock) = self.target_clock.as_mut() {
+                count != 0
+                    && c.time_first
+                    && stamp.calibrate(clock, &owner.device, c.time_last && count > 1)
+            } else {
+                c.time_first && count == self.capacity
+            };
+            stamp.for_batch(count, eligible, c.trace)
         });
         self.record_source(&owner.device, slot, index, source, extent)?;
         let status = if fault == Some(Interrupt::SourceAllocation) {
@@ -895,6 +964,7 @@ impl Generator {
                     set,
                     first,
                     self.first_stamp.and_then(cadence::Stamp::command),
+                    self.first_stamp.and_then(cadence::Stamp::last_command),
                 ),
             }
         };

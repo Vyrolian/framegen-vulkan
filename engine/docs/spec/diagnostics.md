@@ -8,7 +8,7 @@ Everything goes to standard error with the prefix `framegen-vulkan:`. At the sta
 
 On HDR10 the first direct request can report `path=packed-capable` when lower images allow packed storage. The generator's attachment reports `packed_output=true` when it actually selects that output format. Compatibility mode can use packed private outputs without requesting any extra screen images.
 
-The attachment reports whether GPU timestamps are available for [fixed spacing](rate.md#usual-gap-between-frames) at 2×–5× with the default G1 clock (`g1_timestamps`) or the optional Real clock (`real_timestamps`). These flags describe the setup. An individual query can still be unavailable. `generation_gpu_trace` reports paired timing availability independently.
+The attachment reports whether GPU timestamps are available for [fixed spacing](rate.md#usual-gap-between-frames) at 2×–5× with the default G1 clock (`g1_timestamps`) or the optional Real clock (`real_timestamps`). For Target FPS, `target_timestamps` reports support for [calibrated generation times](generation.md). These flags describe the setup. An individual query or calibration can still be unavailable. `generation_gpu_trace` reports paired timing availability independently. Its G1 timestamp always refers to the first generated image, even when rate selection measures the last image separately.
 
 The first packet sent to the output worker reports the compute transfer format, dimensions and byte count if it uses a transfer buffer. During a resize, the layer skips empty output and generation summaries for unused swapchains. Retirement checks and error reporting still run.
 

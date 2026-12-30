@@ -14,7 +14,7 @@ use std::{
 pub(super) struct Clock {
     period: f32,
     include_generated: bool,
-    calibrate: Option<vk::PFN_vkGetCalibratedTimestampsKHR>,
+    calibrate: Option<Calibration>,
     separate: Option<Counter>,
 }
 
@@ -121,7 +121,39 @@ impl Clock {
                     separate,
                 });
             }
-            let calibrate = [
+            let calibrate = Calibration::load(instance, physical, lower);
+            Some(Self {
+                period,
+                include_generated: true,
+                calibrate,
+                separate,
+            })
+        }
+    }
+
+    fn sample(&self, device: &ash::Device, trace: &Trace) -> Option<u64> {
+        let (times, deviation) = self.calibrate?.read(device)?;
+        trace.calibration(times, deviation);
+        Some(times[0])
+    }
+}
+
+/// A device and monotonic clock pair, also used without tracing by Target FPS.
+#[derive(Clone, Copy)]
+pub(super) struct Calibration(vk::PFN_vkGetCalibratedTimestampsKHR);
+
+impl Calibration {
+    /// # Safety
+    /// The instance owns the physical device and the live downstream device.
+    pub(super) unsafe fn load(
+        instance: &loader::Instance,
+        physical: vk::PhysicalDevice,
+        lower: &loader::Device,
+    ) -> Option<Self> {
+        // SAFETY: resolve the matching instance and device entry points from
+        // their dispatch tables, then verify both domains before using them.
+        unsafe {
+            [
                 (
                     c"vkGetCalibratedTimestampsKHR",
                     c"vkGetPhysicalDeviceCalibrateableTimeDomainsKHR",
@@ -152,18 +184,13 @@ impl Clock {
                     unsafe extern "system" fn(),
                     vk::PFN_vkGetCalibratedTimestampsKHR,
                 >(sample))
-            });
-            Some(Self {
-                period,
-                include_generated: true,
-                calibrate,
-                separate,
             })
+            .map(Self)
         }
     }
 
-    fn sample(&self, device: &ash::Device, trace: &Trace) -> Option<u64> {
-        let get = self.calibrate?;
+    pub(super) fn read(self, device: &ash::Device) -> Option<([u64; 2], u64)> {
+        let get = self.0;
         let info = [
             vk::TimeDomainKHR::DEVICE,
             vk::TimeDomainKHR::CLOCK_MONOTONIC,
@@ -183,8 +210,7 @@ impl Clock {
             )
         } == vk::Result::SUCCESS
         {
-            trace.calibration(times, deviation);
-            return Some(times[0]);
+            return Some((times, deviation));
         }
         None
     }

@@ -40,7 +40,7 @@ The layer adds the extensions above and enables the features in a private copy o
 
 With FP16 and a device that [supports Sleet](generation.md#which-model-runs), cooperative matrices and the Vulkan memory model with device scope are enabled too. This also happens if the game starts with Lossless Scaling, so that it can change to optical flow later.
 
-For fixed 2× to 5× with frame interval history enabled at startup, the layer can measure the time between first generated images or between real source copies across submissions. This requires 64 valid timestamp bits on the generation family and a finite positive timestamp period. Reuse an enabled calibrated timestamps extension or request `VK_KHR_calibrated_timestamps` if advertised, otherwise its EXT version if available. This clock is optional and does not enable application present timing.
+For fixed 2× to 5× with frame interval history enabled at startup, the layer can measure the time between first generated images or between real source copies across submissions. Target FPS can measure [generation readiness and completion](generation.md) even with fixed history disabled. Both require 64 valid timestamp bits on the generation family and a finite positive timestamp period. Reuse an enabled calibrated timestamps extension or request `VK_KHR_calibrated_timestamps` if advertised, otherwise its EXT version if available. Target FPS also requires the device and `CLOCK_MONOTONIC` time domains. This clock is optional and does not enable application present timing.
 
 ### Queues
 

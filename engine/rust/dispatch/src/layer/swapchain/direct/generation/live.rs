@@ -333,6 +333,8 @@ struct Feedback {
     returns: release::Returns,
     last: Option<(u64, i64)>,
     completed_by: Option<Time>,
+    /// The matching final GPU timestamp is only for rate selection.
+    gpu_end: Option<Time>,
 }
 
 impl Feedback {
@@ -343,13 +345,15 @@ impl Feedback {
             returns,
             last,
             completed_by,
+            gpu_end: None,
         }
     }
 
     fn spare(&self, latency: &Latency, work: Option<Work>) -> Option<u64> {
         let first = work?.first;
-        let idle = match self.last {
-            Some((source, end)) if source == latency.source && end > 0 => {
+        let idle = match (self.gpu_end, self.last) {
+            (Some(end), _) => first.since(end),
+            (_, Some((source, end))) if source == latency.source && end > 0 => {
                 first.since(Time::from_ns(end as u64))
             }
             // A late check cannot tell us whether the GPU was busy.
@@ -601,7 +605,7 @@ impl Live {
         gate: bool,
         resample: bool,
         handed: Handed,
-    ) -> Turn {
+    ) -> Result<Turn> {
         let selected = self.profiles.settings.snapshot(false);
         let admitted = release::now();
         let mut now = admitted;
@@ -615,12 +619,20 @@ impl Live {
             Route::Whole
         };
         let rules = &p.startup.tuning.rules;
-        let feedback = (gate
+        let mut feedback = (gate
             && route == Route::Whole
             && p.resources.target != 0
             && self.rate.needs_feedback()
             && rules[Rule::Multiplier] == 0)
             .then(|| Feedback::read(&self.token, self.latency.source));
+        if let Some(f) = feedback.as_mut().filter(|_| handed.work.is_some()) {
+            f.gpu_end = self.runtime.active().rate_end(
+                device,
+                self.latency.source,
+                self.latency.previous,
+                admitted,
+            )?;
+        }
         let source = Source {
             at: handed.at,
             admitted,
@@ -715,13 +727,13 @@ impl Live {
             );
         }
         self.batch = self.rate.resample(goal, self.link.reflex.as_deref());
-        Turn {
+        Ok(Turn {
             arrival: release::instant(now),
             deadline: (interval > 0 && !(gate && holder.elsewhere()) && due > now)
                 .then(|| release::instant(due)),
             release: point,
             delayed,
-        }
+        })
     }
 
     /// Apply a profile that was edited since the last source.
@@ -893,6 +905,16 @@ impl Live {
             return Ok(0);
         };
         let resources = self.runtime.applied().resources;
+        let measure_rate = batch.is_some_and(|b| !b.exact)
+            && self.rate.needs_feedback()
+            && self.runtime.applied().startup.tuning.rules[Rule::Multiplier] == 0;
+        if let Some(c) = caller
+            .as_mut()
+            .filter(|_| batch.is_some() && plan == requested)
+        {
+            c.time_first = true;
+            c.time_last |= measure_rate;
+        }
         let generator = self.runtime.active_mut();
         let count = if generator.ensure_attached(|g| {
             let algorithm = profiles.algorithm(resources, dlls)?;
@@ -909,6 +931,8 @@ impl Live {
         };
         // Recovery and warm-up replace the plan.
         self.batch = batch.filter(|_| plan == requested && count == plan.samples().len());
+        generator.rate_source =
+            (measure_rate && self.batch.is_some() && count > 0).then_some(self.latency.source);
         if count == 1 && requested.samples().len() > 1 {
             log!("framegen-vulkan: recovery midpoint submitted");
         }
@@ -926,6 +950,11 @@ impl Live {
     pub(in crate::layer::swapchain::direct) fn may_place_real(&self, unadvertised: bool) -> bool {
         self.counts.placement_ready(unadvertised)
             && self.batch.as_ref().is_none_or(|batch| batch.real)
+    }
+
+    /// Before submission, decide which output will determine readiness.
+    pub(in crate::layer::swapchain::direct) fn planned(&self) -> Option<&resample::Batch> {
+        self.batch.as_ref()
     }
 
     /// What to show of the last source at a target rate. None shows the
@@ -1062,6 +1091,11 @@ mod tests {
         token.gpu.batch_end(42, time(114));
         let mut feedback = Feedback::read(&token, 42);
         assert_eq!(feedback.spare(&latency, work), Some(6));
+        feedback.gpu_end = Some(time(110));
+        assert_eq!(feedback.spare(&latency, work), Some(8));
+        feedback.gpu_end = Some(time(123));
+        assert_eq!(feedback.spare(&latency, work), Some(0));
+        feedback.gpu_end = None;
         feedback.last = Some((42, 103));
         assert_eq!(feedback.spare(&latency, work), Some(8));
         assert_eq!(feedback.spare(&latency, None), None);
@@ -1069,6 +1103,9 @@ mod tests {
         assert_eq!(feedback.spare(&latency, work), None);
         feedback.completed_by = Some(time(121));
         assert_eq!(feedback.spare(&latency, work), None);
+        feedback.gpu_end = Some(time(115));
+        assert_eq!(feedback.spare(&latency, work), Some(5));
+        feedback.gpu_end = None;
         feedback.completed_by = Some(time(117));
         assert_eq!(feedback.spare(&latency, work), Some(3));
         feedback.last = Some((42, 123));

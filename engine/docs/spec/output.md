@@ -74,6 +74,8 @@ For times inside the cap, after the GPU finishes, send each output at `max(now, 
 
 Let `span` be the length of the source interval.
 
+After the usual signal, prefer the [calibrated GPU time](generation.md) of the output needed to begin scheduling. This is G1 for per-image scheduling and the final output for a whole-batch wait. Fall back to the worker's observation if necessary. Neither measurement changes the scheduled step, the signal required before a copy, or what the GPU predictor sees.
+
 For a batch without exact output timing, keep the earliest check that found its final timeline value already reached. This includes the initial check, later per-image checks, a catch-up check that sees the next batch complete and [checks during output waits](#watching-for-the-ends), even when the previous look was too long ago to date the finish. The check gives [rate selection](rate.md#lowest-multiplier-for-a-target) an upper bound on completion for that source. It uses the existing counter read. The bound never dates a wait, updates the GPU predictor, wakes a sleeper or changes the release rules.
 
 - In IMMEDIATE and MAILBOX, [per-image waits](#waiting-for-the-gpu) share a budget of `4 * span`, capped at 50 ms. In FIFO and FIFO_RELAXED each image has its own two-second GPU timeout. If the initial wait times out, show the real frame alone now. If a later wait times out, keep the real frame's original slot and report its actual departure as usual.
@@ -87,7 +89,7 @@ For a batch without exact output timing, keep the earliest check that found its 
 State: `slot` (the clock's reference for the last output, none at first), `spare` (the least slack in this window), `seen` (batches in this window), `calm` (0 to 3), `excess` (delay still to be removed), `work` (time from arrival to finished images), and `pending` (a later image's unconfirmed miss). For [hitches with VSync](#hitches-with-vsync) also `raised`, `added`, `rest` and `hitch`.
 
 ```text
-work     = finished ⊖ arrival     use observed first readiness when scheduling from it, else observed batch end, else now
+work     = finished ⊖ arrival     use GPU readiness, else observed readiness or batch end, else now
 if neither was seen and an earlier work is known: work = min(work, earlier)
 finished = arrival + work
 

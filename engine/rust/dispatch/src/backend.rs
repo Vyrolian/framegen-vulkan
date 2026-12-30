@@ -174,14 +174,14 @@ impl Context {
         set: u32,
     ) -> Result<u64, Status> {
         // SAFETY: ordinary exchange destinations only.
-        unsafe { self.schedule_direct(queue, plan, set, None, None) }
+        unsafe { self.schedule_direct(queue, plan, set, None, None, None) }
     }
 
     /// # Safety
     /// The contract of `schedule` applies. An optional first destination
     /// must be acquired, with its matching acquire semaphore and an idle
-    /// presentation semaphore, both binary. An optional timestamp command
-    /// must satisfy the backend's first-output recording contract.
+    /// presentation semaphore, both binary. Timestamp commands must
+    /// satisfy the backend's first and final output recording contract.
     pub unsafe fn schedule_direct(
         &mut self,
         queue: vk::Queue,
@@ -189,6 +189,7 @@ impl Context {
         set: u32,
         first: Option<DirectOutput>,
         stamp: Option<vk::CommandBuffer>,
+        last_stamp: Option<vk::CommandBuffer>,
     ) -> Result<u64, Status> {
         let next = self
             .cursor
@@ -198,7 +199,7 @@ impl Context {
         // SAFETY: forwarded from the caller.
         let released = unsafe {
             self.provider
-                .schedule_direct(queue, samples, set as usize, first, stamp)
+                .schedule_direct(queue, samples, set as usize, first, stamp, last_stamp)
         }
         .map_err(native::report)?;
         debug_assert_eq!(released, next.released);

@@ -48,13 +48,20 @@ submission 0:  waits for value at ALL_COMMANDS
                pair commands (if there are outputs), output 0 (if any)
                optional timestamp of output 0
                signals value + 1
-submission i:  output i, signals value + 1 + i
+submission i:  output i, optional timestamp on the last output,
+               signals value + 1 + i
 released = value + max(1, outputs)
 ```
 
 Every output has its own value, so that the worker can copy the first one while the GPU still makes the next one.
 
-With interval history enabled, fixed 2×–5× timestamps output 0 by default. The optional Real interval source timestamps the end of the source copy. A [GPU trace](diagnostics.md#trace) requests both timestamps independently of the pacing choice. On a suitable caller queue each output set owns one query for a single timestamp or two adjacent queries for a trace. The source command records its own reset and bottom-of-pipe timestamp after the copy. A pre-recorded command buffer does the same after output 0 in the same submission when needed. This covers Direct and Copy, including FIFO and FIFO_RELAXED. The worker reads once without waiting after the first output signal or a later signal and before returning the set. The previous final signal orders reuse even after a timeout. The generator retains both pools through retirement. Allocation or recording failure leaves host measurements available. Device loss propagates.
+With interval history enabled, fixed 2×–5× timestamps output 0 by default. The optional Real interval source timestamps the end of the source copy. A [GPU trace](diagnostics.md#trace) requests both timestamps independently of the pacing choice.
+
+Target FPS timestamps output 0 on a suitable caller queue. When the [output worker](output.md#a-target-rate) needs the entire batch or [rate selection](rate.md#lowest-multiplier-for-a-target) needs its completion time, also timestamp the last generated output. For one output the same query serves both purposes. Only a source generated according to its target plan can provide these times.
+
+Each output set owns separate queries. The source command records its own reset and bottom-of-pipe timestamp after the copy when needed. A pre-recorded command buffer does the same after each measured output in that output's existing submission, before its signal. This covers Direct and Copy, including FIFO and FIFO_RELAXED. Read without waiting only after the corresponding signal and before reuse. The previous final signal orders reuse even after a timeout. The generator retains both pools through retirement. Allocation or recording failure leaves host measurements available. Device loss during query setup or retrieval propagates.
+
+Target FPS compares GPU times to the game's submissions and the worker's observations. Sample the device and monotonic clocks together at most once per second before submission. Each set keeps its own calibration. Convert the wrapped tick difference using the timestamp period, round up to nanoseconds and add the reported maximum deviation to avoid overestimating spare time. Discard times before this source's arrival or whose late edge is after the observation. Missing calibration or an unavailable query leaves the existing host timing in effect.
 
 If the submission is refused, nothing was accepted. The caller then *abandons* the source: `released` counts up by one, since the copy already signalled that value, and the batch number counts up as well.
 

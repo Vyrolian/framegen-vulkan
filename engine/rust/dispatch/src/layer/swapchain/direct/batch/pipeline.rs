@@ -467,7 +467,7 @@ impl Producer {
         let arrival_ns = if self.trace { Trace::arrival_time() } else { 0 };
         self.live.token.begin_present();
         let marker = self.live.take_marker();
-        let turn = self.live.reserve(
+        let turn = match self.live.reserve(
             &self.owner.device,
             true,
             resample,
@@ -479,7 +479,10 @@ impl Producer {
                 work,
                 marker,
             },
-        );
+        ) {
+            Ok(turn) => turn,
+            Err(error) => return self.fail(error),
+        };
         self.owner.feed.follow(
             call.queue,
             turn.delayed || self.live.token.predicting_input(),
@@ -632,6 +635,7 @@ impl Producer {
             let release = self.pool.submitted(Lane::Copy).ok_or(FAILED)?;
             let held = held_for(self.first.as_deref(), metadata);
             let uses = self.owner.uses;
+            let p = self.live.runtime.applied().resources;
             let mut caller = Caller {
                 queue: call.queue,
                 waits,
@@ -640,9 +644,18 @@ impl Producer {
                 accepted: None,
                 screen: held.filter(|_| uses.draws),
                 trace: self.trace,
-                time_first: self
-                    .mode
-                    .fixed_timing(self.live.runtime.applied().resources.target),
+                time_first: self.mode.fixed_timing(p.target),
+                time_last: self.live.planned().is_some_and(|batch| {
+                    let count = batch.samples.samples().len();
+                    count > 1
+                        && !self.mode.per_image(
+                            count,
+                            p.multiplier,
+                            p.target,
+                            Some(batch),
+                            self.worker_timed,
+                        )
+                }),
                 drawn: None,
             };
             let run = self.live.run(

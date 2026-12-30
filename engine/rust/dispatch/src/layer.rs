@@ -544,9 +544,9 @@ unsafe extern "system" fn create_device(
                     fp16,
                     time_first: surface::Trace::log_gpu()
                         || profiles.as_ref().is_some_and(|p| {
-                            p.startup.resources.target == 0
-                                && p.startup.startup.tuning.cadence_history != 0
-                                && p.startup.reserved() > 0
+                            p.startup.reserved() > 0
+                                && (p.startup.resources.target != 0
+                                    || p.startup.startup.tuning.cadence_history != 0)
                         }),
                     sleet,
                     host_query_reset: surface::Trace::gpu_enabled(),

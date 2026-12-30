@@ -493,7 +493,7 @@ impl Context {
         set: usize,
     ) -> Result<u64> {
         // SAFETY: the ordinary schedule supplies no external image.
-        unsafe { self.schedule_direct(queue, samples, set, None, None) }
+        unsafe { self.schedule_direct(queue, samples, set, None, None, None) }
     }
 
     /// Optionally replace the first private destination with an acquired
@@ -505,9 +505,9 @@ impl Context {
     /// and accessible to this queue family without an ownership transfer.
     /// The corresponding binary acquire must be signalled by that acquire
     /// and the binary signal semaphore must be free for presentation.
-    /// If supplied, `stamp` is a live command buffer on this queue family
-    /// that only timestamps the end of the first output. Its owner retains
-    /// it and its queries through completion.
+    /// Optional timestamp commands follow the first and last outputs in
+    /// their own submissions. They must be live on this queue family and
+    /// only write their own queries. Retain both through completion.
     pub unsafe fn schedule_direct(
         &mut self,
         queue: vk::Queue,
@@ -515,10 +515,12 @@ impl Context {
         set: usize,
         first: Option<DirectOutput>,
         stamp: Option<vk::CommandBuffer>,
+        last_stamp: Option<vk::CommandBuffer>,
     ) -> Result<u64> {
         let increasing = samples.windows(2).all(|w| w[0] < w[1]);
         let inside = samples.iter().all(|&t| t > 0.0 && t < 1.0);
         let invalid = (stamp.is_some() && samples.is_empty())
+            || (last_stamp.is_some() && samples.len() < 2)
             || first.is_some_and(|target| {
                 samples.is_empty() || !target.valid(self.direct, self.timeline)
             });
@@ -588,6 +590,9 @@ impl Context {
             .signal_semaphore_values(&ready_values[..width]);
         commands.extend(generate.first());
         commands.extend(stamp);
+        // A single output already has its final timestamp in the first
+        // submission. Never add a submit or move the per-output signals.
+        let last = last_stamp.map(|cmd| [generate[count - 1], cmd]);
         let submits: Vec<_> = values
             .iter_mut()
             .enumerate()
@@ -600,9 +605,11 @@ impl Context {
                         .signal_semaphores(&ready[..width])
                         .command_buffers(&commands)
                 } else {
-                    submit
-                        .signal_semaphores(timeline)
-                        .command_buffers(&generate[i..=i])
+                    let output = match &last {
+                        Some(pair) if i + 1 == count => &pair[..],
+                        _ => &generate[i..=i],
+                    };
+                    submit.signal_semaphores(timeline).command_buffers(output)
                 }
             })
             .collect();

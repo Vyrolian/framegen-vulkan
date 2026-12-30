@@ -17,6 +17,8 @@ pub(in crate::layer::swapchain::direct) struct Caller<'a> {
     pub screen: Option<&'a First>,
     pub trace: bool,
     pub time_first: bool,
+    /// Time whole-batch readiness or the end of work for rate selection.
+    pub time_last: bool,
     /// Only filled after the backend accepted a first output drawn there.
     pub drawn: Option<Written>,
 }
@@ -121,6 +123,7 @@ mod tests {
                 screen: None,
                 trace: false,
                 time_first: false,
+                time_last: false,
                 drawn: None,
             };
             // SAFETY: simulated dispatch with opaque handles.

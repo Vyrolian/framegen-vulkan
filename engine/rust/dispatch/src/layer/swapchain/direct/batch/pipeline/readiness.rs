@@ -456,15 +456,16 @@ impl Plan {
         trace: Option<&Trace>,
     ) -> Result<Outcome> {
         let span = Duration::from_nanos(batch.span_ns);
-        let finish = if self.count > 0 {
+        let (finish, tick) = if self.count > 0 {
             let Some(finish) = self.wait(device, span * 4)? else {
                 return Ok(Outcome::RealOnly);
             };
-            // Target FPS never uses the diagnostic sample for scheduling.
-            self.generated.first_tick(device, trace)?;
-            finish
+            (
+                finish,
+                self.generated.target_tick(device, trace, self.per_image)?,
+            )
         } else {
-            Finish::default()
+            (Finish::default(), None)
         };
         // A finished successor means that a hitch left whole batches of delay
         // behind. Real frames alone take them back one step each.
@@ -486,11 +487,14 @@ impl Plan {
             self.token.gpu.completed_by(self.source + 1, release::now());
         }
         let batch = if behind { &real } else { batch };
+        let arrival = release::time(self.arrival);
+        let now = release::now();
+        let seen = finish.seen.or_else(|| watched.end(self.source));
+        let gpu = tick.and_then(|t| t.target_time(arrival, seen.unwrap_or(now)));
         let ready = Ready {
-            arrival: release::time(self.arrival),
-            now: release::now(),
-            // A watched batch end also bounds when the first image was ready.
-            finished: finish.seen.or_else(|| watched.end(self.source)),
+            arrival,
+            now,
+            finished: gpu.or(seen),
             fifo: self.fifo,
         };
         let times = display.times(ready, batch).map(release::instant);
