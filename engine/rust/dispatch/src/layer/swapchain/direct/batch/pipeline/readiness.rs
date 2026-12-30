@@ -66,6 +66,15 @@ const LOOK: Duration = Duration::from_micros(200);
 /// Longest look away, in nanoseconds, that still dates the end of a batch.
 const BLIND: u64 = 2_000_000;
 
+/// A blocked FIFO present must not consume the next image's GPU wait.
+fn remaining(fifo: bool, deadline: Instant, now: Instant) -> Duration {
+    if fifo {
+        PATIENCE
+    } else {
+        deadline.saturating_duration_since(now)
+    }
+}
+
 impl Watched {
     /// The counter proves completion even if we looked away too long to
     /// date it. Only a dated end can train the predictor or time an output.
@@ -97,7 +106,7 @@ struct Finish {
     seen: Option<Time>,
     /// When its real frame was drawn, if the worker had to wait for that.
     drawn: Option<Instant>,
-    /// All outputs share one generation budget.
+    /// Check the following images. Only non-FIFO modes share this deadline.
     tail: Option<Instant>,
 }
 
@@ -200,17 +209,19 @@ impl Plan {
             };
             // Never the time at which the worker got to this batch. That one
             // follows the outputs, and they would then follow themselves.
-            if let Some(tick) = self.generated.first_tick(device, trace)? {
-                tick.observe(steady, finish.seen);
-            } else if self.per_image {
-                steady.observe_first(
-                    outputs,
-                    release::time(self.arrival),
-                    finish.seen,
-                    watched.end(self.source),
-                );
+            let end = watched.end(self.source);
+            let seen = if self.per_image {
+                finish.seen
             } else {
-                match finish.seen.or_else(|| watched.end(self.source)) {
+                finish.seen.or(end)
+            };
+            if let Some(tick) = self.generated.first_tick(device, trace)? {
+                tick.observe(steady, seen);
+            } else if self.per_image {
+                steady.observe_first(outputs, release::time(self.arrival), seen, end);
+            } else {
+                match seen {
+                    Some(at) if self.generated.timed_pair() => steady.first_finished(at),
                     Some(at) => steady.finished(at),
                     None => steady.interrupt(),
                 }
@@ -330,7 +341,7 @@ impl Plan {
             value,
             end,
             || {
-                let left = deadline.saturating_duration_since(Instant::now());
+                let left = remaining(self.fifo, deadline, Instant::now());
                 self.wait_value(device, value, left)
             },
             |last| {
@@ -509,6 +520,29 @@ mod tests {
         watched.finished(&gpu, 2, at + 1, true, true);
         assert_eq!(watched.end(2), Some(at + 1));
         assert_eq!(gpu.rate_timing(2), (Some((2, (at + 1).ns() as i64)), None));
+    }
+
+    #[test]
+    fn a_blocked_fifo_present_does_not_skip_the_next_image() {
+        let started = Instant::now();
+        let deadline = started + PATIENCE;
+        let after_present = deadline + Duration::from_millis(1);
+        for fifo in [true, false] {
+            let left = remaining(fifo, deadline, after_present);
+            let result = progress(
+                11,
+                12,
+                13,
+                || Ok(left >= Duration::from_millis(1)),
+                |last| assert!(!last),
+            );
+            if fifo {
+                assert_eq!(left, PATIENCE);
+                assert_eq!(result, Ok(Progress::Next));
+            } else {
+                assert_eq!(result, Ok(Progress::Timeout));
+            }
+        }
     }
 
     #[test]

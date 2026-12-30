@@ -22,7 +22,7 @@ impl Clock {
         } else if tuning.rules[Rule::IntervalSource] != 0 {
             Some(Self::Real)
         } else {
-            (capacity > 1).then_some(Self::G1)
+            Some(Self::G1)
         }
     }
 }
@@ -187,8 +187,7 @@ mod tests {
     #[test]
     fn generation_gpu_keeps_the_selected_clock_and_ignores_diagnostic_only_samples() {
         let mut tuning = Tuning::DEFAULT;
-        // Default fixed 2x uses the worker observation even with tracing.
-        assert!(Clock::select(tuning, 1, 0).is_none());
+        assert!(Clock::select(tuning, 0, 0).is_none());
         let mut stamp = Stamp {
             command: vk::CommandBuffer::null(),
             pool: vk::QueryPool::null(),
@@ -203,7 +202,20 @@ mod tests {
             .unwrap()
             .sample([7, 9])
             .is_none());
-        assert_eq!(stamp.sample([7, 9]).unwrap().tick, 9);
+        for capacity in 1..=4 {
+            stamp.clock = Clock::select(tuning, capacity, 0);
+            assert!(stamp.clock == Some(Clock::G1));
+            for split in [false, true] {
+                let stamp = Stamp { split, ..stamp }
+                    .for_batch(capacity, true, split)
+                    .unwrap();
+                assert!(stamp.command().is_some());
+                assert_eq!(
+                    stamp.sample([7, 9]).unwrap().tick,
+                    if split { 9 } else { 7 }
+                );
+            }
+        }
         tuning.rules.set(Rule::IntervalSource, 1);
         for capacity in 1..=4 {
             stamp.clock = Clock::select(tuning, capacity, 0);

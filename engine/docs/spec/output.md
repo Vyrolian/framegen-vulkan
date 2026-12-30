@@ -31,16 +31,16 @@ The worker normally waits for two timeline values of the batch, one after the ot
 
 If the value of the last output had not been reached when the wait began, and was reached during it, the end of the wait is reported as the batch end of this source to the [GPU predictor](waits.md#gpu-predictor).
 
-**Per-image waits.** In effective IMMEDIATE or MAILBOX mode, the worker schedules from the first generated image in either of these cases.
+**Per-image waits.** The worker schedules from the first generated image in either of these cases.
 
-- A complete fixed 3×, 4× or 5× batch. A batch inside a cap retains its capped slots. Only a released batch uses the [spread correction](#slots).
-- A target rate batch with at least two generated images followed by a real frame, outside restart. The worker must control presentation timing, with no application timing or display-time planner. The source can follow the Reflex sleep call or ordinary present times.
+- A complete fixed 3×, 4× or 5× batch in IMMEDIATE, MAILBOX, FIFO or FIFO_RELAXED. A batch inside a cap retains its capped slots. Only a released batch uses the [spread correction](#slots). At 2× the first generated image already finishes the batch.
+- A target rate batch in IMMEDIATE or MAILBOX with at least two generated images followed by a real frame, outside restart. The worker must control presentation timing, with no application timing or display-time planner. The source can follow the Reflex sleep call or ordinary present times.
 
 The generator signals a separate timeline value for each generated image. For a direct first image the same submission signals its presentation semaphore. For a copied first image the worker can start acquiring and copying it as soon as its value is ready. The worker still publishes the last value and reports only the actual batch end to the GPU predictor.
 
 With a fixed multiplier, after the first signal the worker reads the optional [first image timestamp](generation.md) without a query wait. This measures the [interval between sources](rate.md#usual-gap-between-frames) even when the signal preceded the worker's first check. It changes neither readiness nor the observation sent to the predictor. Target FPS uses its own clock.
 
-After presenting each generated image, the worker checks the timeline value of the next one before starting its copy. A known batch end satisfies all remaining checks. At 5× the third image can leave while the fourth is still being generated. Each GPU copy still waits on its own timeline value and the acquired image. All checks share the original generation deadline, including time spent on earlier presents.
+After presenting each generated image, the worker checks the timeline value of the next one before starting its copy. A known batch end satisfies all remaining checks. At 5× the third image can leave while the fourth is still being generated. Each GPU copy still waits on its own timeline value and the acquired image. In IMMEDIATE and MAILBOX all checks share the original generation deadline, including time spent on earlier presents. In FIFO and FIFO_RELAXED each missing image has the two-second GPU timeout from the start of its own wait. Time blocked presenting an earlier image cannot exhaust that wait.
 
 If the first wait times out, only the real is shown. A later GPU timeout skips the remaining generated images and interrupts gap measurement. In either case keep the real frame's original source job. The first output carries the application's present ID, mode and timing only once.
 

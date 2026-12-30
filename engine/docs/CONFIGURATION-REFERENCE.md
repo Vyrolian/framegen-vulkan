@@ -109,9 +109,9 @@ These settings affect timing decisions only. Image ownership, synchronization wa
 
 | Profile key | Default | Range | Meaning |
 | --- | ---: | --- | --- |
-| `pacing_interval_source` | 0 | 0–1 | **Frame interval source**. Fixed 2×–5× uses G1 (0) or the real source copy (1) with interval history on IMMEDIATE and MAILBOX. The worker falls back to its normal observations if GPU timing is unavailable. |
+| `pacing_interval_source` | 0 | 0–1 | **Frame interval source**. Fixed 2×–5× uses GPU timestamps for G1 (0) or the real source copy (1) with interval history on IMMEDIATE, MAILBOX, FIFO and FIFO_RELAXED. The worker falls back to its normal observations if GPU timing is unavailable. |
 | `pacing_hitch_filter` | 2 | 0–8 | **Outlier threshold** (times the median, 0 to include all). Ignore intervals and present times above this multiple of the median. Off includes every sample. |
-| `pacing_fallback_history` | 4 | 0–32 | **Missing timestamps** (intervals, 0 to disable). In fixed 3×–5× the GPU timestamps the first generated frame to cover gaps in worker observations. When both GPU and host measurements are missing for this many intervals, faster game presents can correct a stale estimate. Off disables that fallback. |
+| `pacing_fallback_history` | 4 | 0–32 | **Missing timestamps** (intervals, 0 to disable). In fixed 3×–5×, when both GPU and host measurements are missing for this many intervals, faster game presents can correct a stale estimate. Off disables that correction. |
 | `pacing_smoothing` | 10 | 0–10 | **Early frame smoothing** (units of 10%). Hold early frames to absorb small timing changes. Off uses even spacing across the available time. |
 | `pacing_image_wait` | 10 | 0–10 | **Later image allowance** (units of 10%). Leave part of the time saved by an early first image for later images in the same batch. |
 | `pacing_midpoint_strength` | 10 | 0–20 | **Midpoint strength** (units of 10%). Scale the measured difference between real and generated presentation times. The correction stays within its limit. |

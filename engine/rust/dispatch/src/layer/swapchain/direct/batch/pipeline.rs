@@ -235,6 +235,10 @@ impl PresentMode {
         )
     }
 
+    fn fixed_timing(&self, target: u32) -> bool {
+        target == 0 && (self.immediate_or_mailbox() || ordered(self.output()))
+    }
+
     /// Shifting a late capped pair together puts all the variation in the
     /// gap after the previous real. Let the worker space both gaps instead.
     /// A recovery midpoint can also have one generated output at 3× or above.
@@ -256,11 +260,18 @@ impl PresentMode {
         resampled: Option<&resample::Batch>,
         worker_timed: bool,
     ) -> bool {
-        let eligible = match resampled {
-            Some(batch) => worker_timed && batch.real && !batch.restart && batch.outputs() >= 3,
-            None => generated > 1 && generated == multiplier as usize - 1 && target == 0,
-        };
-        eligible && self.immediate_or_mailbox()
+        match resampled {
+            Some(batch) => {
+                self.immediate_or_mailbox()
+                    && worker_timed
+                    && batch.real
+                    && !batch.restart
+                    && batch.outputs() >= 3
+            }
+            None => {
+                generated > 1 && generated == multiplier as usize - 1 && self.fixed_timing(target)
+            }
+        }
     }
 
     // A strict FIFO consumes one output per refresh. Leave partial batches
@@ -627,8 +638,9 @@ impl Producer {
                 accepted: None,
                 screen: held.filter(|_| uses.draws),
                 trace: self.trace,
-                time_first: self.mode.immediate_or_mailbox()
-                    && self.live.runtime.applied().resources.target == 0,
+                time_first: self
+                    .mode
+                    .fixed_timing(self.live.runtime.applied().resources.target),
                 drawn: None,
             };
             let run = self.live.run(
@@ -897,12 +909,14 @@ mod tests {
         use Multiplier::*;
         for multiplier in [Two, Three, Four, Five] {
             let samples = multiplier as usize - 1;
-            for (mode, allowed) in per_image_modes() {
+            for (mode, _) in per_image_modes() {
+                assert!(mode.fixed_timing(0));
+                assert!(!mode.fixed_timing(240));
                 for worker_timed in [false, true] {
                     for count in 0..=4 {
                         assert_eq!(
                             mode.per_image(count, multiplier, 0, None, worker_timed),
-                            allowed && count == samples && count >= 2
+                            count == samples && count >= 2
                         );
                         assert!(!mode.per_image(count, multiplier, 240, None, worker_timed));
                     }

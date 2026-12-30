@@ -113,10 +113,10 @@ impl Steady {
         self.observe(at, true);
     }
 
-    /// Keep a pair of observed first completions when possible. Otherwise
-    /// both ends of the interval must come from the same device clock.
+    /// Prefer consecutive device timestamps. Keep the matching worker
+    /// observation so a missing query can still form a host-only pair.
     pub fn first_tick(&mut self, tick: u64, period: f32, seen: Option<Time>) {
-        if let Some(at) = seen.filter(|_| self.first && self.at.is_some()) {
+        if let Some(at) = seen.filter(|_| self.tick.is_none() && self.first && self.at.is_some()) {
             self.first_finished(at);
             self.tick = Some(tick);
             return;

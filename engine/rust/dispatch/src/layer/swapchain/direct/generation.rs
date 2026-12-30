@@ -329,6 +329,15 @@ pub(super) struct Generated {
 }
 
 impl Generated {
+    /// With fixed 2× the end of the batch is also G1. Keep that identity
+    /// across a failed query, without treating a recovery midpoint as G1.
+    pub fn timed_pair(&self) -> bool {
+        self.outputs.count == 1
+            && self
+                .stamp
+                .is_some_and(|s| s.clock == Some(cadence::Clock::G1))
+    }
+
     /// Called only after the timeline reached the first output of this set.
     pub fn first_tick(
         &self,

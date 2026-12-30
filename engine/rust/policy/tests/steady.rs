@@ -20,7 +20,7 @@ fn gpu_intervals_recover_without_worker_observations_or_arrival_estimates() {
         }
     }
     assert_eq!(steady.usual(), Some(8 * MS));
-    for outputs in 3..=5 {
+    for outputs in 2..=5 {
         assert_eq!(steady.step(0, outputs), Some(8 * MS / outputs as u64));
         assert_eq!(
             steady.step(15 * MS, outputs),
@@ -30,17 +30,30 @@ fn gpu_intervals_recover_without_worker_observations_or_arrival_estimates() {
 }
 
 #[test]
-fn only_the_gaps_missing_a_host_endpoint_use_device_time() {
+fn consecutive_gpu_timestamps_take_priority_over_worker_wakes() {
     let mut s = Steady::with_history(1);
     s.first_tick(0, 1., Some(at(100)));
     s.first_tick(9 * MS, 1., Some(at(110)));
-    assert_eq!(s.usual(), Some(10 * MS));
+    assert_eq!(s.usual(), Some(9 * MS));
     s.first_tick(21 * MS, 1., None);
     assert_eq!(s.usual(), Some(12 * MS));
     s.first_tick(32 * MS, 1., Some(at(132)));
     assert_eq!(s.usual(), Some(11 * MS));
     s.first_tick(41 * MS, 1., Some(at(140)));
-    assert_eq!(s.usual(), Some(8 * MS));
+    assert_eq!(s.usual(), Some(9 * MS));
+}
+
+#[test]
+fn a_missing_query_uses_host_pairs_until_the_next_device_pair() {
+    let mut s = Steady::with_history(1);
+    s.first_tick(0, 1., Some(at(100)));
+    s.first_tick(9 * MS, 1., Some(at(110)));
+    s.first_finished(at(123));
+    assert_eq!(s.usual(), Some(13 * MS));
+    s.first_tick(27 * MS, 1., Some(at(134)));
+    assert_eq!(s.usual(), Some(11 * MS));
+    s.first_tick(36 * MS, 1., Some(at(144)));
+    assert_eq!(s.usual(), Some(9 * MS));
 }
 
 #[test]

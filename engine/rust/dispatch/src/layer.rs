@@ -12,7 +12,7 @@ use crate::{
     queues::{Reservation, Wish},
 };
 use ash::vk::{self, Handle, PFN_vkVoidFunction as Proc, Result as Status};
-use fgvk_policy::{profile::CopyMode, tuning::Rule};
+use fgvk_policy::profile::CopyMode;
 use std::{
     ffi::{c_char, CStr},
     mem,
@@ -544,11 +544,9 @@ unsafe extern "system" fn create_device(
                     fp16,
                     time_first: surface::Trace::log_gpu()
                         || profiles.as_ref().is_some_and(|p| {
-                            let tuning = p.startup.startup.tuning;
-                            let real = tuning.rules[Rule::IntervalSource] != 0;
                             p.startup.resources.target == 0
-                                && tuning.cadence_history != 0
-                                && p.startup.reserved() >= if real { 1 } else { 2 }
+                                && p.startup.startup.tuning.cadence_history != 0
+                                && p.startup.reserved() > 0
                         }),
                     sleet,
                     host_query_reset: surface::Trace::gpu_enabled(),
