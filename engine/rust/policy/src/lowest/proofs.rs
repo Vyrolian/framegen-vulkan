@@ -20,6 +20,20 @@ fn any_multiplier() -> usize {
     LEAST + any_up_to((MOST - LEAST) as u64) as usize
 }
 
+impl Lowest {
+    /// Just after the search has opened a trial, before the next sample.
+    pub(crate) fn at_trial(target: f64, multiplier: usize) -> Self {
+        Self {
+            multiplier,
+            target,
+            previous: Some(Time::ZERO),
+            settling: false,
+            probing: true,
+            ..Self::default()
+        }
+    }
+}
+
 fn fine(l: &Lowest) -> bool {
     (LEAST..=MOST).contains(&l.multiplier)
         && l.count < WINDOW

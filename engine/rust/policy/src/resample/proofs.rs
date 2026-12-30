@@ -102,6 +102,83 @@ fn steady_real_spacing_preserves_the_output_count() {
     assert_eq!(result.exact, batch.exact);
 }
 
+/// Independent binary32 encodings of the interior points of 1 through 5
+/// equal parts. Start with arbitrary valid samples, including off-grid ones.
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::solver(kissat)]
+fn even_samples_are_the_correct_fractions() {
+    let values: [f32; MAX] = kani::any();
+    let count = any_up_to(MAX as u64) as usize;
+    let Ok(samples) = Plan::explicit(&values[..count]) else {
+        return;
+    };
+    let before = Batch {
+        samples,
+        real: kani::any(),
+        exact: true,
+        ..Batch::default()
+    };
+    let after = before.ending_on_real(Spacing::Even);
+    let expected: &[u32] = match before.outputs() {
+        0 | 1 => &[],
+        2 => &[0x3f000000],
+        3 => &[0x3eaaaaab, 0x3f2aaaab],
+        4 => &[0x3e800000, 0x3f000000, 0x3f400000],
+        5 => &[0x3e4ccccd, 0x3ecccccd, 0x3f19999a, 0x3f4ccccd],
+        _ => unreachable!(),
+    };
+    assert_eq!(after.real, before.outputs() != 0);
+    assert_eq!(after.samples.len(), expected.len());
+    for (sample, bits) in after.samples.samples().iter().zip(expected) {
+        assert_eq!(sample.to_bits(), *bits);
+    }
+}
+
+/// Run the clock twice with an arbitrary prior slot, before a recovery
+/// window can close. The equality of inputs also holds during recovery.
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::solver(kissat)]
+fn redistributing_samples_preserves_every_deadline() {
+    let values: [f32; MAX] = kani::any();
+    let count = any_up_to(MAX as u64) as usize;
+    let Ok(samples) = Plan::explicit(&values[..count]) else {
+        return;
+    };
+    let batch = Batch {
+        samples,
+        exact: true,
+        ..any_batch()
+    };
+    let mut before = Display {
+        slot: kani::any::<bool>().then(any_time),
+        ..Display::default()
+    };
+    let mut after = Display { ..before };
+    let now = any_time();
+    let ready = Ready {
+        arrival: any_time().min(now),
+        now,
+        finished: kani::any::<bool>().then(any_time).map(|t| t.min(now)),
+        fifo: kani::any(),
+    };
+    let even = batch.ending_on_real(Spacing::Even);
+    // Display::times reads only the length and timing fields. Keep this
+    // check independent of the display history and the actual deadlines.
+    assert_eq!(even.outputs(), batch.outputs());
+    assert_eq!(even.step_ns, batch.step_ns);
+    assert_eq!(even.span_ns, batch.span_ns);
+    assert_eq!(even.early_ns, batch.early_ns);
+    assert_eq!(even.restart, batch.restart);
+    assert_eq!(even.exact, batch.exact);
+    let original = before.times(ready, &batch);
+    let changed = after.times(ready, &even);
+    assert_eq!(original, changed);
+    assert_eq!(before.slot, after.slot);
+    assert_eq!(before.excess, after.excess);
+}
+
 /// Outputs of a batch are shown one after the other, and none in the past.
 #[kani::proof]
 #[kani::unwind(6)]
@@ -129,6 +206,103 @@ fn display_times_keep_their_order() {
     assert!(i == 0 || times[i] >= times[i - 1]);
     assert!(last.is_none_or(|last| times[0] >= last));
     assert!(display.slot == Some(times[batch.outputs() - 1]));
+}
+
+/// Induction step for a clock whose upper bound advances by one step per
+/// output. If readiness and the previous slot fit, all the new slots fit.
+/// Spare time below that bound can only increase within the batch.
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::solver(kissat)]
+fn bounded_readiness_cannot_stack_slot_delay() {
+    let mut display = any_display();
+    let mut batch = any_batch();
+    batch.step_ns = any_between(1, SLOWEST) as u64;
+    let (arrival, now) = (any_time(), any_time());
+    kani::assume(arrival <= now);
+    let ready = Ready {
+        arrival,
+        now,
+        finished: kani::any::<bool>().then(any_time).map(|t| t.min(now)),
+        fifo: kani::any(),
+    };
+    let before = display.slot;
+    let times = display.times(ready, &batch);
+    if batch.outputs() == 0 {
+        assert!(display.slot.is_none() || display.slot == before);
+        return;
+    }
+    let first = before.map_or(now, |at| now.max(at + batch.step_ns));
+    assert!(times[0] <= first);
+    let i = any_up_to((batch.outputs() - 1) as u64) as usize;
+    assert!(i == 0 || times[i] <= times[i - 1] + batch.step_ns);
+    assert_eq!(display.slot, Some(times[batch.outputs() - 1]));
+}
+
+/// A later image ready within its own bound can spend at most that slot's
+/// spare time. The previous proof gives the final slot at least as much.
+#[kani::proof]
+fn tail_misses_fit_the_remaining_time() {
+    let (slot, ready, bound) = (any_time(), any_time(), any_time());
+    kani::assume(slot <= bound && ready <= bound);
+    let mut tail = Tail {
+        late: any_time().ns(),
+        spare: kani::any::<bool>().then(|| any_time().ns()),
+    };
+    let old = tail.late;
+    tail.observe(slot, ready);
+    assert!(tail.late <= old.max(bound.since(slot)));
+}
+
+/// Complete the induction even when a pending late image is confirmed.
+/// A departure within half a step does not rebase the clock. Larger ones
+/// must themselves meet the bound, since the clock then follows them.
+#[kani::proof]
+#[kani::solver(kissat)]
+fn bounded_departures_and_tails_preserve_the_slot_bound() {
+    let mut display = any_display();
+    let (slot, sent, bound) = (any_time(), any_time(), any_time());
+    let step = any_between(1, SLOWEST) as u64;
+    kani::assume(slot <= bound);
+    kani::assume(sent <= bound || sent.since(slot) <= step / 2);
+    display.slot = Some(slot);
+    let tail = Tail {
+        late: any_up_to(bound.since(slot)),
+        spare: kani::any::<bool>().then(|| any_time().ns()),
+    };
+    display.sent_with_tail(sent, step, tail);
+    assert!(display.slot.unwrap() <= bound);
+    display.catch_up();
+    assert!(display.slot.unwrap() <= bound);
+    assert!(display.pending.is_none());
+}
+
+/// Between measurement windows, an early batch with a recovery budget
+/// must shorten its first gap by at least the smaller of step/32 and
+/// the budget, provided the worker is ready that far ahead.
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::solver(kissat)]
+fn a_ready_batch_spends_the_recovery_budget() {
+    let mut display = any_display();
+    let slot = any_time();
+    display.slot = Some(slot);
+    kani::assume(display.seen + 1 < WINDOW << display.calm);
+    let mut batch = any_batch();
+    batch.restart = false;
+    kani::assume(batch.outputs() > 0);
+    let planned = slot + batch.step_ns;
+    let cut = display.excess.min(batch.step_ns / 32);
+    let now = any_time();
+    kani::assume(now <= planned - cut);
+    let ready = Ready {
+        arrival: now,
+        now,
+        finished: None,
+        fifo: kani::any(),
+    };
+    let times = display.times(ready, &batch);
+    assert!(times[0] <= planned - cut);
 }
 
 /// Any average of intervals up to a pause. `source` restarts after any other

@@ -94,6 +94,8 @@ fn room_between_outputs(outputs: usize) {
     let spread = Spread::new(ready, interval, outputs);
     assert!(spread.first >= ready && spread.first >= interval / 4);
     assert!(spread.step >= interval / 4);
+    assert!(spread.first <= interval.max(ready));
+    assert!(spread.step <= interval);
     let last = spread.first + spread.step * (outputs as u64 - 1);
     if spread.early {
         assert!(last <= interval * outputs as u64);
@@ -126,6 +128,7 @@ fn from_first_stays_within_the_period(outputs: usize) {
     kani::assume(interval > 0);
     let spread = Spread::from_first(ready, interval, outputs);
     assert!(spread.first >= ready && spread.first >= interval / 4);
+    assert!(spread.first <= interval.max(ready));
     assert!(spread.step >= interval / 4 && spread.step <= interval);
     if spread.early {
         assert!(spread.first + (outputs as u64 - 1) * spread.step <= outputs as u64 * interval);

@@ -214,6 +214,93 @@ mod proofs {
         origin() + any_length()
     }
 
+    /// Begin a fixed batch with a first image ready within one interval
+    /// of the last real slot. Both Spread paths prove these upper bounds.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(kissat)]
+    fn small_departure_delays_do_not_move_the_next_base() {
+        let step = u64::from(kani::any::<u32>());
+        kani::assume((1_000_000..=1_000_000_000).contains(&step));
+        let interval = Duration::from_nanos(step);
+        let offset = |upper| {
+            let ns = u64::from(kani::any::<u32>());
+            kani::assume(ns <= upper);
+            Duration::from_nanos(ns)
+        };
+        let last = Last {
+            slot: origin(),
+            left: origin() + offset(step / 2),
+        };
+        assert!(last.base(interval) == last.slot);
+        let mut times = [last.slot + offset(step); MAX];
+        times[1] = times[0] + interval;
+        // Only the first item is being checked. The loop can extend the
+        // other slots by at most one interval each.
+        let mut slots = Slots::spread(times, 2, Some(last), |ready, spacing| {
+            assert!(ready <= spacing && spacing == step);
+            let first = u64::from(kani::any::<u32>());
+            kani::assume(first <= spacing);
+            Spread {
+                first,
+                step: spacing,
+                early: kani::any(),
+            }
+        });
+        slots.center(1, kani::any());
+        let first = slots.target(0, Some(last.left));
+        assert!(slots.times[0] <= last.slot + interval);
+        assert!(slots.previous_slot == Some(slots.times[0]));
+        assert!(first <= last.slot + interval + interval / 16);
+    }
+
+    /// Inductive step for adjacent fixed outputs. Centering may use a
+    /// sixteenth on a generated slot. That allowance never reaches a real.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn small_departure_delays_do_not_compound_with_centering() {
+        let step = u64::from(kani::any::<u32>());
+        kani::assume((1_000_000..=1_000_000_000).contains(&step));
+        let interval = Duration::from_nanos(step);
+        let bound = origin() + interval;
+        let compressed = kani::any();
+        let generated = kani::any();
+        let mut slots = Slots {
+            times: [origin(); MAX],
+            interval,
+            compressed,
+            previous_slot: None,
+            held: false,
+            limit: None,
+            ready: origin(),
+            later: (if generated { 2 } else { 1 }, kani::any()),
+        };
+        let requested = any_moment();
+        kani::assume(requested <= bound);
+        slots.previous_slot = Some(requested);
+        slots.times[0] = requested;
+        slots.times[1] = if compressed {
+            let next = any_moment();
+            kani::assume(next >= requested && next <= bound + interval);
+            next
+        } else {
+            requested + interval
+        };
+        let left = any_moment();
+        let previous = if compressed {
+            bound + interval / 16
+        } else {
+            requested
+        };
+        kani::assume(left <= previous + interval / 2);
+        let at = slots.target(1, Some(left));
+        if !compressed {
+            assert!(slots.previous_slot == Some(slots.times[1]));
+        }
+        assert!(at <= bound + interval + interval / 16);
+        assert!(generated || at <= bound + interval);
+    }
+
     /// What `target` relies on for neighbouring slots. `Spread` has its proofs.
     fn apart(slots: &Slots, i: usize) -> bool {
         let next = slots.times[i];
