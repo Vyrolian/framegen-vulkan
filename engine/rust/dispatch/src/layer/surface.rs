@@ -25,7 +25,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-pub(super) use trace::{now as monotonic, Trace};
+pub(super) use trace::{now as monotonic, ReflexWake, Trace};
 
 type Observer = Arc<Mutex<trace::Observer>>;
 type Surfaces = HashMap<vk::SurfaceKHR, Origin>;
@@ -141,8 +141,12 @@ impl Origins {
         self.capture.reflex(mode);
     }
 
-    pub(super) fn sleep(&self) {
-        self.capture.sleep();
+    pub(super) fn sleep(&self) -> u64 {
+        self.capture.sleep()
+    }
+
+    pub(super) fn reflex_wake(&self, wake: ReflexWake) {
+        self.capture.reflex_wake(wake);
     }
 
     pub(super) fn trace(&self, surface: vk::SurfaceKHR) -> Option<Trace> {

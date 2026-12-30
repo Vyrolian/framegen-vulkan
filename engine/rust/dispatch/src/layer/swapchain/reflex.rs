@@ -6,6 +6,7 @@
 //! markers pass through untouched. See "Reflex" in RUST-RENDERER.md.
 use super::Status;
 use crate::host::Host;
+use crate::layer::surface::{monotonic, ReflexWake};
 use crate::release;
 use ash::vk;
 use fgvk_policy::{
@@ -103,8 +104,8 @@ const UNSLEPT: u32 = 6;
 #[derive(Default)]
 struct Starts {
     beat: Beat,
-    /// The timeline value that the latest vkLatencySleepNV will signal.
-    sleep: Option<(vk::Semaphore, u64)>,
+    /// The timeline value of vkLatencySleepNV and its trace time (zero when off).
+    sleep: Option<(vk::Semaphore, u64, u64)>,
     /// A held frame began and has no marker yet.
     held: bool,
     /// The present ID and start of recent held frames.
@@ -165,15 +166,15 @@ impl Reflex {
     }
 
     /// The application's wait for these timeline values succeeded. Returns
-    /// when its frame has to start if one of them was its Reflex sleep.
+    /// its start deadline and trace time if one of them was its Reflex sleep.
     fn woke(
         &self,
         mut waited: impl Iterator<Item = (vk::Semaphore, u64)>,
         now: Time,
         limit: Time,
-    ) -> Option<Time> {
+    ) -> Option<(Time, u64)> {
         let mut starts = self.starts();
-        let (semaphore, value) = starts.sleep?;
+        let (semaphore, value, sleep) = starts.sleep?;
         if !waited.any(|(s, v)| s == semaphore && v >= value) {
             return None;
         }
@@ -186,7 +187,7 @@ impl Reflex {
         if starts.held {
             starts.beat = next;
         }
-        Some(at.min(limit))
+        Some((at.min(limit), sleep))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -345,11 +346,17 @@ impl Swapchains {
     }
 
     /// The application asked the driver for its sleep before a frame.
-    pub(super) fn sleep(&self, handle: vk::SwapchainKHR, semaphore: vk::Semaphore, value: u64) {
+    pub(super) fn sleep(
+        &self,
+        handle: vk::SwapchainKHR,
+        semaphore: vk::Semaphore,
+        value: u64,
+        started: u64,
+    ) {
         // Serialize publication with the last waiter clearing the fast path.
         let all = self.lock();
         if let Some(limit) = all.iter().find(|l| l.handle == handle) {
-            limit.starts().sleep = Some((semaphore, value));
+            limit.starts().sleep = Some((semaphore, value, started));
             limit.unslept.store(0, Relaxed);
             self.asleep.store(true, Relaxed);
         }
@@ -360,22 +367,38 @@ impl Swapchains {
         &self,
         waited: impl Iterator<Item = (vk::Semaphore, u64)> + Clone,
         limit: Time,
-    ) {
+    ) -> Option<ReflexWake> {
         if !self.asleep.load(Relaxed) {
-            return;
+            return None;
         }
         let all = self.lock();
         let now = release::now();
-        let at = all
+        let matched = all
             .iter()
-            .filter_map(|l| l.woke(waited.clone(), now, limit))
-            .max();
+            .filter_map(|l| {
+                let (at, sleep) = l.woke(waited.clone(), now, limit)?;
+                Some((at, l.handle, sleep))
+            })
+            // A joint wait still uses the latest deadline. It cannot
+            // attribute the time spent waiting to a single swapchain.
+            .reduce(|(at, handle, _), (next, _, _)| (at.max(next), handle, 0));
         self.asleep
             .store(all.iter().any(|l| l.starts().sleep.is_some()), Relaxed);
         drop(all);
-        if let Some(at) = at {
+        let (at, swapchain, sleep) = matched?;
+        if sleep == 0 {
             release::sleep_until(at);
+            return None;
         }
+        let ready = monotonic();
+        release::sleep_until(at);
+        Some(ReflexWake {
+            swapchain,
+            sleep,
+            ready,
+            hold: at.since(now),
+            returned: monotonic(),
+        })
     }
 
     pub(super) fn track(
@@ -544,12 +567,12 @@ mod tests {
         unsafe { chains.request(handle, &on) };
         // The mode alone holds nothing.
         assert!(limit.observe(true, 100.0) && !limit.sleeping());
-        chains.sleep(handle, vk::Semaphore::from_raw(5), 1);
+        chains.sleep(handle, vk::Semaphore::from_raw(5), 1, 0);
         for _ in 0..UNSLEPT {
             assert!(limit.observe(true, 100.0) && limit.sleeping());
         }
         assert!(limit.observe(true, 100.0) && !limit.sleeping());
-        chains.sleep(handle, vk::Semaphore::from_raw(5), 2);
+        chains.sleep(handle, vk::Semaphore::from_raw(5), 2, 0);
         assert!(limit.sleeping());
         SENT.take();
     }
@@ -573,8 +596,8 @@ mod tests {
             started
         };
         // Without a beat nothing is held, and no start is known.
-        chains.sleep(handle, sleep, 1);
-        chains.woke([(sleep, 1)].into_iter(), Time::NEVER);
+        chains.sleep(handle, sleep, 1, 0);
+        assert!(chains.woke([(sleep, 1)].into_iter(), Time::NEVER).is_none());
         assert_eq!(present(1), None);
         let origin = release::now();
         limit.follow(Some(Pace {
@@ -583,11 +606,19 @@ mod tests {
             least: 1,
         }));
         for id in 2..6 {
-            chains.sleep(handle, sleep, id);
+            let began = monotonic();
+            chains.sleep(handle, sleep, id, began);
             // Neither another semaphore nor an older value is the sleep.
-            chains.woke([(other, id), (sleep, id - 1)].into_iter(), Time::NEVER);
+            assert!(chains
+                .woke([(other, id), (sleep, id - 1)].into_iter(), Time::NEVER)
+                .is_none());
             assert!(chains.asleep.load(Relaxed));
-            chains.woke([(sleep, id)].into_iter(), Time::NEVER);
+            let wake = chains.woke([(sleep, id)].into_iter(), Time::NEVER).unwrap();
+            assert_eq!((wake.swapchain, wake.sleep), (handle, began));
+            assert!(wake.sleep <= wake.ready && wake.ready <= wake.returned);
+            assert!(chains
+                .woke([(sleep, id)].into_iter(), Time::NEVER)
+                .is_none());
             assert!(!chains.asleep.load(Relaxed));
             let woken = release::now();
             let started = present(id).unwrap();
@@ -596,8 +627,8 @@ mod tests {
         // A frame that did not begin with the sleep has no exact start.
         assert_eq!(present(6), None);
         limit.follow(None);
-        chains.sleep(handle, sleep, 7);
-        chains.woke([(sleep, 7)].into_iter(), Time::NEVER);
+        chains.sleep(handle, sleep, 7, 0);
+        assert!(chains.woke([(sleep, 7)].into_iter(), Time::NEVER).is_none());
         assert_eq!(present(7), None);
     }
 
@@ -623,11 +654,11 @@ mod tests {
             let result = unsafe { chains.request(handle, &info) };
             assert_eq!(result, Some(Status::SUCCESS));
             assert_eq!(limit.observe(true, 80.0), on);
-            chains.sleep(handle, sem, id);
+            chains.sleep(handle, sem, id, 100 + id);
             let now = origin + (id - 1) * 11_000_000;
             assert_eq!(
                 limit.woke([(sem, id)].into_iter(), now, Time::NEVER),
-                Some(origin + (id - 1) * 12_500_000),
+                Some((origin + (id - 1) * 12_500_000, 100 + id)),
             );
             chains.marker(handle, vk::LatencyMarkerNV::SIMULATION_START, id);
             assert!(limit.started(id).is_some());
@@ -657,10 +688,10 @@ mod tests {
             (2, 5, 6, 6, false),
             (3, 21, 50, 30, true),
         ] {
-            chains.sleep(handle, sem, id);
+            chains.sleep(handle, sem, id, 100 + id);
             assert_eq!(
                 limit.woke([(sem, id)].into_iter(), at(ms), at(until)),
-                Some(at(expected))
+                Some((at(expected), 100 + id))
             );
             chains.marker(handle, vk::LatencyMarkerNV::SIMULATION_START, id);
             assert_eq!(limit.started(id).is_some(), held);
@@ -680,13 +711,15 @@ mod tests {
             });
             for i in 0..2 {
                 limits[i].follow_source(10_000_000);
-                chains.sleep(handles[i], waits[i].0, 1);
+                chains.sleep(handles[i], waits[i].0, 1, 100 + i as u64);
             }
             if together {
-                chains.woke(waits.into_iter(), Time::NEVER);
+                assert!(chains.woke(waits.into_iter(), Time::NEVER).is_none());
             } else {
-                for w in waits {
-                    chains.woke([w].into_iter(), Time::NEVER);
+                for (i, w) in waits.into_iter().enumerate() {
+                    let wake = chains.woke([w].into_iter(), Time::NEVER).unwrap();
+                    assert_eq!(wake.swapchain, handles[i]);
+                    assert_eq!(wake.sleep, 100 + i as u64);
                 }
             }
             for i in 0..2 {

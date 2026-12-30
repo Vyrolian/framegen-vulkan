@@ -131,7 +131,7 @@ The chart covers the whole log. Drag in it to select a period, or set the start 
 
 - **1% low** is the FPS at the 99th percentile of the time between two game presents, or between two displayed frames. **Longest game frame** and **Longest displayed gap** are the single longest ones.
 - **Generated latency** measures from the simulation start of the newer real frame to the display time of the generated frame.
-- **Reflex hold** is the time from the game's Reflex sleep call to its next simulation start. The driver holds the game there so that frames do not queue. Near zero while the graphics card is fully used means that Reflex is not holding frames back.
+- **Reflex hold** measures from the game's Reflex sleep call to its next simulation start. This includes time in the driver, the game and any extra wait for Target FPS. In new logs, [`reflex-wake`](spec/diagnostics.md) separates the layer's wait. Subtract `ready_ns` from `returned_ns` to measure it. The game can keep calling Reflex sleep with low latency turned off.
 - **Sent late** is the time from the planned time of an output to its present call.
 
 A log from before 2.0.0 gets a report instead. It groups complete windows by swapchain and matching pacing settings. The optional time range is measured from the start of the capture. Wayland timestamps describe compositor-reported presentation. The report joins feedback to completed lower presents by their IDs, rejects conflicting associations, and reports the number of samples behind each percentile. Simulation latency requires Reflex markers that can be associated with a unique application present. It excludes input-device and panel latency.

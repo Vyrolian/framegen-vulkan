@@ -59,6 +59,15 @@ pub(super) struct Capture {
 /// microseconds.
 pub(in crate::layer) type Mode = (bool, bool, u32);
 
+/// One successful semaphore wait matched to a single Reflex sleep.
+pub(in crate::layer) struct ReflexWake {
+    pub swapchain: vk::SwapchainKHR,
+    pub sleep: u64,
+    pub ready: u64,
+    pub hold: u64,
+    pub returned: u64,
+}
+
 impl Capture {
     fn sink(&self) -> Option<Arc<Sink>> {
         if super::super::LAUNCHER.get().is_none() || !enabled("FGVK_PACING_PROFILE") {
@@ -111,9 +120,18 @@ impl Capture {
         }
     }
 
-    pub(super) fn sleep(&self) {
+    pub(super) fn sleep(&self) -> u64 {
+        let Some(Some(sink)) = self.sink.get() else {
+            return 0;
+        };
+        let at = now();
+        sink.send(Record::Sleep(at));
+        at
+    }
+
+    pub(super) fn reflex_wake(&self, wake: ReflexWake) {
         if let Some(Some(sink)) = self.sink.get() {
-            sink.send(Record::Sleep(now()));
+            sink.send(Record::ReflexWake(wake));
         }
     }
 
@@ -211,6 +229,7 @@ enum Record {
     },
     Reflex(Mode, u64),
     Sleep(u64),
+    ReflexWake(ReflexWake),
     Presented(Tag, u64, u32, u32, u32, u64),
     Discarded(Tag),
     End(u32, u64),
@@ -248,6 +267,8 @@ impl Record {
                 "framegen-vulkan: Rust pacing event=reflex low_latency={} boost={} interval_us={interval} monotonic_ns={at}", u8::from(on), u8::from(boost)),
             Self::Sleep(at) => return writeln!(file,
                 "framegen-vulkan: Rust pacing event=sleep monotonic_ns={at}"),
+            Self::ReflexWake(ReflexWake { swapchain, sleep, ready, hold, returned }) => return writeln!(file,
+                "framegen-vulkan: Rust pacing event=reflex-wake chain={} sleep_ns={sleep} ready_ns={ready} hold_ns={hold} returned_ns={returned}", chain_key(swapchain)),
             Self::Calibration { context, ticks, host, deviation } => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} event=calibration gpu_ticks={ticks} monotonic_ns={host} max_deviation_ns={deviation}"),
             Self::End(pending, missed) => {
@@ -628,6 +649,27 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflex_wakes_link_to_sleep_and_simulation_without_logging_handles() {
+        use ash::vk::Handle;
+        let swapchain = vk::SwapchainKHR::from_raw(17);
+        let mut line = Vec::new();
+        Record::ReflexWake(ReflexWake {
+            swapchain,
+            sleep: 100,
+            ready: 200,
+            hold: 300,
+            returned: 510,
+        })
+        .write(&mut line)
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(line).unwrap(),
+            format!("framegen-vulkan: Rust pacing event=reflex-wake chain={} sleep_ns=100 ready_ns=200 hold_ns=300 returned_ns=510\n", chain_key(swapchain))
+        );
+        assert_eq!(Capture::default().sleep(), 0);
+    }
 
     #[test]
     fn direct_timing_cannot_be_mistaken_for_the_previous_or_next_copy() {

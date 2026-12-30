@@ -27,6 +27,7 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 | `reflex` | Low latency, boost and shortest frame in microseconds, as they were asked for. Only when they change |
 | `wait` | What the layer's own wait knew when the source arrived, see below |
 | `sleep` | Start of each `vkLatencySleepNV` call |
+| `reflex-wake` | Swapchain key, matching sleep start, time before the layer hold, planned hold duration and time just after the hold |
 | `output` | Source entry and admission times, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for, `application_mode` and `output_mode` as Vulkan present mode numbers, and the number of skipped generated images on the real output |
 | `presented` | Time on screen, clock, refresh period, flags, sequence number |
 | `discarded` | The compositor never showed it |
@@ -40,6 +41,8 @@ On the mixed producer, `entered_ns` marks entry to the game's present before the
 For worker-paced output, compare `started_ns` (entry to the lower present) with `scheduled_ns` (the output slot). The [acquire and copy](output.md#copy-and-present) can run early, so `copy_begin_ns` and `copy_submit_return_ns` can precede the slot. The interval from copy submission to present can include a deliberate wait. A timely present alone does not establish that the compositor had a ready buffer.
 
 `presented` and `discarded` need `FGVK_PACING_PROFILE_WAYLAND` as well. The trace then asks for feedback with every present.
+
+For `reflex-wake`, match `sleep_ns` to the `sleep` timestamp. The interval up to `ready_ns` includes the driver's work, application time before the semaphore wait, the successful wait and matching it to the sleep. At that point the layer has released its swapchain locks. `hold_ns` is the duration requested by the [start policy](waits.md#the-beat-of-a-target-rate) at the decision time, bounded by the application's timeout. It can be zero. `returned_ns - ready_ns` measures the actual time around the layer's hold, including any scheduling delay. The remaining time to the next `simulation` on the same `chain` is separate. A failed or unrelated wait emits nothing. A wait consuming several swapchains' sleeps still uses the latest deadline and omits the ambiguous measurement. The layer takes no additional timing samples for this record when capture is off.
 
 `wait` is written while the layer holds the game itself ([waits](waits.md)). `ready_ns` is the hand-over without the time in which the driver blocked it. `first_ns` is the first submission with commands for the source on the game's presenting queue. Work on another queue can start earlier. `dry_ns` is the latest submission that found the preceding work on this queue finished. `returned_ns` is when the game went on after its wait and `release_ns` the release predicted for that moment. The values of `held` are 0 for no sleep, 1 for the predicted release and 2 for the cap deadline alone. `end_ns` is the end of the newest finished batch, which belongs to the source `behind` places before this one.
 

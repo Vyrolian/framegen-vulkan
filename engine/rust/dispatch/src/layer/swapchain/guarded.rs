@@ -190,7 +190,7 @@ unsafe extern "system" fn sleep(
             let Some(lower) = state.guarded.sleep else {
                 return FAILED;
             };
-            state.origins.sleep();
+            let started = state.origins.sleep();
             state.reflex.adopt(swapchain);
             let status = state
                 .device(device)
@@ -199,7 +199,7 @@ unsafe extern "system" fn sleep(
                 let info = &*info;
                 state
                     .reflex
-                    .sleep(swapchain, info.signal_semaphore, info.value);
+                    .sleep(swapchain, info.signal_semaphore, info.value, started);
             }
             status
         })

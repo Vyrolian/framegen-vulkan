@@ -611,7 +611,9 @@ unsafe extern "system" fn wait_semaphores(
                             .copied(),
                     );
                 let limit = release::limit(started, timeout);
-                state.reflex.woke(waited.clone(), limit);
+                if let Some(wake) = state.reflex.woke(waited.clone(), limit) {
+                    state.origins.reflex_wake(wake);
+                }
                 if GATE.is_empty() {
                     return status;
                 }
