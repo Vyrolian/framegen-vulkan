@@ -259,15 +259,22 @@ In FIFO and FIFO_RELAXED with a whole divisor and exact simulation starts, remem
 
 Measure the time from the scheduled release of a successful wait to the game's actual simulation marker. Use the shortest and longest of the last eight measurements at the same step. An incomplete window contributes zero. The [even grid](#even-grid) accepts a marker within `step / 8` of its slot. Reserve half that window for the ordinary wake cutoff and enough of the rest for the longest observed delay. Allow at most half the smaller of the remaining room and the delay common to all eight samples.
 
+When the successful wait comes more than a step after the previous slot and misses the cutoff, leave time for the game to reach its next simulation marker. Shorten only the portion of the hold beyond half a step, by at most the shortest measured handoff. Reduce that advance by the time the previous marker spent past its slot, within a budget of `step / 16`. Keep the full hold for a game already ahead of its next slot or without a previous slot.
+
 ```text
 extra = min(shortest, (step/16) ⊖ longest) / 2     when eligible
+lead  = 0
+if eligible and last_start exists and now ⊖ last_start > step:
+    lead = min(shortest, (step/16) ⊖ (previous_marker ⊖ last_start))
 due = max(now ⊖ (step/16 + extra), last_start + max(least, 1)*step - step/2)
 at  = the first moment >= due that is a whole number of steps from origin
 if at > now + 250 ms:  forget last_start; return now
-last_start = at;  return max(at, now)
+last_start = at
+at = max(now, at)
+return at ⊖ min(lead, (at ⊖ now) ⊖ (step/2))
 ```
 
-The extra allowance is bounded by `step / 64`. At 160 FPS this is at most 97.656 µs. A newly accepted wake returns at once and saves the original beat, so the allowance cannot accumulate. A later wake still waits for the next eligible beat. The display schedule and interpolation use the actual simulation marker as before. [Waits](waits.md#the-beat-of-a-target-rate) describes how the game is held.
+The extra allowance is bounded by `step / 64`. At 160 FPS this is at most 97.656 µs. A newly accepted wake returns at once. A later wake still targets the next eligible beat. Both adjustments save the original beat, so neither accumulates. The display schedule and interpolation use the actual simulation marker as before. [Waits](waits.md#the-beat-of-a-target-rate) describes how the game is held.
 
 ## Usual gap between frames
 

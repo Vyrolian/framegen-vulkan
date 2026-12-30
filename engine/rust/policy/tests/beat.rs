@@ -55,6 +55,7 @@ fn a_near_miss_uses_the_current_slot_and_preserves_the_next_one() {
     assert_eq!(ordinary.start(ready).since(ready), 5_850_757);
     assert_eq!(beat.start_with_markers(ready, &delay), ready);
     let marker = ready + 199_043;
+    delay.observe(ready, marker);
     let mut grid = Grid::default();
     let limits = Limits {
         target: 160.0,
@@ -87,6 +88,7 @@ fn marker_allowance_needs_a_full_stable_window_and_never_accumulates() {
     for i in 0..100 {
         let now = origin + i * STEP + ordinary + 100_000;
         assert_eq!(beat.start_with_markers(now, &delay), now);
+        delay.observe(now, now + 200_000);
         // The same slot cannot be used twice.
         let mut again = beat;
         assert_eq!(
@@ -109,6 +111,85 @@ fn marker_allowance_needs_a_full_stable_window_and_never_accumulates() {
     let mut fresh = Beat::default();
     fresh.follow(pace(origin.ns(), 1));
     assert_eq!(fresh.start_with_markers(miss, &delay), origin + STEP);
+}
+
+#[test]
+fn a_repeatable_handoff_does_not_cost_the_following_slot() {
+    for hz in [60, 120, 144, 160, 170, 240] {
+        let step = 1_000_000_000 / hz;
+        let handoff = step / 40;
+        let mut beat = Beat::default();
+        let origin = at(100 * step);
+        beat.follow(Pace {
+            origin,
+            step_ns: step,
+            least: 1,
+        });
+        let mut delay = MarkerDelay::default();
+        delay.follow(step);
+        for i in 0..8 {
+            let slot = origin + i * step;
+            let release = beat.start_with_markers(slot - step / 2, &delay);
+            assert_eq!(release, slot);
+            delay.observe(release, release + handoff);
+        }
+        // Even a long hold needs no correction when the game is ahead.
+        let mut ahead = beat;
+        let next = origin + 8 * step;
+        assert_eq!(ahead.start_with_markers(next - step * 3 / 4, &delay), next);
+        // Miss a slot. The next simulation should start on its beat.
+        let slot = next + step;
+        let release = beat.start_with_markers(next + step / 4, &delay);
+        assert_eq!(release + handoff, slot);
+        delay.observe(release, slot);
+
+        // The same work after an uncompensated release would arrive one
+        // handoff later and wait almost a whole extra step.
+        let ready = slot + step + step / 16;
+        let mut later = beat;
+        let missed = later.start_with_markers(ready + handoff, &delay);
+        assert!(missed > ready + step / 2);
+        assert_eq!(beat.start_with_markers(ready, &delay), ready);
+        delay.observe(ready, ready + handoff);
+        // Already late. Do not shorten the following interval again.
+        assert_eq!(
+            beat.start_with_markers(slot + 2 * step + step / 4, &delay),
+            slot + 3 * step
+        );
+    }
+}
+
+#[test]
+fn the_handoff_lead_tracks_the_fastest_sample_and_stays_on_the_grid() {
+    let origin = at(100 * STEP);
+    let mut beat = Beat::default();
+    beat.follow(pace(origin.ns(), 1));
+    let mut delay = MarkerDelay::default();
+    delay.follow(STEP);
+    for i in 0..100 {
+        let slot = origin + 2 * i * STEP;
+        let available = match i {
+            9 => STEP / 2,
+            10 => STEP / 2 + 20_000,
+            _ => STEP * 3 / 4,
+        };
+        let release = beat.start_with_markers(slot - available, &delay);
+        let lead = match i {
+            0..=7 | 9 | 12..=19 => 0,
+            10 => 20_000,
+            _ => 120_000,
+        };
+        assert_eq!(release, slot - lead);
+        let handoff = match i {
+            11 => 0, // A sudden change cancels the lead for a full window.
+            _ if i % 2 == 0 => 120_000,
+            _ => 160_000,
+        };
+        delay.observe(release, release + handoff);
+    }
+    delay.follow(0);
+    let next = origin + 200 * STEP;
+    assert_eq!(beat.start_with_markers(next - STEP * 3 / 4, &delay), next);
 }
 
 #[test]

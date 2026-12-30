@@ -53,6 +53,22 @@ pub struct MarkerDelay {
     step: u64,
     recent: [u64; 8],
     next: usize,
+    marker: Time,
+}
+
+#[derive(Default)]
+struct Adjustment {
+    extra: u64,
+    lead: u64,
+}
+
+impl Adjustment {
+    fn release(&self, now: Time, at: Time, step: u64) -> Time {
+        // Only shorten a long wait after missing a slot. If the selected
+        // slot is already the nearest one, leave the ordinary wait alone.
+        let spare = at.since(now).saturating_sub(step / 2);
+        at - self.lead.min(spare)
+    }
 }
 
 impl MarkerDelay {
@@ -68,14 +84,15 @@ impl MarkerDelay {
 
     pub fn observe(&mut self, release: Time, marker: Time) {
         if self.step != 0 {
+            self.marker = marker;
             self.recent[self.next] = marker.since(release);
             self.next = (self.next + 1) % self.recent.len();
         }
     }
 
-    fn extra(&self, step: u64) -> u64 {
+    fn adjustment(&self, step: u64, last: Option<Time>) -> Adjustment {
         if self.step != step {
-            return 0;
+            return Adjustment::default();
         }
         let (shortest, longest) = self
             .recent
@@ -84,7 +101,14 @@ impl MarkerDelay {
         // Grid accepts markers up to step/8 late. The ordinary cutoff uses
         // half that budget. Keep room for the slowest observed handoff and
         // use at most half the smaller of the remaining room and common delay.
-        shortest.min((step / 16).saturating_sub(longest)) / 2
+        let extra = shortest.min((step / 16).saturating_sub(longest)) / 2;
+        // The game still has work between release and simulation. Give it
+        // only the time common to every recent handoff. A late marker has
+        // already shortened the next interval, so spend that much less.
+        let lead = last.map_or(0, |slot| {
+            shortest.min((step / 16).saturating_sub(self.marker.since(slot)))
+        });
+        Adjustment { extra, lead }
     }
 }
 
@@ -143,14 +167,17 @@ impl Beat {
         self.start_with_extra(now, 0)
     }
 
-    /// A near miss may still fit the current slot. Never advance an on-time
-    /// start or change the ideal grid point saved for the following frame.
+    /// Choose the slot before accounting for the handoff. Shorten only the
+    /// remaining hold and keep the ideal grid point for the following frame.
     pub fn start_with_markers(&mut self, now: Time, markers: &MarkerDelay) -> Time {
-        let extra = match self.pace {
-            Some(Rhythm::Grid(p)) if p.least == 1 => markers.extra(p.step_ns),
-            _ => 0,
+        let step = match self.pace {
+            Some(Rhythm::Grid(p)) if p.least == 1 => p.step_ns,
+            _ => return self.start(now),
         };
-        self.start_with_extra(now, extra)
+        let previous = self.last.filter(|&slot| now.since(slot) > step);
+        let adjustment = markers.adjustment(step, previous);
+        let at = self.start_with_extra(now, adjustment.extra);
+        adjustment.release(now, at, step)
     }
 
     fn start_with_extra(&mut self, now: Time, extra: u64) -> Time {

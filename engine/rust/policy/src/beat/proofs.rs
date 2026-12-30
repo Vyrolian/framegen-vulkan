@@ -16,8 +16,14 @@ fn marker_allowance_fits_the_sampling_window() {
         step,
         recent: kani::any(),
         next: 0,
+        marker: any_time(),
     };
-    let extra = delay.extra(step);
+    let last = any_time();
+    let Adjustment { extra, lead } = delay.adjustment(step, Some(last));
+    assert!(lead <= (step / 16).saturating_sub(delay.marker.since(last)));
+    for sample in delay.recent {
+        assert!(lead <= sample);
+    }
     assert!(extra <= step / 64);
     if extra > 0 {
         for sample in delay.recent {
@@ -25,6 +31,25 @@ fn marker_allowance_fits_the_sampling_window() {
             assert!(step / 16 + extra + sample <= step / 8);
         }
     }
+}
+
+/// For any deadline returned by the slot chooser, short waits stay
+/// unchanged and longer ones retain at least half a step.
+#[kani::proof]
+#[kani::solver(kissat)]
+fn marker_lead_only_shortens_long_holds() {
+    let step = any_up_to(50_000_000);
+    kani::assume(step >= 1_000_000);
+    let now = any_time();
+    let at = now + any_up_to(MOST);
+    let adjustment = Adjustment {
+        extra: 0,
+        lead: any_up_to(step / 16),
+    };
+    let wake = adjustment.release(now, at, step);
+    assert!(now <= wake && wake <= at);
+    assert!(at.since(wake) <= adjustment.lead);
+    assert!(wake == at || wake >= now + step / 2);
 }
 
 /// A stall can only move future starts. The new origin is within this draw,
