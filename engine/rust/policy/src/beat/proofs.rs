@@ -14,6 +14,12 @@ fn marker_allowance_fits_the_sampling_window() {
     kani::assume(step >= 1_000_000);
     let delay = MarkerDelay {
         step,
+        tuning: crate::tuning::Tuning {
+            early_wake: kani::any(),
+            late_grace: kani::any(),
+            history: kani::any(),
+            ..Default::default()
+        },
         recent: kani::any(),
         next: 0,
         marker: any_time(),
@@ -21,12 +27,12 @@ fn marker_allowance_fits_the_sampling_window() {
     let last = any_time();
     let Adjustment { extra, lead } = delay.adjustment(step, Some(last));
     assert!(lead <= (step / 16).saturating_sub(delay.marker.since(last)));
-    for sample in delay.recent {
+    for &sample in &delay.recent[..delay.history()] {
         assert!(lead <= sample);
     }
     assert!(extra <= step / 64);
     if extra > 0 {
-        for sample in delay.recent {
+        for &sample in &delay.recent[..delay.history()] {
             assert!(sample >= 2 * extra && sample <= step / 16);
             assert!(step / 16 + extra + sample <= step / 8);
         }

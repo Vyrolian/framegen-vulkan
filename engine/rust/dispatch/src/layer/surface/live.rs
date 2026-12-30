@@ -27,6 +27,17 @@ const WINDOW_BYTES: usize = 512 * 1024;
 const HISTORY: usize = 256;
 const ROLLING: usize = 32_768;
 
+/// Route selected at swapchain creation, after driver and surface fallback.
+#[derive(Clone, Copy)]
+pub(in crate::layer) struct Routes {
+    pub profile: u64,
+    pub gpu: u64,
+    pub output: fgvk_policy::profile::Output,
+    pub copies: fgvk_policy::profile::CopyMode,
+    pub buffered: bool,
+    pub automatic: u8,
+}
+
 /// One application present. `multiplier` is zero while generation is off.
 #[derive(Clone, Copy, Default)]
 pub(in crate::layer) struct Frame {
@@ -36,6 +47,7 @@ pub(in crate::layer) struct Frame {
     pub multiplier: usize,
     pub mode: vk::PresentModeKHR,
     pub wait: Wait,
+    pub routes: Option<Routes>,
 }
 
 /// What the layer's own wait knew about a source. All zero without one, and
@@ -344,6 +356,7 @@ fn mode_slot(mode: vk::PresentModeKHR) -> usize {
 /// Counts of one swapchain during one window.
 #[derive(Default)]
 struct Window {
+    routes: Option<Routes>,
     context: u64,
     multiplier: usize,
     sources: u64,
@@ -384,6 +397,19 @@ impl Window {
         modes(&mut out, "application_present_modes", &self.application);
         modes(&mut out, "real_present_modes", &self.real);
         modes(&mut out, "generated_present_modes", &self.generated);
+        if let Some(r) = self.routes {
+            let _ = write!(
+                out,
+                "\nfgvk-queues-v1 {} {} {} {:?} {:?} {} {}",
+                self.context,
+                r.profile,
+                r.gpu,
+                r.output,
+                r.copies,
+                u8::from(r.buffered),
+                r.automatic
+            );
+        }
         out.push('\n');
         out
     }
@@ -481,6 +507,7 @@ impl Readings {
                 let window = self.window(tag.context);
                 window.sources += 1;
                 window.multiplier = frame.multiplier;
+                window.routes = frame.routes;
                 window.application[mode_slot(frame.mode)] += 1;
             }
             Event::Output(tag, mode, started) => {
@@ -819,6 +846,27 @@ mod tests {
         }
         let text = readings.snapshot(3 * SECOND).unwrap();
         assert_eq!(text.matches("copy=91,91,91").count(), 2);
+    }
+
+    #[test]
+    fn the_snapshot_reports_the_selected_copy_and_output_routes() {
+        use fgvk_policy::profile::{CopyMode, Output};
+        let window = Window {
+            context: 17,
+            routes: Some(Routes {
+                profile: 42,
+                gpu: 10,
+                output: Output::Compute,
+                copies: CopyMode::Encode,
+                buffered: false,
+                automatic: 7,
+            }),
+            ..Default::default()
+        };
+        assert!(window
+            .summary(SECOND)
+            .ends_with("\nfgvk-queues-v1 17 42 10 Compute Encode 0 7\n"));
+        assert!(!Window::default().summary(SECOND).contains("fgvk-queues"));
     }
 
     #[test]

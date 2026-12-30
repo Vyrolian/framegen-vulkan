@@ -32,6 +32,8 @@ fn profile(target: u32, cap: u32) -> Profile<'static> {
             allow_fp16: true,
             output: Mode::Auto,
             compatibility: false,
+            buffer_copy: None,
+            tuning: crate::tuning::Tuning::DEFAULT,
             copy_queue: CopyMode::Auto,
         },
         device: Device { gpu: None },

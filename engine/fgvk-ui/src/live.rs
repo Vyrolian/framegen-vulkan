@@ -86,6 +86,7 @@ pub struct Follower {
     directories: Vec<PathBuf>,
     uid: Option<u32>,
     view: View,
+    pub routes: Option<crate::queues::Active>,
 }
 
 impl Follower {
@@ -94,14 +95,15 @@ impl Follower {
             directories,
             uid,
             view: View::NoGame,
+            routes: None,
         }
     }
 
     pub fn poll(&mut self, now: SystemTime) {
-        self.view = self.read_snapshot(now).unwrap_or(View::NoGame);
+        (self.view, self.routes) = self.read_snapshot(now).unwrap_or((View::NoGame, None));
     }
 
-    fn read_snapshot(&self, now: SystemTime) -> Option<View> {
+    fn read_snapshot(&self, now: SystemTime) -> Option<(View, Option<crate::queues::Active>)> {
         let uid = self.uid?;
         let mut candidates: Vec<_> = self
             .directories
@@ -126,17 +128,17 @@ impl Follower {
             let Some((file, _)) = open_checked(&path, uid, &listed) else {
                 continue;
             };
-            if let Some((idle, view)) = Self::parse_snapshot(file) {
+            if let Some((idle, view, routes)) = Self::parse_snapshot(file) {
                 if !idle {
-                    return Some(view);
+                    return Some((view, routes));
                 }
-                idle_view.get_or_insert(view);
+                idle_view.get_or_insert((view, None));
             }
         }
         idle_view
     }
 
-    fn parse_snapshot(file: File) -> Option<(bool, View)> {
+    fn parse_snapshot(file: File) -> Option<(bool, View, Option<crate::queues::Active>)> {
         let mut snapshot = String::new();
         file.take(MAX_SNAPSHOT + 1)
             .read_to_string(&mut snapshot)
@@ -144,7 +146,8 @@ impl Follower {
         if snapshot.len() as u64 > MAX_SNAPSHOT || !snapshot.ends_with('\n') {
             return None;
         }
-        Self::decode(&snapshot)
+        let (idle, view) = Self::decode(&snapshot)?;
+        Some((idle, view, crate::queues::Active::read(&snapshot)))
     }
 
     fn decode(snapshot: &str) -> Option<(bool, View)> {

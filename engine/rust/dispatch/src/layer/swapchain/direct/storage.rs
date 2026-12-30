@@ -156,6 +156,20 @@ impl CopySlot {
     }
 }
 
+impl Factory {
+    /// Only the private output worker uses the shared scratch buffer.
+    pub(super) fn buffered_copy(&self) -> bool {
+        self.split().is_some()
+            && self
+                .backend
+                .as_ref()
+                .and_then(generation::Setup::buffer_copy)
+                .unwrap_or_else(|| {
+                    !self.families.separate_copy() && self.support.proprietary_nvidia()
+                })
+    }
+}
+
 impl Storage {
     pub(super) fn allocate(
         &mut self,
@@ -230,11 +244,11 @@ impl Storage {
         app: &vk::SwapchainCreateInfoKHR<'_>,
     ) -> Result<copy::Transfer> {
         self.transfer_format = app.image_format;
-        if factory.families.separate_copy() || !factory.support.proprietary_nvidia() {
+        if !factory.buffered_copy() {
             return Ok(copy::Transfer::Image);
         }
         // SAFETY: both output kinds use this swapchain's format, extent
-        // and private compute queue. Storage owns rollback and retirement.
+        // and one private copy queue. Storage owns rollback and retirement.
         let buffer = unsafe {
             copy::TransferBuffer::create(
                 &mut self.handles,

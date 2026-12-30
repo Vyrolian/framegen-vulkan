@@ -117,7 +117,7 @@ It qualifies outside Gamescope on NVIDIA, AMD or Intel, unless the user turned i
 | Wayland | RGBA8 or BGRA8 | `linux-dmabuf` version 3 or later, `linux-drm-syncobj`, `tearing-control`, `presentation-time`. Used if present: `fifo-v1`, `commit-timing-v1` |
 | X11, by XCB or Xlib | BGRA8 | DRI3 1.4 and Present 1.4 with the `SyncObj` and `Async` capabilities, a window and a root window of depth 24 |
 
-With `output_route = "dmabuf"` it comes first, because the compute route is then off. `FGVK_DMABUF` set to 0 turns it off. An X11 window of depth 24 has no other pixel order than BGRA. Xwayland has these versions since 24.1. An X server without them keeps Vulkan presentation.
+With `output_route = "compute"` the normal fallback skips DMA-BUF. With `output_route = "dmabuf"` it comes first, because the compute route is then off. `FGVK_DMABUF` set to 0 turns it off. An X11 window of depth 24 has no other pixel order than BGRA. Xwayland has these versions since 24.1. An X server without them keeps Vulkan presentation.
 
 The images need a layout, called a DRM format modifier, that both sides know. The GPU offers the modifiers of the format that have one memory plane, `TRANSFER_DST`, room for the extent, and export as a DMA-BUF. Layouts with more planes carry compression metadata, which a plain copy does not keep valid for a display. The compositor's `modifier` events say what it imports. On X11 the reply to `GetSupportedModifiers` does, with the lists of the window and of the screen. From the modifiers in both lists:
 
@@ -166,7 +166,7 @@ With [Mesa transfer copies](layer.md#queues) on RADV up to RDNA3, `compute-wsi` 
 
 Mesa can require compute work to prepare an image for display. The dedicated transfer queue copies the pixels, restores the source layout and signals the copy semaphore with the target still in `TRANSFER_DST_OPTIMAL`. The presentation queue waits at `ALL_COMMANDS`, transitions that target to `PRESENT_SRC_KHR` and signals a second semaphore for presentation. Each lower image owns its transition command and both semaphores. The image is shared concurrently between families. Drawing a generated frame directly into a lower image bypasses this copy and transition.
 
-With the proprietary NVIDIA driver, `compute-wsi` uses a [separate copy queue](layer.md#queues) when available. It copies directly between images, without the intermediate buffer. Presentation waits for the copied image's binary semaphore on compute. DMA-BUF, graphics output and frames generated straight into a screen image keep their existing paths.
+With the proprietary NVIDIA driver, `compute-wsi` uses a [separate copy queue](layer.md#queues) when available. By default it copies directly between images, without the intermediate buffer. Presentation waits for the copied image's binary semaphore on compute. DMA-BUF, graphics output and frames generated straight into a screen image keep their existing paths.
 
 With NVIDIA's proprietary driver the detour through a buffer on a compute queue is deliberate. An image copy or a shader there has to share the GPU with the game's rendering, so its duration depends on the load. The two buffer copies do not. For a 2560×1440 RGBA8 image on an RTX 4060 Laptop, median GPU time in ms:
 
@@ -177,7 +177,7 @@ With NVIDIA's proprietary driver the detour through a buffer on a compute queue 
 | Shader, image to image | 0.11 | 2.7 to 3.2 |
 | Buffer to image alone | 0.25 to 0.5 | 0.25 |
 
-With every other driver the image is copied straight into the lower image. On AMD all of these copies run on the shader units, so a buffer only makes the same work wait for them twice.
+With every other driver Auto copies straight into the lower image. The table gives the automatic choices. They depend on the queue selected after fallback. A boolean `buffer_copy` overrides the worker method on compute, separate copy queues and DMA-BUF. True allocates one shared device-local buffer and records image-to-buffer and buffer-to-image copies. False records an image copy. All uses of the scratch buffer stay on the same worker queue. Copies on the game's or private graphics queue, conversion and direct generation keep their original commands.
 
 | Copy | Method |
 | --- | --- |

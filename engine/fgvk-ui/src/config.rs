@@ -116,6 +116,7 @@ impl Mode {
 pub enum Output {
     #[default]
     Auto,
+    Compute,
     Dmabuf,
     Graphics,
 }
@@ -123,6 +124,7 @@ pub enum Output {
 impl Output {
     fn from_setting(text: Option<&str>) -> Self {
         match text {
+            Some("compute") => Self::Compute,
             Some("dmabuf") => Self::Dmabuf,
             Some("graphics") => Self::Graphics,
             _ => Self::Auto,
@@ -133,6 +135,7 @@ impl Output {
         match self {
             Self::Auto => "auto",
             Self::Dmabuf => "dmabuf",
+            Self::Compute => "compute",
             Self::Graphics => "graphics",
         }
     }
@@ -142,6 +145,7 @@ impl Output {
 pub enum CopyQueue {
     #[default]
     Auto,
+    Encode,
     Transfer,
     Compute,
     Graphics,
@@ -152,6 +156,7 @@ impl CopyQueue {
         match self {
             Self::Auto => "auto",
             Self::Transfer => "transfer",
+            Self::Encode => "encode",
             Self::Compute => "compute",
             Self::Graphics => "graphics",
         }
@@ -183,6 +188,9 @@ pub struct Profile {
     /// Copies every frame instead of generating some in the screen image.
     pub compatibility: bool,
     pub copy_queue: CopyQueue,
+    pub gpu: Option<String>,
+    pub buffer_copy: Option<bool>,
+    pub tuning: crate::tuning::Tuning,
     pub dll: Option<String>,
     pub allow_fp16: bool,
     pub optical_flow: bool,
@@ -479,6 +487,37 @@ impl Config {
         })
     }
 
+    pub fn set_buffer_copy(&mut self, key: &ProfileKey, mode: Option<bool>) -> Result<(), String> {
+        self.edit_profile(key, |table| {
+            if let Some(value) = mode {
+                set_value(table, "buffer_copy", Value::from(value));
+            } else {
+                table.remove("buffer_copy");
+            }
+        })
+    }
+
+    pub fn set_tuning(
+        &mut self,
+        key: &ProfileKey,
+        tuning: crate::tuning::Tuning,
+    ) -> Result<(), String> {
+        self.edit_profile(key, |table| {
+            set_value(table, "target_early_wake", Value::from(tuning.early_wake));
+            set_value(table, "target_late_grace", Value::from(tuning.late_grace));
+            set_value(
+                table,
+                "target_wake_history",
+                Value::from(i64::from(tuning.history)),
+            );
+            set_value(
+                table,
+                "target_reflex_headroom",
+                Value::from(i64::from(tuning.headroom)),
+            );
+        })
+    }
+
     fn location(&self) -> String {
         match &self.path {
             Ok(path) => path.display().to_string(),
@@ -622,6 +661,8 @@ fn new_profile(name: &str) -> Table {
     table.insert("dll", value(""));
     table.insert("allow_fp16", value(DEFAULT_ALLOW_FP16));
     table.insert("optical_flow", value(DEFAULT_OPTICAL_FLOW));
+    // Older profiles with no key keep their previous Direct behavior.
+    table.insert("compatibility", value(true));
     table
 }
 
@@ -672,7 +713,18 @@ fn read_profile(index: usize, table: &Table, legacy: Option<&dyn TableLike>) -> 
             .get("compatibility")
             .and_then(Item::as_bool)
             .unwrap_or(false),
+        gpu: table
+            .get("gpu")
+            .and_then(Item::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        buffer_copy: table.get("buffer_copy").and_then(Item::as_bool),
+        tuning: crate::tuning::Tuning::read(
+            |key| table.get(key)?.as_bool(),
+            |key| table.get(key)?.as_integer(),
+        ),
         copy_queue: match table.get("copy_queue").and_then(Item::as_str) {
+            Some("encode") => CopyQueue::Encode,
             Some("compute") => CopyQueue::Compute,
             Some("transfer") => CopyQueue::Transfer,
             Some("graphics") => CopyQueue::Graphics,
@@ -1372,7 +1424,41 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_is_off_by_default_and_stays_per_profile() {
+    fn advanced_options_round_trip_and_pacing_reset_keeps_queues() {
+        use crate::tuning::Tuning;
+        let path = temp_dir("advanced").join(FILE_NAME);
+        let mut config = Config::open(Ok(path.clone()));
+        config.create_default().unwrap();
+        let other = config.add_profile("Second", None).unwrap();
+        assert!(ready(&config).profiles.iter().all(|p| p.compatibility));
+        let custom = Tuning {
+            history: 3,
+            headroom: 0,
+            late_grace: false,
+            early_wake: false,
+        };
+        config.set_tuning(&other, custom).unwrap();
+        config.set_output(&other, Output::Compute).unwrap();
+        config.set_copy_queue(&other, CopyQueue::Encode).unwrap();
+        for mode in [Some(false), None, Some(true)] {
+            config.set_buffer_copy(&other, mode).unwrap();
+            let saved = ready(&Config::open(Ok(path.clone())));
+            assert_eq!(saved.profiles[1].buffer_copy, mode);
+            assert_eq!(saved.profiles[1].tuning, custom);
+            assert_eq!(saved.profiles[0].tuning, Tuning::DEFAULT);
+            assert_eq!(saved.profiles[0].buffer_copy, None);
+        }
+        config.set_tuning(&other, Tuning::DEFAULT).unwrap();
+        let settings = ready(&config);
+        let p = &settings.profiles[1];
+        assert_eq!(p.tuning, Tuning::DEFAULT);
+        assert_eq!(p.output, Output::Compute);
+        assert_eq!(p.copy_queue, CopyQueue::Encode);
+        assert_eq!(p.buffer_copy, Some(true));
+    }
+
+    #[test]
+    fn old_profiles_without_a_copy_setting_keep_direct() {
         let dir = temp_dir("compatibility");
         let path = dir.join(FILE_NAME);
         let text = "version = 2\n[[profile]]\nname = 'Alpha'\n[[profile]]\nname = 'Beta'\noutput_route = 'graphics'\n";
@@ -1401,6 +1487,7 @@ mod tests {
         let mut config = Config::open(Ok(path.clone()));
         assert_eq!(ready(&config).profiles[1].copy_queue, CopyQueue::Transfer);
         for choice in [
+            CopyQueue::Encode,
             CopyQueue::Compute,
             CopyQueue::Transfer,
             CopyQueue::Graphics,

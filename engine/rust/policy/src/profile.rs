@@ -21,6 +21,8 @@ pub enum Output {
     /// Compute queue presentation, then DMA-BUF, then the graphics queue.
     #[default]
     Auto,
+    /// Prefer compute, omit DMA-BUF from the normal fallback order.
+    Compute,
     /// DMA-BUF, then the graphics queue.
     Dmabuf,
     Graphics,
@@ -29,16 +31,16 @@ pub enum Output {
 impl Output {
     /// The profile supplies each default. A set FGVK_COMPUTE_PRESENT decides.
     pub fn compute(self, environment: Option<bool>) -> bool {
-        environment.unwrap_or(self == Self::Auto)
+        environment.unwrap_or(matches!(self, Self::Auto | Self::Compute))
     }
 
     /// As above for FGVK_DMABUF.
     pub fn direct(self, environment: Option<bool>) -> bool {
-        environment.unwrap_or(self != Self::Graphics)
+        environment.unwrap_or(matches!(self, Self::Auto | Self::Dmabuf))
     }
 }
 
-/// Copy queue for compute presentation. Encode is a diagnostic override.
+/// Copy queue for compute presentation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CopyMode {
     #[default]
@@ -79,6 +81,8 @@ pub struct Startup {
     /// the process as well.
     pub compatibility: bool,
     pub copy_queue: CopyMode,
+    pub buffer_copy: Option<bool>,
+    pub tuning: crate::tuning::Tuning,
 }
 
 /// Identity of the constructed device, which outlives swapchain recreation.

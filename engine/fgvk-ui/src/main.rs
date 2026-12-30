@@ -14,10 +14,13 @@ mod log_view;
 mod pacing;
 mod picker;
 mod processes;
+mod queues;
 mod records;
 mod state;
 mod theme;
 mod themes;
+#[path = "../../rust/policy/src/tuning.rs"]
+mod tuning;
 mod ui_conf;
 
 fn main() -> eframe::Result {

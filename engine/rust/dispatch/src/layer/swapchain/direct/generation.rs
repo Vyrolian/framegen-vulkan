@@ -62,6 +62,10 @@ impl Setup {
         self.profiles.is_some()
     }
 
+    pub(super) fn buffer_copy(&self) -> Option<bool> {
+        self.profiles.as_ref()?.startup.startup.buffer_copy
+    }
+
     /// The selected profile asks for a target rate.
     pub(super) fn target(&self) -> bool {
         self.profiles.as_ref().is_some_and(Profiles::target)

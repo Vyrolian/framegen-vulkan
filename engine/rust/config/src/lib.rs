@@ -135,6 +135,7 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
             image_compatibility: flag("swapchain_image_count_compatibility", false),
             allow_fp16: legacy("allow_fp16", false),
             output: match string("output_route").unwrap_or("auto") {
+                "compute" => Output::Compute,
                 "dmabuf" => Output::Dmabuf,
                 "graphics" => Output::Graphics,
                 // One unknown word must not cost every game its profile. The
@@ -142,7 +143,13 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
                 _ => Output::Auto,
             },
             compatibility: flag("compatibility", false),
+            buffer_copy: table.get("buffer_copy").and_then(|v| v.as_bool()),
+            tuning: fgvk_policy::tuning::Tuning::read(
+                |key| table.get(key)?.as_bool(),
+                |key| table.get(key)?.as_integer(),
+            ),
             copy_queue: match string("copy_queue") {
+                Some("encode") => CopyMode::Encode,
                 Some("compute") => CopyMode::Compute,
                 Some("transfer") => CopyMode::Transfer,
                 Some("graphics") => CopyMode::Graphics,
@@ -227,6 +234,8 @@ impl Config {
                 allow_fp16: get("FGVK_NO_FP16").is_some_and(|s| !s.is_empty() && s != "1"),
                 output: Output::Auto,
                 compatibility: switch("FGVK_COMPATIBILITY", false),
+                buffer_copy: None,
+                tuning: Default::default(),
                 copy_queue: CopyMode::Auto.with_override(get("FGVK_COPY_QUEUE").as_deref()),
             },
             device: Device { gpu: None },

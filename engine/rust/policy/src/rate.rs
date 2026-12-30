@@ -71,6 +71,7 @@ pub fn interval(fps: f64) -> u64 {
 pub struct Goal {
     pub cap: Cap,
     pub started: Option<Time>,
+    headroom: u8,
     source: Source,
     limits: Option<Limits>,
     user: u32,
@@ -80,7 +81,11 @@ pub struct Goal {
 impl Goal {
     /// The driver must wake the game before the beat.
     pub fn driver_cap(&self) -> f64 {
-        self.cap.fps * if self.started.is_some() { 1.08 } else { 1.0 }
+        if self.started.is_some() {
+            self.cap.fps * (1.0 + f64::from(self.headroom) / 100.0)
+        } else {
+            self.cap.fps
+        }
     }
 
     /// The slowest source that can still meet the target.
@@ -181,6 +186,7 @@ impl Rate {
         };
         let output = Output { per_source, target };
         Goal {
+            headroom: profile.startup.tuning.headroom,
             cap: self.auto.step(user, output, profile.active(), refresh),
             source,
             limits: grid.map(|target| Limits {

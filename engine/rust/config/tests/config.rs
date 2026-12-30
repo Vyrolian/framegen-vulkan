@@ -93,6 +93,7 @@ fn copy_queue_preserves_legacy_profiles_and_is_independent_of_presentation() {
     let startup = read("nvidia_transfer_queue=true");
     assert_eq!(startup.copy_queue, CopyMode::Transfer);
     for (name, expected) in [
+        ("encode", CopyMode::Encode),
         ("transfer", CopyMode::Transfer),
         ("compute", CopyMode::Compute),
         ("graphics", CopyMode::Graphics),
@@ -109,6 +110,30 @@ fn copy_queue_preserves_legacy_profiles_and_is_independent_of_presentation() {
 }
 
 #[test]
+fn advanced_choices_are_per_profile_and_bounded() {
+    use fgvk_policy::tuning::Tuning;
+    let config=Config::parse("version=2\n[[profile]]\nbuffer_copy=true\ntarget_wake_history=1\ntarget_reflex_headroom=0\ntarget_early_wake=false\ntarget_late_grace=false\n[[profile]]\ntarget_wake_history=9\ntarget_reflex_headroom=-1\n[[profile]]\nbuffer_copy=false").unwrap();
+    let a = config.entries()[0].profile().startup;
+    assert_eq!(a.buffer_copy, Some(true));
+    assert_eq!(
+        a.tuning,
+        Tuning {
+            history: 1,
+            headroom: 0,
+            early_wake: false,
+            late_grace: false
+        }
+    );
+    let b = config.entries()[1].profile().startup;
+    assert_eq!(b.buffer_copy, None);
+    assert_eq!(b.tuning, Tuning::DEFAULT);
+    assert_eq!(
+        config.entries()[2].profile().startup.buffer_copy,
+        Some(false)
+    );
+}
+
+#[test]
 fn output_route_sets_the_defaults_that_the_environment_overrides() {
     let read = |value: &str| {
         Config::parse(&format!("version = 2\n[[profile]]\n{value}\n"))
@@ -116,11 +141,17 @@ fn output_route_sets_the_defaults_that_the_environment_overrides() {
     };
     assert_eq!(read("").unwrap(), Output::Auto);
     assert_eq!(read("output_route = 'auto'").unwrap(), Output::Auto);
+    assert_eq!(read("output_route = 'compute'").unwrap(), Output::Compute);
     assert_eq!(read("output_route = 'dmabuf'").unwrap(), Output::Dmabuf);
     assert_eq!(read("output_route = 'graphics'").unwrap(), Output::Graphics);
     assert_eq!(read("output_route = 'vulkan'").unwrap(), Output::Auto);
     let switches = |o: Output, c, d| (o.compute(c), o.direct(d));
     assert_eq!(switches(Output::Auto, None, None), (true, true));
+    assert_eq!(switches(Output::Compute, None, None), (true, false));
+    assert_eq!(
+        switches(Output::Compute, Some(false), Some(true)),
+        (false, true)
+    );
     assert_eq!(switches(Output::Dmabuf, None, None), (false, true));
     assert_eq!(switches(Output::Graphics, None, None), (false, false));
     assert_eq!(

@@ -41,6 +41,8 @@ fn any_profile(provisioned: bool, resources: Resources) -> Profile<'static> {
             image_compatibility: false,
             allow_fp16: false,
             compatibility: false,
+            buffer_copy: None,
+            tuning: crate::tuning::Tuning::DEFAULT,
             copy_queue: match kani::any::<u8>() % 5 {
                 0 => CopyMode::Auto,
                 1 => CopyMode::Compute,

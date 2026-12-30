@@ -68,6 +68,8 @@ fn profile(target: u32, cap: u32) -> Profile<'static> {
             allow_fp16: true,
             output: Way::Auto,
             compatibility: false,
+            buffer_copy: None,
+            tuning: crate::tuning::Tuning::DEFAULT,
             copy_queue: CopyMode::Auto,
         },
         device: Device { gpu: None },
@@ -180,6 +182,41 @@ impl Limiter for Starts {
             present.ns(),
         ]);
         self.beat.borrow_mut().follow_fifo(p, start, present)
+    }
+}
+
+#[test]
+fn driver_headroom_changes_only_the_reflex_request() {
+    for percent in [0, 8, 20] {
+        let mut p = profile(160, 0);
+        p.startup.tuning.headroom = percent;
+        let starts = Starts::default();
+        for route in [Route::Whole, Route::Fixed] {
+            let mut rate = Rate::new(p.resources.multiplier);
+            let goal = rate.limit(
+                p,
+                route,
+                Source {
+                    marker: 1_000_000_000,
+                    ..Source::default()
+                },
+                Some(&starts),
+                |_, _, _| {},
+                || Some(160.0),
+            );
+            let expected = if route == Route::Whole {
+                1.0 + f64::from(percent) / 100.0
+            } else {
+                1.0
+            };
+            assert_eq!(goal.driver_cap(), goal.cap.fps * expected);
+            if route == Route::Whole {
+                assert_eq!(
+                    rate.resample(goal, Some(&starts)).unwrap().step_ns,
+                    6_250_000
+                );
+            }
+        }
     }
 }
 

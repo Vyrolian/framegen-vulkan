@@ -1,5 +1,5 @@
 use super::{hint, parse_in_range, section, slider_commit, text_commit, App, Status};
-use crate::config::{self, CopyQueue, Mode, Output, Profile, ProfileKey};
+use crate::config::{self, Mode, Profile, ProfileKey};
 use crate::theme;
 use crate::{dll_check, dll_locate};
 use egui::{Button, RichText, Stroke, StrokeKind, Ui};
@@ -249,52 +249,6 @@ impl App {
         );
     }
 
-    pub(super) fn compatibility_options(&mut self, ui: &mut Ui, profile: &Profile) {
-        hint(ui, "Most games can use the defaults.");
-
-        let mut copies = profile.compatibility;
-        if ui
-            .checkbox(&mut copies, "Always copy generated frames")
-            .changed()
-        {
-            let result = self.config.set_compatibility(&profile.key, copies);
-            self.report(result);
-        }
-        hint(
-            ui,
-            "Disables direct rendering of generated frames into screen images. Uses fewer screen images but can add latency on a busy GPU. Try it for crashes or visual glitches. Restart the game to apply.",
-        );
-
-        let mut queue = profile.copy_queue;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Frame copy queue");
-            ui.selectable_value(&mut queue, CopyQueue::Auto, "Auto");
-            ui.selectable_value(&mut queue, CopyQueue::Transfer, "Transfer");
-            ui.selectable_value(&mut queue, CopyQueue::Compute, "Compute");
-            ui.selectable_value(&mut queue, CopyQueue::Graphics, "Graphics");
-        });
-        if queue != profile.copy_queue {
-            let result = self.config.set_copy_queue(&profile.key, queue);
-            self.report(result);
-        }
-        hint(ui, match queue {
-            CopyQueue::Auto => "Prefers transfer on Mesa and a spare encode queue on proprietary NVIDIA. RADV transfer support is experimental. Restart the game to apply.",
-            CopyQueue::Transfer => "Uses a dedicated transfer queue if available. Falls back to compute. Restart the game to apply.",
-            CopyQueue::Compute => "Copies on the compute presentation queue. Try this if transfer copies cause problems. Restart the game to apply.",
-            CopyQueue::Graphics => "Copies real frames on the game's graphics queue, right behind each frame. The game's own rendering cannot delay them there, but they can cost some FPS. Uses up to 8 screen images. Falls back to compute. Restart the game to apply.",
-        });
-
-        for (route, label, text) in OUTPUT_ROUTES {
-            let mut chosen = profile.output == route;
-            if ui.checkbox(&mut chosen, label).changed() {
-                let output = if chosen { route } else { Output::Auto };
-                let result = self.config.set_output(&profile.key, output);
-                self.report(result);
-            }
-            hint(ui, text);
-        }
-    }
-
     /// Lossless Scaling turns on only with a DLL it can run with.
     fn enable_lossless(&mut self, profile: &Profile) -> Result<(), String> {
         let configured = profile.dll.as_deref().map(Path::new);
@@ -324,20 +278,6 @@ impl App {
 }
 
 const NOT_UTF8: &str = "The Lossless.dll path is not valid UTF-8.";
-
-/// Turning one on turns the other off. With both off, the renderer picks the output.
-const OUTPUT_ROUTES: [(Output, &str, &str); 2] = [
-    (
-        Output::Dmabuf,
-        "DMA-BUF output",
-        "Sends frames straight to the desktop, for Wayland and X11 games in SDR, on the NVIDIA, AMD or Intel GPU that runs the desktop. Anything else uses another output. Restart the game to apply.",
-    ),
-    (
-        Output::Graphics,
-        "Graphics queue output",
-        "Copies and presents frames on the graphics queue, where they are also generated. Try it if a game has problems with the default output. Restart the game to apply.",
-    ),
-];
 
 fn mode_label(mode: Mode) -> String {
     match mode {

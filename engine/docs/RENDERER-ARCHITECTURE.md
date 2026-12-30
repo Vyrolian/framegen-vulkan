@@ -15,7 +15,7 @@ The renderer is written in Rust, in `engine/rust`. An older renderer in C++ had 
 | `layer` | The shared library that games load | Logic |
 | `cli` | `fgvk cli` | Logic of its own |
 
-The settings window and the `fgvk` command are the separate crate `engine/fgvk-ui`. It never loads the renderer.
+The settings window and the `fgvk` command are the separate crate `engine/fgvk-ui`. It never loads the renderer or Vulkan. Advanced uses `cli/src/queues.rs` through a separate `fgvk-cli queue-options` process. The helper probes queue reservation assuming the game takes one graphics queue. The preview in `fgvk-ui/src/queues.rs` yields to matching [live reports](spec/diagnostics.md#live-readings) once a game starts. The settings window and renderer share tuning ranges and defaults from `policy/src/tuning.rs`.
 
 ## From launch to display
 

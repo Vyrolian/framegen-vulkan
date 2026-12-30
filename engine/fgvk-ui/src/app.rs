@@ -1,5 +1,6 @@
 //! The settings window. It renders typed snapshots from `config` and never touches TOML.
 
+mod advanced;
 mod appearance;
 pub(crate) mod diagnostics;
 mod games;
@@ -61,6 +62,7 @@ pub struct App {
     quality: Option<f64>,
     dll_text: Option<String>,
     dll_check: dll_check::Checker,
+    queues: crate::queues::Probe,
     /// Scroll to the Lossless Scaling section once.
     show_lossless: bool,
     /// The open file picker's answer: Some(path), or None when it was cancelled.
@@ -109,6 +111,7 @@ impl App {
             quality: None,
             dll_text: None,
             dll_check: dll_check::Checker::default(),
+            queues: Default::default(),
             show_lossless: false,
             dll_pick: None,
             new_game: String::new(),
@@ -250,8 +253,8 @@ impl App {
                 section(ui, "Precision");
                 self.precision(ui, profile);
                 ui.add_space(6.0);
-                egui::CollapsingHeader::new("Compatibility").show(ui, |ui| {
-                    self.compatibility_options(ui, profile);
+                egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
+                    self.advanced(ui, profile);
                 });
             }
             None => {
@@ -647,6 +650,9 @@ mod tests {
             allow_fp16: false,
             compatibility: false,
             copy_queue: crate::config::CopyQueue::Auto,
+            gpu: None,
+            buffer_copy: None,
+            tuning: Default::default(),
             optical_flow: true,
         }
     }

@@ -23,6 +23,7 @@ pub mod resample;
 pub mod source;
 pub mod steady;
 pub mod time;
+pub mod tuning;
 pub mod vblank;
 
 pub use plan::{Plan, PlanError};

@@ -51,6 +51,7 @@ pub struct Beat {
 #[derive(Default)]
 pub struct MarkerDelay {
     step: u64,
+    tuning: crate::tuning::Tuning,
     recent: [u64; 8],
     next: usize,
     marker: Time,
@@ -72,11 +73,27 @@ impl Adjustment {
 }
 
 impl MarkerDelay {
+    /// Apply a profile on attachment. A different history starts empty.
+    pub fn configure(&mut self, tuning: crate::tuning::Tuning) {
+        if self.tuning != tuning {
+            *self = Self {
+                tuning,
+                step: self.step,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn history(&self) -> usize {
+        usize::from(self.tuning.history).clamp(1, self.recent.len())
+    }
+
     /// Only an uncapped, non-FIFO source following the same grid can learn.
     pub fn follow(&mut self, step: u64) {
         if self.step != step {
             *self = Self {
                 step,
+                tuning: self.tuning,
                 ..Self::default()
             };
         }
@@ -86,7 +103,11 @@ impl MarkerDelay {
         if self.step != 0 {
             self.marker = marker;
             self.recent[self.next] = marker.since(release);
-            self.next = (self.next + 1) % self.recent.len();
+            self.next = if self.next + 1 < self.history() {
+                self.next + 1
+            } else {
+                0
+            };
         }
     }
 
@@ -94,8 +115,7 @@ impl MarkerDelay {
         if self.step != step {
             return Adjustment::default();
         }
-        let (shortest, longest) = self
-            .recent
+        let (shortest, longest) = self.recent[..self.history()]
             .iter()
             .fold((u64::MAX, 0), |(lo, hi), &ns| (lo.min(ns), hi.max(ns)));
         // Grid accepts markers up to step/8 late. The ordinary cutoff uses
@@ -108,7 +128,10 @@ impl MarkerDelay {
         let lead = last.map_or(0, |slot| {
             shortest.min((step / 16).saturating_sub(self.marker.since(slot)))
         });
-        Adjustment { extra, lead }
+        Adjustment {
+            extra: if self.tuning.late_grace { extra } else { 0 },
+            lead: if self.tuning.early_wake { lead } else { 0 },
+        }
     }
 }
 

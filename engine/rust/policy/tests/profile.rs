@@ -15,6 +15,8 @@ const BASE: Profile<'static> = Profile {
         image_compatibility: false,
         output: Output::Auto,
         compatibility: false,
+        buffer_copy: None,
+        tuning: fgvk_policy::tuning::Tuning::DEFAULT,
         copy_queue: CopyMode::Auto,
         allow_fp16: false,
     },

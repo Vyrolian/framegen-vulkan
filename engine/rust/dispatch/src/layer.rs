@@ -526,6 +526,7 @@ unsafe extern "system" fn create_device(
                 .flatten();
             if let Some(profile) = profiles.as_mut() {
                 profile.sleet = sleet;
+                profile.gpu_id = caps.name.as_deref().map_or(0, fgvk_policy::tuning::name_id);
             }
             let queues = Reservation::new(&caps, for_card(&state, &caps));
             if queues.graphics_only {

@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! `fgvk cli`: checks a configuration or a Lossless.dll and writes hitch marks.
 mod preflight;
+mod queues;
 
 use fgvk_backend::lossless::Model;
 use fgvk_config::{config_path, Config, Watch};
@@ -26,12 +27,14 @@ COMMANDS:
     validate [-c, --config <PATH>]   Check a configuration file
     mark [NOTE...]                   Add a timestamped hitch mark to $XDG_RUNTIME_DIR/framegen-vulkan/marks.log
     inspect-dll -d, --dll <PATH>     Check which frame generation models a Lossless.dll offers
+    queue-options                    Preview the automatic queue choices for each GPU
     check-launch <COMMAND...>        Check the profile's DLL and report RADV transfer eligibility
 ";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help,
+    Queues,
     Validate(Option<PathBuf>),
     Mark(String),
     Inspect(PathBuf),
@@ -58,6 +61,7 @@ fn parse(arguments: &[OsString]) -> Option<Command> {
     let (command, rest) = arguments.split_first()?;
     match command.to_str()? {
         "-h" | "--help" => Some(Command::Help),
+        "queue-options" if rest.is_empty() => Some(Command::Queues),
         "validate" if rest.is_empty() => Some(Command::Validate(None)),
         "validate" => option(rest, "-c", "--config").map(|path| Command::Validate(Some(path))),
         "mark" => {
@@ -152,6 +156,7 @@ fn main() -> ExitCode {
             let path = path.unwrap_or_else(|| config_path(|name| env::var(name).ok()));
             validate(&path)
         }
+        Some(Command::Queues) => queues::report(),
         Some(Command::Mark(note)) => mark(&note),
         Some(Command::Inspect(dll)) => inspect(&dll),
         Some(Command::CheckLaunch(command)) => {

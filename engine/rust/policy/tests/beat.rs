@@ -31,6 +31,49 @@ fn limits() -> Limits {
 }
 
 #[test]
+fn profiles_control_marker_history_lead_and_grace_independently() {
+    use fgvk_policy::tuning::Tuning;
+    for history in 1..=8 {
+        for early_wake in [false, true] {
+            for late_grace in [false, true] {
+                let mut m = MarkerDelay::default();
+                m.configure(Tuning {
+                    history,
+                    early_wake,
+                    late_grace,
+                    ..Tuning::DEFAULT
+                });
+                m.follow(STEP);
+                let mut beat = Beat::default();
+                beat.follow(pace(STEP, 1));
+                assert_eq!(beat.start(at(STEP)), at(STEP));
+                let late = at(2 * STEP + STEP / 16 + 1);
+                for _ in 0..history {
+                    let mut trial = beat;
+                    assert_eq!(trial.start_with_markers(late, &m), at(3 * STEP));
+                    let release = at(STEP);
+                    m.observe(release, release + 200_000);
+                }
+                let mut trial = beat;
+                assert_eq!(
+                    trial.start_with_markers(late, &m),
+                    if late_grace {
+                        late
+                    } else {
+                        at(3 * STEP) - if early_wake { 200_000 } else { 0 }
+                    }
+                );
+                let missed = at(2 * STEP + STEP / 4);
+                assert_eq!(
+                    beat.start_with_markers(missed, &m),
+                    at(3 * STEP) - if early_wake { 200_000 } else { 0 }
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_near_miss_uses_the_current_slot_and_preserves_the_next_one() {
     // Cyberpunk, 160 FPS. The simulation marker arrived 141–261 us
     // after release over the preceding eight frames.

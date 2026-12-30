@@ -9,7 +9,7 @@ use crate::{
     hold::Point,
     layer::{
         settings::Settings,
-        surface::{Frame, Refresh, Trace, Wait},
+        surface::{Frame, Refresh, Routes, Trace, Wait},
         swapchain::reflex::Reflex,
     },
     release::{self, Token},
@@ -20,7 +20,7 @@ use fgvk_policy::{
     holder::Holder,
     latency::{catch_up, Release},
     predictor::{Arrival, Slept},
-    profile::{CopyMode, Device, Drain, Handoff, Pending, Profile, Resources, Runtime},
+    profile::{CopyMode, Device, Drain, Handoff, Output, Pending, Profile, Resources, Runtime},
     rate::{self, Rate, Route, Source},
     resample,
     steady::Steady,
@@ -37,6 +37,8 @@ pub(in crate::layer) struct Profiles {
     /// None if the device cannot run the built-in model.
     pub(in crate::layer) sleet: Option<crate::backend::Support>,
     pub(in crate::layer) startup: Profile<'static>,
+    id: u64,
+    pub(in crate::layer) gpu_id: u64,
     settings: Arc<Settings>,
     dll: Option<Arc<str>>,
     gpu: Option<Arc<str>>,
@@ -130,6 +132,40 @@ impl Profiles {
         chosen.with_override(value.as_deref())
     }
 
+    fn routes(&self, factory: &Factory) -> Routes {
+        let options = self.startup.startup;
+        let output = if factory.transport().is_some() {
+            Output::Dmabuf
+        } else if factory.split().is_some() {
+            Output::Compute
+        } else {
+            Output::Graphics
+        };
+        let requested = self.copy_queue();
+        let copies = if output == Output::Graphics || factory.uses.places {
+            CopyMode::Graphics
+        } else if !factory.families.separate_copy() {
+            CopyMode::Compute
+        } else if factory.support.proprietary_nvidia() && requested != CopyMode::Transfer {
+            CopyMode::Encode
+        } else {
+            CopyMode::Transfer
+        };
+        let output_auto = options.output == Output::Auto
+            && std::env::var_os("FGVK_COMPUTE_PRESENT").is_none()
+            && std::env::var_os("FGVK_DMABUF").is_none();
+        Routes {
+            profile: self.id,
+            gpu: self.gpu_id,
+            output,
+            copies,
+            buffered: factory.buffered_copy(),
+            automatic: u8::from(output_auto)
+                | (u8::from(requested == CopyMode::Auto) << 1)
+                | (u8::from(options.buffer_copy.is_none()) << 2),
+        }
+    }
+
     pub(super) fn startable(&self) -> bool {
         let selected = self.settings.snapshot(true);
         self.sleet.is_some()
@@ -201,6 +237,8 @@ impl Profiles {
         };
         Ok(Self {
             startup,
+            id: fgvk_policy::tuning::name_id(&selected.name),
+            gpu_id: 0,
             sleet: None,
             gpu: p.device.gpu.map(Arc::from),
             launcher,
@@ -334,6 +372,7 @@ pub(in crate::layer::swapchain::direct) struct Live {
     pub(in crate::layer::swapchain::direct) runtime: Runtime<'static, Generator>,
     first: Option<Arc<super::First>>,
     profiles: Profiles,
+    routes: Routes,
     selected: Option<Arc<Entry>>,
     dlls: Dlls,
     color: Color,
@@ -408,6 +447,7 @@ impl Live {
             runtime: Runtime::new(profile, profile.reserved(), generator),
             first,
             profiles: profiles.clone(),
+            routes: profiles.routes(factory),
             selected,
             dlls,
             color,
@@ -428,6 +468,9 @@ impl Live {
         refresh: Arc<Refresh>,
         reflex: Option<Arc<Reflex>>,
     ) {
+        if let Some(link) = &reflex {
+            link.configure(self.profiles.startup.startup.tuning);
+        }
         self.link = Link { refresh, reflex };
     }
 
@@ -457,6 +500,7 @@ impl Live {
             },
             mode,
             wait: self.latency.wait.moved(clock),
+            routes: Some(self.routes),
         }
     }
 

@@ -6,6 +6,9 @@ publish = false
 license = "GPL-3.0-only"
 
 [dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }
+fgvk-dispatch = { path = "../dispatch" }
+fgvk-policy = { path = "../policy" }
 fgvk-backend = { path = "../backend" }
 fgvk-config = { path = "../config" }
 libc = "0.2"

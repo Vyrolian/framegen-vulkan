@@ -171,6 +171,10 @@ impl Limiter for Reflex {
 }
 
 impl Reflex {
+    pub(super) fn configure(&self, tuning: fgvk_policy::tuning::Tuning) {
+        self.starts().delay.configure(tuning);
+    }
+
     fn simulation(&self, id: u64) {
         let mut starts = self.starts();
         if let Some(released) = starts.held.take() {
