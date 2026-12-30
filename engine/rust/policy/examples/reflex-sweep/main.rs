@@ -118,12 +118,13 @@ fn report(split: &str, runs: &[Run], base: &[Score], rule: Rule, detail: bool) {
         let mut faster = 0;
         let mut gain = 0.;
         let mut worst = f64::INFINITY;
+        let mut errors = Vec::new();
         for (run, b) in runs
             .iter()
             .zip(base)
             .filter(|(r, _)| r.measured == measured)
         {
-            let s = run.play::<false>(rule);
+            let s = run.replay::<false>(rule, |error| errors.push(error));
             let change = 100. * (s.fps() / b.fps() - 1.);
             count += 1;
             faster += usize::from(s.elapsed < b.elapsed);
@@ -133,6 +134,8 @@ fn report(split: &str, runs: &[Run], base: &[Score], rule: Rule, detail: bool) {
             total.outside += s.outside;
             total.empty += s.empty;
             total.error += s.error;
+            total.elapsed += s.elapsed;
+            total.outputs += s.outputs;
             if detail {
                 println!("run {} {} {rule} source={:.3} planned={:.3} outside={} empty={} mismatch_us={:.2}",
                     run.name,run.hz,s.fps(),s.outputs as f64*1e9/s.elapsed as f64,s.outside,s.empty,
@@ -141,8 +144,11 @@ fn report(split: &str, runs: &[Run], base: &[Score], rule: Rule, detail: bool) {
         }
         if count > 0 {
             let kind = if measured { "capture" } else { "synthetic" };
-            println!("{split} {kind} {rule} gain={:+.3}% worst={worst:+.3}% faster={faster}/{count} outside={}/{} empty={} mismatch_us={:.2}",
-                gain/count as f64,total.outside,total.count,total.empty,total.error as f64/total.count as f64/1000.);
+            errors.sort_unstable();
+            let q = |percent| errors[errors.len() * percent / 100] as f64 / 1000.;
+            println!("{split} {kind} {rule} gain={:+.3}% worst={worst:+.3}% faster={faster}/{count} outside={}/{} empty={} mismatch_us={:.2} p50_us={:.2} p95_us={:.2} p99_us={:.2} source={:.3} planned={:.3}",
+                gain/count as f64,total.outside,total.count,total.empty,total.error as f64/total.count as f64/1000.,
+                q(50),q(95),q(99),total.fps(),total.outputs as f64*1e9/total.elapsed as f64);
         }
     }
 }
@@ -151,11 +157,13 @@ fn main() {
     let mut train = synthetic(&[60, 120, 160, 240, 360], 17);
     let mut check = synthetic(&[75, 144, 165, 200, 300, 480], 83);
     let mut detail = false;
+    let mut releases = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--stdin" => read_runs(io::stdin().lock(), &mut train, &mut check),
             "--detail" => detail = true,
-            _ => panic!("usage: reflex-sweep [--stdin] [--detail]"),
+            "--compare-releases" => releases = true,
+            _ => panic!("usage: reflex-sweep [--stdin] [--detail] [--compare-releases]"),
         }
     }
     let baseline = |runs: &[Run]| {
@@ -163,6 +171,14 @@ fn main() {
             .map(|r| r.play::<true>(Rule::Current))
             .collect::<Vec<_>>()
     };
+    if releases {
+        train.extend(check);
+        let base = baseline(&train);
+        for rule in rules::RELEASES {
+            report("all", &train, &base, rule, detail);
+        }
+        return;
+    }
     let base = baseline(&train);
     let mut rules = candidates();
     let mut finalists = vec![

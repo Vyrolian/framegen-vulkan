@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
-//! Candidate cutoffs. Only completed handoffs may influence this wake.
+//! Candidate cutoffs and releases. Only completed handoffs may influence this wake.
 const WINDOWS: [usize; 9] = [2, 3, 4, 6, 8, 12, 16, 24, 32];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +13,9 @@ pub enum Estimate {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
+    Plain,
+    GraceOnly,
+    Taper(LongHold),
     NoGrace,
     Current,
     Four,
@@ -29,6 +32,24 @@ pub enum Rule {
         previous: u64,
     },
 }
+
+/// How much of the existing advance to retain after a missed slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LongHold {
+    None,
+    Half,
+    Full,
+}
+
+pub const RELEASES: [Rule; 7] = [
+    Rule::Current,
+    Rule::Plain,
+    Rule::GraceOnly,
+    Rule::NoGrace,
+    Rule::Taper(LongHold::None),
+    Rule::Taper(LongHold::Half),
+    Rule::Taper(LongHold::Full),
+];
 
 pub fn candidates() -> Vec<Rule> {
     let mut rules = Vec::new();
@@ -63,7 +84,8 @@ pub fn candidates() -> Vec<Rule> {
 
 #[derive(Default)]
 pub struct History {
-    pub shortest: u64,
+    shortest: u64,
+    typical: u64,
     current: u64,
     four: u64,
     estimates: [[u32; 4]; WINDOWS.len()],
@@ -90,6 +112,7 @@ impl History {
             }
             if n == 8 {
                 h.shortest = a[0];
+                h.typical = mean(&a[..7]);
                 h.current = extra;
             }
         }
@@ -100,7 +123,7 @@ impl History {
 impl Rule {
     pub fn extra(self, step: u64, count: usize, history: &History, late: u64) -> u64 {
         match self {
-            Self::NoGrace => 0,
+            Self::Plain | Self::NoGrace => 0,
             Self::Four if count >= 4 => history.four,
             Self::Four => 0,
             Self::Budget {
@@ -124,10 +147,38 @@ impl Rule {
             }
             Self::Previous(divisor) => (late / divisor).min(step / 64),
             _ if count < 8 => 0,
-            Self::Current => history.current,
+            Self::Current | Self::GraceOnly | Self::Taper(_) => history.current,
             Self::Fixed100 => 100_000,
             Self::Fraction(divisor) => step / divisor,
             Self::Floor128 => history.current.max(step / 128),
+        }
+    }
+
+    /// Once the slot is chosen, leave room for the game to reach its
+    /// marker. The amount is always bounded by the remaining wait.
+    pub fn lead(self, step: u64, h: &History, late: u64, missed: bool, wait: u64) -> u64 {
+        let limit = h.shortest.min((step / 16).saturating_sub(late));
+        let current = if missed {
+            limit.min(wait.saturating_sub(step / 2))
+        } else {
+            0
+        };
+        match self {
+            Self::Plain | Self::GraceOnly => 0,
+            Self::Taper(keep) => {
+                if !missed && wait > step / 2 {
+                    return 0;
+                }
+                // Aim for three quarters of the preceding marker's offset.
+                // This also permits a partial advance on short waits.
+                let by = h.typical.saturating_sub(3 * late / 4).min(limit).min(wait);
+                by.max(match keep {
+                    LongHold::None => 0,
+                    LongHold::Half => current / 2,
+                    LongHold::Full => current,
+                })
+            }
+            _ => current,
         }
     }
 }
@@ -155,6 +206,39 @@ impl std::fmt::Display for Rule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_changes_keep_the_cutoff_and_cannot_spend_the_next_wait() {
+        let step = 6_250_000;
+        let mut samples = [200_000; 8];
+        samples[0] = 2_000_000;
+        let h = History::new(&samples, step);
+        let keep = Rule::Taper(LongHold::Half);
+        assert_eq!(h.typical, 200_000);
+        assert_eq!(keep.lead(step, &h, 0, false, step), 0);
+        assert_eq!(keep.lead(step, &h, 0, true, 17_000), 17_000);
+        assert_eq!(keep.lead(step, &h, 160_000, true, step), 100_000);
+        assert_eq!(Rule::Current.lead(step, &h, 160_000, false, 500_000), 0);
+        assert_eq!(keep.lead(step, &h, 160_000, false, 500_000), 80_000);
+        assert_eq!(Rule::Plain.lead(step, &h, 0, true, step), 0);
+        assert_eq!(Rule::GraceOnly.lead(step, &h, 0, true, step), 0);
+        for hold in [LongHold::None, LongHold::Half, LongHold::Full] {
+            let r = Rule::Taper(hold);
+            for h in [&h, &History::new(&[200_000; 8], step)] {
+                assert_eq!(r.extra(step, 8, h, 0), Rule::Current.extra(step, 8, h, 0));
+                for late in [0, 90_000, step / 16, step] {
+                    for wait in [0, 100, step / 2, step] {
+                        let by = r.lead(step, h, late, true, wait);
+                        assert!(
+                            by <= wait
+                                && by <= h.shortest
+                                && by <= (step / 16).saturating_sub(late)
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_near_miss_uses_only_previous_observations() {

@@ -1,6 +1,6 @@
-# Comparing Reflex wake cutoffs
+# Comparing Reflex wake cutoffs and releases
 
-This CPU experiment models Target FPS with exact simulation markers, one eligible start per output interval, no manual cap and no FIFO. It changes only the extra time allowed after the ordinary cutoff in [the start policy](../../../../docs/spec/rate.md). The separate correction for long holds stays active. The example runs outside the renderer.
+This CPU experiment models Target FPS with exact simulation markers, one eligible start per output interval, no manual cap and no FIFO. The default search varies the extra time allowed after the ordinary cutoff in [the start policy](../../../../docs/spec/rate.md). The separate correction for long holds stays active during that search. The example runs outside the renderer.
 
 From the repository root, run the synthetic search and the example tests in separate copies.
 
@@ -33,8 +33,22 @@ Each header contains `train` or `check`, a label without spaces, target FPS from
 - Work is `ready_ns` minus the preceding simulation marker. This includes the driver wait.
 - Handoff is the current simulation marker minus `ready_ns` minus `hold_ns`. This includes wake jitter. The trace samples readiness just after the decision, so this split is approximate.
 
+## Comparing release timing
+
+Use the following command to skip the search and compare the same seven controls on every run. Add `--compare-releases` alongside `--stdin` for captured intervals. This mode pools the two splits for reporting, keeping captures and synthetic workloads separate.
+
+```sh
+scripts/sandbox.sh cargo run --release --locked --manifest-path engine/rust/Cargo.toml -p fgvk-policy --example reflex-sweep -- --compare-releases
+```
+
+`Current` uses both adaptive corrections. `Plain` retains only the ordinary one-sixteenth tolerance. `GraceOnly` adds the adaptive allowance for narrowly late wakes. `NoGrace` keeps the ordinary tolerance and the early release after a miss.
+
+The three `Taper` experiments keep the current cutoff and vary the release after the clock selects a slot. They estimate the handoff by averaging the last eight samples after excluding the slowest. They subtract three quarters of the preceding marker's lateness from this estimate, floored at zero. This aims to reduce the offset gradually. A short hold can now end early. A wake within one interval of the preceding slot still keeps its full hold when more than half an interval remains.
+
+On long holds after a miss, `None`, `Half` and `Full` keep at least zero, half or all of the current advance respectively. Every advance fits within the remaining wait, the shortest of the eight handoffs and the part of one sixteenth left after the previous marker's lateness.
+
 ## Reading the result
 
 The search ranks rules by the mean percentage change in simulated source FPS across training runs. Every run must have at most the baseline count of markers more than one eighth of an interval from the chosen slot (`outside`) and batches without an output (`empty`). The stricter ranking also requires no increase in mean absolute timing mismatch on any training run. Only the finalists and named controls are evaluated on the separate check runs.
 
-`mismatch_us` measures how far the time between simulation starts differs from the number of planned outputs times the target interval. A marker outside the window can still produce a real frame. These measures describe the source clock and the plan. Measuring midpoint error, display gaps, latency and lost frames requires a display trace.
+`mismatch_us` is the mean absolute difference between the time separating simulation starts and the number of planned outputs times the target interval. The percentiles pool individual intervals. `source` and `planned` divide the total counts by total simulated time, while `gain` averages each run's relative change in source FPS. A marker outside the window can still produce a real frame. These measures describe the source clock and the plan. Measuring midpoint error, display gaps, latency and lost frames requires a display trace.

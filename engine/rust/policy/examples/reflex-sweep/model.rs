@@ -62,8 +62,12 @@ impl Run {
     }
 
     /// Check every baseline release against the renderer, including the
-    /// separate lead on long holds. Other trials vary only the cutoff.
+    /// separate lead on long holds.
     pub fn play<const VERIFY: bool>(&self, rule: Rule) -> Score {
+        self.replay::<VERIFY>(rule, |_| {})
+    }
+
+    pub fn replay<const VERIFY: bool>(&self, rule: Rule, mut observe: impl FnMut(u64)) -> Score {
         let limits = Limits {
             target: self.hz as f64,
             multiplier: 5,
@@ -95,19 +99,21 @@ impl Run {
             let extra = rule.extra(step, count, &frame.history, marker.since(slot));
             // Shift only the cutoff. Beat saves the ideal grid point. A
             // late choice returns the shifted time, so recover its grid
-            // point before applying the normal post-miss lead.
+            // point before applying the chosen release rule.
             let chosen = beat.start(ready - extra);
-            let lead = if count >= 8 && ready.since(slot) > step {
-                frame
-                    .history
-                    .shortest
-                    .min((step / 16).saturating_sub(marker.since(slot)))
+            let lead = if count >= 8 {
+                rule.lead(
+                    step,
+                    &frame.history,
+                    marker.since(slot),
+                    ready.since(slot) > step,
+                    chosen.since(ready),
+                )
             } else {
                 0
             };
             slot = chosen - ((chosen.ns() % step + step - origin.ns() % step) % step);
-            let release =
-                chosen.max(ready) - lead.min(chosen.since(ready).saturating_sub(step / 2));
+            let release = chosen.max(ready) - lead;
             if VERIFY {
                 reference.follow(pace);
                 assert_eq!(
@@ -137,7 +143,9 @@ impl Run {
             let n = batch.outputs() as u64;
             score.empty += u64::from(n == 0);
             score.outputs += n;
-            score.error += marker.since(previous).abs_diff(n * step);
+            let error = marker.since(previous).abs_diff(n * step);
+            score.error += error;
+            observe(error);
         }
         score.elapsed = marker.since(start);
         score
