@@ -249,20 +249,13 @@ impl App {
                     self.report(result);
                 }
                 self.profile_fields(ui, profile);
-                let mut tuning = profile.tuning;
-                advanced::profile_pacing(ui, profile.mode, profile.target, &mut tuning);
                 self.lossless(ui, profile);
                 section(ui, "Precision");
                 self.precision(ui, profile);
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
                     self.advanced(ui, profile);
-                    advanced::manual_pacing(ui, &mut tuning);
                 });
-                if tuning != profile.tuning {
-                    let result = self.config.set_tuning(&profile.key, tuning);
-                    self.report(result);
-                }
             }
             None => {
                 self.clear_profile_drafts();

@@ -1,7 +1,7 @@
 //! The UI only supplies labels and units. Ranges and defaults come from policy.
 use crate::tuning::{
     Rule::{self, *},
-    Rules,
+    Rules, Tuning,
 };
 use egui::{ComboBox, Ui};
 
@@ -46,6 +46,14 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
     }
 }
 
+fn frames(n: u8) -> String {
+    match n {
+        0 => "Off".to_owned(),
+        1 => "1 frame".to_owned(),
+        _ => format!("{n} frames"),
+    }
+}
+
 fn label(rule: Rule, n: u8) -> String {
     if n == 0
         && !matches!(
@@ -59,13 +67,7 @@ fn label(rule: Rule, n: u8) -> String {
         Multiplier if n == 0 => "Auto".into(),
         Multiplier => format!("{}×", n + 1),
         Prediction => ["Off", "Auto", "Latest", "Average"][usize::from(n)].into(),
-        Fallback | Short | Long | Lock => {
-            if n == 1 {
-                "1 frame".into()
-            } else {
-                format!("{n} frames")
-            }
-        }
+        Fallback | Short | Long | Lock => frames(n),
         Smooth | PerImage | CenterStrength | LeadGain | GraceGain | Gain => {
             format!("{}%", 10 * u16::from(n))
         }
@@ -90,10 +92,19 @@ fn label(rule: Rule, n: u8) -> String {
     }
 }
 
-fn row(ui: &mut Ui, rules: &mut Rules, rule: Rule) {
-    let (key, min, max, default) = rule.spec();
-    let (name, help) = description(rule);
-    let mut value = rules[rule];
+fn reset<T: PartialEq>(ui: &mut Ui, value: &mut T, default: T) {
+    if *value != default && ui.small_button("Reset").clicked() {
+        *value = default;
+    }
+}
+
+fn choice(
+    ui: &mut Ui,
+    value: &mut u8,
+    (key, min, max, default): (&str, u8, u8, u8),
+    (name, help): (&str, &str),
+    format: impl Fn(u8) -> String,
+) {
     let explain = |ui: &mut Ui| {
         ui.set_max_width(280.);
         ui.label(help);
@@ -102,33 +113,94 @@ fn row(ui: &mut Ui, rules: &mut Rules, rule: Rule) {
         ui.label(name).on_hover_ui(explain);
         ComboBox::from_id_salt(key)
             .width(100.)
-            .selected_text(label(rule, value))
+            .selected_text(format(*value))
             .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut value,
-                    default,
-                    format!("{} (default)", label(rule, default)),
-                );
+                ui.selectable_value(value, default, format!("{} (default)", format(default)));
                 for n in min..=max {
                     if n != default {
-                        ui.selectable_value(&mut value, n, label(rule, n));
+                        ui.selectable_value(value, n, format(n));
                     }
                 }
             })
             .response
             .on_hover_ui(explain);
-        if value != default && ui.small_button("Reset").clicked() {
-            value = default;
-        }
+        reset(ui, value, default);
+    });
+}
+
+fn row(ui: &mut Ui, rules: &mut Rules, rule: Rule) {
+    let mut value = rules[rule];
+    choice(ui, &mut value, rule.spec(), description(rule), |n| {
+        label(rule, n)
     });
     if value != rules[rule] {
         rules.set(rule, value);
     }
 }
 
+fn fixed(ui: &mut Ui, t: &mut Tuning) {
+    super::hint(
+        ui,
+        "Fixed 2×–5×. One frame uses the latest measurement. Off disables that adjustment.",
+    );
+    choice(
+        ui,
+        &mut t.cadence_history,
+        ("cadence_history", 0, Tuning::MAX_SAMPLES, Tuning::DEFAULT.cadence_history),
+        ("Frame interval history", "Estimate the next interval from recent frames. A longer history smooths noise but reacts more slowly to changes."),
+        frames,
+    );
+    if t.cadence_history == 0 {
+        super::hint(ui, "Off uses only the game or display cap for spacing. Without a cap, frames can arrive together.");
+    }
+    choice(
+        ui,
+        &mut t.midpoint_history,
+        ("midpoint_history", 0, Tuning::MAX_SAMPLES, Tuning::DEFAULT.midpoint_history),
+        ("Midpoint correction", "Use recent real and generated present times to center generated frames between real frames."),
+        frames,
+    );
+}
+
+fn simulation(ui: &mut Ui, t: &mut Tuning) {
+    super::hint(
+        ui,
+        "Wake adjustments need Reflex timing, no game FPS cap and VSync off.",
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut t.early_wake, "Compensate for simulation start delay")
+            .on_hover_text("After a missed slot, shorten a long wait by part of the measured delay between releasing the game and starting simulation.");
+        reset(ui, &mut t.early_wake, Tuning::DEFAULT.early_wake);
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut t.late_grace, "Allow extra time for late wakes")
+            .on_hover_text("If the game wakes just past the cutoff and can still start simulation in time, let it start now instead of waiting a whole slot.");
+        reset(ui, &mut t.late_grace, Tuning::DEFAULT.late_grace);
+    });
+    ui.add_enabled_ui(t.early_wake || t.late_grace, |ui| {
+        choice(
+            ui,
+            &mut t.history,
+            ("target_wake_history", 1, Tuning::MAX_HISTORY, Tuning::DEFAULT.history),
+            ("Wake history", "How many recent delays from release to simulation start to use for both wake adjustments."),
+            frames,
+        );
+    });
+    choice(
+        ui,
+        &mut t.headroom,
+        ("target_reflex_headroom", 0, Tuning::MAX_HEADROOM, Tuning::DEFAULT.headroom),
+        ("Reflex headroom", "Relaxes the NVIDIA driver cap while Reflex is active. The display target stays the same. Zero keeps the cap at the requested rate."),
+        |n| format!("{n}%"),
+    );
+}
+
+const FIXED: &str = "Fixed spacing";
+const SIMULATION: &str = "Target FPS · simulation";
+
 const GROUPS: &[(&str, &[Rule])] = &[
     (
-        "Fixed spacing",
+        FIXED,
         &[
             HitchFilter,
             Fallback,
@@ -153,7 +225,7 @@ const GROUPS: &[(&str, &[Rule])] = &[
         ],
     ),
     (
-        "Target FPS · simulation",
+        SIMULATION,
         &[ReflexLimit, Cutoff, LeadGain, GraceGain, EvenSamples],
     ),
     (
@@ -167,11 +239,26 @@ const GROUPS: &[(&str, &[Rule])] = &[
     ("Target FPS · output timing", &[Tail, Calm, Reserve, Decay]),
 ];
 
-fn group(ui: &mut Ui, rules: &mut Rules, title: &str, members: &[Rule], initially_open: bool) {
+fn group(ui: &mut Ui, t: &mut Tuning, title: &str, members: &[Rule], initially_open: bool) {
+    let d = Tuning::DEFAULT;
+    let extra = match title {
+        FIXED => {
+            usize::from(t.cadence_history != d.cadence_history)
+                + usize::from(t.midpoint_history != d.midpoint_history)
+        }
+        SIMULATION => {
+            usize::from(t.early_wake != d.early_wake)
+                + usize::from(t.late_grace != d.late_grace)
+                + usize::from(t.history != d.history)
+                + usize::from(t.headroom != d.headroom)
+        }
+        _ => 0,
+    };
     let changed = members
         .iter()
-        .filter(|&&key| rules[key] != key.spec().3)
-        .count();
+        .filter(|&&key| t.rules[key] != key.spec().3)
+        .count()
+        + extra;
     let header = if changed == 0 {
         title.to_owned()
     } else {
@@ -181,20 +268,25 @@ fn group(ui: &mut Ui, rules: &mut Rules, title: &str, members: &[Rule], initiall
         .id_salt(title)
         .default_open(initially_open)
         .show(ui, |ui| {
+            match title {
+                FIXED => fixed(ui, t),
+                SIMULATION => simulation(ui, t),
+                _ => {}
+            }
             for &rule in members {
-                row(ui, rules, rule);
+                row(ui, &mut t.rules, rule);
             }
         });
 }
 
-pub(super) fn controls(ui: &mut Ui, rules: &mut Rules) {
+pub(super) fn controls(ui: &mut Ui, t: &mut Tuning) {
     super::section(ui, "Manual pacing");
     super::hint(
         ui,
         "Hover for details. Changes apply on restart. Each Reset restores one setting.",
     );
     for &(title, members) in GROUPS {
-        group(ui, rules, title, members, false);
+        group(ui, t, title, members, false);
     }
 }
 
@@ -213,16 +305,26 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let mut r = Rules::default();
+            let mut t = Tuning {
+                cadence_history: 0,
+                midpoint_history: 32,
+                early_wake: false,
+                late_grace: false,
+                history: 1,
+                headroom: 0,
+                ..Tuning::DEFAULT
+            };
             for &rule in Rule::ALL {
                 let (_, min, max, default) = rule.spec();
-                r.set(rule, if default == min { max } else { min });
+                t.rules.set(rule, if default == min { max } else { min });
             }
+            let before = t;
             let mut output = ctx.run_ui(input, |ui| {
                 for &(title, members) in GROUPS {
-                    group(ui, &mut r, title, members, true);
+                    group(ui, &mut t, title, members, true);
                 }
             });
+            assert_eq!(t, before);
             output.textures_delta.clear();
             let labels: Vec<_> = output
                 .shapes
@@ -236,8 +338,30 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            for &rule in Rule::ALL {
-                let name = description(rule).0;
+            let fixed = ["Frame interval history", "Midpoint correction"];
+            let simulation = [
+                "Compensate for simulation start delay",
+                "Allow extra time for late wakes",
+                "Wake history",
+                "Reflex headroom",
+            ];
+            let position = |name| labels.iter().position(|&s| s == name).unwrap();
+            let start = position("Fixed spacing · 8 changed");
+            let end = position("Game waits · 9 changed");
+            for name in fixed {
+                assert!((start..end).contains(&position(name)));
+            }
+            let start = position("Target FPS · simulation · 9 changed");
+            let end = position("Target FPS · rate selection · 6 changed");
+            for name in simulation {
+                assert!((start..end).contains(&position(name)));
+            }
+            for name in Rule::ALL
+                .iter()
+                .map(|&r| description(r).0)
+                .chain(fixed)
+                .chain(simulation)
+            {
                 assert_eq!(
                     labels.iter().filter(|&&s| s == name).count(),
                     1,
@@ -246,7 +370,7 @@ mod tests {
             }
             assert_eq!(
                 labels.iter().filter(|&&s| s == "Reset").count(),
-                Rule::ALL.len()
+                Rule::ALL.len() + fixed.len() + simulation.len()
             );
         }
     }

@@ -2,7 +2,7 @@
 mod rules;
 use super::{hint, section, App};
 use crate::{
-    config::{CopyQueue, Mode, Output, Profile},
+    config::{CopyQueue, Output, Profile},
     queues::{Active, Card},
     theme,
     tuning::{name_id, Tuning},
@@ -259,6 +259,12 @@ impl App {
             );
         }
         self.buffer_options(ui, profile, card, route, queue, active(4));
+        let mut tuning = profile.tuning;
+        manual_pacing(ui, &mut tuning);
+        if tuning != profile.tuning {
+            let result = self.config.set_tuning(&profile.key, tuning);
+            self.report(result);
+        }
     }
 
     fn buffer_options(
@@ -317,90 +323,10 @@ fn generated_options(ui: &mut Ui, copies: &mut bool) {
     });
 }
 
-fn history_control(ui: &mut Ui, label: &str, selected: &mut u8, min: u8, max: u8) {
-    let choice = |n| match n {
-        0 => "Off".to_owned(),
-        1 => "1 frame".to_owned(),
-        _ => format!("{n} frames"),
-    };
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        ComboBox::from_id_salt(label)
-            .width(92.)
-            .selected_text(choice(*selected))
-            .show_ui(ui, |ui| {
-                for n in min..=max {
-                    ui.selectable_value(selected, n, choice(n));
-                }
-            });
-    });
-}
-
-pub(super) fn profile_pacing(ui: &mut Ui, mode: Mode, target: i64, t: &mut Tuning) {
-    // Off keeps the last target so it can be restored on the next switch.
-    if mode == Mode::Off {
-        return;
-    }
-    if target != 0 {
-        return target_pacing(ui, t);
-    }
-    section(ui, "General pacing");
-    hint(
-        ui,
-        "Restart the game to apply. One frame uses the latest measurement. Off disables that adjustment.",
-    );
-    history_control(
-        ui,
-        "Frame interval history",
-        &mut t.cadence_history,
-        0,
-        Tuning::MAX_SAMPLES,
-    );
-    if t.cadence_history == 0 {
-        hint(ui, "Off uses only the game or display cap for spacing. Without a cap, frames can arrive together.");
-    }
-    history_control(
-        ui,
-        "Midpoint correction",
-        &mut t.midpoint_history,
-        0,
-        Tuning::MAX_SAMPLES,
-    );
-    hint(ui, "Frame intervals set the spacing. Midpoint correction uses recent present times to center generated frames.");
-}
-
-fn target_pacing(ui: &mut Ui, t: &mut Tuning) {
-    section(ui, "Target FPS pacing");
-    hint(
-        ui,
-        "Restart the game to apply. Wake adjustments need Reflex timing, no game FPS cap and VSync off.",
-    );
-    ui.checkbox(&mut t.early_wake, "Compensate for simulation start delay")
-        .on_hover_text("After a missed slot, shorten a long wait by part of the measured delay between releasing the game and starting simulation.");
-    ui.checkbox(&mut t.late_grace, "Allow extra time for late wakes")
-        .on_hover_text("If the game wakes just past the cutoff and can still start simulation in time, let it start now instead of waiting a whole slot.");
-    ui.add_enabled_ui(t.early_wake || t.late_grace, |ui| {
-        history_control(ui, "Wake history", &mut t.history, 1, Tuning::MAX_HISTORY);
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Reflex headroom").on_hover_text(
-            "Relaxes the NVIDIA driver cap while Reflex is active. The display target stays the same. Zero keeps the cap at the requested rate.",
-        );
-        ComboBox::from_id_salt("headroom")
-            .width(62.)
-            .selected_text(format!("{}%", t.headroom))
-            .show_ui(ui, |ui| {
-                for n in 0..=Tuning::MAX_HEADROOM {
-                    ui.selectable_value(&mut t.headroom, n, format!("{n}%"));
-                }
-            });
-    });
-}
-
-pub(super) fn manual_pacing(ui: &mut Ui, t: &mut Tuning) {
+fn manual_pacing(ui: &mut Ui, t: &mut Tuning) {
     ui.add_space(6.);
     ui.separator();
-    rules::controls(ui, &mut t.rules);
+    rules::controls(ui, t);
     if ui
         .add_enabled(
             *t != Tuning::DEFAULT,
@@ -419,12 +345,7 @@ mod tests {
     #[test]
     fn supported_options_fit_the_default_and_narrow_widths() {
         for width in [340., 500.] {
-            for (mode, target, encode) in [
-                (Mode::Fixed(2), 0, true),
-                (Mode::Fixed(5), 0, false),
-                (Mode::Fixed(2), 160, false),
-                (Mode::Off, 160, true),
-            ] {
+            for encode in [true, false] {
                 let ctx = egui::Context::default();
                 theme::apply(&ctx, &theme::current(&ctx));
                 let input = egui::RawInput {
@@ -439,7 +360,6 @@ mod tests {
                     let mut output = Output::Auto;
                     let mut t = Tuning::DEFAULT;
                     let mut copies = false;
-                    profile_pacing(ui, mode, target, &mut t);
                     generated_options(ui, &mut copies);
                     assert!(!copies);
                     heading(ui, "Frame copy queue", Some("Encode"), true);
@@ -464,17 +384,17 @@ mod tests {
                     .collect();
                 let position = |name| labels.iter().position(|&s| s == name).unwrap();
                 assert!(position("Direct") < position("Copy"));
-                let fixed = mode != Mode::Off && target == 0;
-                let targeted = mode != Mode::Off && target != 0;
+                assert!(labels.contains(&"Fixed spacing"));
+                assert!(labels.contains(&"Target FPS · simulation"));
                 for label in [
                     "General pacing",
+                    "Target FPS pacing",
                     "Frame interval history",
                     "Midpoint correction",
+                    "Wake history",
+                    "Reflex headroom",
                 ] {
-                    assert_eq!(labels.contains(&label), fixed, "{label}");
-                }
-                for label in ["Target FPS pacing", "Wake history", "Reflex headroom"] {
-                    assert_eq!(labels.contains(&label), targeted, "{label}");
+                    assert!(!labels.contains(&label), "{label}");
                 }
                 assert!(position("Generated frames") < position("Manual pacing"));
                 assert_eq!(labels.contains(&"Encode"), encode);
