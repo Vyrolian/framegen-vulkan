@@ -46,7 +46,7 @@ The window has these controls:
 | Profile | Chooses the profile to edit. New carries over the selected profile's FP16 choice and starts with factory settings for everything else and an empty Games list. With no profile selected, New uses FP32. Rename and Delete manage profiles. |
 | Set as default | Makes the selected profile the default for games launched through `fgvk` that have no per-game match. The button is disabled on the default profile, and the default profile cannot be deleted until another profile is set as the default. |
 | Games | Lists the `active_in` entries. Type an executable name and press Add, or choose Pick running… to add a program that is running now. The × button removes an entry. |
-| Frame generation | `Off` or a fixed `2x` to `5x` multiplier. |
+| Frame generation | `Off`, a fixed `2x` to `5x` multiplier or `Target FPS`. |
 | Flow scale | `flow_scale` from 25% to 100%, shown while Use Lossless Scaling is checked. Higher values track motion more precisely and cost more GPU time. |
 | FPS limit | Optional real-FPS cap, stored as `base_fps_cap`. Turn it off to remove the manual cap. |
 | Performance mode | `performance_mode` for the selected profile, shown while Use Lossless Scaling is checked. |
@@ -56,11 +56,21 @@ The window has these controls:
 
 Typed values apply when you press Enter or leave the field. Sliders apply when you release them, and buttons apply at once. Live settings change a running game; restart-only settings apply the next time the game starts. See [Applying changes](#applying-changes).
 
-### Advanced options
+### Frame generation and pacing
+
+The profile shows the pacing controls for the selected mode below **FPS limit**. Switching modes keeps each mode’s values. **Off** hides both sets of controls. Restart the game to apply changes to pacing settings.
 
 **Target FPS** (`target_output_fps`) sets the requested output rate. Reflex games can start on the output grid. Other games use a source cap and adjust the multiplier as the load changes. Set the target at or below your display's refresh rate and turn off in-game VSync. Target FPS uses more GPU memory and can add delay compared with a fixed multiplier.
 
 Target FPS favors even real-frame spacing. With a target of 170 and a game limit of 82, it aims for 56.7 game frames per second at 3×. A limit of 85 allows 2× at the same target. This can lower game FPS and increase latency. A slow game, a lower display ceiling, or a limit below one fifth of the target can still prevent reaching the requested rate.
+
+**General pacing** applies to fixed 2× through 5×. **Frame interval history** sets how many recent frame intervals to use when estimating the next one. **Midpoint correction** uses recent presentation durations for real and generated frames separately to center generated frames. Choose **Off** to disable that adjustment. Each history accepts Off or 1 to 32 samples and defaults to four. One uses the latest measurement without averaging. With frame interval history off, only the effective game or display cap provides spacing. With no cap, outputs may arrive together. A long history smooths noise but can lag behind changes in the game.
+
+Under **Target FPS pacing**, **Compensate for simulation start delay** shortens a long wait after missing a slot to allow time for the game to begin simulation. **Allow extra time for late wakes** lets the game continue immediately just past the normal cutoff when recent simulation starts leave enough room. Both use **Wake history** and require exact simulation markers, no game FPS limit and a non-FIFO output.
+
+**Reflex headroom** raises the driver's cap above the requested rate while keeping the same display target. Zero percent keeps the driver cap at the requested rate. This setting has no effect when the driver limiter is disabled.
+
+### Advanced options
 
 Expand **Advanced** below **Precision**. Changes apply to the selected profile on the next launch. **Current auto** previews each automatic choice for the selected GPU, even if you have chosen a manual setting. On systems with several GPUs, **Preview GPU** changes only the preview. Games may claim queues or use surfaces that require a fallback. Enable **Live readings** before launch to see the running profile's actual output, copy queue and buffer use. A live label marks automatic choices reported by the renderer.
 
@@ -71,12 +81,6 @@ Expand **Advanced** below **Precision**. Changes apply to the selected profile o
 **Frame copy queue** applies to compute output. **Auto** prefers a dedicated transfer queue on supported Mesa drivers and a spare video encode queue on proprietary NVIDIA. **Encode** appears on supported NVIDIA GPUs. It copies pixels without recording video. **Transfer** asks for a dedicated transfer queue. Both choices fall back to **Compute** when unavailable. **Graphics** puts real copies on the game's own queue when possible. On AMD RADV the native launcher enables [experimental transfer support](CONFIGURATION-REFERENCE.md#wayland-output-selection) for eligible launches.
 
 **Buffer copies** controls the intermediate GPU buffer for worker copies. **Auto** uses it on proprietary NVIDIA when the worker copies on compute, including DMA-BUF. Auto skips it on separate Encode and Transfer queues and on other drivers. **On** forces the extra step and **Off** copies directly between images. Graphics output, real copies on the game's queue and frames drawn directly into screen images bypass this setting.
-
-**General pacing** applies to fixed 2× through 5×. **Frame interval history** sets how many recent frame intervals to use when estimating the next one. **Midpoint correction** uses recent presentation durations for real and generated frames separately to center generated frames. Choose **Off** to disable that adjustment. Each history accepts Off or 1 to 32 samples and defaults to four. One uses the latest measurement without averaging. With frame interval history off, only the effective game or display cap provides spacing. With no cap, outputs may arrive together. A long history smooths noise but can lag behind changes in the game.
-
-Under **Target FPS pacing**, **Compensate for simulation start delay** shortens a long wait after missing a slot to allow time for the game to begin simulation. **Allow extra time for late wakes** lets the game continue immediately just past the normal cutoff when recent simulation starts leave enough room. Both use **Wake history** and require exact simulation markers, no game FPS limit and a non-FIFO output.
-
-**Reflex headroom** raises the driver's cap above the requested rate while keeping the same display target. Zero percent keeps the driver cap at the requested rate. This setting has no effect when the driver limiter is disabled.
 
 Expand **Manual pacing** for [individual controls](CONFIGURATION-REFERENCE.md#manual-pacing) over early frame spacing, wait prediction, multiplier selection, simulation timing and output delay. Hover over a control to see its effect. A changed group shows a count. Each changed control has its own Reset button.
 

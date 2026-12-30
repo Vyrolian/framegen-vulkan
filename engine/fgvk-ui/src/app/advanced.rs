@@ -2,7 +2,7 @@
 mod rules;
 use super::{hint, section, App};
 use crate::{
-    config::{CopyQueue, Output, Profile},
+    config::{CopyQueue, Mode, Output, Profile},
     queues::{Active, Card},
     theme,
     tuning::{name_id, Tuning},
@@ -259,14 +259,6 @@ impl App {
             );
         }
         self.buffer_options(ui, profile, card, route, queue, active(4));
-        ui.add_space(6.);
-        ui.separator();
-        let mut tuning = profile.tuning;
-        tuning_controls(ui, &mut tuning);
-        if tuning != profile.tuning {
-            let result = self.config.set_tuning(&profile.key, tuning);
-            self.report(result);
-        }
     }
 
     fn buffer_options(
@@ -344,11 +336,18 @@ fn history_control(ui: &mut Ui, label: &str, selected: &mut u8, min: u8, max: u8
     });
 }
 
-fn tuning_controls(ui: &mut Ui, t: &mut Tuning) {
+pub(super) fn profile_pacing(ui: &mut Ui, mode: Mode, target: i64, t: &mut Tuning) {
+    // Off keeps the last target so it can be restored on the next switch.
+    if mode == Mode::Off {
+        return;
+    }
+    if target != 0 {
+        return target_pacing(ui, t);
+    }
     section(ui, "General pacing");
     hint(
         ui,
-        "Fixed 2×–5×. One frame uses the latest measurement. Off disables that adjustment.",
+        "Restart the game to apply. One frame uses the latest measurement. Off disables that adjustment.",
     );
     history_control(
         ui,
@@ -367,12 +366,14 @@ fn tuning_controls(ui: &mut Ui, t: &mut Tuning) {
         0,
         Tuning::MAX_SAMPLES,
     );
-    hint(ui, "Midpoint correction uses recent present times to center generated frames between real frames.");
-    ui.add_space(6.);
+    hint(ui, "Frame intervals set the spacing. Midpoint correction uses recent present times to center generated frames.");
+}
+
+fn target_pacing(ui: &mut Ui, t: &mut Tuning) {
     section(ui, "Target FPS pacing");
     hint(
         ui,
-        "Wake adjustments need Reflex timing, no game FPS cap and VSync off.",
+        "Restart the game to apply. Wake adjustments need Reflex timing, no game FPS cap and VSync off.",
     );
     ui.checkbox(&mut t.early_wake, "Compensate for simulation start delay")
         .on_hover_text("After a missed slot, shorten a long wait by part of the measured delay between releasing the game and starting simulation.");
@@ -394,16 +395,22 @@ fn tuning_controls(ui: &mut Ui, t: &mut Tuning) {
                 }
             });
     });
+}
+
+pub(super) fn manual_pacing(ui: &mut Ui, t: &mut Tuning) {
+    ui.add_space(6.);
+    ui.separator();
+    rules::controls(ui, &mut t.rules);
     if ui
         .add_enabled(
             *t != Tuning::DEFAULT,
             egui::Button::new("Reset pacing to defaults"),
         )
+        .on_hover_text("Restore fixed, Target FPS and manual pacing for this profile. Queue and copy settings stay the same.")
         .clicked()
     {
         *t = Tuning::DEFAULT;
     }
-    rules::controls(ui, &mut t.rules);
 }
 
 #[cfg(test)]
@@ -412,13 +419,18 @@ mod tests {
     #[test]
     fn supported_options_fit_the_default_and_narrow_widths() {
         for width in [340., 500.] {
-            for encode in [true, false] {
+            for (mode, target, encode) in [
+                (Mode::Fixed(2), 0, true),
+                (Mode::Fixed(5), 0, false),
+                (Mode::Fixed(2), 160, false),
+                (Mode::Off, 160, true),
+            ] {
                 let ctx = egui::Context::default();
                 theme::apply(&ctx, &theme::current(&ctx));
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(width, 780.),
+                        egui::vec2(width, 1080.),
                     )),
                     ..Default::default()
                 };
@@ -427,12 +439,13 @@ mod tests {
                     let mut output = Output::Auto;
                     let mut t = Tuning::DEFAULT;
                     let mut copies = false;
+                    profile_pacing(ui, mode, target, &mut t);
                     generated_options(ui, &mut copies);
                     assert!(!copies);
                     heading(ui, "Frame copy queue", Some("Encode"), true);
                     copy_options(ui, &mut queue, encode);
                     output_options(ui, &mut output);
-                    tuning_controls(ui, &mut t);
+                    manual_pacing(ui, &mut t);
                     assert_eq!(t, Tuning::DEFAULT);
                 });
                 // The headless test has no GPU to receive the font atlas.
@@ -451,11 +464,19 @@ mod tests {
                     .collect();
                 let position = |name| labels.iter().position(|&s| s == name).unwrap();
                 assert!(position("Direct") < position("Copy"));
-                assert!(position("General pacing") < position("Target FPS pacing"));
-                assert!(
-                    labels.contains(&"Frame interval history")
-                        && labels.contains(&"Midpoint correction")
-                );
+                let fixed = mode != Mode::Off && target == 0;
+                let targeted = mode != Mode::Off && target != 0;
+                for label in [
+                    "General pacing",
+                    "Frame interval history",
+                    "Midpoint correction",
+                ] {
+                    assert_eq!(labels.contains(&label), fixed, "{label}");
+                }
+                for label in ["Target FPS pacing", "Wake history", "Reflex headroom"] {
+                    assert_eq!(labels.contains(&label), targeted, "{label}");
+                }
+                assert!(position("Generated frames") < position("Manual pacing"));
                 assert_eq!(labels.contains(&"Encode"), encode);
                 assert!(
                     labels.contains(&"DMA-BUF") && labels.contains(&"Reset pacing to defaults")
