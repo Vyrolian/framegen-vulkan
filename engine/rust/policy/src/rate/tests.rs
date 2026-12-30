@@ -186,6 +186,100 @@ impl Limiter for Starts {
 }
 
 #[test]
+fn explicit_multiplier_and_driver_cap_preserve_the_other_limits() {
+    let markers = Starts::default();
+    for selection in 1..=4 {
+        for cap in [0, 40] {
+            let mut profile = profile(160, cap);
+            profile
+                .startup
+                .tuning
+                .rules
+                .set(Rule::Multiplier, selection);
+            profile.startup.tuning.rules.set(Rule::ReflexLimit, 0);
+            let mut rate = Rate::new(Multiplier::Five);
+            let divisor = (selection + 1).max(if cap == 40 { 4 } else { 2 });
+            for _ in 0..3 {
+                let goal = rate.limit(
+                    profile,
+                    Route::Whole,
+                    Source::default(),
+                    Some(&markers),
+                    |_, _, _| {},
+                    || Some(160.),
+                );
+                assert_eq!(rate.fixed(), usize::from(divisor));
+                assert_eq!(goal.cap.fps, 160. / f64::from(divisor));
+                assert_eq!(goal.driver_cap(), goal.cap.fps);
+            }
+            let goal = rate.limit(
+                profile,
+                Route::Whole,
+                Source {
+                    marker: 1_000_000_000,
+                    ..Source::default()
+                },
+                Some(&markers),
+                |_, _, _| {},
+                || Some(160.),
+            );
+            assert_eq!(goal.driver_cap(), 0.);
+            assert_eq!(
+                rate.resample(goal, Some(&markers)).unwrap().step_ns,
+                6_250_000
+            );
+        }
+    }
+}
+
+#[test]
+fn every_manual_control_keeps_variable_workloads_ordered() {
+    let mut noise = Noise(42);
+    for &rule in Rule::ALL {
+        let (_, lo, hi, _) = rule.spec();
+        for n in lo..=hi {
+            let mut rules = Rules::default();
+            rules.set(rule, n);
+            for route in [Route::Free, Route::Whole] {
+                let mut p = profile(160, 0);
+                p.startup.tuning.rules = rules;
+                let mut rate = Rate::new(Multiplier::Five);
+                let mut display = Display::configured(rules);
+                let starts = Starts::default();
+                let mut t = 1_000_000_000;
+                for i in 0..180 {
+                    let mut frame = source(i, Scenario::Variable, &mut t, &mut noise);
+                    if i < 90 {
+                        frame.marker = 0;
+                    }
+                    frame.fifo = i % 3 == 0;
+                    let goal =
+                        rate.limit(p, route, frame, Some(&starts), |_, _, _| {}, || Some(170.));
+                    let batch = rate.resample(goal, Some(&starts)).unwrap();
+                    assert!(batch.outputs() <= 5 && batch.step_ns > 0);
+                    let ready = frame.admitted + 1_000_000;
+                    let times = display.times(
+                        Ready {
+                            arrival: frame.admitted,
+                            now: ready,
+                            finished: Some(ready),
+                            fifo: frame.fifo,
+                        },
+                        &batch,
+                    );
+                    let shown = &times[..batch.outputs()];
+                    assert!(shown.iter().all(|&t| t >= ready), "{rule:?} = {n}");
+                    assert!(shown.windows(2).all(|a| a[0] <= a[1]), "{rule:?} = {n}");
+                    if let Some(&last) = shown.last() {
+                        display.sent(last, batch.step_ns);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn driver_headroom_changes_only_the_reflex_request() {
     for percent in [0, 8, 20] {
         let mut p = profile(160, 0);

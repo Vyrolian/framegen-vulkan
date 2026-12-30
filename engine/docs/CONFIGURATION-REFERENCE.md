@@ -49,8 +49,8 @@ If an older file has `dll`, `optical_flow` or `allow_fp16` under `[global]`, tho
 | `compatibility` | `false` | The default is **Generated frames → Direct**. Set `true` for **Copy**. With Direct the first generated frame of each real one is [drawn straight into a screen image](spec/output.md#acquiring-a-display-image-for-direct-generation) where the system allows it, and the driver's swapchain gets up to three more images for that. All other generated frames are always copied, and so are real frames. Requires restart. |
 | `copy_queue` | `"auto"` | Select `"auto"`, `"encode"` (proprietary NVIDIA), `"transfer"`, `"compute"` or `"graphics"` for frame copies with compute presentation. Restart the game to apply. Older profiles with `nvidia_transfer_queue = true` use `"transfer"` when the new key is absent. |
 | `buffer_copy` | omitted | Auto uses an intermediate GPU buffer on proprietary NVIDIA for compute worker copies only. `true` and `false` select buffered and image copies for the worker, including separate copy queues. Requires restart. |
-| `cadence_history` | `4` | Number of recent [frame intervals](spec/rate.md#usual-gap-between-frames) used at fixed 2× to 5×, from 1 to 4. Requires restart. |
-| `midpoint_history` | `4` | Number of recent [presentation durations](spec/output.md#slots) per frame type used for fixed multiplier midpoint correction, from 1 to 4. Zero disables the correction. Requires restart. |
+| `cadence_history` | `4` | Number of recent [frame intervals](spec/rate.md#usual-gap-between-frames) used at fixed 2× to 5×, from 1 to 32. Zero disables estimation. The effective cap still applies. Requires restart. |
+| `midpoint_history` | `4` | Number of recent [presentation durations](spec/output.md#slots) per frame type used for fixed multiplier midpoint correction, from 1 to 32. Zero disables the correction. Requires restart. |
 | `target_early_wake` | `true` | Allow a small [advance after a long wait](spec/rate.md) in uncapped non-FIFO Target FPS with simulation markers. Requires restart. |
 | `target_late_grace` | `true` | Allow the adaptive extension to the ordinary one-sixteenth-slot cutoff under the same conditions. Requires restart. |
 | `target_wake_history` | `8` | Number of recent handoffs used for both wake adjustments, from 1 to 8. Requires restart. |
@@ -98,6 +98,78 @@ The Adaptive keys `adaptive`, `adaptive_max_multiplier`, `adaptive_auto_base_fps
 | `performance_mode` | `false` | Uses the lighter LSFG model. |
 | `gpu` | Automatic | Optional GPU name, vendor/device ID, or PCI bus ID. Cross-GPU Frame Generation is unsupported. |
 | `pacing` | `none` | Compatibility field; `none` is the only supported value. |
+
+## Manual pacing
+
+Use **Advanced → Manual pacing** for per-profile tuning. All keys below are integers. The window shows times, percentages and fractions in their usual units. An absent, invalid or out-of-range value uses the factory setting for that key. The changes take effect at the next launch. A single Reset restores one value. **Reset pacing to defaults** also restores the frame and wake histories, wake switches and driver headroom, leaving rendering and queue choices alone.
+
+These settings affect timing decisions only. Image ownership, synchronization waits, application timeouts, pause handling, queue capacity and the bounds on delay and correction remain in force. The documented pacing algorithms describe the default values.
+
+### Fixed spacing
+
+| Profile key | Default | Range | Meaning |
+| --- | ---: | --- | --- |
+| `pacing_hitch_filter` | 2 | 0–8 | **Outlier threshold** (times the median, 0 to include all). Ignore intervals and present times above this multiple of the median. Off includes every sample. |
+| `pacing_fallback_history` | 4 | 0–32 | **Missing timestamps** (intervals, 0 to disable). After this many intervals without GPU timing, a faster game can correct a stale estimate. Off keeps the last measured rate. |
+| `pacing_smoothing` | 10 | 0–10 | **Early frame smoothing** (units of 10%). Hold early frames to absorb small timing changes. Off uses even spacing across the available time. |
+| `pacing_image_wait` | 10 | 0–10 | **Later image allowance** (units of 10%). Leave part of the time saved by an early first image for later images in the same batch. |
+| `pacing_midpoint_strength` | 10 | 0–20 | **Midpoint strength** (units of 10%). Scale the measured difference between real and generated presentation times. The correction stays within its limit. |
+| `pacing_midpoint_limit` | 16 | 1–16 | **Midpoint limit** (units of 1/256 of the output interval). Maximum shift of a generated frame as a fraction of the output interval. The default is 1/16. |
+
+### Game waits
+
+| Profile key | Default | Range | Meaning |
+| --- | ---: | --- | --- |
+| `pacing_release_response` | 8 | 0–32 | **Release adjustment** (denominator of the adjustment fraction, 0 to disable). Correct this fraction of the timing error per frame. Off keeps the cap and skips the adaptive delay. |
+| `pacing_release_margin` | 10 | 0–50 | **Release margin** (units of 0.1 ms). How far ahead of the cap deadline the game should reach present, before the jitter allowance. |
+| `pacing_release_jitter` | 3 | 0–8 | **Jitter allowance** (multiplier, 0 to disable). Add this many times the measured frame-to-frame change to the margin. |
+| `pacing_jitter_history` | 16 | 1–32 | **Jitter response** (denominator of the adjustment fraction). Weight of the newest change in the release margin estimate. |
+| `pacing_gpu_prediction` | 1 | 0–3 | **GPU prediction** (0 off, 1 auto, 2 latest, 3 moving average). Use GPU completion times to hold the game longer when needed. Auto selects the more accurate of the latest duration and the moving average. |
+| `pacing_gpu_history` | 16 | 1–32 | **GPU response** (denominator of the adjustment fraction). Weight of each new GPU duration and its prediction error in the moving averages. |
+| `pacing_idle_share` | 12 | 2–32 | **GPU idle target** (one idle event per N frames). Aim for one GPU starvation event in this many frames. A larger denominator favors keeping the GPU busy. |
+| `pacing_spread_floor` | 2 | 0–20 | **Minimum variation** (units of 50 µs). Minimum variation used when adjusting the GPU prediction margin. |
+| `pacing_learn_game_wait` | 1 | 0–1 | **Learn game waits** (0 off, 1 on). Adapt to games that wait for GPU work before handing over a frame. |
+
+### Target FPS · simulation
+
+| Profile key | Default | Range | Meaning |
+| --- | ---: | --- | --- |
+| `pacing_reflex_limit` | 1 | 0–1 | **FGVK driver cap** (0 off, 1 on). Apply FGVK’s additional Reflex cap with exact game markers. Off preserves the game’s own request. Output timing still follows the target. |
+| `pacing_wake_cutoff` | 16 | 0–16 | **Normal wake cutoff** (units of 1/256 of the output interval). How late a game can wake and still use the current slot, before any adaptive allowance. Off requires an on-time wake. |
+| `pacing_wake_advance` | 10 | 0–10 | **Early release strength** (units of 10%). Use this share of the measured simulation delay when shortening a long hold. |
+| `pacing_wake_allowance` | 10 | 0–10 | **Late wake allowance** (units of 10%). Use this share of the extra time left for a slightly late wake. |
+| `pacing_even_samples` | 1 | 0–1 | **Even interpolation** (0 off, 1 on). When simulation follows the target clock, evenly space the motion between two real frames. Off uses measured sample positions. |
+
+### Target FPS · rate selection
+
+| Profile key | Default | Range | Meaning |
+| --- | ---: | --- | --- |
+| `pacing_target_ratio` | 0 | 0–4 | **Game rate divisor** (0 auto, 1–4 select 2×–5×). Without exact simulation markers, Auto finds a multiplier. A fixed choice sets the desired game cap to target divided by that number. Lower game limits still apply. |
+| `pacing_raise_windows` | 5 | 1–16 | **Slow windows before raising** (windows of 16 intervals). How many consecutive slow measurement windows trigger a higher multiplier. |
+| `pacing_probe_seconds` | 3 | 0–30 | **Try a faster game rate** (seconds, 0 to disable). After this long at a stable rate, test a lower multiplier. Off stops these tests. |
+| `pacing_slow_intervals` | 2 | 0–8 | **Slow intervals ignored** (intervals). Exclude the slowest intervals from each 16-frame multiplier search window. |
+| `pacing_raise_gain` | 5 | 0–10 | **Required FPS gain** (units of 10%). Reject a higher multiplier when it repeatedly delivers less than this share of its expected gain. |
+| `pacing_cap_tolerance` | 10 | 0–50 | **Cap tolerance** (units of 0.1%). Allow this much difference from the expected rate when testing a multiplier and recognizing a stable cap. |
+
+### Target FPS · source timing
+
+| Profile key | Default | Range | Meaning |
+| --- | ---: | --- | --- |
+| `pacing_recent_history` | 8 | 0–32 | **Recent intervals** (intervals, 0 to disable). Estimate the current sustainable rate over this many source intervals. Off skips the short average. |
+| `pacing_source_history` | 32 | 0–32 | **Stable intervals** (intervals, 0 to disable). Estimate a steady game rate over this many source intervals. Off disables matching the measured rate to the cap. |
+| `pacing_ratio_lock` | 16 | 0–32 | **Grid lock** (intervals, 0 to disable). On the optional free grid, require this many close intervals before following a whole ratio. Off disables locking. |
+| `pacing_carry_decay` | 8 | 0–32 | **Rounding error decay** (denominator of the adjustment fraction, 0 to disable). Remove this share of accumulated fractional spacing error at a steady cap. Off leaves the remainder for the next frame. |
+| `pacing_admission_correction` | 1 | 0–1 | **Account for blocked presents** (0 off, 1 on). Avoid counting time blocked behind the previous batch as extra game motion. |
+| `pacing_hitch_threshold` | 3 | 0–8 | **Hitch threshold** (multiplier, 0 to disable). Restart the target clock after an interval this many times longer than usual, with a 50 ms minimum. Off retains the 250 ms pause safeguard. |
+
+### Target FPS · output timing
+
+| Profile key | Default | Range | Meaning |
+| --- | ---: | --- | --- |
+| `pacing_tail_correction` | 1 | 0–1 | **Late image correction** (0 off, 1 on). Compensate for repeated late generated images even if the real frames arrived on time. |
+| `pacing_delay_memory` | 3 | 0–3 | **Maximum delay history** (doublings of 16 batches). With exact markers, lengthen the delay measurement window after stable periods. The shortest window is 16 batches. |
+| `pacing_delay_reserve` | 8 | 0–32 | **Delay reserve** (units of 1/64 of the output interval). Extra time to retain after measuring how early the least favorable batch was ready. |
+| `pacing_delay_decay` | 12 | 1–32 | **Delay recovery** (denominator of the adjustment fraction). Remove this fraction of excess delay per output. A minimum recovery step prevents getting stuck behind schedule. |
 
 ## Explicit launch selection
 

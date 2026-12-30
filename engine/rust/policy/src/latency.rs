@@ -5,6 +5,8 @@
 //! where the game starts its next frame later, never the cap deadline.
 //! Signed durations and absolute times are nanoseconds.
 
+use crate::tuning::{Rule, Rules};
+
 const MS: i64 = 1_000_000;
 
 /// Settles where presents arrive one margin before their cap deadline. The
@@ -19,7 +21,12 @@ pub struct Release {
 impl Release {
     /// `lead_ns` is the deadline minus the arrival, negative when late.
     pub fn update(&mut self, active: bool, lead_ns: i64, interval_ns: i64) -> i64 {
-        if !active || interval_ns <= 0 {
+        self.tuned(active, lead_ns, interval_ns, &Rules::DEFAULT)
+    }
+
+    pub fn tuned(&mut self, active: bool, lead_ns: i64, interval_ns: i64, rules: &Rules) -> i64 {
+        let response = i64::from(rules[Rule::Response]);
+        if !active || interval_ns <= 0 || response == 0 {
             *self = Self::default();
             return 0;
         }
@@ -27,10 +34,13 @@ impl Release {
         let lead = lead_ns.max(-3 * interval_ns);
         if let Some(previous) = self.previous.replace(lead) {
             let change = (lead - previous).abs();
-            self.change += (change.min(interval_ns) - self.change) / 16;
+            self.change +=
+                (change.min(interval_ns) - self.change) / i64::from(rules[Rule::JitterHistory]);
         }
         // A larger gain oscillates on a three-frame queue.
-        self.delay += (lead - self.margin()) / 8;
+        let margin = i64::from(rules[Rule::Margin]) * (MS / 10)
+            + i64::from(rules[Rule::Jitter]) * self.change;
+        self.delay += (lead - margin) / response;
         self.delay = self.delay.clamp(0, 3 * interval_ns);
         self.delay
     }

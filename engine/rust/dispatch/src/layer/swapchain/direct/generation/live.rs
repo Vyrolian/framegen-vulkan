@@ -24,6 +24,7 @@ use fgvk_policy::{
     rate::{self, Rate, Route, Source},
     resample,
     steady::Steady,
+    tuning::{Rule, Rules},
     Plan, Time,
 };
 use std::{
@@ -326,7 +327,14 @@ struct Latency {
 
 impl Latency {
     /// Tell the predictor about this source. An interval of zero stops it.
-    fn arrived(&mut self, token: &Token, arrival: Time, handed: Handed, interval: u64) {
+    fn arrived(
+        &mut self,
+        token: &Token,
+        arrival: Time,
+        handed: Handed,
+        interval: u64,
+        rules: &Rules,
+    ) {
         let previous = std::mem::replace(&mut self.previous, arrival);
         let returned = token.take_returned();
         self.wait = Wait::default();
@@ -364,7 +372,7 @@ impl Latency {
             behind: self.source.saturating_sub(last),
             end: time(end),
         };
-        token.gpu.arrival(arrival, interval);
+        token.gpu.arrival_with(arrival, interval, rules);
     }
 }
 
@@ -593,12 +601,17 @@ impl Live {
         // A present after its deadline has a negative lead.
         let lead = deadline.return_ns as i64 - now.ns() as i64 - deadline.late_ns as i64;
         let delayed = gate && holder.layer() && interval > 0 && p.active();
-        let delay = self.latency.release.update(delayed, lead, interval as i64);
+        let rules = &p.startup.tuning.rules;
+        let delay = self
+            .latency
+            .release
+            .tuned(delayed, lead, interval as i64, rules);
         let due = Time::from_ns(deadline.return_ns);
         let release = due + delay as u64;
         self.latency.source += 1;
-        let slowest = goal.prediction_interval(delayed, interval);
-        self.latency.arrived(&self.token, now, handed, slowest);
+        let slowest = goal.prediction_interval(delayed && rules[Rule::Prediction] != 0, interval);
+        self.latency
+            .arrived(&self.token, now, handed, slowest, rules);
         let point = Point {
             deadline: release,
             source: self.latency.source,

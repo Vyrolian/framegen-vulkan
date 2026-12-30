@@ -108,6 +108,8 @@ A count that is too high comes from a frame that began and was never presented, 
 
 ## Release controller
 
+The [manual pacing settings](../CONFIGURATION-REFERENCE.md#manual-pacing) supply the initial margin, jitter multiplier and averaging denominators for the formulas below. A zero release response clears the controller delay without dropping the source cap. Disabling GPU prediction independently stops the predictor. Manual duration selection uses either the latest observation or the moving average, with the selected response applied to the duration and error estimates. The GPU idle target changes the margin adjustment ratio. The variation floor sets its minimum spread. Disabling game wait learning bypasses the separate search for games that wait on their own work.
+
 A game that waits on nothing and is released exactly at its deadline presents its next frame long before the next deadline, and the frame then waits there with old input. `Release` moves the release point later, until presents arrive just before their deadline. It never moves the deadline itself. A game with its own wait does not get its frames shown at the deadline, because its batches spread over the [usual gap](rate.md#usual-gap-between-frames) from the time they are finished. For such a game the controller finds out how far its release and its present lie apart.
 
 `lead` is the deadline minus the arrival, negative for a late present. Call it once per present while `delayed` is true, otherwise reset it:
@@ -447,6 +449,8 @@ Otherwise there is none. A source that is farther ahead gets the hold of the far
 If `n > m + 4` when the game goes on, the hold still uses the end predicted for source `m + 4`. Keep that hold in the trace and leave `after` empty. The elapsed time includes whole batches beyond the prediction limit. Learning from it when the worker next sees a GPU completion would teach the predictor to hold the game for those batches again. A new observation during sleep can bring the source back within range before the game goes on.
 
 ## Reflex limiter
+
+Turning off the additional driver cap for exact Target FPS passes through the game's requested interval. Zero headroom instead requests the effective cap without any increase. Neither control changes the display rate or enables low latency mode.
 
 With NVIDIA Reflex the driver itself holds the game, before it samples input. The layer uses that instead of its own controller.
 

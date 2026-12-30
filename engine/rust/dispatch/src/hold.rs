@@ -78,13 +78,23 @@ impl Hold {
     }
 
     /// The game presented a source. `frame` is the shortest time between two.
+    #[cfg(test)]
     pub fn arrival(&self, arrival: Arrival, frame: u64) {
+        self.arrival_with(arrival, frame, &fgvk_policy::tuning::Rules::DEFAULT);
+    }
+
+    pub(crate) fn arrival_with(
+        &self,
+        arrival: Arrival,
+        frame: u64,
+        rules: &fgvk_policy::tuning::Rules,
+    ) {
         let mut state = self.lock();
         state.frame = frame as i64;
         let frame = state.frame;
         state
             .predictor
-            .get_or_insert_with(|| Predictor::new(frame))
+            .get_or_insert_with(|| Predictor::configured(frame, *rules))
             .arrival(arrival, frame);
     }
 

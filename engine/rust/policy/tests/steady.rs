@@ -23,13 +23,13 @@ fn after(gaps: &[u64]) -> Vec<Option<u64>> {
 
 #[test]
 fn profile_windows_keep_only_recent_intervals_through_wraps_and_resets() {
-    for size in 1..=4 {
+    for size in 1..=32 {
         let mut steady = Steady::with_history(size);
         for _ in 0..2 {
             let mut now = 1000;
             steady.finished(at(now));
             assert_eq!(steady.usual(), None);
-            for i in 0..15u64 {
+            for i in 0..99u64 {
                 now += 20 + i;
                 steady.finished(at(now));
                 let n = (i + 1).min(u64::from(size));
@@ -38,6 +38,47 @@ fn profile_windows_keep_only_recent_intervals_through_wraps_and_resets() {
             steady.reset();
         }
     }
+}
+
+#[test]
+fn off_preserves_only_the_cap_and_one_follows_the_last_interval() {
+    for size in [0, 1, 32] {
+        let mut s = Steady::with_history(size);
+        for at_ms in [0, 12, 36] {
+            s.finished(at(at_ms));
+        }
+        let expected = match size {
+            0 => None,
+            1 => Some(24 * MS),
+            _ => Some(18 * MS),
+        };
+        assert_eq!(s.usual(), expected);
+        assert_eq!(s.step(0, 2), expected.map(|n| n / 2));
+        assert_eq!(s.step(30 * MS, 2), Some(15 * MS));
+        for n in 0..4 {
+            s.observe_first(4, at(40 + n * 8), None, None);
+            assert_eq!(s.usual(), expected);
+        }
+        s.observe_first(4, at(72), None, None);
+        assert_eq!(s.usual(), (size != 0).then_some(8 * MS));
+    }
+}
+
+#[test]
+fn a_full_window_still_rejects_outliers_and_sums_in_64_bits() {
+    let mut s = Steady::with_history(32);
+    let mut now = 0;
+    s.finished(at(now));
+    for _ in 0..32 {
+        now += 250;
+        s.finished(at(now));
+    }
+    assert_eq!(s.usual(), Some(250 * MS));
+    for _ in 0..17 {
+        now += 10;
+        s.finished(at(now));
+    }
+    assert_eq!(s.usual(), Some(10 * MS));
 }
 
 #[test]

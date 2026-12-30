@@ -212,7 +212,7 @@ impl Group {
         // An output with a display time does not leave at its slot. Every other
         // one leaves right at it, but not every present takes as long.
         if let (Some(slots), None) = (&mut show.slots, &due) {
-            slots.center(generated, self.calls.difference().max(0));
+            slots.adjust_center(generated, self.calls.difference(), self.steady.rules());
         }
         let placed = written.real.is_some();
         let mut tail = Tail::default();
@@ -362,7 +362,14 @@ impl Group {
                 std::array::from_fn(|i| now + step * i as u32)
             });
             let released = capped.is_none();
-            show.slots = Some(Slots::new(times, outputs, released, self.previous));
+            show.slots = Some(Slots::tuned(
+                times,
+                outputs,
+                released,
+                self.previous,
+                false,
+                steady.rules(),
+            ));
         }
         Ok(show)
     }
@@ -747,9 +754,9 @@ impl Scheduled {
             submitted_modes: 0,
             submitted_ids: 0,
             ids,
-            display: Display::default(),
-            steady: Steady::with_history(tuning.cadence_history),
-            calls: Lateness::with_history(tuning.midpoint_history),
+            display: Display::configured(tuning.rules),
+            steady: Steady::configured(tuning),
+            calls: Lateness::configured(tuning),
             watched: Default::default(),
         }));
         self

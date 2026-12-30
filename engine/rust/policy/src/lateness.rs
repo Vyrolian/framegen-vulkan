@@ -20,7 +20,7 @@ impl Recent {
     }
 
     fn usual(&self, history: History) -> Option<u64> {
-        history.estimate(self.times, self.count)
+        history.estimate(&self.times, self.count)
     }
 }
 
@@ -32,6 +32,13 @@ pub struct Lateness {
 }
 
 impl Lateness {
+    pub fn configured(tuning: crate::tuning::Tuning) -> Self {
+        Self {
+            history: History::new(tuning.midpoint_history).filtered(tuning.rules),
+            ..Self::default()
+        }
+    }
+
     /// A zero-length window disables the present-time correction.
     pub fn with_history(samples: u8) -> Self {
         Self {

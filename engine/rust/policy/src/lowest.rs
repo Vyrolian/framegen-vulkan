@@ -9,7 +9,10 @@
 //! A game that waits for the very frame it presented slows down with every
 //! output in between. A higher multiplier then costs game frames and adds few
 //! outputs, so a raise has to prove itself.
-use crate::Time;
+use crate::{
+    tuning::{Rule, Rules},
+    Time,
+};
 
 const LEAST: usize = 2;
 /// Outputs per source that the models can make.
@@ -27,15 +30,9 @@ pub fn whole_divisor(target: f64, user: u32) -> Option<usize> {
     (1..=MOST).find(|&m| target <= per_step * m as f64)
 }
 
-/// Windows in a row that must fall short. A hitch must not cap the game lower
-/// for seconds.
-const SHORT: u8 = 5;
-/// The slowest intervals of a window say more about loading than about speed.
-const HITCHES: usize = 2;
 /// Longer gaps are pauses.
 const PAUSE: u64 = 250_000_000;
 /// Test the next faster cap for one window without changing the output plan.
-const CHECK: u64 = 3_000_000_000;
 const PATIENCE: u64 = 5_000_000_000;
 const LONGEST: u64 = 80_000_000_000;
 /// Windows in which a raise must show its gain. The game slows gradually.
@@ -96,17 +93,23 @@ fn measured(mean: f64, target: f64, multiplier: usize) -> (f64, f64) {
 }
 
 impl Raise {
-    /// It should bring at least half of what the outputs alone would add.
-    fn disappoints(&self, multiplier: usize, target: f64, rate: f64) -> bool {
+    /// By default require half of what the outputs alone would add.
+    fn disappoints(&self, multiplier: usize, target: f64, rate: f64, gain: u8) -> bool {
         let promised = self.rate * multiplier as f64 / self.from as f64;
-        rate < (self.rate + promised.min(target)) / 2.0
+        let possible = promised.min(target);
+        let threshold = if gain == 5 {
+            (self.rate + possible) / 2.0
+        } else {
+            self.rate + (possible - self.rate) * f64::from(gain) / 10.0
+        };
+        rate < threshold
     }
 }
 
 /// The mean without the slowest.
-fn usual(intervals: &mut [u64; WINDOW]) -> f64 {
+fn usual(intervals: &mut [u64; WINDOW], ignore: u8) -> f64 {
     intervals.sort_unstable();
-    let usual = &intervals[..WINDOW - HITCHES];
+    let usual = &intervals[..WINDOW - usize::from(ignore)];
     usual.iter().sum::<u64>() as f64 / usual.len() as f64
 }
 
@@ -136,9 +139,21 @@ impl Lowest {
     }
 
     pub fn source_capped(&mut self, now: Time, target: f64, user: u32) -> usize {
+        self.tuned(now, target, user, &Rules::DEFAULT)
+    }
+
+    pub(crate) fn tuned(&mut self, now: Time, target: f64, user: u32, rules: &Rules) -> usize {
         let minimum = whole_divisor(target, user).unwrap_or(MOST).max(LEAST);
-        // The whole-output clock already follows a cap within one percent.
-        let budget = |m: usize| m as f64 + m as f64 / 100.;
+        let manual = usize::from(rules[Rule::Multiplier]);
+        if manual != 0 {
+            self.change(now, (manual + 1).max(minimum));
+            self.raise = None;
+            self.target = target;
+            return self.multiplier;
+        }
+        let check = u64::from(rules[Rule::Probe]) * 1_000_000_000;
+        // Use the same tolerance as the whole-output clock.
+        let budget = |m: usize| m as f64 + m as f64 * f64::from(rules[Rule::Tolerance]) / 1000.;
         // A manual limit may rule out the lower multiplier on its own.
         // Respect changes to that limit during a trial as well.
         if self.multiplier <= minimum {
@@ -174,7 +189,7 @@ impl Lowest {
         if core::mem::take(&mut self.settling) {
             return self.multiplier;
         }
-        let mean = usual(&mut self.intervals);
+        let mean = usual(&mut self.intervals, rules[Rule::Ignore]);
         let (needed, rate) = measured(mean, target, self.multiplier);
         if core::mem::take(&mut self.probing) {
             self.since = now;
@@ -188,7 +203,8 @@ impl Lowest {
         }
         let short = needed > budget(self.multiplier);
         if let Some(raise) = &mut self.raise {
-            let fails = short && raise.disappoints(self.multiplier, target, rate);
+            let fails =
+                short && raise.disappoints(self.multiplier, target, rate, rules[Rule::Gain]);
             if fails && raise.failed {
                 let from = raise.from;
                 self.raise = None;
@@ -212,7 +228,7 @@ impl Lowest {
             0
         };
         if short {
-            if self.short >= SHORT && self.multiplier < MOST && now >= self.refused {
+            if self.short >= rules[Rule::Raise] && self.multiplier < MOST && now >= self.refused {
                 let next = (self.multiplier + 1..MOST).find(|&m| needed <= budget(m));
                 self.raise = Some(Raise {
                     from: self.multiplier,
@@ -222,7 +238,7 @@ impl Lowest {
                 });
                 self.change(now, next.unwrap_or(MOST));
             }
-        } else if self.multiplier > minimum && now.since(self.since) >= CHECK {
+        } else if self.multiplier > minimum && check != 0 && now.since(self.since) >= check {
             self.probing = true;
         }
         self.multiplier

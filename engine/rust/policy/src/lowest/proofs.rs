@@ -6,13 +6,13 @@ use crate::proofs::{any_time, any_up_to};
 
 // The decisions have to be safe whatever the measurements say, so these are
 // any numbers at all.
-fn any_mean(_: &mut [u64; WINDOW]) -> f64 {
+fn any_mean(_: &mut [u64; WINDOW], _: u8) -> f64 {
     kani::any()
 }
 fn any_measured(_: f64, _: f64, _: usize) -> (f64, f64) {
     kani::any()
 }
-fn any_verdict(_: &Raise, _: usize, _: f64, _: f64) -> bool {
+fn any_verdict(_: &Raise, _: usize, _: f64, _: f64, _: u8) -> bool {
     kani::any()
 }
 

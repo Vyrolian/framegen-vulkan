@@ -4,9 +4,9 @@ use fgvk_policy::lateness::Lateness;
 
 #[test]
 fn a_shorter_window_tracks_each_kind_and_zero_disables_correction() {
-    for samples in 0..=4 {
+    for samples in 0..=32 {
         let mut calls = Lateness::with_history(samples);
-        for n in 0..12i64 {
+        for n in 0..99i64 {
             calls.left(true, (200 + 2 * n) as u64);
             for _ in 0..3 {
                 calls.left(false, 100);

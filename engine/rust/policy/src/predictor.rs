@@ -5,6 +5,7 @@
 //! dry. Absolute times and signed durations are nanoseconds.
 
 mod own_wait;
+use crate::tuning::{Rule, Rules};
 
 use own_wait::{OwnWait, Verdict};
 
@@ -122,7 +123,13 @@ impl Length {
         }
     }
 
-    fn guess(&self) -> i64 {
+    fn guess(&self, mode: u8) -> i64 {
+        if mode == 2 {
+            return self.latest;
+        }
+        if mode == 3 {
+            return self.average;
+        }
         let [latest, average] = self.errors;
         if latest < average {
             self.latest
@@ -131,12 +138,12 @@ impl Length {
         }
     }
 
-    fn learn(&mut self, length: i64) {
+    fn learn(&mut self, length: i64, parts: i64) {
         for (error, guess) in self.errors.iter_mut().zip([self.latest, self.average]) {
-            *error = toward(*error, (length - guess).abs(), KNOWN);
+            *error = toward(*error, (length - guess).abs(), parts);
         }
         self.latest = length;
-        self.average = toward(self.average, length, KNOWN);
+        self.average = toward(self.average, length, parts);
     }
 }
 
@@ -161,6 +168,7 @@ impl Offset {
 }
 
 pub struct Predictor {
+    rules: Rules,
     /// The length of a batch on a busy GPU.
     length: Length,
     /// A game that prepares several frames at once goes on while the GPU still
@@ -197,11 +205,14 @@ impl Predictor {
     /// would get this long.
     const LONG: u32 = 2 * Self::SHARE as u32;
     const MOST: u32 = 5 * Self::LONG;
-    /// The margin still moves when all sources arrive alike.
-    const LEAST_SPREAD: i64 = MS / 10;
 
     pub fn new(period_ns: i64) -> Self {
+        Self::configured(period_ns, Rules::DEFAULT)
+    }
+
+    pub fn configured(period_ns: i64, rules: Rules) -> Self {
         Self {
+            rules,
             length: Length::new(period_ns),
             offsets: Default::default(),
             between: 0,
@@ -230,13 +241,15 @@ impl Predictor {
     }
 
     fn spread(&self) -> i64 {
-        self.offsets[self.between].spread.max(Self::LEAST_SPREAD)
+        self.offsets[self.between]
+            .spread
+            .max(i64::from(self.rules[Rule::SpreadFloor]) * (MS / 20))
     }
 
     /// The offsets stay within this. A game can wait for a present that is
     /// several frames older.
     fn longest(&self, frame: i64) -> i64 {
-        3 * self.length.guess().max(frame)
+        3 * self.length.guess(self.rules[Rule::Prediction]).max(frame)
     }
 
     /// The offset that would have been right for a source: the one that the
@@ -276,7 +289,9 @@ impl Predictor {
         let before = self.find(seen.source.wrapping_sub(1));
         let slept = seen.slept.max(before.map_or(Slept::Not, |s| s.slept));
         let step = before.map_or(self.own_wait.usual_step, |s| seen.ready - s.ready);
-        if self.waits_itself((end, seen.late(end)), slept, after, (frame, step)) {
+        if self.rules[Rule::OwnWait] != 0
+            && self.waits_itself((end, seen.late(end)), slept, after, (frame, step))
+        {
             return;
         }
         let right = self.right(after.offset, end - seen.ready, frame);
@@ -285,7 +300,7 @@ impl Predictor {
         let step = self.spread() / 2;
         self.known = (self.known + 1).min(KNOWN);
         self.learn(right, after.length);
-        let up = step / Self::SHARE as i64;
+        let up = step / i64::from(self.rules[Rule::IdleShare]);
         if !seen.starved(end) {
             // A game that waits for the GPU before its hand-over arrives in
             // time with every release, so nothing tells how far it is off.
@@ -299,7 +314,10 @@ impl Predictor {
             }
         }
         // After a large jump the first limit can lie above the last one.
-        let (longest, most) = (self.longest(frame), self.length.guess());
+        let (longest, most) = (
+            self.longest(frame),
+            self.length.guess(self.rules[Rule::Prediction]),
+        );
         self.margin = self.margin.max(self.least_margin()).clamp(-longest, most);
     }
 
@@ -380,17 +398,19 @@ impl Predictor {
             let gap = bound(each);
             let known = self.find(source);
             if known.is_some_and(|s| !s.starved(before(source))) {
-                self.length.learn(gap);
+                self.length
+                    .learn(gap, i64::from(self.rules[Rule::GpuHistory]));
             } else {
                 // The gap contains the time that the GPU was idle. The batch
                 // was no longer than it, and no shorter than the rest of it
                 // after the hand-over.
                 let rest = known.filter(|_| source == last + 1);
                 let least = rest.map_or(MS, |s| bound(end_ns - s.ready));
-                let guess = self.length.guess();
+                let guess = self.length.guess(self.rules[Rule::Prediction]);
                 let bounded = guess.clamp(least.min(gap), gap);
                 if guess != bounded {
-                    self.length.learn(bounded);
+                    self.length
+                        .learn(bounded, i64::from(self.rules[Rule::GpuHistory]));
                 }
             }
             for missed in last + 2..=source {
@@ -430,11 +450,14 @@ impl Predictor {
     /// ask for one far ahead. It must not start before the farthest one that
     /// can be predicted, and each batch that ends brings it closer.
     pub fn release(&self, source: u64) -> Option<Prediction> {
+        if self.rules[Rule::Prediction] == 0 {
+            return None;
+        }
         let (last, end) = self.last?;
         let requested = source as i64 - last as i64 - 1;
         let ahead = requested.min(Self::MAX_LAG - 1);
         (ahead >= -Self::MAX_LAG).then(|| {
-            let length = self.length.guess();
+            let length = self.length.guess(self.rules[Rule::Prediction]);
             let end = end + ahead * length;
             // Before the first source the next one counts as in time.
             let between = self.between as i64 * length;

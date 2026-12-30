@@ -503,6 +503,13 @@ impl Config {
         tuning: crate::tuning::Tuning,
     ) -> Result<(), String> {
         self.edit_profile(key, |table| {
+            for &rule in crate::tuning::Rule::ALL {
+                let (key, _, _, default) = rule.spec();
+                let value = tuning.rules[rule];
+                if value != default || table.contains_key(key) {
+                    set_value(table, key, Value::from(i64::from(value)));
+                }
+            }
             set_value(
                 table,
                 "cadence_history",
@@ -1439,14 +1446,21 @@ mod tests {
         config.create_default().unwrap();
         let other = config.add_profile("Second", None).unwrap();
         assert!(ready(&config).profiles.iter().all(|p| !p.compatibility));
-        let custom = Tuning {
-            cadence_history: 2,
+        let mut custom = Tuning {
+            rules: Default::default(),
+            cadence_history: 32,
             midpoint_history: 0,
             history: 3,
             headroom: 0,
             late_grace: false,
             early_wake: false,
         };
+        for &rule in crate::tuning::Rule::ALL {
+            let (_, min, max, default) = rule.spec();
+            custom
+                .rules
+                .set(rule, if default == min { max } else { min });
+        }
         config.set_compatibility(&other, true).unwrap();
         config.set_tuning(&other, custom).unwrap();
         config.set_output(&other, Output::Compute).unwrap();

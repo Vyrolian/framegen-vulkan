@@ -31,6 +31,28 @@ fn limits() -> Limits {
 }
 
 #[test]
+fn strict_wakes_and_partial_handoff_compensation_are_independent() {
+    use fgvk_policy::tuning::{Rule, Tuning};
+    let mut tuning = Tuning {
+        history: 1,
+        ..Tuning::DEFAULT
+    };
+    tuning.rules.set(Rule::Cutoff, 0);
+    tuning.rules.set(Rule::LeadGain, 5);
+    let mut delay = MarkerDelay::default();
+    delay.configure(tuning);
+    delay.follow(STEP);
+    delay.observe(at(STEP), at(STEP + 200_000));
+    let mut beat = Beat::default();
+    beat.follow(pace(STEP, 1));
+    assert_eq!(beat.start_with_markers(at(STEP), &delay), at(STEP));
+    assert_eq!(
+        beat.start_with_markers(at(2 * STEP + 1), &delay),
+        at(3 * STEP - 100_000)
+    );
+}
+
+#[test]
 fn profiles_control_marker_history_lead_and_grace_independently() {
     use fgvk_policy::tuning::Tuning;
     for history in 1..=8 {

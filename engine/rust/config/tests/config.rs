@@ -123,11 +123,13 @@ fn advanced_choices_are_per_profile_and_bounded() {
         target_early_wake=false
         target_late_grace=false
         [[profile]]
-        cadence_history=0
-        midpoint_history=5
+        cadence_history=-1
+        midpoint_history=33
         target_wake_history=9
         target_reflex_headroom=-1
         [[profile]]
+        cadence_history=0
+        midpoint_history=32
         buffer_copy=false",
     )
     .unwrap();
@@ -136,6 +138,7 @@ fn advanced_choices_are_per_profile_and_bounded() {
     assert_eq!(
         a.tuning,
         Tuning {
+            rules: Default::default(),
             cadence_history: 2,
             midpoint_history: 0,
             history: 1,
@@ -144,6 +147,8 @@ fn advanced_choices_are_per_profile_and_bounded() {
             late_grace: false
         }
     );
+    let c = config.entries()[2].profile().startup.tuning;
+    assert_eq!((c.cadence_history, c.midpoint_history), (0, 32));
     let b = config.entries()[1].profile().startup;
     assert_eq!(b.buffer_copy, None);
     assert_eq!(b.tuning, Tuning::DEFAULT);

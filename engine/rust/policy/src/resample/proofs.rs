@@ -40,6 +40,7 @@ fn any_display() -> Display {
     let calm = any_up_to(CALM.into()) as u8;
     let seen = any_up_to(u64::from(WINDOW << calm) - 1) as u8;
     Display {
+        rules: Rules::default(),
         slot: kani::any::<bool>().then(any_time),
         spare: kani::any::<bool>().then(|| any_time().ns()),
         seen,

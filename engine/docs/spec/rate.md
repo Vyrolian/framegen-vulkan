@@ -6,6 +6,8 @@ This chapter defines how fast the game may run, how many outputs each source bri
 
 Read [the conventions](README.md#conventions) first. Divisions truncate, and `a ⊖ b` is a subtraction that stops at zero.
 
+The formulas below use the factory defaults. The profile’s [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) change only the named decisions. In the multiplier search a manual divisor bypasses trials and is raised to the minimum required by the game cap. A zero probe interval skips downward trials. The selected cap tolerance applies to both multiplier tests and whole-source timing. With the long history or grid lock disabled, the free grid skips the ratio lock. With the short history disabled the target supplies the fallback interval. A zero hitch threshold retains only the pause test. Disabling admission correction makes the counted wait zero. Disabling rounding error decay leaves the bounded remainder intact.
+
 ## Source cap
 
 `SourceClock` holds at most one active rate: `hz` and `next`, the earliest return of the next present.
@@ -261,6 +263,8 @@ least  = trunc(target / max(cap, 1) + 0.95)       beats from one frame to the ne
 
 In FIFO and FIFO_RELAXED with a whole divisor and exact simulation starts, remember the time from simulation start to entry into present, before admission can block. After planning this batch, if that time grew by at least one source period (`step * max(least, 1)`) at the same pace, move `origin` and `last_start` to the current present entry minus the previous duration. Restart the sampling history there for the next source. This removes the stall from the next sampling interval and delays the next game start relative to the old schedule. The current batch and earlier queued outputs are unchanged. A source restart, a missing or invalid start, a different pacing path or a start already issued for a later frame breaks the comparison.
 
+The manual wake cutoff is measured in 256ths of a step, at most 16. Zero also suppresses the adaptive allowance. The wake advance and extra allowance can be scaled down separately after calculating their upper bounds. Turning off even interpolation retains measured sample positions for batches already ending on real frames. It leaves the frame count and deadlines unchanged.
+
 `Beat::start(now)` uses the ordinary cutoff with `extra = 0`. For an uncapped, non-FIFO target with exact simulation markers, `start_with_markers` can accept a slightly later wake on the same beat. This only applies when `least = 1` and the user has set no base FPS limit. A game can still call Reflex sleep when its low latency mode is off.
 
 Measure the time from the scheduled release of a successful wait to the game's actual simulation marker. Use the shortest and longest of the last `target_wake_history` measurements at the same step (1 to 8, default 8). An incomplete window contributes zero. The [even grid](#even-grid) accepts a marker within `step / 8` of its slot. Reserve half that window for the ordinary wake cutoff and enough of the rest for the longest observed delay. Allow at most half the smaller of the remaining room and the delay common to all samples. With `target_late_grace = false` the extra allowance is zero. With `target_early_wake = false` the advance is zero. Both switches default to true.
@@ -286,7 +290,7 @@ The extra allowance is bounded by `step / 64`. At 160 FPS this is at most 97.656
 
 `Steady` in `policy/src/steady.rs` knows how far apart the game's frames usually are. The output worker keeps one per swapchain. It measures between the times at which batches **finish**, not between presents: a game that waits for the GPU presents unevenly, and the picture can only follow what is finished.
 
-State: `at` (when the last batch finished, or unknown), the latest four `gaps`. Estimate the usual gap from the most recent `cadence_history` of these (1 to 4, default 4), using all available samples until the window fills. The four-interval fallback for missing measurements remains fixed. Clearing observations preserves the configured window.
+State: `at` (when the last batch finished, or unknown), the latest 32 `gaps`. Estimate the usual gap from the most recent `cadence_history` of these (1 to 32, default 4), using all available samples until the window fills. Zero disables the estimate and leaves the cap as the only source of spacing. The fallback for missing measurements uses a separate window (default four, zero disables it). Clearing observations preserves the configured window.
 
 - **A batch finished** at `t`: if `at` is known, `gap = t - at`. A gap of zero, or longer than 250 ms, is a pause and forgets all gaps. Any other one replaces the oldest of the four. Then `at = t`.
 - **A batch whose end is unknown**, or that was not finished in time: `at` becomes unknown, the gaps stay. The next batch then only sets the reference time.
@@ -297,7 +301,7 @@ median = middle of the known gaps (mean of the middle two)
 usual  = mean of the gaps that are at most 2 * median        whole numbers, cut off
 ```
 
-A longer gap is a hitch and says nothing about the pace. There is no `usual` until one gap is known.
+A longer gap is a hitch and says nothing about the pace. The outlier threshold multiplies the median, with zero including every valid sample. There is no `usual` until one gap is known.
 
 **Which time counts.** The end that the worker saw while it waited for this batch, otherwise the one that it noted for this batch while it [showed an earlier one](output.md#watching-for-the-ends). If it has neither, the end is unknown. It must never be the time at which the worker got to the batch: in a queue that time follows the outputs, the outputs would follow themselves, and every slow output would make the next ones slower.
 

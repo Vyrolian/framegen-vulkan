@@ -6,14 +6,17 @@
 //! interval shows the points inside it, so a long frame gets more generated
 //! outputs than a short one. A real frame is shown when a point meets it.
 //! `Display` then shows each point a nearly constant delay after its time.
-use crate::{plan::MAX, Plan, Time};
+use crate::{
+    plan::MAX,
+    tuning::{Rule, Rules},
+    Plan, Time,
+};
 
 /// Longer gaps are pauses, not motion. Shorter ones are too, down to
 /// `HITCH`, when they are far from the usual interval.
 const PAUSE: u64 = 250_000_000;
 const HITCH: u64 = 50_000_000;
 const LONG: usize = 32;
-const SHORT: usize = 8;
 const STEADY: usize = 16;
 
 /// Outputs of one source interval, in order.
@@ -77,6 +80,7 @@ pub struct Limits {
 }
 
 pub struct Grid {
+    rules: Rules,
     arrivals: [Time; LONG + 1],
     count: usize,
     /// Time of the last output, relative to the latest source.
@@ -100,6 +104,7 @@ pub struct Grid {
 impl Default for Grid {
     fn default() -> Self {
         Self {
+            rules: Rules::default(),
             arrivals: [Time::ZERO; LONG + 1],
             count: 0,
             last: 0,
@@ -145,6 +150,10 @@ fn covered_ns(elapsed: u64, previous_wait: u64, wait: u64, usual: u64) -> u64 {
 }
 
 impl Grid {
+    pub(crate) fn configure(&mut self, rules: Rules) {
+        self.rules = rules;
+    }
+
     fn latest(&self) -> Option<Time> {
         let newest = self.count.checked_sub(1)?;
         Some(self.arrivals[newest % (LONG + 1)])
@@ -199,17 +208,21 @@ impl Grid {
     /// Output spacing, and whether sources divide into it evenly.
     fn spacing(&mut self, elapsed: u64, limits: &Limits) -> (u64, bool) {
         let target = shortest(limits);
-        let recent = self.mean(SHORT).unwrap_or(target);
+        let recent = self
+            .mean(usize::from(self.rules[Rule::Short]))
+            .unwrap_or(target);
         let limited = recent / limits.multiplier as u64;
         if limited > target {
             self.locked = true;
             return (limited, true);
         }
-        if limits.exact {
+        if limits.exact || self.rules[Rule::Lock] == 0 || self.rules[Rule::Long] == 0 {
             return (target, false);
         }
         // Keep whole ratios exact, so real frames stay on the grid.
-        let mean = self.mean(LONG).unwrap_or(target);
+        let mean = self
+            .mean(usize::from(self.rules[Rule::Long]))
+            .unwrap_or(target);
         let whole = ((mean + target / 2) / target).max(1);
         let error = mean as f64 / (whole * target) as f64 - 1.0;
         // Uneven frames look better at their own times than on whole steps.
@@ -217,7 +230,12 @@ impl Grid {
         self.steady = if close { self.steady + 1 } else { 0 };
         let slack = if self.locked { 2.0 } else { 1.0 };
         self.locked = (-0.0025 * slack..=0.005 * slack).contains(&error)
-            && self.steady >= if self.locked { 1 } else { STEADY };
+            && self.steady
+                >= if self.locked {
+                    1
+                } else {
+                    usize::from(self.rules[Rule::Lock])
+                };
         if self.locked {
             (mean / whole, true)
         } else {
@@ -237,12 +255,18 @@ impl Grid {
     ) -> Batch {
         // One more than the cap needs, also in a hitch: the GPU is busy then.
         let most = (limits.multiplier + 1).min(limits.capacity.min(MAX) + 1);
-        let recent = self.mean(SHORT).unwrap_or(target) / most as u64;
+        let recent = self
+            .mean(usize::from(self.rules[Rule::Short]))
+            .unwrap_or(target)
+            / most as u64;
         // A probe changes the expected source interval while retaining the
         // old output capacity. Correct blocked admission toward the new cap.
         let capped = divisor as u64 * target;
-        let usual = self.mean(LONG).unwrap_or(capped);
-        let held = usual.abs_diff(capped) < capped / 100;
+        let usual = self
+            .mean(usize::from(self.rules[Rule::Long]))
+            .unwrap_or(capped);
+        let held = self.rules[Rule::Long] != 0
+            && usual.abs_diff(capped) < capped * u64::from(self.rules[Rule::Tolerance]) / 1000;
         // A cap holds a little below its rate. Follow it, or the display runs
         // out of images over and over.
         let slowest = if held { usual / divisor as u64 } else { recent };
@@ -255,9 +279,9 @@ impl Grid {
         let due = covered as i64 + before;
         let outputs = ((due + step / 2) / step).clamp(1, most as i64);
         self.carry = (due - outputs * step).clamp(-step / 2, step / 2);
-        if held {
+        if held && self.rules[Rule::Carry] != 0 {
             // Settle where the jitter of the source cannot add an output.
-            self.carry -= self.carry / 8;
+            self.carry -= self.carry / i64::from(self.rules[Rule::Carry]);
         }
         self.last = 0;
         Batch {
@@ -300,7 +324,7 @@ impl Grid {
     }
 
     fn plan(&mut self, now: Time, wait_ns: u64, limits: &Limits, whole: Option<usize>) -> Batch {
-        let wait = if whole.is_some() && !limits.exact {
+        let wait = if whole.is_some() && !limits.exact && self.rules[Rule::Blocked] != 0 {
             wait_ns
         } else {
             0
@@ -320,8 +344,12 @@ impl Grid {
             None => 0,
         };
         // A few intervals say little about a source that arrives in bursts.
-        let usual = self.mean(SHORT).filter(|_| self.count > SHORT);
-        let longest = usual.map_or(PAUSE, |mean| (3 * mean).clamp(HITCH, PAUSE));
+        let short = usize::from(self.rules[Rule::Short]);
+        let factor = u64::from(self.rules[Rule::Hitch]);
+        let usual = self
+            .mean(short)
+            .filter(|_| short != 0 && self.count > short && factor != 0);
+        let longest = usual.map_or(PAUSE, |mean| (factor * mean).clamp(HITCH, PAUSE));
         if !(1..=longest).contains(&elapsed) {
             return self.restart(now, target);
         }
@@ -409,6 +437,7 @@ impl Tail {
 /// Display times on the output worker.
 #[derive(Default)]
 pub struct Display {
+    rules: Rules,
     slot: Option<Time>,
     spare: Option<u64>,
     seen: u8,
@@ -442,6 +471,13 @@ pub struct Ready {
 }
 
 impl Display {
+    pub fn configured(rules: Rules) -> Self {
+        Self {
+            rules,
+            ..Self::default()
+        }
+    }
+
     pub fn times(&mut self, ready: Ready, batch: &Batch) -> [Time; MAX + 1] {
         let step = batch.step_ns;
         let work = ready.finished.unwrap_or(ready.now).since(ready.arrival);
@@ -455,7 +491,7 @@ impl Display {
         let planned = match self.slot {
             Some(slot) if !batch.restart => slot + step,
             _ => {
-                *self = Self::default();
+                *self = Self::configured(self.rules);
                 ready
             }
         };
@@ -487,7 +523,9 @@ impl Display {
         // A longer memory keeps the delay that an occasional long interval
         // needs. Finding it again would cost an uneven output each time.
         if self.seen >= WINDOW << self.calm {
-            self.excess = self.spare.take().unwrap_or(0).saturating_sub(step / 8);
+            self.excess = self.spare.take().unwrap_or(0).saturating_sub(
+                ((u128::from(step) * u128::from(self.rules[Rule::Reserve])) / 64) as u64,
+            );
             self.seen = 0;
             // The delay from before a hitch was needed. The long memory
             // goes on deciding about that part.
@@ -496,7 +534,7 @@ impl Display {
                 self.calm = calm;
             }
             self.calm = if batch.exact {
-                (self.calm + 1).min(CALM)
+                (self.calm + 1).min(self.rules[Rule::Calm])
             } else {
                 0
             };
@@ -508,7 +546,9 @@ impl Display {
         let mut least = planned - step;
         for time in &mut times[..batch.outputs()] {
             // A hitch can leave much of it. Take that back sooner.
-            let cut = (self.excess / 12).max(step / 32).min(self.excess);
+            let cut = (self.excess / u64::from(self.rules[Rule::Decay]))
+                .max(step / 32)
+                .min(self.excess);
             let due = (next - cut).max(ready);
             *time = due.max(least);
             let cut = cut - time.since(due);
@@ -564,6 +604,7 @@ impl Display {
     pub fn shown(&mut self, at: Time) {
         *self = Self {
             slot: Some(at),
+            rules: self.rules,
             ..Self::default()
         };
     }
@@ -586,7 +627,7 @@ impl Display {
         let Some(spare) = tail.spare else { return };
         self.spare = Some(self.spare.map_or(spare, |old| old.min(spare)));
         self.excess = self.excess.min(spare);
-        if tail.late == 0 {
+        if self.rules[Rule::Tail] == 0 || tail.late == 0 {
             return;
         }
         if let Some((_, previous)) = self.pending.take() {

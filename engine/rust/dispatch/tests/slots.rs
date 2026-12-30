@@ -16,6 +16,29 @@ fn on_time(at: Instant) -> Option<Last> {
 }
 
 #[test]
+fn manual_midpoint_and_early_smoothing_respect_the_original_bounds() {
+    use fgvk_policy::tuning::{Rule, Rules};
+    let now = Instant::now();
+    let plan = [1, 5, 9, 13, 17].map(|ms| now + Duration::from_millis(ms));
+    let mut rules = Rules::default();
+    rules.set(Rule::Smooth, 0);
+    rules.set(Rule::PerImage, 0);
+    rules.set(Rule::CenterLimit, 8);
+    rules.set(Rule::CenterStrength, 20);
+    let mut off = Slots::tuned(plan, 4, true, on_time(now), true, &rules);
+    let mut corrected = Slots::tuned(plan, 4, true, on_time(now), true, &rules);
+    corrected.adjust_center(3, 500_000, &rules);
+    assert_eq!(
+        corrected.target(0, None) - off.target(0, None),
+        Duration::from_micros(125)
+    );
+    assert_eq!(corrected.last(4), now + Duration::from_millis(13));
+    let mut normal = Slots::tuned(plan, 4, true, on_time(now), true, &Rules::default());
+    normal.adjust_center(3, 0, &Rules::default());
+    assert!(normal.last(4) > off.last(4));
+}
+
+#[test]
 fn repeated_late_generated_frames_stop_squeezing_the_next_gap() {
     use fgvk_policy::{
         resample::{Batch, Display, Ready, Tail},

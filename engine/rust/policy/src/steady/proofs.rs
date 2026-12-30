@@ -6,7 +6,8 @@ use crate::proofs::{any_time, any_up_to};
 
 fn any_steady() -> Steady {
     let steady = Steady {
-        history: History::new(kani::any::<u8>().max(1)),
+        rules: Rules::default(),
+        history: History::new(kani::any()),
         at: kani::any::<bool>().then(any_time),
         first: kani::any(),
         alternate: kani::any::<bool>().then(any_time),
@@ -22,7 +23,7 @@ fn any_steady() -> Steady {
 
 /// Whatever the times are, only gaps up to a pause count.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(34)]
 fn only_gaps_between_frames_count() {
     let mut steady = any_steady();
     let (before, at) = (steady.at, any_time());
@@ -53,13 +54,16 @@ fn only_gaps_between_frames_count() {
 /// The usual gap lies between the shortest and the longest that count.
 fn like_those_seen(count: usize) {
     // 28 bits hold every gap up to a pause.
-    let gaps = [(); MEMORY].map(|()| u64::from(kani::any::<u32>() >> 4));
+    let mut gaps = [0; MEMORY];
+    for value in &mut gaps[..count] {
+        *value = u64::from(kani::any::<u32>() >> 4);
+    }
     let (mut least, mut most) = (u64::MAX, 0);
     for &gap in &gaps[..count] {
         kani::assume((1..=PAUSE).contains(&gap));
         (least, most) = (least.min(gap), most.max(gap));
     }
-    let usual = usual(gaps, count);
+    let usual = usual(&mut gaps[..count], 2);
     assert!(least <= usual && usual <= most);
 }
 

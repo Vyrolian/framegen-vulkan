@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-use fgvk_policy::steady::Spread;
+use fgvk_policy::{
+    steady::Spread,
+    tuning::{Rule, Rules},
+};
 use std::time::{Duration, Instant};
 
 pub(super) const MAX: usize = 5;
@@ -66,6 +69,29 @@ impl Slots {
         })
     }
 
+    pub(super) fn tuned(
+        times: [Instant; MAX],
+        count: usize,
+        released: bool,
+        previous: Option<Last>,
+        per_image: bool,
+        rules: &Rules,
+    ) -> Self {
+        if !released {
+            return Self::new(times, count, false, previous);
+        }
+        if rules[Rule::Smooth] == 10 && rules[Rule::PerImage] == 10 {
+            return if per_image {
+                Self::from_first(times, count, previous)
+            } else {
+                Self::new(times, count, true, previous)
+            };
+        }
+        Self::spread(times, count, previous, |ready, interval| {
+            Spread::tuned(ready, interval, count, per_image, rules)
+        })
+    }
+
     fn spread(
         mut times: [Instant; MAX],
         count: usize,
@@ -117,6 +143,15 @@ impl Slots {
             ready: times[0],
             later: (0, 0),
         }
+    }
+
+    pub(super) fn adjust_center(&mut self, generated: usize, difference: i64, rules: &Rules) {
+        let scaled = difference
+            .max(0)
+            .saturating_mul(i64::from(rules[Rule::CenterStrength]))
+            / 10;
+        let ceiling = self.interval.as_nanos() * u128::from(rules[Rule::CenterLimit]) / 256;
+        self.center(generated, scaled.min(ceiling.min(i64::MAX as u128) as i64));
     }
 
     /// Real outputs usually leave this much later after their slots than the

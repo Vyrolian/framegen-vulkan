@@ -9,6 +9,7 @@ use crate::{
     profile::{Multiplier, Profile},
     refresh::{AutoCap, Cap, Output},
     resample::{Batch, Grid, Limits, Spacing},
+    tuning::{Rule, Rules},
     Time,
 };
 
@@ -72,6 +73,7 @@ pub struct Goal {
     pub cap: Cap,
     pub started: Option<Time>,
     headroom: u8,
+    rules: Rules,
     source: Source,
     limits: Option<Limits>,
     user: u32,
@@ -81,7 +83,9 @@ pub struct Goal {
 impl Goal {
     /// The driver must wake the game before the beat.
     pub fn driver_cap(&self) -> f64 {
-        if self.started.is_some() {
+        if self.started.is_some() && self.rules[Rule::ReflexLimit] == 0 {
+            0.0
+        } else if self.started.is_some() {
             self.cap.fps * (1.0 + f64::from(self.headroom) / 100.0)
         } else {
             self.cap.fps
@@ -163,7 +167,9 @@ impl Rate {
 
         self.fixed = if let Some(hz) = shown.filter(|_| !free && !exact) {
             let old = self.lowest.get();
-            let new = self.lowest.source_capped(source.admitted, hz, user);
+            let new = self
+                .lowest
+                .tuned(source.admitted, hz, user, &profile.startup.tuning.rules);
             if new != old {
                 changed(hz, old, new);
             }
@@ -187,6 +193,7 @@ impl Rate {
         let output = Output { per_source, target };
         Goal {
             headroom: profile.startup.tuning.headroom,
+            rules: profile.startup.tuning.rules,
             cap: self.auto.step(user, output, profile.active(), refresh),
             source,
             limits: grid.map(|target| Limits {
@@ -212,6 +219,7 @@ impl Rate {
             }
             return None;
         };
+        self.grid.configure(goal.rules);
         let frame = goal.source;
         let source = frame.source_time(goal.started);
         if let Some(period) =
@@ -249,7 +257,11 @@ impl Rate {
             }
         }
         Some(if goal.steady {
-            batch.ending_on_real(if even { Spacing::Even } else { Spacing::Grid })
+            batch.ending_on_real(if even && goal.rules[Rule::EvenSamples] != 0 {
+                Spacing::Even
+            } else {
+                Spacing::Grid
+            })
         } else {
             batch
         })

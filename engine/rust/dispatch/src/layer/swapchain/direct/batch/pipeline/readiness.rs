@@ -202,11 +202,14 @@ impl Plan {
             None => std::array::from_fn(|i| now + step * i as u32),
         };
         let released = self.released();
-        let slots = if self.per_image && released {
-            Slots::from_first(times, outputs, previous)
-        } else {
-            Slots::new(times, outputs, released, previous)
-        };
+        let slots = Slots::tuned(
+            times,
+            outputs,
+            released,
+            previous,
+            self.per_image,
+            steady.rules(),
+        );
         let since = finish.drawn.unwrap_or(self.arrival);
         let limit = released && !step.is_zero();
         let limit = limit.then(|| since + step * outputs as u32 * 3 + step / 8);

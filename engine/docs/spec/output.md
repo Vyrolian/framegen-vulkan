@@ -154,6 +154,8 @@ hitched():       this batch finished a source and a step before its slot, so bat
 
 ## Slots
 
+The [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) scale the early smoothing term after division by the number of outputs, then scale the additional per-image allowance independently. The midpoint estimate uses the selected outlier filter, then applies the strength to the positive difference before limiting it to the configured fraction (at most 1/16 of a slot). At Target FPS the delay reserve is measured in 64ths of a slot, the memory setting limits window doublings and the decay setting replaces the default divisor of 12 for removing excess delay. Disabling late image correction prevents the paired shift while retaining the readiness bound.
+
 Target rate times are used as they are. The times of a fixed multiplier go through two corrections. For the previous batch's last output, `slot` is when it was due and `left` when it really left, `n` is the number of outputs.
 
 **When the batch is built.** Only for a released batch with a known `slot` and an interval above zero:
@@ -176,7 +178,7 @@ For a released fixed batch using [per-image waits](#waiting-for-the-gpu), later 
 
 The batch continues from the **slot** of the last output, not from the time at which that left. Waking up and copying take about 0.1 ms, so every output leaves that much after its slot. Counted from there, each batch would push the next slots back by that time `c`, while the GPU keeps its pace. Batches would then seem earlier and earlier, until the wait gives back as much as is added: at `shortfall² / interval = c`, which is 0.9 ms for an interval of 6 ms. Every output would reach the screen that much later for nothing. An output that left more than half an interval late says that something held up the worker, so the rest continues from there.
 
-**The middle on the display.** Outputs leave [right at their slots](#copy-and-present), and only the lower present call lies behind that. The driver takes longer for some outputs than for others, usually for the real ones. If only the slots are in the middle, the generated outputs are off it by that difference. So the worker keeps, for real and for generated outputs separately, how long that call took for each of the last four (at most 250 ms). Use the most recent `midpoint_history` of each kind (1 to 4, default 4), or all available if fewer. With zero, set the correction to zero. `usual` of them is the same mean as for the [gaps](rate.md#usual-gap-between-frames) between batches, without those over twice the median. For a batch without display times:
+**The middle on the display.** Outputs leave [right at their slots](#copy-and-present), and only the lower present call lies behind that. The driver takes longer for some outputs than for others, usually for the real ones. If only the slots are in the middle, the generated outputs are off it by that difference. So the worker keeps, for real and for generated outputs separately, how long that call took for each of the last 32 (at most 250 ms). Use the most recent `midpoint_history` of each kind (1 to 32, default 4), or all available if fewer. With zero, set the correction to zero. `usual` of them is the same mean as for the [gaps](rate.md#usual-gap-between-frames) between batches, without those over twice the median. For a batch without display times:
 
 ```text
 later = max(usual(real) - usual(generated), 0)               0 while one of them is unknown

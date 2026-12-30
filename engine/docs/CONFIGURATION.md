@@ -72,13 +72,15 @@ Expand **Advanced** below **Precision**. Changes apply to the selected profile o
 
 **Buffer copies** controls the intermediate GPU buffer for worker copies. **Auto** uses it on proprietary NVIDIA when the worker copies on compute, including DMA-BUF. Auto skips it on separate Encode and Transfer queues and on other drivers. **On** forces the extra step and **Off** copies directly between images. Graphics output, real copies on the game's queue and frames drawn directly into screen images bypass this setting.
 
-**General pacing** applies to fixed 2× through 5×. **Frame interval history** sets how many recent frame intervals to use when estimating the next one. **Midpoint correction** uses recent presentation durations for real and generated frames separately to center generated frames. Choose **Off** to disable that adjustment. Both histories default to four samples. Shorter histories follow changes faster but can amplify jitter.
+**General pacing** applies to fixed 2× through 5×. **Frame interval history** sets how many recent frame intervals to use when estimating the next one. **Midpoint correction** uses recent presentation durations for real and generated frames separately to center generated frames. Choose **Off** to disable that adjustment. Each history accepts Off or 1 to 32 samples and defaults to four. One uses the latest measurement without averaging. With frame interval history off, only the effective game or display cap provides spacing. With no cap, outputs may arrive together. A long history smooths noise but can lag behind changes in the game.
 
 Under **Target FPS pacing**, **Compensate for simulation start delay** shortens a long wait after missing a slot to allow time for the game to begin simulation. **Allow extra time for late wakes** lets the game continue immediately just past the normal cutoff when recent simulation starts leave enough room. Both use **Wake history** and require exact simulation markers, no game FPS limit and a non-FIFO output.
 
 **Reflex headroom** raises the driver's cap above the requested rate while keeping the same display target. Zero percent keeps the driver cap at the requested rate. This setting has no effect when the driver limiter is disabled.
 
-**Reset pacing to defaults** restores both four-sample histories, both wake switches, eight frames of wake history and 8% headroom for this profile alone. It leaves all output and copy choices intact.
+Expand **Manual pacing** for [individual controls](CONFIGURATION-REFERENCE.md#manual-pacing) over early frame spacing, wait prediction, multiplier selection, simulation timing and output delay. Hover over a control to see its effect. A changed group shows a count. Each changed control has its own Reset button.
+
+**Reset pacing to defaults** restores the manual controls, both four-sample histories, both wake switches, eight frames of wake history and 8% headroom for this profile alone. It leaves all output and copy choices intact.
 
 ## Themes
 

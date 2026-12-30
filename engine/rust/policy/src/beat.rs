@@ -5,7 +5,10 @@
 //! on one without any motion error. See "Output at a target rate" in
 //! RUST-RENDERER.md.
 
-use crate::Time;
+use crate::{
+    tuning::{Rule, Rules},
+    Time,
+};
 
 /// Longest hold of one frame.
 const MOST: u64 = 250_000_000;
@@ -128,9 +131,19 @@ impl MarkerDelay {
         let lead = last.map_or(0, |slot| {
             shortest.min((step / 16).saturating_sub(self.marker.since(slot)))
         });
+        let rules = &self.tuning.rules;
+        let scale = |ns: u64, setting| (u128::from(ns) * u128::from(rules[setting]) / 10) as u64;
         Adjustment {
-            extra: if self.tuning.late_grace { extra } else { 0 },
-            lead: if self.tuning.early_wake { lead } else { 0 },
+            extra: if self.tuning.late_grace && rules[Rule::Cutoff] > 0 {
+                scale(extra, Rule::GraceGain)
+            } else {
+                0
+            },
+            lead: if self.tuning.early_wake {
+                scale(lead, Rule::LeadGain)
+            } else {
+                0
+            },
         }
     }
 }
@@ -187,7 +200,7 @@ impl Beat {
     /// frames, because starting later never lets a following frame start
     /// earlier.
     pub fn start(&mut self, now: Time) -> Time {
-        self.start_with_extra(now, 0)
+        self.start_with_extra(now, 0, &Rules::DEFAULT)
     }
 
     /// Choose the slot before accounting for the handoff. Shorten only the
@@ -195,15 +208,15 @@ impl Beat {
     pub fn start_with_markers(&mut self, now: Time, markers: &MarkerDelay) -> Time {
         let step = match self.pace {
             Some(Rhythm::Grid(p)) if p.least == 1 => p.step_ns,
-            _ => return self.start(now),
+            _ => return self.start_with_extra(now, 0, &markers.tuning.rules),
         };
         let previous = self.last.filter(|&slot| now.since(slot) > step);
         let adjustment = markers.adjustment(step, previous);
-        let at = self.start_with_extra(now, adjustment.extra);
+        let at = self.start_with_extra(now, adjustment.extra, &markers.tuning.rules);
         adjustment.release(now, at, step)
     }
 
-    fn start_with_extra(&mut self, now: Time, extra: u64) -> Time {
+    fn start_with_extra(&mut self, now: Time, extra: u64, rules: &Rules) -> Time {
         let pace = match self.pace {
             None => return now,
             Some(Rhythm::Grid(pace)) => pace,
@@ -222,12 +235,13 @@ impl Beat {
             }
         };
         let step = pace.step_ns;
+        let cutoff = (u128::from(step) * u128::from(rules[Rule::Cutoff]) / 256) as u64;
         let due = self
             .last
             .map_or(Time::ZERO, |last| {
                 last + pace.least.max(1) * step - step / 2
             })
-            .max(now - step / 16 - extra);
+            .max(now - cutoff - extra);
         // The next beat at or after `due`, on either side of the origin.
         let phase = pace.origin.ns() % step;
         let at = due + (phase + step - due.ns() % step) % step;

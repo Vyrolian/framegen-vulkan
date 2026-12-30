@@ -1,4 +1,5 @@
 //! Per-profile settings applied at the next launch.
+mod rules;
 use super::{hint, section, App};
 use crate::{
     config::{CopyQueue, Output, Profile},
@@ -336,7 +337,7 @@ fn history_control(ui: &mut Ui, label: &str, selected: &mut u8, min: u8, max: u8
             .width(92.)
             .selected_text(choice(*selected))
             .show_ui(ui, |ui| {
-                for n in (min..=max).rev() {
+                for n in min..=max {
                     ui.selectable_value(selected, n, choice(n));
                 }
             });
@@ -347,15 +348,18 @@ fn tuning_controls(ui: &mut Ui, t: &mut Tuning) {
     section(ui, "General pacing");
     hint(
         ui,
-        "Fixed 2×–5×. Shorter histories react faster to changes and can amplify jitter.",
+        "Fixed 2×–5×. One frame uses the latest measurement. Off disables that adjustment.",
     );
     history_control(
         ui,
         "Frame interval history",
         &mut t.cadence_history,
-        1,
+        0,
         Tuning::MAX_SAMPLES,
     );
+    if t.cadence_history == 0 {
+        hint(ui, "Off uses only the game or display cap for spacing. Without a cap, frames can arrive together.");
+    }
     history_control(
         ui,
         "Midpoint correction",
@@ -399,6 +403,7 @@ fn tuning_controls(ui: &mut Ui, t: &mut Tuning) {
     {
         *t = Tuning::DEFAULT;
     }
+    rules::controls(ui, &mut t.rules);
 }
 
 #[cfg(test)]

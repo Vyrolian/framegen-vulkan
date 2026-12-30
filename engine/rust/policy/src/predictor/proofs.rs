@@ -236,7 +236,7 @@ fn an_idle_gpu_weighs_eleven_times_a_busy_one() {
     if p.own_wait.search.is_some() {
         return;
     }
-    let (longest, most) = (p.longest(frame), p.length.guess());
+    let (longest, most) = (p.longest(frame), p.length.guess(p.rules[Rule::Prediction]));
     let up = step / 12;
     let moved = if !seen.starved(end) {
         assert!(p.busy > 0 || seen.after.is_none());
@@ -410,7 +410,7 @@ fn a_hold_stays_near_the_newest_end() {
             hold.end == limit.end && hold.release == limit.release && hold.length == limit.length
         );
     }
-    let period = p.length.guess();
+    let period = p.length.guess(p.rules[Rule::Prediction]);
     assert!(hold.length == period);
     assert!((end - 4 * period..=end + 3 * period).contains(&hold.end));
     let between = p.between as i64 * period;
