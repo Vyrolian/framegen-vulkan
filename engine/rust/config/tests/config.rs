@@ -356,11 +356,31 @@ fn failed_reload_preserves_snapshot_and_same_stamp_is_retryable() {
 }
 
 #[test]
-fn steady_real_frames_is_local_to_the_selected_profile() {
-    let c=Config::parse("version=2\n[[profile]]\nname='A'\n[[profile]]\nname='B'\ntarget_output_fps=170\nsteady_real_frames=true\n[[profile]]\nname='C'\nsteady_real_frames='wrong'\n").unwrap();
-    assert!(!c.entries()[0].profile().steady_real_frames);
-    assert!(c.entries()[1].profile().steady_real_frames);
-    assert!(!c.entries()[2].profile().steady_real_frames);
+fn steady_real_frames_defaults_on_and_respects_each_profile() {
+    let c = Config::parse(
+        "version=2
+         [[profile]]
+         name='A'
+         target_output_fps=170
+         [[profile]]
+         name='B'
+         target_output_fps=170
+         steady_real_frames=false
+         [[profile]]
+         name='C'
+         steady_real_frames='wrong'
+         [[profile]]
+         name='D'
+         steady_real_frames=true",
+    )
+    .unwrap();
+    let default = c.entries()[0].profile();
+    assert!(default.steady_real_frames);
+    assert_eq!(default.resources.target, 170);
+    assert_eq!(default.effective_cap(), 0);
+    assert!(!c.entries()[1].profile().steady_real_frames);
+    assert!(c.entries()[2].profile().steady_real_frames);
+    assert!(c.entries()[3].profile().steady_real_frames);
 }
 
 #[test]

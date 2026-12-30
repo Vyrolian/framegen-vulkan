@@ -265,7 +265,7 @@ impl App {
         hint(
             ui,
             if active {
-                "Keeps the output target and favors a whole multiplier. This can lower game FPS and increase latency. Applies live."
+                "Favors a whole multiplier at the selected target. Turn off to favor higher game FPS and lower latency. Applies live."
             } else {
                 "Select Target FPS to adjust real-frame spacing."
             },

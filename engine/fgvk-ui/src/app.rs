@@ -642,7 +642,7 @@ mod tests {
             mode: Mode::Fixed(2),
             flow_scale: 0.8,
             base_fps_cap: 0,
-            steady_real_frames: false,
+            steady_real_frames: true,
             target: 0,
             last_target: crate::config::DEFAULT_TARGET,
             performance_mode: false,

@@ -161,7 +161,7 @@ fn parse_entry(table: &dyn TableLike, global: Option<&dyn TableLike>) -> Result<
             target,
         },
         enabled: flag("frame_generation_enabled", true),
-        steady_real_frames: flag("steady_real_frames", false),
+        steady_real_frames: flag("steady_real_frames", true),
         base_fps_cap: u32::try_from(integer("base_fps_cap", 0)?)
             .map_err(|_| Error::Invalid("base_fps_cap"))?,
     };
@@ -250,7 +250,7 @@ impl Config {
                 target: 0,
             },
             enabled: switch("FGVK_FRAME_GENERATION_ENABLED", true),
-            steady_real_frames: false,
+            steady_real_frames: true,
             base_fps_cap: get("FGVK_BASE_FPS_CAP")
                 .as_deref()
                 .unwrap_or("0")

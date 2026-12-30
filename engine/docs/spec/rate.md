@@ -62,7 +62,7 @@ The multiplier is fixed at 2 to 5 without a target. With a target it follows fro
 | Situation | Outputs per source | Source cap |
 | --- | --- | --- |
 | No target | The profile's multiplier | Display rate ÷ multiplier, or the user's lower cap |
-| Target, and the game uses the Reflex sleep call | 1 to 5 | Target rate or the lower user cap. A cap between whole divisors has its own [source period](#the-beat). |
+| Target, and the game uses the Reflex sleep call | 1 to 5 | Target divided by the [whole divisor](#even-real-frame-spacing) by default. If disabled or no divisor fits, a lower user cap between whole divisors has its own [source period](#the-beat). |
 | Target, without that call | [The lowest multiplier](#lowest-multiplier-for-a-target) that reaches it, 2 to 5 | Target ÷ multiplier, or the next faster cap during a trial, subject to the user limit |
 | Target, and `FGVK_TARGET_GRID=1` | As many as the grid needs | Target rate |
 
@@ -70,7 +70,7 @@ In all four rows the target is first limited to the known refresh rate.
 
 ### Even real-frame spacing
 
-With `steady_real_frames` enabled, keep the target and favor a whole number of outputs per real frame. Fixed multiplier mode and the explicit `FGVK_TARGET_GRID=1` override ignore this choice. At a target of 170 with a user limit of 80, the smallest whole multiplier that can supply the target is 3. The cap becomes 170 ÷ 3. Any game or GPU stall can still change individual intervals.
+By default, `steady_real_frames` keeps the target and favors a whole number of outputs per real frame. Fixed multiplier mode and the explicit `FGVK_TARGET_GRID=1` override ignore this choice. At a target of 170 with a user limit of 80, the smallest whole multiplier that can supply the target is 3. The cap becomes 170 ÷ 3. Any game or GPU stall can still change individual intervals.
 
 Find the first `d` from 1 to 5 with `target <= user * (1 + target/1e9) * d`. The extra nanosecond accounts for refresh period rounding. An unset user limit gives 1. With exact Reflex starts, use `d` as the cap divisor and stay on the output beat. If no divisor fits, retain the independent user period and respect the five-output limit.
 
