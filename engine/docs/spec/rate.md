@@ -239,6 +239,8 @@ last  = (end if points > 0, else last) - span
 
 A point is added only if it lies more than `near` after the previous source, which was already on screen, and only up to the capacity. Its sample is `point / span`.
 
+For an uncapped non-FIFO target following exact simulation starts and ending on a real image, keep the output count, deadlines and next grid point. Distribute the generated samples evenly between the two real images. With `n` outputs including the real one, sample `i / n` for `i` from 1 through `n - 1`. A single generated image therefore represents the midpoint even when both simulation markers arrived slightly late.
+
 If the outputs of a batch were not shown as planned (recovery, warm-up, a refused submission), set `last = 0`: the source was shown instead.
 
 ### The beat

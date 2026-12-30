@@ -800,7 +800,12 @@ impl Live {
             }
         }
         Some(if steady {
-            batch.ending_on_real()
+            let end = batch.ending_on_real();
+            if user == 0 && fifo_present.is_none() {
+                end.even_samples()
+            } else {
+                end
+            }
         } else {
             batch
         })

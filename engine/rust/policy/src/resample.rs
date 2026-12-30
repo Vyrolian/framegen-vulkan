@@ -41,6 +41,15 @@ impl Batch {
         self.samples.len() + usize::from(self.real)
     }
 
+    /// Keep the chosen slots. Between two displayed real images, minimize
+    /// variation in the time represented by consecutive images.
+    pub fn even_samples(mut self) -> Self {
+        if self.exact && self.real {
+            self.samples = Plan::fixed(self.samples.len()).expect("same number of samples");
+        }
+        self
+    }
+
     /// A late Reflex wake can leave only generated slots. In steady mode
     /// put the real image in the last one and keep the original grid phase.
     pub fn ending_on_real(mut self) -> Self {
@@ -63,8 +72,8 @@ pub struct Limits {
     /// Show every real frame. The source has a cap at `multiplier` outputs
     /// each. A slower source gets one more output whenever a step is missing.
     pub whole: bool,
-    /// Source times say when a frame started, and `beat::Beat` starts frames
-    /// on the grid. Generate every other output at its exact time.
+    /// Source times say when simulation started. The grid chooses slots,
+    /// and a batch ending on a real frame may redistribute its samples.
     pub exact: bool,
 }
 

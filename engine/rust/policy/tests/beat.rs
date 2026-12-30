@@ -280,10 +280,10 @@ fn no_schedule_on_the_beat_starts_more_frames() {
     }
 }
 
-/// Uneven work from 1.2 to 4.4 beats. Every beat gets one output, every real
-/// frame is shown, and each output shows exactly its own time.
+/// The raw grid targets the ideal slots. A batch that keeps real endpoints
+/// can subsequently redistribute its samples between their actual times.
 #[test]
-fn frames_on_the_beat_have_no_motion_error() {
+fn raw_grid_samples_stay_on_the_beat() {
     let (mut beat, mut grid) = (Beat::default(), Grid::default());
     beat.follow(pace(1_000_000_000, 1));
     let mut now = beat.start(at(1_000_000_000)).ns();
@@ -347,6 +347,68 @@ fn steady_spacing_keeps_the_real_on_a_late_wake_and_leaves_the_beat_alone() {
         assert_eq!(steady.outputs(), 3);
         assert_eq!(batch.outputs(), steady.outputs());
         assert_eq!(grid.beat(), Some(at(expected)));
+    }
+}
+
+#[test]
+fn a_constant_marker_delay_does_not_move_the_midpoint() {
+    let step = 6_250_000;
+    let limits = Limits {
+        target: 160.0,
+        ..limits()
+    };
+    let mut grid = Grid::default();
+    let origin = at(100 * step);
+    grid.source(origin, &limits);
+    let first = origin + 2 * step + 200_000;
+    grid.source(first, &limits);
+    let second = first + 2 * step;
+    let batch = grid.source(second, &limits).ending_on_real();
+    // Both endpoints are 200 us late. The ideal slot is only 48.4% of
+    // the way from the first marker to the second.
+    assert_eq!(batch.samples.samples(), &[0.484]);
+    let even = batch.even_samples();
+    assert_eq!(even.samples.samples(), &[0.5]);
+    assert!(even.real && even.outputs() == 2);
+    assert_eq!(grid.beat(), Some(origin + 4 * step));
+}
+
+#[test]
+fn uneven_markers_can_have_even_samples_without_moving_the_slots() {
+    for count in 1..=5 {
+        let mut grid = Grid::default();
+        let start = at(100 * STEP);
+        let end = start + count * STEP + STEP / 16;
+        // Establish cadence before a five-output gap exercises full capacity.
+        grid.source(start - STEP, &limits());
+        grid.source(start, &limits());
+        let batch = grid.source(end, &limits()).ending_on_real();
+        assert!(batch.exact && batch.real);
+        let even = batch.even_samples();
+        assert_eq!(even.outputs() as u64, count);
+        assert_eq!(grid.beat(), Some(start + count * STEP));
+        assert_eq!(
+            even,
+            fgvk_policy::resample::Batch {
+                samples: fgvk_policy::Plan::fixed(count as usize - 1).unwrap(),
+                ..batch
+            }
+        );
+        if count > 1 {
+            assert_ne!(batch.samples, even.samples);
+        }
+        for other in [
+            fgvk_policy::resample::Batch {
+                real: false,
+                ..batch
+            },
+            fgvk_policy::resample::Batch {
+                exact: false,
+                ..batch
+            },
+        ] {
+            assert_eq!(other.even_samples(), other);
+        }
     }
 }
 
