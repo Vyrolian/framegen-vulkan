@@ -249,6 +249,29 @@ impl App {
         );
     }
 
+    pub(super) fn advanced_options(&mut self, ui: &mut Ui, profile: &Profile) {
+        let active = profile.target > 0 && profile.mode != Mode::Off;
+        let mut steady = profile.steady_real_frames;
+        if ui
+            .add_enabled(
+                active,
+                egui::Checkbox::new(&mut steady, "Even real-frame spacing"),
+            )
+            .changed()
+        {
+            let result = self.config.set_steady_real_frames(&profile.key, steady);
+            self.report(result);
+        }
+        hint(
+            ui,
+            if active {
+                "Keeps the output target and favors a whole multiplier. This can lower game FPS and increase latency. Applies live."
+            } else {
+                "Select Target FPS to adjust real-frame spacing."
+            },
+        );
+    }
+
     pub(super) fn compatibility_options(&mut self, ui: &mut Ui, profile: &Profile) {
         hint(ui, "Most games can use the defaults.");
 

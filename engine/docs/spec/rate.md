@@ -68,6 +68,16 @@ The multiplier is fixed at 2 to 5 without a target. With a target it follows fro
 
 In all four rows the target is first limited to the known refresh rate.
 
+### Even real-frame spacing
+
+With `steady_real_frames` enabled, keep the target and favor a whole number of outputs per real frame. Fixed multiplier mode and the explicit `FGVK_TARGET_GRID=1` override ignore this choice. At a target of 170 with a user limit of 80, the smallest whole multiplier that can supply the target is 3. The cap becomes 170 ÷ 3. Any game or GPU stall can still change individual intervals.
+
+Find the first `d` from 1 to 5 with `target <= user * (1 + target/1e9) * d`. The extra nanosecond accounts for refresh period rounding. An unset user limit gives 1. With exact Reflex starts, use `d` as the cap divisor and stay on the output beat. If no divisor fits, retain the independent user period and respect the five-output limit.
+
+When a late Reflex start would produce only generated outputs, steady mode uses the last of those slots for the real frame and divides the preceding samples evenly. The output count, times and phase of the next beat stay unchanged. A source without a slot stays history only.
+
+For the [multiplier search](#lowest-multiplier-for-a-target), the minimum is `max(2, d)` or 5 when no divisor fits. Immediately raise a multiplier below this minimum. Enforce the minimum after a target change, a failed raise and during trials. For a candidate `m`, use `MORE = m / 100` in place of `3/16` to match the one percent held-cap band. The whole-output clock still fills individual slow intervals and uses the existing recovery and timeout rules.
+
 ### Lowest multiplier for a target
 
 `Lowest` finds the smallest multiplier that still reaches the target, because fewer generated outputs mean more real frames. A cap hides how fast the game could run, so the only way to learn that a lower multiplier would do is to try it.
@@ -233,7 +243,7 @@ If the outputs of a batch were not shown as planned (recovery, warm-up, a refuse
 
 ### The beat
 
-Normally the Reflex beat aligns game starts with the output grid. A manual limit of 1 to 3 FPS exceeds the 250 ms beat budget, so it leaves the normal limiter in charge. For a lower user cap that does not divide the effective target exactly, pace known starts at `ceil(1e9 / cap)` nanoseconds instead. The first start without a prior beat is immediate. Later starts use the greater of now and the previous start plus this period. A late start therefore does not miss a whole extra period. Use [whole outputs](#whole-multiples) to fill the display slots.
+Normally the Reflex beat aligns game starts with the output grid. A manual limit of 1 to 3 FPS exceeds the 250 ms beat budget, so it leaves the normal limiter in charge. For a lower user cap that does not divide the effective target exactly, unless [even spacing](#even-real-frame-spacing) selects a whole divisor, pace known starts at `ceil(1e9 / cap)` nanoseconds instead. The first start without a prior beat is immediate. Later starts use the greater of now and the previous start plus this period. A late start therefore does not miss a whole extra period. Use [whole outputs](#whole-multiples) to fill the display slots.
 
 For all other sources with an active Reflex beat, publish the following schedule.
 

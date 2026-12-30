@@ -356,6 +356,14 @@ fn failed_reload_preserves_snapshot_and_same_stamp_is_retryable() {
 }
 
 #[test]
+fn steady_real_frames_is_local_to_the_selected_profile() {
+    let c=Config::parse("version=2\n[[profile]]\nname='A'\n[[profile]]\nname='B'\ntarget_output_fps=170\nsteady_real_frames=true\n[[profile]]\nname='C'\nsteady_real_frames='wrong'\n").unwrap();
+    assert!(!c.entries()[0].profile().steady_real_frames);
+    assert!(c.entries()[1].profile().steady_real_frames);
+    assert!(!c.entries()[2].profile().steady_real_frames);
+}
+
+#[test]
 fn a_target_rate_is_optional_and_bounded() {
     let read = |line: &str| {
         let config = Config::parse(&format!("version=2\n[[profile]]\nname='a'\n{line}\n"))?;

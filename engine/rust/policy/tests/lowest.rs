@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 use fgvk_policy::{
-    lowest::{Lowest, MOST},
+    lowest::{whole_divisor, Lowest, MOST},
     refresh::{AutoCap, Output},
+    resample::{Grid, Limits},
     source::SourceClock,
     Time,
 };
@@ -66,6 +67,84 @@ fn a_manual_limit_cannot_trigger_repeated_impossible_probes_or_free_frames() {
 fn share(seen: &[(f64, usize)], after: f64, multiplier: usize) -> f64 {
     let tail: Vec<_> = seen.iter().filter(|s| s.0 >= after).collect();
     tail.iter().filter(|s| s.1 == multiplier).count() as f64 / tail.len() as f64
+}
+
+#[test]
+fn steady_spacing_keeps_the_requested_output_rate_and_complies_with_the_cap() {
+    for (target, user, m) in [
+        (170., 80, 3),
+        (170., 82, 3),
+        (170., 83, 3),
+        (170., 85, 2),
+        (144., 72, 2),
+        (165., 60, 3),
+        (170., 42, 5),
+    ] {
+        assert_eq!(whole_divisor(target, user), Some(m));
+        let mut lowest = Lowest::default();
+        let mut grid = Grid::default();
+        let mut cap = AutoCap::default();
+        let mut t = Time::ZERO;
+        let mut total = 0;
+        for i in 0..1001 {
+            let divisor = lowest.source_with_spacing(t, target, user, true);
+            assert_eq!(divisor, m);
+            assert_eq!(lowest.cap_multiplier(), m);
+            let fps = cap
+                .step(
+                    user,
+                    Output {
+                        per_source: divisor,
+                        target: Some(target),
+                    },
+                    true,
+                    || None,
+                )
+                .fps;
+            assert!(fps <= f64::from(user));
+            let batch = grid.source(
+                t,
+                &Limits {
+                    target,
+                    multiplier: m,
+                    whole: true,
+                    exact: false,
+                    capacity: 4,
+                },
+            );
+            if i > 0 {
+                assert!(batch.real);
+                assert_eq!(batch.outputs(), m);
+                total += batch.outputs();
+            }
+            if i < 1000 {
+                t = t + (SECOND / fps) as u64;
+            }
+        }
+        assert!((total as f64 * SECOND / t.ns() as f64 - target).abs() < 0.001);
+    }
+    assert_eq!(whole_divisor(1e9 / 6_944_444.0, 72), Some(2));
+    assert_eq!(whole_divisor(170., 33), None);
+    assert_eq!(whole_divisor(170., 0), Some(1));
+}
+
+#[test]
+fn steady_spacing_learns_the_load_and_recovers_without_a_manual_limit() {
+    for steady in [false, true] {
+        let mut lowest = Lowest::default();
+        let mut now = Time::ZERO;
+        for frame in 0..2000 {
+            let m = lowest.source_with_spacing(now, 170., 0, steady);
+            if (200..1000).contains(&frame) {
+                assert_eq!(m, if steady { 3 } else { 2 });
+            }
+            if frame >= 1400 {
+                assert_eq!(m, 2);
+            }
+            let speed: f64 = if frame < 1000 { 80. } else { 130. };
+            now = now + (SECOND / speed.min(170. / lowest.cap_multiplier() as f64)) as u64;
+        }
+    }
 }
 
 #[test]

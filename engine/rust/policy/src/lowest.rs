@@ -18,6 +18,17 @@ const WINDOW: usize = 16;
 /// Outputs that a source may need beyond the multiplier. Until the next
 /// multiplier is due, some sources get one more.
 const MORE: f64 = 3.0 / WINDOW as f64;
+
+/// Smallest whole divisor that respects a manual source limit. Two reports
+/// of the same refresh can differ by a nanosecond. Do not select an extra
+/// multiplier because a 144 Hz mode was reported as 144.000009 Hz.
+pub fn whole_divisor(target: f64, user: u32) -> Option<usize> {
+    if user == 0 {
+        return Some(1);
+    }
+    let per_step = f64::from(user) * (1.0 + target / 1e9);
+    (1..=MOST).find(|&m| target <= per_step * m as f64)
+}
 /// Windows in a row that must fall short. A hitch must not cap the game lower
 /// for seconds.
 const SHORT: u8 = 5;
@@ -127,13 +138,32 @@ impl Lowest {
     }
 
     pub fn source_capped(&mut self, now: Time, target: f64, user: u32) -> usize {
-        let viable = |m: usize| user == 0 || target <= f64::from(user) * ((m - 1) as f64 + MORE);
+        self.source_with_spacing(now, target, user, false)
+    }
+
+    pub fn source_with_spacing(
+        &mut self,
+        now: Time,
+        target: f64,
+        user: u32,
+        steady: bool,
+    ) -> usize {
+        let minimum = if steady {
+            whole_divisor(target, user).unwrap_or(MOST).max(LEAST)
+        } else {
+            LEAST
+        };
+        // The whole-output clock already follows a cap within one percent.
+        // Outside that band, favor a larger multiplier in steady mode.
+        let budget = |m: usize| m as f64 + if steady { m as f64 / 100. } else { MORE };
+        let viable =
+            |m: usize| m > minimum && (user == 0 || target <= f64::from(user) * budget(m - 1));
         // A manual limit may rule out the lower multiplier on its own.
         // Respect changes to that limit during a trial as well.
         if self.probing && !viable(self.multiplier) {
             self.probing = false;
         }
-        if self.target != target {
+        if self.target != target || self.multiplier < minimum {
             // A lower target can keep the old source rate with fewer outputs.
             let mut next = self.multiplier;
             while target < self.target
@@ -146,7 +176,7 @@ impl Lowest {
             self.raise = None;
             self.refused = Time::ZERO;
             self.refusal = PATIENCE;
-            self.change(now, next);
+            self.change(now, next.max(minimum));
         }
         let elapsed = self.previous.replace(now).map(|old| now.since(old));
         let Some(elapsed) = elapsed.filter(|gap| (1..=PAUSE).contains(gap)) else {
@@ -167,7 +197,7 @@ impl Lowest {
         let (needed, rate) = measured(mean, target, self.multiplier);
         if core::mem::take(&mut self.probing) {
             self.since = now;
-            if needed <= (self.multiplier - 1) as f64 + MORE {
+            if needed <= budget(self.multiplier - 1) {
                 self.change(now, self.multiplier - 1);
                 // Continue down as soon as the faster source proves itself.
                 self.probing = self.multiplier > LEAST && viable(self.multiplier);
@@ -175,7 +205,7 @@ impl Lowest {
                 return self.multiplier;
             }
         }
-        let short = needed > self.multiplier as f64 + MORE;
+        let short = needed > budget(self.multiplier);
         if let Some(raise) = &mut self.raise {
             let fails = short && raise.disappoints(self.multiplier, target, rate);
             if fails && raise.failed {
@@ -183,7 +213,7 @@ impl Lowest {
                 self.raise = None;
                 self.refused = now + self.refusal;
                 self.refusal = (2 * self.refusal).min(LONGEST);
-                self.change(now, from);
+                self.change(now, from.max(minimum));
                 return self.multiplier;
             }
             raise.failed = fails;
@@ -202,7 +232,7 @@ impl Lowest {
         };
         if short {
             if self.short >= SHORT && self.multiplier < MOST && now >= self.refused {
-                let next = (self.multiplier + 1..MOST).find(|&m| needed <= m as f64 + MORE);
+                let next = (self.multiplier + 1..MOST).find(|&m| needed <= budget(m));
                 self.raise = Some(Raise {
                     from: self.multiplier,
                     rate,

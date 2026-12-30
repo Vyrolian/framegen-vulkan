@@ -10,7 +10,7 @@ The path is `FGVK_CONFIG`, or `framegen-vulkan/conf.toml` under the first of `XD
 - `dll`, `optical_flow` and `allow_fp16` fall back to the `[global]` table, then to their defaults.
 - A value of a wrong type is an error for numbers and falls back to the default for switches and strings.
 - Accepted ranges: `multiplier` 2 to 5, `base_fps_cap` 0 to 1000, `target_output_fps` 0 or 30 to 1000, `flow_scale` 0.25 to 1, `pacing` only `none`. Anything else rejects the whole file.
-- With a target rate the multiplier counts as 5, which is the most that the models can make. The renderer uses only what the target needs.
+- With a target rate the multiplier counts as 5, which is the most that the models can make. The renderer uses only what the target needs. The per-profile `steady_real_frames` switch defaults to false and applies live without replacing the generator. With a target, changing the switch or changing the cap while it is on restarts the multiplier search.
 
 ## Choosing the profile
 

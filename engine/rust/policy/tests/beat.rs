@@ -123,6 +123,23 @@ fn a_slipped_frame_is_replaced_at_the_exact_time() {
 }
 
 #[test]
+fn steady_spacing_keeps_the_real_on_a_late_wake_and_leaves_the_beat_alone() {
+    let mut grid = Grid::default();
+    grid.source(at(100 * STEP), &limits());
+    for i in 1..=100 {
+        let expected = (100 + 3 * i) * STEP;
+        let slip = if i % 2 == 1 { STEP / 5 } else { 0 };
+        let batch = grid.source(at(expected + slip), &limits());
+        assert_eq!(batch.real, slip == 0);
+        let steady = batch.ending_on_real();
+        assert!(steady.real);
+        assert_eq!(steady.outputs(), 3);
+        assert_eq!(batch.outputs(), steady.outputs());
+        assert_eq!(grid.beat(), Some(at(expected)));
+    }
+}
+
+#[test]
 fn a_lower_cap_and_a_stop_are_followed() {
     let mut beat = Beat::default();
     assert_eq!(beat.start(at(5)).ns(), 5);

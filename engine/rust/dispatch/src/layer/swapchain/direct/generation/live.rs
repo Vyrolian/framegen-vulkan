@@ -20,7 +20,7 @@ use fgvk_policy::{
     beat::{source_period, supports_cap, Pace},
     holder::Holder,
     latency::{catch_up, Release},
-    lowest::Lowest,
+    lowest::{whole_divisor, Lowest},
     predictor::{Arrival, Slept},
     profile::{CopyMode, Device, Drain, Handoff, Pending, Profile, Resources, Runtime},
     refresh::{AutoCap, Output},
@@ -409,6 +409,7 @@ impl Live {
             }
             profile.enabled = runtime.enabled;
             profile.base_fps_cap = runtime.base_fps_cap;
+            profile.steady_real_frames = runtime.steady_real_frames;
         } else {
             profile.enabled = false;
         }
@@ -625,7 +626,11 @@ impl Live {
         let cap = self.auto.step(
             p.effective_cap(),
             Output {
-                per_source: if goal.target.is_some() && (goal.free || exact) {
+                per_source: if exact && p.steady_real_frames {
+                    goal.shown
+                        .and_then(|target| whole_divisor(target, p.effective_cap()))
+                        .unwrap_or(1)
+                } else if goal.target.is_some() && (goal.free || exact) {
                     1
                 } else if resample && goal.target.is_some() && p.active() {
                     self.lowest.cap_multiplier()
@@ -709,6 +714,13 @@ impl Live {
             unsafe { unused.free(device) };
         }
         let p = edit.update.applied;
+        if p.resources.target != 0
+            && (p.steady_real_frames != applied.steady_real_frames
+                || p.steady_real_frames && edit.update.cap_changed)
+        {
+            // A live edit can invalidate the minimum divisor and an active trial.
+            self.lowest = Lowest::default();
+        }
         log!("framegen-vulkan: live revision={} active={} multiplier={} target={} cap={} restart={} replacement={:?} builtin={}",
             self.revision, p.active(), p.resources.multiplier as usize, p.resources.target, p.effective_cap(),
             pending != Pending::default(), edit.update.replacement, next.resources.optical_flow);
@@ -723,9 +735,13 @@ impl Live {
             return self.runtime.applied().resources.multiplier as usize;
         };
         let old = self.lowest.get();
-        let new = self
-            .lowest
-            .source_capped(now, target, self.runtime.applied().effective_cap());
+        let profile = self.runtime.applied();
+        let new = self.lowest.source_with_spacing(
+            now,
+            target,
+            profile.effective_cap(),
+            profile.steady_real_frames,
+        );
         if new != old {
             self.runtime.pacing.reset_outputs();
             log!("framegen-vulkan: target={target} multiplier={new} previous={old}");
@@ -749,8 +765,13 @@ impl Live {
             }
             return None;
         };
-        let user = self.runtime.applied().effective_cap();
-        if let Some(period) = source_period(limits.target, user).filter(|_| limits.exact) {
+        let profile = self.runtime.applied();
+        let user = profile.effective_cap();
+        let steady = limits.exact
+            && profile.steady_real_frames
+            && whole_divisor(limits.target, user).is_some();
+        if let Some(period) = source_period(limits.target, user).filter(|_| limits.exact && !steady)
+        {
             // Schedule every real source and distribute the remaining
             // slots between them, even though its start time is known.
             if let Some(link) = link {
@@ -776,7 +797,11 @@ impl Live {
                 least,
             }));
         }
-        Some(batch)
+        Some(if steady {
+            batch.ending_on_real()
+        } else {
+            batch
+        })
     }
 
     // The cap's period in nanoseconds, or zero without a cap.

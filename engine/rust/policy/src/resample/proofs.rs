@@ -53,6 +53,19 @@ fn any_display() -> Display {
     }
 }
 
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::solver(kissat)]
+fn steady_real_spacing_preserves_the_output_count() {
+    let mut batch = any_batch();
+    batch.exact = kani::any();
+    let result = batch.ending_on_real();
+    assert_eq!(batch.outputs(), result.outputs());
+    assert!(result.samples.len() <= batch.samples.len());
+    assert!(!batch.exact || batch.outputs() == 0 || result.real);
+    assert_eq!(result.step_ns, batch.step_ns);
+}
+
 /// Outputs of a batch are shown one after the other, and none in the past.
 #[kani::proof]
 #[kani::unwind(6)]

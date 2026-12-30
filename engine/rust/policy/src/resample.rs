@@ -40,6 +40,16 @@ impl Batch {
     pub fn outputs(&self) -> usize {
         self.samples.len() + usize::from(self.real)
     }
+
+    /// A late Reflex wake can leave only generated slots. In steady mode
+    /// put the real image in the last one and keep the original grid phase.
+    pub fn ending_on_real(mut self) -> Self {
+        if self.exact && !self.real && self.samples.len() > 0 {
+            self.samples = Plan::fixed(self.samples.len() - 1).expect("one fewer sample fits");
+            self.real = true;
+        }
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

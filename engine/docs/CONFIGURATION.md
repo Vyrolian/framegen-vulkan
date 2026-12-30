@@ -58,7 +58,9 @@ Typed values apply when you press Enter or leave the field. Sliders apply when y
 
 ### Compatibility options
 
-**Target output rate** (`target_output_fps`) shows a steady number of frames per second, for example 150 from a game that varies between 60 and 90. Even motion comes first, then as many frames of the game itself as possible. In a game with NVIDIA Reflex on, the renderer starts each frame of the game exactly when it is due for an output, so every frame of the game is shown and generated frames fill the outputs between them. The game waits for that moment, so its own frame rate is a little lower than without a target. In other games the renderer caps the game at the target divided by 2, 3, 4 or 5, whichever it can keep up with, and motion is slightly less even while the game misses that cap. Delay is somewhat higher than with a fixed multiplier. Set the target at or below the display's refresh rate and turn in-game VSync off. It uses more GPU memory.
+**Target FPS** (`target_output_fps`) sets the requested output rate. For example, 80 game frames can supply 170 outputs with seventy pairs and ten triples. Reflex games can start on the output grid, or at a separate interval for a lower game FPS limit. Other games use a source cap and adjust the multiplier as the load changes. Set the target at or below your display's refresh rate and turn off in-game VSync. Target FPS uses more GPU memory and can add delay compared with a fixed multiplier.
+
+**Advanced → Even real-frame spacing** (`steady_real_frames`) keeps the target and favors a whole multiplier. With a target of 170 and a game limit of 80, it aims for 56.7 game frames per second at 3×. This can lower game FPS and increase latency. It is off by default, applies live per profile, and has no effect on a fixed multiplier. A slow game, a lower display ceiling, or a limit below one fifth of the target can still prevent reaching the requested rate.
 
 Expand **Compatibility** below **Precision** for these options.
 

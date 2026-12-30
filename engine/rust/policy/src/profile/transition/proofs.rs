@@ -54,6 +54,7 @@ fn any_profile(provisioned: bool, resources: Resources) -> Profile<'static> {
         resources,
         enabled: kani::any(),
         base_fps_cap: kani::any(),
+        steady_real_frames: kani::any(),
     }
 }
 
@@ -116,6 +117,7 @@ fn an_edit_is_applied_or_waits() {
     // edit changes the cap or prepares a new generator.
     assert!(applied.startup == startup);
     assert!(applied.enabled == next.enabled && applied.base_fps_cap == next.base_fps_cap);
+    assert_eq!(applied.steady_real_frames, next.steady_real_frames);
     assert!(applied.resources.model() == old.model());
     // More than the generator has only stays from a time without generation.
     let more = applied.demand() > runtime.capacity;

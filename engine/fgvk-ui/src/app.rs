@@ -250,6 +250,9 @@ impl App {
                 section(ui, "Precision");
                 self.precision(ui, profile);
                 ui.add_space(6.0);
+                egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
+                    self.advanced_options(ui, profile);
+                });
                 egui::CollapsingHeader::new("Compatibility").show(ui, |ui| {
                     self.compatibility_options(ui, profile);
                 });
@@ -639,6 +642,7 @@ mod tests {
             mode: Mode::Fixed(2),
             flow_scale: 0.8,
             base_fps_cap: 0,
+            steady_real_frames: false,
             target: 0,
             last_target: crate::config::DEFAULT_TARGET,
             performance_mode: false,
