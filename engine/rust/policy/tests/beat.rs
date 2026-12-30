@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 use fgvk_policy::{
     beat::{source_period, supports_cap, Beat, MarkerDelay, Pace},
-    resample::{Grid, Limits},
+    resample::{Grid, Limits, Spacing},
     Time,
 };
 
@@ -208,7 +208,7 @@ fn fifo_moves_the_next_start_and_grid_together_after_a_long_draw() {
             assert_eq!(start, expected);
             let age = 3_000_000 + if frame == 7 { 67_000_000 } else { 0 };
             let present = start + age;
-            let batch = grid.source(start, &limits()).ending_on_real();
+            let batch = grid.source(start, &limits()).ending_on_real(Spacing::Grid);
             let pace = pace(grid.beat().unwrap().ns(), divisor);
             let resume = beat.follow_fifo(pace, start, present);
             assert_eq!(resume, (frame == 7).then_some(start + 67_000_000));
@@ -342,10 +342,16 @@ fn steady_spacing_keeps_the_real_on_a_late_wake_and_leaves_the_beat_alone() {
         let slip = if i % 2 == 1 { STEP / 5 } else { 0 };
         let batch = grid.source(at(expected + slip), &limits());
         assert_eq!(batch.real, slip == 0);
-        let steady = batch.ending_on_real();
+        let steady = batch.ending_on_real(Spacing::Grid);
         assert!(steady.real);
         assert_eq!(steady.outputs(), 3);
         assert_eq!(batch.outputs(), steady.outputs());
+        if slip == 0 {
+            assert_eq!(steady, batch);
+        } else {
+            assert_eq!(steady.samples, fgvk_policy::Plan::fixed(2).unwrap());
+            assert_eq!(steady, batch.ending_on_real(Spacing::Even));
+        }
         assert_eq!(grid.beat(), Some(at(expected)));
     }
 }
@@ -363,11 +369,12 @@ fn a_constant_marker_delay_does_not_move_the_midpoint() {
     let first = origin + 2 * step + 200_000;
     grid.source(first, &limits);
     let second = first + 2 * step;
-    let batch = grid.source(second, &limits).ending_on_real();
+    let batch = grid.source(second, &limits);
     // Both endpoints are 200 us late. The ideal slot is only 48.4% of
     // the way from the first marker to the second.
     assert_eq!(batch.samples.samples(), &[0.484]);
-    let even = batch.even_samples();
+    assert_eq!(batch.ending_on_real(Spacing::Grid), batch);
+    let even = batch.ending_on_real(Spacing::Even);
     assert_eq!(even.samples.samples(), &[0.5]);
     assert!(even.real && even.outputs() == 2);
     assert_eq!(grid.beat(), Some(origin + 4 * step));
@@ -382,9 +389,9 @@ fn uneven_markers_can_have_even_samples_without_moving_the_slots() {
         // Establish cadence before a five-output gap exercises full capacity.
         grid.source(start - STEP, &limits());
         grid.source(start, &limits());
-        let batch = grid.source(end, &limits()).ending_on_real();
+        let batch = grid.source(end, &limits());
         assert!(batch.exact && batch.real);
-        let even = batch.even_samples();
+        let even = batch.ending_on_real(Spacing::Even);
         assert_eq!(even.outputs() as u64, count);
         assert_eq!(grid.beat(), Some(start + count * STEP));
         assert_eq!(
@@ -400,6 +407,7 @@ fn uneven_markers_can_have_even_samples_without_moving_the_slots() {
         for other in [
             fgvk_policy::resample::Batch {
                 real: false,
+                samples: fgvk_policy::Plan::default(),
                 ..batch
             },
             fgvk_policy::resample::Batch {
@@ -407,7 +415,8 @@ fn uneven_markers_can_have_even_samples_without_moving_the_slots() {
                 ..batch
             },
         ] {
-            assert_eq!(other.even_samples(), other);
+            assert_eq!(other.ending_on_real(Spacing::Even), other);
+            assert_eq!(other.ending_on_real(Spacing::Grid), other);
         }
     }
 }

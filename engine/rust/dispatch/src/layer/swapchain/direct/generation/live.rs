@@ -24,7 +24,7 @@ use fgvk_policy::{
     predictor::{Arrival, Slept},
     profile::{CopyMode, Device, Drain, Handoff, Pending, Profile, Resources, Runtime},
     refresh::{AutoCap, Output},
-    resample::{self, Grid, Limits},
+    resample::{self, Grid, Limits, Spacing},
     source::RateChange,
     steady::Steady,
     Plan, Time,
@@ -277,15 +277,16 @@ pub(in crate::layer::swapchain::direct) struct Turn {
     pub delayed: bool,
 }
 
-/// What a target rate asks of one source.
+/// One decision for both the source cap and the batch planned after the wait.
 struct Goal {
-    target: Option<f64>,
-    /// The target, but no more than the display shows.
-    shown: Option<f64>,
-    /// `Grid` chooses the outputs instead of a fixed multiplier.
-    free: bool,
+    /// None when the fixed multiplier supplies the outputs.
+    limits: Option<Limits>,
+    /// Manual cap before any display limit.
+    user: u32,
     /// When this frame started, if the beat held it.
     started: Option<Time>,
+    /// A whole divisor fits the user's cap, so end on the real image.
+    steady: bool,
 }
 
 /// Which surface and driver limiter this swapchain's cap follows.
@@ -535,8 +536,7 @@ impl Live {
         let mut now = admitted;
         self.follow_settings(device, now, selected);
         let p = self.runtime.applied();
-        let goal = self.goal(resample, handed.marker);
-        let change = self.limit(now, &goal, resample);
+        let (goal, change) = self.limit(now, resample, handed.marker);
         let waits = self.token.active() || self.token.tells();
         let holder = self.holder(goal.started.is_some(), waits);
         let interval = self.interval();
@@ -560,10 +560,10 @@ impl Live {
         self.latency.source += 1;
         // The slowest source that still meets the target. Without a target,
         // the cap already is that source.
-        let slowest = match goal.target.filter(|_| goal.free) {
+        let slowest = match goal.limits {
             _ if !delayed => 0,
-            None => interval,
-            Some(_) => interval * p.resources.multiplier as u64,
+            Some(limits) if !limits.whole => interval * limits.multiplier as u64,
+            _ => interval,
         };
         self.latency.arrived(&self.token, now, handed, slowest);
         let point = Point {
@@ -578,13 +578,7 @@ impl Live {
             }));
             self.token.set_input(delayed.then_some(point), interval);
         }
-        let limits = self.limits(&goal, resample);
-        self.batch = self.resample(
-            handed.source_time(goal.started),
-            handed.overdue(admitted),
-            limits,
-            handed.fifo.then_some(handed.at),
-        );
+        self.batch = self.resample(goal, handed, admitted);
         Turn {
             arrival: release::instant(now),
             deadline: (interval > 0 && !(gate && holder.elsewhere()) && due > now)
@@ -594,59 +588,60 @@ impl Live {
         }
     }
 
-    fn goal(&self, resample: bool, marker: u64) -> Goal {
+    /// Choose the divisor and grid from the same refresh snapshot, before
+    /// AutoCap checks for a newer display limit.
+    fn limit(&mut self, now: Time, resample: bool, marker: u64) -> (Goal, RateChange) {
         let p = self.runtime.applied();
+        let user = p.effective_cap();
         let target = (p.resources.target > 0).then(|| f64::from(p.resources.target));
-        let free = resample && even_grid();
-        // Without a refresh limit, more than the display shows would wait.
-        let shown = target.map(|t| self.auto.refresh().map_or(t, |hz| hz.min(t)));
+        let free = resample && even_grid() && target.is_some();
+        let shown = target
+            .filter(|_| p.active())
+            .map(|t| self.auto.refresh().map_or(t, |hz| hz.min(t)));
+        let grid = shown.filter(|_| resample);
         // The game starts its frames on the beat. Without its own start time
         // a source goes by its arrival, which says less about its motion.
-        let started = shown
-            .filter(|_| resample && !free && p.active() && supports_cap(p.effective_cap()))
+        let started = grid
+            .filter(|_| !free && supports_cap(user))
             .and(self.link.reflex.as_ref())
             .and_then(|r| r.started(marker));
-        Goal {
-            target,
-            shown,
-            free,
-            started,
-        }
-    }
-
-    /// The multiplier and the cap of this source.
-    fn limit(&mut self, now: Time, goal: &Goal, resample: bool) -> RateChange {
-        let p = self.runtime.applied();
-        let exact = goal.started.is_some();
+        let exact = started.is_some();
+        let divisor = grid
+            .filter(|_| exact)
+            .and_then(|hz| whole_divisor(hz, user));
         self.fixed = if exact {
             self.lowest = Lowest::default();
             self.lowest.get()
         } else {
-            let target = goal.shown.filter(|_| p.active() && !goal.free);
-            self.multiplier(now, target)
+            self.multiplier(now, shown.filter(|_| !free))
         };
-        let cap = self.auto.step(
-            p.effective_cap(),
-            Output {
-                per_source: if exact {
-                    goal.shown
-                        .and_then(|target| whole_divisor(target, p.effective_cap()))
-                        .unwrap_or(1)
-                } else if goal.target.is_some() && goal.free {
-                    1
-                } else if resample && goal.target.is_some() && p.active() {
-                    self.lowest.cap_multiplier()
-                } else {
-                    self.fixed
-                },
-                target: goal.target,
-            },
-            p.active(),
-            || self.link.refresh.hz(),
-        );
+        // A multiplier trial can relax the cap without shrinking the batch.
+        let (multiplier, per_source) = if exact || free {
+            (p.resources.multiplier as usize, divisor.unwrap_or(1))
+        } else if grid.is_some() {
+            (self.fixed, self.lowest.cap_multiplier())
+        } else {
+            (self.fixed, self.fixed)
+        };
+        let output = Output { per_source, target };
+        let cap = self
+            .auto
+            .step(user, output, p.active(), || self.link.refresh.hz());
         self.cap = cap.fps;
         self.log_cap(cap.automatic);
-        cap.change
+        let goal = Goal {
+            limits: grid.map(|target| Limits {
+                target,
+                multiplier,
+                capacity: p.demand(),
+                whole: !free,
+                exact,
+            }),
+            user,
+            started,
+            steady: divisor.is_some(),
+        };
+        (goal, cap.change)
     }
 
     /// Gives the driver's limiter the cap, and finds who holds the game to it.
@@ -657,23 +652,6 @@ impl Live {
             reflex.observe(self.runtime.applied().active(), cap) && reflex.sleeping()
         });
         Holder::find(sleeps, beat, waits)
-    }
-
-    fn limits(&self, goal: &Goal, resample: bool) -> Option<Limits> {
-        let p = self.runtime.applied();
-        let exact = goal.started.is_some();
-        let target = goal.shown.filter(|_| resample && p.active())?;
-        Some(Limits {
-            target,
-            multiplier: if goal.free || exact {
-                p.resources.multiplier as usize
-            } else {
-                self.fixed
-            },
-            capacity: p.demand(),
-            whole: !goal.free,
-            exact,
-        })
     }
 
     /// Apply a profile that was edited since the last source.
@@ -746,24 +724,18 @@ impl Live {
 
     /// This source's outputs at the target rate. The beat goes back to the
     /// limiter, so the game can start its next frame on it.
-    fn resample(
-        &mut self,
-        source: Time,
-        wait_ns: u64,
-        limits: Option<Limits>,
-        fifo_present: Option<Time>,
-    ) -> Option<resample::Batch> {
+    fn resample(&mut self, goal: Goal, handed: Handed, admitted: Time) -> Option<resample::Batch> {
         let link = self.link.reflex.as_ref();
-        let Some(limits) = limits else {
+        let Some(limits) = goal.limits else {
             self.grid = Grid::default();
             if let Some(link) = link {
                 link.follow(None, false);
             }
             return None;
         };
-        let user = self.runtime.applied().effective_cap();
-        let steady = limits.exact && whole_divisor(limits.target, user).is_some();
-        if let Some(period) = source_period(limits.target, user).filter(|_| limits.exact && !steady)
+        let source = handed.source_time(goal.started);
+        if let Some(period) =
+            source_period(limits.target, goal.user).filter(|_| limits.exact && !goal.steady)
         {
             // Even five outputs cannot reach this target within the user's cap.
             if let Some(link) = link {
@@ -771,11 +743,13 @@ impl Live {
             }
             return Some(self.grid.capped_source(source, &limits));
         }
+        let wait_ns = handed.overdue(admitted);
         let batch = self
             .grid
             .with_cap(source, wait_ns, &limits, self.lowest.cap_multiplier());
+        let even = goal.steady && !handed.fifo && goal.user == 0;
         if let Some(link) = link.filter(|_| limits.whole) {
-            if !supports_cap(user) {
+            if !supports_cap(goal.user) {
                 // A single interval exceeds the beat's 250 ms budget.
                 // The ordinary source limiter handles these caps.
                 link.follow(None, false);
@@ -788,24 +762,16 @@ impl Live {
                 step_ns,
                 least,
             });
-            if let (Some(pace), Some(present)) =
-                (pace, fifo_present.filter(|_| steady && !batch.restart))
-            {
-                if let Some(origin) = link.follow_fifo(pace, source, present) {
+            if let Some(pace) = pace.filter(|_| handed.fifo && goal.steady && !batch.restart) {
+                if let Some(origin) = link.follow_fifo(pace, source, handed.at) {
                     self.grid.resume_at(origin);
                 }
             } else {
-                let learn = steady && !batch.restart && fifo_present.is_none() && user == 0;
-                link.follow(pace, learn);
+                link.follow(pace, even && !batch.restart);
             }
         }
-        Some(if steady {
-            let end = batch.ending_on_real();
-            if user == 0 && fifo_present.is_none() {
-                end.even_samples()
-            } else {
-                end
-            }
+        Some(if goal.steady {
+            batch.ending_on_real(if even { Spacing::Even } else { Spacing::Grid })
         } else {
             batch
         })

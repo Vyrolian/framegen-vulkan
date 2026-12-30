@@ -85,13 +85,21 @@ fn tail_correction_needs_two_batches_and_is_bounded() {
 #[kani::unwind(6)]
 #[kani::solver(kissat)]
 fn steady_real_spacing_preserves_the_output_count() {
-    let mut batch = any_batch();
-    batch.exact = kani::any();
-    let result = batch.ending_on_real();
+    let batch = any_batch();
+    let spacing = if kani::any() {
+        Spacing::Even
+    } else {
+        Spacing::Grid
+    };
+    let result = batch.ending_on_real(spacing);
     assert_eq!(batch.outputs(), result.outputs());
     assert!(result.samples.len() <= batch.samples.len());
     assert!(!batch.exact || batch.outputs() == 0 || result.real);
     assert_eq!(result.step_ns, batch.step_ns);
+    assert_eq!(result.span_ns, batch.span_ns);
+    assert_eq!(result.early_ns, batch.early_ns);
+    assert_eq!(result.restart, batch.restart);
+    assert_eq!(result.exact, batch.exact);
 }
 
 /// Outputs of a batch are shown one after the other, and none in the past.

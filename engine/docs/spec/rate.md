@@ -66,7 +66,7 @@ The multiplier is fixed at 2 to 5 without a target. With a target it follows fro
 | Target, without that call | [The lowest multiplier](#lowest-multiplier-for-a-target) that reaches it, 2 to 5 | Target ÷ multiplier, or the next faster cap during a trial, subject to the user limit |
 | Target, and `FGVK_TARGET_GRID=1` | As many as the grid needs | Target rate |
 
-In all four rows the target is first limited to the known refresh rate.
+The multiplier and the grid for a source use the same known refresh rate. Before the wait, limit the target to that refresh rate and choose the divisor once. The automatic cap can pick up a newer display limit during this present. Keep the original grid and divisor decision for this batch.
 
 ### Even real-frame spacing
 
@@ -74,7 +74,7 @@ Target FPS keeps the target and favors a whole number of outputs per real frame.
 
 Find the first `d` from 1 to 5 with `target <= user * (1 + target/1e9) * d`. The extra nanosecond accounts for refresh period rounding. An unset user limit gives 1. With exact Reflex starts, use `d` as the cap divisor and stay on the output beat. If no divisor fits, keep the user limit and respect the five-output limit.
 
-When a divisor fits and a late Reflex start would produce only generated outputs, use the last of those slots for the real frame and divide the preceding samples evenly. The output count, times and phase of the next beat stay unchanged. A source without a slot stays history only.
+When a divisor fits, the [even grid](#even-grid) reserves the last available slot for the real frame, even after a late Reflex start.
 
 For the [multiplier search](#lowest-multiplier-for-a-target), the minimum is `max(2, d)` or 5 when no divisor fits. Immediately raise a multiplier below this minimum. Enforce the minimum after a target change, a failed raise and during trials. The whole-output clock still fills individual slow intervals and uses the existing recovery and timeout rules.
 
@@ -239,7 +239,9 @@ last  = (end if points > 0, else last) - span
 
 A point is added only if it lies more than `near` after the previous source, which was already on screen, and only up to the capacity. Its sample is `point / span`.
 
-For an uncapped non-FIFO target following exact simulation starts and ending on a real image, keep the output count, deadlines and next grid point. Distribute the generated samples evenly between the two real images. With `n` outputs including the real one, sample `i / n` for `i` from 1 through `n - 1`. A single generated image therefore represents the midpoint even when both simulation markers arrived slightly late.
+For exact simulation starts with a [whole divisor](#even-real-frame-spacing), keep the output count, deadlines and next grid point. Leave an empty batch empty. If the last slot held a generated image, replace it with the real image and distribute the remaining samples evenly. If the last slot already held the real image, keep the grid samples for FIFO, FIFO_RELAXED or a manual cap. Otherwise distribute them evenly.
+
+Even spacing uses the [fixed plan](#fixed-plans) for `n - 1` generated samples when there are `n` outputs including the real image. A single generated image therefore represents the midpoint even when both simulation markers arrived slightly late.
 
 If the outputs of a batch were not shown as planned (recovery, warm-up, a refused submission), set `last = 0`: the source was shown instead.
 
