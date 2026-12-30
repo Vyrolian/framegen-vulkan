@@ -177,8 +177,8 @@ fn a_refresh_and_cap_edit_keep_the_right_divisor() {
     assert_eq!(limits.capacity, 4);
 }
 
-/// With no simulation marker the source cap and output capacity must
-/// always use the same divisor. Markers and the free grid bypass it.
+/// A whole source keeps the cap divisor and the full output capacity.
+/// There is no room for an extra release delay at maximum occupancy.
 #[kani::proof]
 #[kani::unwind(7)]
 #[kani::solver(kissat)]
@@ -217,6 +217,10 @@ fn the_whole_source_cap_matches_its_divisor() {
         _ => 1,
     };
     assert_eq!(goal.cap.fps, f64::from(target) / divisor as f64);
+    assert_eq!(
+        goal.can_delay_release(),
+        route != Route::Whole || exact || divisor < 5
+    );
     assert!(goal.cap.automatic);
     assert_eq!(goal.limits.is_none(), route == Route::Fixed);
     if let Some(limits) = goal.limits {

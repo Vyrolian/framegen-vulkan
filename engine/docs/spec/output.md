@@ -111,7 +111,7 @@ if seen >= 16 << calm:
 next  = planned
 least = planned ⊖ step                       the last output, or earlier than now
 for each output of the batch:
-    cut     = min(max(excess / 12, step / 32), excess)
+    cut     = min(max(excess / 12, step / 32), excess, step ⊖ min_step)
     due     = max(next ⊖ cut, now)
     time    = max(due, least)
     cut    -= time - due
@@ -121,7 +121,7 @@ for each output of the batch:
 slot = the last output's time
 ```
 
-No output is due before the one ahead of it. Without `least` that could happen: outputs with a display time leave early, so the last slot can lie after `now`, and after a long stall a cut can be longer than a step. The part of such a cut that is not possible stays in `excess`.
+No output is due before the one ahead of it. For [whole sources](rate.md#whole-multiples), the shortest allowed interval during recovery is the nominal target period divided by one plus the cap tolerance, rounded up. Zero tolerance prevents scheduling ahead of the nominal rate. A tighter margin takes longer to remove extra delay. A late image or a stall can still delay the next slot.
 
 Further events:
 

@@ -37,7 +37,7 @@ A target of 180. The game takes the same time for every frame, first 16 ms, from
 | Frame | Time | Multiplier |
 | --- | --- | --- |
 | 0 | 17 000 000 | 2 |
-| 96 | 1 553 000 000 | 3 |
+| 80 | 1 297 000 000 | 3 |
 | 288 | 4 091 000 000 | 2 |
 
 ## Whole multiples

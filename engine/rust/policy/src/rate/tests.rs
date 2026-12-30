@@ -315,6 +315,44 @@ fn driver_headroom_changes_only_the_reflex_request() {
 }
 
 #[test]
+fn game_cap_changes_never_limit_target_slots() {
+    for fifo in [false, true] {
+        let mut rate = Rate::new(Multiplier::Five);
+        let mut time = Time::from_ns(1_000_000_000);
+        let step = interval(170.);
+        // 34 FPS while the 85 FPS game cap still applies, then recover.
+        // The producer has all four generated images from the start.
+        for i in 0..=120 {
+            let source = Source {
+                at: time,
+                admitted: time,
+                spare_ns: Some(if i > 80 { 21_000_000 } else { 0 }),
+                fifo,
+                ..Source::default()
+            };
+            let goal = rate.limit(
+                profile(170, 0),
+                Route::Whole,
+                source,
+                None::<&Starts>,
+                |_, _, _| {},
+                || None,
+            );
+            let full = (80..96).contains(&i);
+            assert_eq!(goal.cap.fps, if full { 34. } else { 85. });
+            assert_eq!(goal.can_delay_release(), !full);
+            let batch = rate.resample(goal, None::<&Starts>).unwrap();
+            assert_eq!(batch.step_ns, step);
+            if i > 0 {
+                assert!(batch.real && !batch.restart);
+                assert_eq!(batch.outputs(), if i <= 96 { 5 } else { 2 });
+            }
+            time = time + if i < 96 { 5 * step } else { 2 * step };
+        }
+    }
+}
+
+#[test]
 fn losing_all_timing_after_a_heavy_scene_releases_only_the_inferred_cap() {
     for fifo in [false, true] {
         for (user, manual, fastest) in [(0, 0, 2), (82, 0, 3), (0, 4, 5)] {
@@ -341,7 +379,7 @@ fn losing_all_timing_after_a_heavy_scene_releases_only_the_inferred_cap() {
                     || Some(240.),
                 );
                 let cap = goal.cap.fps;
-                let variable = goal.variable;
+                let variable = rate.lowest.variable();
                 let batch = rate.resample(goal, None::<&Starts>).unwrap();
                 assert!(batch.real && batch.outputs() <= 5);
                 if (120..370).contains(&i) {
@@ -395,12 +433,12 @@ fn missing_samples_do_not_cycle_the_cap_and_full_recovery_rearms_it() {
             || None,
         );
         if (220..900).contains(&i) {
-            assert!(goal.variable);
+            assert!(rate.lowest.variable());
             assert_eq!(goal.cap.fps, 85.);
             assert_eq!(changes, 2);
         }
         if i >= 1150 {
-            assert!(!goal.variable);
+            assert!(!rate.lowest.variable());
             // The second heavy scene starts after frame 1200, exactly on
             // a window boundary. Five groups of 16 confirm it.
             assert_eq!(goal.cap.fps, if i < 1280 { 85. } else { 34. });
@@ -624,6 +662,7 @@ fn play(target: u32, cap: u32, path: Scenario, noise: &mut Noise) -> u64 {
         let interval = interval(cap);
         let delayed = i % 3 != 0 && interval > 0 && p.active();
         let slowest = goal.prediction_interval(delayed, interval);
+        let adjust = goal.can_delay_release();
         let Deadline {
             return_ns: due,
             late_ns: late,
@@ -656,7 +695,7 @@ fn play(target: u32, cap: u32, path: Scenario, noise: &mut Noise) -> u64 {
         let caught = catch_up(admitted.ns(), due, interval);
         let now = caught.unwrap_or(admitted.ns());
         let lead = due as i64 - now as i64 - late as i64;
-        let delay = release.update(slowest > 0, lead, interval as i64);
+        let delay = release.update(slowest > 0 && adjust, lead, interval as i64);
         record.add(now);
         record.add(due + delay as u64);
     }

@@ -687,10 +687,12 @@ impl Live {
         // A present after its deadline has a negative lead.
         let lead = deadline.return_ns as i64 - now.ns() as i64 - deadline.late_ns as i64;
         let delayed = gate && holder.layer() && interval > 0 && p.active();
-        let delay = self
-            .latency
-            .release
-            .tuned(delayed, lead, interval as i64, rules);
+        let delay = self.latency.release.tuned(
+            delayed && goal.can_delay_release(),
+            lead,
+            interval as i64,
+            rules,
+        );
         let due = Time::from_ns(deadline.return_ns);
         let release = due + delay as u64;
         self.latency.source += 1;

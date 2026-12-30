@@ -455,6 +455,86 @@ fn blocked_output_moves_later_slots() {
 }
 
 #[test]
+fn a_previous_overload_cannot_slow_a_source_that_fits_now() {
+    for target in [60., 120., 144., 160., 170., 240., 360.] {
+        let step = (1e9 / target) as u64;
+        for capacity in 1..=4 {
+            for divisor in 2..=capacity + 1 {
+                let mut grid = Grid::default();
+                let mut now = at(1_000_000_000);
+                let limits = Limits {
+                    whole: true,
+                    capacity,
+                    ..limits(target, divisor)
+                };
+                for _ in 0..40 {
+                    grid.source(now, &limits);
+                    now = now + step * (capacity as u64 + 2);
+                }
+                let overloaded = grid.source(now, &limits);
+                assert_eq!(overloaded.outputs(), capacity + 1);
+                assert!(overloaded.step_ns > step);
+                for count in (2..=capacity + 1).rev() {
+                    now = now + step * count as u64;
+                    let batch = grid.source(now, &limits);
+                    assert_eq!(batch.step_ns, step);
+                    assert_eq!(batch.outputs(), count);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_small_sustained_source_shortfall_still_earns_extra_outputs() {
+    for fps in [84.25, 84.5, 84.9] {
+        let limits = Limits {
+            whole: true,
+            capacity: 4,
+            ..limits(170., 2)
+        };
+        let run = play(limits, 4000, 0., |_| 1000. / fps);
+        assert!((run.rate() - 170.).abs() < 0.05, "{fps}: {}", run.rate());
+        assert_eq!(run.real(), 1.);
+    }
+}
+
+#[test]
+fn ordinary_delay_recovery_stays_within_the_target_rate_margin() {
+    let limits = Limits {
+        whole: true,
+        capacity: 4,
+        ..limits(170., 2)
+    };
+    let mut grid = Grid::default();
+    let mut display = Display::default();
+    let step = 5_882_352;
+    let mut last = None;
+    let mut recovered = false;
+    for i in 0..200 {
+        let arrival = at(1_000_000_000 + i * 2 * step);
+        let batch = grid.source(arrival, &limits);
+        let now = arrival + if i == 0 { 24_000_000 } else { 1_000_000 };
+        let ready = Ready {
+            arrival,
+            now,
+            finished: Some(now),
+            fifo: false,
+        };
+        let output = display.times(ready, &batch);
+        for &due in &output[..batch.outputs()] {
+            if let Some(previous) = last {
+                let gap = due.since(previous);
+                assert!(gap * 101 >= step * 100, "{gap}");
+                recovered |= gap < step;
+            }
+            last = Some(due);
+        }
+    }
+    assert!(recovered);
+}
+
+#[test]
 fn a_divisor_change_corrects_late_admission_toward_the_faster_cap() {
     let mut grid = Grid::default();
     let limits = Limits {

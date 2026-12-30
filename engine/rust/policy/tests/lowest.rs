@@ -174,8 +174,8 @@ fn a_slow_game_gets_the_first_multiplier_that_reaches_the_target() {
         (15.0, 240.0, MOST),
     ] {
         let seen = play(|_| speed, target, 300.0);
-        // After one window to settle and five that fall short.
-        let raised = 7.0 * 16.0 / speed;
+        // Five complete groups that fall short confirm the change.
+        let raised = 5.0 * 16.0 / speed;
         assert_eq!(
             seen.iter().find(|s| s.0 >= raised).unwrap().1,
             least,
@@ -260,6 +260,24 @@ fn recovery_after_a_long_heavy_scene_follows_the_workload() {
         // Even a switch inside a group needs at most one more full
         // group. At 34 real FPS two groups take less than a second.
         assert_eq!(share(&seen, at + 1.0, 2), 1.0, "switch at {at}");
+    }
+}
+
+#[test]
+fn sixteen_good_frames_prove_recovery_at_every_group_offset() {
+    for offset in 0..16 {
+        let mut lowest = Lowest::default();
+        let mut now = Time::ZERO;
+        for i in 0..=80 + offset {
+            let m = lowest.source(now, 170.);
+            assert_eq!(m, if i < 80 { 2 } else { 5 });
+            now = now + 29_411_765;
+        }
+        for i in 1..=16 {
+            let m = lowest.measured(now, 170., 0, Some(21_000_000), &Rules::DEFAULT);
+            assert_eq!(m, if i < 16 { 5 } else { 2 }, "offset {offset}");
+            now = now + 29_411_765;
+        }
     }
 }
 

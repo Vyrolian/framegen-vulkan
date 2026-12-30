@@ -81,10 +81,16 @@ pub struct Goal {
     limits: Option<Limits>,
     user: u32,
     steady: bool,
-    variable: bool,
 }
 
 impl Goal {
+    /// Once every output image is needed to meet the target, delaying
+    /// the game beyond the cap cannot be covered by another output.
+    pub fn can_delay_release(&self) -> bool {
+        self.limits
+            .is_none_or(|l| !l.whole || l.exact || l.multiplier <= l.capacity)
+    }
+
     /// The driver must wake the game before the beat.
     pub fn driver_cap(&self) -> f64 {
         if self.started.is_some() && self.rules[Rule::ReflexLimit] == 0 {
@@ -215,7 +221,6 @@ impl Rate {
             user,
             started,
             steady: divisor.is_some(),
-            variable: self.lowest.variable(),
         }
     }
 
@@ -240,12 +245,7 @@ impl Rate {
             }
             return Some(self.grid.capped_source(source, &limits));
         }
-        let batch = if goal.variable {
-            self.grid
-                .fill_from_arrivals(source, frame.overdue(), &limits)
-        } else {
-            self.grid.present(source, frame.overdue(), &limits)
-        };
+        let batch = self.grid.present(source, frame.overdue(), &limits);
         let even = goal.steady && !frame.fifo && goal.user == 0;
         if let Some(link) = link.filter(|_| limits.whole) {
             if !supports_cap(goal.user) {

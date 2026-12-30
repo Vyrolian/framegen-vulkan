@@ -29,6 +29,7 @@ fn any_batch() -> Batch {
         samples: Plan::fixed(any_up_to(MAX as u64) as usize).unwrap(),
         real,
         step_ns,
+        min_step_ns: any_up_to(step_ns),
         span_ns: any_up_to(PAUSE),
         early_ns: any_between(-(PAUSE as i64), PAUSE as i64),
         restart: kani::any(),
@@ -169,6 +170,7 @@ fn redistributing_samples_preserves_every_deadline() {
     // check independent of the display history and the actual deadlines.
     assert_eq!(even.outputs(), batch.outputs());
     assert_eq!(even.step_ns, batch.step_ns);
+    assert_eq!(even.min_step_ns, batch.min_step_ns);
     assert_eq!(even.span_ns, batch.span_ns);
     assert_eq!(even.early_ns, batch.early_ns);
     assert_eq!(even.restart, batch.restart);
@@ -279,8 +281,8 @@ fn bounded_departures_and_tails_preserve_the_slot_bound() {
 }
 
 /// Between measurement windows, an early batch with a recovery budget
-/// must shorten its first gap by at least the smaller of step/32 and
-/// the budget, provided the worker is ready that far ahead.
+/// must spend its recovery budget within the configured rate bound,
+/// provided the worker is ready that far ahead.
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::solver(kissat)]
@@ -293,7 +295,10 @@ fn a_ready_batch_spends_the_recovery_budget() {
     batch.restart = false;
     kani::assume(batch.outputs() > 0);
     let planned = slot + batch.step_ns;
-    let cut = display.excess.min(batch.step_ns / 32);
+    let cut = display
+        .excess
+        .min(batch.step_ns / 32)
+        .min(batch.step_ns - batch.min_step_ns);
     let now = any_time();
     kani::assume(now <= planned - cut);
     let ready = Ready {
@@ -304,6 +309,7 @@ fn a_ready_batch_spends_the_recovery_budget() {
     };
     let times = display.times(ready, &batch);
     assert!(times[0] <= planned - cut);
+    assert!(times[0] >= planned - (batch.step_ns - batch.min_step_ns));
 }
 
 /// Any average of intervals up to a pause. `source` restarts after any other
@@ -354,8 +360,6 @@ fn any_source(whole: bool, exact: bool) {
     let mut grid = any_grid(target, exact);
     let batch = if whole && exact {
         grid.capped_source(any_time(), &limits)
-    } else if whole && kani::any() {
-        grid.fill_from_arrivals(any_time(), kani::any(), &limits)
     } else {
         grid.present(any_time(), kani::any(), &limits)
     };
@@ -388,6 +392,31 @@ sources! {
     a_batch_of_capped_starts_fits true true
     a_batch_on_the_grid_fits false false
     a_batch_of_exact_times_fits false true
+}
+
+/// Neither old intervals nor admission waits may lengthen the step when
+/// the current source fits in the available images.
+#[kani::proof]
+#[kani::solver(kissat)]
+#[kani::unwind(6)]
+#[kani::stub(Grid::mean, any_mean)]
+fn whole_sources_with_capacity_keep_the_target_step() {
+    let capacity = 1 + any_up_to(MAX as u64 - 1) as usize;
+    let divisor = 1 + any_up_to(capacity as u64) as usize;
+    let step = any_step(1_000_000);
+    let limits = Limits {
+        target: 1e9 / step as f64,
+        multiplier: divisor,
+        capacity,
+        whole: true,
+        exact: false,
+    };
+    let elapsed = any_up_to(PAUSE);
+    kani::assume(elapsed > 0 && elapsed <= step * (capacity as u64 + 1));
+    let mut grid = any_grid(limits.target, false);
+    let batch = grid.whole(elapsed, step, &limits, kani::any(), divisor);
+    assert_eq!(batch.step_ns, step);
+    assert!(batch.real && batch.outputs() <= capacity + 1);
 }
 
 /// Up to 1000 outputs per second.

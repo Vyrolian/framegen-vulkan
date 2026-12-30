@@ -36,10 +36,14 @@ struct Window {
     work: u64,
     measured: usize,
     measured_work: u64,
-    /// Only a whole group with removable time on every frame can
-    /// demonstrate a faster cap without averaging over more groups.
-    peak_work: u64,
-    without_spare: bool,
+}
+
+/// Consecutive measured intervals that each support a faster cap.
+/// A change in load need not coincide with a group boundary.
+#[derive(Default)]
+struct Recovery {
+    count: usize,
+    divisor: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -54,11 +58,11 @@ pub struct Lowest {
     target: f64,
     previous: Option<Time>,
     window: Window,
+    recovery: Recovery,
     /// With no usable telemetry, keep only the minimum divisor and let
     /// the grid fill the time between actual arrivals.
     variable: bool,
     missing: u8,
-    settling: bool,
     candidate: usize,
     consecutive: u8,
     change: Option<Change>,
@@ -74,9 +78,9 @@ impl Default for Lowest {
             target: 0.0,
             previous: None,
             window: Window::default(),
+            recovery: Recovery::default(),
             variable: false,
             missing: 0,
-            settling: true,
             candidate: LEAST,
             consecutive: 0,
             change: None,
@@ -111,9 +115,9 @@ impl Lowest {
     fn set(&mut self, multiplier: usize) {
         self.multiplier = multiplier;
         self.window = Window::default();
+        self.recovery = Recovery::default();
         self.variable = false;
         self.missing = 0;
-        self.settling = true;
         self.consecutive = 0;
         self.change = None;
         self.rejected = None;
@@ -163,6 +167,7 @@ impl Lowest {
         let gap = self.previous.replace(now).map_or(0, |old| now.since(old));
         if !(1..=PAUSE).contains(&gap) {
             self.window = Window::default();
+            self.recovery = Recovery::default();
             // A bad timestamp invalidates the partial measurement only.
             // A real pause also breaks the run of complete measurements.
             if gap > PAUSE {
@@ -175,19 +180,35 @@ impl Lowest {
         let spare = spare_ns.unwrap_or(0);
         let work = gap.saturating_sub(spare);
         self.window.work += work;
-        self.window.peak_work = self.window.peak_work.max(work);
-        self.window.without_spare |= spare == 0;
         if spare_ns.is_some() {
             self.window.measured += 1;
             self.window.measured_work += work;
         }
         self.window.count += 1;
+        let needed = if self.multiplier > minimum && spare > 0 {
+            required(
+                work as f64 * target / 1e9,
+                self.multiplier,
+                rules[Rule::Tolerance],
+            )
+        } else {
+            self.multiplier
+        };
+        if needed < self.multiplier {
+            self.recovery.count += 1;
+            self.recovery.divisor = self.recovery.divisor.max(needed);
+        } else {
+            self.recovery = Recovery::default();
+        }
         if self.window.count == WINDOW {
             let window = core::mem::take(&mut self.window);
-            if self.settling {
-                self.settling = false;
-            } else {
-                self.decide(window, minimum, rules);
+            self.decide(window, minimum, rules);
+        }
+        // A confirmed change above resets the run and takes precedence.
+        if self.recovery.count == WINDOW {
+            let sustained = core::mem::take(&mut self.recovery).divisor.max(minimum);
+            if sustained < self.multiplier && self.rejected != Some(sustained) {
+                self.set(sustained);
             }
         }
         self.multiplier
@@ -248,19 +269,6 @@ impl Lowest {
             }
         }
         if !confirmed {
-            // Before the averages agree, only take a faster rate that
-            // even the slowest measured frame in this group supports.
-            if next < m && rollback.is_none() && !window.without_spare {
-                let sustained = required(
-                    window.peak_work as f64 * self.target / 1e9,
-                    m,
-                    rules[Rule::Tolerance],
-                )
-                .max(minimum);
-                if sustained < m && self.rejected != Some(sustained) {
-                    self.set(sustained);
-                }
-            }
             return;
         }
         self.consecutive = 0;

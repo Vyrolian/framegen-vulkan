@@ -112,7 +112,7 @@ The [manual pacing settings](../CONFIGURATION-REFERENCE.md#manual-pacing) supply
 
 A game that waits on nothing and is released exactly at its deadline presents its next frame long before the next deadline, and the frame then waits there with old input. `Release` moves the release point later, until presents arrive just before their deadline. It never moves the deadline itself. A game with its own wait does not get its frames shown at the deadline, because its batches spread over the [usual gap](rate.md#usual-gap-between-frames) from the time they are finished. For such a game the controller finds out how far its release and its present lie apart.
 
-`lead` is the deadline minus the arrival, negative for a late present. Call it once per present while `delayed` is true, otherwise reset it:
+`lead` is the deadline minus the arrival, negative for a late present. Run the controller once per present while `delayed` is true. Reset it otherwise. Also reset it for a whole Target FPS source without exact markers when its cap divisor already uses every output the generator can provide. At 170 FPS with a 34 FPS game cap, delaying the game past its deadline would require a sixth output. The cap deadline, GPU prediction and synchronization still apply.
 
 ```text
 lead   = max(lead, -3 * interval)

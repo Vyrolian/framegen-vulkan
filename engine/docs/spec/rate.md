@@ -38,7 +38,7 @@ Consequences that an implementation has to keep:
 
 `AutoCap::step` runs once per present and combines three limits: the user's cap, the display and the target rate. Without a cap at the display rate, FIFO would block the output thread, and other modes would replace images nobody saw.
 
-Inputs: `user` (whole FPS, 0 for none), `per_source` (the least outputs that every source brings), `target` (outputs per second, if set), `eligible` (generation is active).
+Inputs are `user` (whole FPS, 0 for none), `per_source` (the divisor for the game cap), `target` (outputs per second, if set) and `eligible` (generation is active).
 
 ```text
 if refresh is known:   read it again when presents >= 64 and presents % 240 == 0
@@ -67,7 +67,7 @@ The multiplier is fixed at 2 to 5 without a target. With a target it follows fro
 | --- | --- | --- |
 | No target | The profile's multiplier | Display rate ÷ multiplier, or the user's lower cap |
 | Target, and the game uses the Reflex sleep call | 1 to 5 | Target divided by the [whole divisor](#even-real-frame-spacing). If no divisor fits, respect the user cap as described under [the beat](#the-beat). |
-| Target, without that call | [The lowest multiplier](#lowest-multiplier-for-a-target) that reaches it, 2 to 5 | Target ÷ multiplier, subject to the user limit |
+| Target, without that call | 1 to 5 according to elapsed time and capacity | Target ÷ [automatic or manual divisor](#lowest-multiplier-for-a-target), subject to the user limit |
 | Target, and `FGVK_TARGET_GRID=1` | As many as the grid needs | Target rate |
 
 The multiplier and the grid for a source use the same known refresh rate. Before the wait, limit the target to that refresh rate and choose the divisor once. The automatic cap can pick up a newer display limit during this present. Keep the original grid and divisor decision for this batch.
@@ -86,7 +86,7 @@ For the [multiplier search](#lowest-multiplier-for-a-target), the minimum is `ma
 
 Without exact simulation markers, `Lowest` selects the lowest multiplier that can sustain the target. Its default range is 2× to 5×, subject to the [minimum divisor](#even-real-frame-spacing). A manual choice skips the search and respects that minimum. With exact markers the simulation clock decides how many outputs to schedule.
 
-Measure the interval between consecutive admissions. A zero interval discards the partial group. A pause over 250 ms also clears the confirmation count and the check on a recent increase. Discard one group of 16 intervals at startup and after a change of target or divisor. A lower target can immediately choose the smallest allowed divisor that sustains it at the old capped game rate.
+Measure the interval between consecutive admissions. A zero interval discards the partial group. A pause over 250 ms also clears the confirmation count and the check on a recent increase. Count the first complete group of 16 intervals at startup and after a change of target or divisor. A lower target can immediately choose the smallest allowed divisor that sustains it at the old capped game rate.
 
 Measure spare time for an automatic divisor above 2 and while filling gaps from arrivals, even with GPU prediction disabled. Take the gap from the preceding source's final generated image to the game's first submission of work. At admission, if that submission is known and the source matches, check the generation timeline without waiting. Only after the final signal can the [GPU timestamp](generation.md) for that output be used. An earlier set may have left a readable result until its replacement executes the reset. G1 alone cannot establish idle time when later images are still being generated.
 
@@ -106,9 +106,9 @@ budget(d) = d * (1 - margin)                 if d < current
           = d * (1 + margin)                 otherwise
 ```
 
-By default five group averages must agree on the direction of change, including staying at the current divisor. Apply the smallest change all groups support. A mixture of 2× and 3× recommendations from 5× therefore selects 3×. The cap and the whole-output grid use the selected divisor together.
+By default five group averages must agree on the direction of change, including staying at the current divisor. Apply the smallest change all groups support. A mixture of 2× and 3× recommendations from 5× therefore selects 3×. The selected divisor sets the game cap and the expected interval for admission correction. The available images determine how many outputs can cover that interval.
 
-**Earlier recovery.** While confirmation is pending, one complete group can raise the game cap if all 16 intervals have positive measured spare time. Use the same budget and manual minimum with the largest individual `work` in the group instead of the mean. Take the smallest allowed divisor that covers even that frame, only if it is below the current divisor. For example, from 5× at 170 FPS a group averaging 8 ms with a peak of 16 ms can immediately reach 3×. A confirmed average takes precedence, including when the user selected one group. Keep the settling group after a change. Never accelerate a rollback, retry a rejected divisor or shorten confirmation for a lower game cap or missing measurements.
+**Earlier recovery.** Count consecutive intervals with positive measured spare time whose individual `work` fits a faster cap under the same budget. A missing, busy, invalid or too slow interval ends the run. After 16 qualifying intervals use the smallest allowed divisor that covers even the slowest of them. The run can cross the boundary between two groups. For example, from 5× at 170 FPS a run averaging 8 ms with a peak of 16 ms can immediately reach 3×. A confirmed change from the averages takes precedence, including when the user selected one group. Reset the run on a cap or target change. Never accelerate a rollback, retry a rejected divisor or shorten confirmation for a lower game cap or missing measurements.
 
 **Missing timing.** Above the minimum divisor, count consecutive groups with no measurements, or with partial measurements whose measured intervals alone average fast enough for a smaller divisor. Use the existing confirmation length. If the full intervals also confirm a faster cap, apply that change normally. Otherwise switch to the minimum divisor and let [whole outputs](#whole-multiples) fill actual source intervals up to the available capacity. Keep all manual limits. This also covers a game that cannot provide measurements at the slower cap.
 
@@ -133,6 +133,7 @@ The source time is the frame start reported by the Reflex beat when available. O
 | `samples` | The generated outputs, as times between the previous source and this one |
 | `real` | The source itself is shown after them |
 | `step` | The distance between neighbouring outputs, also across batches |
+| `min_step` | Minimum spacing during delay recovery for whole sources, zero for other batches |
 | `span` | The length of this source interval |
 | `early` | How far the first output lies behind the earliest one that this interval could have shown. Signed |
 | `restart` | Unrelated to the outputs before it |
@@ -153,28 +154,29 @@ A restart forgets all arrivals but this one and all state below, and shows the r
 
 ### Whole multiples
 
-This is the normal mode without the Reflex sleep call. It also applies when a Reflex game has a separate source period. Every source ends on its real frame. `M` is the current multiplier and the cap divisor `D` normally equals `M`. While timing is missing, `D` is the minimum legal divisor and `M` allows the available capacity, up to 5 outputs. A separately paced Reflex source uses 5 for both, measures simulation starts and ignores admission waits. `carry` starts at zero.
+This is the normal mode without the Reflex sleep call. It also applies when a Reflex game has a separate source period. Every source ends on its real frame. The game cap divisor `D` sets the expected source period. Each source can use the full provisioned capacity immediately, including while a cap change awaits confirmation. A separately paced Reflex source uses 5 for `D`, measures simulation starts and ignores admission waits. `carry` starts at zero.
 
 If [admission](frame.md#admission) blocks on a whole batch, the worker reports that batch's final scheduled slot. Count only the part of admission past that slot. Time before the slot can include genuine GPU work. The sample at the beginning of reservation excludes the later sleep for a present more than three intervals early. Without a blocking receive or a final slot, `wait` is zero.
 
-A wait on the previous frame can explain part of a long interval. A wait on this frame can absorb part of a short one. For counting outputs, use the interval closest to `D * step` within those bounds. Otherwise a full output queue can delay the game, cause another output to be generated and keep the queue full.
+A wait on the previous frame can explain part of a long interval. A wait on this frame can absorb part of a short one. For counting outputs, use the interval closest to `D * target_step` within those bounds. Otherwise a full output queue can delay the game, cause another output to be generated and keep the queue full.
 
 ```text
-most    = min(M + 1, min(capacity, 4) + 1)
+most    = min(capacity, 4) + 1
 capped  = D * target_step
 usual   = mean(32), or capped if unknown
-held    = |usual - capped| < capped / 100           the cap holds the source
-slowest = usual / D if held, else mean(8) / most
-step    = max(target_step, slowest)
+held    = stable history enabled and |usual - capped| < capped * tolerance / 1000
+recent  = mean(8), or target_step if unknown
 
 wait    = admitted ⊖ max(entered, last_slot)         when blocked with a final slot
 least   = elapsed ⊖ previous_wait
 most_ns = elapsed + wait                            saturating at the largest u64
-covered = clamp(D * step, least, most_ns)
+covered = clamp(capped, least, most_ns)
+step    = max(target_step, min(recent, covered) / most)
+min_step = target_step - target_step * tolerance / (1000 + tolerance)
 due     = covered + carry_before
 outputs = clamp((due + step/2) / step, 1, most)
 carry   = clamp(due - outputs * step, -step/2, step/2)
-if held: carry -= carry / 8                         settle where jitter cannot add an output
+if held and usual <= capped: carry -= carry / 8
 samples = i / outputs for i in 1 .. outputs-1
 real    = true
 early   = 0 if held, else step/2 - carry_before
@@ -183,7 +185,7 @@ exact   = false for the display clock, including separately paced Reflex sources
 
 The interval bounds use unsigned nanoseconds. `due` and the arithmetic with `carry` are signed, with division truncating toward zero. Without admission waits, `covered = elapsed`. A genuinely slow game still gets credit for every nanosecond beyond the previous wait. The measured `elapsed` still determines the history, restart, beat and batch span for readiness. The even grid and exact source times skip this correction.
 
-A cap always holds a little below its rate. Following the measured interval instead of the nominal one keeps the display from running out of images again and again.
+If the current interval fits, the planned step is the target interval regardless of history. Only a source too slow for even the full output capacity, both now and on average, can lengthen the step. At 170 FPS a 34 FPS source can supply five outputs immediately even with the game cap still set to 85. Below 34 real FPS the maximum is five times the source rate. Preserve fractional time from a source running slightly below its cap so that it eventually earns another output. The [display clock](output.md#output-times-of-a-target-rate) can recover spare delay within the configured rate tolerance. Actual readiness and display timing still bound delivery.
 
 ### Even grid
 

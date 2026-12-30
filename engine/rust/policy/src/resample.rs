@@ -27,6 +27,8 @@ pub struct Batch {
     pub real: bool,
     /// Between neighbouring outputs, across batches too.
     pub step_ns: u64,
+    /// Shortest interval allowed when recovering spare delay on a whole source.
+    pub min_step_ns: u64,
     /// Length of the source interval.
     pub span_ns: u64,
     /// How far the first output lies behind the earliest point that this
@@ -67,12 +69,11 @@ pub enum Spacing {
 pub struct Limits {
     /// Outputs per second.
     pub target: f64,
-    /// Outputs per source, on average.
+    /// Game cap divisor for whole sources, output limit for the even grid.
     pub multiplier: usize,
     /// Generated outputs in one batch.
     pub capacity: usize,
-    /// Show every real frame. The source has a cap at `multiplier` outputs
-    /// each. A slower source gets one more output whenever a step is missing.
+    /// Show every real frame. A slow source can use the entire capacity.
     pub whole: bool,
     /// Source times say when simulation started. The grid chooses slots,
     /// and a batch ending on a real frame may redistribute its samples.
@@ -253,8 +254,10 @@ impl Grid {
         previous_wait: u64,
         divisor: usize,
     ) -> Batch {
-        // One more than the cap needs, also in a hitch: the GPU is busy then.
-        let most = (limits.multiplier + 1).min(limits.capacity.min(MAX) + 1);
+        // The divisor sets the game cap. Only the provisioned images
+        // constrain how many target slots a slow source can fill.
+        let most = limits.capacity.min(MAX) + 1;
+        let tolerance = u64::from(self.rules[Rule::Tolerance]);
         let recent = self
             .mean(usize::from(self.rules[Rule::Short]))
             .unwrap_or(target)
@@ -264,22 +267,22 @@ impl Grid {
         let usual = self
             .mean(usize::from(self.rules[Rule::Long]))
             .unwrap_or(capped);
-        let held = self.rules[Rule::Long] != 0
-            && usual.abs_diff(capped) < capped * u64::from(self.rules[Rule::Tolerance]) / 1000;
-        // A cap holds a little below its rate. Follow it, or the display runs
-        // out of images over and over.
-        let slowest = if held { usual / divisor as u64 } else { recent };
-        let step = target.max(slowest);
-        // Counting a blocked present as extra motion can add another output
-        // to an already full queue. Keep the actual span for readiness.
-        let covered = covered_ns(elapsed, previous_wait, self.wait_ns, step * divisor as u64);
+        let held =
+            self.rules[Rule::Long] != 0 && usual.abs_diff(capped) < capped * tolerance / 1000;
+        // A blocked present must not appear to exhaust the image budget.
+        // Keep the actual span for readiness.
+        let covered = covered_ns(elapsed, previous_wait, self.wait_ns, capped);
+        // Stretch only if both this interval and the recent source rate
+        // exceed capacity. A previous slow cap must never slow a new one.
+        let step = target.max(recent.min(covered / most as u64));
         let step = step as i64;
         let before = self.carry;
         let due = covered as i64 + before;
         let outputs = ((due + step / 2) / step).clamp(1, most as i64);
         self.carry = (due - outputs * step).clamp(-step / 2, step / 2);
-        if held && self.rules[Rule::Carry] != 0 {
-            // Settle where the jitter of the source cannot add an output.
+        if held && usual <= capped && self.rules[Rule::Carry] != 0 {
+            // Smooth jitter, but keep the fractional time of a source
+            // running below the cap so it can earn the next output.
             self.carry -= self.carry / i64::from(self.rules[Rule::Carry]);
         }
         self.last = 0;
@@ -287,6 +290,8 @@ impl Grid {
             samples: Plan::fixed(outputs as usize - 1).expect("outputs clamped to capacity"),
             real: true,
             step_ns: step as u64,
+            // Round the minimum period up to respect the rate tolerance.
+            min_step_ns: target - target * tolerance / (1000 + tolerance),
             span_ns: elapsed,
             // The display runs ahead of the source by up to half a step.
             early_ns: if held { 0 } else { step / 2 - before },
@@ -310,16 +315,6 @@ impl Grid {
     pub fn present(&mut self, now: Time, wait_ns: u64, limits: &Limits) -> Batch {
         let whole = (limits.whole && !limits.exact).then_some(limits.multiplier.max(1));
         self.plan(now, wait_ns, limits, whole)
-    }
-
-    /// Keep the fastest legal game cap for admission correction, but use
-    /// the provisioned output images if the game itself runs more slowly.
-    pub(crate) fn fill_from_arrivals(&mut self, now: Time, wait_ns: u64, limits: &Limits) -> Batch {
-        let full = Limits {
-            multiplier: limits.capacity.min(MAX) + 1,
-            ..*limits
-        };
-        self.plan(now, wait_ns, &full, Some(limits.multiplier.max(1)))
     }
 
     /// Non-divisor Reflex cap. Keep the simulation clock and display every
@@ -549,10 +544,12 @@ impl Display {
         // lie ahead. A long cut must not put the next one before it. The rest
         // of such a cut is left for the following ones.
         let mut least = planned - step;
+        let max_cut = step.saturating_sub(batch.min_step_ns);
         for time in &mut times[..batch.outputs()] {
             // A hitch can leave much of it. Take that back sooner.
             let cut = (self.excess / u64::from(self.rules[Rule::Decay]))
                 .max(step / 32)
+                .min(max_cut)
                 .min(self.excess);
             let due = (next - cut).max(ready);
             *time = due.max(least);
