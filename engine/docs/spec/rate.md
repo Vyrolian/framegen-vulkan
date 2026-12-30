@@ -290,7 +290,7 @@ The extra allowance is bounded by `step / 64`. At 160 FPS this is at most 97.656
 
 ## Usual gap between frames
 
-`Steady` in `policy/src/steady.rs` knows how far apart the game's frames usually are. The output worker keeps one per swapchain. It measures between the times at which batches **finish**, not between presents: a game that waits for the GPU presents unevenly, and the picture can only follow what is finished.
+`Steady` in `policy/src/steady.rs` estimates the usual frame interval from completion times. The output worker keeps one instance per swapchain. The default interval source is G1, the first generated image.
 
 State: `at` (when the last batch finished, or unknown), the latest 32 `gaps`. Estimate the usual gap from the most recent `cadence_history` of these (1 to 32, default 4), using all available samples until the window fills. Zero disables the estimate and leaves the cap as the only source of spacing. The fallback for missing measurements uses a separate window (default four, zero disables it). Clearing observations preserves the configured window.
 
@@ -304,6 +304,8 @@ usual  = mean of the gaps that are at most 2 * median        whole numbers, cut 
 ```
 
 A longer gap is a hitch and says nothing about the pace. The outlier threshold multiplies the median, with zero including every valid sample. There is no `usual` until one gap is known.
+
+**Real interval source.** With `pacing_interval_source = 1` and history enabled, a complete fixed 2×–5× plan on the caller queue in IMMEDIATE or MAILBOX uses consecutive GPU timestamps at the end of the source copy. Both ends come from the GPU. A missing sample falls back to host observations and breaks the device pair. The first output must still be ready before scheduling. FIFO, FIFO relaxed and Target FPS keep their existing clocks.
 
 **Which time counts.** The end that the worker saw while it waited for this batch, otherwise the one that it noted for this batch while it [showed an earlier one](output.md#watching-for-the-ends). If it has neither, the end is unknown. It must never be the time at which the worker got to the batch: in a queue that time follows the outputs, the outputs would follow themselves, and every slow output would make the next ones slower.
 

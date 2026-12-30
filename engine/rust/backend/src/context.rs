@@ -518,7 +518,7 @@ impl Context {
     ) -> Result<u64> {
         let increasing = samples.windows(2).all(|w| w[0] < w[1]);
         let inside = samples.iter().all(|&t| t > 0.0 && t < 1.0);
-        let invalid = (stamp.is_some() && samples.len() < 2)
+        let invalid = (stamp.is_some() && samples.is_empty())
             || first.is_some_and(|target| {
                 samples.is_empty() || !target.valid(self.direct, self.timeline)
             });

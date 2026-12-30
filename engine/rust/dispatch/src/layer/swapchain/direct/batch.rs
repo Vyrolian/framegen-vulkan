@@ -383,6 +383,7 @@ impl Group {
             &mut self.display,
             &mut self.steady,
             &self.watched,
+            self.direct.trace.as_ref(),
         )?;
         let mut skipped = |skip| {
             if let Some(trace) = &mut self.direct.trace {

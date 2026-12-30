@@ -78,9 +78,11 @@ Under **Advanced → Manual pacing**, expand a group to adjust its [individual c
 
 **Fixed spacing** applies to fixed 2× through 5×. **Frame interval history** sets how many recent frame intervals to use when estimating the next one. **Midpoint correction** uses recent presentation durations for real and generated frames separately to center generated frames. Choose **Off** to disable that adjustment. Each history accepts Off or 1 to 32 samples and defaults to four. One uses the latest measurement without averaging. With frame interval history off, only the effective game or display cap provides spacing. With no cap, outputs may arrive together. A long history smooths noise but can lag behind changes in the game.
 
+**Frame interval source** defaults to **G1**, the first generated frame. **Real** measures the end of each source copy on the GPU. It requires frame interval history, generation on the game queue and IMMEDIATE or MAILBOX output. FGVK still waits for each generated frame before showing it. If timestamps are unavailable it uses the usual worker observations.
+
 Under **Target FPS · simulation**, **Compensate for simulation start delay** shortens a long wait after missing a slot to allow time for the game to begin simulation. **Allow extra time for late wakes** lets the game continue immediately just past the normal cutoff when recent simulation starts leave enough room. Both use **Wake history** and require exact simulation markers, no game FPS limit and a non-FIFO output.
 
-**Reflex headroom** raises the driver's cap above the requested rate while keeping the same display target. Zero percent keeps the driver cap at the requested rate. This setting has no effect when the driver limiter is disabled.
+**FGVK controls Reflex sleep** defaults to On. With GPU prediction enabled, eligible uncapped Target FPS sessions use FGVK’s predicted wake time. Turn it off to leave the sleep to NVIDIA. **FGVK driver cap** and **Reflex headroom** apply only while NVIDIA controls sleep. The panel dims both when the profile selects FGVK timing and dims headroom whenever the additional driver cap is off. Saved driver settings remain available for fallback. Headroom raises the driver cap by the selected percentage while the display target stays the same.
 
 **Reset pacing to defaults** restores the manual controls, both four-sample histories, both wake switches, eight frames of wake history and 8% headroom for this profile alone. It leaves all output and copy choices intact.
 
@@ -178,7 +180,7 @@ log_gpu_cost = 0
 - `log_pacing` enables the [Rust pacing trace](spec/diagnostics.md#trace) with `FGVK_PACING_PROFILE=1`.
 - `log_trace` enables the same trace and keeps `FGVK_PACING_PROFILE_TRACE=1` for older renderers.
 - `log_wayland` enables the trace with compositor presentation feedback through `FGVK_PACING_PROFILE_WAYLAND=1`.
-- `log_gpu_cost` enables the trace with GPU timestamps for output copies through `FGVK_PACING_PROFILE_GPU_SPLIT=1`.
+- `log_gpu_cost` enables the trace with GPU timestamps for the source copy, first generated image and output copies through `FGVK_PACING_PROFILE_GPU_SPLIT=1`.
 
 Enable **Live readings** under **Live** before starting a game. **Session** and **Last 5 s** compare game and displayed FPS, frame timing, real-frame latency, GPU copy time, lost frames and direct scanout. The panel retains the game's requested mode and the real and generated output modes. Timing rows show the median, p95 and p99. Hover over a row for its definition.
 

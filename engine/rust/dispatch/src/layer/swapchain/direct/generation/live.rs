@@ -591,6 +591,7 @@ impl Live {
                 && p.effective_cap() == 0
                 && interval > 0
                 && rules[Rule::Prediction] != 0
+                && rules[Rule::ReflexPredict] != 0
                 && reflex::prediction_enabled();
             link.control(p.active(), goal.driver_cap(), eligible)
         });

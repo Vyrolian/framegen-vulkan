@@ -454,7 +454,7 @@ Turning off the additional driver cap for exact Target FPS passes through the ga
 
 With NVIDIA Reflex the driver usually holds the game before it samples input. For [uncapped Target FPS](#the-beat-of-a-target-rate) with matched simulation markers, the layer can instead time this release from the GPU predictor.
 
-The worker route takes over when generation and GPU prediction are active, the game has requested low latency mode and still sleeps, the source has an exact start, the effective interval is positive, the user set no base cap and output is outside FIFO and FIFO relaxed. `FGVK_REFLEX_PREDICT=0` keeps the driver's policy. `FGVK_REFLEX=0` disables both driver low latency mode and this takeover. Neither changes the ordinary target grid.
+The worker route takes over when `pacing_reflex_predict` is on (the default), generation and GPU prediction are active, the game has requested low latency mode and still sleeps, the source has an exact start, the effective interval is positive, the user set no base cap and output is outside FIFO and FIFO relaxed. `FGVK_REFLEX_PREDICT=0` keeps the driver's policy. `FGVK_REFLEX=0` disables both driver low latency mode and this takeover. Neither changes the ordinary target grid.
 
 The driver must accept a temporary request with low latency and boost off before the layer can predict. Keep the application's minimum interval and save its latest request separately, including repeated requests during prediction. Restore the requested mode, boost and applicable cap when eligibility ends. A failed transition leaves the accepted driver state in force and is retried at the next present. A game turning the mode off cancels the forecast.
 

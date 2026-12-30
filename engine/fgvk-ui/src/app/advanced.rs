@@ -260,7 +260,7 @@ impl App {
         }
         self.buffer_options(ui, profile, card, route, queue, active(4));
         let mut tuning = profile.tuning;
-        manual_pacing(ui, &mut tuning);
+        manual_pacing(ui, &mut tuning, profile.base_fps_cap > 0);
         if tuning != profile.tuning {
             let result = self.config.set_tuning(&profile.key, tuning);
             self.report(result);
@@ -323,10 +323,10 @@ fn generated_options(ui: &mut Ui, copies: &mut bool) {
     });
 }
 
-fn manual_pacing(ui: &mut Ui, t: &mut Tuning) {
+fn manual_pacing(ui: &mut Ui, t: &mut Tuning, capped: bool) {
     ui.add_space(6.);
     ui.separator();
-    rules::controls(ui, t);
+    rules::controls(ui, t, capped);
     if ui
         .add_enabled(
             *t != Tuning::DEFAULT,
@@ -365,7 +365,7 @@ mod tests {
                     heading(ui, "Frame copy queue", Some("Encode"), true);
                     copy_options(ui, &mut queue, encode);
                     output_options(ui, &mut output);
-                    manual_pacing(ui, &mut t);
+                    manual_pacing(ui, &mut t, false);
                     assert_eq!(t, Tuning::DEFAULT);
                 });
                 // The headless test has no GPU to receive the font atlas.

@@ -24,7 +24,7 @@ const LOGGING: [(Switch, &str, &str); 4] = [
     (
         Switch::GpuCost,
         "GPU cost",
-        "Records GPU timestamps for output copies.",
+        "Records GPU timestamps for the source copy, the first generated frame and output copies.",
     ),
 ];
 

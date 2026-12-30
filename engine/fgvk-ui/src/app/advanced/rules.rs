@@ -7,6 +7,7 @@ use egui::{ComboBox, Ui};
 
 fn description(rule: Rule) -> (&'static str, &'static str) {
     match rule {
+        IntervalSource => ("Frame interval source", "G1 measures when the first generated frame finishes. Real measures when the GPU finishes copying the game frame, before generation. Requires frame interval history and IMMEDIATE or MAILBOX. Falls back to G1 if GPU timing is unavailable."),
         HitchFilter => ("Outlier threshold", "At 2×, a 12 ms median keeps samples up to 24 ms. Longer samples are excluded from the average. Frame intervals and present times are filtered separately. Off includes all samples."),
         Fallback => ("Missing timestamps", "Fixed 3×–5× uses the GPU time of the first generated frame when available. If timing is missing for this many intervals, faster game presents can correct a stale estimate. Off disables that fallback."),
         Smooth => ("Early frame smoothing", "Hold early frames to absorb small timing changes. Off uses even spacing across the available time."),
@@ -22,7 +23,8 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
         IdleShare => ("GPU idle target", "Aim for one GPU starvation event in this many frames. A larger denominator favors keeping the GPU busy."),
         SpreadFloor => ("Minimum variation", "Minimum variation used when adjusting the GPU prediction margin."),
         OwnWait => ("Learn game waits", "Adapt to games that wait for GPU work before handing over a frame."),
-        ReflexLimit => ("FGVK driver cap", "Apply FGVK’s additional Reflex cap with exact game markers. Off preserves the game’s own request. Output timing still follows the target."),
+        ReflexPredict => ("FGVK controls Reflex sleep", "Use GPU prediction to time the game’s wake when Reflex is active, the game has no FPS cap and VSync is off. Off leaves sleep timing to NVIDIA. Both modes keep the output target."),
+        ReflexLimit => ("FGVK driver cap", "Apply an additional cap when NVIDIA controls Reflex sleep. Off preserves the game’s own request."),
         Cutoff => ("Normal wake cutoff", "How late a game can wake and still use the current slot, before any adaptive allowance. Off requires an on-time wake."),
         LeadGain => ("Early release strength", "Use this share of the measured simulation delay when shortening a long hold."),
         GraceGain => ("Late wake allowance", "Use this share of the extra time left for a slightly late wake."),
@@ -58,12 +60,21 @@ fn label(rule: Rule, n: u8) -> String {
     if n == 0
         && !matches!(
             rule,
-            Multiplier | Ignore | Gain | Tolerance | Calm | Reserve | Margin | SpreadFloor
+            IntervalSource
+                | Multiplier
+                | Ignore
+                | Gain
+                | Tolerance
+                | Calm
+                | Reserve
+                | Margin
+                | SpreadFloor
         )
     {
         return "Off".into();
     }
     match rule {
+        IntervalSource => ["G1", "Real"][usize::from(n)].into(),
         Multiplier if n == 0 => "Auto".into(),
         Multiplier => format!("{}×", n + 1),
         Prediction => ["Off", "Auto", "Latest", "Average"][usize::from(n)].into(),
@@ -87,7 +98,7 @@ fn label(rule: Rule, n: u8) -> String {
         Response | JitterHistory | GpuHistory | Decay | Carry => format!("1/{n}"),
         Calm => format!("{} batches", 16 << n),
         Probe => format!("{n} s"),
-        Tail | Blocked | ReflexLimit | EvenSamples | OwnWait => "On".into(),
+        Tail | Blocked | ReflexPredict | ReflexLimit | EvenSamples | OwnWait => "On".into(),
         Raise | Ignore => n.to_string(),
     }
 }
@@ -162,7 +173,27 @@ fn fixed(ui: &mut Ui, t: &mut Tuning) {
     );
 }
 
-fn simulation(ui: &mut Ui, t: &mut Tuning) {
+fn simulation(ui: &mut Ui, t: &mut Tuning, capped: bool) {
+    row(ui, &mut t.rules, ReflexPredict);
+    let predict = t.rules[ReflexPredict] != 0 && t.rules[Prediction] != 0 && !capped;
+    if predict {
+        super::hint(
+            ui,
+            "Driver cap and headroom only apply when NVIDIA controls sleep.",
+        );
+    } else if t.rules[ReflexPredict] != 0 {
+        super::hint(ui, "FGVK needs GPU prediction enabled and no game FPS cap.");
+    }
+    ui.add_enabled_ui(!predict, |ui| row(ui, &mut t.rules, ReflexLimit));
+    ui.add_enabled_ui(!predict && t.rules[ReflexLimit] != 0, |ui| {
+        choice(
+            ui,
+            &mut t.headroom,
+            ("target_reflex_headroom", 0, Tuning::MAX_HEADROOM, Tuning::DEFAULT.headroom),
+            ("Reflex headroom", "Relaxes the additional NVIDIA driver cap. Zero keeps the cap at the requested rate."),
+            |n| format!("{n}%"),
+        );
+    });
     super::hint(
         ui,
         "Wake adjustments need Reflex timing, no game FPS cap and VSync off.",
@@ -186,13 +217,6 @@ fn simulation(ui: &mut Ui, t: &mut Tuning) {
             frames,
         );
     });
-    choice(
-        ui,
-        &mut t.headroom,
-        ("target_reflex_headroom", 0, Tuning::MAX_HEADROOM, Tuning::DEFAULT.headroom),
-        ("Reflex headroom", "Relaxes the NVIDIA driver cap while Reflex is active. The display target stays the same. Zero keeps the cap at the requested rate."),
-        |n| format!("{n}%"),
-    );
 }
 
 const FIXED: &str = "Fixed spacing";
@@ -202,6 +226,7 @@ const GROUPS: &[(&str, &[Rule])] = &[
     (
         FIXED,
         &[
+            IntervalSource,
             HitchFilter,
             Fallback,
             Smooth,
@@ -224,10 +249,7 @@ const GROUPS: &[(&str, &[Rule])] = &[
             OwnWait,
         ],
     ),
-    (
-        SIMULATION,
-        &[ReflexLimit, Cutoff, LeadGain, GraceGain, EvenSamples],
-    ),
+    (SIMULATION, &[Cutoff, LeadGain, GraceGain, EvenSamples]),
     (
         "Target FPS · rate selection",
         &[Multiplier, Raise, Probe, Ignore, Gain, Tolerance],
@@ -239,7 +261,14 @@ const GROUPS: &[(&str, &[Rule])] = &[
     ("Target FPS · output timing", &[Tail, Calm, Reserve, Decay]),
 ];
 
-fn group(ui: &mut Ui, t: &mut Tuning, title: &str, members: &[Rule], initially_open: bool) {
+fn group(
+    ui: &mut Ui,
+    t: &mut Tuning,
+    title: &str,
+    members: &[Rule],
+    initially_open: bool,
+    capped: bool,
+) {
     let d = Tuning::DEFAULT;
     let extra = match title {
         FIXED => {
@@ -251,6 +280,8 @@ fn group(ui: &mut Ui, t: &mut Tuning, title: &str, members: &[Rule], initially_o
                 + usize::from(t.late_grace != d.late_grace)
                 + usize::from(t.history != d.history)
                 + usize::from(t.headroom != d.headroom)
+                + usize::from(t.rules[ReflexPredict] != d.rules[ReflexPredict])
+                + usize::from(t.rules[ReflexLimit] != d.rules[ReflexLimit])
         }
         _ => 0,
     };
@@ -270,23 +301,29 @@ fn group(ui: &mut Ui, t: &mut Tuning, title: &str, members: &[Rule], initially_o
         .show(ui, |ui| {
             match title {
                 FIXED => fixed(ui, t),
-                SIMULATION => simulation(ui, t),
+                SIMULATION => simulation(ui, t, capped),
                 _ => {}
             }
             for &rule in members {
-                row(ui, &mut t.rules, rule);
+                let enabled = match rule {
+                    IntervalSource => t.cadence_history != 0,
+                    LeadGain => t.early_wake,
+                    GraceGain => t.late_grace && t.rules[Cutoff] != 0,
+                    _ => true,
+                };
+                ui.add_enabled_ui(enabled, |ui| row(ui, &mut t.rules, rule));
             }
         });
 }
 
-pub(super) fn controls(ui: &mut Ui, t: &mut Tuning) {
+pub(super) fn controls(ui: &mut Ui, t: &mut Tuning, capped: bool) {
     super::section(ui, "Manual pacing");
     super::hint(
         ui,
         "Hover for details. Changes apply on restart. Each Reset restores one setting.",
     );
     for &(title, members) in GROUPS {
-        group(ui, t, title, members, false);
+        group(ui, t, title, members, false, capped);
     }
 }
 
@@ -321,7 +358,7 @@ mod tests {
             let before = t;
             let mut output = ctx.run_ui(input, |ui| {
                 for &(title, members) in GROUPS {
-                    group(ui, &mut t, title, members, true);
+                    group(ui, &mut t, title, members, true, false);
                 }
             });
             assert_eq!(t, before);
@@ -346,12 +383,12 @@ mod tests {
                 "Reflex headroom",
             ];
             let position = |name| labels.iter().position(|&s| s == name).unwrap();
-            let start = position("Fixed spacing · 8 changed");
+            let start = position("Fixed spacing · 9 changed");
             let end = position("Game waits · 9 changed");
             for name in fixed {
                 assert!((start..end).contains(&position(name)));
             }
-            let start = position("Target FPS · simulation · 9 changed");
+            let start = position("Target FPS · simulation · 10 changed");
             let end = position("Target FPS · rate selection · 6 changed");
             for name in simulation {
                 assert!((start..end).contains(&position(name)));

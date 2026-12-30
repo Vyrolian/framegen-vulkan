@@ -9,7 +9,9 @@ use fgvk_policy::{
     Time,
 };
 
-use super::{vk, Duration, Instant, Last, Ordering, Plan, Result, Slots, Status, Watched, MAX};
+use super::{
+    vk, Duration, Instant, Last, Ordering, Plan, Result, Slots, Status, Trace, Watched, MAX,
+};
 
 pub(in super::super) enum Outcome {
     /// If present, the deadline for the rest after the first output.
@@ -153,10 +155,11 @@ impl Plan {
         display: &mut Display,
         steady: &mut Steady,
         watched: &Watched,
+        trace: Option<&Trace>,
     ) -> Result<Outcome> {
         if let Some(batch) = &self.resampled {
             steady.reset();
-            return self.resample(device, batch, display, watched);
+            return self.resample(device, batch, display, watched, trace);
         }
         let outputs = self.count + 1;
         let finish = if self.count > 0 {
@@ -172,17 +175,15 @@ impl Plan {
             };
             // Never the time at which the worker got to this batch. That one
             // follows the outputs, and they would then follow themselves.
-            if self.per_image {
-                if let Some((tick, period)) = self.generated.first_tick(device)? {
-                    steady.first_tick(tick, period, finish.seen);
-                } else {
-                    steady.observe_first(
-                        outputs,
-                        release::time(self.arrival),
-                        finish.seen,
-                        watched.end(self.source),
-                    );
-                }
+            if let Some(tick) = self.generated.first_tick(device, trace)? {
+                tick.observe(steady, finish.seen);
+            } else if self.per_image {
+                steady.observe_first(
+                    outputs,
+                    release::time(self.arrival),
+                    finish.seen,
+                    watched.end(self.source),
+                );
             } else {
                 match finish.seen.or_else(|| watched.end(self.source)) {
                     Some(at) => steady.finished(at),
@@ -412,12 +413,15 @@ impl Plan {
         batch: &Batch,
         display: &mut Display,
         watched: &Watched,
+        trace: Option<&Trace>,
     ) -> Result<Outcome> {
         let span = Duration::from_nanos(batch.span_ns);
         let finish = if self.count > 0 {
             let Some(finish) = self.wait(device, span * 4)? else {
                 return Ok(Outcome::RealOnly);
             };
+            // Target FPS never uses the diagnostic sample for scheduling.
+            self.generated.first_tick(device, trace)?;
             finish
         } else {
             Finish::default()

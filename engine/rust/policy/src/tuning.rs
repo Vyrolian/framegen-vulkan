@@ -96,6 +96,7 @@ macro_rules! rules {
 }
 
 rules! {
+    IntervalSource => ("pacing_interval_source", 0, 1, 0),
     HitchFilter => ("pacing_hitch_filter", 0, 8, 2),
     Fallback => ("pacing_fallback_history", 0, 32, 4),
     Smooth => ("pacing_smoothing", 0, 10, 10),
@@ -111,6 +112,7 @@ rules! {
     IdleShare => ("pacing_idle_share", 2, 32, 12),
     SpreadFloor => ("pacing_spread_floor", 0, 20, 2),
     OwnWait => ("pacing_learn_game_wait", 0, 1, 1),
+    ReflexPredict => ("pacing_reflex_predict", 0, 1, 1),
     ReflexLimit => ("pacing_reflex_limit", 0, 1, 1),
     Cutoff => ("pacing_wake_cutoff", 0, 16, 16),
     LeadGain => ("pacing_wake_advance", 0, 10, 10),

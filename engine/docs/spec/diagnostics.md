@@ -8,7 +8,7 @@ Everything goes to standard error with the prefix `framegen-vulkan:`. At the sta
 
 On HDR10 the first direct request can report `path=packed-capable` when lower images allow packed storage. The generator's attachment reports `packed_output=true` when it actually selects that output format. Compatibility mode can use packed private outputs without requesting any extra screen images.
 
-The attachment field `g1_timestamps=true` means the generator has queries for [timing the first generated image](rate.md#usual-gap-between-frames). Only eligible fixed 3× to 5× batches in IMMEDIATE or MAILBOX use them. The field reports availability at setup, independent of diagnostics recording.
+The attachment reports whether GPU timestamps are available for [fixed spacing](rate.md#usual-gap-between-frames) with the default G1 clock at 3×–5× (`g1_timestamps`) or the optional Real clock at 2×–5× (`real_timestamps`). `generation_gpu_trace` reports paired timing availability independently. Default 2× uses the worker’s observation of G1 even with paired tracing enabled.
 
 The first packet sent to the output worker reports the compute transfer format, dimensions and byte count if it uses a transfer buffer. During a resize, the layer skips empty output and generation summaries for unused swapchains. Retirement checks and error reporting still run.
 
@@ -33,10 +33,13 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 | `output` | Source entry and admission times, scheduled slot, display time, copy begin, return of the acquire, return of the copy submission, begin and end of the present call, result, whether feedback was asked for, `application_mode` and `output_mode` as Vulkan present mode numbers, and the number of skipped generated images on the real output |
 | `presented` | Time on screen, clock, refresh period, flags, sequence number |
 | `discarded` | The compositor never showed it |
+| `generation-gpu` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, the source copy and G1 completion ticks, tick period, generated count and worker readiness time |
 | `copy-gpu`, `calibration` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, GPU ticks of each measured copy and, when supported, pairs of GPU and host time |
 | `surface-end` | Feedback that was still missing at the end |
 
-`context` counts swapchains in the process. `source` and `ordinal` name the output, `generated` tells its kind. All times are `CLOCK_MONOTONIC` in nanoseconds, zero if unknown.
+`context` counts swapchains in the process. `source` and `ordinal` name the output, `generated` tells its kind. Host times are `CLOCK_MONOTONIC` in nanoseconds, zero if unknown.
+
+Join `generation-gpu` to `source` by `context` and `source`. The GPU writes `source_copy_end_ticks` after copying the application image and `g1_end_ticks` after generating the first image, including a direct image. Subtract the ticks before multiplying by `period_ns`. Use `calibration` to map either timestamp to the host clock. `worker_ready_ns` is when the worker checked the completed work, which may be later than GPU completion. For a batch waiting for all outputs this is the batch observation. `count` is the number requested from the generator. Empty batches, timeouts, missing queries and unsupported paths can leave gaps. Live readings alone do not enable these queries.
 
 On the mixed producer, `entered_ns` marks entry to the game's present before the layer waits for an output set. The existing `arrival_ns` is sampled after [admission](frame.md#admission). Their difference includes any wait and the initial bookkeeping of the call. Use `entered_ns` for the game's present cadence when available. In watch mode both times refer to the first observed present of the group.
 

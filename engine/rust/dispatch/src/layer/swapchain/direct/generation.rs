@@ -330,9 +330,13 @@ pub(super) struct Generated {
 
 impl Generated {
     /// Called only after the timeline reached the first output of this set.
-    pub fn first_tick(&self, device: &ash::Device) -> Result<Option<(u64, f32)>> {
+    pub fn first_tick(
+        &self,
+        device: &ash::Device,
+        trace: Option<&Trace>,
+    ) -> Result<Option<cadence::Tick>> {
         match self.stamp {
-            Some(stamp) => stamp.read(device),
+            Some(stamp) => stamp.read(device, trace, self.outputs.count),
             None => Ok(None),
         }
     }
@@ -435,13 +439,20 @@ impl Generator {
             self.converted_images(factory, color.format, extent)?;
         }
         self.source_commands(factory)?;
-        if let Some(period) = setup.cadence_period.filter(|_| {
-            factory.families.caller
-                && resources.target == 0
-                && self.capacity > 1
-                && setup.tuning().cadence_history != 0
-        }) {
-            self.stamps = match cadence::record(factory, &mut self.handles, self.sets, period) {
+        let clock = cadence::Clock::select(setup.tuning(), self.capacity, resources.target);
+        let split = setup.live() && Trace::log_gpu();
+        if let Some(period) = setup
+            .cadence_period
+            .filter(|_| factory.families.caller && self.capacity > 0 && (clock.is_some() || split))
+        {
+            self.stamps = match cadence::record(
+                factory,
+                &mut self.handles,
+                self.sets,
+                period,
+                clock,
+                split,
+            ) {
                 Ok(stamps) => stamps,
                 Err(vk::Result::ERROR_DEVICE_LOST) => return Err(vk::Result::ERROR_DEVICE_LOST),
                 Err(_) => Vec::new(),
@@ -632,12 +643,15 @@ impl Generator {
             // SAFETY: the same exchange owns the ordinary private destinations.
             unsafe { backend::attach(&request, options) }
         })?;
-        log!("framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={} packed_output={} g1_timestamps={}",
+        let clock = self.stamps.first().and_then(|s| s.clock);
+        log!("framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={} packed_output={} g1_timestamps={} real_timestamps={} generation_gpu_trace={}",
             color.encoding,
             fp16,
             matches!(options.algorithm, Algorithm::Lossless(_)),
             if factory.families.caller { "caller" } else { "private" },
-            factory.private.copies(), self.packed_output, !self.stamps.is_empty());
+            factory.private.copies(), self.packed_output, clock == Some(cadence::Clock::G1),
+            clock == Some(cadence::Clock::Real),
+            self.stamps.first().is_some_and(|s| s.split));
         if self.first.is_some() {
             log!(
                 "framegen-vulkan: first-direct backend={} conversion={} capacity={}",
@@ -675,11 +689,11 @@ impl Generator {
         let set = caller.as_ref().map_or(0, |c| c.set);
         let slot = caller.as_ref().map_or(index, |c| c.set);
         let queue = caller.as_ref().map(|c| c.queue);
-        self.first_stamp = self
-            .stamps
-            .get(set)
-            .copied()
-            .filter(|_| count > 1 && caller.as_ref().is_some_and(|c| c.time_first));
+        self.first_stamp = caller.as_ref().and_then(|c| {
+            self.stamps
+                .get(set)?
+                .for_batch(count, c.time_first && count == self.capacity, c.trace)
+        });
         self.record_source(&owner.device, slot, index, source, extent)?;
         let status = if fault == Some(Interrupt::SourceAllocation) {
             vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
@@ -792,6 +806,9 @@ impl Generator {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
             copy::source(d, slot.command, source, targets, extent);
+            if let Some(stamp) = self.first_stamp {
+                stamp.copied(d, slot.command);
+            }
             d.end_command_buffer(slot.command)
         }
     }
@@ -868,7 +885,7 @@ impl Generator {
                     plan,
                     set,
                     first,
-                    self.first_stamp.map(|s| s.command),
+                    self.first_stamp.and_then(cadence::Stamp::command),
                 ),
             }
         };

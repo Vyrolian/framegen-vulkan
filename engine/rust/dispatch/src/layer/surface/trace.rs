@@ -213,6 +213,14 @@ enum Record {
         ticks: [u64; 2],
         period: f32,
     },
+    Generation {
+        context: u64,
+        source: u64,
+        count: usize,
+        ticks: [u64; 2],
+        period: f32,
+        ready: u64,
+    },
     Calibration {
         context: u64,
         ticks: u64,
@@ -257,6 +265,8 @@ impl Record {
             Self::Output(t, ..) | Self::Presented(t, ..) | Self::Discarded(t) => t,
             Self::Gpu { context, ordinal, ticks: [begin, end], period } => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} ordinal={ordinal} event=copy-gpu begin_ticks={begin} end_ticks={end} period_ns={period}"),
+            Self::Generation { context, source, count, ticks: [copy, first], period, ready } => return writeln!(file,
+                "framegen-vulkan: Rust pacing context={context} source={source} event=generation-gpu count={count} source_copy_end_ticks={copy} g1_end_ticks={first} period_ns={period} worker_ready_ns={ready}"),
             Self::Source(Tag { context, source, .. }, chain, id, entered) => return writeln!(file,
                 "framegen-vulkan: Rust pacing context={context} source={source} event=source reflex_id={id} chain={} entered_ns={entered}", chain_key(chain)),
             Self::Wait(Tag { context, source, .. }, Wait { ready, first, dry, returned, release, slept, behind, end }) => return writeln!(file,
@@ -564,6 +574,25 @@ impl Trace {
         });
     }
 
+    pub(in crate::layer) fn generation_gpu(
+        &self,
+        count: usize,
+        ticks: [u64; 2],
+        period: f32,
+        ready: u64,
+    ) {
+        if self.log_gpu {
+            self.record(Record::Generation {
+                context: self.context,
+                source: self.source,
+                count,
+                ticks,
+                period,
+                ready,
+            });
+        }
+    }
+
     pub(in crate::layer) fn calibration(&self, [ticks, host]: [u64; 2], deviation: u64) {
         self.record(Record::Calibration {
             context: self.context,
@@ -649,6 +678,25 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_gpu_pairs_both_device_ticks_with_the_source_and_worker_clock() {
+        let mut line = Vec::new();
+        Record::Generation {
+            context: 7,
+            source: 42,
+            count: 1,
+            ticks: [9_000_000_000, 9_000_004_000],
+            period: 0.5,
+            ready: 123456,
+        }
+        .write(&mut line)
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(line).unwrap(),
+            "framegen-vulkan: Rust pacing context=7 source=42 event=generation-gpu count=1 source_copy_end_ticks=9000000000 g1_end_ticks=9000004000 period_ns=0.5 worker_ready_ns=123456\n"
+        );
+    }
 
     #[test]
     fn reflex_wakes_link_to_sleep_and_simulation_without_logging_handles() {
