@@ -16,6 +16,70 @@ fn on_time(at: Instant) -> Option<Last> {
 }
 
 #[test]
+fn repeated_late_generated_frames_stop_squeezing_the_next_gap() {
+    use fgvk_policy::{
+        resample::{Batch, Display, Ready, Tail},
+        Plan, Time,
+    };
+    const STEP: u64 = 6_250_000;
+    const FIRST: u64 = 1_000_000;
+    const LATE: u64 = 1_750_000;
+    let start = Instant::now();
+    let instant = |t: Time| start + Duration::from_nanos(t.ns());
+    for (count, delayed) in [(3, 1), (4, 2), (5, 1), (5, 2), (5, 3)] {
+        for exact in [false, true] {
+            let batch = Batch {
+                samples: Plan::fixed(count - 1).unwrap(),
+                real: true,
+                exact,
+                span_ns: count as u64 * STEP,
+                step_ns: STEP,
+                ..Default::default()
+            };
+            let mut display = Display::default();
+            let mut previous = None;
+            // Run past several of the longest spare-time windows. At 3×
+            // G1 finishes at +1 ms and G2 at +9 ms. The real is on time.
+            for frame in 0..512 {
+                let arrival = Time::from_ns(1_000_000_000 + frame * batch.span_ns);
+                let first = arrival + FIRST;
+                let ready = Ready {
+                    arrival,
+                    now: first,
+                    finished: Some(first),
+                    fifo: false,
+                };
+                let times = display.times(ready, &batch);
+                let mut slots = Slots::exact(times.map(instant));
+                let mut tail = Tail::default();
+                let mut sent = first;
+                for (i, &due) in times.iter().enumerate().take(count) {
+                    let slot = slots.target(i, previous);
+                    let mut at = slot;
+                    if i == delayed {
+                        let signal = first + i as u64 * STEP + LATE;
+                        tail.observe(due, signal);
+                        at = at.max(instant(signal));
+                    }
+                    if frame >= 2 {
+                        assert_eq!(at, instant(first + LATE + i as u64 * STEP));
+                        if frame > 2 || i > 0 {
+                            assert_eq!(
+                                at.duration_since(previous.unwrap()).as_nanos(),
+                                STEP as u128
+                            );
+                        }
+                    }
+                    previous = Some(at);
+                    sent = Time::from_ns(at.duration_since(start).as_nanos() as u64);
+                }
+                display.sent_with_tail(sent, STEP, tail);
+            }
+        }
+    }
+}
+
+#[test]
 fn direct_four_shares_the_saved_time_and_never_anticipates_the_first_image() {
     let last = Instant::now();
     let at = |us| last + Duration::from_micros(us);

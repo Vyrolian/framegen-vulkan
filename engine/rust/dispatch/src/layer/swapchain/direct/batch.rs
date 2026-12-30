@@ -24,7 +24,7 @@ use crate::{
 use ash::vk::{self, Result as Status};
 use fgvk_policy::{
     lateness::Lateness,
-    resample::{Batch, Display},
+    resample::{Batch, Display, Tail},
     steady::Steady,
 };
 use std::{
@@ -215,6 +215,7 @@ impl Group {
             slots.center(generated, self.calls.difference().max(0));
         }
         let placed = written.real.is_some();
+        let mut tail = Tail::default();
         for index in 0..outputs {
             if index >= show.generated && index < generated {
                 continue;
@@ -271,10 +272,14 @@ impl Group {
                 self.operation = "readiness";
                 let plan = frame.ok_or(FAILED)?;
                 let next = index + 1;
-                let progress =
+                let (progress, seen) =
                     plan.next_image(&self.direct.owner.device, &self.watched, next, deadline)?;
+                if let (Some(at), Some(slots)) = (seen, &show.slots) {
+                    tail.observe(release::time(slots.last(next + 1)), at);
+                }
                 let skipped = show.advance(next, progress);
                 if skipped > 0 {
+                    tail = Tail::default();
                     self.steady.interrupt();
                     if let Some(trace) = &mut self.direct.trace {
                         trace.skipped(skipped, Skip::Readiness);
@@ -287,18 +292,18 @@ impl Group {
             live.delivered(show.generated);
         }
         if frame.is_some() {
-            self.note_display(show.resampled, outputs);
+            self.note_display(show.resampled, outputs, tail);
         }
         Ok(show.generated)
     }
 
     /// Where the next batch at a target rate continues.
-    fn note_display(&mut self, resampled: Option<Batch>, outputs: usize) {
+    fn note_display(&mut self, resampled: Option<Batch>, outputs: usize, tail: Tail) {
         let Some(at) = self.previous.map(|p| release::time(p.left)) else {
             return;
         };
         match resampled {
-            Some(batch) if outputs > 0 => self.display.sent(at, batch.step_ns),
+            Some(batch) if outputs > 0 => self.display.sent_with_tail(at, batch.step_ns, tail),
             Some(_) => {}
             None => self.display.shown(at),
         }

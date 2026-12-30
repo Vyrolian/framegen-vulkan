@@ -384,6 +384,24 @@ const BRIEF: u8 = 4;
 /// The longest window. What happens again within it is no hitch.
 const RECUR: u8 = WINDOW << CALM;
 
+/// Readiness of G2 and later images relative to their own slots. Only a
+/// completed wait dates an image. An already signalled image has no sample.
+#[derive(Default)]
+pub struct Tail {
+    spare: Option<u64>,
+    late: u64,
+}
+
+impl Tail {
+    pub fn observe(&mut self, slot: Time, ready: Time) {
+        let spare = slot.since(ready);
+        self.spare = Some(self.spare.map_or(spare, |old| old.min(spare)));
+        // Several late images can have the same cause. Count the largest
+        // shortfall once, even when every image in this batch missed.
+        self.late = self.late.max(ready.since(slot));
+    }
+}
+
 /// Display times on the output worker.
 #[derive(Default)]
 pub struct Display {
@@ -403,6 +421,9 @@ pub struct Display {
     hitch: Option<u8>,
     /// From the arrival of a source to its finished batch.
     work: Option<u64>,
+    /// One missed later image needs confirmation from a different batch.
+    /// Remaining source intervals and the size of the miss.
+    pending: Option<(u8, u64)>,
 }
 
 /// One batch as the worker finds it.
@@ -435,10 +456,19 @@ impl Display {
             }
         };
         self.work = Some(work);
+        self.pending = self
+            .pending
+            .and_then(|(left, late)| left.checked_sub(1).map(|left| (left, late)));
         self.rest = self.rest.saturating_sub(1);
         if planned < ready {
             self.excess = 0;
-            self.moved(ready.since(planned));
+            let by = ready.since(planned);
+            // A slightly slower source can move G1 every batch. It can
+            // still leave the same later image short of time each time.
+            if by > step / 2 {
+                self.pending = None;
+            }
+            self.moved(by);
         }
         // The delay must cover the least favourable batch. Shorten it only
         // by what a whole window had to spare.
@@ -491,6 +521,7 @@ impl Display {
 
     /// Real frames alone are catching up. Measure what is left at once.
     pub fn catch_up(&mut self) {
+        self.pending = None;
         self.seen = WINDOW - BRIEF;
         self.calm = 0;
         self.spare = None;
@@ -535,12 +566,33 @@ impl Display {
 
     /// When the last output really left. Blocked output moves the grid.
     pub fn sent(&mut self, at: Time, step: u64) {
-        if let Some(slot) = &mut self.slot {
-            if at > *slot + step / 2 {
-                let by = at.since(*slot);
-                *slot = at;
-                self.moved(by);
-            }
+        self.sent_with_tail(at, step, Tail::default());
+    }
+
+    /// A later generated image can miss its slot even when the real frame
+    /// leaves on time. Keep that image's margin in the same window as G1's.
+    pub fn sent_with_tail(&mut self, at: Time, step: u64, tail: Tail) {
+        let Some(slot) = self.slot else { return };
+        if at.since(slot) > step / 2 {
+            self.pending = None;
+            self.slot = Some(at);
+            self.moved(at.since(slot));
+            return;
+        }
+        let Some(spare) = tail.spare else { return };
+        self.spare = Some(self.spare.map_or(spare, |old| old.min(spare)));
+        self.excess = self.excess.min(spare);
+        if tail.late == 0 {
+            return;
+        }
+        if let Some((_, previous)) = self.pending.take() {
+            // Shift only subsequent batches. A single outlier cannot set
+            // the delay, and large stalls already move the real above.
+            let by = previous.min(tail.late).min(step / 2);
+            self.slot = Some(slot + by);
+            self.moved(by);
+        } else {
+            self.pending = Some((WINDOW, tail.late));
         }
     }
 }

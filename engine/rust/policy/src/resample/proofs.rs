@@ -50,6 +50,34 @@ fn any_display() -> Display {
         rest: any_up_to(RECUR.into()) as u8,
         hitch: kani::any::<bool>().then(|| any_up_to(CALM.into()) as u8),
         work: kani::any::<bool>().then(|| any_time().ns()),
+        pending: kani::any::<bool>().then(|| (any_up_to(WINDOW.into()) as u8, any_time().ns())),
+    }
+}
+
+/// Several misses in one batch cannot stack or confirm each other. When
+/// the real frame is already late, its actual departure wins exactly once.
+#[kani::proof]
+#[kani::solver(kissat)]
+fn tail_correction_needs_two_batches_and_is_bounded() {
+    let mut display = any_display();
+    let (slot, sent) = (any_time(), any_time());
+    let step = any_between(1_000_000, PAUSE as i64) as u64;
+    display.slot = Some(slot);
+    let pending = display.pending;
+    let (s1, t1, s2, t2) = (any_time(), any_time(), any_time(), any_time());
+    let mut tail = Tail::default();
+    tail.observe(s1, t1);
+    tail.observe(s2, t2);
+    display.sent_with_tail(sent, step, tail);
+    let next = display.slot.unwrap();
+    if sent.since(slot) > step / 2 {
+        assert_eq!(next, sent);
+        assert!(display.pending.is_none());
+    } else {
+        let late = t1.since(s1).max(t2.since(s2));
+        let previous = pending.map_or(0, |(_, by)| by);
+        assert_eq!(next, slot + late.min(previous).min(step / 2));
+        assert!(next >= slot && next.since(slot) <= step / 2);
     }
 }
 

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Vyrolian
 //! Runs simulated games through the grid and the display clock.
 use fgvk_policy::{
-    resample::{Batch, Display, Grid, Limits, Ready},
+    resample::{Batch, Display, Grid, Limits, Ready, Tail},
     Plan, Time,
 };
 
@@ -10,7 +10,91 @@ fn at(ns: u64) -> Time {
     Time::from_ns(ns)
 }
 
+#[test]
+fn only_recurring_late_images_add_margin_and_surplus_returns() {
+    let step = 6_250_000;
+    let batch = Batch {
+        samples: Plan::fixed(3).unwrap(),
+        step_ns: step,
+        span_ns: 4 * step,
+        real: true,
+        ..Batch::default()
+    };
+    for (second, restart, expected) in [
+        (1, false, 1_750_000),
+        (16, false, 1_750_000),
+        (17, false, 0),
+        (1, true, 0),
+    ] {
+        let mut display = Display::default();
+        for i in 0..96 {
+            let arrival = at(1_000_000_000 + i * batch.span_ns);
+            let now = arrival + 1_000_000;
+            let ready = Ready {
+                arrival,
+                now,
+                finished: Some(now),
+                fifo: false,
+            };
+            let times = display.times(
+                ready,
+                &Batch {
+                    restart: restart && i == second,
+                    ..batch
+                },
+            );
+            let mut tail = Tail::default();
+            if i == 0 || i == second {
+                // Two late outputs of one source count once. The second
+                // source misses by less, so it only confirms the smaller delay.
+                let miss = if i == 0 { 2_500_000 } else { 1_750_000 };
+                tail.observe(times[1], times[1] + miss);
+                tail.observe(times[2], times[2] + 1_000_000);
+            }
+            if i <= second {
+                assert_eq!(times[0], now);
+            } else if i == second + 1 {
+                assert_eq!(times[0], now + expected);
+            } else if i == 95 {
+                assert!(times[0].since(now) <= (step / 8).min(expected));
+            }
+            display.sent_with_tail(times[3], step, tail);
+        }
+    }
+}
+
 const MS: f64 = 1e6;
+
+#[test]
+fn small_source_drift_cannot_hide_a_late_second_image() {
+    let (step, drift) = (6_250_000, 20_000);
+    let batch = Batch {
+        samples: Plan::fixed(2).unwrap(),
+        step_ns: step,
+        span_ns: 3 * step + drift,
+        real: true,
+        ..Batch::default()
+    };
+    let mut display = Display::default();
+    for i in 0..256 {
+        let arrival = at(1_000_000_000 + i * batch.span_ns);
+        let first = arrival + 1_000_000;
+        let second = arrival + 9_000_000;
+        let ready = Ready {
+            arrival,
+            now: first,
+            finished: Some(first),
+            fifo: false,
+        };
+        let times = display.times(ready, &batch);
+        if i >= 2 {
+            assert!(times[1].ns().abs_diff(second.ns()) <= 3 * drift);
+        }
+        let mut tail = Tail::default();
+        tail.observe(times[1], second);
+        display.sent_with_tail(times[2], step, tail);
+    }
+}
 
 #[derive(Default)]
 struct Run {

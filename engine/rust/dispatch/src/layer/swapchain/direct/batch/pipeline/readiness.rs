@@ -34,16 +34,18 @@ fn progress(
     value: u64,
     end: u64,
     wait: impl FnOnce() -> Result<bool>,
-    observed_end: impl FnOnce(),
+    observed: impl FnOnce(bool),
 ) -> Result<Progress> {
     if reached >= end {
         return Ok(Progress::Complete);
     }
-    if reached < value && !wait()? {
-        return Ok(Progress::Timeout);
+    if reached < value {
+        if !wait()? {
+            return Ok(Progress::Timeout);
+        }
+        observed(value == end);
     }
     if value == end {
-        observed_end();
         Ok(Progress::Complete)
     } else {
         Ok(Progress::Next)
@@ -279,15 +281,16 @@ impl Plan {
         watched: &Watched,
         index: usize,
         deadline: Instant,
-    ) -> Result<Progress> {
+    ) -> Result<(Progress, Option<Time>)> {
         if watched.source >= self.source {
-            return Ok(Progress::Complete);
+            return Ok((Progress::Complete, None));
         }
         let end = self.generated.ready()?;
         let value = self.generated.output(index)?;
         // SAFETY: the packet keeps the submitted generator timeline alive.
         let reached = unsafe { device.get_semaphore_counter_value(self.generated.timeline)? };
-        progress(
+        let mut seen = None;
+        let status = progress(
             reached,
             value,
             end,
@@ -295,8 +298,19 @@ impl Plan {
                 let left = deadline.saturating_duration_since(Instant::now());
                 self.wait_value(device, value, left)
             },
-            || self.token.gpu.batch_end(self.source, release::now()),
-        )
+            |last| {
+                if last || self.resampled.is_some() {
+                    let at = release::now();
+                    if last {
+                        self.token.gpu.batch_end(self.source, at);
+                    }
+                    if self.resampled.is_some() {
+                        seen = Some(at);
+                    }
+                }
+            },
+        )?;
+        Ok((status, seen))
     }
 
     /// Whether the next batch has finished as well.
@@ -471,7 +485,7 @@ mod tests {
                     reached = value;
                     Ok(true)
                 },
-                || ends += 1,
+                |last| ends += usize::from(last),
             );
             let expected = if value == 14 {
                 Progress::Timeout
@@ -498,28 +512,31 @@ mod tests {
                     assert_eq!(reached, 11);
                     Ok(true)
                 },
-                || ends += 1,
+                |last| {
+                    assert_eq!(reached, 11);
+                    ends += usize::from(last);
+                },
             );
             assert_eq!(result, Ok(Progress::Next));
         }
         for value in [12, 13] {
             assert_eq!(
-                progress(13, value, 13, || unreachable!(), || ends += 1),
+                progress(13, value, 13, || unreachable!(), |_| unreachable!()),
                 Ok(Progress::Complete)
             );
             assert_eq!(
-                progress(11, value, 13, || Ok(false), || ends += 1),
+                progress(11, value, 13, || Ok(false), |_| unreachable!()),
                 Ok(Progress::Timeout)
             );
             let lost = || Err(Status::ERROR_DEVICE_LOST);
             assert_eq!(
-                progress(11, value, 13, lost, || ends += 1),
+                progress(11, value, 13, lost, |_| unreachable!()),
                 Err(Status::ERROR_DEVICE_LOST)
             );
         }
         assert_eq!(ends, 0);
         assert_eq!(
-            progress(12, 13, 13, || Ok(true), || ends += 1),
+            progress(12, 13, 13, || Ok(true), |last| ends += usize::from(last)),
             Ok(Progress::Complete)
         );
         assert_eq!(ends, 1);

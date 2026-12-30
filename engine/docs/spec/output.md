@@ -80,7 +80,7 @@ Let `span` be the length of the source interval.
 
 `Display` keeps the outputs of a target rate on one even row of slots, `step` apart. It adds just enough delay for the least favourable batch, and removes what a whole window did not need.
 
-State: `slot` (the last output's time, none at first), `spare` (the least slack in this window), `seen` (batches in this window), `calm` (0 to 3), `excess` (delay still to be removed), `work` (time from arrival to finished images). For [hitches with VSync](#hitches-with-vsync) also `raised`, `added`, `rest` and `hitch`.
+State: `slot` (the clock's reference for the last output, none at first), `spare` (the least slack in this window), `seen` (batches in this window), `calm` (0 to 3), `excess` (delay still to be removed), `work` (time from arrival to finished images), and `pending` (a later image's unconfirmed miss). For [hitches with VSync](#hitches-with-vsync) also `raised`, `added`, `rest` and `hitch`.
 
 ```text
 work     = finished ⊖ arrival     use observed first readiness when scheduling from it, else observed batch end, else now
@@ -122,6 +122,14 @@ Further events:
 - **Catch up**: set `seen = 12`, `calm = 0` and forget `spare`, so that a new measurement is complete after four batches.
 - **After the batch** with outputs: if the last output really left more than `step / 2` after its slot, the slot becomes that time, and `moved` gets the difference.
 - **The real frame was shown without its plan**: reset everything and set the slot to the time when it left.
+
+### Later generated images
+
+With [per-image waits](#waiting-for-the-gpu), G1 can be early while G2, G3 or G4 misses its slot. Only a successful wait on a previously unreached value dates an image. Ignore images already finished when checked. A timeout discards the batch's later-image observations. Only the final generation signal can still date the batch end for the GPU predictor.
+
+If the last departure moved the clock, that adjustment takes precedence. Otherwise use the least time from an observed completion to its scheduled slot, floored at zero, to limit both `spare` and any remaining `excess`. Count the largest miss of the batch once. One miss starts a 16-batch confirmation period. If another batch misses within that period, advance the clock's reference time by the smaller miss, at most half a step. Only subsequent batches move later. Applying the correction, moving the clock by more than half a step, restarting or catching up clears the pending miss. Small shifts of G1 can occur every batch with a slightly slower source and still leave a later image short of time. The usual window gives back delay when the later images no longer need it.
+
+At 160 FPS, G1 ready at 1 ms and G2 at 9 ms would leave only 4.5 ms between G2 and the real frame. After two such batches the first slot moves to 2.75 ms, so G2 and the real frame can leave at 9 and 15.25 ms. All three gaps are then 6.25 ms.
 
 The longer window of an `exact` source keeps the delay that an occasional long interval needs. Finding it again would cost an uneven output each time.
 
