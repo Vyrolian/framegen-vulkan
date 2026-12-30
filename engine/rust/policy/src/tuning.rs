@@ -4,6 +4,9 @@
 //! Only the selected profile supplies values. No clocks or driver calls here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tuning {
+    pub cadence_history: u8,
+    /// Zero disables midpoint correction.
+    pub midpoint_history: u8,
     pub early_wake: bool,
     pub late_grace: bool,
     pub history: u8,
@@ -12,25 +15,52 @@ pub struct Tuning {
 
 impl Tuning {
     pub const DEFAULT: Self = Self {
+        cadence_history: Self::MAX_SAMPLES,
+        midpoint_history: Self::MAX_SAMPLES,
         early_wake: true,
         late_grace: true,
         history: 8,
         headroom: 8,
     };
+    pub const MAX_SAMPLES: u8 = 4;
     pub const MAX_HISTORY: u8 = 8;
     pub const MAX_HEADROOM: u8 = 20;
 
     pub fn read(flag: impl Fn(&str) -> Option<bool>, number: impl Fn(&str) -> Option<i64>) -> Self {
         let defaults = Self::DEFAULT;
+        let bounded = |key: &str, min: u8, max: u8, default: u8| {
+            number(key)
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| (min..=max).contains(n))
+                .unwrap_or(default)
+        };
         Self {
+            cadence_history: bounded(
+                "cadence_history",
+                1,
+                Self::MAX_SAMPLES,
+                defaults.cadence_history,
+            ),
+            midpoint_history: bounded(
+                "midpoint_history",
+                0,
+                Self::MAX_SAMPLES,
+                defaults.midpoint_history,
+            ),
             early_wake: flag("target_early_wake").unwrap_or(defaults.early_wake),
             late_grace: flag("target_late_grace").unwrap_or(defaults.late_grace),
-            history: number("target_wake_history")
-                .filter(|n| (1..=i64::from(Self::MAX_HISTORY)).contains(n))
-                .map_or(defaults.history, |n| n as u8),
-            headroom: number("target_reflex_headroom")
-                .filter(|n| (0..=i64::from(Self::MAX_HEADROOM)).contains(n))
-                .map_or(defaults.headroom, |n| n as u8),
+            history: bounded(
+                "target_wake_history",
+                1,
+                Self::MAX_HISTORY,
+                defaults.history,
+            ),
+            headroom: bounded(
+                "target_reflex_headroom",
+                0,
+                Self::MAX_HEADROOM,
+                defaults.headroom,
+            ),
         }
     }
 }

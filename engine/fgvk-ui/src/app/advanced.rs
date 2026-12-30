@@ -160,14 +160,7 @@ impl App {
         }
 
         let mut copies = profile.compatibility;
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Generated frames");
-            ui.selectable_value(&mut copies, true, "Copy")
-                .on_hover_text("Copy each generated frame into a display image.");
-            ui.selectable_value(&mut copies, false, "Direct").on_hover_text(
-                "Draw the first generated frame into an available display image. Later frames and unsupported paths still use copies.",
-            );
-        });
+        generated_options(ui, &mut copies);
         if copies != profile.compatibility {
             let result = self.config.set_compatibility(&profile.key, copies);
             self.report(result);
@@ -267,7 +260,6 @@ impl App {
         self.buffer_options(ui, profile, card, route, queue, active(4));
         ui.add_space(6.);
         ui.separator();
-        section(ui, "Target FPS pacing");
         let mut tuning = profile.tuning;
         tuning_controls(ui, &mut tuning);
         if tuning != profile.tuning {
@@ -321,32 +313,73 @@ impl App {
     }
 }
 
+fn generated_options(ui: &mut Ui, copies: &mut bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Generated frames");
+        ui.selectable_value(copies, false, "Direct").on_hover_text(
+            "Draw the first generated frame into an available display image. Later frames and unsupported paths still use copies.",
+        );
+        ui.selectable_value(copies, true, "Copy")
+            .on_hover_text("Copy each generated frame into a display image.");
+    });
+}
+
+fn history_control(ui: &mut Ui, label: &str, selected: &mut u8, min: u8, max: u8) {
+    let choice = |n| match n {
+        0 => "Off".to_owned(),
+        1 => "1 frame".to_owned(),
+        _ => format!("{n} frames"),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        ComboBox::from_id_salt(label)
+            .width(92.)
+            .selected_text(choice(*selected))
+            .show_ui(ui, |ui| {
+                for n in (min..=max).rev() {
+                    ui.selectable_value(selected, n, choice(n));
+                }
+            });
+    });
+}
+
 fn tuning_controls(ui: &mut Ui, t: &mut Tuning) {
+    section(ui, "General pacing");
+    hint(
+        ui,
+        "Fixed 2×–5×. Shorter histories react faster to changes and can amplify jitter.",
+    );
+    history_control(
+        ui,
+        "Frame interval history",
+        &mut t.cadence_history,
+        1,
+        Tuning::MAX_SAMPLES,
+    );
+    history_control(
+        ui,
+        "Midpoint correction",
+        &mut t.midpoint_history,
+        0,
+        Tuning::MAX_SAMPLES,
+    );
+    hint(ui, "Midpoint correction uses recent present times to center generated frames between real frames.");
+    ui.add_space(6.);
+    section(ui, "Target FPS pacing");
     hint(
         ui,
         "Wake adjustments need Reflex timing, no game FPS cap and VSync off.",
     );
-    ui.checkbox(&mut t.early_wake, "Wake early")
-        .on_hover_text("Allow time for the game to begin simulation after a long wait.");
-    ui.checkbox(&mut t.late_grace, "Accept slightly late wakes")
-        .on_hover_text("Extend the normal cutoff when recent simulation starts left enough room.");
+    ui.checkbox(&mut t.early_wake, "Compensate for simulation start delay")
+        .on_hover_text("After a missed slot, shorten a long wait by part of the measured delay between releasing the game and starting simulation.");
+    ui.checkbox(&mut t.late_grace, "Allow extra time for late wakes")
+        .on_hover_text("If the game wakes just past the cutoff and can still start simulation in time, let it start now instead of waiting a whole slot.");
     ui.add_enabled_ui(t.early_wake || t.late_grace, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Wake history");
-            ComboBox::from_id_salt("history")
-                .width(52.)
-                .selected_text(t.history.to_string())
-                .show_ui(ui, |ui| {
-                    for n in 1..=Tuning::MAX_HISTORY {
-                        ui.selectable_value(&mut t.history, n, n.to_string());
-                    }
-                });
-            ui.label("frames");
-        });
+        history_control(ui, "Wake history", &mut t.history, 1, Tuning::MAX_HISTORY);
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Reflex headroom").on_hover_text(
-            "Raises the driver’s FPS cap so it can wake the game before FGVK’s slot. The display target stays the same.",
+            "Relaxes the NVIDIA driver cap while Reflex is active. The display target stays the same. Zero keeps the cap at the requested rate.",
         );
         ComboBox::from_id_salt("headroom")
             .width(62.)
@@ -388,6 +421,9 @@ mod tests {
                     let mut queue = CopyQueue::Auto;
                     let mut output = Output::Auto;
                     let mut t = Tuning::DEFAULT;
+                    let mut copies = false;
+                    generated_options(ui, &mut copies);
+                    assert!(!copies);
                     heading(ui, "Frame copy queue", Some("Encode"), true);
                     copy_options(ui, &mut queue, encode);
                     output_options(ui, &mut output);
@@ -408,6 +444,13 @@ mod tests {
                         _ => None,
                     })
                     .collect();
+                let position = |name| labels.iter().position(|&s| s == name).unwrap();
+                assert!(position("Direct") < position("Copy"));
+                assert!(position("General pacing") < position("Target FPS pacing"));
+                assert!(
+                    labels.contains(&"Frame interval history")
+                        && labels.contains(&"Midpoint correction")
+                );
                 assert_eq!(labels.contains(&"Encode"), encode);
                 assert!(
                     labels.contains(&"DMA-BUF") && labels.contains(&"Reset pacing to defaults")

@@ -3,6 +3,26 @@
 use fgvk_policy::lateness::Lateness;
 
 #[test]
+fn a_shorter_window_tracks_each_kind_and_zero_disables_correction() {
+    for samples in 0..=4 {
+        let mut calls = Lateness::with_history(samples);
+        for n in 0..12i64 {
+            calls.left(true, (200 + 2 * n) as u64);
+            for _ in 0..3 {
+                calls.left(false, 100);
+            }
+            let count = (n + 1).min(i64::from(samples));
+            let expected = if count == 0 {
+                0
+            } else {
+                100 + 2 * n + 1 - count
+            };
+            assert_eq!(calls.difference(), expected);
+        }
+    }
+}
+
+#[test]
 fn it_compares_the_last_four_of_each_kind() {
     let mut lateness = Lateness::default();
     lateness.left(true, 170);

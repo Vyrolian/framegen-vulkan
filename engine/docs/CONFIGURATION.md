@@ -64,7 +64,7 @@ Target FPS favors even real-frame spacing. With a target of 170 and a game limit
 
 Expand **Advanced** below **Precision**. Changes apply to the selected profile on the next launch. **Current auto** previews each automatic choice for the selected GPU, even if you have chosen a manual setting. On systems with several GPUs, **Preview GPU** changes only the preview. Games may claim queues or use surfaces that require a fallback. Enable **Live readings** before launch to see the running profile's actual output, copy queue and buffer use. A live label marks automatic choices reported by the renderer.
 
-**Generated frames** defaults to **Copy** in new profiles. It draws into a separate image and then copies the result to the screen. **Direct** lets the built-in model draw the first generated frame straight into a free screen image when possible. This can require up to three extra images. Later generated frames and unsupported paths still use copies. Existing profiles keep their original choice.
+**Generated frames** defaults to **Direct**. The built-in model draws the first generated frame straight into a free screen image when possible. This can require up to three extra images. Later generated frames and unsupported paths still use copies. Choose **Copy** to draw every generated frame into a separate image and then copy it to the screen. Existing saved choices stay in effect.
 
 **Output** chooses how frames reach the screen. **Auto** tries Compute, DMA-BUF and Graphics in that order. **Compute** skips DMA-BUF. **DMA-BUF** prefers a direct connection to the compositor for SDR on the same GPU, on Wayland or Xwayland 24.1 and later outside Gamescope. **Graphics** prefers the graphics queue. The renderer can fall back to compute presentation when the game leaves no graphics queue free. Kepler and Maxwell GPUs always use graphics output or native presentation.
 
@@ -72,7 +72,13 @@ Expand **Advanced** below **Precision**. Changes apply to the selected profile o
 
 **Buffer copies** controls the intermediate GPU buffer for worker copies. **Auto** uses it on proprietary NVIDIA when the worker copies on compute, including DMA-BUF. Auto skips it on separate Encode and Transfer queues and on other drivers. **On** forces the extra step and **Off** copies directly between images. Graphics output, real copies on the game's queue and frames drawn directly into screen images bypass this setting.
 
-Under **Target FPS pacing**, **Wake early** leaves room for the game to begin simulation after a long hold. **Accept slightly late wakes** extends the usual cutoff when recent simulation starts leave room. Both use **Wake history** and require exact simulation markers, no game FPS limit and a non-FIFO output. **Reflex headroom** raises the driver's cap above the requested rate while keeping the same display target. **Reset pacing to defaults** restores both switches, eight frames of history and 8% headroom for this profile alone.
+**General pacing** applies to fixed 2× through 5×. **Frame interval history** sets how many recent frame intervals to use when estimating the next one. **Midpoint correction** uses recent presentation durations for real and generated frames separately to center generated frames. Choose **Off** to disable that adjustment. Both histories default to four samples. Shorter histories follow changes faster but can amplify jitter.
+
+Under **Target FPS pacing**, **Compensate for simulation start delay** shortens a long wait after missing a slot to allow time for the game to begin simulation. **Allow extra time for late wakes** lets the game continue immediately just past the normal cutoff when recent simulation starts leave enough room. Both use **Wake history** and require exact simulation markers, no game FPS limit and a non-FIFO output.
+
+**Reflex headroom** raises the driver's cap above the requested rate while keeping the same display target. Zero percent keeps the driver cap at the requested rate. This setting has no effect when the driver limiter is disabled.
+
+**Reset pacing to defaults** restores both four-sample histories, both wake switches, eight frames of wake history and 8% headroom for this profile alone. It leaves all output and copy choices intact.
 
 ## Themes
 
@@ -119,7 +125,7 @@ Older files can still contain `adaptive`, `adaptive_max_multiplier`, `adaptive_a
 | `compatibility = true` (restart) | Copies every generated frame. Set to `false` for Direct. |
 | `copy_queue` (restart) | `auto`, `encode`, `transfer`, `compute` or `graphics` for copies with compute presentation. |
 | `buffer_copy` (restart) | Force worker buffering with `true`, bypass it with `false` or omit for Auto. |
-| Target FPS pacing (restart) | See [profile keys and ranges](CONFIGURATION-REFERENCE.md#profile-settings). |
+| General and Target FPS pacing (restart) | See [profile keys and ranges](CONFIGURATION-REFERENCE.md#profile-settings). |
 | `copy_queue = "graphics"` (restart) | Copies real frames on the game's graphics queue. The game's own rendering cannot delay them there, but they can cost some FPS. Uses up to 8 screen images. |
 | `swapchain_image_count_compatibility` (restart) | Leaves the game its own swapchain, so there are no generated frames. Only to find out whether a problem comes from the renderer's swapchain. |
 
@@ -135,7 +141,7 @@ HDR10/PQ swapchains (A2B10G10R10 or A2R10G10B10) and linear scRGB swapchains (R1
 
 | Timing | Common settings |
 | --- | --- |
-| Restart | Enabling `frame_generation_provisioned`; `allow_fp16`; `gpu`; `output_route`; `compatibility`, `copy_queue`, `buffer_copy`, Target FPS tuning, `swapchain_image_count_compatibility`; launcher compatibility settings |
+| Restart | Enabling `frame_generation_provisioned`; `allow_fp16`; `gpu`; `output_route`; `compatibility`, `copy_queue`, `buffer_copy`, pacing tuning, `swapchain_image_count_compatibility`; launcher compatibility settings |
 | Live | `target_output_fps`; `frame_generation_enabled`; most Frame Generation timing and cap settings; `flow_scale`; `performance_mode`; `optical_flow`; `dll` |
 | May wait for resolution change or restart | Changes needing more Frame Generation capacity |
 

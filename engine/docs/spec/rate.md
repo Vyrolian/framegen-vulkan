@@ -286,7 +286,7 @@ The extra allowance is bounded by `step / 64`. At 160 FPS this is at most 97.656
 
 `Steady` in `policy/src/steady.rs` knows how far apart the game's frames usually are. The output worker keeps one per swapchain. It measures between the times at which batches **finish**, not between presents: a game that waits for the GPU presents unevenly, and the picture can only follow what is finished.
 
-State: `at` (when the last batch finished, or unknown), the latest four `gaps`.
+State: `at` (when the last batch finished, or unknown), the latest four `gaps`. Estimate the usual gap from the most recent `cadence_history` of these (1 to 4, default 4), using all available samples until the window fills. The four-interval fallback for missing measurements remains fixed. Clearing observations preserves the configured window.
 
 - **A batch finished** at `t`: if `at` is known, `gap = t - at`. A gap of zero, or longer than 250 ms, is a pause and forgets all gaps. Any other one replaces the oldest of the four. Then `at = t`.
 - **A batch whose end is unknown**, or that was not finished in time: `at` becomes unknown, the gaps stay. The next batch then only sets the reference time.

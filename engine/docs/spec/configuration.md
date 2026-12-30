@@ -8,8 +8,8 @@ The path is `FGVK_CONFIG`, or `framegen-vulkan/conf.toml` under the first of `XD
 
 - `version` must be 2. Unknown keys are ignored. If present, `global` must be a table and `profile` an array of tables. Empty executable suffixes in `active_in` are ignored. An unknown `output_route` counts as `auto`.
 - `dll`, `optical_flow` and `allow_fp16` fall back to the `[global]` table, then to their defaults.
-- A value of a wrong type is an error for numbers and falls back to the default for switches and strings. The four optional [Target FPS tuning keys](../CONFIGURATION-REFERENCE.md#profile-settings) each fall back to their own default on a wrong type or an out-of-range value.
-- New profiles in the settings window write `compatibility = true` for Copy. A missing key retains the original Direct preference. A missing or non-boolean `buffer_copy` means Auto. The output choices are `auto`, `compute`, `dmabuf` and `graphics`. Copy queue choices are `auto`, `encode`, `transfer`, `compute` and `graphics`.
+- A value of a wrong type is an error for numbers and falls back to the default for switches and strings. The six optional [pacing keys](../CONFIGURATION-REFERENCE.md#profile-settings) each fall back to their own default on a wrong type or an out-of-range value.
+- New profiles default to Direct. Only `compatibility = true` selects Copy. A missing or non-boolean `buffer_copy` means Auto. The output choices are `auto`, `compute`, `dmabuf` and `graphics`. Copy queue choices are `auto`, `encode`, `transfer`, `compute` and `graphics`.
 - Accepted ranges: `multiplier` 2 to 5, `base_fps_cap` 0 to 1000, `target_output_fps` 0 or 30 to 1000, `flow_scale` 0.25 to 1, `pacing` only `none`. Anything else rejects the whole file.
 - With a target rate the multiplier counts as 5, which is the most that the models can make. The renderer uses only what the target needs. Changing the game FPS limit while a target is active restarts the multiplier search.
 
@@ -39,7 +39,7 @@ The layer stays native, which means that it forwards everything unchanged, if th
 | Generated frames (`compatibility`) | Every swapchain of the process follows the first choice, because it decides the number of lower images |
 | Frame copy queue (`copy_queue`) | The layer reserves the copy queue when creating the device, and Graphics decides the number of lower images |
 | Buffer copies (`buffer_copy`) | The output worker allocates scratch storage and records the corresponding commands when creating the swapchain |
-| Target FPS tuning | Each process uses the initial release policy, marker history length and driver headroom |
+| Pacing tuning | Each process uses its initial frame interval and midpoint histories, wake settings and Reflex headroom |
 
 An edit to one of the first four is reported as pending in the log. It does not hold back other changes of the same edit.
 

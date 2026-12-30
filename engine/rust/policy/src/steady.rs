@@ -4,12 +4,44 @@
 use crate::Time;
 
 /// The gaps that count.
-pub(crate) const MEMORY: usize = 4;
+pub(crate) const MEMORY: usize = crate::tuning::Tuning::MAX_SAMPLES as usize;
+
+/// Select the newest entries without changing the four-sample ring or
+/// the fallback for a run of frames with no measurable completion gap.
+#[derive(Clone, Copy)]
+pub(crate) struct History(u8);
+
+impl Default for History {
+    fn default() -> Self {
+        Self(MEMORY as u8)
+    }
+}
+
+impl History {
+    pub(crate) fn new(samples: u8) -> Self {
+        Self(samples.min(MEMORY as u8))
+    }
+
+    pub(crate) fn estimate(self, mut ring: [u64; MEMORY], count: usize) -> Option<u64> {
+        let len = count.min(usize::from(self.0));
+        if len == 0 {
+            return None;
+        }
+        // In the default case we already have every sample in the prefix.
+        // For a shorter window, first put its oldest sample at index zero.
+        if len < MEMORY && count > len {
+            ring.rotate_left((count - len) % MEMORY);
+        }
+        Some(usual(ring, len))
+    }
+}
+
 /// A longer gap is a pause.
 const PAUSE: u64 = 250_000_000;
 
 #[derive(Default)]
 pub struct Steady {
+    history: History,
     at: Option<Time>,
     /// Whether `at` dates the first generated image of its batch.
     first: bool,
@@ -24,6 +56,21 @@ pub struct Steady {
 }
 
 impl Steady {
+    pub fn with_history(samples: u8) -> Self {
+        Self {
+            history: History::new(samples.max(1)),
+            ..Self::default()
+        }
+    }
+
+    /// Restart observations while retaining the profile's history length.
+    pub fn reset(&mut self) {
+        *self = Self {
+            history: self.history,
+            ..Self::default()
+        };
+    }
+
     /// Report when the whole batch finished.
     pub fn finished(&mut self, at: Time) {
         self.observe(at, false);
@@ -104,7 +151,7 @@ impl Steady {
     }
 
     pub fn usual(&self) -> Option<u64> {
-        (self.count > 0).then(|| usual(self.gaps, self.count.min(MEMORY)))
+        self.history.estimate(self.gaps, self.count)
     }
 
     /// The step between outputs that share the usual gap evenly, or `least` if

@@ -155,7 +155,7 @@ impl Plan {
         watched: &Watched,
     ) -> Result<Outcome> {
         if let Some(batch) = &self.resampled {
-            *steady = Steady::default();
+            steady.reset();
             return self.resample(device, batch, display, watched);
         }
         let outputs = self.count + 1;
@@ -187,7 +187,7 @@ impl Plan {
             }
             finish
         } else {
-            *steady = Steady::default();
+            steady.reset();
             Finish::default()
         };
         let (step, now) = (self.step(steady), Instant::now());

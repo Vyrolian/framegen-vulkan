@@ -6,6 +6,7 @@ use crate::proofs::{any_time, any_up_to};
 
 fn any_steady() -> Steady {
     let steady = Steady {
+        history: History::new(kani::any::<u8>().max(1)),
         at: kani::any::<bool>().then(any_time),
         first: kani::any(),
         alternate: kani::any::<bool>().then(any_time),

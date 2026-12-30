@@ -62,6 +62,13 @@ impl Setup {
         self.profiles.is_some()
     }
 
+    pub(super) fn tuning(&self) -> fgvk_policy::tuning::Tuning {
+        self.profiles
+            .as_ref()
+            .map(|p| p.startup.startup.tuning)
+            .unwrap_or_default()
+    }
+
     pub(super) fn buffer_copy(&self) -> Option<bool> {
         self.profiles.as_ref()?.startup.startup.buffer_copy
     }

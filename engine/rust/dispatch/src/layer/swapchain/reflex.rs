@@ -143,7 +143,15 @@ impl Limiter for Reflex {
                 starts.delay.follow(if learn { pace.step_ns } else { 0 });
                 starts.beat.follow(pace);
             }
-            None if starts.beat.running() => *starts = Starts::default(),
+            None if starts.beat.running() => {
+                // A live switch away from Target FPS clears all observations,
+                // but the next beat still belongs to the same startup profile.
+                starts.delay.follow(0);
+                *starts = Starts {
+                    delay: std::mem::take(&mut starts.delay),
+                    ..Starts::default()
+                };
+            }
             None => {}
         }
     }
@@ -773,6 +781,43 @@ mod tests {
         train();
         limit.follow(Some(pace), false);
         assert_eq!(wake(3, late + 3 * step), origin + 4 * step);
+    }
+
+    #[test]
+    fn restarting_a_beat_clears_samples_but_keeps_the_profile() {
+        let chains = Swapchains::default();
+        let handle = vk::SwapchainKHR::from_raw(1);
+        let limit = chains
+            .track(vk::Device::null(), handle, Some(driver), &Arc::default())
+            .unwrap();
+        let sem = vk::Semaphore::from_raw(7);
+        let origin = Time::from_ns(1_000_000_000);
+        let step = 6_250_000;
+        let pace = Pace {
+            origin,
+            step_ns: step,
+            least: 1,
+        };
+        limit.configure(fgvk_policy::tuning::Tuning {
+            history: 1,
+            ..Default::default()
+        });
+        limit.follow(Some(pace), true);
+        limit.starts().delay.observe(origin, origin + 200_000);
+        let late = origin + step / 16 + 9_000;
+        for (id, trained) in [(1, false), (2, true)] {
+            limit.follow(None, false);
+            limit.follow(Some(pace), true);
+            if trained {
+                limit.starts().delay.observe(origin, origin + 200_000);
+            }
+            chains.sleep(handle, sem, id, 0);
+            let wake = limit
+                .woke([(sem, id)].into_iter(), late, Time::NEVER)
+                .unwrap()
+                .0;
+            assert_eq!(wake, if trained { late } else { origin + step });
+        }
     }
 
     #[test]

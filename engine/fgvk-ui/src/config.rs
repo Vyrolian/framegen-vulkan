@@ -503,6 +503,16 @@ impl Config {
         tuning: crate::tuning::Tuning,
     ) -> Result<(), String> {
         self.edit_profile(key, |table| {
+            set_value(
+                table,
+                "cadence_history",
+                Value::from(i64::from(tuning.cadence_history)),
+            );
+            set_value(
+                table,
+                "midpoint_history",
+                Value::from(i64::from(tuning.midpoint_history)),
+            );
             set_value(table, "target_early_wake", Value::from(tuning.early_wake));
             set_value(table, "target_late_grace", Value::from(tuning.late_grace));
             set_value(
@@ -661,8 +671,6 @@ fn new_profile(name: &str) -> Table {
     table.insert("dll", value(""));
     table.insert("allow_fp16", value(DEFAULT_ALLOW_FP16));
     table.insert("optical_flow", value(DEFAULT_OPTICAL_FLOW));
-    // Older profiles with no key keep their previous Direct behavior.
-    table.insert("compatibility", value(true));
     table
 }
 
@@ -1430,13 +1438,16 @@ mod tests {
         let mut config = Config::open(Ok(path.clone()));
         config.create_default().unwrap();
         let other = config.add_profile("Second", None).unwrap();
-        assert!(ready(&config).profiles.iter().all(|p| p.compatibility));
+        assert!(ready(&config).profiles.iter().all(|p| !p.compatibility));
         let custom = Tuning {
+            cadence_history: 2,
+            midpoint_history: 0,
             history: 3,
             headroom: 0,
             late_grace: false,
             early_wake: false,
         };
+        config.set_compatibility(&other, true).unwrap();
         config.set_tuning(&other, custom).unwrap();
         config.set_output(&other, Output::Compute).unwrap();
         config.set_copy_queue(&other, CopyQueue::Encode).unwrap();
@@ -1452,6 +1463,7 @@ mod tests {
         let settings = ready(&config);
         let p = &settings.profiles[1];
         assert_eq!(p.tuning, Tuning::DEFAULT);
+        assert!(p.compatibility);
         assert_eq!(p.output, Output::Compute);
         assert_eq!(p.copy_queue, CopyQueue::Encode);
         assert_eq!(p.buffer_copy, Some(true));

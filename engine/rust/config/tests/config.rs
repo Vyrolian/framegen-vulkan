@@ -112,12 +112,32 @@ fn copy_queue_preserves_legacy_profiles_and_is_independent_of_presentation() {
 #[test]
 fn advanced_choices_are_per_profile_and_bounded() {
     use fgvk_policy::tuning::Tuning;
-    let config=Config::parse("version=2\n[[profile]]\nbuffer_copy=true\ntarget_wake_history=1\ntarget_reflex_headroom=0\ntarget_early_wake=false\ntarget_late_grace=false\n[[profile]]\ntarget_wake_history=9\ntarget_reflex_headroom=-1\n[[profile]]\nbuffer_copy=false").unwrap();
+    let config = Config::parse(
+        "version=2
+        [[profile]]
+        buffer_copy=true
+        cadence_history=2
+        midpoint_history=0
+        target_wake_history=1
+        target_reflex_headroom=0
+        target_early_wake=false
+        target_late_grace=false
+        [[profile]]
+        cadence_history=0
+        midpoint_history=5
+        target_wake_history=9
+        target_reflex_headroom=-1
+        [[profile]]
+        buffer_copy=false",
+    )
+    .unwrap();
     let a = config.entries()[0].profile().startup;
     assert_eq!(a.buffer_copy, Some(true));
     assert_eq!(
         a.tuning,
         Tuning {
+            cadence_history: 2,
+            midpoint_history: 0,
             history: 1,
             headroom: 0,
             early_wake: false,

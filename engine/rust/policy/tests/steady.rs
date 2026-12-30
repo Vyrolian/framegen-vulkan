@@ -22,6 +22,25 @@ fn after(gaps: &[u64]) -> Vec<Option<u64>> {
 }
 
 #[test]
+fn profile_windows_keep_only_recent_intervals_through_wraps_and_resets() {
+    for size in 1..=4 {
+        let mut steady = Steady::with_history(size);
+        for _ in 0..2 {
+            let mut now = 1000;
+            steady.finished(at(now));
+            assert_eq!(steady.usual(), None);
+            for i in 0..15u64 {
+                now += 20 + i;
+                steady.finished(at(now));
+                let n = (i + 1).min(u64::from(size));
+                assert_eq!(steady.usual(), Some((40 + 2 * i + 1 - n) * MS / 2));
+            }
+            steady.reset();
+        }
+    }
+}
+
+#[test]
 fn it_is_the_mean_of_the_last_four() {
     let usual = after(&[10, 12, 8, 10, 14, 16, 12, 14]);
     assert_eq!(usual, [10, 11, 10, 10, 11, 12, 13, 14].map(Some));

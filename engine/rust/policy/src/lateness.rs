@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 //! How long the presents of real and generated outputs take.
-use crate::steady::{usual, MEMORY};
+use crate::steady::{History, MEMORY};
 
 /// Longer ones count as this much.
 const MOST: u64 = 250_000_000;
@@ -19,18 +19,27 @@ impl Recent {
         self.count += 1;
     }
 
-    fn usual(&self) -> Option<u64> {
-        (self.count > 0).then(|| usual(self.times, self.count.min(MEMORY)))
+    fn usual(&self, history: History) -> Option<u64> {
+        history.estimate(self.times, self.count)
     }
 }
 
 #[derive(Default)]
 pub struct Lateness {
+    history: History,
     real: Recent,
     generated: Recent,
 }
 
 impl Lateness {
+    /// A zero-length window disables the present-time correction.
+    pub fn with_history(samples: u8) -> Self {
+        Self {
+            history: History::new(samples),
+            ..Self::default()
+        }
+    }
+
     /// Report how long after its slot the present of an output returned.
     pub fn left(&mut self, real: bool, late: u64) {
         if real {
@@ -42,7 +51,10 @@ impl Lateness {
 
     /// How much longer than for generated outputs it usually takes for real ones.
     pub fn difference(&self) -> i64 {
-        match (self.real.usual(), self.generated.usual()) {
+        match (
+            self.real.usual(self.history),
+            self.generated.usual(self.history),
+        ) {
             (Some(real), Some(generated)) => real as i64 - generated as i64,
             _ => 0,
         }

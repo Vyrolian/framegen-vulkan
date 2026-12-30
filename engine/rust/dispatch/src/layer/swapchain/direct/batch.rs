@@ -350,7 +350,7 @@ impl Group {
                 live.observe_ready(&d.owner.device, deadline.is_some(), steady)?;
                 steady.finished(release::now());
             } else {
-                *steady = Steady::default();
+                steady.reset();
             }
             let capped = live.capped(deadline, outputs);
             let times = capped.unwrap_or_else(|| {
@@ -717,6 +717,12 @@ impl Scheduled {
             .direct
             .clone()
             .map(|output| (output, direct.modes.clone()));
+        let tuning = direct
+            .owner
+            .backend
+            .as_ref()
+            .map(|setup| setup.tuning())
+            .unwrap_or_default();
         let shared = direct.owner.families.caller;
         let ids = shared.then(|| state.ids.track(handle));
         if let Some(ids) = &ids {
@@ -742,8 +748,8 @@ impl Scheduled {
             submitted_ids: 0,
             ids,
             display: Display::default(),
-            steady: Steady::default(),
-            calls: Lateness::default(),
+            steady: Steady::with_history(tuning.cadence_history),
+            calls: Lateness::with_history(tuning.midpoint_history),
             watched: Default::default(),
         }));
         self
