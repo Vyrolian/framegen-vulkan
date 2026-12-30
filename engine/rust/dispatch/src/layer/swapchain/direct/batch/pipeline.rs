@@ -88,9 +88,8 @@ pub(super) struct Plan {
 /// Batches that finished while the worker showed an earlier one.
 #[derive(Default)]
 pub(super) struct Watched {
-    /// The latest one.
+    /// Latest known complete, including batches with an unknown finish time.
     source: u64,
-    at: Time,
     /// The batch after it, at the last look that found it unfinished.
     running: (u64, Time),
     /// By source, as many as can wait and more.
@@ -98,11 +97,6 @@ pub(super) struct Watched {
 }
 
 impl Watched {
-    fn finished(&mut self, source: u64, at: Time) {
-        (self.source, self.at) = (source, at);
-        self.ends[source as usize % self.ends.len()] = (source, at);
-    }
-
     /// When this batch finished, if someone looked.
     fn end(&self, source: u64) -> Option<Time> {
         let (of, at) = self.ends[source as usize % self.ends.len()];

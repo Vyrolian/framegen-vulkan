@@ -6,7 +6,7 @@
 use super::{Algorithm, Color, Factory, Generator, Result, Setup, FAILED, UNSUPPORTED};
 use crate::{
     feed::Work,
-    hold::{Point, Returned},
+    hold::Point,
     layer::{
         settings::Settings,
         surface::{Frame, Refresh, Routes, Trace, Wait},
@@ -330,17 +330,17 @@ struct Latency {
 /// One snapshot for the cap and the predictor. A completed batch can be
 /// missing, or several sources behind the game. Neither proves spare time.
 struct Feedback {
-    returned: Option<Returned>,
+    returns: release::Returns,
     last: Option<(u64, i64)>,
     completed_by: Option<Time>,
 }
 
 impl Feedback {
     fn read(token: &Token, previous: u64) -> Self {
-        let returned = token.take_returned();
+        let returns = token.take_returns();
         let (last, completed_by) = token.gpu.rate_timing(previous);
         Self {
-            returned,
+            returns,
             last,
             completed_by,
         }
@@ -355,17 +355,12 @@ impl Feedback {
             // A late check cannot tell us whether the GPU was busy.
             _ => first.since(self.completed_by.filter(|&at| at < first)?),
         };
-        let returned = self
-            .returned
-            .filter(|r| r.at > latency.previous && r.at <= first);
-        if idle > 0 && returned.is_none() && latency.present_wait == 0 {
+        let hold = self.returns.held_between(latency.previous, first);
+        if idle > 0 && hold.is_none() && latency.present_wait == 0 {
             return None;
         }
-        let hold = returned
-            .filter(|r| r.slept == Slept::Deadline)
-            .map_or(0, |r| r.cap_ns.min(r.at.since(latency.previous)));
         Some(
-            idle.min(latency.present_wait.max(hold))
+            idle.min(latency.present_wait.max(hold.unwrap_or(0)))
                 .min(first.since(latency.previous)),
         )
     }
@@ -392,11 +387,10 @@ impl Latency {
             token.gpu.stop();
             return;
         }
-        let Feedback { returned, last, .. } = feedback.unwrap_or_else(|| Feedback {
-            returned: token.take_returned(),
-            last: token.gpu.last(),
-            completed_by: None,
-        });
+        let (returned, last) = match feedback {
+            Some(f) => (f.returns.latest, f.last),
+            None => (token.take_returned(), token.gpu.last()),
+        };
         let signed = |at: Time| at.ns() as i64;
         // Another thread may have presented the source before.
         let blocked = handed.blocked.min(handed.at.since(previous));
@@ -1042,6 +1036,7 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hold::Returned;
     use fgvk_policy::profile::Multiplier;
 
     #[test]
@@ -1056,16 +1051,16 @@ mod tests {
             first: time(120),
             dry: None,
         });
-        let mut feedback = Feedback {
-            returned: Some(Returned {
-                at: time(118),
-                cap_ns: 8,
-                prediction: None,
-                slept: Slept::Deadline,
-            }),
-            last: Some((42, 114)),
-            completed_by: None,
+        let token = Token::default();
+        let held = Returned {
+            at: time(118),
+            cap_ns: 8,
+            prediction: None,
+            slept: Slept::Deadline,
         };
+        token.went_on(held);
+        token.gpu.batch_end(42, time(114));
+        let mut feedback = Feedback::read(&token, 42);
         assert_eq!(feedback.spare(&latency, work), Some(6));
         feedback.last = Some((42, 103));
         assert_eq!(feedback.spare(&latency, work), Some(8));
@@ -1079,9 +1074,13 @@ mod tests {
         feedback.last = Some((42, 123));
         assert_eq!(feedback.spare(&latency, work), Some(0));
         feedback.last = Some((42, 103));
-        feedback.returned.as_mut().unwrap().slept = Slept::Prediction;
+        token.went_on(Returned {
+            slept: Slept::Prediction,
+            ..held
+        });
+        feedback.returns = token.take_returns();
         assert_eq!(feedback.spare(&latency, work), Some(0));
-        feedback.returned = None;
+        feedback.returns = token.take_returns();
         assert_eq!(feedback.spare(&latency, work), None);
         let present = Latency {
             present_wait: 7,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Vyrolian
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
-use crate::release;
+use crate::{hold::Hold, release};
 
 use fgvk_policy::{
     resample::{Batch, Display, Ready},
@@ -65,6 +65,23 @@ const EARLY: Duration = Duration::from_micros(500);
 const LOOK: Duration = Duration::from_micros(200);
 /// Longest look away, in nanoseconds, that still dates the end of a batch.
 const BLIND: u64 = 2_000_000;
+
+impl Watched {
+    /// The counter proves completion even if we looked away too long to
+    /// date it. Only a dated end can train the predictor or time an output.
+    fn finished(&mut self, gpu: &Hold, source: u64, at: Time, waited: bool, rate: bool) {
+        let (last, seen) = self.running;
+        if waited || last == source && at.since(seen) < BLIND {
+            self.ends[source as usize % self.ends.len()] = (source, at);
+            gpu.batch_end(source, at);
+        } else if rate {
+            gpu.completed_by(source, at);
+        } else {
+            return;
+        }
+        self.source = source;
+    }
+}
 
 /// What the GPU finishes of a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,11 +425,13 @@ impl Plan {
             // It can finish while the worker copies an output. The time of
             // the look before that is close enough.
             let at = release::now();
-            let (last, seen) = watched.running;
-            if !done || last == source && at.since(seen) < BLIND {
-                watched.finished(source, at);
-                self.token.gpu.batch_end(source, at);
-            }
+            watched.finished(
+                &self.token.gpu,
+                source,
+                at,
+                !done,
+                self.resampled.is_some_and(|batch| !batch.exact),
+            );
         }
         Ok(())
     }
@@ -451,6 +470,10 @@ impl Plan {
             && batch.real
             && !batch.restart
             && self.followed(device)?;
+        if behind && !batch.exact {
+            // The catch-up check also saw the successor's final signal.
+            self.token.gpu.completed_by(self.source + 1, release::now());
+        }
         let batch = if behind { &real } else { batch };
         let ready = Ready {
             arrival: release::time(self.arrival),
@@ -473,6 +496,20 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_look_preserves_the_bound_without_dating_the_finish() {
+        let gpu = Hold::default();
+        let mut watched = Watched::default();
+        let at = Time::from_ns(BLIND + 1);
+        watched.finished(&gpu, 1, at, false, true);
+        assert_eq!(watched.source, 1);
+        assert_eq!(watched.end(1), None);
+        assert_eq!(gpu.rate_timing(1), (None, Some(at)));
+        watched.finished(&gpu, 2, at + 1, true, true);
+        assert_eq!(watched.end(2), Some(at + 1));
+        assert_eq!(gpu.rate_timing(2), (Some((2, (at + 1).ns() as i64)), None));
+    }
 
     #[test]
     fn full_fifo_advances_each_submission_by_at_most_one_refresh() {

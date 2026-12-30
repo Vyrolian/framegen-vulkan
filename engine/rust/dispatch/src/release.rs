@@ -97,6 +97,29 @@ struct Input {
     untold: Option<u32>,
 }
 
+/// One present consumes both observations. The last return dates the
+/// predictor, but a later open wait must not erase the actual cap wait.
+#[derive(Default)]
+pub(crate) struct Returns {
+    pub latest: Option<Returned>,
+    first_cap: Option<(Time, u64)>,
+}
+
+impl Returns {
+    pub fn held_between(&self, previous: Time, first: Time) -> Option<u64> {
+        let inside = |at| previous < at && at <= first;
+        if let Some((at, ns)) = self.first_cap.filter(|&(at, _)| inside(at)) {
+            return Some(ns.min(at.since(previous)));
+        }
+        let last = self.latest.filter(|r| inside(r.at))?;
+        Some(if last.slept == Slept::Deadline {
+            last.cap_ns.min(last.at.since(previous))
+        } else {
+            0
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Owner {
     retired: AtomicBool,
@@ -108,8 +131,7 @@ pub struct Owner {
     kinds: AtomicU32,
     /// Where an application that waits on no token goes on.
     acquire: Mutex<Option<Point>>,
-    /// The latest release that returned to the application.
-    returned: Mutex<Option<Returned>>,
+    returned: Mutex<Returns>,
     /// What held the application before the wait that is still to return: a
     /// wait that ended without a release, or the present before it.
     pending: Mutex<Slept>,
@@ -264,11 +286,16 @@ impl Owner {
     pub(crate) fn went_on(&self, mut returned: Returned) {
         // An application that asks again and again finds the last wait open.
         let pending = std::mem::take(&mut *lock(&self.pending));
-        let mut latest = lock(&self.returned);
+        let mut returns = lock(&self.returned);
+        if returned.cap_ns != 0 && returned.slept == Slept::Deadline {
+            returns
+                .first_cap
+                .get_or_insert((returned.at, returned.cap_ns));
+        }
         // The one before can be the one of the next source to be presented.
-        let before = latest.map_or(Slept::Not, |r| r.slept);
+        let before = returns.latest.map_or(Slept::Not, |r| r.slept);
         returned.slept = returned.slept.max(pending).max(before);
-        *latest = Some(returned);
+        returns.latest = Some(returned);
     }
 
     /// The application slept, or was told to ask again, before the wait that
@@ -281,7 +308,11 @@ impl Owner {
     /// The latest release that returned to the application, taken once, with
     /// the strongest that the application slept for since the last call.
     pub fn take_returned(&self) -> Option<Returned> {
-        lock(&self.returned).take()
+        self.take_returns().latest
+    }
+
+    pub(crate) fn take_returns(&self) -> Returns {
+        std::mem::take(&mut *lock(&self.returned))
     }
 
     fn settle(&self) {
@@ -716,6 +747,35 @@ mod tests {
             point(at(deadline)),
             at(now),
         );
+    }
+
+    #[test]
+    fn an_open_wait_cannot_erase_or_redate_a_cap_wait() {
+        let owner = Owner::default();
+        let held = Returned {
+            at: at(118),
+            cap_ns: 8,
+            prediction: None,
+            slept: Slept::Deadline,
+        };
+        for later in [119, 124] {
+            owner.went_on(held);
+            owner.went_on(Returned {
+                at: at(later),
+                cap_ns: 0,
+                slept: Slept::Not,
+                ..held
+            });
+            let returns = owner.take_returns();
+            let latest = returns.latest.unwrap();
+            assert_eq!(latest.at, at(later));
+            assert_eq!(latest.slept, Slept::Deadline);
+            assert_eq!(returns.held_between(at(100), at(120)), Some(8));
+            assert_eq!(returns.held_between(at(115), at(120)), Some(3));
+            assert_eq!(returns.held_between(at(100), at(117)), None);
+            assert_eq!(returns.held_between(at(118), at(125)), Some(0));
+            assert_eq!(owner.take_returns().held_between(at(100), at(125)), None);
+        }
     }
 
     #[test]
