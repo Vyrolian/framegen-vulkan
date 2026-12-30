@@ -403,8 +403,13 @@ fn a_hold_stays_near_the_newest_end() {
     };
     let (last, end) = p.last.unwrap();
     assert!(source + 4 > last);
-    // Farther ahead nothing changes any more.
-    assert!(source <= last + 4 || p.release(last + 4) == Some(hold));
+    // A clipped hold has exactly the timing of the last predictable source.
+    if source > last + 4 {
+        let limit = p.release(last + 4).unwrap();
+        assert!(
+            hold.end == limit.end && hold.release == limit.release && hold.length == limit.length
+        );
+    }
     let period = p.length.guess();
     assert!(hold.length == period);
     assert!((end - 4 * period..=end + 3 * period).contains(&hold.end));
@@ -413,5 +418,8 @@ fn a_hold_stays_near_the_newest_end() {
     assert!(hold.release == hold.end + offset);
     // What the arrival then says about it fits what the proofs above assume.
     let after = hold.after(any_between(0, FAR));
-    assert!(after.offset.abs() <= 5 * FAR && (1..=FAR).contains(&after.length));
+    assert!(after.is_some() == (source <= last + 4));
+    if let Some(after) = after {
+        assert!(after.offset.abs() <= 5 * FAR && (1..=FAR).contains(&after.length));
+    }
 }

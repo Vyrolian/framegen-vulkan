@@ -57,9 +57,11 @@ A finished fixed batch keeps its outputs even when newer batches have finished. 
 
 #### Full-rate FIFO
 
-Use this rule only for a complete fixed 2× or 4× batch with times inside the cap, effective FIFO mode, no application timing enabled, no display-time planner and a known fixed refresh grid. The capped source period must equal the number of outputs times the refresh period within one nanosecond per output. A variable refresh ceiling alone is insufficient. A lower cap, a released batch, a recovery midpoint or FIFO_RELAXED keeps the ordinary rules.
+Use this rule only for a complete fixed 2× or 4× batch with effective FIFO mode, no application timing enabled, no display-time planner and a known fixed refresh grid. The capped source period must equal the number of outputs times the refresh period within one nanosecond per output. A variable refresh ceiling alone is insufficient. A lower cap, a recovery midpoint or FIFO_RELAXED keeps the ordinary rules.
 
-After the GPU finishes, send each output at `max(now, capped_time - step)` with the original interval as `step`. Use these times directly. No late first submission shifts the later ones. FIFO separates queued images by refresh. The next source can overlap one outstanding batch, still bounded by the available sets and game images. The game keeps its cap deadline. Every image keeps its GPU dependencies, ordering and normal release.
+The next source can overlap one outstanding batch, still bounded by the available sets and game images. Keep that limit even when a batch is too late to fit inside the cap, so alternating between capped and released batches cannot grow the queue. The game keeps its cap deadline. Every image keeps its GPU dependencies, ordering and normal release.
+
+For times inside the cap, after the GPU finishes, send each output at `max(now, capped_time - step)` with the original interval as `step`. Use these times directly. No late first submission shifts the later ones. FIFO separates queued images by refresh. A released batch keeps its ordinary slots.
 
 ### A target rate
 

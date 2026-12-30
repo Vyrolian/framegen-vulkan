@@ -338,7 +338,7 @@ impl Latency {
             ready,
             first: work.map_or(ready, |w| signed(w.first)),
             dry: work.and_then(|w| w.dry).map_or(0, signed),
-            after: returned.and_then(|r| Some(r.prediction?.after(signed(r.at)))),
+            after: returned.and_then(|r| r.prediction?.after(signed(r.at))),
             slept: returned.map_or(Slept::Not, |r| r.slept),
         };
         let time = |ns: i64| ns.max(0) as u64;

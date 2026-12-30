@@ -122,7 +122,7 @@ fn wait(
         if at <= now {
             let late = slept != Slept::Not;
             let start = now + if late { game.wake } else { 0 };
-            return (start, hold.map(|p| p.after(start)), slept);
+            return (start, hold.and_then(|p| p.after(start)), slept);
         }
         slept = if at > deadline {
             Slept::Prediction
@@ -514,6 +514,41 @@ fn it_says_nothing_without_a_recent_batch() {
     p.batch_end(12, 2_000 * MS, 0);
     p.batch_end(10, 2_000 * MS, FRAME);
     assert_eq!(release(&p, 11), Some(end));
+}
+
+#[test]
+fn a_clipped_hold_cannot_teach_the_game_to_wait_for_unobserved_batches() {
+    let frame = 11_764_706;
+    for end_first in [false, true] {
+        let mut p = Predictor::new(frame);
+        p.batch_end(4, 4 * frame, frame);
+        let limit = p.release(8).unwrap();
+        assert!(limit.after(limit.end).is_some());
+        assert!(p.release(9).unwrap().after(limit.end).is_none());
+        // The worker gets no fresh observation for 53 batches. The game
+        // resumes on its cap just before the worker observes end 57.
+        let hold = p.release(58).unwrap();
+        assert_eq!(hold.release, limit.release);
+        let end = 57 * frame;
+        let arrival = Arrival {
+            source: 58,
+            ready: end + 3 * MS,
+            first: end + 2 * MS,
+            dry: 0,
+            after: hold.after(end - MS),
+            slept: Slept::Deadline,
+        };
+        if end_first {
+            p.batch_end(57, end, frame);
+        }
+        p.arrival(arrival, frame);
+        if !end_first {
+            p.batch_end(57, end, frame);
+        }
+        let fresh = p.release(59).unwrap();
+        assert_eq!(fresh.release, end + frame);
+        assert!(fresh.after(fresh.end).is_some());
+    }
 }
 
 /// The length of a batch that the predictor assumes after these.

@@ -33,7 +33,7 @@ Before it handles a present, the producer collects replies:
 2. If nothing is outstanding, go on.
 3. The last batch decides how many batches may stay outstanding, `ahead`:
    - 0 unless it has a [target rate batch](rate.md#grid-of-a-target-rate), generated outputs spread outside a cap, or a [full-rate FIFO batch](output.md#full-rate-fifo).
-   - 1 if it was [behind](#early-behind-other-batches) or a full-rate FIFO batch. In the FIFO case this lets the GPU work on the next source while the driver waits for a frame callback.
+   - 1 if it was [behind](#early-behind-other-batches) or a full-rate FIFO batch. In the FIFO case this lets the GPU work on the next source while the driver waits for a frame callback. Keep this same limit if a late batch no longer fits inside the cap.
    - Otherwise one less than there are sets, or than the game has images if those are fewer. This also limits the two cases above.
 4. If more than `ahead` are outstanding, wait until only `ahead` are left. For this admission only, keep the last slot from the final reply received in this step. A target rate batch ending on a real output supplies that slot. Other replies supply none. Without this step the producer also has no slot for the [output count](rate.md#whole-multiples).
 
@@ -135,7 +135,7 @@ A source with an empty plan counts as history. A new generator needs three of th
 | Batch | The target rate batch, which replaces the times |
 | Set, number of sets, `published` | Where the next batch announces itself |
 | `fifo` | The output mode is FIFO or FIFO_RELAXED, where every output is shown |
-| `refresh_paced` | A fixed batch that can be submitted up to one refresh early in strict FIFO |
+| `refresh_paced` | A complete fixed 2× or 4× batch matching the strict FIFO refresh rate. Limits overlap to one outstanding batch and allows submission one refresh early for slots inside the cap |
 | `Screens` | The outputs that are [already in their screen images](output.md#ways-into-a-screen-image): the first generated one if it was [drawn there](output.md#acquiring-a-display-image-for-direct-generation), and the real one if it was [copied there on the game's queue](output.md#real-frames-on-the-games-queue) |
 | Arrival, source number, epoch | For lateness, for the GPU predictor, and to drop cached copy commands after a replacement |
 | Metadata | Present ID, mode and timing request |

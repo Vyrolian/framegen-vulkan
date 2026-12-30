@@ -54,6 +54,8 @@ pub struct Prediction {
     /// The length of a batch.
     pub length: i64,
     pub release: i64,
+    /// The release is for an earlier source at the prediction limit.
+    clipped: bool,
 }
 
 /// When the game went on, as the prediction of that moment saw it.
@@ -66,11 +68,14 @@ pub struct After {
 }
 
 impl Prediction {
-    pub fn after(&self, at: i64) -> After {
-        After {
+    /// A clipped release can still bound a sleep, but its end belongs to
+    /// another source. Learning from it would count the missing batches as
+    /// time the game should wait.
+    pub fn after(&self, at: i64) -> Option<After> {
+        (!self.clipped).then(|| After {
             offset: at - self.end,
             length: self.length,
-        }
+        })
     }
 }
 
@@ -426,7 +431,8 @@ impl Predictor {
     /// can be predicted, and each batch that ends brings it closer.
     pub fn release(&self, source: u64) -> Option<Prediction> {
         let (last, end) = self.last?;
-        let ahead = (source as i64 - last as i64 - 1).min(Self::MAX_LAG - 1);
+        let requested = source as i64 - last as i64 - 1;
+        let ahead = requested.min(Self::MAX_LAG - 1);
         (ahead >= -Self::MAX_LAG).then(|| {
             let length = self.length.guess();
             let end = end + ahead * length;
@@ -437,6 +443,7 @@ impl Predictor {
                 end,
                 length,
                 release,
+                clipped: requested > ahead,
             }
         })
     }

@@ -75,7 +75,7 @@ pub(super) struct Plan {
     sets: usize,
     /// Set in FIFO, where every output is shown.
     pub fifo: bool,
-    /// Strict FIFO can time a full-rate capped batch without display times.
+    /// Strict FIFO at a cap of one output per fixed refresh.
     refresh_paced: bool,
     published: Published,
     source: u64,
@@ -701,7 +701,6 @@ impl Producer {
             sets: self.live.sets(),
             fifo: ordered(self.mode.output()),
             refresh_paced: self.worker_timed
-                && capped.is_some()
                 && self.mode.full_fifo(count, p.multiplier, p.target)
                 && self.live.matches_refresh(count + 1),
             published: self.published.clone(),
