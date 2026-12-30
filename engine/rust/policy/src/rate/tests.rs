@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Vyrolian
+// Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
+use super::*;
+use crate::{
+    beat::Beat,
+    latency::{catch_up, Release},
+    pacing::Pacer,
+    profile::{CopyMode, Device, Output as Way, Resources, Startup},
+    resample::{Display, Ready},
+    source::{Deadline, RateChange},
+};
+use core::cell::{Cell, RefCell};
+
+#[test]
+fn only_a_blocked_admission_after_the_last_slot_counts() {
+    let mut frame = Source {
+        at: Time::from_ns(100),
+        admitted: Time::from_ns(200),
+        ..Source::default()
+    };
+    assert_eq!(frame.overdue(), 0);
+    for (slot, expected) in [(50, 100), (100, 100), (175, 25), (200, 0), (250, 0)] {
+        frame.waited_for = Some(Time::from_ns(slot));
+        assert_eq!(frame.overdue(), expected);
+    }
+}
+
+#[test]
+fn admission_stalls_do_not_turn_steady_pairs_into_single_and_triple_outputs() {
+    let limits = Limits {
+        target: 170.0,
+        multiplier: 2,
+        capacity: 4,
+        whole: true,
+        exact: false,
+    };
+    let mut sources = Grid::default();
+    let mut admissions = Grid::default();
+    let mut counts = [0; 40];
+    for i in 0..40 {
+        let at = Time::from_ns(10_000_000 + i * 11_764_706);
+        let frame = Source {
+            at,
+            waited_for: Some(at + 3_500_000),
+            admitted: at + (i % 2) * 3_600_000,
+            ..Source::default()
+        };
+        let batch = sources.present(frame.source_time(None), frame.overdue(), &limits);
+        assert_eq!(batch.outputs(), if i == 0 { 1 } else { 2 });
+        counts[i as usize] = admissions.source(frame.admitted, &limits).outputs();
+        let started = at - 5_000_000;
+        assert_eq!(frame.source_time(Some(started)), started);
+    }
+    assert!(counts.windows(2).any(|pair| pair == [3, 1]));
+}
+
+const TARGETS: [u32; 10] = [0, 20, 60, 100, 144, 160, 170, 240, 360, 1000];
+const CAPS: [u32; 18] = [
+    0, 1, 3, 4, 10, 20, 29, 30, 33, 34, 60, 72, 80, 82, 85, 155, 200, 1000,
+];
+
+fn profile(target: u32, cap: u32) -> Profile<'static> {
+    Profile {
+        startup: Startup {
+            provisioned: true,
+            image_compatibility: false,
+            allow_fp16: true,
+            output: Way::Auto,
+            compatibility: false,
+            copy_queue: CopyMode::Auto,
+        },
+        device: Device { gpu: None },
+        resources: Resources {
+            optical_flow: true,
+            dll: 0,
+            multiplier: Multiplier::Five,
+            scale: 1.0,
+            lighter: false,
+            target,
+        },
+        enabled: true,
+        base_fps_cap: cap,
+    }
+}
+
+// One stable checksum per 640-frame run. Mix the actual integer timestamps
+// and floating point bits, independent of Debug, platform and std hashers.
+#[derive(Default)]
+struct Record(u64);
+
+impl Record {
+    fn add(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(11) ^ value).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+
+    fn time(&mut self, at: Option<Time>) {
+        self.add(at.unwrap_or(Time::NEVER).ns());
+    }
+
+    fn outputs(&mut self, source: Source, batch: Option<Batch>, display: &mut Display) {
+        self.add(u64::from(batch.is_some()));
+        let Some(b) = batch else { return };
+        let ready = source.admitted + source.at.ns() % 3_000_000;
+        let times = display.times(
+            Ready {
+                arrival: source.admitted,
+                now: ready,
+                finished: Some(ready),
+                fifo: source.fifo,
+            },
+            &b,
+        );
+        if b.outputs() > 0 {
+            display.sent(times[b.outputs() - 1], b.step_ns);
+        }
+        self.add(b.outputs() as u64);
+        self.add(u64::from(b.real));
+        self.add(b.step_ns);
+        self.add(b.span_ns);
+        self.add(b.early_ns as u64);
+        self.add(u64::from(b.restart));
+        self.add(u64::from(b.exact));
+        for sample in b.samples.samples() {
+            self.add(u64::from(sample.to_bits()));
+        }
+        for slot in times {
+            self.add(slot.ns());
+        }
+    }
+}
+
+struct Noise(u64);
+
+impl Noise {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+        self.0 >> 24
+    }
+}
+
+// Track each command as well as the next wake. Two different commands
+// can let the current source through at the same time.
+#[derive(Default)]
+struct Starts {
+    beat: RefCell<Beat>,
+    queried: Cell<bool>,
+    event: Cell<[u64; 6]>,
+}
+
+impl Limiter for Starts {
+    fn started(&self, marker: u64) -> Option<Time> {
+        self.queried.set(true);
+        (marker != 0).then_some(Time::from_ns(marker))
+    }
+
+    fn follow_source(&self, period: u64) {
+        self.event.set([1, period, 0, 0, 0, 0]);
+        self.beat.borrow_mut().follow_source(period);
+    }
+
+    fn follow(&self, pace: Option<Pace>, learn: bool) {
+        if let Some(p) = pace {
+            self.event
+                .set([2, p.origin.ns(), p.step_ns, p.least, u64::from(learn), 0]);
+            self.beat.borrow_mut().follow(p);
+        } else {
+            self.event.set([3, 0, 0, 0, 0, 0]);
+            self.beat.borrow_mut().stop();
+        }
+    }
+
+    fn follow_fifo(&self, p: Pace, start: Time, present: Time) -> Option<Time> {
+        self.event.set([
+            4,
+            p.origin.ns(),
+            p.step_ns,
+            p.least,
+            start.ns(),
+            present.ns(),
+        ]);
+        self.beat.borrow_mut().follow_fifo(p, start, present)
+    }
+}
+
+#[test]
+fn refreshed_cap_and_grid_change_on_their_own_boundaries() {
+    // At 170 Hz a manual limit of 82 takes three steps. At 120 Hz it takes two.
+    let p = profile(170, 82);
+    let mut rate = Rate::new(p.resources.multiplier);
+    let starts = Starts::default();
+    for (marker, fps, step) in [
+        (1_000_000_000, 40.0, 5_882_352),
+        (1_025_000_000, 60.0, 8_333_333),
+    ] {
+        let source = Source {
+            at: Time::from_ns(marker + 3_000_000),
+            admitted: Time::from_ns(marker + 4_000_000),
+            marker,
+            ..Source::default()
+        };
+        let goal = rate.limit(
+            p,
+            Route::Whole,
+            source,
+            Some(&starts),
+            |_, _, _| unreachable!(),
+            || Some(120.0),
+        );
+        assert_eq!(goal.cap.fps, fps);
+        assert_eq!(goal.driver_cap(), fps * 1.08);
+        let batch = rate.resample(goal, Some(&starts)).unwrap();
+        assert_eq!(batch.step_ns, step);
+        assert!(batch.restart);
+    }
+}
+
+#[test]
+fn a_mode_change_stops_the_beat_without_reading_a_marker() {
+    let p = profile(160, 0);
+    let mut rate = Rate::new(p.resources.multiplier);
+    let starts = Starts::default();
+    let source = Source {
+        marker: 77,
+        ..Source::default()
+    };
+    let goal = rate.limit(
+        p,
+        Route::Fixed,
+        source,
+        Some(&starts),
+        |_, _, _| {},
+        || None,
+    );
+    assert!(!starts.queried.get());
+    assert_eq!(goal.driver_cap(), goal.cap.fps);
+    assert!(rate.resample(goal, Some(&starts)).is_none());
+    assert_eq!(starts.event.get()[0], 3);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scenario {
+    NoMarkers,
+    NoLimiter,
+    ModeChange,
+    FreeGrid,
+    FreeWithoutLimiter,
+    Fifo,
+    MissingMarkers,
+    RoundedRefresh,
+    Variable,
+    AlternatingFifo,
+}
+
+// Repeated scenarios use different jitter from the same deterministic stream.
+const SCENARIOS: [Scenario; 12] = [
+    Scenario::NoMarkers,
+    Scenario::NoLimiter,
+    Scenario::ModeChange,
+    Scenario::FreeGrid,
+    Scenario::FreeWithoutLimiter,
+    Scenario::Fifo,
+    Scenario::MissingMarkers,
+    Scenario::Fifo,
+    Scenario::RoundedRefresh,
+    Scenario::Variable,
+    Scenario::AlternatingFifo,
+    Scenario::AlternatingFifo,
+];
+
+fn source(i: usize, path: Scenario, t: &mut u64, noise: &mut Noise) -> Source {
+    use Scenario::*;
+    *t += if i % 157 == 146 {
+        300_000_000
+    } else if matches!(path, RoundedRefresh | Variable | AlternatingFifo) {
+        4_000_000 + noise.next() % 30_000_000
+    } else {
+        11_764_706 + noise.next() % 300_000
+    };
+    let missing = path == NoMarkers
+        || path == MissingMarkers && i.is_multiple_of(4)
+        || (375..401).contains(&i);
+    let marker = if missing { 0 } else { *t };
+    let stall = if i % 89 == 77 { 60_000_000 } else { 0 };
+    let at = Time::from_ns(*t + 3_000_000 + noise.next() % 500_001 + stall);
+    let waited_for = (i % 4 != 3).then_some(at + noise.next() % 6_000_000);
+    let fifo = path == Fifo || path == AlternatingFifo && i % 2 == 1;
+    let admitted = at + noise.next() % 7_000_000;
+    Source {
+        at,
+        admitted,
+        waited_for,
+        fifo,
+        marker,
+    }
+}
+
+fn play(target: u32, cap: u32, path: Scenario, noise: &mut Noise) -> u64 {
+    use Scenario::*;
+    let mut p = profile(target, cap);
+    let mut rate = Rate::new(p.resources.multiplier);
+    let mut pacer = Pacer::default();
+    let mut display = Display::default();
+    let mut release = Release::default();
+    let mut reset = 0;
+    let mut record = Record::default();
+    let starts = Starts::default();
+    let link = (!matches!(path, NoLimiter | FreeWithoutLimiter)).then_some(&starts);
+    let mut t = 5_000_000_000;
+    for i in 0..640 {
+        // Live disable, a stretch at fixed multipliers, then a mode change.
+        p.enabled = !(475..485).contains(&i);
+        p.resources.target = if (510..540).contains(&i) { 0 } else { target };
+        p.resources.multiplier = if p.resources.target > 0 {
+            Multiplier::Five
+        } else {
+            [
+                Multiplier::Two,
+                Multiplier::Three,
+                Multiplier::Four,
+                Multiplier::Five,
+            ][i / 40 % 4]
+        };
+        let resample = path != ModeChange && !(540..545).contains(&i);
+        let hz = match i {
+            0..=239 => (path == RoundedRefresh).then_some(144.000009),
+            240..=479 => Some(169.99998),
+            _ => Some(120.0),
+        };
+        let source = source(i, path, &mut t, noise);
+        let admitted = source.admitted;
+        let route = if !resample {
+            Route::Fixed
+        } else if matches!(path, FreeGrid | FreeWithoutLimiter) {
+            Route::Free
+        } else {
+            Route::Whole
+        };
+        let goal = rate.limit(
+            p,
+            route,
+            source,
+            link,
+            |_, _, _| {
+                reset += 1;
+                pacer.reset_outputs();
+            },
+            || hz,
+        );
+        let Cap {
+            fps: cap,
+            automatic,
+            change,
+        } = goal.cap;
+        let fixed = rate.fixed();
+        let start = goal.started;
+        let interval = interval(cap);
+        let delayed = i % 3 != 0 && interval > 0 && p.active();
+        let slowest = goal.prediction_interval(delayed, interval);
+        let Deadline {
+            return_ns: due,
+            late_ns: late,
+        } = pacer.cap(admitted.ns(), cap, change);
+        let batch = rate.resample(goal, link);
+        if batch.is_none() {
+            rate.shown();
+        }
+        let query = starts.queried.take();
+        let event = starts.event.take();
+        let wake = link.map(|s| s.beat.borrow_mut().start(admitted));
+        let beat = rate.grid.beat();
+        record.add(fixed as u64);
+        record.add(cap.to_bits());
+        record.add(u64::from(automatic));
+        record.add(u64::from(change == RateChange::PreservePhase));
+        record.add(due);
+        record.add(late);
+        record.add(reset as u64);
+        record.time(start);
+        record.add(u64::from(query));
+        record.add(slowest);
+        for value in event {
+            record.add(value);
+        }
+        record.time(wake);
+        record.time(beat);
+        record.outputs(source, batch, &mut display);
+        // Exercise the wait decisions separately from the captured source.
+        let caught = catch_up(admitted.ns(), due, interval);
+        let now = caught.unwrap_or(admitted.ns());
+        let lead = due as i64 - now as i64 - late as i64;
+        let delay = release.update(slowest > 0, lead, interval as i64);
+        record.add(now);
+        record.add(due + delay as u64);
+    }
+    record.0
+}
+
+// Recorded from the dispatch planner at 8ed60dba before its extraction.
+// Each row holds the target, manual cap, then one checksum per path in order.
+#[test]
+fn rate_decisions_match_the_recorded_renderer() {
+    let mut rows = include_str!("../../tests/golden/rate.txt").lines();
+    let mut noise = Noise(0x971d65da96bcee84);
+    for target in TARGETS {
+        for cap in CAPS {
+            let mut row = rows.next().unwrap().split_ascii_whitespace();
+            assert_eq!(row.next().unwrap().parse::<u32>().unwrap(), target);
+            assert_eq!(row.next().unwrap().parse::<u32>().unwrap(), cap);
+            for (column, path) in SCENARIOS.into_iter().enumerate() {
+                let expected = u64::from_str_radix(row.next().unwrap(), 16).unwrap();
+                let actual = play(target, cap, path, &mut noise);
+                assert_eq!(
+                    actual, expected,
+                    "target={target} cap={cap} scenario={path:?} column={column}"
+                );
+            }
+            assert!(row.next().is_none());
+        }
+    }
+    assert!(rows.next().is_none());
+}

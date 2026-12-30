@@ -17,15 +17,12 @@ use crate::{
 use ash::vk;
 use fgvk_config::{Entry, Identity};
 use fgvk_policy::{
-    beat::{source_period, supports_cap, Pace},
     holder::Holder,
     latency::{catch_up, Release},
-    lowest::{whole_divisor, Lowest},
     predictor::{Arrival, Slept},
     profile::{CopyMode, Device, Drain, Handoff, Pending, Profile, Resources, Runtime},
-    refresh::{AutoCap, Output},
-    resample::{self, Grid, Limits, Spacing},
-    source::RateChange,
+    rate::{self, Rate, Route, Source},
+    resample,
     steady::Steady,
     Plan, Time,
 };
@@ -249,21 +246,6 @@ pub(in crate::layer::swapchain::direct) struct Handed {
     pub marker: u64,
 }
 
-impl Handed {
-    /// Waiting for an output set can turn steady presents into alternating
-    /// long and short intervals. The source already existed before that wait.
-    fn source_time(&self, started: Option<Time>) -> Time {
-        started.unwrap_or(self.at)
-    }
-
-    /// Only the overlap of a blocked present and late output delivery.
-    /// Counting the wait before the slot can hide GPU-limited frames.
-    fn overdue(&self, admitted: Time) -> u64 {
-        self.waited_for
-            .map_or(0, |slot| admitted.since(slot.max(self.at)))
-    }
-}
-
 /// How one source meets its cap.
 #[derive(Clone, Copy)]
 pub(in crate::layer::swapchain::direct) struct Turn {
@@ -275,18 +257,6 @@ pub(in crate::layer::swapchain::direct) struct Turn {
     pub release: Point,
     /// The release controller is on, so an unawaited present ID is ignored.
     pub delayed: bool,
-}
-
-/// One decision for both the source cap and the batch planned after the wait.
-struct Goal {
-    /// None when the fixed multiplier supplies the outputs.
-    limits: Option<Limits>,
-    /// Manual cap before any display limit.
-    user: u32,
-    /// When this frame started, if the beat held it.
-    started: Option<Time>,
-    /// A whole divisor fits the user's cap, so end on the real image.
-    steady: bool,
 }
 
 /// Which surface and driver limiter this swapchain's cap follows.
@@ -370,16 +340,11 @@ pub(in crate::layer::swapchain::direct) struct Live {
     revision: u64,
     counts: Counts,
     link: Link,
-    auto: AutoCap,
+    rate: Rate,
     // The effective source cap of the latest present, or zero.
     cap: f64,
     logged: (f64, f64),
     latency: Latency,
-    grid: Grid,
-    /// Finds the multiplier for a target that `grid` cannot serve.
-    lowest: Lowest,
-    /// Outputs per source outside `grid`.
-    fixed: usize,
     /// This source's outputs at the target rate, until the provider refuses
     /// them or something else is generated.
     batch: Option<resample::Batch>,
@@ -449,13 +414,10 @@ impl Live {
             revision: 0,
             counts: Counts::default(),
             link: Link::default(),
-            auto: AutoCap::default(),
+            rate: Rate::new(profile.resources.multiplier),
             cap: 0.0,
             logged: (0.0, 0.0),
             latency: Latency::default(),
-            grid: Grid::default(),
-            lowest: Lowest::default(),
-            fixed: profile.resources.multiplier as usize,
             batch: None,
             token: Token::default(),
         })
@@ -488,7 +450,11 @@ impl Live {
             entered,
             reflex,
             swapchain,
-            multiplier: if applied.active() { self.fixed } else { 0 },
+            multiplier: if applied.active() {
+                self.rate.fixed()
+            } else {
+                0
+            },
             mode,
             wait: self.latency.wait.moved(clock),
         }
@@ -504,7 +470,7 @@ impl Live {
     }
 
     fn log_cap(&mut self, automatic: bool) {
-        let hz = self.auto.refresh().unwrap_or(0.0);
+        let hz = self.rate.refresh().unwrap_or(0.0);
         let fps = if automatic { self.cap } else { 0.0 };
         if (hz - self.logged.0).abs() > 0.5 {
             log!("framegen-vulkan: uncapped auto cap refresh: hz={hz}");
@@ -536,11 +502,40 @@ impl Live {
         let mut now = admitted;
         self.follow_settings(device, now, selected);
         let p = self.runtime.applied();
-        let (goal, change) = self.limit(now, resample, handed.marker);
+        let route = if !resample {
+            Route::Fixed
+        } else if even_grid() {
+            Route::Free
+        } else {
+            Route::Whole
+        };
+        let source = Source {
+            at: handed.at,
+            admitted,
+            waited_for: handed.waited_for,
+            fifo: handed.fifo,
+            marker: handed.marker,
+        };
+        let goal = self.rate.limit(
+            p,
+            route,
+            source,
+            self.link.reflex.as_deref(),
+            |target, old, new| {
+                self.runtime.pacing.reset_outputs();
+                log!("framegen-vulkan: target={target} multiplier={new} previous={old}");
+            },
+            || self.link.refresh.hz(),
+        );
+        self.cap = goal.cap.fps;
+        self.log_cap(goal.cap.automatic);
         let waits = self.token.active() || self.token.tells();
-        let holder = self.holder(goal.started.is_some(), waits);
+        let sleeps = self.link.reflex.as_ref().is_some_and(|reflex| {
+            reflex.observe(p.active(), goal.driver_cap()) && reflex.sleeping()
+        });
+        let holder = Holder::find(sleeps, goal.started.is_some(), waits);
         let interval = self.interval();
-        let deadline = self.runtime.pacing.cap(now.ns(), self.cap, change);
+        let deadline = self.runtime.pacing.cap(now.ns(), self.cap, goal.cap.change);
         let gated = gate && (holder == Holder::Driver || waits);
         if gated {
             // The release wait holds at most three intervals.
@@ -558,13 +553,7 @@ impl Live {
         let due = Time::from_ns(deadline.return_ns);
         let release = due + delay as u64;
         self.latency.source += 1;
-        // The slowest source that still meets the target. Without a target,
-        // the cap already is that source.
-        let slowest = match goal.limits {
-            _ if !delayed => 0,
-            Some(limits) if !limits.whole => interval * limits.multiplier as u64,
-            _ => interval,
-        };
+        let slowest = goal.prediction_interval(delayed, interval);
         self.latency.arrived(&self.token, now, handed, slowest);
         let point = Point {
             deadline: release,
@@ -578,7 +567,7 @@ impl Live {
             }));
             self.token.set_input(delayed.then_some(point), interval);
         }
-        self.batch = self.resample(goal, handed, admitted);
+        self.batch = self.rate.resample(goal, self.link.reflex.as_deref());
         Turn {
             arrival: release::instant(now),
             deadline: (interval > 0 && !(gate && holder.elsewhere()) && due > now)
@@ -586,72 +575,6 @@ impl Live {
             release: point,
             delayed,
         }
-    }
-
-    /// Choose the divisor and grid from the same refresh snapshot, before
-    /// AutoCap checks for a newer display limit.
-    fn limit(&mut self, now: Time, resample: bool, marker: u64) -> (Goal, RateChange) {
-        let p = self.runtime.applied();
-        let user = p.effective_cap();
-        let target = (p.resources.target > 0).then(|| f64::from(p.resources.target));
-        let free = resample && even_grid() && target.is_some();
-        let shown = target
-            .filter(|_| p.active())
-            .map(|t| self.auto.refresh().map_or(t, |hz| hz.min(t)));
-        let grid = shown.filter(|_| resample);
-        // The game starts its frames on the beat. Without its own start time
-        // a source goes by its arrival, which says less about its motion.
-        let started = grid
-            .filter(|_| !free && supports_cap(user))
-            .and(self.link.reflex.as_ref())
-            .and_then(|r| r.started(marker));
-        let exact = started.is_some();
-        let divisor = grid
-            .filter(|_| exact)
-            .and_then(|hz| whole_divisor(hz, user));
-        self.fixed = if exact {
-            self.lowest = Lowest::default();
-            self.lowest.get()
-        } else {
-            self.multiplier(now, shown.filter(|_| !free))
-        };
-        // A multiplier trial can relax the cap without shrinking the batch.
-        let (multiplier, per_source) = if exact || free {
-            (p.resources.multiplier as usize, divisor.unwrap_or(1))
-        } else if grid.is_some() {
-            (self.fixed, self.lowest.cap_multiplier())
-        } else {
-            (self.fixed, self.fixed)
-        };
-        let output = Output { per_source, target };
-        let cap = self
-            .auto
-            .step(user, output, p.active(), || self.link.refresh.hz());
-        self.cap = cap.fps;
-        self.log_cap(cap.automatic);
-        let goal = Goal {
-            limits: grid.map(|target| Limits {
-                target,
-                multiplier,
-                capacity: p.demand(),
-                whole: !free,
-                exact,
-            }),
-            user,
-            started,
-            steady: divisor.is_some(),
-        };
-        (goal, cap.change)
-    }
-
-    /// Gives the driver's limiter the cap, and finds who holds the game to it.
-    fn holder(&self, beat: bool, waits: bool) -> Holder {
-        let sleeps = self.link.reflex.as_ref().is_some_and(|reflex| {
-            // The driver must wake the game before the beat.
-            let cap = self.cap * if beat { 1.08 } else { 1.0 };
-            reflex.observe(self.runtime.applied().active(), cap) && reflex.sleeping()
-        });
-        Holder::find(sleeps, beat, waits)
     }
 
     /// Apply a profile that was edited since the last source.
@@ -695,8 +618,7 @@ impl Live {
         }
         let p = edit.update.applied;
         if p.resources.target != 0 && edit.update.cap_changed {
-            // A live edit can invalidate the minimum divisor and an active trial.
-            self.lowest = Lowest::default();
+            self.rate.reset_search();
         }
         log!("framegen-vulkan: live revision={} active={} multiplier={} target={} cap={} restart={} replacement={:?} builtin={}",
             self.revision, p.active(), p.resources.multiplier as usize, p.resources.target, p.effective_cap(),
@@ -704,86 +626,9 @@ impl Live {
         self.selected = selected;
     }
 
-    /// Outputs per source. The source cap divides the target by it, so every
-    /// real frame meets the grid.
-    fn multiplier(&mut self, now: Time, target: Option<f64>) -> usize {
-        let Some(target) = target else {
-            self.lowest = Lowest::default();
-            return self.runtime.applied().resources.multiplier as usize;
-        };
-        let old = self.lowest.get();
-        let new = self
-            .lowest
-            .source_capped(now, target, self.runtime.applied().effective_cap());
-        if new != old {
-            self.runtime.pacing.reset_outputs();
-            log!("framegen-vulkan: target={target} multiplier={new} previous={old}");
-        }
-        new
-    }
-
-    /// This source's outputs at the target rate. The beat goes back to the
-    /// limiter, so the game can start its next frame on it.
-    fn resample(&mut self, goal: Goal, handed: Handed, admitted: Time) -> Option<resample::Batch> {
-        let link = self.link.reflex.as_ref();
-        let Some(limits) = goal.limits else {
-            self.grid = Grid::default();
-            if let Some(link) = link {
-                link.follow(None, false);
-            }
-            return None;
-        };
-        let source = handed.source_time(goal.started);
-        if let Some(period) =
-            source_period(limits.target, goal.user).filter(|_| limits.exact && !goal.steady)
-        {
-            // Even five outputs cannot reach this target within the user's cap.
-            if let Some(link) = link {
-                link.follow_source(period);
-            }
-            return Some(self.grid.capped_source(source, &limits));
-        }
-        let wait_ns = handed.overdue(admitted);
-        let batch = self
-            .grid
-            .with_cap(source, wait_ns, &limits, self.lowest.cap_multiplier());
-        let even = goal.steady && !handed.fifo && goal.user == 0;
-        if let Some(link) = link.filter(|_| limits.whole) {
-            if !supports_cap(goal.user) {
-                // A single interval exceeds the beat's 250 ms budget.
-                // The ordinary source limiter handles these caps.
-                link.follow(None, false);
-                return Some(batch);
-            }
-            let step_ns = (1e9 / limits.target) as u64;
-            let least = (limits.target / self.cap.max(1.0) + 0.95) as u64;
-            let pace = self.grid.beat().map(|origin| Pace {
-                origin,
-                step_ns,
-                least,
-            });
-            if let Some(pace) = pace.filter(|_| handed.fifo && goal.steady && !batch.restart) {
-                if let Some(origin) = link.follow_fifo(pace, source, handed.at) {
-                    self.grid.resume_at(origin);
-                }
-            } else {
-                link.follow(pace, even && !batch.restart);
-            }
-        }
-        Some(if goal.steady {
-            batch.ending_on_real(if even { Spacing::Even } else { Spacing::Grid })
-        } else {
-            batch
-        })
-    }
-
     // The cap's period in nanoseconds, or zero without a cap.
     pub(in crate::layer::swapchain::direct) fn interval(&self) -> u64 {
-        if self.cap > 0.0 {
-            (1e9 / self.cap) as u64
-        } else {
-            0
-        }
+        rate::interval(self.cap)
     }
 
     pub(in crate::layer::swapchain::direct) fn matches_refresh(&self, outputs: usize) -> bool {
@@ -888,7 +733,7 @@ impl Live {
         let requested = batch.map_or_else(
             || {
                 let most = self.runtime.plan().samples().len();
-                Plan::fixed(most.min(self.fixed - 1)).unwrap_or_default()
+                Plan::fixed(most.min(self.rate.fixed() - 1)).unwrap_or_default()
             },
             |b| b.samples,
         );
@@ -941,7 +786,7 @@ impl Live {
     pub(in crate::layer::swapchain::direct) fn resampled(&mut self) -> Option<resample::Batch> {
         let batch = self.batch.take();
         if batch.is_none() {
-            self.grid.shown();
+            self.rate.shown();
         } else {
             self.runtime.pacing.reset_outputs();
         }
@@ -1045,49 +890,6 @@ impl Live {
 mod tests {
     use super::*;
     use fgvk_policy::profile::Multiplier;
-
-    #[test]
-    fn only_a_blocked_admission_after_the_last_slot_counts() {
-        let mut frame = Handed {
-            at: Time::from_ns(100),
-            ..Handed::default()
-        };
-        let admitted = Time::from_ns(200);
-        assert_eq!(frame.overdue(admitted), 0);
-        for (slot, expected) in [(50, 100), (100, 100), (175, 25), (200, 0), (250, 0)] {
-            frame.waited_for = Some(Time::from_ns(slot));
-            assert_eq!(frame.overdue(admitted), expected);
-        }
-    }
-
-    #[test]
-    fn admission_stalls_do_not_turn_steady_pairs_into_single_and_triple_outputs() {
-        let limits = Limits {
-            target: 170.0,
-            multiplier: 2,
-            capacity: 4,
-            whole: true,
-            exact: false,
-        };
-        let mut sources = Grid::default();
-        let mut admissions = Grid::default();
-        let mut counts = Vec::new();
-        for i in 0..40 {
-            let at = Time::from_ns(10_000_000 + i * 11_764_706);
-            let frame = Handed {
-                at,
-                waited_for: Some(at + 3_500_000),
-                ..Handed::default()
-            };
-            let admitted = at + (i % 2) * 3_600_000;
-            let batch = sources.present(frame.source_time(None), frame.overdue(admitted), &limits);
-            assert_eq!(batch.outputs(), if i == 0 { 1 } else { 2 });
-            counts.push(admissions.source(admitted, &limits).outputs());
-            let started = at - 5_000_000;
-            assert_eq!(frame.source_time(Some(started)), started);
-        }
-        assert!(counts.windows(2).any(|pair| pair == [3, 1]));
-    }
 
     #[test]
     fn only_initial_history_on_the_unadvertised_route_stays_on_the_worker() {

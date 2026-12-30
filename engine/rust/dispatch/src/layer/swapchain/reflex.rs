@@ -12,6 +12,7 @@ use ash::vk;
 use fgvk_policy::{
     beat::{Beat, MarkerDelay, Pace},
     latency::reflex_interval_us,
+    rate::Limiter,
     Time,
 };
 use std::sync::{
@@ -131,9 +132,11 @@ impl Reflex {
     fn starts(&self) -> MutexGuard<'_, Starts> {
         self.starts.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
 
+impl Limiter for Reflex {
     /// Start later frames on this beat. None lets them start at once.
-    pub(super) fn follow(&self, pace: Option<Pace>, learn: bool) {
+    fn follow(&self, pace: Option<Pace>, learn: bool) {
         let mut starts = self.starts();
         match pace {
             Some(pace) => {
@@ -145,27 +148,29 @@ impl Reflex {
         }
     }
 
-    pub(super) fn follow_source(&self, period: u64) {
+    fn follow_source(&self, period: u64) {
         let mut starts = self.starts();
         starts.delay.follow(0);
         starts.beat.follow_source(period);
     }
 
-    pub(super) fn follow_fifo(&self, pace: Pace, start: Time, present: Time) -> Option<Time> {
+    fn follow_fifo(&self, pace: Pace, start: Time, present: Time) -> Option<Time> {
         let mut starts = self.starts();
         starts.delay.follow(0);
         starts.beat.follow_fifo(pace, start, present)
     }
 
     /// Look up the marker already consumed by this present, with or without a trace.
-    pub(super) fn started(&self, id: u64) -> Option<Time> {
+    fn started(&self, id: u64) -> Option<Time> {
         if id == 0 {
             return None;
         }
         let (frame, at) = self.starts().frames[id as usize % FRAMES];
         (frame == id).then_some(at)
     }
+}
 
+impl Reflex {
     fn simulation(&self, id: u64) {
         let mut starts = self.starts();
         if let Some(released) = starts.held.take() {

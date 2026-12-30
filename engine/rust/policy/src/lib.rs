@@ -16,6 +16,7 @@ pub mod predictor;
 pub mod profile;
 #[cfg(kani)]
 mod proofs;
+pub mod rate;
 mod recovery;
 pub mod refresh;
 pub mod resample;

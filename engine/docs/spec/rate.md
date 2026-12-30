@@ -1,6 +1,8 @@
 # Rate control
 
-This chapter defines how fast the game may run, how many outputs each source brings and at which times between two sources they are generated. All of it is plain arithmetic without clock reads, waits or allocation. The code is the `fgvk-policy` crate, and the caller is `Live::reserve` in [the frame path](frame.md#reserve-a-source).
+This chapter defines how fast the game may run, how many outputs each source brings and where to sample between two sources. Each swapchain has one `rate::Rate` in `fgvk-policy`. Its caller, `Live::reserve` in [the frame path](frame.md#reserve-a-source), supplies timestamps, reads the display and performs the waits.
+
+`Rate::limit` selects the source cap and records the source timestamps and grid limits in a `Goal`. After any catch-up sleep, `Rate::resample` consumes that same goal to plan the batch and publish the next beat. A present mode change uses the fixed route for this source and stops the beat. The explicit free grid leaves the beat alone.
 
 Read [the conventions](README.md#conventions) first. Divisions truncate, and `a ⊖ b` is a subtraction that stops at zero.
 

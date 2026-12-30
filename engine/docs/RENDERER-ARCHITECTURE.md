@@ -30,7 +30,7 @@ The settings window and the `fgvk` command are the separate crate `engine/fgvk-u
 | One present, from the game's call on | `dispatch/src/layer/swapchain.rs`, then `swapchain/direct/batch/pipeline.rs` | [The frame path](spec/frame.md) |
 | Making the generated frames | `dispatch/src/layer/swapchain/direct/generation.rs`, `backend/src/context.rs` | [Making generated frames](spec/generation.md) |
 | Replacing a generator while the game runs | `dispatch/src/layer/swapchain/direct/generation/live.rs` | [Replacing the generator](spec/configuration.md#replacing-the-generator) |
-| Caps, output times and target rates | `policy/src/pacing.rs`, `steady.rs`, `resample.rs`, `lowest.rs`, `beat.rs`, `refresh.rs`, `dispatch/src/layer/surface/refresh.rs` | [Rate control](spec/rate.md), [Display refresh](spec/output.md#what-the-display-reports) |
+| Caps, output times and target rates | `policy/src/rate.rs`, `pacing.rs`, `steady.rs`, `resample.rs`, `lowest.rs`, `beat.rs`, `refresh.rs`, `dispatch/src/layer/surface/refresh.rs` | [Rate control](spec/rate.md), [Display refresh](spec/output.md#what-the-display-reports) |
 | Holding the game | `policy/src/holder.rs`, `latency.rs`, `predictor.rs`, `dispatch/src/release.rs`, `feed.rs`, `dispatch/src/layer/swapchain/reflex.rs` | [Waits and latency](spec/waits.md) |
 | The output worker | `dispatch/src/layer/swapchain/direct/batch.rs`, `batch/pipeline/readiness.rs`, `slots.rs`, `output.rs` | [Output](spec/output.md) |
 | Drawing straight into a screen image | `dispatch/src/layer/swapchain/direct/first.rs`, `generation.rs`, `backend/src/context.rs` | [Ways into a screen image](spec/output.md#ways-into-a-screen-image), [acquiring a display image](spec/output.md#acquiring-a-display-image-for-direct-generation), [real frames on the game's queue](spec/output.md#real-frames-on-the-games-queue), [bookings](spec/lifetime.md#bookings-of-screen-images) |
@@ -50,12 +50,13 @@ Most files start with a comment that says what they own. New decisions about tim
 | Tests of each crate | `tests/` folders and `tests` modules | `scripts/dev.sh test-rust-renderer` |
 | Every way to the screen, with an error at every call, on a simulated driver | `dispatch/src/layer/swapchain/direct/simulated.rs` | the same |
 | Answers of the C++ renderer, recorded before its removal | `policy/tests/golden/`, `dispatch/tests/golden/` | the same |
+| Rate decisions from the Rust renderer at `8ed60dba` | `policy/src/rate/tests.rs`, `policy/tests/golden/rate.txt` | the same |
 | Examples in the specification | `policy/tests/examples.rs` | the same |
 | Proofs over every input within stated ranges | `proofs` modules | `scripts/dev.sh check-rust-proofs` |
 | Proofs about the optical flow shaders | `backend/shaders/proofs/` | `scripts/dev.sh check-flow-proofs` |
 | Tests on a real graphics card and display | `dispatch/examples/`, `dispatch/test-*.sh` | see each file |
 
-The recorded answers are plain text. If a policy changes on purpose, compare the new answers by hand before you replace the file: nothing can write the old ones again.
+The recorded answers are plain text. The Rust rate replay uses one checksum per 640 simulated frames. Each line in `rate.txt` starts with the target and manual cap, followed by the twelve runs in `SCENARIOS` order. The test checks the cap, deadlines, release timing, beat commands, sample positions and output slots. It runs without a driver. A failure identifies the target, cap, scenario and zero-based column. Compare those decisions with the recorded version before accepting a deliberate policy change.
 
 ## Built-in midpoint motion model
 
