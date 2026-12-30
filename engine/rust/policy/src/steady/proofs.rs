@@ -119,22 +119,35 @@ room_between_outputs! {
     five_outputs_have_room 5
 }
 
-/// Starting from the direct image preserves the usual separation and deadline.
-#[kani::proof]
-#[kani::solver(kissat)]
-#[kani::stub(patience, any_patience)]
-fn four_from_first_stays_within_the_period() {
+/// Scheduling from the first image preserves the usual separation and deadline.
+fn from_first_stays_within_the_period(outputs: usize) {
     let ready = u64::from(kani::any::<u32>());
     let interval = u64::from(kani::any::<u32>());
     kani::assume(interval > 0);
-    let spread = Spread::from_first(ready, interval);
+    let spread = Spread::from_first(ready, interval, outputs);
     assert!(spread.first >= ready && spread.first >= interval / 4);
     assert!(spread.step >= interval / 4 && spread.step <= interval);
     if spread.early {
-        assert!(spread.first + 3 * spread.step <= 4 * interval);
+        assert!(spread.first + (outputs as u64 - 1) * spread.step <= outputs as u64 * interval);
     } else {
         assert_eq!(spread.step, interval);
     }
+}
+
+macro_rules! from_first {
+    ($($name:ident $outputs:literal)*) => {$(
+        #[kani::proof]
+        #[kani::solver(kissat)]
+        #[kani::stub(patience, any_patience)]
+        fn $name() {
+            from_first_stays_within_the_period($outputs);
+        }
+    )*};
+}
+from_first! {
+    three_from_first_stays_within_the_period 3
+    four_from_first_stays_within_the_period 4
+    five_from_first_stays_within_the_period 5
 }
 
 /// The stand-in above allows every wait that there is.

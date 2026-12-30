@@ -85,7 +85,7 @@ struct Group {
 /// What one source shows.
 struct Show {
     generated: usize,
-    /// Remaining generation to check after the first direct present.
+    /// Remaining generation to check after the first present.
     tail: Option<Instant>,
     /// The real frame follows the generated ones.
     real: bool,
@@ -104,7 +104,9 @@ impl Show {
     /// later image may still time out. A successful last copy signals again.
     fn releases_copy(&self, index: usize, outputs: usize, placed: bool) -> bool {
         let copies = outputs - usize::from(self.real && placed);
-        index + 1 == copies || (placed && self.tail.is_some() && index > 0)
+        // This is called only for worker copies. Even the first can be the
+        // last read if the real is placed and the second sample times out.
+        index + 1 == copies || (placed && self.tail.is_some())
     }
 
     /// Keep the original output indices for the real frame and its source
@@ -950,7 +952,7 @@ mod tests {
     fn late_third_image_still_uses_the_shared_generation_budget() {
         let start = Instant::now();
         let ms = |n| start + Duration::from_millis(n);
-        let mut slots = Slots::from_first([ms(4), ms(8), ms(12), ms(16), ms(20)], None);
+        let mut slots = Slots::from_first([ms(4), ms(8), ms(12), ms(16), ms(20)], 4, None);
         let mut show = Show {
             generated: 3,
             tail: Some(ms(50)),
@@ -1043,6 +1045,10 @@ mod tests {
                     tail: Some(deadline),
                 };
                 let outputs = show.outputs(1);
+                // On copy fallback, G1 itself can be the last read on this
+                // lane if G2 times out and graphics already placed the real.
+                assert!(show.releases_copy(0, outputs, true));
+                assert!(!show.releases_copy(0, outputs, false));
                 for next in 1..sent {
                     assert_eq!(show.advance(next, pipeline::Progress::Next), 0);
                     assert!(show.releases_copy(next, outputs, true));

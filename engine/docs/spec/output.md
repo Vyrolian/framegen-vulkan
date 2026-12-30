@@ -6,7 +6,7 @@ Everything here runs on the output worker, one packet at a time and in order. Th
 
 ## Overview of one packet
 
-1. [Wait for the generated images](#readiness). Eligible fixed 4× and target rate batches can schedule all slots as soon as the first direct image is ready. The first present still waits for its slot.
+1. [Wait for the generated images](#readiness). Eligible fixed 3× to 5× and target rate batches can schedule all slots as soon as the first generated image is ready. The first present still waits for its slot.
 2. If the real frame is not shown, give its image back to the game now.
 3. If the swapchain has [display times](#display-times), plan them for the whole batch.
 4. For each output, in order:
@@ -31,20 +31,20 @@ The worker normally waits for two timeline values of the batch, one after the ot
 
 If the value of the last output had not been reached when the wait began, and was reached during it, the end of the wait is reported as the batch end of this source to the [GPU predictor](waits.md#gpu-predictor).
 
-**Direct first image.** In effective IMMEDIATE or MAILBOX mode, the worker can schedule from the first direct image in either of these cases.
+**Per-image waits.** In effective IMMEDIATE or MAILBOX mode, the worker schedules from the first generated image in either of these cases.
 
-- A released batch of three generated images at fixed 4×.
+- A complete fixed 3×, 4× or 5× batch. A batch inside a cap retains its capped slots. Only a released batch uses the [spread correction](#slots).
 - A target rate batch with at least two generated images followed by a real frame, outside restart. The worker must control presentation timing, with no application timing or display-time planner. The source can follow the Reflex sleep call or ordinary present times.
 
-The generator signals the first image's timeline value and its presentation semaphore in the same submission. Once this value is ready the worker schedules the slots by the usual rules for that mode. It still publishes the last value and reports only the actual batch end to the GPU predictor.
+The generator signals a separate timeline value for each generated image. For a direct first image the same submission signals its presentation semaphore. For a copied first image the worker can start acquiring and copying it as soon as its value is ready. The worker still publishes the last value and reports only the actual batch end to the GPU predictor.
 
-After presenting each generated image, the worker checks the timeline value of the next one before starting its copy. A known batch end satisfies all remaining checks. The second image can leave while the third is still being generated. Each GPU copy still waits on its own timeline value and the acquired image. All checks share the original generation deadline, including time spent on earlier presents.
+After presenting each generated image, the worker checks the timeline value of the next one before starting its copy. A known batch end satisfies all remaining checks. At 5× the third image can leave while the fourth is still being generated. Each GPU copy still waits on its own timeline value and the acquired image. All checks share the original generation deadline, including time spent on earlier presents.
 
 If the first wait times out, only the real is shown. A later GPU timeout skips the remaining generated images and interrupts gap measurement. In either case keep the real frame's original source job. The first output carries the application's present ID, mode and timing only once.
 
 The last slot schedules the real frame. Passing that time never shortens a generation wait or discards a ready image. If a generated image leaves late, the real follows the usual [slot spacing rules](#slots). Only a generation timeout can omit the remaining images once the first one has left.
 
-With a placed real, each worker copy signals the pool's copy timeline while another generated image can still time out. This protects the set from reuse even if that copy becomes the last. The final successful copy advances that timeline too.
+With a placed real, each worker copy signals the pool's copy timeline while another generated image can still time out. This includes the first copy when the first image was not drawn directly. This protects the set from reuse even if that copy becomes the last. The final successful copy advances that timeline too.
 
 ### A fixed multiplier
 
@@ -55,7 +55,7 @@ With generated outputs, let `period = interval * outputs`, from what is known be
 | Released | `4 * period`, or 50 ms if the interval is zero |
 | Inside a cap | `period` |
 
-- Not finished in time: show the real frame alone, now.
+- If the initial wait expires, show the real frame alone now. A timeout after the first present leaves the real frame in its original slot.
 - Otherwise report the observed readiness time to the [usual gap](rate.md#usual-gap-between-frames). Spread the outputs of a released packet from now on, with the interval that is known now. Except for [full-rate FIFO](#full-rate-fifo), move the times inside a cap later by `max(now - first time, 0)`. Then build the slots.
 
 A finished fixed batch keeps its outputs even when newer batches have finished. After a sudden drop of the load several finished batches can wait. Each of them is then due before its usual time, see [slots](#slots), so their real frames leave `n - 3/4` intervals apart instead of `n`, and the extra delay is gone after a few frames. They do not wait for the rest of their interval.
@@ -72,7 +72,7 @@ For times inside the cap, after the GPU finishes, send each output at `max(now, 
 
 Let `span` be the length of the source interval.
 
-- Wait with `patience = 4 * span`. If the initial wait times out, show the real frame alone now. A [direct first image](#waiting-for-the-gpu) shares this budget with all later samples. If a later wait times out, keep the real frame's original slot and report its actual departure as usual.
+- Wait with `patience = 4 * span`. If the initial wait times out, show the real frame alone now. [Per-image waits](#waiting-for-the-gpu) share this budget. If a later wait times out, keep the real frame's original slot and report its actual departure as usual.
 - Catch up only in a non-FIFO mode when the current batch includes generated outputs and a real, is outside restart, and its immediate successor has finished with at least one planned output. The successor's published end must exceed the current end and the timeline must have reached it. Skip the current generated outputs and show its real alone. Use the smaller of `step` and `span / outputs` for both scheduling and the half-step test after sending. A history-only completion still serves the GPU predictor.
 - The output times come from the next section.
 
@@ -164,7 +164,7 @@ times[i]   = times[i-1] + interval - closer + wait/n
 
 All of these are whole nanoseconds, and every division cuts off. The outputs of such a batch are planned one interval apart, so `times[0]` is enough. `Spread` in `policy/src/steady.rs` calculates it, `Slots::new` in `dispatch/src/layer/swapchain/direct/slots.rs` adds the rest.
 
-For the [direct 4× case](#waiting-for-the-gpu), two more images can still be in flight. Let `saved = closer - wait/n` and `extra = min(saved * ready / interval, saved)`. Add `extra` to each of the four gaps. This keeps more time for those two images when the first is early. A late batch starts immediately as before, and a batch already queued at the previous slot still catches up at full speed. For example, with 4 ms intervals and an on-time previous real frame, a first image ready at 3 ms gets a slot at 3.984375 ms. The next three slots follow at the same spacing before the correction for present duration.
+For a released fixed batch using [per-image waits](#waiting-for-the-gpu), later images can still be in flight. Let `saved = closer - wait/n` and `extra = min(saved * ready / interval, saved)`. Add `extra` to each of the `n` gaps. This keeps more time for the remaining images when the first is early. A late batch starts immediately as before, and a batch already queued at the previous slot still catches up at full speed. For example, at 4× with 4 ms intervals and an on-time previous real frame, a first image ready at 3 ms gets a slot at 3.984375 ms. The next three slots follow at the same spacing before the correction for present duration.
 
 The batch continues from the **slot** of the last output, not from the time at which that left. Waking up and copying take about 0.1 ms, so every output leaves that much after its slot. Counted from there, each batch would push the next slots back by that time `c`, while the GPU keeps its pace. Batches would then seem earlier and earlier, until the wait gives back as much as is added: at `shortfall² / interval = c`, which is 0.9 ms for an interval of 6 ms. Every output would reach the screen that much later for nothing. An output that left more than half an interval late says that something held up the worker, so the rest continues from there.
 

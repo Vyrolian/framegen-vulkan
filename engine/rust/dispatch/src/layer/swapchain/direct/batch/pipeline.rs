@@ -63,7 +63,7 @@ impl Publication {
 pub(super) struct Plan {
     pub count: usize,
     pub generated: Generated,
-    /// Schedule from the first direct image and check later images individually.
+    /// Schedule from the first generated image and check later images individually.
     first: bool,
     epoch: u64,
     /// Output times inside the cap's interval.
@@ -251,16 +251,16 @@ impl PresentMode {
             && self.immediate_or_mailbox()
     }
 
-    fn direct_four(&self, generated: usize, multiplier: Multiplier, target: u32) -> bool {
-        generated == 3
-            && multiplier == Multiplier::Four
+    fn fixed_per_image(&self, generated: usize, multiplier: Multiplier, target: u32) -> bool {
+        generated > 1
+            && generated == multiplier as usize - 1
             && target == 0
             && self.immediate_or_mailbox()
     }
 
     // A partial timeout must still leave a real output for the original
     // source job and its final slot. A single sample already signals the end.
-    fn direct_target(&self, batch: &resample::Batch) -> bool {
+    fn target_per_image(&self, batch: &resample::Batch) -> bool {
         batch.real && !batch.restart && batch.outputs() >= 3 && self.immediate_or_mailbox()
     }
 
@@ -493,7 +493,7 @@ impl Producer {
             let p = self.live.runtime.applied().resources;
             !behind && !self.mode.spread_pair(count, p.multiplier, p.target)
         });
-        let plan = self.plan(count, set, &turn, within, written.generated.is_some());
+        let plan = self.plan(count, set, &turn, within);
         // A FIFO present can wait for the preceding frame callback. Permit
         // the next source to start generation during that wait, one set only.
         let refresh_paced = plan.refresh_paced;
@@ -687,14 +687,7 @@ impl Producer {
 
     /// What the worker needs to show this batch. `within` is the deadline of
     /// a batch that has to fit into the cap's interval.
-    fn plan(
-        &mut self,
-        count: usize,
-        set: usize,
-        turn: &Turn,
-        within: Option<Instant>,
-        direct: bool,
-    ) -> Plan {
+    fn plan(&mut self, count: usize, set: usize, turn: &Turn, within: Option<Instant>) -> Plan {
         let generated = self.live.runtime.active().snapshot(set);
         let resampled = self.live.resampled();
         let capped = match &resampled {
@@ -702,11 +695,11 @@ impl Producer {
             None => self.live.capped(within, count + 1),
         };
         let p = self.live.runtime.applied().resources;
-        let first = direct
-            && match &resampled {
-                Some(batch) => self.worker_timed && self.mode.direct_target(batch),
-                None => capped.is_none() && self.mode.direct_four(count, p.multiplier, p.target),
-            };
+        // Direct and copied images have the same per-output timeline values.
+        let first = match &resampled {
+            Some(batch) => self.worker_timed && self.mode.target_per_image(batch),
+            None => self.mode.fixed_per_image(count, p.multiplier, p.target),
+        };
         Plan {
             first,
             epoch: self.live.epoch(),
@@ -841,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_target_checks_later_samples_only_when_the_batch_ends_on_a_real() {
+    fn target_checks_later_samples_only_when_the_batch_ends_on_a_real() {
         use vk::PresentModeKHR as Mode;
         let mut mode = PresentMode {
             requested: Mode::FIFO,
@@ -857,16 +850,16 @@ mod tests {
                 };
                 for output in [Mode::FIFO, Mode::FIFO_RELAXED] {
                     mode.forced = Some(output);
-                    assert!(!mode.direct_target(&batch));
+                    assert!(!mode.target_per_image(&batch));
                 }
                 for output in [Mode::IMMEDIATE, Mode::MAILBOX] {
                     mode.forced = Some(output);
-                    assert_eq!(mode.direct_target(&batch), count > 1);
+                    assert_eq!(mode.target_per_image(&batch), count > 1);
                     batch.restart = true;
-                    assert!(!mode.direct_target(&batch));
+                    assert!(!mode.target_per_image(&batch));
                     batch.restart = false;
                     batch.real = false;
-                    assert!(!mode.direct_target(&batch));
+                    assert!(!mode.target_per_image(&batch));
                     batch.real = true;
                 }
             }
@@ -874,25 +867,29 @@ mod tests {
     }
 
     #[test]
-    fn only_a_full_four_starts_with_the_first_image_at_fixed_rate() {
+    fn only_full_fixed_batches_with_multiple_samples_wait_per_image() {
         use vk::PresentModeKHR as Mode;
+        use Multiplier::*;
         let mut mode = PresentMode {
             requested: Mode::FIFO,
             forced: None,
         };
-        for output in [Mode::IMMEDIATE, Mode::MAILBOX] {
-            mode.forced = Some(output);
-            assert!(mode.direct_four(3, Multiplier::Four, 0));
-            assert!(!mode.direct_four(3, Multiplier::Four, 240));
-            assert!(!mode.direct_four(3, Multiplier::Five, 0));
-            for count in [0, 1, 2, 4] {
-                assert!(!mode.direct_four(count, Multiplier::Four, 0));
+        for multiplier in [Two, Three, Four, Five] {
+            let samples = multiplier as usize - 1;
+            for output in [Mode::IMMEDIATE, Mode::MAILBOX] {
+                mode.forced = Some(output);
+                for count in 0..=4 {
+                    assert_eq!(
+                        mode.fixed_per_image(count, multiplier, 0),
+                        count == samples && count >= 2
+                    );
+                    assert!(!mode.fixed_per_image(count, multiplier, 240));
+                }
             }
-        }
-        mode.requested = Mode::IMMEDIATE;
-        for output in [Mode::FIFO, Mode::FIFO_RELAXED] {
-            mode.forced = Some(output);
-            assert!(!mode.direct_four(3, Multiplier::Four, 0));
+            for output in [Mode::FIFO, Mode::FIFO_RELAXED] {
+                mode.forced = Some(output);
+                assert!(!mode.fixed_per_image(samples, multiplier, 0));
+            }
         }
     }
 

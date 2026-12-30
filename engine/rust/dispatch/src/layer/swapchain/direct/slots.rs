@@ -60,8 +60,10 @@ impl Slots {
         )
     }
 
-    pub(super) fn from_first(times: [Instant; MAX], previous: Option<Last>) -> Self {
-        Self::spread(times, 4, previous, Spread::from_first)
+    pub(super) fn from_first(times: [Instant; MAX], count: usize, previous: Option<Last>) -> Self {
+        Self::spread(times, count, previous, |ready, interval| {
+            Spread::from_first(ready, interval, count)
+        })
     }
 
     fn spread(

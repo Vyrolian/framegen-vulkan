@@ -26,7 +26,7 @@ fn direct_four_shares_the_saved_time_and_never_anticipates_the_first_image() {
         (6000, [6000, 10000, 14000, 18000]),
     ] {
         let plan = std::array::from_fn(|i| at(ready + i as u64 * 4000));
-        let mut slots = Slots::from_first(plan, on_time(last));
+        let mut slots = Slots::from_first(plan, 4, on_time(last));
         assert_eq!(slots.last(4), at(expected[3]));
         let mut left = last;
         for (i, time) in expected.into_iter().enumerate() {
@@ -37,17 +37,38 @@ fn direct_four_shares_the_saved_time_and_never_anticipates_the_first_image() {
 }
 
 #[test]
+fn first_image_spacing_uses_the_actual_number_of_outputs() {
+    let start = Instant::now();
+    let ns = |n| start + Duration::from_nanos(n);
+    let times = std::array::from_fn(|i| ns(2_000_000 + i as u64 * 4_000_000));
+    // At 3× the two integer divisions leave two nanoseconds on the first gap.
+    for (count, first, step) in [
+        (3, 3_833_331, 3_833_333),
+        (4, 3_875_000, 3_875_000),
+        (5, 3_900_000, 3_900_000),
+    ] {
+        let mut slots = Slots::from_first(times, count, on_time(start));
+        let mut previous = start;
+        for i in 0..count {
+            previous = slots.target(i, Some(previous));
+            assert_eq!(previous, ns(first + step * i as u64));
+        }
+        assert_eq!(slots.last(count), previous);
+    }
+}
+
+#[test]
 fn a_slightly_early_direct_image_waits_for_its_corrected_slot() {
     let start = Instant::now();
     let at = |ns| start + Duration::from_nanos(ns);
     let plan = std::array::from_fn(|i| at(3_000_000 + i as u64 * 4_000_000));
-    let mut slots = Slots::from_first(plan, on_time(start));
+    let mut slots = Slots::from_first(plan, 4, on_time(start));
     assert_eq!(slots.target(0, Some(start)), at(3_984_375));
     assert_eq!(slots.last(4), at(15_937_500));
     // A longer real present call adds a separate correction to generated
     // slots only, bounded by 1/16 of the normal 4 ms interval.
     for (later, shift) in [(50_000, 50_000), (500_000, 250_000)] {
-        let mut slots = Slots::from_first(plan, on_time(start));
+        let mut slots = Slots::from_first(plan, 4, on_time(start));
         slots.center(3, later);
         let mut left = start;
         for i in 0..4 {
@@ -63,7 +84,8 @@ fn a_timed_out_tail_keeps_the_real_slot_and_application_floor() {
     let start = Instant::now();
     let ms = |n| start + Duration::from_millis(n);
     for last in 0..=1 {
-        let mut slots = Slots::from_first([ms(4), ms(8), ms(12), ms(16), ms(20)], on_time(start));
+        let mut slots =
+            Slots::from_first([ms(4), ms(8), ms(12), ms(16), ms(20)], 4, on_time(start));
         slots.hold(ms(6));
         assert_eq!(slots.last(4), ms(18));
         let mut previous = start;

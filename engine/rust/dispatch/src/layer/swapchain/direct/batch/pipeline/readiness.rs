@@ -12,7 +12,7 @@ use fgvk_policy::{
 use super::{vk, Duration, Instant, Last, Ordering, Plan, Result, Slots, Status, Watched, MAX};
 
 pub(in super::super) enum Outcome {
-    /// If present, the deadline for the rest after the first direct output.
+    /// If present, the deadline for the rest after the first output.
     Show(Slots, Option<Instant>),
     /// The next batch is finished too. Skip the generated outputs of this one.
     CatchUp(Slots, Batch),
@@ -175,7 +175,8 @@ impl Plan {
             // Never the time at which the worker got to this batch. That one
             // follows the outputs, and they would then follow themselves.
             if self.first {
-                steady.direct_four(
+                steady.observe_first(
+                    outputs,
                     release::time(self.arrival),
                     finish.seen,
                     watched.end(self.source),
@@ -200,8 +201,8 @@ impl Plan {
             }
             None => std::array::from_fn(|i| now + step * i as u32),
         };
-        let slots = if self.first {
-            Slots::from_first(times, previous)
+        let slots = if self.first && self.released() {
+            Slots::from_first(times, outputs, previous)
         } else {
             Slots::new(times, outputs, self.released(), previous)
         };
@@ -453,6 +454,35 @@ mod tests {
                 previous = Some(at);
             }
         }
+    }
+
+    #[test]
+    fn a_five_way_batch_can_send_three_images_while_the_fourth_is_stuck() {
+        let mut reached = 11;
+        let mut ends = 0;
+        for value in 12..=14 {
+            let result = progress(
+                reached,
+                value,
+                14,
+                || {
+                    if value == 14 {
+                        return Ok(false);
+                    }
+                    reached = value;
+                    Ok(true)
+                },
+                || ends += 1,
+            );
+            let expected = if value == 14 {
+                Progress::Timeout
+            } else {
+                Progress::Next
+            };
+            assert_eq!(result, Ok(expected));
+        }
+        assert_eq!(reached, 13);
+        assert_eq!(ends, 0);
     }
 
     #[test]

@@ -15,7 +15,7 @@ pub struct Steady {
     first: bool,
     /// Two sources back, only when the last two timestamps differed in kind.
     alternate: Option<Time>,
-    /// Start and length of a run without a measured gap at direct 4×.
+    /// Start and length of a run without a measured first-image gap.
     unmeasured: Option<(Time, usize)>,
     /// The latest ones, in no order.
     gaps: [u64; MEMORY],
@@ -37,7 +37,13 @@ impl Steady {
     /// An already finished first image may still have a watched batch end.
     /// With neither clock producing gaps for a full window, faster source
     /// arrivals can disprove a stale period. Never slow down to match a queue.
-    pub fn direct_four(&mut self, arrival: Time, first: Option<Time>, end: Option<Time>) {
+    pub fn observe_first(
+        &mut self,
+        outputs: usize,
+        arrival: Time,
+        first: Option<Time>,
+        end: Option<Time>,
+    ) {
         let before = self.count;
         let unmeasured = self.unmeasured;
         match (first, end) {
@@ -59,7 +65,9 @@ impl Steady {
             return;
         }
         let period = arrival.since(start) / MEMORY as u64;
-        if (4_000_000..=PAUSE).contains(&period) && self.usual().is_none_or(|old| period < old) {
+        if (outputs as u64 * 1_000_000..=PAUSE).contains(&period)
+            && self.usual().is_none_or(|old| period < old)
+        {
             self.gaps[0] = period;
             self.count = 1;
         }
@@ -79,7 +87,7 @@ impl Steady {
             self.alternate = None;
             return;
         }
-        // A direct and a fallback timestamp cannot form a gap. If they
+        // A first image and a batch end cannot form a gap. If they
         // alternate, the image two sources back is of the same kind.
         let earlier = self.alternate.take();
         let gap = if switched {
@@ -138,12 +146,12 @@ pub struct Spread {
 }
 
 impl Spread {
-    /// A direct first image can leave while the next two are still being
-    /// generated. Give their copies some of the time we would have made up,
-    /// shared evenly across all four gaps. A queued batch still drains at
+    /// The first image can leave while later images are being generated.
+    /// Give their copies some of the time we would have made up, shared
+    /// evenly across all gaps. A queued batch still drains at
     /// full speed and a late one still starts immediately.
-    pub fn from_first(ready: u64, interval: u64) -> Self {
-        let mut spread = Self::new(ready, interval, 4);
+    pub fn from_first(ready: u64, interval: u64, outputs: usize) -> Self {
+        let mut spread = Self::new(ready, interval, outputs);
         let extra = patience(interval - spread.step, ready, interval);
         spread.first += extra;
         spread.step += extra;
@@ -244,16 +252,29 @@ mod tests {
     }
 
     #[test]
+    fn arrival_fallback_requires_a_millisecond_per_output() {
+        for outputs in 3..=5 {
+            for gap in [outputs as u64 - 1, outputs as u64] {
+                let mut s = Steady::default();
+                for i in 0..=MEMORY {
+                    s.observe_first(outputs, at(gap * i as u64), None, None);
+                }
+                assert_eq!(s.usual(), (gap == outputs as u64).then_some(gap * MS));
+            }
+        }
+    }
+
+    #[test]
     fn one_missed_first_keeps_the_estimate_but_a_queue_uses_watched_ends() {
         let mut s = Steady::default();
         for i in [0, 16, 32] {
-            s.direct_four(at(i), Some(at(i + 2)), None);
+            s.observe_first(4, at(i), Some(at(i + 2)), None);
         }
-        s.direct_four(at(48), None, Some(at(54)));
-        s.direct_four(at(68), Some(at(70)), None);
+        s.observe_first(4, at(48), None, Some(at(54)));
+        s.observe_first(4, at(68), Some(at(70)), None);
         assert_eq!(s.usual(), Some(16 * MS));
         for i in [76, 84, 92, 100, 108, 116] {
-            s.direct_four(at(i), None, Some(at(i + 5)));
+            s.observe_first(4, at(i), None, Some(at(i + 5)));
         }
         assert_eq!(s.usual(), Some(8 * MS));
     }
@@ -265,18 +286,18 @@ mod tests {
             s.first_finished(at(i * 32));
         }
         for i in 0..4 {
-            s.direct_four(at(136 + i * 8), None, None);
+            s.observe_first(4, at(136 + i * 8), None, None);
             assert_eq!(s.usual(), Some(32 * MS));
         }
-        s.direct_four(at(168), None, None);
+        s.observe_first(4, at(168), None, None);
         assert_eq!(s.step(0, 4), Some(2 * MS));
         assert_eq!(s.step(16 * MS, 4), Some(4 * MS));
         for i in 1..=8 {
-            s.direct_four(at(168 + i * 32), None, None);
+            s.observe_first(4, at(168 + i * 32), None, None);
         }
         assert_eq!(s.usual(), Some(8 * MS));
-        s.direct_four(at(456), None, Some(at(460)));
-        s.direct_four(at(488), None, Some(at(476)));
+        s.observe_first(4, at(456), None, Some(at(460)));
+        s.observe_first(4, at(488), None, Some(at(476)));
         assert_eq!(s.usual(), Some(12 * MS));
     }
 }
