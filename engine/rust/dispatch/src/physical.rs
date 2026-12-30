@@ -33,6 +33,7 @@ pub struct Physical {
     pub driver: vk::DriverId,
     pub driver_version: u32,
     pub api_version: u32,
+    pub timestamp_period: f32,
     pub families: Vec<vk::QueueFamilyProperties>,
     pub extensions: Vec<vk::ExtensionProperties>,
     pub features: Features,
@@ -191,6 +192,7 @@ impl Commands {
             card.driver = driver.driver_id;
             card.driver_version = props.driver_version;
             card.api_version = props.api_version;
+            card.timestamp_period = props.limits.timestamp_period;
         }
         if let Some(query) = self
             .features

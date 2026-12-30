@@ -16,6 +16,7 @@ use fgvk_policy::{
     profile::{CopyMode, Multiplier, Resources},
     Plan,
 };
+mod cadence;
 mod caller;
 pub(super) use caller::Caller;
 mod fault;
@@ -39,6 +40,7 @@ pub(super) struct Setup {
     instance_proc: vk::PFN_vkGetInstanceProcAddr,
     device_proc: vk::PFN_vkGetDeviceProcAddr,
     pub(super) capacity: usize,
+    cadence_period: Option<f32>,
     profiles: Option<Profiles>,
     pub(super) continuous: bool,
     pub(super) measure: bool,
@@ -87,6 +89,7 @@ impl Setup {
         instance: &loader::Instance,
         physical: vk::PhysicalDevice,
         lower: &loader::Device,
+        cadence_period: Option<f32>,
         size: Option<usize>,
         independent: bool,
         profiles: Option<Profiles>,
@@ -132,6 +135,7 @@ impl Setup {
                     lower.get_proc
                 },
                 capacity,
+                cadence_period,
                 profiles,
                 continuous: !independent
                     && matches!(
@@ -302,6 +306,8 @@ pub(super) struct Generator {
     /// The outputs in the display's format, if the generator writes another.
     converted: Vec<vk::Image>,
     sources: [Source; super::BATCHES],
+    stamps: Vec<cadence::Stamp>,
+    first_stamp: Option<cadence::Stamp>,
     capacity: usize,
     /// Batches whose images can be waiting for their output times.
     sets: usize,
@@ -317,11 +323,20 @@ pub(super) struct Generator {
 
 pub(super) struct Generated {
     pub timeline: vk::Semaphore,
+    stamp: Option<cadence::Stamp>,
     outputs: Outputs,
     images: [vk::Image; 4],
 }
 
 impl Generated {
+    /// Called only after the timeline reached the first output of this set.
+    pub fn first_tick(&self, device: &ash::Device) -> Result<Option<(u64, f32)>> {
+        match self.stamp {
+            Some(stamp) => stamp.read(device),
+            None => Ok(None),
+        }
+    }
+
     /// Timeline value for a generated output in presentation order.
     pub fn output(&self, index: usize) -> Result<u64> {
         self.outputs.value(index)
@@ -361,6 +376,7 @@ impl Generator {
         images[..self.capacity].copy_from_slice(&outputs[start..start + self.capacity]);
         Generated {
             timeline: self.timeline,
+            stamp: self.first_stamp,
             outputs: self.outputs,
             images,
         }
@@ -419,6 +435,18 @@ impl Generator {
             self.converted_images(factory, color.format, extent)?;
         }
         self.source_commands(factory)?;
+        if let Some(period) = setup.cadence_period.filter(|_| {
+            factory.families.caller
+                && resources.target == 0
+                && self.capacity > 1
+                && setup.tuning().cadence_history != 0
+        }) {
+            self.stamps = match cadence::record(factory, &mut self.handles, self.sets, period) {
+                Ok(stamps) => stamps,
+                Err(vk::Result::ERROR_DEVICE_LOST) => return Err(vk::Result::ERROR_DEVICE_LOST),
+                Err(_) => Vec::new(),
+            };
+        }
         // SAFETY: a live device. The handles keep the timeline.
         self.timeline = unsafe { self.handles.timeline(&factory.device)? };
         if let Some(algorithm) = eager {
@@ -604,12 +632,12 @@ impl Generator {
             // SAFETY: the same exchange owns the ordinary private destinations.
             unsafe { backend::attach(&request, options) }
         })?;
-        log!("framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={} packed_output={}",
+        log!("framegen-vulkan: attached encoding={:?} fp16={} lossless={} generation_queue={} separate_queue={} packed_output={} g1_timestamps={}",
             color.encoding,
             fp16,
             matches!(options.algorithm, Algorithm::Lossless(_)),
             if factory.families.caller { "caller" } else { "private" },
-            factory.private.copies(), self.packed_output);
+            factory.private.copies(), self.packed_output, !self.stamps.is_empty());
         if self.first.is_some() {
             log!(
                 "framegen-vulkan: first-direct backend={} conversion={} capacity={}",
@@ -647,6 +675,11 @@ impl Generator {
         let set = caller.as_ref().map_or(0, |c| c.set);
         let slot = caller.as_ref().map_or(index, |c| c.set);
         let queue = caller.as_ref().map(|c| c.queue);
+        self.first_stamp = self
+            .stamps
+            .get(set)
+            .copied()
+            .filter(|_| count > 1 && caller.as_ref().is_some_and(|c| c.time_first));
         self.record_source(&owner.device, slot, index, source, extent)?;
         let status = if fault == Some(Interrupt::SourceAllocation) {
             vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
@@ -830,10 +863,13 @@ impl Generator {
                 Some(Interrupt::ProviderSubmit) => {
                     fault::reject(|| context.schedule(queue, plan, set))
                 }
-                _ => match first {
-                    Some(output) => context.schedule_direct(queue, plan, set, Some(output)),
-                    None => context.schedule(queue, plan, set),
-                },
+                _ => context.schedule_direct(
+                    queue,
+                    plan,
+                    set,
+                    first,
+                    self.first_stamp.map(|s| s.command),
+                ),
             }
         };
         match queue {

@@ -64,6 +64,8 @@ pub struct Steady {
     first: bool,
     /// Two sources back, only when the last two timestamps differed in kind.
     alternate: Option<Time>,
+    /// Device time has a different origin from all host observations.
+    tick: Option<u64>,
     /// Start and length of a run without a measured first-image gap.
     unmeasured: Option<(Time, usize)>,
     /// The latest ones, in no order.
@@ -111,6 +113,30 @@ impl Steady {
         self.observe(at, true);
     }
 
+    /// Keep a pair of observed first completions when possible. Otherwise
+    /// both ends of the interval must come from the same device clock.
+    pub fn first_tick(&mut self, tick: u64, period: f32, seen: Option<Time>) {
+        if let Some(at) = seen.filter(|_| self.first && self.at.is_some()) {
+            self.first_finished(at);
+            self.tick = Some(tick);
+            return;
+        }
+        let previous = self.tick;
+        self.interrupt();
+        self.first = true;
+        self.at = seen;
+        self.tick = Some(tick);
+        if let Some(previous) = previous {
+            let gap = (tick.wrapping_sub(previous) as f64 * f64::from(period) + 0.5) as u64;
+            if (1..=PAUSE).contains(&gap) {
+                self.gaps[self.count % MEMORY] = gap;
+                self.count += 1;
+            } else {
+                self.count = 0;
+            }
+        }
+    }
+
     /// An already finished first image may still have a watched batch end.
     /// After the configured run of unmeasured intervals, faster source
     /// arrivals can disprove a stale period. Never slow down to match a queue.
@@ -154,6 +180,7 @@ impl Steady {
     }
 
     fn observe(&mut self, at: Time, first: bool) {
+        self.tick = None;
         self.unmeasured = None;
         let switched = self.first != first;
         self.first = first;
@@ -195,6 +222,7 @@ impl Steady {
 
     /// The next frame does not follow the last one.
     pub fn interrupt(&mut self) {
+        self.tick = None;
         self.at = None;
         self.alternate = None;
         self.unmeasured = None;

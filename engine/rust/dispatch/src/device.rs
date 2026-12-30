@@ -46,6 +46,7 @@ impl Created {
             reflex: false,
             timed: false,
             host_query_reset: false,
+            cadence_period: None,
             uncompressed: false,
             queues: None,
         }
@@ -56,6 +57,7 @@ impl Created {
 #[derive(Clone, Copy)]
 pub(crate) struct Attached {
     pub fp16: bool,
+    pub time_first: bool,
     /// Wanted for the timings of a dedicated transfer queue.
     pub host_query_reset: bool,
     /// Leave the device to the game if something is missing.
@@ -75,6 +77,9 @@ pub struct Created {
     pub host_query_reset: bool,
     /// The control for swapchains without compression is enabled.
     pub uncompressed: bool,
+    /// Nanoseconds per tick on the application's generation queue, if
+    /// device timestamps can be compared across submissions.
+    pub cadence_period: Option<f32>,
     /// Absent on native and compute-only devices.
     pub queues: Option<Queues>,
 }
@@ -304,6 +309,32 @@ impl Setup<'_> {
             let timed = names.has(c"VK_EXT_present_timing")
                 && names.has(c"VK_KHR_calibrated_timestamps")
                 && unsafe { features::timed(request.p_next) };
+            // A G1-to-G1 interval spans two submits. Do not rely on the
+            // device clock being comparable without calibrated timestamps.
+            let calibrated = [
+                c"VK_KHR_calibrated_timestamps",
+                c"VK_EXT_calibrated_timestamps",
+            ];
+            let capable = renderer.is_some()
+                && card.timestamp_period.is_finite()
+                && card.timestamp_period > 0.
+                && plan
+                    .work_family
+                    .and_then(|i| card.families.get(i as usize))
+                    .is_some_and(|q| q.timestamp_valid_bits == 64);
+            let mut enabled = calibrated.iter().any(|name| names.has(name));
+            if capable && !enabled && renderer.is_some_and(|r| r.time_first) {
+                if let Some(name) = calibrated
+                    .into_iter()
+                    .find(|name| crate::extensions::has(&card.extensions, name))
+                {
+                    if let Err(error) = names.append([name]) {
+                        return error;
+                    }
+                    enabled = true;
+                }
+            }
+            let cadence_period = (capable && enabled).then_some(card.timestamp_period);
             // SAFETY: plan was selected from these original requests. The
             // temporary queue lists, names and chain outlive link.create.
             // Binding runs only after successful creation, before publication.
@@ -323,6 +354,7 @@ impl Setup<'_> {
                             };
                             publish(Created {
                                 device,
+                                cadence_period,
                                 timeline: changes.enabled(Need::Timeline),
                                 maintenance: maintenance_named
                                     && changes.enabled(Need::Maintenance),

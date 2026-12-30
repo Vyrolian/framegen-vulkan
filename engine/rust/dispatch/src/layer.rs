@@ -542,6 +542,11 @@ unsafe extern "system" fn create_device(
                 },
                 attached: managed.then_some(Attached {
                     fp16,
+                    time_first: profiles.as_ref().is_some_and(|p| {
+                        p.startup.resources.target == 0
+                            && p.startup.reserved() > 1
+                            && p.startup.startup.tuning.cadence_history != 0
+                    }),
                     sleet,
                     host_query_reset: surface::Trace::gpu_enabled(),
                     native_fallback: launcher,

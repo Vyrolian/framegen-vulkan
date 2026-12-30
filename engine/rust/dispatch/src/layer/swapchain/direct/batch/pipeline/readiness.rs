@@ -173,12 +173,16 @@ impl Plan {
             // Never the time at which the worker got to this batch. That one
             // follows the outputs, and they would then follow themselves.
             if self.per_image {
-                steady.observe_first(
-                    outputs,
-                    release::time(self.arrival),
-                    finish.seen,
-                    watched.end(self.source),
-                );
+                if let Some((tick, period)) = self.generated.first_tick(device)? {
+                    steady.first_tick(tick, period, finish.seen);
+                } else {
+                    steady.observe_first(
+                        outputs,
+                        release::time(self.arrival),
+                        finish.seen,
+                        watched.end(self.source),
+                    );
+                }
             } else {
                 match finish.seen.or_else(|| watched.end(self.source)) {
                     Some(at) => steady.finished(at),

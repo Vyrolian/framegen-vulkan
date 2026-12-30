@@ -29,6 +29,7 @@ The settings window and the `fgvk` command are the separate crate `engine/fgvk-u
 | The game's images | `dispatch/src/images.rs`, `transport.rs` | [The game's images](spec/swapchain.md#the-games-images) |
 | One present, from the game's call on | `dispatch/src/layer/swapchain.rs`, then `swapchain/direct/batch/pipeline.rs` | [The frame path](spec/frame.md) |
 | Making the generated frames | `dispatch/src/layer/swapchain/direct/generation.rs`, `backend/src/context.rs` | [Making generated frames](spec/generation.md) |
+| Timing the first generated image for fixed 3× to 5× | `dispatch/src/layer/swapchain/direct/generation/cadence.rs`, `batch/pipeline/readiness.rs`, `policy/src/steady.rs` | [Usual gap between frames](spec/rate.md#usual-gap-between-frames) |
 | Replacing a generator while the game runs | `dispatch/src/layer/swapchain/direct/generation/live.rs` | [Replacing the generator](spec/configuration.md#replacing-the-generator) |
 | Caps, output times and target rates | `policy/src/rate.rs`, `pacing.rs`, `steady.rs`, `resample.rs`, `lowest.rs`, `beat.rs`, `refresh.rs`, `dispatch/src/layer/surface/refresh.rs` | [Rate control](spec/rate.md), [Display refresh](spec/output.md#what-the-display-reports) |
 | Holding the game | `policy/src/holder.rs`, `latency.rs`, `predictor.rs`, `dispatch/src/release.rs`, `feed.rs`, `dispatch/src/layer/swapchain/reflex.rs` | [Waits and latency](spec/waits.md) |

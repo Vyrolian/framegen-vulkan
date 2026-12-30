@@ -40,6 +40,8 @@ The layer adds the extensions above and enables the features in a private copy o
 
 With FP16 and a device that [supports Sleet](generation.md#which-model-runs), cooperative matrices and the Vulkan memory model with device scope are enabled too. This also happens if the game starts with Lossless Scaling, so that it can change to optical flow later.
 
+For fixed 3× to 5× with frame interval history enabled at startup, the layer can measure the time between first generated images across submissions. This requires 64 valid timestamp bits on the generation family and a finite positive timestamp period. Reuse an enabled calibrated timestamps extension or request `VK_KHR_calibrated_timestamps` if advertised, otherwise its EXT version if available. This clock is optional and does not enable application present timing.
+
 ### Queues
 
 The layer never uses a queue that the game asked for, apart from the submissions inside the game's own present call.

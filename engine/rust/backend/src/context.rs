@@ -493,7 +493,7 @@ impl Context {
         set: usize,
     ) -> Result<u64> {
         // SAFETY: the ordinary schedule supplies no external image.
-        unsafe { self.schedule_direct(queue, samples, set, None) }
+        unsafe { self.schedule_direct(queue, samples, set, None, None) }
     }
 
     /// Optionally replace the first private destination with an acquired
@@ -505,17 +505,23 @@ impl Context {
     /// and accessible to this queue family without an ownership transfer.
     /// The corresponding binary acquire must be signalled by that acquire
     /// and the binary signal semaphore must be free for presentation.
+    /// If supplied, `stamp` is a live command buffer on this queue family
+    /// that only timestamps the end of the first output. Its owner retains
+    /// it and its queries through completion.
     pub unsafe fn schedule_direct(
         &mut self,
         queue: vk::Queue,
         samples: &[f32],
         set: usize,
         first: Option<DirectOutput>,
+        stamp: Option<vk::CommandBuffer>,
     ) -> Result<u64> {
         let increasing = samples.windows(2).all(|w| w[0] < w[1]);
         let inside = samples.iter().all(|&t| t > 0.0 && t < 1.0);
-        let invalid = first
-            .is_some_and(|target| samples.is_empty() || !target.valid(self.direct, self.timeline));
+        let invalid = (stamp.is_some() && samples.len() < 2)
+            || first.is_some_and(|target| {
+                samples.is_empty() || !target.valid(self.direct, self.timeline)
+            });
         if self.lost
             || set >= self.sets
             || samples.len() > self.outputs
@@ -581,6 +587,7 @@ impl Context {
             .wait_semaphore_values(&source_values[..width])
             .signal_semaphore_values(&ready_values[..width]);
         commands.extend(generate.first());
+        commands.extend(stamp);
         let submits: Vec<_> = values
             .iter_mut()
             .enumerate()

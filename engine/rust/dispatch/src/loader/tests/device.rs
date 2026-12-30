@@ -422,6 +422,7 @@ fn a_game_whose_chain_cannot_be_changed_gets_its_own_device() {
         };
         let attached = Attached {
             fp16: false,
+            time_first: false,
             host_query_reset: false,
             native_fallback: true,
             sleet: None,
@@ -487,6 +488,54 @@ fn honors_upper_maintenance_only_with_name_and_feature() {
 
 /// vkd3d-proton enables the control for images on every driver that has it.
 #[test]
+fn timing_the_first_generated_image_is_optional_and_reuses_the_games_clock() {
+    let khr = c"VK_KHR_calibrated_timestamps";
+    let ext = c"VK_EXT_calibrated_timestamps";
+    for (time_first, period, supported, game, expected) in [
+        (true, 0.5, vec![ext, khr], None, Some(khr)),
+        (true, 0.5, vec![ext], None, Some(ext)),
+        (true, 0.5, vec![ext, khr], Some(ext), Some(ext)),
+        (true, 0.5, vec![], None, None),
+        (true, 0., vec![khr], None, None),
+        (false, 0.5, vec![khr], None, None),
+    ] {
+        let card = Physical {
+            vendor: 0x10de,
+            timestamp_period: period,
+            extensions: supported.into_iter().map(available).collect(),
+            ..Physical::default()
+        };
+        let attached = Attached {
+            fp16: false,
+            time_first,
+            sleet: None,
+            host_query_reset: false,
+            native_fallback: false,
+        };
+        let names: Vec<_> = [c"VK_KHR_swapchain"].into_iter().chain(game).collect();
+        let (status, seen) = run_on(
+            card,
+            SURFACE,
+            Some(attached),
+            &names,
+            ptr::null(),
+            |created| {
+                assert_eq!(created.cadence_period, expected.map(|_| period));
+                assert!(!created.timed);
+                Status::SUCCESS
+            },
+        );
+        assert_eq!(status, Status::SUCCESS);
+        let clocks = seen
+            .extensions
+            .iter()
+            .map(|name| name.as_c_str())
+            .filter(|&name| name == khr || name == ext);
+        assert!(clocks.eq(expected));
+    }
+}
+
+#[test]
 fn games_that_control_their_own_images_keep_the_transfer_copies() {
     const IMAGE: Tag = Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
     const SWAPCHAIN: Tag = Tag::PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT;
@@ -523,6 +572,7 @@ fn games_that_control_their_own_images_keep_the_transfer_copies() {
         };
         let attached = Attached {
             fp16: false,
+            time_first: false,
             sleet: None,
             host_query_reset: false,
             native_fallback: false,

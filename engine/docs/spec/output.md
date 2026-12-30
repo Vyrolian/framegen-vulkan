@@ -38,6 +38,8 @@ If the value of the last output had not been reached when the wait began, and wa
 
 The generator signals a separate timeline value for each generated image. For a direct first image the same submission signals its presentation semaphore. For a copied first image the worker can start acquiring and copying it as soon as its value is ready. The worker still publishes the last value and reports only the actual batch end to the GPU predictor.
 
+With a fixed multiplier, after the first signal the worker reads the optional [first image timestamp](generation.md) without a query wait. This measures the [interval between sources](rate.md#usual-gap-between-frames) even when the signal preceded the worker's first check. It changes neither readiness nor the observation sent to the predictor. Target FPS uses its own clock.
+
 After presenting each generated image, the worker checks the timeline value of the next one before starting its copy. A known batch end satisfies all remaining checks. At 5× the third image can leave while the fourth is still being generated. Each GPU copy still waits on its own timeline value and the acquired image. All checks share the original generation deadline, including time spent on earlier presents.
 
 If the first wait times out, only the real is shown. A later GPU timeout skips the remaining generated images and interrupts gap measurement. In either case keep the real frame's original source job. The first output carries the application's present ID, mode and timing only once.

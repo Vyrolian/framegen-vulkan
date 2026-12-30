@@ -312,6 +312,7 @@ impl Factory {
                 instance,
                 physical,
                 lower,
+                created.cadence_period,
                 group_size,
                 independent,
                 profiles,

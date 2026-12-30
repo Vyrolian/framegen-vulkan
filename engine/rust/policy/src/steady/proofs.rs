@@ -10,6 +10,7 @@ fn any_steady() -> Steady {
         history: History::new(kani::any()),
         at: kani::any::<bool>().then(any_time),
         first: kani::any(),
+        tick: kani::any(),
         alternate: kani::any::<bool>().then(any_time),
         unmeasured: None,
         gaps: kani::any(),
@@ -33,6 +34,7 @@ fn only_gaps_between_frames_count() {
     let count = steady.count;
     let gaps = steady.gaps;
     steady.observe(at, first);
+    assert!(steady.tick.is_none());
     for gap in &steady.gaps[..steady.count.min(MEMORY)] {
         assert!((1..=PAUSE).contains(gap));
     }
@@ -49,6 +51,23 @@ fn only_gaps_between_frames_count() {
     }
     assert!(steady.count == 0 || steady.count == count || steady.count == count + 1);
     assert!(before.is_some() || steady.count == count);
+}
+
+/// A G1 timestamp after a host measurement or timeout starts a new pair.
+#[kani::proof]
+fn a_new_device_clock_cannot_change_the_interval() {
+    let mut steady = Steady::default();
+    steady.tick = Some(kani::any());
+    if kani::any() {
+        steady.first_finished(any_time());
+    } else {
+        steady.interrupt();
+    }
+    let tick = kani::any();
+    steady.first_tick(tick, 1., None);
+    assert_eq!(steady.count, 0);
+    assert_eq!(steady.tick, Some(tick));
+    assert!(steady.at.is_none() && steady.alternate.is_none() && steady.unmeasured.is_none());
 }
 
 /// The usual gap lies between the shortest and the longest that count.

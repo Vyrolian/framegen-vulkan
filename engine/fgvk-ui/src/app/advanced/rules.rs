@@ -8,7 +8,7 @@ use egui::{ComboBox, Ui};
 fn description(rule: Rule) -> (&'static str, &'static str) {
     match rule {
         HitchFilter => ("Outlier threshold", "At 2×, a 12 ms median keeps samples up to 24 ms. Longer samples are excluded from the average. Frame intervals and present times are filtered separately. Off includes all samples."),
-        Fallback => ("Missing timestamps", "After this many intervals without GPU timing, a faster game can correct a stale estimate. Off keeps the last measured rate."),
+        Fallback => ("Missing timestamps", "Fixed 3×–5× uses the GPU time of the first generated frame when available. If timing is missing for this many intervals, faster game presents can correct a stale estimate. Off disables that fallback."),
         Smooth => ("Early frame smoothing", "Hold early frames to absorb small timing changes. Off uses even spacing across the available time."),
         PerImage => ("Later image allowance", "When the first image is early at fixed 3×–5×, FGVK calculates extra time per gap for the remaining images to finish. 100% uses the full adjustment, 50% uses half and Off adds none."),
         CenterStrength => ("Midpoint strength", "Scale the measured difference between real and generated presentation times. The correction stays within its limit."),

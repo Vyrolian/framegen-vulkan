@@ -46,12 +46,15 @@ value = released + 1
 submission 0:  waits for value at ALL_COMMANDS
                initial commands (first batch only), source commands,
                pair commands (if there are outputs), output 0 (if any)
+               optional timestamp of output 0
                signals value + 1
 submission i:  output i, signals value + 1 + i
 released = value + max(1, outputs)
 ```
 
 Every output has its own value, so that the worker can copy the first one while the GPU still makes the next one.
+
+For [fixed per-image waits](output.md#waiting-for-the-gpu), a generator with a suitable device clock and interval history enabled records one timestamp per source with multiple generated images, for both Direct and Copy. Each output set owns a query index and a pre-recorded command buffer that resets that index and writes a bottom-of-pipe timestamp after output 0. The worker reads it after the first signal and before returning the set. The previous final signal orders reuse even when an earlier batch timed out. The generator retains both pools through retirement. Allocation or recording failure leaves host measurements available. Device loss propagates.
 
 If the submission is refused, nothing was accepted. The caller then *abandons* the source: `released` counts up by one, since the copy already signalled that value, and the batch number counts up as well.
 

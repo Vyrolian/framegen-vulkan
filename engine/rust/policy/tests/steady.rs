@@ -8,6 +8,62 @@ fn at(ms: u64) -> Time {
     Time::from_ns(ms * MS)
 }
 
+#[test]
+fn gpu_intervals_recover_without_worker_observations_or_arrival_estimates() {
+    let mut steady = Steady::default();
+    // At half a nanosecond per tick the counter wraps after the first gap.
+    let start = u64::MAX - 68 * MS;
+    for ms in [0, 32, 64, 96, 128, 136, 144, 152, 160] {
+        steady.first_tick(start.wrapping_add(ms * 2 * MS), 0.5, None);
+        if ms == 128 {
+            assert_eq!(steady.usual(), Some(32 * MS));
+        }
+    }
+    assert_eq!(steady.usual(), Some(8 * MS));
+    for outputs in 3..=5 {
+        assert_eq!(steady.step(0, outputs), Some(8 * MS / outputs as u64));
+        assert_eq!(
+            steady.step(15 * MS, outputs),
+            Some(15 * MS / outputs as u64)
+        );
+    }
+}
+
+#[test]
+fn only_the_gaps_missing_a_host_endpoint_use_device_time() {
+    let mut s = Steady::with_history(1);
+    s.first_tick(0, 1., Some(at(100)));
+    s.first_tick(9 * MS, 1., Some(at(110)));
+    assert_eq!(s.usual(), Some(10 * MS));
+    s.first_tick(21 * MS, 1., None);
+    assert_eq!(s.usual(), Some(12 * MS));
+    s.first_tick(32 * MS, 1., Some(at(132)));
+    assert_eq!(s.usual(), Some(11 * MS));
+    s.first_tick(41 * MS, 1., Some(at(140)));
+    assert_eq!(s.usual(), Some(8 * MS));
+}
+
+#[test]
+fn gpu_intervals_never_span_a_host_observation_timeout_or_pause() {
+    let mut s = Steady::with_history(1);
+    s.first_tick(0, 1., None);
+    s.first_tick(9 * MS, 1., None);
+    s.observe_first(4, at(10), Some(at(11)), None);
+    s.first_tick(20 * MS, 1., None);
+    assert_eq!(s.usual(), Some(9 * MS));
+    s.interrupt();
+    s.first_tick(35 * MS, 1., None);
+    assert_eq!(s.usual(), Some(9 * MS));
+    s.first_tick(46 * MS, 1., None);
+    assert_eq!(s.usual(), Some(11 * MS));
+    s.first_tick(297 * MS, 1., None);
+    assert_eq!(s.usual(), None);
+    s.first_tick(310 * MS, 1., None);
+    assert_eq!(s.usual(), Some(13 * MS));
+    s.first_tick(310 * MS, 1., None);
+    assert_eq!(s.usual(), None);
+}
+
 /// The usual gap after each of these, in milliseconds.
 fn after(gaps: &[u64]) -> Vec<Option<u64>> {
     let (mut steady, mut now) = (Steady::default(), 1000);

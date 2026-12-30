@@ -626,6 +626,8 @@ impl Producer {
                 accepted: None,
                 screen: held.filter(|_| uses.draws),
                 trace: self.trace,
+                time_first: self.mode.immediate_or_mailbox()
+                    && self.live.runtime.applied().resources.target == 0,
                 drawn: None,
             };
             let run = self.live.run(
