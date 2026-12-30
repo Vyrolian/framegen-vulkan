@@ -34,7 +34,7 @@ If the value of the last output had not been reached when the wait began, and wa
 **Per-image waits.** The worker schedules from the first generated image in either of these cases.
 
 - A complete fixed 3×, 4× or 5× batch in IMMEDIATE, MAILBOX, FIFO or FIFO_RELAXED. A batch inside a cap retains its capped slots. Only a released batch uses the [spread correction](#slots). At 2× the first generated image already finishes the batch.
-- A target rate batch in IMMEDIATE or MAILBOX with at least two generated images followed by a real frame, outside restart. The worker must control presentation timing, with no application timing or display-time planner. The source can follow the Reflex sleep call or ordinary present times.
+- A target rate batch outside restart with at least two generated images followed by a real frame. FIFO and FIFO_RELAXED can schedule from G1 with worker pacing or [display times](#display-times). The display planner assigns all slots together and keeps any application time floor. IMMEDIATE and MAILBOX require worker pacing without application timing or a display-time planner. The source can follow the Reflex sleep call or ordinary present times.
 
 The generator signals a separate timeline value for each generated image. For a direct first image the same submission signals its presentation semaphore. For a copied first image the worker can start acquiring and copying it as soon as its value is ready. The worker still publishes the last value and reports only the actual batch end to the GPU predictor.
 
@@ -76,7 +76,7 @@ Let `span` be the length of the source interval.
 
 For a batch without exact output timing, keep the earliest check that found its final timeline value already reached. This includes the initial check, later per-image checks, a catch-up check that sees the next batch complete and [checks during output waits](#watching-for-the-ends), even when the previous look was too long ago to date the finish. The check gives [rate selection](rate.md#lowest-multiplier-for-a-target) an upper bound on completion for that source. It uses the existing counter read. The bound never dates a wait, updates the GPU predictor, wakes a sleeper or changes the release rules.
 
-- Wait with `patience = 4 * span`. If the initial wait times out, show the real frame alone now. [Per-image waits](#waiting-for-the-gpu) share this budget. If a later wait times out, keep the real frame's original slot and report its actual departure as usual.
+- In IMMEDIATE and MAILBOX, [per-image waits](#waiting-for-the-gpu) share a budget of `4 * span`, capped at 50 ms. In FIFO and FIFO_RELAXED each image has its own two-second GPU timeout. If the initial wait times out, show the real frame alone now. If a later wait times out, keep the real frame's original slot and report its actual departure as usual.
 - Catch up only in a non-FIFO mode when the current batch includes generated outputs and a real, is outside restart, and its immediate successor has finished with at least one planned output. The successor's published end must exceed the current end and the timeline must have reached it. Skip the current generated outputs and show its real alone. Use the smaller of `step` and `span / outputs` for both scheduling and the half-step test after sending. A history-only completion still serves the GPU predictor.
 - The output times come from the next section.
 

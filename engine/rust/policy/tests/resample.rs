@@ -66,6 +66,45 @@ fn only_recurring_late_images_add_margin_and_surplus_returns() {
 const MS: f64 = 1e6;
 
 #[test]
+fn fifo_can_start_at_g1_and_cover_a_recurring_late_last_image() {
+    let step = 6_250_000;
+    for generated in 2..=4 {
+        for exact in [false, true] {
+            let batch = Batch {
+                samples: Plan::fixed(generated).unwrap(),
+                step_ns: step,
+                span_ns: (generated as u64 + 1) * step,
+                real: true,
+                exact,
+                ..Batch::default()
+            };
+            let mut display = Display::default();
+            for i in 0..96 {
+                let arrival = at(1_000_000_000 + i * batch.span_ns);
+                let first = arrival + 1_000_000;
+                let ready = Ready {
+                    arrival,
+                    now: first,
+                    finished: Some(first),
+                    fifo: true,
+                };
+                let times = display.times(ready, &batch);
+                // The last generated image needs one extra millisecond.
+                // The existing correction waits for two distinct misses.
+                let last = first + (generated as u64 - 1) * step + 1_000_000;
+                let mut tail = Tail::default();
+                tail.observe(times[generated - 1], last);
+                assert_eq!(times[0], if i < 2 { first } else { first + 1_000_000 });
+                for pair in times[..batch.outputs()].windows(2) {
+                    assert_eq!(pair[1].since(pair[0]), step);
+                }
+                display.sent_with_tail(times[generated], step, tail);
+            }
+        }
+    }
+}
+
+#[test]
 fn small_source_drift_cannot_hide_a_late_second_image() {
     let (step, drift) = (6_250_000, 20_000);
     let batch = Batch {

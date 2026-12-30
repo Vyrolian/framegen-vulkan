@@ -260,17 +260,19 @@ impl PresentMode {
         resampled: Option<&resample::Batch>,
         worker_timed: bool,
     ) -> bool {
+        if generated < 2 {
+            return false;
+        }
         match resampled {
             Some(batch) => {
-                self.immediate_or_mailbox()
-                    && worker_timed
-                    && batch.real
+                // FIFO can assign display times to all slots when G1 is ready.
+                // Only the image being submitted must have finished by then.
+                batch.real
                     && !batch.restart
-                    && batch.outputs() >= 3
+                    && batch.outputs() == generated + 1
+                    && (ordered(self.output()) || worker_timed && self.immediate_or_mailbox())
             }
-            None => {
-                generated > 1 && generated == multiplier as usize - 1 && self.fixed_timing(target)
-            }
+            None => generated == multiplier as usize - 1 && self.fixed_timing(target),
         }
     }
 
@@ -858,17 +860,17 @@ mod tests {
     fn per_image_modes() -> [(PresentMode, bool); 4] {
         use vk::PresentModeKHR as Mode;
         [
-            (Mode::IMMEDIATE, true),
-            (Mode::MAILBOX, true),
-            (Mode::FIFO, false),
-            (Mode::FIFO_RELAXED, false),
+            (Mode::IMMEDIATE, false),
+            (Mode::MAILBOX, false),
+            (Mode::FIFO, true),
+            (Mode::FIFO_RELAXED, true),
         ]
-        .map(|(output, allowed)| {
+        .map(|(output, fifo)| {
             let mode = PresentMode {
-                requested: if allowed { Mode::FIFO } else { Mode::IMMEDIATE },
+                requested: if fifo { Mode::IMMEDIATE } else { Mode::FIFO },
                 forced: Some(output),
             };
-            (mode, allowed)
+            (mode, fifo)
         })
     }
 
@@ -883,22 +885,25 @@ mod tests {
                     real: true,
                     ..Default::default()
                 };
-                for (mode, allowed) in per_image_modes() {
-                    let per_image = |batch: &Batch, worker_timed| {
-                        mode.per_image(count, Multiplier::Five, 160, Some(batch), worker_timed)
-                    };
-                    assert_eq!(per_image(&batch, true), allowed && count > 1);
-                    assert!(!per_image(&batch, false));
-                    let restart = Batch {
-                        restart: true,
-                        ..batch
-                    };
-                    let generated_only = Batch {
-                        real: false,
-                        ..batch
-                    };
-                    assert!(!per_image(&restart, true));
-                    assert!(!per_image(&generated_only, true));
+                for (mode, fifo) in per_image_modes() {
+                    for worker_timed in [false, true] {
+                        let per_image = |b| {
+                            mode.per_image(count, Multiplier::Five, 160, Some(&b), worker_timed)
+                        };
+                        assert_eq!(per_image(batch), count > 1 && (fifo || worker_timed));
+                        assert!(!per_image(Batch {
+                            restart: true,
+                            ..batch
+                        }));
+                        assert!(!per_image(Batch {
+                            real: false,
+                            ..batch
+                        }));
+                        assert!(!per_image(Batch {
+                            samples: Default::default(),
+                            ..batch
+                        }));
+                    }
                 }
             }
         }
