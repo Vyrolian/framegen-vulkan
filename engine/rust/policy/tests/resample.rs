@@ -3,6 +3,7 @@
 //! Runs simulated games through the grid and the display clock.
 use fgvk_policy::{
     resample::{Batch, Display, Grid, Limits, Ready, Tail},
+    tuning::{Rule, Rules},
     Plan, Time,
 };
 
@@ -62,7 +63,7 @@ fn a_late_second_image_can_pause_recovery_but_never_add_delay() {
         ..Batch::default()
     };
     let mut display = Display::default();
-    for i in 0..65 {
+    for i in 0..67 {
         let arrival = at(1_000_000_000 + i * batch.span_ns);
         // G1 slips once. The game returns to its original cadence immediately.
         let now = arrival + if i == 1 { 1_000_000 } else { 0 };
@@ -86,7 +87,8 @@ fn a_late_second_image_can_pause_recovery_but_never_add_delay() {
             // still counts at 47. At 63 recovery begins.
             assert!(delay < 1_000_000);
             assert!(times[2].since(arrival + 2 * step) > step / 16);
-        } else if i == 64 {
+        } else if i == 66 {
+            // Ten output intervals at up to 1% recover the spare 609,375 ns.
             assert_eq!(delay, step / 16);
             assert_eq!(times[2].since(arrival + 2 * step), step / 16);
         }
@@ -591,7 +593,7 @@ fn a_stall_starts_one_complete_measurement_regardless_of_window_position() {
             if (1..16).contains(&elapsed) {
                 assert_eq!(gap, step);
             } else if elapsed == 16 {
-                assert_eq!(gap, batch.min_step_ns);
+                assert_eq!(gap, step - step / 101);
             }
             previous = times[batch.outputs() - 1];
             d.sent(previous, step);
@@ -807,7 +809,7 @@ fn a_shorter_step_does_not_hide_spare_time() {
         };
         let mut display = Display::default();
         let mut last = 0;
-        for i in 0..64 {
+        for i in 0..128 {
             let arrival = 1_000_000_000 + i * 8_000_000;
             // The first batch takes longer and leaves its delay behind.
             let now = at(arrival + if i == 0 { 6_000_000 } else { 1_000_000 });
@@ -839,7 +841,7 @@ fn a_long_stall_never_puts_an_output_before_the_last_one() {
     };
     let mut display = Display::default();
     let (mut last, mut first, mut delay) = (None, 0, 0);
-    for i in 0..400 {
+    for i in 0..2600 {
         let arrival = 1_000_000_000 + i * STEP;
         // The first batch is finished 100 ms late.
         let now = at(arrival + if i == 0 { 100_000_000 } else { 1_000_000 });
@@ -850,7 +852,10 @@ fn a_long_stall_never_puts_an_output_before_the_last_one() {
             fifo: false,
         };
         let time = display.times(ready, &batch)[0];
-        assert!(time >= now && last.is_none_or(|last| time >= last), "{i}");
+        assert!(
+            time >= now && last.is_none_or(|last| time.since(last) >= STEP - STEP / 101),
+            "{i}"
+        );
         last = Some(time);
         delay = time.since(at(arrival));
         first = first.max(delay);
@@ -900,9 +905,74 @@ fn drawn(step: u64, work: impl Fn(u64) -> u64, count: u64) -> Vec<u64> {
     ends.collect()
 }
 
-/// With VSync every output is shown, so batches that finished during a hitch
-/// stay behind each other. What it added goes soon, but not the delay that an
-/// occasional long batch needed before.
+#[test]
+fn all_target_clocks_recover_at_the_selected_percentage() {
+    const STEP: u64 = 6_250_000;
+    for (whole, exact) in [(true, false), (false, true), (false, false)] {
+        let limits = Limits {
+            whole,
+            exact,
+            ..limits(160., 2)
+        };
+        for fifo in [false, true] {
+            for limit in [0, 5, 10, 50] {
+                let mut rules = Rules::default();
+                rules.set(Rule::RecoveryLimit, limit);
+                let mut display = Display::configured(rules);
+                let mut grid = Grid::default();
+                let mut last = None;
+                let mut shortest = STEP;
+                for i in 0..160 {
+                    let arrival = at(1_000_000_000 + i * STEP * 2);
+                    let batch = grid.source(arrival, &limits);
+                    let now = arrival + if i == 1 { 2_000_000 } else { 0 };
+                    let ready = Ready {
+                        arrival,
+                        now,
+                        finished: Some(now),
+                        fifo,
+                    };
+                    let times = display.times(ready, &batch);
+                    for &slot in &times[..batch.outputs()] {
+                        if let Some(previous) = last {
+                            shortest = shortest.min(slot.since(previous));
+                        }
+                        last = Some(slot);
+                    }
+                }
+                let limit = u64::from(limit);
+                assert_eq!(shortest, (STEP * 1000).div_ceil(1000 + limit));
+            }
+        }
+    }
+}
+
+/// A fixed-refresh FIFO can show at most one queued image per refresh.
+/// One missed refresh stays missed at the ceiling even if slots recover.
+#[test]
+fn fifo_needs_refresh_headroom_to_recover_on_screen() {
+    const STEP: u64 = 6_250_000;
+    let finished = drawn(STEP, |i| if i == 100 { 12_000_000 } else { 1_000_000 }, 512);
+    let slots = with_vsync(STEP, &finished, true);
+    assert_eq!(slots[511].0, 1_000_000 + STEP / 16);
+    for hz in [160, 240] {
+        let refresh = |ns: u64| (ns * hz).div_ceil(1_000_000_000);
+        let mut last = 0;
+        for (i, &(delay, _)) in slots.iter().enumerate() {
+            let arrival = i as u64 * STEP;
+            last = (last + 1).max(refresh(arrival + delay));
+            let behind = last - refresh(arrival + 1_000_000);
+            if i == 100 {
+                assert!(behind > 0);
+            } else if i >= 480 {
+                assert_eq!(behind, u64::from(hz == 160));
+            }
+        }
+    }
+}
+
+/// The short FIFO window starts recovery sooner. Keep the delay that an
+/// occasional long batch needed before the hitch.
 #[test]
 fn a_hitch_with_vsync_takes_back_only_what_it_added() {
     const STEP: u64 = 6_250_000;
@@ -915,15 +985,20 @@ fn a_hitch_with_vsync_takes_back_only_what_it_added() {
             _ if i % 50 == 20 => 8_000_000,
             _ => 3_000_000,
         };
-        let finished = drawn(STEP, work, 1200);
+        let finished = drawn(STEP, work, 2400);
         let calm = |fifo| {
             let shown = with_vsync(STEP, &finished, fifo);
-            let calm = (601..1200).find(|&i| shown[i].0 < shown[599].0 + STEP);
+            let calm = (601..shown.len()).find(|&i| shown[i].0 < shown[599].0 + STEP);
             let worst = shown[640..].iter().map(|s| s.1).max().unwrap();
             (calm.unwrap() - 600, worst)
         };
         let ((slow, _), (soon, worst)) = (calm(false), calm(true));
-        assert!(soon < 80 && slow > soon + 60, "{slow} {soon}");
+        let extra = (63_000_000 + second.saturating_sub(STEP)) - 8_000_000;
+        let cuts = (extra - STEP).div_ceil(STEP / 101) as usize;
+        assert!(
+            (cuts..=cuts + 32).contains(&soon) && slow > soon + 60,
+            "{slow} {soon}"
+        );
         // The long batches that follow are still on time.
         assert!(worst <= STEP, "{worst}");
     }

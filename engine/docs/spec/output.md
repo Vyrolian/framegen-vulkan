@@ -108,22 +108,28 @@ if seen >= 16 << calm:
     if hitch is set: excess = min(excess, added);  calm = hitch;  clear hitch
     calm   = min(calm + 1, 3) if exact, else 0
 
-if not FIFO and min_step > 0 and rest = 128 and now > planned + step:
+if not FIFO and whole and rest = 128 and now > planned + step:
     seen = 0, spare = none, excess = 0, calm = 0
+limit = pacing_recovery_limit                default 10 (1%)
+period = max(step, target_step)
+min_step = period - period * limit / (1000 + limit)
 next  = planned
 least = planned ⊖ step                       the last output, or earlier than now
 for each output of the batch:
-    cut     = min(max(excess / 12, step / 32), excess, step ⊖ min_step)
+    cut     = min(excess, step ⊖ min_step)
     due     = max(next ⊖ cut, now)
     time    = max(due, least)
     cut    -= time - due
     excess -= cut;  added = added ⊖ cut
     least   = time
     next    = time + step
+if spare is set: spare = spare ⊖ sum of cuts in this batch
 slot = the last output's time
 ```
 
-No output is due before the one ahead of it. For [whole sources](rate.md#whole-multiples), the shortest allowed interval during recovery is the nominal target period divided by one plus the recovery limit, rounded up. A zero recovery limit prevents scheduling ahead of the nominal rate. A tighter limit takes longer to remove extra delay. Outside FIFO, when an isolated stall moves the clock by more than one output slot, start a fresh measurement on the next batch. This avoids counting the stall in a partial window before the required 16 usable measurements. The existing recurrence counter prevents a repeated slowdown from restarting the measurement each time.
+No output is due before the one ahead of it. All Target FPS clocks use the same recovery limit. Divide the longer of the planned and nominal intervals by one plus the speedup and round up to whole nanoseconds. If the grid is already faster than that bound, leave its slots unchanged. At 160 FPS and 1% this permits removing up to 61,881 ns per output. Zero disables recovery. When a measurement window overlaps recovery from the preceding window, subtract the time already recovered from its running minimum so the next window cannot spend it again.
+
+Outside FIFO, when an isolated stall moves the [whole-source clock](rate.md#whole-multiples) by more than one output slot, start a fresh measurement on the next batch. This avoids counting the stall in a partial window before the required 16 usable measurements. The existing recurrence counter prevents a repeated slowdown from restarting the measurement each time.
 
 Further events:
 
@@ -162,7 +168,7 @@ hitched():       this batch finished a source and a step before its slot, so bat
 
 ## Slots
 
-The [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) scale the early smoothing term after division by the number of outputs, then scale the additional per-image allowance independently. The midpoint estimate uses the selected outlier filter, then applies the strength to the positive difference before limiting it to the configured fraction (at most 1/16 of a slot). At Target FPS the delay reserve is measured in 64ths of a slot, the memory setting limits window doublings and the decay setting replaces the default divisor of 12 for removing excess delay.
+The [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) scale the early smoothing term after division by the number of outputs, then scale the additional per-image allowance independently. The midpoint estimate uses the selected outlier filter, then applies the strength to the positive difference before limiting it to the configured fraction (at most 1/16 of a slot). At Target FPS the delay reserve is measured in 64ths of a slot, the memory setting limits window doublings and the recovery limit sets the maximum temporary output speedup in tenths of a percent.
 
 Target rate times are used as they are. The times of a fixed multiplier go through two corrections. For the previous batch's last output, `slot` is when it was due and `left` when it really left, `n` is the number of outputs.
 

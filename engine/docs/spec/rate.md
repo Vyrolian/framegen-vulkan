@@ -134,7 +134,8 @@ The source time is the frame start reported by the Reflex beat when available. O
 | `samples` | The generated outputs, as times between the previous source and this one |
 | `real` | The source itself is shown after them |
 | `step` | The distance between neighbouring outputs, also across batches |
-| `min_step` | Minimum spacing during delay recovery for whole sources, zero for other batches |
+| `target_step` | Nominal output interval before adjusting for the source rate |
+| `whole` | The batch came from the whole-source clock |
 | `span` | The length of this source interval |
 | `early` | How far the first output lies behind the earliest one that this interval could have shown. Signed |
 | `restart` | Unrelated to the outputs before it |
@@ -173,14 +174,13 @@ least   = elapsed ⊖ previous_wait
 most_ns = elapsed + wait                            saturating at the largest u64
 covered = clamp(capped, least, most_ns)
 step    = max(target_step, min(recent, covered) / most)
-limit   = pacing_recovery_limit                     default 10 (1%)
-min_step = target_step - target_step * limit / (1000 + limit)
 due     = covered + carry_before
 outputs = clamp((due + step/2) / step, 1, most)
 carry   = clamp(due - outputs * step, -step/2, step/2)
 if held and usual <= capped: carry -= carry / 8
 samples = i / outputs for i in 1 .. outputs-1
 real    = true
+whole   = true
 early   = 0 if held, else step/2 - carry_before
 exact   = false for the display clock, including separately paced Reflex sources
 ```

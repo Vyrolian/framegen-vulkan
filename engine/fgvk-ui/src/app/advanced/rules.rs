@@ -40,8 +40,7 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
         Hitch => ("Hitch threshold", "Restart the target clock after an interval this many times longer than usual, with a 50 ms minimum. Off retains the 250 ms pause safeguard."),
         Calm => ("Maximum delay history", "With exact markers, lengthen the delay measurement window after stable periods. The shortest window is 16 batches."),
         Reserve => ("Delay reserve", "Extra time to retain after measuring how early the least favorable batch was ready."),
-        Decay => ("Delay recovery", "Remove this fraction of excess delay per output, subject to the recovery limit for whole batches."),
-        RecoveryLimit => ("Recovery limit", "Maximum scheduled output speedup when recovering delay in whole batches. At 0% or at the FIFO refresh limit, extra delay can persist."),
+        RecoveryLimit => ("Recovery limit", "Maximum temporary speedup to remove measured spare delay. 0% turns recovery off. FIFO needs refresh headroom to catch up on screen."),
     }
 }
 
@@ -91,7 +90,7 @@ fn label(rule: Rule, n: u8) -> String {
         Tolerance | RecoveryLimit => format!("{:.1}%", f32::from(n) / 10.),
         Jitter | Hitch | HitchFilter => format!("{n}×"),
         IdleShare => format!("1 in {n}"),
-        Response | JitterHistory | GpuHistory | Decay | Carry => format!("1/{n}"),
+        Response | JitterHistory | GpuHistory | Carry => format!("1/{n}"),
         Calm => format!("{} batches", 16 << n),
         Blocked | ReflexPredict | ReflexLimit | EvenSamples | OwnWait => "On".into(),
         Confirm => format!("{} frames", u16::from(n) * 16),
@@ -263,7 +262,7 @@ const GROUPS: &[(&str, &[Rule])] = &[
     ),
     (
         "Target FPS · output timing",
-        &[Calm, Reserve, Decay, RecoveryLimit],
+        &[Calm, Reserve, RecoveryLimit],
     ),
 ];
 
@@ -405,7 +404,7 @@ mod tests {
             let start = position("Target FPS · simulation · 10 changed");
             let rate = position("Target FPS · rate selection · 3 changed");
             let source = position("Target FPS · source timing · 6 changed");
-            let output = position("Target FPS · output timing · 4 changed");
+            let output = position("Target FPS · output timing · 3 changed");
             for name in simulation
                 .into_iter()
                 .chain(["FGVK controls Reflex sleep", "FGVK driver cap"])
@@ -416,7 +415,7 @@ mod tests {
                 assert!((rate..source).contains(&position(name)));
             }
             assert!((source..output).contains(&position("Recent intervals")));
-            assert!(position("Delay recovery") > output);
+            assert!(position("Delay reserve") > output);
             assert!(position("Recovery limit") > output);
             for name in Rule::ALL
                 .iter()

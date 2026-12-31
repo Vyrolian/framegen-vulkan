@@ -27,8 +27,10 @@ pub struct Batch {
     pub real: bool,
     /// Between neighbouring outputs, across batches too.
     pub step_ns: u64,
-    /// Shortest interval allowed when recovering spare delay on a whole source.
-    pub min_step_ns: u64,
+    /// Nominal interval before the grid follows a nearby source rate.
+    pub target_step_ns: u64,
+    /// The whole-source clock accounts for each real frame.
+    pub whole: bool,
     /// Length of the source interval.
     pub span_ns: u64,
     /// How far the first output lies behind the earliest point that this
@@ -44,6 +46,15 @@ pub struct Batch {
 impl Batch {
     pub fn outputs(&self) -> usize {
         self.samples.len() + usize::from(self.real)
+    }
+
+    /// Limit the speedup relative to both the planned rate and the target.
+    /// Round the amount removed down so the minimum period rounds up.
+    fn recovery_cut(&self, limit: u8) -> u64 {
+        let period = self.step_ns.max(self.target_step_ns);
+        let limit = u128::from(limit);
+        let cut = (u128::from(period) * limit / (1000 + limit)) as u64;
+        self.step_ns.saturating_sub(period - cut)
     }
 
     /// Keep the slots selected by the grid. A late wake can leave only
@@ -200,6 +211,7 @@ impl Grid {
         Batch {
             real: true,
             step_ns: step,
+            target_step_ns: step,
             span_ns: step,
             restart: true,
             ..Batch::default()
@@ -258,7 +270,6 @@ impl Grid {
         // constrain how many target slots a slow source can fill.
         let most = limits.capacity.min(MAX) + 1;
         let tolerance = u64::from(self.rules[Rule::Tolerance]);
-        let limit = u64::from(self.rules[Rule::RecoveryLimit]);
         let recent = self
             .mean(usize::from(self.rules[Rule::Short]))
             .unwrap_or(target)
@@ -291,8 +302,8 @@ impl Grid {
             samples: Plan::fixed(outputs as usize - 1).expect("outputs clamped to capacity"),
             real: true,
             step_ns: step as u64,
-            // Round the minimum period up to respect the recovery limit.
-            min_step_ns: target - target * limit / (1000 + limit),
+            target_step_ns: target,
+            whole: true,
             span_ns: elapsed,
             // The display runs ahead of the source by up to half a step.
             early_ns: if held { 0 } else { step / 2 - before },
@@ -373,6 +384,7 @@ impl Grid {
         let mut batch = Batch {
             real: meets,
             step_ns: step,
+            target_step_ns: target,
             span_ns: elapsed,
             exact: limits.exact,
             ..Batch::default()
@@ -526,7 +538,7 @@ impl Display {
         }
         // A stall cannot contribute spare time. Start a full measurement
         // with the next batch instead of counting this stall twice.
-        if !fifo && batch.min_step_ns != 0 && self.rest == RECUR && ready.since(planned) > step {
+        if !fifo && batch.whole && self.rest == RECUR && ready.since(planned) > step {
             self.seen = 0;
             self.spare = None;
             self.excess = 0;
@@ -537,13 +549,10 @@ impl Display {
         // lie ahead. A long cut must not put the next one before it. The rest
         // of such a cut is left for the following ones.
         let mut least = planned - step;
-        let max_cut = step.saturating_sub(batch.min_step_ns);
+        let max_cut = batch.recovery_cut(self.rules[Rule::RecoveryLimit]);
+        let budget = self.excess;
         for time in &mut times[..batch.outputs()] {
-            // A hitch can leave much of it. Take that back sooner.
-            let cut = (self.excess / u64::from(self.rules[Rule::Decay]))
-                .max(step / 32)
-                .min(max_cut)
-                .min(self.excess);
+            let cut = self.excess.min(max_cut);
             let due = (next - cut).max(ready);
             *time = due.max(least);
             let cut = cut - time.since(due);
@@ -551,6 +560,11 @@ impl Display {
             self.added = self.added.saturating_sub(cut);
             least = *time;
             next = *time + step;
+        }
+        // Measurements in the next window predate these cuts. Don't
+        // spend the same headroom again when that window closes.
+        if let Some(spare) = &mut self.spare {
+            *spare = spare.saturating_sub(budget - self.excess);
         }
         if batch.outputs() > 0 {
             self.slot = Some(next - step);
@@ -625,3 +639,23 @@ impl Display {
 
 #[cfg(kani)]
 mod proofs;
+
+#[test]
+fn recovery_respects_both_the_target_and_the_current_cadence() {
+    for hz in 1..=1000 {
+        let target = 1_000_000_000 / hz;
+        // A locked grid can be a little fast. A slow source stretches slots.
+        for step in [target - target / 200, target, target + target / 2] {
+            let batch = Batch {
+                step_ns: step,
+                target_step_ns: target,
+                ..Batch::default()
+            };
+            for limit in 0..=50 {
+                let gap = step - batch.recovery_cut(limit);
+                let minimum = (step.max(target) * 1000).div_ceil(1000 + u64::from(limit));
+                assert_eq!(gap, minimum.min(step));
+            }
+        }
+    }
+}

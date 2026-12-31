@@ -29,7 +29,8 @@ fn any_batch() -> Batch {
         samples: Plan::fixed(any_up_to(MAX as u64) as usize).unwrap(),
         real,
         step_ns,
-        min_step_ns: any_up_to(step_ns),
+        target_step_ns: any_up_to(SLOWEST as u64),
+        whole: kani::any(),
         span_ns: any_up_to(PAUSE),
         early_ns: any_between(-(PAUSE as i64), PAUSE as i64),
         restart: kani::any(),
@@ -169,7 +170,8 @@ fn redistributing_samples_preserves_every_deadline() {
     // check independent of the display history and the actual deadlines.
     assert_eq!(even.outputs(), batch.outputs());
     assert_eq!(even.step_ns, batch.step_ns);
-    assert_eq!(even.min_step_ns, batch.min_step_ns);
+    assert_eq!(even.target_step_ns, batch.target_step_ns);
+    assert_eq!(even.whole, batch.whole);
     assert_eq!(even.span_ns, batch.span_ns);
     assert_eq!(even.early_ns, batch.early_ns);
     assert_eq!(even.restart, batch.restart);
@@ -273,12 +275,21 @@ fn bounded_departures_and_tails_preserve_the_slot_bound() {
     assert!(display.slot.unwrap() <= bound);
 }
 
+// Check the scheduler for every removal limit, independently of the
+// percentage arithmetic exercised by the cadence sweep in resample.rs.
+static CUT_LIMIT: AtomicI64 = AtomicI64::new(0);
+
+fn chosen_cut(_: &Batch, _: u8) -> u64 {
+    CUT_LIMIT.load(Relaxed) as u64
+}
+
 /// Between measurement windows, an early batch with a recovery budget
 /// must spend its recovery budget within the configured rate bound,
 /// provided the worker is ready that far ahead.
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::solver(kissat)]
+#[kani::stub(Batch::recovery_cut, chosen_cut)]
 fn a_ready_batch_spends_the_recovery_budget() {
     let mut display = any_display();
     let slot = any_time();
@@ -288,10 +299,9 @@ fn a_ready_batch_spends_the_recovery_budget() {
     batch.restart = false;
     kani::assume(batch.outputs() > 0);
     let planned = slot + batch.step_ns;
-    let cut = display
-        .excess
-        .min(batch.step_ns / 32)
-        .min(batch.step_ns - batch.min_step_ns);
+    let max_cut = any_up_to(batch.step_ns);
+    CUT_LIMIT.store(max_cut as i64, Relaxed);
+    let cut = display.excess.min(max_cut);
     let now = any_time();
     kani::assume(now <= planned - cut);
     let ready = Ready {
@@ -301,8 +311,8 @@ fn a_ready_batch_spends_the_recovery_budget() {
         fifo: kani::any(),
     };
     let times = display.times(ready, &batch);
-    assert!(times[0] <= planned - cut);
-    assert!(times[0] >= planned - (batch.step_ns - batch.min_step_ns));
+    assert_eq!(times[0], planned - cut);
+    assert!(times[0] >= planned - max_cut);
 }
 
 /// Any average of intervals up to a pause. `source` restarts after any other

@@ -380,10 +380,9 @@ fn recovery_limit_only_affects_output_spacing() {
                     );
                     assert_eq!(goal.cap.fps, 85.);
                     let batch = rate.resample(goal, None::<&Starts>).unwrap();
-                    if i == 1 {
-                        let shift = step * u64::from(limit) / (1000 + u64::from(limit));
-                        assert_eq!(batch.min_step_ns, step - shift);
-                    }
+                    assert_eq!(batch.step_ns, step);
+                    assert_eq!(batch.target_step_ns, step);
+                    assert_eq!(batch.whole, i == 1);
                 }
             }
         }
