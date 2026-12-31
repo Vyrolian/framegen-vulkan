@@ -7,7 +7,7 @@
 //! client in wl_surface.enter, and Wine writes through the user data of each
 //! one as if it were its own.
 use super::{super::Refresh, clock, live, now, vk, Arc, Event, Live, Record, Sink, Tag};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Identifies feedback requests across the process.
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -30,12 +30,14 @@ pub(in crate::layer::surface) struct Observer {
 struct Request {
     tag: Option<Tag>,
     live: live::Request,
+    output: AtomicU32,
 }
 
 /// v2 can tell us this surface's rate under VRR, but cannot distinguish it
 /// from a fixed clock. Keep all timing and diagnostic events on v1.
 struct Ceiling(u64);
 
+#[cfg_attr(test, derive(Default))]
 struct State {
     sink: Option<Arc<Sink>>,
     live: Option<Arc<Live>>,
@@ -46,6 +48,7 @@ struct State {
     rate_pending: bool,
     next_rate: u64,
     outputs: Vec<u32>,
+    current_output: u32,
     syncobj: Option<u32>,
     clock: Option<u32>,
     pending: u32,
@@ -87,6 +90,7 @@ impl Observer {
                 rate_pending: false,
                 next_rate: 0,
                 outputs: Vec::new(),
+                current_output: 0,
                 syncobj: None,
                 clock: None,
                 pending: 0,
@@ -110,7 +114,12 @@ impl Observer {
         if self.queue.dispatch_pending(&mut self.state).is_ok() && self.state.pending < 128 {
             if let Some((_, presentation)) = &self.state.presentation {
                 let live = self.state.reading(tag);
-                presentation.feedback(&self.surface, &self.queue.handle(), Request { tag, live });
+                let request = Request {
+                    tag,
+                    live,
+                    output: AtomicU32::new(0),
+                };
+                presentation.feedback(&self.surface, &self.queue.handle(), request);
                 self.state.pending += 1;
                 if self.state.variable && !self.state.rate_pending {
                     if let Some(rates) = &self.state.rates {
@@ -150,6 +159,19 @@ impl Drop for Observer {
 }
 
 impl State {
+    fn sync_output(&mut self, output: u32) {
+        if self.current_output != output {
+            self.reset_surface_rate(output);
+        }
+    }
+
+    fn reset_surface_rate(&mut self, output: u32) {
+        self.current_output = output;
+        self.refresh.clear_surface_rate();
+        self.next_rate = 0;
+        self.rate_pending = false;
+    }
+
     fn outputs_changed(&mut self) {
         self.refresh.outputs_changed();
         self.next_rate = 0;
@@ -224,9 +246,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 if let Some(p) = state.rates.take() {
                     p.destroy();
                 }
-                state.rate_pending = false;
-                state.next_rate = 0;
-                state.refresh.ceiling(0);
+                state.reset_surface_rate(0);
             }
             _ => {}
         }
@@ -283,6 +303,16 @@ impl Dispatch<WpPresentationFeedback, Request> for State {
         _: &QueueHandle<Self>,
     ) {
         let record = match event {
+            wp_presentation_feedback::Event::SyncOutput { output } => {
+                // One event for each binding of the same output. Use the
+                // lowest existing client ID, regardless of event order.
+                let id = output.id().protocol_id();
+                let previous = request.output.load(Relaxed);
+                if previous == 0 || id < previous {
+                    request.output.store(id, Relaxed);
+                }
+                return;
+            }
             wp_presentation_feedback::Event::Presented {
                 tv_sec_hi,
                 tv_sec_lo,
@@ -297,6 +327,7 @@ impl Dispatch<WpPresentationFeedback, Request> for State {
                 let ns = seconds
                     .saturating_mul(1_000_000_000)
                     .saturating_add(tv_nsec.into());
+                state.sync_output(request.output.load(Relaxed));
                 state.variable = refresh == 0;
                 state.refresh.presented(refresh);
                 let fixed = flags
@@ -337,4 +368,25 @@ impl Dispatch<WpPresentationFeedback, Request> for State {
             sink.send(record);
         }
     }
+}
+
+#[test]
+fn moving_the_surface_invalidates_the_old_rate_and_pending_sample() {
+    let mut state = State::default();
+    state.sync_output(7);
+    state.refresh.presented(4_000_000);
+    state.refresh.shown(100);
+    state.rate_pending = true;
+    state.next_rate = 123;
+    state.sync_output(7);
+    assert_eq!(state.refresh.hz(), Some(250.));
+    assert!(state.refresh.grid().is_some());
+    assert!(state.rate_pending);
+    state.sync_output(9);
+    assert_eq!(state.refresh.hz(), None);
+    assert!(state.refresh.grid().is_none());
+    assert!(!state.rate_pending);
+    assert_eq!(state.next_rate, 0);
+    state.refresh.ceiling(8_000_000);
+    assert_eq!(state.refresh.hz(), Some(125.));
 }

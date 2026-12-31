@@ -13,6 +13,8 @@ use std::sync::{
 #[derive(Default)]
 pub(in crate::layer) struct Refresh {
     period_ns: AtomicU32,
+    /// Last usable v1 period on this output. A fallback for the cap only.
+    last_period_ns: AtomicU32,
     /// Advisory rate of this surface from presentation-time v2. Never a
     /// fixed refresh clock for display timing.
     ceiling_ns: AtomicU32,
@@ -28,10 +30,16 @@ impl Refresh {
     /// Only v1 distinguishes a fixed period from a variable one. An
     /// unambiguous mode is a fallback when neither version has a rate.
     pub(super) fn presented(self: &Arc<Self>, period_ns: u32) {
-        self.period_ns.store(period_ns, Relaxed);
+        // VRR feedback can alternate a valid period and zero on every
+        // output. Keep the ceiling across zeros, but drop the grid at once.
         if period_ns != 0 {
+            if refresh::from_period_ns(period_ns).is_some() {
+                self.last_period_ns.store(period_ns, Relaxed);
+            }
             self.ceiling_ns.store(0, Relaxed);
-        } else if !self.asked.swap(true, Relaxed) {
+        }
+        self.period_ns.store(period_ns, Relaxed);
+        if period_ns == 0 && !self.asked.swap(true, Relaxed) {
             let refresh = self.clone();
             let version = *self.topology.lock().unwrap_or_else(PoisonError::into_inner);
             outputs::detached(move || {
@@ -53,8 +61,15 @@ impl Refresh {
         let mut current = self.topology.lock().unwrap_or_else(PoisonError::into_inner);
         *current = current.wrapping_add(1);
         self.millihertz.store(0, Relaxed);
-        self.ceiling(0);
+        self.clear_surface_rate();
         self.asked.store(false, Relaxed);
+    }
+
+    pub(super) fn clear_surface_rate(&self) {
+        self.shown(0);
+        self.period_ns.store(0, Relaxed);
+        self.last_period_ns.store(0, Relaxed);
+        self.ceiling(0);
     }
 
     pub(super) fn ceiling(&self, period_ns: u32) {
@@ -91,6 +106,7 @@ impl Refresh {
         refresh::from_period_ns(self.period_ns.load(Relaxed))
             .or_else(|| refresh::from_period_ns(self.ceiling_ns.load(Relaxed)))
             .or_else(|| refresh::from_millihertz(self.millihertz.load(Relaxed)))
+            .or_else(|| refresh::from_period_ns(self.last_period_ns.load(Relaxed)))
     }
 }
 
@@ -182,7 +198,38 @@ mod tests {
         r.presented(4_000_000);
         assert_eq!(r.hz(), Some(250.));
         r.presented(0);
+        assert_eq!(r.hz(), Some(250.));
+        assert!(r.grid().is_none());
+        r.clear_surface_rate();
         assert_eq!(r.hz(), None);
+    }
+
+    #[test]
+    fn alternating_vrr_feedback_keeps_the_automatic_cap_and_release_interval() {
+        let r = Arc::new(Refresh::default());
+        r.asked.store(true, Relaxed);
+        let mut cap = refresh::AutoCap::default();
+        let output = refresh::Output {
+            per_source: 2,
+            target: None,
+        };
+        let period = 4_167_395;
+        let expected = refresh::from_period_ns(period).unwrap() / 2.;
+        for frame in 0..960 {
+            r.presented(period);
+            // Exercise both phases of the 240-frame poll.
+            if frame % 480 < 240 {
+                r.presented(0);
+                assert!(r.grid().is_none());
+            }
+            assert_eq!(cap.step(0, output, true, || r.hz()).fps, expected);
+        }
+        r.presented(0);
+        r.ceiling(8_000_000);
+        assert_eq!(r.hz(), Some(125.));
+        r.outputs_changed();
+        assert_eq!(r.hz(), None);
+        assert!(r.grid().is_none());
     }
 
     #[test]
