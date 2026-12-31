@@ -53,7 +53,7 @@ The sidebar opens **Game profiles**, **Global settings**, **Log analyzer** and *
 | Performance mode | `performance_mode` for the selected profile, shown while Use Lossless Scaling is checked. |
 | Use Lossless Scaling | `optical_flow = false` for the selected profile. Applies to a running game. |
 | FP16 | `allow_fp16` for the selected profile. Off uses FP32. When enabled, the renderer checks whether the game's GPU supports FP16. Speed depends on the model and GPU. Restart the game to apply. |
-| Live readings | Show timing and GPU statistics for this profile in **Log analyzer → Live readings**. Takes effect on the next launch. |
+| Live readings | Collect timing and GPU statistics for this profile on the next launch. Select **Open in Log analyzer** beside the checkbox to go straight to the **Live readings** tab. |
 | Lossless.dll | The selected profile's `dll` path. Browse opens the desktop file picker. Auto-locate searches Steam libraries, including those in `libraryfolders.vdf`. The window saves only a DLL with the Vulkan models. |
 
 Typed values apply when you press Enter or leave the field. Sliders apply when you release them, and buttons apply at once. Live settings change a running game; restart-only settings apply the next time the game starts. See [Applying changes](#applying-changes).

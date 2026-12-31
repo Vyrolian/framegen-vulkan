@@ -191,15 +191,19 @@ impl App {
     }
 
     fn window(&mut self, ui: &mut Ui) {
-        let next = navigation::sidebar(ui, self.page);
+        let current = self.page;
+        let next = navigation::sidebar(ui, current);
         footer(ui, &self.status);
         let margin = if ui.available_width() < 470. { 10 } else { 18 };
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(margin))
             .show(ui, |ui| self.content(ui));
-        // Let edits in the old page observe focus loss and save first.
-        if next != self.page {
+        // Let edits observe focus loss before leaving. An in-page link
+        // can also change the destination while we draw the content.
+        if next != current {
             self.page = next;
+        }
+        if self.page != current {
             self.gpu_change = None;
             self.pacing_source = None;
             self.confirm_delete = None;
@@ -807,7 +811,7 @@ mod tests {
                         egui::Pos2::ZERO,
                         egui::vec2(
                             width,
-                            if app.page == Page::Global {
+                            if matches!(app.page, Page::Global | Page::Profiles) {
                                 1500.
                             } else {
                                 760.
@@ -844,6 +848,13 @@ mod tests {
                     "Driver cap and headroom only apply when NVIDIA controls sleep.",
                 ),
                 (Page::Logs, "Log analyzer", "Refresh list"),
+                (Page::Logs, "Logging", "Pacing log"),
+                (Page::Profiles, "Game profiles", "Live readings"),
+                (
+                    Page::Logs,
+                    "Open in Log analyzer",
+                    "Enable Live readings in Game profiles, then start the game.",
+                ),
                 (Page::Logs, "Logging", "Pacing log"),
                 (
                     Page::Logs,

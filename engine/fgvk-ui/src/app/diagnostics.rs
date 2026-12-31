@@ -1,4 +1,4 @@
-use super::{hint, section, App, Profile};
+use super::{hint, section, App, LogPage, Page, Profile};
 use crate::launcher_conf::{Logging, Switch};
 use crate::live::{Reading, Row, View};
 use crate::theme;
@@ -29,14 +29,20 @@ impl App {
         let mut enabled = profile
             .live_readings
             .unwrap_or_else(|| self.launcher.view().unwrap_or_default().get(Switch::Live));
-        if ui.checkbox(&mut enabled, "Live readings").changed() {
-            let result = self.config.set_live_readings(&profile.key, enabled);
-            self.report(result);
-        }
-        hint(
-            ui,
-            "Show this profile in Log analyzer → Live readings. Applies on the next launch.",
-        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut enabled, "Live readings").changed() {
+                let result = self.config.set_live_readings(&profile.key, enabled);
+                self.report(result);
+            }
+            if ui
+                .link(RichText::new("Open in Log analyzer").small().underline())
+                .clicked()
+            {
+                self.page = Page::Logs;
+                self.log_page = LogPage::Live;
+            }
+        });
+        hint(ui, "Changes apply the next time you start the game.");
     }
 
     pub(super) fn live_readings(&mut self, ui: &mut Ui) {
