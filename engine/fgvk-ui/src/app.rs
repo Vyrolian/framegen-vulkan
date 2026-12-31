@@ -69,6 +69,8 @@ pub struct App {
     dll_text: Option<String>,
     dll_check: dll_check::Checker,
     queues: crate::queues::Probe,
+    gpu_change: Option<crate::config::GpuChange>,
+    pacing_source: Option<String>,
     /// Scroll to the Lossless Scaling section once.
     show_lossless: bool,
     /// The open file picker's answer: Some(path), or None when it was cancelled.
@@ -120,6 +122,8 @@ impl App {
             dll_text: None,
             dll_check: dll_check::Checker::default(),
             queues: Default::default(),
+            gpu_change: None,
+            pacing_source: None,
             show_lossless: false,
             dll_pick: None,
             new_game: String::new(),
@@ -196,6 +200,8 @@ impl App {
         // Let edits in the old page observe focus loss and save first.
         if next != self.page {
             self.page = next;
+            self.gpu_change = None;
+            self.pacing_source = None;
             self.confirm_delete = None;
             self.picker = None;
             ui.ctx().request_repaint();
@@ -517,6 +523,8 @@ impl eframe::App for App {
         if !self.has_pending() {
             if self.config.changed_on_disk() {
                 self.config.reload();
+                self.gpu_change = None;
+                self.pacing_source = None;
                 self.confirm_delete = None;
                 self.picker = None;
                 self.restored = false;
@@ -792,7 +800,7 @@ mod tests {
                 themes,
             );
             app.remembered = Some("B".into());
-            app.queues.editing = Some("First GPU".into());
+            app.queues = crate::queues::Probe::with_report("queues-v1 1 1 1 1 1 First GPU");
             let draw = |app: &mut App, events| {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(

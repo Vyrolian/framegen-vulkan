@@ -1,5 +1,7 @@
 //! A profile restricts where generation may run. The global selector only
 //! chooses which card's renderer settings the user is editing.
+mod changes;
+
 use super::{hint, App};
 use crate::{
     config::{Profile, Settings},
@@ -9,6 +11,20 @@ use crate::{
 };
 use egui::Ui;
 use std::collections::BTreeSet;
+
+fn known_names<'a>(
+    settings: &'a Settings,
+    cards: &'a [Card],
+    mismatches: &'a [crate::live::Mismatch],
+) -> BTreeSet<&'a str> {
+    cards
+        .iter()
+        .map(|c| c.name.as_str())
+        .chain(settings.gpus.keys().map(String::as_str))
+        .chain(settings.profiles.iter().filter_map(|p| p.gpu.as_deref()))
+        .chain(mismatches.iter().map(|m| m.actual.as_str()))
+        .collect()
+}
 
 fn picker(
     ui: &mut Ui,
@@ -34,14 +50,8 @@ fn picker(
                     }
                 }
                 // Include disconnected GPUs and old profile restrictions.
-                let names: BTreeSet<_> = cards
-                    .iter()
-                    .map(|c| c.name.as_str())
-                    .chain(settings.gpus.keys().map(String::as_str))
-                    .chain(settings.profiles.iter().filter_map(|p| p.gpu.as_deref()))
-                    .chain(mismatches.iter().map(|m| m.actual.as_str()))
-                    .chain(current)
-                    .collect();
+                let mut names = known_names(settings, cards, mismatches);
+                names.extend(current);
                 for name in names {
                     if ui
                         .selectable_value(&mut selected, Some(name.to_owned()), name)
@@ -182,7 +192,14 @@ impl App {
             });
         }
         let name = selected?;
+        if current.as_deref() != Some(&name) {
+            self.gpu_change = None;
+            self.pacing_source = None;
+        }
         self.queues.editing = Some(name.clone());
+        if self.manage_gpu(ui, settings, &name) {
+            return None;
+        }
         Some((name, card))
     }
 }

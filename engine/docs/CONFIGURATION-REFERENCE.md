@@ -122,6 +122,8 @@ If an older file has no global settings for these controls, the default profile 
 
 ## Manual pacing
 
+**Copy settings from…** applies the source GPU’s effective pacing values to the selected GPU. This includes fixed spacing, game waits, Target FPS timing, Reflex options and all history lengths. It leaves `output_route`, `copy_queue`, `compatibility`, `buffer_copy` and the profile tables unchanged. Later edits apply separately to each GPU.
+
 Use **Global settings → Manual pacing** to tune the selected GPU. These keys belong in the same table as the output settings. All keys below are integers. The window shows times, percentages and fractions in their usual units. An absent, invalid or out-of-range value uses the factory setting for that key. The changes take effect at the next launch. A single Reset restores one value. **Reset pacing to defaults** also restores the frame and wake histories, wake switches and driver headroom, leaving rendering and queue choices alone. Target FPS has separate groups for simulation, rate selection, source timing and output timing. A manual divisor disables confirmation. Cap tolerance remains available for source timing.
 
 These settings affect timing decisions only. Image ownership, synchronization waits, application timeouts, pause handling, queue capacity and the bounds on delay and correction remain in force. The documented pacing algorithms describe the default values.

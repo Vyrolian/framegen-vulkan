@@ -212,6 +212,32 @@ pub struct Settings {
     pub default_profile: Option<String>,
 }
 
+impl Settings {
+    fn read(doc: &DocumentMut) -> Self {
+        Self {
+            profiles: read_profiles(doc),
+            gpus: crate::advanced::gpus(doc)
+                .map(|(name, table)| (name.to_owned(), read_advanced(table)))
+                .collect(),
+            advanced: crate::advanced::source(doc)
+                .map(read_advanced)
+                .unwrap_or_default(),
+            default_profile: read_default_profile(doc).map(str::to_owned),
+        }
+    }
+
+    pub fn assigned_to<'a>(&'a self, gpu: &'a str) -> impl Iterator<Item = &'a Profile> {
+        self.profiles
+            .iter()
+            .filter(move |p| p.gpu.as_deref() == Some(gpu))
+    }
+}
+
+pub enum GpuChange {
+    Forget,
+    Migrate { to: String, replace: bool },
+}
+
 /// What the window should show for the file right now.
 #[derive(Clone, Debug)]
 pub enum ConfigView {
@@ -285,16 +311,7 @@ impl Config {
         match &self.document {
             Document::Missing => ConfigView::Missing(self.location()),
             Document::Invalid(message) => ConfigView::Invalid(message.clone()),
-            Document::Ready(doc) => ConfigView::Ready(Settings {
-                profiles: read_profiles(doc),
-                gpus: crate::advanced::gpus(doc)
-                    .map(|(name, table)| (name.to_owned(), read_advanced(table)))
-                    .collect(),
-                advanced: crate::advanced::source(doc)
-                    .map(read_advanced)
-                    .unwrap_or_default(),
-                default_profile: read_default_profile(doc).map(str::to_owned),
-            }),
+            Document::Ready(doc) => ConfigView::Ready(Settings::read(doc)),
         }
     }
 
@@ -493,6 +510,70 @@ impl Config {
     pub fn set_gpu(&mut self, key: &ProfileKey, gpu: Option<&str>) -> Result<(), String> {
         self.edit_profile(key, |table| {
             set_value(table, "gpu", Value::from(gpu.unwrap_or_default()))
+        })
+    }
+
+    /// Commit the settings and all profile assignments in one file replacement.
+    pub fn change_gpu(
+        &mut self,
+        shown: &Settings,
+        from: &str,
+        change: &GpuChange,
+    ) -> Result<(), String> {
+        self.edit(|doc| {
+            if &Settings::read(doc) != shown {
+                return Err("Settings changed on disk. Review the GPU and profiles again.".into());
+            }
+            let saved = shown.gpus.contains_key(from);
+            if from.is_empty() || (!saved && shown.assigned_to(from).next().is_none()) {
+                return Err("No settings or profiles for this GPU.".into());
+            }
+            let target = match change {
+                GpuChange::Forget => None,
+                GpuChange::Migrate { to, replace } => {
+                    if to.is_empty() || to == from {
+                        return Err("Select a different GPU.".into());
+                    }
+                    if saved && shown.gpus.contains_key(to) && !replace {
+                        return Err("Confirm replacement of the destination GPU settings.".into());
+                    }
+                    Some(to.as_str())
+                }
+            };
+            if saved {
+                let source = gpu_mut(doc, from)?;
+                let values: Vec<_> = crate::advanced::keys()
+                    .filter_map(|key| source.remove(key).map(|item| (key, item)))
+                    .collect();
+                if source.is_empty() {
+                    let group = doc
+                        .get_mut("gpu_settings")
+                        .and_then(Item::as_table_like_mut)
+                        .ok_or("Invalid gpu_settings table")?;
+                    group.remove(from);
+                    if group.is_empty() {
+                        doc.remove("gpu_settings");
+                    }
+                }
+                if let Some(name) = target {
+                    let dest = gpu_mut(doc, name)?;
+                    // Copy the whole set, including Auto choices represented by absent keys.
+                    for key in crate::advanced::keys() {
+                        dest.remove(key);
+                    }
+                    for (key, item) in values {
+                        dest.insert(key, item);
+                    }
+                }
+            }
+            for profile in shown.assigned_to(from) {
+                set_value(
+                    profile_mut(doc, &profile.key)?,
+                    "gpu",
+                    Value::from(target.unwrap_or_default()),
+                );
+            }
+            Ok(())
         })
     }
 
@@ -777,7 +858,7 @@ fn gpu_mut<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut dyn Table
     }
     let group = doc
         .get_mut("gpu_settings")
-        .and_then(Item::as_table_mut)
+        .and_then(Item::as_table_like_mut)
         .ok_or("Invalid gpu_settings table")?;
     if !group.contains_key(name) {
         group.insert(name, Item::Table(Table::new()));
@@ -1527,6 +1608,79 @@ mod tests {
         let profiles = ready(&Config::open(Ok(path))).profiles;
         assert_eq!(profiles[0].live_readings, Some(false));
         assert_eq!(profiles[1].live_readings, Some(true));
+    }
+
+    #[test]
+    fn migrating_a_gpu_moves_exact_assignments_and_protects_existing_settings() {
+        let path = temp_dir("gpu-migration").join(FILE_NAME);
+        let original = r#"version=2
+[gpu_settings.Old]
+copy_queue='transfer'
+cadence_history=7
+future=12
+[gpu_settings.New]
+output_route='graphics'
+buffer_copy=false
+future=34
+[[profile]]
+name='Game'
+gpu='Old' # keep
+[[profile]]
+name='Game 2'
+gpu='Old'
+[[profile]]
+name='Other'
+gpu='Old Plus'
+[[profile]]
+name='Auto'
+"#;
+        fs::write(&path, original).unwrap();
+        let mut config = Config::open(Ok(path.clone()));
+        let before = ready(&config);
+        let migrate = |replace| GpuChange::Migrate {
+            to: "New".into(),
+            replace,
+        };
+        assert!(config.change_gpu(&before, "Old", &migrate(false)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        config.change_gpu(&before, "Old", &migrate(true)).unwrap();
+        let migrated = ready(&config);
+        assert!(!migrated.gpus.contains_key("Old"));
+        assert_eq!(migrated.gpus["New"], before.gpus["Old"]);
+        assert_eq!(migrated.assigned_to("New").count(), 2);
+        assert_eq!(&migrated.profiles[2..], &before.profiles[2..]);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("future=12") && saved.contains("future=34") && saved.contains("# keep")
+        );
+        config
+            .change_gpu(&migrated, "New", &GpuChange::Forget)
+            .unwrap();
+        let forgot = ready(&config);
+        assert!(forgot.profiles[..2].iter().all(|p| p.gpu.is_none()));
+        assert_eq!(&forgot.profiles[2..], &before.profiles[2..]);
+        assert!(forgot.gpus.is_empty());
+    }
+
+    #[test]
+    fn a_profile_only_gpu_leaves_the_target_intact_and_rejects_stale_confirmations() {
+        let path = temp_dir("gpu-filter").join(FILE_NAME);
+        let original = "version=2\n[gpu_settings.New]\ncopy_queue='encode'\n[[profile]]\nname='A'\ngpu='Old'\n";
+        fs::write(&path, original).unwrap();
+        let mut config = Config::open(Ok(path.clone()));
+        let before = ready(&config);
+        let change = GpuChange::Migrate {
+            to: "New".into(),
+            replace: false,
+        };
+        let edited = format!("{original}[[profile]]\nname='B'\ngpu='Old'\n");
+        fs::write(&path, &edited).unwrap();
+        assert!(config.change_gpu(&before, "Old", &change).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        config.change_gpu(&ready(&config), "Old", &change).unwrap();
+        let after = ready(&config);
+        assert_eq!(after.gpus, before.gpus);
+        assert_eq!(after.assigned_to("New").count(), 2);
     }
 
     #[test]

@@ -136,15 +136,14 @@ impl Card {
 #[derive(Default)]
 pub struct Probe {
     cards: Option<Vec<Card>>,
-    request: Option<Receiver<Vec<Card>>>,
+    request: Option<Receiver<Option<Vec<Card>>>>,
+    failed: bool,
     /// Scope of edits on the global page, independent of discovery order.
     pub editing: Option<String>,
 }
 
-fn probe() -> Vec<Card> {
-    let Some(helper) = crate::launch::cli_helper() else {
-        return Vec::new();
-    };
+fn probe() -> Option<Vec<Card>> {
+    let helper = crate::launch::cli_helper()?;
     let mut radv = std::env::var("RADV_EXPERIMENTAL").unwrap_or_default();
     if !radv.split(',').any(|s| s == "transfer_queue") {
         if !radv.is_empty() {
@@ -159,15 +158,35 @@ fn probe() -> Vec<Card> {
         .env_remove("ENABLE_FGVK")
         .output();
     match report {
-        Ok(result) if result.status.success() => String::from_utf8_lossy(&result.stdout)
-            .lines()
-            .filter_map(Card::parse)
-            .collect(),
-        _ => Vec::new(),
+        Ok(result) if result.status.success() => Some(
+            String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .filter_map(Card::parse)
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
 impl Probe {
+    /// A failed probe cannot establish that a saved device is disconnected.
+    pub fn detected(&self) -> Option<&[Card]> {
+        self.cards.as_deref().filter(|_| !self.failed)
+    }
+
+    #[cfg(test)]
+    pub fn with_report(report: &str) -> Self {
+        Self {
+            cards: Some(
+                report
+                    .lines()
+                    .map(|line| Card::parse(line).unwrap())
+                    .collect(),
+            ),
+            ..Self::default()
+        }
+    }
+
     pub fn refresh(&mut self, ctx: &egui::Context) {
         if self.request.is_some() {
             return;
@@ -185,12 +204,14 @@ impl Probe {
     pub fn poll(&mut self, ctx: &egui::Context) -> Option<&[Card]> {
         if let Some(rx) = &self.request {
             match rx.try_recv() {
-                Ok(cards) => {
+                Ok(Some(cards)) => {
                     self.cards = Some(cards);
+                    self.failed = false;
                     self.request = None;
                 }
-                Err(TryRecvError::Disconnected) => {
+                Ok(None) | Err(TryRecvError::Disconnected) => {
                     self.cards = Some(Vec::new());
+                    self.failed = true;
                     self.request = None;
                 }
                 Err(TryRecvError::Empty) => return None,

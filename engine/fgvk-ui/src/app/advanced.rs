@@ -88,8 +88,8 @@ impl App {
             ui,
             "Applies to all profiles on the selected GPU. Restart running games to use changes.",
         );
-        hint(
-            ui,
+        ui.colored_label(
+            theme::current(ui.ctx()).error,
             "Changing these settings is not recommended unless you experience issues.",
         );
         let live = self.live.routes.filter(|v| {
@@ -216,7 +216,9 @@ impl App {
             self.report(result);
         }
         let mut tuning = options.tuning;
-        manual_pacing(ui, &mut tuning);
+        manual_pacing(ui, &mut tuning, |ui, tuning| {
+            self.copy_settings(ui, settings, gpu, tuning);
+        });
         if tuning != options.tuning {
             let result = self.config.set_tuning(gpu, tuning);
             self.report(result);
@@ -274,9 +276,11 @@ fn generated_options(ui: &mut Ui, copies: &mut bool) {
     });
 }
 
-fn manual_pacing(ui: &mut Ui, t: &mut Tuning) {
+fn manual_pacing(ui: &mut Ui, t: &mut Tuning, copy: impl FnOnce(&mut Ui, &mut Tuning)) {
     ui.add_space(6.);
     ui.separator();
+    section(ui, "Manual pacing");
+    copy(ui, t);
     rules::controls(ui, t);
     if ui
         .add_enabled(
@@ -316,7 +320,7 @@ mod tests {
                     heading(ui, "Frame copy queue", Some("Encode"), true);
                     copy_options(ui, &mut queue, encode);
                     output_options(ui, &mut output);
-                    manual_pacing(ui, &mut t);
+                    manual_pacing(ui, &mut t, |_, _| {});
                     assert_eq!(t, Tuning::DEFAULT);
                 });
                 // The headless test has no GPU to receive the font atlas.

@@ -348,7 +348,6 @@ fn group(ui: &mut Ui, t: &mut Tuning, title: &str, members: &[Rule], initially_o
 }
 
 pub(super) fn controls(ui: &mut Ui, t: &mut Tuning) {
-    super::section(ui, "Manual pacing");
     super::hint(
         ui,
         "Hover for details. Changes apply on restart. Each Reset restores one setting.",

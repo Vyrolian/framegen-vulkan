@@ -68,6 +68,10 @@ In **Target FPS**, set the FPS you want on screen. FGVK chooses how many frames 
 
 Open **Global settings** and choose a GPU. Changes to output, copies and pacing apply to all profiles on that GPU. Switching GPUs in this menu only changes which settings you edit. Restart running games to apply changes.
 
+To reuse your timing settings, select the destination GPU first. Under **Manual pacing**, open **Copy settings from…**, choose the source GPU and click **Copy**. This copies all pacing controls once. Both GPUs keep their own frame output, copy queues and profile assignments. You can use either an installed GPU or a previously configured GPU as the source.
+
+If you replace a GPU, its settings remain saved. Select the old GPU in **Global settings** to manage it when the launcher no longer detects it. **Migrate to…** moves its settings and assigned profiles to another GPU. Review the affected profiles and confirm before replacing existing settings. **Forget GPU…** removes the old GPU’s settings and returns those profiles to **Auto (game GPU)**. Use **Retry** if a GPU is missing temporarily.
+
 The game chooses its own GPU. If you require a different GPU in **Game profiles**, the game runs with frame generation off. Open the affected profile to see both GPU names. This warning works with Live readings off. Select **Auto (game GPU)** or change the game’s GPU, then restart the game.
 
 If the game sees a GPU the settings window cannot detect, enter the exact Vulkan GPU name at the bottom of either GPU menu and choose **Use**. The menus also list previously configured GPUs and GPUs reported by running games with a mismatch.

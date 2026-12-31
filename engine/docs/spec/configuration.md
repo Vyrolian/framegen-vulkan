@@ -21,6 +21,10 @@ On the first edit of an older file containing profile-specific choices, the wind
 
 A table named `[gpu_settings."Exact Vulkan device name"]` with at least one recognized global renderer key supplies the entire set for that device. Missing keys in the table have factory defaults. The global settings editor requires a GPU name for every edit. It initially selects the GPU from the live report when detected, otherwise the first available GPU. On the first edit for a GPU, the UI copies the effective shared renderer keys into its table. Switching GPUs in the editor makes no file changes. The profile’s GPU restriction, FP16, frame generation mode and Live readings stay independent of these settings.
 
+**Copy settings from…** writes the source GPU’s effective `Tuning` to the selected GPU through the usual pacing edit. Source and destination remain independent. The menu excludes the destination and includes saved devices even when disconnected.
+
+After a successful GPU scan, an absent GPU with saved settings or profile assignments can be migrated or forgotten. A device reported in use by live readings or a mismatch report is excluded. Both actions require confirmation and save the changed renderer keys and exact matching profile assignments together. A change to the settings on disk invalidates the confirmation. Forgetting a GPU clears its profile restrictions. Migration retargets those restrictions and moves any saved renderer settings, requiring explicit replacement if both GPUs have saved settings. Unknown keys stay in their original tables.
+
 ## Choosing the profile
 
 The process is identified once by its executable path, by its process name and, for Wine and Proton, by the first mapped file whose name ends in `.exe`. A process whose executable is in the [launcher exclusions](../../rust/config/launcher_exclusions.json) gets no profile. Otherwise the first rule that finds one wins:
