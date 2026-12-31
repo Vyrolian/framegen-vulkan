@@ -190,6 +190,14 @@ unsafe extern "system" fn device_proc(device: vk::Device, name: *const c_char) -
                         return swapchain::watch_command(command, lower);
                     }
                     if LAUNCHER.get().is_some() && state.created.queues.is_none() {
+                        if matches!(command, b"vkCreateSwapchainKHR" | b"vkDestroySwapchainKHR")
+                            && state
+                                .swapchains
+                                .as_ref()
+                                .is_some_and(|s| s.mismatch.is_some())
+                        {
+                            return swapchain::wrap(command, lower);
+                        }
                         return lower;
                     }
                     let lower = barrier::wrap(command, lower);
@@ -236,11 +244,15 @@ fn for_card(state: &Instance, card: &Physical) -> Wish {
     let profile = state
         .profiles
         .as_ref()
-        .filter(|p| p.matches(card.name.as_deref()));
+        .and_then(|p| p.for_gpu(card.name.as_deref()).ok());
+    let output = profile
+        .as_ref()
+        .map(|p| p.startup.startup.output)
+        .unwrap_or_default();
     wish(
-        profile.map(swapchain::Profiles::copy_queue),
-        surface::compute_output(),
-        surface::direct_output(),
+        profile.as_ref().map(swapchain::Profiles::copy_queue),
+        surface::compute_output(output),
+        surface::direct_output(output),
         swapchain::gamescope(),
         std::env::var_os("FGVK_RADV_TRANSFER").is_some_and(|v| v == "1"),
     )
@@ -454,19 +466,28 @@ unsafe extern "system" fn create_device(
                 return FAILED;
             };
             let launcher = LAUNCHER.get().is_some();
-            let native = |wsi| {
+            let native = |wsi, mismatch| {
                 loader::create_device(
                     Some(state.commands.create),
                     physical,
                     info,
                     alloc,
                     output,
-                    |device| publish_device(&state, physical, Created::native(device), None, wsi),
+                    |device| {
+                        publish_device(
+                            &state,
+                            physical,
+                            Created::native(device),
+                            None,
+                            wsi,
+                            mismatch,
+                        )
+                    },
                 )
             };
             if launcher {
                 if !state.independent {
-                    return native(false);
+                    return native(false, None);
                 }
                 let Some(request) = info.as_ref() else {
                     return FAILED;
@@ -479,11 +500,11 @@ unsafe extern "system" fn create_device(
                     Err(error) => return error,
                 };
                 if !names.has(c"VK_KHR_swapchain") {
-                    return native(false);
+                    return native(false, None);
                 }
                 if swapchain::watching() {
                     log!("framegen-vulkan: Rust recorder, the presents are only watched");
-                    return native(true);
+                    return native(true, None);
                 }
             }
             let caps = match state.commands.inspect(physical) {
@@ -492,15 +513,28 @@ unsafe extern "system" fn create_device(
             };
             let managed = state.independent || state.private_probe;
             let mut profiles = if launcher {
-                if !state
-                    .profiles
-                    .as_ref()
-                    .is_some_and(|p| p.matches(caps.name.as_deref()))
-                {
-                    log!("framegen-vulkan: Rust native, GPU mismatch");
-                    return native(true);
+                let Some(profile) = &state.profiles else {
+                    return native(true, None);
+                };
+                let actual = caps.name.as_deref().unwrap_or("Unknown GPU");
+                match profile.for_gpu(caps.name.as_deref()) {
+                    Ok(device) => {
+                        let options = device.startup.startup;
+                        log!(
+                            "framegen-vulkan: Rust GPU={actual:?} output={:?} compatibility={}",
+                            options.output,
+                            options.compatibility
+                        );
+                        Some(device)
+                    }
+                    Err(required) => {
+                        log!("framegen-vulkan: Rust native, GPU mismatch required={required:?} actual={actual:?}");
+                        return native(
+                            true,
+                            Some(surface::Mismatch::new(profile.id, required, actual)),
+                        );
+                    }
                 }
-                state.profiles.clone()
             } else if managed {
                 match swapchain::Profiles::requested(state.independent) {
                     Ok(p) => p,
@@ -519,7 +553,7 @@ unsafe extern "system" fn create_device(
             }
             if managed && !caps.supported(fp16) {
                 if launcher {
-                    return native(true);
+                    return native(true, None);
                 }
                 return Status::ERROR_FEATURE_NOT_PRESENT;
             }
@@ -529,7 +563,6 @@ unsafe extern "system" fn create_device(
                 .flatten();
             if let Some(profile) = profiles.as_mut() {
                 profile.sleet = sleet;
-                profile.gpu_id = caps.name.as_deref().map_or(0, fgvk_policy::tuning::name_id);
             }
             let queues = Reservation::new(&caps, for_card(&state, &caps));
             if queues.graphics_only {
@@ -561,7 +594,7 @@ unsafe extern "system" fn create_device(
                 if native_wsi {
                     log!("framegen-vulkan: Rust native, required queues or extensions unavailable");
                 }
-                publish_device(&state, physical, created, profiles, native_wsi)
+                publish_device(&state, physical, created, profiles, native_wsi, None)
             })
         }
     })
@@ -604,6 +637,7 @@ fn publish_device(
     created: Created,
     profiles: Option<swapchain::Profiles>,
     native_wsi: bool,
+    mismatch: Option<surface::Mismatch>,
 ) -> Status {
     let lower = &created.device;
     // SAFETY: called synchronously with a successful lower device creation.
@@ -665,7 +699,9 @@ fn publish_device(
         unsafe { barrier::Commands::load(lower, instance.private_probe || instance.independent) };
     let swapchains = if created.queues.is_some() || native_wsi {
         // SAFETY: the swapchain extension is enabled for this device.
-        match unsafe { swapchain::State::load(instance, physical, &created, &barriers, profiles) } {
+        match unsafe {
+            swapchain::State::load(instance, physical, &created, &barriers, profiles, mismatch)
+        } {
             Ok(state) => Some(state),
             Err(error) => return error,
         }

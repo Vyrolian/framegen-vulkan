@@ -87,6 +87,39 @@ pub struct Follower {
     uid: Option<u32>,
     view: View,
     pub routes: Option<crate::queues::Active>,
+    pub mismatches: Vec<Mismatch>,
+}
+
+pub struct Mismatch {
+    pub profile: u64,
+    pub actual: String,
+    pub required: String,
+}
+
+fn mismatch(path: &Path, uid: u32, meta: &fs::Metadata) -> Option<Mismatch> {
+    const LIMIT: u64 = 4096;
+    let (file, info) = open_checked(path, uid, meta)?;
+    if info.len() > LIMIT || !matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+    let mut lines = text.lines();
+    let profile = lines
+        .next()?
+        .strip_prefix("fgvk-gpu-mismatch-v1 ")?
+        .parse()
+        .ok()?;
+    let actual = lines.next()?;
+    let required = lines.next()?;
+    if actual.is_empty() || required.is_empty() || lines.next().is_some() || !text.ends_with('\n') {
+        return None;
+    }
+    Some(Mismatch {
+        profile,
+        actual: actual.into(),
+        required: required.into(),
+    })
 }
 
 impl Follower {
@@ -96,11 +129,21 @@ impl Follower {
             uid,
             view: View::NoGame,
             routes: None,
+            mismatches: Vec::new(),
         }
     }
 
     pub fn poll(&mut self, now: SystemTime) {
         (self.view, self.routes) = self.read_snapshot(now).unwrap_or((View::NoGame, None));
+        self.mismatches.clear();
+        if let Some(uid) = self.uid {
+            for dir in &self.directories {
+                self.mismatches.extend(
+                    files(dir, uid, format!("{SNAPSHOT_PREFIX}{uid}-"), ".gpu")
+                        .filter_map(|(path, meta)| mismatch(&path, uid, &meta)),
+                );
+            }
+        }
     }
 
     fn read_snapshot(&self, now: SystemTime) -> Option<(View, Option<crate::queues::Active>)> {

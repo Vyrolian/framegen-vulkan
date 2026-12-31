@@ -212,6 +212,13 @@ pub(super) unsafe extern "system" fn create(
     // SAFETY: lower call uses the original device, allocator and output slot.
     unsafe {
         with_creation(device.as_raw(), |state| {
+            if let Some(mismatch) = &state.mismatch {
+                let status = (state.create)(device, info, alloc, output);
+                if status == Status::SUCCESS {
+                    mismatch.opened();
+                }
+                return status;
+            }
             // vkCreateSwapchainKHR retires the old chain even on failure.
             // Drain before crossing that boundary, outside the map lock.
             let old = (*info).old_swapchain;
@@ -246,7 +253,7 @@ pub(super) unsafe extern "system" fn create(
                 }
             }
             let mut attempt = Attempt {
-                allow: Allow::new(),
+                allow: Allow::new(state.output),
                 timed: true,
                 first: true,
                 packed: true,
@@ -368,7 +375,7 @@ fn a_swapchain_that_does_not_fit_gets_smaller_until_it_is_native() {
     use Status as S;
     let start = || Attempt {
         packed: true,
-        allow: Allow::new(),
+        allow: Allow::new(Default::default()),
         timed: true,
         first: true,
         managed: true,
@@ -403,7 +410,7 @@ fn a_refused_request_leaves_out_one_thing_at_a_time_and_the_route_last() {
     use Status as S;
     let mut attempt = Attempt {
         packed: true,
-        allow: Allow::new(),
+        allow: Allow::new(Default::default()),
         timed: true,
         first: true,
         managed: true,

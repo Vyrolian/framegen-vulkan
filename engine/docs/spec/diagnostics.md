@@ -72,6 +72,12 @@ For `reflex-wake`, match `sleep_ns` to the `sleep` timestamp. The interval up to
 
 `Reflex Target FPS prediction active=true` records a successful handoff from the driver. A return to driver control reports `active=false`. The capture retains the application's mode request. During takeover, `wait` can report a predicted release and its matching simulation start.
 
+## GPU mismatch
+
+When a profile requires a different GPU, the layer publishes a private `fgvk-live-<uid>-<pid>-<time>.gpu` file in the Live runtime directory. The first line is `fgvk-gpu-mismatch-v1 <profile-id>`, using the same profile hash as the queue report. The next two lines give the actual and required Vulkan device names. This works independently of timing capture.
+
+The device holds an exclusive file lock from its first successful swapchain creation until its last swapchain closes. The UI checks ownership and the lock before showing a warning for the corresponding profile. A crash releases the lock, so the UI ignores any leftover file. Normal teardown removes the marker. No per-frame polling or writing runs in the game.
+
 ## Live readings
 
 For managed swapchains, **Game** shows the application's requested mode. **Real** and **Generated** show the output mode used for pacing, including a [Mesa override](swapchain.md#mesa-present-mode-overrides) when detected. The layer infers that mode from the driver, setting and surface support. Presentation feedback alone cannot establish which mode the driver used. For example, `application_mode=1 output_mode=2` in a pacing log means the game requested MAILBOX and the worker used FIFO. Older logs lack these fields.

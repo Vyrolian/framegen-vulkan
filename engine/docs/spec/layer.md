@@ -25,6 +25,10 @@ Surface creation for Wayland, XCB and Xlib is watched, to know the window system
 
 ## Device
 
+The instance freezes the [shared and per-GPU settings](configuration.md#global-settings) at startup. Physical queue queries and device creation resolve the same settings by exact device name. Each device retains its own output choice through swapchain recreation, including when a process uses several GPUs.
+
+A GPU mismatch leaves the device native. The layer observes successful swapchain creation and destruction to show a [profile warning](diagnostics.md#gpu-mismatch) while the device has a window. The game’s choice of GPU stays unchanged.
+
 The device stays native if one of these is missing:
 
 - the game enables `VK_KHR_swapchain`,

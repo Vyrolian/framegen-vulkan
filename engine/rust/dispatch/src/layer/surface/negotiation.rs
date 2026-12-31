@@ -8,7 +8,7 @@
 use super::{contain, dispatch_key, mem, vk, Handle, Status, FAILED, INSTANCES};
 use ash::vk::StructureType as Tag;
 use fgvk_policy::profile::Output;
-use std::sync::{Once, OnceLock};
+use std::sync::Once;
 
 const TIMING: Tag = Tag::from_raw(1_000_208_008);
 
@@ -46,29 +46,18 @@ impl Timing {
     }
 }
 
-/// The startup profile's choice. Every device of the process shares it.
-static CHOSEN: OnceLock<Output> = OnceLock::new();
-
-pub(in crate::layer) fn choose_output(output: Output) {
-    let _ = CHOSEN.set(output);
-}
-
-fn chosen() -> Output {
-    CHOSEN.get().copied().unwrap_or_default()
-}
-
 fn switch(name: &str) -> Option<bool> {
     std::env::var_os(name).map(|value| value != "0")
 }
 
 /// The user has not turned direct output off.
-pub(in crate::layer) fn direct_output() -> bool {
-    chosen().direct(switch("FGVK_DMABUF"))
+pub(in crate::layer) fn direct_output(output: Output) -> bool {
+    output.direct(switch("FGVK_DMABUF"))
 }
 
 /// Vulkan presentation from the compute queue comes before direct output.
-pub(in crate::layer) fn compute_output() -> bool {
-    chosen().compute(switch("FGVK_COMPUTE_PRESENT"))
+pub(in crate::layer) fn compute_output(output: Output) -> bool {
+    output.compute(switch("FGVK_COMPUTE_PRESENT"))
 }
 
 /// The profile may prefer another output, but only the environment forbids this

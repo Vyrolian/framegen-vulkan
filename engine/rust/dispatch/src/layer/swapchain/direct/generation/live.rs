@@ -39,11 +39,13 @@ pub(in crate::layer) struct Profiles {
     /// None if the device cannot run the built-in model.
     pub(in crate::layer) sleet: Option<crate::backend::Support>,
     pub(in crate::layer) startup: Profile<'static>,
-    id: u64,
+    pub(in crate::layer) id: u64,
     pub(in crate::layer) gpu_id: u64,
     settings: Arc<Settings>,
     dll: Option<Arc<str>>,
-    gpu: Option<Arc<str>>,
+    // Queue enumeration and device creation must see the same settings,
+    // even if the configuration is edited between those calls.
+    initial: Arc<Entry>,
     launcher: bool,
 }
 
@@ -109,8 +111,17 @@ impl Profiles {
         Self::select(Settings::system(identity).map_err(|_| FAILED)?, true)
     }
 
-    pub(in crate::layer) fn matches(&self, name: Option<&str>) -> bool {
-        self.gpu.is_none() || self.gpu.as_deref() == name
+    pub(in crate::layer) fn for_gpu(&self, name: Option<&str>) -> std::result::Result<Self, &str> {
+        let p = self.initial.profile_for_gpu(name);
+        if let Some(required) = p.device.gpu {
+            if name != Some(required) {
+                return Err(required);
+            }
+        }
+        let mut device = self.clone();
+        device.startup.startup = p.startup;
+        device.gpu_id = name.map_or(0, fgvk_policy::tuning::name_id);
+        Ok(device)
     }
 
     pub(super) fn target(&self) -> bool {
@@ -228,9 +239,8 @@ impl Profiles {
         }
         if launcher {
             apply_quality(&mut p, true);
-            crate::layer::surface::choose_output(p.startup.output);
-            log!("framegen-vulkan: Rust profile={:?} active={} multiplier={} target={} builtin={} fp16={} scale={} lighter={} output={:?} compatibility={}",
-                selected.name, p.active(), p.resources.multiplier as usize, p.resources.target, p.resources.optical_flow, p.startup.allow_fp16, p.resources.scale, p.resources.lighter, p.startup.output, p.startup.compatibility);
+            log!("framegen-vulkan: Rust profile={:?} active={} multiplier={} target={} builtin={} fp16={} scale={} lighter={}",
+                selected.name, p.active(), p.resources.multiplier as usize, p.resources.target, p.resources.optical_flow, p.startup.allow_fp16, p.resources.scale, p.resources.lighter);
         }
         let dll = selected.dll().map(Arc::from);
         let startup = Profile {
@@ -243,7 +253,7 @@ impl Profiles {
             id: fgvk_policy::tuning::name_id(&selected.name),
             gpu_id: 0,
             sleet: None,
-            gpu: p.device.gpu.map(Arc::from),
+            initial: selected,
             launcher,
             settings,
             dll,
@@ -793,8 +803,8 @@ impl Live {
         let mut pending = Pending::default();
         if let Some(entry) = &selected {
             // The baseline has no name for the GPU that the game started on.
-            next.device.gpu =
-                (next.device.gpu != self.profiles.gpu.as_deref()).then_some("changed");
+            next.device.gpu = (next.device.gpu != self.profiles.initial.profile().device.gpu)
+                .then_some("changed");
             if !self.dlls.resolve(&mut next.resources, entry.dll()) {
                 log!("framegen-vulkan: the profile has no Lossless.dll, keeping the current model");
                 next.resources.optical_flow = applied.resources.optical_flow;
@@ -1108,6 +1118,39 @@ mod tests {
     use super::*;
     use crate::hold::Returned;
     use fgvk_policy::profile::Multiplier;
+
+    #[test]
+    fn the_instance_keeps_separate_device_choices_and_rejects_a_mismatched_pin() {
+        let path = std::env::temp_dir().join(format!(
+            "fgvk-device-{}-{}.toml",
+            std::process::id(),
+            crate::layer::surface::monotonic()
+        ));
+        std::fs::write(&path, "version=2\n[gpu_settings.A]\ncopy_queue='encode'\n[gpu_settings.B]\noutput_route='graphics'\n[[profile]]\nname='Auto'\n[[profile]]\nname='Only A'\ngpu='A'\n").unwrap();
+        let load = |name: &str| {
+            let settings = Settings::open(
+                path.clone(),
+                Identity {
+                    requested: Some(name.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            Profiles::select(settings, true).unwrap()
+        };
+        let auto = load("Auto");
+        let b = auto.for_gpu(Some("B")).unwrap();
+        let a = auto.for_gpu(Some("A")).unwrap();
+        assert_eq!(b.startup.startup.output, Output::Graphics);
+        assert_eq!(a.startup.startup.output, Output::Auto);
+        assert_eq!(a.startup.startup.copy_queue, CopyMode::Encode);
+        assert_eq!(b.startup.startup.copy_queue, CopyMode::Auto);
+        assert_ne!(a.gpu_id, b.gpu_id);
+        let pinned = load("Only A");
+        assert!(pinned.for_gpu(Some("A")).is_ok());
+        assert!(matches!(pinned.for_gpu(Some("B")), Err("A")));
+        assert!(matches!(pinned.for_gpu(None), Err("A")));
+    }
 
     #[test]
     fn cap_only_keeps_the_deadline_and_measured_wait_without_an_extra_hold() {

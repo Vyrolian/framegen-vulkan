@@ -137,7 +137,8 @@ impl Card {
 pub struct Probe {
     cards: Option<Vec<Card>>,
     request: Option<Receiver<Vec<Card>>>,
-    pub index: Option<usize>,
+    /// Scope of edits on the global page, independent of discovery order.
+    pub editing: Option<String>,
 }
 
 fn probe() -> Vec<Card> {

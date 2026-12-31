@@ -38,6 +38,33 @@ fn own() -> u32 {
     own_uid().expect("own uid")
 }
 
+#[test]
+fn mismatch_requires_a_live_owner_but_no_timing_snapshot() {
+    let dir = Scratch::new("gpu");
+    let uid = own();
+    let path = dir
+        .path()
+        .join(format!("{SNAPSHOT_PREFIX}{uid}-4242-1.gpu"));
+    let mut follower = Follower::new(vec![dir.0.clone()], Some(uid));
+    fs::write(
+        &path,
+        "fgvk-gpu-mismatch-v1 42\nIntegrated GPU\nDiscrete GPU\n",
+    )
+    .unwrap();
+    let file = File::open(&path).unwrap();
+    file.try_lock().unwrap();
+    follower.poll(SystemTime::now() + Duration::from_secs(3600));
+    assert_eq!(follower.view(), &View::NoGame);
+    assert_eq!(follower.mismatches.len(), 1);
+    let marker = &follower.mismatches[0];
+    assert_eq!(marker.profile, 42);
+    assert_eq!(marker.actual, "Integrated GPU");
+    assert_eq!(marker.required, "Discrete GPU");
+    drop(file);
+    follower.poll(SystemTime::now());
+    assert!(follower.mismatches.is_empty());
+}
+
 fn snapshot_name(uid: u32) -> String {
     format!("{SNAPSHOT_PREFIX}{uid}-4242-1{SNAPSHOT_SUFFIX}")
 }

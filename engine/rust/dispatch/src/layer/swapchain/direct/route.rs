@@ -30,10 +30,10 @@ pub(in crate::layer::swapchain) struct Allow {
 }
 
 impl Allow {
-    pub fn new() -> Self {
+    pub fn new(output: fgvk_policy::profile::Output) -> Self {
         Self {
-            compute: surface::compute_output(),
-            direct: surface::direct_output(),
+            compute: surface::compute_output(output),
+            direct: surface::direct_output(output),
             separate_copy: true,
         }
     }

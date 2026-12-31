@@ -127,6 +127,60 @@ fn live_readings_follow_the_selected_game_even_with_shared_pacing() {
 }
 
 #[test]
+fn renderer_settings_follow_the_physical_gpu_while_game_choices_stay_on_the_profile() {
+    let config = Config::parse(
+        r#"
+        version=2
+        [global]
+        copy_queue='graphics'
+        buffer_copy=true
+        cadence_history=6
+        [gpu_settings."a.b"]
+        output_route='compute'
+        copy_queue='encode'
+        compatibility=true
+        cadence_history=1
+        allow_fp16=false
+        [gpu_settings.Other]
+        output_route='graphics'
+        buffer_copy=false
+        [gpu_settings.Empty]
+        unknown=1
+        [[profile]]
+        name='Anywhere'
+        multiplier=4
+        allow_fp16=true
+        [[profile]]
+        name='Pinned'
+        gpu='a.b'
+    "#,
+    )
+    .unwrap();
+    let game = &config.entries()[0];
+    let default = game.profile();
+    assert_eq!(default.startup.copy_queue, CopyMode::Graphics);
+    for name in [None, Some("Empty"), Some("absent")] {
+        assert_eq!(game.profile_for_gpu(name), default);
+    }
+    let a = game.profile_for_gpu(Some("a.b"));
+    let b = game.profile_for_gpu(Some("Other"));
+    assert!(a.startup.allow_fp16 && a.startup.compatibility);
+    assert_eq!(a.resources.multiplier, Multiplier::Four);
+    assert_eq!(a.device.gpu, None);
+    assert_eq!(a.startup.copy_queue, CopyMode::Encode);
+    assert_eq!(a.startup.output, Output::Compute);
+    assert_eq!(a.startup.tuning.cadence_history, 1);
+    assert_eq!(a.startup.buffer_copy, None);
+    assert_eq!(b.startup.buffer_copy, Some(false));
+    assert_eq!(b.startup.output, Output::Graphics);
+    assert_eq!(b.startup.copy_queue, CopyMode::Auto);
+    let pinned = config.entries()[1].profile();
+    assert_eq!(pinned.device.gpu, Some("a.b"));
+    assert_eq!(pinned.startup.copy_queue, CopyMode::Encode);
+    assert!(!pinned.startup.allow_fp16);
+}
+
+#[test]
 fn global_settings_apply_to_every_profile_and_keep_their_own_limits() {
     use fgvk_policy::tuning::{Rule, Tuning};
     let config = Config::parse(

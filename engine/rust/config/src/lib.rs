@@ -13,7 +13,7 @@ pub use watch::{config_path, Watch};
 
 use fgvk_policy::profile::{CopyMode, Device, Multiplier, Output, Profile, Resources, Startup};
 use fgvk_policy::tuning;
-use std::{fmt, io};
+use std::{collections::HashMap, fmt, io, sync::Arc};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 #[derive(Debug)]
@@ -42,6 +42,7 @@ pub struct Entry {
     /// Missing on profiles that inherit the legacy launcher switch.
     pub live_readings: Option<bool>,
     gpu: Option<String>,
+    gpus: Arc<HashMap<String, Renderer>>,
     dll: Option<String>,
     // The owned strings above are borrowed only while projecting a snapshot.
     values: Profile<'static>,
@@ -49,9 +50,32 @@ pub struct Entry {
 
 impl Entry {
     pub fn profile(&self) -> Profile<'_> {
+        self.profile_for_gpu(self.gpu.as_deref())
+    }
+
+    /// The profile's GPU restriction and the device's settings are independent.
+    pub fn profile_for_gpu(&self, name: Option<&str>) -> Profile<'_> {
         let mut profile = self.values;
         profile.device.gpu = self.gpu.as_deref();
+        if let Some(renderer) = name.and_then(|name| self.gpus.get(name)) {
+            profile.startup = renderer.startup(
+                profile.startup.provisioned,
+                profile.startup.image_compatibility,
+                profile.startup.allow_fp16,
+            );
+        }
         profile
+    }
+
+    /// Preflight runs before Vulkan knows the game's GPU. For Auto we need
+    /// the union of possible requests, including an unconfigured device.
+    pub fn any_startup(&self, matches: impl Fn(Startup) -> bool) -> bool {
+        matches(self.profile().startup)
+            || (self.gpu.is_none()
+                && self
+                    .gpus
+                    .keys()
+                    .any(|name| matches(self.profile_for_gpu(Some(name)).startup)))
     }
 
     /// The Lossless.dll, whether or not the profile uses it.
@@ -93,10 +117,70 @@ fn validate(values: Profile<'static>, pacing: &str) -> Result<Profile<'static>, 
     Ok(values)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Renderer {
+    output: Output,
+    compatibility: bool,
+    buffer_copy: Option<bool>,
+    tuning: tuning::Tuning,
+    copy_queue: CopyMode,
+}
+
+impl Renderer {
+    fn read(shared: &dyn TableLike) -> Self {
+        Self {
+            output: match shared
+                .get("output_route")
+                .and_then(Item::as_str)
+                .unwrap_or("auto")
+            {
+                "compute" => Output::Compute,
+                "dmabuf" => Output::Dmabuf,
+                "graphics" => Output::Graphics,
+                // One unknown word must not cost every game its profile. The
+                // settings window shows it as automatic as well.
+                _ => Output::Auto,
+            },
+            compatibility: shared
+                .get("compatibility")
+                .and_then(Item::as_bool)
+                .unwrap_or(false),
+            buffer_copy: shared.get("buffer_copy").and_then(Item::as_bool),
+            tuning: advanced::tuning(shared),
+            copy_queue: match shared.get("copy_queue").and_then(Item::as_str) {
+                Some("encode") => CopyMode::Encode,
+                Some("compute") => CopyMode::Compute,
+                Some("transfer") => CopyMode::Transfer,
+                Some("graphics") => CopyMode::Graphics,
+                None if shared.get("nvidia_transfer_queue").and_then(Item::as_bool)
+                    == Some(true) =>
+                {
+                    CopyMode::Transfer
+                }
+                _ => CopyMode::Auto,
+            },
+        }
+    }
+
+    fn startup(self, provisioned: bool, image_compatibility: bool, allow_fp16: bool) -> Startup {
+        Startup {
+            provisioned,
+            image_compatibility,
+            allow_fp16,
+            output: self.output,
+            compatibility: self.compatibility,
+            buffer_copy: self.buffer_copy,
+            tuning: self.tuning,
+            copy_queue: self.copy_queue,
+        }
+    }
+}
+
 fn parse_entry(
     table: &dyn TableLike,
     global: Option<&dyn TableLike>,
-    shared: &dyn TableLike,
+    shared: Renderer,
+    gpus: &Arc<HashMap<String, Renderer>>,
 ) -> Result<Entry, Error> {
     let string = |key: &str| table.get(key).and_then(Item::as_str);
     let flag = |key: &str, fallback| table.get(key).and_then(Item::as_bool).unwrap_or(fallback);
@@ -138,41 +222,11 @@ fn parse_entry(
     let target = u32::try_from(integer("target_output_fps", 0)?)
         .map_err(|_| Error::Invalid("target_output_fps"))?;
     let values = Profile {
-        startup: Startup {
-            provisioned: flag("frame_generation_provisioned", true),
-            image_compatibility: flag("swapchain_image_count_compatibility", false),
-            allow_fp16: legacy("allow_fp16", false),
-            output: match shared
-                .get("output_route")
-                .and_then(Item::as_str)
-                .unwrap_or("auto")
-            {
-                "compute" => Output::Compute,
-                "dmabuf" => Output::Dmabuf,
-                "graphics" => Output::Graphics,
-                // One unknown word must not cost every game its profile. The
-                // settings window shows it as automatic as well.
-                _ => Output::Auto,
-            },
-            compatibility: shared
-                .get("compatibility")
-                .and_then(Item::as_bool)
-                .unwrap_or(false),
-            buffer_copy: shared.get("buffer_copy").and_then(Item::as_bool),
-            tuning: advanced::tuning(shared),
-            copy_queue: match shared.get("copy_queue").and_then(Item::as_str) {
-                Some("encode") => CopyMode::Encode,
-                Some("compute") => CopyMode::Compute,
-                Some("transfer") => CopyMode::Transfer,
-                Some("graphics") => CopyMode::Graphics,
-                None if shared.get("nvidia_transfer_queue").and_then(Item::as_bool)
-                    == Some(true) =>
-                {
-                    CopyMode::Transfer
-                }
-                _ => CopyMode::Auto,
-            },
-        },
+        startup: shared.startup(
+            flag("frame_generation_provisioned", true),
+            flag("swapchain_image_count_compatibility", false),
+            legacy("allow_fp16", false),
+        ),
         device: Device { gpu: None },
         resources: Resources {
             optical_flow: legacy("optical_flow", true),
@@ -191,6 +245,7 @@ fn parse_entry(
         name: string("name").unwrap_or("unnamed").to_owned(),
         active_in,
         live_readings: table.get("live_readings").and_then(Item::as_bool),
+        gpus: Arc::clone(gpus),
         gpu: string("gpu").filter(|s| !s.is_empty()).map(String::from),
         dll: dll.filter(|s| !s.is_empty()).map(String::from),
         values: validate(values, string("pacing").unwrap_or("none"))?,
@@ -216,16 +271,21 @@ impl Config {
             .map(String::from);
         let mut entries = Vec::new();
         let empty = toml_edit::Table::new();
-        let shared = advanced::source(&document).unwrap_or(&empty);
+        let shared = Renderer::read(advanced::source(&document).unwrap_or(&empty));
+        let gpus = Arc::new(
+            advanced::gpus(&document)
+                .map(|(name, table)| (name.to_owned(), Renderer::read(table)))
+                .collect(),
+        );
         if let Some(profiles) = document.get("profile") {
             if let Some(tables) = profiles.as_array_of_tables() {
                 for table in tables {
-                    entries.push(parse_entry(table, global, shared)?);
+                    entries.push(parse_entry(table, global, shared, &gpus)?);
                 }
             } else if let Some(array) = profiles.as_array() {
                 for value in array {
                     let table = value.as_inline_table().ok_or(Error::Invalid("profile"))?;
-                    entries.push(parse_entry(table, global, shared)?);
+                    entries.push(parse_entry(table, global, shared, &gpus)?);
                 }
             } else {
                 return Err(Error::Invalid("profile"));
@@ -288,6 +348,7 @@ impl Config {
             active_in: vec![],
             live_readings: None,
             gpu: get("FGVK_GPU"),
+            gpus: Default::default(),
             dll,
             values: validate(values, get("FGVK_PACING").as_deref().unwrap_or("none"))?,
         };

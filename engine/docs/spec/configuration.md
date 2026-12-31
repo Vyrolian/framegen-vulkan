@@ -15,9 +15,11 @@ The path is `FGVK_CONFIG`, or `framegen-vulkan/conf.toml` under the first of `XD
 
 ## Global settings
 
-`config/src/advanced.rs` selects one table for the settings window, CLI and renderer. It covers `output_route`, `compatibility`, `copy_queue`, the legacy `nvidia_transfer_queue`, `buffer_copy`, [interval and wake settings](../CONFIGURATION-REFERENCE.md#global-renderer-settings) and all [manual pacing rules](../CONFIGURATION-REFERENCE.md#manual-pacing). If any of these keys occurs in `[global]`, that table supplies them all. An absent key takes the factory default. Otherwise the configured default profile supplies the whole set, or the first profile when no default matches. This choice is independent of the selected game or the profile open in the editor.
+`config/src/advanced.rs` selects the shared defaults for the settings window, CLI and renderer. It covers `output_route`, `compatibility`, `copy_queue`, the legacy `nvidia_transfer_queue`, `buffer_copy`, [interval and wake settings](../CONFIGURATION-REFERENCE.md#global-renderer-settings) and all [manual pacing rules](../CONFIGURATION-REFERENCE.md#manual-pacing). If any of these keys occurs in `[global]`, that table supplies them all. An absent key takes the factory default. Otherwise the configured default profile supplies the whole set, or the first profile when no default matches. This choice is independent of the selected game or the profile open in the editor.
 
 On the first edit of an older file containing profile-specific choices, the window copies the chosen settings into `[global]` before applying the edit, including a change of default. If only other profiles had choices it records automatic output. Legacy entries remain in place. Restoring Auto for buffer copies cannot reactivate a profile override. An environment-only configuration still uses its own settings.
+
+A table named `[gpu_settings."Exact Vulkan device name"]` with at least one recognized global renderer key supplies the entire set for that device. Missing keys in the table have factory defaults. When editing an unconfigured GPU, the UI first copies the effective shared renderer keys. Restoring shared defaults clears only the recognized keys. Neither operation changes profile settings such as FP16, frame generation mode, GPU restriction or Live readings.
 
 ## Choosing the profile
 
@@ -29,7 +31,7 @@ The process is identified once by its executable path, by its process name and, 
 4. An `active_in` entry equal to the process name.
 5. The name in `FGVK_PROFILE_FALLBACK`, or the default profile if `FGVK_USE_DEFAULT_PROFILE` is 1.
 
-The launcher looks for a neighbouring executable in a Steam game directory only when the command names an excluded launcher. Profiles that request native image count compatibility skip DLL preflight. For an eligible native profile the same preflight reports `radv-transfer` when compute presentation is selected and [Mesa transfer copies](layer.md#queues) are preferred. Before starting the command the launcher adds `transfer_queue` to the comma-separated `RADV_EXPERIMENTAL` list once. If it was not there already, the launcher also sets `FGVK_RADV_TRANSFER=1`, which makes the layer [hide the queue](layer.md#queues) from the game. A failed or missing helper, an unmatched profile, disabled provisioning, recording alone, native image counts and Flatpak launches skip the addition. The actual renderer rechecks the profile, GPU and driver capabilities.
+The launcher looks for a neighbouring executable in a Steam game directory only when the command names an excluded launcher. Profiles that request native image count compatibility skip DLL preflight. For an eligible native profile the same preflight reports `radv-transfer` when compute presentation is selected and [Mesa transfer copies](layer.md#queues) are preferred. Before starting the command the launcher adds `transfer_queue` to the comma-separated `RADV_EXPERIMENTAL` list once. If it was not there already, the launcher also sets `FGVK_RADV_TRANSFER=1`, which makes the layer [hide the queue](layer.md#queues) from the game. A failed or missing helper, an unmatched profile, disabled provisioning, recording alone, native image counts and Flatpak launches skip the addition. A pinned profile uses only its selected device’s settings for preflight. With Auto, preflight allows transfer support if any named set or the shared defaults could use it, since the game has yet to select a device. The actual renderer rechecks the profile, GPU and driver capabilities.
 
 The layer stays native, which means that it forwards everything unchanged, if there is no profile, if the profile is not provisioned or asks for image count compatibility, or if it selects Lossless Scaling without a DLL. [Recording alone](diagnostics.md#only-watching) needs no DLL, so the launcher skips its check and the layer accepts a missing DLL in that case.
 
@@ -40,12 +42,12 @@ The layer stays native, which means that it forwards everything unchanged, if th
 | Provisioning | The private queues and extensions are requested when the device is created |
 | Image count compatibility | It selects the native path |
 | FP16 | The device enables the feature at creation |
-| GPU | The device exists already |
-| Output route | Every swapchain of the process follows the first choice |
-| Generated frames (`compatibility`) | Every swapchain of the process follows the first choice, because it decides the number of lower images |
+| GPU | A profile’s `gpu` must match the game’s Vulkan device name exactly. Empty or omitted accepts any GPU |
+| Output route | Every swapchain of the device follows its initial choice |
+| Generated frames (`compatibility`) | Every swapchain of the device follows its initial choice, because it decides the number of lower images |
 | Frame copy queue (`copy_queue`) | The layer reserves the copy queue when creating the device, and Graphics decides the number of lower images |
 | Buffer copies (`buffer_copy`) | The output worker allocates scratch storage and records the corresponding commands when creating the swapchain |
-| Pacing tuning | Each process uses its initial frame interval and midpoint histories, wake settings, Reflex headroom and manual pacing rules |
+| Pacing tuning | Each device uses its initial frame interval and midpoint histories, wake settings, Reflex headroom and manual pacing rules |
 | Live readings | The instance uses the selected profile to enable live capture and request GPU timing support before device creation |
 
 An edit to one of the first four is reported as pending in the log. It does not hold back other changes of the same edit.

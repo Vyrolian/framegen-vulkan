@@ -87,12 +87,25 @@ The Adaptive keys `adaptive`, `adaptive_max_multiplier`, `adaptive_auto_base_fps
 | --- | --- | --- |
 | `flow_scale` | `0.8` | LSFG motion-estimation resolution from 0.25–1.0. Lower values reduce GPU cost and may reduce quality. |
 | `performance_mode` | `false` | Uses the lighter LSFG model. |
-| `gpu` | Automatic | Optional GPU name, vendor/device ID, or PCI bus ID. Cross-GPU Frame Generation is unsupported. |
+| `gpu` | Automatic | Require the exact Vulkan GPU name for frame generation. Empty or omitted allows any GPU. A mismatch keeps the game on native presentation and shows a warning in the profile. This setting cannot change the game’s device. |
 | `pacing` | `none` | Compatibility field; `none` is the only supported value. |
 
 ## Global renderer settings
 
-Output, frame copies and manual pacing apply to every profile. Save these keys under `[global]`. If an older file has no global settings for these controls, the default profile supplies the initial values for all games. If the default is missing, the first profile supplies them. The settings window saves that choice under `[global]` on the next edit to `conf.toml` and keeps the old entries for reference. Once any of these keys is global, missing keys use their factory defaults.
+For example, the following configuration lets most GPUs use automatic copies and gives one GPU its own output and copy settings. Use the exact name from the GPU menu.
+
+```toml
+[global]
+copy_queue = "auto"
+
+[gpu_settings."NVIDIA GeForce RTX 4060 Laptop GPU"]
+output_route = "compute"
+copy_queue = "encode"
+```
+
+Output, frame copies and manual pacing apply to every profile on a GPU. Save shared defaults under `[global]` and an independent set under `[gpu_settings."Exact Vulkan device name"]`. The first edit for a GPU in the settings window copies the shared values. Once a GPU table has any recognized renderer setting, its omitted settings use factory defaults. GPUs with identical names share a set.
+
+If an older file has no global settings for these controls, the default profile supplies the initial values for all games. If the default is missing, the first profile supplies them. The settings window saves that choice under `[global]` on the next edit to `conf.toml` and keeps the old entries for reference. Once any of these keys is global, missing keys use their factory defaults.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -109,7 +122,7 @@ Output, frame copies and manual pacing apply to every profile. Save these keys u
 
 ## Manual pacing
 
-Use **Global settings → Manual pacing** to tune all games. These keys also belong under `[global]`. All keys below are integers. The window shows times, percentages and fractions in their usual units. An absent, invalid or out-of-range value uses the factory setting for that key. The changes take effect at the next launch. A single Reset restores one value. **Reset pacing to defaults** also restores the frame and wake histories, wake switches and driver headroom, leaving rendering and queue choices alone. Target FPS has separate groups for simulation, rate selection, source timing and output timing. A manual divisor disables confirmation. Cap tolerance remains available for source timing.
+Use **Global settings → Manual pacing** to tune shared defaults or the selected GPU. These keys belong in the same table as the output settings. All keys below are integers. The window shows times, percentages and fractions in their usual units. An absent, invalid or out-of-range value uses the factory setting for that key. The changes take effect at the next launch. A single Reset restores one value. **Reset pacing to defaults** also restores the frame and wake histories, wake switches and driver headroom, leaving rendering and queue choices alone. Target FPS has separate groups for simulation, rate selection, source timing and output timing. A manual divisor disables confirmation. Cap tolerance remains available for source timing.
 
 These settings affect timing decisions only. Image ownership, synchronization waits, application timeouts, pause handling, queue capacity and the bounds on delay and correction remain in force. The documented pacing algorithms describe the default values.
 
@@ -238,7 +251,7 @@ The [reservation](spec/layer.md#queues) can move game uploads to another queue. 
 
 For eligible 2× through 5× profiles on Wayland or X11, the layer keeps interpolation on graphics and prefers a private compute queue for Vulkan presentation. On native Wayland or Gamescope WSI with the proprietary NVIDIA driver and queue families 0 and 2, the default also attempts presentation when the driver reports no support. This violates Vulkan valid usage and risks device loss or a GPU reset. Set `FGVK_COMPUTE_PRESENT=0` to avoid unsupported presentation. The fallback at swapchain creation is [DMA-BUF output](WSI-ISOLATION.md#wayland-dma-buf-output) on Wayland and X11 with in-game VSync off, and after that the graphics queue for everything. A failed live present cannot switch transports. Other cases keep ordinary Vulkan presentation. Inside Gamescope, set `FGVK_GAMESCOPE_NV_COMPUTE=0` to disable only the NVIDIA exception. Gamescope skips direct DMA-BUF output. The renderer log identifies the selected route with `output route=compute-wsi`, `output route=dmabuf` or `output route=graphics-wsi`.
 
-The global `output_route` sets the default of two switches. `compute` turns DMA-BUF off, `dmabuf` turns compute presentation off, and `graphics` turns compute presentation and DMA-BUF off. If the game then leaves no graphics queue free, as on AMD and Intel, compute presentation is still used where the driver advertises it, because the game would get no generated frames otherwise. When `FGVK_COMPUTE_PRESENT` or `FGVK_DMABUF` is set, it decides its own switch: `0` is off and any other value is on.
+The GPU’s effective `output_route` sets the default of two switches. `compute` turns DMA-BUF off, `dmabuf` turns compute presentation off, and `graphics` turns compute presentation and DMA-BUF off. If the game then leaves no graphics queue free, as on AMD and Intel, compute presentation is still used where the driver advertises it, because the game would get no generated frames otherwise. When `FGVK_COMPUTE_PRESENT` or `FGVK_DMABUF` is set, it decides its own switch: `0` is off and any other value is on.
 
 Set `FGVK_COMPUTE_PRESENT=0` to skip Vulkan compute presentation. To skip both output paths, set `FGVK_COMPUTE_PRESENT=0 FGVK_DMABUF=0`. Launch with `FGVK_DMABUF=0 fgvk COMMAND` to use Vulkan presentation for that process. For Proton, `PROTON_USE_WAYLAND=1` requests native Wayland on compatible versions. Keep a 2× through 5× profile active, and select SDR for this experiment. With pacing capture enabled, look for `operation=dmabuf-output` and `active=1` on the measured swapchain. A reserved compute queue alone does not establish that DMA-BUF was used.
 

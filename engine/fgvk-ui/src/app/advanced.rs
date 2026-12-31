@@ -83,68 +83,33 @@ fn copy_options(ui: &mut Ui, queue: &mut CopyQueue, encode: bool) {
 }
 
 impl App {
-    fn preview_card(&mut self, ui: &mut Ui, live: Option<Active>) -> Option<Card> {
-        let selection = self.queues.index;
-        let Some(cards) = self.queues.poll(ui.ctx()) else {
-            hint(ui, "Checking GPU queues…");
-            return None;
-        };
-        let default = live
-            .and_then(|r| cards.iter().position(|c| c.matches(r.gpu)))
-            .unwrap_or(0);
-        let mut index = selection.filter(|&i| i < cards.len()).unwrap_or(default);
-        if cards.len() > 1 {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Preview GPU");
-                theme::dropdown("queue_gpu")
-                    .selected_text(&cards[index].name)
-                    .width(240.)
-                    .show_ui(ui, |ui| {
-                        for (i, c) in cards.iter().enumerate() {
-                            ui.selectable_value(&mut index, i, &c.name);
-                        }
-                    });
-            })
-            .response
-            .on_hover_text("This preview does not change the GPU used by your game.");
-        }
-        let card = cards.get(index).cloned();
-        if cards.len() <= 1 {
-            if let Some(card) = &card {
-                hint(ui, &card.name);
-            }
-        }
-        self.queues.index = (index != default).then_some(index);
-        if card.is_none() {
-            ui.horizontal_wrapped(|ui| {
-                hint(ui, "No matching GPU report.");
-                if ui.small_button("Retry").clicked() {
-                    self.queues.refresh(ui.ctx());
-                }
-            });
-        }
-        card
-    }
-
     pub(super) fn advanced(&mut self, ui: &mut Ui, settings: &Settings) {
-        let shared = &settings.advanced;
         hint(
             ui,
-            "Applies to all game profiles. Restart running games to use changes.",
+            "Applies to all profiles on the selected GPU. Restart running games to use changes.",
         );
         hint(
             ui,
             "Changing these settings is not recommended unless you experience issues.",
         );
-        section(ui, "Frame output");
         let live = self.live.routes.filter(|v| {
             settings
                 .profiles
                 .iter()
                 .any(|p| v.profile == name_id(&p.key.name))
         });
-        let card = self.preview_card(ui, live);
+        let card = self.global_gpu(ui, settings, live);
         let card = card.as_ref();
+        let selection = self.queues.editing.clone();
+        let gpu = selection.as_deref();
+        let shared = gpu
+            .and_then(|name| settings.gpus.get(name))
+            .unwrap_or(&settings.advanced);
+        let live = live.filter(|r| match gpu {
+            Some(name) => name_id(name) == r.gpu,
+            None => card.is_some_and(|c| c.matches(r.gpu)),
+        });
+        section(ui, "Frame output");
         if let Some(r) = live {
             hint(
                 ui,
@@ -160,7 +125,7 @@ impl App {
         let mut copies = shared.compatibility;
         generated_options(ui, &mut copies);
         if copies != shared.compatibility {
-            let result = self.config.set_compatibility(copies);
+            let result = self.config.set_compatibility(gpu, copies);
             self.report(result);
         }
         if !copies {
@@ -170,8 +135,6 @@ impl App {
             );
         }
 
-        // The user can preview another card without changing the running GPU.
-        let live = live.filter(|r| card.is_none_or(|c| c.matches(r.gpu)));
         let active = |bit: u8| live.filter(|r| r.automatic & bit != 0);
         let auto_output = active(1)
             .map(|r| r.output)
@@ -185,7 +148,7 @@ impl App {
         );
         output_options(ui, &mut output);
         if output != shared.output {
-            let result = self.config.set_output(output);
+            let result = self.config.set_output(gpu, output);
             self.report(result);
         }
         if output == Output::Dmabuf {
@@ -226,7 +189,7 @@ impl App {
         let independent = !matches!(route, Some(Output::Graphics | Output::Dmabuf));
         ui.add_enabled_ui(independent, |ui| copy_options(ui, &mut queue, encode));
         if queue != shared.copy_queue {
-            let result = self.config.set_copy_queue(queue);
+            let result = self.config.set_copy_queue(gpu, queue);
             self.report(result);
         }
         if !independent {
@@ -255,7 +218,7 @@ impl App {
         let mut tuning = shared.tuning;
         manual_pacing(ui, &mut tuning);
         if tuning != shared.tuning {
-            let result = self.config.set_tuning(tuning);
+            let result = self.config.set_tuning(gpu, tuning);
             self.report(result);
         }
     }
@@ -291,7 +254,9 @@ impl App {
             });
         });
         if mode != shared.buffer_copy {
-            let result = self.config.set_buffer_copy(mode);
+            let result = self
+                .config
+                .set_buffer_copy(self.queues.editing.as_deref(), mode);
             self.report(result);
         }
         hint(

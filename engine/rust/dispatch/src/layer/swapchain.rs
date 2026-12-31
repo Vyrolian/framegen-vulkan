@@ -97,6 +97,8 @@ type WaitForPresent2 =
 type ReleaseImages = vk::PFN_vkReleaseSwapchainImagesEXT;
 
 pub(super) struct State {
+    output: fgvk_policy::profile::Output,
+    pub(super) mismatch: Option<super::surface::Mismatch>,
     live: Registry<Route>,
     origins: super::surface::Origins,
     outputs: super::dmabuf::Outputs,
@@ -151,6 +153,7 @@ impl State {
         created: &Created,
         barriers: &super::barrier::Commands,
         profiles: Option<Profiles>,
+        mismatch: Option<super::surface::Mismatch>,
     ) -> Result<Self, Status> {
         let device = &created.device;
         let resolve = |name: &CStr| {
@@ -160,6 +163,11 @@ impl State {
         // SAFETY: each name fixes the type. Preserve a missing acquire2.
         unsafe {
             Ok(Self {
+                output: profiles
+                    .as_ref()
+                    .map(|p| p.startup.startup.output)
+                    .unwrap_or_default(),
+                mismatch,
                 live: Registry::default(),
                 origins: instance.origins.clone(),
                 outputs: Default::default(),
@@ -357,6 +365,13 @@ unsafe extern "system" fn destroy(
     // SAFETY: the application owns retirement and has drained outstanding work.
     unsafe {
         let _ = with_state(device.as_raw(), |state| {
+            if let Some(mismatch) = &state.mismatch {
+                (state.destroy)(device, swapchain, alloc);
+                if swapchain != vk::SwapchainKHR::null() {
+                    mismatch.closed();
+                }
+                return Status::SUCCESS;
+            }
             state.reflex.forget(swapchain);
             state.ids.forget(swapchain);
             state.watched.close(swapchain);

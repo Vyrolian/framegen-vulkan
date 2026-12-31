@@ -5,6 +5,7 @@ mod appearance;
 pub(crate) mod diagnostics;
 mod games;
 mod generation;
+mod gpu;
 mod navigation;
 
 use navigation::{LogPage, Page};
@@ -258,13 +259,10 @@ impl App {
     }
 
     fn editor(&mut self, ui: &mut Ui, settings: Settings) {
-        let Settings {
-            profiles,
-            default_profile,
-            ..
-        } = settings;
+        let profiles = &settings.profiles;
+        let default_profile = &settings.default_profile;
         if !self.restored {
-            self.select(initial_index(&profiles, self.remembered.as_deref()));
+            self.select(initial_index(profiles, self.remembered.as_deref()));
             self.restored = true;
         }
         self.selected = self.selected.min(profiles.len().saturating_sub(1));
@@ -278,9 +276,9 @@ impl App {
         }
 
         section(ui, "Profile");
-        self.profile_row(ui, &profiles, default_profile.as_deref());
+        self.profile_row(ui, profiles, default_profile.as_deref());
         self.name_editor(ui);
-        self.delete_confirm(ui, &profiles);
+        self.delete_confirm(ui, profiles);
 
         match profiles.get(self.selected) {
             Some(profile) => {
@@ -292,6 +290,7 @@ impl App {
                     let result = self.config.set_default_profile(&profile.key, true);
                     self.report(result);
                 }
+                self.profile_gpu(ui, &settings, profile);
                 self.profile_fields(ui, profile);
                 self.lossless(ui, profile);
                 section(ui, "Precision");
@@ -676,6 +675,7 @@ mod tests {
                 name: name.to_owned(),
             },
             active_in: Vec::new(),
+            gpu: None,
             live_readings: None,
             mode: Mode::Fixed(2),
             flow_scale: 0.8,
@@ -686,6 +686,51 @@ mod tests {
             dll: None,
             allow_fp16: false,
             optical_flow: true,
+        }
+    }
+
+    #[test]
+    fn wrong_gpu_warning_belongs_to_the_running_profile_only() {
+        let ctx = egui::Context::default();
+        let themes = Catalog::open(Err(String::new()), Err(String::new()));
+        theme::apply(&ctx, &themes.palette());
+        let mut app = App::new(Err(String::new()), None, Err(String::new()), themes);
+        let mut pinned = profile("A");
+        pinned.gpu = Some("Discrete GPU".into());
+        let settings = Settings {
+            profiles: vec![pinned, profile("B")],
+            default_profile: Some("A".into()),
+            advanced: Default::default(),
+            gpus: Default::default(),
+        };
+        app.live.mismatches.push(live::Mismatch {
+            profile: crate::tuning::name_id("A"),
+            actual: "Integrated GPU".into(),
+            required: "Discrete GPU".into(),
+        });
+        for game in &settings.profiles {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                app.profile_gpu(ui, &settings, game)
+            });
+            out.textures_delta.clear();
+            let words = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let warning = game.key.name == "A";
+            assert_eq!(
+                words.contains("Running on the wrong GPU"),
+                warning,
+                "{words}"
+            );
+            assert_eq!(words.contains("Integrated GPU"), warning);
+            assert_eq!(words.contains("Discrete GPU"), warning);
+            assert_eq!(words.contains("Auto (game GPU)"), !warning);
         }
     }
 
@@ -724,7 +769,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let conf = folder.join("conf.toml");
         // A cap on another profile must not unlock global Reflex driver settings.
-        let text = "version=2\n[global]\ndefault_profile='A'\n[[profile]]\nname='A'\nbase_fps_cap=50\n[[profile]]\nname='B'\n";
+        let text = "version=2\n[global]\ndefault_profile='A'\n[[profile]]\nname='A'\nbase_fps_cap=50\ngpu='Test GPU'\n[[profile]]\nname='B'\n";
         std::fs::write(&conf, text).unwrap();
         for width in [540., 744.] {
             let ctx = egui::Context::default();
@@ -771,6 +816,8 @@ mod tests {
             let mut labels = draw(&mut app, vec![]);
             for (page, button, expected) in [
                 (Page::Global, "Global settings", "Manual pacing"),
+                (Page::Global, "Shared defaults", "Test GPU"),
+                (Page::Global, "Test GPU", "Test GPU"),
                 (Page::Global, "Target FPS · simulation", "Reflex headroom"),
                 (Page::Global, "FGVK driver cap", "8%"),
                 (
@@ -787,6 +834,7 @@ mod tests {
                 ),
                 (Page::Themes, "Themes", "Color scheme"),
                 (Page::Profiles, "Game profiles", "Frame generation"),
+                (Page::Profiles, "Auto (game GPU)", "Exact Vulkan GPU name"),
             ] {
                 let (_, rect) = labels.iter().find(|(text, _)| text == button).unwrap();
                 if button == page.title() {

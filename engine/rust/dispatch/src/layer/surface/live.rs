@@ -18,6 +18,7 @@ use std::{
 mod folder;
 mod stats;
 use folder::Folder;
+pub(in crate::layer) use folder::Mismatch;
 use stats::Stats;
 
 const SECOND: u64 = 1_000_000_000;

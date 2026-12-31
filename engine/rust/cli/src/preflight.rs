@@ -141,10 +141,14 @@ pub fn check_launch(
         }
     }
     let compute = get("FGVK_COMPUTE_PRESENT").map(|v| v != "0");
-    let copies = startup
-        .copy_queue
-        .with_override(get("FGVK_COPY_QUEUE").as_deref());
-    Ok(startup.output.compute(compute) && copies.mesa_transfer())
+    let override_queue = get("FGVK_COPY_QUEUE");
+    Ok(entry.any_startup(|startup| {
+        startup.output.compute(compute)
+            && startup
+                .copy_queue
+                .with_override(override_queue.as_deref())
+                .mesa_transfer()
+    }))
 }
 
 #[cfg(test)]
@@ -202,6 +206,16 @@ optical_flow = false
         assert!(!run("", Some("compute"), None));
         assert!(!run("", Some("encode"), None));
         assert!(!run("", Some("graphics"), None));
+        let cards = "copy_queue='compute'\n[gpu_settings.Radeon]\ncopy_queue='transfer'";
+        assert!(run(cards, None, None));
+        assert!(!run(cards, Some("compute"), None));
+        assert!(!run(&format!("gpu='GeForce'\n{cards}"), None, None));
+        assert!(run(&format!("gpu='Radeon'\n{cards}"), None, None));
+        assert!(!run(
+            "gpu='Radeon'\n[gpu_settings.Radeon]\noutput_route='graphics'",
+            None,
+            None
+        ));
         assert!(!run("", None, Some("0")));
         for option in [
             "copy_queue='compute'",

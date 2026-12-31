@@ -57,6 +57,19 @@ pub fn source(doc: &DocumentMut) -> Option<&dyn TableLike> {
     legacy(doc).or_else(|| doc.get("global")?.as_table_like())
 }
 
+/// A GPU's first edit copies the shared settings. Each named table then
+/// stands alone. With no recognized settings it follows the shared set again.
+pub fn gpus(doc: &DocumentMut) -> impl Iterator<Item = (&str, &dyn TableLike)> {
+    doc.get("gpu_settings")
+        .and_then(Item::as_table_like)
+        .into_iter()
+        .flat_map(|tables| tables.iter())
+        .filter_map(|(name, item)| {
+            let table = item.as_table_like()?;
+            (!name.is_empty() && keys().any(|key| table.contains_key(key))).then_some((name, table))
+        })
+}
+
 pub fn tuning(table: &dyn TableLike) -> Tuning {
     Tuning::read(
         |key| table.get(key)?.as_bool(),
