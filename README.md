@@ -18,30 +18,28 @@ framegen-vulkan (`fgvk`) is a Vulkan layer that brings frame generation to Linux
 
 Cyberpunk 2077, 2560×1440, RTX 4060 Laptop GPU, NVIDIA 620.85.02, 2× frame generation, Reflex enabled, tearing enabled, VRR disabled.
 
-Measured using Wayland presentation feedback over the built-in benchmark. Lower timing values are better.
+In these runs of the built-in benchmark, framegen-vulkan had **66% lower median midpoint error** and **0.6 ms lower median latency**. Both methods displayed about 170 FPS with no lost frames.
 
 | Metric | framegen-vulkan | NVIDIA Smooth Motion |
 |---|---:|---:|
-| Game FPS | 85.41 | 84.55 |
-| Displayed FPS | 171 | 169 |
-| Midpoint error — median | **50 µs** | 226 µs |
-| Midpoint error — P95 | **223 µs** | 515 µs |
-| Midpoint error — P99 | **387 µs** | 714 µs |
-| Real frame gap change — median | **0.09 ms** | 0.25 ms |
-| Real frame gap change — P95 | **0.50 ms** | 0.97 ms |
-| Real frame gap change — P99 | **1.03 ms** | 1.61 ms |
-| Latency — median | **29.6 ms** | 30.3 ms |
-| Latency — P95 | **35.9 ms** | 36.9 ms |
-| Latency — P99 | **37.8 ms** | 39.0 ms |
+| Game FPS | 85.04 | 84.55 |
+| Displayed FPS | 170 | 169 |
+| Midpoint error — median | **76 µs** | 226 µs |
+| Midpoint error — P95 | **278 µs** | 515 µs |
+| Midpoint error — P99 | **517 µs** | 714 µs |
+| Real frame gap change — median | **0.11 ms** | 0.25 ms |
+| Real frame gap change — P95 | **0.57 ms** | 0.97 ms |
+| Real frame gap change — P99 | **1.22 ms** | 1.61 ms |
+| Latency — median | **29.74 ms** | 30.34 ms |
+| Latency — P95 | **35.90 ms** | 36.85 ms |
+| Latency — P99 | **37.90 ms** | 39.03 ms |
 | Lost frames | 0 | 0 |
 
 - **Midpoint error** measures how far a generated frame appears from the exact midpoint between its two real neighbours.
 - **Real frame gap change** measures how much the interval between consecutive real frames varies.
-- **Latency** measures the time from the game's Reflex simulation start marker to presentation on screen.
+- **Latency** measures the time from the game's Reflex simulation start marker to presentation of the corresponding real frame on screen.
 
-In these runs, framegen-vulkan achieved **78% lower median midpoint error** with similar throughput and latency.
-
-Results are from individual benchmark runs on one system using development build `a7d6190c`, before 2.6.0. Since 2.6.0, frames are copied ahead of time: in the same game, median midpoint error was then 75 to 80 µs (P95 295 to 336 µs), and real frames reached the screen about 0.13 ms sooner. Performance varies by game, hardware and compositor. This comparison measures timing only and makes no image quality comparison.
+Each column shows the second of two consecutive runs on the same system with matching game settings. We recorded presentation times using Wayland feedback for framegen-vulkan development build `6bf1f305` on 31 December 2026 and Smooth Motion on 26 December 2026. Results vary by run, game, hardware and compositor. This comparison covers timing only.
 
 ## Installation
 
