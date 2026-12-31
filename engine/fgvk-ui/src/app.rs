@@ -700,12 +700,14 @@ mod tests {
         ));
         std::fs::create_dir_all(&folder).unwrap();
         let conf = folder.join("conf.toml");
-        let text = "version=2\n[global]\ndefault_profile='A'\n[[profile]]\nname='A'\n[[profile]]\nname='B'\n";
+        // A cap on another profile must not unlock global Reflex driver settings.
+        let text = "version=2\n[global]\ndefault_profile='A'\n[[profile]]\nname='A'\nbase_fps_cap=50\n[[profile]]\nname='B'\n";
         std::fs::write(&conf, text).unwrap();
         for width in [540., 744.] {
             let ctx = egui::Context::default();
             let themes = Catalog::open(Err(String::new()), Err(String::new()));
             theme::apply(&ctx, &themes.palette());
+            ctx.all_styles_mut(|style| style.animation_time = 0.);
             let mut app = App::new(
                 Ok(conf.clone()),
                 None,
@@ -717,7 +719,14 @@ mod tests {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(width, 760.),
+                        egui::vec2(
+                            width,
+                            if app.page == Page::Global {
+                                1500.
+                            } else {
+                                760.
+                            },
+                        ),
                     )),
                     events,
                     ..Default::default()
@@ -739,6 +748,13 @@ mod tests {
             let mut labels = draw(&mut app, vec![]);
             for (page, button, expected) in [
                 (Page::Global, "Global settings", "Manual pacing"),
+                (Page::Global, "Target FPS · simulation", "Reflex headroom"),
+                (Page::Global, "FGVK driver cap", "8%"),
+                (
+                    Page::Global,
+                    "8%",
+                    "Driver cap and headroom only apply when NVIDIA controls sleep.",
+                ),
                 (Page::Logs, "Log analyzer", "Refresh list"),
                 (Page::Logs, "Logging", "Pacing log"),
                 (
@@ -765,6 +781,9 @@ mod tests {
                 labels = draw(&mut app, vec![]);
                 assert_eq!(app.page, page);
                 assert_eq!(app.selected, 1);
+                if button == "8%" {
+                    assert!(!egui::Popup::is_any_open(&ctx));
+                }
                 assert!(
                     labels.iter().any(|(s, _)| s == expected),
                     "{page:?} {labels:?}"

@@ -178,8 +178,9 @@ fn fixed(ui: &mut Ui, t: &mut Tuning) {
     );
 }
 
-fn simulation(ui: &mut Ui, t: &mut Tuning, capped: bool) {
-    let predict = t.rules[ReflexPredict] != 0 && t.rules[Prediction] != 0 && !capped;
+fn simulation(ui: &mut Ui, t: &mut Tuning) {
+    // A profile's FPS limit affects the runtime fallback, not the global controls.
+    let predict = t.rules[ReflexPredict] != 0 && t.rules[Prediction] != 0;
     if predict {
         super::hint(
             ui,
@@ -292,10 +293,10 @@ fn header(title: &str, changes: usize, open: bool) -> egui::CollapsingHeader {
         .default_open(open)
 }
 
-fn rows(ui: &mut Ui, t: &mut Tuning, members: &[Rule], capped: bool) {
+fn rows(ui: &mut Ui, t: &mut Tuning, members: &[Rule]) {
     for &rule in members {
         if rule == ReflexLimit {
-            simulation(ui, t, capped);
+            simulation(ui, t);
             continue;
         }
         let enabled = match rule {
@@ -309,14 +310,7 @@ fn rows(ui: &mut Ui, t: &mut Tuning, members: &[Rule], capped: bool) {
     }
 }
 
-fn group(
-    ui: &mut Ui,
-    t: &mut Tuning,
-    title: &str,
-    members: &[Rule],
-    initially_open: bool,
-    capped: bool,
-) {
+fn group(ui: &mut Ui, t: &mut Tuning, title: &str, members: &[Rule], initially_open: bool) {
     let changed = |keys: &[Rule]| {
         keys.iter()
             .filter(|&&key| t.rules[key] != key.spec().3)
@@ -355,18 +349,18 @@ fn group(
             };
             super::hint(ui, hint);
         }
-        ui.add_enabled_ui(enabled, |ui| rows(ui, t, members, capped));
+        ui.add_enabled_ui(enabled, |ui| rows(ui, t, members));
     });
 }
 
-pub(super) fn controls(ui: &mut Ui, t: &mut Tuning, capped: bool) {
+pub(super) fn controls(ui: &mut Ui, t: &mut Tuning) {
     super::section(ui, "Manual pacing");
     super::hint(
         ui,
         "Hover for details. Changes apply on restart. Each Reset restores one setting.",
     );
     for &(title, members) in GROUPS {
-        group(ui, t, title, members, false, capped);
+        group(ui, t, title, members, false);
     }
 }
 
@@ -463,7 +457,7 @@ mod tests {
             let before = t;
             let mut output = ctx.run_ui(input, |ui| {
                 for &(title, members) in GROUPS {
-                    group(ui, &mut t, title, members, true, false);
+                    group(ui, &mut t, title, members, true);
                 }
             });
             assert_eq!(t, before);
