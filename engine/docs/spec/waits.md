@@ -12,6 +12,10 @@ A native game without such a wait is the exception. Nothing tells the layer when
 
 ## Who holds the game
 
+The rules below describe the default **Optimize game waits** setting. When `pacing_optimize_waits = 0` at startup, the only intentional source delay is the [effective cap](rate.md#the-effective-cap) at present. The layer registers no release tokens, sets no acquire or input holds, leaves Anti-Lag with the driver and neither changes the Reflex interval nor schedules a beat. The game's own waits, explicit environment overrides, presentation IDs, image readiness and queue capacity still apply. Reflex markers remain available for diagnostics.
+
+In this mode Target FPS uses present entry and the ordinary source divisor. Auto can still measure submissions and GPU completion to decide when to change that divisor. The measured cap wait inside present supplies the removable wait for this calculation. No release prediction runs.
+
 Exactly one place holds a game. With two, a frame would wait with its input already read. With none, frames queue up at a full GPU. `Holder::find` decides it once per present, and the first row that applies wins:
 
 | Holder | When | Where the game waits | Release controller |

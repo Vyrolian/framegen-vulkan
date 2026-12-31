@@ -75,7 +75,9 @@ Open **Global settings** in the sidebar. Changes apply to all games on their nex
 
 **Buffer copies** controls the intermediate GPU buffer for worker copies. **Auto** uses it on proprietary NVIDIA when the worker copies on compute, including DMA-BUF. Auto skips it on separate Encode and Transfer queues and on other drivers. **On** forces the extra step and **Off** copies directly between images. Graphics output, real copies on the game's queue and frames drawn directly into screen images bypass this setting.
 
-Under **Global settings → Manual pacing**, expand a group to adjust its [individual controls](CONFIGURATION-REFERENCE.md#manual-pacing). You can edit both fixed and Target FPS settings regardless of the current mode. Switching modes keeps each mode’s values. Hover over a control to see its effect. A changed group shows a count. Each changed control has its own Reset button.
+Under **Global settings → Manual pacing**, expand a group to adjust its [individual controls](CONFIGURATION-REFERENCE.md#manual-pacing). Switches use checkboxes. A scrollbar appears when a dropdown has more choices than fit in the menu. Switching modes keeps each mode’s values. Hover over a control to see its effect. A changed group shows a count. Each changed control has its own Reset button.
+
+**Game waits → Optimize game waits** is on by default. Turn it off to let the game and driver decide when to sample input. FGVK leaves Reflex and Anti-Lag timing alone and stops extending the game’s waits. It still enforces the game FPS limit and display cap at present, spaces the output frames and waits for images to be safe to use. Target FPS uses the ordinary game rate divisor and presentation times. This can change game FPS and input latency. The disabled controls keep their saved values. Restart the game to apply.
 
 **Fixed spacing** applies to fixed 2× through 5×. **Frame interval history** sets how many recent frame intervals to use when estimating the next one. **Midpoint correction** uses recent presentation durations for real and generated frames separately to center generated frames. Choose **Off** to disable that adjustment. Each history accepts Off or 1 to 32 samples and defaults to four. One uses the latest measurement without averaging. With frame interval history off, only the effective game or display cap provides spacing. With no cap, outputs may arrive together. A long history smooths noise but can lag behind changes in the game.
 
@@ -206,7 +208,7 @@ The logging switches default to 0 and take only 0 or 1. Enable **Pacing log** un
 
 The retired `log_present` key from earlier builds is still accepted (0 or 1, no duplicates) and ignored; framegen-vulkan does not write it.
 
-The retired `low_latency` profile key is still accepted and ignored; framegen-vulkan does not write it, because just-in-time release is always on with frame generation at a cap.
+The retired `low_latency` profile key is accepted and ignored. Use **Global settings → Manual pacing → Game waits → Optimize game waits** to control when FGVK holds the game.
 
 Enable host MangoHud with `MANGOHUD=1` in the launch option after installing MangoHud and Python 3. MangoHud reads its own configuration. See [layer ordering](LAYER-CHAINING.md#standalone-framegen-vulkan-with-mangohud).
 

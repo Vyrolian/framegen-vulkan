@@ -175,7 +175,7 @@ impl Captures {
             ui.add_enabled_ui(self.progress.is_none(), |ui| {
                 let mut changed_capture = false;
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("saved-captures")
+                    crate::theme::dropdown("saved-captures")
                         .selected_text(if self.logs.is_empty() {
                             "No logs found"
                         } else {

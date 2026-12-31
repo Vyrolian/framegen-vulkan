@@ -75,7 +75,7 @@ The `gamescope_vrr_mode` and `frame_generation_refresh_threshold` keys and the `
 
 `[profile.handheld]` and `[profile.docked]` tables in old files are accepted and ignored.
 
-The `low_latency` profile key is retired: it is accepted and ignored and never written, because just-in-time release is always on with Frame Generation at a cap.
+The `low_latency` profile key is retired and ignored. Use the global [Optimize game waits](#game-waits) switch instead.
 
 `gpu_headroom_percent` and its `FGVK_GPU_HEADROOM_PERCENT` override were removed with GPU Headroom. Old files still load; the key is accepted and ignored, and framegen-vulkan does not write it.
 
@@ -128,6 +128,7 @@ These settings affect timing decisions only. Image ownership, synchronization wa
 
 | Profile key | Default | Range | Meaning |
 | --- | ---: | --- | --- |
+| `pacing_optimize_waits` | 1 | 0–1 | **Optimize game waits**. Zero leaves input timing to the game and driver. FGVK applies the effective cap at present and skips release prediction, wait extensions, Anti-Lag takeover and Reflex sleep adjustments. Target FPS uses present timing. Output pacing and required Vulkan waits still apply. |
 | `pacing_release_response` | 8 | 0–32 | **Release adjustment** (denominator of the adjustment fraction, 0 to disable). Correct this fraction of the timing error per frame. Off keeps the cap and skips the adaptive delay. |
 | `pacing_release_margin` | 10 | 0–50 | **Release margin** (units of 0.1 ms). How far ahead of the cap deadline the game should reach present, before the jitter allowance. |
 | `pacing_release_jitter` | 3 | 0–8 | **Jitter allowance** (multiplier, 0 to disable). Add this many times the measured frame-to-frame change to the margin. |
@@ -269,6 +270,6 @@ The C++ renderer adds non-draining GPU boundaries to a `FGVK_PACING_PROFILE=1` c
 
 `FGVK_PACING_PROFILE_WAYLAND=1` implies CPU capture and adds native Wayland `wp_presentation` feedback on the application's borrowed surface. It records compositor-reported presentation timestamps/discards separately from lower-call timing, without GPU queries, commits or target-time changes. It uses a private event queue, read by the layer's socket reader thread on that display (see [WSI isolation](WSI-ISOLATION.md)) and by the application's own reader. The [capture guide](COLLECT_DIAGNOSTICS.md#lightweight-minecraft-pacing-capture) describes clock domains, bounded storage, protocol/callback gaps and ambiguous commit association. This process-start observer adds protocol and dispatch overhead; remove it after the capture.
 
-For Target FPS without a base cap on IMMEDIATE or MAILBOX, FGVK uses the GPU predictor to time a Reflex-enabled game's successful sleep when simulation markers are available. The driver's low latency and boost settings are temporarily suspended. The additional driver cap and Reflex headroom apply when the driver controls the sleep. Turn off **FGVK controls Reflex sleep** in Advanced or set `FGVK_REFLEX_PREDICT=0` before launch to keep driver timing. Setting **GPU prediction** to **Off** disables the takeover too. `FGVK_REFLEX=0` still disables driver low latency and prevents takeover. Fixed multipliers keep their existing Reflex behavior. See [Reflex timing](spec/waits.md#reflex-limiter).
+With **Optimize game waits** enabled, Target FPS can use the GPU predictor to time a Reflex-enabled game's wake on IMMEDIATE or MAILBOX. This needs simulation markers and no base cap. FGVK temporarily suspends the driver's low latency and boost settings during takeover. Turn off **FGVK controls Reflex sleep** under **Target FPS · simulation**, disable **GPU prediction** or set `FGVK_REFLEX_PREDICT=0` to let NVIDIA handle its sleep. FGVK can still apply the additional driver cap, headroom and output grid to that wake. Turn off **Optimize game waits** to leave the entire wake to NVIDIA. The explicit override `FGVK_REFLEX=0` still disables driver low latency. See [Reflex timing](spec/waits.md#reflex-limiter).
 
 The renderer marks its private present queue as the Reflex out-of-band present queue (`vkQueueNotifyOutOfBandNV`), on a device whose application enabled `VK_NV_low_latency2`. It never marks the application's own queues. `FGVK_REFLEX_OUT_OF_BAND=off` leaves the mark out, any other value changes nothing. It is read once.

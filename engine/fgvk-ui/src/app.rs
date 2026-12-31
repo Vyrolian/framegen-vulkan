@@ -326,7 +326,7 @@ impl App {
 
         let (new_clicked, rename_clicked, delete_clicked) = ui
             .horizontal_wrapped(|ui| {
-                egui::ComboBox::from_id_salt("profile")
+                theme::dropdown("profile")
                     .width(170.0)
                     .selected_text(current.as_str())
                     .show_ui(ui, |ui| {

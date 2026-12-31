@@ -4,6 +4,8 @@ This chapter defines how fast the game may run, how many outputs each source bri
 
 `Rate::limit` selects the source cap and records the source timestamps and grid limits in a `Goal`. After any catch-up sleep, `Rate::resample` consumes that same goal to plan the batch and publish the next beat. A present mode change uses the fixed route for this source and stops the beat. The explicit free grid leaves the beat alone.
 
+When [Optimize game waits](waits.md#who-holds-the-game) is off, the policy never queries a simulation start or publishes a beat. The driver receives no additional cap. The source cap, output grid and automatic divisor still use the same rules as a game without simulation markers.
+
 Read [the conventions](README.md#conventions) first. Divisions truncate, and `a ⊖ b` is a subtraction that stops at zero.
 
 The formulas below use the factory defaults. The profile’s [manual controls](../CONFIGURATION-REFERENCE.md#manual-pacing) change only the named decisions. A manual divisor bypasses automatic selection and respects the minimum required by the game cap. The selected cap tolerance applies to both divisor selection and whole-source timing. With the long history or grid lock disabled, the free grid skips the ratio lock. With the short history disabled the target supplies the fallback interval. A zero hitch threshold retains only the pause test. Disabling admission correction makes the counted wait zero. Disabling rounding error decay leaves the bounded remainder intact.

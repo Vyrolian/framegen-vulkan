@@ -186,6 +186,57 @@ impl Limiter for Starts {
 }
 
 #[test]
+fn game_controlled_waits_keep_the_output_clock_and_never_schedule_reflex() {
+    for fifo in [false, true] {
+        for (target, user, cap) in [(0, 0, 80.), (0, 60, 60.), (160, 0, 80.), (160, 40, 40.)] {
+            let mut p = profile(target, user);
+            p.resources.multiplier = if target == 0 {
+                Multiplier::Two
+            } else {
+                Multiplier::Five
+            };
+            p.startup.tuning.rules.set(Rule::OptimizeWaits, 0);
+            let mut rate = Rate::new(p.resources.multiplier);
+            let link = Starts::default();
+            for i in 0..32 {
+                let at = Time::from_ns(1_000_000_000 + i * interval(cap));
+                let source = Source {
+                    at,
+                    admitted: at,
+                    fifo,
+                    marker: at.ns() - 3_000_000,
+                    ..Source::default()
+                };
+                let goal = rate.limit(
+                    p,
+                    Route::Whole,
+                    source,
+                    Some(&link),
+                    |_, _, _| {},
+                    || Some(160.),
+                );
+                assert_eq!(goal.cap.fps, cap);
+                assert_eq!(goal.driver_cap(), 0.);
+                assert_eq!(goal.started, None);
+                let batch = rate.resample(goal, Some(&link));
+                if target == 0 {
+                    assert!(batch.is_none());
+                } else {
+                    let batch = batch.unwrap();
+                    assert!(!batch.exact);
+                    assert_eq!(batch.step_ns, 6_250_000);
+                    if i > 0 {
+                        assert_eq!(batch.outputs(), (160. / cap) as usize);
+                    }
+                }
+                assert!(!link.queried.get());
+                assert_eq!(link.event.get(), [0; 6]);
+            }
+        }
+    }
+}
+
+#[test]
 fn explicit_multiplier_and_driver_cap_preserve_the_other_limits() {
     let markers = Starts::default();
     for selection in 1..=4 {

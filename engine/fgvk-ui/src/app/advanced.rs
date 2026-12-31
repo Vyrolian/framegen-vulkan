@@ -7,7 +7,7 @@ use crate::{
     theme,
     tuning::{name_id, Tuning},
 };
-use egui::{ComboBox, RichText, Ui};
+use egui::{RichText, Ui};
 
 fn output_label(route: Output) -> &'static str {
     match route {
@@ -96,7 +96,7 @@ impl App {
         if cards.len() > 1 {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Preview GPU");
-                ComboBox::from_id_salt("queue_gpu")
+                theme::dropdown("queue_gpu")
                     .selected_text(&cards[index].name)
                     .width(240.)
                     .show_ui(ui, |ui| {

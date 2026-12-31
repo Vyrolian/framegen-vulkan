@@ -143,6 +143,7 @@ fn global_settings_apply_to_every_profile_and_keep_their_own_limits() {
         target_reflex_headroom=0
         target_early_wake=false
         target_late_grace=false
+        pacing_optimize_waits=0
         pacing_release_margin=22
         [[profile]]
         name='A'
@@ -167,6 +168,7 @@ fn global_settings_apply_to_every_profile_and_keep_their_own_limits() {
         late_grace: false,
     };
     expected.rules.set(Rule::Margin, 22);
+    expected.rules.set(Rule::OptimizeWaits, 0);
     for entry in config.entries() {
         let start = entry.profile().startup;
         assert!(start.compatibility);

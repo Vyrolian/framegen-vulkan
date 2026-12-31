@@ -102,6 +102,7 @@ rules! {
     PerImage => ("pacing_image_wait", 0, 10, 10),
     CenterStrength => ("pacing_midpoint_strength", 0, 20, 10),
     CenterLimit => ("pacing_midpoint_limit", 1, 16, 16),
+    OptimizeWaits => ("pacing_optimize_waits", 0, 1, 1),
     Response => ("pacing_release_response", 0, 32, 8),
     Margin => ("pacing_release_margin", 0, 50, 10),
     Jitter => ("pacing_release_jitter", 0, 8, 3),
@@ -148,6 +149,10 @@ impl core::ops::Index<Rule> for Rules {
 }
 
 impl Rules {
+    pub fn optimize_waits(&self) -> bool {
+        self[Rule::OptimizeWaits] != 0
+    }
+
     fn read(number: impl Fn(&str) -> Option<i64>) -> Self {
         let mut rules = Self::DEFAULT;
         for &rule in Rule::ALL {

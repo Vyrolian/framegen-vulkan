@@ -60,11 +60,15 @@ The order matters, and each step names the reason where it is not obvious.
 
 An ID counts as one that the game may wait for unless the release controller is on and the mode is IMMEDIATE or MAILBOX: DXVK gives every present an ID but waits on one only in the FIFO modes.
 
+With [Optimize game waits](waits.md#who-holds-the-game) off, skip steps 6, 13 and 14. Steps 10 and 12 still enforce the Vulkan present ID and the effective cap respectively.
+
 The call returns `SUCCESS`, or the error that a step reported. A suboptimal lower swapchain is reported with the next image that the game acquires.
 
 ## Reserve a source
 
 `Live::reserve` runs once per present and returns a `Turn`: the arrival, an optional deadline for this present, the [point](waits.md#tokens) for the game's next frame, and whether the release controller is on.
+
+With optimized waits disabled, skip the Reflex lookup in step 3 and the limiter update in step 6. The present always owns the cap. After step 7, record the source number and arrival for rate measurement and proceed directly to step 10.
 
 1. Apply an edited profile, see [live profiles](configuration.md#live-changes).
 2. Read the target. `shown` is the target limited to the known refresh rate.

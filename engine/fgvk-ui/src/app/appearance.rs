@@ -13,7 +13,7 @@ impl App {
         let mut accent = self.themes.accent();
         let mut reload = false;
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("theme")
+            theme::dropdown("theme")
                 .width(200.0)
                 .selected_text(self.themes.current().name.as_str())
                 .show_ui(ui, |ui| {
@@ -31,7 +31,7 @@ impl App {
         let flavour: Option<Flavour> = self.themes.flavour();
         if let (Some(flavour), true) = (flavour, self.themes.current().follows_accent_setting()) {
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("accent")
+                theme::dropdown("accent")
                     .width(160.0)
                     .selected_text(accent.label())
                     .show_ui(ui, |ui| {

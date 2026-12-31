@@ -485,7 +485,7 @@ impl Producer {
         };
         self.owner.feed.follow(
             call.queue,
-            turn.delayed || self.live.token.predicting_input(),
+            turn.delayed || turn.measure_rate || self.live.token.predicting_input(),
         );
         // Recorded before any sleep below. The game may already wait on it.
         self.record_mark(mark, &turn);
@@ -577,6 +577,11 @@ impl Producer {
                 self.live.present_wait(present_wait);
                 wait_until(deadline);
             }
+        }
+        // Actual present IDs are still tracked above for Vulkan correctness.
+        // No release token may extend a game's own wait in cap-only mode.
+        if !self.live.optimize_waits() {
+            return Status::SUCCESS;
         }
         let token = &self.live.token;
         // Arm last. The application's next submission or ID wait follows.

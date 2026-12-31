@@ -537,6 +537,16 @@ pub fn current(ctx: &Context) -> Palette {
         .unwrap_or_else(|| MOCHA.palette(Accent::DEFAULT))
 }
 
+/// Long dropdowns need a visible thumb even before the pointer enters the menu.
+pub fn dropdown(key: &str) -> egui::ComboBox<'static> {
+    egui::ComboBox::from_id_salt(key).popup_style(egui::style::StyleModifier::new(|style| {
+        style.spacing.scroll = egui::style::ScrollStyle {
+            foreground_color: true,
+            ..egui::style::ScrollStyle::solid()
+        };
+    }))
+}
+
 fn active_id() -> Id {
     Id::unique(ACTIVE_PALETTE)
 }

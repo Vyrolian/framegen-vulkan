@@ -298,6 +298,8 @@ pub(in crate::layer::swapchain::direct) struct Turn {
     pub release: Point,
     /// The release controller is on, so an unawaited present ID is ignored.
     pub delayed: bool,
+    /// Automatic Target FPS still needs submission timing to detect spare capacity.
+    pub measure_rate: bool,
 }
 
 /// Which surface and driver limiter this swapchain's cap follows.
@@ -373,6 +375,24 @@ impl Feedback {
 }
 
 impl Latency {
+    /// At startup the user left input timing to the game. Keep source IDs and
+    /// the cap wait for rate feedback, without publishing any release points.
+    fn cap_only(&mut self, now: Time, due: Time, measure_rate: bool) -> Turn {
+        self.source += 1;
+        self.previous = now;
+        self.present_wait = 0;
+        Turn {
+            arrival: release::instant(now),
+            deadline: (due > now).then(|| release::instant(due)),
+            release: Point {
+                deadline: due,
+                source: self.source,
+            },
+            delayed: false,
+            measure_rate,
+        }
+    }
+
     /// Tell the predictor about this source. An interval of zero stops it.
     fn arrived(
         &mut self,
@@ -454,6 +474,10 @@ pub(in crate::layer::swapchain::direct) struct Live {
 }
 
 impl Live {
+    pub(in crate::layer::swapchain::direct) fn optimize_waits(&self) -> bool {
+        self.profiles.startup.startup.tuning.rules.optimize_waits()
+    }
+
     pub(super) fn new(
         factory: &Factory,
         setup: &Setup,
@@ -658,6 +682,14 @@ impl Live {
         );
         self.cap = goal.cap.fps;
         self.log_cap(goal.cap.automatic);
+        let deadline = self.runtime.pacing.cap(now.ns(), self.cap, goal.cap.change);
+        if !rules.optimize_waits() {
+            self.batch = self.rate.resample(goal, self.link.reflex.as_deref());
+            let measure_rate = route == Route::Whole && self.measure_rate(self.batch.as_ref());
+            return Ok(self
+                .latency
+                .cap_only(now, Time::from_ns(deadline.return_ns), measure_rate));
+        }
         let waits = self.token.active() || self.token.tells();
         let interval = self.interval();
         let control = self.link.reflex.as_ref().map_or(Timing::None, |link| {
@@ -675,7 +707,6 @@ impl Live {
         let sleeps =
             control == Timing::Driver && self.link.reflex.as_ref().is_some_and(|r| r.sleeping());
         let holder = Holder::find(sleeps, goal.started.is_some(), waits);
-        let deadline = self.runtime.pacing.cap(now.ns(), self.cap, goal.cap.change);
         let gated = gate && (holder == Holder::Driver || waits);
         if gated {
             // The release wait holds at most three intervals.
@@ -737,6 +768,7 @@ impl Live {
                 .then(|| release::instant(due)),
             release: point,
             delayed,
+            measure_rate: false,
         })
     }
 
@@ -909,9 +941,7 @@ impl Live {
             return Ok(0);
         };
         let resources = self.runtime.applied().resources;
-        let measure_rate = batch.is_some_and(|b| !b.exact)
-            && self.rate.needs_feedback()
-            && self.runtime.applied().startup.tuning.rules[Rule::Multiplier] == 0;
+        let measure_rate = self.measure_rate(batch.as_ref());
         if let Some(c) = caller
             .as_mut()
             .filter(|_| batch.is_some() && plan == requested)
@@ -954,6 +984,13 @@ impl Live {
     pub(in crate::layer::swapchain::direct) fn may_place_real(&self, unadvertised: bool) -> bool {
         self.counts.placement_ready(unadvertised)
             && self.batch.as_ref().is_none_or(|batch| batch.real)
+    }
+
+    /// Automatic rate selection uses the last generated image to measure GPU load.
+    fn measure_rate(&self, batch: Option<&resample::Batch>) -> bool {
+        batch.is_some_and(|b| !b.exact)
+            && self.rate.needs_feedback()
+            && self.runtime.applied().startup.tuning.rules[Rule::Multiplier] == 0
     }
 
     /// Before submission, decide which output will determine readiness.
@@ -1071,6 +1108,32 @@ mod tests {
     use super::*;
     use crate::hold::Returned;
     use fgvk_policy::profile::Multiplier;
+
+    #[test]
+    fn cap_only_keeps_the_deadline_and_measured_wait_without_an_extra_hold() {
+        let mut latency = Latency::default();
+        let now = Time::from_ns(100);
+        let turn = latency.cap_only(now, now + 12, true);
+        assert_eq!(turn.release.source, 1);
+        assert_eq!(turn.deadline, Some(release::instant(now + 12)));
+        assert!(!turn.delayed && turn.measure_rate);
+        latency.present_wait = 12;
+        let token = Token::default();
+        token.gpu.batch_end(1, now + 4);
+        let work = Work {
+            first: now + 12,
+            dry: None,
+        };
+        assert_eq!(
+            Feedback::read(&token, 1).spare(&latency, Some(work)),
+            Some(8)
+        );
+        let turn = latency.cap_only(now + 30, now + 30, false);
+        assert_eq!(turn.release.source, 2);
+        assert_eq!(latency.present_wait, 0);
+        assert_eq!(turn.deadline, None);
+        assert!(!turn.delayed && !turn.measure_rate);
+    }
 
     #[test]
     fn credit_only_the_cap_time_that_the_gpu_can_spare() {

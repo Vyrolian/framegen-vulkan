@@ -3,7 +3,7 @@ use crate::tuning::{
     Rule::{self, *},
     Rules, Tuning,
 };
-use egui::{ComboBox, Ui};
+use egui::Ui;
 
 fn description(rule: Rule) -> (&'static str, &'static str) {
     match rule {
@@ -13,6 +13,7 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
         PerImage => ("Later image allowance", "When the first image is early at fixed 3×–5×, FGVK calculates extra time per gap for the remaining images to finish. 100% uses the full adjustment, 50% uses half and Off adds none."),
         CenterStrength => ("Midpoint strength", "Scale the measured difference between real and generated presentation times. The correction stays within its limit."),
         CenterLimit => ("Midpoint limit", "Maximum shift of a generated frame as a fraction of the output interval. The default is 1/16."),
+        OptimizeWaits => ("Optimize game waits", "Let FGVK time the start of the next game frame to reduce input latency. Turn this off to leave waits to the game and driver. FPS limits and output pacing still apply."),
         Response => ("Release adjustment", "Correct this fraction of the timing error per frame. Off keeps the cap and skips the adaptive delay."),
         Margin => ("Release margin", "How far ahead of the cap deadline the game should reach present, before the jitter allowance."),
         Jitter => ("Jitter allowance", "Add this many times the measured frame-to-frame change to the margin."),
@@ -91,7 +92,9 @@ fn label(rule: Rule, n: u8) -> String {
         IdleShare => format!("1 in {n}"),
         Response | JitterHistory | GpuHistory | Carry => format!("1/{n}"),
         Calm => format!("{} batches", 16 << n),
-        Blocked | ReflexPredict | ReflexLimit | EvenSamples | OwnWait => "On".into(),
+        OptimizeWaits | Blocked | ReflexPredict | ReflexLimit | EvenSamples | OwnWait => {
+            "On".into()
+        }
         Confirm => format!("{} frames", u16::from(n) * 16),
     }
 }
@@ -115,7 +118,7 @@ fn choice(
     };
     ui.horizontal_wrapped(|ui| {
         ui.label(name).on_hover_ui(explain);
-        ComboBox::from_id_salt(key)
+        crate::theme::dropdown(key)
             .width(100.)
             .selected_text(format(*value))
             .show_ui(ui, |ui| {
@@ -134,9 +137,18 @@ fn choice(
 
 fn row(ui: &mut Ui, rules: &mut Rules, rule: Rule) {
     let mut value = rules[rule];
-    choice(ui, &mut value, rule.spec(), description(rule), |n| {
-        label(rule, n)
-    });
+    let spec = rule.spec();
+    let (name, help) = description(rule);
+    if spec.1 == 0 && spec.2 == 1 && rule != IntervalSource {
+        let mut checked = value != 0;
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut checked, name).on_hover_text(help);
+            reset(ui, &mut checked, spec.3 != 0);
+        });
+        value = u8::from(checked);
+    } else {
+        choice(ui, &mut value, spec, (name, help), |n| label(rule, n));
+    }
     if value != rules[rule] {
         rules.set(rule, value);
     }
@@ -215,6 +227,7 @@ fn simulation(ui: &mut Ui, t: &mut Tuning, capped: bool) {
 }
 
 const FIXED: &str = "Fixed spacing";
+const WAITS: &str = "Game waits";
 const SIMULATION: &str = "Target FPS · simulation";
 const GROUPS: &[(&str, &[Rule])] = &[
     (
@@ -229,8 +242,9 @@ const GROUPS: &[(&str, &[Rule])] = &[
         ],
     ),
     (
-        "Game waits",
+        WAITS,
         &[
+            OptimizeWaits,
             Response,
             Margin,
             Jitter,
@@ -326,7 +340,22 @@ fn group(
         if title == FIXED {
             fixed(ui, t);
         }
-        rows(ui, t, members, capped);
+        let members = if let Some((OptimizeWaits, rest)) = members.split_first() {
+            row(ui, &mut t.rules, OptimizeWaits);
+            rest
+        } else {
+            members
+        };
+        let enabled = t.rules.optimize_waits() || !matches!(title, WAITS | SIMULATION);
+        if !enabled {
+            let hint = if title == WAITS {
+                "The game and driver control waits. FPS limits and the display cap still apply."
+            } else {
+                "Enable Optimize game waits to use Reflex timing for Target FPS."
+            };
+            super::hint(ui, hint);
+        }
+        ui.add_enabled_ui(enabled, |ui| rows(ui, t, members, capped));
     });
 }
 
@@ -344,6 +373,68 @@ pub(super) fn controls(ui: &mut Ui, t: &mut Tuning, capped: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_switch_preserves_tuning_and_the_menu_shows_its_scrollbar_at_rest() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::current(&ctx);
+        crate::theme::apply(&ctx, &palette);
+        let mut rules = Rules::DEFAULT;
+        rules.set(Response, 7);
+        let draw = |rules: &mut Rules, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400., 600.),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                row(ui, rules, OptimizeWaits);
+                ui.add_enabled_ui(rules.optimize_waits(), |ui| row(ui, rules, Response));
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let click = |rules: &mut Rules, name: &str| {
+            let pos = draw(rules, vec![])
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => {
+                        Some(t.galley.rect.center() + t.pos.to_vec2())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let event = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            draw(rules, vec![egui::Event::PointerMoved(pos), event(true)]);
+            draw(rules, vec![event(false)]);
+        };
+        let original = rules;
+        click(&mut rules, "Optimize game waits");
+        assert!(!rules.optimize_waits());
+        assert_eq!(rules[Response], 7);
+        click(&mut rules, "Reset");
+        assert_eq!(rules, original);
+        click(&mut rules, "1/7");
+        draw(&mut rules, vec![egui::Event::PointerGone]);
+        for _ in 0..10 {
+            let shapes = draw(&mut rules, vec![]);
+            if shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill == palette.text && r.rect.width() == egui::style::ScrollStyle::solid().bar_width
+                    && r.rect.height() > r.rect.width())) {
+                return;
+            }
+        }
+        panic!("no visible scrollbar in the open release menu");
+    }
+
     #[test]
     fn all_settings_fit_once_with_the_groups_open() {
         let ctx = egui::Context::default();
@@ -398,7 +489,7 @@ mod tests {
             ];
             let position = |name| labels.iter().position(|&s| s == name).unwrap();
             let start = position("Fixed spacing · 8 changed");
-            let end = position("Game waits · 9 changed");
+            let end = position("Game waits · 10 changed");
             for name in fixed {
                 assert!((start..end).contains(&position(name)));
             }

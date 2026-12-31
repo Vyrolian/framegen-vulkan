@@ -93,7 +93,9 @@ impl Goal {
 
     /// The driver must wake the game before the beat.
     pub fn driver_cap(&self) -> f64 {
-        if self.started.is_some() && self.rules[Rule::ReflexLimit] == 0 {
+        if !self.rules.optimize_waits()
+            || self.started.is_some() && self.rules[Rule::ReflexLimit] == 0
+        {
             0.0
         } else if self.started.is_some() {
             self.cap.fps * (1.0 + f64::from(self.headroom) / 100.0)
@@ -171,7 +173,9 @@ impl Rate {
             .map(|t| self.auto.refresh().map_or(t, |hz| hz.min(t)));
         let grid = shown.filter(|_| route != Route::Fixed);
         let started = grid
-            .filter(|_| !free && supports_cap(user))
+            .filter(|_| {
+                profile.startup.tuning.rules.optimize_waits() && !free && supports_cap(user)
+            })
             .and(link)
             .and_then(|r| r.started(source.marker));
         let exact = started.is_some();
@@ -227,6 +231,8 @@ impl Rate {
     /// Publish the beat for future starts at the same point in planning as
     /// the corresponding grid update. FIFO can rebase only the next interval.
     pub fn resample(&mut self, goal: Goal, link: Option<&impl Limiter>) -> Option<Batch> {
+        // Keep planning output slots without scheduling the game's next wake.
+        let link = link.filter(|_| goal.rules.optimize_waits());
         let Some(limits) = goal.limits else {
             self.grid = Grid::default();
             if let Some(link) = link {
