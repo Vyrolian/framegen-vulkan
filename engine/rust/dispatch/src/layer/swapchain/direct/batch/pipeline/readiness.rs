@@ -218,7 +218,7 @@ impl Plan {
             if let Some(tick) = self.generated.first_tick(device, trace)? {
                 tick.observe(steady, seen);
             } else if self.per_image {
-                steady.observe_first(outputs, release::time(self.arrival), seen, end);
+                steady.observe_first(seen, end);
             } else {
                 match seen {
                     Some(at) if self.generated.timed_pair() => steady.first_finished(at),

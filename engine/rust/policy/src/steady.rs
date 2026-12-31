@@ -66,8 +66,6 @@ pub struct Steady {
     alternate: Option<Time>,
     /// Device time has a different origin from all host observations.
     tick: Option<u64>,
-    /// Start and length of a run without a measured first-image gap.
-    unmeasured: Option<(Time, usize)>,
     /// The latest ones, in no order.
     gaps: [u64; MEMORY],
     /// How many there have been since the last pause.
@@ -138,17 +136,8 @@ impl Steady {
     }
 
     /// An already finished first image may still have a watched batch end.
-    /// After the configured run of unmeasured intervals, faster source
-    /// arrivals can disprove a stale period. Never slow down to match a queue.
-    pub fn observe_first(
-        &mut self,
-        outputs: usize,
-        arrival: Time,
-        first: Option<Time>,
-        end: Option<Time>,
-    ) {
-        let before = self.count;
-        let unmeasured = self.unmeasured;
+    /// Missing observations break the pair but preserve measured history.
+    pub fn observe_first(&mut self, first: Option<Time>, end: Option<Time>) {
         match (first, end) {
             (Some(at), _) => self.first_finished(at),
             // An isolated missed first image need not switch clocks. Start
@@ -156,32 +145,10 @@ impl Steady {
             (_, Some(at)) if self.at.is_none() || !self.first => self.finished(at),
             _ => self.interrupt(),
         }
-        // This is independent of the window used to smooth measured intervals.
-        let fallback = usize::from(self.rules[Rule::Fallback]);
-        if self.count != before || fallback == 0 {
-            return;
-        }
-        let Some((start, gaps)) = unmeasured else {
-            self.unmeasured = Some((arrival, 0));
-            return;
-        };
-        if gaps + 1 < fallback {
-            self.unmeasured = Some((start, gaps + 1));
-            return;
-        }
-        let period = arrival.since(start) / fallback as u64;
-        if (outputs as u64 * 1_000_000..=PAUSE).contains(&period)
-            && self.usual().is_none_or(|old| period < old)
-        {
-            self.gaps[0] = period;
-            self.count = 1;
-        }
-        self.unmeasured = Some((arrival, 0));
     }
 
     fn observe(&mut self, at: Time, first: bool) {
         self.tick = None;
-        self.unmeasured = None;
         let switched = self.first != first;
         self.first = first;
         let Some(before) = self.at.replace(at) else {
@@ -225,7 +192,6 @@ impl Steady {
         self.tick = None;
         self.at = None;
         self.alternate = None;
-        self.unmeasured = None;
     }
 }
 
@@ -395,15 +361,15 @@ mod tests {
     }
 
     #[test]
-    fn arrival_fallback_requires_a_millisecond_per_output() {
+    fn missing_observations_leave_only_the_cap_at_startup() {
+        let mut s = Steady::default();
+        for _ in 0..64 {
+            s.observe_first(None, None);
+        }
+        assert_eq!(s.usual(), None);
         for outputs in 3..=5 {
-            for gap in [outputs as u64 - 1, outputs as u64] {
-                let mut s = Steady::default();
-                for i in 0..=4 {
-                    s.observe_first(outputs, at(gap * i as u64), None, None);
-                }
-                assert_eq!(s.usual(), (gap == outputs as u64).then_some(gap * MS));
-            }
+            assert_eq!(s.step(0, outputs), None);
+            assert_eq!(s.step(15 * MS, outputs), Some(15 * MS / outputs as u64));
         }
     }
 
@@ -411,36 +377,33 @@ mod tests {
     fn one_missed_first_keeps_the_estimate_but_a_queue_uses_watched_ends() {
         let mut s = Steady::default();
         for i in [0, 16, 32] {
-            s.observe_first(4, at(i), Some(at(i + 2)), None);
+            s.observe_first(Some(at(i + 2)), None);
         }
-        s.observe_first(4, at(48), None, Some(at(54)));
-        s.observe_first(4, at(68), Some(at(70)), None);
+        s.observe_first(None, Some(at(54)));
+        s.observe_first(Some(at(70)), None);
         assert_eq!(s.usual(), Some(16 * MS));
         for i in [76, 84, 92, 100, 108, 116] {
-            s.observe_first(4, at(i), None, Some(at(i + 5)));
+            s.observe_first(None, Some(at(i + 5)));
         }
         assert_eq!(s.usual(), Some(8 * MS));
     }
 
     #[test]
-    fn a_backlog_can_shorten_but_never_lengthen_the_period() {
+    fn a_gap_in_observations_requires_a_new_measured_pair() {
         let mut s = Steady::default();
         for i in 0..5 {
             s.first_finished(at(i * 32));
         }
-        for i in 0..4 {
-            s.observe_first(4, at(136 + i * 8), None, None);
+        for _ in 0..64 {
+            s.observe_first(None, None);
             assert_eq!(s.usual(), Some(32 * MS));
         }
-        s.observe_first(4, at(168), None, None);
+        s.observe_first(None, Some(at(640)));
+        assert_eq!(s.usual(), Some(32 * MS));
+        for i in 1..=4 {
+            s.observe_first(None, Some(at(640 + i * 8)));
+        }
         assert_eq!(s.step(0, 4), Some(2 * MS));
         assert_eq!(s.step(16 * MS, 4), Some(4 * MS));
-        for i in 1..=8 {
-            s.observe_first(4, at(168 + i * 32), None, None);
-        }
-        assert_eq!(s.usual(), Some(8 * MS));
-        s.observe_first(4, at(456), None, Some(at(460)));
-        s.observe_first(4, at(488), None, Some(at(476)));
-        assert_eq!(s.usual(), Some(12 * MS));
     }
 }

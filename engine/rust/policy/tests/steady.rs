@@ -61,7 +61,7 @@ fn gpu_intervals_never_span_a_host_observation_timeout_or_pause() {
     let mut s = Steady::with_history(1);
     s.first_tick(0, 1., None);
     s.first_tick(9 * MS, 1., None);
-    s.observe_first(4, at(10), Some(at(11)), None);
+    s.observe_first(Some(at(11)), None);
     s.first_tick(20 * MS, 1., None);
     assert_eq!(s.usual(), Some(9 * MS));
     s.interrupt();
@@ -124,12 +124,10 @@ fn off_preserves_only_the_cap_and_one_follows_the_last_interval() {
         assert_eq!(s.usual(), expected);
         assert_eq!(s.step(0, 2), expected.map(|n| n / 2));
         assert_eq!(s.step(30 * MS, 2), Some(15 * MS));
-        for n in 0..4 {
-            s.observe_first(4, at(40 + n * 8), None, None);
+        for _ in 0..=32 {
+            s.observe_first(None, None);
             assert_eq!(s.usual(), expected);
         }
-        s.observe_first(4, at(72), None, None);
-        assert_eq!(s.usual(), (size != 0).then_some(8 * MS));
     }
 }
 

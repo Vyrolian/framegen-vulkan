@@ -12,7 +12,6 @@ fn any_steady() -> Steady {
         first: kani::any(),
         tick: kani::any(),
         alternate: kani::any::<bool>().then(any_time),
-        unmeasured: None,
         gaps: kani::any(),
         count: any_up_to(1 << 32) as usize,
     };
@@ -67,7 +66,7 @@ fn a_new_device_clock_cannot_change_the_interval() {
     steady.first_tick(tick, 1., None);
     assert_eq!(steady.count, 0);
     assert_eq!(steady.tick, Some(tick));
-    assert!(steady.at.is_none() && steady.alternate.is_none() && steady.unmeasured.is_none());
+    assert!(steady.at.is_none() && steady.alternate.is_none());
 }
 
 /// The usual gap lies between the shortest and the longest that count.

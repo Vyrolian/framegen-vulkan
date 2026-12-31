@@ -311,7 +311,7 @@ A longer gap is a hitch and says nothing about the pace. The outlier threshold m
 
 For [per-image waits](output.md#waiting-for-the-gpu) at fixed 3×–5×, prefer an observed first image. An isolated missed first image interrupts the pair. If the preceding first-image timestamp was also unavailable, use a watched batch end when available. Compare only timestamps of the same kind. With alternating host observations the observation two sources back matches the current one. Use half that span. A pause or missing timestamp breaks the pair.
 
-On the host path only, after `pacing_fallback_history` consecutive source intervals without a measurable gap (default four, zero disables), divide the elapsed producer admission time by that interval count. If the result is at least 1 ms per output and at most 250 ms in total, and the usual period is unknown or longer, replace stale history with this one estimate. Repeat over disjoint intervals until measurements resume. The lower bound is 3 ms at 3×, 4 ms at 4× and 5 ms at 5×. This fallback can shorten an estimate when a queue stays full after a load drop. The cap still sets the minimum period.
+When both GPU and worker timing are missing, retain the measured intervals and start a fresh pair when observations resume. Game arrival times never supply a fixed spacing estimate. Until the first measured interval, only the effective cap can supply a period.
 
 ## Output times of a fixed multiplier
 

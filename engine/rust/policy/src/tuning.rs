@@ -98,7 +98,6 @@ macro_rules! rules {
 rules! {
     IntervalSource => ("pacing_interval_source", 0, 1, 0),
     HitchFilter => ("pacing_hitch_filter", 0, 8, 2),
-    Fallback => ("pacing_fallback_history", 0, 32, 4),
     Smooth => ("pacing_smoothing", 0, 10, 10),
     PerImage => ("pacing_image_wait", 0, 10, 10),
     CenterStrength => ("pacing_midpoint_strength", 0, 20, 10),

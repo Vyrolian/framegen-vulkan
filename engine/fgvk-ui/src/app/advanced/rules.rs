@@ -9,7 +9,6 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
     match rule {
         IntervalSource => ("Frame interval source", "G1 uses GPU timestamps from the first generated frame. Real uses GPU timestamps from the source copy before generation. Both work at fixed 2×–5×, including FIFO. The worker supplies timing if GPU timestamps are unavailable."),
         HitchFilter => ("Outlier threshold", "At 2×, a 12 ms median keeps samples up to 24 ms. Longer samples are excluded from the average. Frame intervals and present times are filtered separately. Off includes all samples."),
-        Fallback => ("Missing timestamps", "At fixed 3×–5×, if both GPU and worker timing are missing for this many intervals, faster game presents can correct a stale estimate. Off disables that correction."),
         Smooth => ("Early frame smoothing", "Hold early frames to absorb small timing changes. Off uses even spacing across the available time."),
         PerImage => ("Later image allowance", "When the first image is early at fixed 3×–5×, FGVK calculates extra time per gap for the remaining images to finish. 100% uses the full adjustment, 50% uses half and Off adds none."),
         CenterStrength => ("Midpoint strength", "Scale the measured difference between real and generated presentation times. The correction stays within its limit."),
@@ -73,7 +72,7 @@ fn label(rule: Rule, n: u8) -> String {
         Multiplier if n == 0 => "Auto".into(),
         Multiplier => format!("{}×", n + 1),
         Prediction => ["Off", "Auto", "Latest", "Average"][usize::from(n)].into(),
-        Fallback | Short | Long | Lock => frames(n),
+        Short | Long | Lock => frames(n),
         Smooth | PerImage | CenterStrength | LeadGain | GraceGain => {
             format!("{}%", 10 * u16::from(n))
         }
@@ -220,7 +219,6 @@ const GROUPS: &[(&str, &[Rule])] = &[
         &[
             IntervalSource,
             HitchFilter,
-            Fallback,
             Smooth,
             PerImage,
             CenterStrength,
@@ -396,7 +394,7 @@ mod tests {
                 "Reflex headroom",
             ];
             let position = |name| labels.iter().position(|&s| s == name).unwrap();
-            let start = position("Fixed spacing · 9 changed");
+            let start = position("Fixed spacing · 8 changed");
             let end = position("Game waits · 9 changed");
             for name in fixed {
                 assert!((start..end).contains(&position(name)));

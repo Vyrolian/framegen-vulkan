@@ -34,12 +34,11 @@ fn bounds_and_factory_values_are_shared_by_the_reader() {
 }
 
 #[test]
-fn outlier_and_missing_timestamp_rules_can_be_disabled() {
+fn outlier_filter_can_be_disabled() {
     for active in [true, false] {
         let mut t = Tuning::default();
         if !active {
             t.rules.set(Rule::HitchFilter, 0);
-            t.rules.set(Rule::Fallback, 0);
         }
         let mut s = Steady::configured(t);
         let at = |ms| Time::from_ns(ms * 1_000_000u64);
@@ -50,10 +49,6 @@ fn outlier_and_missing_timestamp_rules_can_be_disabled() {
             s.usual(),
             Some(if active { 16_000_000 } else { 28_000_000 })
         );
-        for i in 0..5 {
-            s.observe_first(4, at(120 + i * 8), None, None);
-        }
-        assert_eq!(s.usual(), Some(if active { 8_000_000 } else { 28_000_000 }));
     }
 }
 
