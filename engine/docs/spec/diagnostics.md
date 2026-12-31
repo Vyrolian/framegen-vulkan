@@ -35,8 +35,6 @@ The output worker puts records into a queue of 2048, and a thread of its own wri
 | `output-stall` | Worker step, start and end on the monotonic clock and duration in ns. Join to `output` by context and ordinal. |
 | `swapchain-hold` | A guarded call held the swapchain lock for at least 1 ms. Includes context, Vulkan command, begin, end and duration in ns. |
 | `marker-stall` | A lower `vkSetLatencyMarkerNV` call lasted at least 1 ms. Includes context, marker number, Reflex frame ID, begin, end and duration in ns. The worker can use the swapchain during the call. |
-| `marker-sample` | In watch mode, the first observed `PRESENT_END` call on a swapchain when it took less than 1 ms. A slower first call produces only `marker-stall`. |
-| `native-stall` | In watch mode, a lower acquire, single-swapchain present or `vkLatencySleepNV` call lasted at least 1 ms. Includes context, command, begin, end and duration in ns. |
 | `discarded` | The compositor never showed it |
 | `generation-gpu` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, the source copy and G1 completion ticks, tick period, generated count and worker readiness time |
 | `copy-gpu`, `calibration` | With `FGVK_PACING_PROFILE_GPU_SPLIT`, GPU ticks of each measured copy and, when supported, pairs of GPU and host time |
@@ -67,8 +65,6 @@ For `reflex-wake`, match `sleep_ns` to the `sleep` timestamp. The interval up to
 `generated` is set for a present with `VkSetPresentConfigNV` and without a present ID. It belongs to the next present without that mark, which has the same `source` number. The Reflex frame ID comes from the markers that are set around each present, or from the present ID if there are none. When the real image supplies the first ID of a group, it identifies the existing source and preserves its first arrival time.
 
 `arrival` is the first present call of a source, because this layer cannot see when the game presented. Slot, display time and copy times stay zero.
-
-With pacing logging enabled, watch mode times the lower calls directly. The first `PRESENT_END` sample confirms that the markers reached the recorder. Later calls below 1 ms produce no timing record. Native acquisition and Reflex calls can overlap a present. There is no output worker or worker swapchain lock. A long call can include time when the thread was descheduled.
 
 ## Keeping Reflex off
 

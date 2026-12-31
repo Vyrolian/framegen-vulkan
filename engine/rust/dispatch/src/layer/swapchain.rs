@@ -40,8 +40,6 @@ pub(super) fn watch_command(name: &[u8], lower: Proc) -> Proc {
     match name {
         b"vkCreateSwapchainKHR"
         | b"vkDestroySwapchainKHR"
-        | b"vkAcquireNextImageKHR"
-        | b"vkAcquireNextImage2KHR"
         | b"vkQueuePresentKHR"
         | b"vkSetLatencySleepModeNV"
         | b"vkLatencySleepNV"
@@ -418,13 +416,6 @@ unsafe extern "system" fn acquire(
     // SAFETY: the caller owns the signal targets and output slot.
     unsafe {
         with_state(device.as_raw(), |state| {
-            if watch::wanted() {
-                return state.watched.call(
-                    handle,
-                    crate::host::Command::Named(c"vkAcquireNextImageKHR"),
-                    || (state.acquire)(device, handle, timeout, semaphore, fence, index),
-                );
-            }
             if state.lost() {
                 return Status::ERROR_DEVICE_LOST;
             }
@@ -451,16 +442,6 @@ unsafe extern "system" fn acquire2(
     // SAFETY: the caller retains the request and output for the call.
     unsafe {
         with_state(device.as_raw(), |state| {
-            if watch::wanted() {
-                let (Some(lower), Some(request)) = (state.acquire2, info.as_ref()) else {
-                    return FAILED;
-                };
-                return state.watched.call(
-                    request.swapchain,
-                    crate::host::Command::Named(c"vkAcquireNextImage2KHR"),
-                    || lower(device, info, index),
-                );
-            }
             if state.lost() {
                 return Status::ERROR_DEVICE_LOST;
             }
