@@ -561,10 +561,12 @@ mod tests {
             let times = std::array::from_fn(|i| ms(6 * (i as u64 + 1)));
             let mut slots = fifo_slots(times, Duration::from_millis(6), ms(ready));
             let mut previous = None;
-            for i in 0..4 {
+            for i in 0..MAX {
                 let at = slots.target(i, previous);
                 assert_eq!(at, ms(ready.max(i as u64 * 6)));
-                previous = Some(at);
+                // Even a departure over half a refresh late must leave the
+                // next deadline on its original refresh through output five.
+                previous = Some(at + Duration::from_millis(4));
             }
         }
     }

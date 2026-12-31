@@ -174,6 +174,20 @@ mod tests {
     }
 
     #[test]
+    fn one_output_per_refresh_includes_fractional_source_caps() {
+        let grid = Grid::new(1, 2_941_176).unwrap();
+        for outputs in 2..=5 {
+            let source = crate::rate::interval(340.0 / outputs as f64);
+            assert!(grid.fills(source, outputs));
+            assert!(!grid.fills(source * 2, outputs));
+            assert_eq!(
+                grid.fills(crate::rate::interval(85.0), outputs),
+                outputs == 4
+            );
+        }
+    }
+
+    #[test]
     fn uneven_sources_are_evenly_apart_on_whole_refreshes() {
         // 60 FPS, each up to 1.9 ms early or late.
         let jitter = [

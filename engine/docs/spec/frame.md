@@ -142,7 +142,7 @@ A source with an empty plan counts as history. A new generator needs three of th
 | `per_image` | [Start scheduling with the first generated image](output.md#waiting-for-the-gpu) and check later images individually, whether the first image is direct or copied |
 | Set, number of sets, `published` | Where the next batch announces itself |
 | `fifo` | The output mode is FIFO or FIFO_RELAXED, where every output is shown |
-| `refresh_paced` | A complete fixed 2× or 4× batch matching the strict FIFO refresh rate. Limits overlap to one outstanding batch and allows submission one refresh early for slots inside the cap |
+| `refresh_paced` | A complete fixed 2×–5× batch matching the strict FIFO refresh rate. Limits overlap to one outstanding batch and allows submission one refresh early for slots inside the cap |
 | `Screens` | The outputs that are [already in their screen images](output.md#ways-into-a-screen-image): the first generated one if it was [drawn there](output.md#acquiring-a-display-image-for-direct-generation), and the real one if it was [copied there on the game's queue](output.md#real-frames-on-the-games-queue) |
 | Arrival, source number, epoch | For lateness, for the GPU predictor, and to drop cached copy commands after a replacement |
 | Metadata | Present ID, mode and timing request |

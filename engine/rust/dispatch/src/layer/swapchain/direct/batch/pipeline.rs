@@ -281,10 +281,7 @@ impl PresentMode {
     fn full_fifo(&self, generated: usize, multiplier: Multiplier, target: u32) -> bool {
         self.output() == vk::PresentModeKHR::FIFO
             && target == 0
-            && matches!(
-                (generated, multiplier),
-                (1, Multiplier::Two) | (3, Multiplier::Four)
-            )
+            && generated == multiplier as usize - 1
     }
 }
 
@@ -844,23 +841,32 @@ mod tests {
     }
 
     #[test]
-    fn only_complete_fixed_pairs_and_quads_use_the_fifo_lead() {
+    fn only_complete_fixed_batches_use_the_fifo_lead() {
         use vk::PresentModeKHR as Mode;
-        let mut mode = PresentMode {
-            requested: Mode::MAILBOX,
-            forced: Some(Mode::FIFO),
-        };
-        assert!(mode.full_fifo(1, Multiplier::Two, 0));
-        assert!(mode.full_fifo(3, Multiplier::Four, 0));
-        assert!(!mode.full_fifo(3, Multiplier::Four, 170));
-        assert!(!mode.full_fifo(1, Multiplier::Four, 0));
-        assert!(!mode.full_fifo(3, Multiplier::Five, 0));
-        assert!(!mode.full_fifo(2, Multiplier::Three, 0));
-        mode.requested = Mode::FIFO;
-        for output in [Mode::FIFO_RELAXED, Mode::MAILBOX, Mode::IMMEDIATE] {
-            mode.forced = Some(output);
-            assert!(!mode.full_fifo(1, Multiplier::Two, 0));
-            assert!(!mode.full_fifo(3, Multiplier::Four, 0));
+        use Multiplier::*;
+        for (multiplier, expected) in [(Two, 1), (Three, 2), (Four, 3), (Five, 4)] {
+            for output in [
+                Mode::FIFO,
+                Mode::FIFO_RELAXED,
+                Mode::MAILBOX,
+                Mode::IMMEDIATE,
+            ] {
+                let mode = PresentMode {
+                    requested: if output == Mode::FIFO {
+                        Mode::MAILBOX
+                    } else {
+                        Mode::FIFO
+                    },
+                    forced: Some(output),
+                };
+                for count in 0..=4 {
+                    assert_eq!(
+                        mode.full_fifo(count, multiplier, 0),
+                        output == Mode::FIFO && count == expected
+                    );
+                    assert!(!mode.full_fifo(count, multiplier, 170));
+                }
+            }
         }
     }
 
