@@ -96,10 +96,10 @@ Bound the gap by the longer of the wait inside the previous present and a deadli
 
 Never count more than the time from the previous arrival to that submission or the admission interval itself. A measured busy GPU gives zero spare time. A missing submission, no matching completion or bound, or a positive gap without any record of a release or present wait leaves the sample unknown. For example, a game can submit all rendering on another queue and only present on the queue the layer follows. Charge the full interval for an unknown sample and keep a separate subtotal for measured work.
 
-For each complete group of 16 intervals compute the mean work in output slots. Count every interval. Choose the smallest allowed divisor whose budget covers the load, or 5 if none does. In the absence of a spare-time measurement, subtract only the preceding intentional FIFO release adjustment from work. The observation remains unknown. A measurement already accounts for the hold and takes precedence. Allow a nanosecond for integer period rounding in each group mean.
+For each complete group of 16 intervals compute the mean work in output slots. Count every interval. Choose the smallest allowed divisor whose budget covers the load, or 5 if none does. Allow a nanosecond for integer period rounding in each group mean.
 
 ```text
-work = interval ⊖ (spare if measured, otherwise FIFO adjustment)
+work = interval ⊖ spare
 load = sum(work) * target / (16 * 1e9)
 margin = tolerance / 1000                    default 2%
 budget(d) = d * (1 + margin)                 if d >= current
@@ -134,8 +134,7 @@ The source time is the frame start reported by the Reflex beat when available. O
 | `samples` | The generated outputs, as times between the previous source and this one |
 | `real` | The source itself is shown after them |
 | `step` | The distance between neighbouring outputs, also across batches |
-| `min_step` | Recovery interval bound for whole sources and for FIFO recovery through the source clock, zero otherwise |
-| `recover_on_source` | The worker returns a bounded adjustment to the game clock while preserving output spacing |
+| `min_step` | Minimum spacing during delay recovery for whole sources, zero for other batches |
 | `span` | The length of this source interval |
 | `early` | How far the first output lies behind the earliest one that this interval could have shown. Signed |
 | `restart` | Unrelated to the outputs before it |
@@ -170,9 +169,8 @@ held    = stable history enabled and |usual - capped| < capped * tolerance / 100
 recent  = mean(8), or target_step if unknown
 
 wait    = admitted ⊖ max(entered, last_slot)         when blocked with a final slot
-adjusted = elapsed ⊖ preceding FIFO adjustment
-least   = adjusted ⊖ previous_wait
-most_ns = adjusted + wait                           saturating at the largest u64
+least   = elapsed ⊖ previous_wait
+most_ns = elapsed + wait                            saturating at the largest u64
 covered = clamp(capped, least, most_ns)
 step    = max(target_step, min(recent, covered) / most)
 limit   = pacing_recovery_limit                     default 10 (1%)
@@ -180,24 +178,16 @@ min_step = target_step - target_step * limit / (1000 + limit)
 due     = covered + carry_before
 outputs = clamp((due + step/2) / step, 1, most)
 carry   = clamp(due - outputs * step, -step/2, step/2)
-if held and (usual <= capped or preceding FIFO adjustment > 0): carry -= carry / 8
+if held and usual <= capped: carry -= carry / 8
 samples = i / outputs for i in 1 .. outputs-1
 real    = true
 early   = 0 if held, else step/2 - carry_before
 exact   = false for the display clock, including separately paced Reflex sources
 ```
 
-The interval bounds use unsigned nanoseconds. `due` and the arithmetic with `carry` are signed, with division truncating toward zero. Without admission waits, `covered = adjusted`. A genuinely slow game still gets credit for every nanosecond beyond the previous wait and FIFO adjustment. The measured `elapsed` still determines the history, restart, beat and batch span for readiness. The even grid and exact source times skip this correction.
+The interval bounds use unsigned nanoseconds. `due` and the arithmetic with `carry` are signed, with division truncating toward zero. Without admission waits, `covered = elapsed`. A genuinely slow game still gets credit for every nanosecond beyond the previous wait. The measured `elapsed` still determines the history, restart, beat and batch span for readiness. The even grid and exact source times skip this correction.
 
 If the current interval fits, the planned step is the target interval regardless of history. Only a source too slow for even the full output capacity, both now and on average, can lengthen the step. At 170 FPS a 34 FPS source can supply five outputs immediately even with the game cap still set to 85. Below 34 real FPS the maximum is five times the source rate. Preserve fractional time from a source running slightly below its cap so that it eventually earns another output. The [display clock](output.md#output-times-of-a-target-rate) can recover spare delay within the configured recovery limit. Actual readiness and display timing still bound delivery.
-
-### Recovering at the FIFO refresh limit
-
-When FIFO is showing every image at the known refresh rate, shortening the output intervals can move queued time into the compositor. For an automatic cap on the normal target route at this limit, the output worker can instead request a later game release. The layer must control the release or follow an aligned simulation beat. A separate non-divisor simulation cap, a mode change, the free grid and fixed multipliers do not use this path.
-
-Use the latest completed batch's request once. For a layer-controlled release, extend the game period by at most `period * limit / (1000 + limit)`. Only the interval remaining between admission and the adjusted deadline can count toward the next interval correction. The nominal cap still controls the predictor and the release controller. Keep the nominal game period at a divisor using all available images. An aligned Reflex source shifts the next beat and its sampling grid together after planning this batch. The shift cannot exceed the allowance per target slot times the number of outputs just planned. This never changes the current image samples or a start already handed to the game.
-
-Restarts and empty batches do not request a shift. A batch that uses every available image has no further recovery allowance. An explicit recovery limit of zero disables the shift. A source change or a grid restart clears any credit toward the next interval.
 
 ### Even grid
 

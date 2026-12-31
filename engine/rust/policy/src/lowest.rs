@@ -146,18 +146,6 @@ impl Lowest {
         spare_ns: Option<u64>,
         rules: &Rules,
     ) -> usize {
-        self.after_hold(now, target, user, spare_ns, 0, rules)
-    }
-
-    pub(crate) fn after_hold(
-        &mut self,
-        now: Time,
-        target: f64,
-        user: u32,
-        spare_ns: Option<u64>,
-        hold: u64,
-        rules: &Rules,
-    ) -> usize {
         let minimum = whole_divisor(target, user).unwrap_or(MOST).max(LEAST);
         let manual = usize::from(rules[Rule::Multiplier]);
         if manual != 0 {
@@ -194,9 +182,7 @@ impl Lowest {
             return self.multiplier;
         }
         let spare = spare_ns.unwrap_or(0);
-        // An intentional FIFO correction isn't game work. Actual GPU
-        // evidence already accounts for the hold and takes precedence.
-        let work = gap.saturating_sub(spare_ns.unwrap_or(hold));
+        let work = gap.saturating_sub(spare);
         self.window.work += work;
         if spare_ns.is_some() {
             self.window.measured += 1;

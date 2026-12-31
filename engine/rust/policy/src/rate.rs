@@ -6,11 +6,9 @@
 use crate::{
     beat::{source_period, supports_cap, Pace},
     lowest::{whole_divisor, Lowest},
-    pacing::Pacer,
     profile::{Multiplier, Profile},
     refresh::{AutoCap, Cap, Output},
-    resample::{recovery_per_slot, Batch, Grid, Limits, Spacing},
-    source::Deadline,
+    resample::{Batch, Grid, Limits, Spacing},
     tuning::{Rule, Rules},
     Time,
 };
@@ -83,37 +81,9 @@ pub struct Goal {
     limits: Option<Limits>,
     user: u32,
     steady: bool,
-    recover_on_source: bool,
-    hold: u64,
 }
 
 impl Goal {
-    /// The previous worker reply can ask for one slightly longer source
-    /// period. Keep the nominal cap for the predictor and the output grid.
-    pub fn schedule(&mut self, pacer: &mut Pacer, requested: u64, owns_wait: bool) -> Deadline {
-        self.recover_on_source &= owns_wait || self.steady;
-        let now = self.source.admitted.ns();
-        let mut fps = self.cap.fps;
-        if self.recover_on_source && requested != 0 && self.can_delay_release() {
-            if self.steady {
-                // Reflex takes the correction on the next beat, after the
-                // grid has determined how many slots this source covers.
-                self.hold = requested;
-            } else {
-                let period = interval(fps);
-                self.hold = requested.min(recovery_per_slot(period, &self.rules));
-                if self.hold > 0 {
-                    fps = 1e9 / (period + self.hold) as f64;
-                }
-            }
-        }
-        let deadline = pacer.cap(now, fps, self.cap.change);
-        if !self.steady {
-            self.hold = self.hold.min(deadline.return_ns.saturating_sub(now));
-        }
-        deadline
-    }
-
     /// Once every output image is needed to meet the target, delaying
     /// the game beyond the cap cannot be covered by another output.
     pub fn can_delay_release(&self) -> bool {
@@ -211,12 +181,11 @@ impl Rate {
 
         self.fixed = if let Some(hz) = shown.filter(|_| !free && !exact) {
             let old = self.lowest.get();
-            let new = self.lowest.after_hold(
+            let new = self.lowest.measured(
                 source.admitted,
                 hz,
                 user,
                 source.spare_ns,
-                self.grid.source_hold(),
                 &profile.startup.tuning.rules,
             );
             if new != old {
@@ -237,11 +206,10 @@ impl Rate {
             (self.fixed, self.fixed)
         };
         let output = Output { per_source, target };
-        let cap = self.auto.step(user, output, profile.active(), refresh);
         Goal {
             headroom: profile.startup.tuning.headroom,
             rules: profile.startup.tuning.rules,
-            cap,
+            cap: self.auto.step(user, output, profile.active(), refresh),
             source,
             limits: grid.map(|target| Limits {
                 target,
@@ -253,14 +221,6 @@ impl Rate {
             user,
             started,
             steady: divisor.is_some(),
-            recover_on_source: source.fifo
-                && route == Route::Whole
-                && (!exact || divisor.is_some())
-                && cap.automatic
-                && grid
-                    .zip(self.auto.refresh())
-                    .is_some_and(|(fps, hz)| fps >= hz),
-            hold: 0,
         }
     }
 
@@ -285,23 +245,7 @@ impl Rate {
             }
             return Some(self.grid.capped_source(source, &limits));
         }
-        let mut batch = self.grid.present(source, frame.overdue(), &limits);
-        if goal.recover_on_source && !batch.restart && batch.outputs() > 0 {
-            batch.recover_on_source = true;
-            let per_slot = recovery_per_slot(interval(limits.target), &goal.rules);
-            if batch.outputs() > limits.capacity {
-                // There is no sixth image to make up for a slower source.
-                batch.min_step_ns = batch.step_ns;
-            } else if goal.steady {
-                batch.min_step_ns = batch.step_ns.saturating_sub(per_slot);
-            }
-            if goal.steady {
-                let allowed = (batch.step_ns - batch.min_step_ns) * batch.outputs() as u64;
-                self.grid.move_beat(goal.hold.min(allowed));
-            } else {
-                self.grid.hold_next(goal.hold);
-            }
-        }
+        let batch = self.grid.present(source, frame.overdue(), &limits);
         let even = goal.steady && !frame.fifo && goal.user == 0;
         if let Some(link) = link.filter(|_| limits.whole) {
             if !supports_cap(goal.user) {

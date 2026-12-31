@@ -30,7 +30,6 @@ fn any_batch() -> Batch {
         real,
         step_ns,
         min_step_ns: any_up_to(step_ns),
-        recover_on_source: kani::any(),
         span_ns: any_up_to(PAUSE),
         early_ns: any_between(-(PAUSE as i64), PAUSE as i64),
         restart: kani::any(),
@@ -43,7 +42,6 @@ fn any_display() -> Display {
     let seen = any_up_to(u64::from(WINDOW << calm) - 1) as u8;
     Display {
         rules: Rules::default(),
-        source_hold: 0,
         slot: kani::any::<bool>().then(any_time),
         spare: kani::any::<bool>().then(|| any_time().ns()),
         seen,
@@ -173,7 +171,6 @@ fn redistributing_samples_preserves_every_deadline() {
     assert_eq!(even.outputs(), batch.outputs());
     assert_eq!(even.step_ns, batch.step_ns);
     assert_eq!(even.min_step_ns, batch.min_step_ns);
-    assert_eq!(even.recover_on_source, batch.recover_on_source);
     assert_eq!(even.span_ns, batch.span_ns);
     assert_eq!(even.early_ns, batch.early_ns);
     assert_eq!(even.restart, batch.restart);
@@ -311,16 +308,7 @@ fn a_ready_batch_spends_the_recovery_budget() {
         fifo: kani::any(),
     };
     let times = display.times(ready, &batch);
-    if batch.recover_on_source && ready.fifo {
-        assert_eq!(times[0], planned);
-        let held = display.take_source_hold();
-        assert!(
-            held >= cut && held <= (batch.step_ns - batch.min_step_ns) * batch.outputs() as u64
-        );
-        assert_eq!(display.take_source_hold(), 0);
-    } else {
-        assert!(times[0] <= planned - cut);
-    }
+    assert!(times[0] <= planned - cut);
     assert!(times[0] >= planned - (batch.step_ns - batch.min_step_ns));
 }
 
@@ -345,7 +333,6 @@ fn any_grid(target: f64, exact: bool) -> Grid {
         target,
         carry: any_between(-(PAUSE as i64) / 2, PAUSE as i64 / 2),
         wait_ns: kani::any(),
-        source_hold: kani::any(),
         exact,
         whole: kani::any(),
         met: any_up_to(1 << 40) as usize,

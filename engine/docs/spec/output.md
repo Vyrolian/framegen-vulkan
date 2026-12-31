@@ -108,16 +108,13 @@ if seen >= 16 << calm:
     if hitch is set: excess = min(excess, added);  calm = hitch;  clear hitch
     calm   = min(calm + 1, 3) if exact, else 0
 
-if min_step > 0 and rest = 128 and now > planned + step:
+if not FIFO and min_step > 0 and rest = 128 and now > planned + step:
     seen = 0, spare = none, excess = 0, calm = 0
-source_hold = 0
 next  = planned
 least = planned ⊖ step                       the last output, or earlier than now
 for each output of the batch:
     cut     = min(max(excess / 12, step / 32), excess, step ⊖ min_step)
-    if FIFO and recover_on_source: source_hold += cut
-    shift   = 0 if FIFO and recover_on_source, otherwise cut
-    due     = max(next ⊖ shift, now)
+    due     = max(next ⊖ cut, now)
     time    = max(due, least)
     cut    -= time - due
     excess -= cut;  added = added ⊖ cut
@@ -126,9 +123,7 @@ for each output of the batch:
 slot = the last output's time
 ```
 
-No output is due before the one ahead of it. For [whole sources](rate.md#whole-multiples), the shortest allowed interval during recovery is the nominal target period divided by one plus the recovery limit, rounded up. A zero recovery limit prevents scheduling ahead of the nominal rate. A tighter limit takes longer to remove extra delay. When an isolated stall moves the clock by more than one output slot, start a fresh measurement on the next batch. This avoids counting the stall in a partial window before the required 16 usable measurements. The existing recurrence counter prevents a repeated slowdown from restarting the measurement each time.
-
-At the FIFO refresh limit the worker returns the [source hold](rate.md#recovering-at-the-fifo-refresh-limit) with its completion. Preserve the output slots and spend the same budget once. A reply received before admission also counts. The producer uses the most recent reply once, never a sum of old requests.
+No output is due before the one ahead of it. For [whole sources](rate.md#whole-multiples), the shortest allowed interval during recovery is the nominal target period divided by one plus the recovery limit, rounded up. A zero recovery limit prevents scheduling ahead of the nominal rate. A tighter limit takes longer to remove extra delay. Outside FIFO, when an isolated stall moves the clock by more than one output slot, start a fresh measurement on the next batch. This avoids counting the stall in a partial window before the required 16 usable measurements. The existing recurrence counter prevents a repeated slowdown from restarting the measurement each time.
 
 Further events:
 
@@ -148,7 +143,7 @@ The longer window of an `exact` source keeps the delay that an occasional long i
 
 ### Hitches with VSync
 
-In FIFO every output is shown, so there is no catching up with real frames alone. Recover delay through the game clock at full refresh when eligible, or through shorter output gaps otherwise. The long window would first wait for up to 128 batches. A hitch is therefore measured by itself, with a window of 16 batches, and only what it added can be taken back that way. The delay from before it was needed, and the long window goes on deciding about that part.
+In FIFO every output is shown. Shorter scheduled gaps between outputs can recover delay only when the display has room to present them sooner. At full refresh, queued time may persist. Recovery leaves game release times and simulation beats unchanged. The long window can take up to 128 batches, so a separate window of 16 batches measures what a hitch added. The long window still covers delay from before the hitch.
 
 ```text
 moved(by):       the slots had to move

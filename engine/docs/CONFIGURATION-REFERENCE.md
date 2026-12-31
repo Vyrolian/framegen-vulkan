@@ -171,7 +171,7 @@ The old keys `pacing_probe_seconds`, `pacing_slow_intervals` and `pacing_raise_g
 | `pacing_delay_memory` | 3 | 0–3 | **Maximum delay history** (doublings of 16 batches). With exact markers, lengthen the delay measurement window after stable periods. The shortest window is 16 batches. |
 | `pacing_delay_reserve` | 8 | 0–32 | **Delay reserve** (units of 1/64 of the output interval). Extra time to retain after measuring how early the least favorable batch was ready. |
 | `pacing_delay_decay` | 12 | 1–32 | **Delay recovery** (denominator of the adjustment fraction). Remove this fraction of excess delay per output, subject to the recovery limit for whole batches. |
-| `pacing_recovery_limit` | 10 | 0–50 | **Recovery limit** (units of 0.1%). Maximum temporary speedup for whole batches. Also bounds how far to move the game clock per slot when recovering at the FIFO refresh limit, including aligned Reflex starts. At zero extra delay can persist. |
+| `pacing_recovery_limit` | 10 | 0–50 | **Recovery limit** (units of 0.1%). Maximum temporary speedup for whole batches. At zero or at the FIFO refresh limit, extra delay can persist. |
 
 ## Explicit launch selection
 

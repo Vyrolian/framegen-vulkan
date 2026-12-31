@@ -147,7 +147,6 @@ pub(super) enum Reply {
         generated: usize,
         release: u64,
         slot: Option<Instant>,
-        source_hold: u64,
         status: Status,
     },
 }
@@ -205,7 +204,6 @@ pub(super) fn start(mixed: bool) -> Result<Worker> {
             generated,
             release,
             slot,
-            source_hold: group.display.take_source_hold(),
             status,
         }
     })
@@ -314,8 +312,6 @@ pub(super) struct Producer {
     joins: u64,
     /// Last slot of the batch that unblocked this admission, if any.
     waited_for: Option<Instant>,
-    /// Only the latest completed batch can adjust the next game release.
-    source_hold: u64,
     /// Batches that may be unfinished when the next one is admitted.
     ahead: usize,
     ids: Arc<Delivery>,
@@ -357,7 +353,6 @@ impl Producer {
             depth: 0,
             joins: 0,
             waited_for: None,
-            source_hold: 0,
             ahead: 0,
             ids,
             stopping: d.resources.stopping.clone(),
@@ -408,14 +403,12 @@ impl Producer {
                     generated,
                     release,
                     slot,
-                    source_hold,
                     status,
                 })) => {
                     if block {
                         self.waited_for = slot;
                     }
                     self.releases[set] = release;
-                    self.source_hold = source_hold;
                     if status == Status::SUCCESS {
                         self.live.delivered(generated);
                     } else {
@@ -482,7 +475,6 @@ impl Producer {
                 at,
                 fifo: ordered(self.mode.output()),
                 waited_for: self.waited_for.map(release::time),
-                source_hold: mem::take(&mut self.source_hold),
                 blocked,
                 work,
                 marker,

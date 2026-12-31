@@ -42,7 +42,7 @@ fn description(rule: Rule) -> (&'static str, &'static str) {
         Calm => ("Maximum delay history", "With exact markers, lengthen the delay measurement window after stable periods. The shortest window is 16 batches."),
         Reserve => ("Delay reserve", "Extra time to retain after measuring how early the least favorable batch was ready."),
         Decay => ("Delay recovery", "Remove this fraction of excess delay per output, subject to the recovery limit for whole batches."),
-        RecoveryLimit => ("Recovery limit", "Maximum speedup when recovering delay in whole batches. At the FIFO refresh limit, pace the game slightly later instead. At 0% extra delay can persist."),
+        RecoveryLimit => ("Recovery limit", "Maximum scheduled output speedup when recovering delay in whole batches. At 0% or at the FIFO refresh limit, extra delay can persist."),
     }
 }
 

@@ -278,8 +278,6 @@ pub(in crate::layer::swapchain::direct) struct Handed {
     pub fifo: bool,
     /// Last scheduled slot of the batch that freed the output set.
     pub waited_for: Option<Time>,
-    /// A bounded FIFO timing adjustment from a completed batch.
-    pub source_hold: u64,
     /// How long the driver blocked its submissions, in ns.
     pub blocked: u64,
     /// When its work came, where the submissions are followed.
@@ -645,7 +643,7 @@ impl Live {
             fifo: handed.fifo,
             marker: handed.marker,
         };
-        let mut goal = self.rate.limit(
+        let goal = self.rate.limit(
             p,
             route,
             source,
@@ -675,11 +673,7 @@ impl Live {
         let sleeps =
             control == Timing::Driver && self.link.reflex.as_ref().is_some_and(|r| r.sleeping());
         let holder = Holder::find(sleeps, goal.started.is_some(), waits);
-        let deadline = goal.schedule(
-            &mut self.runtime.pacing,
-            handed.source_hold,
-            gate && holder.layer(),
-        );
+        let deadline = self.runtime.pacing.cap(now.ns(), self.cap, goal.cap.change);
         let gated = gate && (holder == Holder::Driver || waits);
         if gated {
             // The release wait holds at most three intervals.
