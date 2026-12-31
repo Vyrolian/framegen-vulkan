@@ -339,9 +339,11 @@ impl Reflex {
     /// # Safety
     /// As for vkSetLatencySleepModeNV on this live swapchain.
     unsafe fn send(&self, info: *const vk::LatencySleepModeInfoNV<'_>) -> Status {
-        // SAFETY: guaranteed by the caller, apart from the worker's calls.
-        self.access
-            .with(|| unsafe { (self.lower)(self.device, self.handle, info) })
+        self.access.command(
+            crate::host::Command::Named(c"vkSetLatencySleepModeNV"),
+            // SAFETY: the caller keeps the request live and the host lock excludes the worker.
+            || unsafe { (self.lower)(self.device, self.handle, info) },
+        )
     }
 
     fn marker(&self, marker: vk::LatencyMarkerNV, id: u64) {

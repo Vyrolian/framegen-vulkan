@@ -118,8 +118,17 @@ impl<T> Device<'_, T> {
 
     /// Run a lower command that names this swapchain apart from the worker's.
     pub fn exclusive<R>(&self, handle: vk::SwapchainKHR, call: impl FnOnce() -> R) -> R {
+        self.command(handle, crate::host::Command::Named(c"unknown"), call)
+    }
+
+    pub(crate) fn command<R>(
+        &self,
+        handle: vk::SwapchainKHR,
+        name: crate::host::Command,
+        call: impl FnOnce() -> R,
+    ) -> R {
         match internal(&self.live.find(handle)) {
-            Some(images) => images.pool.swapchain().with(call),
+            Some(images) => images.pool.swapchain().command(name, call),
             None => call(),
         }
     }

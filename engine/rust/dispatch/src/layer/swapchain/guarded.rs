@@ -7,6 +7,7 @@
 //! and an identified present has already left the worker when it returns.
 use super::{anti_lag, contain, dispatch_key, mem, vk, with_state, Handle, Proc, State, Status};
 use super::{DEVICES, FAILED};
+use crate::host::Command;
 use std::ffi::{c_void, CStr};
 
 type HdrMetadata = unsafe extern "system" fn(
@@ -87,7 +88,7 @@ macro_rules! guarded {
                 find(device, $missing, |state| match state.guarded.$field {
                     Some(lower) => state
                         .device(device)
-                        .exclusive(swapchain, || lower(device, swapchain, $($arg),*)),
+                        .command(swapchain, Command::Named($name), || lower(device, swapchain, $($arg),*)),
                     None => $missing,
                 })
             }
@@ -136,9 +137,11 @@ unsafe extern "system" fn hdr(
             };
             for index in 0..count as usize {
                 let swapchain = swapchains.add(index);
-                state.device(device).exclusive(*swapchain, || {
-                    lower(device, 1, swapchain, metadata.add(index))
-                });
+                state.device(device).command(
+                    *swapchain,
+                    Command::Named(c"vkSetHdrMetadataEXT"),
+                    || lower(device, 1, swapchain, metadata.add(index)),
+                );
             }
         });
     }
@@ -174,7 +177,9 @@ unsafe extern "system" fn marker(
             state.watched.marker(swapchain, marker, id);
             state
                 .device(device)
-                .exclusive(swapchain, || lower(device, swapchain, info));
+                .command(swapchain, Command::Marker(marker, id), || {
+                    lower(device, swapchain, info)
+                });
         });
     }
 }
@@ -192,9 +197,11 @@ unsafe extern "system" fn sleep(
             };
             let started = state.origins.sleep();
             state.reflex.adopt(swapchain);
-            let status = state
-                .device(device)
-                .exclusive(swapchain, || lower(device, swapchain, info));
+            let status = state.device(device).command(
+                swapchain,
+                Command::Named(c"vkLatencySleepNV"),
+                || lower(device, swapchain, info),
+            );
             if status == Status::SUCCESS {
                 let info = &*info;
                 state
@@ -217,9 +224,11 @@ unsafe extern "system" fn past(
             let Some(lower) = state.guarded.past else {
                 return FAILED;
             };
-            state
-                .device(device)
-                .exclusive((*info).swapchain, || lower(device, info, properties))
+            state.device(device).command(
+                (*info).swapchain,
+                Command::Named(c"vkGetPastPresentationTimingEXT"),
+                || lower(device, info, properties),
+            )
         })
     }
 }

@@ -3,6 +3,7 @@
 // Partly ported from lsfg-vk and MAKO. Their copyright notices are in COPYRIGHT.md.
 //! One bounded writer per launch instance. The rendering thread only enqueues
 //! fixed-size records. Timestamps from unrelated clock domains stay distinct.
+use crate::host::{Command, Host};
 use ash::vk;
 use fgvk_policy::predictor::Slept;
 use std::{
@@ -244,6 +245,7 @@ impl Steps {
 }
 
 enum Record {
+    SwapchainHold(u64, Command, u64, u64),
     Stall(Tag, Span),
     Output(
         Tag,
@@ -310,6 +312,13 @@ fn chain_key(chain: vk::SwapchainKHR) -> u64 {
 impl Record {
     fn write(self, file: &mut impl Write) -> io::Result<()> {
         let tag = match self {
+            Self::SwapchainHold(context, command, begin, end) => {
+                write!(file, "framegen-vulkan: Rust pacing context={context} event=swapchain-hold begin_ns={begin} end_ns={end} duration_ns={} ", end - begin)?;
+                return match command {
+                    Command::Named(name) => writeln!(file, "command={}", name.to_string_lossy()),
+                    Command::Marker(marker, id) => writeln!(file, "command=vkSetLatencyMarkerNV marker={} reflex_id={id}", marker.as_raw()),
+                };
+            }
             Self::Stall(Tag { context, source, ordinal, generated, .. }, Span { step, begin, end }) =>
                 return writeln!(file,"framegen-vulkan: Rust pacing context={context} source={source} ordinal={ordinal} generated={generated} event=output-stall step={step} begin_ns={begin} end_ns={end} duration_ns={}",end-begin),
             Self::Output(t, ..) | Self::Presented(t, ..) | Self::Discarded(t) => t,
@@ -487,6 +496,18 @@ impl Drop for Sink {
 }
 
 impl Trace {
+    /// The host belongs to this swapchain. Capture only the bounded writer
+    /// and context, so the callback cannot keep the swapchain alive.
+    pub(in crate::layer) fn capture_holds(&self, host: &Host) {
+        let Some(sink) = self.sink.clone() else {
+            return;
+        };
+        let context = self.context;
+        host.capture(now, move |command, begin, end| {
+            sink.send(Record::SwapchainHold(context, command, begin, end));
+        });
+    }
+
     /// Every output already requests feedback.
     pub(in crate::layer) fn observes(&self) -> bool {
         self.observer.is_some()
