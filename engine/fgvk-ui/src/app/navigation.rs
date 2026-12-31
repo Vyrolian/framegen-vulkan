@@ -65,7 +65,11 @@ pub(super) fn sidebar(ui: &mut Ui, current: Page) -> Page {
         .resizable(false)
         .exact_size(172.)
         .show_separator_line(false)
-        .frame(egui::Frame::new().fill(palette.mantle).inner_margin(10))
+        .frame(
+            egui::Frame::new()
+                .fill(palette.mantle)
+                .inner_margin(egui::Margin::symmetric(6, 10)),
+        )
         .show(ui, |ui| {
             ui.add_space(6.);
             ui.horizontal(|ui| {
@@ -98,6 +102,7 @@ pub(super) fn sidebar(ui: &mut Ui, current: Page) -> Page {
                     selected,
                     (Atom::custom(id, [18., 18.]), label, Atom::grow()),
                 )
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .min_size(vec2(ui.available_width(), 36.))
                 .corner_radius(6)
                 .atom_ui(ui);
@@ -110,6 +115,39 @@ pub(super) fn sidebar(ui: &mut Ui, current: Page) -> Page {
             }
         });
     next
+}
+
+#[test]
+fn sidebar_labels_fit_one_line_and_selected_rows_have_equal_size() {
+    let ctx = egui::Context::default();
+    theme::apply(&ctx, &theme::current(&ctx));
+    let highlight = ctx.global_style().visuals.selection.bg_fill;
+    for page in [Page::Profiles, Page::Global, Page::Logs, Page::Themes] {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            sidebar(ui, page);
+        });
+        output.textures_delta.clear();
+        let row = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == highlight => Some(r.rect),
+                _ => None,
+            })
+            .expect("selected sidebar button");
+        assert_eq!(row.size(), vec2(160., 36.), "{page:?}");
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == page.title() => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(text.galley.rows.len(), 1, "{page:?}");
+        let label = text.galley.rect.translate(text.pos.to_vec2());
+        assert!(row.contains_rect(label), "{page:?} {row:?} {label:?}");
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

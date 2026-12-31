@@ -24,16 +24,24 @@ impl App {
         {
             self.pacing_source = None;
         }
+        let empty = sources.is_empty();
+        let mut identical = false;
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!sources.is_empty(), |ui| {
+            let label = if empty {
+                "No other GPU to copy from"
+            } else {
+                "Copy from another GPU"
+            };
+            let reserve = if self.pacing_source.is_some() {
+                72.
+            } else {
+                0.
+            };
+            ui.add_enabled_ui(!empty, |ui| {
                 theme::dropdown("pacing_source")
-                    .width((ui.available_width() - 72.).clamp(170., 320.))
+                    .width((ui.available_width() - reserve).clamp(170., 320.))
                     .truncate()
-                    .selected_text(
-                        self.pacing_source
-                            .clone()
-                            .unwrap_or_else(|| "Copy settings from…".into()),
-                    )
+                    .selected_text(self.pacing_source.clone().unwrap_or_else(|| label.into()))
                     .show_ui(ui, |ui| {
                         for name in sources {
                             ui.selectable_value(
@@ -43,18 +51,16 @@ impl App {
                             );
                         }
                     });
-            })
-            .response
-            .on_disabled_hover_text("No other GPU settings available.");
+            });
             if let Some(source) = &self.pacing_source {
                 let other = settings
                     .gpus
                     .get(source)
                     .unwrap_or(&settings.advanced)
                     .tuning;
+                identical = other == *tuning;
                 if ui
-                    .add_enabled(other != *tuning, egui::Button::new("Copy"))
-                    .on_disabled_hover_text("Both GPUs already have the same pacing settings.")
+                    .add_enabled(!identical, egui::Button::new("Copy"))
                     .clicked()
                 {
                     *tuning = other;
@@ -62,7 +68,9 @@ impl App {
                 }
             }
         });
-        if let Some(source) = &self.pacing_source {
+        if identical {
+            hint(ui, "Both GPUs already have the same pacing settings.");
+        } else if let Some(source) = &self.pacing_source {
             hint(ui, &format!("Copy only the pacing settings from {source} to {gpu}. Frame output and profiles stay unchanged."));
         }
     }
@@ -163,6 +171,33 @@ impl App {
 }
 
 #[test]
+fn a_single_gpu_explains_the_copy_control_without_hovering() {
+    let ctx = egui::Context::default();
+    let themes = crate::themes::Catalog::open(Err(String::new()), Err(String::new()));
+    theme::apply(&ctx, &themes.palette());
+    let mut app = App::new(Err(String::new()), None, Err(String::new()), themes);
+    app.queues = crate::queues::Probe::with_report("queues-v1 1 1 1 1 1 First");
+    app.pacing_source = Some("Disconnected".into());
+    let settings = Settings {
+        advanced: Default::default(),
+        gpus: Default::default(),
+        profiles: vec![],
+        default_profile: None,
+    };
+    let mut t = Tuning::DEFAULT;
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        ui.set_width(320.);
+        app.copy_settings(ui, &settings, "First", &mut t);
+    });
+    output.textures_delta.clear();
+    assert!(app.pacing_source.is_none());
+    assert_eq!(t, Tuning::DEFAULT);
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.text() == "No other GPU to copy from" && !t.galley.elided
+    )));
+}
+
+#[test]
 fn copying_between_two_installed_gpus_changes_only_the_destination_timing() {
     use crate::{config::ConfigView, queues::Probe, themes::Catalog};
     let path = std::env::temp_dir().join(format!(
@@ -230,7 +265,7 @@ gpu="Second"
             .collect::<Vec<_>>()
     };
     let mut labels = draw(&mut app, vec![]);
-    for label in ["Copy settings from…", "Second", "Copy"] {
+    for label in ["Copy from another GPU", "Second", "Copy"] {
         assert_eq!(read(&app), expected);
         assert!(!labels
             .iter()
@@ -253,4 +288,8 @@ gpu="Second"
     }
     expected.gpus.get_mut("First").unwrap().tuning = expected.gpus["Second"].tuning;
     assert_eq!(read(&app), expected);
+    app.pacing_source = Some("Second".into());
+    assert!(draw(&mut app, vec![])
+        .iter()
+        .any(|(s, _)| s == "Both GPUs already have the same pacing settings."));
 }
